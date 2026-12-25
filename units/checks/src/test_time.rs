@@ -545,19 +545,151 @@ fn is_fn_body_block(code: &str, block_open: usize) -> bool {
     fn_header_paren_open(code, block_open).is_some()
 }
 
-fn block_binds_closure_param(code: &str, block_open: usize, var: &str) -> bool {
+fn closure_param_span(code: &str, block_open: usize) -> Option<(usize, &str)> {
     let header = code[..block_open].trim_end();
-    let Some(before_bar) = header.strip_suffix('|') else {
-        return false;
+    let bytes = header.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let close_bar = if bytes[bytes.len() - 1] == b'|' {
+        bytes.len() - 1
+    } else {
+        let (mut paren, mut bracket, mut angle) = (0usize, 0usize, 0usize);
+        let mut found = None;
+        let mut i = bytes.len();
+        while i > 0 {
+            i -= 1;
+            let outer = paren == 0 && bracket == 0 && angle == 0;
+            match bytes[i] {
+                b')' => paren += 1,
+                b'(' => paren = paren.saturating_sub(1),
+                b']' => bracket += 1,
+                b'[' => bracket = bracket.saturating_sub(1),
+                b'>' if paren == 0
+                    && bracket == 0
+                    && !matches!(bytes.get(i.wrapping_sub(1)), Some(b'-' | b'=')) =>
+                {
+                    angle += 1;
+                }
+                b'<' if paren == 0 && bracket == 0 => angle = angle.saturating_sub(1),
+                b'|' if outer => {
+                    found = Some(i);
+                    break;
+                }
+                b';' | b'{' | b'}' | b'=' if outer => return None,
+                _ => {}
+            }
+        }
+        let bar = found?;
+        if !header[bar + 1..].trim_start().starts_with("->") {
+            return None;
+        }
+        bar
     };
-    let Some(open_bar) = before_bar.rfind('|') else {
-        return false;
-    };
-    let params = &before_bar[open_bar + 1..];
-    !params.contains([';', '{', '}'])
-        && re!(r"\b([A-Za-z_]\w*)\b")
-            .captures_iter(params)
-            .any(|cap| &cap[1] == var)
+    let (mut paren, mut bracket, mut angle) = (0usize, 0usize, 0usize);
+    let mut i = close_bar;
+    while i > 0 {
+        i -= 1;
+        let outer = paren == 0 && bracket == 0 && angle == 0;
+        match bytes[i] {
+            b')' => paren += 1,
+            b'(' => paren = paren.saturating_sub(1),
+            b']' => bracket += 1,
+            b'[' => bracket = bracket.saturating_sub(1),
+            b'>' if paren == 0
+                && bracket == 0
+                && !matches!(bytes.get(i.wrapping_sub(1)), Some(b'-' | b'=')) =>
+            {
+                angle += 1;
+            }
+            b'<' if paren == 0 && bracket == 0 => angle = angle.saturating_sub(1),
+            b'|' if outer => return Some((i + 1, &header[i + 1..close_bar])),
+            b';' | b'{' | b'}' | b'=' if outer => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_param_type(param: &str) -> (&str, Option<(usize, &str)>) {
+    let bytes = param.as_bytes();
+    let (mut paren, mut bracket, mut angle) = (0usize, 0usize, 0usize);
+    for (i, &byte) in bytes.iter().enumerate() {
+        let outer = paren == 0 && bracket == 0 && angle == 0;
+        match byte {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'<' if paren == 0 && bracket == 0 => angle += 1,
+            b'>' if paren == 0
+                && bracket == 0
+                && !matches!(bytes.get(i.wrapping_sub(1)), Some(b'-' | b'=')) =>
+            {
+                angle = angle.saturating_sub(1);
+            }
+            b':' if outer
+                && bytes.get(i + 1) != Some(&b':')
+                && bytes.get(i.wrapping_sub(1)) != Some(&b':') =>
+            {
+                return (&param[..i], Some((i + 1, &param[i + 1..])));
+            }
+            _ => {}
+        }
+    }
+    (param, None)
+}
+
+fn split_top_level_offsets(text: &str, sep: u8) -> Vec<(usize, &str)> {
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    for (i, &byte) in bytes.iter().enumerate() {
+        match byte {
+            b'{' | b'(' | b'[' | b'<' => depth += 1,
+            b'}' | b')' | b']' => depth = depth.saturating_sub(1),
+            b'>' if !matches!(bytes.get(i.wrapping_sub(1)), Some(b'-' | b'=')) => {
+                depth = depth.saturating_sub(1);
+            }
+            b if b == sep && depth == 0 => {
+                parts.push((start, &text[start..i]));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if !text[start..].trim().is_empty() {
+        parts.push((start, &text[start..]));
+    }
+    parts
+}
+
+/// If `block_open` is a closure body that binds `var` as a parameter, returns `Some(true)`
+/// when that parameter is explicitly typed as `HubOptions` and `Some(false)` otherwise.
+fn closure_param_hub_options(
+    code: &str,
+    block_open: usize,
+    var: &str,
+    imports: &Imports,
+) -> Option<bool> {
+    let (params_start, params) = closure_param_span(code, block_open)?;
+    for (rel, part) in split_top_level_offsets(params, b',') {
+        let (pat, ty) = split_param_type(part);
+        let binds = re!(r"\b([A-Za-z_]\w*)\b")
+            .captures_iter(pat)
+            .any(|cap| &cap[1] == var);
+        if !binds {
+            continue;
+        }
+        let is_hub = ty.is_some_and(|(ty_rel, ty_str)| {
+            let trimmed = ty_str.trim();
+            let ty_pos = params_start + rel + ty_rel;
+            !trimmed.is_empty() && is_hub_options_type(&imports.resolve(ty_pos, trimmed))
+        });
+        return Some(is_hub);
+    }
+    None
 }
 
 fn is_hub_options_param(code: &str, block_open: usize, var: &str, imports: &Imports) -> bool {
@@ -633,7 +765,7 @@ fn binding_let_pos(code: &str, pos: usize, var: &str, imports: &Imports) -> Opti
         if let Some((let_abs, _, _)) = last_let_in_block(code, block_idx, pos, var, imports) {
             return Some(let_abs);
         }
-        if block_binds_closure_param(code, block.open, var) {
+        if closure_param_hub_options(code, block.open, var, imports).is_some() {
             return None;
         }
         if is_fn_body_block(code, block.open) {
@@ -736,8 +868,8 @@ fn is_hub_options_var(
             }
             return false;
         }
-        if block_binds_closure_param(code, block.open, var) {
-            return false;
+        if let Some(is_hub) = closure_param_hub_options(code, block.open, var, imports) {
+            return is_hub;
         }
         if is_hub_options_param(code, block.open, var, imports) {
             return true;
@@ -1224,7 +1356,17 @@ mod tests {
             s = HubOptions::flags();
             drop(s);
         }
+        let _f = |mut s: HubOptions| -> () {
+            s = HubOptions::flags();
+            drop(s);
+        };
         s.start();
+    }
+    #[test]
+    fn typed_closure_parameter_counts_hub_start() {
+        let options = HubOptions::flags();
+        let launch = |options: HubOptions| { options.start() };
+        launch(options);
     }
 }
 "#;
@@ -1236,7 +1378,7 @@ mod tests {
                 ("units/assign/src/lib.rs", post_assign_and_sibling),
             ]),
             [
-                "hub units/assign/src/lib.rs 2",
+                "hub units/assign/src/lib.rs 3",
                 "hub units/delayed/tests/all.rs 1",
                 "process units/demo/src/lib.rs 4",
                 "hub units/demo/src/lib.rs 6",
