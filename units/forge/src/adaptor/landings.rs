@@ -16,7 +16,7 @@ use crate::{
     http::{Method, Request},
     sha_at,
 };
-use hgl_ai_kit::{Check, Handled, Hub, HubError, Message, Place, Time};
+use hgl_ai_kit::{Check, Handled, Hub, Message, Place, Time};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -170,6 +170,7 @@ struct Last {
 pub(super) struct Landings {
     figures: Source<Figures>,
     due: Due,
+    turns: ready::Turns,
     open: Mutex<BTreeMap<String, Landed>>,
     /// The last settled landing of each issue, by repository and number.
     last: Mutex<BTreeMap<(String, u64), Last>>,
@@ -181,6 +182,7 @@ impl Landings {
         Self {
             figures: Source::new(figures, file, |cfg| cfg.landed.valid()),
             due: Due::new("a landed pull request is not closed"),
+            turns: ready::Turns::default(),
             open: Mutex::default(),
             last: Mutex::default(),
             missed: Missed::new(SUBJECT, THROUGH, "a landing among them may not be closed"),
@@ -317,23 +319,35 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, given: Landed) -> Handled {
         ));
     };
     let key = given.key();
+    let _turn = ingress.landings.turns.of(&key).await;
     let Ok(doc) = hub.doc_get(&key).await else {
         return away();
     };
     // Without a document the kit skipped it before it was saved.
-    let (mut landed, revision) = match doc {
+    let (mut landed, revision, written) = match doc {
         Some(doc) => match serde_json::from_value::<Landed>(doc.value) {
             Ok(mut landed) => {
                 // The skip took it out of the document.
                 landed.given = given.given;
-                (landed, Some(doc.revision))
+                landed.issue = landed.issue.or(given.issue);
+                landed.at = landed.at.or(given.at).or(Some(doc.created));
+                (landed, Some(doc.revision), doc.created)
             }
             Err(_) => return Handled::Stuck("its document is not readable".into()),
         },
-        None => (given, None),
+        None => (given, None, hub.clock().now()),
     };
     if landed.settled && !landed.skipped {
+        if ingress.landings.open.lock().unwrap().contains_key(&key) {
+            settled(ingress, &key, &landed, written);
+        }
         return Handled::Done;
+    }
+    if landed.issue.is_none() {
+        let Ok(issue) = bound_issue(hub, repo, landed.pr).await else {
+            return away();
+        };
+        landed.issue = issue;
     }
     match close(repo, writer, &ingress.main_branch, &landed, None).await {
         Ok(closed) => landed.left_open = !closed,
@@ -347,7 +361,7 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, given: Landed) -> Handled {
     if saved.is_err() {
         return away();
     }
-    settled(ingress, &key, &landed, hub.clock().now());
+    settled(ingress, &key, &landed, written);
     Handled::Done
 }
 
@@ -358,6 +372,13 @@ fn ours<'a>(ingress: &'a Ingress, landed: &Landed) -> Option<(&'a ForgejoForge, 
     Some((repo, row.writer_id))
 }
 
+async fn bound_issue(hub: &dyn Hub, repo: &ForgejoForge, pr: u64) -> crate::Result<Option<u64>> {
+    let full = repo.full(&repo.repo);
+    let bound = ready::bindings(hub).await?;
+    let own = bound.iter().find(|b| b.0 == full && b.1 == pr);
+    Ok(own.map(|b| b.2))
+}
+
 // A landing that comes again changes nothing.
 async fn save(ingress: &Ingress, hub: &dyn Hub, mut landed: Landed) -> crate::Result<()> {
     let unsaved = |_| crate::invalid("the hub could not be read or written");
@@ -365,6 +386,7 @@ async fn save(ingress: &Ingress, hub: &dyn Hub, mut landed: Landed) -> crate::Re
         return Ok(());
     };
     let key = landed.key();
+    let _turn = ingress.landings.turns.of(&key).await;
     if let Some(doc) = hub.doc_get(&key).await.map_err(unsaved)? {
         if doc.value["settled"] == true {
             return Ok(());
@@ -372,10 +394,7 @@ async fn save(ingress: &Ingress, hub: &dyn Hub, mut landed: Landed) -> crate::Re
         landed.issue = landed.issue.or(doc.value["issue"].as_u64());
     } else {
         if landed.issue.is_none() {
-            let full = repo.full(&repo.repo);
-            let bound = ready::bindings(hub).await?;
-            let own = bound.iter().find(|b| b.0 == full && b.1 == landed.pr);
-            landed.issue = own.map(|b| b.2);
+            landed.issue = bound_issue(hub, repo, landed.pr).await?;
         }
         let saved = hub.doc_create(&key, json!(landed)).await;
         saved.map_err(unsaved)?;
@@ -446,6 +465,7 @@ pub(super) async fn work(ingress: Arc<Ingress>) {
 const HUB: &str = "the hub could not be read or written";
 
 async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
+    let _turn = ingress.landings.turns.of(key).await;
     let hub = ingress.hub.as_ref();
     let failed = |_| (key.to_owned(), HUB.to_owned());
     let Some(doc) = hub.doc_get(key).await.map_err(failed)? else {
@@ -464,10 +484,15 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     let Ok(mut landed) = serde_json::from_value::<Landed>(doc.value) else {
         return Err((key.to_owned(), "its document is not readable".into()));
     };
+    if landed.settled {
+        // An earlier try lost the hub's reply, or an unskip already settled it.
+        if ingress.landings.open.lock().unwrap().contains_key(key) {
+            settled(ingress, key, &landed, doc.created);
+        }
+        return Ok(());
+    }
     // The row can have left the settings since.
-    if !landed.settled
-        && let Some((repo, writer)) = ours(ingress, &landed)
-    {
+    if let Some((repo, writer)) = ours(ingress, &landed) {
         let name = landed.name();
         let trouble = |why: String| (name.clone(), why);
         let mut held = None;
@@ -511,15 +536,9 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     landed.given = None;
     // The document is written anew now, so keep the time that it had.
     landed.at = landed.at.or(Some(doc.created));
-    match hub.doc_update(key, json!(landed), doc.revision).await {
-        Ok(_) | Err(HubError::Conflict { .. }) => (),
-        Err(_) => return Err((landed.name(), HUB.into())),
-    }
-    if landed.left_open
-        && let Some(issue) = landed.issue
-    {
-        tracing::warn!(pr=%landed.name(), issue, "a landing did not close its issue, which may still be open");
-    }
+    hub.doc_update(key, json!(landed), doc.revision)
+        .await
+        .map_err(|_| (landed.name(), HUB.into()))?;
     settled(ingress, key, &landed, doc.created);
     Ok(())
 }
@@ -532,8 +551,14 @@ async fn hold<'a>(hub: &'a dyn Hub, given: &Given) -> Result<Option<ready::Held<
 
 /// Nothing holds back the reads of its pull request and its issue any more.
 fn settled(ingress: &Ingress, key: &str, landed: &Landed, written: Time) {
+    if landed.left_open
+        && let Some(issue) = landed.issue
+    {
+        tracing::warn!(pr=%landed.name(), issue, "a landing did not close its issue, which may still be open");
+    }
     ingress.landings.settled(landed, written);
     ingress.landings.open.lock().unwrap().remove(key);
+    ingress.landings.due.remove(key);
     if let Some((repo, _)) = ours(ingress, landed) {
         // What the scan left out, and a closure whose webhook did not come.
         ingress.defer(repo, landed.pr);
