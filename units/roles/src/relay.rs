@@ -115,8 +115,9 @@ fn closing_refusal(role: &str, operation: &str, value: &Value) -> Option<String>
 /// The commands that [`closing_refusal`] leaves, for the prompt.
 pub fn lookups() -> String {
     format!(
-        "Commands that reach the hub from this turn\n{}{}",
+        "Commands that reach the hub from this turn\n{}{}{}",
         include_str!("../skills/control.md"),
+        include_str!("../skills/issue-show.md"),
         include_str!("../skills/relay.md")
     )
 }
@@ -124,8 +125,9 @@ pub fn lookups() -> String {
 /// The commands of a run that has the relay, for its prompt, and triage's rule on bundles.
 pub fn commands(role: &str, limits: &Limits) -> String {
     let mut text = format!(
-        "Commands that reach the hub from this turn\n{}",
-        include_str!("../skills/control.md")
+        "Commands that reach the hub from this turn\n{}{}",
+        include_str!("../skills/control.md"),
+        include_str!("../skills/issue-show.md")
     );
     if role == "controller" {
         text += include_str!("../skills/controller.md");
@@ -402,6 +404,9 @@ mod tests {
 
     #[test]
     fn the_prompt_names_the_commands_of_the_row() {
+        for text in [lookups(), commands("triage", &Limits::default())] {
+            assert_eq!(text.matches("hgl-ai issues show").count(), 1, "{text}");
+        }
         for (role, more) in [("controller", true), ("architect", false)] {
             let text = commands(role, &Limits::default());
             assert!(!text.contains("bundle"), "{role}: {text}");
@@ -410,6 +415,7 @@ mod tests {
                 "hgl-ai build log",
                 "hgl-ai test log",
                 "hgl-ai issues find",
+                "hgl-ai issues show REPO#N",
             ] {
                 assert!(text.contains(command), "{role}: {text}");
             }
