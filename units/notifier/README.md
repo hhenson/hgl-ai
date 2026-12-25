@@ -68,8 +68,10 @@ bounded so oversized unknown fields on an event cannot evict active deduplicatio
 - **Resolution.** When `doc.state.*` shows a tracked stall has cleared (or, without a backing
   state document, a full `watch` cycle passes with no report), every unsent reminder item
   carrying that stall's key in `stall` is marked `dropped` before it is removed from
-  `doc.notifier.stalls`, and startup `restore` drops any orphaned unsent reminder whose stall
-  has already cleared, so channel recovery never delivers a stale reminder.
+  `doc.notifier.stalls`. Pending unsent reminders also reconcile their title against live state
+  on later ticks and at startup `restore` (and verify their own `stall.target` independently if
+  their ledger entry was evicted), so channel recovery neither delivers stale settled details
+  nor drops still-active evicted reminders.
 - The health check `stalls` reports how many active stalls are tracked, and warns if any were
   evicted when `doc.notifier.stalls` hit the hub size cap.
 

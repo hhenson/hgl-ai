@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, to_value};
 
 use crate::{
-    item::{Row, short, shown},
+    item::{Row, canonical_field_value, short, shown},
     settings::Tuning,
     wake::Hold,
 };
@@ -28,7 +28,8 @@ pub const RECORD: &str = "doc.notifier.stalls";
 const KEPT: usize = 256;
 const MOST_BYTES: usize = MAX_MESSAGE_BYTES;
 const MAX_FIELD_NAME: usize = 64;
-const MAX_FIELD_VALUE: usize = 320;
+const MAX_FIELDS_BYTES: usize = 1024;
+const MAX_MATCHED_ROWS: usize = 8;
 const MAX_IDS: usize = 64;
 
 /// Core short scalar identifiers retained alongside fields explicitly named in
@@ -73,6 +74,8 @@ pub enum StateTarget {
     },
     HostDisk {
         doc_key: String,
+        #[serde(default)]
+        host: String,
         level: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_free_gb: Option<u64>,
@@ -90,6 +93,10 @@ pub enum StateTarget {
 }
 
 impl StateTarget {
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
     fn doc_key(&self) -> Option<&str> {
         match self {
             Self::PrReady { doc_key, .. }
@@ -108,12 +115,20 @@ impl StateTarget {
 /// Result of verifying an active stall against current `doc.state.*`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StateCheck {
-    /// Current state confirms the stall is still open, optionally supplying a reconciled detail.
-    Active { detail: Option<String> },
+    /// Current state confirms the stall is still open, optionally supplying a reconciled
+    /// detail string and live measured scalar fields (e.g. current `free_gb`/`min_free_gb`).
+    Active {
+        detail: Option<String>,
+        live_fields: BTreeMap<String, String>,
+    },
     /// Current state confirms the stall has resolved.
     Resolved,
     /// No state document is available to decide; rely on fresh watcher events.
     Unknown,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// One active urgent stall tracked across `watch` ticks. All retained fields are bounded
@@ -126,6 +141,10 @@ pub struct ActiveStall {
     pub kind: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fields: BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    pub fields_complete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_rows: Vec<String>,
     pub detail: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<About>,
@@ -171,7 +190,7 @@ pub enum Decision {
     /// Do not push to the owner (not urgent, or active within its repeat wait).
     Suppress,
     /// Push to the owner (`repeat` is true when an active stall's repeat wait elapsed).
-    Push { repeat: bool },
+    Push { repeat: bool, state_backed: bool },
 }
 
 /// Parameters for committing a handled `evt.watcher.stall` into `doc.notifier.stalls`.
@@ -276,7 +295,7 @@ async fn change(
     }
 }
 
-fn gate_ids(b: &Value) -> Vec<String> {
+pub(crate) fn gate_ids(b: &Value) -> Vec<String> {
     if text(b, "kind") != "not_run_wait" || text(b, "target") != "gate" {
         return Vec::new();
     }
@@ -315,17 +334,25 @@ pub(crate) async fn decide(
     }
     let k = key(&msg.body);
     match ledger.active.get(&k) {
-        None => Ok(Decision::Push { repeat: false }),
-        Some(entry) if has_new_gate_id(&msg.body, &entry.named_ids) => {
-            Ok(Decision::Push { repeat: false })
-        }
-        Some(entry) if at >= entry.next_push => Ok(Decision::Push { repeat: true }),
+        None => Ok(Decision::Push {
+            repeat: false,
+            state_backed: false,
+        }),
+        Some(entry) if has_new_gate_id(&msg.body, &entry.named_ids) => Ok(Decision::Push {
+            repeat: false,
+            state_backed: entry.state_backed,
+        }),
+        Some(entry) if at >= entry.next_push => Ok(Decision::Push {
+            repeat: true,
+            state_backed: entry.state_backed,
+        }),
         Some(_) => Ok(Decision::Suppress),
     }
 }
 
-/// Record a handled `evt.watcher.stall` in `doc.notifier.stalls`.
-pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
+/// Record a handled `evt.watcher.stall` in `doc.notifier.stalls`. Returns `Some(key)` when
+/// a fresh non-urgent report cleared a previously-active stall for the same key.
+pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<Option<String>> {
     let msg = input.msg;
     let k = key(&msg.body);
     let target = state_target(&msg.body);
@@ -336,17 +363,22 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
     let clean_about = about(msg);
     let on = crate::item::about(clean_about.as_ref());
     let summary = shown(&detail(&on, &msg.body), input.tuning.title_chars as usize);
-    let fields = extract_fields(&msg.body, input.rows);
+    let (fields, fields_complete, matched_rows) = extract_fields(&msg.body, input.rows);
     let kind = text(&msg.body, "kind").to_owned();
     let rule_every = rule_every_secs(input.rules, &kind);
     let ids = gate_ids(&msg.body);
     let base = input.hold.map_or(input.at, |h| h.until.max(input.at));
+    let mut cleared = None;
     change(hub, Some(&k), |ledger| {
+        cleared = None;
         if ledger.seen_events.contains(&msg.env.id) {
             return false;
         }
         push_capped(&mut ledger.seen_events, msg.env.id.clone(), KEPT);
         if !input.urgent {
+            if ledger.active.remove(&k).is_some() {
+                cleared = Some(k.clone());
+            }
             return true;
         }
         match ledger.active.get_mut(&k) {
@@ -359,12 +391,12 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
                 entry.state_backed |= state_backed;
                 entry.last_seen = input.at;
                 entry.seen_in_cycle = true;
-                // Only update saved title/provenance when actually pushing so a suppressed
-                // subset or duplicate replay does not overwrite the active alert's detail.
                 if input.pushed {
                     entry.event_id = msg.env.id.clone();
                     entry.event_seq = Some(msg.place.seq);
                     entry.fields = fields.clone();
+                    entry.fields_complete = fields_complete;
+                    entry.matched_rows = matched_rows.clone();
                     entry.detail = summary.clone();
                     entry.about = clean_about.clone();
                     entry.target = target.clone();
@@ -377,6 +409,13 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
                     entry.last_pushed = input.at;
                     let wait = input.tuning.stall_backoff(entry.pushed, rule_every);
                     entry.next_push = add_wait(base, wait);
+                } else if !matches!(entry.target, StateTarget::PrGate { .. }) {
+                    // Refresh live readings (e.g. current disk free_gb) even inside backoff,
+                    // while leaving gate subsets untouched so saved provenance/detail stay intact.
+                    entry.fields = fields.clone();
+                    entry.fields_complete = fields_complete;
+                    entry.matched_rows = matched_rows.clone();
+                    entry.detail = summary.clone();
                 }
             }
             None => {
@@ -389,6 +428,8 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
                         event_seq: Some(msg.place.seq),
                         kind: kind.clone(),
                         fields: fields.clone(),
+                        fields_complete,
+                        matched_rows: matched_rows.clone(),
                         detail: summary.clone(),
                         about: clean_about.clone(),
                         target: target.clone(),
@@ -407,8 +448,29 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
         }
         true
     })
-    .await
-    .map(drop)
+    .await?;
+    Ok(cleared)
+}
+
+/// Whether a tracked stall still matches any `urgent` rule row, overlaying live measured
+/// fields from `doc.state.*` (such as updated `free_gb`) over the stored projection.
+pub fn is_still_urgent(
+    entry: &ActiveStall,
+    rows: &[Row],
+    live_fields: &BTreeMap<String, String>,
+) -> bool {
+    let mut merged = entry.fields.clone();
+    for (k, v) in live_fields {
+        merged.insert(k.clone(), canonical_field_value(v));
+    }
+    rows.iter().any(|r| {
+        if r.matches_fields(KIND, &merged) {
+            return true;
+        }
+        !entry.fields_complete
+            && entry.matched_rows.contains(&r.digest())
+            && live_fields.iter().all(|(k, v)| r.allows_field(k, v))
+    })
 }
 
 /// Check current `doc.state.*` evidence for an active stall.
@@ -417,18 +479,41 @@ pub async fn check_state(
     entry: &ActiveStall,
     rules: &Value,
 ) -> hub::Result<StateCheck> {
-    let Some(doc_key) = entry.target.doc_key() else {
+    check_target(
+        hub,
+        &entry.target,
+        &entry.named_ids,
+        entry.state_backed,
+        rules,
+    )
+    .await
+}
+
+/// Check current `doc.state.*` evidence for a stall target (used for both active ledger
+/// entries and queued reminders reconciled independently of `doc.notifier.stalls`).
+pub async fn check_target(
+    hub: &dyn Hub,
+    target: &StateTarget,
+    named_ids: &[String],
+    state_backed: bool,
+    rules: &Value,
+) -> hub::Result<StateCheck> {
+    let Some(doc_key) = target.doc_key() else {
         return Ok(StateCheck::Unknown);
     };
     let Some(doc) = hub.doc_get(doc_key).await? else {
-        return Ok(if entry.state_backed {
+        return Ok(if state_backed {
             StateCheck::Resolved
         } else {
             StateCheck::Unknown
         });
     };
     let v = &doc.value;
-    let state = match &entry.target {
+    let active_plain = || StateCheck::Active {
+        detail: None,
+        live_fields: BTreeMap::new(),
+    };
+    let state = match target {
         StateTarget::PrReady {
             head, on, since, ..
         } => {
@@ -437,7 +522,7 @@ pub async fn check_state(
                 && v["waits"]["on"].as_str() == Some(on.as_str())
                 && same_since
             {
-                StateCheck::Active { detail: None }
+                active_plain()
             } else {
                 StateCheck::Resolved
             }
@@ -461,8 +546,7 @@ pub async fn check_state(
                 if let Some(items) = w["platforms"].as_array() {
                     for item in items {
                         let id = item["id"].as_str().unwrap_or_default();
-                        let matched =
-                            entry.named_ids.is_empty() || entry.named_ids.iter().any(|n| n == id);
+                        let matched = named_ids.is_empty() || named_ids.iter().any(|n| n == id);
                         if matched
                             && let Some(p) = item["platform"].as_str()
                             && !live_platforms.contains(&p)
@@ -481,6 +565,7 @@ pub async fn check_state(
                     );
                     StateCheck::Active {
                         detail: Some(reconciled),
+                        live_fields: BTreeMap::new(),
                     }
                 }
             }
@@ -495,7 +580,7 @@ pub async fn check_state(
                 && w[id_field].as_str() == Some(work_id.as_str())
                 && w["since"].as_str() == Some(since.as_str())
             {
-                StateCheck::Active { detail: None }
+                active_plain()
             } else {
                 StateCheck::Resolved
             }
@@ -508,24 +593,30 @@ pub async fn check_state(
             if cleared && no_pending {
                 StateCheck::Resolved
             } else {
-                StateCheck::Active { detail: None }
+                active_plain()
             }
         }
         StateTarget::SeatHandover { to, .. } => {
-            // Once confirmed at `>= to`, subsequent turns transition `state` to `busy`/`idle`.
-            // Clearing or releasing the seat also ends an open handover.
+            // `evt.coordinator.decision` replaces `binding` with `{ number, host, model, account }`
+            // while retaining the old `bound`/`busy`/`idle` state (`units/state/src/fleet.rs:363-384`).
+            // Only `evt.bridge.seat` `bound` adds confirmation fields (`level` or `kept`).
             let state = v["state"].as_str();
             let cleared = matches!(state, Some("cleared" | "released"));
-            let confirmed = matches!(state, Some("bound" | "busy" | "idle"));
+            let active_state = matches!(state, Some("bound" | "busy" | "idle"));
             let reached = v["binding"]["number"].as_u64().is_some_and(|n| n >= *to);
-            if cleared || (confirmed && reached) {
+            let confirmed =
+                v["binding"]["level"].is_string() || v["binding"]["kept"].is_boolean();
+            if cleared || (active_state && reached && confirmed) {
                 StateCheck::Resolved
             } else {
-                StateCheck::Active { detail: None }
+                active_plain()
             }
         }
         StateTarget::HostDisk {
-            level, min_free_gb, ..
+            host,
+            level,
+            min_free_gb,
+            ..
         } => {
             let min = v["min_free_gb"]
                 .as_u64()
@@ -543,7 +634,21 @@ pub async fn check_state(
                         None
                     };
                     if current == Some(level.as_str()) {
-                        StateCheck::Active { detail: None }
+                        let name = if host.is_empty() {
+                            v["host"].as_str().unwrap_or_default()
+                        } else {
+                            host.as_str()
+                        };
+                        let detail = (!name.is_empty())
+                            .then(|| format!("{name} disk {level} ({free} GB free, min {min} GB)"));
+                        let live_fields = BTreeMap::from([
+                            ("free_gb".into(), free.to_string()),
+                            ("min_free_gb".into(), min.to_string()),
+                        ]);
+                        StateCheck::Active {
+                            detail,
+                            live_fields,
+                        }
                     } else {
                         StateCheck::Resolved
                     }
@@ -560,7 +665,7 @@ pub async fn check_state(
             } else if v["drain"]["boot"].as_str() == Some(boot.as_str())
                 && v["drain"]["outcome"] == "stopped"
             {
-                StateCheck::Active { detail: None }
+                active_plain()
             } else {
                 StateCheck::Resolved
             }
@@ -577,7 +682,7 @@ pub async fn check_state(
             if closed || landed || done || bound {
                 StateCheck::Resolved
             } else {
-                StateCheck::Active { detail: None }
+                active_plain()
             }
         }
         StateTarget::None => StateCheck::Unknown,
@@ -679,45 +784,68 @@ pub fn rule_every_secs(rules: &Value, kind: &str) -> Option<u64> {
     parse_duration(limits.get(field)?.as_str()?)
 }
 
-fn scalar_string(v: &Value, max: usize) -> Option<String> {
-    let s = match v {
-        Value::String(s) => s.clone(),
-        Value::Bool(_) | Value::Number(_) => v.to_string(),
-        _ => return None,
-    };
-    (s.len() <= max).then_some(s)
+fn raw_scalar(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Bool(_) | Value::Number(_) => Some(v.to_string()),
+        _ => None,
+    }
 }
 
-/// Extract bounded top-level scalar fields for `urgent` rule matching: fields explicitly
-/// referenced by `urgent` rows for `evt.watcher.stall` plus compact core identifiers.
-/// Unknown extra fields cannot crowd out rule fields or inflate `doc.notifier.stalls`.
-fn extract_fields(body: &Value, rows: &[Row]) -> BTreeMap<String, String> {
+/// Extract canonical scalar fields for `urgent` rule matching within a strict per-stall
+/// byte budget (`MAX_FIELDS_BYTES`). Arbitrarily long scalar values (e.g. a 321-byte
+/// `reference`) are canonically hashed (`sha256:`) so exact matching is preserved. When
+/// matching rows reference more fields than fit in budget, `fields_complete` is `false`
+/// and compact matching-row digests are retained in `matched_rows`.
+fn extract_fields(body: &Value, rows: &[Row]) -> (BTreeMap<String, String>, bool, Vec<String>) {
     let Some(map) = body.as_object() else {
-        return BTreeMap::new();
+        return (BTreeMap::new(), true, Vec::new());
     };
     let mut out = BTreeMap::new();
-    for name in rows
-        .iter()
-        .filter(|r| r.event == KIND)
-        .flat_map(Row::when_fields)
-    {
-        if name.len() <= MAX_FIELD_NAME
-            && !out.contains_key(name)
-            && let Some(val) = map
-                .get(name)
-                .and_then(|v| scalar_string(v, MAX_FIELD_VALUE))
-        {
-            out.insert(name.to_owned(), val);
+    let mut used = 0_usize;
+    let mut complete = true;
+    let mut matched_rows = Vec::new();
+    for row in rows.iter().filter(|r| r.matches(KIND, body)) {
+        let digest = row.digest();
+        if matched_rows.len() < MAX_MATCHED_ROWS && !matched_rows.contains(&digest) {
+            matched_rows.push(digest);
+        }
+        for name in row.when_fields() {
+            if out.contains_key(name) {
+                continue;
+            }
+            if name.len() > MAX_FIELD_NAME {
+                complete = false;
+                continue;
+            }
+            let Some(val) = map.get(name).and_then(raw_scalar) else {
+                continue;
+            };
+            let canon = canonical_field_value(&val);
+            let cost = name.len() + canon.len();
+            if used + cost <= MAX_FIELDS_BYTES {
+                out.insert(name.to_owned(), canon);
+                used += cost;
+            } else {
+                complete = false;
+            }
         }
     }
     for name in CORE_FIELDS {
-        if !out.contains_key(name)
-            && let Some(val) = map.get(name).and_then(|v| scalar_string(v, 64))
-        {
-            out.insert(name.to_owned(), val);
+        if out.contains_key(name) {
+            continue;
+        }
+        let Some(val) = map.get(name).and_then(raw_scalar) else {
+            continue;
+        };
+        let canon = canonical_field_value(&val);
+        let cost = name.len() + canon.len();
+        if used + cost <= MAX_FIELDS_BYTES {
+            out.insert(name.to_owned(), canon);
+            used += cost;
         }
     }
-    out
+    (out, complete, matched_rows)
 }
 
 fn seat_doc_key(b: &Value, field: &str) -> Option<String> {
@@ -746,7 +874,7 @@ fn seat_doc_key(b: &Value, field: &str) -> Option<String> {
     }
 }
 
-fn state_target(b: &Value) -> StateTarget {
+pub(crate) fn state_target(b: &Value) -> StateTarget {
     match text(b, "kind") {
         "ready_stalled" => {
             let Ok(repo) = key_token(text(b, "repo")) else {
@@ -817,14 +945,18 @@ fn state_target(b: &Value) -> StateTarget {
             (Some(doc_key), Some(to)) => StateTarget::SeatHandover { doc_key, to },
             _ => StateTarget::None,
         },
-        "disk" => match key_token(text(b, "host")) {
-            Ok(host) => StateTarget::HostDisk {
-                doc_key: format!("doc.state.host.{host}"),
-                level: text(b, "level").to_owned(),
-                min_free_gb: b["min_free_gb"].as_u64(),
-            },
-            Err(_) => StateTarget::None,
-        },
+        "disk" => {
+            let raw_host = text(b, "host");
+            match key_token(raw_host) {
+                Ok(host) => StateTarget::HostDisk {
+                    doc_key: format!("doc.state.host.{host}"),
+                    host: raw_host.to_owned(),
+                    level: text(b, "level").to_owned(),
+                    min_free_gb: b["min_free_gb"].as_u64(),
+                },
+                Err(_) => StateTarget::None,
+            }
+        }
         "reboot_pending" => match (key_token(text(b, "host")), b["boot"].as_str()) {
             (Ok(host), Some(boot)) if !boot.is_empty() && boot.len() <= 128 => {
                 StateTarget::HostReboot {
@@ -1377,29 +1509,75 @@ mod tests {
     }
 
     #[test]
-    fn extract_fields_retains_schema_and_rule_fields_ignoring_extra_scalars() {
+    fn extract_fields_retains_long_values_and_bounds_many_rule_fields() {
+        let long_ref = "r".repeat(321);
         let mut obj = serde_json::Map::new();
         for n in 0..40 {
             obj.insert(format!("a{n:02}"), json!("noise"));
         }
-        obj.insert("kind".into(), json!("disk"));
-        obj.insert("host".into(), json!("host-a"));
-        obj.insert("level".into(), json!("critical"));
-        obj.insert("free_gb".into(), json!(12));
-        obj.insert("custom_tag".into(), json!("prod"));
-        obj.insert("extra_blob".into(), json!("x".repeat(500_000)));
+        obj.insert("kind".into(), json!("priority_evidence_unavailable"));
+        obj.insert("reference".into(), json!(long_ref));
+        obj.insert("detail".into(), json!("missing"));
         let rows = crate::item::rows(&json!({
             "urgent": [{
                 "event": "evt.watcher.stall",
-                "when": { "free_gb": ["12"], "custom_tag": ["prod"] }
+                "when": {
+                    "kind": ["priority_evidence_unavailable"],
+                    "reference": [long_ref]
+                }
             }]
         }))
         .unwrap();
-        let fields = extract_fields(&Value::Object(obj), &rows);
-        assert_eq!(fields.get("free_gb").map(String::as_str), Some("12"));
-        assert_eq!(fields.get("custom_tag").map(String::as_str), Some("prod"));
+        let body = Value::Object(obj);
+        let (fields, complete, matched_rows) = extract_fields(&body, &rows);
+        assert!(complete);
         assert!(!fields.contains_key("a00"));
-        assert!(!fields.contains_key("extra_blob"));
+        assert_eq!(fields["reference"], canonical_field_value(&"r".repeat(321)));
+        assert!(rows[0].matches_fields(KIND, &fields));
+        assert_eq!(matched_rows.len(), 1);
+
+        // Many short referenced fields stay within MAX_FIELDS_BYTES and preserve match via digest.
+        let mut big_obj = serde_json::Map::new();
+        let mut when = serde_json::Map::new();
+        big_obj.insert("kind".into(), json!("disk"));
+        for n in 0..120 {
+            let k = format!("f{n:03}");
+            let v = format!("val-{n:03}-abcdefghij");
+            big_obj.insert(k.clone(), json!(v));
+            when.insert(k, json!([v]));
+        }
+        let big_rows = crate::item::rows(&json!({
+            "urgent": [{ "event": "evt.watcher.stall", "when": when }]
+        }))
+        .unwrap();
+        let (big_fields, big_complete, big_matched) =
+            extract_fields(&Value::Object(big_obj), &big_rows);
+        assert!(!big_complete);
+        let total: usize = big_fields.iter().map(|(k, v)| k.len() + v.len()).sum();
+        assert!(total <= MAX_FIELDS_BYTES);
+        assert_eq!(big_matched.len(), 1);
+        let start: Time = "2026-12-18T00:00:00Z".parse().unwrap();
+        let entry = ActiveStall {
+            event_id: "e-big".into(),
+            event_seq: Some(1),
+            kind: "disk".into(),
+            fields: big_fields,
+            fields_complete: big_complete,
+            matched_rows: big_matched,
+            detail: "disk".into(),
+            about: None,
+            target: StateTarget::None,
+            state_backed: false,
+            named_ids: Vec::new(),
+            last_item: "e-big".into(),
+            first_seen: start,
+            last_seen: start,
+            seen_in_cycle: true,
+            pushed: 1,
+            last_pushed: start,
+            next_push: start,
+        };
+        assert!(is_still_urgent(&entry, &big_rows, &BTreeMap::new()));
     }
 
     #[test]
@@ -1418,6 +1596,8 @@ mod tests {
                         ("kind".into(), "disk".into()),
                         ("level".into(), "critical".into()),
                     ]),
+                    fields_complete: true,
+                    matched_rows: Vec::new(),
                     detail: "x".repeat(200),
                     about: None,
                     target: StateTarget::None,

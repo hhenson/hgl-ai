@@ -53,6 +53,17 @@ fn host_drain_doc(host: &str, boot: &str, hold: u64, outcome: &str) -> Value {
 }
 
 fn seat_doc(issue: u64, state: &str, binding_number: u64, pending: Vec<Value>) -> Value {
+    let binding = json!({
+        "number": binding_number,
+        "host": "host-a",
+        "account": "claude-b",
+        "model": "claude-opus-5-5",
+        "level": "full",
+    });
+    seat_doc_binding(issue, state, binding, pending)
+}
+
+fn seat_doc_binding(issue: u64, state: &str, binding: Value, pending: Vec<Value>) -> Value {
     let mut v = json!({
         "parts": { "kind": "worker", "role": "impl", "repo": "hgl-ai", "issue": issue },
         "role": "implementor",
@@ -62,13 +73,7 @@ fn seat_doc(issue: u64, state: &str, binding_number: u64, pending: Vec<Value>) -
         "host": "host-a",
         "state": state,
         "task": { "repo": "hgl-ai", "issue": issue },
-        "binding": {
-            "number": binding_number,
-            "host": "host-a",
-            "account": "claude-b",
-            "model": "claude-opus-5-5",
-            "level": "full",
-        },
+        "binding": binding,
         "folded": { "place": 1, "id": format!("seat-{issue}-{state}") },
     });
     if !pending.is_empty() {
@@ -336,17 +341,13 @@ async fn state_backed_stall_renotifies_and_clears_without_extra_push_on_resoluti
     let item = fleet.settled(&expected_id, "sent", "").await;
     assert!(schema::accepts("doc.notifier.item.v1", &item));
     // Synthetic item omits `source` (keeping `source.id == id` inviolate) and records
-    // truthful stall provenance in `stall`.
+    // truthful stall provenance and state target in `stall`.
     assert_eq!(item["id"], expected_id);
     assert!(item.get("source").is_none());
-    assert_eq!(
-        item["stall"],
-        json!({
-            "key": stall::key(&landing["body"]),
-            "event_id": "coord-ready-stalled-5d1c0a97",
-            "event_seq": initial_place.seq,
-        })
-    );
+    assert_eq!(item["stall"]["key"], stall::key(&landing["body"]));
+    assert_eq!(item["stall"]["event_id"], "coord-ready-stalled-5d1c0a97");
+    assert_eq!(item["stall"]["event_seq"], initial_place.seq);
+    assert_eq!(item["stall"]["state_backed"], true);
 
     // t = 2h (only 1h since re-push #1, wait doubled to 2h) -> quiet.
     fleet.after(3600);
@@ -456,6 +457,24 @@ async fn not_run_wait_gate_and_seat_keys_match_v2_contract() {
         )
     );
 
+    // Real subset of `gate1` (`0c1d2e` only) is suppressed AND preserves saved provenance/detail.
+    let mut real_subset = gate1.clone();
+    real_subset["env"]["id"] = json!("gate-real-subset");
+    real_subset["body"]["ids"] = json!(["20261218-172959-0c1d2e"]);
+    real_subset["body"]["platforms"] = json!(["linux-arm64"]);
+    fleet.inject_stall(&real_subset);
+    assert_eq!(handled(&mut up, "gate-real-subset").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err());
+    let gate_key = stall::key(&gate1["body"]);
+    let hub = fleet.notifier();
+    let ledger = hub.doc_get(stall::RECORD).await.unwrap().unwrap();
+    let saved = &ledger.value["active"][&gate_key];
+    assert_eq!(saved["event_id"], "stall-not-run-gate-2420-dd89230b");
+    assert_eq!(
+        saved["detail"],
+        "hgl-ai#2420 gate not run (linux-arm64, linux-x86_64) since 20261218T164107Z"
+    );
+
     // Work changes in `doc.state.pr`: old ids settle and new `3b4c5d` appears on `linux-arm64`.
     let new_work_wait = json!({
         "on": "gate",
@@ -488,14 +507,15 @@ async fn not_run_wait_gate_and_seat_keys_match_v2_contract() {
         Handled::Done
     );
 
-    // Suppressed subset of already-named gate ids neither pushes nor overwrites saved detail.
-    let mut subset = gate1.clone();
+    // Suppressed duplicate/subset after `gate2` neither pushes nor overwrites `event_id`.
+    let mut subset = gate2.clone();
     subset["env"]["id"] = json!("gate-subset-replay");
     fleet.inject_stall(&subset);
     assert_eq!(handled(&mut up, "gate-subset-replay").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err());
 
-    // After repeat wait with NO further watcher event, tick re-pushes reconciled live detail!
+    // After repeat wait with NO further watcher event, tick re-pushes reconciled live detail
+    // and keeps `gate2`'s `event_id` in `item.stall`.
     fleet.after(3600);
     fleet.stall_tick("tick-g2", "watch", 2, 300).await;
     let repush = fleet.attempts.recv().await.unwrap();
@@ -504,6 +524,12 @@ async fn not_run_wait_gate_and_seat_keys_match_v2_contract() {
         "stall still open: hgl-ai#2420 gate not run (linux-arm64) since 20261218T175530Z"
     );
     assert_eq!(handled(&mut up, "tick-g2").await, Handled::Done);
+    let g2_rem = stall::reminder_id("tick-g2", &gate_key);
+    let g2_item = fleet.settled(&g2_rem, "sent", "").await;
+    assert_eq!(
+        g2_item["stall"]["event_id"],
+        "stall-not-run-gate-2420-dd89230b-3b4c5d"
+    );
 
     // All named work settles, leaving only an unrelated new id on the same `main`: clears!
     let unrelated_wait = json!({
@@ -590,10 +616,21 @@ async fn seat_clearing_and_handover_transitions_resolve_without_false_repeats() 
         (Level::Ok, "no active stall".into())
     );
 
-    // `handover_open`: confirmed handover that moves to `busy` or `idle` resolves cleanly.
+    // `handover_open`: applied coordinator decision replaces `binding.number = 2` without
+    // confirmation fields (`level`/`kept`) while retaining `busy`/`idle` -> MUST stay active!
+    // Once `evt.bridge.seat` `bound` adds `level` (or `kept`) and moves to `busy`/`idle`, resolves!
     for (idx, settled_state) in ["busy", "idle"].into_iter().enumerate() {
+        let decision_binding = json!({
+            "number": 2,
+            "host": "host-a",
+            "account": "claude-b",
+            "model": "claude-opus-5-5",
+        });
         fleet
-            .set_state_doc(seat_key, seat_doc(2448, "bound", 1, vec![]))
+            .set_state_doc(
+                seat_key,
+                seat_doc_binding(2448, settled_state, decision_binding, vec![]),
+            )
             .await;
         let mut handover = stall_example("handover-open");
         let ev_id = format!("handover-{settled_state}");
@@ -602,21 +639,235 @@ async fn seat_clearing_and_handover_transitions_resolve_without_false_repeats() 
         fleet.attempts.recv().await.unwrap();
         assert_eq!(handled(&mut up, &ev_id).await, Handled::Done);
 
-        fleet
-            .set_state_doc(seat_key, seat_doc(2448, settled_state, 2, vec![]))
-            .await;
+        // Unconfirmed decision binding at `number = 2`: still active at 1h -> MUST repeat!
         fleet.after(3600);
-        let tick_id = format!("tick-handover-{idx}");
+        let open_tick = format!("tick-handover-open-{idx}");
         fleet
-            .stall_tick(&tick_id, "watch", (idx + 3) as u64, 300)
+            .stall_tick(&open_tick, "watch", (idx * 2 + 3) as u64, 300)
             .await;
-        assert_eq!(handled(&mut up, &tick_id).await, Handled::Done);
+        let repush = fleet.attempts.recv().await.unwrap();
+        let want = "stall still open: impl-hgl-ai#2448 handover";
+        assert!(repush.title.starts_with(want));
+        assert_eq!(handled(&mut up, &open_tick).await, Handled::Done);
+
+        // Bridge `bound` confirms binding 2 with `level: "full"` (or `kept: false`): resolves!
+        let confirmed_binding = if idx == 0 {
+            json!({
+                "number": 2, "host": "host-a", "account": "claude-b",
+                "model": "claude-opus-5-5", "level": "full",
+            })
+        } else {
+            json!({
+                "number": 2, "host": "host-a", "account": "claude-b",
+                "model": "claude-opus-5-5", "kept": false, "reason": "reset",
+            })
+        };
+        fleet
+            .set_state_doc(
+                seat_key,
+                seat_doc_binding(2448, settled_state, confirmed_binding, vec![]),
+            )
+            .await;
+        fleet.after(7200);
+        let done_tick = format!("tick-handover-done-{idx}");
+        fleet
+            .stall_tick(&done_tick, "watch", (idx * 2 + 4) as u64, 300)
+            .await;
+        assert_eq!(handled(&mut up, &done_tick).await, Handled::Done);
         assert!(fleet.attempts.try_recv().is_err());
         assert_eq!(
             fleet.check("stalls").await,
             (Level::Ok, "no active stall".into())
         );
     }
+}
+
+/// A failed gate reminder naming both platforms is reconciled in place when one platform
+/// settles — both on a later tick and on restart — so channel recovery delivers only the
+/// still-unsettled platform.
+#[tokio::test]
+async fn failed_gate_reminder_reconciles_settled_platform_before_recovery() {
+    // 1st attempt (initial push) succeeds; 2nd attempt (reminder) fails; 3rd (recovery) succeeds.
+    let mut fleet = Fleet::new(&[None, Some("down")]).await;
+    let head = "081758b904176822cd468d609fe391b124fd07d3";
+    let main = "dd89230b3cad6c215c3fa63ace259db25906413a";
+    let pr_key = "doc.state.pr.hgl-ai.2420";
+    let both = json!({
+        "on": "gate",
+        "since": "20261218T164107Z",
+        "result": "not-run",
+        "main": main,
+        "platforms": [
+            {
+                "platform": "linux-arm64",
+                "id": "20261218-172959-0c1d2e",
+                "reason": "no builder",
+                "work": "build"
+            },
+            {
+                "platform": "linux-x86_64",
+                "id": "20261218-172240-4b5c6d",
+                "build": "20261127-083000-3fa9c1",
+                "reason": "no tester",
+                "work": "test"
+            }
+        ]
+    });
+    fleet
+        .set_state_doc(pr_key, pr_doc("hgl-ai", 2420, head, Some(both)))
+        .await;
+    let mut up = fleet.start().await;
+    let gate1 = stall_example("not-run-wait-gate");
+    fleet.inject_stall(&gate1);
+    fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        handled(&mut up, "stall-not-run-gate-2420-dd89230b").await,
+        Handled::Done
+    );
+    fleet
+        .settled("stall-not-run-gate-2420-dd89230b", "sent", "")
+        .await;
+
+    // t = 1h: reminder naming both platforms fails on channel and stays unsent.
+    fleet.after(3600);
+    fleet.stall_tick("tick-gate-fail", "watch", 1, 300).await;
+    let failed_attempt = fleet.attempts.recv().await.unwrap();
+    assert!(failed_attempt.title.contains("(linux-arm64, linux-x86_64)"));
+    assert_eq!(handled(&mut up, "tick-gate-fail").await, Handled::Done);
+    let rem_id = stall::reminder_id("tick-gate-fail", &stall::key(&gate1["body"]));
+    fleet.settled(&rem_id, "unsent", "down").await;
+
+    // `linux-x86_64` settles, leaving only `linux-arm64` open.
+    let arm_only = json!({
+        "on": "gate",
+        "since": "20261218T164107Z",
+        "result": "not-run",
+        "main": main,
+        "platforms": [
+            {
+                "platform": "linux-arm64",
+                "id": "20261218-172959-0c1d2e",
+                "reason": "no builder",
+                "work": "build"
+            }
+        ]
+    });
+    fleet
+        .set_state_doc(pr_key, pr_doc("hgl-ai", 2420, head, Some(arm_only)))
+        .await;
+
+    // Next tick reconciles the pending failed reminder's title before retry fires.
+    fleet.after(5);
+    fleet.stall_tick("tick-gate-reconcile", "watch", 2, 300).await;
+    assert_eq!(handled(&mut up, "tick-gate-reconcile").await, Handled::Done);
+    let want = "stall still open: hgl-ai#2420 gate not run (linux-arm64) since 20261218T164107Z";
+    assert_eq!(fleet.item(&rem_id).await.unwrap()["title"], want);
+
+    // Channel recovers and delivers ONLY the reconciled live platform!
+    fleet.after(60);
+    let delivered = fleet.attempts.recv().await.unwrap();
+    assert_eq!(delivered.title, want);
+    fleet.settled(&rem_id, "sent", "").await;
+
+    // Also verify startup `restore` reconciles a stale pending gate reminder on restart
+    // before channel recovery delivers it (without waiting for another tick).
+    up.stop().await;
+    let rem_restart = stall::reminder_id("tick-gate-restart", &stall::key(&gate1["body"]));
+    let stale_doc = json!({
+        "id": rem_restart,
+        "title": "stall still open: hgl-ai#2420 gate not run (linux-arm64, linux-x86_64) since 20261218T164107Z",
+        "priority": "urgent",
+        "link": "https://forge.example/o/hgl-ai/issues/2420",
+        "stall": {
+            "key": stall::key(&gate1["body"]),
+            "event_id": "stall-not-run-gate-2420-dd89230b",
+            "state_backed": true,
+            "named_ids": ["20261218-172959-0c1d2e", "20261218-172240-4b5c6d"],
+            "target": {
+                "type": "pr_gate",
+                "doc_key": pr_key,
+                "repo": "hgl-ai",
+                "pr": 2420,
+                "head": head,
+                "main": main
+            }
+        },
+        "state": "unsent",
+        "created_at": utc_stamp(fleet.clock.now()),
+        "next_at": utc_stamp(fleet.clock.now()),
+    });
+    fleet
+        .notifier()
+        .doc_create(&format!("doc.notifier.item.{rem_restart}"), stale_doc)
+        .await
+        .unwrap();
+    let _up = fleet.start().await;
+    let recovered = fleet.attempts.recv().await.unwrap();
+    assert_eq!(recovered.title, want);
+    fleet.settled(&rem_restart, "sent", "").await;
+}
+
+/// Evicting an active stall from `doc.notifier.stalls` is distinct from resolution:
+/// restart preserves an evicted still-active reminder via its own `stall.target`, and a
+/// later tick drops it once `doc.state.*` resolves even when `ledger.active` is empty.
+#[tokio::test]
+async fn evicted_stall_reminder_stays_live_on_restart_and_drops_when_resolved() {
+    let mut fleet = Fleet::new(&[None, Some("down")]).await;
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let pr_key = "doc.state.pr.hgl-ai.2410";
+    let wait = json!({ "on": "landing", "since": "20261218T203000Z" });
+    fleet
+        .set_state_doc(pr_key, pr_doc("hgl-ai", 2410, head, Some(wait)))
+        .await;
+    let mut up = fleet.start().await;
+    let landing = stall_example("ready-stalled-landing");
+    fleet.inject_stall(&landing);
+    fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        handled(&mut up, "coord-ready-stalled-5d1c0a97").await,
+        Handled::Done
+    );
+    fleet
+        .settled("coord-ready-stalled-5d1c0a97", "sent", "")
+        .await;
+
+    // t = 1h: reminder fails on channel -> stays unsent with `next_at` 30s ahead.
+    fleet.after(3600);
+    fleet.stall_tick("tick-evict-1", "watch", 1, 300).await;
+    fleet.attempts.recv().await.unwrap();
+    assert_eq!(handled(&mut up, "tick-evict-1").await, Handled::Done);
+    let rem_id = stall::reminder_id("tick-evict-1", &stall::key(&landing["body"]));
+    fleet.settled(&rem_id, "unsent", "down").await;
+    up.stop().await;
+
+    // Simulate eviction from `doc.notifier.stalls`: `active` is now empty and `dropped = 1`.
+    let hub = fleet.notifier();
+    let doc = hub.doc_get(stall::RECORD).await.unwrap().unwrap();
+    let mut ledger = doc.value;
+    ledger["active"] = json!({});
+    ledger["dropped"] = json!(1);
+    hub.doc_update(stall::RECORD, ledger, doc.revision)
+        .await
+        .unwrap();
+
+    // Restart while `doc.state.pr` is STILL open: `restore` keeps the evicted reminder live!
+    let mut up = fleet.start().await;
+    assert_eq!(fleet.check("stalls").await.0, Level::Warn);
+    assert_eq!(fleet.item(&rem_id).await.unwrap()["state"], "unsent");
+
+    // Now `doc.state.pr` resolves while `ledger.active` is empty; watch tick drops `rem_id`!
+    fleet
+        .set_state_doc(pr_key, pr_doc("hgl-ai", 2410, head, None))
+        .await;
+    fleet.after(5);
+    fleet.stall_tick("tick-evict-2", "watch", 2, 300).await;
+    assert_eq!(handled(&mut up, "tick-evict-2").await, Handled::Done);
+    assert_eq!(fleet.item(&rem_id).await.unwrap()["state"], "dropped");
+
+    // Advance past retry backoff: channel recovery never delivers the dropped reminder.
+    fleet.after(3600);
+    fleet.check("delivery").await;
+    assert!(fleet.attempts.try_recv().is_err());
 }
 
 /// Current-state verification clears obsolete conditions: a `low` disk alert clears when
@@ -995,21 +1246,40 @@ async fn disk_stall_respects_rules_bounds_overflow_and_keeps_active_state_on_lar
 }
 
 /// 40 short unknown scalar fields on a valid stall never crowd out a rule-matched `free_gb`
-/// field, so subsequent ticks keep the stall active and re-notify when due.
+/// field; when live free space changes from 12 to 50 GB, a `free_gb=["12"]` rule clears
+/// instead of repeating stale `12 GB free`, while a `level=["critical"]` rule repeats
+/// the live `50 GB free` reading. A 321-byte `reference` rule also matches across ticks.
 #[tokio::test]
 async fn many_extra_scalars_do_not_crowd_out_rule_fields_or_clear_stall() {
+    let long_ref = "r".repeat(321);
     let mut fleet = Fleet::new(&[]).await;
     fleet
         .rule(
             "urgent",
-            json!([{
-                "event": "evt.watcher.stall",
-                "when": { "kind": ["disk"], "free_gb": ["12"] }
-            }]),
+            json!([
+                {
+                    "event": "evt.watcher.stall",
+                    "when": { "kind": ["disk"], "host": ["host-e"], "free_gb": ["12"] }
+                },
+                {
+                    "event": "evt.watcher.stall",
+                    "when": { "kind": ["disk"], "host": ["host-f"], "level": ["critical"] }
+                },
+                {
+                    "event": "evt.watcher.stall",
+                    "when": {
+                        "kind": ["priority_evidence_unavailable"],
+                        "reference": [long_ref]
+                    }
+                }
+            ]),
         )
         .await;
     fleet
         .set_state_doc("doc.state.host.host-e", host_doc("host-e", 12, 200))
+        .await;
+    fleet
+        .set_state_doc("doc.state.host.host-f", host_doc("host-f", 12, 200))
         .await;
     let mut up = fleet.start().await;
 
@@ -1033,7 +1303,35 @@ async fn many_extra_scalars_do_not_crowd_out_rule_fields_or_clear_stall() {
     );
     assert_eq!(handled(&mut up, "disk-extras-1").await, Handled::Done);
 
-    // Tick at 5m does NOT falsely clear it; tick at 1h re-pushes.
+    fleet
+        .publish_stall(
+            "disk-f-1",
+            About::default(),
+            json!({
+                "kind": "disk", "host": "host-f", "level": "critical",
+                "free_gb": 12, "min_free_gb": 200
+            }),
+        )
+        .await;
+    fleet.attempts.recv().await.unwrap();
+    assert_eq!(handled(&mut up, "disk-f-1").await, Handled::Done);
+
+    // 321-byte `reference` matches initially and survives quiet watch ticks.
+    fleet
+        .publish_stall(
+            "prio-long-1",
+            About::default(),
+            json!({
+                "kind": "priority_evidence_unavailable",
+                "reference": long_ref,
+                "detail": "missing"
+            }),
+        )
+        .await;
+    fleet.attempts.recv().await.unwrap();
+    assert_eq!(handled(&mut up, "prio-long-1").await, Handled::Done);
+
+    // Tick at 5m keeps all 3 active (none falsely cleared by extra scalars or 321-byte value).
     fleet.after(300);
     fleet.stall_tick("tick-ex-1", "watch", 1, 300).await;
     assert_eq!(handled(&mut up, "tick-ex-1").await, Handled::Done);
@@ -1041,18 +1339,51 @@ async fn many_extra_scalars_do_not_crowd_out_rule_fields_or_clear_stall() {
         fleet.check("stalls").await,
         (
             Level::Ok,
-            "1 active stall tracked for re-notification".into()
+            "3 active stalls tracked for re-notification".into()
         )
     );
+
+    // Both hosts change from 12 to 50 GB free (still critical with min 200):
+    // - host-e (`free_gb=["12"]`) clears on the due tick (no stale "12 GB free" repeat!);
+    // - host-f (`level=["critical"]`) repeats with the live "50 GB free" reading!
+    fleet
+        .set_state_doc("doc.state.host.host-e", host_doc("host-e", 50, 200))
+        .await;
+    fleet
+        .set_state_doc("doc.state.host.host-f", host_doc("host-f", 50, 200))
+        .await;
+    fleet
+        .publish_stall(
+            "disk-f-suppressed-50",
+            About::default(),
+            json!({
+                "kind": "disk", "host": "host-f", "level": "critical",
+                "free_gb": 50, "min_free_gb": 200
+            }),
+        )
+        .await;
+    assert_eq!(
+        handled(&mut up, "disk-f-suppressed-50").await,
+        Handled::Done
+    );
+    assert!(fleet.attempts.try_recv().is_err());
 
     fleet.after(3300);
     fleet.stall_tick("tick-ex-2", "watch", 2, 300).await;
     let repush = fleet.attempts.recv().await.unwrap();
     assert_eq!(
         repush.title,
-        "stall still open: host-e disk critical (12 GB free, min 200 GB)"
+        "stall still open: host-f disk critical (50 GB free, min 200 GB)"
     );
     assert_eq!(handled(&mut up, "tick-ex-2").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(
+        fleet.check("stalls").await,
+        (
+            Level::Ok,
+            "1 active stall tracked for re-notification".into()
+        )
+    );
 }
 
 /// Without a backing `doc.state.*` document, re-notification waits for a fresh watcher

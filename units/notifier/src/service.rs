@@ -20,10 +20,10 @@ use serde_json::{Value, json, to_value};
 
 use crate::{
     gate_speed::{self, Speed},
-    item::{Asked, Item, ItemState, PREFIX, QUESTION, Row, Said, Source, rows},
+    item::{Asked, Item, ItemState, PREFIX, QUESTION, Row, Said, Source, rows, shown},
     release, report, schema,
     sender::{Channels, Queue, Sender},
-    settings::{Live, Tuning},
+    settings::{Live, Settings, Tuning},
     stall,
     wake::{self, Hold, Waker},
 };
@@ -94,10 +94,10 @@ pub async fn start(
     channels: Channels,
 ) -> hub::Result<(Running, Sender)> {
     let queue = Arc::new(Queue::default());
-    let tuning = live.refresh().tuning;
-    let from = begun(hub.as_ref(), &tuning).await?;
+    let settings = live.refresh();
+    let from = begun(hub.as_ref(), &settings.tuning).await?;
     report::begin(hub.as_ref()).await?;
-    restore(hub.as_ref(), &queue, &tuning).await?;
+    restore(hub.as_ref(), &queue, &settings).await?;
     let waker = Arc::new(Waker {
         hub: hub.clone(),
         live: live.clone(),
@@ -146,14 +146,14 @@ async fn begun(hub: &dyn Hub, tuning: &Tuning) -> hub::Result<Time> {
 }
 
 /// Take back what is not delivered, before any event is read (v2's `restore` and
-/// `restore_disk`), drop orphaned or already-resolved stall reminders, and delete the
-/// records of items that are long over.
-async fn restore(hub: &dyn Hub, queue: &Queue, tuning: &Tuning) -> hub::Result<()> {
+/// `restore_disk`), drop resolved or orphaned stall reminders while preserving evicted
+/// still-active reminders and reconciling live titles, and delete long-over item records.
+async fn restore(hub: &dyn Hub, queue: &Queue, settings: &Settings) -> hub::Result<()> {
     let now = hub.clock().now();
-    let old = now - Duration::days(tuning.keep_days.into());
+    let old = now - Duration::days(settings.tuning.keep_days.into());
     let holds = wake::holds(hub).await?;
-    let active_stalls = match stall::load(hub).await {
-        Ok((ledger, _)) => Some(ledger.active),
+    let ledger = match stall::load(hub).await {
+        Ok((ledger, _)) => Some(ledger),
         Err(HubError::Invalid(why)) => {
             tracing::error!("{why}");
             None
@@ -164,6 +164,7 @@ async fn restore(hub: &dyn Hub, queue: &Queue, tuning: &Tuning) -> hub::Result<(
         .doc_get(RULES)
         .await?
         .map_or(Value::Null, |doc| doc.value);
+    let urgent = rows(&rules).ok();
     for name in hub.doc_keys(PREFIX).await? {
         let Some(doc) = hub.doc_get(&name).await? else {
             continue;
@@ -177,16 +178,53 @@ async fn restore(hub: &dyn Hub, queue: &Queue, tuning: &Tuning) -> hub::Result<(
         };
         match item.state {
             ItemState::Unsent => {
-                let drop_reminder = match (&item.stall, &active_stalls) {
-                    (Some(s), Some(active)) => match active.get(&s.key) {
-                        None => true,
-                        Some(entry) => {
-                            stall::check_state(hub, entry, &rules).await?
-                                == stall::StateCheck::Resolved
+                let mut drop_reminder = false;
+                let mut reconciled_detail = None;
+                if let Some(s) = &item.stall {
+                    match ledger.as_ref().and_then(|l| l.active.get(&s.key)) {
+                        Some(entry) => match stall::check_state(hub, entry, &rules).await? {
+                            stall::StateCheck::Resolved => drop_reminder = true,
+                            stall::StateCheck::Active {
+                                detail,
+                                live_fields,
+                            } => {
+                                let still = urgent.as_ref().is_none_or(|rows| {
+                                    stall::is_still_urgent(entry, rows, &live_fields)
+                                });
+                                if still {
+                                    reconciled_detail = detail;
+                                } else {
+                                    drop_reminder = true;
+                                }
+                            }
+                            stall::StateCheck::Unknown => {}
+                        },
+                        None => {
+                            // Absent from `doc.notifier.stalls`: distinguish resolved from
+                            // evicted using the reminder's own `StallRef` state target.
+                            let evicted = ledger.as_ref().is_some_and(|l| l.dropped > 0);
+                            match stall::check_target(
+                                hub,
+                                &s.target,
+                                &s.named_ids,
+                                s.state_backed,
+                                &rules,
+                            )
+                            .await?
+                            {
+                                stall::StateCheck::Resolved => drop_reminder = true,
+                                stall::StateCheck::Active { detail, .. } => {
+                                    reconciled_detail = detail;
+                                }
+                                stall::StateCheck::Unknown => {
+                                    if ledger.is_some() && !evicted {
+                                        drop_reminder = true;
+                                    }
+                                }
+                            }
                         }
-                    },
-                    _ => false,
-                };
+                    }
+                }
                 if drop_reminder {
                     item.state = ItemState::Dropped;
                     item.next_at = None;
@@ -196,6 +234,20 @@ async fn restore(hub: &dyn Hub, queue: &Queue, tuning: &Tuning) -> hub::Result<(
                         Err(e) => return Err(e),
                     }
                 } else {
+                    if let Some(detail) = reconciled_detail {
+                        let want = shown(
+                            &format!("stall still open: {detail}"),
+                            settings.tuning.title_chars as usize,
+                        );
+                        if item.title != want {
+                            item.title = want;
+                            let value = to_value(&item).expect("an item is JSON");
+                            match hub.doc_update(&name, value, doc.revision).await {
+                                Ok(_) | Err(HubError::Conflict { .. }) => {}
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }
                     queue.add(&item, now, holds.get(&item.id));
                 }
             }
@@ -237,7 +289,7 @@ impl Notify {
     /// item, and one that is not delivered is still tried. With `hold` the first attempt is
     /// at its end, unless the deputy answers before.
     async fn tell(&self, hub: &dyn Hub, msg: &Message, hold: Option<Hold>) -> hub::Result<()> {
-        self.tell_with(hub, msg, false, hold).await
+        self.tell_with(hub, msg, false, false, hold).await
     }
 
     async fn tell_with(
@@ -245,12 +297,13 @@ impl Notify {
         hub: &dyn Hub,
         msg: &Message,
         repeat: bool,
+        state_backed: bool,
         hold: Option<Hold>,
     ) -> hub::Result<()> {
         let now = hub.clock().now();
         let settings = self.live.refresh();
         let item = if msg.env.kind == STALL {
-            Item::new_stall(msg, repeat, &settings, now)
+            Item::new_stall(msg, repeat, state_backed, &settings, now)
         } else {
             Item::new(msg, &settings, now)
         };
@@ -283,13 +336,18 @@ impl Notify {
         Ok(())
     }
 
-    /// Drop every unsent reminder item belonging to any stall key in `resolved`, scanning
-    /// the live unsent queue by each item's `stall.key` (just as `withdrawn` scans by `asked`).
-    /// This drops reminders even if a crash occurred before `finish_tick` committed.
-    async fn drop_reminders(&self, hub: &dyn Hub, resolved: &BTreeSet<String>) -> hub::Result<()> {
-        if resolved.is_empty() {
-            return Ok(());
-        }
+    /// Reconcile every unsent stall reminder in `self.queue`: drop those whose stall
+    /// resolved (including evicted stalls checked directly via `item.stall.target`), and
+    /// update the title of still-active reminders whose live detail changed (e.g. a gate
+    /// platform settled or disk free space changed).
+    async fn reconcile_reminders(
+        &self,
+        hub: &dyn Hub,
+        resolved: &BTreeSet<String>,
+        live: &BTreeMap<String, Option<String>>,
+        rules: &Value,
+        settings: &Settings,
+    ) -> hub::Result<()> {
         for name in self.queue.names() {
             loop {
                 let Some(doc) = hub.doc_get(&name).await? else {
@@ -303,23 +361,54 @@ impl Notify {
                     self.queue.remove(&name);
                     break;
                 }
-                if !item
-                    .stall
-                    .as_ref()
-                    .is_some_and(|s| resolved.contains(&s.key))
-                {
+                let Some(s) = item.stall.as_ref() else {
                     break;
-                }
-                item.state = ItemState::Dropped;
-                item.next_at = None;
-                let value = to_value(&item).expect("an item is JSON");
-                match hub.doc_update(&name, value, doc.revision).await {
-                    Ok(_) => {
-                        self.queue.remove(&name);
+                };
+                let (drop_it, live_detail) = if resolved.contains(&s.key) {
+                    (true, None)
+                } else if let Some(detail) = live.get(&s.key) {
+                    (false, detail.clone())
+                } else {
+                    match stall::check_target(hub, &s.target, &s.named_ids, s.state_backed, rules)
+                        .await?
+                    {
+                        stall::StateCheck::Resolved => (true, None),
+                        stall::StateCheck::Active { detail, .. } => (false, detail),
+                        stall::StateCheck::Unknown => (false, None),
+                    }
+                };
+                if drop_it {
+                    item.state = ItemState::Dropped;
+                    item.next_at = None;
+                    let value = to_value(&item).expect("an item is JSON");
+                    match hub.doc_update(&name, value, doc.revision).await {
+                        Ok(_) => {
+                            self.queue.remove(&name);
+                            break;
+                        }
+                        Err(HubError::Conflict { .. }) => {}
+                        Err(e) => return Err(e),
+                    }
+                } else if let Some(detail) = live_detail {
+                    let want = shown(
+                        &format!("stall still open: {detail}"),
+                        settings.tuning.title_chars as usize,
+                    );
+                    if item.title == want {
                         break;
                     }
-                    Err(HubError::Conflict { .. }) => {}
-                    Err(e) => return Err(e),
+                    item.title = want;
+                    let value = to_value(&item).expect("an item is JSON");
+                    match hub.doc_update(&name, value, doc.revision).await {
+                        Ok(_) => {
+                            self.queue.retitle(&name, &item);
+                            break;
+                        }
+                        Err(HubError::Conflict { .. }) => {}
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    break;
                 }
             }
         }
@@ -327,8 +416,9 @@ impl Notify {
     }
 
     /// On a `watch` tick, verify active urgent stalls against current `doc.state.*`, drop
-    /// unsent reminders for stalls that resolved, and re-push state-confirmed stalls whose
-    /// repeat wait elapsed and whose previous item is no longer held for the deputy.
+    /// or retitle unsent reminders (including any whose stall was evicted from the ledger),
+    /// and re-push state-confirmed stalls whose repeat wait elapsed and whose previous item
+    /// is no longer held for the deputy.
     async fn on_watch_tick(&self, hub: &dyn Hub, msg: &Message) -> Handled {
         let now = hub.clock().now();
         let until = msg.body["not_after"].as_str().and_then(parse_stamp);
@@ -343,7 +433,9 @@ impl Notify {
             }
             Err(e) => return Handled::Stuck(e.to_string()),
         };
-        if ledger.seen_ticks.contains(&msg.env.id) || ledger.active.is_empty() {
+        if ledger.seen_ticks.contains(&msg.env.id)
+            || (ledger.active.is_empty() && self.queue.names().is_empty())
+        {
             return Handled::Done;
         }
         let (rules, rows) = match urgent_rows(hub).await {
@@ -354,32 +446,46 @@ impl Notify {
         let settings = self.live.refresh();
         let mut due: Vec<(String, stall::ActiveStall, Option<String>)> = Vec::new();
         let mut resolved: BTreeSet<String> = BTreeSet::new();
+        let mut live: BTreeMap<String, Option<String>> = BTreeMap::new();
         for (k, entry) in &ledger.active {
-            let still_urgent = rows.iter().any(|r| r.matches_fields(STALL, &entry.fields));
-            if !still_urgent {
-                resolved.insert(k.clone());
-                continue;
-            }
             match stall::check_state(hub, entry, &rules).await {
                 Ok(stall::StateCheck::Resolved) => {
                     resolved.insert(k.clone());
                 }
-                Ok(stall::StateCheck::Active { detail }) => {
+                Ok(stall::StateCheck::Active {
+                    detail,
+                    live_fields,
+                }) => {
+                    if !stall::is_still_urgent(entry, &rows, &live_fields) {
+                        resolved.insert(k.clone());
+                        continue;
+                    }
+                    live.insert(k.clone(), detail.clone());
                     let name = format!("{PREFIX}{}", entry.last_item);
                     if !self.queue.is_held(&name, now) && at >= entry.next_push {
                         due.push((k.clone(), entry.clone(), detail));
                     }
                 }
                 Ok(stall::StateCheck::Unknown) => {
-                    if !entry.seen_in_cycle {
+                    if !stall::is_still_urgent(entry, &rows, &BTreeMap::new())
+                        || !entry.seen_in_cycle
+                    {
                         resolved.insert(k.clone());
+                    } else {
+                        live.insert(k.clone(), None);
                     }
                 }
                 Err(e) => return Handled::Stuck(e.to_string()),
             }
         }
-        if let Err(e) = self.drop_reminders(hub, &resolved).await {
+        if let Err(e) = self
+            .reconcile_reminders(hub, &resolved, &live, &rules, &settings)
+            .await
+        {
             return Handled::Stuck(e.to_string());
+        }
+        if ledger.active.is_empty() {
+            return Handled::Done;
         }
         let mut pushed: BTreeMap<String, String> = BTreeMap::new();
         for (key, entry, detail) in &due {
@@ -592,21 +698,25 @@ impl Unit for Notify {
             return Handled::Stuck(e.to_string());
         }
         let urgent = rows.iter().any(|r| r.matches(kind, &msg.body));
-        let (item, repeat, stall_record) = if kind == STALL {
+        let (item, repeat, state_backed, stall_record) = if kind == STALL {
             let at = msg.accepted_at().unwrap_or_else(|| hub.clock().now());
             match stall::decide(hub, msg, urgent, at).await {
                 Ok(stall::Decision::Duplicate) => return Handled::Done,
-                Ok(stall::Decision::Suppress) => (false, false, Some((at, false))),
-                Ok(stall::Decision::Push { repeat }) => (true, repeat, Some((at, true))),
+                Ok(stall::Decision::Suppress) => (false, false, false, Some((at, false))),
+                Ok(stall::Decision::Push {
+                    repeat,
+                    state_backed,
+                }) => (true, repeat, state_backed, Some((at, true))),
                 Err(HubError::Invalid(why)) => {
                     tracing::error!("{why}");
-                    (urgent, false, None)
+                    (urgent, false, false, None)
                 }
                 Err(e) => return Handled::Stuck(e.to_string()),
             }
         } else {
             (
                 release || (urgent && !wake::is_for_thread(msg)),
+                false,
                 false,
                 None,
             )
@@ -615,7 +725,7 @@ impl Unit for Notify {
         // The owner first: a wake holds nothing back, unless a row at `instead` says so.
         if item
             && !waits
-            && let Err(e) = self.tell_with(hub, msg, repeat, None).await
+            && let Err(e) = self.tell_with(hub, msg, repeat, state_backed, None).await
         {
             return Handled::Stuck(e.to_string());
         }
@@ -634,7 +744,7 @@ impl Unit for Notify {
             // Where the wait could not be recorded, it goes at once.
             let hold = taken.as_ref().ok().cloned().flatten();
             applied_hold = hold.clone();
-            if let Err(e) = self.tell_with(hub, msg, repeat, hold).await {
+            if let Err(e) = self.tell_with(hub, msg, repeat, state_backed, hold).await {
                 return Handled::Stuck(e.to_string());
             }
             // Its note can be out already, and only now is there an item to name it.
@@ -644,7 +754,7 @@ impl Unit for Notify {
             return Handled::Stuck(e.to_string());
         }
         if let Some((at, pushed)) = stall_record {
-            let tuning = self.live.refresh().tuning;
+            let settings = self.live.refresh();
             let input = stall::RecordInput {
                 msg,
                 urgent,
@@ -654,10 +764,19 @@ impl Unit for Notify {
                 hold: applied_hold.as_ref(),
                 rules: &rules,
                 rows: &rows,
-                tuning: &tuning,
+                tuning: &settings.tuning,
             };
             match stall::record(hub, input).await {
-                Ok(()) => {}
+                Ok(Some(cleared)) => {
+                    let resolved = BTreeSet::from([cleared]);
+                    if let Err(e) = self
+                        .reconcile_reminders(hub, &resolved, &BTreeMap::new(), &rules, &settings)
+                        .await
+                    {
+                        return Handled::Stuck(e.to_string());
+                    }
+                }
+                Ok(None) => {}
                 Err(HubError::Invalid(why)) => tracing::error!("{why}"),
                 Err(e) => return Handled::Stuck(e.to_string()),
             }

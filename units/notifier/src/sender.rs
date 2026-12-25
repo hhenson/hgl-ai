@@ -88,6 +88,12 @@ impl Queue {
         self.entries().remove(name);
     }
 
+    /// Update the cached headline of an unsent item whose live title was reconciled.
+    pub(crate) fn retitle(&self, name: &str, item: &Item) {
+        let headline = item.notification().headline().to_owned();
+        self.change(name, |e| e.title = headline);
+    }
+
     pub fn names(&self) -> Vec<String> {
         self.entries().keys().cloned().collect()
     }

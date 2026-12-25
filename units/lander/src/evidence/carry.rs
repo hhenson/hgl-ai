@@ -1,7 +1,11 @@
 //! Same head, newer main. Port of gate/policy/neon.rs main_carries.
 //! Read complete ranges locally so no API comparison can be truncated.
-use crate::git::full_head;
-use crate::{git::GitWorkspace, redact::single_line, review_facts::MainFact};
+use crate::{
+    git::{GitWorkspace, MOST_LIST, full_head},
+    redact::single_line,
+    review_facts::MainFact,
+    standing::Unmet,
+};
 use anyhow::{Result, ensure};
 use std::collections::BTreeSet;
 
@@ -28,7 +32,9 @@ pub(crate) async fn files(
         args.push("--diff-filter=D")
     }
     args.extend([base, to, "--"]);
-    let paths = ws.run_checked(&args, None, None).await?;
+    let paths = ws
+        .run_checked_limited(&args, "the change's path list", MOST_LIST)
+        .await?;
     ensure!(
         paths.is_empty() || paths.ends_with('\0'),
         "incomplete Git paths"
@@ -56,7 +62,11 @@ pub(crate) async fn comparison(
         "incomplete Git history"
     );
     let bases = ws
-        .run_checked(&["merge-base", "--all", main, head], None, None)
+        .run_checked_limited(
+            &["merge-base", "--all", main, head],
+            "the change's commit list",
+            MOST_LIST,
+        )
         .await?;
     let mut bases = bases.lines();
     let Some(base) = bases.next().filter(|s| full_head(s)) else {
@@ -86,9 +96,22 @@ pub async fn main_carries(
     // Endpoint diffs miss a head commit main took and then reverted.
     let mut ranges = Vec::new();
     for base in [reviewed, main] {
-        let commits = ws
-            .run_checked(&["rev-list", &format!("{base}..{head}")], None, None)
-            .await?;
+        let commits = match ws
+            .run_checked_limited(
+                &["rev-list", &format!("{base}..{head}")],
+                "the change's commit list",
+                MOST_LIST,
+            )
+            .await
+        {
+            Ok(commits) => commits,
+            Err(e) if base == reviewed && e.is::<Unmet>() => {
+                return Ok(MainFact::NotCarried(
+                    "too many commits between the review and the head".into(),
+                ));
+            }
+            Err(e) => return Err(e),
+        };
         ranges.push(commits.lines().map(String::from).collect::<BTreeSet<_>>());
     }
     if ranges[0] != ranges[1] {
@@ -102,7 +125,15 @@ pub async fn main_carries(
             "the head changes no file against main".into(),
         ));
     }
-    let theirs = files(ws, reviewed, main, false).await?;
+    let theirs = match files(ws, reviewed, main, false).await {
+        Ok(theirs) => theirs,
+        Err(e) if e.is::<Unmet>() => {
+            return Ok(MainFact::NotCarried(
+                "main changed too many paths since the review".into(),
+            ));
+        }
+        Err(e) => return Err(e),
+    };
     let moved: Vec<_> = theirs
         .iter()
         .filter(|t| mine.contains(*t) || global.iter().any(|g| t.starts_with(g)))
@@ -115,8 +146,16 @@ pub async fn main_carries(
             256,
         )));
     }
-    let renamed: Vec<_> = files(ws, &base, main, true)
-        .await?
+    let gone_paths = match files(ws, &base, main, true).await {
+        Ok(paths) => paths,
+        Err(e) if e.is::<Unmet>() => {
+            return Ok(MainFact::NotCarried(
+                "main removed too many paths since the review".into(),
+            ));
+        }
+        Err(e) => return Err(e),
+    };
+    let renamed: Vec<_> = gone_paths
         .into_iter()
         .filter(|gone| mine.iter().any(|path| moves_with(path, gone)))
         .take(3)
