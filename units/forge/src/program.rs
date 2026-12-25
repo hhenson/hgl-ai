@@ -15,8 +15,8 @@ use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const USAGE: &str =
-    "usage: hgl-ai-forge [--host-file FILE] [--json] [serve | health | forge ... | issues ...]
+const USAGE: &str = "usage: hgl-ai-forge [--host-file FILE] [serve]
+       hgl-ai-forge [--host-file FILE] [--json] <health | forge ... | issues ...>
        hgl-ai-forge receive ...";
 
 #[derive(Debug, PartialEq, Eq)]

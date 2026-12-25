@@ -32,9 +32,9 @@ v3 URL and credential for identity `forge`. In `[forge]` set the webhook
 `review_bot`. Use a separate v3 hook, private signing key and private API
 token. By default no Ready can write to the forge.
 
-Only `serve`, or no words at all, starts the adaptor. `--host-file FILE` and `--json` can
-stand before `forge`, `issues` or `help`. Any other flag there, also the front's `--config`,
-is a usage error.
+Only `serve`, or no words at all, starts the adaptor, and it takes no `--json`.
+`--host-file FILE` and `--json` can stand before `forge`, `issues` or `help`. Any other flag
+there, also the front's `--config`, is a usage error.
 
 ## Ways out
 
