@@ -956,12 +956,12 @@ function unsentView(to = null) {
   const all = chat.unsent().filter((m) => to === null || m.to === to);
   if (!all.length) return null;
   return h("ol", { class: "thread", "data-part": "unsent" }, all.map((m) => h("li", { class: "you", "data-row": m.id },
-    h("small", { "data-free": "" }, m.busy ? "You, sending…" : "● You, not recorded yet", !to && m.to ? [", in ", threadLink(m.to, null, prose(ownDoc(m.to)?.title ?? m.to))] : ""),
+    h("small", { "data-free": "" }, m.busy ? "You, sending…" : m.refused ? "● You, not taken" : "● You, not recorded yet", !to && m.to ? [", in ", threadLink(m.to, null, prose(ownDoc(m.to)?.title ?? m.to))] : ""),
     rich(m.text, linked),
     m.busy ? null : [
-      h("p", { class: "failed", role: "status" }, "▲ ", m.why || "It goes out after the one before it."),
-      h("div", { class: "answer press" }, h("button", { type: "button", "data-resend": "" }, "Send again"),
-        h("button", { type: "button", class: "plain", "data-unsend": m.id, title: "It may be recorded all the same, if its reply was lost" }, "Put it back in the box"))])));
+      h("p", { class: "failed", role: "status" }, "▲ ", [m.refused, m.why].filter(Boolean).join(" ") || "It goes out after the one before it."),
+      h("div", { class: "answer press" }, m.refused ? null : h("button", { type: "button", "data-resend": "" }, "Send again"),
+        h("button", { type: "button", class: "plain", "data-unsend": m.id, title: m.refused ? null : "It may be recorded all the same, if its reply was lost" }, "Put it back in the box"))])));
 }
 
 /** What the last message of a thread waits for. */
@@ -1035,13 +1035,13 @@ function put({ put: where, to, about = "" }) {
   chat.say(where, to || null, { about, from: location.hash });
 }
 
-/** A message of a thread whole. Its document can have shortened it, and says only that something is. */
+/** A message of a thread whole. Its document can have shortened it, and says only that something is.
+ *  It is read anew then: what the page has read of the thread can have parts of the document in it. */
 async function wholeText(id, m) {
   const doc = ownDoc(id);
   if (!doc.cut) return m.body;
-  const read = state.thread?.id === id ? state.thread.read : null;
-  const text = (of) => (m.id ? of?.messages.find((x) => x.id === m.id)?.body : undefined);
-  const whole = text(read) ?? (m.id ? text(await ask(threads.place(id, m.id))) : undefined);
+  const read = m.id ? await ask(threads.place(id, m.id)) : null;
+  const whole = read?.messages?.find((x) => x.id === m.id)?.body;
   if (whole === undefined) throw new Error("Unit owner did not give it.");
   return whole;
 }

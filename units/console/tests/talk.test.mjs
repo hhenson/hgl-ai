@@ -251,6 +251,32 @@ test("Ask again has the whole message in the box, and not the shortened one", op
   refusals(page, 503);
 });
 
+test("Ask again does not take a shortened message from what was read on", options, async (t) => {
+  const messages = Array.from({ length: 4 }, (_, i) => said(`m-${i + 1}`, "20261223T114000Z", `Text ${i + 1}`));
+  const docs = talk();
+  const name = `doc.owner.thread.${TALK}`;
+  docs[name] = { ...docs[name], cut: true, older: 2, messages: messages.slice(2) };
+  const asked = [];
+  let whole = messages;
+  const find = (body) => {
+    asked.push(body);
+    const from = body.after === 0 ? 0 : 2;
+    return [200, { thread: TALK, messages: whole.slice(from), older: from, newer: 0 }];
+  };
+  const { page } = await shown(t, `#thread/${TALK}`, { docs, find });
+  await page.run(() => until(() => document.querySelector('#messages [data-row="m-4"]') && document.querySelector('[data-read="older"]:not(:disabled)')));
+  // A long message comes, shortened, and then the older ones are read.
+  const long = said("m-5", "20261223T115000Z", "A long story", { dropped: "the seat was cleared" });
+  whole = [...messages, { ...long, body: "A long story to its end" }];
+  page.say(update({ [name]: { ...docs[name], messages: [...messages.slice(2), long] } }));
+  await page.run(() => until(() => document.querySelector('#messages [data-row="m-5"]')));
+  await page.run(async () => { press('[data-read="older"]'); await until(() => document.querySelector('#messages [data-row="m-1"]')); });
+  const before = asked.length;
+  await page.run(async () => { press("[data-ask-again]"); await until(() => document.querySelector("textarea").value); });
+  assert.equal(await page.run(() => document.querySelector("textarea").value), "A long story to its end");
+  assert.deepEqual(asked.slice(before), [{ thread: TALK, message: "m-5" }]);
+});
+
 test("a reader without a sign-in reads all and has nothing to send with", options, async (t) => {
   for (const session of [{ sign_in: true }, { sign_in: false }]) {
     const { page, played } = await shown(t, "", { session, docs: talk() });

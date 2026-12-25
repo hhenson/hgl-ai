@@ -87,13 +87,14 @@ const told = (t, m) => m.sender === "owner"
 /**
  * Whether what a seat said after the message at `at` answers it: the turn that said it began, with
  * the note of some message, once this one was there. A turn reads its thread as it begins, so the
- * answer to the message before can be none to this one, though it stands below it.
+ * answer to the message before can be none to this one, though it stands below it. The times are
+ * whole seconds: of two in one second nobody knows the first, and then it is not taken as answered.
  */
 function answered(said, at) {
   const took = said.map((m) => m.taken_at).filter(Boolean);
   return said.slice(at + 1).filter((x) => x.sender !== "owner" && x.sender !== "operator")
     // The turn that took this very message had it, whatever the clocks of two machines say.
-    .some((x) => took.some((began) => began <= x.at && (began >= said[at].at || began === said[at].taken_at)));
+    .some((x) => took.some((began) => began < x.at && (began > said[at].at || began === said[at].taken_at)));
 }
 
 /**
@@ -220,6 +221,7 @@ const hex = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.t
 
 const EMPTY = Object.freeze({ text: "", model: null, keep: false });
 const FULL = "It was not sent: this browser has no room to keep it until it is recorded. Your text is still here. Make room in the browser's site data, or shorten it.";
+const NO_ROOM = "This tab has no room to keep it in the box, so it stays here.";
 const OUT = "You are no longer signed in. It is kept here, and goes out once you have signed in again.";
 /** With these the console says that a message is not recorded and will not be (src/chat.rs). */
 const REFUSED = [400, 403, 409, 413, 422];
@@ -265,12 +267,13 @@ export function chatting({ storage, tab, send, signedIn, docs, now, draw, went, 
     if (t && !isDeputy(docs(), t.seat)) return null;
     const { rows, standard } = menu(docs(), now());
     const here = to && kept.get(mine(`model ${to}`));
-    const waiting = to && unsent().findLast((m) => m.to === to && m.keep && m.model)?.model;
+    const waiting = to && sendable().findLast((m) => m.to === to && m.keep && m.model)?.model;
     const all = [picked, waiting, here && (here.row ?? standard), t?.model, standard];
     return all.find((name) => name && rows.some((r) => r.name === name)) ?? null;
   }
 
-  /** What is not recorded yet, the oldest first. */
+  /** What is not recorded yet, the oldest first. One with `refused` never will be: it waits to be
+   *  put in a box again. */
   function unsent() {
     if (!signedIn()) return [];
     const its = mine("out ");
@@ -278,6 +281,8 @@ export function chatting({ storage, tab, send, signedIn, docs, now, draw, went, 
       .sort((a, b) => a.at - b.at || a.n - b.n)
       .map((m) => ({ ...m, busy: busy === m.id, why: why.get(m.id) ?? "" }));
   }
+
+  const sendable = () => unsent().filter((m) => !m.refused);
 
   const has = (m) => kept.get(mine(`out ${m.id}`)) !== null;
   const drop = (m) => { kept.drop(mine(`out ${m.id}`)); why.delete(m.id); };
@@ -298,15 +303,27 @@ export function chatting({ storage, tab, send, signedIn, docs, now, draw, went, 
     went(m, thread);
   }
 
-  /** Put the text of a message in its box again, before what was written there since. */
-  function back(id, because = "") {
+  /** Put the text of a message in this tab's box again, before what was written there since. It is
+   *  taken off the others only once the tab has it. Whether it is there. */
+  function back(id) {
     const m = kept.get(mine(`out ${id}`));
-    if (!m || busy === id) return;
+    if (!m || busy === id) return false;
+    const { text, model, keep } = draft(m.where);
+    const next = { text: [m.text, text].filter(Boolean).join("\n\n"), model: model ?? (m.model === m.stands ? null : m.model), keep: keep || m.keep };
+    if (!own.set(mine(`draft ${m.where}`), next, true)) {
+      why.set(id, NO_ROOM);
+      return false;
+    }
     drop(m);
     own.drop(mine(`sent ${id}`));
-    const { text, model, keep } = draft(m.where);
-    change(m.where, { text: [m.text, text].filter(Boolean).join("\n\n"), model: model ?? (m.model === m.stands ? null : m.model), keep: keep || m.keep });
-    if (because) refused.set(m.where, because);
+    if (m.refused) refused.set(m.where, m.refused);
+    return true;
+  }
+
+  /** What was refused goes back by itself in the tab that sent it. Another tab shows it, and has
+   *  it in its box only where the reader asks for that. */
+  function reclaim() {
+    for (const m of unsent()) if (m.refused && own.get(mine(`sent ${m.id}`))) back(m.id);
   }
 
   /** Send one. Whether the next one may go. */
@@ -316,7 +333,7 @@ export function chatting({ storage, tab, send, signedIn, docs, now, draw, went, 
     busy = m.id;
     why.delete(m.id);
     draw();
-    let [next, because] = [false, null];
+    let next = false;
     try {
       const said = await send("api/chat", { id: m.id, ...(m.to && { thread: m.to }), text: m.text, ...(m.model && { model: m.model }) }, who);
       if (began !== era) return false;
@@ -335,11 +352,12 @@ export function chatting({ storage, tab, send, signedIn, docs, now, draw, went, 
       if (!has(m)) next = true;
       else if (e.status === 401 || e.changed) why.set(m.id, OUT);
       else if (REFUSED.includes(e.status)) {
-        because = e.message;
+        // Kept with its reason, so that it outlives this tab and is not sent again.
+        kept.set(mine(`out ${m.id}`), { ...kept.get(mine(`out ${m.id}`)), refused: e.message });
         next = true;
       } else why.set(m.id, e.status ? e.message : `The console did not reply, so it is not known whether your message was recorded (${e.message}). It is kept here until it is.`);
     }
-    if (because) back(m.id, because);
+    reclaim();
     draw();
     return next;
   }
@@ -347,7 +365,7 @@ export function chatting({ storage, tab, send, signedIn, docs, now, draw, went, 
   async function all() {
     const tried = new Set();
     for (;;) {
-      const m = signedIn() && unsent().find((x) => !tried.has(x.id));
+      const m = signedIn() && sendable().find((x) => !tried.has(x.id));
       if (!m) return;
       tried.add(m.id);
       if (!(await one(m))) return;
@@ -372,9 +390,9 @@ export function chatting({ storage, tab, send, signedIn, docs, now, draw, went, 
     fail(where, because) { refused.set(where, because); draw(); },
     /** Have a message in its box again. Those after it go on. */
     unsend(id) {
-      back(id);
+      const gone = back(id);
       draw();
-      if (unsent().length) run();
+      if (gone && sendable().length) run();
     },
     refused: (where) => refused.get(where) ?? "",
     /** The row that was asked for a message, or that answers in its thread. */
@@ -390,7 +408,7 @@ export function chatting({ storage, tab, send, signedIn, docs, now, draw, went, 
       const words = (text ?? written.text).trim();
       if (!signedIn() || !words) return null;
       const typed = text === null;
-      if (!typed && unsent().some((m) => !m.own && m.to === to && m.text === words)) return run();
+      if (!typed && sendable().some((m) => !m.own && m.to === to && m.text === words)) return run();
       const stands = row(to);
       count += 1;
       const m = {
@@ -405,7 +423,7 @@ export function chatting({ storage, tab, send, signedIn, docs, now, draw, went, 
         this.fail(where, FULL);
         return null;
       }
-      own.set(mine(`sent ${m.id}`), true);
+      own.set(mine(`sent ${m.id}`), { id: m.id, to, where, from, own: typed });
       if (typed) change(where, EMPTY);
       refused.delete(where);
       draw();
@@ -414,15 +432,19 @@ export function chatting({ storage, tab, send, signedIn, docs, now, draw, went, 
 
     /** Take off what its thread shows by now. What stood behind it goes on. */
     settle() {
-      const waiting = unsent();
-      if (!waiting.length) return;
+      const before = sendable().length;
+      // Also what this tab has sent and another one has taken off: its thread opens here.
+      const sent = own.names().filter((name) => name.startsWith(mine("sent "))).map((name) => own.get(name));
+      const waiting = new Map([...sent, ...unsent()].map((m) => [m.id, m]));
+      if (!waiting.size) return;
       const threads = under(docs(), THREAD);
-      for (const m of waiting) {
+      for (const m of waiting.values()) {
         const at = threads.find(([, t]) => t.messages?.some((x) => x.id === m.id));
         if (at) recorded(m, at[0]);
       }
-      const left = unsent().length;
-      if (left && left < waiting.length) run();
+      reclaim();
+      const left = sendable().length;
+      if (left && left < before) run();
     },
 
     /** The user `id` is signed in: what another one left in this browser goes. */

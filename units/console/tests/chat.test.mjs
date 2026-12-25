@@ -217,6 +217,61 @@ test("two tabs have a box each, and one of them alone opens the thread of what i
   assert.deepEqual(texts(two), ["Seen by both"]);
   two.chat.settle();
   assert.deepEqual([texts(one), two.went], [[], []]);
+  // Its own thread opens in the tab that sent it, once.
+  const before = one.went.length;
+  one.chat.settle();
+  one.chat.settle();
+  assert.deepEqual(one.went.slice(before), [[id, T]]);
+});
+
+test("a message that another tab is refused stays for the one that sent it", async () => {
+  const one = page();
+  one.answer = async () => { throw failure(504, "no reply"); };
+  one.write("Of the first");
+  await one.chat.say("home", null);
+  const two = page(one.store);
+  two.write("Of the second");
+  two.answer = async () => { throw failure(409, "It was refused: too long"); };
+  await two.chat.run();
+  assert.deepEqual([two.chat.draft("home").text, two.chat.refused("home")], ["Of the second", ""]);
+  assert.deepEqual(two.chat.unsent().map((m) => [m.text, m.refused]), [["Of the first", "It was refused: too long"]]);
+  // It is not sent again, nor does the one after it wait for it.
+  await two.chat.run();
+  assert.equal(two.asked.length, 1);
+
+  // A third tab has it only by the reader's own tap.
+  const third = page(storage(), rules(), storage());
+  for (const [k, v] of one.store.kept) third.store.kept.set(k, v);
+  third.chat.settle();
+  assert.equal(third.chat.draft("home").text, "");
+  third.chat.unsend(two.chat.unsent()[0].id);
+  assert.deepEqual([third.chat.draft("home").text, texts(third)], ["Of the first", []]);
+
+  one.chat.settle();
+  assert.deepEqual([one.chat.draft("home").text, one.chat.refused("home"), texts(two)], ["Of the first", "It was refused: too long", []]);
+});
+
+test("a refused message stays where it is kept while its tab has no room for it", async () => {
+  const p = page();
+  const { tab } = p;
+  let refuse;
+  p.answer = () => new Promise((_, fail) => { refuse = () => fail(failure(409, "It was refused: no")); });
+  p.write("First");
+  const sent = p.chat.say("home", null);
+  p.write("Second");
+  p.tab = full(tab);
+  refuse();
+  await sent;
+  assert.equal(p.chat.draft("home").text, "Second");
+  const [m] = p.chat.unsent();
+  assert.deepEqual([m.text, m.refused], ["First", "It was refused: no"]);
+  assert.match(m.why, /no room/);
+  p.chat.unsend(m.id);
+  // A page that is loaded again still has it.
+  assert.deepEqual(texts(page(p.store)), ["First"]);
+  p.tab = tab;
+  p.chat.settle();
+  assert.deepEqual([p.chat.draft("home").text, texts(p), p.asked.length], ["First\n\nSecond", [], 1]);
 });
 
 test("a message that the browser has no room for is not sent and stays in its box", async () => {
@@ -428,6 +483,15 @@ test("a message says what it waits for", () => {
   assert.equal(says([taken, next, answer("m3", 5), answer("m4", 3)]), null);
   // One turn answers all that was there when it began.
   assert.equal(says([taken, owner("m2", 9.5, { taken_by: "deputy", taken_at: stamp(4) }), answer("m3", 5)]), null);
+  // Within one second nobody knows which was first, so it waits: the reply before the pickup...
+  const tied = owner("m2", 6, { taken_by: "deputy", taken_at: stamp(5) });
+  assert.match(says([taken, tied, answer("m3", 5)], busy(5)).says, /works on it since 11:55/);
+  assert.equal(says([taken, tied, answer("m3", 5)], seat({ activity: { last_turn_ended_at: stamp(4) } })).bad, true);
+  // ...and the message as the turn before it began.
+  assert.match(says([taken, owner("m2", 9), answer("m3", 5)]).says, /No bridge has taken it/);
+  assert.equal(says([taken, tied, answer("m3", 5), answer("m4", 4)]), null);
+  // A pickup in the second of the message is still its own.
+  assert.equal(says([owner("m1", 9, { taken_by: "deputy", taken_at: stamp(9) }), answer("m2", 5)]), null);
   // An old thread of another seat does not say who took what.
   assert.equal(says([said, { ...answer("m2", 5), sender: "architect" }], {}, { seat: "architect" }), null);
   assert.equal(says([]), null);

@@ -167,7 +167,9 @@ hgl-ai#3963; `design/v3/9-chat.md`, "The deputy" and "When something fails". The
   leaves the box only once the browser has it: with no room there it is not sent, and the page says so.
   It is taken off once unit owner has said `done`, or its thread shows it. Until then the page shows it as not recorded, with the reason, and sends it again under the
   same id: when it is loaded, after a sign-in, when the hub or the console is back, and by "Send again".
-  They go out one after another. One that was refused is in its box again. "Sign out" deletes all of
+  They go out one after another. One that was refused is not sent again.
+  It goes back into the box of the tab that sent it. Another tab shows it with the reason, and has it in
+  its box only by "Put it back in the box". It leaves the browser's storage once the tab has kept it. "Sign out" deletes all of
   it, and so does the page once another user is signed in.
 - **Unit owner is stopped:** the hub keeps the request for `message_minutes`. The page is told after
   `answer_seconds` that no reply came, and sees the message in its thread once it is recorded.
@@ -179,7 +181,7 @@ hgl-ai#3963; `design/v3/9-chat.md`, "The deputy" and "When something fails". The
   ended without an answer, with "Ask again", which has the whole message in the box; a
   hold; no free account, until when, with the rows that are free; other work of the deputy; or that no
   bridge took it. A reply counts as its answer only if the turn that gave it began once the message was
-  there. From `taken_by` on the message,
+  there. The times are whole seconds: where two are the same, the message is shown as waiting. From `taken_by` on the message,
   `doc.state.seat` of the seat and `doc.coordinator.accounts`, read as the deputy's bridge reads it
   (`units/bridge/src/deputy.rs`). Which row a message asked for is no part of the record: it is known in
   the browser that sent it, and elsewhere the thread's row is taken.
