@@ -41,7 +41,11 @@ impl Console {
 /// needs no hub, and the service that runs no restart. It runs as the service's login, or
 /// as root, with the service's host file.
 fn passkeys(live: &Live, args: &[&str]) -> Result<command::Done> {
-    let dir = (live.now().sign_in.dir).context("set dir in [console.sign_in] of the host file")?;
+    let Some(dir) = live.now().sign_in.dir else {
+        // Where others can change the file nothing of it was taken: name that directory.
+        live.guarded()?;
+        anyhow::bail!("set dir in [console.sign_in] of the host file");
+    };
     let (value, rows) = match args {
         [] => {
             let all = signin::passkeys(&dir)?;

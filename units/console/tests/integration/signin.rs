@@ -80,16 +80,26 @@ async fn the_shipped_program_judges_the_directories_above_the_host_file() {
     let providers = Providers::start(public).await;
     let own = tempfile::tempdir_in(&open).unwrap();
     let h = Harness::within(own, &providers, &pem, "");
+    let refused = |mut run: Command| {
+        let run = run.output().unwrap();
+        assert!(!run.status.success(), "{run:?}");
+        String::from_utf8(run.stderr).unwrap()
+    };
     let mut shipped = Command::new(program());
     shipped.env("HGL_AI_HOST_FILE", &h.file).arg("passkeys");
-    for (mut run, says) in [
-        (shipped, "set dir in [console.sign_in]"),
-        (console(&h, "passkeys"), "no passkey was registered there"),
-    ] {
-        let run = run.output().unwrap();
-        let said = String::from_utf8_lossy(&run.stderr);
-        assert!(!run.status.success() && said.contains(says), "{run:?}");
-    }
+    let said = refused(shipped);
+    // It names the first such directory from the root on: this one, or one above it.
+    let top = open.path().canonicalize().unwrap();
+    let dir = top.ancestors().find(|dir| {
+        let named = format!("console: {}: ", dir.display());
+        said.lines().any(|line| line.starts_with(&named))
+    });
+    let dir = dir.unwrap_or_else(|| panic!("it names no directory: {said}"));
+    assert!(said.contains("change who may sign in"), "{said}");
+    eprintln!("the shipped program refuses {}", dir.display());
+
+    let said = refused(console(&h, "passkeys"));
+    assert!(said.contains("no passkey was registered there"), "{said}");
 }
 
 #[tokio::test]

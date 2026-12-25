@@ -548,7 +548,9 @@ on a live hub and the page's own tests, which need `node`. The program takes no 
 host file below a directory that others can write, as a builder's work directory is (mode 775),
 and a step can write nowhere else. So the sign-in tests run `src/program.rs` in a process of
 the test program, which judges the test's own directory alone. The shipped program cannot be
-told to: one test runs it below such a directory, and it refuses the file.
+told to: one test runs it below such a directory, and it refuses the file. On a host whose sign-in
+is off for that reason, `hgl-ai console passkeys` names the directory in full, which the health
+check masks below a home.
 
 How the page moves, the chat, and the list of threads are tested in a real Chrome, also by hand:
 `node --test tests/smooth.test.mjs tests/talk.test.mjs tests/threads.test.mjs`. With `HGL_AI_TEST_PICTURES=DIR` they
