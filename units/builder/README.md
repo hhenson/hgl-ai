@@ -924,7 +924,13 @@ its record (about 300 KB) loses their names when the task ends and the files go.
 Run `sh ci/v3-gate.sh builder`. The integration feature uses real Git
 and child programs with the kit's hub in memory. The cap,
 checks and tree programs are fixtures. On Linux some tests build
-`units/cap` from this tree and run under it. One test needs live JetStream.
+`units/cap` from this tree and run under it. One of them, the dependency fetch, runs on
+macOS too. In a builder step there, which is under a Seatbelt profile already, it only
+checks that cap refuses a second one (hgl-ai#5198). GitHub's macOS `test` job in
+`.github/workflows/ci.yml` runs it whole outside any profile (hgl-ai#5212). By hand on a
+Mac, outside any profile, in `units/builder`:
+`cargo test --locked --features integration --lib real_cap_`.
+One test needs live JetStream.
 The two-instance tests use independent roots and simulated Linux and
 macOS execution platforms. They exercise both delivery orders, recovery
 and cleanup. No per-host layout is enabled by these tests.
