@@ -1,5 +1,5 @@
 //! Two bridges of one host on one data directory, as in a handover (hgl-ai#4953).
-use super::super::standby::Served;
+use super::super::{outage::Away, standby::Served};
 use super::*;
 use hgl_ai_kit::hub::memory::Gate;
 use tokio::sync::oneshot;
@@ -405,11 +405,21 @@ async fn beat_of(w: &W, place: &Place, other: impl Fn(&MemoryHub) -> bool) {
     w.h.p.hub.until(beaten).await;
 }
 
+fn leases(hub: &MemoryHub) -> usize {
+    hub.writes().iter().filter(|w| w.name == SEAT).count()
+}
+
 /// The same for both bridges: the new one refreshes the lease of the desk.
 async fn beat_both(w: &W, place: &Place) {
-    let leases = |hub: &MemoryHub| hub.writes().iter().filter(|w| w.name == SEAT).count();
     let seen = leases(&w.h.p.hub);
     beat_of(w, place, |hub| leases(hub) > seen).await;
+}
+
+/// The same for the new one alone.
+async fn beat_desk(w: &W) {
+    let seen = leases(&w.h.p.hub);
+    w.h.p.clock.advance(chrono::Duration::seconds(31));
+    w.h.p.hub.until(|hub| leases(hub) > seen).await;
 }
 
 /// The old bridge ends its turn as if nobody had told it to stop. A request about that turn
@@ -481,6 +491,110 @@ async fn a_restart_hold_in_a_handover_gets_one_stopped_after_both_are_done() {
     r.stop.send(()).unwrap();
     r.second.await.unwrap().unwrap();
     w.check();
+}
+
+/// The stop comes while the seat loop is at a note, which could start a turn in that step.
+/// Nor does the service take a request any more, which that loop would not answer.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_stop_during_a_step_starts_no_turn_and_takes_no_request() {
+    let mut h = H::new(json!([])).await;
+    let hub = h.p.connect(&h.p.identity("bridge"));
+    let (stop, served) = h.serve_on(hub.clone());
+    h.p.hub
+        .until(|hub| messages(hub, "evt.bridge.account").len() == 2)
+        .await;
+    h.state("idle", None).await;
+    let step = h.p.hub.gate("get:doc.bridge.note.one");
+    let place = h.send("one").await;
+    step.reached().await;
+    stop.send(()).unwrap();
+    let gone = json!({"turn":"gone","decision":{"action":"end"},"reason":"cancel"});
+    let asked = h.p.ask("bridge", "run", gone).unwrap();
+    // Its standby cannot serve before the step is over.
+    let (stop_next, next) = h.serve_on(hub);
+    h.ups(2).await;
+    assert!(h.p.reply(&asked).is_none());
+    step.open();
+    served.await.unwrap().unwrap();
+    assert!(h.events("evt.bridge.turn").is_empty());
+    let returned = |e: &Ev| matches!(e, Ev::Nak(_));
+    assert!(h.p.hub.events(&place).iter().any(returned));
+    // The next one answers, once the hub gives again what its standby returned.
+    h.ups(3).await;
+    h.p.clock.advance(chrono::Duration::seconds(1));
+    h.p.hub.until(|_| h.p.reply(&asked).is_some()).await;
+    assert_eq!(h.p.reply(&asked).unwrap().body["state"], "done");
+    stop_next.send(()).unwrap();
+    next.await.unwrap().unwrap();
+    h.check();
+}
+
+/// The new bridge read the login before the old one's turn spent its allowance.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_last_turn_that_spends_the_allowance_holds_the_next_bridges_notes() {
+    let mut w = W::new().await;
+    let mut spent = wrote(H1);
+    spent["outcome"] = json!("quota");
+    spent["why"] = json!("allowance spent");
+    spent["run"]["result_ok"] = json!(false);
+    w.roles.answer(1, spent);
+    w.roles.answer(2, quiet());
+    let r = rolled(&w).await;
+    // It has its reading, which allows a turn.
+    let own = w.h.send("own").await;
+    w.h.ack(&own).await;
+    w.end_turn(&r.turn).await;
+    w.h.ack(&r.place).await;
+    r.first.await.unwrap().unwrap();
+    // Every later reading here has figures from before that turn.
+    let late = w.h.send("late").await;
+    w.h.state("limited", None).await;
+    beat_desk(&w).await;
+    beat_desk(&w).await;
+    assert!(!w.h.p.hub.events(&late).contains(&Ev::Ack));
+    assert_eq!(notes_of(&w.roles.runs()), ["long", "own"]);
+    r.stop.send(()).unwrap();
+    r.second.await.unwrap().unwrap();
+    w.check();
+}
+
+/// A stop waits an outage out while a turn runs. The second one does not, and that is no
+/// failure either.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_second_stop_in_an_outage_ends_a_bridge_with_a_turn_well() {
+    let w = W::new().await;
+    let hub = w.h.p.hub.connect(&format!("bridge.{PLAYED_HOST}"));
+    let hub = Away::over(std::sync::Arc::new(hub), false);
+    let (signal, signals) = tokio::sync::mpsc::unbounded_channel();
+    let next = |mut signals: tokio::sync::mpsc::UnboundedReceiver<()>| async move {
+        signals.recv().await.map(|()| ((), signals))
+    };
+    let mut served = tokio::spawn(Bridge::serve_signals(
+        std::sync::Arc::new(hub.clone()),
+        w.h.opts.clone(),
+        w.h.p.clock.now(),
+        None,
+        futures::stream::unfold(signals, next),
+    ));
+    w.h.ups(1).await;
+    running_turn(&w).await;
+    hub.at(|point, value| point == SEAT && value.is_object());
+    w.h.p.clock.advance(chrono::Duration::seconds(31));
+    // The loop is at the desk's lease, and has not heard of the stop.
+    hub.fails(1).await;
+    signal.send(()).unwrap();
+    tokio::select! {
+        ended = &mut served => panic!("the turn was not waited for: {ended:?}"),
+        () = hub.stays(&w.h, 20) => {}
+    }
+    signal.send(()).unwrap();
+    tokio::select! {
+        ended = served => ended.unwrap().unwrap(),
+        () = hub.stays(&w.h, 20) => panic!("the second stop waited for the hub"),
+    }
 }
 
 /// Another bridge still ends its turns, so this one keeps `bridge.lock` as long as its own

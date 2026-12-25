@@ -206,16 +206,22 @@ impl Started {
         let leaves = async {
             let (done, given) = oneshot::channel();
             let _ = stops.send(Stop::Leave(done)).await;
-            let let_go = given.await.is_ok();
-            // A request that takes long goes back to the hub, for the next bridge.
-            let service = running.stop_in_time().await;
+            // At once, beside the loop's own step: what the service would still take, that
+            // loop answers no more. A request that takes long goes back to the hub, for the
+            // next bridge.
+            let (let_go, service) = tokio::join!(given, running.stop_in_time());
             // While a third bridge still ends its turns, the next one stays a standby.
-            if let_go && locks.finishing.is_some() {
+            if let_go.is_ok() && locks.finishing.is_some() {
                 locks.serving = None;
             }
             let _ = stops.send(Stop::Alone).await;
             if !ended.await.unwrap_or(false) {
-                return Err(stopped(link.ended().await));
+                let why = link.ended().await;
+                if link.stopped_by(&why) {
+                    tracing::warn!("stopped while the hub was away: {why}");
+                    return Ok(());
+                }
+                return Err(stopped(why));
             }
             Ok(service?)
         };
@@ -331,8 +337,14 @@ pub(super) async fn start(
     let serving = link.serving();
     // Beside the loop: a long history must not hold up a lease.
     let index = replies::follow(&bus);
+    let (go, started) = oneshot::channel();
     let ended = tokio::spawn(async move {
         let _index = index;
+        // No seat is taken before the service is up: a stop drops a start that still waits
+        // for the hub, and a turn with it.
+        if started.await.is_err() {
+            return false;
+        }
         let served = tokio::select! {
             served = bridge.serve_inbox(rules, rx, stopped) => served,
             replayed = requests::serve_replays(replay_bus) => replayed.map(|()| None),
@@ -367,6 +379,7 @@ pub(super) async fn start(
             rebuilt,
         })
         .await?;
+    let _ = go.send(());
     Ok(Started {
         running,
         link,
@@ -696,7 +709,9 @@ impl Bridge {
         let bus = self.bus.waiting();
         self.remember_holds().await?;
         let current = !self.state.invalid && dispatch::current(&bus, self.state.revision).await?;
-        self.forget_sessions().await;
+        if !bus.stopping() {
+            self.forget_sessions().await;
+        }
         let retiring: Vec<_> = self
             .seats
             .values()
@@ -739,7 +754,7 @@ impl Bridge {
                 continue;
             }
             let mut done = Ok(());
-            if current && !self.state.stopped {
+            if current && !self.state.stopped && !bus.stopping() {
                 let (state, opts, turns) = (&self.state, &self.opts, &mut self.turns);
                 done = seat.start_next(&bus, state, opts, turns, &trees).await;
             }

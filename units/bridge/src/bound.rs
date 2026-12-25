@@ -1958,7 +1958,7 @@ impl Bridge {
             let was = bound.wrong.take();
             let step = async {
                 bound.drop_notes(bus).await?;
-                if start {
+                if start && !bus.stopping() {
                     bound
                         .start_next(bus, state, opts, turns, others, &admission)
                         .await?;
@@ -1981,7 +1981,7 @@ impl Bridge {
                 entry.1 = now;
             }
             let read = bound.unread.is_none();
-            if read && !self.state.stopped {
+            if read && !self.state.stopped && !self.bus.stopping() {
                 self.start_chore(&name);
             }
         }

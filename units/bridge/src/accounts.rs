@@ -580,6 +580,37 @@ impl Drop for Following {
 pub(super) struct Accounts {
     logins: BTreeMap<String, Following>,
     shown: Shown,
+    /// The last turn under each login that a bridge which leaves told of.
+    told: BTreeMap<String, Time>,
+}
+
+/// Where a bridge that leaves, and reads no login any more, tells the next one of its host
+/// which logins its last turns ran under: `ended_at`, and `ran_out_at` where one spent the
+/// allowance (hgl-ai#4089).
+pub(super) fn last_turns(host: &str) -> String {
+    format!("doc.bridge.last-turns.{host}")
+}
+
+pub(super) async fn tell(bus: &Bus, login: &Value, at: Time, spent: bool) -> Result<()> {
+    let Some(login) = login.as_str() else {
+        return Ok(());
+    };
+    let name = last_turns(bus.host()?);
+    loop {
+        let old = bus.hub.doc_get(&name).await?;
+        let revision = old.as_ref().map(|doc| doc.revision);
+        let mut all = old.map_or_else(|| json!({}), |doc| doc.value);
+        let mut row = all[login].clone();
+        row["ended_at"] = json!(utc_stamp(at));
+        if spent {
+            row["ran_out_at"] = json!(utc_stamp(at));
+        }
+        all[login] = row;
+        match bus.put(&name, all, revision).await {
+            Err(HubError::Conflict { .. }) => continue,
+            written => return Ok(written.map(|_| ())?),
+        }
+    }
 }
 
 impl Accounts {
@@ -649,9 +680,24 @@ impl Accounts {
         let Some(name) = account.as_str() else { return };
         if let Some(following) = self.logins.get(name) {
             if ran_out.is_some() {
-                self.shown.change(name, |s| s.ran_out = ran_out);
+                self.shown
+                    .change(name, |s| s.ran_out = s.ran_out.max(ran_out));
             }
             following.turns.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+
+    /// Take what a bridge that leaves told of its last turns ([`tell`]).
+    pub fn heard(&mut self, all: &Value) {
+        for (login, row) in all.as_object().into_iter().flatten() {
+            let at = |key: &str| row[key].as_str().and_then(parse_stamp);
+            let Some(ended) = at("ended_at") else {
+                continue;
+            };
+            if self.told.get(login).is_none_or(|last| *last < ended) {
+                self.told.insert(login.clone(), ended);
+                self.turn_ended(&json!(login), at("ran_out_at"));
+            }
         }
     }
 

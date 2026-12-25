@@ -101,8 +101,11 @@ seat's.
 
 - No time limit of its own ends a turn that hangs: cap ends the model's run, and
   `bridge end turn` the rest. The request goes to the new bridge, which passes it on.
+- From the signal on no turn starts, also in a step that the seat loop is at.
 - An outage of the hub is waited out up to the lease while a turn runs, and not at all
-  without one or after the second signal.
+  without one or after the second signal: the exit is 0 all the same.
+- The next bridge reads the logins. The old one tells it of each last turn, and whether it
+  spent the allowance, in `doc.bridge.last-turns.HOST`, before the turn's end is out.
 - What is owed when a seat is let go, as a draft that was not confirmed, a clearing or a
   session to forget, is in its documents, and the next bridge does it.
 - After a crash of either bridge the other one goes on. The new one recovers the seats of an

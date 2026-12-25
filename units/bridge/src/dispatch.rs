@@ -959,6 +959,10 @@ impl SeatRt {
         if let Some(found) = &found {
             replies::claim(&mut next["turn"], &msg.env.id, old, found);
         }
+        if bus.stopping() {
+            self.pending.insert(i, d);
+            return Ok(());
+        }
         doc.save(bus, next.clone()).await?;
         note["end"] = json!({"kind":"turn","turn":job.id,"at":job.turn["started_at"]});
         ways::settle(&mut note, "done");

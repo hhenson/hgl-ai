@@ -614,7 +614,7 @@ pub(super) async fn begin(
     }
     // A wait can have ended since the job was made.
     job.asks(&doc.value, &given_up, found.as_ref());
-    if !doc.save_if_current(bus, next).await? {
+    if bus.stopping() || !doc.save_if_current(bus, next).await? {
         return Ok(Begun::Not);
     }
     // The other bridge of this host can have written a wait since admission looked. From

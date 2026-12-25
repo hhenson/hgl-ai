@@ -225,8 +225,27 @@ fn a_record_can_have_lost_an_answer_with_its_message_or_with_a_link() {
 #[test]
 fn it_says_a_message_in_its_own_thread_and_states_no_outcome() {
     let j = Job::parse(&request()).unwrap();
-    let message = json!({"type":"message","text":"Nothing broke."});
+    let bare = json!({"type":"message","text":"Nothing broke."});
+    let mut message = bare.clone();
+    message["links"] = json!([{"to":"demo#12"}]);
     assert_eq!(refusal(&j, Some(THREAD), &message), None);
+    // It has a link, or says why it has none.
+    for (field, value, may) in [
+        ("unknown", json!(true), true),
+        ("asks_back", json!(true), true),
+        ("unknown", json!(false), false),
+        ("thread_only", json!(true), false),
+        ("links", json!([]), false),
+    ] {
+        let mut said = bare.clone();
+        said[field] = value;
+        let why = refusal(&j, Some(THREAD), &said);
+        assert_eq!(why.is_none(), may, "{field}: {why:?}");
+    }
+    let why = refusal(&j, Some(THREAD), &bare).unwrap();
+    for part in ["--link TO=TEXT", "--unknown", "--asks-back"] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
     let why = refusal(&j, Some("c-39470002"), &message).unwrap();
     assert!(why.contains("in c-39470001 alone"), "{why}");
     for kind in ["ask", "withdraw"] {

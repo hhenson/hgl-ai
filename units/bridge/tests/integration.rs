@@ -43,6 +43,19 @@ const ROLES: &str = r#"#!/usr/bin/env bash
 request=$(cat "$3")
 [[ $request =~ '"turn_id":"'([^'"']*) ]] && turn=${BASH_REMATCH[1]}
 [[ $request =~ '"binding":{'[^}]*'"number":'([0-9]+) ]] && number=${BASH_REMATCH[1]}
+# A capped command that outlived its role, as after a kill of the bridge, is ended before the
+# next turn of its task prepares. This plays the run lock of roles, whose own tests have the
+# real one. The command is an earlier run of this script, and its end of the pipe closes as
+# that process has gone.
+if [[ $request =~ '"notes":[{'.*'"id":"'(capped|over)-([0-9]+)'"' ]] && [ -f "DIR/run.${BASH_REMATCH[2]}" ]; then
+  issue=${BASH_REMATCH[2]}
+  exec 5< "DIR/lives.$issue"
+  kill -9 "$(cat "DIR/run.$issue")"
+  read -r _ <&5
+  exec 5<&-
+  rm "DIR/run.$issue"
+  echo "$issue" >> "DIR/left"
+fi
 session='"new"'
 if [[ $request == *'"kind":"note.closed"'* ]]; then session='"none"'
 elif [[ $request =~ '"binding":{'[^}]*'"session":' ]]; then session='"resume"'; fi
@@ -61,15 +74,11 @@ if [[ $request =~ '"notes":[{'.*'"id":"gated"' ]] && [ -p "DIR/gated" ]; then
   echo "$turn" > "DIR/gated"
   rm "DIR/gated"
 fi
-# A capped command that outlives its role, as after a kill of the bridge: the next turn of the
-# task ends it first (roles, run_lock.rs). The command is this script itself.
 if [[ $request =~ '"notes":[{'.*'"id":"'(capped|over)-([0-9]+)'"' ]]; then
   issue=${BASH_REMATCH[2]}
-  if [ -f "DIR/run.$issue" ]; then
-    kill -9 "$(cat "DIR/run.$issue")" && echo "$issue" >> "DIR/left"
-    rm "DIR/run.$issue"
-  fi
   if [ "${BASH_REMATCH[1]}" = capped ]; then
+    # Open for as long as this process lives.
+    exec 4<> "DIR/lives.$issue"
     echo $$ > "DIR/run.$issue"
     echo "$turn" > "DIR/at.$issue"
     read -r _ < "DIR/go.$issue"
@@ -378,6 +387,7 @@ impl Rig {
             self.pipe(&format!("go.{issue}")),
             self.pipe(&format!("at.{issue}")),
         );
+        self.pipe(&format!("lives.{issue}"));
         self.note_on(issue, &format!("capped-{issue}"), "note.assign")
             .await;
         tokio::task::spawn_blocking(move || fs::read_to_string(at).unwrap())
@@ -807,8 +817,11 @@ async fn a_turn_of_a_program_that_crashes_in_the_handover_is_recovered_once() {
 }
 
 /// Both programs have a turn with a capped command, and the new one is killed and starts
-/// again. What it left is ended by the next turn of that task, and the old one's turn goes
-/// on. The script plays the run lock of `roles`.
+/// again. It starts a turn of that task again only after it recovered the first one, whose
+/// command is left, and the old one's turn and command go on. `roles` ends what is left by
+/// its run lock, which the script plays: no other unit starts here (design/v3, page 5), and
+/// `a_run_that_outlived_its_role_ends_before_its_work_is_committed` of `roles` has the real
+/// one.
 #[tokio::test]
 async fn a_new_program_that_is_killed_leaves_the_old_ones_command_alone() {
     let rig = Rig::new().await;
@@ -831,6 +844,9 @@ async fn a_new_program_that_is_killed_leaves_the_old_ones_command_alone() {
     rig.note_on(13, "over-13", "note.closed").await;
     next(&mut turns, |b| of(b, "ended", "over-13")).await;
     assert_eq!(rig.lines("left"), ["13"]);
+    let old: i32 = rig.lines("run.12")[0].parse().unwrap();
+    // SAFETY: signal 0 only asks whether the process is there.
+    assert_eq!(unsafe { libc::kill(old, 0) }, 0);
     assert_eq!(rig.turns("capped-12").await, (1, 0));
     fs::write(&go, "go\n").unwrap();
     let ended = next(&mut turns, |b| of(b, "ended", "capped-12")).await;

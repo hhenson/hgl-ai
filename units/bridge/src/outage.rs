@@ -32,6 +32,8 @@ pub(super) struct Link {
     runs: Arc<AtomicBool>,
     /// Set by the second stop, which waits for no turn.
     cut: Arc<AtomicBool>,
+    /// A call was given up for a stop, of the seat loop or in [`Link::beside`] of the service.
+    gave_up: Arc<AtomicBool>,
     /// Why the call that waits now was not answered: of the seat loop, or in
     /// [`Link::beside`] of the service.
     fault: Arc<Mutex<Option<HubError>>>,
@@ -55,6 +57,13 @@ impl Bus {
             bus.hub = Arc::new(link.clone());
         }
         bus
+    }
+
+    /// Whether this bridge was told to stop. The loop can still be at a step then, and no
+    /// turn starts in what is left of it.
+    pub fn stopping(&self) -> bool {
+        let stops = |link: &Link| link.stopping.load(Ordering::Relaxed);
+        self.link.as_ref().is_some_and(stops)
     }
 
     /// The same bus, whose calls fail where the hub does not answer.
@@ -95,6 +104,7 @@ impl Link {
             stopping: Default::default(),
             runs: Default::default(),
             cut: Default::default(),
+            gave_up: Default::default(),
             fault: Default::default(),
             standby: false,
         }
@@ -113,6 +123,7 @@ impl Link {
     pub fn beside(&self) -> Self {
         Self {
             fault: Default::default(),
+            gave_up: Default::default(),
             ..self.clone()
         }
     }
@@ -134,6 +145,12 @@ impl Link {
     /// Whether the seat loop has a turn.
     pub fn runs(&self, turn: bool) {
         self.runs.store(turn, Ordering::Relaxed);
+    }
+
+    /// Whether the seat loop ended by `why` as a stop did not wait for the hub. That is the
+    /// end that was asked for, and no failure.
+    pub fn stopped_by(&self, why: &HubError) -> bool {
+        self.gave_up.load(Ordering::Relaxed) && matches!(why, HubError::Unreachable { .. })
     }
 
     fn gives_up(&self) -> bool {
@@ -193,6 +210,7 @@ impl Link {
                     if matches!(*self.seats.borrow(), SeatLoop::Serves) =>
                 {
                     if self.gives_up() {
+                        self.gave_up.store(true, Ordering::Relaxed);
                         return Err(e);
                     }
                     e

@@ -510,13 +510,22 @@ impl Bridge {
         boot_id: Option<String>,
         stop: impl Future<Output = ()>,
     ) -> Result<()> {
-        let boot = service::Boot::new(boot, boot_id);
-        let signals = futures::stream::once(stop);
-        Self::serve_with(&mut Locks::default(), hub, opts, boot, signals).await
+        Self::serve_signals(hub, opts, boot, boot_id, futures::stream::once(stop)).await
     }
 
     /// The same, with each signal to stop: the second one cuts the running turns short.
-    /// The locks are left in `locks`: what is cut short here ends only with the caller's
+    pub async fn serve_signals(
+        hub: Arc<dyn Hub>,
+        opts: Options,
+        boot: Time,
+        boot_id: Option<String>,
+        signals: impl Stream<Item = ()>,
+    ) -> Result<()> {
+        let boot = service::Boot::new(boot, boot_id);
+        Self::serve_with(&mut Locks::default(), hub, opts, boot, signals).await
+    }
+
+    /// The same, with the locks left in `locks`: what is cut short here ends only with the caller's
     /// runtime, and the next bridge must not recover it before.
     async fn serve_with(
         locks: &mut Locks,
@@ -548,6 +557,12 @@ impl Bridge {
             .bus
             .hub
             .doc_watch(&routing::mailbox(&self.opts.host))
+            .await?;
+        // What the bridge before this one says of its last turns.
+        let mut last_turns = self
+            .bus
+            .hub
+            .doc_watch(&accounts::last_turns(&self.opts.host))
             .await?;
         // A stop during the start ends it, as a crash does.
         let start = async {
@@ -633,6 +648,10 @@ impl Bridge {
                         }
                         self.recover_retired().await?;
                         self.list_waiting();
+                    }
+                    // Before anything that lets a note start.
+                    next = last_turns.next() => {
+                        self.accounts.heard(&next.context("last turns closed")??.value);
                     }
                     next = rules.next() => {
                         self.reload(next.context("rules watch ended")??).await?;
@@ -741,8 +760,14 @@ impl Bridge {
     async fn turn_over(&mut self, bus: &Bus, (name, out): (String, Result<TurnOut>)) -> Result<()> {
         let spent = out.as_ref().is_ok_and(|out| out.outcome == "quota");
         let now = self.bus.hub.clock().now();
-        self.accounts
-            .turn_ended(&self.account_of(&name), spent.then_some(now));
+        let login = self.account_of(&name);
+        // Before its end is out: the next bridge reads the logins now.
+        if self.state.leaving
+            && let Err(error) = accounts::tell(bus, &login, now, spent).await
+        {
+            tracing::warn!("the next bridge does not hear of a turn's login: {error:#}");
+        }
+        self.accounts.turn_ended(&login, spent.then_some(now));
         if self.bound.contains_key(&name) {
             self.finish_bound(&name, out).await;
         } else if let Some(seat) = self.seats.get_mut(&name)
