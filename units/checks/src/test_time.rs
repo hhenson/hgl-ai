@@ -599,7 +599,10 @@ mod tests {
                 ("kit/src/lib.rs", lib),
                 ("kit/src/testing.rs", testing),
                 ("kit/src/testing/hub_process.rs", hub_process),
-                ("units/demo/build.rs", "fn main() { Command::new(\"x\"); }\n"),
+                (
+                    "units/demo/build.rs",
+                    "fn main() { Command::new(\"x\"); }\n"
+                ),
             ]),
             ["clock kit/src/testing/hub_process.rs 1"]
         );
@@ -692,7 +695,10 @@ integration = []
 [[test]]
 name = "live"
 "#;
-        let live = ("units/demo/tests/live.rs", "#[test]\nfn t() { TestHub::start(); }\n");
+        let live = (
+            "units/demo/tests/live.rs",
+            "#[test]\nfn t() { TestHub::start(); }\n",
+        );
         let found = judged(
             &[("units/demo/Cargo.toml", gated), live],
             &[("units/demo/Cargo.toml", ungated), live],
