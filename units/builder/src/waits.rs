@@ -83,7 +83,9 @@ impl Default for Waits {
             step_output: Duration::from_secs(5),
             cap_grace: Duration::from_secs(25),
             alive_every: Duration::from_secs(30),
-            // Four signs: a slow hub or a short restart does not move work.
+            // Four signs: a slow hub, or a builder that is soon back after it was killed,
+            // does not move work. An orderly stop withdraws the sign, so then a claim that
+            // is not submitted moves at once, or ends as not run if no other builder is up.
             alive_for: Duration::from_secs(120),
             rules_retry: Duration::from_secs(30),
             result_retry: Duration::from_secs(15),

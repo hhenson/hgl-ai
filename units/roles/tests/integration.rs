@@ -17,6 +17,7 @@ mod ask;
 mod busy;
 mod close;
 mod conflict;
+mod deputy;
 mod distil;
 mod ended;
 mod escalate;

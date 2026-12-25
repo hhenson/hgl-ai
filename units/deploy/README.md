@@ -593,7 +593,7 @@ The grant of the deploy login is for these exact command lines and no other, wit
 `SETENV`: `DIR/hgl-ai-deploy` with `--supervised status`, `--supervised check`, `--reserved
 install` and `rollback`, and for a service also `selection`, `start-a`, `start-b`, `drain` and
 `abandon`. It has no shell, `launchctl` or file tool. The `reboot` helper of
-`[deploy.agent]` is another program with its own grant, and nothing here supplies it.
+`[deploy.agent]` is another program with its own grant, see The reboot helper of a Mac.
 
 After that the agent alone changes `binary`, `private` and the pair file, by a proved
 order. A new helper, definition, label, role, profile or grant is a step of the owner.
@@ -663,11 +663,38 @@ sudo's hand-over of the socket and of the locked file, the output of `launchctl 
 and `kill` of a service that drains for long, `lsof` for a replaced program, a restart of the
 host in a switch, and the guard under launchd.
 
+### The reboot helper of a Mac
+
+`hgl-ai-reboot-mac`, a program of this unit's build, restarts the host for a planned restart.
+Root places a reviewed copy, which the agent never replaces:
+
+| | |
+| --- | --- |
+| Path | `/opt/hgl-v3/units/deploy/hgl-ai-reboot` |
+| Owner, mode | root (UID 0), 0755 |
+| `[deploy.agent]` | `reboot = "/opt/hgl-v3/units/deploy/hgl-ai-reboot"` |
+
+The sudo line, with `UID` the number of the deploy login:
+
+```
+#UID ALL=(root) NOPASSWD: NOSETENV: /opt/hgl-v3/units/deploy/hgl-ai-reboot reboot
+```
+
+The agent runs `/usr/bin/sudo -n -- PATH reboot` and waits `reboot_seconds`. The helper takes
+that one word: anything else ends with status 2. As `hgl-ai-deploy-mac` does, it refuses
+unless it runs as root and its file and each parent directory are no links, belong to root and
+give others no write permission, also by an ACL. Then it runs `/sbin/shutdown -r now`, once,
+with nothing of the caller's environment. A failure of `shutdown` is its own.
+
+It does not wait for the restart: `shutdown` leaves a process behind that does it. Not yet
+seen on a real Mac, so for the operator to check: that this process outlives sudo, and one
+planned restart (`hgl-ai restart HOST`).
+
 ## Verification
 
 Run `sh ci/v3-gate.sh deploy` at the repository root. Paused-time tests
 exercise interruption, replacement, pins and reboot decisions. The Mac's helper runs on real files with a scripted
-launchd, on both platforms: whole rolls, and one cut off before each lasting change, with
+launchd and shutdown, on both platforms: whole rolls, and one cut off before each lasting change, with
 and without a restart of the host. Integration
 starts the real service on JetStream with played peers and an in-process
 host helper. Linux also runs the privileged helper under mapped Podman

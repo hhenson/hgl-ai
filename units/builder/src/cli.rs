@@ -187,7 +187,8 @@ async fn shell(h: Arc<dyn Hub>, cfg: Settings, args: &[String]) -> Result<Done> 
     ensure!(status == 0, "shell exited {status}");
     display(Value::Null)
 }
-/// SIGTERM, as from the service manager, and SIGINT. Each one is a stop.
+/// SIGTERM, as from the service manager, and SIGINT. Each one is a stop, also one that came
+/// before this is awaited.
 fn stops() -> Result<impl Stream<Item = ()> + Unpin + Send + 'static> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate())?;
@@ -1007,6 +1008,19 @@ mod tests {
     use super::*;
     use hgl_ai_kit::testing::relay::PlayedRelay;
     use std::ffi::OsString;
+
+    /// hgl-ai#3219: `systemctl stop` sends it, and it must not end the builder at once.
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn a_term_is_an_orderly_stop() {
+        for number in [libc::SIGTERM, libc::SIGINT] {
+            let mut stops = stops().unwrap();
+            // SAFETY: raise has no memory-safety preconditions, and the signal is caught.
+            assert_eq!(unsafe { libc::raise(number) }, 0);
+            // It came before the wait, as during a start.
+            assert_eq!(stops.next().await, Some(()));
+        }
+    }
 
     /// The command with `env`, and with a host file that is not there.
     async fn command(env: BTreeMap<OsString, OsString>, args: &[&str]) -> Result<Done> {

@@ -322,18 +322,37 @@ impl Worker {
             .map(|(repo, _)| repo.clone());
         let lane = self.lane.clone();
         let rest = tokio::task::spawn_blocking(move || -> Result<()> {
-            if all || main.is_some() {
-                lane.reclaim_shells(main.as_deref())?;
-            }
+            let shells = match all || main.is_some() {
+                true => lane.reclaim_shells(main.as_deref()),
+                false => Ok(()),
+            };
             // A command of no kept checkout must end too.
             if all {
                 let ended = lane.exec.settle(None);
+                lane.look_new();
                 ended.map_err(|e| anyhow::anyhow!("a command may still run: {e:?}"))?;
             }
-            Ok(())
+            shells
         });
         if let Err(error) = rest.await.unwrap_or_else(|e| Err(e.into())) {
             tracing::warn!(%error, "cannot free all that ended");
+        }
+    }
+
+    /// Look at once whether this host can still make a new checkout, each time a command is
+    /// kept as not proven gone, or no longer. The sign of life follows.
+    pub(super) async fn follow_kept(&self) {
+        let Some(mut kept) = self.lane.exec.kept_changes() else {
+            return std::future::pending().await;
+        };
+        loop {
+            let lane = self.lane.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || lane.look_new()).await {
+                tracing::warn!(%error, "cannot look whether a new checkout can be made");
+            }
+            if kept.changed().await.is_err() {
+                return std::future::pending().await;
+            }
         }
     }
 
@@ -532,6 +551,7 @@ impl Worker {
                 () = waits => unreachable!("the waits are read for ever"),
                 () = kept => unreachable!("the kept checkouts are retried for ever"),
                 () = worker.tell_faults(h.as_ref()) => unreachable!("faults are told for ever"),
+                () = worker.follow_kept() => unreachable!("the kept commands are followed for ever"),
                 () = worker.beats(h.as_ref()) => unreachable!("the beats go on for ever"),
             }
         }))

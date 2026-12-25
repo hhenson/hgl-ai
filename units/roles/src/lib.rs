@@ -9,6 +9,7 @@ mod bare;
 mod base;
 mod child;
 mod close;
+mod deputy;
 mod distil;
 mod endpoint;
 mod escalate;
@@ -320,7 +321,7 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             }
             let j = j.expect("a model's turn");
             // Without a number the bridge asks for no `prepared`. It still serves the run.
-            let bridge = if j.has_lines() {
+            let bridge = if j.has_lines() || j.deputy() {
                 prepared::Bridge::new(&env).ok()
             } else {
                 bridge

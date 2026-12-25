@@ -10,18 +10,18 @@ const CONVERSATION: &str = "c-39470001";
 const EARLIER: &str = "q-89ab4567";
 const ASK: &str = "hgl-ai ask --title Wording --priority p2 --question 'Keep it?' >asked\n";
 
-fn kinds(r: &Value) -> Vec<&str> {
+pub fn kinds(r: &Value) -> Vec<&str> {
     let sent = r["messages"].as_array().unwrap().iter();
     sent.map(|m| m["kind"].as_str().unwrap()).collect()
 }
 
 /// Shell for the agent: a command that has to be refused, with the reason in `file`.
-fn refused(command: &str, file: &str) -> String {
+pub fn refused(command: &str, file: &str) -> String {
     format!("if hgl-ai {command} >{file} 2>&1; then exit 1; fi\n")
 }
 
 impl Fixture {
-    fn agent(&self, text: &str) {
+    pub fn agent(&self, text: &str) {
         fs::write(self.root.join("before"), format!("set -e\n{text}")).unwrap();
     }
 
@@ -58,7 +58,7 @@ impl Fixture {
     }
 
     /// The turn took no tree and made no round end.
-    fn no_tree(&self, r: &Value) {
+    pub fn no_tree(&self, r: &Value) {
         assert!(self.tree.runs().is_empty() && self.free.runs().is_empty());
         for key in ["round_end", "owed_end", "handoff"] {
             assert!(r.get(key).is_none(), "{key}: {r}");
