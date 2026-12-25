@@ -2529,6 +2529,9 @@ async fn waived_status_recovers_after_transient_refusal_and_updates_card() {
             .any(|m| m.contains("commit statuses of the cut are not known")),
         "{missing:?}"
     );
-    assert!(missing.contains(&"The proof on windows-x86_64 is failed."), "{missing:?}");
+    assert!(
+        missing.contains(&"The proof on windows-x86_64 is failed."),
+        "{missing:?}"
+    );
     assert_eq!(row(&run, "windows-x86_64")["state"], "failed");
 }
