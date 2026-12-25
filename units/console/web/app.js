@@ -908,7 +908,7 @@ function accountsView() {
 // ---- The chat -------------------------------------------------------------------------
 
 const chat = chats.chatting({
-  storage: () => localStorage, send, signedIn, now, docs: () => state.docs, draw: () => draw(true),
+  storage: () => localStorage, tab: () => sessionStorage, send, signedIn, now, docs: () => state.docs, draw: () => draw(true),
   went(m, thread) {
     // To its thread, unless the reader is elsewhere by now, or writes on.
     if (!thread || m.from !== location.hash || threads.addressed(m.from) || (m.own && chat.draft(m.where).text)) return;
@@ -946,6 +946,7 @@ function chatBox(where, to, label, about = "") {
   return h("div", { "data-part": "box" }, h("div", { class: "answer say", "data-row": `box ${where}` },
     h("label", { class: "field" }, label, box),
     why ? h("p", { class: "failed", role: "alert" }, "▲ ", why) : null,
+    chat.loose(where) ? h("p", { class: "failed", role: "status" }, "▲ This browser has no room to keep what you write. It is gone if you leave or reload the page.") : null,
     none ? h("p", { class: "quiet" }, none) : null,
     h("div", { class: "press" }, h("button", { type: "button", "data-put": where, "data-to": to ?? "", "data-about": about || null }, "Send"), menuView(where, to))));
 }
@@ -1027,16 +1028,50 @@ function syncBoxes() {
 
 /** Send what is in the box of `button`, where the reader saw that it goes. */
 function put({ put: where, to, about = "" }) {
-  if (!chat.draft(where).text.trim()) return document.getElementById(`say-${boxId(where)}`).focus();
+  const box = document.getElementById(`say-${boxId(where)}`);
+  // What the reader sees is what goes.
+  if (box.value !== chat.draft(where).text) chat.change(where, { text: box.value });
+  if (!box.value.trim()) return box.focus();
   chat.say(where, to || null, { about, from: location.hash });
 }
 
+/** A message of a thread whole. Its document can have shortened it, and says only that something is. */
+async function wholeText(id, m) {
+  const doc = ownDoc(id);
+  if (!doc.cut) return m.body;
+  const read = state.thread?.id === id ? state.thread.read : null;
+  const text = (of) => (m.id ? of?.messages.find((x) => x.id === m.id)?.body : undefined);
+  const whole = text(read) ?? (m.id ? text(await ask(threads.place(id, m.id))) : undefined);
+  if (whole === undefined) throw new Error("Unit owner did not give it.");
+  return whole;
+}
+
 /** Have the last message of a thread in the box once more. */
-function askAgain(where, id) {
+async function askAgain(where, id) {
   const again = chats.waits(state.docs, ownDoc(id), now(), (m) => chat.asked(m, id), clock)?.again;
-  if (again && !chat.draft(where).text.includes(again)) chat.change(where, { text: [again, chat.draft(where).text].filter(Boolean).join("\n\n") });
+  const user = signedIn()?.id;
+  if (!again || !user) return;
+  let whole;
+  try {
+    whole = await wholeText(id, again);
+  } catch (e) {
+    if (signedIn()?.id === user) chat.fail(where, `Your message cannot be read whole, so it is not in the box: ${e.message}`);
+    return;
+  }
+  // Meanwhile the page can be another user's.
+  if (signedIn()?.id !== user) return;
+  chat.fail(where, "");
+  const { text } = chat.draft(where);
+  if (!text.includes(whole)) chat.change(where, { text: [whole, text].filter(Boolean).join("\n\n") });
   draw(true);
   document.getElementById(`say-${boxId(where)}`)?.focus();
+}
+
+/** Ask what was searched for. The button goes with the tap, so a second one finds none. */
+function askSought() {
+  const text = state.sought;
+  state.sought = "";
+  chat.say("home", null, { text, from: location.hash });
 }
 
 // ---- The threads ----------------------------------------------------------------------
@@ -1436,7 +1471,11 @@ document.addEventListener("input", (e) => {
     if (field === "choice") { tries.delete(draft); draw(true); }
   }
   const { say, model: answers, keep } = e.target.dataset;
-  if (say) chat.change(say, { text: e.target.value });
+  if (say) {
+    const was = chat.loose(say);
+    chat.change(say, { text: e.target.value });
+    if (chat.loose(say) !== was) draw(true);
+  }
   if (answers || keep) {
     chat.change(answers ?? keep, answers ? { model: e.target.value } : { keep: e.target.checked });
     draw(true);
@@ -1467,9 +1506,9 @@ document.addEventListener("click", (e) => {
   const { put: where, resend, unsend, askAgain: into, of, ask: asks } = button.dataset;
   if (where) put(button.dataset);
   if (resend !== undefined) chat.run();
-  if (unsend) { chat.back(unsend); draw(true); }
+  if (unsend) chat.unsend(unsend);
   if (into) askAgain(into, of);
-  if (asks !== undefined) chat.say("home", null, { text: state.sought, from: location.hash });
+  if (asks !== undefined) askSought();
   if (around) {
     // All that happened then, so no other filter stays.
     [state.box, state.sought, state.aim] = ["", "", line];

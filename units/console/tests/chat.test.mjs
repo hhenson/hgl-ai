@@ -33,18 +33,22 @@ function storage() {
   };
 }
 
-/** A page on that storage. `answer` is the console: it gives what it says, or throws. */
-function page(store = storage(), docs = rules()) {
-  const p = { store, docs, user: { id: "console:a" }, asked: [], went: [], answer: async () => ({ thread: T }), n: 0 };
+/** A storage with no room for what `is` says. */
+const full = (store, is = () => true) => ({ ...store, get length() { return store.length; }, setItem(k, v) { if (is(k)) throw new Error("QuotaExceededError"); store.setItem(k, v); } });
+
+/** A page on the browser's storage and its tab's. `answer` is the console: it gives what it says, or throws. */
+function page(store = storage(), docs = rules(), tab = storage()) {
+  const p = { store, tab, docs, user: { id: "console:a" }, asked: [], went: [], answer: async () => ({ thread: T }) };
   p.chat = chats.chatting({
-    storage: () => store, signedIn: () => p.user, docs: () => p.docs, now: () => NOW, draw: () => {},
+    storage: () => p.store, tab: () => p.tab, signedIn: () => p.user, docs: () => p.docs, now: () => NOW, draw: () => {},
     send: (path, said) => { p.asked.push([path, said]); return p.answer(said); },
     went: (m, to) => p.went.push([m.id, to]),
-    fresh: () => { p.n += 1; return `${store.kept.size}${p.n}`.padStart(32, "0"); },
+    fresh: () => { fresh += 1; return String(fresh).padStart(32, "0"); },
   });
   p.write = (text, where = "home") => p.chat.change(where, { text });
   return p;
 }
+let fresh = 0;
 const texts = (p) => p.chat.unsent().map((m) => m.text);
 
 test("a message starts a thread or goes to one, under an id of its own", async () => {
@@ -183,7 +187,7 @@ test("another user finds nothing, and a sign-out leaves nothing", async () => {
   const sent = p.chat.say("home", null);
   p.user = { id: "console:b" };
   p.chat.belongs("console:b");
-  assert.deepEqual([p.store.kept.size, texts(p), p.chat.draft(T).text], [0, [], ""]);
+  assert.deepEqual([p.store.kept.size, p.tab.kept.size, texts(p), p.chat.draft(T).text], [0, 0, [], ""]);
   // Theirs does not wait for the reply to the first one's, which is nothing to them.
   p.write("Theirs");
   const theirs = p.chat.say("home", null);
@@ -193,16 +197,129 @@ test("another user finds nothing, and a sign-out leaves nothing", async () => {
   void sent;
   p.write("More");
   p.chat.clear();
-  assert.equal(p.store.kept.size, 0);
+  assert.deepEqual([p.store.kept.size, p.tab.kept.size], [0, 0]);
 });
 
-test("a browser that keeps nothing has it in memory", async () => {
-  const p = page({ kept: new Map(), getItem() { throw new Error("no"); }, setItem() { throw new Error("no"); }, removeItem() { throw new Error("no"); }, get length() { throw new Error("no"); } });
-  p.write("Still here");
-  assert.equal(p.chat.draft("home").text, "Still here");
-  p.answer = async () => { throw failure(503, "The hub is lost"); };
+test("two tabs have a box each, and one of them alone opens the thread of what it sent", async () => {
+  const one = page();
+  const two = page(one.store);
+  one.write("Of the first", T);
+  two.write("Of the second", T);
+  await one.chat.say(T, T);
+  assert.deepEqual([one.asked[0][1].text, two.chat.draft(T).text], ["Of the first", "Of the second"]);
+
+  one.answer = async () => { throw failure(504, "no reply"); };
+  one.write("Seen by both");
+  await one.chat.say("home", null);
+  const { id } = one.asked[1][1];
+  // Both have it on their page, and the other one sees the record first.
+  for (const p of [two, one]) p.docs = { ...p.docs, ...thread(T, [owner(id, 0)]) };
+  assert.deepEqual(texts(two), ["Seen by both"]);
+  two.chat.settle();
+  assert.deepEqual([texts(one), two.went], [[], []]);
+});
+
+test("a message that the browser has no room for is not sent and stays in its box", async () => {
+  const p = page();
+  const { store } = p;
+  p.store = full(store, (name) => name.includes(" out "));
+  p.write("Too much to keep");
+  assert.equal(p.chat.say("home", null), null);
+  assert.deepEqual([p.asked, texts(p), p.chat.draft("home").text], [[], [], "Too much to keep"]);
+  assert.match(p.chat.refused("home"), /not sent: this browser has no room/);
+  // A question from the search is in the box too, once.
+  p.chat.say("home", null, { text: "And this?" });
+  p.chat.say("home", null, { text: "And this?" });
+  assert.equal(p.chat.draft("home").text, "Too much to keep\n\nAnd this?");
+  p.store = store;
   await p.chat.say("home", null);
-  assert.deepEqual(texts(p), ["Still here"]);
+  assert.deepEqual([p.asked.length, p.chat.refused("home"), p.chat.draft("home").text], [1, "", ""]);
+});
+
+test("a draft that the browser does not keep is in memory, and the page knows it", () => {
+  const p = page();
+  const { tab } = p;
+  p.write("Kept");
+  assert.equal(p.chat.loose("home"), false);
+  p.tab = full(tab);
+  p.write("Kept, and more");
+  assert.deepEqual([p.chat.draft("home").text, p.chat.loose("home")], ["Kept, and more", true]);
+  p.tab = tab;
+  p.write("Kept again");
+  assert.equal(p.chat.loose("home"), false);
+});
+
+test("what stands behind a message goes on once its thread shows that one", async () => {
+  for (const early of [false, true]) {
+    const p = page();
+    const replies = [];
+    let goes;
+    const second = new Promise((done) => { goes = done; });
+    p.answer = () => new Promise((done, fail) => { if (replies.push({ done, fail }) === 2) goes(); });
+    p.write("One", T);
+    const sent = p.chat.say(T, T);
+    p.write("Two", T);
+    p.chat.say(T, T);
+    const shows = () => { p.docs = { ...p.docs, ...thread(T, [owner(p.asked[0][1].id, 0)]) }; p.chat.settle(); };
+    // The record can come before the failed reply, and after it.
+    if (early) shows();
+    replies[0].fail(failure(504, "no reply"));
+    if (!early) {
+      await sent;
+      assert.equal(p.asked.length, 1);
+      shows();
+    }
+    await second;
+    assert.equal(p.asked[1][1].text, "Two");
+    replies[1].done({ thread: T });
+    await p.chat.run();
+    assert.deepEqual([texts(p), p.asked.length], [[], 2]);
+  }
+});
+
+test("a message that is taken back lets the next one go", async () => {
+  const p = page();
+  p.answer = async () => { throw failure(504, "no reply"); };
+  p.write("One");
+  await p.chat.say("home", null);
+  p.write("Two");
+  await p.chat.say("home", null);
+  p.answer = async () => ({ thread: T });
+  p.chat.unsend(p.asked[0][1].id);
+  await p.chat.run();
+  assert.deepEqual([p.asked.at(-1)[1].text, texts(p), p.chat.draft("home").text], ["Two", [], "One"]);
+});
+
+test("a question from the search that is on its way is not asked twice", async () => {
+  const p = page();
+  let reply;
+  p.answer = () => new Promise((done) => { reply = done; });
+  const first = p.chat.say("home", null, { text: "What waits?" });
+  const second = p.chat.say("home", null, { text: "What waits?" });
+  reply({ thread: T });
+  await Promise.all([first, second]);
+  assert.equal(p.asked.length, 1);
+});
+
+test("a choice for the thread holds for the next message, also before the first is recorded", async () => {
+  const p = page();
+  p.answer = async () => { throw failure(503, "the hub is lost"); };
+  p.chat.change(T, { text: "One", model: "deep", keep: true });
+  await p.chat.say(T, T);
+  assert.equal(p.chat.row(T), "deep");
+  p.write("Two", T);
+  await p.chat.say(T, T);
+  p.answer = async () => ({ thread: T });
+  await p.chat.run();
+  assert.deepEqual(p.asked.slice(-2).map(([, m]) => [m.text, m.model]), [["One", "deep"], ["Two", "deep"]]);
+});
+
+test("the menu is for System's threads: another seat is asked with no model", async () => {
+  const p = page(storage(), { ...rules(), ...thread("q-0000000c", [], { kind: "question", seat: "architect" }) });
+  assert.equal(p.chat.row("q-0000000c"), null);
+  p.chat.change("q-0000000c", { text: "Why?", model: "deep" });
+  await p.chat.say("q-0000000c", "q-0000000c");
+  assert.equal("model" in p.asked[0][1], false);
 });
 
 test("a model is for one message, or for the thread from now on", async () => {
@@ -261,7 +378,9 @@ test("the first screen goes on with the last conversation until that is quiet", 
   };
   assert.equal(chats.latest(docs, NOW, 4).id, "c-2");
   assert.equal(chats.latest(docs, NOW, 1), null);
-  assert.equal(chats.latest({}, NOW, 4), null);
+  // Without a deputy no thread is known to be System's.
+  const { "doc.rules.rules": _, ...others } = docs;
+  assert.equal(chats.latest(others, NOW, 4), null);
 });
 
 test("the menu says what is free, as the deputy's bridge reads it", () => {
@@ -294,7 +413,7 @@ test("a message says what it waits for", () => {
   assert.equal(says([taken], busy(9)).says, "System works on it since 11:51.");
   assert.match(says([taken]).says, /took it at 11:51\. No answer/);
   const died = says([taken], seat({ activity: { observed_since: stamp(99), last_turn_ended_at: stamp(5) } }));
-  assert.deepEqual([died.bad, died.again], [true, "Text of m1"]);
+  assert.deepEqual([died.bad, died.again.body], [true, "Text of m1"]);
   // A turn that said nothing runs once more.
   assert.equal(says([taken], { "doc.state.seat.control.deputy": { state: "busy", turn: { started_at: stamp(4) }, activity: { last_turn_ended_at: stamp(5) } } }).bad, undefined);
   assert.match(says([{ ...said, dropped: "the seat was cleared" }]).says, /Nobody takes it: the seat was cleared/);
@@ -302,6 +421,15 @@ test("a message says what it waits for", () => {
   assert.equal(says([taken, answer("m2", 5)]), null);
   // The answer to the one before it is none to one that nobody has taken yet.
   assert.match(says([taken, owner("m2", 6), answer("m3", 5)]).says, /No bridge has taken it since 11:54/);
+  // Nor is it once the next turn has taken that one, or died with it.
+  const next = owner("m2", 6, { taken_by: "deputy", taken_at: stamp(4) });
+  assert.match(says([taken, next, answer("m3", 5)], busy(4)).says, /works on it since 11:56/);
+  assert.equal(says([taken, next, answer("m3", 5)], seat({ activity: { last_turn_ended_at: stamp(3) } })).bad, true);
+  assert.equal(says([taken, next, answer("m3", 5), answer("m4", 3)]), null);
+  // One turn answers all that was there when it began.
+  assert.equal(says([taken, owner("m2", 9.5, { taken_by: "deputy", taken_at: stamp(4) }), answer("m3", 5)]), null);
+  // An old thread of another seat does not say who took what.
+  assert.equal(says([said, { ...answer("m2", 5), sender: "architect" }], {}, { seat: "architect" }), null);
   assert.equal(says([]), null);
   assert.equal(says([said], {}, { day: "2026-12-23" }), null);
   // What is written there for the record waits for nobody.

@@ -151,7 +151,7 @@ hgl-ai#3963; `design/v3/9-chat.md`, "The deputy" and "When something fails". The
 "System": the deputy, whatever its name in the rules. It answers, and changes nothing by itself.
 
 - **One box.** On the first screen it goes on with the last open conversation with System, and says
-  which. After `quiet_hours` without a word there, or by "New" (`#new`), it starts a thread. In a thread
+  which. Where the rules name no deputy it always starts a thread. After `quiet_hours` without a word there, or by "New" (`#new`), it starts a thread. In a thread
   the box writes to that thread, however old it is. A question takes a message too, which asks back.
 - **No box** stands in a thread of the terminal's words (`day`) and in a question of unit release, since
   unit owner refuses a message there. "New chat about this" (`#new/<thread>`) starts a thread, with the
@@ -161,20 +161,25 @@ hgl-ai#3963; `design/v3/9-chat.md`, "The deputy" and "When something fails". The
   counts for a yes and an act alone, so that the same message is the same request after another sign-in.
 - **A message is recorded once.** The page makes its id at the tap (`say-` and 32 hex digits), and that is
   the id of the request and of the message in the thread's record. A second tap finds the box empty.
-- **Nothing typed is lost.** The box and each message that is not recorded are in the browser's
-  `localStorage`, under the user's id. A message leaves it once unit owner has said `done`, or its thread
-  shows it. Until then the page shows it as not recorded, with the reason, and sends it again under the
+- **Nothing typed is lost.** What is in a box is kept for its tab (`sessionStorage`): it is there after a
+  reload and a sign-in, and gone with the tab. So two tabs do not write into each other's box. Each
+  message that is sent and not recorded is in `localStorage`, for every tab, under the user's id. It
+  leaves the box only once the browser has it: with no room there it is not sent, and the page says so.
+  It is taken off once unit owner has said `done`, or its thread shows it. Until then the page shows it as not recorded, with the reason, and sends it again under the
   same id: when it is loaded, after a sign-in, when the hub or the console is back, and by "Send again".
   They go out one after another. One that was refused is in its box again. "Sign out" deletes all of
   it, and so does the page once another user is signed in.
 - **Unit owner is stopped:** the hub keeps the request for `message_minutes`. The page is told after
   `answer_seconds` that no reply came, and sees the message in its thread once it is recorded.
-- **The menu** has the rows of `deputy.models`, for this message or for the thread from now on. Unit owner
-  records a model for a thread only with its first message (hgl-ai#5034). So the choice for a thread is kept in this
-  browser, and each message names its row. Another browser has the model that the thread was started with.
+- **The menu** stands in System's threads alone, since unit owner passes a model on to the deputy only. It
+  has the rows of `deputy.models`, for this message or for the thread from now on, which holds from the
+  tap on. Unit owner records a model for a thread only with its first message (hgl-ai#5034). So the
+  choice for a thread is kept in this browser, and each message names its row. Another browser has the model that the thread was started with.
 - **What a message waits for** is said under the last one: the turn that took it, since when; a turn that
-  ended without an answer, with "Ask again"; a hold; no free account, until when, with the rows that are
-  free; other work of the deputy; or that no bridge took it. From `taken_by` on the message,
+  ended without an answer, with "Ask again", which has the whole message in the box; a
+  hold; no free account, until when, with the rows that are free; other work of the deputy; or that no
+  bridge took it. A reply counts as its answer only if the turn that gave it began once the message was
+  there. From `taken_by` on the message,
   `doc.state.seat` of the seat and `doc.coordinator.accounts`, read as the deputy's bridge reads it
   (`units/bridge/src/deputy.rs`). Which row a message asked for is no part of the record: it is known in
   the browser that sent it, and elsewhere the thread's row is taken.

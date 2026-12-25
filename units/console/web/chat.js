@@ -25,13 +25,14 @@ export const takes = (t) => !t.day && t.seat !== "release";
 
 /**
  * The conversation that a message from the first screen goes on with: the one with the newest
- * word, if that is less than `hours` old. `null`: the message starts a thread.
+ * word, if that is less than `hours` old. `null`: the message starts a thread. So it does where
+ * the rules name no deputy: a thread of another seat is none of System's.
  */
 export function latest(docs, now, hours) {
-  const there = Boolean(docs[RULES]?.deputy);
+  if (!docs[RULES]?.deputy) return null;
   const last = (t) => time(t.messages.at(-1).at);
   const [t = null] = under(docs, THREAD).map(([, t]) => t)
-    .filter((t) => t.kind === "conversation" && t.state === "open" && takes(t) && (!there || isDeputy(docs, t.seat)))
+    .filter((t) => t.kind === "conversation" && t.state === "open" && takes(t) && isDeputy(docs, t.seat))
     .filter((t) => t.messages?.some((m) => m.sender === "owner"))
     .sort((a, b) => last(b) - last(a));
   return t && now - last(t) < hours * 3_600_000 ? t : null;
@@ -84,8 +85,20 @@ const told = (t, m) => m.sender === "owner"
   && !t.decisions?.some((d) => m.body.startsWith(`Decision ${d.id}`));
 
 /**
+ * Whether what a seat said after the message at `at` answers it: the turn that said it began, with
+ * the note of some message, once this one was there. A turn reads its thread as it begins, so the
+ * answer to the message before can be none to this one, though it stands below it.
+ */
+function answered(said, at) {
+  const took = said.map((m) => m.taken_at).filter(Boolean);
+  return said.slice(at + 1).filter((x) => x.sender !== "owner" && x.sender !== "operator")
+    // The turn that took this very message had it, whatever the clocks of two machines say.
+    .some((x) => took.some((began) => began <= x.at && (began >= said[at].at || began === said[at].taken_at)));
+}
+
+/**
  * What the owner's last message in a thread waits for: `says`, whether that is `bad`, and `again`,
- * the text to send once more where nothing goes on by itself. `null`: it is answered, or nobody
+ * the message to send once more where nothing goes on by itself. `null`: it is answered, or nobody
  * is to. `rowOf` gives the row of the menu that is to answer a message.
  */
 export function waits(docs, t, now, rowOf, clock) {
@@ -94,14 +107,14 @@ export function waits(docs, t, now, rowOf, clock) {
   const at = said.findLastIndex((m) => told(t, m));
   if (at < 0) return null;
   const m = said[at];
-  const answered = said.slice(at + 1).some((x) => x.sender !== "owner" && x.sender !== "operator");
   const deputy = isDeputy(docs, t.seat);
-  // One that nobody took yet can stand before the answer to the message before it.
-  if (answered && (m.taken_by || m.dropped || !deputy)) return null;
+  if (answered(said, at)) return null;
+  // An old thread of another seat does not say who took what.
+  if (!deputy && !m.taken_by && !m.dropped && said.length > at + 1) return null;
   const who = speaker(docs, t.seat);
   const seat = docs[SEAT + token(deputy ? nameOf(docs) : t.seat)];
   const works = seat?.state === "busy" && seat.turn ? time(seat.turn.started_at) : null;
-  const again = m.body;
+  const again = m;
   if (m.dropped) return { says: `Nobody takes it: ${m.dropped}`, bad: true, again };
   if (m.taken_by) {
     const taken = time(m.taken_at);
@@ -173,12 +186,21 @@ function keeper(storage) {
       if (memory.has(name)) return memory.get(name);
       try { return JSON.parse(storage().getItem(PREFIX + name)); } catch { return null; }
     },
-    set(name, value) {
+    /** Whether the browser has it now. With `only`, what it does not take is not kept at all. */
+    set(name, value, only = false) {
+      const text = JSON.stringify(value);
       try {
-        storage().setItem(PREFIX + name, JSON.stringify(value));
-        memory.delete(name);
-      } catch { memory.set(name, value); }
+        storage().setItem(PREFIX + name, text);
+        if (storage().getItem(PREFIX + name) === text) {
+          memory.delete(name);
+          return true;
+        }
+      } catch { /* It is full, or keeps nothing for this page. */ }
+      if (!only) memory.set(name, value);
+      return false;
     },
+    /** Whether `name` would be gone with the page. */
+    loose: (name) => memory.has(name),
     drop(name) {
       memory.delete(name);
       try { storage().removeItem(PREFIX + name); } catch { /* It has none. */ }
@@ -197,6 +219,7 @@ function keeper(storage) {
 const hex = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
 
 const EMPTY = Object.freeze({ text: "", model: null, keep: false });
+const FULL = "It was not sent: this browser has no room to keep it until it is recorded. Your text is still here. Make room in the browser's site data, or shorten it.";
 const OUT = "You are no longer signed in. It is kept here, and goes out once you have signed in again.";
 /** With these the console says that a message is not recorded and will not be (src/chat.rs). */
 const REFUSED = [400, 403, 409, 413, 422];
@@ -204,16 +227,18 @@ const REFUSED = [400, 403, 409, 413, 422];
 const MOST_ASKED = 50;
 
 /**
- * The owner's side of the chat. `send` and `signedIn` are the session's, `docs` gives the
- * documents, `now` the hub's time, `draw` draws the page. `went(message, thread)` is called once a
- * message is recorded.
+ * The owner's side of the chat. `storage` is the browser's, for what every tab has to know, and
+ * `tab` this tab's alone: each has drafts of its own, and what it shows is what it sends. `send`
+ * and `signedIn` are the session's, `docs` gives the documents, `now` the hub's time, `draw` draws the page. `went(message, thread)` is called once a
+ * message is recorded that this tab has sent.
  *
  * A message has its id from the tap on. It is kept, and sent again under that id, until unit
  * owner has said that it is recorded or its thread shows it. So it is recorded once, and a page
  * that is loaded again goes on with it. They go out one after another, in their order.
  */
-export function chatting({ storage, send, signedIn, docs, now, draw, went, fresh = hex }) {
+export function chatting({ storage, tab, send, signedIn, docs, now, draw, went, fresh = hex }) {
   const kept = keeper(storage);
+  const own = keeper(tab);
   const mine = (what) => `${signedIn()?.id} ${what}`;
   /** Why a message is not recorded yet, by its id, and why one was refused, by its box. */
   const why = new Map();
@@ -223,21 +248,25 @@ export function chatting({ storage, send, signedIn, docs, now, draw, went, fresh
   /** One more with each change of the user: an answer to an earlier one is nothing to the next. */
   let era = 0;
 
-  const draft = (where) => ({ ...EMPTY, ...(signedIn() && kept.get(mine(`draft ${where}`))) });
+  const draft = (where) => ({ ...EMPTY, ...(signedIn() && own.get(mine(`draft ${where}`))) });
 
   function change(where, what) {
     const next = { ...draft(where), ...what };
-    if (next.text || next.model || next.keep) kept.set(mine(`draft ${where}`), next);
-    else kept.drop(mine(`draft ${where}`));
+    if (next.text || next.model || next.keep) own.set(mine(`draft ${where}`), next);
+    else own.drop(mine(`draft ${where}`));
   }
 
   /** The row of the menu that answers in the thread `to`: `picked` for one message, else what was
-   *  chosen here for the thread, else what the thread was started with, else the standard one. A
-   *  row that is no longer in the menu is passed over. */
+   *  chosen here for the thread, also with a message that still waits, else what the thread was
+   *  started with, else the standard one. A row that is no longer in the menu is passed over.
+   *  `null` in a thread of another seat, which the menu is not for. */
   function row(to, picked = null) {
+    const t = to && docs()[THREAD + to];
+    if (t && !isDeputy(docs(), t.seat)) return null;
     const { rows, standard } = menu(docs(), now());
     const here = to && kept.get(mine(`model ${to}`));
-    const all = [picked, here && (here.row ?? standard), to && docs()[THREAD + to]?.model, standard];
+    const waiting = to && unsent().findLast((m) => m.to === to && m.keep && m.model)?.model;
+    const all = [picked, waiting, here && (here.row ?? standard), t?.model, standard];
     return all.find((name) => name && rows.some((r) => r.name === name)) ?? null;
   }
 
@@ -250,18 +279,22 @@ export function chatting({ storage, send, signedIn, docs, now, draw, went, fresh
       .map((m) => ({ ...m, busy: busy === m.id, why: why.get(m.id) ?? "" }));
   }
 
+  const has = (m) => kept.get(mine(`out ${m.id}`)) !== null;
   const drop = (m) => { kept.drop(mine(`out ${m.id}`)); why.delete(m.id); };
 
   function recorded(m, thread) {
-    // Its thread can show it before the reply comes, and the other way round.
-    if (!kept.get(mine(`out ${m.id}`))) return;
+    // Its thread can show it before the reply comes, and the other way round. Another tab can
+    // have seen it first.
+    const first = has(m);
     drop(m);
-    if (m.model) {
+    if (first && m.model) {
       kept.set(mine("asked"), [...(kept.get(mine("asked")) ?? []), [m.id, m.model]].slice(-MOST_ASKED));
       if (m.keep) kept.set(mine(`model ${thread}`), { row: m.model });
       // Unit owner takes the model of the first message for the whole thread.
       else if (!m.to && m.model !== m.stands) kept.set(mine(`model ${thread}`), { row: null });
     }
+    if (!own.get(mine(`sent ${m.id}`))) return;
+    own.drop(mine(`sent ${m.id}`));
     went(m, thread);
   }
 
@@ -270,6 +303,7 @@ export function chatting({ storage, send, signedIn, docs, now, draw, went, fresh
     const m = kept.get(mine(`out ${id}`));
     if (!m || busy === id) return;
     drop(m);
+    own.drop(mine(`sent ${id}`));
     const { text, model, keep } = draft(m.where);
     change(m.where, { text: [m.text, text].filter(Boolean).join("\n\n"), model: model ?? (m.model === m.stands ? null : m.model), keep: keep || m.keep });
     if (because) refused.set(m.where, because);
@@ -288,7 +322,8 @@ export function chatting({ storage, send, signedIn, docs, now, draw, went, fresh
       if (began !== era) return false;
       busy = null;
       // Unit owner has it and has not finished: its thread shows it once it has.
-      if (said.error) why.set(m.id, said.error);
+      if (said.error && has(m)) why.set(m.id, said.error);
+      else if (said.error) next = true;
       else {
         recorded(m, said.thread);
         next = true;
@@ -296,7 +331,9 @@ export function chatting({ storage, send, signedIn, docs, now, draw, went, fresh
     } catch (e) {
       if (began !== era) return false;
       busy = null;
-      if (e.status === 401 || e.changed) why.set(m.id, OUT);
+      // Its thread has shown it meanwhile, so the reply says nothing more.
+      if (!has(m)) next = true;
+      else if (e.status === 401 || e.changed) why.set(m.id, OUT);
       else if (REFUSED.includes(e.status)) {
         because = e.message;
         next = true;
@@ -328,35 +365,54 @@ export function chatting({ storage, send, signedIn, docs, now, draw, went, fresh
   let count = 0;
 
   return {
-    draft, change, row, unsent, run, back,
+    draft, change, row, unsent, run,
+    /** Whether what is written in the box `where` would be gone with the page. */
+    loose: (where) => own.loose(mine(`draft ${where}`)),
+    /** Say at the box `where` why something did not go. */
+    fail(where, because) { refused.set(where, because); draw(); },
+    /** Have a message in its box again. Those after it go on. */
+    unsend(id) {
+      back(id);
+      draw();
+      if (unsent().length) run();
+    },
     refused: (where) => refused.get(where) ?? "",
     /** The row that was asked for a message, or that answers in its thread. */
     asked: (m, thread) => kept.get(mine("asked"))?.find(([id]) => id === m.id)?.[1] ?? row(thread),
 
     /**
      * Send what is written in the box `where`, or `text`, to the thread `to`, `null` for a new
-     * one. `about` is added where the text does not have it. A second tap finds the box empty.
+     * one. `about` is added where the text does not have it. A second tap finds the box empty, or
+     * the same `text` on its way.
      */
     say(where, to, { text = null, about = "", from = "" } = {}) {
       const written = draft(where);
       const words = (text ?? written.text).trim();
       if (!signedIn() || !words) return null;
+      const typed = text === null;
+      if (!typed && unsent().some((m) => !m.own && m.to === to && m.text === words)) return run();
       const stands = row(to);
-      const own = text === null;
       count += 1;
       const m = {
         id: `say-${fresh()}`, to, where, from, at: now(), n: count,
         text: about && !words.includes(about) ? `${words}\n\n${about}` : words,
-        model: own ? row(to, written.model) : stands, stands, own, keep: own && written.keep,
+        model: typed ? row(to, written.model) : stands, stands, own: typed, keep: typed && written.keep,
       };
-      kept.set(mine(`out ${m.id}`), m);
-      if (own) change(where, EMPTY);
+      // Only what the browser has is taken out of the box.
+      if (!kept.set(mine(`out ${m.id}`), m, true)) {
+        kept.drop(mine(`out ${m.id}`));
+        if (!typed && !written.text.includes(words)) change(where, { text: [written.text, words].filter(Boolean).join("\n\n") });
+        this.fail(where, FULL);
+        return null;
+      }
+      own.set(mine(`sent ${m.id}`), true);
+      if (typed) change(where, EMPTY);
       refused.delete(where);
       draw();
       return run();
     },
 
-    /** Take off what its thread shows by now. */
+    /** Take off what its thread shows by now. What stood behind it goes on. */
     settle() {
       const waiting = unsent();
       if (!waiting.length) return;
@@ -365,12 +421,14 @@ export function chatting({ storage, send, signedIn, docs, now, draw, went, fresh
         const at = threads.find(([, t]) => t.messages?.some((x) => x.id === m.id));
         if (at) recorded(m, at[0]);
       }
+      const left = unsent().length;
+      if (left && left < waiting.length) run();
     },
 
     /** The user `id` is signed in: what another one left in this browser goes. */
     belongs(id) {
-      const others = kept.names().filter((name) => !name.startsWith(`${id} `));
-      for (const name of others) kept.drop(name);
+      const others = [kept, own].flatMap((all) => all.names().filter((name) => !name.startsWith(`${id} `)).map((name) => [all, name]));
+      for (const [all, name] of others) all.drop(name);
       if (others.length) this.forget();
     },
 
@@ -384,7 +442,7 @@ export function chatting({ storage, send, signedIn, docs, now, draw, went, fresh
 
     /** The user has signed out: nothing of theirs stays. */
     clear() {
-      for (const name of kept.names()) kept.drop(name);
+      for (const all of [kept, own]) for (const name of all.names()) all.drop(name);
       this.forget();
     },
   };

@@ -147,16 +147,16 @@ test("a lost hub and a page that is loaded again lose nothing, and the message i
   await page.run(() => until(() => !document.querySelector("[data-part=unsent]")));
   assert.deepEqual([played.asked.length, new Set(played.asked.map((m) => m.id)).size], [before + 1, 1]);
   assert.equal(await page.run(() => document.getElementById("say-c-0000000a").value), "And this draft");
-  assert.match(await page.run(() => Object.values(localStorage).join()), /And this draft/);
+  assert.match(await page.run(() => Object.values(sessionStorage).join()), /And this draft/);
   refusals(page, 503);
 });
 
 test("what an earlier page left goes out once, and its draft is in the box", options, async (t) => {
   const first = () => {
-    const keep = (name, value) => localStorage.setItem(`hgl_v3_chat console:Owner ${name}`, JSON.stringify(value));
+    const keep = (name, value, where = localStorage) => where.setItem(`hgl_v3_chat console:Owner ${name}`, JSON.stringify(value));
     const id = `say-${"0".repeat(31)}1`;
     keep(`out ${id}`, { id, to: null, where: "home", from: "", at: 1, n: 1, text: "Was I heard?", model: "quick", stands: "quick", own: true, keep: false });
-    keep("draft home", { text: "Half a sen", model: null, keep: false });
+    keep("draft home", { text: "Half a sen", model: null, keep: false }, sessionStorage);
   };
   const { page, played } = await shown(t, "", { first });
   await page.run(() => until(() => document.getElementById("say-home") && !document.querySelector("[data-part=unsent]")));
@@ -206,18 +206,21 @@ test("the chat stands first in the search for a question, and for what was not f
   };
   assert.match(await look("which builds waited yesterday?"), /Ask the chat: which builds waited yesterday\?/);
   assert.match(await look("cadence"), /Ask the chat: cadence/);
-  await page.run(() => press("[data-ask]"));
+  // Two taps on the one button.
+  await page.run(() => { const ask = document.querySelector("[data-ask]"); ask.click(); ask.click(); });
   await page.run((to) => until(() => location.hash === `#thread/${to}`), TALK);
-  assert.deepEqual([played.asked[0].text, played.asked[0].thread], ["cadence", undefined]);
+  assert.deepEqual(played.asked.map((m) => [m.text, m.thread]), [["cadence", undefined]]);
 });
 
 test("a question takes a message back, and a record of the terminal has no box", options, async (t) => {
   const { page, played } = await shown(t, `#thread/${ASKED}`);
   await page.run(() => until(() => document.getElementById("say-q-0000000c")));
   played.answer = () => [200, { thread: ASKED }];
+  // The menu is System's, and an architect answers here.
+  assert.equal(await page.run(() => document.querySelector(".say details")), null);
   await write(page, "say-q-0000000c", "What does a week cost?");
   await page.run(async () => { press("[data-put]"); await until(() => !document.querySelector("[data-part=unsent]")); });
-  assert.equal(played.asked[0].thread, ASKED);
+  assert.deepEqual([played.asked[0].thread, played.asked[0].model], [ASKED, undefined]);
 
   await page.run(async (to) => { location.hash = `#thread/${to}`; await until(() => document.querySelector('a[href^="#new/"]')); }, DAY);
   assert.equal(await page.run(() => document.querySelectorAll("main textarea").length), 0);
@@ -229,6 +232,23 @@ test("a question takes a message back, and a record of the terminal has no box",
   const { text, thread: to } = played.asked[1];
   assert.equal(to, undefined);
   assert.match(text, /^Did that work\?\n\nAbout: The terminal, 23 December 2026, http:\/\/127\.0\.0\.1:\d+\/#thread\/c-0000000d$/);
+});
+
+test("Ask again has the whole message in the box, and not the shortened one", options, async (t) => {
+  const short = said("m-5", "20261223T115000Z", "A long story [cut]", { dropped: "the seat was cleared" });
+  const docs = talk(short);
+  docs[`doc.owner.thread.${TALK}`].cut = true;
+  let lost = true;
+  const find = (body) => (lost ? [503, { error: "The hub did not take it" }]
+    : [200, { thread: body.thread, messages: [{ ...short, body: "A long story to its end" }], older: 4, newer: 0 }]);
+  const { page } = await shown(t, `#thread/${TALK}`, { docs, find });
+  await page.run(() => until(() => document.querySelector("[data-retry]") && document.querySelector("[data-ask-again]")));
+  await page.run(async () => { press("[data-ask-again]"); await until(() => document.querySelector(".say .failed")); });
+  assert.deepEqual(await page.run(() => [document.querySelector(".say .failed").textContent.includes("cannot be read whole"), document.querySelector("textarea").value]), [true, ""]);
+  lost = false;
+  await page.run(async () => { press("[data-ask-again]"); await until(() => document.querySelector("textarea").value); });
+  assert.equal(await page.run(() => document.querySelector("textarea").value), "A long story to its end");
+  refusals(page, 503);
 });
 
 test("a reader without a sign-in reads all and has nothing to send with", options, async (t) => {
