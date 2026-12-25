@@ -489,7 +489,10 @@ fn hear(ingress: &Ingress, payload: &Value) {
     let Some(repo) = ingress.repos.get(&name.to_ascii_lowercase()) else {
         return;
     };
-    if repository["private"] == true || repository["internal"] == true {
+    // Where it does not say, the copy's own question to the forge decides.
+    let owner = &repository["owner"]["visibility"];
+    let hidden = !owner.is_null() && owner != "public";
+    if repository["private"] == true || repository["internal"] == true || hidden {
         ingress.find.hide(&repo.repo);
     }
     let mut items = ["issue", "pull_request"].into_iter();

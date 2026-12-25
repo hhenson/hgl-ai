@@ -542,7 +542,8 @@ states (#3968): a decision's `issue`, an answer's `about`. One that states none 
   paths are masked first (the kit's `redact`), then a long text is cut at
   `quoted` characters, with a link to the whole.
 - The event is saved in `doc.forge.recorded.*` first, and one worker does the rest. A
-  repeat finds the comment by its marker and the author. The issues are fixed right
+  repeat finds the comment by the author and its marker, which is the last line: the same
+  account also posts the texts of others, and they can quote one. The issues are fixed right
   before the first comment, so a change of the rules in between makes no second one.
   Until the issue of the rules can be written, nothing of the event is.
 - For each issue the comments are in the hub's order. An event that has several issues is
@@ -550,7 +551,7 @@ states (#3968): a decision's `issue`, an answer's `about`. One that states none 
   of those issues and of its decision. So the correction of a decision whose own issue can
   never be written waits until that decision is skipped. While the hub does not say where
   the last comment of its decision is, an event holds every later one, until it is skipped.
-  An `unskip` and a try of the same decision wait for each other.
+  An `unskip` and a try of the same event or decision wait for each other.
 - At the start it reads the events that EVT got since the last one that it saved or the
   last start (`doc.forge.decisions`, `doc.forge.answers`), as for a landing. The first
   start reads all of EVT, so it also writes the answers of the last days that a seat has
@@ -560,9 +561,18 @@ states (#3968): a decision's `issue`, an answer's `about`. One that states none 
 What is not written yet is owed: without an issue and the rule, without a row, or while
 the forge or the hub is away. The health check `decided` names the first with the event's
 ID and the reason, and it is tried again. `hgl-ai forge override skip` for that ID ends it, once a
-try has failed and the hub has settled the delivery. `unskip` writes it then and there.
+try has failed and the hub has settled the delivery. `unskip` writes it then and there,
+after a try of the same decision that runs just then.
 If a later event of the same decision is written already, the comment says that that one
-holds, and where it is.
+holds, and where it is. The answer to a comment can be lost, so `doc.forge.decided.*` names
+each one before it is sent, with its issue, and a skip does not take it out. Only a refusal of
+the forge (HTTP 4xx, not 408) does. Before an older
+event is written, the forge is asked for those, and before the issues of a correction are fixed,
+for the earlier ones on other issues: where one is found, the correction goes too. While the
+forge does not answer, or for `settle_s` of `[forge.write]` after one was sent that it does not
+show, the event is not written and `unskip` is refused: ask again later. So it is while a
+later event is on another of its issues and still to be written on its own: that one is written
+or skipped first.
 
 ```toml
 [forge.decided]
@@ -1124,12 +1134,14 @@ Outside a turn an unknown key of `[forge]` in the host file, or a wrong `[forge.
 - **While the copy is filled the first time** the answer has `filling: true`, and `as_of` is
   1970, since the copy is complete to no time yet.
 - **Private repositories:** no rule says yet which role may read which repository. So the text
-  of one that is private, internal or not known to be public goes to `operator` only. A bridge's
+  of one that is private, internal or not known to be public goes to `operator` only. So does
+  that of one whose owner, an organisation or an account, is not `public`: the forge calls such
+  a repository neither private nor internal, and hides it all the same. A bridge's
   search leaves it out and names it in `withheld`, or is refused where it asks for it or where
   nothing else is left. The forge is asked for this at a start, before any full read, and every
   `visibility_s`. A failed answer counts as not known, and a good one holds for
   `visibility_looks` of these at most; after that the health check warns. A webhook that says
-  "private" counts at once.
+  so counts at once.
 - **Bounds:** a hit has at most `hit_chars` characters, and one encoded answer holds at most
   `answer_bytes` bytes (leaving at least 16 KiB of a hub message); a page that cannot fit its
   minimum content is refused.

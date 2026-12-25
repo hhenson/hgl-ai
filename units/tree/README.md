@@ -10,8 +10,9 @@ The binary takes the words after `hgl-ai`, including `tree`. Its host file's
 `{repo}` placeholder. Optional `branch_prefix` defaults to empty and
 `stale_after` to `3d`. Listing is local. Staleness uses age only.
 Each row has `size_bytes` and `build_bytes`, the size of the tree's own `build`
-directory (`null` if absent or a link). Both are measured after the place lock
-is released.
+directory (`null` if absent or a link), and for a task's trees `life`, the
+place's current life (absent where unknown, or for a main or legacy tree). Both
+sizes are measured after the place lock is released.
 
 Under the work root, `.tasks/<repo>#N` holds the primary tree and its
 `-test`, `-debug` and `-gate` siblings. Each directory has `src`, `build`
@@ -107,16 +108,24 @@ loses its branch during a review, test or debug turn can still go. The
 next commit in a clean tree also needs no more than that proof, so a review
 follows a rebased branch. A build still needs its commit on the forge.
 
-`remove KEY` checks every claim and reports unpublished commits and edits
-in each worker tree as `not-on-forge`. It accepts the exact head kept by
-`free` even after branch deletion. It still checks for edits and verifies
-any separate local branch tip against the forge. A failed forge lookup
-returns `not-clean` so the caller can retry, also one for a commit by its id:
-only the forge's refusal of that id counts as work not on the forge. For an override,
-`remove KEY --salvage` saves work missing from the forge now, outside the
-place, even for a kept head. The result's `salvage` is null,
-a patch path, a JSON file mapping each affected key to its patch, or the
-directory of a place that was kept whole ([ways out](#ways-out)).
+`remove KEY [--salvage] [--life N] [--id ID]` checks every claim and reports
+unpublished commits and edits in each worker tree as `not-on-forge`. With `--id`,
+a removal already on record under that id (including across later lives, claims
+or main recreations) removes nothing and answers exit 0 with its recorded result
+and `repeated: true` (finishing a cut-short removal first). With `--life N` (for
+a task's place), a standing place of a later life is refused as `later-life`
+whether or not it is in use; a place of life `<= N` is removed and the mark ends
+life `N`; where no place stands the answer is `gone` and the mark ends life `N`
+unless it already ends a later one or is unknown. A refused request records no
+id. The result names `life` (for a task whose life is known) and `id` when
+supplied. `remove` accepts the exact head kept by `free` even after branch
+deletion. It still checks for edits and verifies any separate local branch tip
+against the forge. A failed forge lookup returns `not-clean` so the caller can
+retry, also one for a commit by its id: only the forge's refusal of that id
+counts as work not on the forge. For an override, `remove KEY --salvage` saves
+work missing from the forge now, outside the place, even for a kept head. The
+result's `salvage` is null, a patch path, a JSON file mapping each affected key
+to its patch, or the directory of a place that was kept whole ([ways out](#ways-out)).
 A Git bundle beside a patch holds unpublished commits. A patch names a
 separate staged patch if the index has different edits. Gate copies are
 disposable. Renaming the whole place commits removal. A retry finishes
@@ -145,7 +154,9 @@ directories and the gate tree. The removal of a legacy tree copies none.
 The mark refuses `make` and `copy` for that task from then on. It keeps the
 life of the task that ended: `life` in the request, the place in EVT at which
 the issue was opened again (hgl-ai#4418). A greater `life` makes the place
-again, on the branch that it had unless the request names one. The same life, an
+again, on the branch that it had unless the request names one; `saved` in the
+result of `make` and `copy` lists the salvage paths of earlier lives that are
+still on the host (hgl-ai#4484). The same life, an
 earlier one or none is refused as `removed`. While a later life has the place, a
 turn of an earlier one is refused too. A build or test run without a `life`
 takes the place as it stands. `life.json` beside the trees keeps the life and

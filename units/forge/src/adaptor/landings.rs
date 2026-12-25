@@ -780,12 +780,27 @@ pub(super) async fn write(
     body: &Value,
     what: &str,
 ) -> Result<(), String> {
+    taken(send(repo, method, path, body, what).await?, what)
+}
+
+/// The status of the forge's answer.
+pub(super) async fn send(
+    repo: &ForgejoForge,
+    method: Method,
+    path: &str,
+    body: &Value,
+    what: &str,
+) -> Result<u16, String> {
     let url = repo.url(path);
     let authorization = repo.read_authorization();
     let write = Request::write(method, &url, Some(body), Some(&authorization), MAX_JSON);
     let reply = repo.transport.send(write).await;
     let reply = reply.map_err(|_| format!("no answer to the write: {what}"))?;
-    match reply.status {
+    Ok(reply.status)
+}
+
+pub(super) fn taken(status: u16, what: &str) -> Result<(), String> {
+    match status {
         200 | 201 => Ok(()),
         status => Err(format!("the forge refused {what} (HTTP {status})")),
     }

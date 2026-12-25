@@ -48,6 +48,17 @@ pub(super) async fn contract(day: u8) -> (Player, UnitToml, Ctx, Message) {
     change(day, json!(["contracts/demo/a.json"])).await
 }
 
+/// A turn in which the designer wrote part of the change.
+fn designers_turn(seq: u64) -> Message {
+    let mut turn = writer(seq);
+    turn.body["id"] = json!("20261221T010000Z-designer");
+    turn.body["start_head"] = json!(HEAD);
+    turn.body["family"] = json!("gpt");
+    turn.body["seat"] = json!(designer());
+    turn.body["role"] = json!("designer");
+    turn
+}
+
 fn requests(p: &Player) -> Vec<Message> {
     all(p, "note.assign")
 }
@@ -488,13 +499,7 @@ async fn without_an_independent_designer_the_reason_is_shown() {
         let (p, unit, ctx, m) = contract(14).await;
         let answering = p.answer_requests(&unit).await;
         if case == "wrote" {
-            let mut turn = writer(8);
-            turn.body["id"] = json!("20261221T010000Z-designer");
-            turn.body["start_head"] = json!(HEAD);
-            turn.body["family"] = json!("gpt");
-            turn.body["seat"] = json!(designer());
-            turn.body["role"] = json!("designer");
-            give(&ctx, &turn).await;
+            give(&ctx, &designers_turn(8)).await;
         } else {
             revise(&p, "rules", "doc.rules.rules", |r| {
                 let seats = r["seat"].as_array_mut().unwrap();
@@ -551,6 +556,133 @@ async fn an_ordinary_unit_has_no_read_and_an_unserved_area_no_landing() {
         assert_eq!(shown, usize::from(!lands), "{files}");
         assert!(answering.findings().is_empty());
         keeps_contracts(&mut p, &unit);
+    }
+}
+
+/// The settings with `read_paths`, in a repository with units or without.
+fn read_paths(units: bool) -> Dispatch {
+    let mut file = landing();
+    let gate = &mut file["github"]["gate"]["demo"];
+    gate["read_paths"] = json!(["context/core.md", "context/roles/arch"]);
+    if units {
+        gate["units"]["repository"] = json!({"verdicts":["linux-x86_64"]});
+    } else {
+        gate["units"] = json!({"repository":{"verdicts":["linux-x86_64"]}});
+    }
+    gate["owner_bar"] = json!(true);
+    gate["signoff_paths"] = json!(["context/roles/designer.md"]);
+    Dispatch {
+        landing: serde_json::from_value(file).unwrap(),
+        ..played(false)
+    }
+}
+
+#[tokio::test]
+async fn a_read_path_has_the_read_before_its_last_review() {
+    let core = "context/core.md";
+    for (files, units, read, signoff) in [
+        (json!([core]), false, true, false),
+        (json!([core]), true, true, false),
+        (json!(["context/roles/architect.md"]), false, true, false),
+        (json!(["context/other.md"]), false, false, false),
+        (json!(["context/other.md"]), true, false, false),
+        // A rename away from it: the comparison has both names.
+        (json!(["context/moved.md", core]), false, true, false),
+        (json!(["context/roles/designer.md"]), false, false, true),
+        (
+            json!([core, "context/roles/designer.md"]),
+            false,
+            true,
+            true,
+        ),
+        (json!([core, "context/roles/designer.md"]), true, true, true),
+        // Without units a contract is a path like any other.
+        (json!(["contracts/demo/a.json"]), false, false, false),
+        (json!(["contracts/demo/a.json"]), true, true, false),
+    ] {
+        let case = format!("{files}, units {units}");
+        let contract = files[0] == "contracts/demo/a.json";
+        let (mut p, unit, ctx, m) = change(14, files).await;
+        let answering = p.answer_requests(&unit).await;
+        let give = async |m: &Message| {
+            let done = read_paths(units).handle(&ctx, m).await;
+            assert_eq!(done, Handled::Done, "{case}: {}", m.env.kind);
+        };
+        give(&m).await;
+        give(&m).await;
+        let notes = requests(&p);
+        assert_eq!(notes.len(), usize::from(read), "{case}");
+        // The sign-off does not wait for the read.
+        let signoffs = all(&p, "note.signoff").len();
+        assert_eq!(signoffs, usize::from(signoff), "{case}");
+        if signoff {
+            give(&arch(40, HEAD)).await;
+        }
+        assert_eq!(asks(&p).len(), usize::from(!read), "{case}");
+        if let Some(note) = notes.first() {
+            assert_eq!(note.env.recipient(), Some(designer()));
+            let decision = decisions(&p, "forward").remove(0);
+            assert_eq!(decision.body["rule"], "contract-read");
+            assert!(decision.env.id.starts_with("read-"), "{case}");
+            assert_eq!(note.env.id, format!("note-{}", decision.env.id));
+            let text = note.body["text"].as_str().unwrap();
+            let reason = decision.body["reason"].as_str().unwrap();
+            for said in [text, reason] {
+                let named = said.to_lowercase().contains("contract");
+                assert_eq!(named, contract, "{case}: {said}");
+            }
+            give(&word(note, 41, false)).await;
+            assert!(asks(&p).is_empty(), "{case}");
+            give(&ended(note, 42)).await;
+        }
+        assert_eq!(asks(&p).len(), 1, "{case}");
+        assert!(asked(&p).is_empty(), "{case}");
+        give(&receipt(&asks(&p)[0], 43, NEON, "clean")).await;
+        assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1), "{case}");
+        assert_eq!(requests(&p).len(), usize::from(read), "{case}");
+        assert!(decisions(&p, "escalate").is_empty(), "{case}");
+        assert!(answering.findings().is_empty());
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn a_read_path_escalates_as_a_contract_does_and_names_none() {
+    for (case, why) in [
+        ("none", "the change needs the designer"),
+        ("wrote", "the designer wrote this change"),
+        ("objection", "does not pass this change: the field has two"),
+        ("no-done", "no done that names"),
+    ] {
+        let (p, unit, ctx, m) = change(14, json!(["context/core.md"])).await;
+        let answering = p.answer_requests(&unit).await;
+        let give = async |m: &Message| {
+            let done = read_paths(false).handle(&ctx, m).await;
+            assert_eq!(done, Handled::Done, "{case}: {}", m.env.kind);
+        };
+        match case {
+            "none" => {
+                revise(&p, "rules", "doc.rules.rules", |r| {
+                    r["seat"].as_array_mut().unwrap().pop().unwrap();
+                })
+                .await;
+            }
+            "wrote" => give(&designers_turn(8)).await,
+            _ => (),
+        }
+        give(&m).await;
+        if let Some(note) = requests(&p).first() {
+            if case == "objection" {
+                give(&word(note, 41, true)).await;
+            }
+            give(&ended(note, 42)).await;
+        }
+        let shown = reasons(&p, "contract-read");
+        assert_eq!(shown.len(), 1, "{case}: {shown:?}");
+        assert!(shown[0].contains(why), "{case}: {shown:?}");
+        assert!(!shown[0].contains("contract"), "{case}: {shown:?}");
+        assert!(asks(&p).is_empty() && asked(&p).is_empty(), "{case}");
+        assert!(answering.findings().is_empty());
     }
 }
 
