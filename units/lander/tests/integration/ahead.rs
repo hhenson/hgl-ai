@@ -512,6 +512,41 @@ async fn a_gate_that_no_builder_takes_holds_up_no_landing() -> Result<()> {
     Ok(())
 }
 
+/// The first has a gate on two platforms. The one is never taken, and the request for the
+/// other is taken when it is sent again, before the first is due. Once that has passed, what
+/// is left is not under way. The clock stands still, so it is not asked for again either.
+#[tokio::test]
+async fn a_gate_that_is_taken_in_part_does_not_keep_the_only_place() -> Result<()> {
+    let run = asked(Work::LateAndLost("demo"), THREE, 1).await?;
+    let (one, both) = ("['linux-x86_64']", "['macos-arm64','linux-x86_64']");
+    let demo = |on: &str| format!("units.demo]\nverdicts={on}\n");
+    let rows = units().replace(&demo(one), &demo(both));
+    assert_ne!(rows, units());
+    Fleet::rows(run.fleet.dir.path(), &rows)?;
+    let main = run.fleet.rig.staged.main.clone();
+    let act = async {
+        run.hub.until(|hub| gates(hub).len() == 2).await;
+        let news = threads(&run.fleet.facts().await?, "news", 0);
+        run.fleet.publish(&[news]).await?;
+        run.hub.until(|hub| under_way(hub, 34, &main)).await;
+        end(&run, 34, Work::Pass).await?;
+        run.hub.until(|hub| landings(hub).len() == 2).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = run.lander.work() => panic!("{ended:?}"),
+    }
+    assert_eq!(landed_set(&run.hub), [35, 36]);
+    let of_first = gates(&run.hub).iter().filter(|(pr, _)| *pr == 34).count();
+    assert_eq!(of_first, 2);
+    let waits = told(&run.hub, 34).pop().unwrap();
+    assert!(row(&waits, 5).1.contains("macos-arm64: no build yet"));
+    run.running.stop().await?;
+    Ok(())
+}
+
 /// Both have their pass. The forge does not read the risk of the first again at its first
 /// attempt, and the mark is not used up by that.
 #[tokio::test]

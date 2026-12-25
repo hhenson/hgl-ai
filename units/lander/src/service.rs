@@ -129,7 +129,8 @@ struct Lane {
     words: BTreeMap<String, String>,
     /// The main of each gate, as the journal has it.
     gates: Vec<AskedOn>,
-    /// The asks with a gate request that the builder refused or did not answer.
+    /// The asks with a gate request that the builder refused or did not answer. One stays
+    /// here while any of its gates waits to be asked for again.
     untaken: BTreeSet<String>,
     /// What each open ask changes, as the last look saw it.
     changes: BTreeMap<String, Changes>,
@@ -267,6 +268,8 @@ struct Asking {
     ask: LandAsk,
     requests: Vec<Draft>,
     base: Option<(String, Vec<String>)>,
+    /// Another gate of it was not taken, and is not due yet.
+    held: bool,
 }
 
 impl Asking {
@@ -1953,6 +1956,7 @@ impl Lander {
                     ask: ask.clone(),
                     requests: judged.open,
                     base: judged.base,
+                    held: judged.held.is_some(),
                 });
                 return Ok(Next::Waits);
             }
@@ -2599,10 +2603,10 @@ impl Lander {
                 .requests
                 .into_iter()
                 .map(|request| self.send(s, request, until));
-            (asking.ask, join_all(each).await)
+            (asking.ask, asking.held, join_all(each).await)
         }));
         let (mut sent, mut trouble) = (false, unkept);
-        for (ask, answers) in answers.await {
+        for (ask, held, answers) in answers.await {
             let mut failed = None;
             for answer in answers {
                 match answer {
@@ -2626,7 +2630,9 @@ impl Lander {
                     trouble.get_or_insert(e.context(format!("{}#{}", ask.repo, ask.pr)));
                 }
                 None => {
-                    lane.untaken.remove(&ask.request);
+                    if !held {
+                        lane.untaken.remove(&ask.request);
+                    }
                     sent = true;
                 }
             }
@@ -2674,6 +2680,7 @@ impl Lander {
                 ask,
                 requests,
                 base,
+                ..
             } in open.iter()
             {
                 for request in requests {

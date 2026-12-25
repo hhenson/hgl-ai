@@ -163,6 +163,10 @@ pub(super) enum Work {
     /// Passes all but this target. Its build is recorded, no reply about it can be read,
     /// and it has no verdict. `true`: the build passes.
     Lost(&'static str, bool),
+    /// Passes all but this target. Its requests for another system than Linux come too late.
+    /// The build for Linux is recorded and does not end, and the first reply about it cannot
+    /// be read.
+    LateAndLost(&'static str),
     /// Passes, with another test recipe for this target.
     Swapped(&'static str),
 }
@@ -462,6 +466,9 @@ async fn play_gate(
             Work::Late(unit) | Work::LateAndSlow(unit, _) if m.body["unit"] == unit => {
                 Some("late: received after its until")
             }
+            Work::LateAndLost(unit) if m.body["unit"] == unit && m.body["platform"] != "linux" => {
+                Some("late: received after its until")
+            }
             _ => None,
         };
         if let Some(why) = refusal {
@@ -478,9 +485,10 @@ async fn play_gate(
             .await?
             .is_some();
         let slow = match work {
-            Work::Slow(unit) | Work::LateAndSlow(_, unit) | Work::Lost(unit, _) => {
-                m.body["unit"] == unit
-            }
+            Work::Slow(unit)
+            | Work::LateAndSlow(_, unit)
+            | Work::Lost(unit, _)
+            | Work::LateAndLost(unit) => m.body["unit"] == unit,
             _ => false,
         };
         // As the builder does, before its answer.
@@ -491,7 +499,7 @@ async fn play_gate(
         }
         let silent = match work {
             Work::Silent => true,
-            Work::Slow(_) | Work::LateAndSlow(..) => slow,
+            Work::Slow(_) | Work::LateAndSlow(..) | Work::LateAndLost(_) => slow,
             Work::Lost(_, built) => slow && !built,
             Work::Without(unit, os) => m.body["unit"] == unit && m.body["platform"] == os,
             Work::LinuxAsX86 => m.body["platform"] != "linux",
@@ -508,6 +516,7 @@ async fn play_gate(
         let body = match work {
             // It states no outcome, so the lander knows as much as without a reply.
             Work::Lost(..) if slow => json!({"id":m.env.id}),
+            Work::LateAndLost(_) if slow && !known => json!({"id":m.env.id}),
             _ => reply.body(&m.env.id),
         };
         builder.answer(&m, body).await?;

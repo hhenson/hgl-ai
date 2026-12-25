@@ -596,7 +596,8 @@ Several asks have their gates at once, and landings stay one at a time (#4751, `
   anything lands past it.
 - An ask that lacks other evidence, or whose gate cannot be planned or is not taken by the
   builder, holds up no other, wherever it is in the queue. One that is not taken has no place in
-  `gates_ahead` and is asked for again after `retry_seconds` all the same. So more than the figure
+  `gates_ahead` and is asked for again after `retry_seconds` all the same. That holds too where
+  one platform is not taken and no work runs on another. So more than the figure
   can be under way for a time once a builder is back. A gate runs once the builder has its
   record: a lost reply or a lower `gates_ahead` costs it no place.
 - **Which asks:** those that lack only their gate, in queue order. One with its pass takes no
