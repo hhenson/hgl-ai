@@ -2,7 +2,9 @@
 use super::super::queue_renew::{done, edit, renewal, set_aside};
 use super::*;
 
-const SAME: [&str; 3] = ["units/demo/src/a", "units/demo/src/b", "units/next/src/a"];
+/// Two of one unit, and one that lands before neither: the checks are an input of each gate.
+const SAME: [&str; 3] = ["units/demo/src/a", "units/demo/src/b", "units/checks/src/a"];
+const OTHER: &str = "units/next/src/a";
 
 /// The staged merges that the forge keeps.
 pub(super) async fn kept(run: &Run) -> Result<Vec<String>> {
@@ -14,13 +16,7 @@ pub(super) async fn kept(run: &Run) -> Result<Vec<String>> {
 
 /// An ask for each of these files, whose gates of `demo` end by [end] alone.
 async fn begun(files: &[&str], (gates, most): (u32, u32), late: &str) -> Result<Run> {
-    let manifest = "name='checks'\nplatforms=['linux-x86_64']\n";
-    let checks = [
-        ("units/checks/unit.toml", manifest),
-        ("units/checks/recipe.toml", TESTS),
-        ("units/checks/tests.toml", TESTS),
-    ];
-    let rig = rig_with(&checks, &[(files[0], "2\n")]).await?;
+    let rig = rig_with(&CHECKS, &[(files[0], "2\n")]).await?;
     let set = set_up(rig, Work::Slow("demo"), gates).await?;
     figures(&set.0, gates, most)?;
     asked_of(set, files, late).await
@@ -31,16 +27,6 @@ fn figures(fleet: &Fleet, gates: u32, most: u32) -> Result<()> {
     fleet.figures(&format!(
         "retry_seconds={RETRY}\nlease_seconds={lease}\ngates_ahead={gates}\nstack_ahead={most}"
     ))
-}
-
-/// The builder and the tester end the newest gate of this pull request.
-async fn end(run: &Run, pr: u64, work: Work) -> Result<()> {
-    let all = stated(&run.hub, GATE);
-    let m = all.iter().rfind(|m| m.body["issue"] == pr).unwrap();
-    let [id, base, head] = ["id", "base", "head"].map(|k| m.body[k].as_str().unwrap());
-    let tree = run.fleet.rig.primary.merge_tree(base, head).await?.unwrap();
-    let (builder, tester) = (run.fleet.hub("builder"), run.fleet.hub("tester"));
-    answer_gate(builder.as_ref(), tester.as_ref(), work, m, id, &tree).await
 }
 
 /// The build of the newest gate of this pull request counts no more.
@@ -182,17 +168,23 @@ async fn a_failure_on_top_of_another_counts_once_that_has_landed() -> Result<()>
     Ok(())
 }
 
+/// The second needs neither of the others, whose gates are both under way.
 #[tokio::test]
-async fn a_landing_of_another_unit_in_between_asks_for_no_new_gate() -> Result<()> {
-    let files = [SAME[0], SAME[2], SAME[1]];
-    let run = begun(&files, (6, 3), "").await?;
+async fn an_independent_unit_passes_a_stack_and_asks_for_no_new_gate() -> Result<()> {
+    let run = begun(&[SAME[0], OTHER, SAME[1]], (6, 3), "").await?;
     run.until(|hub| gates(hub).len() == 3).await?;
     is_on(&run, &gates(&run.hub)[2].1, &first(&run), 34).await?;
-    end(&run, 34, Work::Pass).await?;
-    run.until_or_refused(|hub| landings(hub).len() == 2).await?;
+    run.until_or_refused(|hub| !landings(hub).is_empty())
+        .await?;
+    assert_eq!(landings(&run.hub), [35]);
+    // The pass of one that stands on another passes nobody.
     end(&run, 36, Work::Pass).await?;
+    run.until_or_refused(|hub| says(hub, 36, "passed on top of #34"))
+        .await?;
+    assert_eq!(landings(&run.hub), [35]);
+    end(&run, 34, Work::Pass).await?;
     run.until_or_refused(|hub| landings(hub).len() == 3).await?;
-    assert_eq!(landings(&run.hub), [34, 35, 36]);
+    assert_eq!(landings(&run.hub), [35, 34, 36]);
     assert_eq!(asked_for(&run.hub), [34, 35, 36]);
     run.running.stop().await?;
     Ok(())
@@ -351,7 +343,7 @@ fn moved(run: &Run) -> Vec<Vec<[String; 3]>> {
 /// and is asked for again. The forge lost it, and does not take it at first.
 #[tokio::test]
 async fn no_request_leaves_before_the_forge_has_its_saved_base_again() -> Result<()> {
-    let run = begun(&[SAME[2], SAME[0], SAME[1]], (6, 3), "").await?;
+    let run = begun(&[OTHER, SAME[0], SAME[1]], (6, 3), "").await?;
     run.until(|hub| gates(hub).len() == 3).await?;
     let (pr, base) = gates(&run.hub).remove(2);
     assert_eq!(pr, 36);
@@ -446,7 +438,7 @@ async fn a_base_that_cannot_be_deleted_holds_up_no_gate() -> Result<()> {
 #[tokio::test]
 async fn a_drop_during_a_look_has_the_fence_moved_before_a_base_is_used() -> Result<()> {
     const FENCE: &str = "refs/landing/ahead-fence";
-    let run = begun(&[SAME[2], SAME[0], SAME[1]], (6, 3), "").await?;
+    let run = begun(&[OTHER, SAME[0], SAME[1]], (6, 3), "").await?;
     // The look has moved the fence and judged the first two.
     let held = run.hub.gate("get:doc.forge.risk.demo.36");
     let dropped = std::cell::Cell::new(false);

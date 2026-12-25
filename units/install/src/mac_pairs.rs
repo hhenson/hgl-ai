@@ -534,6 +534,7 @@ stat)
     case "$2" in
     %u) echo 0 ;;
     %Lp) real %a %Lp "$3" ;;
+    '%u %Lp') echo "$(cat "$state/owner") $(real %a %Lp "$3")" ;;
     *) echo "0 $(real '%a %h' '%Lp %l' "$3")" ;;
     esac ;;
 ls)
@@ -546,7 +547,8 @@ sudo)
 shasum)
     if [ -x /usr/bin/sha256sum ]; then exec /usr/bin/sha256sum; fi
     exec /usr/bin/shasum -a 256 ;;
-visudo | chown | lockf | sync) ;;
+lockf) [ "$3" != 8 ] || [ ! -e "$state/locked" ] ;;
+visudo | chown | sync) ;;
 launchctl)
     for label; do :; done
     label=${label##*/}
@@ -579,6 +581,7 @@ launchctl)
         job=$state/loaded.org.hgl-ai.v3.bridge
         grep -v pid "$job" > "$state/new"
         mv "$state/new" "$job"
+        if [ -e "$state/late" ]; then mv "$state/late" "$job-b"; fi
     fi ;;
 esac
 "#;
@@ -600,6 +603,7 @@ printf 'deploy 1' > seat/services/bin/deploy
 printf lock > seat/services/deploy.toml
 echo staff > state/groups
 : > state/acl
+echo 471 > state/owner
 old() {
     printf 'system/%s = {\n\tpath = %s\n\tprogram = %s\n\tusername = _seat\n%s}\n' "$1" \
         "$PWD/Library/LaunchDaemons/org.hgl-ai.v3.$1.plist" "$PWD/launch-$1" "$2" \
@@ -667,6 +671,15 @@ old deploy ''
             let _ = fs::remove_file(self.root.join("state/calls"));
             let short = |line: &str| line.replace("org.hgl-ai.v3.", "");
             calls.lines().map(short).collect()
+        }
+        /// What launchd says of slot b, loaded from its own definition.
+        fn other_slot(&self) -> String {
+            let units = self.root.join("units/bridge");
+            let units = units.display();
+            format!(
+                "system/x = {{\n\tpath = {units}/b.plist\n\tprogram = {units}/bin/bridge\n\
+                 \tusername = _seat\n\tpid = 9\n}}\n"
+            )
         }
         fn there(&self, path: &str) -> bool {
             self.root.join(path).symlink_metadata().is_ok()
@@ -787,7 +800,7 @@ old deploy ''
         refused("is not the reviewed file");
         fs::write(at("seat/services/deploy.toml"), "lock").unwrap();
 
-        // It makes the units, and then finds another guard.
+        // Another guard.
         let guard = "Library/LaunchDaemons/org.hgl-ai.v3.deploy-agent.plist";
         fs::write(at(guard), "other").unwrap();
         mode(guard, 0o644);
@@ -803,7 +816,47 @@ old deploy ''
             assert!(text.contains(from));
             fs::write(at(&name), text.replace(from, to)).unwrap();
         };
-        let cases: [Case; 12] = [
+        // From here on the units are there.
+        foreign("deploy-agent", "_seat", "_seat");
+        refused("of another definition");
+        assert!(mac.there("units/deploy"));
+        fs::remove_file(at("state/loaded.org.hgl-ai.v3.deploy-agent")).unwrap();
+        let settings = "seat/services/deploy.toml";
+        let (stage, ending) = ("units/bridge/stage", "units/bridge/private/ending");
+        let cases: [Case; 19] = [
+            (
+                &|| fs::write(at(settings), "other lock").unwrap(),
+                "is not the reviewed file",
+            ),
+            (
+                &|| fs::write(at("state/locked"), "").unwrap(),
+                "a stage of this login",
+            ),
+            (&|| mode(stage, 0o755), "is not the private directory"),
+            (
+                &|| fs::write(at("state/owner"), "472").unwrap(),
+                "is not the private directory",
+            ),
+            (
+                &|| {
+                    let stage = at("units/deploy/stage");
+                    fs::write(at("state/acl"), stage.to_str().unwrap()).unwrap();
+                },
+                "has an ACL",
+            ),
+            (
+                &|| fs::write(at(ending), "boot b\n").unwrap(),
+                "an abandon is not finished",
+            ),
+            // The right definition of the other slot, beside a right boot file.
+            (
+                &|| {
+                    fs::write(at(boot), mac.read("units/bridge/a.plist")).unwrap();
+                    mode(boot, 0o644);
+                    fs::write(at("state/loaded.org.hgl-ai.v3.bridge-b"), mac.other_slot()).unwrap();
+                },
+                "bridge-b is still loaded",
+            ),
             (&|| mode(helper, 0o775), "is no file of root alone"),
             (
                 &|| {
@@ -851,7 +904,8 @@ old deploy ''
                 "of another definition",
             ),
         ];
-        let kept = [helper, files, slot, "state/loaded.org.hgl-ai.v3.bridge"];
+        let job = "state/loaded.org.hgl-ai.v3.bridge";
+        let kept = [helper, files, slot, job, settings, "state/owner"];
         for (change, why) in cases {
             let made = Command::new("/bin/sh")
                 .args([
@@ -872,13 +926,36 @@ old deploy ''
             }
             fs::write(at("state/acl"), "").unwrap();
             fs::remove_dir(at("kept")).unwrap();
-            let other = "state/loaded.org.hgl-ai.v3.deploy-agent";
-            for path in [boot, other, "elsewhere", "second"] {
+            mode(stage, 0o700);
+            let others =
+                ["deploy-agent", "bridge-b"].map(|job| format!("state/loaded.org.hgl-ai.v3.{job}"));
+            let [guard, slot_b] = &others;
+            for path in [
+                boot,
+                guard,
+                slot_b,
+                "elsewhere",
+                "second",
+                "state/locked",
+                ending,
+            ] {
                 if mac.there(path) {
                     fs::remove_file(at(path)).unwrap();
                 }
             }
         }
+        mac.run().unwrap();
+    }
+
+    #[test]
+    fn no_slot_starts_beside_one_that_came_while_the_old_bridge_ended() {
+        let mac = Mac::new();
+        fs::write(mac.root.join("state/late"), mac.other_slot()).unwrap();
+        let e = mac.run().unwrap_err().to_string();
+        assert!(e.contains("bridge-b is still loaded"), "{e}");
+        assert!(!mac.calls().iter().any(|c| c.starts_with("bootstrap")));
+        // Once that one has ended, the next run goes on.
+        fs::remove_file(mac.root.join("state/loaded.org.hgl-ai.v3.bridge-b")).unwrap();
         mac.run().unwrap();
     }
 

@@ -370,8 +370,10 @@ one that is there and idle, and sees that each keeps its process. So no two of t
 restart of the host, the Mac may be without a bridge or an agent until the script runs
 again. It then goes on, and changes nothing that a roll has changed since. Before any job is
 touched it refuses another program, login or setting than when it was printed, a file or
-directory that is not root's alone, an earlier file of another content, a roll under way and a job of
-another definition under one of these names.
+directory that is not root's alone, an earlier file of another content, a stage, roll or `abandon`
+under way, a job of another definition under one of these names, and a bridge in the other slot,
+which may still have work: run it again once that has ended. If the agent's settings were staged
+again before the guard was there, print the script again.
 
 Afterwards deploy alone replaces the two programs, and stage refuses to. The agent's settings may
 change by a stage with `replace = true`, but not its `lock` or the places of its units. The bootstrap's `verify`

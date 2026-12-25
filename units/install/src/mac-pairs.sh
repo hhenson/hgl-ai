@@ -57,6 +57,13 @@ protected_file() {
     no_acl "$1"
 }
 
+# The one directory of the login, in one of root's.
+private_stage() {
+    [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -f '%u %Lp' "$1")" = "$uid 700" ] ||
+        fail "$1 is not the private directory of $user"
+    no_acl "$1"
+}
+
 as_user() {
     sudo -n -H -u "#$uid" /usr/bin/env -i PATH="$PATH" LC_ALL=C HOME="$home" "$@"
 }
@@ -208,6 +215,14 @@ begin() {
     done
 }
 
+# The bridge's selected slot is the one that this run found, and the other one is not loaded.
+alone() {
+    [ "$(cat "$units/bridge/private/slot")" = "$slot" ] || fail 'a roll of the bridge is under way'
+    see "bridge-$other"
+    [ "$state" = absent ] ||
+        fail "$own.bridge-$other is still loaded. Run this again once its work has ended"
+}
+
 proved() {
     tries=0
     until "$units/$1/hgl-ai-deploy" verify > "$tmp/said" 2>&1; do
@@ -241,30 +256,46 @@ tmp=$(mktemp -d "$units/.tmp.XXXXXXXX")
 
 text rules > "$tmp/rules"
 visudo -cf "$tmp/rules" >/dev/null || fail 'sudo does not take the rules'
-if [ ! -e "$units/deploy" ]; then
-    # The guard below watches the lock that these settings name.
-    take "$home/services/deploy.toml" "$tmp/settings" @SETTINGS_SHA@
-fi
+# The guard below watches the lock that the agent's settings name. No stage runs until the
+# unit of deploy is there. From then on a stage leaves that lock as it is.
+exec 8<"$home"
+lockf -t 0 8 || fail 'a stage of this login is under way'
+kept guard "$guard" 644 || take "$home/services/deploy.toml" "$tmp/settings" @SETTINGS_SHA@
 make_unit bridge @BRIDGE_SHA@ @BRIDGE_RELEASE@ 'profile labels service-user manager_seconds a.plist b.plist'
 make_unit deploy @DEPLOY_SHA@ @DEPLOY_RELEASE@ 'profile'
+exec 8<&-
 keep rules "$rules/hgl-v3-mac-units" 440
 
 # All that can be refused is, before a job is touched. The helper reads its own journal.
 for unit in bridge deploy; do
     said=$("$units/$unit/hgl-ai-deploy" status) || fail "the journal of $unit is not whole"
     case "$said" in 'installed '*) ;; *) fail "a roll of $unit is under way" ;; esac
+    private_stage "$units/$unit/stage"
 done
+ending=$units/bridge/private/ending
+if [ -e "$ending" ] || [ -L "$ending" ]; then
+    # The helper removes a note from before a restart of the host. Another one stays.
+    "$units/bridge/hgl-ai-deploy" verify >/dev/null 2>&1 || :
+    if [ -e "$ending" ] || [ -L "$ending" ]; then
+        fail "an abandon is not finished. Repeat $units/bridge/hgl-ai-deploy abandon first"
+    fi
+fi
 protected_file "$units/bridge/private/slot" 600
 slot=$(cat "$units/bridge/private/slot")
-case "$slot" in a|b) ;; *) fail 'a roll of the bridge is under way' ;; esac
+case "$slot" in
+    a) other=b ;;
+    b) other=a ;;
+    *) fail 'a roll of the bridge is under way' ;;
+esac
 # From the first load on it is the helper's, and has the definition of the selected slot.
 kept "bridge/$slot.plist" "$boot" 644 || [ "$slot" = a ] || fail "$boot is gone"
-kept guard "$guard" 644 || :
-for job in bridge deploy bridge-a bridge-b deploy-agent; do see "$job"; done
+for job in bridge deploy "bridge-$slot" deploy-agent; do see "$job"; done
+alone
 
 # Nothing rolls meanwhile.
 retire deploy
 retire bridge
+alone
 keep "bridge/$slot.plist" "$boot" 644
 begin "bridge-$slot" "$boot"
 proved bridge
