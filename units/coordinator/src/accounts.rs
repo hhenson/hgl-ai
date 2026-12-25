@@ -352,7 +352,7 @@ pub async fn show(hub: &dyn Hub, filter: &Asked) -> Result<Done> {
         serde_json::from_value(doc.value).with_context(|| format!("invalid document {DOC}"))?;
     let rules = match hub.doc_get(dispatch::RULES).await {
         Ok(doc) => doc.map(|d| d.value),
-        Err(HubError::Forbidden { .. }) => None,
+        Err(HubError::Denied { .. }) => None,
         Err(e) => return Err(e.into()),
     };
     let families = Families::from_rules(rules.as_ref());
