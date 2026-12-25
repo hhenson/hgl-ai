@@ -246,6 +246,13 @@ impl Handling<'_> {
                 return again::set(&RUN, hub, &task, trigger, None).await;
             }
         }
+        // The request of a turn that ended busy waits here too (failed.rs).
+        for pause in j.row.pauses(hub.clock().now()) {
+            crate::wake::not_run(hub, &task, pause.at, pause.why).await?;
+            if next.is_none_or(|n| pause.due < n.at()) {
+                next = Some(Later::NotRun(pause.due));
+            }
+        }
         again::set(&RUN, hub, &task, trigger, next).await
     }
 

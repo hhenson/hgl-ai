@@ -850,6 +850,7 @@ Nothing starts a bound worker again after these events, so each gives one
 | `evt.bridge.turn` ended, with `idle`, of `review` or `review-<stage>` | `worker-stalled` | the turn took in the review request that stands now, and no receipt answers it |
 | `evt.bridge.turn` failed, outcome not `quota` (#4135) | `turn-failed` | the turn is not run again (see "A turn that failed") |
 | `evt.bridge.turn` ended, outcome `prep-failed` (#4419) | `turn-failed` | the turn is not run again (see "A turn that failed") |
+| `evt.bridge.turn` ended, outcome `busy` (#5040) | `turn-failed` | no try is left, or there is nothing to repeat (see "A turn that failed") |
 | `evt.roles.blocked` of a worker | `worker-blocked` | always, but for a refused commit of the implementor (see "A commit that was refused") |
 
 A Ready is in hand while it waits for review, signoff or landing. One that was
@@ -949,6 +950,15 @@ the command: `hgl-ai coordinator override step REPO#N assign --reason TEXT` for
 an implementor, the step `review` for a review that is still owed. A note to the
 worker starts it too.
 
+A turn that ended `busy` did not get the task's tree, since another user has it
+(#5040). Its request goes out again as above, but after a wait. The waits and
+the number of tries are those of "Work that was not run", and `why` shows the
+wait. The next `busy` turn after the last try gives the `turn-failed`
+escalation, with the turn's `error` and the same command as the way out. Only a
+clean turn that took in a note sets this count back, and it does not count to
+`failed_turn_tries`. A round end that runs alone has no request: it is told at
+once if no turn of the implementor is to come, and else nothing is said.
+
 A turn that a person or the controller ended (`controller-ended`) is settled, as
 one that a bind displaced is (#4254). It is told at once and not run again.
 `why` says that a person or the controller ended the turn, and what is next:
@@ -999,7 +1009,7 @@ the controller is told then and nothing is sent. A request that is already out
 is still settled.
 
 `doc.coordinator.asks` (landings) and `doc.coordinator.reruns` (workers) hold
-the time of each next try. A watcher publishes a `land-again` or `run-again`
+the time of each next try, also that of a turn that ended `busy`. A watcher publishes a `land-again` or `run-again`
 decision at that time, which the coordinator consumes to ask. A
 `park` decision says that nothing runs and when it is asked for again, and
 `why` shows it. The health check `not-run` shows the figures in force and the tasks for

@@ -113,7 +113,7 @@ fn wakes(p: &Player) -> Vec<Message> {
     said
 }
 /// Let this many seconds pass, and take the wake if one is due.
-async fn after(p: &Player, ctx: &Ctx, seconds: i64, due: bool) {
+pub(super) async fn after(p: &Player, ctx: &Ctx, seconds: i64, due: bool) {
     p.clock.advance(chrono::Duration::seconds(seconds));
     if due {
         let n = wakes(p).len();

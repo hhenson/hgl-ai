@@ -23,6 +23,8 @@ pub(in crate::dispatch) struct Unread {
     order: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     short: Option<Short>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pause: Option<failed::Pause>,
 }
 
 /// The implementor's turn that ran out or failed, with what it was asked.
@@ -36,6 +38,8 @@ pub(in crate::dispatch) struct Spent {
     pub(super) tried: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::dispatch) short: Option<Short>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pause: Option<failed::Pause>,
 }
 
 fn listed(trigger: u64, spent: BTreeSet<Offered>) -> Option<Short> {
@@ -48,7 +52,13 @@ impl Routing {
         review.or(self.review_short.as_ref())
     }
 
+    /// Whether this request is due again. One that a pause holds is not yet.
     pub(super) fn unread(&self, order: Option<&Order>) -> bool {
+        self.left(order) && self.quota.as_ref().is_none_or(|q| q.pause.is_none())
+    }
+
+    /// Whether a turn left this request without an answer.
+    pub(super) fn left(&self, order: Option<&Order>) -> bool {
         let unread = self.quota.as_ref().zip(order);
         unread.is_some_and(|(q, o)| q.order == o.id)
     }
@@ -148,7 +158,11 @@ impl Handling<'_> {
         let Some(order) = order.map(|o| o.id.clone()) else {
             return Ok(false);
         };
-        row.routing.quota = Some(Unread { order, short: None });
+        row.routing.quota = Some(Unread {
+            order,
+            short: None,
+            pause: None,
+        });
         Ok(true)
     }
 
@@ -198,6 +212,7 @@ impl Handling<'_> {
             head: None,
             supersedes: bound_by(&doc).map(str::to_owned),
             again,
+            busy: false,
             refused: false,
         };
         match last {
@@ -226,6 +241,7 @@ impl Handling<'_> {
             notes,
             tried: 0,
             short: None,
+            pause: None,
         }));
         Ok(true)
     }
@@ -276,6 +292,10 @@ impl Handling<'_> {
             // A later note starts the next turn.
             j.row.spent = None;
             *rev = j.save(hub, Some(*rev)).await?;
+            return Ok(());
+        }
+        if spent.pause.is_some() {
+            // Listed for its time by `run_again`.
             return Ok(());
         }
         let mut s = j.snapshot(hub).await?;
@@ -414,6 +434,9 @@ impl Handling<'_> {
         let reason = match request.again {
             _ if request.refused => {
                 "the commit of its turn was refused: back to the worker it has".into()
+            }
+            Some(n) if request.busy => {
+                format!("its turn ended busy: the same request to the worker it has, try {n}")
             }
             Some(n) => {
                 format!("its turn failed: the same request to the worker it has, try {n}")

@@ -382,3 +382,151 @@ async fn an_unprepared_turn_with_its_ready_in_hand_asks_for_no_assign() {
     assert!(!reason(&said).contains("waits for"), "{}", reason(&said));
     assert!(answering.findings().is_empty());
 }
+
+/// Another turn had the task's tree, so nothing of this one ran.
+fn in_use(m: &mut Message) {
+    not_prepared(m);
+    m.body["outcome"] = json!("busy");
+    m.body["error"] = json!("in-use");
+}
+
+/// The implementor's turn on its newest note ended `busy`.
+fn busy(p: &Player, id: &str) -> Message {
+    let last = notes(p).pop();
+    turn(p, "ended", id, |m| {
+        if let Some(note) = last {
+            m.body["notes"] = json!([{"id":note.env.id,"kind":"assign"}]);
+        }
+        in_use(m);
+    })
+}
+
+/// What `why` shows of the last wait.
+fn waits(p: &Player) -> String {
+    let mut parks = decisions(p, "park");
+    parks.retain(|m| m.body["rule"] == "not-run");
+    reason(parks.last().unwrap()).to_owned()
+}
+
+/// #5040: nothing else runs it again or tells anyone.
+#[tokio::test]
+async fn a_busy_turn_is_tried_again_after_a_wait_and_the_last_one_is_told() {
+    let (mut p, unit, ctx) = coding().await;
+    for (n, wait) in [60, 120, 240].into_iter().enumerate() {
+        let end = busy(&p, &format!("busy-{n}"));
+        play(&ctx, &end).await;
+        p.clock.advance(chrono::Duration::seconds(wait - 1));
+        play(&ctx, &end).await;
+        assert_eq!((notes(&p).len(), told(&p).len()), (n, 0));
+        let why = waits(&p);
+        let of = format!("try {} of 3", n + 1);
+        for part in ["ended busy (in-use)", of.as_str()] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        rerun::after(&p, &ctx, 1, true).await;
+        assert_eq!((notes(&p).len(), told(&p).len()), (n + 1, 0));
+        let step = decisions(&p, "assign").pop().unwrap();
+        assert_eq!(step.body["rule"], "failed-turn-again");
+        assert_eq!(step.body["trigger"], end.place.seq);
+        assert!(reason(&step).contains("ended busy"), "{}", reason(&step));
+    }
+    let last = busy(&p, "busy-last");
+    for _ in 0..2 {
+        play(&ctx, &last).await;
+        p.clock.advance(chrono::Duration::days(1));
+        assert_eq!((notes(&p).len(), told(&p).len()), (3, 1));
+    }
+    let said = told(&p).remove(0);
+    assert_eq!(said.body["rule"], "turn-failed");
+    assert_eq!(said.body["to"], "controller");
+    for part in [
+        "ended busy, 4 times",
+        "in-use",
+        "hgl-ai coordinator override step demo#12 assign --reason TEXT",
+    ] {
+        assert!(reason(&said).contains(part), "{part}: {}", reason(&said));
+    }
+    assert!(all(&p, "req.bridge.bind").is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_reviewers_busy_turn_repeats_its_request_after_each_wait() {
+    let (mut p, unit, ctx, first) = under_review().await;
+    let answering = p.answer_requests(&unit).await;
+    let mut ask = first.clone();
+    for (n, wait) in [60, 120, 240].into_iter().enumerate() {
+        let end = reviewer_turn(&p, "ended", &format!("busy-{n}"), &ask, in_use);
+        play(&ctx, &end).await;
+        p.clock.advance(chrono::Duration::seconds(wait - 1));
+        play(&ctx, &end).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (n + 1, 0));
+        rerun::after(&p, &ctx, 1, true).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (n + 2, 0));
+        ask = asks(&p).pop().unwrap();
+        assert_eq!(ask.env.recipient(), first.env.recipient());
+    }
+    let last = reviewer_turn(&p, "ended", "busy-last", &ask, in_use);
+    for _ in 0..2 {
+        play(&ctx, &last).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (4, 1));
+    }
+    let step = format!("override step demo#12 review --pr 40 --head {HEAD}");
+    let said = told(&p).remove(0);
+    assert!(reason(&said).contains(&step), "{}", reason(&said));
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// It took in no note, so there is no request to repeat.
+#[tokio::test]
+async fn a_busy_round_end_alone_is_told_only_if_no_turn_is_to_come() {
+    for waiting in [true, false] {
+        let (p, _, ctx) = coding().await;
+        if waiting {
+            play(&ctx, &busy(&p, "busy-1")).await;
+        }
+        let alone = turn(&p, "ended", "alone", |m| {
+            in_use(m);
+            m.body["notes"] = json!([]);
+        });
+        for _ in 0..2 {
+            play(&ctx, &alone).await;
+            let out = (notes(&p).len(), told(&p).len());
+            assert_eq!(out, (0, usize::from(!waiting)), "{waiting}");
+        }
+        if waiting {
+            rerun::after(&p, &ctx, 60, true).await;
+            assert_eq!((notes(&p).len(), told(&p).len()), (1, 0));
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_assign_during_the_wait_takes_the_place_of_the_next_try() {
+    use crate::step::{assign, request, set_aside, take};
+    let (p, _, ctx) = coding().await;
+    let end = busy(&p, "busy-1");
+    play(&ctx, &end).await;
+    let mut ask = request("ov-1", 12, assign());
+    ask.body["item"]["repo"] = json!("demo");
+    set_aside(take(&ctx, &ask).await);
+    assert_eq!(notes(&p).len(), 1);
+    p.clock.advance(chrono::Duration::seconds(60));
+    play(&ctx, &end).await;
+    assert_eq!((notes(&p).len(), told(&p).len()), (1, 0));
+}
+
+/// The tries are those of work that was not run, not those of a failed turn.
+#[tokio::test]
+async fn the_tries_of_a_busy_turn_are_those_of_work_that_was_not_run() {
+    let file = HostFile::new("busy-turns");
+    for (tries, escalated) in [(0, 1), (1, 0)] {
+        file.set(&format!("failed_turn_tries = 0\nnot_run_tries = {tries}"));
+        let (p, _, ctx) = coding().await;
+        let d = file.start(service());
+        let end = busy(&p, "busy-1");
+        assert_eq!(d.handle(&ctx, &end).await, Handled::Done);
+        assert_eq!((notes(&p).len(), told(&p).len()), (0, escalated));
+    }
+}
