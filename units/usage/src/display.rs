@@ -744,13 +744,27 @@ fn count_unknown_turns(turns: &[PrCostTurnView]) -> usize {
         .count()
 }
 
+fn escape_label(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c == '\\' {
+            out.push_str("\\\\");
+        } else if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn format_pr_status(landed: Option<&PrCostLandedView>) -> String {
     match landed {
         Some(l) => match &l.at {
             Some(at) => format!("landed ({}, {})", sanitize(at), sanitize(&l.merge_commit)),
             None => format!("landed ({})", sanitize(&l.merge_commit)),
         },
-        None => "open".to_owned(),
+        None => "not landed".to_owned(),
     }
 }
 
@@ -810,16 +824,14 @@ pub fn pr_cost_summary(view: &PrCostView) -> String {
 
     let mut by_group: BTreeMap<_, Result<PrCostTotals, &'static str>> = BTreeMap::new();
     for turn in &view.turns {
-        let (role_missing, role) = match turn.role.as_deref() {
-            Some(r) => (false, sanitize(r)),
-            None => (true, "-".to_owned()),
-        };
-        let (model_missing, model) = match turn.model.as_deref() {
-            Some(m) => (false, sanitize(m)),
-            None => (true, "-".to_owned()),
-        };
+        let key = (
+            turn.role.is_none(),
+            turn.role.as_deref().unwrap_or(""),
+            turn.model.is_none(),
+            turn.model.as_deref().unwrap_or(""),
+        );
         let entry = by_group
-            .entry((role_missing, role, model_missing, model))
+            .entry(key)
             .or_insert_with(|| Ok(PrCostTotals::default()));
         if let Ok(acc) = entry
             && let Err(why) = acc.add_turn(turn)
@@ -834,7 +846,17 @@ pub fn pr_cost_summary(view: &PrCostView) -> String {
         head.push("UNKNOWN");
     }
     let mut rows: Vec<Vec<String>> = vec![head.into_iter().map(str::to_owned).collect()];
-    for ((_, role, _, model), group) in by_group {
+    for ((role_missing, role_raw, model_missing, model_raw), group) in by_group {
+        let role = if role_missing {
+            "-".to_owned()
+        } else {
+            escape_label(role_raw)
+        };
+        let model = if model_missing {
+            "-".to_owned()
+        } else {
+            escape_label(model_raw)
+        };
         let (turns, input, output, unknown) = match group {
             Ok(g) => {
                 let (i, o) = g.format_tokens();
@@ -900,7 +922,7 @@ pub fn pr_costs_table(costs: &[PrCostView]) -> String {
                 };
                 ("landed".to_owned(), at)
             }
-            None => ("open".to_owned(), "-".to_owned()),
+            None => ("not landed".to_owned(), "-".to_owned()),
         };
         let (input_cell, output_cell, unknown_cell) = match tot {
             Ok(t) => {
@@ -1310,7 +1332,7 @@ total             -        -       -         -                231100  30400   5.
             "\
 PR:            hgl-ai#2410
 Task:          hgl-ai#2385
-Status:        open
+Status:        not landed
 Review rounds: 1
 Escaped:       0
 Turns:         3
@@ -1433,7 +1455,7 @@ demo#12  demo#4  landed  1      50000  3000    2        1        20261224T120000
             "folded": { "place": 88_800, "id": "evt-1" }
         }))
         .unwrap();
-        let open: PrCostView = serde_json::from_value(serde_json::json!({
+        let unlanded: PrCostView = serde_json::from_value(serde_json::json!({
             "repo": "demo",
             "pr": 15,
             "turns": [],
@@ -1441,12 +1463,68 @@ demo#12  demo#4  landed  1      50000  3000    2        1        20261224T120000
         }))
         .unwrap();
         assert_eq!(
-            pr_costs_table(&[landed, landed_no_at, open]),
+            pr_costs_table(&[landed, landed_no_at, unlanded]),
             "\
-PR           TASK    STATUS  TURNS  INPUT  OUTPUT  UNKNOWN  REVIEWS  ESCAPED  LANDED
-demo#12      demo#4  landed  1      50000  3000    -        2        1        20261224T120000Z
-hgl-ai#2410  -       landed  1      -      -       1        0        0        abcdef012345
-demo#15      -       open    0      0      0       -        0        0        -
+PR           TASK    STATUS      TURNS  INPUT  OUTPUT  UNKNOWN  REVIEWS  ESCAPED  LANDED
+demo#12      demo#4  landed      1      50000  3000    -        2        1        20261224T120000Z
+hgl-ai#2410  -       landed      1      -      -       1        0        0        abcdef012345
+demo#15      -       not landed  0      0      0       -        0        0        -
+"
+        );
+    }
+
+    #[test]
+    fn pr_cost_summary_keeps_distinct_models_with_control_chars_separate() {
+        let view: PrCostView = serde_json::from_value(serde_json::json!({
+            "repo": "demo",
+            "pr": 20,
+            "turns": [
+                {
+                    "id": "20261218T163400Z-impl-1-1",
+                    "seat": "impl-1",
+                    "role": "implementor",
+                    "model": "a\tb",
+                    "outcome": "clean",
+                    "input_tokens": 1_000,
+                    "output_tokens": 100
+                },
+                {
+                    "id": "20261218T163500Z-impl-1-2",
+                    "seat": "impl-1",
+                    "role": "implementor",
+                    "model": "a?b",
+                    "outcome": "clean",
+                    "input_tokens": 2_000,
+                    "output_tokens": 200
+                },
+                {
+                    "id": "20261218T163600Z-impl-1-3",
+                    "seat": "impl-1",
+                    "role": "implementor",
+                    "model": "a\\tb",
+                    "outcome": "clean",
+                    "input_tokens": 3_000,
+                    "output_tokens": 300
+                }
+            ],
+            "folded": { "place": 95_000, "id": "evt-ctrl" }
+        }))
+        .unwrap();
+        assert_eq!(
+            pr_cost_summary(&view),
+            "\
+PR:            demo#20
+Status:        not landed
+Review rounds: 0
+Escaped:       0
+Turns:         3
+Tokens:        6000 in, 600 out
+
+ROLE         MODEL  TURNS  INPUT  OUTPUT
+implementor  a\\tb   1      1000   100
+implementor  a?b    1      2000   200
+implementor  a\\\\tb  1      3000   300
+total        -      3      6000   600
 "
         );
     }

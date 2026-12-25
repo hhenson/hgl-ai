@@ -773,7 +773,7 @@ async fn usage_pr_reads_valid_missing_unreadable_and_rejects_bad_args() {
     assert!(schema::accepts("doc.usage.cost.v1", &shown.value));
     assert!(shown.text.contains("PR:            hgl-ai#2410"));
     assert!(shown.text.contains("Task:          hgl-ai#2385"));
-    assert!(shown.text.contains("Status:        open"));
+    assert!(shown.text.contains("Status:        not landed"));
     assert!(shown.text.contains("Review rounds: 1"));
     assert!(shown.text.contains("Escaped:       0"));
     assert!(shown.text.contains("Turns:         2"));
@@ -1007,6 +1007,7 @@ async fn usage_costs_lists_filters_limits_and_skips_unreadable() {
     assert!(all.text.contains("PR "));
     assert!(all.text.contains("UNKNOWN"));
     assert!(all.text.contains("demo#10"));
+    assert!(all.text.contains("not landed"));
     assert!(all.text.contains("my.repo#7"));
     assert!(all.text.contains("20261224T110000Z"));
 
