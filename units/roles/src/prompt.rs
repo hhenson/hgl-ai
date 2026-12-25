@@ -421,11 +421,13 @@ fn text_rules(j: &Job, s: &mut String) {
     }
 }
 
-/// A control seat's turn for the owner's answer or message (hgl-ai#3867).
+/// A control seat's turn for the owner's answer or message (hgl-ai#3867), or word that the
+/// operator closed its question with no answer (hgl-ai#4731).
 pub fn said(j: &Job, limits: &Limits, relay: bool) -> String {
     let b = &j.binding;
+    let closed = crate::said::closed(j);
     let mut s = format!(
-        "You are seat `{}` ({}) on host `{}`, running {} with {} model `{}`.\nThe note below has the owner's words to you.",
+        "You are seat `{}` ({}) on host `{}`, running {} with {} model `{}`.\n",
         j.serves(),
         j.role,
         b.host,
@@ -433,13 +435,25 @@ pub fn said(j: &Job, limits: &Limits, relay: bool) -> String {
         b.family,
         b.model
     );
+    if closed {
+        s.push_str("The note below says that the operator closed your question with no answer.");
+    } else {
+        s.push_str("The note below has the owner's words to you.");
+    }
     if j.inbox() {
-        s.push_str(" It names no task, and this is a new session: of the thread you have what the note says and nothing earlier. If you need more, ask the owner back in your reply.");
+        s.push_str(" It names no task, and this is a new session: of the thread you have what the note says and nothing earlier.");
+        if !closed {
+            s.push_str(" If you need more, ask the owner back in your reply.");
+        }
     } else {
         let _ = write!(s, " It is about task {}#{}.", j.repo(), j.issue());
     }
     s.push_str(" This turn has no checkout: the current directory is empty and read-only. Do not build, test, push or write to the forge.\n");
     let _ = match crate::said::thread(j) {
+        Some(id) if closed => writeln!(
+            s,
+            "Your question {id} was closed without an answer. Its `text` gives the operator's reason and states no word, choice, approval or decision of the owner: take no decision of the owner from it. You owe no outcome and no reply in {id}. If you still need the owner's word, ask a new question.\n- `hgl-ai note send` is refused in this turn.\n- End with one or two sentences on what you did. They are the summary of this turn and do not go to the thread."
+        ),
         Some(id) if crate::said::answers(j) => writeln!(
             s,
             "It answers your question {id}. Act on it as far as this turn can. Then say what changed, or that nothing did, with `hgl-ai ask reply {id} --outcome --body-file -`, the body on stdin. Without that outcome the turn counts as failed."
@@ -453,7 +467,9 @@ pub fn said(j: &Job, limits: &Limits, relay: bool) -> String {
             "It is in no thread, so there is none to reply in. If you need the owner's word, ask a question."
         ),
     };
-    s.push_str(include_str!("../skills/said.md"));
+    if !closed {
+        s.push_str(include_str!("../skills/said.md"));
+    }
     s.push_str(ASK);
     if relay {
         s.push_str(&crate::relay::commands(&j.role, limits));
