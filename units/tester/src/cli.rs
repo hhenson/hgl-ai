@@ -29,8 +29,8 @@ pub struct Test;
 const HELP: &str = "\
 hgl-ai test COMMAND [--json]
 status RUN                                  a run, and the command that gets past its state
-list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--limit N]
-                                            the runs
+list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--host HOST]
+     [--purpose PURPOSE] [--limit N]        the runs
 speed [UNIT] [--platform PLATFORM]          the times of the runs that passed
 flakes [UNIT] [--repo REPO] [--unit UNIT] [--platform PLATFORM] [--step STEP] [--limit N]
                                             how often each test gives another result
@@ -403,6 +403,11 @@ fn parse_status(value: &str) -> Result<crate::build::BuildStatus> {
     }
 }
 
+/// The purposes that the run document allows.
+const PURPOSES: [&str; 7] = [
+    "iterate", "ready", "gate", "custom", "release", "artifact", "nightly",
+];
+
 fn next_value<'a>(
     flag: &str,
     inline: Option<&'a str>,
@@ -423,6 +428,8 @@ struct ListFilter<'a> {
     repo: Option<&'a str>,
     status: Option<crate::build::BuildStatus>,
     platform: Option<PlatformFilter>,
+    host: Option<&'a str>,
+    purpose: Option<&'a str>,
     limit: Option<usize>,
 }
 
@@ -464,6 +471,29 @@ fn parse_list_args(args: &[String]) -> Result<ListFilter<'_>> {
                 }
                 let value = next_value(flag, inline, &mut iter)?;
                 filter.platform = Some(PlatformFilter::parse(value)?);
+            }
+            "--host" => {
+                if filter.host.is_some() {
+                    return Err(usage("duplicate --host"));
+                }
+                let value = next_value(flag, inline, &mut iter)?;
+                if !hgl_ai_kit::hub::is_host(value) {
+                    return Err(usage(format!("invalid --host {value:?}")));
+                }
+                filter.host = Some(value);
+            }
+            "--purpose" => {
+                if filter.purpose.is_some() {
+                    return Err(usage("duplicate --purpose"));
+                }
+                let value = next_value(flag, inline, &mut iter)?;
+                if !PURPOSES.contains(&value) {
+                    return Err(usage(format!(
+                        "invalid --purpose {value:?}: expected one of {}",
+                        PURPOSES.join(", ")
+                    )));
+                }
+                filter.purpose = Some(value);
             }
             "--limit" => {
                 if filter.limit.is_some() {
@@ -720,11 +750,14 @@ pub(crate) async fn client(
                     && filter.repo.is_none_or(|v| r["repo"].as_str() == Some(v))
                     && filter.status.is_none_or(|s| r["status"] == s.as_str())
                     && filter.platform.is_none_or(|p| p.matches(r))
+                    && filter.host.is_none_or(|v| r["host"] == v)
+                    && filter.purpose.is_none_or(|v| r["purpose"] == v)
             });
             if let Some(drop) = filter.limit.and_then(|n| rows.len().checked_sub(n)) {
                 rows.drain(..drop);
             }
-            display(rows.into())
+            let text = crate::render::runs(&rows);
+            Ok(Done::new(rows.into(), text))
         }
         "speed" => {
             let filter = parse_speed_args(args)?;
@@ -904,7 +937,8 @@ fn help_reads_no_host_file_and_no_relay() {
         let done = Test.run(&ctx).unwrap();
         for command in [
             "status RUN",
-            "list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--limit N]",
+            "list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--host HOST]",
+            "[--purpose PURPOSE] [--limit N]",
             "speed [UNIT] [--platform PLATFORM]",
             "flakes [UNIT] [--repo REPO] [--unit UNIT] [--platform PLATFORM] [--step STEP]",
             "resources [HOST]",
@@ -992,8 +1026,8 @@ mod in_a_turn {
         ] {
             let given: Vec<_> = args[1..].iter().map(|a| (*a).to_owned()).collect();
             let on_the_hub = client(&operator, args[0], &given, None).await.unwrap();
-            // An empty list is `[]` and an empty speed map is `{}`.
-            assert!(on_the_hub.text.len() > 2, "{args:?}");
+            let empty = [json!([]), json!({})].contains(&on_the_hub.value);
+            assert!(!empty, "{args:?}");
             let before = relay.exchanges().len();
             assert_eq!(run(&relay, args).await.unwrap(), on_the_hub, "{args:?}");
             assert!(relay.exchanges().len() > before, "{args:?}");
@@ -1007,6 +1041,7 @@ mod in_a_turn {
             &["test", "list", "--repo", "hgl-ai", "--limit", "1", "--json"][..],
             &["test", "speed", "builder", "--platform", "linux", "--json"],
         ] {
+            let listed = args[1] == "list";
             let env = relay.env();
             let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
             let (code, out, err) = tokio::task::spawn_blocking(move || {
@@ -1032,6 +1067,9 @@ mod in_a_turn {
             assert!(err.is_empty(), "{err}");
             let parsed: Value = serde_json::from_str(out.trim()).unwrap();
             assert!(parsed.is_array() || parsed.is_object(), "{parsed}");
+            if listed {
+                assert_eq!(parsed[0]["id"], RUN);
+            }
         }
     }
 
@@ -1383,6 +1421,94 @@ mod list_and_speed {
         assert_eq!(got, ["20261218-100005-000005"]);
     }
 
+    /// Three runs. The last one is a rehearsal, which has no unit and no purpose.
+    fn listed() -> [Value; 3] {
+        let row = |id, host, status| {
+            run_row(
+                Fixture {
+                    id,
+                    repo: "hgl-ai",
+                    unit: "builder",
+                    host,
+                    platform: "linux",
+                    arch: "x86_64",
+                    status,
+                    wall_ms: 1000,
+                },
+                json!([]),
+            )
+        };
+        let mut rows = [
+            row("20261218-100001-000001", "test-a", "pass"),
+            row("20261218-100002-000002", "test-b", "fail"),
+            row("20261218-100003-000003", "test-b", "not-run"),
+        ];
+        rows[0]["purpose"] = "gate".into();
+        rows[1]["purpose"] = "nightly".into();
+        rows[2].as_object_mut().unwrap().remove("unit");
+        rows
+    }
+
+    #[tokio::test]
+    async fn list_is_a_table_narrowed_by_host_and_purpose() {
+        let (hub, _) = MemoryHub::scripted();
+        let tester = hub.connect("tester");
+        let rows = listed();
+        for row in &rows {
+            let name = format!("doc.tester.run.{}", row["id"].as_str().unwrap());
+            tester.doc_create(&name, row.clone()).await.unwrap();
+        }
+        let lines = [
+            "20261218-100001-000001 pass hgl-ai builder linux test-a gate 20261218T172233Z",
+            "20261218-100002-000002 fail hgl-ai builder linux test-b nightly 20261218T172233Z",
+            "20261218-100003-000003 not-run hgl-ai - linux test-b - 20261218T172233Z",
+        ];
+        let cases: [(&[&str], &[usize]); 7] = [
+            (&[], &[0, 1, 2]),
+            (&["--host", "test-b"], &[1, 2]),
+            (&["--host=test-a"], &[0]),
+            (&["--purpose", "gate"], &[0]),
+            (&["--purpose=nightly", "--host=test-b", "builder"], &[1]),
+            // The limit counts the runs that match.
+            (&["--host", "test-a", "--limit", "1"], &[0]),
+            (&["--host", "test-b", "--limit", "1"], &[2]),
+        ];
+        for (args, want) in cases {
+            let done = client(&tester, "list", &words(args), None).await.unwrap();
+            let values: Vec<_> = want.iter().map(|i| rows[*i].clone()).collect();
+            assert_eq!(done.value, Value::from(values), "{args:?}");
+            let mut shown = done.text.lines().map(|line| {
+                let cells: Vec<_> = line.split_whitespace().collect();
+                cells.join(" ")
+            });
+            let head = "ID STATUS REPO UNIT PLATFORM HOST PURPOSE STARTED AT";
+            assert_eq!(shown.next().as_deref(), Some(head), "{args:?}");
+            let want: Vec<_> = want.iter().map(|i| lines[*i]).collect();
+            assert_eq!(shown.collect::<Vec<_>>(), want, "{args:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_listed_run_is_said_and_stays_an_empty_array() {
+        let (hub, _) = MemoryHub::scripted();
+        let tester = hub.connect("tester");
+        let none = (json!([]), "no matching test runs".to_owned());
+        let done = client(&tester, "list", &[], None).await.unwrap();
+        assert_eq!((done.value, done.text), none);
+        for row in listed() {
+            let name = format!("doc.tester.run.{}", row["id"].as_str().unwrap());
+            tester.doc_create(&name, row).await.unwrap();
+        }
+        for args in [
+            &["--host", "test-c"][..],
+            &["--purpose", "ready"],
+            &["--host=test-a", "--purpose=nightly"],
+        ] {
+            let done = client(&tester, "list", &words(args), None).await.unwrap();
+            assert_eq!((done.value, done.text), none, "{args:?}");
+        }
+    }
+
     #[test]
     fn invalid_list_and_speed_flags_return_usage() {
         let cases: &[&[&str]] = &[
@@ -1404,6 +1530,18 @@ mod list_and_speed {
             &["test", "list", "--platform", "bsd"],
             &["test", "list", "--platform", "linux-ppc"],
             &["test", "list", "--platform", "linux", "--platform", "macos"],
+            &["test", "list", "--host"],
+            &["test", "list", "--host="],
+            &["test", "list", "--host", ""],
+            &["test", "list", "--host", "--purpose", "gate"],
+            &["test", "list", "--host", "Bad"],
+            &["test", "list", "--host", "a", "--host", "b"],
+            &["test", "list", "--purpose"],
+            &["test", "list", "--purpose="],
+            &["test", "list", "--purpose", ""],
+            &["test", "list", "--purpose", "--host", "a"],
+            &["test", "list", "--purpose", "bogus"],
+            &["test", "list", "--purpose", "gate", "--purpose", "ready"],
             &["test", "list", "--limit"],
             &["test", "list", "--limit", "0"],
             &["test", "list", "--limit", "-1"],
