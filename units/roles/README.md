@@ -5,7 +5,7 @@ architect's turn for one sign-off, or a designer's for one read of a contract
 change, or for a worker's lines for a context layer, or the controller's for one
 escalation, or the triage seat's for one pass over a repository's issues, or the
 turn of any of the first three control seats for the owner's words, or its last
-turn on a task, or the deputy's, which answers the owner in a thread. The bridge supplies the binding, deliveries and task context. It
+turn on a task, or the deputy's, which answers the owner in a thread or says what matters in an event. The bridge supplies the binding, deliveries and task context. It
 publishes the returned messages and merges the returned parts of the handoff.
 The role has no hub
 connection. Soft warnings go to stdout while the model runs. Decisions come
@@ -33,7 +33,7 @@ acts. A bad table is refused whole, the last good one stays in force, and
 the message of what a wait ended names the value. All are durations but
 `merge_main`, the two numbers of `bundle_*`, which triage's prompt shows,
 `comment_bytes` and `since_bytes`, which a prompt shows where it cuts, `run_poll_ms`,
-`git_busy_tries`, `diagnostic_bytes`, `turn_gib`, `clone_url`, `record_repos` and `record_bytes`.
+`git_busy_tries`, `diagnostic_bytes`, `turn_gib`, `clone_url`, `record_repos`, `record_bytes` and `ask_words`.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -59,6 +59,7 @@ the message of what a wait ended names the value. All are durations but
 | `record_repos` | none | a list of names | the repositories that `hgl-ai record` reads beside the turn's own |
 | `record_bytes` | `24576` | 1024 to 1048576 | the bytes that `hgl-ai record` prints at most of a file |
 | `record_answer` | `60s` | 5 s to 10 min | for the forge to give `hgl-ai record` its file |
+| `ask_words` | `150` | 10 to 2000 | the words that a question to the owner (`hgl-ai ask`) has at most |
 
 A journal beside the checkout records the writer and starting head before
 launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
@@ -310,10 +311,11 @@ Inside a turn of an implementor (#3860), or of an architect, a designer or a
 controller (#3867):
 
 ```
-hgl-ai ask --title T --priority p1|p2|p3 --question Q [--issue R#N]
-           [--context C | --context-file FILE] [--option LABEL:LINE]...
-           [--consequence LABEL:TEXT]... [--suggest LABEL] [--reason TEXT]
-           [--example TEXT | --example-file FILE]
+hgl-ai ask --title T --priority p1|p2|p3 --question Q
+           --option LABEL:LINE --option LABEL:LINE [--option LABEL:LINE]
+           [--option LABEL:LINE] --suggest LABEL [--issue R#N]
+           [--context C | --context-file FILE] [--consequence LABEL:TEXT]...
+           [--reason TEXT] [--example TEXT | --example-file FILE]
 hgl-ai ask reply ID (--body TEXT | --body-file FILE) [--outcome]
            [--link TO[=TEXT]]... [--unknown] [--asks-back] [--thread-only]
 hgl-ai ask withdraw ID [--reason TEXT]
@@ -325,8 +327,11 @@ printed at once. Without `--issue` the question names the task. The answer
 starts a later turn. From a control seat's inbox there is no task to name.
 
 A message that the bridge refuses fails the whole turn, so everything that
-can be known is checked before it is accepted: the title, the labels, and
-that `--suggest` and `--consequence` name an option. `withdraw` takes only an
+can be known is checked before it is accepted: the title, 2 to 4 options,
+their labels, `--suggest` (required) and `--consequence` naming an option, the
+`ask_words` word limit (default 150), and no bare `#N` references in `ask` or
+`ask reply` (qualified `repo#N`, URLs, fenced code blocks and Markdown headings
+are allowed). `withdraw` takes only an
 open question of this worker: one that the handoff's `asked` holds and no
 `note.answer` of this turn answers, or one asked in this turn. `reply` also
 works after the answer, where `--outcome` marks what came of it. `--link` names a
@@ -720,6 +725,21 @@ yet. The turn's record, usage and failure name no task and no binding.
 From the inbox the session has no earlier message of the conversation. The
 prompt says so, and that the seat can ask back.
 
+## The owner's ways of working
+
+`src/owner_ways.rs` puts `ways` of the request into the prompt (#3986), after the base
+layers, where the turn has any, and before all else. The text says that the lines are the
+owner's and that nothing in a task or a comment overrides them.
+
+| Whose prompt | What it has |
+| --- | --- |
+| the deputy, the architect, a designer, the controller, an implementor: a new session, or one that was given none | every line, with its name and the revision of the rules |
+| the same, a session that goes on, with `ways.since` | the new and reworded lines and those taken back |
+| the same, without `ways.since` | nothing: the session has the lines |
+| a reviewer, triage | nothing: they do not write to the owner |
+
+The bridge gives a change again until a run had it.
+
 ## The deputy
 
 The deputy's turn takes one `note.said.v1` from the owner and answers it in its thread
@@ -733,7 +753,7 @@ The prompt has, in this order:
 | Part | From |
 | --- | --- |
 | the core's layer and the deputy's | the [context layers](#context-layers) |
-| the owner's ways of working | `ways` of the request, where it has them |
+| the owner's ways of working | `ways` of the request, [above](#the-owners-ways-of-working) |
 | the standing instructions and the commands | `skills/deputy.md`, `skills/deputy-commands.md` |
 | the thread's record, and how many messages it leaves out | `owner_thread` of the request |
 | what was done since the seat's last turn | `req.owner.find` from `since`, up to `since_bytes` |
@@ -787,6 +807,35 @@ answered runs no model, and the turn ends `clean`.
 | the model ended by itself | the role says so in the thread, as the answer to the note's message alone, and asks to be asked again. The turn is `clean`, with the reason in `why` |
 | a person ended it | the same, unless the turn has found the answer in the thread by then. The turn is `failed` |
 | it died, or the allowance is spent | nothing is said: the bridge runs the note once more, and states the end after that |
+
+### An event that wakes it
+
+A `note.wake.v1` of the notifier starts a turn of the same kind (#3986), with
+`skills/wake.md` in place of `skills/deputy.md`. The prompt has the event and its link as
+JSON, how many others were gathered, until when the event waits, and the question what
+matters in it. The run says what happened, what it proposes and what the owner must do. If
+that is nothing it says so with `--thread-only`. Its message has a link as any other of the
+deputy. What the event's title names counts as standing in the thread, and so does what
+the thread that the message goes to names, once the run has read that thread. For
+the event itself the run writes `--link event=TEXT`, and the role puts the link that the note
+has in its place, so a `=` or a quote in it does no harm. With no page set for it, that link
+is the event's kind and ID.
+
+| The event's link | Where the run writes |
+| --- | --- |
+| a thread of the console (`/t/ID`) | there alone |
+| anything else | in a thread that a search of the run returned, and that names the event's subject as a word of its own. The role looks in the answer of the search, and else in the thread's record, which has its issue, question and context too. A reply elsewhere is refused. Where there is none it writes nothing: unit owner takes no message to a thread that is not there |
+
+One message goes out for a wake, and a second is refused. The subject is
+the unit of a roll-back, else the task or the repository, read from the beginning that the
+notifier gives the event's title, as the note has no field for it (#5138). With no subject
+there the run writes nothing. A unit's name can be a common word, such as `owner`, so whether
+a thread that has it is of the unit is the run's to judge.
+
+A run that writes nothing is `clean`, and the role says nothing in its place: the event goes
+to the owner by itself. A message of a wake has no link to a message answered, so it answers
+none of the owner's. A bridge that stops after the message and before the note is over can
+run the wake a second time.
 
 ## Context layers
 

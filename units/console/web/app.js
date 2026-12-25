@@ -113,8 +113,12 @@ const LEAST = "< 1 min";
 /** Its text gives way to a new one with a short transition. */
 const figure = (tag, ...text) => h(tag, { class: "figure" }, ...text);
 
+const workerCost = (c) => (c ? h("small", null, [c.money, c.tokens].filter(Boolean).join(", ")) : null);
+
 const workers = (row) =>
-  row.workers.map((w) => h("div", null, w.who, h("small", null, [w.does, w.host && `on ${w.host}`].filter(Boolean).join(", "))));
+  row.workers.map((w) => h("div", null, w.who,
+    h("small", null, [w.does, w.host && `on ${w.host}`].filter(Boolean).join(", ")),
+    workerCost(w.cost)));
 
 /** Text with what stands in backticks set as code. */
 const prose = (says) => says.split("`").map((t, i, all) => (i % 2 && i < all.length - 1 ? h("code", null, t) : t));
@@ -176,7 +180,9 @@ const landedList = (day, most = Infinity) =>
   // It has columns: a row more in one project can move the others across.
   h("div", { class: "card landed", "data-still": "" }, day.projects.map((p) =>
     h("div", { "data-row": p.repo }, h("h3", null, p.repo, " ", h("small", null, String(p.rows.length))),
-      h("ul", null, p.rows.slice(0, most).map((r) => h("li", { title: `${r.name}, ${clock(r.since)}`, "data-row": r.name }, a(r.pr?.url ?? r.issue, prose(r.title)))),
+      h("ul", null, p.rows.slice(0, most).map((r) => h("li", { title: `${r.name}, ${clock(r.since)}`, "data-row": r.name },
+        a(r.pr?.url ?? r.issue, prose(r.title)),
+        r.cost ? [" ", h("small", { class: "quiet", title: r.cost.money && r.cost.tokens ? r.cost.tokens : null }, r.cost.says)] : null)),
         p.rows.length > most ? h("li", null, h("a", { href: "#landed" }, `${p.rows.length - most} more`)) : null))));
 
 const queued = (r) => [r.area || r.repo, r.priority && "priority", r.waits && r.step.toLowerCase()].filter(Boolean).join(", ");
@@ -887,6 +893,7 @@ function taskView(key) {
         fact("Step", way(row), h("b", null, row.step), asksFor(row), row.detail ? h("small", null, row.detail) : null),
         fact("Since", clock(row.since)),
         row.workers.length ? fact("Who", workers(row)) : null,
+        row.cost ? fact("Cost", row.cost.says, row.cost.money && row.cost.tokens ? h("small", null, row.cost.tokens) : null) : null,
         row.round ? fact("Rounds of review", String(row.round)) : null,
         row.pr ? fact("Pull request", a(row.pr.url, row.pr.name)) : null),
     ] : h("h2", null, key),

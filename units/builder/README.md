@@ -617,6 +617,10 @@ Registered plans for first units (each unit's author copies the four files uncha
   `contracts` and `integration`.
 - `seat-kimi` (hgl-ai#5346): `tests.toml` names the library's (`hgl_ai_seat_kimi`)
   and `seat`.
+- `watcher` (hgl-ai#5243, for #2399): `tests.toml` names the library's
+  (`hgl_ai_watcher`), `unit`, `contracts` and `integration`; `unit.toml` lists the
+  documents that a stall comes from, with `doc.scheduler.heartbeat` for
+  `scheduler_stale`.
 
 The rules come from v2 at `9fb8f993` (`crates/build-client/src/recipe.rs`, and the
 prepare steps in `crates/build/src/driver.rs`), where a recipe is read from main

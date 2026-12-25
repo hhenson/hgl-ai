@@ -618,8 +618,7 @@ async fn a_landed_change_is_picked_for_by_a_new_reading() {
         let known = binds(&p).len();
         let end = quota::end_of_another(&p);
         if since == "a place" {
-            let own = |name: &str, _: &Value| name == "doc.bridge.seat.worker.review.demo.73";
-            ctx = quota::taken_at(&p, &ctx, &bind, own).await;
+            ctx = quota::taken_at(&p, &ctx, &bind).await;
         } else if since == "a question" {
             ctx = quota::asked_at_pick(&p, &ctx, U);
         }
