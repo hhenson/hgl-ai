@@ -25,6 +25,9 @@ use std::{
 #[path = "support/examples.rs"]
 #[allow(dead_code)]
 mod examples;
+#[path = "support/program.rs"]
+mod program;
+use program::executable;
 
 const ID: &str = "20261222-120000-4c2a25";
 const KEY: &str = "host-a=demo=31";
@@ -345,17 +348,6 @@ fn support(name: &str) -> PathBuf {
 fn new_nonce() -> String {
     let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid").unwrap();
     uuid.trim().replace('-', "")
-}
-
-/// A child writes it: one that another test forks could hold a writer of this process, and
-/// a program that is open for writing does not start (ETXTBSY).
-fn executable(path: &Path, script: &str) {
-    let write = r#"printf %s "$1" > "$2" && chmod 755 "$2""#;
-    let made = Command::new("/bin/sh")
-        .args(["-c", write, "sh", script])
-        .arg(path)
-        .status();
-    assert!(made.unwrap().success());
 }
 
 fn runs(nonce: &str) -> bool {
