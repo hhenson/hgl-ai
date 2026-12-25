@@ -142,14 +142,19 @@ offline host readiness checks without connecting to the hub. It verifies that
 read-only (`paths`), emitting `health.v1` JSON under `--json` or concise check
 lines in plain text.
 
-Use `hgl-ai deploy status [--host HOST] [--unit UNIT] [--waiting]`,
+Use `hgl-ai deploy status [--host HOST] [--unit UNIT] [--waiting] [--stalled]`,
 `hgl-ai deploy rollback UNIT` and `hgl-ai restart HOST`. Without `--json`,
 `hgl-ai deploy status` prints a tabular summary of active and waiting flights,
 per-host unit versions (`installed`, `prior`, state and waiting reason), ways
 past stalls, and pending restarts; `--json` preserves the structured document
 output (filtered by any flags given). `--host HOST` narrows to one host,
-`--unit UNIT` narrows to one unit, and `--waiting` limits output to active,
-behind, stalled, or pending items. `restarts` in deploy status has the `hgl-ai hold clear` for each
+`--unit UNIT` narrows to one unit, `--waiting` limits output to active,
+behind, stalled, or pending items, and `--stalled` narrows further to items
+with an active stall, health fault (`missing-round`, unreadable host or set
+document), or unresolved failure, rollback, or signed-order stall requiring
+operator action (dropping settled and healthy in-progress rolls; combining
+`--waiting` and `--stalled` behaves the same as `--stalled`, since every
+stalled item is also waiting). `restarts` in deploy status has the `hgl-ai hold clear` for each
 restart that is not done, also of a host without a report. The `hgl-ai restart` that waits
 for a hold which is cleared goes on waiting where the bridge of the host has answered, as the restart then
 still comes. Else it ends with an error, and `restarts` of the host shows whether one came. Restart waits for the agent's decision, which
