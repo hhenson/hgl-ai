@@ -4,7 +4,7 @@
 //!
 //! A turn can write here and over the session files, so nothing in them may
 //! wedge import or forget (#2801). The caller holds the binding.
-use super::{TAG, conversation, id_ok, local, read, stage, write};
+use super::{DB, LOG, PB, TAG, conversation_as, form_of, id_ok, local, read, stage, write};
 use std::{
     fs, io,
     os::unix::fs::{MetadataExt as _, PermissionsExt as _},
@@ -13,6 +13,15 @@ use std::{
 
 const WORK: &str = ".hgl-import";
 const PENDING: &str = "pending";
+/// Every file that a conversation can have, and its backup. An import replaces them all:
+/// a database left there would hide a message file, and its log would change a new
+/// database. In a record of an earlier version only the first has a backup.
+const FILES: [(&str, &str); 4] = [
+    (PB, "data"),
+    (DB, "data-db"),
+    (LOG, "data-log"),
+    ("db-shm", "data-shm"),
+];
 
 pub(super) fn check(dir: &Path) -> io::Result<()> {
     let work = local(dir, Path::new(WORK))?;
@@ -86,12 +95,11 @@ fn restore(path: &Path, backup: &Path) -> io::Result<()> {
 /// this, so a turn did, and there is nothing to restore. A read that fails
 /// says neither, and the record stays.
 fn pending(work: &Path) -> io::Result<Option<String>> {
-    for (name, needed) in [
-        ("id", true),
-        (PENDING, true),
-        ("data", false),
-        ("tag", false),
-    ] {
+    let backups = FILES.map(|(_, backup)| (backup, false));
+    for (name, needed) in [("id", true), (PENDING, true), ("tag", false)]
+        .into_iter()
+        .chain(backups)
+    {
         let file = work.join(name);
         if !there(&file)? {
             if needed {
@@ -127,7 +135,9 @@ pub(super) fn recover(dir: &Path) -> io::Result<()> {
     if there(&work)? && work.symlink_metadata()?.is_dir() {
         open_up(&work)?;
         if let Some(id) = pending(&work)? {
-            restore(&conversation(dir, &id)?, &work.join("data"))?;
+            for (form, backup) in FILES {
+                restore(&conversation_as(dir, &id, form)?, &work.join(backup))?;
+            }
             restore(&dir.join(TAG), &work.join("tag"))?;
             remove(&work.join(PENDING))?;
         }
@@ -143,7 +153,7 @@ pub(super) fn install(
     record: &[u8],
     commit: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    let file = conversation(dir, id)?;
+    let file = conversation_as(dir, id, form_of(data))?;
     let tag = dir.join(TAG);
     let staged_data = stage(&file, data)?;
     let staged_tag = stage(&tag, encoded)?;
@@ -155,7 +165,9 @@ pub(super) fn install(
     let _ = tmp.keep();
 
     let result = (|| {
-        save(&file, &work.join("data"))?;
+        for (form, backup) in FILES {
+            save(&conversation_as(dir, id, form)?, &work.join(backup))?;
+        }
         staged_data.persist(&file)?;
         save(&tag, &work.join("tag"))?;
         staged_tag.persist(&tag)?;
