@@ -664,6 +664,8 @@ pub struct Waker {
     pub(crate) live: Arc<Live>,
     /// Told of each event taken: a note may be due sooner.
     pub(crate) stir: Arc<tokio::sync::Notify>,
+    /// Held while a deferred digest creates its held item before `send` dispatches the note.
+    pub(crate) hold_lock: tokio::sync::Mutex<()>,
 }
 
 impl Waker {
@@ -799,6 +801,7 @@ impl Waker {
 
     /// Fix what the note `id` says, send it, and record that.
     async fn send(&self, id: &str) -> hub::Result<()> {
+        drop(self.hold_lock.lock().await);
         let hub = self.hub.as_ref();
         let mut fixed = None;
         change(hub, |record| {

@@ -716,11 +716,11 @@ async fn materialize(
         .filter(|m| m.env.id == tick_id);
     let mut summary = assemble(hub, after_seq, through_seq, from).await?;
     if summary.is_empty() {
+        if let (Some(rules), Some(msg)) = (rules.as_ref(), tick_msg.as_ref()) {
+            waker.take(rules, msg, false, false).await?;
+        }
         if advance_empty(hub, after_seq, through_seq).await? {
             drop_unsent_item(hub, &item_name).await?;
-            if let (Some(rules), Some(msg)) = (rules.as_ref(), tick_msg.as_ref()) {
-                let _ = waker.take(rules, msg, false, false).await;
-            }
         }
         return Ok(false);
     }
@@ -733,7 +733,8 @@ async fn materialize(
     if waits {
         let rules = rules.as_ref().expect("waits needs rules");
         let msg = tick_msg.as_ref().expect("waits needs tick");
-        let hold = waker.take(rules, msg, true, true).await.ok().flatten();
+        let guard = waker.hold_lock.lock().await;
+        let hold = waker.take(rules, msg, true, true).await?;
         let created = create_item(
             hub,
             tick_id,
@@ -745,8 +746,12 @@ async fn materialize(
             hold.as_ref(),
         )
         .await?;
+        drop(guard);
         waker.stir.notify_one();
         return Ok(created);
+    }
+    if let (Some(rules), Some(msg)) = (rules.as_ref(), tick_msg.as_ref()) {
+        waker.take(rules, msg, true, false).await?;
     }
     let created = create_item(
         hub,
@@ -759,9 +764,7 @@ async fn materialize(
         None,
     )
     .await?;
-    if let (Some(rules), Some(msg)) = (rules.as_ref(), tick_msg.as_ref()) {
-        let _ = waker.take(rules, msg, created, false).await;
-    }
+    waker.stir.notify_one();
     Ok(created)
 }
 
@@ -835,16 +838,30 @@ pub(crate) async fn prepare_send(
         return Ok(DigestSend::Send);
     }
     let mut updated = meta.summary.clone();
+    let qs = &mut updated.questions;
+    prune_questions(hub, qs, meta.through).await?;
     if updated.extra_questions > 0 {
-        // IDs were truncated to stay under `SUMMARY_BYTES`: re-scan the window so answered
-        // omitted questions never stay counted when retained questions remain open.
-        updated.questions = assemble_questions(hub, meta.after, meta.through, from).await?;
-        updated.extra_questions = 0;
+        // IDs were truncated to stay under `SUMMARY_BYTES`: re-scan the window when complete
+        // so answered omitted questions are not counted; across an `EVT` gap preserve the
+        // durable stored questions and merge any still-present open asks.
+        let (fresh, gapped) = assemble_questions(hub, meta.after, meta.through, from).await?;
+        if !gapped {
+            updated.questions = fresh;
+            updated.extra_questions = 0;
+        } else {
+            let ids = updated.questions.iter().map(|q| q.id.clone());
+            let mut have: HashSet<String> = ids.collect();
+            let mut added = 0;
+            for q in fresh {
+                if have.insert(q.id.clone()) {
+                    updated.questions.push(q);
+                    added += 1;
+                }
+            }
+            updated.extra_questions = updated.extra_questions.saturating_sub(added);
+        }
         let chars = settings.tuning.title_chars as usize;
         updated.compact(chars, SUMMARY_BYTES);
-    } else {
-        let qs = &mut updated.questions;
-        prune_questions(hub, qs, meta.through).await?;
     }
     if updated.is_empty() {
         return Ok(DigestSend::Drop);
@@ -908,6 +925,7 @@ pub(crate) async fn prune_pending(
                 let value = to_value(&item).expect("an item is JSON");
                 match hub.doc_update(&name, value, doc.revision).await {
                     Ok(_) => {
+                        queue.bump_digest_epoch();
                         let id = &item.id;
                         settle(hub, id, after, seq, from, settings, queue, waker).await?;
                         queue.drop_entry(&name);
@@ -920,7 +938,10 @@ pub(crate) async fn prune_pending(
             DigestSend::Updated => {
                 let value = to_value(&item).expect("an item is JSON");
                 match hub.doc_update(&name, value, doc.revision).await {
-                    Ok(_) => return Ok(()),
+                    Ok(_) => {
+                        queue.bump_digest_epoch();
+                        return Ok(());
+                    }
                     Err(HubError::Conflict { .. }) => {}
                     Err(e) => return Err(e),
                 }
@@ -976,21 +997,27 @@ async fn prune_questions(
 }
 
 /// Re-scan only the `p2` questions in `(after_seq, through_seq]` (used if an extremely large
-/// compacted digest prunes all stored questions while `extra_questions > 0`).
+/// compacted digest truncated IDs into `extra_questions`). Also reports whether any `EVT` gap
+/// was encountered so callers preserve durable retained questions across expired ranges.
 async fn assemble_questions(
     hub: &dyn Hub,
     after_seq: u64,
     through_seq: u64,
     from: Time,
-) -> hub::Result<Vec<Question>> {
+) -> hub::Result<(Vec<Question>, bool)> {
     let filters = [QUESTION.to_owned(), ANSWER.to_owned()];
     let mut at = Place::new(EVENTS, after_seq);
     let through = Place::new(EVENTS, through_seq);
     let mut scan = Scan::default();
+    let mut gapped = false;
     loop {
         match hub.event_next(&filters, &at, &through).await? {
             EventStep::End => break,
-            EventStep::Passed(place) | EventStep::Gap { last: place, .. } => at = place,
+            EventStep::Passed(place) => at = place,
+            EventStep::Gap { last: place, .. } => {
+                gapped = true;
+                at = place;
+            }
             EventStep::Unread(m) => at = m.place,
             EventStep::Event(m) => {
                 at = m.place.clone();
@@ -1012,7 +1039,7 @@ async fn assemble_questions(
         questions.push(Question { id, seat, title });
     }
     prune_questions(hub, &mut questions, through_seq).await?;
-    Ok(questions)
+    Ok((questions, gapped))
 }
 
 /// Scan `EVT` by place from `(after_seq, through_seq]`, skip events that already had their
@@ -1702,5 +1729,83 @@ mod tests {
         assert_eq!(meta.summary.questions.len(), 1);
         assert_eq!(item.title, "p2 question: Question 1");
         assert_eq!(item.link, "https://console.example/#thread/q-00000001");
+    }
+
+    #[tokio::test]
+    async fn prepare_send_preserves_retained_questions_when_compacted_evt_window_has_gap() {
+        use hgl_ai_kit::{About, Clock as _, Draft, hub::memory::MemoryHub};
+        use serde_json::json;
+
+        let (bus, clock) = MemoryHub::scripted();
+        bus.unit("bridge", "bridge", true);
+        bus.grant("bridge", "evt.roles.>");
+        let bridge = bus.connect("bridge.host-a");
+        let owner = bus.connect("owner");
+        let hub = bus.connect("notifier");
+
+        let mut places = Vec::new();
+        for (i, id) in [(1, "q-00000001"), (2, "q-00000002"), (3, "q-00000003")] {
+            let body = json!({
+                "type": "ask",
+                "title": format!("Question {i}"),
+                "priority": "p2",
+                "question": "Which?",
+            });
+            let about = About {
+                ask: Some(id.into()),
+                ..About::default()
+            };
+            let draft = Draft::new(QUESTION, body)
+                .id(format!("ask-{i}"))
+                .about(about)
+                .from_seat("seat-a", "implementor");
+            places.push(bridge.publish(draft).await.unwrap().place);
+        }
+        let last_seq = places.last().unwrap().seq;
+
+        let mut summary = assemble(&hub, 0, last_seq, clock.now()).await.unwrap();
+        summary.compact(200, 180);
+        assert_eq!(summary.questions.len(), 1);
+        assert_eq!(summary.extra_questions, 2);
+
+        let s = settings();
+        let (title, priority, link) = render(&summary, &s);
+        let meta = DigestItem {
+            after: 0,
+            through: last_seq,
+            summary,
+        };
+        let mut item = Item::digest_at("tick-1", meta, title, priority, link, clock.now());
+
+        // Expire every ask event in the window while the retained question is still open.
+        for place in places {
+            bus.remove(&place);
+        }
+
+        let now = clock.now();
+        let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
+        assert!(matches!(res, DigestSend::Send));
+        assert_eq!(item.digest.as_ref().unwrap().summary.questions.len(), 1);
+        assert_eq!(item.digest.as_ref().unwrap().summary.extra_questions, 2);
+
+        // Answering the retained question in `doc.owner.thread` still prunes it across the gap.
+        let doc = json!({
+            "id": "q-00000001",
+            "kind": "question",
+            "title": "Question 1",
+            "priority": "p2",
+            "state": "answered",
+            "seat": "seat-a",
+            "created_at": "20261218T000000Z",
+            "updated_at": "20261218T000000Z",
+            "seq": 1,
+        });
+        owner
+            .doc_create("doc.owner.thread.q-00000001", doc)
+            .await
+            .unwrap();
+        let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
+        assert!(matches!(res, DigestSend::Updated));
+        assert!(item.digest.as_ref().unwrap().summary.questions.is_empty());
     }
 }

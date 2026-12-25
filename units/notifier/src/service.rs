@@ -97,6 +97,7 @@ pub async fn start(
         hub: hub.clone(),
         live: live.clone(),
         stir: Arc::default(),
+        hold_lock: tokio::sync::Mutex::new(()),
     });
     restore(hub.as_ref(), &queue, from, &settings, &waker).await?;
     let unit = Notify {

@@ -3,7 +3,8 @@
 //! `doc.usage.account.<runtime>.<account>`. Counts `evt.roles.run.v2` by the bindings of
 //! `evt.bridge.seat.v1` and states `evt.usage.cost.v1` ([`crate::task`]). Keeps
 //! `doc.usage.seat.control.<name>` from those runs and `evt.bridge.turn`, v2 and v3
-//! ([`crate::seat`]).
+//! ([`crate::seat`]), and publishes `evt.usage.spent.v1` on allowance-spent turns
+//! ([`crate::spent`]).
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -25,6 +26,7 @@ use crate::fold::{
 use crate::record::{UsageBucket, rewrite_doc_name, usage_doc_name};
 use crate::schema;
 use crate::seat;
+use crate::spent;
 use crate::store;
 use crate::task;
 use crate::way::{NO_RECORD, REWRITE as REWRITE_WAY};
@@ -259,6 +261,14 @@ impl UsageService {
             Ok(Ok(())) => Handled::Done,
             Ok(Err(why)) => Handled::Refused(why),
             Err(e) => Handled::Stuck(e.to_string()),
+        }
+    }
+
+    async fn handle_spent(&self, hub: &dyn Hub, msg: &Message) -> Handled {
+        let _guard = self.write_lock.lock().await;
+        match spent::publish_if_spent(hub, msg).await {
+            Ok(_) => Handled::Done,
+            Err(e) => Handled::Stuck(format!("{e:#}")),
         }
     }
 
@@ -679,7 +689,10 @@ impl Unit for UsageService {
                 Handled::Done => self.handle_seat(ctx.hub.as_ref(), msg).await,
                 other => other,
             },
-            seat::TURN => self.handle_seat(ctx.hub.as_ref(), msg).await,
+            seat::TURN => match self.handle_seat(ctx.hub.as_ref(), msg).await {
+                Handled::Done => self.handle_spent(ctx.hub.as_ref(), msg).await,
+                other => other,
+            },
             other => Handled::Refused(format!("{other} is not read by usage")),
         }
     }
