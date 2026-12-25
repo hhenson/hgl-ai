@@ -1985,6 +1985,7 @@ struct AnchoredVar {
     name: String,
     start: usize,
     scope_end: usize,
+    is_decl: bool,
     additive: bool,
     value: Option<(PathVal, bool)>,
 }
@@ -2197,6 +2198,7 @@ fn flush_pending_merges(
                 name: name.clone(),
                 start: merge_end + 1,
                 scope_end: merge.outer_end,
+                is_decl: false,
                 additive: !replaces || pushed,
                 value,
             });
@@ -2316,6 +2318,7 @@ fn collect_anchored_vars(env: &ScanEnv<'_>, if_chains: &[IfChain]) -> Vec<Anchor
                     name: name.to_owned(),
                     start: term_pos + 1,
                     scope_end: close,
+                    is_decl: true,
                     additive: idx > 0,
                     value,
                 });
@@ -2324,7 +2327,9 @@ fn collect_anchored_vars(env: &ScanEnv<'_>, if_chains: &[IfChain]) -> Vec<Anchor
             let outer = vars
                 .iter()
                 .rev()
-                .find(|v| v.name == name && v.start <= stmt_start && stmt_start < v.scope_end)
+                .find(|v| {
+                    v.is_decl && v.name == name && v.start <= stmt_start && stmt_start < v.scope_end
+                })
                 .map(|v| (v.start, v.scope_end));
             let (outer_start, outer_end) = outer.unwrap_or_else(|| {
                 (
@@ -2344,6 +2349,7 @@ fn collect_anchored_vars(env: &ScanEnv<'_>, if_chains: &[IfChain]) -> Vec<Anchor
                         name: name.to_owned(),
                         start: term_pos + 1,
                         scope_end: inner_close,
+                        is_decl: false,
                         additive: idx > 0,
                         value,
                     });
@@ -2354,6 +2360,7 @@ fn collect_anchored_vars(env: &ScanEnv<'_>, if_chains: &[IfChain]) -> Vec<Anchor
                             name: name.to_owned(),
                             start: inner_close + 1,
                             scope_end: cond_close,
+                            is_decl: false,
                             additive: true,
                             value,
                         });
@@ -2392,6 +2399,7 @@ fn collect_anchored_vars(env: &ScanEnv<'_>, if_chains: &[IfChain]) -> Vec<Anchor
                         name: name.to_owned(),
                         start: term_pos + 1,
                         scope_end: outer_end,
+                        is_decl: false,
                         additive: idx > 0,
                         value,
                     });
@@ -2404,6 +2412,7 @@ fn collect_anchored_vars(env: &ScanEnv<'_>, if_chains: &[IfChain]) -> Vec<Anchor
                     name: name.to_owned(),
                     start: term_pos + 1,
                     scope_end,
+                    is_decl: true,
                     additive: idx > 0,
                     value,
                 });
