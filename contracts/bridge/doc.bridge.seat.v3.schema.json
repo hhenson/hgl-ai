@@ -260,7 +260,7 @@
           },
           "void": {
             "type": "boolean",
-            "description": "Written over before it was proven: its bridge stopped its handover and had its adaptor forget what it imported."
+            "description": "Written over before it was proven: its bridge stopped its handover and had its adaptor forget what it imported. Also true on the one binding with only `number`, `host` and `void` that a rewrite (`renewed`) wrote for used numbers that `voided` has no room for: it was never bound."
           },
           "released": {
             "type": "boolean",
@@ -370,7 +370,7 @@
         "type": "integer",
         "minimum": 1
       },
-      "description": "Added (card): numbers that a bind made void though they were never written (req.bridge.bind `void`); none is written later."
+      "description": "Added (card): numbers that a bind made void though they were never written (req.bridge.bind `void`); none is written later. After a rewrite (`renewed`) it need not have each unused number below the highest: the next number is above all of `bindings` and `voided`."
     },
     "turns": {
       "type": "array",
