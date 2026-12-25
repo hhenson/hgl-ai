@@ -136,26 +136,37 @@ struct Recorder {
 
 type SignalTarget = Arc<std::sync::Mutex<Option<u32>>>;
 
-struct StepLog {
-    file: std::fs::File,
+struct StepLog<W = std::fs::File> {
+    file: W,
     remaining: u64,
     written: u64,
     incomplete: bool,
     last_byte: Option<u8>,
 }
 
-impl io::Write for StepLog {
+impl<W: io::Write> io::Write for StepLog<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let kept = buf.len().min(self.remaining as usize);
-        if kept > 0 {
-            if self.file.write_all(&buf[..kept]).is_err() {
-                self.incomplete = true;
-            } else {
-                self.written += kept as u64;
-                self.last_byte = Some(buf[kept - 1]);
+        let mut rest = &buf[..kept];
+        while !rest.is_empty() {
+            match self.file.write(rest) {
+                Ok(0) => {
+                    self.incomplete = true;
+                    break;
+                }
+                Ok(n) => {
+                    self.written += n as u64;
+                    self.last_byte = Some(rest[n - 1]);
+                    rest = &rest[n..];
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.incomplete = true;
+                    break;
+                }
             }
-            self.remaining -= kept as u64;
         }
+        self.remaining -= kept as u64;
         self.incomplete |= kept < buf.len();
         Ok(buf.len())
     }
@@ -164,7 +175,7 @@ impl io::Write for StepLog {
     }
 }
 
-impl StepLog {
+impl<W: io::Write> StepLog<W> {
     /// Append a supervisor diagnostic line directly to the log file, starting on
     /// a fresh line when child output did not end with one. Bypasses `remaining`
     /// so a full log budget does not hide why a step was stopped.
@@ -1005,7 +1016,7 @@ fn stop_diagnostic(r: &StepRun, spec: &CapSpec) -> Option<String> {
     }
 }
 
-fn record_stop_reason(r: &mut StepRun, spec: &CapSpec, output: &mut StepLog) {
+fn record_stop_reason<W: io::Write>(r: &mut StepRun, spec: &CapSpec, output: &mut StepLog<W>) {
     if let Some(line) = stop_diagnostic(r, spec) {
         r.parsed_bytes = Some(output.written);
         output.append_line(&line);
@@ -2177,6 +2188,68 @@ mod tests {
             std::fs::read_to_string(&retained).unwrap(),
             "error: first\n\
              hgl-ai tester: step stopped: reached its 10s time limit (exit 143)\n"
+        );
+    }
+
+    #[test]
+    fn partial_child_write_before_error_keeps_written_bytes_in_parsed_bytes() {
+        use crate::parse::{Outcome, Reports, parse};
+        use crate::recipe::ParserKind;
+        use std::io::Write;
+
+        struct PartialWriter {
+            buf: Vec<u8>,
+            limit: usize,
+        }
+        impl io::Write for PartialWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                let room = self.limit.saturating_sub(self.buf.len());
+                if room == 0 {
+                    return Err(io::Error::from(io::ErrorKind::StorageFull));
+                }
+                let take = data.len().min(room);
+                self.buf.extend_from_slice(&data[..take]);
+                Ok(take)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let failure_line = b"test a ... FAILED\n";
+        let mut output = StepLog {
+            file: PartialWriter {
+                buf: Vec::new(),
+                limit: failure_line.len(),
+            },
+            remaining: PIPED_LOG_BYTES,
+            written: 0,
+            incomplete: false,
+            last_byte: None,
+        };
+        output.write_all(b"test a ... FAILED\nmore output that fails").unwrap();
+        assert!(output.incomplete);
+        assert_eq!(output.written, failure_line.len() as u64);
+        assert_eq!(output.last_byte, Some(b'\n'));
+
+        let spec = CapSpec::new(1 << 30).with_time(Duration::from_secs(60));
+        let mut run = StepRun {
+            limit: Some("time"),
+            exit: Some(143),
+            ..StepRun::default()
+        };
+        record_stop_reason(&mut run, &spec, &mut output);
+        assert_eq!(run.parsed_bytes, Some(failure_line.len() as u64));
+        let parsed = parse(
+            ParserKind::Cargo,
+            &output.file.buf[..run.parsed_bytes.unwrap() as usize],
+            None,
+            &Reports { files: vec![] },
+        );
+        assert_eq!(parsed.tests.len(), 1);
+        assert_eq!(
+            (parsed.tests[0].name.as_str(), parsed.tests[0].outcome),
+            ("a", Outcome::Fail)
         );
     }
 

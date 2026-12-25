@@ -183,6 +183,19 @@ impl Completion {
         }
     }
 
+    fn push_child_range(&mut self, range: std::ops::Range<u64>) {
+        if range.is_empty() {
+            return;
+        }
+        if let Some(last) = self.child_ranges.last_mut()
+            && last.end == range.start
+        {
+            last.end = range.end;
+        } else {
+            self.child_ranges.push(range);
+        }
+    }
+
     /// Add `why` there is no result of a retry to this result of the first attempt.
     fn no_retry(&mut self, why: &str) {
         let reason = &mut self.summary.reason;
@@ -508,11 +521,9 @@ impl StepContext<'_> {
                         }
                         most = most.max(wrote);
                         let offset = first.summary.log_bytes;
-                        first.child_ranges.extend(
-                            next.child_ranges
-                                .into_iter()
-                                .map(|r| r.start + offset..r.end + offset),
-                        );
+                        for range in next.child_ranges {
+                            first.push_child_range(range.start + offset..range.end + offset);
+                        }
                         for test in &mut next.parsed.tests {
                             if test.source.is_none() {
                                 test.start += offset;
@@ -917,12 +928,16 @@ impl StepContext<'_> {
                 _ => {}
             }
         }
+        let mut child_ranges = Vec::new();
+        if child_end > 0 {
+            child_ranges.push(0..child_end as u64);
+        }
         Completion {
             summary: st,
             parsed,
             unreachable: false,
             host_oom,
-            child_ranges: std::iter::once(0..child_end as u64).collect(),
+            child_ranges,
         }
     }
 }
@@ -995,6 +1010,25 @@ fn failed_rotation_preserves_observed_attempt_costs() {
         assert_eq!(done.summary.cap_bytes, Some(1024));
         assert_eq!(done.unreachable, run.unreachable);
     }
+}
+
+#[test]
+fn child_ranges_coalesce_adjacent_and_omit_empty() {
+    let mut done = Completion {
+        summary: StepSummary::new("suite", StepStatus::Pass),
+        parsed: Parsed::default(),
+        unreachable: false,
+        host_oom: false,
+        child_ranges: Vec::new(),
+    };
+    done.push_child_range(0..0);
+    done.push_child_range(0..10);
+    done.push_child_range(10..10);
+    done.push_child_range(10..25);
+    done.push_child_range(25..30);
+    done.push_child_range(90..110);
+    done.push_child_range(110..110);
+    assert_eq!(done.child_ranges, [0..30, 90..110]);
 }
 
 #[test]

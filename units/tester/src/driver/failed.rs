@@ -104,55 +104,19 @@ fn last_lines(text: &[u8], part: Range<usize>, lines: u32) -> (Range<usize>, usi
     (from + start..from + part.len(), before)
 }
 
-/// Parse failed tests from only the child-output ranges of `text`, mapping any
-/// offsets back to `text` so supervisor stop/limit diagnostics never pollute
-/// parsed failure messages or byte ranges.
+/// Parse failed tests from only the child-output ranges of `text`, keeping each
+/// slice bounded so open failure sections never span supervisor diagnostics.
 fn failed_in_child(text: &[u8], ranges: &[Range<u64>], times: u32) -> Option<parse::Parsed> {
-    if ranges.is_empty() {
+    let slices: Vec<(u64, &[u8])> = ranges
+        .iter()
+        .filter_map(|r| {
+            let start = text.len().min(r.start as usize);
+            let end = text.len().min(r.end as usize).max(start);
+            (start < end).then_some((start as u64, &text[start..end]))
+        })
+        .collect();
+    if slices.is_empty() {
         return None;
     }
-    let mut contiguous_end = 0u64;
-    let mut contiguous = true;
-    for r in ranges {
-        if r.start != contiguous_end {
-            contiguous = false;
-            break;
-        }
-        contiguous_end = r.end;
-    }
-    if contiguous {
-        let end = text.len().min(contiguous_end as usize);
-        return parse::failed_tests(&text[..end], times);
-    }
-    let mut joined = Vec::new();
-    let mut map: Vec<(u64, u64, u64)> = Vec::with_capacity(ranges.len());
-    for r in ranges {
-        let start = text.len().min(r.start as usize);
-        let end = text.len().min(r.end as usize).max(start);
-        if start == end {
-            continue;
-        }
-        if !joined.is_empty() && !joined.ends_with(b"\n") {
-            joined.push(b'\n');
-        }
-        let mapped_start = joined.len() as u64;
-        let slice = &text[start..end];
-        joined.extend_from_slice(slice);
-        map.push((mapped_start, start as u64, slice.len() as u64));
-    }
-    let mut found = parse::failed_tests(&joined, times)?;
-    for test in &mut found.tests {
-        let start = map
-            .iter()
-            .copied()
-            .find(|&(s, _, l)| test.start >= s && test.start < s + l);
-        if let Some((s_start, o_start, len)) = start {
-            test.start = o_start + (test.start - s_start).min(len);
-        }
-        let end = map.iter().copied().rev().find(|&(s, _, _)| test.end > s);
-        if let Some((s_start, o_start, len)) = end {
-            test.end = o_start + (test.end - s_start).min(len);
-        }
-    }
-    Some(found)
+    parse::failed_tests_in_slices(&slices, times)
 }

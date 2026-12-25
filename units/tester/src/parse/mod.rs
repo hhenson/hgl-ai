@@ -228,13 +228,33 @@ pub fn parse(
 /// own parser found none (hgl-ai#4205). `times` the step ran, one log after the other, and
 /// each one's result of a test counts.
 pub fn failed_tests(log: &[u8], times: u32) -> Option<Parsed> {
+    failed_tests_in_slices(&[(0, log)], times)
+}
+
+/// Like [`failed_tests`], over disjoint `(offset, bytes)` slices of one log so open
+/// failure sections end at each slice boundary and never span supervisor diagnostics
+/// between repetitions.
+pub fn failed_tests_in_slices(slices: &[(u64, &[u8])], times: u32) -> Option<Parsed> {
     let tools = [cargo::parse, ctest::parse, pytest::parse, hgltest::parse];
     tools.iter().find_map(|parse| {
-        let mut p = parse(log);
-        if times <= 1 {
-            p.dedupe(ParserKind::Lines);
+        let mut combined = Parsed::default();
+        for &(offset, slice) in slices {
+            let mut p = parse(slice);
+            for t in &mut p.tests {
+                if t.source.is_none() {
+                    t.start += offset;
+                    t.end += offset;
+                }
+            }
+            combined.tests.extend(p.tests);
+            combined.unnamed.0 += p.unnamed.0;
+            combined.unnamed.1 += p.unnamed.1;
+            combined.unnamed.2 += p.unnamed.2;
         }
-        p.has_failed().then_some(p)
+        if times <= 1 {
+            combined.dedupe(ParserKind::Lines);
+        }
+        combined.has_failed().then_some(combined)
     })
 }
 

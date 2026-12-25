@@ -686,6 +686,44 @@ fn stop_diagnostic_stays_outside_parsed_child_output() {
 }
 
 #[test]
+fn repeated_timeout_open_section_does_not_span_diagnostic_into_next_repetition() {
+    use crate::cap::CapSpec;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut build = Build::new(&[("suite", &[])]);
+    build.opts.times = 2;
+    let first = AtomicBool::new(true);
+    let rep1 = b"=== FAILURES ===\n___ test_x ___\nassert 1 == 2\n";
+    let exec = Script(|spec: &StepSpec, log: &Path, _: &Cancel| {
+        if first.swap(false, Ordering::SeqCst) {
+            std::fs::write(log, rep1).unwrap();
+            let run = StepRun {
+                exit: Some(143),
+                limit: Some("time"),
+                parsed_bytes: Some(rep1.len() as u64),
+                ..Default::default()
+            };
+            let cap = CapSpec::new(spec.mem_bytes).with_time(spec.time);
+            crate::exec::launch::append_stop_reason(log, &run, &cap).unwrap();
+            run
+        } else {
+            std::fs::write(log, b"starting again\n").unwrap();
+            StepRun {
+                exit: Some(1),
+                ..Default::default()
+            }
+        }
+    });
+    let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(s.tests.failures.len(), 1, "{:?}", s.tests.failures);
+    let f = &s.tests.failures[0];
+    assert_eq!(f.name, "test_x");
+    assert!(f.end <= rep1.len() as u64, "{f:?}");
+    assert!(!f.message.contains("hgl-ai tester"), "{}", f.message);
+    assert!(!f.message.contains("starting again"), "{}", f.message);
+}
+
+#[test]
 fn build_stop_before_forwarding_prevents_retry_launch() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
