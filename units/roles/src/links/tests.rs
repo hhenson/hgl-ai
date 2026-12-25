@@ -31,7 +31,7 @@ fn may(j: &Job, to: &str) -> bool {
     let dir = tempfile::tempdir().unwrap();
     let limits = limits(dir.path());
     match target(&limits, to) {
-        Ok(Target::Record(key)) => j.reads.records(&limits).contains(&key),
+        Ok(Target::Record(key)) => stands(&j.reads.records(&limits), &key),
         other => panic!("{to} is no record: {other:?}"),
     }
 }
@@ -59,14 +59,21 @@ fn a_link_is_to_a_record_or_into_a_repository() {
         ("Demo#12", "demo#12"),
         ("https://forge.invalid/team/demo/issues/12", "demo#12"),
         (
-            "https://forge.invalid/team/demo/pulls/12/files#comment-5",
+            "https://forge.invalid/team/demo/pulls/12#comment-5",
             "demo#12",
         ),
         ("c-39470001", "c-39470001"),
         ("doc.owner.thread.c-39470001", "c-39470001"),
         (BUILD, BUILD),
-        ("doc.builder.build.20261218-170511-b07e42", BUILD),
-        ("doc.tester.run.20261218-170511-b07e42", BUILD),
+        (
+            "doc.builder.build.20261218-170511-b07e42",
+            "doc.builder.build.20261218-170511-b07e42",
+        ),
+        (
+            "doc.tester.run.20261218-170511-b07e42",
+            "doc.tester.run.20261218-170511-b07e42",
+        ),
+        ("doc.demo#12", "doc.demo#12"),
         ("doc.rules", "doc.rules"),
         (COMMIT, COMMIT),
         ("https://other.invalid/page", "https://other.invalid/page"),
@@ -86,7 +93,21 @@ fn a_link_is_to_a_record_or_into_a_repository() {
         at("/src/branch/main/docs/a%20b.md#part"),
         place(None, Some("docs/a b.md"))
     );
-    assert_eq!(at("/blob/main/docs/"), place(None, Some("docs")));
+    assert_eq!(at("/src/branch/main"), place(None, None));
+    // What is checked is what the address says.
+    for rest in [
+        "/src/branch/main/docs//a.md",
+        "/src/branch/main/docs/",
+        "/src/branch/main/docs/../a.md",
+        "/src/branch/main/docs/%2e%2e/a.md",
+        "/src/branch/main/docs%2Fa.md",
+        "/src/branch/v3/a.md",
+        "/issues/12/anything",
+        "/pulls/12/",
+        "//issues/12",
+    ] {
+        assert!(at(rest).is_err(), "{rest}");
+    }
     assert_eq!(at(&format!("/commit/{COMMIT}")), place(Some(COMMIT), None));
     assert_eq!(
         at(&format!("/src/commit/{COMMIT}/a.md?plain=1")),
@@ -101,7 +122,10 @@ fn a_link_is_to_a_record_or_into_a_repository() {
         ("0123456", "names no record"),
         ("", "names no record"),
         ("https://forge.invalid/team/demo/issues/new", "no issue"),
-        ("https://forge.invalid/team/demo/wiki", "expected an issue"),
+        (
+            "https://forge.invalid/team/demo/wiki",
+            "expected `issues/N`",
+        ),
         (
             "https://forge.invalid/team/demo/commit/0123456",
             "whole commit ID",
@@ -137,7 +161,13 @@ fn what_the_bridge_answered_counts_as_read() {
     let build = json!({"id":BUILD,"repo":"demo","issue":13});
     let name = format!("doc.builder.build.{BUILD}");
     read(&j, &name, json!({"value":build,"revision":1}));
-    assert!(may(&j, BUILD) && !may(&j, "demo#13"));
+    assert!(may(&j, BUILD) && may(&j, &name) && !may(&j, "demo#13"));
+    assert!(!may(&j, &format!("doc.tester.run.{BUILD}")));
+    // A day's line sums a landing up.
+    let day = json!({"day":"2026-12-22","lines":[{"kind":"landing","repo":"demo","pr":32}]});
+    let name = "doc.state.day.2026-12-22";
+    read(&j, name, json!({"value":day,"revision":1}));
+    assert!(may(&j, name) && !may(&j, "demo#32"));
     // A list has names alone.
     let names = json!({"ok":{"names":["doc.state.task.demo.14"]}}).to_string();
     let prefix = json!({"prefix":"doc.state.task."});
@@ -179,7 +209,8 @@ fn a_record_that_a_search_gave_counts_as_read() {
         .reply(&j, "send", &log, refused.to_string().as_bytes());
     assert!(!may(&j, BUILD));
     sent(&j, "req.builder.log", asked, json!({"data":""}));
-    assert!(may(&j, BUILD));
+    assert!(may(&j, BUILD) && may(&j, &format!("doc.builder.build.{BUILD}")));
+    assert!(!may(&j, &format!("doc.tester.run.{BUILD}")));
 }
 
 #[test]
@@ -194,8 +225,12 @@ fn a_record_that_stands_in_the_thread_needs_no_read() {
             said("owner", "And (demo#2), https://other.invalid/page?", json!([])),
             said("deputy", "Or demo#90.", json!([{"to":"demo#3"}])),
         ],
-        "changes":[{"kind":"land","repo":"demo","pr":4}],
-        "decisions":[{"issue":"demo#5","replaces":{"thread":"q-0badc0de","id":"dec-1"}}],
+        "changes":[{"kind":"land","repo":"demo","pr":4,"what":"Landed demo#8."}],
+        "decisions":[
+            {"by":"owner","line":"First demo#9.","issue":"demo#5",
+                "replaces":{"thread":"q-0badc0de","id":"dec-1"}},
+            {"by":"deputy","line":"Then demo#92."},
+        ],
         "proposals":[{"act":"decision","issue":"demo#91"}],
     }));
     for to in [
@@ -205,12 +240,25 @@ fn a_record_that_stands_in_the_thread_needs_no_read() {
         "demo#3",
         "demo#4",
         "demo#5",
+        "demo#8",
+        "demo#9",
         "q-0badc0de",
     ] {
         assert!(may(&j, to), "{to}");
     }
     // The deputy's own words were not checked.
-    assert!(!may(&j, "demo#90") && !may(&j, "demo#91"));
+    for to in ["demo#90", "demo#91", "demo#92"] {
+        assert!(!may(&j, to), "{to}");
+    }
+    // Nor are they once the whole thread is read.
+    let messages = [said("deputy", COMMIT, json!([]))];
+    let whole = json!({"id":"c-39470001","messages":messages});
+    read(
+        &j,
+        "doc.owner.thread.c-39470001",
+        json!({"value":whole,"revision":8}),
+    );
+    assert!(!may(&j, COMMIT));
 
     // Older messages of this thread stand in it too. Those of another one do not.
     let place = |thread: &str, issue: &str| {
@@ -221,4 +269,39 @@ fn a_record_that_stands_in_the_thread_needs_no_read() {
     sent(&j, THREADS, json!({}), place("c-39470002", "demo#7"));
     assert!(may(&j, "demo#6") && may(&j, "c-39470002"));
     assert!(!may(&j, "demo#7"));
+}
+
+#[tokio::test]
+async fn a_page_of_the_forge_that_stands_in_the_thread_may_be_linked() {
+    let dir = tempfile::tempdir().unwrap();
+    limits(dir.path());
+    let stop = Stop::new(&Env::from([
+        (
+            "HGL_AI_HOST_FILE".into(),
+            dir.path().join("host.toml").into(),
+        ),
+        ("XDG_STATE_HOME".into(), dir.path().into()),
+    ]));
+    let wiki = "https://forge.invalid/team/demo/wiki/Home";
+    let j = job(json!({"messages":[{"id":"m-1","sender":"owner","body":format!("See {wiki}.")}]}));
+    let link = |to: &str| json!({"links":[{"to":to}]});
+    assert_eq!(check(&j, &stop, &link(wiki)).await, Ok(()));
+    let other = "https://forge.invalid/team/demo/wiki/Other";
+    let why = check(&j, &stop, &link(other)).await.unwrap_err();
+    assert!(why.contains("expected `issues/N`"), "{why}");
+}
+
+#[tokio::test]
+async fn a_refusal_that_does_not_fit_says_how_much_is_missing() {
+    let j = job(json!({}));
+    let long = format!("https://other.invalid/{}", "x".repeat(5000));
+    let mut links = vec![json!({"to":long}), json!({"to":"#12"})];
+    let stop = Stop::new(&Env::new());
+    let why = check(&j, &stop, &json!({"links":links})).await.unwrap_err();
+    assert!(why.len() < 1024 && why.contains("--link #12"), "{why}");
+    links.extend((0..50).map(|n| json!({"to":format!("demo#{}", n + 100)})));
+    let why = check(&j, &stop, &json!({"links":links})).await.unwrap_err();
+    assert!(why.len() < 1024, "{why}");
+    assert!(why.contains("send the message again"), "{why}");
+    assert!(why.ends_with("more links are refused."), "{why}");
 }

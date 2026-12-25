@@ -708,15 +708,17 @@ text that was refused goes nowhere.
 | The link | Passes where |
 | --- | --- |
 | `repo#n`, or its address on the forge | the turn read the issue, a document of `doc.state` or `doc.forge` about it, or a search gave it; or it stands in the thread |
-| a document's name, or the ID of a thread, a build or a test run | the turn read the document or the log, or a search gave it; or it stands in the thread |
-| a whole commit ID | a document that the turn read has it, or the thread |
-| an address under `clone_url` of a repository, of a commit, or of a file or directory on `main` or at a commit | the forge has it. Without `clone_url` it is refused |
-| another address | it stands in the thread |
+| a document's name, or the ID of a thread, a build or a test run | the turn read that document, or the log of that build or run, or a search gave it; or it stands in the thread. A build is not read by its test run's record, nor a run by its build's |
+| a whole commit ID | a document that the turn read has it, but for another thread's; or it stands in the thread |
+| an address under `clone_url` of a repository, or in it `commit/ID`, `src/branch/main/PATH` or `src/commit/ID/PATH` | the forge has it. Without `clone_url` it is refused |
+| another address, also of another page of the forge | it stands in the thread |
 
-Read is what the run got through its endpoint, and what the role found of the time since
+The links are checked as they go out, with their masks. Read is what the run got through
+its endpoint, once it has the answer, and what the role found of the time since
 the seat's last turn. A list of names is no read. In the thread stand its issue, changes
 and decisions, the links of its messages, and what the text of the others names. The
-deputy's own text does not count.
+deputy's own text does not count. A document of the day names what landed, and is no read
+of it.
 
 **One answer for all that is new.** The turn answers its note's message and each later one of
 the owner that has no answer. The role puts a link to `doc.owner.thread.THREAD/MESSAGE` for

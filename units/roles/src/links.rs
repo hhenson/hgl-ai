@@ -6,16 +6,17 @@ use crate::{
     ask::names_thread,
     base, check_head,
     child::Stop,
-    job::{Job, build_id, matches},
+    job::Job,
     limits::Limits,
-    lines::REPO,
     redact::single_line,
     relay::{FIND, THREADS},
 };
+use regex::Regex;
 use serde_json::Value;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
 };
 
 /// The documents that are of the one issue or pull request that they name.
@@ -26,8 +27,25 @@ const OF_ISSUE: [&str; 5] = [
     "doc.state.pr.",
     "doc.forge.",
 ];
+const BUILD: &str = "doc.builder.build.";
+const TEST: &str = "doc.tester.run.";
 const FORMS: &str = "TO is `repo#n`, the name of a document, the ID of a thread, a build or a \
      test run, a whole commit ID, or an address on the forge";
+
+/// Bytes of what is wrong with the links, of the 1024 that a refusal may have.
+const REFUSAL: usize = 900;
+
+/// Each is asked of every word of a thread, so it is compiled once.
+fn pattern(pattern: &str) -> Regex {
+    Regex::new(pattern).expect("static pattern")
+}
+static ISSUE: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}#[1-9][0-9]{0,18}$"));
+static REPO: LazyLock<Regex> = LazyLock::new(|| pattern(crate::lines::REPO));
+static DOC: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"^doc\.[a-z][a-z0-9-]*(\.[A-Za-z0-9_=-]+)*$"));
+/// The ID of a build or of a test run.
+static RUN: LazyLock<Regex> = LazyLock::new(|| pattern(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"));
 
 /// The names of the records that the turn has read, or that stand in its thread.
 #[derive(Default)]
@@ -50,24 +68,25 @@ fn address(to: &str) -> bool {
     to.starts_with("https://") || to.starts_with("http://")
 }
 
-/// The one name of the record `to`, if that is the name of one. It is asked of every word
-/// of a thread, so a pattern comes after what is cheap.
+/// The one name of the record `to`, if that is the name of one. The ID of a build or a test
+/// run alone does not say which of the two it is, so it stays as it is ([`stands`]).
 fn key(to: &str) -> Option<String> {
-    let run = |id: &str| id.len() == 22 && build_id(id);
-    let id = ["doc.owner.thread.", "doc.builder.build.", "doc.tester.run."]
-        .iter()
-        .find_map(|doc| to.strip_prefix(*doc))
-        .unwrap_or(to);
-    if names_thread(id) || run(id) || check_head(id).is_ok() {
-        return Some(id.into());
+    if ISSUE.is_match(to) {
+        // The forge does not tell the cases of a repository's name apart.
+        return Some(to.to_lowercase());
     }
-    if to.starts_with("doc.") {
-        let doc = r"^doc\.[a-z][a-z0-9-]*(\.[A-Za-z0-9_=-]+)*$";
-        return matches(to, doc).then(|| to.into());
+    let thread = to.strip_prefix("doc.owner.thread.").unwrap_or(to);
+    if names_thread(thread) {
+        return Some(thread.into());
     }
-    let (repo, n) = to.rsplit_once('#')?;
-    // The forge does not tell the cases of a repository's name apart.
-    (matches(repo, REPO) && matches(n, r"^[1-9][0-9]{0,18}$")).then(|| to.to_lowercase())
+    let named = RUN.is_match(to) || check_head(to).is_ok() || DOC.is_match(to);
+    named.then(|| to.into())
+}
+
+/// Whether the record `key` is one of `records`.
+fn stands(records: &BTreeSet<String>, key: &str) -> bool {
+    let of = |doc: &str| records.contains(&format!("{doc}{key}"));
+    records.contains(key) || (RUN.is_match(key) && (of(BUILD) || of(TEST)))
 }
 
 /// The text of a part of an address, without its `%XX`.
@@ -92,7 +111,7 @@ fn target(limits: &Limits, to: &str) -> Result<Target, String> {
         return Ok(Target::Record(key));
     }
     let plain = to.split(['?', '#']).next().unwrap_or_default();
-    let Some((repo, rest)) = limits.placed(plain).filter(|(repo, _)| matches(repo, REPO)) else {
+    let Some((repo, rest)) = limits.placed(plain).filter(|(repo, _)| REPO.is_match(repo)) else {
         if address(to) {
             // No read brings a page of another place: only the thread can have it.
             return Ok(Target::Record(to.into()));
@@ -102,23 +121,25 @@ fn target(limits: &Limits, to: &str) -> Result<Target, String> {
         }
         return Err(format!("it names no record. {FORMS}"));
     };
-    let parts: Vec<_> = rest.split('/').filter(|part| !part.is_empty()).collect();
+    let parts: Vec<_> = match rest {
+        "" => Vec::new(),
+        rest => rest.split('/').collect(),
+    };
     let (commit, file) = match parts[..] {
-        ["issues" | "pulls" | "pull", n, ..] => {
+        ["issues" | "pulls", n] => {
             let issue = key(&format!("{repo}#{n}"));
             return issue
                 .map(Target::Record)
                 .ok_or_else(|| "it names no issue".into());
         }
         [] => (None, &[][..]),
-        ["src" | "raw", "branch", "main", ..] => (None, &parts[3..]),
-        ["blob" | "tree" | "raw", "main", ..] => (None, &parts[2..]),
-        ["src" | "raw", "commit", commit, ..] => (Some(commit), &parts[3..]),
+        ["src", "branch", "main", ..] => (None, &parts[3..]),
+        ["src", "commit", commit, ..] => (Some(commit), &parts[3..]),
         ["commit", commit] => (Some(commit), &[][..]),
-        ["blob" | "tree" | "raw", commit, ..] => (Some(commit), &parts[2..]),
         _ => {
             return Err(
-                "expected an issue, a pull request, a commit, or a file on `main` or at a commit"
+                "expected `issues/N`, `pulls/N`, `commit/ID`, `src/branch/main/PATH` or \
+                 `src/commit/ID/PATH` after the repository"
                     .into(),
             );
         }
@@ -126,8 +147,11 @@ fn target(limits: &Limits, to: &str) -> Result<Target, String> {
     if commit.is_some_and(|commit| check_head(commit).is_err()) {
         return Err("expected `main` or a whole commit ID in it".into());
     }
-    let file = file.join("/");
-    let file = decoded(&file).ok_or("its path cannot be read")?;
+    // What is looked up is what the address says: no part may be left out or lead elsewhere.
+    let plain = |part: &String| !matches!(part.as_str(), "" | "." | "..") && !part.contains('/');
+    let file = file.iter().map(|part| decoded(part).filter(plain));
+    let file: Option<Vec<_>> = file.collect();
+    let file = file.ok_or("its path cannot be read")?.join("/");
     Ok(Target::Repository {
         repo: repo.into(),
         commit: commit.map(str::to_owned),
@@ -200,11 +224,19 @@ impl Reads {
         }
         self.words(&record["answer"]["text"]);
         self.words(&record["answer"]["note"]);
+        for option in record["options"].as_array().into_iter().flatten() {
+            self.words(&option["line"]);
+            self.words(&option["consequence"]);
+        }
         self.messages(seat, &record["messages"]);
         for change in record["changes"].as_array().into_iter().flatten() {
             self.numbered(change);
+            self.words(&change["what"]);
         }
         for decision in record["decisions"].as_array().into_iter().flatten() {
+            if decision["by"] != *seat {
+                self.words(&decision["line"]);
+            }
             self.field(&decision["issue"]);
             self.field(&decision["replaces"]["thread"]);
             self.field(&decision["replaced_by"]["thread"]);
@@ -238,15 +270,16 @@ impl Reads {
 
     fn document(&self, j: &Job, doc: &str, value: &Value) {
         self.add(doc);
+        if let Some(thread) = doc.strip_prefix("doc.owner.thread.") {
+            // It has the deputy's own text too.
+            if Some(thread) == crate::said::thread(j) {
+                self.thread(&j.seat["name"], value);
+            }
+            return;
+        }
         self.commits(value);
         if OF_ISSUE.iter().any(|of| doc.starts_with(*of)) {
             self.numbered(value);
-        }
-        if doc.starts_with("doc.state.day.") {
-            self.rows(value["lines"].as_array().into_iter().flatten());
-        }
-        if doc.strip_prefix("doc.owner.thread.") == crate::said::thread(j) {
-            self.thread(&j.seat["name"], value);
         }
     }
 
@@ -281,8 +314,15 @@ impl Reads {
                 }
             }
             // A log that went with its task has no bytes.
-            Some("req.builder.log" | "req.tester.log") if value.get("gone").is_none() => {
-                self.field(&asked["body"]["id"]);
+            Some(log @ ("req.builder.log" | "req.tester.log")) if value.get("gone").is_none() => {
+                let of = if log == "req.builder.log" {
+                    BUILD
+                } else {
+                    TEST
+                };
+                if let Some(id) = asked["body"]["id"].as_str() {
+                    self.add(format!("{of}{id}"));
+                }
             }
             _ => {}
         }
@@ -296,6 +336,11 @@ impl Reads {
         });
         records.collect()
     }
+
+    /// Whether the address `to` stands in the thread, as it is written. No read gives one.
+    fn has_address(&self, to: &str) -> bool {
+        address(to) && self.0.borrow().contains(to)
+    }
 }
 
 /// Whether each link of `body` may stand, or why which of them may not.
@@ -307,7 +352,7 @@ pub async fn check(j: &Job, stop: &Stop, body: &Value) -> Result<(), String> {
     for link in body["links"].as_array().into_iter().flatten() {
         let to = link["to"].as_str().unwrap_or_default();
         let checked = match target(&limits, to) {
-            Ok(Target::Record(key)) if records.contains(&key) => Ok(()),
+            Ok(Target::Record(key)) if stands(&records, &key) => Ok(()),
             Ok(Target::Record(_)) => {
                 Err("this turn has not read it, and it does not stand in the thread".into())
             }
@@ -335,20 +380,34 @@ pub async fn check(j: &Job, stop: &Stop, body: &Value) -> Result<(), String> {
                     (Ok(_), None) => Ok(()),
                 }
             }
+            Err(_) if j.reads.has_address(to) => Ok(()),
             Err(why) => Err(why),
         };
         if let Err(why) = checked {
-            bad.push(format!("--link {to}: {why}"));
+            let (to, why) = (single_line(to, 120), single_line(&why, 240));
+            bad.push(format!("--link {to}: {why}."));
         }
     }
     if bad.is_empty() {
         return Ok(());
     }
-    Err(format!(
-        "nothing was sent. {}. Read the record with a command of this turn or leave the link \
-         out, and send the message again",
-        bad.join(". ")
-    ))
+    Err(refusal(&bad))
+}
+
+/// What to do comes first, and then as many of the bad links as fit.
+fn refusal(bad: &[String]) -> String {
+    let mut text = "nothing was sent. Read each record with a command of this turn or leave its \
+                    link out, and send the message again."
+        .to_owned();
+    for (i, one) in bad.iter().enumerate() {
+        if i > 0 && text.len() + one.len() > REFUSAL {
+            text += &format!(" {} more links are refused.", bad.len() - i);
+            break;
+        }
+        text += " ";
+        text += one;
+    }
+    text
 }
 
 #[cfg(test)]

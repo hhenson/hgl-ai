@@ -513,13 +513,21 @@ fn a_link_to_a_record_that_was_not_read_is_refused_and_named() {
         assert!(why.contains("--link #13: it names no repository"), "{why}");
         assert!(!why.contains("--link demo#12"), "{why}");
 
-        // The same message passes once a search has given the record.
         let find = json!({"send":{"kind":"req.forge.find","body":{"words":"weekly"}}});
-        let asked = held.ask(find);
         let issue = json!({"repo":"demo","issue":21,"title":"Weekly","state":"open",
             "updated_at":"20261223T160000Z"});
         let found = json!({"issues":[issue],"as_of":"20261223T160000Z"});
         let reply = json!({"ok":{"id":"req-1","state":"done","value":found}});
+        // A command that is gone before the answer comes has read nothing.
+        let asked = held.ask(find.clone());
+        let taken = held.taken();
+        drop(asked);
+        taken.answer(&reply.to_string());
+        let why = error(linked(&held, json!([{"to":"demo#21"}])));
+        assert!(why.contains("has not read it"), "{why}");
+
+        // The same message passes once a search has given the record.
+        let asked = held.ask(find);
         held.taken().answer(&reply.to_string());
         assert!(answer(asked).contains("Weekly"));
         let sent = answer(linked(&held, json!([{"to":"demo#21"}])));
