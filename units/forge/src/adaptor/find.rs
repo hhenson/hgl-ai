@@ -82,6 +82,8 @@ struct Held {
     loaded: bool,
     seen: Seen,
     items: BTreeMap<u64, Arc<Entry>>,
+    /// How often a label got another name: what was read before one can have the old name.
+    renames: u64,
     mark: Option<Mark>,
     /// The start of a full read of which something is still to be copied.
     listed: Option<Time>,
@@ -372,6 +374,12 @@ impl Texts {
         self
     }
 
+    /// The items that wait to be read again. They wait no more.
+    #[cfg(test)]
+    pub fn take_heard(&self) -> Vec<Target> {
+        std::mem::take(&mut *self.due()).into_keys().collect()
+    }
+
     fn held(&self) -> MutexGuard<'_, BTreeMap<String, Held>> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -596,7 +604,7 @@ impl Texts {
         Ok(value)
     }
 
-    pub fn check(&self) -> Check {
+    pub fn check(&self, now: Time) -> Check {
         const NAME: &str = "issues";
         let (figures, wrong) = self.figures.now();
         let slowest = self
@@ -620,9 +628,9 @@ impl Texts {
                 true => "",
                 false => ", still being filled",
             };
-            let private = match h.seen.private {
-                Some(false) => "",
-                _ => ", for the operator only",
+            let private = match h.seen.public(now, &figures) {
+                true => "",
+                false => ", for the operator only",
             };
             format!("{name}: {} copied{filled}{private}", h.items.len())
         });
@@ -631,7 +639,10 @@ impl Texts {
         let walks = walks.filter_map(|(name, h)| Some(format!("{name}: {}", h.trouble.as_ref()?)));
         let looks = held.iter();
         let looks = looks.filter_map(|(name, h)| {
-            let why = h.seen.trouble.as_ref()?;
+            // It was public, and the forge was not asked again in time.
+            let old = h.seen.private == Some(false) && !h.seen.public(now, &figures);
+            let old = old.then_some("the last answer of the forge is too old");
+            let why = h.seen.trouble.as_deref().or(old)?;
             Some(format!("{name}: not known to be public: {why}"))
         });
         let mut troubles: Vec<String> = walks.chain(looks).collect();

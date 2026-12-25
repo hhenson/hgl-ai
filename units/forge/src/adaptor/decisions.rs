@@ -1000,7 +1000,7 @@ async fn record(
         match lacks {
             Some(lacks) => {
                 let words = words.as_deref_mut().map(|words| (words, of));
-                match post(&lacks, &text, held.as_deref_mut(), words).await {
+                match post(ingress, &lacks, &text, held.as_deref_mut(), words).await {
                     Ok(()) => (),
                     Err(Failed::Forge(why)) => {
                         owed.get_or_insert(why);
@@ -1010,6 +1010,8 @@ async fn record(
                 }
             }
             None => {
+                // An earlier try wrote it, and its answer can have come before the comment.
+                ingress.changed(&issue.repo, issue.issue);
                 if let Some(words) = &mut words {
                     words.begin(of, issue, false).await.map_err(away)?;
                 }
@@ -1112,6 +1114,7 @@ enum Failed {
 
 /// `words`: where the comment of this event is recorded before it is sent.
 async fn post(
+    ingress: &Ingress,
     lacks: &Lacks<'_>,
     text: &str,
     mut held: Option<&mut ready::Held<'_>>,
@@ -1130,8 +1133,10 @@ async fn post(
         let begun = words.begin(of, issue, true).await;
         begun.map_err(|_| Failed::Hub(HUB.into()))?;
     }
-    let write = landings::write(repo, Method::Post, path, &body, &what);
-    write.await.map_err(Failed::Forge)?;
+    let wrote = landings::write(repo, Method::Post, path, &body, &what).await;
+    // Also after an error, which can be a lost answer, and before the hub can fail.
+    ingress.changed(&issue.repo, issue.issue);
+    wrote.map_err(Failed::Forge)?;
     match held {
         Some(held) => held.written().await.map_err(away),
         None => Ok(()),

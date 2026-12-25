@@ -93,7 +93,8 @@ impl Forge {
                 let since = asked("since").unwrap();
                 let all = self.comments.values().flatten();
                 let new = all.filter(|c| c["updated_at"].as_str().unwrap() >= since);
-                let new: Vec<Value> = new.cloned().collect();
+                let mut new: Vec<Value> = new.cloned().collect();
+                new.sort_by_key(|c| c["id"].as_u64());
                 if self.busy {
                     let id = 2000 + u64::try_from(new.len()).unwrap();
                     self.comment(40, id, "one more", "2026-12-18T07:00:00Z");
@@ -218,6 +219,10 @@ impl Rig {
 
     async fn once(&self) {
         self.texts.once(&self.clock).await;
+    }
+
+    fn check(&self) -> hgl_ai_kit::Check {
+        self.texts.check(self.clock.now())
     }
 
     fn hear(&self, number: u64) {
@@ -421,7 +426,7 @@ async fn a_stop_while_filling_loses_nothing_and_a_search_says_that_it_goes_on() 
     // The repository, the first page with the comment of one, and no second page.
     rig.forge().left = Some(3);
     rig.once().await;
-    let check = rig.texts.check();
+    let check = rig.check();
     assert!(check.detail.contains("50 copied, still being filled"));
     assert!(check.detail.contains("HTTP 503"), "{}", check.detail);
     rig.restart();
@@ -467,7 +472,7 @@ async fn an_item_that_cannot_be_read_does_not_hold_the_others() {
     let found = rig.found(json!({"words":"passkey"})).await;
     assert_eq!(found["issues"].as_array().unwrap().len(), 1);
     assert_eq!(found["filling"], true);
-    assert!(rig.texts.check().detail.contains("alpha#12"));
+    assert!(rig.check().detail.contains("alpha#12"));
     rig.forge()
         .comments
         .insert(12, vec![json!({"id":3,"body":"now"})]);
@@ -573,15 +578,23 @@ async fn a_repository_that_is_made_private_is_hidden_without_an_event() {
     rig.clock.pass(1);
     rig.once().await;
     assert_eq!(state().await, State::Refused);
-    let detail = rig.texts.check().detail;
+    let detail = rig.check().detail;
     assert!(detail.contains("alpha: not known to be public"), "{detail}");
     rig.forge().left = None;
     rig.clock.pass(1);
     rig.once().await;
     assert_eq!(state().await, State::Done);
-    // Nor is an old one, where the copy does not get to ask.
+    let check = rig.check();
+    assert_eq!(check.level, hgl_ai_kit::Level::Ok, "{}", check.detail);
+    assert!(!check.detail.contains("operator only"), "{}", check.detail);
+    // Nor is an old one, where the copy does not get to ask. The health check says so.
     rig.clock.pass(1);
     assert_eq!(state().await, State::Refused);
+    let check = rig.check();
+    assert_eq!(check.level, hgl_ai_kit::Level::Warn);
+    for said in ["alpha: 3 copied, for the operator only", "too old"] {
+        assert!(check.detail.contains(said), "{}", check.detail);
+    }
     // All that without another full read.
     assert_eq!(rig.asked("alpha/issues"), walks);
 }
@@ -714,6 +727,101 @@ async fn an_edited_comment_that_moves_between_two_pages_is_found() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_new_comment_does_not_hide_that_another_was_deleted_between_two_pages() {
+    let rig = Rig::new();
+    // The first comment of the second page is on an issue of its own.
+    let on = |id| if id == 1050 { 12 } else { 40 };
+    for id in 1000..1060 {
+        rig.forge()
+            .comment(on(id), id, "the same", "2026-12-11T10:00:00Z");
+    }
+    rig.once().await;
+    for id in 1000..1060 {
+        rig.forge()
+            .comment(on(id), id, "a lighthouse", "2026-12-18T00:30:00Z");
+    }
+    // After the first page one of it goes and one comes at the end: the count stays.
+    rig.forge().withdrawn = Some(1003);
+    rig.forge().busy = true;
+    rig.clock.pass(7);
+    rig.once().await;
+    assert!(rig.forge().withdrawn.is_none());
+    assert_eq!(rig.numbers("lighthouse").await, [12, 40]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_list_does_not_undo_a_change_of_the_same_second() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Leaping(Lock::new("2026-12-18T00:00:00Z".parse().unwrap()));
+    let copy: Arc<std::sync::OnceLock<Arc<find::Texts>>> = Arc::default();
+    let heard = copy.clone();
+    let mut forge = Forge::default();
+    forge.item(1, "Open", "passkey", "2026-12-17T10:00:00Z");
+    let forge = Lock::new(forge);
+    // It is closed, and the event of that comes, while the list with the open one is on its way.
+    let script = Arc::new(Scripted::handler(API, move |req| {
+        let mut forge = forge.lock().unwrap();
+        let page = forge.answer(req.url);
+        let item = forge.items.get_mut(&1).unwrap();
+        if req.url.contains("/issues?") && item["state"] == "open" {
+            item["state"] = json!("closed");
+            let now = "2026-12-18T00:00:00Z".parse().unwrap();
+            heard.get().unwrap().hear("alpha", 1, now);
+        }
+        Ok(page)
+    }));
+    let texts = Arc::new(texts(&script, dir.path()));
+    assert!(copy.set(texts.clone()).is_ok());
+    texts.once(&clock).await;
+    let body = json!({"words":"passkey"});
+    let found = answered(&texts, &clock, "operator", body).await;
+    assert_eq!(found.value.unwrap()["issues"][0]["state"], "closed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_renamed_label_has_what_carries_it_read_again() {
+    let rig = Rig::new();
+    rig.forge().items.get_mut(&12).unwrap()["labels"] = json!([{"name":"Codex"}]);
+    rig.once().await;
+    rig.texts.hear_label("alpha", "codex", rig.clock.now());
+    assert_eq!(rig.texts.take_heard(), [("alpha".to_owned(), 12)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_label_that_is_renamed_while_an_issue_is_read_has_it_read_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Leaping(Lock::new("2026-12-18T00:00:00Z".parse().unwrap()));
+    let copy: Arc<std::sync::OnceLock<Arc<find::Texts>>> = Arc::default();
+    let heard = copy.clone();
+    let mut forge = Forge::default();
+    forge.item(1, "Open", "passkey", "2026-12-17T10:00:00Z");
+    forge.items.get_mut(&1).unwrap()["labels"] = json!([{"name":"codex"}]);
+    forge.comment(1, 5, "more", "2026-12-17T10:00:00Z");
+    let forge = Lock::new(forge);
+    // The issue came with the old name, and its comments are on their way.
+    let script = Arc::new(Scripted::handler(API, move |req| {
+        let mut forge = forge.lock().unwrap();
+        let page = forge.answer(req.url);
+        let labels = &mut forge.items.get_mut(&1).unwrap()["labels"];
+        if req.url.contains("/issues/1/comments") && labels[0]["name"] == "codex" {
+            *labels = json!([{"name":"Up next"}]);
+            let now = "2026-12-18T00:00:00Z".parse().unwrap();
+            heard.get().unwrap().hear_label("alpha", "codex", now);
+        }
+        Ok(page)
+    }));
+    let texts = Arc::new(texts(&script, dir.path()));
+    assert!(copy.set(texts.clone()).is_ok());
+    texts.once(&clock).await;
+    let body = json!({"words":"passkey"});
+    let found = answered_in(2, &texts, &clock, "operator", body).await;
+    assert_eq!(
+        found.value.unwrap()["issues"][0]["labels"],
+        json!(["Up next"])
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn comments_that_arrive_between_two_pages_do_not_hold_a_full_read() {
     let rig = Rig::new();
     for id in 1000..1060 {
@@ -728,11 +836,11 @@ async fn comments_that_arrive_between_two_pages_do_not_hold_a_full_read() {
     rig.forge().busy = true;
     rig.clock.pass(7);
     rig.once().await;
-    // Two pages, each read once.
-    assert_eq!(rig.asked("issues/comments"), 2);
+    // Two pages, and the first once more.
+    assert_eq!(rig.asked("issues/comments"), 3);
     assert_eq!(rig.numbers("lighthouse").await, [40]);
     assert_eq!(rig.numbers("\"one more\"").await, [40]);
-    let detail = rig.texts.check().detail;
+    let detail = rig.check().detail;
     assert!(!detail.contains("not read"), "{detail}");
 }
 

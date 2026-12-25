@@ -34,9 +34,22 @@ pub(super) struct Due {
     pub trouble: Option<String>,
 }
 
+/// What the copy lacks of a row of a list.
+enum Lack {
+    Nothing,
+    /// The row is newer.
+    Row,
+    /// The row differs and is of the same second, so either can be the newer one.
+    Unsure,
+}
+
 fn id(row: &Value, field: &str) -> Result<u64> {
     let id = row[field].as_u64().filter(|n| *n > 0);
     id.ok_or_else(|| resp("the copy of the issues", "a row has no number"))
+}
+
+fn ids(rows: &[Value]) -> Result<Vec<u64>> {
+    rows.iter().map(|row| id(row, "id")).collect()
 }
 
 fn text(value: &Value) -> String {
@@ -113,6 +126,29 @@ impl Texts {
         entry.at = Some(now);
         drop(due);
         self.wake.notify_one();
+    }
+
+    /// This label of the repository has another name now, which changes no issue's time.
+    /// What is being read meanwhile is read again by [`Self::refresh`].
+    pub fn hear_label(&self, repo: &str, label: &str, now: Time) {
+        if !self.files.contains_key(repo) {
+            return;
+        }
+        let on: Vec<u64> = {
+            let mut held = self.held();
+            let held = held.entry(repo.to_owned()).or_default();
+            held.renames += 1;
+            let has = |e: &Entry| e.labels.iter().any(|l| l.eq_ignore_ascii_case(label));
+            let items = held.items.iter().filter(|(_, e)| has(e));
+            items.map(|(n, _)| *n).collect()
+        };
+        for number in on {
+            self.hear(repo, number, now);
+        }
+    }
+
+    fn renames(&self, repo: &str) -> u64 {
+        self.held().get(repo).map_or(0, |h| h.renames)
     }
 
     fn take(&self, now: Time) -> Option<Target> {
@@ -232,7 +268,8 @@ impl Texts {
 
     /// All comments of a list, by their IDs. One that gets shorter meanwhile is begun again,
     /// since a comment can have moved to a page that was read before. One that gets longer
-    /// only repeats some.
+    /// only repeats some. The count does not show a deletion where another comment came, so
+    /// the pages before the last are read once more: a deletion on them changes them.
     async fn comments(
         &self,
         clock: &dyn Clock,
@@ -241,9 +278,11 @@ impl Texts {
     ) -> Result<BTreeMap<u64, Value>> {
         'tries: for _ in 0..TRIES {
             let (mut found, mut total) = (BTreeMap::new(), None);
+            let mut pages = Vec::new();
             for page in 1.. {
                 let (rows, count) = self.page(clock, repo, COMMENTS, path, page).await?;
                 let before = found.len();
+                pages.push(ids(&rows)?);
                 for row in rows {
                     found.insert(id(&row, "id")?, row);
                 }
@@ -251,6 +290,13 @@ impl Texts {
                     continue 'tries;
                 }
                 if found.len() >= count {
+                    pages.pop();
+                    for (n, first) in pages.iter().enumerate() {
+                        let (again, _) = self.page(clock, repo, COMMENTS, path, n + 1).await?;
+                        if ids(&again)? != *first {
+                            continue 'tries;
+                        }
+                    }
                     return Ok(found);
                 }
                 if found.len() == before {
@@ -262,41 +308,46 @@ impl Texts {
     }
 
     /// Whether the copy lacks what this row of a list shows. A row that is older than the
-    /// copy shows nothing.
-    fn lacks(&self, repo: &str, number: u64, row: &Value) -> Result<bool> {
+    /// copy shows nothing. The forge's times are in whole seconds.
+    fn lacks(&self, repo: &str, number: u64, row: &Value) -> Result<Lack> {
         let at = time(row, "updated_at")?;
         let held = self.held();
         let entry = held.get(repo).and_then(|h| h.items.get(&number));
-        Ok(entry.is_none_or(|e| {
-            at > e.updated_at
-                || at == e.updated_at
-                    && (row["comments"].as_u64().unwrap_or_default() != e.count
-                        || row["state"] != e.state.as_str()
-                        || row["title"] != e.title.as_str()
-                        || labels(row) != e.labels)
-        }))
+        let Some(e) = entry.filter(|e| at <= e.updated_at) else {
+            return Ok(Lack::Row);
+        };
+        let differs = row["comments"].as_u64().unwrap_or_default() != e.count
+            || row["state"] != e.state.as_str()
+            || row["title"] != e.title.as_str()
+            || labels(row) != e.labels;
+        Ok(match at == e.updated_at && differs {
+            true => Lack::Unsure,
+            false => Lack::Nothing,
+        })
     }
 
-    /// Read an item into the copy. `row`: it is this one, from a list just read.
+    /// Read an item into the copy. `row`: it is this one, from a list just read, with the
+    /// [`Self::renames`] from before that list.
     async fn refresh(
         &self,
         clock: &dyn Clock,
         repo: &ForgejoForge,
         number: u64,
-        row: Option<&Value>,
+        row: Option<(&Value, u64)>,
     ) -> Result<()> {
         let name = &repo.repo;
         let files = self.files.get(name).ok_or_else(|| not_found(name))?;
         let path = format!("{}/issues/{number}", repo.repo_api(name)?);
         let read;
-        let row = match row {
+        let (row, renames) = match row {
             Some(row) => row,
             None => {
+                let renames = self.renames(name);
                 self.pace(clock).await;
                 match repo.get_opt("issue of the copy", &path, MAX_JSON).await? {
                     Some(row) => {
                         read = row;
-                        &read
+                        (&read, renames)
                     }
                     None => {
                         files.remove(number)?;
@@ -338,8 +389,12 @@ impl Texts {
             comments,
         };
         files.keep(&item)?;
-        if let Some(held) = self.held().get_mut(name) {
+        let renamed = self.held().get_mut(name).is_some_and(|held| {
             held.items.insert(number, Arc::new(Entry::new(&item)));
+            held.renames != renames
+        });
+        if renamed {
+            self.hear(name, number, clock.now());
         }
         Ok(())
     }
@@ -380,6 +435,7 @@ impl Texts {
             self.catch_up(clock).await;
             let path = format!("{api}/issues?state=all");
             let what = "issues of the copy";
+            let renames = self.renames(name);
             let (rows, count) = self.page(clock, repo, what, &path, page).await?;
             let fewer = total.replace(count).is_some_and(|t| count < t);
             for row in &rows {
@@ -387,9 +443,12 @@ impl Texts {
                 seen.insert(number);
                 // An event can have come since the list was read. The copy is newer then.
                 self.catch_up(clock).await;
-                if self.lacks(name, number, row)?
-                    && let Err(e) = self.refresh(clock, repo, number, Some(row)).await
-                {
+                let row = match self.lacks(name, number, row)? {
+                    Lack::Nothing => continue,
+                    Lack::Row => Some((row, renames)),
+                    Lack::Unsure => None,
+                };
+                if let Err(e) = self.refresh(clock, repo, number, row).await {
                     self.hear(name, number, clock.now());
                     let target = (name.clone(), number);
                     if let Some(due) = self.due().get_mut(&target) {
