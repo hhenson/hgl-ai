@@ -747,6 +747,14 @@ impl Bound {
             tracing::warn!("note {} to {} names another task", msg.env.id, self.name);
             return Ok(d.term().await?);
         }
+        if msg.env.kind == deputy::WAKE {
+            tracing::warn!(
+                "note {} to {} is for the deputy alone",
+                msg.env.id,
+                self.name
+            );
+            return Ok(d.term().await?);
+        }
         self.quiet = 0;
         self.owed.given(&d);
         let Some((d, moved)) = passed::arrived(bus, &self.name, &self.known, d).await? else {
@@ -1007,6 +1015,7 @@ impl Bound {
                 ready,
                 again: false,
                 rules,
+                ways: &state.rules["ways"],
             };
             let mut job = order.job(bus).await?.context("no job")?;
             let Some(_held) = admission.hold(bus).await else {
@@ -1036,6 +1045,7 @@ impl Bound {
                 ready: None,
                 again: true,
                 rules,
+                ways: &state.rules["ways"],
             };
             let Some(mut job) = order.job(bus).await? else {
                 return Ok(());
@@ -1095,6 +1105,7 @@ impl Bound {
                 ready: None,
                 again: false,
                 rules,
+                ways: &state.rules["ways"],
             };
             let Some(mut job) = order.job(bus).await? else {
                 tracing::warn!("{} waits for the inputs of its turn", self.name);

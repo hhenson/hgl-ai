@@ -28,3 +28,10 @@ time = "20m"
 name = "selection"
 run = "tests/selection_env"
 time = "10m"
+
+[[step]]
+name = "serve"
+run = "tests/serve"
+platforms = ["linux"]
+needs = ["tool:nats-server", "tool:git"]
+time = "10m"

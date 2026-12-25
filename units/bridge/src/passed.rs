@@ -10,6 +10,11 @@ use std::collections::BTreeSet;
 /// Why a note waits whose document cannot be read.
 pub(super) const NOTE_UNREAD: &str = "its document cannot be read, and only a drop gets past it";
 
+/// In a note's document: its seat gave it up, with no turn and no override (`at`, `why`).
+/// That is final, whatever seat the rules make of its addressee later. The contract's `end`
+/// has no such kind.
+pub(super) const GIVEN_UP: &str = "given_up";
+
 /// Why every seat is held while the rules are not to be read.
 pub(super) const UNREAD: &str = "the rules could not be read";
 
@@ -21,6 +26,8 @@ pub(super) struct Known {
     /// Moved to another seat, which has not started its turn yet.
     away: BTreeSet<String>,
     unread: BTreeSet<String>,
+    /// A seat gave it up, and nobody takes it any more ([`GIVEN_UP`]).
+    given_up: BTreeSet<String>,
     /// The place of the `moved` note that brought each note that came by one.
     moved: BTreeMap<String, kit::Place>,
     /// Why a note's last try started no turn, where nobody else says so.
@@ -38,12 +45,15 @@ impl Known {
         self.delivers.remove(id);
         self.away.remove(id);
         self.unread.remove(id);
+        self.given_up.remove(id);
         let Some(doc) = doc else {
             return;
         };
         self.at.insert(id.into(), doc.revision.0);
         if !readable(bus, id, &doc.value) {
             self.unread.insert(id.into());
+        } else if doc.value.get(GIVEN_UP).is_some() {
+            self.given_up.insert(id.into());
         } else if !ways::ours(name, &doc.value["seat"]) {
             self.away.insert(id.into());
         } else if ways::delivers(&doc.value) {
@@ -65,6 +75,10 @@ impl Known {
         self.unread.contains(&msg.env.id)
     }
 
+    pub fn given_up(&self, msg: &Message) -> bool {
+        self.given_up.contains(&msg.env.id)
+    }
+
     pub fn away(&self, msg: &Message) -> bool {
         self.away.contains(&msg.env.id)
     }
@@ -78,7 +92,12 @@ impl Known {
         self.at.retain(|id, _| ids.contains(id));
         self.why.retain(|id, _| ids.contains(id));
         self.moved.retain(|id, _| ids.contains(id));
-        for set in [&mut self.delivers, &mut self.away, &mut self.unread] {
+        for set in [
+            &mut self.delivers,
+            &mut self.away,
+            &mut self.unread,
+            &mut self.given_up,
+        ] {
             set.retain(|id| ids.contains(id));
         }
     }
