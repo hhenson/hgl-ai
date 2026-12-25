@@ -243,9 +243,9 @@ async fn resolve_account(
             records.push(record);
         }
     }
-    let by_login = records.iter().filter(|r| {
-        r.host == host && r.login.as_deref() == Some(named) && r.replaced_by.is_none()
-    });
+    let by_login = records
+        .iter()
+        .filter(|r| r.host == host && r.login.as_deref() == Some(named) && r.replaced_by.is_none());
     if let Some(rec) = newest(by_login) {
         return Ok(Some((rec.account.clone(), rec.profile.clone())));
     }
@@ -326,7 +326,11 @@ pub async fn publish_if_spent(hub: &dyn Hub, msg: &Message) -> Result<bool> {
     }
     let body = serde_json::to_value(&refusal)?;
     if !schema::accepts("evt.usage.spent.v1", &body) {
-        warn_skip(&turn.source_id, &turn.turn_id, "payload does not fit evt.usage.spent.v1");
+        warn_skip(
+            &turn.source_id,
+            &turn.turn_id,
+            "payload does not fit evt.usage.spent.v1",
+        );
         return Ok(false);
     }
     let mut draft = Draft::new(SPENT, body).id(id);

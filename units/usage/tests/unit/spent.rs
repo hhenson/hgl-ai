@@ -42,7 +42,11 @@ impl Bench {
 
     async fn give(&self, kind: &str, v: u32, id: &str, host: &str, body: Value) -> Message {
         let msg = self.publish(kind, v, id, host, body).await;
-        assert_eq!(self.svc.handle(&self.ctx, &msg).await, Handled::Done, "{id}");
+        assert_eq!(
+            self.svc.handle(&self.ctx, &msg).await,
+            Handled::Done,
+            "{id}"
+        );
         msg
     }
 
@@ -151,7 +155,10 @@ async fn v2_and_v3_allowance_spent_turns_publish_quota_refusal() {
     let events = b.spent_events();
     assert_eq!(events.len(), 3);
 
-    let first_id = spent::event_id("20261219T120000Z-host-a-impl-demo-16-1-1", "20261219T123700Z");
+    let first_id = spent::event_id(
+        "20261219T120000Z-host-a-impl-demo-16-1-1",
+        "20261219T123700Z",
+    );
     assert_eq!(events[0].env.id, first_id);
     assert_eq!(
         events[0].body,

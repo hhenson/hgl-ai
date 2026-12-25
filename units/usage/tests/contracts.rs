@@ -185,7 +185,10 @@ async fn published_evt_usage_spent_matches_contract_schema() {
     let turn_msg = usage.fetch("turn-spent").await.unwrap().unwrap();
     assert_eq!(svc.handle(&ctx, &turn_msg).await, Handled::Done);
 
-    let id = spent::event_id("20261219T120000Z-host-a-impl-demo-16-1-1", "20261219T123700Z");
+    let id = spent::event_id(
+        "20261219T120000Z-host-a-impl-demo-16-1-1",
+        "20261219T123700Z",
+    );
     let published = usage.fetch(&id).await.unwrap().unwrap();
     let wire = published.to_json();
     let env_schema = root.join("common/envelope.v1.schema.json");

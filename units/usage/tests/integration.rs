@@ -445,7 +445,10 @@ async fn live_spent_over_a_restart() {
     let delivery = spent_events.next().await.unwrap().unwrap();
     delivery.ack().await.unwrap();
     let first = delivery.message.unwrap();
-    let first_id = spent::event_id("20261219T120000Z-host-a-impl-demo-16-1-1", "20261219T123700Z");
+    let first_id = spent::event_id(
+        "20261219T120000Z-host-a-impl-demo-16-1-1",
+        "20261219T123700Z",
+    );
     assert_eq!(first.env.id, first_id);
     assert_eq!(first.env.kind, "evt.usage.spent");
     assert_eq!(first.env.v, 1);
