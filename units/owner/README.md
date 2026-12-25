@@ -95,8 +95,8 @@ with what is missing first, and a `context` of the question's own comes after th
   The event of a rule that the gate set gives no second one: it has the gate's `request`.
 
 `decide`, `correct` and `strike` go as an answer does, with `evt.owner.decided` in step 4 and no
-note. What the event says is fixed in the pending document before the record is written. An
-answer has its own event and none of these.
+note. What the event says, and the last event's place before it, are fixed in the pending document
+before the record is written. An answer has its own event and none of these.
 
 ## The gate
 
@@ -118,8 +118,9 @@ does it as the act's row in `powers` of the rules says. Design: page 9, "What it
 - **The ends:** `done`, `declined`, `refused` with its reason, `replaced` (not by one that is
   refused), `closed` with its thread. A note that is dropped makes its `pass` refused.
 - **A stop:** the act is written down as it goes out before the record says `doing`, under an id made
-  from the thread's and the proposal's. It goes out again as it was written down, and nothing is
-  compared. One that has its end goes out no more.
+  from the thread's and the proposal's, with the last event's place before a decision's event. It goes
+  out again as it was written down, and nothing is compared; a decision's event is looked for on the
+  hub from that place before it goes out again. One that has its end goes out no more.
 - **`rule` and `way`** change one key of the rules (`req.rules.set`); a hold is a rule, and `way` is for
   the keys of `ways` alone. `by`, `thread`, `tapped` and the revision are the unit's, not the model's.
   - The card has `key`, `now` and `then`, read here. At the tap that key is read again. With the same
@@ -468,10 +469,10 @@ events for 14 days only, and `thread show` puts it together again.
 | `doc.owner.answered.<thread>` | An answer that the record shortened |
 | `doc.owner.decision.<thread>.<decision>` | A decision that the record dropped, and the revision that had it |
 | `doc.owner.change.<thread>.<change>` | A change that the record dropped |
-| `doc.owner.pending.<request>` | An input that is not finished, and what a decision's event says |
+| `doc.owner.pending.<request>` | An input that is not finished, and for a decision what its event says and the last event's place before it |
 | `doc.owner.note.<note>` | The thread and the message that a note carries, the model chosen, the proposal that passed it on, and the last event's place before the message's own event. An answer to unit release has one too, though no note |
 | `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, its tap, and the taps after which its card was shown again; what its cards are counted by; its last state once the record has dropped it |
-| `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, and what its events said so far |
+| `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, the last event's place before a decision's event, and what its events said so far |
 | `doc.owner.gone.<thread>.<proposal>` | The end that a `close` gave to an act whose proposal is gone or cannot be read, so that it is not asked for anew |
 | `doc.owner.closing.<request>` | The record that a `close` writes, the revision that it writes over, and the seat waiting on an open question that it closes |
 | `doc.owner.closed-over.<request>` | The thread's record before that `close`, as the hub had it |

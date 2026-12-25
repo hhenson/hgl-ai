@@ -632,6 +632,115 @@ async fn a_decision_is_recorded_as_the_deputys_line() {
     assert!(old["replaced_by"].is_object() && all.len() == 2);
 }
 
+/// The process ends right before or right after a decision proposal's `evt.owner.decided` is
+/// published, and starts again once the hub no longer knows the event's id: one that is on the
+/// hub is not published again.
+#[tokio::test]
+async fn a_decision_proposal_event_goes_out_once_also_after_a_day() {
+    let kind = "evt.owner.decided";
+    for by_tap in [false, true] {
+        for cut in ["before publish", "before place", "before end"] {
+            let mut gate = Gate::new().await;
+            let note = gate.note.clone();
+            if by_tap {
+                let mut p = powers();
+                p["decision"] = json!({ "asked": "tap", "alone": "never" });
+                gate.fleet.table(p).await;
+                gate.proposes(of(decision("p-1", "r-1"), &note)).await;
+                assert_eq!(gate.proposal("p-1").await["state"], "waiting");
+            }
+            // Every event is read. The service is stopped, so nothing goes on before the next
+            // start.
+            gate.fleet.check("h-1", "inputs").await;
+            gate.up.stop().await.unwrap();
+
+            let tries = || {
+                let all = gate.fleet.bus.sent_calls();
+                all.iter().filter(|(subject, _)| subject == kind).count()
+            };
+            let record = format!("doc.owner.thread.{}", gate.thread);
+            let ended = format!("doc.owner.ended.{}.p-1", gate.thread);
+            let doing = format!("doc.owner.doing.{}.p-1", gate.thread);
+            let sent = cut != "before publish";
+            // `Step::Begin` writes the record, then `tell` publishes and writes the event's place
+            // on it, then `end` writes `ended` before the doing document goes.
+            match cut {
+                "before publish" => gate.fleet.bus.cut(kind, 0),
+                "before place" => gate.fleet.bus.cut(&record, 1),
+                _ => gate.fleet.bus.cut(&ended, 0),
+            }
+            let limits = Live::default().refresh().limits();
+            let hub = gate.fleet.owner();
+            if by_tap {
+                let body = json!({ "type": "accept", "id": gate.thread, "proposal": "p-1",
+                    "session": "ses-1", "user": "github:owner-login" });
+                let request = json!({ "env": { "id": "t-1", "kind": "req.owner.answer", "v": 2,
+                    "time": "20261218T182000Z", "sender": "console" }, "body": body });
+                let place = Place::new("REQ", 1);
+                let request = Message::decode(request.to_string().as_bytes(), place).unwrap();
+                let taken = store::take(hub.as_ref(), &request, &limits, None).await;
+                let stopped = matches!(taken, Ok(store::Outcome::Unfinished(_)));
+                assert!(stopped, "tap {cut}: {taken:?}");
+            } else {
+                let msg = json!({
+                    "env": {
+                        "id": "e-p1",
+                        "kind": "evt.roles.proposed",
+                        "v": 1,
+                        "time": "20261218T182000Z",
+                        "sender": "bridge.host-a",
+                        "seat": "deputy",
+                        "role": "deputy",
+                        "about": { "ask": gate.thread },
+                    },
+                    "body": of(decision("p-1", "r-1"), &note),
+                });
+                let place = Place::new("EVT", 99);
+                let msg = Message::decode(msg.to_string().as_bytes(), place).unwrap();
+                let done = hgl_ai_owner::gate::proposed(hub.as_ref(), &msg, &limits, None, None);
+                let res = done.await;
+                let stopped = matches!(res, Err(store::Error::Hub(_)));
+                assert!(stopped, "at_once {cut}: {res:?}");
+            }
+            assert_eq!(tries(), usize::from(sent), "{by_tap} {cut}");
+            assert_eq!(leftovers(&gate.fleet).await.len(), 1, "{by_tap} {cut}");
+
+            // Others go on meanwhile.
+            let fleet = &gate.fleet;
+            fleet
+                .seat_says(worker(), "q-4567cdef", "ask-2", ask())
+                .await;
+            gate.fleet.clock.advance(Duration::hours(25));
+            let mut left = gate.fleet.owner().doc_watch(&doing).await.unwrap();
+            gate.up = gate.fleet.start().await;
+            gate.becomes("p-1", "done").await;
+            while !left.next().await.unwrap().unwrap().is_deleted() {}
+            // The hub in memory knows an id for ever, so the tries are counted.
+            assert_eq!(tries(), 1, "{by_tap} {cut}");
+            assert!(gate.fleet.pending().await.is_empty(), "{by_tap} {cut}");
+            let stored = gate.fleet.bus.stored();
+            let own = stored.into_iter().rfind(|m| m.subject == kind);
+            let place = own.unwrap().place.seq;
+            let t = gate.fleet.thread(&gate.thread).await;
+            assert_eq!(t["seq"], place, "{by_tap} {cut}");
+
+            // Asked again after its end, it does not go out again either.
+            if by_tap {
+                let reply = gate.accepts("t-1", "p-1").await;
+                assert_eq!(reply.state, State::Done, "{reply:?}");
+            } else {
+                let body = of(decision("p-1", "r-1"), &note);
+                let by = ("deputy", "deputy");
+                let got = gate.comes("bridge.host-a", by, "e-p1", body).await;
+                assert_eq!(got, Handled::Done);
+            }
+            assert_eq!(tries(), 1, "{by_tap} {cut}");
+            assert!(gate.fleet.pending().await.is_empty(), "{by_tap} {cut}");
+            gate.up.stop().await.unwrap();
+        }
+    }
+}
+
 /// The twentieth task of a day is filed at once and the next one waits. A tap is not counted,
 /// and the next day, in UTC, begins anew.
 #[tokio::test]
