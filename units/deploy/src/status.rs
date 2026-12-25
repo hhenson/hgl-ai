@@ -1599,7 +1599,7 @@ fn filter_host_fields(
         return;
     }
     let kept_units = object_keys(&host_val["units"]);
-    if let Some(services) = host_val["services"].as_array_mut() {
+    if let Some(services) = host_val.get_mut("services").and_then(Value::as_array_mut) {
         services.retain(|s| s.as_str().is_some_and(|u| kept_units.contains(u)));
     }
     let mut kept_orders = Set::new();
@@ -1621,7 +1621,7 @@ fn filter_host_fields(
     {
         kept_orders.insert(f.id.clone());
     }
-    if let Some(active) = host_val["active"].as_object_mut() {
+    if let Some(active) = host_val.get_mut("active").and_then(Value::as_object_mut) {
         active.retain(|id, _| kept_orders.contains(id));
     }
 }
@@ -1663,7 +1663,7 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
             let Some(meta) = known_hosts.get(host) else {
                 return false;
             };
-            if let Some(units) = host_val["units"].as_object_mut() {
+            if let Some(units) = host_val.get_mut("units").and_then(Value::as_object_mut) {
                 units.retain(|unit, rec| {
                     if filter.unit.as_deref().is_some_and(|w| w != unit) {
                         return false;
@@ -1679,7 +1679,7 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
             }
             filter_host_fields(host, host_val, &index, filter, flight_stalled);
             if filter.stalled
-                && let Some(restarts) = host_val["restarts"].as_object_mut()
+                && let Some(restarts) = host_val.get_mut("restarts").and_then(Value::as_object_mut)
             {
                 restarts.retain(|id, _| meta.stalled_restarts.contains(id));
             }
