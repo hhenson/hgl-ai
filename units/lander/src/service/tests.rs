@@ -179,3 +179,30 @@ fn a_long_trouble_is_cut_where_it_stands() {
     assert_eq!(demo.chars().count(), "demo: ".len() + most);
     assert_eq!(other, format!("other: {two}"));
 }
+
+#[test]
+fn receiver_identity_error_in_renewal_diagnostic_honors_receiver_error_chars() {
+    let why = anyhow::anyhow!("part `asks`: bad row");
+    let err = || Err(anyhow::anyhow!("{}", "x".repeat(200)));
+    let short = renewable_error("demo", 7, &why, err(), 20).to_string();
+    assert!(
+        short.ends_with(&format!(
+            " (the receiver's ID is not known: {}...)",
+            "x".repeat(17)
+        )),
+        "{short}"
+    );
+    let tiny = renewable_error("demo", 7, &why, err(), 2).to_string();
+    assert!(
+        tiny.ends_with(" (the receiver's ID is not known: xx)"),
+        "{tiny}"
+    );
+    let wide = renewable_error("demo", 7, &why, err(), 250).to_string();
+    assert!(
+        wide.ends_with(&format!(
+            " (the receiver's ID is not known: {})",
+            "x".repeat(200)
+        )),
+        "{wide}"
+    );
+}
