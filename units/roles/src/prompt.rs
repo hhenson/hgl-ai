@@ -8,6 +8,7 @@ use crate::{
     redact::{escape, redact, single_line},
     review::{Delta, Review, Scope},
     target::Ask,
+    test_writer::Open,
     work::{Conflict, Given, HYGIENE, MAX_NAMED},
 };
 use serde_json::{Value, json};
@@ -139,7 +140,8 @@ fn skills(s: &mut String, ready: &Ask, relay: bool, record: &str) {
             "Read the log of a build or a test run\n",
             include_str!("../skills/logs.md"),
             "Look up and propose issues\n",
-            include_str!("../skills/issues.md")
+            include_str!("../skills/issues.md"),
+            include_str!("../skills/issue-show.md")
         )
     } else {
         ""
@@ -154,6 +156,47 @@ fn skills(s: &mut String, ready: &Ask, relay: bool, record: &str) {
         include_str!("../skills/ask.md"),
         include_str!("../skills/replies.md")
     );
+}
+
+/// A test writer's turn (hgl-ai#5372): for a new ask, or for the answer to its own test run.
+pub fn tests(j: &Job, open: &Open, limits: &Limits, relay: bool) -> String {
+    let b = &j.binding;
+    let (ask, tested) = (&open.ask, &open.tested);
+    let mut s = format!(
+        "You are seat `{}` (test writer) on host `{}`, running {} with {} model `{}`.\nYou write tests for build {} of {}#{}, unit `{}`, commit {}, and find out what they show. Each test runs {} times. The ask is {}.\nThe checkout is the current directory: the task's test tree, a copy at that commit with your tests so far. Nothing of it reaches the task's branch. Git is not available in this turn.\nThe role commits what you leave and pushes it to the probe branch `{}` at turn end. {HYGIENE} Return a JSON handoff with done, next, open, found and a layer array of {{layer, line, rests_on}}.\n{}",
+        j.serves(),
+        b.host,
+        b.runtime,
+        b.family,
+        b.model,
+        ask.build,
+        j.repo(),
+        j.issue(),
+        tested.unit,
+        tested.head,
+        ask.times,
+        ask.ask,
+        open.branch(j.issue()),
+        include_str!("../skills/test-writer.md")
+    );
+    if let Some(run) = &open.run {
+        let _ = writeln!(
+            s,
+            "The last test run that you asked for is of the custom build {run}. A result of another build is not of these tests."
+        );
+    }
+    if relay {
+        s.push_str(concat!(
+            "Read the log of a build or a test run\n",
+            include_str!("../skills/logs.md"),
+            "Look up and propose issues\n",
+            include_str!("../skills/issues.md"),
+            include_str!("../skills/issue-show.md")
+        ));
+    }
+    s.push_str(&crate::open::told(j, limits));
+    context(j, limits, &mut s);
+    s
 }
 
 /// A conflicted file of the merge that waits, as the worker is told of it.
@@ -206,6 +249,7 @@ pub fn review(
     scope: &Scope,
     given: Option<&Given>,
     limits: &Limits,
+    relay: bool,
 ) -> String {
     let b = &j.binding;
     let mut s = format!(
@@ -234,6 +278,12 @@ pub fn review(
         "Send one JSON receipt with `hgl-ai note send --kind receipt --body-file -` on stdin. Set verdict to clean or findings, give evidence and state limitations. The bridge publishes it and the forge posts it.\n{receipt}"
     );
     s.push_str(&crate::open::told(j, limits));
+    if relay {
+        s.push_str(concat!(
+            "Read an issue\n",
+            include_str!("../skills/issue-show.md")
+        ));
+    }
     if r.stamp.round > 1 && j.resume().is_some() {
         new_comments(j, given, limits, &mut s);
     }
@@ -335,7 +385,7 @@ fn comments(which: &str, said: Vec<&Value>, limits: &Limits, s: &mut String) {
     }
     let _ = writeln!(
         s,
-        "{} of {} comments are left out, as they do not fit ({}): {named}. No command of this turn reads them.",
+        "{} of {} comments are left out, as they do not fit ({}): {named}.",
         left_out.len(),
         all,
         limits.shown_counts(&[&COMMENT_BYTES])
@@ -384,6 +434,79 @@ const ASK: &str = concat!("Ask the owner\n", include_str!("../skills/ask-control
 
 /// A question in a turn that owes the coordinator an answer.
 const BESIDE_AN_ANSWER: &str = "A question to the owner is not that answer. If yours rests on one, send the question and then the blocked note, which names its ID. The turn that brings the owner's answer takes no sign-off and no agreement.\n";
+
+/// The debugger's turn for one build or test run (hgl-ai#5371), or for the answer to a build
+/// of its own edits (hgl-ai#5394). `build` is the build output
+/// that tree gave the copy, where it has some.
+pub fn debug(
+    j: &Job,
+    asked: &crate::debug::Asked,
+    head: &str,
+    trial: &crate::debug::Trial<'_>,
+    build: Option<&std::path::Path>,
+    limits: &Limits,
+) -> String {
+    let b = &j.binding;
+    let (field, work) = (asked.field, &asked.work);
+    let (what, group) = match field {
+        "run" => ("test run", "test"),
+        _ => ("build", "build"),
+    };
+    let at = if trial.edited {
+        "which has your edits so far on top of what was built"
+    } else {
+        "which is what was built"
+    };
+    let mut s = format!(
+        "You are seat `{}` (debugger) on host `{}`, running {} with {} model `{}`.\nFind why {what} {work} of task {}#{} failed, for the seat that asked in the note below (ask {}). The current directory is the task's debug tree, a copy of your own at commit {head}, {at}. Git is not available in this turn.\nThe role commits your edits and pushes them to the probe branch `{}` at turn end. {HYGIENE} Return a JSON handoff with done, next, open, found and a layer array of {{layer, line, rests_on}}.\n",
+        j.serves(),
+        b.host,
+        b.runtime,
+        b.family,
+        b.model,
+        j.repo(),
+        j.issue(),
+        asked.ask,
+        trial.branch
+    );
+    let _ = write!(
+        s,
+        "Find the cause\n- Start with the log: `hgl-ai {group} log {work}` prints the end of the first step that failed.\n"
+    );
+    if let Some(run) = trial.run {
+        let _ = writeln!(
+            s,
+            "- The last build that you asked for is {run}. A result of another build is not of your edits."
+        );
+    }
+    if let Some(why) = trial.dropped {
+        let _ = writeln!(
+            s,
+            "- Files of your last turn were refused. They are gone, and the probe branch lacks them: {why}"
+        );
+    }
+    if let Some(dir) = build {
+        let _ = writeln!(
+            s,
+            "- The build output that this tree started from is in `{}`. A later build can have made it: check that a program there is of this commit before you rely on it.",
+            dir.display()
+        );
+    }
+    let _ = write!(
+        s,
+        "{}Read the log of a build or a test run\n{}Look up and propose issues\n{}{}",
+        include_str!("../skills/debugger.md"),
+        include_str!("../skills/logs.md"),
+        include_str!("../skills/issues.md"),
+        include_str!("../skills/issue-show.md")
+    );
+    s.push_str(&crate::open::told(j, limits));
+    if j.resume().is_none() && j.thread.is_none() {
+        s.push_str("The text of the task is not at hand.\n");
+    }
+    context(j, limits, &mut s);
+    s
+}
 
 /// The controller's turn for what the coordinator could not decide (hgl-ai#3642).
 pub fn escalate(j: &Job, limits: &Limits, relay: bool) -> String {
@@ -600,15 +723,17 @@ pub fn deputy(j: &Job, read: &deputy::Read, limits: &Limits, relay: bool) -> Str
     } else {
         let _ = write!(
             s,
-            "The owner wrote to you in the thread {thread}, and you answer there: `hgl-ai ask reply {thread} --link TO=TEXT --body-file -`, the body on stdin. It goes out when this turn ends. This is a new session: what you know of the conversation is in this text. {NO_CHECKOUT}\n{}",
-            include_str!("../skills/deputy.md")
+            "The owner wrote to you in the thread {thread}, and you answer there: `hgl-ai ask reply {thread} --link TO=TEXT --body-file -`, the body on stdin. It goes out when this turn ends. This is a new session: what you know of the conversation is in this text. {NO_CHECKOUT}\n{}Propose what the owner wants done\n{}",
+            include_str!("../skills/deputy.md"),
+            include_str!("../skills/deputy-acts.md")
         );
     }
     s.push_str(&crate::open::told(j, limits));
     if relay {
         let _ = write!(
             s,
-            "Commands that read from this turn\n{}",
+            "Commands that read from this turn\n{}{}",
+            include_str!("../skills/issue-show.md"),
             include_str!("../skills/deputy-commands.md")
         );
     } else if crate::open::readable(j, limits).is_empty() {
@@ -1192,7 +1317,6 @@ mod tests {
             "1 of 2 comments are left out",
             "seat-0 at 2026-12-19T10:00:00Z (",
             "[roles] comment_bytes is 1024",
-            "No command of this turn reads them",
         ] {
             assert!(s.contains(part), "{part}: {s}");
         }
@@ -1284,6 +1408,7 @@ mod tests {
             "hgl-ai build log BUILD",
             "hgl-ai test log RUN",
             "hgl-ai issues find WORDS",
+            "hgl-ai issues show REPO#N",
             "hgl-ai issue new --title",
         ] {
             assert!(with.contains(command) && !without.contains(command));

@@ -122,6 +122,7 @@ impl Host {
             .current_dir(&self.root)
             .env_clear()
             .env("HOME", &self.root)
+            .env("TMPDIR", &self.root)
             .env("PATH", "/usr/bin:/bin")
             .env("GEMINI_API_KEY", "wrong")
             .env("HGL_AI_HUB_CREDENTIAL", "forbidden")
@@ -419,6 +420,26 @@ fn describe_and_health_read_the_cli() {
     let health = h.call(&["health", "--json"], b"");
     assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
     assert_eq!(health.result()["unit"], "seat-agy");
+}
+
+/// #2847: `describe` runs `agy --version` with a disposable empty HOME so an
+/// ungranted or unreadable `[seat-agy] home` does not break it.
+#[test]
+fn describe_succeeds_with_an_unreadable_home() {
+    let h = Host::new();
+    let locked = h.root.join("locked-home");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let text = fs::read_to_string(&h.host_file).unwrap();
+    fs::write(
+        &h.host_file,
+        format!("{text}home = \"{}\"\n", locked.display()),
+    )
+    .unwrap();
+    let out = h.call(&["describe", "--json"], b"");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.result()["version"], "1.6.1");
 }
 
 #[test]
@@ -914,10 +935,53 @@ async fn a_timed_out_check_takes_the_whole_group_with_it() {
         v = &mut version => panic!("ended before its limit: {v:?}"),
         s = started => assert_eq!(s.unwrap(), "started\n"),
     }
-    tokio::time::advance(cfg.usage_timeout).await;
+    tokio::time::advance(cfg.usage_timeout()).await;
     tokio::time::resume();
     let why = version.await.unwrap_err().why;
     assert_eq!(why, "the CLI's version was not given in time");
+    assert_groups_gone(&h, 1);
+}
+
+/// A sign-in that does not finish within `login_timeout` times out and kills its group.
+#[tokio::test]
+async fn a_timed_out_login_respects_configured_login_timeout() {
+    use hgl_ai_seat_agy::agy::login::{deadline, login};
+    use std::time::Duration;
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let text = fs::read_to_string(&h.host_file).unwrap();
+    fs::write(&h.host_file, format!("{text}login_timeout = \"45s\"\n")).unwrap();
+    let _open = fifo(&h.root.join("helper"));
+    let cfg = config(&h);
+    assert_eq!(cfg.login_timeout(), Duration::from_secs(45));
+    let (shown_tx, shown_rx) = tokio::sync::oneshot::channel();
+    let mut shown_tx = Some(shown_tx);
+    let attempt = login(
+        &cfg,
+        "agy-a",
+        "pasted",
+        deadline(&cfg),
+        |line| {
+            if line["line"] != "code" {
+                return;
+            }
+            if let Some(tx) = shown_tx.take() {
+                let _ = tx.send(());
+            }
+        },
+        std::future::pending(),
+    );
+    tokio::pin!(attempt);
+    tokio::select! {
+        r = &mut attempt => panic!("ended before showing code: {r:?}"),
+        s = shown_rx => s.unwrap(),
+    }
+    tokio::time::pause();
+    tokio::time::advance(cfg.login_timeout()).await;
+    tokio::time::resume();
+    let failed = attempt.await.unwrap_err();
+    assert_eq!(failed.code, Some("timed-out"));
+    assert_eq!(failed.error, "the sign-in was not done in time");
     assert_groups_gone(&h, 1);
 }
 
@@ -1229,6 +1293,32 @@ fn usage_is_the_logins_record_or_why_there_is_none() {
     assert_eq!(usage().result()["code"], "not-signed-in");
     h.set_program(&h.root.join("missing"));
     assert_eq!(usage().result()["code"], "not-installed");
+}
+
+/// #2816: usage attribution reads only auth lines written by `/usage`, never
+/// prior logs or the preceding `models` probe.
+#[test]
+fn usage_does_not_attribute_from_probe_or_prior_logs() {
+    let h = Host::new();
+    let native = h.signed_in("agy-a");
+    let log_dir = native.join("log");
+    fs::rename(
+        log_dir.join("cli-20261127_214126.log"),
+        log_dir.join("models-auth.log"),
+    )
+    .unwrap();
+    fs::write(
+        log_dir.join("cli-prior.log"),
+        "applyAuthResult: email=prior@a.example, authMethod=consumer\n",
+    )
+    .unwrap();
+    let out = h.call(&["usage", "--account=agy-a", "--json"], b"");
+    assert_eq!(out.code, 1, "{}", out.stdout);
+    assert!(log_dir.join("cli-models.log").is_file());
+    assert_eq!(
+        out.result()["error"],
+        "agy's newest logs name no signed-in account"
+    );
 }
 
 /// #3031: a good login is not signed out because the models could not be read, and

@@ -1,8 +1,13 @@
 //! Bounded human-readable build summaries, shared by the CLI and bridge receipts.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use crate::build::{AdmissionWait, BuildStatus, SlotUse, StepStatus, Summary};
+use serde_json::Value;
+
+use crate::build::{
+    AdmissionWait, BuildStatus, SlotUse, StepSelection, StepStatus, Summary, TriggerSkip,
+};
 
 /// Errors and failing tests shown in the text and kept on the hub.
 pub const SHOWN: usize = 20;
@@ -407,6 +412,191 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
     o
 }
 
+const SPEED_COLUMNS: [(&str, bool); 6] = [
+    ("GROUP", false),
+    ("COUNT", true),
+    ("P50", true),
+    ("P90", true),
+    ("MAX", true),
+    ("HOSTS", false),
+];
+
+const RESOURCE_COLUMNS: [(&str, bool); 9] = [
+    ("HOST", false),
+    ("POOL", true),
+    ("RESERVE", true),
+    ("PARALLEL", true),
+    ("MIN_JOBS", true),
+    ("SDK_JOBS", true),
+    ("ARTIFACTS", true),
+    ("REV", false),
+    ("STATUS", false),
+];
+
+/// One group's summary row for the human-readable `build speed` table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpeedRow {
+    pub group: String,
+    pub count: usize,
+    pub median_ms: Option<f64>,
+    pub p90_ms: Option<u64>,
+    pub max_ms: Option<u64>,
+    pub hosts: BTreeSet<String>,
+}
+
+/// Concise human-readable table for `hgl-ai build speed`.
+pub fn speed(rows: &[SpeedRow]) -> String {
+    if rows.is_empty() {
+        return "no matching passed builds\n".into();
+    }
+    let cells: Vec<[String; 6]> = rows
+        .iter()
+        .map(|row| {
+            let p50 = row
+                .median_ms
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map_or_else(|| "-".into(), |v| ms(v.round() as u64));
+            let p90 = row.p90_ms.map_or_else(|| "-".into(), ms);
+            let max = row.max_ms.map_or_else(|| "-".into(), ms);
+            let hosts = if row.hosts.is_empty() {
+                "-".into()
+            } else {
+                let list: Vec<_> = row.hosts.iter().map(String::as_str).collect();
+                list.join(", ")
+            };
+            let group = row.group.clone();
+            let count = row.count.to_string();
+            [group, count, p50, p90, max, hosts]
+        })
+        .collect();
+    format_table(&SPEED_COLUMNS, &cells)
+}
+
+/// Concise human-readable table for `hgl-ai builder resources [HOST]`.
+pub fn resources(rows: &[Value]) -> String {
+    if rows.is_empty() {
+        return "no builder resources\n".into();
+    }
+    let cells: Vec<[String; 9]> = rows
+        .iter()
+        .map(|row| {
+            let host = row["host"].as_str().unwrap_or("-").to_owned();
+            let in_force = row["in_force"].as_object();
+            let figures = in_force
+                .and_then(|m| m.get("figures"))
+                .and_then(Value::as_object);
+            let fig = |key: &str| figures.and_then(|f| f.get(key));
+            let pool = in_force
+                .and_then(|m| m.get("pool_bytes"))
+                .and_then(Value::as_u64)
+                .map_or_else(|| "-".into(), size);
+            let res = fig("step_reserve_gib")
+                .and_then(number_unit_g)
+                .unwrap_or_else(|| "-".into());
+            let par = fig("step_max_parallel")
+                .and_then(Value::as_u64)
+                .map_or_else(|| "-".into(), limit_or_unlimited);
+            let min = fig("step_min_jobs")
+                .and_then(Value::as_u64)
+                .map_or_else(|| "-".into(), |n| n.to_string());
+            let sdk = fig("step_sdk_jobs")
+                .and_then(Value::as_u64)
+                .map_or_else(|| "-".into(), limit_or_unlimited);
+            let art = fig("step_artifacts_mib")
+                .and_then(Value::as_u64)
+                .map_or_else(|| "-".into(), mib_or_unlimited);
+            let rev = in_force
+                .and_then(|m| m.get("rules_revision"))
+                .and_then(Value::as_u64)
+                .map_or_else(|| "-".into(), |r| format!("r{r}"));
+            let status = resource_status(row, in_force.is_some());
+            [host, pool, res, par, min, sdk, art, rev, status]
+        })
+        .collect();
+    format_table(&RESOURCE_COLUMNS, &cells)
+}
+
+fn number_unit_g(v: &Value) -> Option<String> {
+    if let Some(n) = v.as_u64() {
+        return Some(format!("{n}G"));
+    }
+    v.as_f64().map(|n| format!("{n}G"))
+}
+
+fn limit_or_unlimited(n: u64) -> String {
+    if n == 0 {
+        "unlimited".into()
+    } else {
+        n.to_string()
+    }
+}
+
+fn mib_or_unlimited(n: u64) -> String {
+    if n == 0 {
+        "unlimited".into()
+    } else {
+        format!("{n}M")
+    }
+}
+
+fn resource_status(row: &Value, has_in_force: bool) -> String {
+    let mut notes = Vec::new();
+    if let Some(refused) = row["refused"].as_object() {
+        let error = refused
+            .get("error")
+            .and_then(Value::as_str)
+            .map_or_else(|| "invalid rules".into(), |s| cut(s, 80));
+        match refused.get("rules_revision").and_then(Value::as_u64) {
+            Some(rev) => notes.push(format!("refused (r{rev}): {error}")),
+            None => notes.push(format!("refused: {error}")),
+        }
+    }
+    if let Some(unknown) = row["unknown"].as_array() {
+        let names: Vec<_> = unknown.iter().filter_map(Value::as_str).collect();
+        if !names.is_empty() {
+            notes.push(format!("unknown: {}", names.join(", ")));
+        }
+    }
+    if !notes.is_empty() {
+        return notes.join("; ");
+    }
+    if has_in_force {
+        "ok".into()
+    } else {
+        "none".into()
+    }
+}
+
+fn format_table<const N: usize>(columns: &[(&str, bool); N], rows: &[[String; N]]) -> String {
+    let mut widths = columns.map(|(header, _)| header.len());
+    for row in rows {
+        for (w, cell) in widths.iter_mut().zip(row) {
+            *w = (*w).max(cell.len());
+        }
+    }
+    let mut out = String::new();
+    let write_row = |out: &mut String, cols: [&str; N]| {
+        for (i, &col) in cols.iter().enumerate() {
+            if i > 0 {
+                out.push_str("  ");
+            }
+            if i + 1 == N {
+                out.push_str(col);
+            } else if columns[i].1 {
+                let _ = write!(out, "{col:>w$}", w = widths[i]);
+            } else {
+                let _ = write!(out, "{col:<w$}", w = widths[i]);
+            }
+        }
+        out.push('\n');
+    };
+    write_row(&mut out, columns.map(|(header, _)| header));
+    for row in rows {
+        write_row(&mut out, row.each_ref().map(String::as_str));
+    }
+    out
+}
+
 /// `1.2G`, `340M`, `12K`, `512B`.
 pub fn human_bytes(b: u64) -> String {
     // Decimal units, as `min_free_gb` and the free space beside them (`df -H`).
@@ -420,6 +610,631 @@ pub fn human_bytes(b: u64) -> String {
         format!("{:.0} kB", f / K)
     } else {
         format!("{b} B")
+    }
+}
+
+/// Columns as wide as their widest cell, two spaces apart.
+fn table<const N: usize>(head: [&str; N], rows: &[[String; N]]) -> String {
+    let head = head.map(str::to_owned);
+    let lines = || std::iter::once(&head).chain(rows);
+    let wide = |i: usize| lines().map(|l| l[i].chars().count()).max().unwrap_or(0);
+    let widths: [usize; N] = std::array::from_fn(wide);
+    let line = |cells: &[String; N]| {
+        let mut o = String::new();
+        for (cell, width) in cells.iter().zip(widths) {
+            let _ = write!(o, "{cell:<width$}  ");
+        }
+        o.trim_end().to_owned()
+    };
+    lines().map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// The text of `build list`, from the filtered build rows.
+pub fn list(rows: &[Value]) -> String {
+    if rows.is_empty() {
+        return "no matching builds".into();
+    }
+    let cell = |v: &Value| match v {
+        Value::Null => "-".to_owned(),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                "-".to_owned()
+            } else {
+                crate::redact::single_line(trimmed, 100)
+            }
+        }
+        v => crate::redact::single_line(&v.to_string(), 100),
+    };
+    let head = [
+        "ID", "STATUS", "REPO", "UNIT", "PLATFORM", "HOST", "PURPOSE", "STARTED",
+    ];
+    let lines: Vec<[String; 8]> = rows
+        .iter()
+        .map(|r| {
+            [
+                cell(&r["id"]),
+                cell(&r["status"]),
+                cell(&r["repo"]),
+                cell(&r["unit"]),
+                cell(&r["platform"]),
+                cell(&r["host"]),
+                cell(&r["purpose"]),
+                cell(&r["started_at"]),
+            ]
+        })
+        .collect();
+    table(head, &lines)
+}
+
+fn clean(s: &str, max_bytes: usize) -> String {
+    crate::redact::single_line(s.trim(), max_bytes)
+}
+
+fn opt_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn asked_body(row: &Value) -> Option<&Value> {
+    row.get("asked")
+        .and_then(|asked| asked.get("request").or_else(|| asked.get("event")))
+        .and_then(|src| src.get("body"))
+}
+
+/// Concise human-readable summary for `hgl-ai build status BUILD`.
+pub fn status(row: &Value) -> String {
+    let mut out = String::new();
+    let id = opt_str(row, "id").map_or_else(|| "-".into(), |s| clean(s, 100));
+    let raw_status = opt_str(row, "status");
+    let state = raw_status.map_or_else(|| "UNKNOWN".into(), |s| clean(s, 40).to_ascii_uppercase());
+    let mut qualifiers = Vec::new();
+    if let Some(cause) = opt_str(row, "not_run_cause") {
+        qualifiers.push(clean(cause, 60));
+    }
+    if let Some(wall_ms) = row.get("wall_ms").and_then(Value::as_u64)
+        && (wall_ms > 0 || matches!(raw_status, Some("pass" | "fail")))
+    {
+        qualifiers.push(ms(wall_ms));
+    }
+    if qualifiers.is_empty() {
+        let _ = writeln!(out, "build {id}  {state}");
+    } else {
+        let _ = writeln!(out, "build {id}  {state} ({})", qualifiers.join(", "));
+    }
+
+    if let Some(repo) = opt_str(row, "repo") {
+        let _ = writeln!(out, "repo:     {}", clean(repo, 120));
+    }
+    if let Some(unit) = opt_str(row, "unit") {
+        let _ = writeln!(out, "unit:     {}", clean(unit, 80));
+    }
+    let issue = row
+        .get("issue")
+        .and_then(Value::as_u64)
+        .or_else(|| asked_body(row)?.get("issue")?.as_u64());
+    if let Some(purpose) = opt_str(row, "purpose") {
+        let _ = write!(out, "purpose:  {}", clean(purpose, 60));
+        if let Some(issue) = issue {
+            let _ = write!(out, " (#{issue})");
+        }
+        if row.get("worktree").and_then(Value::as_bool) == Some(true) {
+            out.push_str(" [worktree]");
+        } else if row.get("dirty").and_then(Value::as_bool) == Some(true) {
+            out.push_str(" [dirty]");
+        }
+        out.push('\n');
+    } else if let Some(issue) = issue {
+        let _ = writeln!(out, "issue:    #{issue}");
+    }
+    if let Some(platform) = opt_str(row, "platform") {
+        let _ = write!(out, "platform: {}", clean(platform, 40));
+        if let Some(arch) = opt_str(row, "arch") {
+            let _ = write!(out, "-{}", clean(arch, 40));
+        }
+        out.push('\n');
+    }
+    if let Some(host) = opt_str(row, "host") {
+        let _ = write!(out, "host:     {}", clean(host, 80));
+        if let Some(proxy) = opt_str(row, "proxy") {
+            let _ = write!(out, " (via {})", clean(proxy, 80));
+        }
+        out.push('\n');
+    }
+
+    status_commits(&mut out, row);
+    status_meta(&mut out, row, raw_status);
+    status_steps(&mut out, row, raw_status);
+    status_errors(&mut out, row);
+    status_tests(&mut out, row);
+    status_warnings(&mut out, row);
+    status_extras(&mut out, row);
+
+    if let Some(way) = opt_str(row, "way_out") {
+        let _ = writeln!(out, "way_out:  {}", clean(way, 320));
+    }
+    if let Some(way) = opt_str(row, "way_out_if_builder_gone") {
+        let _ = writeln!(out, "way_out (if builder gone): {}", clean(way, 320));
+    }
+    out
+}
+
+fn status_commits(out: &mut String, row: &Value) {
+    if let Some(head) = opt_str(row, "head") {
+        let _ = writeln!(out, "commit:   {}", clean(head, 80));
+    }
+    if let Some(source_head) = opt_str(row, "source_head") {
+        let _ = writeln!(out, "source:   {}", clean(source_head, 80));
+    }
+    let base_ref = opt_str(row, "base").or_else(|| opt_str(asked_body(row)?, "base"));
+    let base_sha = opt_str(row, "base_sha");
+    match (base_ref, base_sha) {
+        (Some(r), Some(sha)) if r != sha => {
+            let _ = writeln!(out, "base:     {} ({})", clean(r, 100), clean(sha, 80));
+        }
+        (_, Some(sha)) => {
+            let _ = writeln!(out, "base:     {}", clean(sha, 80));
+        }
+        (Some(r), None) => {
+            let _ = writeln!(out, "base:     {}", clean(r, 100));
+        }
+        (None, None) => {}
+    }
+    if let Some(compared) = opt_str(row, "compared")
+        && Some(compared) != base_sha
+    {
+        let _ = writeln!(out, "compared: {}", clean(compared, 80));
+    }
+    if let Some(checkout_sha) = opt_str(row, "checkout_sha") {
+        let _ = writeln!(out, "checkout: {}", clean(checkout_sha, 80));
+    }
+    if let Some(tree) = opt_str(row, "tree") {
+        let _ = writeln!(out, "tree:     {}", clean(tree, 80));
+    }
+    let version = opt_str(row, "version");
+    let stamp = opt_str(row, "stamp");
+    if let Some(version) = version {
+        let _ = write!(out, "version:  {}", clean(version, 80));
+        if stamp == Some(version) {
+            out.push_str(" (stamped)");
+        }
+        out.push('\n');
+    }
+    if let Some(stamp) = stamp
+        && Some(stamp) != version
+    {
+        let _ = writeln!(out, "stamp:    {}", clean(stamp, 80));
+    }
+}
+
+fn status_meta(out: &mut String, row: &Value, raw_status: Option<&str>) {
+    let mut timing = Vec::new();
+    if let Some(started) = opt_str(row, "started_at") {
+        timing.push(format!("started {}", clean(started, 40)));
+    }
+    if let Some(ended) = opt_str(row, "ended_at") {
+        timing.push(format!("ended {}", clean(ended, 40)));
+    }
+    if let Some(queued_ms) = row.get("queued_ms").and_then(Value::as_u64) {
+        timing.push(format!("queued {}", ms(queued_ms)));
+    }
+    if let Some(usual_ms) = row.get("usual_ms").and_then(Value::as_u64) {
+        timing.push(format!("usual {}", ms(usual_ms)));
+    }
+    if !timing.is_empty() {
+        let _ = writeln!(out, "timing:   {}", timing.join(", "));
+    }
+    if raw_status == Some("queued")
+        && let Some(pos) = row.get("queue_position").and_then(Value::as_u64)
+    {
+        let _ = writeln!(out, "queue:    position {pos}");
+    }
+    let mut details = Vec::new();
+    if let Some(slot) = opt_str(row, "slot") {
+        details.push(format!("slot {}", clean(slot, 40)));
+    }
+    if let Some(rev) = row.get("recipe_rev").and_then(Value::as_u64) {
+        details.push(format!("recipe r{rev}"));
+    }
+    if let Some(without) = opt_str(row, "without") {
+        details.push(format!("without {}", clean(without, 60)));
+    }
+    if let Some(for_id) = opt_str(row, "for") {
+        details.push(format!("for {}", clean(for_id, 60)));
+    }
+    if let Some(from) = opt_str(row, "reoffered_from") {
+        details.push(format!("re-offered from {}", clean(from, 60)));
+    }
+    if !details.is_empty() {
+        let _ = writeln!(out, "details:  {}", details.join(", "));
+    }
+    if let Some(reused) = row.get("reused").and_then(Value::as_object) {
+        let how = reused
+            .get("how")
+            .and_then(Value::as_str)
+            .map_or("reused", |h| match h {
+                "attached" => "attached to",
+                "pass" => "recent pass of",
+                other => other,
+            });
+        let from = reused
+            .get("from")
+            .and_then(Value::as_str)
+            .map_or_else(|| "-".into(), |s| clean(s, 80));
+        let host = reused
+            .get("host")
+            .and_then(Value::as_str)
+            .map(|s| format!(" on {}", clean(s, 80)))
+            .unwrap_or_default();
+        let _ = writeln!(out, "reused:   {} {from}{host}", clean(how, 60));
+    }
+    if let Some(replaces) = opt_str(row, "replaces") {
+        let _ = writeln!(out, "replaces: {}", clean(replaces, 80));
+    }
+    if let Some(replaced) = row.get("replaced").and_then(Value::as_object)
+        && let Some(by) = replaced.get("by").and_then(Value::as_str)
+    {
+        let _ = write!(out, "replaced: by {}", clean(by, 80));
+        if let Some(ov) = replaced.get("override").and_then(Value::as_str) {
+            let _ = write!(out, " (override {})", clean(ov, 120));
+        }
+        out.push('\n');
+    }
+    if raw_status == Some("running")
+        && let Some(adm) = row.get("admission")
+        && !adm.is_null()
+        && let Ok(wait) = serde_json::from_value::<AdmissionWait>(adm.clone())
+    {
+        let text = waiting(&wait);
+        let rest = text.strip_prefix("waiting: ").unwrap_or(&text);
+        let _ = writeln!(out, "waiting:  {}", clean(rest, 320));
+    }
+    if let Some(reason) = opt_str(row, "reason") {
+        let _ = writeln!(out, "reason:   {}", clean(reason, 240));
+    }
+}
+
+const PLAN_OMIT_REASONS: [&str; 3] = [
+    "left out by the landed recipe",
+    "left out by the override (without)",
+    "iteration build has no comparison base",
+];
+
+/// Whether a `skipped` step row was excluded before execution (and thus omitted from a
+/// running build's `total_steps`), rather than selected and skipped after an earlier failure.
+fn is_plan_omitted(st: &Value) -> bool {
+    if st.get("status").and_then(Value::as_str) != Some("skipped") {
+        return false;
+    }
+    let reason = st.get("reason").and_then(Value::as_str);
+    st.get("trigger_skip").is_some_and(|v| !v.is_null())
+        || st.get("selection").and_then(Value::as_str) == Some("unrelated")
+        || reason.is_some_and(|r| PLAN_OMIT_REASONS.contains(&r))
+}
+
+fn status_steps(out: &mut String, row: &Value, raw_status: Option<&str>) {
+    let steps = row
+        .get("steps")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let total_steps = row
+        .get("total_steps")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok());
+    if steps.is_empty() && !total_steps.is_some_and(|n| n > 0) {
+        return;
+    }
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut running = 0usize;
+    let mut skipped = 0usize;
+    let mut not_run = 0usize;
+    let mut stopped = 0usize;
+    let mut pending_rows = 0usize;
+    for st in steps {
+        match st.get("status").and_then(Value::as_str) {
+            Some("pass") => passed += 1,
+            Some("fail") => failed += 1,
+            Some("running") => running += 1,
+            Some("skipped") => skipped += 1,
+            Some("not-run") => not_run += 1,
+            Some("stopped") => stopped += 1,
+            Some("pending" | "queued") => pending_rows += 1,
+            _ => {}
+        }
+    }
+    let is_active = matches!(raw_status, Some("running" | "queued" | "paused"));
+    let pending_remaining = if is_active {
+        let accounted = steps.iter().filter(|st| !is_plan_omitted(st)).count();
+        total_steps.map_or(0, |total| total.saturating_sub(accounted))
+    } else {
+        0
+    };
+    let pending = pending_rows + pending_remaining;
+    let mut counts = Vec::new();
+    let other_any = failed + running + pending + skipped + not_run + stopped > 0;
+    if passed > 0 || !other_any {
+        counts.push(format!("{passed} passed"));
+    }
+    if failed > 0 {
+        counts.push(format!("{failed} failed"));
+    }
+    if running > 0 {
+        counts.push(format!("{running} running"));
+    }
+    if pending > 0 {
+        counts.push(format!("{pending} pending"));
+    }
+    if skipped > 0 {
+        counts.push(format!("{skipped} skipped"));
+    }
+    if not_run > 0 {
+        counts.push(format!("{not_run} not-run"));
+    }
+    if stopped > 0 {
+        counts.push(format!("{stopped} stopped"));
+    }
+    if let Some(total) = total_steps {
+        let _ = writeln!(out, "steps:    {} (total {total})", counts.join(", "));
+    } else {
+        let _ = writeln!(out, "steps:    {}", counts.join(", "));
+    }
+
+    // Render every step in order without truncating active, pending, failed or later steps.
+    let step_rows: Vec<(String, String, &Value)> = steps
+        .iter()
+        .map(|st| {
+            let name = opt_str(st, "name").map_or_else(|| "-".into(), |s| clean(s, 80));
+            let status = opt_str(st, "status").map_or_else(|| "-".into(), |s| clean(s, 40));
+            (name, status, st)
+        })
+        .collect();
+    let wname = step_rows
+        .iter()
+        .map(|(n, _, _)| n.chars().count())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    let wstatus = step_rows
+        .iter()
+        .map(|(_, s, _)| s.chars().count())
+        .max()
+        .unwrap_or(7)
+        .max(7);
+    for (name, status, st) in &step_rows {
+        status_step_line(out, name, status, st, wname, wstatus);
+    }
+}
+
+fn status_step_line(
+    out: &mut String,
+    name: &str,
+    status: &str,
+    st: &Value,
+    wname: usize,
+    wstatus: usize,
+) {
+    let wall_ms = st.get("wall_ms").and_then(Value::as_u64);
+    let dur = match wall_ms {
+        Some(w) if w > 0 || matches!(status, "pass" | "fail") => ms(w),
+        _ => "-".into(),
+    };
+    let _ = write!(out, "  {name:<wname$}  {status:<wstatus$}  {dur:>7}");
+    if let Some(exit) = st.get("exit").and_then(Value::as_i64).filter(|e| *e != 0) {
+        let _ = write!(out, "  exit {exit}");
+    }
+    if let Some(limit) = opt_str(st, "limit") {
+        let _ = write!(out, "  {} limit", clean(limit, 40));
+    }
+    if let Some(reserved) = st.get("reserved_bytes").and_then(Value::as_u64) {
+        let _ = write!(out, "  reserved {}", size(reserved));
+    }
+    match (
+        st.get("peak_bytes").and_then(Value::as_u64),
+        st.get("cap_bytes").and_then(Value::as_u64),
+    ) {
+        (Some(p), Some(c)) => {
+            let _ = write!(out, "  peak {}/{}", size(p), size(c));
+        }
+        (Some(p), None) => {
+            let _ = write!(out, "  peak {}", size(p));
+        }
+        _ => {}
+    }
+    if let Some(jobs) = st.get("jobs").and_then(Value::as_u64) {
+        let _ = write!(out, "  jobs {jobs}");
+    }
+    if let Some(cpu) = st.get("cpu_ms").and_then(Value::as_u64) {
+        let _ = write!(out, "  cpu {}", ms(cpu));
+    }
+    if let Some(cache) = opt_str(st, "cache") {
+        let _ = write!(out, "  Cargo cache {}", clean(cache, 40));
+    }
+    if let Some(first) = st.get("first_attempt").and_then(Value::as_object) {
+        let label = if st.get("flaky").and_then(Value::as_bool) == Some(true) {
+            "flaky"
+        } else {
+            "retried"
+        };
+        let _ = write!(out, "  {label} (first failed");
+        if let Some(exit) = first.get("exit").and_then(Value::as_i64) {
+            let _ = write!(out, " exit {exit}");
+        }
+        if let Some(w) = first.get("wall_ms").and_then(Value::as_u64) {
+            let _ = write!(out, " in {}", ms(w));
+        }
+        out.push(')');
+    }
+    if let Some(skip) = st.get("trigger_skip") {
+        let why = serde_json::from_value::<TriggerSkip>(skip.clone())
+            .map(|s| s.reason().to_owned())
+            .ok()
+            .or_else(|| skip.as_str().map(|s| clean(s, 60)));
+        if let Some(why) = why {
+            let _ = write!(out, "  ({why})");
+        }
+    } else if let Some(sel) = st.get("selection") {
+        let why = serde_json::from_value::<StepSelection>(sel.clone())
+            .map(|s| s.reason().to_owned())
+            .ok()
+            .or_else(|| sel.as_str().map(|s| clean(s, 60)));
+        if let Some(why) = why {
+            let _ = write!(out, "  ({why})");
+        }
+    }
+    if let Some(reason) = opt_str(st, "reason") {
+        let _ = write!(out, ": {}", clean(reason, 200));
+    }
+    out.push('\n');
+}
+
+fn status_errors(out: &mut String, row: &Value) {
+    let errors = row
+        .get("errors")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let total = row
+        .get("errors_total")
+        .and_then(Value::as_u64)
+        .unwrap_or(errors.len() as u64);
+    if total == 0 && errors.is_empty() {
+        return;
+    }
+    let n = errors.len().min(SHOWN);
+    if n > 0 && (total as usize) > n {
+        let _ = writeln!(out, "errors:   {total} (first {n})");
+    } else {
+        let _ = writeln!(out, "errors:   {total}");
+    }
+    for e in errors.iter().take(n) {
+        let mut at = String::new();
+        if let Some(file) = opt_str(e, "file") {
+            at.push_str(&clean(file, 120));
+            if let Some(line) = e.get("line").and_then(Value::as_u64) {
+                let _ = write!(at, ":{line}");
+                if let Some(col) = e.get("col").and_then(Value::as_u64) {
+                    let _ = write!(at, ":{col}");
+                }
+            }
+            at.push(' ');
+        }
+        if let Some(code) = opt_str(e, "code") {
+            let _ = write!(at, "[{}] ", clean(code, 40));
+        }
+        let msg = opt_str(e, "message").map_or_else(|| "-".into(), |s| clean(s, 180));
+        let times = e
+            .get("count")
+            .and_then(Value::as_u64)
+            .filter(|c| *c > 1)
+            .map(|c| format!(" (x{c})"))
+            .unwrap_or_default();
+        let loc = opt_str(e, "source")
+            .or_else(|| opt_str(e, "step"))
+            .map(|s| clean(s, 80));
+        let range = match (
+            e.get("start").and_then(Value::as_u64),
+            e.get("end").and_then(Value::as_u64),
+        ) {
+            (Some(start), Some(end)) => Some(format!("{start}-{end}")),
+            _ => None,
+        };
+        match (loc, range) {
+            (Some(loc), Some(range)) => {
+                let _ = writeln!(out, "  {at}{msg}{times}  [{loc} {range}]");
+            }
+            (Some(loc), None) => {
+                let _ = writeln!(out, "  {at}{msg}{times}  [{loc}]");
+            }
+            _ => {
+                let _ = writeln!(out, "  {at}{msg}{times}");
+            }
+        }
+    }
+}
+
+fn status_tests(out: &mut String, row: &Value) {
+    let Some(tests) = row.get("tests").and_then(Value::as_object) else {
+        return;
+    };
+    let passed = tests.get("passed").and_then(Value::as_u64).unwrap_or(0);
+    let failed = tests.get("failed").and_then(Value::as_u64).unwrap_or(0);
+    let skipped = tests.get("skipped").and_then(Value::as_u64).unwrap_or(0);
+    if passed + failed + skipped == 0 {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "tests:    {passed} passed, {failed} failed, {skipped} skipped"
+    );
+    let failures = tests
+        .get("failures")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let n = failures.len().min(SHOWN);
+    for f in failures.iter().take(n) {
+        let name = opt_str(f, "name").map_or_else(|| "-".into(), |s| clean(s, 100));
+        let msg = opt_str(f, "message").map_or_else(|| "-".into(), |s| clean(s, 160));
+        let _ = writeln!(out, "  FAILED {name}: {msg}");
+    }
+    if (failed as usize) > n {
+        let _ = writeln!(out, "  ... {} more failing", failed as usize - n);
+    }
+}
+
+fn status_warnings(out: &mut String, row: &Value) {
+    let total = row
+        .get("warnings_total")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if total == 0 {
+        return;
+    }
+    let mut kinds: Vec<(String, u64)> = row
+        .get("warnings")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| v.as_u64().map(|n| (clean(k, 60), n)))
+        .collect();
+    kinds.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    if kinds.is_empty() {
+        let _ = writeln!(out, "warnings: {total}");
+        return;
+    }
+    let shown: Vec<String> = kinds
+        .iter()
+        .take(12)
+        .map(|(k, n)| format!("{k} {n}"))
+        .collect();
+    let more = if kinds.len() > 12 { ", ..." } else { "" };
+    let _ = writeln!(out, "warnings: {total} ({}{more})", shown.join(", "));
+}
+
+fn status_extras(out: &mut String, row: &Value) {
+    if let Some(plan) = row.get("test_plan").and_then(Value::as_array)
+        && !plan.is_empty()
+    {
+        let excluded = plan
+            .iter()
+            .filter(|row| {
+                row.get("selection").is_some_and(|v| !v.is_null())
+                    || row.get("trigger_skip").is_some_and(|v| !v.is_null())
+            })
+            .count();
+        let selected = plan.len() - excluded;
+        let _ = writeln!(out, "test_plan: {selected} selected, {excluded} excluded");
+    }
+    if let Some(packed) = row.get("packed").and_then(Value::as_array)
+        && !packed.is_empty()
+    {
+        let _ = writeln!(out, "packed:   {} packages", packed.len());
+    }
+    if let Some(files) = row.get("files").and_then(Value::as_object)
+        && !files.is_empty()
+    {
+        let _ = writeln!(out, "files:    {} (use --json for contents)", files.len());
     }
 }
 
@@ -469,5 +1284,412 @@ mod tests {
         );
         s.status = BuildStatus::Pass;
         assert!(!super::render(&s).contains("waiting:"));
+    }
+
+    #[test]
+    fn speed_table_renders_groups_durations_hosts_and_empty() {
+        use std::collections::BTreeSet;
+
+        assert_eq!(super::speed(&[]), "no matching passed builds\n");
+        let rows = vec![
+            super::SpeedRow {
+                group: "demo/builder/linux-x86_64".into(),
+                count: 10,
+                median_ms: Some(5500.0),
+                p90_ms: Some(9000),
+                max_ms: Some(10_000),
+                hosts: BTreeSet::from(["host-a".into(), "host-b".into()]),
+            },
+            super::SpeedRow {
+                group: "demo/tester/macos-aarch64".into(),
+                count: 1,
+                median_ms: Some(125_000.0),
+                p90_ms: Some(125_000),
+                max_ms: Some(125_000),
+                hosts: BTreeSet::new(),
+            },
+        ];
+        let want = "\
+GROUP                      COUNT    P50    P90    MAX  HOSTS
+demo/builder/linux-x86_64     10   5.5s   9.0s    10s  host-a, host-b
+demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s  -
+";
+        assert_eq!(super::speed(&rows), want);
+    }
+
+    #[test]
+    fn resources_table_renders_limits_refusals_and_empty() {
+        use serde_json::{Value, json};
+
+        assert_eq!(super::resources(&[]), "no builder resources\n");
+        let parse = |raw: &str| serde_json::from_str::<Value>(raw).unwrap();
+        let rows = vec![
+            parse(include_str!(
+                "../../../contracts/builder/doc.builder.resources.v1.examples/ok/none-in-force-yet.json"
+            )),
+            parse(include_str!(
+                "../../../contracts/builder/doc.builder.resources.v1.examples/ok/refused.json"
+            )),
+            parse(include_str!(
+                "../../../contracts/builder/doc.builder.resources.v1.examples/ok/no-pool.json"
+            )),
+            json!({
+                "host": "build-4",
+                "owner": 3,
+                "in_force": {
+                    "figures": {
+                        "step_reserve_gib": 12.5,
+                        "step_max_parallel": 0,
+                        "step_min_jobs": 0,
+                        "step_sdk_jobs": 0,
+                        "step_artifacts_mib": 0
+                    },
+                    "pool_bytes": 64u64 << 30,
+                    "since": "20261224T093000Z",
+                    "rules_revision": 9,
+                    "set": {}
+                },
+                "refused": null,
+                "unknown": [],
+                "retry": "30s"
+            }),
+        ];
+        let want = "\
+HOST     POOL  RESERVE   PARALLEL  MIN_JOBS   SDK_JOBS  ARTIFACTS  REV   STATUS
+build-1     -        -          -         -          -          -  -     refused: the step pool cannot be read
+build-2  116G      12G          8         2          4       256M  r812  refused (r815): step_reserve_gib leaves no memory for steps; unknown: step_colour
+build-3     -        -          -         -          -       256M  -     ok
+build-4   64G    12.5G  unlimited         0  unlimited  unlimited  r9    ok
+";
+        assert_eq!(super::resources(&rows), want);
+    }
+
+    #[test]
+    fn list_formats_an_aligned_table_and_handles_empty_or_missing_fields() {
+        assert_eq!(super::list(&[]), "no matching builds");
+        let rows = [
+            serde_json::json!({
+                "id": "20261221-124032-5d415f",
+                "status": "pass",
+                "repo": "hgl-ai",
+                "unit": "builder",
+                "platform": "linux",
+                "host": "host-a",
+                "purpose": "gate",
+                "started_at": "20261221T124201Z"
+            }),
+            serde_json::json!({
+                "id": "20261221-124100-abcdef",
+                "status": "queued",
+                "repo": "demo",
+                "unit": "",
+                "platform": "macos",
+                "host": "host-b\nnext",
+                "purpose": "artifact"
+            }),
+        ];
+        let out = super::list(&rows);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        for col in [
+            "ID", "STATUS", "REPO", "UNIT", "PLATFORM", "HOST", "PURPOSE", "STARTED",
+        ] {
+            assert!(lines[0].contains(col), "{out}");
+        }
+        let purpose_col = lines[0].find("PURPOSE").unwrap();
+        let started_col = lines[0].find("STARTED").unwrap();
+        assert_eq!(lines[1].find("gate"), Some(purpose_col), "{out}");
+        assert_eq!(lines[2].find("artifact"), Some(purpose_col), "{out}");
+        assert_eq!(
+            lines[1].find("20261221T124201Z"),
+            Some(started_col),
+            "{out}"
+        );
+        assert_eq!(&lines[2][started_col..], "-", "{out}");
+        assert!(lines[2].contains(r"host-b\nnext"), "{out}");
+        assert!(lines[2].contains(" - "), "{out}");
+    }
+
+    #[test]
+    fn status_renders_queued_running_pass_fail_and_not_run_records() {
+        use serde_json::{Value, json};
+
+        let end = "hgl-ai build override end 20261218-171920-5d1a08 --reason TEXT";
+        let gone = format!("{end} --host lab2");
+        let queued = json!({
+            "v": 1,
+            "id": "20261218-171920-5d1a08",
+            "repo": "hgl-ai",
+            "unit": "tester",
+            "purpose": "artifact",
+            "platform": "linux",
+            "arch": "x86_64",
+            "host": "lab1",
+            "head": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
+            "base_sha": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
+            "status": "queued",
+            "queue_position": 2,
+            "started_at": "20261218T171920Z",
+            "reason": "waiting for a place on lab1",
+            "steps": [],
+            "way_out": end,
+            "way_out_if_builder_gone": gone
+        });
+        let out = super::status(&queued);
+        assert!(
+            out.starts_with("build 20261218-171920-5d1a08  QUEUED\n"),
+            "{out}"
+        );
+        assert!(out.contains("repo:     hgl-ai\n"), "{out}");
+        assert!(out.contains("unit:     tester\n"), "{out}");
+        assert!(out.contains("purpose:  artifact\n"), "{out}");
+        assert!(out.contains("platform: linux-x86_64\n"), "{out}");
+        assert!(out.contains("host:     lab1\n"), "{out}");
+        assert!(
+            out.contains("commit:   5ac91cea6c8d36fde72f2f24a5641edb26dd49a1\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("base:     5ac91cea6c8d36fde72f2f24a5641edb26dd49a1\n"),
+            "{out}"
+        );
+        assert!(out.contains("queue:    position 2\n"), "{out}");
+        assert!(
+            out.contains("reason:   waiting for a place on lab1\n"),
+            "{out}"
+        );
+        assert!(out.contains(&format!("way_out:  {end}\n")), "{out}");
+        assert!(
+            out.contains(&format!("way_out (if builder gone): {gone}\n")),
+            "{out}"
+        );
+
+        let mut many_steps: Vec<Value> = (1..=12)
+            .map(|i| json!({"name": format!("step-{i:02}"), "status": "pass", "wall_ms": 1000}))
+            .collect();
+        many_steps.push(json!({"name": "compile", "status": "running", "wall_ms": 12_000}));
+        many_steps.push(json!({"name": "pack", "status": "pending"}));
+        let running = json!({
+            "v": 1,
+            "id": "20261218-170511-b832fa",
+            "repo": "hgl-ai",
+            "unit": "builder",
+            "purpose": "gate",
+            "issue": 2420,
+            "platform": "macos",
+            "arch": "aarch64",
+            "host": "lab2",
+            "proxy": "lab1",
+            "head": "081758b904176822cd468d609fe391b124fd07d3",
+            "base": "main",
+            "base_sha": "dd89230b3cad6c215c3fa63ace259db25906413a",
+            "status": "running",
+            "started_at": "20261218T170511Z",
+            "total_steps": 16,
+            "steps": many_steps,
+            "way_out": "hgl-ai build override end 20261218-170511-b832fa --reason TEXT"
+        });
+        let out = super::status(&running);
+        assert!(
+            out.starts_with("build 20261218-170511-b832fa  RUNNING\n"),
+            "{out}"
+        );
+        assert!(out.contains("purpose:  gate (#2420)\n"), "{out}");
+        assert!(out.contains("host:     lab2 (via lab1)\n"), "{out}");
+        assert!(
+            out.contains("base:     main (dd89230b3cad6c215c3fa63ace259db25906413a)\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("steps:    12 passed, 1 running, 3 pending (total 16)\n"),
+            "{out}"
+        );
+        assert!(out.contains("  step-01  pass"), "{out}");
+        assert!(out.contains("  step-12  pass"), "{out}");
+        assert!(out.contains("  compile  running"), "{out}");
+        assert!(out.contains("  pack     pending"), "{out}");
+
+        // Selected dependents skipped after a failed prerequisite count toward total_steps,
+        // while plan-omitted skips do not.
+        let running_dep_skip = json!({
+            "v": 1,
+            "id": "20261218-170512-b832fb",
+            "repo": "hgl-ai",
+            "unit": "builder",
+            "purpose": "gate",
+            "platform": "linux",
+            "host": "lab1",
+            "status": "running",
+            "total_steps": 2,
+            "steps": [
+                {"name": "lint", "status": "fail", "exit": 1, "wall_ms": 2000},
+                {
+                    "name": "compile",
+                    "status": "skipped",
+                    "reason": "needs step lint, which did not pass"
+                }
+            ]
+        });
+        let out = super::status(&running_dep_skip);
+        assert!(
+            out.contains("steps:    1 failed, 1 skipped (total 2)\n"),
+            "{out}"
+        );
+        assert!(!out.contains("pending"), "{out}");
+
+        let running_plan_omit = json!({
+            "v": 1,
+            "id": "20261218-170513-b832fc",
+            "repo": "hgl-ai",
+            "unit": "repository",
+            "purpose": "gate",
+            "platform": "linux",
+            "host": "lab1",
+            "status": "running",
+            "total_steps": 2,
+            "steps": [
+                {"name": "docs", "status": "skipped", "selection": "unrelated"},
+                {"name": "compile", "status": "running"}
+            ],
+            "test_plan": [
+                {"name": "unit"},
+                {"name": "docs-links", "selection": "unrelated"},
+                {"name": "nightly", "trigger_skip": "trigger-mismatch"}
+            ]
+        });
+        let out = super::status(&running_plan_omit);
+        assert!(
+            out.contains("steps:    1 running, 1 pending, 1 skipped (total 2)\n"),
+            "{out}"
+        );
+        let plan_line = "test_plan: 1 selected, 2 excluded\n";
+        assert!(out.contains(plan_line), "{out}");
+
+        let pass = json!({
+            "v": 1,
+            "id": "20261127-083000-3fa9c1",
+            "repo": "hgl-ai",
+            "unit": "builder",
+            "purpose": "gate",
+            "platform": "linux",
+            "arch": "x86_64",
+            "host": "lab1",
+            "head": "081758b904176822cd468d609fe391b124fd07d3",
+            "base_sha": "dd89230b3cad6c215c3fa63ace259db25906413a",
+            "status": "pass",
+            "wall_ms": 210_000,
+            "slot": "warm",
+            "recipe_rev": 41,
+            "steps": [
+                {
+                    "name": "compile",
+                    "status": "pass",
+                    "wall_ms": 142_000,
+                    "reserved_bytes": 4u64 << 30,
+                    "peak_bytes": 2u64 << 30,
+                    "cap_bytes": 8u64 << 30
+                },
+                {
+                    "name": "compile-musl",
+                    "status": "skipped",
+                    "reason": "left out by the landed recipe"
+                }
+            ],
+            "files": {"units/builder/unit.toml": "name = \"builder\""}
+        });
+        let out = super::status(&pass);
+        assert!(
+            out.starts_with("build 20261127-083000-3fa9c1  PASS (3m30s)\n"),
+            "{out}"
+        );
+        assert!(out.contains("details:  slot warm, recipe r41\n"), "{out}");
+        assert!(out.contains("reserved 4G  peak 2G/8G"), "{out}");
+        assert!(
+            out.contains("compile-musl  skipped        -: left out by the landed recipe"),
+            "{out}"
+        );
+        assert!(
+            out.contains("files:    1 (use --json for contents)\n"),
+            "{out}"
+        );
+        assert!(!out.contains("way_out"), "{out}");
+
+        let mut fail: Value = serde_json::from_str(include_str!(
+            "../../../contracts/builder/doc.builder.build.v2.examples/ok/v2-protocol-summary.json"
+        ))
+        .unwrap();
+        let fresh = "hgl-ai build override fresh 20261127-083000-7b4fa3 --reason TEXT";
+        fail["way_out"] = json!(fresh);
+        let out = super::status(&fail);
+        assert!(
+            out.starts_with("build 20261127-083000-7b4fa3  FAIL\n"),
+            "{out}"
+        );
+        assert!(out.contains("  test  fail         81s  exit 101"), "{out}");
+        assert!(
+            out.contains("src/lib.rs:10:5 [E0308] mismatched types  [test 1234-2345]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("warnings: 4 (unused_variables 3, dead_code 1)\n"),
+            "{out}"
+        );
+        assert!(out.contains(&format!("way_out:  {fresh}\n")), "{out}");
+
+        let not_run = json!({
+            "v": 1,
+            "id": "20261218-160000-000002",
+            "repo": "hgl-ai",
+            "unit": "builder",
+            "purpose": "ready",
+            "platform": "linux",
+            "host": "lab1",
+            "status": "not-run",
+            "not_run_cause": "invalid-request",
+            "reason": "unknown step bogus",
+            "steps": []
+        });
+        let out = super::status(&not_run);
+        assert!(
+            out.starts_with("build 20261218-160000-000002  NOT-RUN (invalid-request)\n"),
+            "{out}"
+        );
+        assert!(out.contains("reason:   unknown step bogus\n"), "{out}");
+        assert!(!out.contains("way_out"), "{out}");
+    }
+
+    #[test]
+    fn status_sanitizes_untrusted_strings_and_handles_minimal_rows() {
+        use serde_json::json;
+
+        assert_eq!(super::status(&json!({})), "build -  UNKNOWN\n");
+
+        let secret_path = ["/", "home", "/alice/secret"].concat();
+        let row = json!({
+            "id": "20261218-160000-000003",
+            "status": "not-run",
+            "host": "host-a\nforged",
+            "reason": format!("failed\x1b[31m with token=supersecret123 at {secret_path}"),
+            "steps": [
+                {
+                    "name": "bad\nstep",
+                    "status": "fail",
+                    "reason": "line1\nline2"
+                }
+            ],
+            "way_out": "hgl-ai build again 20261218-160000-000003\nrm -rf"
+        });
+        let out = super::status(&row);
+        assert!(out.contains(r"host:     host-a\nforged"), "{out}");
+        assert!(!out.contains('\x1b'), "{out}");
+        assert!(!out.contains("supersecret123"), "{out}");
+        assert!(!out.contains(&secret_path), "{out}");
+        assert!(out.contains("[redacted]"), "{out}");
+        assert!(out.contains(r"bad\nstep"), "{out}");
+        assert!(out.contains(r"line1\nline2"), "{out}");
+        assert!(
+            out.contains(r"way_out:  hgl-ai build again 20261218-160000-000003\nrm -rf"),
+            "{out}"
+        );
     }
 }

@@ -35,9 +35,10 @@ fn main() -> io::Result<()> {
     let mut out =
         fs::File::create(Path::new(&env::var_os("OUT_DIR").unwrap()).join("examples.rs"))?;
     writeln!(out, "&[")?;
-    // cmd.cap.run refers to no other contract.
-    let dir = root.join("cap");
-    println!("cargo:rerun-if-changed={}", dir.display());
-    collect(root, &dir, &mut out)?;
+    for owner in ["common", "cap"] {
+        let dir = root.join(owner);
+        println!("cargo:rerun-if-changed={}", dir.display());
+        collect(root, &dir, &mut out)?;
+    }
     writeln!(out, "]")
 }

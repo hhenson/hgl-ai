@@ -96,16 +96,10 @@ fn local(root: &Path, relative: &Path) -> io::Result<PathBuf> {
     Ok(p)
 }
 
-// Kit keys start with worker., topic. or control. Keep the readable lowercase names.
-// Put mixed-case keys in a separate namespace with case-stable, bounded names
-// even on a case-insensitive volume. Use the same rule for tombstones.
+// Kit keys are always lowercase (`~<mask>` suffix for mixed-case repositories,
+// #2765), keeping session directories, locks and forgotten marks distinct even
+// on a case-insensitive volume.
 fn binding_path(login: &Path, path: PathBuf) -> io::Result<PathBuf> {
-    let key = path.file_name().unwrap().as_encoded_bytes();
-    let path = if key.iter().any(u8::is_ascii_uppercase) {
-        path.with_file_name(format!("case-{}", sha256_hex(key)))
-    } else {
-        path
-    };
     local(login, path.strip_prefix(login).unwrap())
 }
 
@@ -1186,6 +1180,51 @@ pub fn expire(login: &Path, keep: Duration, now: DateTime<Utc>) -> io::Result<()
     failed
 }
 
+/// Where a `forget` stages a transcript in the layout that seat-codex has. No `forget` of
+/// this adaptor writes it, so nothing here would ever clear it.
+pub const ENDING: &str = "sessions/.ending";
+
+/// What interrupted commands left under a login.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Leftovers {
+    /// The bindings whose import blocks export and turns, by directory name.
+    pub imports: Vec<String>,
+    /// How many entries [`ENDING`] has.
+    pub ending: usize,
+}
+
+/// Look for [`Leftovers`]. It only reads, and takes no lock: a lock would refuse a command
+/// that starts meanwhile. So an import that runs now can be among them. A binding whose own
+/// permissions a turn took is not: the next command gives them back before it looks.
+pub fn leftovers(login: &Path) -> io::Result<Leftovers> {
+    let entries = |relative: &str| -> io::Result<Vec<fs::DirEntry>> {
+        match fs::read_dir(local(login, Path::new(relative))?) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            entries => entries?.collect(),
+        }
+    };
+    let mut found = Leftovers {
+        ending: entries(ENDING)?.len(),
+        ..Default::default()
+    };
+    for entry in entries("sessions")? {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // No binding's key begins with a dot.
+        if name.starts_with('.') || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let closed = |e: &io::Error| {
+            e.kind() == io::ErrorKind::PermissionDenied
+                && entry.metadata().is_ok_and(|m| m.mode() & 0o700 != 0o700)
+        };
+        if transaction::check(&entry.path()).is_err_and(|e| !closed(&e)) {
+            found.imports.push(name);
+        }
+    }
+    found.imports.sort();
+    Ok(found)
+}
+
 /// Remove the binding's copy: its directory, and nothing of another binding. The names
 /// it held are noted, so that a forgotten session is not continued, and its conversations
 /// are kept until [`expire`] deletes them. `false`: there was nothing to forget.
@@ -1811,6 +1850,26 @@ mod tests {
         let before = moved.read_dir().unwrap().count();
         assert!(write_at(&held.lock.0, "taken", b"x").is_err());
         assert_eq!(moved.read_dir().unwrap().count(), before);
+    }
+
+    /// #2816: captures are written privately (0600) and never through a symlink.
+    #[test]
+    fn captures_are_private_and_never_follow_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let held = prepare(login, &worker()).unwrap();
+        let file = held.write_capture(br#"{"summary":"ok"}"#).unwrap();
+        let meta = file.symlink_metadata().unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&file).unwrap(), br#"{"summary":"ok"}"#);
+
+        let outside = tempfile::tempdir().unwrap();
+        let captures = held.join("captures");
+        fs::remove_dir_all(&captures).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &captures).unwrap();
+        assert!(held.write_capture(br#"{"summary":"no"}"#).is_err());
+        assert_eq!(outside.path().read_dir().unwrap().count(), 0);
     }
 
     /// The record can be read and not replaced: what a turn saved meanwhile is

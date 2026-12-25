@@ -34,6 +34,9 @@ pub(super) struct Completion {
     pub unreachable: bool,
     /// The host ran out of memory in some attempt, whatever the row says.
     pub host_oom: bool,
+    /// Byte ranges in `STEP.log` holding child output (excluding supervisor
+    /// stop/limit diagnostics appended to the log).
+    pub child_ranges: Vec<std::ops::Range<u64>>,
 }
 
 /// One execution of a step: its workspace, and its command there.
@@ -168,6 +171,7 @@ impl Completion {
     fn log_lost(&mut self) {
         self.summary.log = None;
         self.summary.log_bytes = 0;
+        self.child_ranges.clear();
         for t in self.parsed.tests.iter_mut().filter(|t| t.source.is_none()) {
             (t.start, t.end) = (0, 0);
         }
@@ -176,6 +180,19 @@ impl Completion {
             if f.source.is_none() {
                 (f.start, f.end) = (0, 0);
             }
+        }
+    }
+
+    fn push_child_range(&mut self, range: std::ops::Range<u64>) {
+        if range.is_empty() {
+            return;
+        }
+        if let Some(last) = self.child_ranges.last_mut()
+            && last.end == range.start
+        {
+            last.end = range.end;
+        } else {
+            self.child_ranges.push(range);
         }
     }
 
@@ -365,14 +382,29 @@ impl StepContext<'_> {
         cancel: &Cancel,
         started: Instant,
     ) -> Result<(), Box<StepRun>> {
-        if !cancel.is_cancelled() && self.exec.verify_retry() && started.elapsed() < spec.time {
-            Ok(())
-        } else {
-            Err(Box::new(StepRun {
-                stopped: cancel.is_cancelled(),
+        if cancel.is_cancelled() {
+            return Err(Box::new(StepRun {
+                stopped: true,
                 ..Default::default()
-            }))
+            }));
         }
+        let verified = self.exec.verify_retry();
+        if cancel.is_cancelled() {
+            return Err(Box::new(StepRun {
+                stopped: true,
+                ..Default::default()
+            }));
+        }
+        if !verified {
+            return Err(Box::new(StepRun::default()));
+        }
+        if started.elapsed() >= spec.time {
+            return Err(Box::new(StepRun {
+                limit: Some("time"),
+                ..Default::default()
+            }));
+        }
+        Ok(())
     }
 
     pub fn execute(
@@ -504,6 +536,9 @@ impl StepContext<'_> {
                         }
                         most = most.max(wrote);
                         let offset = first.summary.log_bytes;
+                        for range in next.child_ranges {
+                            first.push_child_range(range.start + offset..range.end + offset);
+                        }
                         for test in &mut next.parsed.tests {
                             if test.source.is_none() {
                                 test.start += offset;
@@ -585,12 +620,21 @@ impl StepContext<'_> {
         retrying();
         if cancel.is_cancelled() {
             first.no_retry("the retry was stopped");
+            let stopped = StepRun {
+                stopped: true,
+                ..Default::default()
+            };
+            self.append_retry_stop(step, spec, &stopped, &mut first);
             return first;
         }
         let started = Instant::now();
         if let Err(check) = self.verify_retry(spec, cancel, started) {
             if check.stopped && !check.unreachable {
                 first.retry_stopped(self.build_stop.is_cancelled());
+                self.append_retry_stop(step, spec, &check, &mut first);
+            } else if check.limit.is_some() && !check.unreachable {
+                first.summary.limit = check.limit.map(String::from);
+                self.append_retry_stop(step, spec, &check, &mut first);
             } else {
                 first.verification_failed(*check);
             }
@@ -606,6 +650,11 @@ impl StepContext<'_> {
         });
         if cancel.is_cancelled() {
             first.no_retry("the retry was stopped");
+            let stopped = StepRun {
+                stopped: true,
+                ..Default::default()
+            };
+            self.append_retry_stop(step, spec, &stopped, &mut first);
             return first;
         }
         let mut at = match clean {
@@ -663,6 +712,7 @@ impl StepContext<'_> {
                 result.wall_ms = result.wall_ms.saturating_add(run.wall.as_millis() as u64);
                 first.retry_stopped(self.build_stop.is_cancelled());
             }
+            self.append_retry_stop(step, spec, &run, &mut first);
             return first;
         }
         let saved = format!("{}@first", step.name);
@@ -721,6 +771,30 @@ impl StepContext<'_> {
         done
     }
 
+    fn append_retry_stop(
+        &self,
+        step: &Step,
+        spec: &StepSpec,
+        run: &StepRun,
+        first: &mut Completion,
+    ) {
+        if first.summary.log.is_none() {
+            return;
+        }
+        let log = self.log(step);
+        let cap = crate::cap::CapSpec::new(spec.mem_bytes).with_time(spec.time);
+        match crate::exec::launch::append_stop_reason(&log, run, &cap) {
+            Ok(()) => {
+                if let Ok(meta) = std::fs::metadata(&log) {
+                    first.summary.log_bytes = meta.len();
+                }
+            }
+            Err(e) => {
+                tracing::warn!(step = %step.name, %e, "stop reason not saved to step log");
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finish(
         &self,
@@ -751,6 +825,7 @@ impl StepContext<'_> {
                 parsed: Parsed::default(),
                 unreachable: true,
                 host_oom: false,
+                child_ranges: Vec::new(),
             };
         }
         let host_oom = r.error.as_deref() == Some(crate::build::HOST_OOM);
@@ -817,9 +892,13 @@ impl StepContext<'_> {
             }
         }
         let bytes = read_log(&log);
+        let child_end = r
+            .parsed_bytes
+            .map_or(bytes.len(), |n| bytes.len().min(n as usize));
+        let child_bytes = &bytes[..child_end];
         let mut parsed = parse::parse(
             step.parser,
-            &bytes,
+            child_bytes,
             step.patterns.as_ref(),
             &Reports {
                 files: reports
@@ -852,6 +931,14 @@ impl StepContext<'_> {
             st.status = StepStatus::NotRun;
             st.reason = Some("incomplete test output for verdict".into());
         }
+        if st.status == StepStatus::Fail
+            && *own
+            && !r.absent
+            && let Some(why) = exec.no_room(child_bytes)
+        {
+            st.status = StepStatus::NotRun;
+            st.reason = Some(why);
+        }
         if self.opts.only.is_some() && parsed.tests.is_empty() && parsed.unnamed == (0, 0, 0) {
             match st.status {
                 StepStatus::Pass => parsed.unnamed.0 = 1,
@@ -859,11 +946,16 @@ impl StepContext<'_> {
                 _ => {}
             }
         }
+        let mut child_ranges = Vec::new();
+        if child_end > 0 {
+            child_ranges.push(0..child_end as u64);
+        }
         Completion {
             summary: st,
             parsed,
             unreachable: false,
             host_oom,
+            child_ranges,
         }
     }
 }
@@ -921,6 +1013,7 @@ fn failed_rotation_preserves_observed_attempt_costs() {
             parsed: Parsed::default(),
             unreachable: false,
             host_oom: false,
+            child_ranges: Vec::new(),
         };
         let done = first.rotation_failed(
             StepSummary::new("suite", StepStatus::Running),
@@ -935,6 +1028,25 @@ fn failed_rotation_preserves_observed_attempt_costs() {
         assert_eq!(done.summary.cap_bytes, Some(1024));
         assert_eq!(done.unreachable, run.unreachable);
     }
+}
+
+#[test]
+fn child_ranges_coalesce_adjacent_and_omit_empty() {
+    let mut done = Completion {
+        summary: StepSummary::new("suite", StepStatus::Pass),
+        parsed: Parsed::default(),
+        unreachable: false,
+        host_oom: false,
+        child_ranges: Vec::new(),
+    };
+    done.push_child_range(0..0);
+    done.push_child_range(0..10);
+    done.push_child_range(10..10);
+    done.push_child_range(10..25);
+    done.push_child_range(25..30);
+    done.push_child_range(90..110);
+    done.push_child_range(110..110);
+    assert_eq!(done.child_ranges, [0..30, 90..110]);
 }
 
 #[test]
@@ -1004,6 +1116,7 @@ fn packed_selected(
         launcher,
         input_root: root.clone(),
         inputs: Default::default(),
+        place: None,
         sdk: Default::default(),
         rustup_home: None,
         states: Default::default(),
@@ -1977,6 +2090,7 @@ esac
         launcher,
         input_root: root.clone(),
         inputs: Default::default(),
+        place: None,
         sdk: Default::default(),
         rustup_home: None,
         states: Default::default(),

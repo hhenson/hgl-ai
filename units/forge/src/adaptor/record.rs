@@ -345,6 +345,24 @@ fn state_key(about: &About, field: &str) -> String {
     )
 }
 
+/// The place in EVT of the last event that said that the issue is open or closed. None:
+/// there was none.
+pub(super) async fn issue_stated(hub: &dyn Hub, repo: &str, issue: u64) -> Outcome<Option<u64>> {
+    let about = About {
+        repo: Some(repo.to_owned()),
+        issue: Some(issue),
+        ..Default::default()
+    };
+    let last = hub.doc_get(&state_key(&about, "open")).await;
+    let Some(last) = last.map_err(lookup_error)? else {
+        return Ok(None);
+    };
+    let id = last.value["id"].as_str().ok_or(BAD)?;
+    let seen = hub.doc_get(&format!("doc.forge.seen.{id}")).await;
+    let seen = seen.map_err(lookup_error)?.map(|doc| doc.value);
+    Ok(seen.and_then(|seen| seen.as_u64().or_else(|| seen["seq"].as_u64())))
+}
+
 // Provider comment IDs are permanent. The delete receipt is a tombstone,
 // and an edit supersedes a late creation, including across restarts.
 pub(super) async fn superseded(
@@ -977,7 +995,7 @@ pub(super) async fn resume(
     if let Some(request) = doc.value["request"].as_str()
         && request.starts_with(UNSKIP)
     {
-        if !recorded(hub, key, request).await? {
+        if !recorded(hub, &[key], request).await? {
             return Err(StatusCode::LOCKED);
         }
         return put(hub, key, Value::Null, Some(doc.revision))
@@ -989,13 +1007,13 @@ pub(super) async fn resume(
         .map(Some)
 }
 
-async fn recorded(hub: &dyn Hub, key: &str, request: &str) -> Outcome<bool> {
+async fn recorded(hub: &dyn Hub, keys: &[&str], request: &str) -> Outcome<bool> {
     match hub
         .doc_get(&read_key(request))
         .await
         .map_err(lookup_error)?
     {
-        Some(doc) if doc.value != key => Err(BAD),
+        Some(doc) if !keys.iter().any(|key| doc.value == *key) => Err(BAD),
         doc => Ok(doc.is_some()),
     }
 }
@@ -1008,16 +1026,46 @@ pub(super) async fn completed(
     key: &str,
     request: &str,
 ) -> Outcome<bool> {
-    if recorded(hub, key, request).await? {
+    completed_in(hub, docs, key, &[key], request).await
+}
+
+/// As [`completed`], where the request can be of any pull request in `keys`: its
+/// receipt names only the one that it was published for. The caller holds the lock
+/// of `key`, whose unfinished snapshot is looked at.
+pub(super) async fn completed_in(
+    hub: &dyn Hub,
+    docs: &Documents,
+    key: &str,
+    keys: &[&str],
+    request: &str,
+) -> Outcome<bool> {
+    if recorded(hub, keys, request).await? {
         return Ok(true);
     }
     if let Some(doc) = hub.doc_get(key).await.map_err(lookup_error)?
         && doc.value["request"] == request
     {
         drain(hub, docs, key, doc.value, doc.revision, true).await?;
-        return recorded(hub, key, request).await;
+        return recorded(hub, keys, request).await;
     }
     Ok(false)
+}
+
+/// As [`completed_in`], of an unskip that the caller is not: only that one, under its
+/// lease, may finish the batch. LOCKED: it has yet to.
+pub(super) async fn recorded_unskip(
+    hub: &dyn Hub,
+    key: &str,
+    keys: &[&str],
+    request: &str,
+) -> Outcome<bool> {
+    if recorded(hub, keys, request).await? {
+        return Ok(true);
+    }
+    match hub.doc_get(key).await.map_err(lookup_error)? {
+        Some(doc) if doc.value["request"] == request => Err(StatusCode::LOCKED),
+        _ => Ok(false),
+    }
 }
 
 pub(super) async fn publish(

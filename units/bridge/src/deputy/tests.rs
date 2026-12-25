@@ -229,6 +229,13 @@ fn a_turn_that_dies_runs_again_once_and_only_where_it_said_nothing() {
     assert!(died(&none, &turn(json!({})), &out).unwrap().is_none());
     let ended = TurnOut::failed("controller-ended");
     assert!(died(&none, &turn(json!({})), &ended).unwrap().is_none());
+    for extra in [
+        json!({gather::ENDED_BY:"operator"}),
+        json!({gather::ENDED_BY:"operator","spoke":["event"]}),
+        json!({gather::ENDED_BY:"operator","again":{"note":"note","turn":id}}),
+    ] {
+        assert!(died(&none, &turn(extra), &crashed).unwrap().is_none());
+    }
     // No other control seat runs a note again.
     let desk = turn(json!({"start":{"role":"designer","seat":seat}}));
     assert!(died(&none, &desk, &crashed).unwrap().is_none());

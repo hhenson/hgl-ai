@@ -67,9 +67,15 @@ pub struct Job {
     pub role: String,
     #[serde(skip)]
     pub review: Option<crate::review::Review>,
+    /// The ask of a debugger's `note.debug`.
+    #[serde(skip)]
+    pub debug: Option<crate::debug::Asked>,
     /// Each `note.pin` of a pin updater's turn, in delivery order.
     #[serde(skip)]
     pub pins: Vec<crate::pin::Pin>,
+    /// The ask of a test writer's `note.write-tests`.
+    #[serde(skip)]
+    pub tests: Option<crate::test_writer::Ask>,
     /// The layers of a `note.distil` turn, once the turn has prepared them.
     #[serde(skip)]
     pub lines: std::cell::OnceCell<crate::lines::Plan>,
@@ -170,6 +176,8 @@ impl Job {
         let control =
             triage || deputy || matches!(j.role.as_str(), "architect" | "designer" | "controller");
         let pins = j.role == "pin-updater";
+        let debugs = j.debugs();
+        let tests = j.test_writer();
         let lines = crate::lines::is(v);
         if triage {
             j.triage = Some(crate::triage::Pass::parse(&j, v)?);
@@ -192,6 +200,8 @@ impl Job {
             control
                 || ((j.role == "implementor" && worker == "impl")
                     || (pins && worker == "pin")
+                    || (debugs && worker == "debug")
+                    || (tests && worker == "test")
                     || (reviewer && matches(worker, r"^review(-[a-z][a-z0-9-]{0,30})?$")))
                     && j.seat["kind"] == "worker"
                     && j.seat.get("name").is_none()
@@ -199,7 +209,8 @@ impl Job {
                     && j.target
                         .get("review")
                         .is_none_or(|r| r == false || (reviewer && r == true))
-                    && j.target.get("tree").is_none()
+                    && j.target.get("tree")
+                        == (tests || debugs).then(|| json!(j.tree_key())).as_ref()
                     && j.target["repo"] == j.seat["repo"]
                     && j.target["issue"] == j.seat["issue"]
                     && matches(j.repo(), r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$")
@@ -294,6 +305,10 @@ impl Job {
             crate::deputy::check(&j)?;
             return Ok(j);
         }
+        if debugs {
+            j.debug = crate::debug::parse(&j)?;
+            return Ok(j);
+        }
         if reviewer || control {
             if j.closes() {
                 crate::distil::check(&j)?;
@@ -310,6 +325,10 @@ impl Job {
             );
             return Ok(j);
         }
+        ensure!(
+            !tests || j.create.is_none(),
+            "a test writer's tree is a copy, and creates nothing"
+        );
         if let Some(create) = &j.create {
             let d = &create["delivery"];
             ensure!(
@@ -336,6 +355,9 @@ impl Job {
                         && e["id"].as_str().is_some_and(id)
                         && if pins {
                             e["kind"] == "note.pin" && e["v"] == 1 && e["sender"] == "coordinator"
+                        } else if tests {
+                            // Which kinds, and what an ask has, is `test_writer::check`'s.
+                            true
                         } else {
                             matches!(
                                 e["kind"].as_str(),
@@ -376,8 +398,12 @@ impl Job {
                 let parse = |i: &Item| crate::pin::Pin::parse(&i.note["body"]);
                 j.pins = sent.into_iter().map(parse).collect::<Result<_>>()?;
             }
+            // The ask itself says what to test, so a new session can start without the thread.
+            if tests {
+                j.tests = crate::test_writer::check(&j, notes)?;
+            }
             ensure!(
-                pins || j.pass().is_some() || j.resume().is_some() || j.thread.is_some(),
+                pins || tests || j.pass().is_some() || j.resume().is_some() || j.thread.is_some(),
                 "new session needs the task thread"
             );
         } else {
@@ -460,6 +486,10 @@ impl Job {
     pub fn deputy(&self) -> bool {
         self.role == crate::deputy::ROLE
     }
+    /// Whether a test writer runs the turn, in the task's test tree (hgl-ai#5372).
+    pub fn test_writer(&self) -> bool {
+        self.role == crate::test_writer::ROLE
+    }
     /// Whether an event woke the deputy, and not the owner's words (hgl-ai#3986).
     pub fn woken(&self) -> bool {
         self.deputy()
@@ -493,9 +523,18 @@ impl Job {
     pub fn apart(&self) -> bool {
         self.escalated() || self.owners_words() || self.closes() || self.taskless()
     }
-    /// Whether the run may write the task's tree.
+    /// Whether the run may write its tree: the task's, or a test writer's own copy.
     pub fn writes(&self) -> bool {
-        self.review.is_none() && !self.apart()
+        self.review.is_none() && !self.apart() && !self.debugs()
+    }
+    /// Whether the run may write the checkout that it starts in: the task's tree, or a
+    /// debugger's own copy.
+    pub fn edits(&self) -> bool {
+        self.writes() || self.debugs()
+    }
+    /// Whether a debugger runs the turn, in the task's debug tree (hgl-ai#5371).
+    pub fn debugs(&self) -> bool {
+        self.role == crate::debug::ROLE
     }
     /// Who answers for a verdict: a worker, or the control seat of a topic.
     pub fn reviewer(&self) -> Value {
@@ -520,6 +559,16 @@ impl Job {
     /// The task's place on the binding's host, as tree names it.
     pub fn key(&self) -> String {
         format!("{}={}={}", self.binding.host, self.repo(), self.issue())
+    }
+    /// The tree that the worker's turns use there: a test writer and a debugger have copies.
+    pub fn tree_key(&self) -> String {
+        if self.test_writer() {
+            return format!("{}=test", self.key());
+        }
+        if self.debugs() {
+            return format!("{}=debug", self.key());
+        }
+        self.key()
     }
     pub fn repo(&self) -> &str {
         match &self.triage {

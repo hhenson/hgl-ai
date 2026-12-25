@@ -118,6 +118,14 @@ pub fn token(dir: &Path, version: Option<&str>) -> io::Result<Option<&'static st
     Ok(nonblank(&dir.join(source)).then_some(name))
 }
 
+/// Whether a CLI of either layout would find a sign-in here. `health` starts no CLI and
+/// so has no version: what only one of the layouts reads counts too.
+pub fn may_be_signed_in(dir: &Path) -> bool {
+    ["1.5", "1.6"]
+        .into_iter()
+        .any(|version| token(dir, Some(version)).is_ok_and(|t| t.is_some()))
+}
+
 pub(crate) fn read(path: &Path) -> Option<Vec<u8>> {
     const LIMIT: u64 = 256 * 1024;
     let mut opts = OpenOptions::new();

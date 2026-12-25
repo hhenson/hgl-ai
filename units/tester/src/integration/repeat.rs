@@ -21,6 +21,7 @@ mod replaced;
 mod replay;
 mod requests;
 mod reserve;
+mod scratch;
 mod sdk;
 mod stated;
 mod stop;
