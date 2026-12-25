@@ -625,6 +625,12 @@ fn the_subject_is_read_from_the_beginning_of_the_title_alone() {
             "override forge skip evt-1 done: see demo#12 there",
             None,
         ),
+        (
+            "evt.deploy.rolled_back",
+            "the 0a1b2c3d4e5f rolled back on host-a: failed",
+            Some("the"),
+        ),
+        ("evt.builder.fault", "the unit: no space", Some("the")),
         ("evt.coordinator.decision", "the fleet alert: demo#12", None),
         ("evt.receiver.report", "landing on the fleet: demo#12", None),
         // The contract's example is no title of the notifier's.
@@ -648,7 +654,7 @@ fn only_a_thread_that_names_the_subject_is_one_to_write_in() {
         json!({"ok":{"id":"req-1","state":"done",
             "value":{"threads":[{"id":THREAD,"title":title,"hits":[hit]}],"days":[]}}})
     };
-    let by = |j: &Job, send: &Value, reply: &Value| found(j, send, reply.to_string().as_bytes());
+    let by = |j: &Job, send: &Value, reply: &Value| found(j, send, reply.to_string().as_bytes()).0;
     let search = |words: &str| json!({"kind":THREADS,"body":{"words":words}});
     let ui = titled("evt.deploy.rolled_back", UI);
     let of_ui = answer("The new page", ["Is the ", "ui", " slow?"]);
@@ -688,4 +694,25 @@ fn only_a_thread_that_names_the_subject_is_one_to_write_in() {
     assert!(by(&without, &search("ui"), &of_ui).is_empty());
     let said = Job::parse(&request()).unwrap();
     assert!(by(&said, &search("ui"), &of_ui).is_empty());
+}
+
+#[test]
+fn a_record_names_the_subject_by_its_issue_or_in_any_of_its_texts() {
+    let bare = json!({"title":"Which option?","kind":"question"});
+    assert!(!about(&bare, "demo#12"));
+    for (key, value) in [
+        ("issue", json!("demo#12")),
+        ("issue", json!("team/demo#12")),
+        ("question", json!("Does demo#12 wait?")),
+        ("context", json!("It is of demo#12.")),
+        ("options", json!([{"label":"a","line":"Land demo#12"}])),
+        ("messages", json!([{"body":"See demo#12."}])),
+        ("decisions", json!([{"line":"demo#12 waits."}])),
+        ("answer", json!({"choice":"other","text":"demo#12 first"})),
+    ] {
+        let mut record = bare.clone();
+        record[key] = value;
+        assert!(about(&record, "demo#12"), "{record}");
+        assert!(!about(&record, "demo#1"), "{record}");
+    }
 }

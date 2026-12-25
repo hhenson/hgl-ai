@@ -747,7 +747,7 @@ that is nothing it says so with `--thread-only`.
 | The event's link | Where the run writes |
 | --- | --- |
 | a thread of the console (`/t/ID`) | there alone |
-| anything else | in a thread that a search of the run returned, and that has the event's subject as a word of its own in its title or in a sentence that was found. A reply elsewhere is refused. Where there is none it writes nothing: unit owner takes no message to a thread that is not there |
+| anything else | in a thread that a search of the run returned, and that names the event's subject as a word of its own. The role looks in the answer of the search, and else in the thread's record, which has its issue, question and context too. A reply elsewhere is refused. Where there is none it writes nothing: unit owner takes no message to a thread that is not there |
 
 One message goes out for a wake, and a second is refused. The subject is
 the unit of a roll-back, else the task or the repository, read from the beginning that the

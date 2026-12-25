@@ -598,7 +598,10 @@ fn a_wake_writes_only_in_a_thread_that_it_found_for_the_subject() {
         // An unrelated conversation, before any search and after one for something else.
         assert!(unfound(&held, THREAD).contains("found for the subject of the event"));
         search(&held, "the", &unrelated);
-        assert!(unfound(&held, THREAD).contains("found for the subject of the event"));
+        let record = request()["owner_thread"]["record"].take();
+        let why = write(&held, &record);
+        let why = why["error"].as_str().unwrap();
+        assert!(why.contains("found for the subject of the event"), "{why}");
         search(&held, "lander", &hit);
         assert!(unfound(&held, "c-39470002").contains("found for the subject of the event"));
         say(&held);
@@ -614,4 +617,40 @@ fn a_wake_writes_only_in_a_thread_that_it_found_for_the_subject() {
     });
     assert_eq!(r["outcome"], "clean", "{r}");
     assert_eq!(kinds(&r), [USAGE]);
+}
+
+/// Write in the thread as the run would, where the role first reads its record. The reply.
+fn write(held: &Held, record: &Value) -> Value {
+    let body = json!({"type":"message","text":"Done."});
+    let stream = held.ask(json!({"ask":{"thread":THREAD,"body":body}}));
+    let taken = held.taken();
+    let doc = format!("doc.owner.thread.{THREAD}");
+    assert_eq!(taken.1["read"], json!({"doc":doc}));
+    taken.answer(&json!({"ok":{"value":record,"revision":7}}).to_string());
+    serde_json::from_str(&answer(stream)).unwrap()
+}
+
+#[test]
+fn a_wake_writes_in_a_question_that_only_its_issue_ties_to_the_task() {
+    let mut row = contract("owner/find-result.v1.examples/ok/search.json");
+    row["threads"][0]["title"] = json!("Which option?");
+    row["threads"][0].as_object_mut().unwrap().remove("hits");
+    let mut req = wake(
+        "demo#12 needs a decision: two ways",
+        "https://forge.example/demo/issues/12",
+    );
+    req["notes"][0]["note"]["body"]["event"]["kind"] = json!("evt.coordinator.decision");
+    let mut record = request()["owner_thread"]["record"].take();
+    record["title"] = json!("Which option?");
+    let f = Fixture::deputy();
+    let r = f.while_held_with(&req, &ARGS, not_yet, |held| {
+        search(&held, "demo#12", &row);
+        // One of another task has the same row.
+        record["issue"] = json!("demo#123");
+        assert!(write(&held, &record)["error"].is_string());
+        record["issue"] = json!("demo#12");
+        assert_eq!(write(&held, &record)["ok"], json!({"id":THREAD}));
+    });
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert_eq!(kinds(&r), [QUESTION, USAGE]);
 }

@@ -11,6 +11,7 @@ use crate::{
     job::{Job, id},
     limits::Limits,
     note_send::Outbox,
+    prepared::Bridge,
     prompt,
     relay::{self, THREADS},
     soft_limit::Control,
@@ -19,7 +20,7 @@ use anyhow::{Result, ensure};
 use hgl_ai_kit::clock::parse_stamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::io::Write;
+use std::{cell::RefCell, io::Write};
 
 pub const ROLE: &str = "deputy";
 
@@ -137,49 +138,114 @@ pub fn subject(j: &Job) -> Option<String> {
         }
         _ => return None,
     };
+    // This stands where the event names no repository. A unit can be called `the`.
+    let on = title.strip_prefix("landing on ").unwrap_or(title);
+    if on.starts_with("the fleet ") || on.starts_with("the fleet:") {
+        return None;
+    }
     let form = regex::Regex::new(&form).expect("static pattern");
-    let subject = form.captures(title)?.get(1)?.as_str();
-    // "the fleet" stands where the event names no repository.
-    (subject != "the").then(|| subject.to_owned())
+    Some(form.captures(title)?.get(1)?.as_str().to_owned())
 }
 
-/// Whether `row`, a thread of a search's answer, has `subject` as a word of its own, in its
-/// title or in a sentence that was found. Unit owner finds a word inside a longer one too.
-fn names(row: &Value, subject: &str) -> bool {
+/// Whether `text` has `subject` as a word of its own. Unit owner finds a word inside a longer
+/// one too.
+fn has(text: &str, subject: &str) -> bool {
     // The mark of a cut is part of its word, which is not whole then.
     let part = |c: char| c.is_alphanumeric() || "_-.#\u{2026}".contains(c);
-    let has = |text: &str| {
-        let mut words = text.split(|c: char| !part(c));
-        words.any(|word| word.trim_matches('.').eq_ignore_ascii_case(subject))
-    };
-    let text = |of: &Value, key: &str| of[key].as_str().unwrap_or_default().to_owned();
+    let mut words = text.split(|c: char| !part(c));
+    words.any(|word| word.trim_matches('.').eq_ignore_ascii_case(subject))
+}
+
+fn text<'a>(of: &'a Value, key: &str) -> &'a str {
+    of[key].as_str().unwrap_or_default()
+}
+
+/// Whether `row`, a thread of a search's answer, names `subject` in its title or in a
+/// sentence that was found.
+fn names(row: &Value, subject: &str) -> bool {
     let mut hits = row["hits"].as_array().into_iter().flatten();
-    has(&text(row, "title"))
+    has(text(row, "title"), subject)
         || hits.any(|hit| {
-            has(&["before", "hit", "after"]
-                .map(|key| text(hit, key))
-                .concat())
+            let sentence = ["before", "hit", "after"].map(|key| text(hit, key));
+            has(&sentence.concat(), subject)
         })
 }
 
-/// The threads of the event's subject in the bridge's answer `line` to a woken run's request
-/// `send`, whatever words it searched for. Only in one of them may it write, where the event
-/// names none.
-pub fn found(j: &Job, send: &Value, line: &[u8]) -> Vec<String> {
+/// Whether a thread's `record` names `subject`: by its issue, or in any text that unit owner
+/// searches. A search's answer has neither the issue nor what was asked.
+fn about(record: &Value, subject: &str) -> bool {
+    let own = ["title", "issue", "context", "question", "reason", "example"];
+    if own.iter().any(|key| has(text(record, key), subject)) {
+        return true;
+    }
+    let lists: [(&str, &[&str]); 3] = [
+        ("options", &["line", "consequence"]),
+        ("messages", &["body"]),
+        ("decisions", &["line"]),
+    ];
+    let listed = lists.iter().any(|(list, keys)| {
+        let mut all = record[*list].as_array().into_iter().flatten();
+        all.any(|one| keys.iter().any(|key| has(text(one, key), subject)))
+    });
+    listed || has(text(&record["answer"], "text"), subject)
+}
+
+/// The threads in the bridge's answer `line` to a woken run's request `send`, whatever words
+/// it searched for: those that name the event's subject there, and all of them. The run may
+/// write in one of the first, and in another once [`look`] has read its record.
+pub fn found(j: &Job, send: &Value, line: &[u8]) -> (Vec<String>, Vec<String>) {
+    let (mut named, mut all) = (Vec::new(), Vec::new());
     if !j.woken() || send["kind"] != THREADS {
-        return Vec::new();
+        return (named, all);
     }
     let Some(subject) = subject(j) else {
-        return Vec::new();
+        return (named, all);
     };
     let answer = value(line).unwrap_or_default();
-    let threads = answer["threads"].as_array().into_iter().flatten();
-    let ids = threads
-        .filter(|row| names(row, &subject))
-        .filter_map(|row| row["id"].as_str());
-    ids.filter(|id| ask::names_thread(id))
-        .map(str::to_owned)
-        .collect()
+    for row in answer["threads"].as_array().into_iter().flatten() {
+        let Some(id) = row["id"].as_str().filter(|id| ask::names_thread(id)) else {
+            continue;
+        };
+        if names(row, &subject) {
+            named.push(id.into());
+        }
+        all.push(id.into());
+    }
+    (named, all)
+}
+
+/// Before a woken run writes in `to`: where a search returned that thread and its answer does
+/// not show the event's subject, read the thread's record for it.
+pub async fn look(
+    bridge: Option<&Bridge>,
+    j: &Job,
+    out: &RefCell<Outbox>,
+    to: Option<&str>,
+) -> Result<(), String> {
+    let waits = |id: &&str| {
+        let out = out.borrow();
+        out.searched.contains(*id) && !out.found.contains(*id)
+    };
+    if !j.woken() || thread(j).is_some() {
+        return Ok(());
+    }
+    let (Some(id), Some(subject)) = (to.filter(waits), subject(j)) else {
+        return Ok(());
+    };
+    let bridge = bridge.ok_or("this turn has no bridge")?;
+    let asked = json!({"doc":format!("doc.owner.thread.{id}")});
+    let read = match relay::own(bridge, "read", &asked).await {
+        Ok(Some(line)) => value(&line),
+        Ok(None) => Err("no answer came".into()),
+        Err(why) => Err(why),
+    };
+    let record = read.map_err(|why| {
+        format!("nothing is written in {id}, since its record was not read: {why}. Try again")
+    })?;
+    if about(&record, &subject) {
+        out.borrow_mut().found.insert(id.into());
+    }
+    Ok(())
 }
 
 /// Why the deputy may not say `body` in `thread`, if it may not. `out`: what the run gave to

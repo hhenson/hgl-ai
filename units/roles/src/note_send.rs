@@ -244,6 +244,8 @@ pub struct Outbox {
     pub ready: Option<(Choice, Said)>,
     /// The threads that a woken deputy found for the subject of its event.
     pub found: std::collections::BTreeSet<String>,
+    /// Every thread that its searches returned.
+    pub searched: std::collections::BTreeSet<String>,
 }
 
 pub struct TurnHandler<'a> {

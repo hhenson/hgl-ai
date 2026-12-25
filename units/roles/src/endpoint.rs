@@ -164,14 +164,20 @@ impl Endpoint {
         let (name, value) = operation(request.asked).ok_or(NO_REQUEST)?;
         let sent = match name.as_str() {
             "draft" => handler.send(given::<Draft>(value)?)?,
-            "ask" => handler.ask(given::<Words>(value)?)?,
+            "ask" => {
+                let words = given::<Words>(value)?;
+                crate::deputy::look(bridge, handler.job, &handler.out, words.thread()).await?;
+                handler.ask(words)?
+            }
             "merge_again" => handler.merge_again(given::<Again>(value)?, gone).await?,
             "read" | "list" | "send" => {
                 let line = relay::pass(bridge, handler.job, &name, &value).await?;
                 if let Some(line) = &line {
                     // Before the run has the answer, so that it can write there at once.
-                    let found = crate::deputy::found(handler.job, &value, line);
-                    handler.out.borrow_mut().found.extend(found);
+                    let (found, searched) = crate::deputy::found(handler.job, &value, line);
+                    let mut out = handler.out.borrow_mut();
+                    out.found.extend(found);
+                    out.searched.extend(searched);
                 }
                 return Ok(line);
             }

@@ -29,6 +29,12 @@ pub struct Words {
     body: Value,
 }
 
+impl Words {
+    pub fn thread(&self) -> Option<&str> {
+        self.thread.as_deref()
+    }
+}
+
 pub async fn send_in_turn(
     env: &crate::Env,
     args: &[String],
