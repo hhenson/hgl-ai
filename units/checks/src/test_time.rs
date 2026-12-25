@@ -693,7 +693,11 @@ fn sites(files: &Tree, manifests: &Tree) -> Sites {
             }
         }
 
-        let mut at = [lines(clock_offsets), lines(process_offsets), lines(hub_offsets)];
+        let mut at = [
+            lines(clock_offsets),
+            lines(process_offsets),
+            lines(hub_offsets),
+        ];
         let excepted = excepted(raw);
         for lines in &mut at {
             lines.retain(|line| !excepted.contains(line));
