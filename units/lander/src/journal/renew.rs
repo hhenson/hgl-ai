@@ -643,7 +643,10 @@ impl Journal {
 
     /// Do this work, and refresh the lease each time that half of it is over. Without the
     /// lease the work ends where it stands.
-    async fn while_held<T>(&mut self, work: impl Future<Output = Result<T>>) -> Result<T> {
+    pub(super) async fn while_held<T>(
+        &mut self,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
         let clock = self.hub.clock();
         tokio::pin!(work);
         loop {
@@ -728,12 +731,25 @@ impl Sorter<'_> {
                 Err(e) => return Err(e.into()),
             }
         }
+        if let Some(Settled { ask, .. }) = &plan.landed {
+            // No ask for this head is among the lost ones.
+            let (landed, request) = ((ask.pr, ask.head.as_str()), [ask.request.clone()]);
+            end_owed(hub, self.repo, landed, &request).await?;
+        }
         for ask in read_pages::<LandAsk>(hub, &plan.lost).await? {
             owe(hub, self.repo, &ask).await?;
             let owed = queue::owed_key(self.repo, &ask.request)?;
-            if let Some(doc) = hub.doc_get(&owed).await?
-                && let Some(why) = state_lost(hub, self.repo, &ask.request, doc).await?
-            {
+            let unstated = match read_owed(hub, &owed).await? {
+                None => None,
+                Some(Ok(doc)) => state_lost(hub, self.repo, &ask.request, doc).await?,
+                // The ask still says what the document cannot.
+                Some(Err(_)) if told_refused(hub, &ask.request).await? => None,
+                Some(Err(_)) => match state_once(hub, lost_event(&ask)).await {
+                    Err(e) if lost_hub(&e) => return Err(e),
+                    stated => stated.err().map(|e| format!("{}: {e:#}", ask.request)),
+                },
+            };
+            if let Some(why) = unstated {
                 tracing::warn!(repo = self.repo, why = %redact(&why), "refusal owed");
             }
         }
@@ -1056,11 +1072,19 @@ impl Sorter<'_> {
         }
         for (id, k) in &mut all {
             let (hub, repo) = (self.hub.as_ref(), self.repo);
+            let owed = read_owed(hub, &queue::owed_key(repo, id)?).await?;
             k.refused = told_refused(hub, id).await?
-                || is_marked(hub, repo, id).await?
-                || is_owed(hub, repo, id).await?;
-            if k.refused {
-                mark_lost(hub, repo, id).await?;
+                || match &owed {
+                    Some(Ok(_)) => true,
+                    // Nobody may have been told, and that document cannot tell of it.
+                    Some(Err(_)) => false,
+                    None => is_marked(hub, repo, id).await?,
+                };
+            match (&owed, &k.ask) {
+                _ if !k.refused => {}
+                // It mends the document, where that no longer says what the ask was for.
+                (Some(Ok(_)), Some(ask)) => owe(hub, repo, ask).await?,
+                _ => mark_lost(hub, repo, id).await?,
             }
         }
         Ok(all)

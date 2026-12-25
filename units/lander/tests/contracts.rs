@@ -815,6 +815,51 @@ async fn takeover_fences_a_delayed_public_write() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The refusals that are owed can take longer than a lease. One whose key names no request is
+/// reported, and the next is stated all the same.
+#[tokio::test]
+async fn stating_what_is_owed_keeps_the_lease_and_passes_a_bad_document() -> anyhow::Result<()> {
+    const DISPATCH: &str = "doc.lander.dispatch.hgl-ai";
+    const BAD: &str = "doc.lander.owed.hgl-ai.bad.id";
+    const OWED: &str = "doc.lander.owed.hgl-ai.land-1";
+    let (hub, clock) = MemoryHub::scripted();
+    let h = std::sync::Arc::new(hub.connect("lander"));
+    let ttl = chrono::Duration::seconds(30);
+    let mut journal = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+    h.doc_create(BAD, json!({"pr":1})).await?;
+    let target = json!({"pr":1,"head":"d".repeat(40),"issue":null});
+    h.doc_create(OWED, target).await?;
+
+    let saves = |hub: &MemoryHub| hub.writes().iter().filter(|w| w.name == DISPATCH).count();
+    let before = saves(&hub);
+    let gate = hub.gate("create:doc.lander.lost.hgl-ai.land-1");
+    let why = {
+        let stating = journal.state_owed();
+        tokio::pin!(stating);
+        tokio::select! {
+            done = &mut stating => panic!("no mark: {done:?}"),
+            () = gate.reached() => {}
+        }
+        clock.advance(chrono::Duration::seconds(20));
+        tokio::select! {
+            done = &mut stating => panic!("done behind the gate: {done:?}"),
+            () = hub.until(|hub| saves(hub) > before) => {}
+        }
+        gate.open();
+        stating.await?
+    };
+    assert!(why.is_some_and(|why| why.contains(BAD)));
+    assert!(h.doc_get(OWED).await?.is_none());
+    let events = hub.stored();
+    let told = events.iter().filter_map(|s| s.decode().ok());
+    let told = told.filter(|m| m.env.kind == "evt.lander.refused");
+    assert_eq!(told.count(), 1);
+    // More than one lease after it was taken.
+    clock.advance(chrono::Duration::seconds(20));
+    journal.refresh().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn lease_takeover_preserves_task_and_fences_an_old_holder() -> anyhow::Result<()> {
     let (hub, clock) = MemoryHub::scripted();

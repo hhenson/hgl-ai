@@ -1130,20 +1130,69 @@ async fn is_owed(fleet: &Fleet) -> Result<bool> {
 }
 
 /// The refusal of 34 is owed, by a document of which one part is damaged, and the queue has
-/// the ask as open. It is told and does not land.
+/// the ask as open. It is told and does not land. A document beside it that names no request
+/// stops nothing.
 #[tokio::test]
 async fn an_ask_whose_refusal_is_owed_is_told_and_does_not_land() -> Result<()> {
-    let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    for damaged in ["issue", "head"] {
+        let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+        left_queued(&fleet).await?;
+        let main = fleet.on(MAIN).await?;
+        let mut target = json!({"pr":34,"head":fleet.rig.staged.head,"issue":12});
+        target[damaged] = json!(0);
+        let own = fleet.hub("lander");
+        own.doc_create(OWED, target).await?;
+        let bad = "doc.lander.owed.demo.bad.id";
+        own.doc_create(bad, json!({"pr":34})).await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        let told = |hub: &MemoryHub| emptied(hub) && !refused(hub).is_empty();
+        retried(&fleet, &lander, &hub, &idle, told).await;
+        assert_eq!(refused(&hub), ["land-34"], "{damaged}");
+        assert!(stated(&hub, LANDED).is_empty(), "{damaged}");
+        assert_eq!(fleet.on(MAIN).await?, main);
+        assert!(own.doc_get(bad).await?.is_some());
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// The push of 34 landed while its refusal was owed, also by a document that no longer names
+/// the head. The landing is stated and ends that.
+#[tokio::test]
+async fn a_landing_ends_the_refusal_that_is_owed_of_its_ask() -> Result<()> {
+    for whole in [true, false] {
+        let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+        left_open(&fleet, &hub, true).await?;
+        let mut target = json!({"pr":34,"head":fleet.rig.staged.head,"issue":12});
+        if !whole {
+            target["head"] = json!(0);
+        }
+        fleet.hub("lander").doc_create(OWED, target).await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        let finished = |hub: &MemoryHub| attempt_of(hub)["state"] == "Finished";
+        retried(&fleet, &lander, &hub, &idle, finished).await;
+        assert!(!is_owed(&fleet).await?, "{whole}");
+        assert_eq!(stated(&hub, LANDED).len(), 1);
+        assert!(refused(&hub).is_empty());
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// The document that owes the refusal of 34 has lost the head, and the ask in the damaged queue
+/// still has it.
+#[tokio::test]
+async fn a_renewal_mends_an_owed_refusal_by_the_ask_that_reads() -> Result<()> {
+    let (fleet, _hub) = Fleet::on_memory(Work::Silent).await?;
     left_queued(&fleet).await?;
-    let main = fleet.on(MAIN).await?;
-    let target = json!({"pr":34,"head":fleet.rig.staged.head,"issue":0});
-    fleet.hub("lander").doc_create(OWED, target).await?;
-    let (lander, running) = fleet.start(fleet.site()).await?;
-    let told = |hub: &MemoryHub| emptied(hub) && !refused(hub).is_empty();
-    retried(&fleet, &lander, &hub, &idle, told).await;
-    assert_eq!(refused(&hub), ["land-34"]);
-    assert!(stated(&hub, LANDED).is_empty());
-    assert_eq!(fleet.on(MAIN).await?, main);
+    let own = fleet.hub("lander");
+    own.doc_create(OWED, json!({"pr":34})).await?;
+    let (at, _) = edit(&fleet, |value| value["fences"] = json!(7)).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    done(renewal(&fleet, at).await?);
+    assert_eq!(fleet.asks().await?, json!([]));
+    let owed = own.doc_get(OWED).await?.unwrap().value;
+    assert_eq!(owed["head"], json!(fleet.rig.staged.head));
     running.stop().await?;
     Ok(())
 }
