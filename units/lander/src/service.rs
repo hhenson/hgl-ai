@@ -1912,11 +1912,15 @@ impl Lander {
         let news = lane.told.get(&ask.request) != Some(&body);
         let only_gate = waits && judged.standing.only_gate_open();
         let lacks_gate = only_gate && judged.gating;
-        let gates = lacks_gate && ahead.left > 0;
-        ahead.left -= u32::from(gates);
+        // One that no builder takes is asked for again when that is due, and has no place: it
+        // would keep that from those behind it for as long as its builder is away.
+        let taken = !lane.untaken.contains(&ask.request);
+        let refused = judged.gating && !judged.running && !taken;
+        let placed = lacks_gate && !refused && ahead.left > 0;
+        ahead.left -= u32::from(placed);
+        let gates = placed || lacks_gate && refused;
         let change = judged.change.take();
         if let Some(change) = &change {
-            let refused = judged.gating && !judged.running && lane.untaken.contains(&ask.request);
             let ready = judged.standing.holds() || judged.standing.only_gate_open();
             if end.is_none() && ready && judged.stands && !refused {
                 lane.stack.add(&ask.request, ask.pr, &ask.head, change);
@@ -1925,7 +1929,6 @@ impl Lander {
         }
         // One that runs keeps its place, whatever the figure is now or the last reply was.
         // Without a builder that takes it, a gate can stay out for long.
-        let taken = !lane.untaken.contains(&ask.request);
         let next = gates && taken;
         // Behind another that waits, one that lacks a place, or waits for those under it, keeps
         // its order too. One whose gate cannot be planned gives up its turn here as well.
@@ -1955,6 +1958,16 @@ impl Lander {
             }
             return not_taken(judged.held.filter(|_| gates));
         }
+        // Until it has landed no later ask that is not independent of it does, whatever keeps
+        // it from landing at this look.
+        let held_up = match &end {
+            Some(_) => None,
+            None => {
+                let why = lane.stack.held_up(change.as_ref());
+                lane.stack.wait(ask.pr, change);
+                why
+            }
+        };
         // The round has the trouble, and looks again after its wait.
         if end.is_none() && lane.mark.is_none() {
             // An earlier ask of this round can have used the mark up in vain.
@@ -1967,11 +1980,7 @@ impl Lander {
             }
             return Ok(Next::Waits);
         }
-        if end.is_none()
-            && let Some(why) = lane.stack.held_up(change.as_ref())
-        {
-            // Its pass is not to be voided either.
-            lane.stack.wait(ask.pr, change);
+        if let Some(why) = held_up {
             let body = judged.unproven(ask, place, &why)?;
             if lane.told.get(&ask.request) != Some(&body) {
                 self.tell(ask, &body).await?;
@@ -2470,15 +2479,21 @@ impl Lander {
             };
             // Such a change has one target.
             if let Some(above) = above {
-                let mut works = Works::new();
-                for platform in &target.platforms {
-                    if let Some(work) = gate.decided(self.hub.as_ref(), platform).await? {
-                        works.insert((unit.to_owned(), platform.clone()), work);
-                    }
-                }
                 // Such a pass lets it land now. While one before it holds it up it cannot,
                 // and that one can void the pass: it is gated on top meanwhile, if it can be.
                 let free = lane.stack.held_up(j.change.as_ref()).is_none();
+                let mut works = Works::new();
+                for platform in &target.platforms {
+                    match gate.decided(self.hub.as_ref(), platform).await {
+                        Ok(Some(work)) => {
+                            works.insert((unit.to_owned(), platform.clone()), work);
+                        }
+                        Ok(None) => {}
+                        // Nor does a failure end the ask then: that one can mend it.
+                        Err(e) if !free && plan::is_end(&e) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
                 let stands = match above {
                     Above::On(_) => free.then_some(true),
                     Above::Waits { stands, .. } => Some(*stands),
