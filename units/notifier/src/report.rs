@@ -691,10 +691,9 @@ fn parse_task(v: &Value) -> Option<TaskRow> {
 fn task_wait(v: &Value) -> Option<String> {
     let (reason, detail) = if let Some(why) = v["state"]["for"].as_str() {
         (why, v["state"]["detail"].as_str())
-    } else if let Some(on) = v["waits"]["on"].as_str() {
-        (on, v["waits"]["detail"].as_str())
     } else {
-        return None;
+        let on = v["waits"]["on"].as_str()?;
+        (on, v["waits"]["detail"].as_str())
     };
     let reason = redact::single_line(reason, 64);
     Some(match detail {
