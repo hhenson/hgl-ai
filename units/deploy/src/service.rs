@@ -1637,13 +1637,9 @@ impl Unit for Deploy {
 
 pub async fn command(h: &dyn Hub, args: &[String]) -> Result<Value> {
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice(){
-        ["deploy","status"]=>{
-            let mut hosts=Map::new();
-            for name in h.doc_keys("doc.deploy.host.").await?{hosts.insert(name.clone(),h.doc_get(&name).await?.context("host missing")?.value);}
-            // Not every reader of the status can read the rules.
-            let rules=h.doc_get(RULES).await.ok().flatten().map(|d|d.value).unwrap_or_default();
-            let restarts=ways::restarts(&rules,&hosts);
-            Ok(json!({"set":h.doc_get(SET).await?.map(|d|d.value),"hosts":hosts,"restarts":restarts}))
+        ["deploy","status",flags @ ..]=>{
+            let filter=status::StatusFilter::parse(flags)?;
+            status::query(h,&filter).await
         }
         ["deploy","rollback",unit]=>{
             let mut pair=None;
