@@ -312,6 +312,10 @@ fn show(args: &[&str]) -> Result<Asked> {
     let bare = ["--comments-only"];
     let one = ["--after", "--tail"];
     let given = Given::read(args, &bare, &one, &[])?;
+    let after = given.one("--after");
+    if after.is_some_and(|v| v.starts_with('-')) {
+        return Err(usage("--after needs a value"));
+    }
     let [word] = given.words[..] else {
         return Err(usage("show needs one issue, REPO#N"));
     };
@@ -324,7 +328,6 @@ fn show(args: &[&str]) -> Result<Asked> {
             Some(valid.ok_or_else(|| usage(msg))?)
         }
     };
-    let after = given.one("--after");
     if tail.is_some() && after.is_some() {
         return Err(usage("--tail cannot be used with --after"));
     }

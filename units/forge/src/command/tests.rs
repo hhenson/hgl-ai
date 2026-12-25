@@ -629,6 +629,11 @@ fn show_tail_and_comments_only_parse_without_changing_the_request() {
         View::Show(None, true),
         &paged,
     );
+    check(
+        &["--after", "p-1", "--comments-only"],
+        View::Show(None, true),
+        &paged,
+    );
 
     assert!(TEXT.contains("--tail N"));
     assert!(TEXT.contains("--comments-only"));
@@ -647,6 +652,11 @@ fn show_tail_and_comments_only_reject_invalid_arguments_as_usage() {
         &["show", "demo#1", "--comments-only", "--comments-only"],
         &["show", "demo#1", "--tail", "2", "--after", "p-1"],
         &["show", "demo#1", "--after", "p-1", "--tail", "2"],
+        &["show", "demo#1", "--after", "--comments-only"],
+        &["show", "demo#1", "--after", "--tail"],
+        &["show", "demo#1", "--after", "--tail", "2"],
+        &["show", "demo#1", "--after", "-x"],
+        &["show", "demo#1", "--tail", "--comments-only"],
         &[
             "show",
             "demo#1",
