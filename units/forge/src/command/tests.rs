@@ -778,6 +778,7 @@ async fn asked_pages(args: &[&str], replies: Vec<Value>) -> (Vec<Value>, Result<
             sent.push(msg.body.clone());
             let reply = Reply::value(reply);
             forge.answer(&msg, reply.body(&msg.env.id)).await.unwrap();
+            given.ack().await.unwrap();
         }
         sent
     };
