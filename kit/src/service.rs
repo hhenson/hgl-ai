@@ -534,28 +534,10 @@ impl Running {
         }
     }
 
-    /// Run until the service ends: a hub error, the hub's streams closing, or SIGTERM. At
-    /// SIGTERM it stops as [`stop`](Self::stop) does, but the running unit of work has only
+    /// Stop as [`stop`](Self::stop) does, but the running unit of work has only
     /// `[kit] stop_for` to finish: then it is ended where it is, and the hub has its message
-    /// back at once (hgl-ai#4869).
-    ///
-    /// A program with a way of its own to stop calls [`stop`](Self::stop) or
-    /// [`stop_unless`](Self::stop_unless). It may call this once the service has ended
-    /// ([`wait`](Self::wait)): the signal then stays as the program has it.
-    pub async fn join(self) -> Result<()> {
-        self.join_or(stopping::asked()).await
-    }
-
-    async fn join_or(mut self, asked: impl Future<Output = ()>) -> Result<()> {
-        // The runner is gone: nothing is left to stop.
-        if self.status.has_changed().is_err() {
-            return self.ended().await;
-        }
-        tokio::select! {
-            biased;
-            ended = self.ended() => return ended,
-            () = asked => {}
-        }
+    /// back at once. For a program that listens for SIGTERM itself (hgl-ai#5062).
+    pub async fn stop_in_time(mut self) -> Result<()> {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -576,6 +558,30 @@ impl Running {
             let _ = cut.send(());
         }
         self.ended().await
+    }
+
+    /// Run until the service ends: a hub error, the hub's streams closing, or SIGTERM. At
+    /// SIGTERM it stops as [`stop_in_time`](Self::stop_in_time) does (hgl-ai#4869).
+    ///
+    /// A program with a way of its own to stop calls [`stop`](Self::stop),
+    /// [`stop_in_time`](Self::stop_in_time) or [`stop_unless`](Self::stop_unless). It may call
+    /// this once the service has ended ([`wait`](Self::wait)): the signal then stays as the
+    /// program has it.
+    pub async fn join(self) -> Result<()> {
+        self.join_or(stopping::asked()).await
+    }
+
+    async fn join_or(mut self, asked: impl Future<Output = ()>) -> Result<()> {
+        // The runner is gone: nothing is left to stop.
+        if self.status.has_changed().is_err() {
+            return self.ended().await;
+        }
+        tokio::select! {
+            biased;
+            ended = self.ended() => return ended,
+            () = asked => {}
+        }
+        self.stop_in_time().await
     }
 
     async fn ended(&mut self) -> Result<()> {
@@ -2043,6 +2049,8 @@ fn to_value<T: serde::Serialize>(v: &T) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use futures::FutureExt as _;
+
     use super::*;
 
     #[tokio::test]
@@ -2160,13 +2168,13 @@ mod tests {
         s.handled.iter().map(|h| h.0.clone()).collect()
     }
 
-    /// A service asked to stop in the middle of a message, by what stands for SIGTERM. In
-    /// time it finishes the message; else the next process has it with no wait: the clock
-    /// stands still from then on. The message after it is begun in neither case, though it
-    /// is there as the first one ends.
+    /// A service asked to stop in the middle of a message, by what stands for SIGTERM or by
+    /// its program. In time it finishes the message; else the next process has it with no
+    /// wait: the clock stands still from then on. The message after it is begun in neither
+    /// case, though it is there as the first one ends.
     #[tokio::test]
     async fn asked_to_stop_it_finishes_its_message_in_time_or_gives_it_back() {
-        for in_time in [true, false] {
+        for (in_time, signal) in [(true, true), (false, true), (true, false), (false, false)] {
             let bench = Bench::new();
             let slow = Slow::default();
             let running = bench.start(&slow).await;
@@ -2174,7 +2182,11 @@ mod tests {
             let first = bench.publish().await;
             slow.began.notified().await;
             let second = bench.publish().await;
-            let mut stopped = Box::pin(running.join_or(std::future::ready(())));
+            let mut stopped = if signal {
+                running.join_or(std::future::ready(())).boxed()
+            } else {
+                running.stop_in_time().boxed()
+            };
             assert!(futures::poll!(&mut stopped).is_pending());
             // Up to the end of its time nothing cuts it short.
             let most = stopping::DEFAULT as i64;
