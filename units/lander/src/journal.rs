@@ -573,6 +573,35 @@ async fn read_owed(hub: &dyn Hub, key: &str) -> Result<Option<std::result::Resul
     }
 }
 
+/// How many names one request can have ([queue::owed_key]).
+const SPARES: u32 = 100;
+
+/// Where the refusal of a request is owed.
+struct Owed {
+    /// The first name whose document reads, or that has none.
+    key: String,
+    doc: Option<Doc>,
+    /// Why the first document before it cannot be read.
+    unread: Option<String>,
+}
+
+async fn find_owed(hub: &dyn Hub, repo: &str, id: &str) -> Result<Owed> {
+    let mut unread = None;
+    for spare in 0..SPARES {
+        let key = queue::owed_key(repo, id, spare)?;
+        let doc = match read_owed(hub, &key).await? {
+            Some(Err(why)) => {
+                unread.get_or_insert(why);
+                continue;
+            }
+            Some(Ok(doc)) => Some(doc),
+            None => None,
+        };
+        return Ok(Owed { key, doc, unread });
+    }
+    Err(anyhow::anyhow!("no document can owe the refusal of {id}").context(BESIDE))
+}
+
 /// This head landed, so what is owed of these requests, or of any other ask for it, has ended:
 /// each has what it asked for.
 async fn end_owed(
@@ -586,8 +615,8 @@ async fn end_owed(
         let Some(Ok(doc)) = read_owed(hub, &key).await? else {
             continue;
         };
-        let id = key.strip_prefix(&under).context("wrong key")?;
-        if requests.iter().any(|request| request == id)
+        let id = queue::owed_id(&under, &key);
+        if requests.iter().any(|request| Some(request.as_str()) == id)
             || doc.value["pr"] == pr && doc.value["head"] == head
         {
             end_doc(hub, &doc).await?;
@@ -605,18 +634,18 @@ async fn end_doc(hub: &dyn Hub, doc: &Doc) -> Result<()> {
 }
 
 /// This ask is lost: from now on it is refused, and that is to be stated ([state_lost]). It has
-/// a document of its own, so that no damage to the queue and no other ask touches it. One that
-/// is marked and not owed has been told.
-async fn owe(hub: &dyn Hub, repo: &str, ask: &LandAsk) -> Result<()> {
-    let (id, key) = (ask.request.as_str(), queue::owed_key(repo, &ask.request)?);
+/// a document of its own, so that no damage to the queue and no other ask touches it. `sure`:
+/// the ask is as it was accepted, so it also corrects what is there. Else it only mends what no
+/// longer names a head.
+async fn owe(hub: &dyn Hub, repo: &str, ask: &LandAsk, sure: bool) -> Result<()> {
+    let id = ask.request.as_str();
     let target = json!({"pr": ask.pr, "head": ask.head, "issue": ask.issue});
-    match read_owed(hub, &key).await? {
-        None if is_marked(hub, repo, id).await? => return Ok(()),
+    let Owed { key, doc, .. } = find_owed(hub, repo, id).await?;
+    match doc {
         None => write_once(hub, &key, target).await?,
-        Some(Err(_)) => {}
-        Some(Ok(doc)) if LandAsk::named(repo, id, &doc.value).is_some() => {}
-        // Mended by the ask.
-        Some(Ok(doc)) => {
+        Some(doc) if doc.value == target => {}
+        Some(doc) if !sure && LandAsk::named(repo, id, &doc.value).is_some() => {}
+        Some(doc) => {
             hub.doc_update(&key, target, doc.revision).await?;
         }
     }
@@ -1022,10 +1051,12 @@ impl Journal {
         if marked_lost(hub, &self.repo, id).await? {
             return Ok(true);
         }
-        match read_owed(hub, &queue::owed_key(&self.repo, id)?).await? {
-            Some(Ok(_)) => Ok(true),
-            Some(Err(why)) => Err(anyhow::Error::msg(why).context(BESIDE)),
-            None => told_refused(hub, id).await,
+        match find_owed(hub, &self.repo, id).await? {
+            Owed { doc: Some(_), .. } => Ok(true),
+            Owed {
+                unread: Some(why), ..
+            } => Err(anyhow::Error::msg(why).context(BESIDE)),
+            _ => told_refused(hub, id).await,
         }
     }
 
@@ -1502,11 +1533,10 @@ impl Journal {
         let keys = async { anyhow::Ok(hub.doc_keys(&under).await?) };
         let (mut left, mut unstated) = (false, Vec::new());
         for key in self.while_held(keys).await? {
-            let id = key.strip_prefix(&under).context("wrong key")?;
-            if !hub::is_id(id) {
+            let Some(id) = queue::owed_id(&under, &key) else {
                 unstated.push(format!("{key} names no request"));
                 continue;
-            }
+            };
             // The refusal that was decided for it is stated, and ends this too.
             if self.refusing().is_some_and(|ask| ask.request == id) {
                 left = true;
@@ -1528,22 +1558,19 @@ impl Journal {
             let mut open = self.queue().asks().iter();
             let open = open.find(|ask| ask.request == id && !ask.under_way);
             if let Some(ask) = open.cloned() {
-                if doc.is_ok() {
-                    // The entry can be all that still says what the ask was for.
-                    self.while_held(owe(hub, &repo, &ask)).await?;
-                    let mut kept = self.kept.clone();
-                    kept.queue.refuse(&ask)?;
-                    self.save(kept).await?;
-                    match self.while_held(read_owed(hub, &key)).await? {
-                        None => continue,
-                        Some(mended) => doc = mended,
-                    }
-                } else if let Err(e) = self.refuse(&ask, renew::lost_event(&ask).body).await {
-                    // The queue keeps the decision, as the document cannot.
-                    if lost_hub(&e) {
-                        return Err(e);
-                    }
-                    unstated.push(format!("{repo}#{}: {id}: {e:#}", ask.pr));
+                // What is owed is as the entry has it before that goes.
+                self.while_held(owe(hub, &repo, &ask, true)).await?;
+                let mut kept = self.kept.clone();
+                kept.queue.refuse(&ask)?;
+                self.save(kept).await?;
+                let owed = self.while_held(find_owed(hub, &repo, id)).await?;
+                if let Some(owed) = owed.doc.filter(|owed| owed.name != key) {
+                    let stated = state_lost(hub, &repo, id, owed);
+                    unstated.extend(self.while_held(stated).await?);
+                }
+                match self.while_held(read_owed(hub, &key)).await? {
+                    None => continue,
+                    Some(now) => doc = now,
                 }
             }
             match doc {
@@ -1884,7 +1911,7 @@ impl Journal {
                         if kept.untold.as_ref() == Some(&record.ask.request) {
                             // The fence made the miss final, so this holds also if the save
                             // after it fails. It is stated once the miss is saved.
-                            owe(self.hub.as_ref(), &self.repo, &record.ask).await?;
+                            owe(self.hub.as_ref(), &self.repo, &record.ask, true).await?;
                             self.owes = true;
                         }
                         kept.queue.settle(&record.ask, false)?;

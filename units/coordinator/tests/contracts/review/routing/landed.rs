@@ -996,3 +996,101 @@ async fn a_receipt_for_another_head_does_not_stop_a_repeat() {
     assert_eq!(asks(&p).len(), 2);
     assert!(answering.findings().is_empty());
 }
+
+/// The retry of a landed change's review was planned and cut before its
+/// decision. Its account then runs out, signs out or loses its place with no
+/// edit to the rules.
+#[tokio::test]
+async fn an_unsent_retry_is_planned_again_when_its_reviewer_is_lost_under_the_same_rules() {
+    for cause in ["spent", "signed-out", "taken"] {
+        for next in [false, true] {
+            let at = format!("{cause} {next}");
+            let (p, unit, ctx) = setup_landed().await;
+            if next {
+                quota::another_reviewer(&p, &ctx).await;
+            }
+            if cause == "taken" {
+                revise(&p, "rules", "doc.rules.rules", |r| {
+                    r["accounts"]["codex-b"]["workers"] = json!(1);
+                })
+                .await;
+            }
+            let answering = p.answer_requests(&unit).await;
+            accepted(&ctx, "rel-1").await;
+            bridge_wrote(&p, &binds(&p)[0]).await;
+            let first = asks(&p).remove(0);
+            let crash = turn_of(&p, "failed", "crash-1", &first);
+            p.hub.cut("evt.coordinator.decision", 0);
+            let cut = service().handle(&ctx, &crash).await;
+            assert!(matches!(cut, Handled::Stuck(_)), "{at} {cut:?}");
+            let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
+            let order = &pool.unwrap().value["row"]["routing"]["review"];
+            assert_eq!(order["sent"], false, "{at}");
+            assert_eq!(order["intent"]["action"], "review", "{at}");
+            let before = ctx.hub.doc_get("doc.rules.rules").await.unwrap().unwrap();
+            assert_eq!(order["revision"], json!(before.revision), "{at}");
+            assert_eq!((asks(&p).len(), binds(&p).len()), (1, 1), "{at}");
+
+            match cause {
+                "spent" => {
+                    let (key, _) = quota::reading(&ctx, "codex-b").await;
+                    revise(&p, "usage", &key, |r| r["limit_reached"] = json!("primary")).await;
+                }
+                "signed-out" => {
+                    let mut out = read_login(50, "host-b", "codex-b", false);
+                    inject(&p, &mut out);
+                    play(&ctx, &out).await;
+                }
+                "taken" => {
+                    let doc = json!({
+                        "seat": {"kind":"worker","role":"review","repo":"other","issue":88},
+                        "repo": "other",
+                        "issue": 88,
+                        "bindings": [{
+                            "number": 1,
+                            "host": "host-b",
+                            "account": "codex-b",
+                            "model": NEON
+                        }]
+                    });
+                    let key = "doc.bridge.seat.worker.review.other.88";
+                    let bridge = p.connect("bridge.host-b");
+                    bridge.doc_create(key, doc).await.unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let after = ctx.hub.doc_get("doc.rules.rules").await.unwrap().unwrap();
+            assert_eq!(after.revision, before.revision, "{at}");
+
+            play(&ctx, &crash).await;
+            if next {
+                assert_eq!((asks(&p).len(), binds(&p).len()), (2, 2), "{cause}");
+                assert_eq!(binds(&p)[1].body["account"], "codex-c", "{cause}");
+                let steps = decisions(&p, "review");
+                assert_eq!(steps.len(), 2, "{cause}");
+                assert_eq!(steps[1].body["binding"]["account"], "codex-c", "{cause}");
+                assert_eq!(steps[1].body["supersedes"], steps[0].env.id, "{cause}");
+            } else {
+                assert_eq!((asks(&p).len(), binds(&p).len()), (1, 1), "{cause}");
+                // Other rules park too, but only a wait says what for.
+                let mut parked = decisions(&p, "park");
+                parked.retain(|m| m.body.get("for").is_some());
+                let words: Vec<_> = parked.iter().map(|m| &m.body["for"]).collect();
+                match cause {
+                    "spent" => assert_eq!(words, ["allowance"]),
+                    "taken" => assert_eq!(words, ["room"]),
+                    _ => {
+                        assert!(words.is_empty(), "{words:?}");
+                        let said = decisions(&p, "escalate");
+                        assert_eq!(said.len(), 1);
+                        let why = reason(&said[0]);
+                        assert!(why.contains("signed-out"), "{why}");
+                    }
+                }
+                let waits = usize::from(cause != "taken");
+                assert_eq!(quota::waiting(&ctx).await, waits, "{cause}");
+            }
+            assert!(answering.findings().is_empty(), "{at}");
+        }
+    }
+}

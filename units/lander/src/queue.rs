@@ -306,9 +306,28 @@ pub(crate) fn owed_under(repo: &str) -> Result<String> {
     Ok(format!("doc.lander.owed.{}.", token(repo)?))
 }
 
-pub(crate) fn owed_key(repo: &str, id: &str) -> Result<String> {
+/// `spare`: counts from 1 the names that are used where those before cannot be read. An ID has
+/// no dot.
+pub(crate) fn owed_key(repo: &str, id: &str, spare: u32) -> Result<String> {
     ensure!(hub::is_id(id), "invalid Land id");
-    Ok(format!("{}{id}", owed_under(repo)?))
+    let key = format!("{}{id}", owed_under(repo)?);
+    Ok(match spare {
+        0 => key,
+        n => format!("{key}.{n}"),
+    })
+}
+
+/// The request that an [owed_key] under `under` names.
+pub(crate) fn owed_id<'a>(under: &str, key: &'a str) -> Option<&'a str> {
+    let name = key.strip_prefix(under)?;
+    let id = match name.split_once('.') {
+        Some((id, spare)) => {
+            spare.parse::<u32>().ok().filter(|n| *n > 0)?;
+            id
+        }
+        None => name,
+    };
+    Some(id).filter(|id| hub::is_id(id))
 }
 
 pub(crate) fn place_key(repo: &str, seq: u64) -> Result<String> {

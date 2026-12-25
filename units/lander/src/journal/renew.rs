@@ -737,17 +737,16 @@ impl Sorter<'_> {
             end_owed(hub, self.repo, landed, &request).await?;
         }
         for ask in read_pages::<LandAsk>(hub, &plan.lost).await? {
-            owe(hub, self.repo, &ask).await?;
-            let owed = queue::owed_key(self.repo, &ask.request)?;
-            let unstated = match read_owed(hub, &owed).await? {
+            let id = ask.request.as_str();
+            let owed = find_owed(hub, self.repo, id).await?;
+            // Marked and not owed: a try before this one has told it.
+            if owed.doc.is_none() && owed.unread.is_none() && is_marked(hub, self.repo, id).await? {
+                continue;
+            }
+            owe(hub, self.repo, &ask, true).await?;
+            let unstated = match find_owed(hub, self.repo, id).await?.doc {
+                Some(doc) => state_lost(hub, self.repo, id, doc).await?,
                 None => None,
-                Some(Ok(doc)) => state_lost(hub, self.repo, &ask.request, doc).await?,
-                // The ask still says what the document cannot.
-                Some(Err(_)) if told_refused(hub, &ask.request).await? => None,
-                Some(Err(_)) => match state_once(hub, lost_event(&ask)).await {
-                    Err(e) if lost_hub(&e) => return Err(e),
-                    stated => stated.err().map(|e| format!("{}: {e:#}", ask.request)),
-                },
             };
             if let Some(why) = unstated {
                 tracing::warn!(repo = self.repo, why = %redact(&why), "refusal owed");
@@ -1072,18 +1071,20 @@ impl Sorter<'_> {
         }
         for (id, k) in &mut all {
             let (hub, repo) = (self.hub.as_ref(), self.repo);
-            let owed = read_owed(hub, &queue::owed_key(repo, id)?).await?;
+            let owed = find_owed(hub, repo, id).await?;
+            // Where a document cannot be read, nobody may have been told.
             k.refused = told_refused(hub, id).await?
-                || match &owed {
-                    Some(Ok(_)) => true,
-                    // Nobody may have been told, and that document cannot tell of it.
-                    Some(Err(_)) => false,
-                    None => is_marked(hub, repo, id).await?,
-                };
-            match (&owed, &k.ask) {
-                _ if !k.refused => {}
-                // It mends the document, where that no longer says what the ask was for.
-                (Some(Ok(_)), Some(ask)) => owe(hub, repo, ask).await?,
+                || owed.doc.is_some()
+                || owed.unread.is_none() && is_marked(hub, repo, id).await?;
+            if !k.refused {
+                continue;
+            }
+            // The request as it was accepted says best what is owed.
+            let sent = read.accepted.get(id);
+            let sent = sent.and_then(|sent| sent.asked(repo, id));
+            let sure = sent.is_some();
+            match sent.as_ref().or(k.ask.as_ref()) {
+                Some(ask) if owed.doc.is_some() => owe(hub, repo, ask, sure).await?,
                 _ => mark_lost(hub, repo, id).await?,
             }
         }

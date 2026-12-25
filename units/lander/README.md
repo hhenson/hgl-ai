@@ -443,7 +443,9 @@ is the document's, and `ID` the identity that the forge's receiver has now.
   Where the refusal cannot be stated, as another event has its ID, `doc.lander.owed.<repo>.<id>`
   stays with the pull request, head and issue. Each round tries again, the health check says why,
   and no other ask waits. An entry of such an ask in the queue leaves it first, and mends a
-  document that no longer says what the ask was for. A landing of the head ends what is owed of it.
+  document that says otherwise what the ask was for. Where the document is not JSON, which the
+  hub cannot write over, `doc.lander.owed.<repo>.<id>.<n>` takes its place. A landing of the head
+  ends what is owed of it.
   One that only the public queue, an accepted request or the attempt names is passed over where
   its asker has heard: its landing is stated in a later second than the ask, it was dropped, or a newer ask took its place.
 - **The rest** is kept row by row. A gate whose base is no commit ID is dropped and asked for
