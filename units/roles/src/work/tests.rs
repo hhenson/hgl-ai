@@ -985,83 +985,86 @@ fn conflict_markers_that_a_plain_text_diff_does_not_show_are_refused() {
     }
 }
 
-#[test]
-fn the_markers_of_a_conflict_are_the_lines_that_no_version_has() {
-    let base = "a".repeat(40);
-    let markers = |n: usize, path: &str| {
-        let of = |c: &str| c.repeat(n);
-        [
-            format!("{} HEAD{path}", of("<")),
-            format!("{} 0a1b2c3{path}", of("|")),
-            format!("{} {base}{path}", of(">")),
-        ]
-    };
-    let conflict = |n: usize, path: &str| {
-        let ([ours, from, theirs], mid) = (markers(n, path), "=".repeat(n));
-        format!("{ours}\nours\n{from}\nbase\n{mid}\ntheirs\n{theirs}\n")
-    };
-    // Text of each version, before, between and after the conflicts.
-    let cells = format!("| cafe: menu\n| 0a1b2c3: menu\n| 0a1b2c3:a.txt\n> {base}:a.txt\n");
-    let one = conflict(1, "");
-    let between = format!("{cells}{one}{cells}{one}{cells}");
-    let common = cells.repeat(3);
-    // Ours quotes a whole conflict in the real one.
-    let quote = conflict(7, "");
-    let nested = conflict(7, "").replacen("ours\n", &quote, 1);
-    let both = format!("{}{}", conflict(8, ":a.txt"), conflict(10, ""));
-    for (text, versions, lines) in [
-        (String::new(), ["", "", ""], vec![]),
-        (cells.clone(), [&*cells, &cells, &cells], vec![]),
-        (
-            between,
-            [&*common, &common, &common],
-            markers(1, "").to_vec(),
-        ),
-        (
-            nested,
-            ["base\n", &quote, "theirs\n"],
-            markers(7, "").to_vec(),
-        ),
-        (
-            quote.replace('\n', "\r\n"),
-            [""; 3],
-            markers(7, "").to_vec(),
-        ),
-        (
-            both,
-            [""; 3],
-            [markers(8, ":a.txt"), markers(10, "")].concat(),
-        ),
-    ] {
-        let versions = versions.map(str::to_owned);
-        let found = conflict_markers(&text, &versions, &base, "0a1b2c3");
-        assert_eq!(found, BTreeSet::from_iter(lines), "{text}");
-    }
-}
-
-/// Git merges a file that both sides renamed before it stages it, with its markers.
+/// Lines that look like Git's markers in the same file or in another conflict are ordinary, and
+/// a file that both sides renamed has its markers in wider ones.
 #[cfg(feature = "integration")]
 #[test]
-fn the_markers_in_a_file_that_both_sides_renamed_are_known() {
+fn the_recorded_markers_are_the_lines_that_git_wrote() {
     let e = env();
-    let text = |last: &str| format!("{}{last}\n", "x\n".repeat(20));
-    commit(&e.git, &e.seed, "old.txt", &text("base"), "a file");
+    let mut rules = rules();
+    rules.max_file_bytes = 10_000;
+    let end = || {
+        let end = e.trees.work_turn_end(&e.dir, &e.file, &rules);
+        end.now().unwrap().unwrap()
+    };
+    let main = |name: &str, text: &str| commit(&e.git, &e.seed, name, text, "main moved");
+    let old = |last: &str| format!("{}{last}\n", "x\n".repeat(20));
+    main("old.txt", &old("base"));
+    main(".gitattributes", "both conflict-marker-size=1\n");
+    main("both", "\n");
     let from = e.land(&[]);
     e.shown(&from);
-    e.turn_end().unwrap();
+    end();
     assert_eq!(e.rev(&e.src(), "HEAD^2"), from);
+    // These need the name of the commit that the next merge starts from.
+    let short = ["rev-parse", "--short", &from];
+    let short = e.git.run(&e.seed, short).unwrap();
+    let short = short.trim();
+    let cells = format!("| cafe: menu\n| {short}:old.txt\n> {from}:old.txt\n");
+    let both = |text: &str| format!("{cells}{text}\n{cells}{text}\n{cells}");
     std::fs::remove_file(e.src().join("old.txt")).unwrap();
-    e.write("ours.txt", &text("ours"));
-    e.turn_end().unwrap();
-    commit(&e.git, &e.seed, "theirs.txt", &text("theirs"), "a new name");
+    e.write("ours.txt", &old("ours"));
+    e.write("both", &both("ours"));
+    e.write("other.txt", &format!("|||||||| {short}:old.txt\n"));
+    end();
+    main("theirs.txt", &old("theirs"));
+    main("both", &both("theirs"));
+    main("other.txt", "theirs\n");
+    // It changes the size only for a later merge.
+    main(".gitattributes", "both conflict-marker-size=12\n");
     let base = e.land(&["rm", "--quiet", "old.txt"]);
     e.shown(&base);
-    let markers = Vec::from_iter(e.record().merging.unwrap().markers);
-    assert_eq!(markers.len(), 3, "{markers:?}");
-    assert!(markers[0].ends_with("< HEAD:ours.txt"), "{markers:?}");
-    let theirs = format!("> {base}:theirs.txt");
-    assert!(markers[1].ends_with(&theirs), "{markers:?}");
-    assert!(markers[2].ends_with(":old.txt"), "{markers:?}");
+    let wrote = |n: usize, [ours, old, theirs]: [&str; 3]| {
+        let of = |c: &str| c.repeat(n);
+        [
+            format!("{} HEAD{ours}", of("<")),
+            format!("{} {short}{old}", of("|")),
+            format!("{} {base}{theirs}", of(">")),
+        ]
+    };
+    let renamed = wrote(8, [":ours.txt", ":old.txt", ":theirs.txt"]);
+    let wrote = [wrote(1, [""; 3]), wrote(7, [""; 3]), renamed].concat();
+    let found = e.record().merging.unwrap().markers;
+    assert_eq!(found, BTreeSet::from_iter(wrote));
+}
+
+/// Git has one name for several common ancestors.
+#[cfg(feature = "integration")]
+#[test]
+fn the_markers_of_a_merge_with_two_ancestors_are_known() {
+    let e = env();
+    e.write("ours.txt", "ours\n");
+    e.turn_end().unwrap();
+    commit(&e.git, &e.seed, "both.txt", "base\n", "main moved");
+    let first = e.land(&[]);
+    // Main takes the branch as it was, and the branch main as it was.
+    let seed = |list: &[&str]| e.git.run(&e.seed, list).unwrap();
+    seed(&["fetch", "--quiet", "origin", e.branch()]);
+    seed(&["merge", "--quiet", "--no-ff", "-m", "both", "FETCH_HEAD"]);
+    e.shown(&first);
+    e.turn_end().unwrap();
+    e.write("both.txt", "ours\n");
+    e.turn_end().unwrap();
+    commit(&e.git, &e.seed, "both.txt", "theirs\n", "main moved");
+    let base = e.land(&[]);
+    e.shown(&base);
+    let wrote = [
+        "<<<<<<< HEAD".to_owned(),
+        "||||||| merged common ancestors".to_owned(),
+        format!(">>>>>>> {base}"),
+    ];
+    let found = e.record().merging.unwrap().markers;
+    assert_eq!(found, BTreeSet::from(wrote));
 }
 
 /// hgl-ai#4879: another Git does not take the work lock. It cannot move the branch in the

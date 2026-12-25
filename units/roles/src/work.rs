@@ -2082,13 +2082,17 @@ impl Trees {
         Ok(!self.holds(&self.checkout, &tip, head)?)
     }
 
-    /// The untracked local files that a merge of `base` onto `head` would replace. The
-    /// checkout is clean, so each is an ignored one, which Git overwrites without a word.
-    fn in_the_way(&self, src: &Path, head: &str, base: &str) -> Result<Named> {
-        let out = self.git.output(
-            src,
-            args(&["merge-tree", "--write-tree", "--no-messages", head, base]),
-        )?;
+    /// The tree of a merge of `theirs` into `ours` under the options `config`, and whether it
+    /// has no conflict. It changes nothing in the checkout.
+    fn merge_tree(
+        &self,
+        src: &Path,
+        config: &[&str],
+        ours: &str,
+        theirs: &str,
+    ) -> Result<(bool, String)> {
+        let merge = ["merge-tree", "--write-tree", "--no-messages", ours, theirs];
+        let out = self.git.output(src, args(&[config, &merge].concat()))?;
         // 1 is a conflict, with its tree on the first line.
         let tree = out.stdout.lines().next().unwrap_or_default();
         if !matches!(out.code, Some(0 | 1)) || crate::check_head(tree).is_err() {
@@ -2099,6 +2103,60 @@ impl Trees {
                 stderr: self.diagnostic(why.unwrap_or("no tree")),
             });
         }
+        Ok((out.code == Some(0), tree.to_owned()))
+    }
+
+    /// The marker lines that the merge of `base` onto `head`, the checkout's HEAD, is about to
+    /// write. Git merges the same commits under other names too, and what differs then is
+    /// Git's own: any other line is of the files, whatever it looks like. Before the merge, for
+    /// that can change the attributes that size the markers.
+    fn marker_lines(&self, src: &Path, head: &str, base: &str) -> Result<BTreeSet<String>> {
+        let style = ["-c", "merge.conflictStyle=diff3"];
+        let (clean, tree) = self.merge_tree(src, &style, "HEAD", base)?;
+        if clean {
+            return Ok(BTreeSet::new());
+        }
+        let renamed = [&style[..], &["-c", "core.abbrev=no"]].concat();
+        let theirs = format!("{base}^0");
+        let mut others = vec![self.merge_tree(src, &renamed, head, &theirs)?.1];
+        // Several common ancestors have one name, whatever the commits are called. A merge of
+        // the other style leaves out the lines with it.
+        let from = args(&["merge-base", "--all", head, base]);
+        if self.git.run(src, from)?.lines().count() > 1 {
+            let style = ["-c", "merge.conflictStyle=merge"];
+            others.push(self.merge_tree(src, &style, "HEAD", base)?.1);
+        }
+        let mut lines = BTreeSet::new();
+        for (other, starts) in others.iter().zip([&["<", "|", ">"][..], &["|"]]) {
+            let diff = args(&[
+                "diff",
+                "-U0",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--diff-algorithm=minimal",
+                "--diff-filter=M",
+                "--text",
+                other,
+                &tree,
+            ]);
+            let diff = self.git.run(src, diff)?;
+            let found = added_lines(&diff).0.into_iter().map(|(_, _, text)| text);
+            let found = found.filter(|text| {
+                let several = text.trim_start_matches('|');
+                starts.iter().any(|c| text.starts_with(*c))
+                    && (starts.len() > 1 || several.starts_with(" merged common ancestors"))
+            });
+            lines.extend(found.map(str::to_owned));
+        }
+        Ok(lines)
+    }
+
+    /// The untracked local files that a merge of `base` onto `head` would replace. The
+    /// checkout is clean, so each is an ignored one, which Git overwrites without a word.
+    fn in_the_way(&self, src: &Path, head: &str, base: &str) -> Result<Named> {
+        let (_, tree) = self.merge_tree(src, &[], head, base)?;
         let added = self.git.run_bytes_env(
             src,
             args(&[
@@ -2108,7 +2166,7 @@ impl Trees {
                 "--diff-filter=A",
                 "-z",
                 head,
-                tree,
+                &tree,
                 "--",
             ]),
             &[],
@@ -2251,6 +2309,10 @@ impl Trees {
         if let Some(why) = lost {
             return Ok(Merged::No(why));
         }
+        let markers = match self.marker_lines(src, &head, base) {
+            Ok(markers) => markers,
+            Err(e) => return Ok(Merged::No(self.diagnostic(&e.to_string()))),
+        };
         let ignored = self.ignored(src)?;
         rec.merging = Some(Merging {
             base: base.to_string(),
@@ -2260,7 +2322,7 @@ impl Trees {
             undoing: false,
             restoring: None,
             head: Some(head),
-            markers: BTreeSet::new(),
+            markers,
             ignored: vec![],
         });
         write_work(dir, rec)?;
@@ -2299,9 +2361,8 @@ impl Trees {
                 rec.behind = self.still_behind(src, &rec.behind)?;
                 rec.behind.extend(self.left_behind(src)?);
                 let tree = self.work_tree(src, &git_dir, &rec.behind)?;
-                let markers = self.written_markers(src, &tree, base)?;
                 let merging = rec.merging.as_mut().expect("set above");
-                (merging.tree, merging.markers) = (Some(tree), markers);
+                merging.tree = Some(tree);
                 if !conflicts.is_empty() {
                     merging.ignored = ignored;
                 }
@@ -2312,78 +2373,6 @@ impl Trees {
         drop(lock);
         self.undo_merge(dir, rec)?;
         Ok(not)
-    }
-
-    /// The marker lines in the conflicted files, as the merge of `base` left them in `tree`:
-    /// Git's own form of the file, whatever encoding the checkout has it in.
-    fn written_markers(&self, src: &Path, tree: &str, base: &str) -> Result<BTreeSet<String>> {
-        // The regular files of a list of Git's, each with its object, the word `at` of the line.
-        let files = |out: &[u8], at: usize| -> Vec<(Vec<u8>, String)> {
-            crate::nul_paths(out)
-                .filter_map(|entry| {
-                    let tab = entry.iter().position(|b| *b == b'\t')?;
-                    let words = std::str::from_utf8(&entry[..tab]).ok()?;
-                    let object = words.split(' ').nth(at)?;
-                    words
-                        .starts_with("100")
-                        .then(|| (entry[tab + 1..].to_vec(), object.to_owned()))
-                })
-                .collect()
-        };
-        let list = args(&["ls-files", "--unmerged", "-z"]);
-        let mut stages: BTreeMap<Vec<u8>, Vec<String>> = BTreeMap::new();
-        for (path, object) in files(&self.git.run_bytes_env(src, list, &[])?, 1) {
-            stages.entry(path).or_default().push(object);
-        }
-        if stages.is_empty() {
-            return Ok(BTreeSet::new());
-        }
-        // Git's name for what the two sides come from.
-        let from = args(&["merge-base", "--all", "HEAD", base]);
-        let from = self.git.run(src, from)?;
-        let from: Vec<_> = from.lines().collect();
-        let ancestor = match from[..] {
-            [one] => self.git.run(src, args(&["rev-parse", "--short", one]))?,
-            _ => "merged common ancestors".into(),
-        };
-        // Two renames of one file leave stages that Git merged already, with its markers. Such
-        // a file is compared with every version of a conflicted file that a commit has.
-        let mut committed = BTreeSet::new();
-        let mut versions = BTreeSet::new();
-        for commit in ["HEAD", base].into_iter().chain(from.iter().copied()) {
-            let list = args(&["ls-tree", "-r", "-z", "--full-tree", commit]);
-            for (path, object) in files(&self.git.run_bytes_env(src, list, &[])?, 2) {
-                if stages.contains_key(&path) {
-                    versions.insert(object.clone());
-                }
-                committed.insert(object);
-            }
-        }
-        let staged = stages.values().flatten();
-        versions.extend(staged.filter(|o| committed.contains(*o)).cloned());
-        let versions = Vec::from_iter(versions);
-        let read = |object: std::ffi::OsString| -> Result<String> {
-            let show: [std::ffi::OsString; 3] = ["cat-file".into(), "blob".into(), object];
-            let text = self.git.run_bytes_env(src, show, &[])?;
-            Ok(String::from_utf8_lossy(&text).into_owned())
-        };
-        let mut lines = BTreeSet::new();
-        for (path, own) in &stages {
-            let file = src.join(os_path(path));
-            if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
-                continue;
-            }
-            let mut blob = std::ffi::OsString::from(format!("{tree}:"));
-            blob.push(os_path(path));
-            let whole = own.iter().all(|object| committed.contains(object));
-            let from = if whole { own } else { &versions };
-            let from: Vec<_> = from
-                .iter()
-                .map(|object| read(object.into()))
-                .collect::<Result<_>>()?;
-            lines.extend(conflict_markers(&read(blob)?, &from, base, ancestor.trim()));
-        }
-        Ok(lines)
     }
 
     /// Record whether a model was shown the waiting merge, and whether its run ended well.
@@ -3502,37 +3491,6 @@ fn is_marker(text: &str, size: usize) -> bool {
         let b = text.as_bytes();
         b.len() >= size && b[..size].iter().all(|&x| x == c) && (b.len() == size || b[size] == b' ')
     })
-}
-
-/// The lines `<<< HEAD`, `||| ancestor` and `>>> base` that a merge of `base` wrote in `text`:
-/// those that it has more often than all of `versions`, the files it was merged from. Any other
-/// line that looks like one is the files' own, wherever it stands. Git adds the path where the
-/// sides have the file under different names.
-fn conflict_markers(
-    text: &str,
-    versions: &[String],
-    base: &str,
-    ancestor: &str,
-) -> BTreeSet<String> {
-    let named = |line: &&str| {
-        [('<', "HEAD"), ('|', ancestor), ('>', base)]
-            .iter()
-            .any(|(c, name)| {
-                let rest = line
-                    .strip_prefix(*c)
-                    .map(|rest| rest.trim_start_matches(*c));
-                let label = rest.and_then(|rest| rest.strip_prefix(' '));
-                let after = label.and_then(|label| label.strip_prefix(name));
-                after.is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
-            })
-    };
-    let count = |text: &str, line: &str| text.lines().filter(|l| *l == line).count();
-    let lines: BTreeSet<_> = text.lines().filter(named).collect();
-    lines
-        .into_iter()
-        .filter(|line| count(text, line) > versions.iter().map(|v| count(v, line)).sum::<usize>())
-        .map(str::to_owned)
-        .collect()
 }
 
 /// The pathspecs of everything but `paths`, for the end of a command; nothing where there
