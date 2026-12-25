@@ -469,6 +469,15 @@ impl Row {
             notes.any(|(seq, seat)| self.proofs.answers(&[*seq], seat, target) > 0)
         })
     }
+
+    /// Whether the request that created this unsent review was already answered
+    /// `NotYet`, so its open bind is only settled and never sent.
+    fn landed_refused(&self) -> bool {
+        self.routing.landed.as_ref().is_some_and(|l| {
+            l.asked.is_none()
+                && matches!(self.landed_answers.get(&l.request), Some(Said::NotYet(_)))
+        })
+    }
 }
 
 impl Routing {
@@ -528,7 +537,7 @@ impl Handling<'_> {
                 let why = e.to_string();
                 let (now, saved) = load().await?;
                 (j, rev) = (now, saved.context("missing task pool")?);
-                // What was asked is saved, and is tried again by itself.
+                // The open bind stays on record until it is settled, with no note sent.
                 if j.row.routing.landed.is_some() {
                     self.bind_later(hub, &ask.task, at, e).await?;
                 }
@@ -540,7 +549,7 @@ impl Handling<'_> {
         let answers = &mut j.row.landed_answers;
         let said = answers.entry(ask.request.clone()).or_insert(said).clone();
         j.save(hub, Some(rev)).await?;
-        if matches!(said, Said::Asked(_)) {
+        if !j.row.binds() {
             self.bind_over(hub, &ask.task).await?;
         }
         Ok((said, false))
@@ -987,7 +996,7 @@ impl Handling<'_> {
             j.row.landed_out();
             *rev = j.save(hub, Some(*rev)).await?;
         }
-        if j.row.landed_answered() {
+        if j.row.landed_answered() || j.row.landed_refused() {
             self.retire_unsent(hub, j, rev).await?;
             j.row.routing.drop_landed();
             *rev = j.save(hub, Some(*rev)).await?;
