@@ -6,6 +6,10 @@
 //! A turn that ended `prep-failed` (#4419) did not run either. It goes out
 //! once more, and the controller is told of the second one in a row.
 //!
+//! A reviewer's failed turn whose stated failure reason has already occurred
+//! since its last clean turn (#5302) stops at the second one: the controller
+//! is told instead of asking again.
+//!
 //! A turn that ended `busy` (#5040) found the task's tree in use. It goes out
 //! again after a wait, with the waits and the tries of work that was not run
 //! (unrun.rs). After the last one the controller is told. A round end that ran
@@ -34,6 +38,10 @@ pub(in crate::dispatch) struct Failures {
     /// this back, so that the two in turn have an end.
     #[serde(default)]
     pub(super) busy: usize,
+    /// How many failed turns of a reviewer had each reason digest since its
+    /// last clean turn (#5302).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    reasons: BTreeMap<String, usize>,
 }
 
 /// A request that goes out again at a time, since its turn ended `busy`.
@@ -53,6 +61,9 @@ pub(in crate::dispatch) struct Pause {
 
 /// How many turns in a row that end `prep-failed` are reported.
 const UNPREPARED: usize = 2;
+
+/// How many failed turns of a reviewer with the same reason are reported.
+const SAME_REASON: usize = 2;
 
 /// Whether this turn was not prepared, so that nothing of it ran. The bridge
 /// states it as `ended`, with no `idle`.
@@ -81,6 +92,45 @@ pub(super) fn not_run(b: &Value) -> bool {
 /// gives it the outcome of any failed turn, so only its ending says so.
 pub(super) fn ended_on_purpose(b: &Value) -> bool {
     b["ending"]["kind"] == "controller-ended"
+}
+
+/// Whether this turn was settled on purpose or displaced by a new bind.
+fn settled(b: &Value) -> bool {
+    b["outcome"] == "displaced" || ended_on_purpose(b)
+}
+
+/// What a failed turn states as the cause of its failure, if anything.
+/// A bare crash or bridge restart with no stated reason returns `None`.
+fn reason(b: &Value) -> Option<String> {
+    let ending = &b["ending"];
+    let text = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty());
+    if ending["kind"] == "limit"
+        && let Some(limit) = text(&ending["limit"])
+    {
+        return Some(format!("limit:{limit}"));
+    }
+    text(&b["error"])
+        .or_else(|| text(&ending["why"]))
+        .or_else(|| text(&ending["reason"]))
+        .map(str::to_owned)
+}
+
+/// Digest of a failed turn's stated reason, for comparing across turns without
+/// keeping raw error text in the row.
+fn reason_key(b: &Value) -> Option<String> {
+    reason(b).map(|why| format!("{:x}", Sha256::digest(why.as_bytes())))
+}
+
+/// How many failed turns of this reviewer had the same stated reason as `b`
+/// since its last clean turn, when that reached `SAME_REASON`.
+pub(super) fn repeated(last: &Failures, b: &Value) -> Option<usize> {
+    let alone = b["notes"].as_array().is_none_or(Vec::is_empty);
+    if not_run(b) || settled(b) || alone {
+        return None;
+    }
+    let key = reason_key(b)?;
+    let times = last.reasons.get(&key).copied()?;
+    (times >= SAME_REASON).then_some(times)
 }
 
 impl Row {
@@ -149,7 +199,17 @@ impl Handling<'_> {
         };
         let unprepared = last.unprepared;
         let author = worker.role == "impl";
-        let settled = m.body["outcome"] == "displaced" || ended_on_purpose(&m.body);
+        let review = crate::worker::review(&worker.role);
+        let settled = settled(&m.body);
+        let same = if review && !not_run(&m.body) && !settled && !alone {
+            reason_key(&m.body).is_some_and(|key| {
+                let count = last.reasons.entry(key).or_default();
+                *count += 1;
+                *count >= SAME_REASON
+            })
+        } else {
+            false
+        };
         if author && row.commit_refused(&m.body["id"]) {
             if !settled {
                 // The refusal goes back, or the task is parked for it.
@@ -195,7 +255,7 @@ impl Handling<'_> {
             None
         };
         let spent = !busy && tries > tuning.failed_turn_tries;
-        if settled || spent || unprepared >= UNPREPARED {
+        if settled || spent || unprepared >= UNPREPARED || same {
             return Ok(false);
         }
         // A row that was made anew does not know that the controller was told.
@@ -204,7 +264,7 @@ impl Handling<'_> {
         }
         let again = if author {
             self.keep_request(hub, row, m, Some(tries)).await?
-        } else if crate::worker::review(&worker.role) {
+        } else if review {
             self.keep_review(hub, row, m, worker).await?
         } else {
             false

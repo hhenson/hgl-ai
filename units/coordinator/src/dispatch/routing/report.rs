@@ -69,6 +69,14 @@ enum Halt {
         /// How often its request went out again before this turn.
         tries: usize,
     },
+    /// A reviewer's turn failed for the same reason again, and does not go out
+    /// again (#5302).
+    Repeated {
+        /// How many failed turns had this reason since the last clean turn.
+        times: usize,
+        /// What the task waits for now, if this turn left anything open.
+        next: Option<String>,
+    },
     /// Its turn ended `prep-failed` or `busy`, and does not go out again.
     Unprepared {
         /// How many: `prep-failed` in a row, `busy` since the last clean turn.
@@ -316,6 +324,18 @@ impl Halted {
                 }
                 ("turn-failed", what, failure(b))
             }
+            Halt::Repeated { times, next } => {
+                let end = b["ending"]["kind"].as_str().unwrap_or_default();
+                let outcome = b["outcome"].as_str().unwrap_or_default();
+                let mut what = format!(
+                    "turn {turn} of {name} failed for the same reason ({times} times), \
+                     outcome {outcome}, ending {end}: it is not run again"
+                );
+                if let Some(next) = next {
+                    what += &format!(". Repair the cause first, then {next}");
+                }
+                ("turn-failed", what, failure(b))
+            }
             Halt::Failed { tries } => {
                 let end = b["ending"]["kind"].as_str().unwrap_or_default();
                 let outcome = b["outcome"].as_str().unwrap_or_default();
@@ -541,6 +561,9 @@ impl Handling<'_> {
             } else if failed::ended_on_purpose(&m.body) {
                 let next = row.next_step(hub, &worker, &m.body).await?;
                 halt = Halt::Settled { next };
+            } else if let Some(times) = last.and_then(|f| failed::repeated(f, &m.body)) {
+                let next = row.next_step(hub, &worker, &m.body).await?;
+                halt = Halt::Repeated { times, next };
             }
         }
         if let Halt::Idle { owed, .. } = &mut halt
