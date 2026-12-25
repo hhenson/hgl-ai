@@ -293,6 +293,10 @@ impl Places {
         self.0.send_modify(|held| held.closed = true);
     }
 
+    fn is_closed(&self) -> bool {
+        self.0.borrow().closed
+    }
+
     /// Wait for [`Places::close`].
     pub(super) async fn closed(&self) {
         let mut changes = self.0.subscribe();
@@ -420,6 +424,20 @@ impl Worker {
         cancelled(&self.closing).await;
     }
 
+    /// Whether no queued build starts here any more: this builder stops, or what others
+    /// hold is no longer known and it is about to.
+    fn starts_none(&self) -> bool {
+        self.is_closing() || self.slots.is_closed()
+    }
+
+    /// Wait for [`Worker::starts_none`].
+    async fn none_starts(&self) {
+        tokio::select! {
+            () = self.closed() => {}
+            () = self.slots.closed() => {}
+        }
+    }
+
     /// End the builds that run as not run.
     pub(crate) fn end_running(&self) {
         self.close();
@@ -492,7 +510,7 @@ impl Worker {
         let mut row = Row::of(d);
         loop {
             ensure!(!cancel.is_cancelled(), "ended");
-            if self.closing.is_cancelled() {
+            if self.starts_none() {
                 return Ok(None);
             }
             if let Some(gate) = h.doc_get(&control).await? {
@@ -506,6 +524,7 @@ impl Worker {
                             loop {
                                 tokio::select! {
                                     _=stop.notified()=>return Ok(()),
+                                    ()=self.slots.closed()=>return Ok(()),
                                     row=updates.next()=>{
                                         if row.context("control stream ended")??.value["state"]!="draining"{return Ok(());}
                                     }
@@ -525,7 +544,12 @@ impl Worker {
             if row.doc.value["unit"] == "release"
                 && let Some(input) = self.replaced_input(h, &row.doc.value).await?
             {
-                let ended = self.replacement_changed(h, &input, &stop);
+                let ended = async {
+                    tokio::select! {
+                        ended = self.replacement_changed(h, &input, &stop) => ended,
+                        () = self.slots.closed() => Ok(()),
+                    }
+                };
                 let asker = self.slots.ask(asked, turn, Ask::Inputs);
                 let why = |what| why(what, &input.id);
                 self.wait_for(h, &mut row, &asker, why, ended).await?;
@@ -540,14 +564,14 @@ impl Worker {
                 tokio::select! {
                     biased;
                     taken = asker.taken(cancel) => taken.map(Some),
-                    () = self.closed() => Ok(None),
+                    () = self.none_starts() => Ok(None),
                 }
             };
             let taken = self.wait_for(h, &mut row, &asker, |what| why(what, ""), taken);
             let Some((tree, slot)) = taken.await? else {
                 return Ok(None);
             };
-            if self.closing.is_cancelled() {
+            if self.starts_none() {
                 return Ok(None);
             }
             // An input can have been replaced while this waited, and its new build needs
@@ -560,7 +584,7 @@ impl Worker {
             }
             self.settle(h, &mut row).await?;
             // The hub's answers above can have taken long enough for a stop to come.
-            if self.closing.is_cancelled() {
+            if self.starts_none() {
                 return Ok(None);
             }
             // Before the record says so: the next builder tells by the file whether the
@@ -575,7 +599,7 @@ impl Worker {
             self.save(h, row.doc).await?;
             let control = h.doc_get(&control).await?;
             let active = control.is_none_or(|v| v.value["state"] == "active");
-            if active && !self.closing.is_cancelled() {
+            if active && !self.starts_none() {
                 return Ok(Some((tree, slot)));
             }
             // A drain or a stop may have arrived while the claim was in flight.

@@ -1936,6 +1936,9 @@ pub(crate) struct Ledger {
     /// and then fails, as a full disk can part way.
     #[cfg(test)]
     fail_writes: std::sync::atomic::AtomicBool,
+    /// Gets the path of each peer's file once it is listed, before this pool looks at it.
+    #[cfg(test)]
+    listed: Option<Box<dyn Fn(&std::path::Path) + Send + Sync>>,
 }
 
 /// A pool's ledger record: its reserved bytes in decimal and a newline.
@@ -2012,7 +2015,7 @@ struct Peers {
     #[cfg(target_os = "macos")]
     missing_details: std::collections::BTreeSet<u32>,
     /// The processes that hold a ledger.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(test, target_os = "macos"))]
     living: std::collections::BTreeSet<u32>,
 }
 
@@ -2041,6 +2044,8 @@ impl Ledger {
             stale: Default::default(),
             #[cfg(test)]
             fail_writes: Default::default(),
+            #[cfg(test)]
+            listed: None,
         })
     }
 
@@ -2144,6 +2149,10 @@ impl Ledger {
             {
                 continue;
             }
+            #[cfg(test)]
+            if let Some(listed) = &self.listed {
+                listed(&path);
+            }
             if let Some(stale) = crate::lock::FileLock::try_lock_existing(&path)? {
                 if stale.is_at(&path) {
                     std::fs::remove_file(&path)?;
@@ -2154,15 +2163,13 @@ impl Ledger {
                 }
                 continue;
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(test, target_os = "macos"))]
             let owner = entry
                 .file_name()
                 .to_str()
                 .and_then(|name| name.strip_prefix(LEDGER_PREFIX))
                 .and_then(|name| name.split_once('.'))
                 .and_then(|(pid, _)| pid.parse::<u32>().ok());
-            #[cfg(target_os = "macos")]
-            peers.living.extend(owner);
             let held = match std::fs::read_to_string(&path) {
                 Ok(text) => text,
                 // Removed since it was listed: by its pool, which is gone and holds
@@ -2170,6 +2177,9 @@ impl Ledger {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
+            // Only now: the lock is refused too where the file has gone since the list.
+            #[cfg(any(test, target_os = "macos"))]
+            peers.living.extend(owner);
             let bytes = parse_count(&held).ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -3894,6 +3904,21 @@ mod tests {
         incoming.repair().unwrap();
         assert!(incoming.fence.get().is_none());
         assert!(peer.take(100, false).is_some());
+    }
+
+    /// hgl-ai#4955: a pool that ends removes its file without the gate.
+    #[test]
+    fn a_peer_whose_ledger_goes_after_the_list_is_not_a_living_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = Ledger::open(dir.path()).unwrap();
+        let peer = dir.path().join(format!("{LEDGER_PREFIX}1.0"));
+        let held = crate::lock::FileLock::try_lock(&peer).unwrap().unwrap();
+        held.rewrite(&record(0)).unwrap();
+        let look = |ledger: &Ledger| ledger.peers(&mut Vec::new(), None, Duration::ZERO);
+        assert!(look(&ledger).unwrap().living.contains(&1));
+        ledger.listed = Some(Box::new(|path| std::fs::remove_file(path).unwrap()));
+        assert!(look(&ledger).unwrap().living.is_empty());
+        assert!(!peer.exists());
     }
 
     #[cfg(target_os = "macos")]

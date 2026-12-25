@@ -222,8 +222,7 @@ async fn a_build_that_waits_for_a_place_again_is_queued_once_none_is_given() {
     let other = crate::live::Live::new(&site.worker.lane.cfg.root);
     other.begin().unwrap();
     drop(site.worker.look_beside(h).await.unwrap());
-    // No build ends, and nothing fences this one.
-    site.worker.quiesce();
+    // No build ends, and nothing fences or stops this one yet.
     site.worker.drained().await;
     let row = site.saved(SECOND).await;
     assert_eq!(row["status"], "queued", "{row}");
@@ -798,7 +797,7 @@ async fn an_end_frees_the_checkout_only_after_the_step_of_a_job_that_has_just_st
         left.cancel();
     }
     site.worker.drained().await;
-    let ended = ended.unwrap().value;
+    let ended = ended.unwrap().0.value;
     assert_eq!(ended["not_run_cause"], "ended", "{ended}");
     let freed = fs::read_to_string(root.join("freed")).unwrap();
     let lines: Vec<_> = freed.lines().collect();

@@ -100,7 +100,12 @@ async fn an_end_waits_until_another_process_has_let_the_build_go() {
         let worker = worker(root.path()).await;
         let old = Live::new(root.path());
         assert!(old.take(FIRST).unwrap());
-        save(&h, FIRST, "running").await;
+        let mut r = record(FIRST, "running");
+        r["landing"] = 12.into();
+        h.doc_create(&key(FIRST), r).await.unwrap();
+        let landed = json!({"ended":true,"builds":[FIRST]});
+        let landed = worker.record_landing(h.as_ref(), "demo", 12, landed);
+        landed.await.unwrap();
         let beside = begin(&worker, &h).await;
         let mut end = Box::pin(worker.end(h.as_ref(), FIRST));
         assert!(end.as_mut().now_or_never().is_none());
@@ -110,6 +115,8 @@ async fn an_end_waits_until_another_process_has_let_the_build_go() {
         let mut d = get(h.as_ref(), FIRST).await.unwrap();
         d.value["status"] = last.into();
         h.doc_update(&d.name, d.value, d.revision).await.unwrap();
+        // What the look at the landing above has left.
+        let _ = worker.retry_landing.notified().now_or_never();
         if last == "queued" {
             old.release(FIRST);
         } else {
@@ -118,6 +125,9 @@ async fn an_end_waits_until_another_process_has_let_the_build_go() {
         let ended = following(&worker, &h, beside, end).await.unwrap().value;
         assert_eq!(ended["status"], "not-run", "{ended}");
         assert_eq!(ended["not_run_cause"], "ended", "{ended}");
+        // The landing was looked at again, and waits for another try of the build.
+        let looked = worker.retry_landing.notified().now_or_never();
+        assert!(looked.is_some(), "{last}");
         assert!(worker.active.lock().unwrap().is_empty());
         assert_eq!(worker.slots.available_permits(), 1);
     }
@@ -245,32 +255,40 @@ async fn a_recovery_that_nobody_waits_for_keeps_the_places_closed_until_it_has_f
     assert!(waits.await.is_ok());
 }
 
-/// The owner task can end with an error of the hub, which fences nothing.
+/// The owner task can end with an error of the hub, which fences nothing. The stop follows
+/// only later.
 #[tokio::test]
 async fn once_the_others_are_not_followed_no_build_starts_and_no_end_waits() {
-    let (_memory, h) = hub();
-    let root = tempfile::tempdir().unwrap();
-    let worker = worker(root.path()).await;
-    let old = Live::new(root.path());
-    assert!(old.take(FIRST).unwrap());
-    save(&h, FIRST, "running").await;
-    save(&h, SECOND, "queued").await;
-    let beside = begin(&worker, &h).await;
-    let mut end = Box::pin(worker.end(h.as_ref(), FIRST));
-    assert!(end.as_mut().now_or_never().is_none());
-    let mut follows = Box::pin(worker.follow_beside(&h, beside));
-    assert!(follows.as_mut().now_or_never().is_none());
-    drop(follows);
-    let error = end.await.unwrap_err().to_string();
-    assert!(error.contains("this builder stops"), "{error}");
-    // The place is free, and the queued build does not take it, nor hold up the stop.
-    assert_eq!(worker.slots.available_permits(), 1);
-    worker.quiesce();
-    worker.drained().await;
-    let row = get(h.as_ref(), SECOND).await.unwrap().value;
-    assert_eq!(row["status"], "queued", "{row}");
-    let row = get(h.as_ref(), FIRST).await.unwrap().value;
-    assert_eq!(row["status"], "running", "{row}");
+    for control in ["active", "draining"] {
+        let (_memory, h) = hub();
+        let root = tempfile::tempdir().unwrap();
+        let worker = worker(root.path()).await;
+        let old = Live::new(root.path());
+        assert!(old.take(FIRST).unwrap());
+        let state = json!({"state":control});
+        let doc = "doc.builder.control.host-a";
+        h.doc_create(doc, state).await.unwrap();
+        save(&h, FIRST, "running").await;
+        save(&h, SECOND, "queued").await;
+        let beside = begin(&worker, &h).await;
+        // For the place that FIRST has, or for the end of the drain.
+        let mut rows = h.doc_watch(&key(SECOND)).await.unwrap();
+        while rows.next().await.unwrap().unwrap().value["queue_position"].is_null() {}
+        let mut end = Box::pin(worker.end(h.as_ref(), FIRST));
+        assert!(end.as_mut().now_or_never().is_none());
+        let mut follows = Box::pin(worker.follow_beside(&h, beside));
+        assert!(follows.as_mut().now_or_never().is_none());
+        drop(follows);
+        let error = end.await.unwrap_err().to_string();
+        assert!(error.contains("this builder stops"), "{error}");
+        // The place is free, and the queued build neither takes it nor waits for the stop.
+        worker.drained().await;
+        assert_eq!(worker.slots.available_permits(), 1);
+        let row = get(h.as_ref(), SECOND).await.unwrap().value;
+        assert_eq!(row["status"], "queued", "{row}");
+        let row = get(h.as_ref(), FIRST).await.unwrap().value;
+        assert_eq!(row["status"], "running", "{row}");
+    }
 }
 
 /// A process that was killed just before the start: it is known until the start has ended

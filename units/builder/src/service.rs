@@ -985,16 +985,17 @@ impl Worker {
                         // No place is given here any more. The next start takes it from the
                         // queue. What closed the places can be a hub that is away. The
                         // checkout went with the place, so a fault of tree must not end it.
+                        // This job ends with it: here it would never start.
                         let again = self.insist(h.as_ref(), id, || async {
                             if get(h.as_ref(), id).await?.value["status"] == "queued" {
                                 // An earlier try took effect, and its answer was lost.
-                                return anyhow::Ok(QueuedAgain.into());
+                                return anyhow::Ok(());
                             }
                             let (mut d, claim) = (d.clone(), Some(name.as_str()));
-                            self.put_back(h.as_ref(), &mut d, waiting.clone(), claim)
-                                .await
+                            let again = self.put_back(h.as_ref(), &mut d, waiting.clone(), claim);
+                            again.await.map(drop)
                         });
-                        return Err(again.await?);
+                        return again.await;
                     };
                     both
                 }
@@ -1369,7 +1370,16 @@ impl Worker {
             // Maybe the end of an earlier delivery, by any builder that stopped after it.
             self.publish_ended(h, id).await?
         } else if d.value["host"] == self.lane.cfg.host {
-            self.stop(h, id).await?
+            let (d, lost) = self.stop(h, id).await?;
+            if lost {
+                // No job tells the landing. Not in `end_lost`: `remove` gets there too, with
+                // `cleanup` held, which this takes.
+                let told = self.insist(h, id, || self.artifact_ended(h, id));
+                if let Err(e) = told.await {
+                    tracing::error!(%id,%e,"landing needs recovery");
+                }
+            }
+            d
         } else {
             self.end_of_gone(h, id).await?
         };
@@ -1377,7 +1387,8 @@ impl Worker {
         Ok(d)
     }
     // Cleanup needs a terminal record even if the build won the race with cancellation.
-    async fn stop(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
+    /// The record, and whether this wrote its end because no job here had the build.
+    async fn stop(&self, h: &dyn Hub, id: &str) -> Result<(Doc, bool)> {
         let mut updates = h.doc_watch(&key(id)).await?;
         let mut finished = self.finished.subscribe();
         loop {
@@ -1388,13 +1399,13 @@ impl Worker {
             let d = get(h, id).await?;
             ensure!(d.value["host"] == self.lane.cfg.host, "different builder");
             if !pending(&d.value) {
-                return Ok(d);
+                return Ok((d, false));
             }
             ensure!(!self.fenced.is_cancelled(), "successor took over");
             if cancel.is_none() {
                 // Nothing here writes its end: its last write has failed, or no job had it.
                 match self.end_lost(h, id).await? {
-                    Some(ended) => return Ok(ended),
+                    Some(ended) => return Ok((ended, true)),
                     // A job may have started since.
                     None => continue,
                 }
@@ -1403,7 +1414,7 @@ impl Worker {
                 doc = updates.next() => {
                     let doc = doc.context("builder unavailable")??;
                     if !pending(&doc.value) {
-                        return Ok(doc);
+                        return Ok((doc, false));
                     }
                 }
                 _ = finished.changed() => {}

@@ -29,7 +29,9 @@ fn dir(root: &Path) -> PathBuf {
 
 /// The pid in the name of a process's file.
 pub(crate) fn pid(process: &str) -> Option<u32> {
-    let (pid, _) = process.strip_prefix(PROCESS)?.split_once('.')?;
+    let (pid, number) = process.strip_prefix(PROCESS)?.split_once('.')?;
+    // The name can come from a file, and becomes a path.
+    number.parse::<u64>().ok()?;
     pid.parse().ok()
 }
 
@@ -407,6 +409,27 @@ mod tests {
         }
         assert_eq!(std::fs::read(d.path().join("other")).unwrap(), b"data");
         assert!(!dir(d.path()).exists());
+    }
+
+    #[test]
+    fn only_the_whole_name_of_a_process_names_its_file() {
+        let d = tempfile::tempdir().unwrap();
+        let live = Live::new(d.path());
+        assert_eq!(pid("process.12.3"), Some(12));
+        let other = d.path().join("other");
+        std::fs::write(&other, "data").unwrap();
+        // So that the path leads to `other`.
+        std::fs::create_dir_all(dir(d.path()).join("process.1.0")).unwrap();
+        for name in [
+            "process.1.0/../../other",
+            "process.1.x",
+            "process.1.",
+            "process.1",
+        ] {
+            assert_eq!(pid(name), None, "{name}");
+            live.forget(name);
+        }
+        assert!(other.exists());
     }
 
     /// The end of a process is told from a build that it let go, also by the second of two
