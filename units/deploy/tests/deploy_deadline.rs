@@ -1,7 +1,7 @@
 //! Mapped root runs only the scratch copy of D2. A fixed launcher replaces
 //! sudo's policy and forwards the real deploy runner's stdin across UIDs.
 #![cfg(all(feature = "integration", target_os = "linux"))]
-use hgl_ai_deploy::sys::{self, Cmd};
+use hgl_ai_deploy::sys::{self, Cmd, Expiry};
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
@@ -13,6 +13,7 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const CASE: &str = "expiry_releases_privileged_lock_and_pipes";
@@ -39,7 +40,8 @@ fn launcher() {
     let mut msg = SendAncillaryBuffer::new(&mut space);
     assert!(msg.push(SendAncillaryMessage::ScmRights(&fds)));
     let iov = [IoSlice::new(b"s")];
-    sendmsg(control(), &iov, &mut msg, SendFlags::empty()).unwrap();
+    let mut control = control();
+    sendmsg(&control, &iov, &mut msg, SendFlags::empty()).unwrap();
     drop(peer);
     // Drop the launcher's copy before signalling readiness. Control socket
     // EOF alone doesn't order the close of other descriptors on exit.
@@ -47,6 +49,8 @@ fn launcher() {
     let mut ready = [0];
     conn.read_exact(&mut ready).unwrap();
     fs::write("result/ready", ready).unwrap();
+    // Only now can the time of the caller run out.
+    control.write_all(&ready).unwrap();
     // Retain both output pipes while the privileged helper is running.
     let _ = conn.read(&mut ready).unwrap();
 }
@@ -58,7 +62,17 @@ fn deploy() {
     let cmd = Cmd::new("./fixture")
         .args(["--exact", CASE, "--nocapture"])
         .env(ROLE, "launcher");
-    let end = Instant::now() + Duration::from_secs(5);
+    let expiry = Arc::new(OnceLock::new());
+    let expire = {
+        let (expiry, mut control) = (expiry.clone(), control.try_clone().unwrap());
+        std::thread::spawn(move || {
+            let mut word = [0];
+            control.read_exact(&mut word).unwrap();
+            assert_eq!(word, *b"e");
+            expiry.set(Instant::now()).unwrap();
+        })
+    };
+    let expiry = Expiry::Set(expiry);
     let out = if std::env::var("HGL_TEST_VERB").unwrap() == "install" {
         let reserve = || {
             let binary = File::open(BINARY).unwrap();
@@ -69,13 +83,16 @@ fn deploy() {
         // shared lock before exiting only if the worker dropped its copy.
         let relock =
             Cmd::new("/bin/sh").args(["-c", r#"exec /usr/bin/flock -s 0 <"$1""#, "sh", BINARY]);
-        let result = sys::run_reserved_fixture(relock, reserve(), end).unwrap();
+        // Only a guard against a hang, as long as that of the whole fixture.
+        let guard = Expiry::At(Instant::now() + Duration::from_secs(60));
+        let result = sys::run_reserved_fixture(relock, reserve(), guard).unwrap();
         assert!(result.ok(), "worker retained the reservation: {result:?}");
-        sys::run_reserved_fixture(cmd, reserve(), end)
+        sys::run_reserved_fixture(cmd, reserve(), expiry)
     } else {
-        sys::run_deadline_fixture(cmd, end)
+        sys::run_deadline_fixture(cmd, expiry)
     }
     .unwrap();
+    expire.join().unwrap();
     assert_eq!(fs::read("result/ready").unwrap(), b"r");
     assert!(out.timed_out && !out.ok());
     eprintln!("UID 1 timed out after the UID 0 helper acquired the lock and retained both pipes");
@@ -235,6 +252,11 @@ fn expires(verb: &str) {
     assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
     assert!(!std::path::Path::new("result/ready").exists());
     conn.write_all(b"r").unwrap();
+    // The locks are held and the launcher has said so: now the caller expires.
+    let mut ready = [0];
+    control.read_exact(&mut ready).unwrap();
+    assert_eq!(ready, *b"r");
+    control.write_all(b"e").unwrap();
     let mut expired = [0];
     control.read_exact(&mut expired).unwrap();
     assert_eq!(expired, *b"c");

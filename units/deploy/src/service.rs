@@ -594,8 +594,13 @@ impl Deploy {
             .or_else(|| signed_target.map(|op| &op.unit))
         {
             p.stalled.remove(target);
+            p.stalled_orders.remove(target);
         } else {
             p.stalled.clear();
+            p.stalled_orders.clear();
+        }
+        if let Some(op) = signed_target {
+            p.stalled_orders.insert(op.unit.clone(), op.version.clone());
         }
         let queued = !p.retries.is_empty();
         if let Some(roll) = override_roll {
@@ -1122,13 +1127,15 @@ impl Proof<'_> {
         Ok(manifest)
     }
 
-    /// The stalled units whose wanted version can be installed on each host that runs them.
+    /// The stalled units whose version can be installed on each host that runs them: that of
+    /// the stalled order, see `Plan::stalled_version`.
     /// Each with what an override takes now: the set does not see that a build was replaced.
     async fn fitting(&self, plan: &mut Plan) -> Map<String, Fit> {
         let mut fits = Map::new();
         let stalled: Vec<_> = plan.stalled.keys().cloned().collect();
         for unit in &stalled {
-            let (Some(version), Some(platforms)) = (plan.wanted.get(unit), plan.targets.get(unit))
+            let (Some(version), Some(platforms)) =
+                (plan.stalled_version(unit), plan.targets.get(unit))
             else {
                 continue;
             };

@@ -97,7 +97,7 @@ impl Command for Tree {
                 let code = match &e {
                     TreeError::Refused(c, _) => *c,
                     TreeError::Gone(..) => "gone",
-                    TreeError::BranchBlocked(_) => "not-clean",
+                    TreeError::BranchBlocked(_) | TreeError::RefreshBlocked { .. } => "not-clean",
                     TreeError::Invalid(_) => "bad-request",
                     _ => "tree",
                 };
