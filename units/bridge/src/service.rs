@@ -930,15 +930,29 @@ impl Bridge {
                 Err(reply) => return Ok(reply),
             };
             if run.topic.is_none() && decided.ends && run.deliveries().any(of_lines) {
-                // Kept before it is sent, and nothing can refuse it any more: what is accepted
-                // holds after a restart, and what is refused is not kept.
+                // Kept before it is sent, and the turn cannot refuse it any more: what is
+                // accepted holds after a restart, and what is refused is not kept.
                 if let Some(unread) = &seat.held {
                     return Ok(Reply::refused(format!(
                         "the end cannot be kept, and a restart would run the turn again: \
                          {unread}. Repair that, and ask again"
                     )));
                 }
-                gather::ended(&self.bus, &seat.doc, &run.id, by).await?;
+                let bus = self.bus.waiting();
+                match gather::ended(&bus, &seat.doc, &run.id, by).await {
+                    gather::Kept::Yes => {}
+                    gather::Kept::No(error) => return Err(error),
+                    gather::Kept::Unknown(error) => {
+                        tracing::warn!("whether the end of {} is kept: {error:#}", run.id);
+                        // It may be, and then the turn has to end by it.
+                        let _ = run.send(decided);
+                        return Ok(Reply::refused(
+                            "the turn was told to end, but it is not known whether that was \
+                             kept: if the bridge restarts before the turn is over, look \
+                             whether its notes run again",
+                        ));
+                    }
+                }
             }
             return Ok(run.send(decided));
         }
@@ -1059,6 +1073,8 @@ struct Decided {
     place: mpsc::OwnedPermit<Value>,
     line: Value,
     ends: bool,
+    /// The warning that there was as it was judged.
+    warning: Option<String>,
 }
 
 impl RunningTurn {
@@ -1074,14 +1090,24 @@ impl RunningTurn {
             });
         }
         let mut line = json!({"v":1,"by":by,"turn":self.job,"decision":body["decision"],"reason":body["reason"]});
+        let warning = self.warning.lock().unwrap().clone();
         if let Some(id) = body["warning"].as_str() {
-            if self.warning.lock().unwrap().as_deref() != Some(id) {
+            if warning.as_deref() != Some(id) {
                 return Err(Reply::refused("warning is no longer current"));
             }
-            line["warning"] = json!(id);
+            // An end is sent without it: roles leaves out a line of an older warning, and a
+            // new one can come before the line does. The end was judged, and holds.
+            if !ends {
+                line["warning"] = json!(id);
+            }
         }
         match self.decision.clone().try_reserve_owned() {
-            Ok(place) => Ok(Decided { place, line, ends }),
+            Ok(place) => Ok(Decided {
+                place,
+                line,
+                ends,
+                warning,
+            }),
             Err(_) => Err(Reply::refused("turn no longer listening")),
         }
     }
@@ -1089,7 +1115,11 @@ impl RunningTurn {
     fn send(&mut self, decided: Decided) -> Reply {
         decided.place.send(decided.line);
         self.ending = decided.ends;
-        *self.warning.lock().unwrap() = None;
+        let mut warning = self.warning.lock().unwrap();
+        // One that came since has no answer yet.
+        if *warning == decided.warning {
+            *warning = None;
+        }
         Reply::accepted()
     }
 
@@ -1996,8 +2026,23 @@ mod tests {
         let reply = answers.recv().await.unwrap();
         assert_eq!(reply["turn"], "turn");
         assert_eq!(reply["decision"]["after_secs"], 30);
-        let end = json!({"decision":{"action":"end"},"reason":"finished"});
-        assert_eq!(run.answer(&end, "operator").state, kit::State::Accepted);
+        // A newer warning comes between the judgement of an answer and its line.
+        let warn = |run: &RunningTurn, id: &str| *run.warning.lock().unwrap() = Some(id.into());
+        warn(&run, "soft-limit-current");
+        let decided = run.decide(&answer, "operator").ok().unwrap();
+        warn(&run, "soft-limit-newer");
+        assert_eq!(run.send(decided).state, kit::State::Accepted);
+        let shown = run.warning.lock().unwrap().clone();
+        assert_eq!(shown.as_deref(), Some("soft-limit-newer"));
+        assert_eq!(
+            answers.recv().await.unwrap()["warning"],
+            "soft-limit-current"
+        );
+        let mut end = end;
+        end["warning"] = json!("soft-limit-newer");
+        let decided = run.decide(&end, "operator").ok().unwrap();
+        warn(&run, "soft-limit-newest");
+        assert_eq!(run.send(decided).state, kit::State::Accepted);
         assert_eq!(run.answer(&end, "operator").state, kit::State::Done);
         assert_eq!(run.answer(&answer, "operator").state, kit::State::Refused);
         let reply = answers.recv().await.unwrap();

@@ -82,6 +82,15 @@ impl Due {
         }
     }
 
+    /// The same for a turn that takes the notes from before the tick `covered` alone: of one
+    /// that came since, some can still be on their way here.
+    pub fn through(mut self, covered: Option<Time>) -> Self {
+        if let (Some(tick), Some(covered)) = (&mut self.tick, covered) {
+            *tick = covered.min(*tick);
+        }
+        self
+    }
+
     /// Whether the rules have the schedule, so that one turn takes all that are due.
     pub fn scheduled(&self) -> bool {
         self.scheduled
@@ -121,6 +130,8 @@ pub(super) struct Gather {
     until: Option<Time>,
     /// The place in the note stream up to which every note of the seat was seen.
     seen: u64,
+    /// The next place to read behind a hole in the stream that begins there.
+    beyond: u64,
     /// A note from after that tick was read, and every one before it ([`SeatRt::survey`]).
     met: bool,
     /// Not before this is the stream read again.
@@ -139,6 +150,7 @@ impl Gather {
             target: None,
             until: None,
             seen: through,
+            beyond: 0,
             met: false,
             look: now,
             whole: false,
@@ -160,14 +172,21 @@ impl Gather {
         self.target = Some(tick);
         self.until = Some(now + ACK_WAIT);
         self.met = false;
+        // What came since the last read can be in the hole that it saw.
+        self.beyond = 0;
         self.look = now;
         self.whole = false;
+    }
+
+    /// The tick whose notes the next turn takes.
+    pub fn covers(&self) -> Option<Time> {
+        self.target
     }
 
     /// A new tick. While notes of one before it wait for their turn (`waiting`), it changes
     /// nothing for them: ticks that come one soon after another put off no turn.
     fn ticked(&mut self, tick: Time, waiting: bool, now: Time) {
-        if self.whole || !waiting || self.target.is_none() {
+        if !waiting {
             self.last = now;
             self.begin(tick, now);
         }
@@ -267,19 +286,25 @@ impl SeatRt {
         let tick = d.message.as_ref().ok().context("no tick")?;
         let mut doc = bus.record(&self.doc).await?;
         if let Some(next) = gathered(&doc.value, tick) {
-            let before = tick_of(&doc.value);
             doc.save(bus, next).await?;
-            let waits = |msg: &Message| {
-                let taken = msg.accepted_at();
-                is(msg) && before.is_some_and(|tick| taken.is_none_or(|taken| tick > taken))
-            };
-            let mut notes = self.pending.iter().filter_map(|d| d.message.as_ref().ok());
-            let waiting = notes.any(waits);
+            let target = self.gather.target;
+            let waiting = target.is_some_and(|target| self.has_lines(target, false));
             let at = tick.accepted_at().context("a tick with no time")?;
             self.gather.ticked(at, waiting, bus.hub.clock().now());
         }
         drop(doc);
         Ok(d.ack().await?)
+    }
+
+    /// Whether lines from before the tick wait here, also those that something else keeps
+    /// back where `stuck`.
+    fn has_lines(&self, tick: Time, stuck: bool) -> bool {
+        let mut notes = self.pending.iter().filter_map(|d| d.message.as_ref().ok());
+        notes.any(|msg| {
+            is(msg)
+                && msg.accepted_at().is_none_or(|taken| tick > taken)
+                && (stuck || !self.known.stuck(msg))
+        })
     }
 
     /// Take in what the hub has for the seat from before the tick and the inbox has not given
@@ -288,32 +313,29 @@ impl SeatRt {
     /// is for, shows that all from before it were read: places with none can be a hole as well
     /// as the end. They are read again at the next beat.
     pub(super) async fn survey(&mut self, bus: &Bus, state: &RunState) -> Result<()> {
-        if self.gather.met {
-            return Ok(());
-        }
-        let (due, tick) = {
+        let (scheduled, newest) = {
             let doc = self.doc.lock().await;
             let due = Due::of(&self.cfg.role, &state.rules, &doc.value);
-            (due, tick_of(&doc.value))
+            (due.scheduled, tick_of(&doc.value))
         };
-        let goes = |msg: &Message| due.with_others(msg) && !due.waits(msg);
-        let mut notes = self.pending.iter().filter_map(|d| d.message.as_ref().ok());
-        let Some(tick) = tick.filter(|_| notes.any(goes)) else {
+        let Some(newest) = newest.filter(|_| scheduled) else {
             return Ok(());
         };
         let now = bus.hub.clock().now();
-        let tick = match self.gather.target {
+        let target = self.gather.target;
+        let tick = match target.filter(|target| self.has_lines(*target, false)) {
             Some(target) => target,
-            // Of a bridge before this one.
-            None => {
-                self.gather.begin(tick, now);
-                tick
+            // The notes of that one are gone, or it was met by a bridge before this one.
+            None if self.has_lines(newest, target.is_none()) => {
+                self.gather.begin(newest, now);
+                newest
             }
+            None => return Ok(()),
         };
-        if now < self.gather.look {
+        if self.gather.met || now < self.gather.look {
             return Ok(());
         }
-        let read = match unread(bus, self.gather.seen, tick).await {
+        let read = match unread(bus, self.gather.seen, self.gather.beyond, tick).await {
             Ok(read) => read,
             // The next pass reads on, and the wait has its end without it.
             Err(error) => {
@@ -331,6 +353,7 @@ impl SeatRt {
         }
         self.gather.seen = self.gather.seen.max(read.through);
         self.gather.met = read.met;
+        self.gather.beyond = read.next;
         if read.empty {
             self.gather.look = now + tuning::beat();
         }
@@ -389,7 +412,10 @@ impl SeatRt {
 struct Read {
     /// The workers' lines, whatever seat they are for.
     notes: Vec<Message>,
+    /// The last place that has a note from before the tick.
     through: u64,
+    /// Where the next read goes on.
+    next: u64,
     /// The next note is from after the tick.
     met: bool,
     /// No note was found for a long way: a hole, or the end of the stream for now.
@@ -398,23 +424,25 @@ struct Read {
 
 /// The notes on the hub from after the place `from` that it took before `tick`. The one at
 /// `from` is known, but can be from after the tick itself: then the inbox, which gives new
-/// notes in their order, has given every one from before it.
-async fn unread(bus: &Bus, from: u64, tick: Time) -> Result<Read> {
+/// notes in their order, has given every one from before it. Where no other follows it at
+/// once, the read goes on at `beyond`, where the one before this ended in a hole.
+async fn unread(bus: &Bus, from: u64, beyond: u64, tick: Time) -> Result<Read> {
     let mut read = Read {
         notes: Vec::new(),
         through: from,
+        next: from.max(1),
         met: false,
         empty: false,
     };
-    let (mut start, mut empty) = (from.max(1), 0);
-    for _ in 0..STRETCHES {
-        let places = (start..start + STRETCH).map(|seq| {
+    let mut empty = 0;
+    for part in 0..STRETCHES {
+        let places = (read.next..read.next + STRETCH).map(|seq| {
             let hub = bus.hub.clone();
             async move { hub.read_at(&Place::new(NOTES, seq)).await }
         });
-        let found = futures::future::join_all(places).await;
+        read.next += STRETCH;
         empty += 1;
-        for msg in found {
+        for msg in futures::future::join_all(places).await {
             let Some(msg) = msg? else {
                 continue;
             };
@@ -422,17 +450,22 @@ async fn unread(bus: &Bus, from: u64, tick: Time) -> Result<Read> {
                 read.met = true;
                 return Ok(read);
             }
+            if msg.place.seq == from {
+                continue;
+            }
             empty = 0;
             read.through = msg.place.seq;
-            if is(&msg) && msg.place.seq != from {
+            if is(&msg) {
                 read.notes.push(msg);
             }
+        }
+        if part == 0 && empty > 0 {
+            read.next = read.next.max(beyond);
         }
         if empty == EMPTY {
             read.empty = true;
             break;
         }
-        start += STRETCH;
     }
     Ok(read)
 }
@@ -791,17 +824,39 @@ pub(super) fn ended_before(turn: &Value) -> bool {
     turn["again"]["notes"].is_array()
 }
 
+/// Whether a person's end is in the seat's document.
+pub(super) enum Kept {
+    Yes,
+    No(anyhow::Error),
+    /// The hub said neither.
+    Unknown(anyhow::Error),
+}
+
 /// Keep in the turn on workers' lines that `by` ended it, before that is answered: a restart
 /// that cuts it short then does not take it for one that died.
-pub(super) async fn ended(bus: &Bus, doc: &Document, turn: &str, by: &str) -> Result<()> {
-    let mut doc = bus.record(doc).await?;
+pub(super) async fn ended(bus: &Bus, doc: &Document, turn: &str, by: &str) -> Kept {
+    let mut doc = match bus.record(doc).await {
+        Ok(doc) => doc,
+        Err(error) => return Kept::No(error),
+    };
     let runs = &doc.value["turn"];
     if runs["id"] != turn || !on_lines(runs) || runs.get(ENDED_BY).is_some() {
-        return Ok(());
+        return Kept::Yes;
     }
     let mut next = doc.value.clone();
     next["turn"][ENDED_BY] = json!(by);
-    doc.save(bus, next).await
+    let Err(error) = doc.save(bus, next).await else {
+        return Kept::Yes;
+    };
+    if doc.writing.is_none() {
+        return Kept::No(error);
+    }
+    // The hub can have made the write and lost its answer. This finds it, or rules it out.
+    match doc.reconcile(bus).await {
+        Ok(()) if doc.value["turn"].get(ENDED_BY).is_some() => Kept::Yes,
+        Ok(()) => Kept::No(error),
+        Err(error) => Kept::Unknown(error),
+    }
 }
 
 /// Note in the turn on workers' lines that the request `id` to the forge goes out. It is
@@ -1036,7 +1091,7 @@ mod tests {
         assert!(seat.gather.met);
         assert_eq!(here(&seat), ["one", "two"]);
         // A note from after the tick is as good where the inbox itself gave it.
-        let read = unread(&bus, later.seq, tick).await.unwrap();
+        let read = unread(&bus, later.seq, 0, tick).await.unwrap();
         assert!(read.met && read.notes.is_empty());
         // Its own delivery is the same note, and no second one.
         let own = bus.hub.fetch("two").await.unwrap().unwrap();
@@ -1044,6 +1099,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(here(&seat), ["one", "two"]);
+    }
+
+    /// The hole is longer than what one pass reads of it.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_hole_in_the_stream_is_read_over_in_parts() {
+        let p = Player::new(&["../../contracts".into()]).unwrap();
+        let bus = Bus {
+            hub: p.connect("bridge.first"),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let hub = p.hub.connect("bridge.second");
+        let send = async |id: &str| {
+            let note = Draft::new(NOTE, json!({})).id(id);
+            hub.send_note("architect", note).await.unwrap().place
+        };
+        let one = send("one").await;
+        for n in 0..STRETCH * EMPTY as u64 + 76 {
+            p.hub.remove(&send(&format!("gone-{n}")).await);
+        }
+        let two = send("two").await;
+        p.clock.advance(chrono::Duration::seconds(1));
+        let tick = p.clock.now();
+        p.clock.advance(chrono::Duration::seconds(1));
+        send("later").await;
+
+        let read = unread(&bus, one.seq, 0, tick).await.unwrap();
+        assert!(read.empty && !read.met && read.notes.is_empty());
+        assert_eq!(read.through, one.seq);
+        let read = unread(&bus, read.through, read.next, tick).await.unwrap();
+        assert!(read.met);
+        assert_eq!(read.through, two.seq);
+        assert_eq!(read.notes.len(), 1);
     }
 
     /// Topics or ways have grown since the first turn. No override drops such a note.

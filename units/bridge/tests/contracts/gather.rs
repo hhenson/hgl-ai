@@ -742,3 +742,69 @@ async fn on_a_silent_hub_the_turn_begins_after_the_whole_wait() {
     running.stop().await.unwrap();
     w.check();
 }
+
+/// The second note is from after the first tick. A turn on that one leaves it to the next,
+/// as more from between the two ticks can still be on their way.
+#[tokio::test(start_paused = true)]
+async fn a_turn_takes_the_notes_from_before_the_tick_that_it_was_read_for() {
+    let mut w = W::gathers(gathering()).await;
+    let running = w.start().await;
+    let one = w.lines("one").await;
+    w.wait_with(&["one"]).await;
+    w.later(1);
+    let first = w.tick("first").await;
+    w.h.ack(&first).await;
+    w.later(1);
+    let two = w.lines("two").await;
+    w.has(&["two"]).await;
+    w.later(1);
+    let three = w.lines("three").await;
+    w.later(1);
+    w.ticks("second").await;
+    for place in [&one, &two, &three] {
+        w.h.ack(place).await;
+    }
+    let runs = w.roles.runs();
+    let turns: Vec<_> = runs.iter().map(taken).collect();
+    let expected = [vec!["one"], vec!["two", "three"]];
+    assert_eq!(turns, expected);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The hub writes down that a person ended the turn, and the answer to that is lost.
+#[tokio::test(start_paused = true)]
+async fn an_end_that_was_kept_is_accepted_though_the_hubs_answer_is_lost() {
+    let mut w = W::gathers(gathering()).await;
+    w.roles.answers(dies());
+    w.roles.gate(1);
+    let hub = w.h.p.connect(&w.h.p.identity("bridge"));
+    let away = outage::Away::over(hub, true);
+    away.at(|point, value| point == SEAT && value["turn"]["ended_by"].is_string());
+    let (link, opts) = (std::sync::Arc::new(away.clone()), w.h.opts.clone());
+    let running = Bridge::start(link, opts, w.h.p.clock.now(), None)
+        .await
+        .unwrap();
+    let one = w.lines("one").await;
+    w.wait_with(&["one"]).await;
+    w.later(1);
+    w.ticks("tick").await;
+    w.h.p
+        .hub
+        .until(|hub| !messages(hub, "evt.bridge.turn").is_empty())
+        .await;
+    let turn = w.h.doc(SEAT).await["turn"]["id"].clone();
+    let back = async {
+        away.fails(1).await;
+        away.back();
+        w.later(2_000);
+    };
+    tokio::join!(w.end_turn(&turn), back);
+    assert_eq!(w.h.doc(SEAT).await["turn"]["ended_by"], "operator");
+    w.roles.release(1).await;
+    w.h.ack(&one).await;
+    assert_eq!(w.roles.runs().len(), 1);
+    assert!(w.h.doc(SEAT).await.get("again").is_none());
+    running.stop().await.unwrap();
+    w.check();
+}

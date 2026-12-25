@@ -534,6 +534,8 @@ It names no task, and its turn is the seat's own.
   it, since empty places can be a hole. Where none comes, the turn begins an acknowledgement wait
   (five minutes) after the first tick whose turn is still to come, however many follow, or after
   the start for a tick from before it. A note that is found later goes into the next turn.
+  A turn takes the notes from before that first tick alone. Those from between it and a later one
+  have the next turn, once the stream was read past that one too.
 - **A note that roles would refuse goes alone,** as it refuses the whole request for one: a note
   that was moved here keeps its first address, and one can have no valid line. One whose request
   would be over the limit by itself starts no turn. The check `notes` lists it with the reason.

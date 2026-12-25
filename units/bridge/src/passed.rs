@@ -70,6 +70,11 @@ impl Known {
         self.away.contains(&msg.env.id) || self.unread.contains(&msg.env.id)
     }
 
+    /// The same, or its last look here said why not.
+    pub fn stuck(&self, msg: &Message) -> bool {
+        self.stays(msg) || self.why.contains_key(&msg.env.id)
+    }
+
     /// Its document cannot be read. It is still this seat's as far as anybody knows.
     pub fn unread(&self, msg: &Message) -> bool {
         self.unread.contains(&msg.env.id)

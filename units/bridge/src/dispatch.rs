@@ -836,6 +836,7 @@ impl SeatRt {
         let seat_journal = journal(bus, &doc.name, &doc.value).await?;
         let mut own = doc.value.clone();
         let due = gather::Due::of(&self.cfg.role, &state.rules, &own);
+        let due = due.through(self.gather.covers());
         let whole = self.gather.whole(bus.hub.clock().now());
         // Leave moved notes in place. Scan each delivery at most once so
         // it cannot block another task in the same admission pass.
