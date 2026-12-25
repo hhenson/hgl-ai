@@ -12,7 +12,7 @@ one at a time and a layer near its cap only calls for a back-test.
 | Command | Rules |
 | --- | --- |
 | `change` | `one-area`, `unit-name`, `test-sleeps` |
-| `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `example-changed`, `version-in-use` |
+| `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `level`, `example-changed`, `version-in-use` |
 | `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag` |
 | `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` |
 | `layers` | `layer-head`, `layer-form`, `layer-record`, `layer-line`, `layer-glossary`, `layer-cap`, `layer-near-cap` |
@@ -29,6 +29,14 @@ new where the schema did not name it before the change, and no caller names it b
 after: beside the reference, or in a choice or reference around it (`src/callers.rs`,
 hgl-ai#3095). A caller that has `additionalProperties` there, or that cannot be read, names
 every property.
+
+`level` holds the state-level rule (hgl-ai#2445; `design/v3/3-contracts.md`, point 6;
+`contracts/README.md`): any top-level `description` containing `Level:` must declare
+`Level: the task's.` or `Level: the model's.` (explanatory text after it is allowed).
+Against `--base`, dropping an existing `Level:` declaration is refused, and every newly
+added task- or worker-state contract (across contract kinds, including schemas that carry
+task/worker state fields or `$ref` state targets, or a new major version of a contract that
+declared `Level:`) must carry a valid one.
 
 `recipe` also enforces the page 5 platform and release-list rules when `recipe.toml` is
 valid (`design/v3/5-build-and-change.md`):
@@ -200,8 +208,7 @@ of `crates/`.
 
 Not carried: `crates/ci/src/workspace.rs` and its census, the role image tooling, the
 crate group counts and every baseline with its count check, and the rules of `AGENTS.md`
-on other real time and real processes in tests (a later task of this unit). The level rule
-of `contracts` (hgl-ai#2445) comes as a later change.
+on other real time and real processes in tests (a later task of this unit).
 
 Tests: `cargo test` runs the unit tier and `tests/contracts.rs`, which plays every
 example of the unit's contracts through the kit; `cargo test --features integration`

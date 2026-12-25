@@ -340,6 +340,59 @@ fn each_contract_needs_an_ok_and_a_bad_example() {
 }
 
 #[test]
+fn a_malformed_level_is_rejected_by_its_rule() {
+    let gate = Gate::new();
+    let with_desc = |desc: &str| {
+        format!(
+            "{{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\
+             \"description\":\"{desc}\",\"type\":\"object\",\
+             \"required\":[\"id\",\"n\"],\"properties\":{{{PROPS}}}}}"
+        )
+    };
+    gate.change(&[(SCHEMA, &with_desc("Event. Level: unknown."))]);
+    gate.rejects("level", SCHEMA);
+    let model = with_desc("Event. Level: the model's (session).");
+    gate.change(&[(SCHEMA, &model)]);
+    gate.accepts();
+}
+
+#[test]
+fn a_removed_level_is_rejected_by_its_rule() {
+    let gate = Gate::new();
+    let with_level = format!(
+        "{{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\
+         \"description\":\"Event. Level: the task's.\",\"type\":\"object\",\
+         \"required\":[\"id\",\"n\"],\"properties\":{{{PROPS}}}}}"
+    );
+    gate.change(&[(SCHEMA, &with_level)]);
+    gate.repo
+        .git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    gate.change(&[(SCHEMA, &schema(PROPS, "\"id\",\"n\""))]);
+    gate.rejects("level", SCHEMA);
+}
+
+#[test]
+fn a_new_state_schema_without_level_is_rejected_by_its_rule() {
+    let gate = Gate::new();
+    let doc = "contracts/tree/doc.tree.task.v1.schema.json";
+    let ok = "contracts/tree/doc.tree.task.v1.examples/ok/one.json";
+    let bad = "contracts/tree/doc.tree.task.v1.examples/bad/one.json";
+    gate.change(&[
+        (doc, &schema(PROPS, "\"id\",\"n\"")),
+        (ok, "{\"id\":\"abc\",\"n\":1}"),
+        (bad, "{\"n\":1}"),
+    ]);
+    gate.rejects("level", doc);
+    let with_level = format!(
+        "{{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\
+         \"description\":\"Task state. Level: the task's.\",\"type\":\"object\",\
+         \"required\":[\"id\",\"n\"],\"properties\":{{{PROPS}}}}}"
+    );
+    gate.change(&[(doc, &with_level)]);
+    gate.accepts();
+}
+
+#[test]
 fn a_deployment_literal_in_a_unit_is_rejected_by_its_rule() {
     let gate = Gate::new();
     let host = corp_host();

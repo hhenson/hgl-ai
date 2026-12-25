@@ -883,7 +883,7 @@ fn run_executes(run: &str, pred: impl Fn(&[&str]) -> bool, only_cargo_before: bo
                 if let Some((prefix, rest)) = split_exec(cmd) {
                     return always_reaches && exec_ok(prefix, rest);
                 }
-                always_reaches &= is_always_true(cmd);
+                always_reaches &= !only_cargo_before && is_always_true(cmd);
             }
             if only_cargo_before {
                 prior_ok &= list.iter().all(|cmd| is_plain_cargo(cmd));
@@ -1911,6 +1911,8 @@ mod tests {
             // Failure swallowed, skipped before `&&`, `set +e` / `set -e +e`, prior `export`/`cd`, or trigger-restricted.
             "target = \"x86_64-unknown-linux-musl\"\nrun = \"cargo build --release --locked --target x86_64-unknown-linux-musl || true\"",
             "target = \"x86_64-unknown-linux-musl\"\nrun = \"false && cargo build --release --locked --target x86_64-unknown-linux-musl\"",
+            "target = \"x86_64-unknown-linux-musl\"\nrun = \"true && exec cargo build --release --locked --target x86_64-unknown-linux-musl\"",
+            "target = \"x86_64-unknown-linux-musl\"\nrun = \"true && exec cargo build --release --locked --target x86_64-unknown-linux-musl\\necho done\"",
             "target = \"x86_64-unknown-linux-musl\"\nrun = \"set -e\\nset +e\\ncargo build --release --locked --target x86_64-unknown-linux-musl\\ntrue\"",
             "target = \"x86_64-unknown-linux-musl\"\nrun = \"set -e +e\\ncargo build --release --locked --target x86_64-unknown-linux-musl\\ntrue\"",
             "target = \"x86_64-unknown-linux-musl\"\nrun = \"set -en\\ncargo build --release --locked --target x86_64-unknown-linux-musl\"",
