@@ -789,14 +789,7 @@ mod tests {
         assert_eq!(ListAsk::read(&["--local"]).unwrap(), ListAsk::default());
         assert_eq!(
             ListAsk::read(&[
-                "--local",
-                "--stale",
-                "--repo",
-                "demo",
-                "--seat",
-                "w1",
-                "--kind",
-                "review",
+                "--local", "--stale", "--repo", "demo", "--seat", "w1", "--kind", "review",
             ])
             .unwrap(),
             ListAsk {
@@ -876,7 +869,10 @@ mod tests {
         ];
         for args in invalid {
             let err = ListAsk::read(args).unwrap_err();
-            assert!(err.to_string().contains("usage: tree list"), "{args:?}: {err}");
+            assert!(
+                err.to_string().contains("usage: tree list"),
+                "{args:?}: {err}"
+            );
             let mut full = vec!["tree".to_owned(), "list".to_owned()];
             full.extend(args.iter().map(|a| (*a).to_owned()));
             let ctx = Ctx {
@@ -1025,7 +1021,10 @@ mod tests {
                 ..ListFilter::default()
             },
         );
-        assert_eq!(row_keys(&rows), ["host-a.w1.beta-12", "host-a=beta", "host-a=beta=4"]);
+        assert_eq!(
+            row_keys(&rows),
+            ["host-a.w1.beta-12", "host-a=beta", "host-a=beta=4"]
+        );
         assert_eq!(measured.len(), 3);
         assert!(measured.contains(&beta_task));
         assert!(measured.contains(&beta_main));
@@ -1072,7 +1071,10 @@ mod tests {
                 ..ListFilter::default()
             },
         );
-        assert_eq!(row_keys(&rows), ["host-a.r1.alpha-11-review", "host-a=alpha=2"]);
+        assert_eq!(
+            row_keys(&rows),
+            ["host-a.r1.alpha-11-review", "host-a=alpha=2"]
+        );
         assert_eq!(measured.len(), 2);
         assert!(measured.contains(&alpha_review));
         assert!(measured.contains(&legacy_review));
@@ -1120,7 +1122,11 @@ mod tests {
             ("impl-alpha#1", "host-a=alpha=1", &alpha_task),
             ("worker.impl.alpha.1", "host-a=alpha=1", &alpha_task),
             ("review-final-alpha#2", "host-a=alpha=2", &alpha_review),
-            ("worker.review-final.alpha.2", "host-a=alpha=2", &alpha_review),
+            (
+                "worker.review-final.alpha.2",
+                "host-a=alpha=2",
+                &alpha_review,
+            ),
             ("triage-alpha#1", "host-a=alpha=1=debug", &alpha_debug),
             ("topic.triage.alpha.1", "host-a=alpha=1=debug", &alpha_debug),
             ("controller", "host-a=beta=4", &beta_task),
