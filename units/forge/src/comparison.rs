@@ -1,13 +1,62 @@
 //! Changed paths from immutable trees, including both sides of a rename.
 use super::{ForgejoForge, MAX_JSON, MAX_LIST, Result, http, invalid, not_found, resp, sha_at};
 use crate::fact::exact_commit;
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 const TREE_PAGE: usize = 1000;
-const MAX_BOUNDARY: usize = 16;
+const DEFAULT_MAX_BOUNDARY: usize = 64;
+
+/// `[forge.comparison]` of the host file. Read again before each Ready comparison:
+/// a change needs no restart, and a value that is not valid leaves the last good
+/// ones in force.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Figures {
+    /// Most merge base candidates in `base..head`.
+    pub max_boundary: usize,
+    /// Most pages read for the commit range or for a tree listing.
+    pub max_pages: usize,
+    /// Most bytes read across all pages of the commit range or of a tree listing.
+    pub max_bytes: usize,
+}
+
+impl Default for Figures {
+    fn default() -> Self {
+        Self {
+            max_boundary: DEFAULT_MAX_BOUNDARY,
+            max_pages: http::MAX_PAGES,
+            max_bytes: MAX_LIST,
+        }
+    }
+}
+
+impl Figures {
+    pub(crate) fn valid(self) -> Result<Self> {
+        if self.max_boundary == 0 || self.max_pages == 0 || self.max_bytes == 0 {
+            return Err(invalid("a figure of [forge.comparison] is 0"));
+        }
+        Ok(self)
+    }
+}
+
+impl std::fmt::Display for Figures {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            max_boundary,
+            max_pages,
+            max_bytes,
+        } = self;
+        write!(
+            f,
+            "max_boundary {max_boundary}, max_pages {max_pages}, max_bytes {max_bytes}"
+        )
+    }
+}
+
 /// The forge answered, and the answer cannot prove the whole comparison.
-fn incomplete(msg: &str) -> crate::Error {
+fn incomplete(msg: impl Into<String>) -> crate::Error {
     crate::Error::IncompleteComparison(msg.into())
 }
 
@@ -86,81 +135,125 @@ impl ForgejoForge {
         Ok(Some(count))
     }
 
-    /// Every commit reachable from `head` and not from `base`, as `sha -> parents`.
+    /// Whether `ancestor` is reachable from `descendant`, or an incomplete comparison if
+    /// either commit is unknown on the forge.
+    async fn is_ancestor(&self, api: &str, ancestor: &str, descendant: &str) -> Result<bool> {
+        match self.count_commits(api, ancestor, descendant).await? {
+            Some(0) => Ok(true),
+            Some(_) => Ok(false),
+            None => Err(incomplete("merge base candidate is unknown")),
+        }
+    }
+
+    /// Every commit reachable from `head` and not from `base`, in the forge's order
+    /// (newest first), as `(sha, parents)`.
     async fn range(
         &self,
         api: &str,
         base: &str,
         head: &str,
-    ) -> Result<BTreeMap<String, Vec<String>>> {
+        limits: Figures,
+    ) -> Result<Vec<(String, Vec<String>)>> {
         let list = self
-            .list(
+            .list_bounded(
                 "comparison commits",
                 &format!(
                     "{api}/commits?sha={head}&not={base}&stat=false&verification=false&files=false"
                 ),
+                limits.max_pages,
+                limits.max_bytes,
             )
-            .await?;
-        let mut out = BTreeMap::new();
+            .await?
+            .ok_or_else(|| not_found("comparison commits"))?;
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::with_capacity(list.len());
         for c in &list {
             let sha = sha_at(c, "/sha")
                 .ok_or_else(|| incomplete("invalid commit ID"))?
                 .to_owned();
             let parents = parse_parents(c)?;
-            if out.insert(sha, parents).is_some() {
+            if !seen.insert(sha.clone()) {
                 return Err(incomplete("a commit repeats"));
             }
+            out.push((sha, parents));
         }
         Ok(out)
     }
 
     /// The unique best common ancestor of `base` and `head`, or an incomplete comparison.
-    async fn merge_base(&self, api: &str, base: &str, head: &str) -> Result<String> {
-        let range = self.range(api, base, head).await?;
+    async fn merge_base(
+        &self,
+        api: &str,
+        base: &str,
+        head: &str,
+        limits: Figures,
+    ) -> Result<String> {
+        let range = self.range(api, base, head, limits).await?;
         if range.is_empty() {
             return Ok(head.to_owned());
         }
-        if !range.contains_key(head) {
+        let in_range: BTreeSet<&str> = range.iter().map(|(sha, _)| sha.as_str()).collect();
+        if !in_range.contains(head) {
             return Err(incomplete("the comparison does not reach its head"));
         }
-        let boundary: BTreeSet<&String> = range
-            .values()
-            .flatten()
-            .filter(|p| !range.contains_key(*p))
-            .collect();
+        // Keep the forge's newest-first commit order, and within each commit put merged-in
+        // parents ahead of the first parent so the newest merge of `base` is tried first.
+        let mut seen = BTreeSet::new();
+        let mut boundary = Vec::new();
+        for (_, parents) in &range {
+            for p in parents.iter().rev() {
+                if !in_range.contains(p.as_str()) && seen.insert(p.as_str()) {
+                    boundary.push(p.as_str());
+                }
+            }
+        }
         if boundary.is_empty() {
             return Err(incomplete("no common ancestor"));
         }
-        if boundary.len() > MAX_BOUNDARY {
-            return Err(incomplete("too many merge base candidates"));
+        if boundary.len() > limits.max_boundary {
+            return Err(incomplete(format!(
+                "{} merge base candidates exceed [forge.comparison] max_boundary ({})",
+                boundary.len(),
+                limits.max_boundary,
+            )));
         }
-        let mut best = Vec::new();
-        for b in &boundary {
-            let mut dominated = false;
-            for c in &boundary {
-                if b != c && self.count_commits(api, b, c).await? == Some(0) {
-                    dominated = true;
-                    break;
-                }
+        // A finite poset has a unique maximal element iff it has a greatest element that
+        // every other candidate is an ancestor of. Find the only candidate that can be
+        // greatest in one pass, then prove every remaining candidate is its ancestor.
+        let mut best = 0usize;
+        let mut proven = vec![false; boundary.len()];
+        proven[0] = true;
+        for (i, &candidate) in boundary.iter().enumerate().skip(1) {
+            if self.is_ancestor(api, candidate, boundary[best]).await? {
+                proven[i] = true;
+            } else {
+                best = i;
+                proven.fill(false);
+                proven[i] = true;
             }
-            if !dominated {
-                best.push((*b).clone());
+        }
+        for (&candidate, &ok) in boundary.iter().zip(&proven) {
+            if !ok && !self.is_ancestor(api, candidate, boundary[best]).await? {
+                return Err(incomplete("no unique merge base"));
             }
         }
-        match best.as_slice() {
-            [one] => Ok(one.clone()),
-            _ => Err(incomplete("no unique merge base")),
-        }
+        Ok(boundary[best].to_owned())
     }
 
     /// A complete tree listing at `sha` (recursive or the root only). `Ok(None)` when absent.
-    async fn tree(&self, api: &str, sha: &str, recursive: bool) -> Result<Option<Vec<TreeEntry>>> {
+    async fn tree(
+        &self,
+        api: &str,
+        sha: &str,
+        recursive: bool,
+        limits: Figures,
+    ) -> Result<Option<Vec<TreeEntry>>> {
         let what = "tree";
         let mut entries = Vec::new();
         let mut paths = BTreeSet::new();
         let mut total: Option<usize> = None;
         let mut bytes = 0usize;
-        for page in 1..=http::MAX_PAGES {
+        for page in 1..=limits.max_pages {
             let url = self.url(&format!(
                 "{api}/git/trees/{sha}?per_page={TREE_PAGE}&page={page}{}",
                 if recursive { "&recursive=true" } else { "" }
@@ -172,8 +265,11 @@ impl ForgejoForge {
                 return Err(corrupt("a tree page is missing"));
             };
             bytes = bytes.saturating_add(reply.body.len());
-            if bytes > MAX_LIST {
-                return Err(crate::Error::ResponseTooLarge);
+            if bytes > limits.max_bytes {
+                return Err(incomplete(format!(
+                    "tree listing is {bytes} bytes, exceeding [forge.comparison] max_bytes ({})",
+                    limits.max_bytes,
+                )));
             }
             let v: Value =
                 serde_json::from_str(&reply.body).map_err(|_| corrupt("invalid JSON"))?;
@@ -246,13 +342,23 @@ impl ForgejoForge {
                 return Ok(Some(entries));
             }
         }
-        Err(incomplete("tree listing has too many pages"))
+        Err(incomplete(format!(
+            "tree listing exceeds [forge.comparison] max_pages ({}; {} of {} entries read)",
+            limits.max_pages,
+            entries.len(),
+            total.unwrap_or(0),
+        )))
     }
 
     /// Path to node of every non-tree entry under `sha`.
-    async fn files_at(&self, api: &str, sha: &str) -> Result<BTreeMap<String, TreeEntry>> {
+    async fn files_at(
+        &self,
+        api: &str,
+        sha: &str,
+        limits: Figures,
+    ) -> Result<BTreeMap<String, TreeEntry>> {
         let entries = self
-            .tree(api, sha, true)
+            .tree(api, sha, true, limits)
             .await?
             .ok_or_else(|| not_found("tree"))?;
         let mut out = BTreeMap::new();
@@ -273,17 +379,18 @@ impl ForgejoForge {
         repo: &str,
         base: &str,
         head: &str,
+        limits: Figures,
     ) -> Result<Vec<String>> {
         if !exact_commit(base) || !exact_commit(head) {
             return Err(invalid("invalid comparison commits"));
         }
         let api = self.repo_api(repo)?;
-        let merge_base = self.merge_base(&api, base, head).await?;
+        let merge_base = self.merge_base(&api, base, head, limits).await?;
         if merge_base == head {
             return Ok(Vec::new());
         }
-        let before = self.files_at(&api, &merge_base).await?;
-        let after = self.files_at(&api, head).await?;
+        let before = self.files_at(&api, &merge_base, limits).await?;
+        let after = self.files_at(&api, head, limits).await?;
         Ok(diff_trees(&before, &after))
     }
 }

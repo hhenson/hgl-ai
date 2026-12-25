@@ -116,7 +116,16 @@ paths = ["kit/"]
 [forge.refused]
 shown = 5     # so many tasks with a refused Ready are kept for the health check
 quoted = 300  # so many characters of a quoted name or list stand in a refusal
+
+[forge.comparison]
+max_boundary = 64        # most merge base candidates in base..head
+max_pages = 1000         # most pages read for the commit range or a tree listing
+max_bytes = 67108864     # most bytes across all pages of the commit range or a tree listing
 ```
+
+`[forge.comparison]` is read again before each Ready comparison, so raising a limit needs
+no restart or build. A value that is not valid leaves the last good ones in force, and the
+health check `comparison` shows them.
 
 `writer_id` is the numeric ID of the dedicated forge writer. Its token needs to
 read its own identity, repository data and Git objects, create pull

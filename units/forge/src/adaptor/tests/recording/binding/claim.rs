@@ -865,3 +865,75 @@ async fn ready_settle_clock_starts_at_http_dispatch() {
     assert_eq!(apply(&restarted, &msg).await, Handled::Done);
     assert_eq!(state.lock().unwrap().posts, 2);
 }
+
+#[tokio::test(start_paused = true)]
+async fn comparison_limits_reload_from_host_file_and_refusal_names_count_and_limit() {
+    use hgl_ai_kit::Level;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("host.toml");
+    let write = |section: &str| {
+        let text = format!(
+            "[forge]\nurl='http://127.0.0.1:1/x'\nevents=[]\nsecret_file='s'\ntoken_file='t'\n\
+             api_base='https://forge.example'\nowner='o'\nrepositories=[]\nmain_branch='main'\n\
+             review_bot=''\n[forge.hub]\nurl='nats://h'\ncredential='c'\n{section}"
+        );
+        std::fs::write(&file, text).unwrap();
+    };
+    write("[forge.comparison]\nmax_boundary = 2\n");
+
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        merges: 2,
+        ..Default::default()
+    }));
+    let mut service = start(&bus, &state);
+    let limits = ComparisonFigures {
+        max_boundary: 2,
+        ..Default::default()
+    };
+    Arc::get_mut(&mut service).unwrap().comparison = Comparison::new(limits, Some(file.clone()));
+    let hub = service.hub.as_ref();
+
+    let first = super::taken::ready(&service, "first", 12, BRANCH, "host-a");
+    let outcome = ready::handle(&service, hub, &first).await;
+    let Handled::Refused(why) = outcome else {
+        panic!("expected refusal, got {outcome:?}");
+    };
+    assert!(why.contains("3 merge base candidates"), "{why}");
+    assert!(why.contains("max_boundary (2)"), "{why}");
+    assert!(!why.contains("without merges"), "{why}");
+    assert_eq!(state.lock().unwrap().posts, 0);
+
+    let check = service.comparison.check();
+    assert_eq!(check.level, Level::Ok);
+    assert_eq!(
+        check.detail,
+        "max_boundary 2, max_pages 1000, max_bytes 67108864"
+    );
+
+    // Invalid values keep the last good limits in force and warn in health.
+    let expected = "max_boundary 2, max_pages 1000, max_bytes 67108864, as last read: ";
+    for bad in [
+        "max_boundary = 0",
+        "max_pages = 0",
+        "max_bytes = 0",
+        "max_boundary = 'x'",
+        "unknown = 1",
+    ] {
+        write(&format!("[forge.comparison]\n{bad}\n"));
+        let check = service.comparison.check();
+        assert_eq!(check.level, Level::Warn, "{bad}");
+        assert!(check.detail.starts_with(expected), "{}", check.detail);
+    }
+
+    // Raising the limit in the host file lets the next Ready succeed without a restart.
+    write("[forge.comparison]\nmax_boundary = 3\n");
+    let check = service.comparison.check();
+    assert_eq!(check.level, Level::Ok);
+    assert!(check.detail.starts_with("max_boundary 3,"), "{}", check.detail);
+
+    let second = super::taken::ready(&service, "second", 12, BRANCH, "host-a");
+    assert_eq!(ready::handle(&service, hub, &second).await, Handled::Done);
+    assert_eq!(state.lock().unwrap().posts, 1);
+}

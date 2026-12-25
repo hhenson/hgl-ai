@@ -1,4 +1,9 @@
-use crate::{ForgejoForge, http::scripted::Scripted, provider};
+use crate::{
+    ForgejoForge,
+    comparison::Figures,
+    http::{Reply, scripted::Scripted},
+    provider,
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -12,6 +17,24 @@ struct Fx {
     t: Arc<Scripted>,
     f: ForgejoForge,
 }
+
+impl Fx {
+    async fn compare(&self, base: &str, head: &str) -> crate::Result<Vec<String>> {
+        self.f
+            .compare_files("alpha", base, head, Figures::default())
+            .await
+    }
+
+    async fn compare_with(
+        &self,
+        base: &str,
+        head: &str,
+        limits: Figures,
+    ) -> crate::Result<Vec<String>> {
+        self.f.compare_files("alpha", base, head, limits).await
+    }
+}
+
 fn forgejo(t: Scripted) -> Fx {
     let t = Arc::new(t);
     Fx {
@@ -107,7 +130,7 @@ async fn comparisons_use_the_merge_base_and_exact_trees() {
             .ok(&tree_url(&merged_main, 1, true), &base_tree)
             .ok(&tree_url(head, 1, true), &head_tree),
     );
-    let files = fx.f.compare_files("alpha", MAIN, head).await.unwrap();
+    let files = fx.compare(MAIN, head).await.unwrap();
     assert_eq!(files, ["docs/a.md", "gone.rs", "new.rs", "run.sh"]);
     assert!(
         !fx.t
@@ -124,23 +147,16 @@ async fn comparisons_use_the_merge_base_and_exact_trees() {
             .counted(&old, &merged_main, 2)
             .counted(&merged_main, &old, 7),
     );
-    assert!(cross.f.compare_files("alpha", MAIN, head).await.is_err());
+    assert!(cross.compare(MAIN, head).await.is_err());
 
     // `head` already on `main`: nothing changed, no tree read.
     let on_main = forgejo(script().page(&range_url(MAIN, head), "[]", 0, None));
-    assert!(
-        on_main
-            .f
-            .compare_files("alpha", MAIN, head)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(on_main.compare(MAIN, head).await.unwrap().is_empty());
     assert_eq!(on_main.t.calls().len(), 1);
 
     // Not a commit: refused before any request.
     let fx = forgejo(script());
-    assert!(fx.f.compare_files("alpha", "main", head).await.is_err());
+    assert!(fx.compare("main", head).await.is_err());
     assert!(fx.t.calls().is_empty());
 }
 
@@ -161,7 +177,7 @@ async fn malformed_parent_or_entry_prevents_a_whole_comparison() {
     let bad = json!([{"sha":HEAD,"parents":[{"sha":MAIN},null]}]);
     let fx = forgejo(script().page(&range_url(MAIN, HEAD), &bad.to_string(), 1, None));
     assert!(matches!(
-        fx.f.compare_files("alpha", MAIN, HEAD).await,
+        fx.compare(MAIN, HEAD).await,
         Err(crate::Error::IncompleteComparison(_))
     ));
     for (path, mode, kind, truncated) in [
@@ -180,7 +196,7 @@ async fn malformed_parent_or_entry_prevents_a_whole_comparison() {
         );
         assert!(
             matches!(
-                fx.f.compare_files("alpha", MAIN, HEAD).await,
+                fx.compare(MAIN, HEAD).await,
                 Err(crate::Error::IncompleteComparison(_))
             ),
             "{page}"
@@ -198,7 +214,7 @@ async fn tree_pages_must_complete_without_repeating_directories() {
     for bad in [tree(MAIN, 2, 3, &[]), tree(MAIN, 2, 3, &[dir])] {
         let fx = forgejo(pages().ok(&tree_url(MAIN, 2, true), &bad));
         assert!(matches!(
-            fx.f.compare_files("alpha", MAIN, HEAD).await,
+            fx.compare(MAIN, HEAD).await,
             Err(crate::Error::IncompleteComparison(_))
         ));
     }
@@ -214,7 +230,7 @@ async fn tree_pages_must_complete_without_repeating_directories() {
             ),
     );
     assert_eq!(
-        fx.f.compare_files("alpha", MAIN, HEAD).await.unwrap(),
+        fx.compare(MAIN, HEAD).await.unwrap(),
         ["docs/a.md", "link", "sub"]
     );
 }
@@ -236,7 +252,7 @@ async fn a_corrupt_reply_is_retryable_and_proves_nothing() {
             count,
             None,
         ));
-        let result = fx.f.compare_files("alpha", MAIN, HEAD).await;
+        let result = fx.compare(MAIN, HEAD).await;
         assert!(retryable(result), "{body} {count:?}");
     }
 
@@ -257,7 +273,7 @@ async fn a_corrupt_reply_is_retryable_and_proves_nothing() {
         tree(MAIN, 2, 0, &[]),
     ] {
         let fx = forgejo(comparison().ok(&tree_url(MAIN, 1, true), &body));
-        let result = fx.f.compare_files("alpha", MAIN, HEAD).await;
+        let result = fx.compare(MAIN, HEAD).await;
         assert!(retryable(result), "{body}");
     }
 
@@ -270,6 +286,274 @@ async fn a_corrupt_reply_is_retryable_and_proves_nothing() {
         None,
         None,
     ));
-    let result = fx.f.compare_files("alpha", MAIN, HEAD).await;
+    let result = fx.compare(MAIN, HEAD).await;
     assert!(retryable(result));
+}
+
+fn indexed_sha(tag: u8, index: usize) -> String {
+    format!("{tag:02x}{index:038x}")
+}
+
+fn query_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
+    let query = url.split_once('?')?.1;
+    query.split('&').find_map(|part| part.strip_prefix(key))
+}
+
+fn count_calls(fx: &Fx) -> usize {
+    let calls = fx.t.calls();
+    calls.iter().filter(|c| c.contains("&limit=1&")).count()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_branch_that_merged_main_forty_times_has_a_complete_comparison() {
+    const MERGES: usize = 40;
+    let mains: Vec<String> = (0..=MERGES).map(|i| indexed_sha(0x10, i)).collect();
+    let works: Vec<String> = (0..=MERGES)
+        .map(|i| {
+            if i == MERGES {
+                HEAD.to_owned()
+            } else {
+                indexed_sha(0x20, i)
+            }
+        })
+        .collect();
+    let merges: Vec<String> = (0..=MERGES).map(|i| indexed_sha(0x30, i)).collect();
+
+    // Newest-first branch history: work[0] branches from mains[0], then each
+    // merge[k] merges mains[k] into work[k-1], followed by work[k], ending at HEAD.
+    let mut commits = Vec::with_capacity(2 * MERGES + 1);
+    for k in (1..=MERGES).rev() {
+        commits.push(commit(&works[k], &[&merges[k]]));
+        commits.push(commit(&merges[k], &[&works[k - 1], &mains[k]]));
+    }
+    commits.push(commit(&works[0], &[&mains[0]]));
+
+    let make = |reverse_order: bool| {
+        let mut range = commits.clone();
+        if reverse_order {
+            range.reverse();
+        }
+        let mains = mains.clone();
+        let handler = Scripted::handler("https://forge.example/api/v1", move |req| {
+            if req.url.contains("/commits?") && req.url.contains("&limit=1&") {
+                let from = query_param(req.url, "sha=").unwrap();
+                let not = query_param(req.url, "not=").unwrap();
+                let i = mains.iter().position(|s| s == from).unwrap();
+                let j = mains.iter().position(|s| s == not).unwrap();
+                let count = i.saturating_sub(j);
+                let body = if count == 0 {
+                    "[]".to_owned()
+                } else {
+                    json!([commit(from, &[])]).to_string()
+                };
+                let reply = Reply::new(200, body).with_header("x-total-count", count.to_string());
+                return Ok(reply);
+            }
+            if req.url.contains("/commits?") {
+                let page = query_param(req.url, "page=")
+                    .and_then(|p| p.parse::<usize>().ok())
+                    .unwrap_or(1);
+                let slice = range.chunks(50).nth(page - 1).unwrap_or_default();
+                let body = json!(slice).to_string();
+                let reply =
+                    Reply::new(200, body).with_header("x-total-count", range.len().to_string());
+                return Ok(reply);
+            }
+            if req.url.contains(&format!("/git/trees/{}", mains[MERGES])) {
+                return Ok(Reply::new(200, tree(&mains[MERGES], 1, 0, &[])));
+            }
+            if req.url.contains(&format!("/git/trees/{HEAD}")) {
+                let entry = ("units/forge/src/comparison.rs", "100644", "blob", &sha('9'));
+                let body = tree(HEAD, 1, 1, &[entry]);
+                return Ok(Reply::new(200, body));
+            }
+            panic!("unexpected URL: {}", req.url);
+        });
+        forgejo(handler)
+    };
+
+    // Normal newest-first order: one ancestry question per older candidate (40, not 41 x 40).
+    let fx = make(false);
+    let files = fx.compare(MAIN, HEAD).await.unwrap();
+    assert_eq!(files, ["units/forge/src/comparison.rs"]);
+    assert_eq!(count_calls(&fx), MERGES);
+
+    // Worst-case order (newest merge last): still complete and linear (at most 2 * 40 questions).
+    let rev = make(true);
+    let files = rev.compare(MAIN, HEAD).await.unwrap();
+    assert_eq!(files, ["units/forge/src/comparison.rs"]);
+    let rev_calls = count_calls(&rev);
+    assert!(rev_calls <= 2 * MERGES, "expected linear calls: {rev_calls}");
+
+    // Lowering max_boundary refuses before asking any ancestry question, naming count and limit.
+    let tight = make(false);
+    let limits = Figures {
+        max_boundary: 16,
+        ..Figures::default()
+    };
+    let err = tight.compare_with(MAIN, HEAD, limits).await.unwrap_err();
+    let crate::Error::IncompleteComparison(msg) = err else {
+        panic!("expected incomplete comparison, got {err:?}");
+    };
+    assert!(msg.contains("41"), "{msg}");
+    assert!(msg.contains("16"), "{msg}");
+    assert!(msg.contains("max_boundary"), "{msg}");
+    assert_eq!(count_calls(&tight), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_branch_with_two_real_merge_bases_is_refused() {
+    let (old1, old2, side_a, side_b, newer) = (sha('1'), sha('2'), sha('3'), sha('4'), sha('5'));
+    let (w1, w2, w3, w4) = (sha('6'), sha('7'), sha('8'), sha('9'));
+    let is_anc = |from: &str, not: &str| -> bool {
+        from == not
+            || from == sha('1')
+            || (from == sha('2') && not != sha('1'))
+            || (not == sha('5') && (from == sha('3') || from == sha('4')))
+    };
+
+    // Two real maximal common ancestors (`side_a` and `side_b`), plus older shared ancestors.
+    let range_two = json!([
+        commit(HEAD, &[&w3, &side_b]),
+        commit(&w3, &[&w2, &side_a]),
+        commit(&w2, &[&w1, &old2]),
+        commit(&w1, &[&old1]),
+    ]);
+    let handler = Scripted::handler("https://forge.example/api/v1", move |req| {
+        if req.url.contains("/commits?") && req.url.contains("&limit=1&") {
+            let from = query_param(req.url, "sha=").unwrap();
+            let not = query_param(req.url, "not=").unwrap();
+            let (count, body) = if is_anc(from, not) {
+                (0, "[]".to_owned())
+            } else {
+                (1, json!([commit(from, &[])]).to_string())
+            };
+            let reply = Reply::new(200, body).with_header("x-total-count", count.to_string());
+            return Ok(reply);
+        }
+        if req.url.contains("/commits?") {
+            let reply = Reply::new(200, range_two.to_string()).with_header("x-total-count", "4");
+            return Ok(reply);
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+    let fx = forgejo(handler);
+    let err = fx.compare(MAIN, HEAD).await.unwrap_err();
+    let crate::Error::IncompleteComparison(msg) = err else {
+        panic!("expected incomplete comparison, got {err:?}");
+    };
+    assert!(msg.contains("no unique merge base"), "{msg}");
+
+    // When a newer commit dominates both incomparable sides (even placed last in the range),
+    // the unique merge base is still found and proven.
+    let range_one = json!([
+        commit(HEAD, &[&w4, &side_a]),
+        commit(&w4, &[&w3, &side_b]),
+        commit(&w3, &[&w2, &old2]),
+        commit(&w2, &[&w1, &old1]),
+        commit(&w1, &[&newer]),
+    ]);
+    let handler = Scripted::handler("https://forge.example/api/v1", move |req| {
+        if req.url.contains("/commits?") && req.url.contains("&limit=1&") {
+            let from = query_param(req.url, "sha=").unwrap();
+            let not = query_param(req.url, "not=").unwrap();
+            let (count, body) = if is_anc(from, not) {
+                (0, "[]".to_owned())
+            } else {
+                (1, json!([commit(from, &[])]).to_string())
+            };
+            let reply = Reply::new(200, body).with_header("x-total-count", count.to_string());
+            return Ok(reply);
+        }
+        if req.url.contains("/commits?") {
+            let reply = Reply::new(200, range_one.to_string()).with_header("x-total-count", "5");
+            return Ok(reply);
+        }
+        if req.url.contains(&format!("/git/trees/{newer}")) {
+            return Ok(Reply::new(200, tree(&newer, 1, 0, &[])));
+        }
+        if req.url.contains(&format!("/git/trees/{HEAD}")) {
+            let body = tree(HEAD, 1, 1, &[("a.rs", "100644", "blob", &sha('f'))]);
+            return Ok(Reply::new(200, body));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+    let fx = forgejo(handler);
+    let files = fx.compare(MAIN, HEAD).await.unwrap();
+    assert_eq!(files, ["a.rs"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn configurable_comparison_limits_are_enforced_and_reject_zero() {
+    let defaults = Figures::default();
+    assert_eq!(defaults.max_boundary, 64);
+    assert_eq!(defaults.max_pages, crate::http::MAX_PAGES);
+    assert_eq!(defaults.max_bytes, crate::MAX_LIST);
+    assert!(defaults.valid().is_ok());
+    for zero in [
+        Figures {
+            max_boundary: 0,
+            ..defaults
+        },
+        Figures {
+            max_pages: 0,
+            ..defaults
+        },
+        Figures {
+            max_bytes: 0,
+            ..defaults
+        },
+    ] {
+        assert!(zero.valid().is_err(), "{zero:?}");
+    }
+
+    // Commit range exceeding max_pages = 1 reports count and pages.
+    let fifty: Vec<Value> = (0..50)
+        .map(|i| commit(&indexed_sha(0x40, i), &[MAIN]))
+        .collect();
+    let body = json!(fifty).to_string();
+    let fx = forgejo(script().page(&range_url(MAIN, HEAD), &body, 51, None));
+    let one_page = Figures {
+        max_pages: 1,
+        ..defaults
+    };
+    let err = fx.compare_with(MAIN, HEAD, one_page).await.unwrap_err();
+    let crate::Error::PageLimit(why) = err else {
+        panic!("expected page limit, got {err:?}");
+    };
+    assert!(why.contains("50 of 51"), "{why}");
+    assert!(why.contains("1 pages"), "{why}");
+
+    // Tree listing exceeding max_pages = 1 reports count and limit.
+    let first = tree(MAIN, 1, 2, &[("a.rs", "100644", "blob", HEAD)]);
+    let fx = forgejo(comparison().ok(&tree_url(MAIN, 1, true), &first));
+    let err = fx.compare_with(MAIN, HEAD, one_page).await.unwrap_err();
+    let crate::Error::IncompleteComparison(why) = err else {
+        panic!("expected incomplete comparison, got {err:?}");
+    };
+    assert!(why.contains("max_pages (1"), "{why}");
+    assert!(why.contains("1 of 2"), "{why}");
+
+    // Tree listing exceeding max_bytes reports actual bytes and limit.
+    let whole = tree(MAIN, 1, 1, &[("a.rs", "100644", "blob", HEAD)]);
+    let fx = forgejo(comparison().ok(&tree_url(MAIN, 1, true), &whole));
+    let small_tree = Figures {
+        max_bytes: 100,
+        ..defaults
+    };
+    let err = fx.compare_with(MAIN, HEAD, small_tree).await.unwrap_err();
+    let crate::Error::IncompleteComparison(why) = err else {
+        panic!("expected incomplete comparison, got {err:?}");
+    };
+    assert!(why.contains("max_bytes (100)"), "{why}");
+    assert!(why.contains(&whole.len().to_string()), "{why}");
+
+    // Commit range exceeding max_bytes refuses as ResponseTooLarge.
+    let fx = forgejo(comparison());
+    let tiny = Figures {
+        max_bytes: 10,
+        ..defaults
+    };
+    let err = fx.compare_with(MAIN, HEAD, tiny).await.unwrap_err();
+    assert!(matches!(err, crate::Error::ResponseTooLarge), "{err:?}");
 }

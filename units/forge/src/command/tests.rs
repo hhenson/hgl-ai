@@ -83,7 +83,7 @@ fn a_wrong_host_file_is_told_except_in_a_turn() {
     assert_eq!(read("", false).unwrap(), (30, 300));
     let own = "[forge]\nurl = \"x\"\n[forge.http]\ntimeout_s = 10\n[forge.override]\n\
                answer_wait_s = 60\n[forge.find]\nanswer_wait_s = 7\n[forge.write]\n\
-               limit_s = 8\nsettle_s = 15\n";
+               limit_s = 8\nsettle_s = 15\n[forge.comparison]\nmax_boundary = 80\n";
     for turn in [false, true] {
         assert_eq!(read(own, turn).unwrap(), (7, 8));
     }

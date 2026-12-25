@@ -192,6 +192,17 @@ impl ForgejoForge {
     /// As [`Self::list`]; `Ok(None)` when the first page is HTTP 404. Not for a timeline,
     /// whose count is of the page alone: [`Self::timeline_opt`] reads that.
     async fn list_opt(&self, what: &str, relative: &str) -> Result<Option<Vec<Value>>> {
+        self.list_bounded(what, relative, http::MAX_PAGES, MAX_LIST)
+            .await
+    }
+
+    async fn list_bounded(
+        &self,
+        what: &str,
+        relative: &str,
+        max_pages: usize,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<Value>>> {
         let path = relative.split('?').next().unwrap_or_default();
         if path.trim_end_matches('/').ends_with("/timeline") {
             return Err(invalid("a timeline cannot be read as a counted list"));
@@ -205,7 +216,7 @@ impl ForgejoForge {
         // Forgejo builds Link URLs from the public web base, which can
         // differ from this private API endpoint. Never follow those URLs.
         let mut bytes = 0usize;
-        for page_number in 1..=http::MAX_PAGES {
+        for page_number in 1..=max_pages {
             let url = if page_number == 1 {
                 first.clone()
             } else {
@@ -227,7 +238,7 @@ impl ForgejoForge {
                 return Ok(None);
             }
             bytes = bytes.saturating_add(reply.body.len());
-            if bytes > MAX_LIST {
+            if bytes > max_bytes {
                 return Err(Error::ResponseTooLarge);
             }
             let count = reply
@@ -262,7 +273,11 @@ impl ForgejoForge {
             }
         }
         if Some(items.len()) != total {
-            return Err(Error::PageLimit(what.into()));
+            return Err(Error::PageLimit(format!(
+                "{what} ({} of {} after {max_pages} pages)",
+                items.len(),
+                total.unwrap_or(0),
+            )));
         }
         Ok(Some(items))
     }
