@@ -18,6 +18,8 @@ pub(in super::super::super) struct FailReads {
     pub reads: Mutex<VecDeque<String>>,
     /// For each next update of a document named here, whether its answer is lost.
     pub answers: Mutex<VecDeque<(String, bool)>>,
+    /// The documents whose next creation is done, and its answer lost.
+    pub creations: Mutex<VecDeque<String>>,
     pub failed: Notify,
 }
 
@@ -28,6 +30,7 @@ impl FailReads {
             invalid: None,
             reads: Default::default(),
             answers: Default::default(),
+            creations: Default::default(),
             failed: Default::default(),
         }
     }
@@ -127,7 +130,20 @@ impl Hub for FailReads {
     }
 
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
-        self.hub.doc_create(name, value).await
+        let written = self.hub.doc_create(name, value).await;
+        let lost = {
+            let mut creations = self.creations.lock().unwrap();
+            let next = creations.front().is_some_and(|next| next == name);
+            next && creations.pop_front().is_some()
+        };
+        if lost && written.is_ok() {
+            self.failed.notify_one();
+            return Err(HubError::Unreachable {
+                url: "memory".into(),
+                reason: "the answer to a write is lost".into(),
+            });
+        }
+        written
     }
 
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {

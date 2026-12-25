@@ -385,7 +385,7 @@ impl Decisions {
         self.wake(key, now);
     }
 
-    /// The last comment of this decision is on this issue now. Its events after `key` go
+    /// The last comment of this decision is on this issue now, or may be soon. Its events after `key` go
     /// there too, and no other may pass them there before they are tried.
     fn moved(&self, key: &str, decision: &str, on: &Issue) {
         let mut open = self.open.lock().unwrap();
@@ -795,7 +795,15 @@ async fn record(
     );
     let text = format!("{text}\n\n{}", entry.marker());
     let mut noted = later.is_some();
+    // Also from an unskip, which has no place in the queue.
+    let own = item.key(&entry.id);
     for (issue, lacks) in free {
+        // Before the first write: a newer one must not pass while its answer is awaited, or
+        // after it is lost. A later event of the decision reads the place anew at its next
+        // try, and holds then what it goes to.
+        if !noted && let Some(decision) = &entry.decision {
+            decisions.moved(&own, decision, issue);
+        }
         if let Some(lacks) = lacks {
             match post(&lacks, &text, held.as_deref_mut()).await {
                 Ok(()) => (),
@@ -818,10 +826,10 @@ async fn record(
                     Some(doc) => hub.doc_update(&name, json!(now), doc.revision).await,
                     None => hub.doc_create(&name, json!(now)).await,
                 };
+                // Again, whatever the answer: a try in between can have read the old place.
+                decisions.moved(&own, decision, issue);
                 saved.map_err(away)?;
             }
-            // Also from an unskip, which has no place in the queue.
-            decisions.moved(&item.key(&entry.id), decision, issue);
             noted = true;
         }
         if let Some(key) = key {
