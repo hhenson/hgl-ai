@@ -2144,6 +2144,7 @@ async fn proof_waiver_rejudges_previously_passing_proofs_and_statuses() {
         .unwrap()
         .to_owned();
     let override_id = new_id();
+    case.windows(&case.first, "failure", "windows-check");
     case.bench
         .change("hgraph", |run| {
             run["state"] = json!("preparing");
@@ -2186,7 +2187,14 @@ async fn proof_waiver_rejudges_previously_passing_proofs_and_statuses() {
     //    withdraws the old question and names Windows as failed on the new card.
     let case = Case::new(Some("none")).await;
     case.prepare().await;
-    let _ = case.all_pass().await;
+    let run = case.all_pass().await;
+    let linux_run = row(&run, "linux-x86_64")["run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    case.fleet
+        .change_run(&linux_run, |r| r["status"] = json!("fail"))
+        .await;
     let override_id = new_id();
     case.bench
         .change("hgraph", |run| {
@@ -2374,4 +2382,158 @@ async fn unreadable_issue_history_is_not_overwritten_and_stops_run() {
             .contains("cannot be read"),
         "{run}"
     );
+}
+
+// --- Round 4 review regressions ----------------------------------------------------------
+
+/// A tracked issue (such as `run.issue`, a version issue kept on the run) that acquires `bug`
+/// with an unknown title still runs the live lookup and moves the cut if it is a P1 closed by
+/// hand after a newer landing.
+#[tokio::test]
+async fn tracked_run_issue_acquiring_bug_and_closing_moves_cut() {
+    let case = Case::new(Some("owner")).await;
+    case.prepare().await;
+    let _ = case.all_pass().await;
+    case.bench
+        .change("hgraph", |run| run["issue"] = json!(770))
+        .await;
+
+    let newer = case.fix(4, None).await;
+    case.open_issue(770, "[P1] Version issue became blocker", &["bug"]);
+    case.issue_event("issue-labelled", 770, None, &["bug"])
+        .await;
+    case.remove_issue(770);
+    case.issue_event("issue-closed", 770, None, &[]).await;
+
+    let run = case.look().await;
+    assert_eq!(run["state"], "preparing");
+    assert_eq!(run["commit"], newer);
+}
+
+/// A bare reopen of a previously unseen blocker followed by label removal and immediate hand
+/// closure before the next look still counts as closed and moves the cut (#4524 point A).
+#[tokio::test]
+async fn unseen_bare_reopen_unlabelled_then_closed_before_look_moves_cut() {
+    let case = Case::new(Some("owner")).await;
+    case.prepare().await;
+    let run = case.all_pass().await;
+    assert_eq!(run["state"], "asked");
+
+    let newer = case.fix(4, None).await;
+    let mut bare = example("forge/evt.forge.issue.v1.examples/ok/opened.json");
+    bare["env"]["about"] = json!({ "repo": "hgraph" });
+    bare["body"] = json!({ "kind": "issue-opened", "number": 771 });
+    let msg = case.event(bare, "evt.forge.issue.v1");
+    case.bench.preparer().issue("hgraph", &msg).await.unwrap();
+    // Label removed, then closed by hand before the next look.
+    case.issue_event("issue-labelled", 771, None, &[]).await;
+    case.issue_event("issue-closed", 771, None, &[]).await;
+
+    let run = case.look().await;
+    assert_eq!(run["state"], "preparing");
+    assert_eq!(run["commit"], newer);
+}
+
+/// Unresolved potential blockers survive a cut change until a look resolves them, so closing
+/// one after another cause moved the cut still moves the cut again.
+#[tokio::test]
+async fn unverified_blocker_survives_cut_change_until_resolved() {
+    let case = Case::new(Some("owner")).await;
+    case.prepare().await;
+    let _ = case.all_pass().await;
+
+    // Lookup fails when #772 acquires `bug`.
+    case.bench.board.lock().unwrap().no_label = vec!["bug".into()];
+    case.issue_event("issue-labelled", 772, None, &["bug"])
+        .await;
+
+    // Another blocker #773 closes after PR #4 and moves the cut to PR #4.
+    let mid = case.fix(4, None).await;
+    case.issue_event("issue-labelled", 773, None, &["release-blocker"])
+        .await;
+    case.issue_event("issue-closed", 773, None, &[]).await;
+    let run = case.look().await;
+    assert_eq!(run["commit"], mid);
+
+    // Now PR #5 lands and #772 closes before any successful blocker read resolved it.
+    let newest = case.fix(5, None).await;
+    case.bench.board.lock().unwrap().no_label.clear();
+    case.issue_event("issue-closed", 772, None, &[]).await;
+    let run = case.look().await;
+    assert_eq!(run["commit"], newest);
+}
+
+/// Under a `proof` waiver, if a status read is transiently refused and later recovers reporting
+/// `failure`, the waived status is re-evaluated, the stale unreadable warning is removed, and
+/// a fresh question names the failure.
+#[tokio::test]
+async fn waived_status_recovers_after_transient_refusal_and_updates_card() {
+    let case = Case::new(Some("none")).await;
+    case.prepare().await;
+    let run = case.all_pass().await;
+    let linux_run = row(&run, "linux-x86_64")["run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    case.fleet
+        .change_run(&linux_run, |r| r["status"] = json!("fail"))
+        .await;
+    let override_id = new_id();
+    case.bench
+        .change("hgraph", |run| {
+            run["state"] = json!("preparing");
+            run.as_object_mut().unwrap().remove("approval");
+            let steps = run["steps"].as_array_mut().unwrap();
+            steps.retain(|s| s["name"] != "recheck" && s["name"] != "proof");
+            steps.push(json!({
+                "name": "proof", "state": "set_aside",
+                "at": "20261224T060000Z", "override": override_id,
+            }));
+            run["missing"] = json!(["The proof on linux-x86_64 failed."]);
+            run["override"] = json!(override_id);
+        })
+        .await;
+    let run = case.look().await;
+    assert_eq!(run["state"], "asked");
+    let qid1 = run["question"]["id"].as_str().unwrap().to_owned();
+
+    // Transiently refuse commit status reads -> card marks Windows `missing` + unreadable note.
+    case.bench.board.lock().unwrap().no_statuses = true;
+    let run = case.look().await;
+    assert_eq!(run["state"], "asked");
+    let qid2 = run["question"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(qid2, qid1);
+    let has_unread = run["missing"].as_array().unwrap().iter().any(|m| {
+        m.as_str()
+            .is_some_and(|s| s.contains("commit statuses of the cut are not known"))
+    });
+    assert!(has_unread, "{run}");
+
+    // Status read recovers and now reports `failure` -> stale unreadable warning is removed
+    // and the new question names the `windows-x86_64` failure.
+    case.bench.board.lock().unwrap().no_statuses = false;
+    case.windows(&case.first, "failure", "windows-check");
+    let run = case.look().await;
+    assert_eq!(run["state"], "asked");
+    let qid3 = run["question"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(qid3, qid2);
+    let missing: Vec<&str> = run["missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        !missing
+            .iter()
+            .any(|m| m.contains("commit statuses of the cut are not known")),
+        "{missing:?}"
+    );
+    assert!(
+        missing
+            .iter()
+            .any(|m| *m == "The proof on windows-x86_64 is failed."),
+        "{missing:?}"
+    );
+    assert_eq!(row(&run, "windows-x86_64")["state"], "failed");
 }

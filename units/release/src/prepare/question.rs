@@ -51,6 +51,18 @@ const UNREAD_BUGS: &str = "The known open P1 bugs could not be read.";
 const UNREAD_BLOCKERS: &str = "The open release-blockers could not be read.";
 const OPEN_BLOCKER_PREFIX: &str = "Open release-blocker: ";
 const UNREVIEWED_PREFIX: &str = "Unreviewed landing: ";
+const UNREAD_STATUSES_PREFIX: &str = "The commit statuses of the cut are not known: ";
+const UNSET_STATUS_BY: &str = "`status_by` of [release.prepare] is not set.";
+const UNSET_GATE_PREFIX: &str = "`gate.";
+const UNSET_GATE_SUFFIX: &str = "` of [release.prepare] is not set.";
+
+fn is_generated_proof_line(m: &str) -> bool {
+    m.starts_with("The proof on ")
+        && (m.ends_with(" is open.")
+            || m.ends_with(" is failed.")
+            || m.ends_with(" is not run.")
+            || m.ends_with(" is replaced."))
+}
 
 /// What the decision step did.
 pub(super) enum Decided {
@@ -903,37 +915,33 @@ impl Preparer {
                     run.proofs.clone()
                 }
             };
-            // Rejudge previously passing rows even under a `proof` waiver so a replaced build/run
-            // or a commit status turning to failure updates the card and invalidates any old yes.
-            let needs_status = rows
-                .iter()
-                .any(|p| p.status.is_some() && p.state == ProofState::Passed);
+            // Rejudge every waived row with evidence (status or build) on each look so a
+            // transient status refusal, a replaced build/run, or a recovered status failure
+            // updates the card and regenerates `missing` cleanly.
+            let needs_status = rows.iter().any(|p| p.status.is_some());
             let statuses = if !needs_status {
                 None
             } else if figures.status_by.is_empty() {
-                proof_waiver_missing.push("`status_by` of [release.prepare] is not set.".into());
+                proof_waiver_missing.push(UNSET_STATUS_BY.into());
                 None
             } else {
                 match ask::statuses(hub, repo, cut, figures.ask_wait).await {
                     Ok(found) => Some(found),
                     Err(e) => {
                         let Refused(why) = e.downcast()?;
-                        proof_waiver_missing.push(format!(
-                            "The commit statuses of the cut are not known: {}",
-                            line(&why)
-                        ));
+                        proof_waiver_missing
+                            .push(format!("{UNREAD_STATUSES_PREFIX}{}", line(&why)));
                         None
                     }
                 }
             };
             for row in &mut rows {
-                if row.state != ProofState::Passed {
-                    continue;
-                }
                 if row.status.is_none() {
-                    let _ = proof::judge(hub, &self.records, repo, cut, row).await?;
+                    if row.build.is_some() {
+                        let _ = proof::judge(hub, &self.records, repo, cut, row).await?;
+                    }
                 } else if let Some(statuses) = &statuses {
-                    let _ = proof::by_status(row, statuses, &figures.status_by, false);
+                    let _ = proof::by_status(row, statuses, &figures.status_by, true);
                 } else {
                     row.state = ProofState::NotRun;
                 }
@@ -970,8 +978,12 @@ impl Preparer {
             .filter(|m| {
                 m.as_str() != UNREAD_BUGS
                     && m.as_str() != UNREAD_BLOCKERS
+                    && m.as_str() != UNSET_STATUS_BY
                     && !m.starts_with(OPEN_BLOCKER_PREFIX)
                     && !m.starts_with(UNREVIEWED_PREFIX)
+                    && !m.starts_with(UNREAD_STATUSES_PREFIX)
+                    && !(m.starts_with(UNSET_GATE_PREFIX) && m.ends_with(UNSET_GATE_SUFFIX))
+                    && !is_generated_proof_line(m)
             })
             .cloned()
             .collect();
@@ -1041,6 +1053,16 @@ impl Preparer {
             {
                 remember_blockers(&mut history.history, &open);
                 history.save(hub).await?;
+            }
+            if !open.other.is_empty() {
+                let mut w = waits::of(hub, run).await?;
+                let mut removed = false;
+                for number in &open.other {
+                    removed |= w.waits.unverified_blockers.remove(number);
+                }
+                if removed {
+                    w.save(hub).await?;
+                }
             }
             if let Some((number, title)) = open.holding.iter().next() {
                 return Ok(Recheck::Reopen {

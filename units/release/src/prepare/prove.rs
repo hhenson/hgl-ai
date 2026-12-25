@@ -198,14 +198,18 @@ impl Preparer {
         } else {
             let mut history = waits::issues_of(hub, repo).await?;
             let found = self.blockers(repo, figures, &mut notes).await?;
-            if let Some(open) = &found
-                && (!open.blocker_label.is_empty()
+            if let Some(open) = &found {
+                for number in open.other.iter().chain(open.holding.keys()) {
+                    w.waits.unverified_blockers.remove(number);
+                }
+                if !open.blocker_label.is_empty()
                     || !open.bug_label.is_empty()
                     || !open.p1_title.is_empty()
-                    || !open.other.is_empty())
-            {
-                remember_blockers(&mut history.history, open);
-                history.save(hub).await?;
+                    || !open.other.is_empty()
+                {
+                    remember_blockers(&mut history.history, open);
+                    history.save(hub).await?;
+                }
             }
             found
         };
@@ -1128,9 +1132,6 @@ impl Preparer {
         if let Some(num) = number
             && let Some(cut) = &run.commit
         {
-            if kind == "issue-labelled" && !labelled(BLOCKER) && !labelled(BUG) {
-                w.waits.unverified_blockers.remove(&num);
-            }
             if kind == "issue-closed"
                 && w.waits.unverified_blockers.remove(&num)
                 && !w
@@ -1179,7 +1180,7 @@ impl Preparer {
                 let maybe_blocker = kind == "issue-opened"
                     || (kind == "issue-edited" && title.is_some_and(is_p1))
                     || (kind == "issue-labelled" && labelled(BUG));
-                if !is_blocker && maybe_blocker && !tracked {
+                if !is_blocker && maybe_blocker {
                     let figures = self.figures();
                     let looked = if figures.serves(repo) {
                         let mut ignored = Vec::new();
@@ -1207,7 +1208,7 @@ impl Preparer {
                                 is_blocker = true;
                             } else if open.other.contains(&num) {
                                 w.waits.unverified_blockers.remove(&num);
-                            } else {
+                            } else if !(tracked && kind == "issue-opened") {
                                 w.waits.take_up(cut, &utc_stamp(self.now()));
                                 w.waits.unverified_blockers.insert(num);
                             }

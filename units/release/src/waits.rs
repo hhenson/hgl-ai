@@ -246,7 +246,6 @@ impl Waits {
         if self.cut != cut {
             (self.cut, self.since) = (cut.into(), now.into());
             self.notes.retain(|note| note.stop.is_some());
-            self.unverified_blockers.clear();
         }
     }
 }
