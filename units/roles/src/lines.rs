@@ -16,13 +16,15 @@ use crate::{
     soft_limit::Control,
 };
 use anyhow::{Context as _, Result, ensure};
-use hgl_ai_kit::{Reply, State};
+use hgl_ai_kit::{Reply, State, hub::key_token};
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::BTreeMap, io::Write};
 
 const NOTE: &str = "note.distil";
 /// The most `distil` notes that one turn takes (hgl-ai#5110).
 pub const MAX_NOTES: usize = 50;
+/// Cap on `req.forge.find` pages followed for one layer, so a looping cursor cannot hang.
+const MAX_FIND_PAGES: usize = 20;
 pub const REPO: &str = r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$";
 const ROLE: &str = r"^[a-z][a-z-]{0,31}$";
 
@@ -122,12 +124,41 @@ pub enum Open {
     Unknown(String),
 }
 
+#[derive(Default)]
+struct Claim {
+    /// The write claimed for this layer: `(key, body)`.
+    write: Option<(String, Value)>,
+    /// Identical attempts currently in flight for `write`.
+    in_flight: usize,
+    /// Set once any attempt ends (or is cancelled) without proving nothing was sent.
+    maybe_sent: bool,
+}
+
+/// Active attempt against a layer's single-write claim. Dropping it releases the claim only
+/// when no attempt remains in flight and every attempt proved nothing was sent.
+struct Attempt<'a> {
+    usable: &'a Usable,
+    unsent: bool,
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        let mut claim = self.usable.written.borrow_mut();
+        claim.in_flight -= 1;
+        if !self.unsent {
+            claim.maybe_sent = true;
+        }
+        if claim.in_flight == 0 && !claim.maybe_sent {
+            claim.write = None;
+        }
+    }
+}
+
 /// What a usable layer needs during the run.
 pub struct Usable {
     pub place: Place,
     pub open: Open,
-    /// The write already sent for this layer: `(key, body)`.
-    written: RefCell<Option<(String, Value)>>,
+    written: RefCell<Claim>,
 }
 
 impl Usable {
@@ -135,7 +166,7 @@ impl Usable {
         Self {
             place,
             open,
-            written: RefCell::new(None),
+            written: RefCell::new(Claim::default()),
         }
     }
 }
@@ -288,7 +319,7 @@ async fn prepare(env: &Env, j: &Job, control: &mut Control<'_>) -> Result<()> {
                 let open = if control.ended().is_some() {
                     Open::Unknown("the turn ended".into())
                 } else {
-                    control.step(find_open(&bridge, &layer, &place)).await
+                    find_open(&bridge, &layer, &place, control).await
                 };
                 extra.push((layer.in_words(), place.clone()));
                 Ok(Usable::new(place, open))
@@ -357,48 +388,100 @@ fn place_of(
     })
 }
 
-/// Look for open tasks for `layer` in `place.repo`.
-async fn find_open(bridge: &Bridge, layer: &Layer, place: &Place) -> Open {
+/// Look for open tasks for `layer` in `place.repo`, following `next` pages and confirming
+/// the actual line boundary in `doc.state.thread`. An incomplete search or unreadable
+/// candidate text returns `Open::Unknown`.
+async fn find_open(
+    bridge: &Bridge,
+    layer: &Layer,
+    place: &Place,
+    control: &mut Control<'_>,
+) -> Open {
     let words = format!("\"{}\"", layer.marker_line());
-    let asked = json!({
-        "kind": FIND,
-        "body": {
+    let mut after: Option<String> = None;
+    let mut candidates: BTreeMap<u64, String> = BTreeMap::new();
+    for page in 0..MAX_FIND_PAGES {
+        if control.ended().is_some() {
+            return Open::Unknown("the turn ended".into());
+        }
+        let mut body = json!({
             "words": words,
             "repos": [place.repo],
             "state": "open"
+        });
+        if let Some(cursor) = &after {
+            body["after"] = json!(cursor);
         }
-    });
-    match relay::own(bridge, "send", &asked).await {
-        Ok(Some(line)) => find_in_reply(&line, layer, &place.repo),
-        Ok(None) => Open::Unknown("no answer came".into()),
-        Err(why) => Open::Unknown(single_line(&why, 300)),
+        let asked = json!({"kind": FIND, "body": body});
+        let line = match control.step(relay::own(bridge, "send", &asked)).await {
+            Ok(Some(line)) => line,
+            Ok(None) => return Open::Unknown("no answer came".into()),
+            Err(why) => return Open::Unknown(single_line(&why, 300)),
+        };
+        let (found, next) = match parse_find_page(&line, layer, &place.repo) {
+            Ok(page) => page,
+            Err(why) => return Open::Unknown(why),
+        };
+        for (number, title) in found {
+            candidates.entry(number).or_insert(title);
+        }
+        match next {
+            None => break,
+            Some(cursor) if after.as_deref() == Some(cursor.as_str()) => {
+                return Open::Unknown("the search repeated a page".into());
+            }
+            Some(_) if page + 1 == MAX_FIND_PAGES => {
+                return Open::Unknown("the search had too many pages".into());
+            }
+            Some(cursor) => after = Some(cursor),
+        }
     }
+    // Check candidates from lowest issue number upward against `doc.state.thread` so
+    // sentence splits after punctuation (e.g. "An example follows. Layer: ...") do not count
+    // as a standalone line.
+    for (number, title) in candidates {
+        if control.ended().is_some() {
+            return Open::Unknown("the turn ended".into());
+        }
+        match verify_layer_issue(bridge, &place.repo, number, layer, control).await {
+            Ok(true) => return Open::Task { number, title },
+            Ok(false) => continue,
+            Err(why) => return Open::Unknown(why),
+        }
+    }
+    Open::None
 }
 
-/// Match an open layer-change task from a `req.forge.find` reply: open state, matching repo
-/// and title prefix, and the `Layer:` line standing alone in the issue's own text (not a
-/// comment or quote). Where several match, the lowest issue number wins.
-fn find_in_reply(line: &[u8], layer: &Layer, repo: &str) -> Open {
-    let reply: Value = match serde_json::from_slice(line) {
-        Ok(v) => v,
-        Err(_) => return Open::Unknown("the answer is no JSON".into()),
-    };
+/// Parse one page of a `req.forge.find` reply into candidate `(issue, title)` pairs and its
+/// optional `next` cursor.
+fn parse_find_page(
+    line: &[u8],
+    layer: &Layer,
+    repo: &str,
+) -> std::result::Result<(Vec<(u64, String)>, Option<String>), String> {
+    let reply: Value =
+        serde_json::from_slice(line).map_err(|_| "the answer is no JSON".to_owned())?;
     if let Some(why) = reply["error"].as_str() {
-        return Open::Unknown(single_line(why, 300));
+        return Err(single_line(why, 300));
     }
     let Some((_, reply)) = Reply::of(&reply["ok"]) else {
-        return Open::Unknown("the answer is no reply".into());
+        return Err("the answer is no reply".into());
     };
     if reply.state == State::Refused {
         let why = reply.with_reason().reason.unwrap_or_default();
-        return Open::Unknown(single_line(&why, 300));
+        return Err(single_line(&why, 300));
     }
     if reply.state != State::Done {
-        return Open::Unknown("the search did not finish".into());
+        return Err("the search did not finish".into());
     }
-    let Some(issues) = reply.value.as_ref().and_then(|v| v["issues"].as_array()) else {
-        return Open::Unknown("the search gave no issues".into());
+    let value = reply.value.as_ref();
+    let Some(issues) = value.and_then(|v| v["issues"].as_array()) else {
+        return Err("the search gave no issues".into());
     };
+    let next = value
+        .and_then(|v| v["next"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let (prefix, marker) = (layer.title_prefix(), layer.marker_line());
     let names = |hit: &Value| {
         let empty = |key: &str| hit[key].as_str().is_none_or(str::is_empty);
@@ -417,11 +500,63 @@ fn find_in_reply(line: &[u8], layer: &Layer, repo: &str) -> Open {
             let title = i["title"].as_str()?.to_owned();
             Some((number, title))
         })
-        .min_by_key(|(number, _)| *number);
-    match found {
-        Some((number, title)) => Open::Task { number, title },
-        None => Open::None,
+        .collect();
+    Ok((found, next))
+}
+
+/// Read `doc.state.thread.<repo>.<number>` and confirm the issue starts with the layer-change
+/// mark and has the `Layer:` line on its own line.
+async fn verify_layer_issue(
+    bridge: &Bridge,
+    repo: &str,
+    number: u64,
+    layer: &Layer,
+    control: &mut Control<'_>,
+) -> std::result::Result<bool, String> {
+    let token = key_token(repo).map_err(|e| single_line(&e.to_string(), 300))?;
+    let doc = format!("doc.state.thread.{token}.{number}");
+    let asked = json!({"doc": doc});
+    let line = control
+        .step(relay::own(bridge, "read", &asked))
+        .await
+        .map_err(|why| single_line(&why, 300))?
+        .ok_or_else(|| format!("{repo}#{number}: no answer came"))?;
+    thread_matches_layer(&line, repo, number, layer)
+}
+
+fn thread_matches_layer(
+    line: &[u8],
+    repo: &str,
+    number: u64,
+    layer: &Layer,
+) -> std::result::Result<bool, String> {
+    let reply: Value =
+        serde_json::from_slice(line).map_err(|_| format!("{repo}#{number}: bad thread reply"))?;
+    if let Some(why) = reply["error"].as_str() {
+        return Err(single_line(&format!("{repo}#{number}: {why}"), 300));
     }
+    let ok = &reply["ok"];
+    if ok["missing"] == true || !ok["value"].is_object() {
+        return Err(format!("the text of {repo}#{number} is not at hand"));
+    }
+    let issue = &ok["value"]["issue_text"];
+    if issue.get("wire_cut").is_some() {
+        return Err(format!("the text of {repo}#{number} is too large to check"));
+    }
+    let Some(body) = issue["body"].as_str() else {
+        return Err(format!("the text of {repo}#{number} is not at hand"));
+    };
+    let marker = layer.marker_line();
+    let has_line = body
+        .lines()
+        .any(|line| line.trim_end_matches('\r') == marker);
+    if has_line {
+        return Ok(body.trim_start().starts_with(MARKER));
+    }
+    if issue.get("cut").is_some() {
+        return Err(format!("the text of {repo}#{number} is cut"));
+    }
+    Ok(false)
 }
 
 enum PreparedWrite {
@@ -561,20 +696,32 @@ fn prepare_write<'a>(
 }
 
 /// Hold at most one write per layer: the first call claims the slot, the exact same call again
-/// passes, and any other call for that layer is refused. Returns whether this call claimed it.
-fn claim(
+/// passes, and any other call for that layer is refused. The returned [`Attempt`] keeps the
+/// claim locked unless every attempt proves nothing was sent.
+fn claim<'a>(
     group: &Group,
-    usable: &Usable,
+    usable: &'a Usable,
     key: &str,
     write: &Value,
-) -> std::result::Result<bool, String> {
-    let mut written = usable.written.borrow_mut();
-    match written.as_ref() {
+) -> std::result::Result<Attempt<'a>, String> {
+    let mut claim = usable.written.borrow_mut();
+    match claim.write.as_ref() {
         None => {
-            *written = Some((key.to_owned(), write.clone()));
-            Ok(true)
+            claim.write = Some((key.to_owned(), write.clone()));
+            claim.in_flight = 1;
+            claim.maybe_sent = false;
+            Ok(Attempt {
+                usable,
+                unsent: false,
+            })
         }
-        Some((k, w)) if k == key && w == write => Ok(false),
+        Some((k, w)) if k == key && w == write => {
+            claim.in_flight += 1;
+            Ok(Attempt {
+                usable,
+                unsent: false,
+            })
+        }
         Some(_) => Err(format!(
             "this turn already has a proposal for {}: at most one task or comment is written per \
              layer. If the first command had no answer, run the exact same command again",
@@ -637,24 +784,21 @@ pub async fn send(
 ) -> std::result::Result<Option<Vec<u8>>, String> {
     let (group, usable, key, prepared) = prepare_write(j, value)?;
     let bridge = bridge.ok_or("this turn has no bridge to pass it to")?;
-    let fresh = claim(group, usable, &key, prepared.write())?;
+    let mut attempt = claim(group, usable, &key, prepared.write())?;
     let asked = json!({"kind": WRITE, "body": prepared.write()});
     let reply = relay::own(bridge, "send", &asked).await;
     match reply {
         Err(why) => {
-            if fresh {
-                *usable.written.borrow_mut() = None;
-            }
+            attempt.unsent = true;
             Err(why)
         }
         Ok(None) => Ok(None),
         Ok(Some(line)) => {
-            if fresh
-                && let Ok(v) = serde_json::from_slice::<Value>(&line)
+            if let Ok(v) = serde_json::from_slice::<Value>(&line)
                 && v["error"].is_string()
                 && v.get("unknown").is_none()
             {
-                *usable.written.borrow_mut() = None;
+                attempt.unsent = true;
             }
             match prepared {
                 PreparedWrite::Issue { .. } => Ok(Some(line)),
@@ -797,13 +941,16 @@ mod tests {
     }
 
     #[test]
-    fn an_open_task_is_matched_by_state_title_and_standalone_layer_line() {
+    fn an_open_task_is_matched_by_state_title_and_actual_line_boundary() {
         let layer = Layer::Role("reviewer".into());
         let row = |issue: u64, state: &str, title: &str, hit: Value| json!({"repo":"wrapper","issue":issue,"state":state,"title":title,"hits":[hit]});
-        let search = |issues: Value| {
-            let reply = json!({"ok":{"id":"req-1","state":"done",
-                "value":{"as_of":"20261219T100000Z","issues":issues}}});
-            find_in_reply(reply.to_string().as_bytes(), &layer, "wrapper")
+        let page = |issues: Value, next: Option<&str>| {
+            let mut value = json!({"as_of":"20261219T100000Z","issues":issues});
+            if let Some(next) = next {
+                value["next"] = json!(next);
+            }
+            let reply = json!({"ok":{"id":"req-1","state":"done","value":value}});
+            parse_find_page(reply.to_string().as_bytes(), &layer, "wrapper")
         };
         let title = "Layer of the role reviewer: Existing";
         let line = json!({"hit":"Layer: role reviewer"});
@@ -814,13 +961,15 @@ mod tests {
             line.clone(),
         );
         let open_42 = row(42, "open", title, line.clone());
-        // Lowest number wins when several open tasks match.
         assert_eq!(
-            search(json!([open_80.clone(), open_42.clone()])),
-            Open::Task {
-                number: 42,
-                title: title.into()
-            }
+            page(json!([open_80, open_42]), Some("cursor-1")),
+            Ok((
+                vec![
+                    (80, "Layer of the role reviewer: Newer".into()),
+                    (42, title.into())
+                ],
+                Some("cursor-1".into())
+            ))
         );
         // Closed task, comment quote, inline quote, longer line, wrong title or repo are ignored.
         let mut comment = line.clone();
@@ -844,21 +993,103 @@ mod tests {
             )]),
             json!([json!({"repo":"other","issue":12,"state":"open","title":title,"hits":[line]})]),
         ] {
-            assert_eq!(search(other.clone()), Open::None, "{other}");
+            assert_eq!(page(other.clone(), None), Ok((vec![], None)), "{other}");
         }
-        // Unanswered / error / refused search gives Open::Unknown.
+        // Unanswered / error / refused search returns Err -> Open::Unknown.
         for bad in [
             json!({"error":"no route"}),
             json!({"ok":{"id":"req-1","state":"refused","reason":"away"}}),
         ] {
             assert!(
-                matches!(
-                    find_in_reply(bad.to_string().as_bytes(), &layer, "wrapper"),
-                    Open::Unknown(_)
-                ),
+                parse_find_page(bad.to_string().as_bytes(), &layer, "wrapper").is_err(),
                 "{bad}"
             );
         }
+
+        // Actual line boundary verification via doc.state.thread:
+        let check_body = |body: &str| {
+            let reply = json!({"ok":{"revision":1,"value":{"repo":"wrapper","issue":42,
+                "issue_text":{"title":title,"author":"bot","body":body}}}});
+            thread_matches_layer(reply.to_string().as_bytes(), "wrapper", 42, &layer)
+        };
+        assert_eq!(
+            check_body("<!-- hgl-ai:layer-change -->\nIntro.\n\nLayer: role reviewer\n\nBody."),
+            Ok(true)
+        );
+        assert_eq!(
+            check_body("<!-- hgl-ai:layer-change -->\r\nLayer: role reviewer\r\nBody."),
+            Ok(true)
+        );
+        // Sentence split after punctuation on one line does NOT pass as a standalone line.
+        assert_eq!(
+            check_body("<!-- hgl-ai:layer-change -->\nAn example follows. Layer: role reviewer"),
+            Ok(false)
+        );
+        assert_eq!(
+            check_body("An example follows. Layer: role reviewer"),
+            Ok(false)
+        );
+        assert_eq!(
+            check_body("<!-- hgl-ai:layer-change -->\n> Layer: role reviewer\n"),
+            Ok(false)
+        );
+        assert_eq!(
+            check_body("No marker at top.\n\nLayer: role reviewer\n"),
+            Ok(false)
+        );
+        // Missing, error, wire_cut, or cut-without-marker cannot confirm -> Err (Open::Unknown).
+        for unreadable in [
+            json!({"ok":{"missing":true}}),
+            json!({"error":"hub away"}),
+            json!({"ok":{"revision":1,"value":{"repo":"wrapper","issue":42,
+                "issue_text":{"title":title,"author":"bot","body":"cut","wire_cut":{"original_bytes":100}}}}}),
+            json!({"ok":{"revision":1,"value":{"repo":"wrapper","issue":42,
+                "issue_text":{"title":title,"author":"bot","body":"<!-- hgl-ai:layer-change -->\npartial","cut":300000}}}}),
+        ] {
+            assert!(
+                thread_matches_layer(unreadable.to_string().as_bytes(), "wrapper", 42, &layer)
+                    .is_err(),
+                "{unreadable}"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_retries_never_release_the_claim_after_a_possible_write() {
+        let usable = Usable::new(
+            place_of(&Layer::Role("reviewer".into()), &Ok(rules())).unwrap(),
+            Open::None,
+        );
+        let group = Group {
+            layer: Layer::Role("reviewer".into()),
+            notes: vec![0],
+            state: Ok(usable),
+        };
+        let usable = group.state.as_ref().ok().unwrap();
+        let w1 = json!({"op":"create_issue","key":"k1"});
+        let w2 = json!({"op":"create_issue","key":"k2"});
+
+        // A1 starts, retry A2 starts and succeeds (unsent=false), A1 then fails unsent -> B is still refused.
+        let mut a1 = claim(&group, usable, "k1", &w1).ok().unwrap();
+        let a2 = claim(&group, usable, "k1", &w1).ok().unwrap();
+        drop(a2);
+        a1.unsent = true;
+        drop(a1);
+        assert!(claim(&group, usable, "k2", &w2).is_err());
+
+        // Separate slot: A1 fails unsent while A2 is still in flight -> B refused until A2 also proves unsent.
+        let fresh = Usable::new(
+            place_of(&Layer::Role("reviewer".into()), &Ok(rules())).unwrap(),
+            Open::None,
+        );
+        let mut first = claim(&group, &fresh, "k1", &w1).ok().unwrap();
+        let mut second = claim(&group, &fresh, "k1", &w1).ok().unwrap();
+        first.unsent = true;
+        drop(first);
+        assert!(claim(&group, &fresh, "k2", &w2).is_err());
+        second.unsent = true;
+        drop(second);
+        assert!(claim(&group, &fresh, "k2", &w2).is_ok());
     }
 
     #[test]
@@ -937,15 +1168,18 @@ mod tests {
             })
         );
         // First claim succeeds, identical repeat succeeds, different call is refused.
-        assert_eq!(claim(group, usable, &key, prepared.write()), Ok(true));
-        assert_eq!(claim(group, usable, &key, prepared.write()), Ok(false));
+        let first_attempt = claim(group, usable, &key, prepared.write()).ok().unwrap();
+        let repeat_attempt = claim(group, usable, &key, prepared.write()).ok().unwrap();
+        drop(repeat_attempt);
+        drop(first_attempt);
         let mut other = send.clone();
         other["body"]["key"] = json!("issue:2");
         other["body"]["title"] = json!("Another line");
         let (g2, u2, k2, p2) = prepare_write(&j, &other).unwrap();
         assert!(
             claim(g2, u2, &k2, p2.write())
-                .unwrap_err()
+                .err()
+                .unwrap()
                 .contains("at most one")
         );
 

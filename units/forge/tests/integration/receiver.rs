@@ -1571,6 +1571,25 @@ async fn a_killed_push_lets_go_and_leaves_its_end_to_the_operator() {
     assert!(said.contains("no ref shows its move"), "{said}");
     assert!(said.contains(&format!("{MAIN}: now {}", r.base)), "{said}");
     assert!(said.contains(&format!("`renew {}`", r.id)), "{said}");
+    // Refs below a deleted one are not taken for it.
+    let below = [format!("{MAIN}/a"), format!("{MAIN}/b")];
+    let set = |args: &[&str]| {
+        let git = &["-c", "core.hooksPath=/dev/null", "update-ref"][..];
+        let args = [git, args].concat();
+        let out = r.local("owner", &args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out));
+    };
+    set(&["-d", MAIN]);
+    for name in &below {
+        set(&[name, &r.head]);
+    }
+    let said = ok_both(&mut r.receive("state"));
+    let gone = format!("{MAIN}: now nothing, last {}", r.base);
+    assert!(said.contains(&gone), "{said}");
+    for name in &below {
+        set(&["-d", name]);
+    }
+    set(&[MAIN, &r.base]);
     r.assert_unrecorded(&mark);
     let next = r.commit("writer", &[&r.head]);
     ok(r.push("writer", "owner", &format!("{next}:refs/heads/other")));

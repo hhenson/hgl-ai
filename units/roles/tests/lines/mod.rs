@@ -138,8 +138,14 @@ pub fn rules(bridge: &TcpListener, context: &Value) {
     taken.answer(&reply.to_string());
 }
 
-/// Answer one `req.forge.find` for open tasks of `marker` in `repo`.
-fn find_reply(bridge: &TcpListener, repo: &str, marker: &str, reply: &Value) {
+/// Answer one `req.forge.find` page for open tasks of `marker` in `repo`.
+fn find_page_reply(
+    bridge: &TcpListener,
+    repo: &str,
+    marker: &str,
+    after: Option<&str>,
+    reply: &Value,
+) {
     let taken = Taken::next(bridge);
     let send = &taken.1["send"];
     assert_eq!(send["kind"], "req.forge.find");
@@ -147,16 +153,38 @@ fn find_reply(bridge: &TcpListener, repo: &str, marker: &str, reply: &Value) {
     let (_dir, mut contracts) = schemas();
     let errors = contracts.check_value("req.forge.find.v1", body);
     assert!(errors.is_empty(), "{errors:?} {body}");
-    assert_eq!(
-        *body,
-        json!({"words":format!("\"{marker}\""),"repos":[repo],"state":"open"})
-    );
+    let mut expected = json!({"words":format!("\"{marker}\""),"repos":[repo],"state":"open"});
+    if let Some(cursor) = after {
+        expected["after"] = json!(cursor);
+    }
+    assert_eq!(*body, expected);
     taken.answer(&reply.to_string());
 }
 
+fn find_reply(bridge: &TcpListener, repo: &str, marker: &str, reply: &Value) {
+    find_page_reply(bridge, repo, marker, None, reply);
+}
+
+/// Answer one `doc.state.thread.<repo>.<number>` read with `body`.
+fn thread_reply(bridge: &TcpListener, repo: &str, number: u64, title: &str, body: &str) {
+    let taken = Taken::next(bridge);
+    let doc = format!("doc.state.thread.{repo}.{number}");
+    assert_eq!(taken.1["read"], json!({"doc": doc}));
+    let reply = json!({"ok":{"revision":3,"value":{"repo":repo,"issue":number,
+        "issue_text":{"title":title,"author":"bot","body":body}}}});
+    taken.answer(&reply.to_string());
+}
+
+fn issues_page(issues: Value, next: Option<&str>) -> Value {
+    let mut value = json!({"as_of":"20261219T100000Z","issues":issues});
+    if let Some(next) = next {
+        value["next"] = json!(next);
+    }
+    json!({"ok":{"id":"req-find","state":"done","value":value}})
+}
+
 fn issues_reply(issues: Value) -> Value {
-    json!({"ok":{"id":"req-find","state":"done",
-        "value":{"as_of":"20261219T100000Z","issues":issues}}})
+    issues_page(issues, None)
 }
 
 fn find_none(bridge: &TcpListener, repo: &str, marker: &str) {
@@ -530,8 +558,9 @@ fn open_task_takes_a_comment_while_closed_and_quoted_issues_open_a_new_one() {
         "core": {"repo":"wrapper","path":"docs/core.md"},
         "layers": {"reviewer":{"repo":"wrapper","path":"roles/reviewer.md"}}
     });
-    // Two open tasks for reviewer (not in topics: #80 and #42 -> lowest #42 takes the comment),
-    // and one open task for project:demo (#55, already in topics).
+    // Two open tasks for reviewer across two search pages (not in topics: #80 on page 1,
+    // #42 on page 2 -> lowest #42 takes the comment), and one open task for project:demo (#55,
+    // already in topics).
     let mut req = batch(vec![
         note_of(
             115900,
@@ -553,30 +582,53 @@ fn open_task_takes_a_comment_while_closed_and_quoted_issues_open_a_new_one() {
         "updated_at": "20261219T100000Z",
         "hits": [{"hit": "Layer: project demo"}]
     }]));
-    let two_open_rev = issues_reply(json!([
-        {
+    let rev_page_1 = issues_page(
+        json!([{
             "repo": "wrapper",
             "issue": 80,
             "title": "Layer of the role reviewer: Newer",
             "state": "open",
             "updated_at": "20261219T100000Z",
             "hits": [{"hit": "Layer: role reviewer"}]
-        },
-        {
-            "repo": "wrapper",
-            "issue": 42,
-            "title": "Layer of the role reviewer: Older",
-            "state": "open",
-            "updated_at": "20261218T100000Z",
-            "hits": [{"hit": "Layer: role reviewer"}]
-        }
-    ]));
+        }]),
+        Some("cursor-page-2"),
+    );
+    let rev_page_2 = issues_reply(json!([{
+        "repo": "wrapper",
+        "issue": 42,
+        "title": "Layer of the role reviewer: Older",
+        "state": "open",
+        "updated_at": "20261218T100000Z",
+        "hits": [{"hit": "Layer: role reviewer"}]
+    }]));
     let r = f.distilled(
         &req,
         |bridge| {
             rules(bridge, &place);
             find_reply(bridge, "demo", "Layer: project demo", &open_demo);
-            find_reply(bridge, "wrapper", "Layer: role reviewer", &two_open_rev);
+            thread_reply(
+                bridge,
+                "demo",
+                55,
+                "Project layer of demo: Earlier",
+                "<!-- hgl-ai:layer-change -->\nIntro.\n\nLayer: project demo\n\nBody.",
+            );
+            find_reply(bridge, "wrapper", "Layer: role reviewer", &rev_page_1);
+            find_page_reply(
+                bridge,
+                "wrapper",
+                "Layer: role reviewer",
+                Some("cursor-page-2"),
+                &rev_page_2,
+            );
+            // Lowest candidate (#42) is checked first; #80 need not be read once #42 matches.
+            thread_reply(
+                bridge,
+                "wrapper",
+                42,
+                "Layer of the role reviewer: Older",
+                "<!-- hgl-ai:layer-change -->\nIntro.\n\nLayer: role reviewer\n\nBody.",
+            );
         },
         |held| {
             // Comment on the lower-numbered open task (#42), twice with the same call.
@@ -674,7 +726,8 @@ fn open_task_takes_a_comment_while_closed_and_quoted_issues_open_a_new_one() {
     assert!(prompt.contains("Open task: wrapper#42"), "{prompt}");
     assert!(prompt.contains("Open task: demo#55"), "{prompt}");
 
-    // Closed task, quoted line, comment hit, and unanswered search all open a new task.
+    // Closed task, quoted line, comment hit, punctuation-split single line ("An example follows.
+    // Layer: core"), and incomplete paginated search all open a new task.
     for name in ["held", "go"] {
         fs::remove_file(f.root.join(name)).unwrap();
     }
@@ -714,17 +767,47 @@ fn open_task_takes_a_comment_while_closed_and_quoted_issues_open_a_new_one() {
             "state": "open",
             "updated_at": "20261219T100000Z",
             "hits": [{"comment": 7, "hit": "Layer: core"}]
+        },
+        {
+            "repo": "wrapper",
+            "issue": 13,
+            "title": "Core layer: Inline after period",
+            "state": "open",
+            "updated_at": "20261219T100000Z",
+            "hits": [{"hit": "Layer: core"}]
         }
     ]));
+    // Page 1 has a candidate #90 and a next cursor, but page 2 fails -> incomplete search is
+    // Unknown (must not silently comment on #90).
+    let demo_page_1 = issues_page(
+        json!([{
+            "repo": "demo",
+            "issue": 90,
+            "title": "Project layer of demo: Page 1",
+            "state": "open",
+            "updated_at": "20261219T100000Z",
+            "hits": [{"hit": "Layer: project demo"}]
+        }]),
+        Some("cursor-demo-2"),
+    );
     let r = f.distilled(
         &req2,
         |bridge| {
             rules(bridge, &place);
             find_reply(bridge, "wrapper", "Layer: core", &non_matching);
-            find_reply(
+            thread_reply(
+                bridge,
+                "wrapper",
+                13,
+                "Core layer: Inline after period",
+                "<!-- hgl-ai:layer-change -->\nAn example follows. Layer: core",
+            );
+            find_reply(bridge, "demo", "Layer: project demo", &demo_page_1);
+            find_page_reply(
                 bridge,
                 "demo",
                 "Layer: project demo",
+                Some("cursor-demo-2"),
                 &json!({"error":"the forge is away"}),
             );
         },
