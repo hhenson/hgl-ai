@@ -291,12 +291,22 @@ fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
 /// hgl-ai#4997: a quote and a redirection are no markers of a size that the merge used.
 #[test]
 fn text_like_a_marker_goes_with_the_merge() {
-    for settles in ["echo settled >both", "rm both"] {
+    // Git writes no marker in `whole`.
+    for settles in [
+        "echo settled >both",
+        "rm both",
+        "echo settled | tee whole >both",
+    ] {
         let f = Fixture::new();
-        let main = f.conflicting();
+        let files = |side| [("both", side), ("whole", side)];
+        f.shared(&[(".gitattributes", "whole -merge\n")]);
+        f.shared(&files("base\n"));
+        f.commit_files(&files("task\n"));
+        f.at(&["push", "-q", "origin", "q12-fix"]);
+        let main = f.land(&files("main\n"));
         let notes = format!("> {main}\n< HEAD\nHeading\n=======\n");
         f.model(&format!(
-            "printf '> {main}\\n< HEAD\\nHeading\\n=======\\n' >notes; {settles}; rm gone"
+            "printf '> {main}\\n< HEAD\\nHeading\\n=======\\n' >notes; {settles}"
         ));
         let r = f.turn(&findings());
         assert_eq!(r["outcome"], "clean", "{r}");
@@ -304,6 +314,28 @@ fn text_like_a_marker_goes_with_the_merge() {
         assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
         assert_eq!(f.at(&["show", "HEAD:notes"]), notes);
     }
+}
+
+/// hgl-ai#4997: a quote of main's commit in the file does not stand for its markers.
+#[test]
+fn a_moved_conflict_with_long_markers_is_refused_beside_a_quote() {
+    let f = Fixture::new();
+    let attributes = "both -diff conflict-marker-size=4096\nmoved -diff\n";
+    let text = |quote: &str, side: &str| format!("{quote}\n1\n2\n3\n4\n5\n{side}\n");
+    f.shared(&[(".gitattributes", attributes), ("both", &text("", "base"))]);
+    let main = f.land(&[("both", &text("", "main"))]);
+    f.commit_files(&[("both", &text(&format!("> {main}"), "task"))]);
+    f.at(&["push", "-q", "origin", "q12-fix"]);
+    let before = f.head();
+    f.model(&format!("sed 1d both >moved; rm both; {READY}"));
+    let r = f.turn(&findings());
+    let refusal = r["round_end"]["refusal"].as_str().unwrap();
+    assert!(
+        refusal.contains("unresolved conflict: moved:6"),
+        "{refusal}"
+    );
+    assert!(find(&r, "req.builder.run").is_none(), "{r}");
+    assert_eq!((f.head(), f.merges()), (before, 0));
 }
 
 #[test]

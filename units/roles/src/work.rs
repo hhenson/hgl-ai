@@ -1921,45 +1921,32 @@ impl Trees {
         })
     }
 
-    /// The sizes of the markers that the merge of `base` just wrote in the work tree. None
-    /// where a file has a conflict of its text and no marker that can be read: a binary file,
-    /// or one in an encoding of its own.
-    fn written_sizes(
-        &self,
-        src: &Path,
-        base: &str,
-    ) -> Result<Option<std::collections::BTreeSet<usize>>> {
+    /// The sizes of the markers that the merge of `base` just wrote in the work tree. A file
+    /// that shows none, such as a binary one or one that a filter changed, adds the size that
+    /// its path has.
+    fn written_sizes(&self, src: &Path, base: &str) -> Result<std::collections::BTreeSet<usize>> {
         let labels = Labels {
             heads: vec![base.to_string()],
             bases: vec![],
             sizes: None,
         };
-        let out = self
-            .git
-            .run_bytes_env(src, args(&["ls-files", "-u", "-z"]), &[])?;
-        // `<mode> <object> <stage>\t<path>`: 2 is this branch, 3 main.
-        let mut paths = BTreeMap::<&[u8], Vec<u8>>::new();
-        for entry in crate::nul_paths(&out) {
-            if let Some(tab) = entry.iter().position(|b| *b == b'\t') {
-                let stages = paths.entry(&entry[tab + 1..]).or_default();
-                stages.extend(entry[..tab].last());
-            }
-        }
         let mut sizes = std::collections::BTreeSet::new();
-        for (path, stages) in paths {
+        let paths = self.unmerged(src)?;
+        let mut unseen: Vec<&[u8]> = vec![];
+        for path in &paths {
             let file = src.join(os_path(path));
             if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
                 continue;
             }
-            let read = std::fs::File::open(&file)
-                .and_then(|f| labels.closing_sizes(std::io::BufReader::new(f)));
+            let read =
+                std::fs::File::open(&file).and_then(|f| labels.written(std::io::BufReader::new(f)));
             match read {
                 Ok(found) if !found.is_empty() => sizes.extend(found),
-                Ok(_) if !(stages.contains(&b'2') && stages.contains(&b'3')) => {}
-                _ => return Ok(None),
+                _ => unseen.push(path),
             }
         }
-        Ok(Some(sizes))
+        sizes.extend(self.marker_sizes(src, &unseen, &[])?.into_values());
+        Ok(sizes)
     }
 
     /// Each conflict marker in the staged files at `paths` that neither side of the merge
@@ -2378,7 +2365,7 @@ impl Trees {
                 let sizes = self.written_sizes(src, base)?;
                 let merging = rec.merging.as_mut().expect("set above");
                 merging.tree = Some(tree);
-                merging.sizes = sizes;
+                merging.sizes = Some(sizes);
                 if !conflicts.is_empty() {
                     merging.ignored = ignored;
                 }
@@ -3131,25 +3118,54 @@ struct Labels {
 }
 
 impl Labels {
-    /// The sizes in `text` of the markers that close a conflict. They have the full merged
-    /// commit, which no side's own text has. No more than a part of a line is held at once.
-    fn closing_sizes(
+    /// The sizes in `text` of the conflicts: of a line that opens one and a later line that
+    /// closes it. The text is not held, and a marker can have any length. The bytes that
+    /// UTF-16 and UTF-32 add to plain letters are passed over.
+    fn written(
         &self,
-        mut text: impl std::io::BufRead,
+        text: impl std::io::BufRead,
     ) -> std::io::Result<std::collections::BTreeSet<usize>> {
-        use std::io::{BufRead, Read};
+        /// More than the longest commit ID and the colon after it.
+        const LABEL: usize = 80;
+        let mut opened = std::collections::BTreeSet::new();
         let mut sizes = std::collections::BTreeSet::new();
-        let (mut part, mut starts) = (vec![], true);
-        loop {
-            part.clear();
-            if text.by_ref().take(4096).read_until(b'\n', &mut part)? == 0 {
-                return Ok(sizes);
+        // Of the line so far: its sign, how many of it, and what follows the space.
+        let mut sign: Option<u8> = None;
+        let mut size = 0;
+        let mut label: Option<Vec<u8>> = None;
+        let mut starts = true;
+        // The last line can lack its end.
+        for byte in text.bytes().chain([Ok(b'\n')]) {
+            let byte = byte?;
+            if [0, 0xfe, 0xff].contains(&byte) {
+                continue;
             }
-            if starts && part.starts_with(b">") {
-                sizes.extend(self.labeled(&String::from_utf8_lossy(&part)));
+            if byte == b'\n' {
+                if let (Some(c), Some(label)) = (sign, label.take())
+                    && self.names(char::from(c), &String::from_utf8_lossy(&label))
+                {
+                    if c == b'<' {
+                        opened.insert(size);
+                    } else if opened.contains(&size) {
+                        sizes.insert(size);
+                    }
+                }
+                (sign, size, starts) = (None, 0, true);
+            } else if let Some(label) = &mut label {
+                if label.len() < LABEL {
+                    label.push(byte);
+                }
+            } else if starts && (byte == b'<' || byte == b'>') {
+                (sign, size, starts) = (Some(byte), 1, false);
+            } else if sign == Some(byte) {
+                size += 1;
+            } else if sign.is_some() && byte == b' ' {
+                label = Some(vec![]);
+            } else {
+                (sign, starts) = (None, false);
             }
-            starts = part.ends_with(b"\n");
         }
+        Ok(sizes)
     }
 
     /// `<<< HEAD`, `>>> <merged commit>` or `||| <common base>`, in a size that the merge used.
@@ -3163,8 +3179,13 @@ impl Labels {
         let c = text.chars().next().filter(|c| "<>|".contains(*c))?;
         let rest = text.trim_start_matches(c);
         let label = rest.strip_prefix(' ')?;
+        self.names(c, label).then_some(text.len() - rest.len())
+    }
+
+    /// Whether this merge writes `label` behind a marker of the sign `c`.
+    fn names(&self, c: char, label: &str) -> bool {
         let name = label.split(':').next().unwrap_or(label).trim_end();
-        let known = match c {
+        match c {
             '<' => name == "HEAD",
             '>' => self.heads.iter().any(|h| h == name),
             // Git shortens the one base, and has a fixed name for none or several.
@@ -3172,8 +3193,7 @@ impl Labels {
                 ["merged common ancestors", "empty tree"].contains(&name)
                     || (name.len() >= 4 && self.bases.iter().any(|b| b.starts_with(name)))
             }
-        };
-        known.then_some(text.len() - rest.len())
+        }
     }
 }
 

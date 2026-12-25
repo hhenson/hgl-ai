@@ -955,9 +955,9 @@ fn the_markers_of_a_merge_are_known_by_their_labels_and_the_sizes_it_used() {
     }
 }
 
-/// hgl-ai#4997: a merged file can be more than the memory holds.
+/// hgl-ai#4997: a merged file can be more than the memory holds, and a marker of any length.
 #[test]
-fn the_sizes_of_a_merge_are_read_in_parts() {
+fn the_sizes_of_a_merge_are_those_of_its_whole_conflicts() {
     use std::collections::BTreeSet;
     let main = "a1".repeat(20);
     let labels = Labels {
@@ -965,14 +965,37 @@ fn the_sizes_of_a_merge_are_read_in_parts() {
         bases: vec![],
         sizes: None,
     };
-    let sizes = |text: &str| labels.closing_sizes(text.as_bytes()).unwrap();
+    let sizes = |text: &[u8]| labels.written(text).unwrap();
+    let open = |n: usize| format!("{} HEAD", "<".repeat(n));
     let end = |n: usize| format!("{} {main}", ">".repeat(n));
-    let two = format!("{}\r\nx\n{}:old name\n", end(7), end(10));
-    assert_eq!(sizes(&two), BTreeSet::from([7, 10]));
-    // Not at the start of a line, though a part of the long one starts there.
-    let long = format!("{}{}\n{}", "x".repeat(4096), end(8), end(9));
-    assert_eq!(sizes(&long), BTreeSet::from([9]));
-    assert!(sizes("").is_empty() && sizes("> quote\n>>>>>>> side\n").is_empty());
+    for n in [1, 7, 4096, 10_000] {
+        // A quote of the merged commit closes nothing, and the last line needs no end.
+        let quoted = format!("> {main}\n{}\r\nx\n{}", open(n), end(n));
+        assert_eq!(sizes(quoted.as_bytes()), BTreeSet::from([n]));
+        let wide: Vec<u8> = quoted.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(
+            sizes(&[&[0xff, 0xfe][..], &wide].concat()),
+            BTreeSet::from([n])
+        );
+    }
+    let path = "name ".repeat(1000);
+    let two = [
+        open(7),
+        end(7),
+        format!("{}:{path}", open(8)),
+        format!("{}:{path}", end(8)),
+    ];
+    assert_eq!(sizes(two.join("\n").as_bytes()), BTreeSet::from([7, 8]));
+    for none in [
+        String::new(),
+        format!("{}\n{}\n", open(7), end(8)),
+        format!("{}\nx{}\n", open(7), end(7)),
+        format!("{}\n>x{}\n", open(7), end(7)),
+        format!("{}\n>>>>>>> side\n", open(7)),
+        format!("{}\n>>>>>>>{main}\n", open(7)),
+    ] {
+        assert!(sizes(none.as_bytes()).is_empty(), "{none}");
+    }
 }
 
 /// hgl-ai#4997: the journal has the sizes of the markers, and none for a merge without any.
@@ -993,7 +1016,7 @@ fn a_merge_journals_the_sizes_of_its_markers() {
             Some(BTreeSet::from([10])),
         ),
         // Git takes one side whole and writes no marker.
-        ("c.txt -merge\n", None),
+        ("c.txt -merge\n", Some(BTreeSet::from([7]))),
     ] {
         let e = env();
         commit(&e.git, &e.src(), ".gitattributes", attributes, "attributes");
