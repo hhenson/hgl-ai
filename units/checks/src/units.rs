@@ -2593,7 +2593,7 @@ struct FlowScanner<'a, 'b, 'c> {
     hits: &'b mut ReadHits<'c>,
 }
 
-impl FlowScanner<'_, '_, '_> {
+impl<'a> FlowScanner<'a, '_, '_> {
     fn unit_vec(&self) -> Vec<String> {
         self.env.unit_dir.iter().map(|&s| s.to_owned()).collect()
     }
@@ -2703,13 +2703,13 @@ impl FlowScanner<'_, '_, '_> {
     /// Evaluate a pure path expression `env.code[start..end]` in one `World`.
     /// Returns `Some((resolved_val, is_derived, source_var))` when the entire slice is a pure
     /// path expression, or `None` if it contains non-path syntax (such as nested reads).
-    fn eval_path_in_world<'s>(
-        &'s self,
+    fn eval_path_in_world(
+        &self,
         world: &World,
         start: usize,
         end: usize,
         allow_literal: bool,
-    ) -> Option<(Option<(PathVal, bool)>, bool, Option<&'s str>)> {
+    ) -> Option<(Option<(PathVal, bool)>, bool, Option<&'a str>)> {
         let pos = strip_ref_prefix(self.env.code, self.env.no_comments, start, end);
         if pos >= end {
             return None;
