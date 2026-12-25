@@ -2891,44 +2891,36 @@ async fn a_second_attempt_that_is_cut_off_anywhere_is_one_attempt() {
     }
 }
 
-/// Every check held, and the unit does not publish yet: the operator is told with the way, the
-/// owner releases it by hand, and the run ends for the next one.
+/// Every check held with `approval = none`: the run enters `publishing` with `approval` `none`
+/// and `recheck` done, and `status` says this version does not tag or publish yet.
 #[tokio::test]
 async fn a_run_that_is_proven_names_the_way_to_its_release() {
     let case = Case::new().await;
     case.prepare().await;
-    assert_eq!(states(&case.all_pass().await), DONE);
+    let run = case.all_pass().await;
+    assert_eq!(states(&run), DONE);
+    assert_eq!(run["state"], "publishing");
+    assert_eq!(run["approval"], "none");
+    assert_eq!(step(&run, "recheck")["state"], "done");
     let text = case.status().await;
-    let shown = "stop at question: Every check held at ";
-    let command = "    hgl-ai release withdraw hgraph\n";
-    assert!(text.contains(shown) && text.contains(command), "{text}");
+    let shown = "stop at tag: Every check held at ";
+    assert!(text.contains(shown), "{text}");
     case.unheard().await;
-    assert_eq!(case.bench.causes(), ["not_served question"]);
-    let at = case.bench.now();
-    let world = &case.bench.world;
-    world.publish("hgraph", "0.9.42", &case.first, at);
-    end(&case).await;
-    let fix = case.fix(4, None).await;
-    let next = case.bench.prepare("hgraph", "ask-2").await;
-    assert_eq!(
-        (&next["version"], &next["commit"]),
-        (&json!("0.9.43"), &json!(fix))
-    );
+    assert_eq!(case.bench.causes(), ["not_served tag"]);
 }
 
-/// After every check held, a blocker is opened, the tests of a proof are replaced, or somebody
-/// whom `status_by` does not name sets the commit status. The unit
-/// does not look at those again yet, so `status` and the alert say when they held and what to
-/// see to first, and not that they hold.
+/// After every check held (and before the tag), a blocker is opened, the tests of a proof are
+/// replaced, or somebody whom `status_by` does not name sets the commit status. The recheck
+/// catches each one and takes the run back to `preparing` with the failing step open.
 #[tokio::test]
-async fn a_proven_run_does_not_call_old_checks_current() {
+async fn a_proven_run_rechecks_when_proofs_or_blockers_change_before_the_tag() {
     for since in ["label", "title", "tests", "status"] {
         let case = Case::new().await;
         case.prepare().await;
         case.bench.clock.advance(Duration::minutes(2));
         let run = case.all_pass().await;
         assert_eq!(states(&run), DONE);
-        let held = utc_stamp(case.bench.now());
+        assert_eq!(run["state"], "publishing");
         case.bench.clock.advance(Duration::minutes(1));
         let opened = async |title: &str, label: &str| {
             case.open(700, title, &[label]);
@@ -2948,28 +2940,12 @@ async fn a_proven_run_does_not_call_old_checks_current() {
             }
             _ => case.windows(&case.first, "success", "somebody"),
         }
-        case.look().await;
-        case.unheard().await;
-        assert_eq!(case.bench.causes(), ["not_served question"]);
-        let alert = case.bench.alerts()[0].2["reason"].take();
-        let cut = &case.first[..12];
-        for said in [case.status().await, alert.as_str().unwrap().to_owned()] {
-            for part in [
-                &format!("Every check held at {held}, "),
-                "has not looked at the proofs and the blockers since",
-                "First see that they hold now",
-                "No open issue of hgraph has the label `release-blocker`, or the label `bug` and \
-                 a title that starts with `[P1]`, or with `P1` and no letter or digit right \
-                 after it.",
-                "No build or test run of the proofs was replaced",
-                &format!(
-                    "Each of these commit statuses of {cut} is `success`, set by a login that \
-                     `status_by` of [release.prepare] names: `windows`."
-                ),
-            ] {
-                assert!(said.contains(part), "{since}: {part}: {said}");
-            }
-            assert!(!said.contains("Every check holds"), "{said}");
+        let run = case.look().await;
+        assert_eq!(run["state"], "preparing", "{since}: {run}");
+        assert!(run.get("approval").is_none(), "{since}: {run}");
+        match since {
+            "label" | "title" => assert_eq!(states(&run)[2], "open", "{since}: {run}"),
+            _ => assert_eq!(states(&run)[0], "open", "{since}: {run}"),
         }
     }
 }
@@ -3100,7 +3076,7 @@ async fn a_landing_whose_row_cannot_be_read_does_not_pass() {
 }
 
 /// What a proven run waits for cannot be read: neither `status` nor an alert says that every
-/// check held. Once it can be read, that is said again.
+/// check held. The run stops with `withdraw` (no tag was made yet).
 #[tokio::test]
 async fn a_proven_run_whose_waits_cannot_be_read_is_not_called_ready() {
     let case = Case::new().await;
@@ -3117,8 +3093,8 @@ async fn a_proven_run_whose_waits_cannot_be_read_is_not_called_ready() {
         case.look().await;
         case.bench.clock.advance(Duration::minutes(2));
     }
-    assert_eq!(case.bench.causes(), ["unread waits"]);
     let command = "hgl-ai release withdraw hgraph";
+    assert_eq!(case.bench.causes(), ["stopped"]);
     assert_eq!(case.bench.alerts()[0].2["command"], command);
     let operator = case.bench.bus.connect("operator");
     let shown = status::status(&operator, &case.bench.list, &Ok(Vec::new())).await;
@@ -3130,13 +3106,7 @@ async fn a_proven_run_whose_waits_cannot_be_read_is_not_called_ready() {
     assert!(!text.contains("Every check held"), "{text}");
     let stops = shown.value["releases"][0]["stops"].as_array().unwrap();
     assert_eq!(stops.len(), 1, "{stops:?}");
-    assert_eq!(stops[0]["step"], "waits");
-
-    let old = unit.doc_get(key).await.unwrap().unwrap();
-    unit.doc_update(key, good.value, old.revision)
-        .await
-        .unwrap();
-    assert!(case.status().await.contains("Every check held"));
+    assert_eq!(stops[0]["step"], "recheck");
 }
 
 /// A run that is over leaves rows behind. The next one takes away what is out, and what never

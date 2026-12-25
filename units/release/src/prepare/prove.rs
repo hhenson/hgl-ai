@@ -17,7 +17,9 @@ use hgl_ai_kit::{
 };
 use serde_json::json;
 
-use super::{Held, Preparer, rehearse::REHEARSAL, set_step};
+use super::{
+    Held, Preparer, question::withdraw_in_doc, rehearse::REHEARSAL, set_step,
+};
 use crate::{
     ask::{self, Refused},
     cut,
@@ -37,7 +39,7 @@ pub(super) const STEPS: [&str; 3] = ["proof", "reviews", "blockers"];
 
 /// The issues that hold a release: those with this label, and the P1 bugs.
 const BLOCKER: &str = "release-blocker";
-const BUG: &str = "bug";
+pub(super) const BUG: &str = "bug";
 
 /// How far a look came.
 pub(super) enum Looked {
@@ -72,11 +74,11 @@ pub(super) struct Landed {
 
 /// The open issues with a label that can make a blocker.
 #[derive(Default)]
-struct Open {
+pub(super) struct Open {
     /// The blockers, with their titles.
-    holding: BTreeMap<u64, String>,
+    pub(super) holding: BTreeMap<u64, String>,
     /// The others, such as a bug that is no P1.
-    other: BTreeSet<u64>,
+    pub(super) other: BTreeSet<u64>,
 }
 
 /// What became of an ended issue.
@@ -89,7 +91,7 @@ pub(super) enum Closer {
 }
 
 /// `P1 …` or `[P1] …`.
-fn is_p1(title: &str) -> bool {
+pub(super) fn is_p1(title: &str) -> bool {
     let title = title.trim_start();
     let word = title.strip_prefix("P1");
     title.starts_with("[P1]")
@@ -403,7 +405,7 @@ impl Preparer {
 
     /// The open issues that hold the release. `None`: that cannot be known, and a note says
     /// why. It is never read as "none".
-    async fn blockers(
+    pub(super) async fn blockers(
         &self,
         repo: &str,
         figures: &Figures,
@@ -909,14 +911,21 @@ impl Preparer {
             };
             held.value["version"] = json!(version);
         }
+        let at = utc_stamp(self.now());
+        withdraw_in_doc(&mut held.value, &at, "a new cut is being prepared");
+        held.value["state"] = json!("preparing");
         let run = held.value.as_object_mut().context("the run is no object")?;
-        for of_the_cut in ["commit", "note", "needs", "proofs", "issue", "steps"] {
+        for of_the_cut in [
+            "commit", "note", "needs", "proofs", "issue", "steps", "answer", "approval", "missing",
+            "override",
+        ] {
             run.remove(of_the_cut);
         }
-        let open = json!({ "state": "open", "at": utc_stamp(self.now()) });
+        let open = json!({ "state": "open", "at": at });
         set_step(&mut held.value, "version", open);
         tracing::info!(repo = %r.repo, "a landing may mend what was missing: a new cut");
-        self.save(held).await
+        self.save(held).await?;
+        self.flush_withdraw(&held.run).await
     }
 
     /// Write the state of the three steps.
@@ -1006,14 +1015,46 @@ impl Preparer {
         let Some(run) = self.run(&r.repo).await? else {
             return Ok(());
         };
-        if run.state != State::Preparing {
+        if run.state.over() || run.step("tag").is_some() {
             return Ok(());
         }
         let mut w = waits::of(self.hub.as_ref(), &run).await?;
         let mut told = false;
+        let kind = body["kind"].as_str().unwrap_or_default();
+        // A release-blocker that appears after the proofs (and before the tag) is recorded at
+        // once, so that even if it is closed by hand before the next look, the run moves the cut
+        // to present `main` (hgl-ai#4524, point A).
+        if kind == "issue-labelled"
+            && labelled(BLOCKER)
+            && let Some(num) = number
+            && let Some(cut) = &run.commit
+            && run
+                .step("blockers")
+                .is_none_or(|s| s.state != StepState::SetAside)
+            && !w
+                .waits
+                .causes
+                .iter()
+                .any(|c| c.step == "blockers" && c.issue == Some(num))
+        {
+            w.waits.take_up(cut, &utc_stamp(self.now()));
+            w.waits.causes.push(Cause {
+                key: format!("issue:{num}"),
+                step: "blockers".into(),
+                what: format!("issue {repo}#{num} has the label {BLOCKER}"),
+                stands: None,
+                issue: Some(num),
+                asked: None,
+                ended: None,
+                open_at: None,
+                reopened: true,
+                never: false,
+            });
+            told = true;
+        }
         let its = |c: &&mut Cause| c.issue.is_some() && c.issue == number;
         for cause in w.waits.causes.iter_mut().filter(its) {
-            match body["kind"].as_str().unwrap_or_default() {
+            match kind {
                 "issue-closed" => match &mut cause.ended {
                     // It was opened again since.
                     Some(ended) if ended.how == How::Settled => *ended = self.ended(How::Closed),
@@ -1054,7 +1095,8 @@ impl Preparer {
 /// What a run waits for, as `status` shows it.
 pub async fn waits_of(hub: &dyn Hub, run: &Run) -> Result<Waits> {
     match run.state {
-        State::Preparing => Ok(waits::of(hub, run).await?.waits),
+        State::Preparing | State::Asked => Ok(waits::of(hub, run).await?.waits),
+        State::Publishing if run.step("tag").is_none() => Ok(waits::of(hub, run).await?.waits),
         _ => Ok(Waits::default()),
     }
 }

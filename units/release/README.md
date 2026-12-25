@@ -1,27 +1,28 @@
 # Release
 
 Pieces R1 (hgl-ai#4348), R4 (hgl-ai#4351), R2 (hgl-ai#4349), R3 (hgl-ai#4350), R5
-(hgl-ai#4352) and R6 (hgl-ai#4353) of the design on hgl-ai#4341: the release list, `status`,
-`plan`, `prepare`, which takes a release through its proofs, reviews, blockers and rehearsal, the
-request for a review (hgl-ai#4639), the client of GitHub, the sync, and the ways past a stop
-(hgl-ai#4783, hgl-ai#4985). The service publishes and tags nothing yet, and asks the owner
-nothing. What it writes is its own documents, issues, `main` by the sync, and on GitHub the branch
-of a rehearsal, whose workflows it starts.
+(hgl-ai#4352), R6 (hgl-ai#4353) and R7 (hgl-ai#4354) of the design on hgl-ai#4341: the release
+list, `status`, `plan`, `prepare`, which takes a release through its proofs, reviews, blockers,
+rehearsal, recheck, and where needed the question to the owner, the request for a review
+(hgl-ai#4639), the client of GitHub, the sync, and the ways past a stop (hgl-ai#4783,
+hgl-ai#4985). The service tags and publishes nothing yet. What it writes is its own documents,
+issues, `evt.release.question`, `main` by the sync, and on GitHub the branch of a rehearsal,
+whose workflows it starts.
 
 - Provides `file.release.release.v1` (the list, `release.toml`), `doc.release.run.v1`, the
   kit's `health` with the checks `list`, `landing` (the revoked bridges), `prepare`, `public`
   and `sync` (the settings in force), `start-REPO` (why no run could be started), `run-REPO` (an
   open run that `serves` does not name, or one there that cannot be read) and `sync-REPO` (how
-  its sync stands), `evt.release.stopped.v1` (hgl-ai#4564), and `override` v3 with
-  `base`, `skip` and `unskip`.
+  its sync stands), `evt.release.stopped.v1` (hgl-ai#4564), `evt.release.question.v1`
+  (hgl-ai#4354), and `override` v3 with `base`, `skip` and `unskip`.
 - Consumes `evt.scheduler.tick.v1` (the schedules `release-prepare` and `github-sync`),
   `evt.lander.landed.v1`, `evt.release.published.v1`, `evt.roles.receipt.v2`,
   `evt.coordinator.decision.v2` (a review that it asked for, and the end of a task),
-  `evt.forge.issue.v1`, `evt.builder.built.v1` and `v2`, `evt.builder.not_run.v1`,
-  `evt.tester.verdict.v1`, `evt.tester.not_run.v1`; reads `doc.builder.build.v2` and
-  `doc.tester.run.v1` and `v2`; asks `req.forge.write.v2`, `req.forge.read.v1`,
-  `req.builder.run.v2` and `req.coordinator.review.v1`; reads `landing.revoked` of
-  `file.lander.landing.v1`.
+  `evt.forge.issue.v1`, `evt.owner.answer.v1`, `evt.builder.built.v1` and `v2`,
+  `evt.builder.not_run.v1`, `evt.tester.verdict.v1`, `evt.tester.not_run.v1`; reads
+  `doc.builder.build.v2` and `doc.tester.run.v1` and `v2`; asks `req.forge.write.v2`,
+  `req.forge.read.v1`, `req.builder.run.v2` and `req.coordinator.review.v1`; reads
+  `landing.revoked` of `file.lander.landing.v1`.
 - Commands: `hgl-ai release serve`, `status`, `plan REPO`, `prepare REPO [VERSION]`,
   `sync REPO`, `again REPO`, `withdraw REPO`, `abandon REPO VERSION`, `override`,
   `github-proof SCRATCH_REPO`.
@@ -267,6 +268,7 @@ says why, with every value in force.
 | Key | Default | |
 | --- | --- | --- |
 | `serves` | none | The repositories that are prepared: those that v3's lander serves |
+| `approval.REPO` | `none` | `none` (goes out without a question once every proof holds) or `owner` (one question to the owner first); read again at each use, shown in `health` (`prepare`) and `release status`. Until a table was read well once, no release goes out |
 | `every_days.REPO` | the list's | Days between two releases |
 | `timeout.REPO` | the list's | The limit of its workflows, for the rehearsal |
 | `fetch_wait` | `10m` | One Git command, or one read of the forge |

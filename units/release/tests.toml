@@ -65,10 +65,17 @@ needs = ["step:stops"]
 time = "10m"
 
 [[step]]
+name = "approval"
+run = "tests/approval"
+parser = "cargo"
+needs = ["step:past"]
+time = "10m"
+
+[[step]]
 name = "contracts"
 run = "tests/contracts"
 parser = "cargo"
-needs = ["step:past"]
+needs = ["step:approval"]
 time = "10m"
 
 [[step]]

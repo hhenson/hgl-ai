@@ -142,6 +142,7 @@ impl Unit for Release {
                 Some(repo) => kept(self.preparer.issue(repo, msg).await, &env.id),
                 None => refused("it names no repository"),
             },
+            "evt.owner.answer" => kept(self.preparer.answer(msg).await, &env.id),
             // The records say what came of it.
             "evt.builder.built"
             | "evt.builder.not_run"
@@ -274,6 +275,7 @@ pub async fn start(
             "evt.roles.receipt",
             "evt.coordinator.decision",
             "evt.forge.issue",
+            "evt.owner.answer",
             "evt.builder.built",
             "evt.builder.not_run",
             "evt.tester.verdict",

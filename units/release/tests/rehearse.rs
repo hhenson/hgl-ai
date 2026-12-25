@@ -18,9 +18,11 @@ mod fleet;
 mod inputs;
 #[path = "support/world.rs"]
 mod world;
-use fleet::{event, example, landed};
+use fleet::{Fleet, event, example, landed};
 use world::{Bench, Rehearsals, step};
 
+const GATE: &str = "status_by = [\"windows-check\"]\n\
+     [release.prepare.gate]\nhgraph = [\"linux-x86_64\"]\n";
 const SYNCS: &str = "[release.sync]\nserves = [\"hgraph\", \"hgl_std\", \"hgl_jetbrains_plugin\"]";
 const FLOW: &str = "Build, test, and publish Python distributions";
 const RUN: &str = "doc.release.run.hgraph";
@@ -30,10 +32,11 @@ const WAITS: &str = "doc.release.waits.hgraph";
 /// that landing.
 struct Case {
     bench: Bench,
+    fleet: Fleet,
     cut: String,
     syncer: Arc<Syncer>,
     unit: Preparer,
-    _forge: Running,
+    _services: [Running; 2],
 }
 
 fn unit(bench: &Bench, syncer: &Arc<Syncer>) -> Preparer {
@@ -47,22 +50,26 @@ impl Case {
 
     async fn with(settings: &str) -> Self {
         let bench = Bench::new();
-        bench.settings(settings);
+        bench.settings(&format!("{GATE}{settings}"));
         let old = bench.world.land("hgraph", "Old (#2)", &[]);
         let at = bench.now() - Duration::days(1);
         bench.world.publish("hgraph", "0.9.41", &old, at);
         bench.world.push("hgraph", &old);
         let cut = bench.world.land("hgraph", "New (#3)", &[]);
         let forge = bench.adaptor(None).await;
+        let (fleet, builder) = Fleet::start(&bench).await;
         let syncer = Arc::new(bench.syncer());
         let unit = unit(&bench, &syncer);
         let case = Self {
             bench,
-            cut,
+            fleet,
+            cut: cut.clone(),
             syncer,
             unit,
-            _forge: forge,
+            _services: [forge, builder],
         };
+        let msg = event(&case.bench, 1, landed(3, &cut, None), "evt.lander.landed.v1");
+        case.unit.landed(&msg).await.unwrap();
         case.bench.prepare("hgraph", "ask-1").await;
         case.proven().await;
         case
@@ -87,7 +94,63 @@ impl Case {
 
     /// The proofs, the reviews and the blockers hold at the run's cut, and it waits for nothing.
     async fn proven(&self) {
+        let run = loop {
+            let run = self.bench.run("hgraph").await;
+            let proofs = run["proofs"].as_array().cloned().unwrap_or_default();
+            let mut missing = proofs.is_empty();
+            for proof in &proofs {
+                if let Some(id) = proof["build"].as_str()
+                    && self
+                        .bench
+                        .unit()
+                        .doc_get(&format!("doc.builder.build.{id}"))
+                        .await
+                        .unwrap()
+                        .is_none()
+                {
+                    missing = true;
+                }
+            }
+            if !missing {
+                break run;
+            }
+            self.look().await;
+        };
+        let commit = run["commit"].as_str().unwrap().to_owned();
+        let status = json!({
+            "context": "windows",
+            "state": "success",
+            "by": "windows-check",
+            "url": "https://builds.example/1",
+        });
+        self.bench
+            .board
+            .lock()
+            .unwrap()
+            .statuses
+            .insert(commit, vec![status]);
+        let mut passed_runs = Vec::new();
+        for proof in run["proofs"].as_array().into_iter().flatten() {
+            if let Some(id) = proof["build"].as_str() {
+                self.fleet.built(id, |_| {}).await;
+                let test_run = self.fleet.tested(&self.bench, id, |_| {}).await;
+                passed_runs.push((id.to_owned(), test_run));
+            }
+        }
         let done = |run: &mut Value| {
+            if let Some(proofs) = run["proofs"].as_array_mut() {
+                for proof in proofs {
+                    proof["state"] = json!("passed");
+                    if let Some(id) = proof["build"].as_str()
+                        && let Some((_, test_run)) = passed_runs.iter().find(|(b, _)| b == id)
+                    {
+                        proof["run"] = json!(test_run);
+                    }
+                    if proof["status"] == "windows" {
+                        proof["url"] = json!("https://builds.example/1");
+                    }
+                }
+            }
             for name in ["proof", "reviews", "blockers"] {
                 let steps = run["steps"].as_array_mut().unwrap();
                 steps.retain(|step| step["name"] != name);
@@ -226,14 +289,15 @@ async fn a_cut_is_synced_and_rehearsed_and_nothing_is_published() {
     assert!(is_done(&run));
     assert_eq!(step(&run, "rehearsal")["url"], page);
     assert_eq!(
-        (&run["state"], &run["commit"]),
-        (&json!("preparing"), &json!(case.cut))
+        (&run["state"], &run["approval"], &run["commit"]),
+        (&json!("publishing"), &json!("none"), &json!(case.cut))
     );
+    assert_eq!(step(&run, "recheck")["state"], "done");
     assert_eq!((case.made().0, case.bench.issues.all().len()), (1, 0));
     assert!(
         case.status()
             .await
-            .contains("stop at question: Every check held")
+            .contains("stop at tag: Every check held")
     );
     let writes = case.bench.bus.writes().len();
     case.look().await;
@@ -288,7 +352,7 @@ async fn a_repository_that_is_not_synced_names_the_setting() {
     case.look().await;
     assert_eq!(case.bench.causes(), ["setting release.sync.serves"]);
 
-    case.bench.settings(SYNCS);
+    case.bench.settings(&format!("{GATE}{SYNCS}"));
     case.look().await;
     case.syncer.pass().await;
     let run = case.look().await;
@@ -533,7 +597,7 @@ async fn a_start_that_comes_to_nothing_is_made_again() {
     let case = Case::new().await;
     case.bench.world.push("hgraph", &case.cut);
     case.bench
-        .settings(&format!("start_wait = \"4m\"\n{SYNCS}"));
+        .settings(&format!("start_wait = \"4m\"\n{GATE}{SYNCS}"));
     case.github(|r| r.drops = true);
     case.look().await;
     case.after(3).await;
@@ -587,7 +651,7 @@ async fn a_new_copy_is_brought_up_before_the_branch_is_pushed() {
 async fn a_limit_that_is_over_stays_over_until_the_stop_is_written() {
     let mut case = Case::started(None).await;
     case.bench
-        .settings(&format!("timeout.hgraph = \"20m\"\n{SYNCS}"));
+        .settings(&format!("timeout.hgraph = \"20m\"\n{GATE}{SYNCS}"));
     case.after(1).await;
     case.bench.bus.cut(RUN, 0);
     assert!(case.after(19).await.get("stop").is_none());
@@ -608,7 +672,7 @@ async fn a_limit_that_is_over_stays_over_until_the_stop_is_written() {
 async fn a_workflow_over_its_limit_stops_and_again_gives_a_new_one() {
     let case = Case::started(None).await;
     case.bench
-        .settings(&format!("timeout.hgraph = \"20m\"\n{SYNCS}"));
+        .settings(&format!("timeout.hgraph = \"20m\"\n{GATE}{SYNCS}"));
     let run = case.after(19).await;
     assert!(run.get("stop").is_none());
     let run = case.after(1).await;

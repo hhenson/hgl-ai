@@ -36,6 +36,28 @@ pub struct Waits {
     /// The rehearsal on GitHub, once every check held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rehearsal: Option<Rehearsal>,
+    /// The question of this run that was asked of the owner, so a restart sends it under the
+    /// same id and withdraws it once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<AskedQuestion>,
+}
+
+/// The question that this run asked, written before its event goes out and after it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct AskedQuestion {
+    pub id: String,
+    pub ask_event: String,
+    pub sent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdraw: Option<WithdrawEvent>,
+}
+
+/// The withdrawal of a question, written before its event goes out and after it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct WithdrawEvent {
+    pub event: String,
+    pub reason: String,
+    pub sent: bool,
 }
 
 /// The rehearsal of one cut on GitHub.

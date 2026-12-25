@@ -45,12 +45,14 @@ use crate::{
 mod base;
 mod past;
 mod prove;
+mod question;
 mod rehearse;
 
 pub use base::{Stands, Word};
 pub use past::{Act, Asked};
 pub use prove::waits_of;
 use prove::{Looked, STEPS};
+use question::{Decided, RECHECK, is_overridden};
 pub use rehearse::steps as on_github;
 use rehearse::{Late, SYNC};
 
@@ -580,6 +582,17 @@ impl Preparer {
             revision: doc.revision,
             run,
         };
+        // A withdrawal recorded on the run (also by `withdraw` or `abandon`) goes out once.
+        self.flush_withdraw(&held.run).await?;
+        if held.run.state.over() || held.run.stop.is_some() {
+            return Ok(None);
+        }
+        if held.run.state == State::Publishing && held.run.step("tag").is_some() {
+            return Ok(None);
+        }
+        if !self.figures.taken() {
+            return Ok(None);
+        }
         if held.run.state == State::Preparing
             && held.run.stop.is_none()
             && let Err(e) = self.hold(r, &held.run).await
@@ -597,21 +610,30 @@ impl Preparer {
         }
         let mut again = false;
         loop {
-            if held.run.state != State::Preparing || held.run.stop.is_some() {
+            if held.run.state.over() || held.run.stop.is_some() {
                 return Ok(None);
             }
-            let (step, went) = if !held.run.done("version") {
+            if held.run.state == State::Publishing && held.run.step("tag").is_some() {
+                return Ok(None);
+            }
+            let overridden = is_overridden(&held.run);
+            let (step, went) = if held.run.state == State::Preparing && !held.run.done("version") {
                 ("version", self.version(r, &mut held, figures).await)
-            } else if !held.run.done("needs") {
+            } else if held.run.state == State::Preparing && !held.run.done("needs") {
                 ("needs", self.needs(r, &mut held).await)
-            } else if !STEPS.iter().all(|step| held.run.done(step)) {
+            } else if held.run.state == State::Preparing
+                && !overridden
+                && !STEPS.iter().all(|step| held.run.done(step))
+            {
                 let mut step = STEPS[0];
                 match self.prove(r, &mut held, figures, &mut step).await {
                     Ok(Looked::On) => (step, Ok(Went::On)),
                     Ok(Looked::Waits(next)) => return Ok(next),
                     Err(e) => (step, Err(e)),
                 }
-            } else if !again
+            } else if held.run.state == State::Preparing
+                && !overridden
+                && !again
                 && !match self.reviews_stand(&held.run).await {
                     Ok(stand) => stand,
                     Err(e) if e.is::<HubError>() => return Err(e),
@@ -624,7 +646,28 @@ impl Preparer {
                 set_step(&mut held.value, "reviews", open);
                 self.save(&mut held).await?;
                 continue;
-            } else if let Some(step) = on_github(r).iter().find(|step| !held.run.done(step)) {
+            } else if held.run.state == State::Preparing
+                && !overridden
+                && !again
+                && held
+                    .run
+                    .step("blockers")
+                    .is_some_and(|s| s.state == StepState::Done)
+                && match self.has_blocker_cause(&held.run).await {
+                    Ok(has) => has,
+                    Err(e) if e.is::<HubError>() => return Err(e),
+                    Err(e) => return self.failed(&mut held, "blockers", &e, figures).await,
+                }
+            {
+                again = true;
+                let open = json!({ "state": "open", "at": utc_stamp(self.now()) });
+                set_step(&mut held.value, "blockers", open);
+                self.save(&mut held).await?;
+                continue;
+            } else if held.run.state == State::Preparing
+                && !overridden
+                && let Some(step) = on_github(r).iter().find(|step| !held.run.done(step))
+            {
                 let looked = match *step {
                     SYNC => self.on_github(r, &mut held, figures).await,
                     _ => self.rehearse(r, &mut held, figures).await,
@@ -635,8 +678,18 @@ impl Preparer {
                     Err(e) => (*step, Err(e)),
                 }
             } else {
-                // The question is the next piece's.
-                return Ok(None);
+                let mut step = RECHECK;
+                match self.decide(r, &mut held, figures, &mut step).await {
+                    Ok(Decided::Done) => return Ok(None),
+                    Ok(Decided::Reopened) => {
+                        if again {
+                            return Ok(Some(self.now() + figures.retry_every));
+                        }
+                        again = true;
+                        continue;
+                    }
+                    Err(e) => (step, Err(e)),
+                }
             };
             match went {
                 Ok(Went::On) => {}
@@ -954,12 +1007,18 @@ impl Preparer {
                 if let Some(then) = entry.and_then(cut::moves) {
                     write!(reason, ". Land the mend{then}").unwrap();
                 }
-                "withdraw"
+                if held.run.state == State::Publishing && held.run.step("tag").is_none() {
+                    held.value["state"] = json!("preparing");
+                    if let Some(obj) = held.value.as_object_mut() {
+                        obj.remove("approval");
+                    }
+                }
+                run::way_past(&repo, &held.value)
             }
-            false if error.is::<Late>() => "again",
+            false if error.is::<Late>() => format!("hgl-ai release again {repo}"),
             false if now >= until => {
                 reason.push_str(" (tried until the limit)");
-                "again"
+                format!("hgl-ai release again {repo}")
             }
             false => {
                 tracing::warn!(%repo, step = name, tries, why = %reason, "tried again later");
@@ -981,7 +1040,7 @@ impl Preparer {
         );
         held.value["stop"] = json!({
             "id": new_id(), "step": name, "reason": reason, "at": at,
-            "command": format!("hgl-ai release {command} {repo}"),
+            "command": command,
         });
         self.save(held).await?;
         Ok(None)

@@ -38,7 +38,7 @@ fn all(items: &[impl AsRef<str>]) -> String {
     }
 }
 
-/// The steps up to the question: they publish nothing.
+/// The steps before publishing: they publish nothing.
 pub fn before(r: &Entry) -> Vec<Step> {
     let mut steps = vec![
         step("version", version(r)),
@@ -60,12 +60,14 @@ pub fn before(r: &Entry) -> Vec<Step> {
     }
     steps.push(step(
         "question",
-        "the owner is asked once, for this version and this commit",
+        "asked of the owner once, for this version and this commit, only where approval is owner \
+         or override publish goes with something missing",
     ));
     steps
 }
 
-/// The steps after the owner's yes, with no further question.
+/// The steps that publish, once every proof holds (and after the owner's yes where asked),
+/// with no further question.
 pub fn after(r: &Entry) -> Vec<Step> {
     let workflows = r.how.workflows();
     let mut steps = vec![
@@ -281,8 +283,8 @@ pub fn of(r: &Entry) -> (Value, String) {
         writeln!(text, "  {what}: {value}").unwrap();
     }
     for (title, steps) in [
-        ("before the question; nothing is published", &before),
-        ("after the owner's yes", &after),
+        ("before publishing; nothing is published", &before),
+        ("publishing", &after),
     ] {
         writeln!(text, "  {title}:").unwrap();
         for step in steps {

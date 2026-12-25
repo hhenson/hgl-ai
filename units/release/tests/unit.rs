@@ -480,9 +480,18 @@ fn the_plan_names_what_the_list_names() {
         "the release of hgraph in HGRAPH_TAG is published",
         "hgl-debug-{version}-macos-arm64.tar.gz",
         "after each release of hgraph",
+        "before publishing; nothing is published:",
+        "publishing:",
+        "only where approval is owner",
     ] {
         assert!(compiler.text.contains(part), "{part}: {}", compiler.text);
     }
+    assert!(
+        !compiler.text.contains("the owner is asked once")
+            && !compiler.text.contains("after the owner's yes"),
+        "{}",
+        compiler.text
+    );
     assert_eq!(compiler.value["version"]["files"], json!(["Cargo.toml"]));
     assert!(of("hgl_std").text.contains("library.compiler of hgl.toml"));
     assert!(
@@ -654,6 +663,50 @@ async fn the_sync_of_each_repository_is_shown() {
     );
     assert_eq!(row(&done.value, "hgraph")["sync"], Value::Null);
     assert!(done.value["sync_unknown"].is_string());
+}
+
+/// `release status` shows each released repository's `approval` setting from the `prepare`
+/// check, including when a bad table leaves the last good one in force or none was read yet.
+#[tokio::test]
+async fn the_approval_setting_is_shown_in_status() {
+    let (bus, _) = MemoryHub::scripted();
+    let operator = bus.connect("operator");
+    let list = List::own().unwrap();
+    let show = async |checks| status::status(&operator, &list, &Ok(checks)).await.unwrap();
+
+    let detail = "prepares hgraph; approval: hgraph owner, hgl-compiler none, \
+                  hgl_jetbrains_plugin none, hgl_std none, hgl-ai none; every_days: hgraph 7";
+    let done = show(vec![Check::ok("prepare", detail)]).await;
+    assert!(
+        done.text.contains("hgraph: no run yet\n  approval: owner\n"),
+        "{}",
+        done.text
+    );
+    assert!(
+        done.text
+            .contains("hgl-compiler: no run yet\n  approval: none\n"),
+        "{}",
+        done.text
+    );
+    assert_eq!(row(&done.value, "hgraph")["approval"], json!("owner"));
+    assert_eq!(row(&done.value, "hgl-compiler")["approval"], json!("none"));
+    assert!(row(&done.value, "hgl_spec").get("approval").is_none());
+
+    // A bad table after a good one keeps the last good one in force.
+    let kept = format!("[release.prepare] is not taken: bad. In force: {detail}");
+    let done = show(vec![Check::warn("prepare", kept, "mend")]).await;
+    assert_eq!(row(&done.value, "hgraph")["approval"], json!("owner"));
+
+    // Until a table was read well once, status does not claim `none`.
+    let none = "[release.prepare] is not taken: bad. No table has been read yet";
+    let done = show(vec![Check::warn("prepare", none, "mend")]).await;
+    assert!(
+        done.text
+            .contains("approval: not known: no [release.prepare] has been read yet"),
+        "{}",
+        done.text
+    );
+    assert_eq!(row(&done.value, "hgraph")["approval"], Value::Null);
 }
 
 #[tokio::test]
