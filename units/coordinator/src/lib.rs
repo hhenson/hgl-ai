@@ -2,6 +2,7 @@
 pub mod accounts;
 mod again;
 mod allowance;
+pub mod blocked;
 mod cap;
 mod cause;
 mod class;
