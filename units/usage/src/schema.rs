@@ -71,8 +71,8 @@ impl Validator<'_> {
     fn compile_pattern(&mut self, p: &str) -> Result<(), String> {
         let id = self.id;
         if !self.patterns.contains_key(p) {
-            let re = Regex::new(p)
-                .map_err(|e| format!("schema {id:?} has invalid regex {p:?}: {e}"))?;
+            let re =
+                Regex::new(p).map_err(|e| format!("schema {id:?} has invalid regex {p:?}: {e}"))?;
             self.patterns.insert(p.to_owned(), re);
         }
         Ok(())
@@ -107,7 +107,9 @@ impl Validator<'_> {
             return Err(format!("schema {id:?} has invalid type"));
         }
         if let Some(req) = m.get("required")
-            && !req.as_array().is_some_and(|a| a.iter().all(Value::is_string))
+            && !req
+                .as_array()
+                .is_some_and(|a| a.iter().all(Value::is_string))
         {
             return Err(format!("schema {id:?} has invalid required list"));
         }
