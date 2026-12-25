@@ -315,6 +315,98 @@ async fn a_review_that_is_refused_or_hits_the_same_limit_twice_stops() {
         );
         assert!(answering.findings().is_empty());
     }
+
+    // A structured limit ending and a free-text error `"limit:time"` do not collide.
+    {
+        let (p, unit, ctx, first) = under_review().await;
+        let answering = p.answer_requests(&unit).await;
+        let time_limit = reviewer_turn(&p, "failed", "lim-time", &first, |m| {
+            m.body["ending"] = json!({"kind":"limit","limit":"time"});
+        });
+        play(&ctx, &time_limit).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (2, 0));
+        let second = asks(&p).pop().unwrap();
+        play(&ctx, &reviewer_error(&p, "txt-1", &second, "limit:time")).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (3, 0));
+        let third = asks(&p).pop().unwrap();
+        play(&ctx, &reviewer_error(&p, "txt-2", &third, "limit:time")).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (3, 1));
+        assert!(
+            reason(&told(&p)[0]).contains("failed for the same reason (2 times)"),
+            "{}",
+            reason(&told(&p)[0])
+        );
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_review_prep_failure_across_an_intervening_busy_turn_stops_on_same_reason() {
+    // Same `prep-failed` error across an intervening `busy` turn stops on the second one.
+    {
+        let (mut p, unit, ctx, first) = under_review().await;
+        let answering = p.answer_requests(&unit).await;
+        play(
+            &ctx,
+            &reviewer_turn(&p, "ended", "prep-1", &first, not_prepared),
+        )
+        .await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (2, 0));
+        let second = asks(&p).pop().unwrap();
+        play(&ctx, &reviewer_turn(&p, "ended", "busy-1", &second, in_use)).await;
+        rerun::after(&p, &ctx, 60, true).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (3, 0));
+        let third = asks(&p).pop().unwrap();
+        play(
+            &ctx,
+            &reviewer_turn(&p, "ended", "prep-2", &third, not_prepared),
+        )
+        .await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (3, 1));
+        let said = told(&p).remove(0);
+        assert_eq!(said.body["rule"], "turn-failed");
+        let step = format!("override step demo#12 review --pr 40 --head {HEAD}");
+        for part in [
+            "prep-2",
+            "failed for the same reason (2 times), outcome prep-failed: it is not run again",
+            step.as_str(),
+            NO_CHECKOUT,
+        ] {
+            assert!(reason(&said).contains(part), "{part}: {}", reason(&said));
+        }
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+
+    // Distinct `prep-failed` errors separated by `busy` still retry.
+    {
+        let (p, unit, ctx, first) = under_review().await;
+        let answering = p.answer_requests(&unit).await;
+        play(
+            &ctx,
+            &reviewer_turn(&p, "ended", "prep-1", &first, |m| {
+                not_prepared(m);
+                m.body["error"] = json!("prep error one");
+            }),
+        )
+        .await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (2, 0));
+        let second = asks(&p).pop().unwrap();
+        play(&ctx, &reviewer_turn(&p, "ended", "busy-1", &second, in_use)).await;
+        rerun::after(&p, &ctx, 60, true).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (3, 0));
+        let third = asks(&p).pop().unwrap();
+        play(
+            &ctx,
+            &reviewer_turn(&p, "ended", "prep-2", &third, |m| {
+                not_prepared(m);
+                m.body["error"] = json!("prep error two");
+            }),
+        )
+        .await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (4, 0));
+        assert!(answering.findings().is_empty());
+    }
 }
 
 #[tokio::test]

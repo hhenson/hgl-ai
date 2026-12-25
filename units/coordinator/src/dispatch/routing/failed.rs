@@ -60,7 +60,7 @@ pub(in crate::dispatch) struct Pause {
 }
 
 /// How many turns in a row that end `prep-failed` are reported.
-const UNPREPARED: usize = 2;
+pub(super) const UNPREPARED: usize = 2;
 
 /// How many failed turns of a reviewer with the same reason are reported.
 const SAME_REASON: usize = 2;
@@ -99,9 +99,10 @@ fn settled(b: &Value) -> bool {
     b["outcome"] == "displaced" || ended_on_purpose(b)
 }
 
-/// What a failed turn states as the cause of its failure, if anything.
-/// A bare crash or bridge restart with no stated reason returns `None`.
-fn reason(b: &Value) -> Option<String> {
+/// What a failed turn states as the cause of its failure, with a domain tag so
+/// structured limits never collide with free-text errors. A bare crash or
+/// bridge restart with no stated reason returns `None`.
+fn reason(b: &Value) -> Option<(&'static str, &str)> {
     fn text(v: &Value) -> Option<&str> {
         v.as_str().map(str::trim).filter(|s| !s.is_empty())
     }
@@ -109,25 +110,30 @@ fn reason(b: &Value) -> Option<String> {
     if ending["kind"] == "limit"
         && let Some(limit) = text(&ending["limit"])
     {
-        return Some(format!("limit:{limit}"));
+        return Some(("limit", limit));
     }
     text(&b["error"])
         .or_else(|| text(&ending["why"]))
         .or_else(|| text(&ending["reason"]))
-        .map(str::to_owned)
+        .map(|why| ("text", why))
 }
 
 /// Digest of a failed turn's stated reason, for comparing across turns without
 /// keeping raw error text in the row.
 fn reason_key(b: &Value) -> Option<String> {
-    reason(b).map(|why| format!("{:x}", Sha256::digest(why.as_bytes())))
+    let (domain, why) = reason(b)?;
+    let mut hasher = Sha256::new();
+    hasher.update(domain.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(why.as_bytes());
+    Some(format!("{:x}", hasher.finalize()))
 }
 
 /// How many failed turns of this reviewer had the same stated reason as `b`
 /// since its last clean turn, when that reached `SAME_REASON`.
 pub(super) fn repeated(last: &Failures, b: &Value) -> Option<usize> {
     let alone = b["notes"].as_array().is_none_or(Vec::is_empty);
-    if not_run(b) || settled(b) || alone {
+    if busy(b) || settled(b) || alone {
         return None;
     }
     let key = reason_key(b)?;
@@ -203,7 +209,7 @@ impl Handling<'_> {
         let author = worker.role == "impl";
         let review = crate::worker::review(&worker.role);
         let settled = settled(&m.body);
-        let same = if review && !not_run(&m.body) && !settled && !alone {
+        let same = if review && !busy && !settled && !alone {
             reason_key(&m.body).is_some_and(|key| {
                 let count = last.reasons.entry(key).or_default();
                 *count += 1;
