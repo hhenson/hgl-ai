@@ -110,7 +110,7 @@ struct Posted {
 }
 
 /// With a bad table: the last good waits, which the hub still has from the builder before.
-async fn restore_waits(h: &dyn Hub, host: &str, waits: &Live) -> Result<()> {
+pub(crate) async fn restore_waits(h: &dyn Hub, host: &str, waits: &Live) -> Result<()> {
     let last = h.doc_get(&waits_doc(host)).await?;
     if let Some(last) = last.and_then(|d| serde_json::from_value::<Posted>(d.value).ok()) {
         waits.restore(last.shown.in_force);
@@ -118,19 +118,11 @@ async fn restore_waits(h: &dyn Hub, host: &str, waits: &Live) -> Result<()> {
     Ok(())
 }
 
-/// Keep the waits of a standby as the host file has them. It shows none: the document is
+/// Keep the restored waits of a standby as the host file has them. It shows none: the document is
 /// the other builder's until this one takes over. Never returns.
-pub(crate) async fn follow_waits(h: &dyn Hub, host: &str, waits: &Live) {
-    let clock = h.clock();
-    let mut restored = false;
+pub(crate) async fn follow_waits(clock: &dyn hgl_ai_kit::Clock, waits: &Live) {
     loop {
-        if !restored {
-            match restore_waits(h, host, waits).await {
-                Ok(()) => restored = true,
-                Err(error) => tracing::warn!(%error, "cannot read the last waits yet"),
-            }
-        }
-        waits.pause(clock.as_ref(), |w| w.reread).await;
+        waits.pause(clock, |w| w.reread).await;
         waits.reread();
     }
 }
@@ -606,18 +598,18 @@ mod tests {
 
         set("0s");
         let live = Live::of(file.clone());
+        restore_waits(&h, "host-a", &live).await.unwrap();
+        assert_eq!(live.get().standby_return.as_secs(), 9);
         let mut changes = live.changes();
-        let mut following = std::pin::pin!(follow_waits(&h, "host-a", &live));
-        for secs in [9, 7] {
-            tokio::select! {
-                biased;
-                () = &mut following => unreachable!("the waits are followed for ever"),
-                changed = changes.changed() => changed.unwrap(),
-            }
-            assert_eq!(live.get().standby_return.as_secs(), secs);
-            set("7s");
-            clock.advance(chrono::Duration::seconds(30));
+        let mut following = std::pin::pin!(follow_waits(&clock, &live));
+        assert!(futures::poll!(&mut following).is_pending());
+        set("7s");
+        clock.advance(chrono::Duration::seconds(30));
+        tokio::select! {
+            () = &mut following => unreachable!("the waits are followed for ever"),
+            changed = changes.changed() => changed.unwrap(),
         }
+        assert_eq!(live.get().standby_return.as_secs(), 7);
         let now = h.doc_get(&waits_doc("host-a")).await.unwrap().unwrap();
         assert_eq!(now.revision, posted.revision);
     }

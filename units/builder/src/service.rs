@@ -34,7 +34,7 @@ pub(crate) use landing::{CLAIMS, claim_doc};
 mod owner;
 #[cfg(test)]
 pub(crate) use owner::replace;
-pub(crate) use owner::{follow_waits, waits_doc};
+pub(crate) use owner::{follow_waits, restore_waits, waits_doc};
 mod progress;
 use progress::{Row, cut_short, waits_no_more};
 mod queue;

@@ -5,7 +5,7 @@ use crate::{
     lane::{Lane, Settings},
     service::{
         Builder, CLAIMS, Worker, check_identity, claim_doc, follow_waits, records,
-        resources::IN_FORCE, saved_host, stand_in, standby, waits_doc,
+        resources::IN_FORCE, restore_waits, saved_host, stand_in, standby, waits_doc,
     },
     waits::Live,
 };
@@ -233,6 +233,8 @@ pub(crate) async fn serve(
     } else {
         check_identity(h.as_ref(), &cfg)?;
         tracing::info!("standby: another builder has builder.lock");
+        // Before the service starts, which can be given a request to return at once.
+        restore_waits(h.as_ref(), &host, &waits).await?;
         let (hub, open) = standby::hub(h.clone(), waits.clone());
         (hub, Some(open))
     };
@@ -247,6 +249,7 @@ pub(crate) async fn serve(
         None => Some(start().await?),
     };
     // Nothing of the lane is touched without the lock, not even its connection.
+    let clock = h.clock();
     let begun = {
         let begin = async {
             let lock = match lock {
@@ -269,7 +272,7 @@ pub(crate) async fn serve(
         tokio::select! {
             begun = begin => begun.map(Some),
             () = ended => Ok(None),
-            () = follow_waits(h.as_ref(), &host, &waits), if open.is_some() => {
+            () = follow_waits(clock.as_ref(), &waits), if open.is_some() => {
                 unreachable!("the waits are followed for ever")
             }
             Some(()) = stops.next() => Ok(None),
@@ -1220,6 +1223,54 @@ mod tests {
             let boot = hgl_ai_kit::clock::parse_stamp(body["boot"].as_str().unwrap()).unwrap();
             assert!(boots.contains(&boot), "{boot} is not of {boots:?}");
         }
+    }
+    /// hgl-ai#4090: the host file has a bad table, and a request waits already.
+    #[cfg(feature = "integration")]
+    #[tokio::test(start_paused = true)]
+    async fn a_standby_returns_its_first_request_after_the_last_good_wait() {
+        use hgl_ai_kit::hub::memory::Ev;
+        let (hub, _) = hub();
+        hub.unit("bridge", "bridge", true);
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("host.toml");
+        std::fs::write(&file, "[builder.waits]\nstandby_return = '0s'\n").unwrap();
+        let mut cfg = host_a(root.path());
+        cfg.waits = Live::of(file);
+        let lock = root.path().join("builder.lock");
+        let _other = crate::lock::FileLock::try_lock(&lock).unwrap().unwrap();
+        let builder = Arc::new(hub.connect("builder.host-a"));
+        let last = json!({"owner":1,"in_force":{"standby_return":"9s"}});
+        let name = waits_doc("host-a");
+        builder.doc_create(&name, last).await.unwrap();
+
+        let bridge = hub.connect("bridge.host-a");
+        let until = bridge.clock().now() + chrono::Duration::hours(1);
+        let ask = json!({"id":"20261218-163500-4c2a19","step":null});
+        let ask = Draft::new("req.builder.log", ask);
+        let asked = tokio::spawn(async move { bridge.request(ask, until).await });
+        let sent = |h: &hgl_ai_kit::hub::memory::MemoryHub| {
+            let mut stored = h.stored().into_iter();
+            stored.find(|s| s.by.as_deref() == Some("bridge.host-a"))
+        };
+        hub.until(|h| sent(h).is_some()).await;
+        let place = sent(&hub).unwrap().place;
+
+        let read = hub.gate(&format!("get:{name}"));
+        let mut served = std::pin::pin!(serve(builder, cfg, stream::pending()));
+        tokio::select! {
+            ended = &mut served => panic!("{:?}", ended.err()),
+            () = read.reached() => {}
+        }
+        assert!(hub.stored().iter().all(|s| s.subject != "evt.builder.up"));
+        assert!(hub.events(&place).is_empty());
+        read.open();
+        tokio::select! {
+            ended = &mut served => panic!("{:?}", ended.err()),
+            () = hub.until(|h| !h.events(&place).is_empty()) => {}
+        }
+        let wait = std::time::Duration::from_secs(9);
+        assert_eq!(hub.events(&place), [Ev::Nak(wait)]);
+        asked.abort();
     }
     /// hgl-ai#3027, hgl-ai#3940
     #[cfg(feature = "integration")]
