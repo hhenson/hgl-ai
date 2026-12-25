@@ -103,3 +103,183 @@ fn leading_checks_group_matches_direct_for_units() {
         &["lock-source", "units/tree/Cargo.lock"],
     );
 }
+
+#[test]
+fn platform_and_release_list_checks_in_a_git_checkout() {
+    let repo = repo();
+    repo.write(
+        "units/release/unit.toml",
+        "name = \"release\"\njob = \"release\"\nplatforms = [\"linux-x86_64\"]\n",
+    );
+    repo.write(
+        "units/release/recipe.toml",
+        "repo = \"demo\"\nunit = \"release\"\n\
+         [[step]]\nname = \"fmt\"\nrun = \"cargo fmt --check\"\n\
+         [[step]]\nname = \"compile\"\nrun = \"sh pack.sh\"\n",
+    );
+    repo.write(
+        "units/release/tests.toml",
+        "repo = \"demo\"\nunit = \"release\"\n[[step]]\nname = \"unit\"\nrun = \"tests/unit\"\n",
+    );
+    repo.write("units/release/Cargo.toml", "[package]\n");
+    repo.write("units/release/Cargo.lock", &lock());
+    repo.write("units/release/pack.sh", "#!/bin/sh\n");
+    // A release list with sync and release entries and no `platform` or `package` rows passes.
+    repo.write(
+        "units/release/release.toml",
+        "[[sync]]\nrepo = \"demo-sync\"\n\
+         [[sync]]\nrepo = \"demo-tap\"\nfrom = \"github\"\n\
+         [[release]]\nrepo = \"demo\"\ncut = \"version-landing\"\n\
+         proof = [{ platform = \"linux-arm64\" }]\n\
+         [release.version]\nscheme = \"year.month.count\"\ntag = \"{version}\"\nsources = []\n\
+         [release.trigger]\nkind = \"tag\"\nworkflows = [\"Release\"]\ntimeout = \"110m\"\n\
+         [[release]]\nrepo = \"demo-plugin\"\ncut = \"before-version-landing\"\n\
+         [release.version]\nsource = \"gradle-properties\"\nscheme = \"year.month.count\"\ntag = \"{version}\"\n\
+         [release.trigger]\nkind = \"none\"\ntimeout = \"45m\"\n",
+    );
+    repo.commit();
+    assert_output(repo.check("units", &[]), 0, &["units: pass"]);
+
+    // Deleting compile (even without `pack.sh`) while `src/` exists is rejected.
+    repo.write("units/tree/src/lib.rs", "pub fn x() {}\n");
+    repo.write(
+        "units/tree/recipe.toml",
+        "repo = \"demo\"\nunit = \"tree\"\n\
+         [[step]]\nname = \"fmt\"\nrun = \"cargo fmt --check\"\n",
+    );
+    repo.commit();
+    assert_output(
+        repo.check("units", &[]),
+        3,
+        &["units/tree/recipe.toml: recipe: no step builds on linux-x86_64"],
+    );
+
+    // Syntax-check-only `sh -n pack.sh`, `sh Cargo.toml`, and `cargo build --help` do not
+    // count as building, while `exec sh pack.sh` does.
+    repo.write("units/tree/pack.sh", "#!/bin/sh\n");
+    for bad_run in [
+        "sh -n pack.sh",
+        "sh Cargo.toml",
+        "./pack.sh",
+        "cargo build --help",
+        "cargo build -vh",
+    ] {
+        let recipe = format!(
+            "repo = \"demo\"\nunit = \"tree\"\n\
+             [[step]]\nname = \"compile\"\nrun = \"{bad_run}\"\n"
+        );
+        repo.write("units/tree/recipe.toml", &recipe);
+        repo.commit();
+        assert_output(
+            repo.check("units", &[]),
+            3,
+            &["units/tree/recipe.toml: recipe: no step builds on linux-x86_64"],
+        );
+    }
+    repo.write(
+        "units/tree/recipe.toml",
+        "repo = \"demo\"\nunit = \"tree\"\n[[step]]\nname = \"compile\"\nrun = \"exec sh pack.sh\"\n",
+    );
+    repo.commit();
+    assert_output(repo.check("units", &[]), 0, &["units: pass"]);
+
+    // Missing a unit platform in `recipe.toml` is rejected.
+    repo.write(
+        "units/tree/unit.toml",
+        "name = \"tree\"\njob = \"x\"\nplatforms = [\"linux-x86_64\", \"linux-arm64\"]\n\
+         provides = [\"evt.tree.changed.v1\"]\n",
+    );
+    repo.write(
+        "units/tree/recipe.toml",
+        "repo = \"demo\"\nunit = \"tree\"\n\
+         [[step]]\nname = \"compile\"\nrun = \"sh pack.sh\"\n\
+         platforms = [\"linux\"]\narch = [\"x86_64\"]\n",
+    );
+    repo.commit();
+    assert_output(
+        repo.check("units", &[]),
+        3,
+        &["units/tree/recipe.toml: recipe: no step builds on linux-arm64"],
+    );
+
+    // Recording the missing platform in `left_out` passes.
+    repo.write(
+        "units/tree/recipe.toml",
+        "repo = \"demo\"\nunit = \"tree\"\n\
+         [[step]]\nname = \"compile\"\nrun = \"sh pack.sh\"\n\
+         platforms = [\"linux\"]\narch = [\"x86_64\"]\n\
+         [[left_out]]\nwhat = \"platform\"\nplatform = \"linux\"\narch = \"aarch64\"\n\
+         by = \"owner\"\non = \"2026-12-25\"\nwhy = \"no arm64 builder\"\n",
+    );
+    repo.commit();
+    assert_output(repo.check("units", &[]), 0, &["units: pass"]);
+
+    // Adding release-list `platform` and `package` rows rejects missing target and package.
+    repo.write(
+        "units/release/release.toml",
+        "[[release]]\nrepo = \"demo\"\n\
+         [release.version]\nscheme = \"year.month.count\"\ntag = \"{version}\"\nsources = []\n\
+         [release.trigger]\nkind = \"none\"\ntimeout = \"10m\"\n\
+         [[release.platform]]\nname = \"linux-x86_64\"\n\
+         target = \"x86_64-unknown-linux-musl\"\noptions = [\"--release\", \"--locked\"]\n\
+         units = [\"tree\"]\n\
+         [[release.package]]\nname = \"assets\"\nmade_on = \"linux-x86_64\"\n",
+    );
+    repo.commit();
+    assert_output(
+        repo.check("units", &[]),
+        3,
+        &[
+            "units/tree/recipe.toml: recipe: no step builds release target x86_64-unknown-linux-musl",
+            "units/release/recipe.toml: recipe: no step builds release package \"assets\"",
+        ],
+    );
+
+    // Target step with extra build-altering flag is rejected even with `assets` left out.
+    repo.write(
+        "units/tree/recipe.toml",
+        "repo = \"demo\"\nunit = \"tree\"\n\
+         [[step]]\nname = \"compile\"\nrun = \"sh pack.sh\"\n\
+         platforms = [\"linux\"]\narch = [\"x86_64\"]\n\
+         [[step]]\nname = \"musl\"\nplatforms = [\"linux\"]\narch = [\"x86_64\"]\n\
+         target = \"x86_64-unknown-linux-musl\"\n\
+         run = \"cargo build --release --locked --all-features --target x86_64-unknown-linux-musl\"\n\
+         [[left_out]]\nwhat = \"platform\"\nplatform = \"linux\"\narch = \"aarch64\"\n\
+         by = \"owner\"\non = \"2026-12-25\"\nwhy = \"no arm64 builder\"\n",
+    );
+    repo.write(
+        "units/release/recipe.toml",
+        "repo = \"demo\"\nunit = \"release\"\n\
+         [[step]]\nname = \"compile\"\nrun = \"sh pack.sh\"\n\
+         [[left_out]]\nwhat = \"package\"\npackage = \"assets\"\n\
+         by = \"owner\"\non = \"2026-12-25\"\nwhy = \"pending\"\n",
+    );
+    repo.commit();
+    assert_output(
+        repo.check("units", &[]),
+        3,
+        &["units/tree/recipe.toml: recipe: no step builds release target"],
+    );
+
+    // Matching target + exact build options and a release package step pass.
+    repo.write(
+        "units/tree/recipe.toml",
+        "repo = \"demo\"\nunit = \"tree\"\n\
+         [[step]]\nname = \"compile\"\nrun = \"sh pack.sh\"\n\
+         platforms = [\"linux\"]\narch = [\"x86_64\"]\n\
+         [[step]]\nname = \"musl\"\nplatforms = [\"linux\"]\narch = [\"x86_64\"]\n\
+         target = \"x86_64-unknown-linux-musl\"\n\
+         run = \"cargo build --release --locked --target x86_64-unknown-linux-musl\"\n\
+         [[left_out]]\nwhat = \"platform\"\nplatform = \"linux\"\narch = \"aarch64\"\n\
+         by = \"owner\"\non = \"2026-12-25\"\nwhy = \"no arm64 builder\"\n",
+    );
+    repo.write(
+        "units/release/recipe.toml",
+        "repo = \"demo\"\nunit = \"release\"\n\
+         [[step]]\nname = \"compile\"\nrun = \"sh pack.sh\"\n\
+         [[step]]\nname = \"pack\"\nplatforms = [\"linux\"]\narch = [\"x86_64\"]\n\
+         package = \"assets\"\nrun = \"sh pack.sh\"\n",
+    );
+    repo.commit();
+    assert_output(repo.check("units", &[]), 0, &["units: pass"]);
+}
