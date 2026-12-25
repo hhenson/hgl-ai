@@ -586,10 +586,12 @@ async fn report_list_appends_tasks_paused_hosts_holds_and_yesterdays_landings() 
     assert!(text.contains(hold8), "{text}");
     assert!(!text.contains("hold #9"), "{text}");
 
-    let landings = "--- yesterday's landings (2026-12-18) ---\n\
-                    landings: 2 (2 older line(s) cut)\n\
-                      20261218T101500Z demo PR #40 (#12): Fix the queue\n\
-                      20261218T143000Z demo PR #41: Add report view\n";
+    let landings = concat!(
+        "--- yesterday's landings (2026-12-18) ---\n",
+        "landings: 2 (2 older line(s) cut)\n",
+        "  20261218T101500Z demo PR #40 (#12): Fix the queue\n",
+        "  20261218T143000Z demo PR #41: Add report view\n",
+    );
     assert!(text.contains(landings), "{text}");
     assert!(!text.contains("demo v1.0.0"), "{text}");
     assert!(!text.contains("Today landing"), "{text}");
