@@ -1630,11 +1630,11 @@ dd if=/dev/zero bs=1048576 count="$1" >&2
         }
     }
 
-    #[test]
-    fn exit_125_is_a_refusal_without_a_result_and_the_commands_own_with_one() {
+    #[tokio::test(start_paused = true)]
+    async fn exit_125_is_a_refusal_without_a_result_and_the_commands_own_with_one() {
         let apply = |lines: &str| {
             let mut run = StepRun {
-                launched: Some(Instant::now()),
+                launched: Some(tokio::time::Instant::now().into_std()),
                 ..Default::default()
             };
             let reply = cap_output(lines.as_bytes(), io::sink()).unwrap();
