@@ -443,16 +443,45 @@ pub(super) fn releases(by: &Senders, value: &Value, msg: &Message) -> bool {
         .any(|a| waiting(a) && settles(by, value, a, msg))
 }
 
-/// Give up a wake that the seat of `cfg` does not take, and state that: it can have been
-/// stated as taken, while the seat was the deputy's.
-async fn turn_away(bus: &Bus, cfg: &SeatConfig, d: Delivery) -> Result<()> {
+/// Give up a wake that the seat of `cfg` does not take, and state that. False: it stays, as
+/// its document cannot be read or names another seat.
+async fn turn_away(bus: &Bus, cfg: &SeatConfig, d: &Delivery) -> Result<bool> {
     let msg = d.message.as_ref().ok().context("no message")?;
-    let (id, from, name) = (&msg.env.id, &msg.env.sender, &cfg.name);
+    let (id, name) = (&msg.env.id, &cfg.name);
+    let seat = json!(ways::addressee(name, msg)?);
+    let key = note_key(id);
+    loop {
+        let old = bus.hub.doc_get(&key).await?;
+        let mut note = match &old {
+            Some(doc)
+                if !passed::readable(bus, id, &doc.value)
+                    || !ways::ours(name, &doc.value["seat"]) =>
+            {
+                return Ok(false);
+            }
+            // It is over, and whoever wrote that states it.
+            Some(doc) if doc.value.get("end").is_some() => {
+                d.ack().await?;
+                return Ok(true);
+            }
+            Some(doc) => doc.value.clone(),
+            None => json!({"seat":seat,"note":id,"seq":msg.place.seq}),
+        };
+        ways::settle(&mut note, "refused");
+        // Written with nothing to settle too: a `deliver` that was allowed under the rules
+        // before loses its revision, and is judged by these.
+        match bus.put(&key, note, old.map(|doc| doc.revision)).await {
+            Err(kit::HubError::Conflict { .. }) => continue,
+            other => other?,
+        };
+        break;
+    }
     let why = "a wake is the notifier's, to the deputy alone";
-    tracing::warn!("{name} takes no wake {id} from {from}: {why}");
+    tracing::warn!("{name} takes no wake {id} from {}: {why}", msg.env.sender);
     let of = format!("{name}\0{id}");
-    completion::given_up(bus, (id, Some(msg)), &cfg.seat(), &of, why).await?;
-    Ok(d.term().await?)
+    completion::given_up(bus, (id, Some(msg)), &seat, &of, why).await?;
+    d.term().await?;
+    Ok(true)
 }
 
 impl SeatRt {
@@ -613,9 +642,6 @@ impl SeatRt {
         if !addressed || !msg.env.kind.starts_with("note.") {
             return Ok(d.term().await?);
         }
-        if !deputy::takes(&self.cfg, msg) {
-            return turn_away(bus, &self.cfg, d).await;
-        }
         match passed::arrived(bus, &self.cfg.name, &self.known, d).await? {
             Some((d, moved)) => self.take_in(bus, d, moved).await,
             None => Ok(()),
@@ -755,22 +781,23 @@ impl SeatRt {
         turns: &mut Turns,
         trees: &bound::Trees,
     ) -> Result<()> {
+        // Not as a wake comes: the rules can give the deputy's name to another seat later.
+        let mut i = 0;
+        while let Some(d) = self.pending.get(i).filter(|_| !self.retiring) {
+            let msg = d.message.as_ref();
+            let astray = msg.is_ok_and(|msg| !deputy::takes(&self.cfg, msg));
+            if astray && turn_away(bus, &self.cfg, d).await? {
+                self.pending.remove(i);
+            } else {
+                i += 1;
+            }
+        }
         let deputy = deputy::is(&self.cfg);
         if deputy && !self.retiring {
             self.choose(bus, state).await?;
         }
         if self.retiring || self.running.is_some() || self.desk.forgetting {
             return Ok(());
-        }
-        // The rules can have given the deputy's name to another seat since a wake came.
-        let astray = |d: &Delivery| {
-            let msg = d.message.as_ref();
-            msg.is_ok_and(|msg| !deputy::takes(&self.cfg, msg))
-        };
-        while let Some(i) = self.pending.iter().position(astray) {
-            // Where that fails the hub gives it again, and it is turned away as it comes.
-            let d = self.pending.remove(i).context("no note")?;
-            turn_away(bus, &self.cfg, d).await?;
         }
         if self.close_again(bus, state, opts, turns).await? {
             return Ok(());

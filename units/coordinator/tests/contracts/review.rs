@@ -337,7 +337,7 @@ async fn task_labels_and_pr_labels_raise_the_tier_independently() {
 
 #[tokio::test]
 async fn owed_round_end_needs_both_statements_and_the_original_family() {
-    for reverse in [false, true] {
+    for (v, reverse) in [(2, false), (2, true), (3, false), (3, true)] {
         let (_p, _, ctx, _a) = answered().await;
         play(&ctx, &ready(4, NEXT, None)).await;
         play(&ctx, &pr(5, "opened-with-files", NEXT, Some(12))).await;
@@ -353,6 +353,7 @@ async fn owed_round_end_needs_both_statements_and_the_original_family() {
         let mut done = event("bridge/evt.bridge.turn.v2.examples/ok/round-end-done", 9);
         done.body["from_turn"] = json!(owed.env.id);
         done.body["family"] = json!("two");
+        (owed.env.v, done.env.v) = (v, v);
         let (a, b) = if reverse {
             (&done, &owed)
         } else {

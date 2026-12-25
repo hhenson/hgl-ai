@@ -6,10 +6,16 @@ use sha2::{Digest, Sha256};
 
 /// The id of a line in a request. The rules can still hold a row from before they checked
 /// the ids (units/rules/src/ways.rs), which `cmd.roles.turn` refuses. Its text counts all
-/// the same, so it goes under a stand-in that is the same each time.
+/// the same, so it goes under a stand-in that is the same each time. An id that looks like a
+/// stand-in gets one too, so that no row has the id of another's.
 fn line_id(id: &str) -> String {
     let fits = |c: char| c.is_ascii_alphanumeric() || "_.=-".contains(c);
-    if (1..=100).contains(&id.len()) && !id.starts_with(['.', '=']) && id.chars().all(fits) {
+    let stands_in = id.strip_prefix("way-").is_some_and(|rest| {
+        rest.len() == 16 && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    });
+    let valid =
+        (1..=100).contains(&id.len()) && !id.starts_with(['.', '=']) && id.chars().all(fits);
+    if valid && !stands_in {
         return id.into();
     }
     let digest = hex::encode(Sha256::digest(id));
@@ -95,12 +101,23 @@ mod tests {
         for id in ["a b", "", ".a", "=a", "é", &long] {
             let fit = line_id(id);
             assert!(fit.starts_with("way-") && fit.len() == 20, "{id}: {fit}");
-            assert_eq!(line_id(&fit), fit);
+            // A row that has this very id is another line.
+            assert_ne!(line_id(&fit), fit);
         }
         assert_ne!(line_id("a b"), line_id("a  b"));
-        for id in ["short-first", "_a.b=c", &long[..100]] {
+        for id in ["short-first", "way-short", "_a.b=c", &long[..100]] {
             assert_eq!(line_id(id), id);
         }
+        // With both there, the one that is taken back is told.
+        let twin = line_id("a b");
+        let row = json!({"text":"Short.","roles":["all"]});
+        let both = json!({"a b":row,(twin.as_str()):row});
+        let had = given(&both, 3, "deputy", None).unwrap();
+        let session = json!({"session":"s","ways":kept(&had)});
+        let left = json!({(twin.as_str()):row});
+        let told = given(&left, 4, "deputy", Some(&session)).unwrap();
+        assert_eq!(told["since"]["gone"], json!([line(&twin, "Short.")]));
+        assert_eq!(told["since"]["changed"], json!([]));
         // The request's contract takes the line.
         let mut p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
         let (examples, _) = p.contracts.examples("cmd.roles.turn.v2").unwrap();

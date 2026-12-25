@@ -610,14 +610,23 @@ impl Ways {
         found: &Found,
     ) -> Result<std::result::Result<Value, String>> {
         let id = &found.id;
-        if found.msg.is_none() {
+        let Some(msg) = &found.msg else {
             return Ok(Err(format!(
                 "the hub holds {id} no longer, so no turn can have it: \
                  `hgl-ai bridge override drop {id}` gives it up"
             )));
-        }
+        };
         let seat = found.seat()?;
         let to: Seat = serde_json::from_value(seat.clone())?;
+        if msg.env.kind == deputy::WAKE {
+            let rules = self.bus.hub.doc_get(RULES).await?.context("no rules")?;
+            if !deputy::woken(&rules.value, msg, &to) {
+                return Ok(Err(format!(
+                    "{id} is a wake, which only the deputy takes, from the notifier: \
+                     `hgl-ai bridge override drop {id}` gives it up"
+                )));
+            }
+        }
         let served = match &to {
             Seat::Topic { name, .. } => seat::document(name),
             _ => seat::document(&seat::key(&to)?),
@@ -797,6 +806,17 @@ impl Ways {
                         done(changed)
                     }
                     Some(_) => refused(match doc.value.get("end") {
+                        None if found
+                            .msg
+                            .as_ref()
+                            .is_some_and(|m| m.env.kind == deputy::WAKE) =>
+                        {
+                            format!(
+                                "no turn has the wake {}: its seat is not the deputy's, or its \
+                                 bridge stops for a restart of its host",
+                                found.id
+                            )
+                        }
                         None if list(&doc.value, "moves").is_empty() => format!(
                             "the seat's bridge answered stopped for a restart of its host, and \
                              starts no turn in this boot: restart it, then deliver {} anew",

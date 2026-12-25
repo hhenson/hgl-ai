@@ -983,6 +983,10 @@ async fn a_way_acts_on_the_note_as_it_was_read_and_on_no_other() {
         ),
         (unknown, "no note gone is on the hub"),
         (step, "`hgl-ai coordinator override step`"),
+        (
+            override_of("deliver", at("wake", "none")),
+            "which only the deputy takes",
+        ),
         (woken, "wakes the deputy, and no other seat takes it"),
         (override_of("deliver", at("step", 9)), "it is now --at none"),
         (

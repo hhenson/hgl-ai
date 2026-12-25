@@ -264,6 +264,44 @@ async fn a_wake_starts_a_turn_of_the_deputy_alone() {
     w.check();
 }
 
+/// A `deliver` that waits on a wake is answered before that goes, and one that is over already
+/// is not stated again.
+#[tokio::test(start_paused = true)]
+async fn a_wake_that_goes_leaves_no_override_open_and_no_second_end() {
+    let mut w = chat(chat_rules()).await;
+    let writer = w.h.p.connect(&w.h.p.identity("bridge"));
+    let seat = json!({"kind":"control","name":"desk"});
+    let turn = format!("20261217T000000Z-{PLAYED_HOST}-desk-1");
+    let asked = json!({"note":"asked","seat":seat,
+        "overrides":[{"request":"r1","way":"deliver"}]});
+    let over = json!({"note":"over","seat":seat,
+        "end":{"kind":"turn","turn":turn,"at":"20261217T000000Z"}});
+    for (id, doc) in [("asked", &asked), ("over", &over)] {
+        let name = format!("doc.bridge.note.{id}");
+        writer.doc_create(&name, doc.clone()).await.unwrap();
+    }
+    let running = w.start().await;
+    let hub = w.h.p.connect("notifier");
+    for (id, end) in [("asked", Ev::Term), ("over", Ev::Ack)] {
+        let note = Draft::new("note.wake", wake()).id(id);
+        let place = hub.send_note("desk", note).await.unwrap().place;
+        w.h.p
+            .hub
+            .until(|hub| hub.events(&place).contains(&end))
+            .await;
+    }
+    let doc = w.h.doc("doc.bridge.note.asked").await;
+    assert_eq!(doc["overrides"][0]["outcome"], "refused");
+    assert_eq!(w.h.doc("doc.bridge.note.over").await, over);
+    let mut ended = w.h.events("evt.bridge.note");
+    ended.retain(|m| m.body["state"] == "ended");
+    let ended: Vec<_> = ended.iter().map(|m| m.body["note"].clone()).collect();
+    assert_eq!(ended, ["asked"]);
+    assert!(w.roles.runs().is_empty());
+    running.stop().await.unwrap();
+    w.check();
+}
+
 /// A wake waits at the deputy, and the rules give the deputy another name and its old one to
 /// a designer. The designer has no turn on it.
 #[tokio::test(start_paused = true)]

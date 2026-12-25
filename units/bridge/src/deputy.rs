@@ -19,6 +19,15 @@ pub(super) fn takes(cfg: &SeatConfig, msg: &Message) -> bool {
     msg.env.kind != WAKE || (is(cfg) && msg.env.sender == "notifier")
 }
 
+/// The same by the rules alone, for a note to the seat `to` that nobody here need serve.
+pub(super) fn woken(rules: &Value, msg: &Message, to: &kit::hub::Seat) -> bool {
+    let deputy = |to: &kit::hub::Seat| match to {
+        kit::hub::Seat::Control { name } => name_in(rules) == Some(name.as_str()),
+        _ => false,
+    };
+    msg.env.kind != WAKE || (deputy(to) && msg.env.sender == "notifier")
+}
+
 pub(super) fn is(cfg: &SeatConfig) -> bool {
     cfg.role == ROLE
 }

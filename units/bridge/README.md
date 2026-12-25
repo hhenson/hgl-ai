@@ -466,7 +466,7 @@ for all. With none there is no `ways`.
   a turn that ran no model or was cut short.
 - A reviewer's first round, or that again, has a new session beside a saved one: no `since`.
 - A row whose id `cmd.roles.turn` refuses, from before the rules checked them, goes under a
-  stand-in id, `way-` and a digest of its own.
+  stand-in id, `way-` and 16 digits of a digest. A row whose own id has that form gets one too.
 - A control seat's own turn has a new session each time, the deputy's too: it gets no `since`.
 
 ### The deputy
@@ -485,7 +485,9 @@ and writes no handoff.
 - **A `note.wake` of the notifier** starts a turn as the owner's words do. It names no model,
   so it takes the default. One to another seat, or from another sender, is terminated. A
   control seat states it as dropped, also where the note waited as the rules gave the
-  deputy's name to that seat. `move` refuses one.
+  deputy's name to that seat. It first settles a `deliver` that waits as refused, and a
+  note that has its end is not stated again. `deliver` and `move` refuse a wake that is not
+  the deputy's.
 - **With no free account the note waits,** and the notes after it wait behind it, over all
   threads. The last later note of its own thread that names a model picks for it: where that
   row is free, the note goes on with it. An operator's `deliver` alone passes it. A note
