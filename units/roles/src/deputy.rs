@@ -116,39 +116,67 @@ pub fn check(j: &Job) -> Result<()> {
     Ok(())
 }
 
-/// The words of `text`, each whole and in small letters.
-fn terms(text: &str) -> Vec<String> {
-    let part = |c: char| c.is_alphanumeric() || "_-.#".contains(c);
-    text.split(|c: char| !part(c))
-        .map(|word| word.trim_matches('.').to_lowercase())
-        .filter(|word| !word.is_empty())
-        .collect()
-}
-
-/// Whether a search for `words` is one for the subject of the event that woke the turn. Each
-/// word is of the event's title or link, and one of them at least names more than its kind.
-fn of_subject(j: &Job, words: &str) -> bool {
+/// What the event that woke the turn is of, where its title names that: the unit of a
+/// roll-back, else a task or a repository. The note has no field for it (hgl-ai#5138), so
+/// this reads the beginning that the notifier gives a title (`units/notifier/src/item.rs`),
+/// which stands before every word of a reason. Any other title has no subject.
+pub fn subject(j: &Job) -> Option<String> {
     let event = &j.items()[0].note["body"]["event"];
-    let text = |key: &str| event[key].as_str().unwrap_or_default();
-    let known = [terms(text("title")), terms(text("link"))].concat();
-    let kind = terms(&text("kind").replace(['.', '_'], " "));
-    let asked = terms(words);
-    asked.iter().all(|word| known.contains(word))
-        && asked
-            .iter()
-            .any(|word| word.chars().count() > 2 && !kind.contains(word))
+    let title = event["title"].as_str()?;
+    const REPO: &str = "[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}";
+    let form = match event["kind"].as_str()? {
+        "evt.deploy.rolled_back" => {
+            "^([a-z][a-z0-9-]{0,31}) [0-9a-f]{12} rolled back on ".to_owned()
+        }
+        "evt.coordinator.decision" | "evt.builder.fault" | "evt.release.stopped" => {
+            format!("^({REPO}(?:#[0-9]+)?)[ :]")
+        }
+        "evt.receiver.report" => format!("^landing on ({REPO}(?:#[0-9]+)?)[ :]"),
+        kind if kind.ends_with(".override") => {
+            format!("^override [a-z0-9-]+ [a-z0-9-]+ ({REPO}#[0-9]+) ")
+        }
+        _ => return None,
+    };
+    let form = regex::Regex::new(&form).expect("static pattern");
+    let subject = form.captures(title)?.get(1)?.as_str();
+    // "the fleet" stands where the event names no repository.
+    (subject != "the").then(|| subject.to_owned())
 }
 
-/// The threads that a woken run's request `send` found for the subject of its event, by the
-/// bridge's answer `line`. Only in one of them may it write, where the event names none.
+/// Whether `row`, a thread of a search's answer, has `subject` as a word of its own, in its
+/// title or in a sentence that was found. Unit owner finds a word inside a longer one too.
+fn names(row: &Value, subject: &str) -> bool {
+    // The mark of a cut is part of its word, which is not whole then.
+    let part = |c: char| c.is_alphanumeric() || "_-.#\u{2026}".contains(c);
+    let has = |text: &str| {
+        let mut words = text.split(|c: char| !part(c));
+        words.any(|word| word.trim_matches('.').eq_ignore_ascii_case(subject))
+    };
+    let text = |of: &Value, key: &str| of[key].as_str().unwrap_or_default().to_owned();
+    let mut hits = row["hits"].as_array().into_iter().flatten();
+    has(&text(row, "title"))
+        || hits.any(|hit| {
+            has(&["before", "hit", "after"]
+                .map(|key| text(hit, key))
+                .concat())
+        })
+}
+
+/// The threads of the event's subject in the bridge's answer `line` to a woken run's request
+/// `send`, whatever words it searched for. Only in one of them may it write, where the event
+/// names none.
 pub fn found(j: &Job, send: &Value, line: &[u8]) -> Vec<String> {
-    let words = send["body"]["words"].as_str().unwrap_or_default();
-    if !j.woken() || send["kind"] != THREADS || !of_subject(j, words) {
+    if !j.woken() || send["kind"] != THREADS {
         return Vec::new();
     }
+    let Some(subject) = subject(j) else {
+        return Vec::new();
+    };
     let answer = value(line).unwrap_or_default();
     let threads = answer["threads"].as_array().into_iter().flatten();
-    let ids = threads.filter_map(|t| t["id"].as_str());
+    let ids = threads
+        .filter(|row| names(row, &subject))
+        .filter_map(|row| row["id"].as_str());
     ids.filter(|id| ask::names_thread(id))
         .map(str::to_owned)
         .collect()
@@ -173,11 +201,16 @@ pub fn refusal(j: &Job, out: &Outbox, thread: Option<&str>, body: &Value) -> Opt
             return Some(format!("this turn writes in {own} alone"));
         }
         None if !thread.is_some_and(|id| out.found.contains(id)) => {
-            let why = "this turn writes only in a thread that it found for the subject of the event. \
-                       Search with `hgl-ai thread find WORDS`, where each word is of its title or \
-                       link and one at least names its subject. If none is found, write \
-                       nothing";
-            return Some(why.into());
+            return Some(match subject(j) {
+                Some(subject) => format!(
+                    "this turn writes only in a thread that it found for the subject of the \
+                     event, and that names {subject} as a word of its own. Search with `hgl-ai \
+                     thread find {subject}`. If none is found, write nothing"
+                ),
+                None => "this turn has no thread to write in: the title of the event names no \
+                         subject. Write nothing"
+                    .into(),
+            });
         }
         _ => {}
     }

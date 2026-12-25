@@ -747,10 +747,13 @@ that is nothing it says so with `--thread-only`.
 | The event's link | Where the run writes |
 | --- | --- |
 | a thread of the console (`/t/ID`) | there alone |
-| anything else | in a thread that the run found by `hgl-ai thread find` with words of the event's title or link, one of which at least is not of the event's kind. A reply elsewhere is refused. Where there is none it writes nothing: unit owner takes no message to a thread that is not there |
+| anything else | in a thread that a search of the run returned, and that has the event's subject as a word of its own in its title or in a sentence that was found. A reply elsewhere is refused. Where there is none it writes nothing: unit owner takes no message to a thread that is not there |
 
-One message goes out for a wake, and a second is refused. The words bind the search to the
-event. Whether a thread that has them is of its subject is the run's to judge.
+One message goes out for a wake, and a second is refused. The subject is
+the unit of a roll-back, else the task or the repository, read from the beginning that the
+notifier gives the event's title, as the note has no field for it (#5138). With no subject
+there the run writes nothing. A unit's name can be a common word, such as `owner`, so whether
+a thread that has it is of the unit is the run's to judge.
 
 A run that writes nothing is `clean`, and the role says nothing in its place: the event goes
 to the owner by itself. A message of a wake has no link to a message answered, so it answers

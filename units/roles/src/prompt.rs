@@ -516,18 +516,19 @@ fn woken(j: &Job, relay: bool, s: &mut String) {
         None => writeln!(s, "The event has gone to the owner already."),
     };
     let how = "`, the body on stdin. It goes out when this turn ends.";
-    let _ = match crate::deputy::thread(j) {
-        Some(id) => writeln!(
+    let subject = crate::deputy::subject(j).filter(|_| relay);
+    let _ = match (crate::deputy::thread(j), subject) {
+        (Some(id), _) => writeln!(
             s,
             "It is of the thread {id}. Write there: `hgl-ai ask reply {id} --link TO=TEXT --body-file -{how} `hgl-ai thread show {id}` shows what was said there."
         ),
-        None if relay => writeln!(
+        (None, Some(subject)) => writeln!(
             s,
-            "Its link names no thread. Find the one of its subject with `hgl-ai thread find WORDS`, with words of its title that name the unit, the task or the repository, and write there: `hgl-ai ask reply ID --link TO=TEXT --body-file -{how} A reply in a thread that no such search found is refused. If no thread is of that subject, write in none: no command of this turn opens one. Then say in your last sentence what matters."
+            "Its link names no thread. Its subject is {subject}: find a thread of that with `hgl-ai thread find {subject}`, and write there: `hgl-ai ask reply ID --link TO=TEXT --body-file -{how} A reply is refused in a thread that no search of this turn found, or that does not have {subject} as a word of its own. One that has the word can still be of something else: read it first. If no thread is of that subject, write in none: no command of this turn opens one. Then say in your last sentence what matters."
         ),
-        None => writeln!(
+        (None, None) => writeln!(
             s,
-            "Its link names no thread, and none can be looked for in this turn. So write in none, and say in your last sentence what matters."
+            "Its link names no thread, and this turn cannot look for one, or the title names no subject. So write in none, and say in your last sentence what matters."
         ),
     };
     s.push_str(include_str!("../skills/wake.md"));
