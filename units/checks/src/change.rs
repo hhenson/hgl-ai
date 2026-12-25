@@ -24,6 +24,7 @@ use crate::{
     options::Options,
     source::Input,
     test_sleeps,
+    test_time,
 };
 
 /// The targets that are no unit: a caller names one where it names a unit, so no
@@ -172,6 +173,11 @@ pub fn check(input: &Input) -> Result<Report> {
     // Before the batch's members, which return early: the sum of a batch keeps it too.
     if let Some(base) = &input.base {
         report.extend(test_sleeps::check(
+            input.head.as_ref(),
+            base.as_ref(),
+            &diff,
+        )?);
+        report.extend(test_time::check(
             input.head.as_ref(),
             base.as_ref(),
             &diff,

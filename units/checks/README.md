@@ -11,7 +11,7 @@ one at a time and a layer near its cap only calls for a back-test.
 
 | Command | Rules |
 | --- | --- |
-| `change` | `one-area`, `unit-name`, `test-sleeps` |
+| `change` | `one-area`, `unit-name`, `test-sleeps`, `test-time` |
 | `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `level`, `example-changed`, `version-in-use` |
 | `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag` |
 | `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` |
@@ -155,8 +155,18 @@ it, and is not counted. The same mark leaves out any other counted line.
 
 A timer is a call of `interval` or `interval_at`, also by a renamed import; a method or a
 type's own function of that name is not one. A loop that checks `SystemTime::now()` is a
-polling loop, as with `Instant::now()` (hgl-ai#5350). Other reads of real time and real
-processes are still held by review.
+polling loop, as with `Instant::now()` (hgl-ai#5350).
+
+`test-time` (hgl-ai#5409, hgl-ai#2389, hgl-ai#1941): the unit-tier test code of a unit or
+of the kit gains no wall-clock read (`std::time::Instant::now`, `SystemTime::now`), child
+process spawn (`Command::new(`) or real hub start (`TestHub::start`/`try_start`,
+`HubOptions` `.start`/`try_start`, `LaidOut::start`/`try_start`), also by a renamed import.
+Like `test-sleeps`, counts are compared per target against `--base` with no baseline file.
+Integration-tier test code — items or files under `#[cfg(feature = "integration")]` or
+`"integration-tests"`, and `[[test]]` targets whose `required-features` are not enabled by
+default in `Cargo.toml` — is excluded. Paused Tokio time (`tokio::time::Instant::now`) is
+allowed. An approved exception is marked `// test-time: exception: <why>` on its line or
+above it, and is not counted.
 
 ## The native selection
 
@@ -206,9 +216,8 @@ files at `98ba2a9c4`, the newest commit that touches them), as the "Source in v2
 of hgl-ai#2389 gives it; each module's doc names its source. Nothing here links a crate
 of `crates/`.
 
-Not carried: `crates/ci/src/workspace.rs` and its census, the role image tooling, the
-crate group counts and every baseline with its count check, and the rules of `AGENTS.md`
-on other real time and real processes in tests (a later task of this unit).
+Not carried: `crates/ci/src/workspace.rs` and its census, the role image tooling, and the
+crate group counts and every baseline with its count check.
 
 Tests: `cargo test` runs the unit tier and `tests/contracts.rs`, which plays every
 example of the unit's contracts through the kit; `cargo test --features integration`
