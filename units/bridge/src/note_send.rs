@@ -98,9 +98,9 @@ pub(super) fn version(role: &str, kind: &str) -> Option<u32> {
     // The list is its own: a kind added below for the other roles is not opened for it.
     if role == deputy::ROLE {
         return match kind {
-            "evt.roles.run" => Some(2),
-            "evt.roles.question" | "evt.roles.proposed" | "req.owner.find" | "req.forge.find"
-            | "req.builder.log" | "req.tester.log" => Some(1),
+            "evt.roles.run" | "req.forge.find" => Some(2),
+            "evt.roles.question" | "evt.roles.proposed" | "req.owner.find" | "req.builder.log"
+            | "req.tester.log" => Some(1),
             _ => None,
         };
     }
@@ -122,14 +122,12 @@ pub(super) fn version(role: &str, kind: &str) -> Option<u32> {
         {
             Some(1)
         }
-        // Only these versions list issues, read one whole and close one. Every other
-        // role keeps version 1, which an older forge adaptor takes too.
-        "req.forge.find" if role == "triage" => Some(2),
+        // It reads alone: this version also lists issues and gives one whole (hgl-ai#5149).
+        "req.forge.find" => Some(2),
+        // Only this version closes an issue.
         "req.forge.write" if role == "triage" => Some(3),
-        "req.tester.run" | "req.builder.log" | "req.tester.log" | "req.forge.find"
-        | "req.forge.write" | "evt.roles.blocked" | "evt.roles.asked" | "evt.roles.question" => {
-            Some(1)
-        }
+        "req.tester.run" | "req.builder.log" | "req.tester.log" | "req.forge.write"
+        | "evt.roles.blocked" | "evt.roles.asked" | "evt.roles.question" => Some(1),
         _ => None,
     }
 }
@@ -1146,10 +1144,12 @@ mod relay_tests {
             "architect",
             "designer",
         ] {
-            assert_eq!(version(role, "req.forge.find"), Some(1), "{role}");
+            assert_eq!(version(role, "req.forge.find"), Some(2), "{role}");
             assert_eq!(version(role, "req.forge.write"), Some(1), "{role}");
         }
-        assert_eq!(version("triage", "req.forge.find"), Some(2));
+        for role in ["triage", deputy::ROLE] {
+            assert_eq!(version(role, "req.forge.find"), Some(2), "{role}");
+        }
         assert_eq!(version("triage", "req.forge.write"), Some(3));
     }
 
@@ -1188,7 +1188,7 @@ mod relay_tests {
                 ("evt.roles.question", 1),
                 ("evt.roles.run", 2),
                 ("req.builder.log", 1),
-                ("req.forge.find", 1),
+                ("req.forge.find", 2),
                 ("req.owner.find", 1),
                 ("req.tester.log", 1),
             ]
@@ -1203,7 +1203,7 @@ mod relay_tests {
                 ("evt.roles.run", 2),
                 ("req.builder.log", 1),
                 ("req.builder.run", 2),
-                ("req.forge.find", 1),
+                ("req.forge.find", 2),
                 ("req.forge.write", 1),
                 ("req.tester.log", 1),
                 ("req.tester.run", 1),
@@ -1397,18 +1397,19 @@ mod relay_tests {
         ));
         let find = json!({"words":"passkey","repos":["demo","other"]});
         let found = json!({"issues":[{"repo":"demo","issue":9,"title":"A passkey","state":"open",
-            "updated_at":"20261223T160500Z"}],"as_of":"20261223T165900Z"});
+            "labels":[],"created_at":"20261223T160500Z","updated_at":"20261223T160500Z"}],
+            "as_of":"20261223T165900Z"});
         let created = json!({"op":"create_issue","key":issue["key"],"number":2400,"created":true});
         let forge = p.connect(&p.identity("forge"));
         let mut requests = forge.requests("forge").await.unwrap();
-        for (kind, body, sent, value) in [
-            ("req.forge.find", &find, &find, found),
-            ("req.forge.write", &issue, &named, created),
+        for (kind, v, body, sent, value) in [
+            ("req.forge.find", 2, &find, &find, found),
+            ("req.forge.write", 1, &issue, &named, created),
         ] {
             let answer = async {
                 let d = requests.next().await.unwrap().unwrap();
                 let m = d.message.clone().unwrap();
-                assert_eq!((m.env.kind.as_str(), m.env.v), (kind, 1));
+                assert_eq!((m.env.kind.as_str(), m.env.v), (kind, v));
                 assert_eq!(m.env.role.as_deref(), Some("debugger"));
                 assert_eq!(m.body, *sent);
                 let reply = Reply::value(value.clone()).body(&m.env.id);
@@ -1497,9 +1498,9 @@ mod relay_tests {
     #[tokio::test(start_paused = true)]
     async fn a_control_seats_requests_go_in_its_roles_version() {
         for (role, kind, v) in [
-            (deputy::ROLE, "req.forge.find", 1),
+            (deputy::ROLE, "req.forge.find", 2),
             (deputy::ROLE, "req.owner.find", 1),
-            ("architect", "req.forge.find", 1),
+            ("architect", "req.forge.find", 2),
             ("architect", "req.forge.write", 1),
             ("triage", "req.forge.find", 2),
             ("triage", "req.forge.write", 3),
@@ -1531,20 +1532,66 @@ mod relay_tests {
         }
     }
 
-    /// Version 1 has no such op, and no list of issues.
+    /// A worker, a control seat and the deputy search by words and read one issue whole. Each
+    /// answer reaches the turn as the adaptor gave it, also its refusal.
     #[tokio::test(start_paused = true)]
-    async fn only_triage_closes_an_issue_or_lists_them() {
+    async fn every_role_finds_by_words_and_reads_one_issue_whole() {
+        for role in ["debugger", "architect", deputy::ROLE] {
+            let (mut p, handler) = if role == "debugger" {
+                let (p, handler) = bound_relay().await;
+                prepare(&handler).await;
+                (p, handler)
+            } else {
+                relay(role)
+            };
+            let (examples, _) = p.contracts.examples("forge-find-result.v2").unwrap();
+            let result = |name: &str| {
+                let example = examples.iter().find(|e| e.file.ends_with(name));
+                example.unwrap().value.clone()
+            };
+            let issue = |repo: &str| json!({"issue":{"repo":repo,"number":12}});
+            let private = "private, or not known to be public: hidden";
+            let forge = p.connect(&p.identity("forge"));
+            let mut requests = forge.requests("forge").await.unwrap();
+            for (body, reply) in [
+                (
+                    json!({"words":"passkey"}),
+                    Reply::value(result("found.json")),
+                ),
+                (issue("demo"), Reply::value(result("issue.json"))),
+                (issue("hidden"), Reply::refused(private)),
+            ] {
+                let answer = async {
+                    let d = requests.next().await.unwrap().unwrap();
+                    let m = d.message.clone().unwrap();
+                    assert_eq!((m.env.kind.as_str(), m.env.v), ("req.forge.find", 2));
+                    assert_eq!(m.env.role.as_deref(), Some(role));
+                    assert_eq!(m.body, body);
+                    let reply = reply.body(&m.env.id);
+                    forge.answer(&m, reply.clone()).await.unwrap();
+                    d.ack().await.unwrap();
+                    reply
+                };
+                let asked = [json!({"send":{"kind":"req.forge.find","body":body}})];
+                let (said, reply) = tokio::join!(replies(&mut p, &handler, &asked), answer);
+                assert_eq!(said[0], json!({"ok":reply}), "{role}");
+            }
+            let errors = p.check_published(&UnitToml::load(Path::new("unit.toml")).unwrap());
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+
+    /// The version of `req.forge.write` that every other role sends has no such op.
+    #[tokio::test(start_paused = true)]
+    async fn only_triage_closes_an_issue() {
         let close = json!({"op":"close_issue","key":"desk:close:demo-31","repo":"demo",
             "number":31,"comment":"A duplicate of demo#12."});
-        let list = json!({"repos":["demo"],"state":"open"});
         for role in ["architect", "controller", "designer"] {
             let (mut p, handler) = relay(role);
-            for (kind, body) in [("req.forge.write", &close), ("req.forge.find", &list)] {
-                let asked = [json!({"send":{"kind":kind,"body":body}})];
-                let said = replies(&mut p, &handler, &asked).await;
-                let why = format!("the body breaks the contract {kind}.v1");
-                assert_eq!(said[0], json!({"error":why}), "{role}");
-            }
+            let asked = [json!({"send":{"kind":"req.forge.write","body":close}})];
+            let said = replies(&mut p, &handler, &asked).await;
+            let why = "the body breaks the contract req.forge.write.v1";
+            assert_eq!(said[0], json!({"error":why}), "{role}");
             assert!(p.hub.stored().is_empty() && p.hub.sent_calls().is_empty());
         }
     }

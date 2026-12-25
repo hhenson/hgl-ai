@@ -395,17 +395,22 @@ async fn a_distilling_close_waits_for_its_login_and_so_does_its_second_run() {
 
 impl W {
     /// Advance the injected clock to the next reading of `login` and wait on
-    /// the hub event showing `account` signed in.
+    /// the hub event showing `account` signed in. Requires a short reading
+    /// interval (`<= 30s`) so one jump stays well inside the seat loop's
+    /// lease expiry (`beat + 60s`).
     async fn read_account(&self, account: &str) {
+        let step = self.h.opts.tuning.usage_every_s;
+        assert!(step <= 30, "usage_every_s ({step}) must stay inside expiry");
         let seen = self
             .h
             .events("evt.bridge.account")
             .into_iter()
             .filter(|m| m.body["login"] == "login")
             .count();
-        self.h.p.clock.advance(chrono::Duration::seconds(
-            self.h.opts.tuning.usage_every_s.into(),
-        ));
+        self.h
+            .p
+            .clock
+            .advance(chrono::Duration::seconds(step.into()));
         self.h
             .p
             .hub
@@ -453,6 +458,8 @@ fn usage_message(seat: Value, binding: Option<u64>, supplied: &str) -> Value {
 #[tokio::test(start_paused = true)]
 async fn a_forced_start_with_no_reading_never_takes_a_later_sign_in_for_run_usage() {
     let mut w = W::new().await;
+    w.h.opts.tuning.usage_every_s = 30;
+    w.h.opts.tuning.usage_min_s = 30;
     says(&w, signed_out());
     let mut answer = wrote(H1);
     answer["messages"] = json!([usage_message(
@@ -500,6 +507,8 @@ async fn real_admission_keeps_the_admitted_account_across_mid_turn_changes_and_r
     const OTHER: &str = "0123456789ab";
     const BOGUS: &str = "deadbeef0000";
     let mut w = W::new().await;
+    w.h.opts.tuning.usage_every_s = 30;
+    w.h.opts.tuning.usage_min_s = 30;
     says(&w, figures(GUARDED, w.h.p.clock.now()));
     let running = w.start().await;
     w.bind("impl", 1).await;
