@@ -26,13 +26,13 @@ use crate::clock::{Clock, UtcClock, utc_stamp, whole_second_up};
 use crate::hub::predecessor::Former;
 use crate::hub::returns::Returns;
 use crate::hub::{
-    Answer, Deliveries, Delivery, Doc, Draft, Hub, HubError, Message, Place, Result, Revision,
-    Revisions, Seat, SendReceipt, binding, is_host, is_id, new_id,
+    self, Answer, Deliveries, Delivery, Doc, Draft, Hub, HubError, Message, Place, Result,
+    Revision, Revisions, Seat, SendReceipt, binding, is_host, is_id, new_id,
 };
 use crate::settings;
 use crate::way::{
-    self, Aside, Changed, Check, Claim, LATE, NO_REASON, Outcome, Override, Record, Reply, SKIP,
-    Taken, UNSKIP, Up, WayOutcome,
+    self, Aside, Changed, Check, Claim, LATE, NO_REASON, Outcome, Override, Part, Record, Reply,
+    SKIP, Side, Taken, UNSKIP, Up, WayOutcome, short_refusal, short_way,
 };
 
 mod alive;
@@ -1324,14 +1324,14 @@ impl<U: Unit> Runner<U> {
                     let fresh = Claim {
                         request: m.env.id.clone(),
                         by: m.env.sender.clone(),
-                        way: ov.as_ref().ok().map(|ov| ov.way.clone()),
+                        way: ov.as_ref().ok().map(|ov| short_way(&ov.way)),
                         env: m.env.fixed(),
                         body: m.body.clone(),
                         event: new_id(),
                         refusal: match &ov {
                             _ if late => Some(LATE.to_owned()),
-                            Err(why) => Some(why.clone()),
-                            Ok(_) => None,
+                            Err(why) => Some(short_refusal(why)),
+                            Ok(ov) => ov.over().map(|cut| cut.why()),
                         },
                         acts: false,
                         published: false,
@@ -1369,6 +1369,7 @@ impl<U: Unit> Runner<U> {
                     self.ctx.unit
                 ))),
             };
+            let event = claim.event.clone();
             let outcome = match way {
                 Way::Out(outcome) => outcome,
                 Way::Later => return Ok(None),
@@ -1376,7 +1377,7 @@ impl<U: Unit> Runner<U> {
                 // The claim decides it: a run that acted meanwhile has moved it on.
                 Way::Refuse(why) => {
                     let refusing = Claim {
-                        refusal: Some(why.clone()),
+                        refusal: Some(short_refusal(&why)),
                         ..claim
                     };
                     match self.put_at(&claim_name, &refusing, revision).await? {
@@ -1385,13 +1386,21 @@ impl<U: Unit> Runner<U> {
                     }
                 }
             };
-            return self.record(m, ov, outcome).await.map(Some);
+            return self.record(m, ov, outcome, &event).await.map(Some);
         }
     }
 
-    /// Write the record of an override once, commit it, and answer it.
-    async fn record(&self, m: &Message, ov: Override, outcome: WayOutcome) -> Result<Reply> {
-        let (outcome, refusal, changed) = match outcome {
+    /// Write the record of an override once, commit it, and answer it. A value that it has
+    /// no room for is in parts, written before it.
+    async fn record(
+        &self,
+        m: &Message,
+        ov: Override,
+        outcome: WayOutcome,
+        event: &str,
+    ) -> Result<Reply> {
+        let over = ov.over();
+        let (outcome, refusal, mut changed) = match outcome {
             WayOutcome::Done(changed) => match changed.check() {
                 Ok(()) => (Outcome::Done, None, changed),
                 Err(why) => {
@@ -1404,7 +1413,8 @@ impl<U: Unit> Runner<U> {
             }
             WayOutcome::Refused(why) => (Outcome::Refused, Some(why), Changed::default()),
         };
-        let record = Record {
+        changed.bound();
+        let mut record = Record {
             request: m.env.id.clone(),
             by: m.env.sender.clone(),
             way: ov.way,
@@ -1415,21 +1425,94 @@ impl<U: Unit> Runner<U> {
             refusal,
             changed,
         };
+        if record.outcome == Outcome::Refused {
+            record.bound(over);
+        }
         let name = self.record_name(&m.env.id);
-        let (record, repeated) = match self.ctx.hub.doc_create(&name, to_value(&record)).await {
-            Ok(_) => (record, false),
-            // Another instance recorded it first: answer what it did.
-            Err(HubError::Conflict { .. }) => match self.read(&name).await? {
-                Some(theirs) => (theirs, true),
-                None => (record, false),
-            },
-            Err(e) => return Err(e),
-        };
+        let mut theirs = None;
+        if !self.fits(&record, event) {
+            // Once there is a record, no attempt writes a part.
+            theirs = self.read(&name).await?;
+            if theirs.is_none() {
+                self.keep_in_parts(&mut record, event).await?;
+            }
+        }
+        if theirs.is_none() {
+            match self.ctx.hub.doc_create(&name, to_value(&record)).await {
+                Ok(_) => {}
+                // Another instance recorded it first: answer what it did.
+                Err(HubError::Conflict { .. }) => theirs = self.read(&name).await?,
+                Err(e) => return Err(e),
+            }
+        }
+        let repeated = theirs.is_some();
+        let record = theirs.unwrap_or(record);
         self.commit(&record).await?;
         tracing::info!(unit = %self.ctx.unit, request = %record.request, way = %record.way,
             outcome = ?record.outcome, "override");
         let reply = answer_of(&record);
         Ok(if repeated { reply.repeated() } else { reply })
+    }
+
+    /// `evt.<unit>.override` of `record`, under the id that its claim fixed.
+    fn event(&self, record: &Record, id: &str) -> Draft {
+        let kind = format!("evt.{}.override", self.ctx.unit);
+        Draft::new(kind, to_value(record)).v(V).id(id)
+    }
+
+    /// Whether the event of `record` has room for it. The document has more
+    /// ([`hub::nats::MAX_DOC_BYTES`]).
+    fn fits(&self, record: &Record, event: &str) -> bool {
+        let hub = &self.ctx.hub;
+        let (env, body) = self
+            .event(record, event)
+            .stamp(hub.identity(), hub.clock().as_ref());
+        let place = Place::new(hub::EVENTS, 0);
+        Message { env, body, place }.encode().len() <= hub::nats::MAX_MESSAGE_BYTES
+    }
+
+    /// Move the values of `record` that it has no room for into parts, the larger one
+    /// first. A second attempt has the same values, and writes each part again over what
+    /// the first one left.
+    async fn keep_in_parts(&self, record: &mut Record, event: &str) -> Result<()> {
+        let text = |v: &Option<Value>| v.as_ref().map(Value::to_string).unwrap_or_default();
+        let mut sides = [
+            (Side::Before, text(&record.changed.before)),
+            (Side::After, text(&record.changed.after)),
+        ];
+        if sides[1].1.len() > sides[0].1.len() {
+            sides.reverse();
+        }
+        for (side, text) in sides.iter().filter(|(_, text)| !text.is_empty()) {
+            let (whole, parts) = Part::split(&record.request, *side, text);
+            for part in parts {
+                let name = Part::name(&self.ctx.unit, &record.request, *side, part.part);
+                self.put_over(&name, to_value(&part)).await?;
+            }
+            let (inline, in_parts) = record.changed.side(*side);
+            (*inline, *in_parts) = (None, Some(Box::new(whole)));
+            if self.fits(record, event) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Write `value` at `name`, whatever is there.
+    async fn put_over(&self, name: &str, value: Value) -> Result<()> {
+        let hub = &self.ctx.hub;
+        loop {
+            let written = match hub.doc_get(name).await? {
+                Some(doc) if doc.value == value => return Ok(()),
+                Some(doc) => hub.doc_update(name, value.clone(), doc.revision).await,
+                None => hub.doc_create(name, value.clone()).await,
+            };
+            match written {
+                Ok(_) => return Ok(()),
+                Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// After its record: `evt.<unit>.override` from it, under the id that the claim
@@ -1442,8 +1525,7 @@ impl<U: Unit> Runner<U> {
         while let Some((claim, revision)) = self.read_at::<Claim>(&name).await?
             && !claim.published
         {
-            let draft = Draft::new(format!("evt.{}.override", self.ctx.unit), to_value(record));
-            hub.publish(draft.v(V).id(&claim.event)).await?;
+            hub.publish(self.event(record, &claim.event)).await?;
             let published = Claim {
                 published: true,
                 ..claim

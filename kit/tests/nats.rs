@@ -24,7 +24,7 @@ use hgl_ai_kit::hub::{Answer, Draft, Hub, HubError};
 use hgl_ai_kit::testing::hub_process::OwnedDir;
 use hgl_ai_kit::testing::hub_suite::{self, Fixture};
 use hgl_ai_kit::testing::layout::{LaidOut, Layout, Target, UnitRights};
-use hgl_ai_kit::{Clock, Message, Place, Reply, ScriptedClock, Seat, State};
+use hgl_ai_kit::{Clock, Message, Place, Reply, ScriptedClock, Seat, State, WayOutcome};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -1409,6 +1409,102 @@ async fn set_full(f: &Nats, stream: &str, full: bool) {
         DiscardPolicy::Old
     };
     f.hub.admin().update_stream(config).await.unwrap();
+}
+
+/// A unit whose way `loosen` gives its values, and gives none when it is run again.
+struct Rewrites([serde_json::Value; 2], AtomicBool);
+
+#[async_trait]
+impl hgl_ai_kit::Unit for Rewrites {
+    async fn way(&self, _: &hgl_ai_kit::Ctx, _: &Message, _: &hgl_ai_kit::Override) -> WayOutcome {
+        if self.1.swap(true, Ordering::SeqCst) {
+            return WayOutcome::Refused("it ran twice".into());
+        }
+        let [before, after] = self.0.clone().map(Some);
+        WayOutcome::Done(hgl_ai_kit::Changed {
+            before,
+            after,
+            ..Default::default()
+        })
+    }
+}
+
+/// The record of an override on a real hub (hgl-ai#2719): small values are inline, those
+/// that an event has no room for are in parts and read back whole, and a request over a
+/// bound is refused with a record. Asked again, each is answered as before.
+#[tokio::test]
+async fn an_override_of_any_size_is_recorded_and_answered_again() {
+    use hgl_ai_kit::way::Side;
+    let f = Nats::start().await;
+    let hub = f.connect("aside").await;
+    let asker = f.connect("asker").await;
+    let key = f.hub.credential("asker").public_key();
+    let text = |n: usize| json!({ "text": "\u{e9}\"".repeat(n) });
+    let body = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
+    let mut wide = body.clone();
+    wide["item"]["more"] = json!("x".repeat(1_000_000));
+    let over = Reply::refused("its item is over 16384 bytes");
+    let events = f.hub.admin().get_stream("EVT").await.unwrap();
+    for (id, values, body, first, in_parts) in [
+        (
+            "small",
+            [json!(1), json!(null)],
+            &body,
+            Reply::done(),
+            false,
+        ),
+        (
+            "large",
+            [text(600_000), text(400_000)],
+            &body,
+            Reply::done(),
+            true,
+        ),
+        ("over", [json!(1), json!(2)], &wide, over, false),
+    ] {
+        let unit = Rewrites(values.clone(), AtomicBool::new(false));
+        let mut service = hgl_ai_kit::Service::new("aside", "v1", hub.clone())
+            .boot(f.clock.now(), None)
+            .ways(&["loosen"])
+            .start(unit)
+            .await
+            .unwrap();
+        let until = f.clock.now() + chrono::Duration::seconds(30);
+        for (settled, want) in [(1, first.clone()), (2, first.clone().repeated())] {
+            if settled == 2 {
+                // The hub takes no repeat of the ask itself so soon after it.
+                let kind = "req.aside.override";
+                let time = hgl_ai_kit::clock::utc_stamp(f.clock.now());
+                let env = json!({ "id": id, "kind": kind, "v": 1, "time": time,
+                    "sender": "asker", "until": hgl_ai_kit::clock::utc_stamp(until),
+                    "reply": reply_subject("aside", &key, kind, id) });
+                let again = json!({ "env": env, "body": body });
+                f.inject(kind, serde_json::to_vec(&again).unwrap()).await;
+                service.wait(|s| s.settled.len() == settled).await;
+            }
+            let ask = Draft::new("req.aside.override", body.clone()).id(id);
+            let Answer::Reply(reply) = asker.request(ask, until).await.unwrap() else {
+                panic!("no reply")
+            };
+            assert_eq!(Reply::of(&reply.body).unwrap().1, want, "{id}");
+            service.wait(|s| s.settled.len() == settled).await;
+        }
+        service.stop().await.unwrap();
+        let name = format!("doc.aside.override.{id}");
+        let kept = hub.doc_get(&name).await.unwrap().unwrap().value;
+        let event = events.get_last_raw_message_by_subject("evt.aside.override");
+        let event = event.await.unwrap();
+        let event = Message::decode(&event.payload, Place::new("EVT", event.sequence)).unwrap();
+        assert!(event.body == kept, "{id}");
+        assert_eq!(kept.get("before_parts").is_some(), in_parts, "{id}");
+        let refused = first.state == State::Refused;
+        assert_eq!(kept.get("cut").is_some(), refused, "{id}");
+        let record: hgl_ai_kit::Record = serde_json::from_value(kept).unwrap();
+        for (side, value) in [Side::Before, Side::After].into_iter().zip(values) {
+            let read = record.value(&*hub, "aside", side).await.unwrap();
+            assert!(read == (!refused).then_some(value), "{id} {side:?}");
+        }
+    }
 }
 
 /// A reply that the hub cannot store now keeps its request: the service ends, and the

@@ -1954,6 +1954,338 @@ async fn loosening(player: &Player) -> Running {
         .unwrap()
 }
 
+/// A unit whose way `loosen` gives these values, and counts how often it runs.
+#[derive(Clone)]
+struct Rewrites(hgl_ai_kit::Changed, Arc<AtomicUsize>);
+
+impl Rewrites {
+    fn new(before: Value, after: Value) -> Self {
+        let changed = hgl_ai_kit::Changed {
+            before: Some(before),
+            after: Some(after),
+            revision: Some(4),
+            ..Default::default()
+        };
+        Self(changed, Arc::default())
+    }
+
+    async fn start(&self, player: &Player) -> Running {
+        Service::new("sample", "v1", player.connect("sample"))
+            .boot(chrono::DateTime::UNIX_EPOCH, None)
+            .started(chrono::DateTime::UNIX_EPOCH)
+            .ways(&["loosen"])
+            .start(self.clone())
+            .await
+            .unwrap()
+    }
+}
+
+#[async_trait::async_trait]
+impl Unit for Rewrites {
+    async fn way(&self, _: &Ctx, _: &Message, _: &hgl_ai_kit::Override) -> hgl_ai_kit::WayOutcome {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        hgl_ai_kit::WayOutcome::Done(self.0.clone())
+    }
+}
+
+/// The names written that begin with `stem`, in order.
+fn written(player: &Player, stem: &str) -> Vec<String> {
+    let writes = player.hub.writes().into_iter().map(|w| w.name);
+    writes
+        .filter_map(|n| n.strip_prefix(stem).map(str::to_owned))
+        .collect()
+}
+
+/// Nothing the kit wrote is larger than the hub takes, and all of it is by its contract.
+fn all_fits(player: &mut Player) {
+    use hgl_ai_kit::hub::nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES};
+    for w in player.hub.writes() {
+        let n = w.value.to_string().len();
+        assert!(n <= MAX_DOC_BYTES, "{}: {n}", w.name);
+        if w.name.contains(".override-part.") {
+            let errors = player.contracts.check_value("override-part.v1", &w.value);
+            assert!(errors.is_empty(), "{}: {errors:?}", w.name);
+        }
+    }
+    for s in player.hub.stored() {
+        if s.subject == "evt.sample.override" {
+            assert!(s.bytes.len() <= MAX_MESSAGE_BYTES, "{}", s.bytes.len());
+            let event = s.decode().unwrap().to_json();
+            let errors = player.contracts.check("override-record.v1", &event);
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+}
+
+/// `n` bytes of text whose JSON is longer, and that no cut by bytes may break.
+fn long_text(n: usize) -> Value {
+    json!({ "text": "\u{e9}\"".repeat(n / 3) })
+}
+
+/// A rewrite's values are inline where the event has room for them, else in parts written
+/// before the record, the larger one first (hgl-ai#2719). Asked again, it reads as before.
+#[tokio::test]
+async fn a_rewrite_too_large_for_its_record_is_kept_in_parts() {
+    use hgl_ai_kit::way::Side;
+    let small = json!({ "n": 1 });
+    let half = long_text(500_000);
+    let large = long_text(1_000_000);
+    for (before, after, parts) in [
+        (small.clone(), Value::Null, vec![]),
+        (large.clone(), small.clone(), vec!["before.1", "before.2"]),
+        (small, half.clone(), vec![]),
+        // Either would fit alone.
+        (half.clone(), long_text(500_001), vec!["after.1"]),
+        (
+            large.clone(),
+            long_text(900_000),
+            vec!["before.1", "before.2", "after.1", "after.2"],
+        ),
+    ] {
+        let mut player = Player::new(&contracts()).unwrap();
+        let unit = Rewrites::new(before.clone(), after.clone());
+        let mut running = unit.start(&player).await;
+        let body = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
+        for again in [false, true] {
+            let reply = override_reply(&player, &mut running, "o1", body.clone()).await;
+            let done = Reply::done();
+            assert_eq!(reply, if again { done.repeated() } else { done });
+        }
+        assert_eq!(unit.1.load(Ordering::SeqCst), 1);
+        let mut order: Vec<_> = parts.iter().map(|p| format!("-part.o1.{p}")).collect();
+        order.insert(0, "-claim.o1".into());
+        order.extend([".o1".into(), "-claim.o1".into()]);
+        assert_eq!(written(&player, "doc.sample.override"), order);
+        all_fits(&mut player);
+        let [event] = &records(&player)[..] else {
+            panic!("one record")
+        };
+        for side in ["before", "after"] {
+            let in_parts = parts.iter().filter(|p| p.starts_with(side)).count();
+            let count = event
+                .get(format!("{side}_parts"))
+                .map(|p| p["parts"].clone());
+            assert_eq!(count, (in_parts > 0).then(|| json!(in_parts)));
+            assert_eq!(event.get(side).is_some(), in_parts == 0);
+        }
+        let hub = player.connect("sample");
+        let record: hgl_ai_kit::Record = serde_json::from_value(event.clone()).unwrap();
+        for (side, value) in [(Side::Before, before), (Side::After, after)] {
+            let read = record.value(&*hub, "sample", side).await.unwrap();
+            assert!(read == Some(value), "{side:?}");
+        }
+    }
+}
+
+/// PC-10: stopped at any write of a large rewrite, the next process finishes it: each part
+/// again over what is there, one record and one event.
+#[tokio::test]
+async fn a_rewrite_in_parts_that_was_cut_short_is_finished() {
+    use hgl_ai_kit::way::Side;
+    let before = long_text(1_000_000);
+    for (at, asked) in [
+        ("doc.sample.override-part.o1.before.1", 2),
+        ("doc.sample.override-part.o1.before.2", 2),
+        ("doc.sample.override.o1", 2),
+        ("evt.sample.override", 1),
+    ] {
+        let mut player = Player::new(&contracts()).unwrap();
+        let hub = player.connect("sample");
+        // What a first attempt of other content left.
+        let old = json!({ "request": "o1", "side": "before", "part": 2, "data": "AAAA" });
+        hub.doc_create("doc.sample.override-part.o1.before.2", old)
+            .await
+            .unwrap();
+        let unit = Rewrites::new(before.clone(), json!(1));
+        player.hub.cut(at, 0);
+        let first = unit.start(&player).await;
+        let body = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
+        let request = override_request("o1", "20261218T010000Z", body);
+        player.hub.inject("req.sample.override", request);
+        assert!(first.join().await.is_err(), "{at}");
+        let mut next = unit.start(&player).await;
+        next.wait(|s| s.answered.iter().any(|a| a == "o1")).await;
+        assert_eq!(unit.1.load(Ordering::SeqCst), asked, "{at}");
+        let events = records(&player);
+        assert_eq!(events.len(), 1, "{at}");
+        let kept = hub
+            .doc_get("doc.sample.override.o1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.value, events[0], "{at}");
+        let record: hgl_ai_kit::Record = serde_json::from_value(kept.value).unwrap();
+        let read = record.value(&*hub, "sample", Side::Before).await.unwrap();
+        assert!(read.as_ref() == Some(&before), "{at}");
+        all_fits(&mut player);
+    }
+}
+
+/// Once there is a record, a slower attempt writes no part and answers what it says.
+#[tokio::test]
+async fn an_attempt_that_finds_a_record_writes_no_part() {
+    let player = Player::new(&contracts()).unwrap();
+    let unit = Rewrites::new(long_text(1_000_000), json!(1));
+    let mut running = unit.start(&player).await;
+    let body = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
+    // It has read that there is none, and is held there.
+    let read = player.hub.gate("get:doc.sample.override.o1");
+    let request = override_request("o1", "20261218T010000Z", body);
+    player.hub.inject("req.sample.override", request);
+    read.reached().await;
+    let theirs = json!({ "request": "o1", "by": "operator", "way": "loosen",
+        "item": { "id": "m9" }, "reason": "r", "outcome": "done", "after": 2 });
+    let hub = player.connect("sample");
+    hub.doc_create("doc.sample.override.o1", theirs.clone())
+        .await
+        .unwrap();
+    read.open();
+    running.wait(|s| s.answered.iter().any(|a| a == "o1")).await;
+    assert_eq!(
+        reply_of(&player.reply("o1").unwrap().body),
+        Reply::done().repeated()
+    );
+    assert_eq!(records(&player), [theirs]);
+    assert_eq!(written(&player, "doc.sample.override-part."), [""; 0]);
+}
+
+/// A value whose parts are not what its record says is unreadable, never another value.
+#[tokio::test]
+async fn a_value_with_a_wrong_part_is_unreadable() {
+    use hgl_ai_kit::way::Side;
+    let player = Player::new(&contracts()).unwrap();
+    let hub = player.connect("sample");
+    let unit = Rewrites::new(long_text(1_000_000), json!(1));
+    let mut running = unit.start(&player).await;
+    let body = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
+    override_reply(&player, &mut running, "o1", body).await;
+    let record = || {
+        let record = records(&player).remove(0);
+        serde_json::from_value::<hgl_ai_kit::Record>(record).unwrap()
+    };
+    let name = "doc.sample.override-part.o1.before.2";
+    let part = hub.doc_get(name).await.unwrap().unwrap();
+    let data = part.value["data"].as_str().unwrap();
+    // Another text of the same length, one that is not whole, and text that is no base64.
+    let other = format!("AAAA{}", &data[4..]);
+    let mut at = part.revision;
+    for (data, why) in [
+        (other.as_str(), "not of its digest"),
+        ("AAAA", "not of its digest"),
+        ("AB==", "part 2 does not decode"),
+    ] {
+        let mut value = part.value.clone();
+        value["data"] = json!(data);
+        at = hub.doc_update(name, value, at).await.unwrap();
+        let read = record().value(&*hub, "sample", Side::Before).await;
+        let read = read.unwrap_err().to_string();
+        assert!(read.contains(why), "{read}");
+    }
+    hub.doc_delete(name, at).await.unwrap();
+    let read = record().value(&*hub, "sample", Side::Before).await;
+    assert!(read.unwrap_err().to_string().contains("part 2 is missing"));
+    let mut both = record();
+    both.changed.before = Some(json!(1));
+    let read = both.value(&*hub, "sample", Side::Before).await;
+    assert!(
+        read.unwrap_err()
+            .to_string()
+            .contains("inline and in parts")
+    );
+}
+
+/// An override over a bound of `override.v2` is refused before its way runs, at each
+/// version, and its record holds what always fits and says what it cut (hgl-ai#2719).
+#[tokio::test]
+async fn an_override_over_a_bound_is_refused_with_a_record_that_fits() {
+    let name = |n: usize| format!("w{}", "x".repeat(n - 1));
+    let long = "\u{1}".repeat(150_000);
+    let small = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
+    for (field, value, why) in [
+        ("way", json!(name(65)), "its way is over 64 characters"),
+        ("way", json!(name(900_000)), "its way is over 64 characters"),
+        (
+            "reason",
+            json!("r".repeat(4097)),
+            "its reason is over 4096 characters",
+        ),
+        ("reason", json!(long), "its reason is over 4096 characters"),
+        (
+            "item",
+            json!({ "id": "m9", "pr": 12, "more": "x".repeat(900_000) }),
+            "its item is over 16384 bytes",
+        ),
+    ] {
+        let mut player = Player::new(&contracts()).unwrap();
+        let unit = Rewrites::new(json!(1), json!(2));
+        let mut running = unit.start(&player).await;
+        let mut body = small.clone();
+        body[field] = value;
+        for again in [false, true] {
+            let reply = override_reply(&player, &mut running, "o1", body.clone()).await;
+            let refused = Reply::refused(why);
+            assert_eq!(reply, if again { refused.repeated() } else { refused });
+        }
+        assert_eq!(unit.1.load(Ordering::SeqCst), 0);
+        all_fits(&mut player);
+        let [record] = &records(&player)[..] else {
+            panic!("one record")
+        };
+        let cut = record["cut"].as_object().unwrap();
+        assert_eq!(cut.keys().collect::<Vec<_>>(), [field]);
+        let whole = match &body[field] {
+            Value::String(s) => s.clone(),
+            item => item.to_string(),
+        };
+        assert_eq!(cut[field]["bytes"], whole.len());
+        let kept = &record[field];
+        match field {
+            "item" => assert_eq!(kept, &json!({ "id": "m9", "pr": 12 })),
+            _ => {
+                let kept = kept.as_str().unwrap();
+                assert!(whole.starts_with(kept));
+                let most = if field == "way" { 64 } else { 4096 };
+                assert_eq!(kept.chars().count(), most);
+            }
+        }
+        // The request's own body is whole in its claim.
+        let claim = player.hub.writes().remove(0);
+        assert!(claim.value["body"] == body, "{field}");
+    }
+}
+
+/// A refusal of any length has its record and its claim: one that names what the request
+/// gave, late or not, and one of the unit's own.
+#[tokio::test]
+async fn a_long_refusal_is_cut_to_what_fits() {
+    let mut player = Player::new(&contracts()).unwrap();
+    let hub = player.connect("sample");
+    let long = "\u{1}".repeat(100_000);
+    hub.doc_create("doc.sample.ready", json!(long))
+        .await
+        .unwrap();
+    let mut running = patient(&player).await;
+    let body = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
+    let reply = override_reply(&player, &mut running, "o1", body.clone()).await;
+    assert_eq!(reply, Reply::refused("\u{1}".repeat(4096)));
+    // No override: it is refused with its own text, and has no record.
+    let mut bad = body.clone();
+    bad["way"] = json!("X".repeat(900_000));
+    let reply = override_reply(&player, &mut running, "o2", bad).await;
+    let why = reply.reason.unwrap();
+    assert!(why.starts_with("not an override") && why.chars().count() == 4096);
+    // Late and over a bound: refused as late, and cut all the same.
+    player.clock.advance(chrono::Duration::hours(2));
+    let mut over = body;
+    over["reason"] = json!("r".repeat(5000));
+    let reply = override_reply(&player, &mut running, "o3", over).await;
+    assert_eq!(reply, Reply::refused(LATE_REASON));
+    let records = records(&player);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1]["cut"]["reason"]["bytes"], 5000);
+    all_fits(&mut player);
+}
+
 /// A unit whose way `loosen` waits for `doc.sample.ready`, which says how it ends.
 struct Patient;
 

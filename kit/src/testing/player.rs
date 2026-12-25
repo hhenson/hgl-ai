@@ -1240,9 +1240,11 @@ impl Player {
             // Under this name a unit may have a document of its own, which the kit leaves.
             let beat =
                 key.is_some_and(|k| k.starts_with("alive.")) && w.value.get("every_s").is_some();
-            let contract = match beat {
-                true => Some(ALIVE.to_owned()),
-                false => doc_contract_of(unit, &w.name),
+            let part = key.is_some_and(|k| k.starts_with("override-part."));
+            let contract = match (beat, part) {
+                (true, _) => Some(ALIVE.to_owned()),
+                (_, true) => Some("override-part.v1".to_owned()),
+                _ => doc_contract_of(unit, &w.name),
             };
             match contract {
                 Some(id) => {
