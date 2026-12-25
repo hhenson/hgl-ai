@@ -31,7 +31,9 @@ const RELEASE_LIST: &str = "units/release/release.toml";
 
 pub fn run(ctx: &Ctx) -> Result<Done> {
     let options = Options::parse(ctx, false)?;
-    check(&Input::read(ctx, &options, false)?)?.finish()
+    check(&Input::read(ctx, &options, false)?)?
+        .only(&options.rules)
+        .finish()
 }
 
 /// `contracts/<dir>/<id>.schema.json`: the id and the directory.

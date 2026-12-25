@@ -1,7 +1,7 @@
 //! v2 doctor/macos role_check and separation checks. Probe the configured
 //! cap separately from bridge-side allowance probes under the login user.
 use crate::{
-    client::{Host, Limits, Role, Settings},
+    client::{Host, Limits, Settings},
     files,
     sys::{Cmd, RealSystem, System},
 };
@@ -255,7 +255,7 @@ fn worker_check(host: &Host, s: &Settings, unit: &str) -> Result<()> {
             .iter()
             .find(|u| u.unit == unit)
             .context("worker")?;
-        let role = if worker.per_host || host.role == Role::Build {
+        let role = if worker.per_host || host.role.builds() {
             format!("{unit}.{}", s.host)
         } else {
             unit.to_owned()

@@ -289,11 +289,15 @@ Pass the published source unchanged to `hgl-ai test log --step`.
 
 ## Commands
 
-`hgl-ai test list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--limit N]`
-lists test runs from `doc.tester.run.*` in ascending run-ID order. `--status` accepts `queued`,
-`paused`, `running`, `pass`, `fail`, `not-run` or `stopped`; `--platform` accepts an operating
-system (`linux`, `macos`, `windows`) or `<os>-<arch>` (`linux-x86_64`, `macos-arm64`,
-`macos-aarch64`); `--limit` takes a positive integer and keeps the last `N` matching runs.
+`hgl-ai test list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--host HOST] [--purpose PURPOSE] [--limit N]`
+lists test runs from `doc.tester.run.*` in ascending run-ID order, one line each: ID, status,
+repository, unit, platform, host, purpose and start time, with `-` for what a run does not
+have. `--json` gives the array of whole run documents, `[]` when none matches. `--status`
+accepts `queued`, `paused`, `running`, `pass`, `fail`, `not-run` or `stopped`; `--platform`
+accepts an operating system (`linux`, `macos`, `windows`) or `<os>-<arch>` (`linux-x86_64`,
+`macos-arm64`, `macos-aarch64`); `--host` takes the host that the run is on; `--purpose`
+accepts `iterate`, `ready`, `gate`, `custom`, `release`, `artifact` or `nightly`; `--limit`
+takes a positive integer and keeps the last `N` matching runs.
 
 `hgl-ai test speed [UNIT] [--platform PLATFORM]` summarizes measured durations (`count`,
 `median_ms`, `p90_ms`, `max_ms`, `hosts`, and per-step `steps` timings) of passed runs that
@@ -301,7 +305,19 @@ were neither reused nor replaced, grouped by `<repo>/<unit>/<platform>-<arch>`. 
 steps with a recorded `wall_ms` count toward per-step timings; runs or steps without `wall_ms`
 are omitted rather than counted as zero.
 
-Both commands support `--json` and reject malformed or unknown options with exit status 2.
+`hgl-ai test flakes [UNIT] [--repo REPO] [--unit UNIT] [--platform PLATFORM] [--step STEP] [--limit N]`
+shows how often each step passed only on a later attempt in the last seven days: repository,
+unit, platform, step, flakes and runs, and the rate. The highest rate comes first, then by
+name. `UNIT` and `--unit` are the same, so only one of them can be given. `--platform` is as
+for `list`; with a processor only its runs count. `--limit` keeps the first `N` rates of all
+units together. `move to integration` marks a rate above the recipe's `flakes` policy. With
+`--json` the rates are grouped by `<repo>/<unit>`, in the same order in each group.
+
+`hgl-ai test resources [HOST]` has a line for each host with the memory for steps and the
+main [figures in force](#the-memory-that-a-step-reserves), then what was refused of the
+rules. `--json` gives the whole rows.
+
+These commands support `--json` and reject malformed or unknown options with exit status 2.
 
 ## In a seat's turn
 
@@ -440,7 +456,7 @@ A step that asks for more than the pool ends as not run only if the pool was nev
 large since the tester began to take work. Where a figure made the pool smaller, the step waits for a
 larger one and holds no other step back.
 
-`hgl-ai test resources [HOST]` shows `doc.tester.resources.<host>`: the figures in force,
+`hgl-ai test resources [HOST] --json` shows `doc.tester.resources.<host>`: the figures in force,
 since when and from which revision of the rules, what those `set`, the pool's bytes, what
 was refused of the rules and why, and the names there that this version does not know. A row
 that the hub does not take is written again after `rules_retry_seconds`, and the figures
@@ -465,13 +481,46 @@ the pool therefore waits for no more than comes free (hgl-ai#4604):
 - If less than half of the pool was free in those 30 minutes, and never enough for the
   step, it does not run, and its reason says so. The steps behind it go on.
 
+## The place of the scratch
+
+By default a run's scratch lies in its directory below `root`. `scratch` in `[tester]` names
+another directory for it, as on a disk in memory (hgl-ai#5453). There go the unpacked pack,
+the workspaces of the steps and their `TMPDIR` and `HOME`. The logs, the kept reports and all
+that a restart needs stay below `root`.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `scratch` | none | An absolute path. The tester does not make the directory. |
+| `scratch_free_gib` | 2 | What must be free there when a run starts. 0: no limit. |
+| `scratch_memory_gib` | 0 | How much of the host's memory the directory can take. 0: it is on no disk in memory. |
+
+These three are read at the start, so a change needs a restart. Without `scratch` the other
+two count for nothing, and all is as before.
+
+- **Together with `step_pool_gib`.** `scratch_memory_gib` is taken off the pool, after
+  `step_pool_gib` and `step_reserve_gib` have set its size. Set it to the size of the disk,
+  and `step_pool_gib` to what steps and scratch may take together: with 96 and 32 the steps
+  get 64 GiB. `hgl-ai test resources` shows the pool's bytes that are left. It is taken off
+  also while the directory is missing. If nothing is left for steps, the start is refused.
+- **Checked** at the start, before each run and in `health` (`scratch`): the directory is
+  there, can be written to and has room. If it is missing or cannot be written to, runs use
+  the default. `health` has one line that says so and the log one warning, until the
+  directory is there again.
+- **No room.** A run that finds less than `scratch_free_gib` free is not run, and its reason
+  says so. A step that fails is not run instead of failed if the directory is gone, if less
+  than 64 MiB is left there, or if its output has `No space left on device`. Only with
+  `scratch` set.
+- **Removed** when the run ends, also one that failed, and after a kill at the next start.
+  After a cap that ended without its result it stays until then, as a command may still use
+  it. Each `root` has a directory of its own in `scratch` and removes nothing else there.
+
 ## Running
 
 `hgl-ai-tester test serve` uses the kit hub settings and a `[tester]`
 section with `host` and `root`. It checks with the contracts that the
 program was built with (hgl-ai#4083) and reads no contract directory. A
 `contracts` setting, as the installer still writes it, is not read.
-`resources` and `sdk` are optional. `artifact_wait_seconds` (1 to 3600,
+`resources`, `sdk` and [`scratch`](#the-place-of-the-scratch) are optional. `artifact_wait_seconds` (1 to 3600,
 default 300) is how long the builder may take to answer one read of an
 artifact or a recipe, and `artifact_tries` (1 to 100, default 3) how often
 one read is asked for before the run ends without a result. While the hub
@@ -534,7 +583,8 @@ not absolute, or whose directory holds the tester's `root`, is refused: the step
 with that reason. `HGL_SDK_<NAME>`
 is set for every configured SDK. A step is not given one that it does not need, and can
 read it only where cap lets every step read, as below `/usr`.
-Packed runs use a directory per run under the tester root. Task runs
+Packed runs use a directory per run under the tester root, and one in `scratch` if that is
+set. Task runs
 share a parent keyed by repository and issue, separate from the rolling
 log store and from review and gate checkouts. Only the local log index
 records paths. An applied close or landing drains the runs and removes

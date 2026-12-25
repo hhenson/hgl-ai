@@ -53,7 +53,8 @@ the command line.
    the seat home supply only that host's private 0600 bridge credential. The
    Mac has no operator key. A deploy agent is optional there and has a key of
    its own, see "The deploy agent of a Mac". Builder and tester have a home
-   of their own, see "The build home of a Mac".
+   of their own, see "The build home of a Mac". One person's own Mac needs
+   no account and no root step, see "One person's own Mac".
 3. Feed `install stage` a separate TOML table. Set `machine` to the result of
    `uname -n`, `user` to the service login, `host` to the assigned hub label
    and `endpoint` to the client URL. For each reviewed entry point supply
@@ -80,6 +81,7 @@ the command line.
    | --- | --- | --- |
    | `command_seconds` | 60, at least 10 | Any other command of `stage`, `login` and `doctor`. The probes of cap get three quarters of it. Before the first stage it is 60. |
    | `health_seconds` | 20 | Doctor's question to a service for its health. On the hub's host alone. |
+   | `start_health_seconds` | 90, 1 to 3600 | How long `install start` waits for a started service's health report when no wait is given on the command line. On the hub's host alone. |
    | `usage_age_seconds` | 300 | The oldest reading of a login's usage that doctor accepts. |
    | `program_mib` | 512 | The largest program that stage takes. It counts in the stage that names it. |
 
@@ -219,8 +221,7 @@ the command line.
 6. The first hosts need no further user: every login there runs under the
    bridge's own. A login of another user is reported and takes no turn yet
    (#2684), so give no worker or control seat to one. It would be needed for a
-   second account of a runtime whose CLI keeps one login per user: AGY, and
-   Claude on macOS.
+   second account of a runtime whose CLI keeps one login per user: AGY.
 
    For an existing further user, `install root BRIDGE USER` **prints** the
    owner script. Both dedicated logins must already belong to
@@ -294,6 +295,11 @@ Run `install stage` and `doctor` as the build user, with its `HOME`.
   or replaced while its queue holds a request, since launchd would start it.
 - The launchers take the Git directory from launchd's `PATH`. The toolchain
   (`toolchain/bin`) and `CARGO_HOME` (`cargo`) are always the home's own.
+- If the tester's settings name `scratch` and a non-zero `scratch_memory_gib`,
+  its launcher makes an APFS disk in memory of that size with mode 0700 before
+  starting the tester when `scratch` is `/Volumes/<name>` and nothing is
+  mounted there. Any other path when nothing is mounted there, or any failure,
+  warns on stderr and starts the tester anyway.
 
 **What the operator puts there** before the first gate, as the build user. Neither
 the bootstrap nor stage does it, and what is missing ends each build as not run
@@ -324,6 +330,48 @@ warning is right after staging: the job is dormant and its queue is empty. Leave
 it so until the operator's switch, after the proofs of #2677, #2678 and #2680. A
 worker that runs also reports on its own settings. Its health on the hub is
 asked on the hub's host, where the operator's key is.
+
+## One person's own Mac
+
+`--single-user` runs the bridge, and the builder and the tester where they are staged,
+in your own macOS login: no `sudo`, no other account (#5353). Use accounts of their own
+on a shared or unattended Mac. A Mac that has those is refused here.
+
+Everything is in `.hgl-v3-single-user` in your home, 0700, and that directory is the
+`HOME` of every service and CLI. Of your own files only the definitions
+`Library/LaunchAgents/org.hgl-ai.v3.single.<service>.plist` are written.
+
+**`apply` refuses, and writes and starts nothing, until the staged cap has the single-user rules (#5423).**
+
+All processes have your UID, so Seatbelt is the only boundary. `apply` therefore first asks
+cap, in each profile that the services use, whether a run is kept from the service's key,
+your home and `launchctl`.
+
+Run these in Terminal at the Mac's own screen: `prepare` and `apply` refuse any other
+session. No Mac has run this yet: its tests play launchd, the account records and cap.
+
+| Command, each with `--single-user` | Does |
+| --- | --- |
+| `install prepare` | Makes the private directories. What is there stays |
+| `install stage < FILE` | As step 3, for `bridge.<host>`, `builder.<host>`, `tester.<host>`, roles, seat adaptors and commands. Put `credentials/<role>.<host>.cred` there first, 0600. The workers also need `toolchain`, `[tree]`, `[contracts]` and their tools, as in "The build home of a Mac". `[landing]`, `[manifests]`, the workers' forge login, shared places and every other service are refused |
+| `install login ACCOUNT --runtime RUNTIME [--pasted] [--reauth]` | Signs an account in. A runtime whose CLI has no login directory of its own on macOS (Claude, AGY) is refused: it could replace your own sign-in |
+| `install apply [--bridge-exit-seconds N]` | Writes and loads a LaunchAgent for each staged service, now and for each login. One that runs with the same definition is left alone, one that ended is started again, and one that was disabled is enabled. `N` is how long the bridge may end its running turns before launchd kills it: 86400, or what an earlier run set |
+| `install stop [SERVICE...]` | Ends all or these, and removes their definitions. The stack stays. Do it before a stage that replaces a program, for all services before one that replaces `cap`, then `apply` |
+| `doctor` | Also has rows for the directories, for each LaunchAgent and for each profile's confinement. After `prepare` alone it has the first two |
+
+Put a vendor CLI in `.local/bin` or `.cargo/bin` of the stack: its sign-in, `doctor` and the
+bridge's turns look there, and in `toolchain/bin`. The workers have `cargo/bin` in place of
+`.cargo/bin`.
+
+The services' output is in `logs/<service>.log` of the stack. Each start opens it anew and
+runs nothing where it or its directory is a link or not private, where it has a second name,
+or where the stack has lost its empty directory `single-user`, by which cap knows it.
+A cut-off command is run again.
+
+From v2 at `crates/install/src/client/single_user.rs`: the session check, `env -i`, the order
+of `launchctl` calls, the ownership check of a definition and the refusal to start without
+the Seatbelt rules. Left out: the copy of the fleet configuration, the GitHub token and the
+vendor key files, which v3's stage and seat adaptors have their own ways for.
 
 ## The deploy agent of a Mac
 
@@ -433,6 +481,14 @@ For each component, one at a time:
    `systemctl --user enable --now hgl-v3-<component>.service`. Start it.
 4. Run `doctor` once more. The service row says `running` and the health rows
    are ok.
+
+`install start [--wait DUR] NAMES...` starts staged services on the hub's host in
+order and waits for each one's health report before moving to the next. Without
+`--wait DUR` (or a leading positional `WAIT` duration, kept for existing scripts),
+it waits `[limits] start_health_seconds` (default 90 s). Any non-`ok` check other
+than a failed `release list` check — including a `"starting: ..."` warning such as
+the builder's `"starting: reads the working copies"` — is reported as not ready yet
+and treated as alive so `install start` continues with subsequent services.
 
 Doctor sends no health ask to a service that is stopped or failed, or whose state
 is unknown or changed during the check, for the ask would wait in `REQ`. All but
@@ -1008,6 +1064,10 @@ More rows name what would stop or harm a task later:
   stop. It is read from the hub's monitor port, with no key and no request, and so shows
   on a full hub too. If the port does not answer, it warns. `doctor --json` has the same
   row for a program that watches the hub.
+- `hub consumers`, on the hub's host: live `default_max_consumers` per stream from the
+  hub's monitor port (`stream_consumers` of the hub's profile, #5403). Warns if unset in
+  the hub's configuration, unlimited, out of sync with the running hub, or if the monitor
+  port does not answer.
 - `test tools`, where the tester is staged. It reads each `tests.toml` on `main_branch` of
   the tree's shared clones, as last fetched, and names each `tool:` that a step for
   this host needs and the launchers' `PATH` does not have, with those steps. The

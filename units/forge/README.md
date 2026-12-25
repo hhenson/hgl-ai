@@ -116,7 +116,17 @@ paths = ["kit/"]
 [forge.refused]
 shown = 5     # so many tasks with a refused Ready are kept for the health check
 quoted = 300  # so many characters of a quoted name or list stand in a refusal
+
+[forge.comparison]
+max_boundary = 64        # most merge base candidates in base..head
+max_pages = 1000         # most pages read for the commit range or a tree listing
+max_page_bytes = 8388608 # most bytes read in one HTTP reply of a comparison
+max_bytes = 67108864     # most bytes across all pages of the commit range or a tree listing
 ```
+
+`[forge.comparison]` is read again before each Ready comparison, so raising a limit needs
+no restart or build. A value that is not valid leaves the last good ones in force, and the
+health check `comparison` shows them.
 
 `writer_id` is the numeric ID of the dedicated forge writer. Its token needs to
 read its own identity, repository data and Git objects, create pull
@@ -1119,8 +1129,8 @@ own and answers from that. The words are compared as unit **owner** compares the
 phrase; case, accents and line breaks do not count. The newest change stands first.
 
 ```
-hgl-ai issues find WORDS... [--repo R] [--open|--closed] [--label L] [--without L] [--from D] [--to D] [--limit N] [--after NEXT] [--json]
-hgl-ai issues list --repo R [--open|--closed] [--label L] [--without L] [--from D] [--to D] [--limit N] [--after NEXT] [--json]
+hgl-ai issues find WORDS... [--repo R] [--open|--closed] [--label L] [--without L] [--from D] [--to D] [--limit N] [--after NEXT] [--count] [--json]
+hgl-ai issues list --repo R [--open|--closed] [--label L] [--without L] [--from D] [--to D] [--limit N] [--after NEXT] [--count] [--sort number|updated] [--reverse] [--json]
 hgl-ai issues show REPO#N [--after NEXT] [--json]
 ```
 
@@ -1134,6 +1144,13 @@ Version 2 of the request (hgl-ai#4550) has two more forms, and gives the labels:
   its comments, oldest first. What one answer does not hold comes in parts by `next`. If a
   text that was already given, or begun, has changed since, `after` is refused and the reader
   starts again.
+
+On `find` and `list`, `--count` prints the count of returned issues (`N`, or `N+` when another
+page follows; with `--json`, `{"count": N, "more": bool, "after": ...}` along with `as_of`,
+and `filling` or `withheld` when present). On `list`, `--sort number|updated` sorts the
+returned page deterministically before rendering (lowest number first, or newest `updated_at`
+first with number and repository tie-breakers) and `--reverse` reverses the order. `--count`
+cannot be combined with `--sort` or `--reverse`.
 
 The command sets each line of others' text in and prints nothing of it that steers a terminal.
 It connects with `[hub]` of the host file, and in a seat's turn by the turn's relay.

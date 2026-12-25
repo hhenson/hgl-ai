@@ -24,6 +24,7 @@ use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
 use std::{cell::RefCell, fs::File, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
 
+pub(crate) mod probe;
 mod test_writer;
 
 // Tree admits the same user again for crash recovery. Fence concurrent
@@ -615,6 +616,9 @@ async fn execute(
     if j.has_lines() {
         return crate::lines::turn(env, j, out, control).await;
     }
+    if j.debugs() {
+        return crate::debug::turn(env, j, out, control).await;
+    }
     if j.test_writer() {
         return test_writer::turn(env, j, out, control).await;
     }
@@ -1026,6 +1030,7 @@ async fn run_held(
         scope: None,
         kept: &kept,
         tests: None,
+        debug: None,
         out: Default::default(),
     };
     let mut run = Run::default();
@@ -1343,6 +1348,7 @@ async fn review_turn(
         scope: Some(&scope),
         kept: &prior,
         tests: None,
+        debug: None,
         out: Default::default(),
     };
     let limits = Limits::read(env);
@@ -1350,7 +1356,7 @@ async fn review_turn(
     let task = match review.kind {
         Kind::Review => {
             let given = prior.given.get(&j.session_name());
-            prompt::review(j, review, &scope, given, &limits)
+            prompt::review(j, review, &scope, given, &limits, relay)
         }
         Kind::Signoff => prompt::signoff(j, review, &scope, &limits, relay),
         Kind::Read => prompt::read(j, review, &scope, &limits, relay),

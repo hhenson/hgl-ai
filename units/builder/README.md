@@ -73,12 +73,17 @@ Each piece of an artifact is a reply that the hub would keep for the age of
 its stream. A short answer takes its place once the asker names it as
 `taken` in its next request, else after `reply_kept` (hgl-ai#3940).
 
-`serve` holds `builder.lock` in its `root` until its last build has ended. Another
+`serve` holds `builder.lock` in its `root` until its last build has ended. It sends
+its `up` and answers `health` at once (#5257): while it holds `builder.lock` and reads
+the working copies and state, its `starting` check says `reads the working copies`, it
+gives any other request back and takes no event, and its `executor` check replaces that
+once startup finishes and it takes work. Another
 `serve` with that `root` is a standby (#4090): it sends its `up` and answers `health`,
 whose `standby` check says so, and touches nothing of the lane. It gives any other
 request back, for the other builder or for itself later, and takes no event. Once the
 other has ended, however it ended, the standby takes the lock and starts as any `serve`
-does: it ends the commands that were left, and then runs the builds that are still
+does: it reports `starting` while it ends the commands that were left and reads the
+working copies, and then runs the builds that are still
 queued (#3229). A signal ends a standby at once. A standby reads its waits again as any
 builder does, with the last good ones for a bad table, but shows none on the hub.
 
@@ -271,13 +276,14 @@ After a restart with a bad set in the rules, the last good set is in force
 again: what it `set` goes over the host file's figures as they are now, if this
 host can have it (#3319).
 
-`builder resources [HOST]` shows `doc.builder.resources.<host>`: the figures
-in force, since when and from which revision of the rules, what those `set`, the
-pool's bytes, what was refused and why, the `rules_retry` in force, and the
-`owner` epoch of the start that wrote it. A start writes the row once it has taken
-over, and a former builder writes it no more. The builder logs
-each change with the old and the new value. A row that the hub does not take
-is written again later, and the figures change all the same.
+`builder resources [HOST]` prints a summary table of each host's limits in force,
+rules revision, and refusals or unknown keys; with `--json` it shows the full
+`doc.builder.resources.<host>` document, including all figures in force, `since`,
+`rules_revision`, what the rules `set`, `pool_bytes`, `refused`, `unknown`, the
+`retry` wait in force, and the `owner` epoch of the start that wrote it. A start
+writes the row once it has taken over, and a former builder writes it no more. The
+builder logs each change with the old and the new value. A row that the hub does not
+take is written again later, and the figures change all the same.
 
 A start reads the peaks from the hub's records of this host's builds. The builder
 processes of a lane share those of their steps in `ledger/.peaks`, so a handover
@@ -751,9 +757,9 @@ need of the landed commit, by path and with the whole text (#4085): the unit's
 `unit.toml`, each `contracts/<owner>/hub.toml` and, for the unit `release`, its
 `release.toml`. The builder reads them by Git object in the verified checkout of
 main, also where a gate's work answers the build. A link in place of one, or a
-text that is not UTF-8, ends the build as not run. No event has `files`, and
-`build list` leaves it out: `build status ID` shows it. Records from before this
-have none, and the builder does not add it to them.
+text that is not UTF-8, ends the build as not run. No event has `files`, and `build list`
+leaves it out: `build status ID --json` shows it (human-readable `build status ID` shows
+the count). Records from before this have none, and the builder does not add it to them.
 
 ## Compiler cache
 
@@ -779,7 +785,7 @@ and limits.
 ## Commands
 
 The build group accepts `run --request FILE`, `again ID`, `status ID`,
-`list`, `log ID`, `speed`, `resources [HOST]`, `shell ID`, `recipe FILE`, `recipe activate UNIT [--repo REPO] [--host HOST]`
+`list [UNIT]`, `log ID`, `speed`, `resources [HOST]`, `shell ID`, `recipe FILE`, `recipe activate UNIT [--repo REPO] [--host HOST]`
 and `override WAY ITEM [STEP] --reason REASON`. The operator sends both
 override and recipe activation requests under the operator identity.
 `override fresh ID` builds again and replaces the result of `ID`. Other requests
@@ -788,6 +794,25 @@ it has asked for nothing since, is answered with the new result too (#3847). The
 override's record (`evt.builder.override`) names those builds in `after.answers`,
 and in `after.again` the old ones that this builder could not answer: run `build
 again` for each.
+`list` takes `--repo REPO`, `--status STATUS`, `--platform PLATFORM`, `--host HOST`,
+`--purpose PURPOSE` and `--limit N` (#5379, #5506). A build is shown if it fits UNIT and
+each filter given, also a landed artifact that no builder has taken yet, whose status is
+`queued`. Without `--json` it prints an aligned table (`ID`, `STATUS`, `REPO`, `UNIT`,
+`PLATFORM`, `HOST`, `PURPOSE`, `STARTED`) or `no matching builds` when none match; with
+`--json` it prints the JSON array of matching records. `--limit N` gives the N newest of
+these by the time in the ID, newest first; without it the order is not fixed. A bad value,
+a repeated flag or an unknown option is a usage error.
+`speed [UNIT]` takes `--repo REPO`, `--unit UNIT`, `--platform PLATFORM` (`linux`,
+`macos`, `windows`, or `<os>-<arch>`) and `--limit N` (#5451). It summarizes matching
+passed builds that were neither reused, replaced nor run with `without`, taking the N
+newest by the time in the ID when `--limit` is given; a bad value, a repeated flag or
+unit, or an unknown option is a usage error. Without `--json`, `speed` prints a table of
+group (`repo/unit/platform-arch`), count, p50, p90, max duration and hosts, and
+`resources [HOST]` prints a table of each host's pool, reserve, parallel steps, job and
+artifact limits, rules revision and status; `--json` keeps their JSON shapes.
+`status BUILD` prints a human-readable summary of the build (identity, commits, step
+outcomes and any `way_out` command hint) without `--json`, and the full build record
+(including `way_out` and any artifact `files`) with `--json`.
 `build --help` lists the commands and reads no setting. In a turn, where
 `HGL_AI_RELAY` is set, the commands that ask or read go to the turn's relay and
 read no host file. An override that names a host is refused there. `serve`,

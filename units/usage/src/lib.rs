@@ -5,6 +5,7 @@ pub mod command;
 pub mod cost;
 pub mod display;
 pub mod fold;
+pub mod program;
 pub mod record;
 pub mod run;
 pub mod schema;

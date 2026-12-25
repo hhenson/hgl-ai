@@ -5,7 +5,7 @@ use super::*;
 use hgl_ai_kit::way::Override;
 
 /// hgl-ai is followed, and demo has no such line.
-fn follows() -> Dispatch {
+pub(super) fn follows() -> Dispatch {
     Dispatch {
         landing: serde_json::from_value(json!({
             "github":{"gate":{"demo":{"tier3_paths":[]},"hgl-ai":{"followed":true}}},
