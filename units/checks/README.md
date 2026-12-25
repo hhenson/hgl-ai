@@ -36,9 +36,10 @@ valid (`design/v3/5-build-and-change.md`):
   `units/release/release.toml` carries that unit, and (for `release`) each package's
   `made_on` platform must have a non-omitted pull-request step in the unit's `recipe.toml`
   for that OS and architecture that reaches a non-no-op command (and, when `src/` or
-  `pack.sh` is tracked in the unit, runs `cargo build`/`cargo rustc` or a tracked script
-  under the unit in `cwd = "."` without shell flags such as `-n` or `-c`), or be recorded
-  in `left_out` (`what = "platform"`).
+  `pack.sh` is tracked in the unit, runs `cargo build`/`cargo rustc` without `--help`/
+  `--version`, or a tracked `.sh`/`.ps1` script under the unit in `cwd = "."` without
+  shell flags such as `-n` or `-c`, including via terminal `exec`), or be recorded in
+  `left_out` (`what = "platform"`).
 - When `units/release/release.toml` has `[[release.platform]]` rows, each carried unit's
   `recipe.toml` must cover pull-request, main and release triggers (in one step or split
   across steps) in `cwd = "."` with `target` equal to the release target, not omitted by
@@ -51,9 +52,10 @@ valid (`design/v3/5-build-and-change.md`):
 - When `units/release/release.toml` has `[[release.package]]` rows,
   `units/release/recipe.toml` must cover pull-request, main and release triggers on
   `made_on` in `cwd = "."` with `package` equal to the package name, not omitted by
-  `left_out`, and a reachable `cargo build`/`cargo rustc` or tracked unit script command,
-  or record the package (`what = "package"`) or `made_on` platform (`what = "platform"`)
-  in `left_out`.
+  `left_out`, and a reachable `cargo build`/`cargo rustc` (without `--help`/`--version`)
+  or tracked `.sh`/`.ps1` unit script command (including via terminal `exec`), or record
+  the package (`what = "package"`) or `made_on` platform (`what = "platform"`) in
+  `left_out`.
 
 `release-list` checks `units/release/release.toml` for TOML syntax, required `release`
 entries (`version` with `scheme` and `tag`, `trigger` with `kind`), `sync` entries with

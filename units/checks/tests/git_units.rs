@@ -154,19 +154,28 @@ fn platform_and_release_list_checks_in_a_git_checkout() {
         &["units/tree/recipe.toml: recipe: no step builds on linux-x86_64"],
     );
 
-    // Syntax-check-only `sh -n pack.sh` does not count as building.
+    // Syntax-check-only `sh -n pack.sh`, `sh Cargo.toml`, and `cargo build --help` do not
+    // count as building, while `exec sh pack.sh` does.
     repo.write("units/tree/pack.sh", "#!/bin/sh\n");
+    for bad_run in ["sh -n pack.sh", "sh Cargo.toml", "cargo build --help"] {
+        let recipe = format!(
+            "repo = \"demo\"\nunit = \"tree\"\n\
+             [[step]]\nname = \"compile\"\nrun = \"{bad_run}\"\n"
+        );
+        repo.write("units/tree/recipe.toml", &recipe);
+        repo.commit();
+        assert_output(
+            repo.check("units", &[]),
+            3,
+            &["units/tree/recipe.toml: recipe: no step builds on linux-x86_64"],
+        );
+    }
     repo.write(
         "units/tree/recipe.toml",
-        "repo = \"demo\"\nunit = \"tree\"\n\
-         [[step]]\nname = \"compile\"\nrun = \"sh -n pack.sh\"\n",
+        "repo = \"demo\"\nunit = \"tree\"\n[[step]]\nname = \"compile\"\nrun = \"exec sh pack.sh\"\n",
     );
     repo.commit();
-    assert_output(
-        repo.check("units", &[]),
-        3,
-        &["units/tree/recipe.toml: recipe: no step builds on linux-x86_64"],
-    );
+    assert_output(repo.check("units", &[]), 0, &["units: pass"]);
 
     // Missing a unit platform in `recipe.toml` is rejected.
     repo.write(
