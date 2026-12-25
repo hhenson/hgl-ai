@@ -221,8 +221,7 @@ the command line.
 6. The first hosts need no further user: every login there runs under the
    bridge's own. A login of another user is reported and takes no turn yet
    (#2684), so give no worker or control seat to one. It would be needed for a
-   second account of a runtime whose CLI keeps one login per user: AGY, and
-   Claude on macOS.
+   second account of a runtime whose CLI keeps one login per user: AGY.
 
    For an existing further user, `install root BRIDGE USER` **prints** the
    owner script. Both dedicated logins must already belong to
