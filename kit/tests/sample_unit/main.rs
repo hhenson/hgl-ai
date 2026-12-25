@@ -697,15 +697,18 @@ async fn a_request_taken_after_its_until_is_refused_and_spent() {
     );
 }
 
-/// Counts what it is asked, and does it.
+/// Counts what it is asked, and does it; one with `bad` in its body it refuses.
 #[derive(Clone, Default)]
 struct Asked(Arc<AtomicUsize>);
 
 #[async_trait::async_trait]
 impl Unit for Asked {
-    async fn request(&self, _: &Ctx, _: &Message) -> Reply {
+    async fn request(&self, _: &Ctx, m: &Message) -> Reply {
         self.0.fetch_add(1, Ordering::SeqCst);
-        Reply::value(json!("did"))
+        match m.body.get("bad") {
+            Some(_) => Reply::refused("bad"),
+            None => Reply::value(json!("did")),
+        }
     }
 }
 
@@ -748,10 +751,22 @@ impl Raced {
     /// The same, on the reply subject `reply`: one asker, asking again.
     fn ask_on(&self, reply: &str) -> hgl_ai_kit::Place {
         let until = self.player.clock.now() + chrono::Duration::hours(1);
-        let env = json!({ "id": "r1", "kind": "req.sample.work", "v": 1, "sender": "operator",
-            "time": "20261218T000000Z", "until": hgl_ai_kit::clock::utc_stamp(until),
-            "reply": reply });
-        let bytes = serde_json::to_vec(&json!({ "env": env, "body": {} })).unwrap();
+        let until = hgl_ai_kit::clock::utc_stamp(until);
+        self.put(json!({ "reply": reply, "until": until }), json!({}))
+    }
+
+    /// The same with `body` and no `until`, as a sender that is not on the kit may.
+    fn ask_without_until(&self, n: u64, body: Value) -> hgl_ai_kit::Place {
+        self.put(json!({ "reply": format!("_INBOX.operator.{n}") }), body)
+    }
+
+    fn put(&self, mut env: Value, body: Value) -> hgl_ai_kit::Place {
+        env["id"] = json!("r1");
+        env["kind"] = json!("req.sample.work");
+        env["v"] = json!(1);
+        env["sender"] = json!("operator");
+        env["time"] = json!("20261218T000000Z");
+        let bytes = serde_json::to_vec(&json!({ "env": env, "body": body })).unwrap();
         self.player.hub.inject("req.sample.work", bytes)
     }
 
@@ -952,6 +967,45 @@ async fn another_request_under_a_taken_id_is_refused_by_name() {
     );
     let why = replies[2].reason.clone().unwrap_or_default();
     assert!(why.starts_with(&format!("cannot read {claim}")), "{why}");
+}
+
+/// A request with no `until` has its claim as any other (hgl-ai#3236): another under its
+/// id is refused and never asked of the unit, also after a refusal of the unit's own; the
+/// same one goes to the unit again.
+#[tokio::test]
+async fn a_request_without_until_keeps_its_id() {
+    let bad = json!({ "bad": 1 });
+    for (first, answer) in [
+        (bad.clone(), Reply::refused("bad")),
+        (json!({}), Reply::value(json!("did"))),
+    ] {
+        let r = Raced::new();
+        let mut running = r.start().await;
+        settled(&mut running, &r.ask_without_until(1, first.clone())).await;
+        settled(&mut running, &r.ask_without_until(2, json!({ "n": 2 }))).await;
+        let named = Reply::refused("r1 names another req.sample.work");
+        assert_eq!(r.ended(), (vec![answer.clone(), named.clone()], 1));
+        settled(&mut running, &r.ask_without_until(3, first)).await;
+        assert_eq!(r.ended(), (vec![answer.clone(), named, answer], 2));
+        let writes = r.player.hub.writes();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert_eq!(writes[0].value["late"], false);
+    }
+}
+
+/// Refused as late, and asked again without an `until`: a later record, which the unit is
+/// asked.
+#[tokio::test]
+async fn a_request_refused_as_late_is_taken_when_asked_again_without_until() {
+    let r = Raced::new();
+    let late = r.ask(1);
+    r.late();
+    let mut running = r.start().await;
+    settled(&mut running, &late).await;
+    assert_eq!(r.ended(), (vec![Reply::refused(LATE_REASON)], 0));
+    settled(&mut running, &r.ask_without_until(2, json!({}))).await;
+    assert_eq!(r.ended().0.last(), Some(&Reply::value(json!("did"))));
+    assert_eq!(r.ended().1, 1);
 }
 
 /// The place of the message `id` that the player gave.

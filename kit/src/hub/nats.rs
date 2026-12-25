@@ -66,6 +66,7 @@ use crate::hub::{
     is_token, matches, reply_kind, returns, stream_and_subject, unit_of,
 };
 use crate::settings::{self, Every};
+use crate::way::is_late;
 
 mod held;
 
@@ -732,8 +733,9 @@ impl NatsHub {
         }))
     }
 
-    /// [`Hub::answer`]; `first` is [`Hub::answer_first`]: whether the reply was stored.
-    async fn answer_where(&self, request: &Message, body: Value, first: bool) -> Result<bool> {
+    /// [`Hub::answer`].
+    async fn answer_to(&self, request: &Message, body: Value) -> Result<()> {
+        let first = is_late(&body);
         let (id, kind) = (&request.env.id, &request.env.kind);
         let subject = request.env.reply.clone();
         let subject =
@@ -763,10 +765,9 @@ impl NatsHub {
         let reply = self.message(draft);
         let mut headers = async_nats::HeaderMap::new();
         headers.insert(REQUEST_HEADER, binding(request).as_str());
-        let sent = self
-            .put_where(&subject, &reply.env.id, &reply, Some(headers), first)
-            .await?;
-        Ok(sent.is_some())
+        self.put_where(&subject, &reply.env.id, &reply, Some(headers), first)
+            .await
+            .map(drop)
     }
 
     /// The store of `bucket`, opened once.
@@ -1913,11 +1914,7 @@ impl Hub for NatsHub {
     }
 
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        self.answer_where(request, body, false).await.map(drop)
-    }
-
-    async fn answer_first(&self, request: &Message, body: Value) -> Result<bool> {
-        self.answer_where(request, body, true).await
+        self.answer_to(request, body).await
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {

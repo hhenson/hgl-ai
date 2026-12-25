@@ -331,6 +331,19 @@ pub enum State {
     Refused,
 }
 
+/// The reason of the kit's own refusal of a request that came after its `until`.
+pub(crate) const LATE: &str = "late: received after its until";
+
+/// Whether the body of a reply is the kit's own refusal as late, first given. A hub stores
+/// it only where the reply's subject holds none: a delivery held while the request was
+/// asked again, and taken in time, must not undo that answer. One given again, `repeated`,
+/// answers a record already answered: it replaces, as every other reply does.
+pub(crate) fn is_late(body: &Value) -> bool {
+    Reply::of(body).is_some_and(|(_, r)| {
+        !r.repeated && r.state == State::Refused && r.reason.as_deref() == Some(LATE)
+    })
+}
+
 /// The reason of a refusal that gave none.
 pub const NO_REASON: &str = "refused, with no reason given";
 

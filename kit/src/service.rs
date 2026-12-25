@@ -31,8 +31,8 @@ use crate::hub::{
 };
 use crate::settings;
 use crate::way::{
-    self, Aside, Changed, Check, Claim, NO_REASON, Outcome, Override, Record, Reply, SKIP, Taken,
-    UNSKIP, Up, WayOutcome,
+    self, Aside, Changed, Check, Claim, LATE, NO_REASON, Outcome, Override, Record, Reply, SKIP,
+    Taken, UNSKIP, Up, WayOutcome,
 };
 
 mod alive;
@@ -746,8 +746,6 @@ struct Route {
     passed: bool,
 }
 
-const LATE: &str = "late: received after its until";
-
 /// `doc.<unit>.request-claim.<kind>.<id>`: what was first decided of a request of the
 /// unit's own. The kit's own document.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1138,23 +1136,7 @@ impl<U: Unit> Runner<U> {
         .with_reason();
         let mut answered = true;
         if m.env.reply.is_some() {
-            // A refusal as late is never the last word on a reply that is there: a delivery
-            // held while the request was asked again, and taken in time, must not undo that
-            // answer. Two records, not one given again.
-            // One given again, `repeated`, answers a record already answered: it replaces.
-            let late_refusal = !reply.repeated
-                && reply.state == way::State::Refused
-                && reply.reason.as_deref() == Some(LATE);
-            let sent = match late_refusal {
-                true => self
-                    .ctx
-                    .hub
-                    .answer_first(&m, reply.body(&id))
-                    .await
-                    .map(drop),
-                false => self.ctx.hub.answer(&m, reply.body(&id)).await,
-            };
-            match sent {
+            match self.ctx.hub.answer(&m, reply.body(&id)).await {
                 Ok(()) => {}
                 // One that the hub does not let this unit answer: settled, unanswered.
                 Err(
@@ -1184,10 +1166,6 @@ impl<U: Unit> Runner<U> {
     /// refused as late was never asked of the unit: asked again, which is a later record,
     /// it is decided anew.
     async fn refusal(&self, m: &Message, late: bool) -> Result<Option<String>> {
-        // One with no `until` is never late, so nothing asks for its claim.
-        if m.env.until.is_none() {
-            return Ok(None);
-        }
         let name = format!(
             "doc.{}.request-claim.{}.{}",
             self.ctx.unit, m.env.kind, m.env.id
@@ -1942,11 +1920,6 @@ impl Hub for Fence {
         self.hub.answer(request, body).await
     }
 
-    async fn answer_first(&self, request: &Message, body: Value) -> Result<bool> {
-        self.open(&request.env.kind)?;
-        self.hub.answer_first(request, body).await
-    }
-
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
         self.hub.consume(durable, filters).await
     }
@@ -2082,6 +2055,50 @@ mod tests {
         // A read, so also once the fence is closed.
         fence.close();
         assert_eq!(fence.stream_state("doc.worker.>").await.unwrap().last, 1);
+    }
+
+    /// A request that is refused as late, the refusal held at the hub while it is asked
+    /// again and done, through a wrapper of the hub that passes `answer` on and knows of
+    /// no rule: the hub keeps the later answer (hgl-ai#3236).
+    #[tokio::test]
+    async fn a_late_refusal_through_a_wrapper_leaves_the_later_answer() {
+        struct Does;
+        #[async_trait]
+        impl Unit for Does {
+            async fn request(&self, _: &Ctx, _: &Message) -> Reply {
+                Reply::value("did".into())
+            }
+        }
+        const REPLY: &str = "_INBOX.operator.again";
+        let (hub, clock) = crate::hub::memory::MemoryHub::scripted();
+        let start = async || {
+            let wrapper = Fence {
+                hub: Arc::new(hub.connect("worker")),
+                until: std::sync::Mutex::new(Some(clock.now() + chrono::Duration::days(1))),
+            };
+            let service = Service::new("worker", "v1", Arc::new(wrapper)).boot(clock.now(), None);
+            service.start(Does).await.unwrap()
+        };
+        let ask = || {
+            let until = utc_stamp(clock.now() + chrono::Duration::hours(1));
+            let env = serde_json::json!({ "id": "r1", "kind": "req.worker.work", "v": 1,
+                "sender": "operator", "time": "20261218T000000Z", "until": until,
+                "reply": REPLY });
+            let ask = serde_json::json!({ "env": env, "body": {} });
+            hub.inject("req.worker.work", serde_json::to_vec(&ask).unwrap())
+        };
+        let earlier = ask();
+        clock.advance(chrono::Duration::hours(2));
+        let held = hub.gate(&format!("answer:{REPLY}"));
+        let mut first = start().await;
+        held.reached().await;
+        let later = ask();
+        let mut second = start().await;
+        second.wait(|s| s.settled.contains(&later)).await;
+        held.open();
+        first.wait(|s| s.settled.contains(&earlier)).await;
+        let kept = hub.take_reply(REPLY).unwrap();
+        assert_eq!(Reply::of(&kept.body).unwrap().1, Reply::value("did".into()));
     }
 
     /// v2's `main.rs::version_only_abbreviates_a_stamped_build`.

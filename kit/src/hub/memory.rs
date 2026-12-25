@@ -42,6 +42,7 @@ use crate::hub::{
     control_inbox_filters, covers, event_step, first_after, gap_before, is_host, is_token, matches,
     reply_kind, stream_and_subject, unit_of,
 };
+use crate::way::is_late;
 
 /// The stream that keeps requests until their unit takes them.
 pub const REQUESTS: &str = "REQ";
@@ -1156,8 +1157,9 @@ fn doc_of(w: &Write) -> Doc {
 }
 
 impl MemoryClient {
-    /// [`Hub::answer`]; `first` is [`Hub::answer_first`]: whether the reply was stored.
-    async fn answer_where(&self, request: &Message, body: Value, first: bool) -> Result<bool> {
+    /// [`Hub::answer`].
+    async fn answer_to(&self, request: &Message, body: Value) -> Result<()> {
+        let first = is_late(&body);
         let subject =
             request.env.reply.clone().ok_or_else(|| {
                 HubError::NoRoute(format!("request {} has no reply", request.env.id))
@@ -1203,7 +1205,7 @@ impl MemoryClient {
             let mut state = self.hub.lock();
             // Decided where it is stored, as the stream decides it.
             if first && state.replies.contains_key(&subject) {
-                return Ok(false);
+                return Ok(());
             }
             state.reply_seq += 1;
             reply.place =
@@ -1212,7 +1214,7 @@ impl MemoryClient {
             state.replies.insert(subject, reply);
         }
         self.hub.bump();
-        Ok(true)
+        Ok(())
     }
 
     /// The revisions of the documents of `unit` that `of` takes, watched as `what`.
@@ -1457,11 +1459,7 @@ impl Hub for MemoryClient {
     }
 
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        self.answer_where(request, body, false).await.map(drop)
-    }
-
-    async fn answer_first(&self, request: &Message, body: Value) -> Result<bool> {
-        self.answer_where(request, body, true).await
+        self.answer_to(request, body).await
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {

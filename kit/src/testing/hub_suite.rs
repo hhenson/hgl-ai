@@ -856,40 +856,44 @@ pub async fn answers_a_request(f: &dyn Fixture) {
     assert_eq!(reply.env.sender, "answerer");
 }
 
-/// A refusal that is to give way to an answer already there (hgl-ai#3236): `answer_first`
-/// stores the reply only where the subject holds none, and `answer` replaces.
+/// The kit's own refusal as late (hgl-ai#3236): `answer` stores it only where the subject
+/// holds no reply. One given again, `repeated`, and one for another reason replace.
 pub async fn answers_first_only_where_none(f: &dyn Fixture) {
     let asker = f.connect("asker").await;
     let unit = f.connect("answerer").await;
     let until = f.clock().now() + chrono::Duration::seconds(30);
     let mut taken = unit.requests("answerer").await.unwrap();
-    let draft = || Draft::new("req.answerer.add", json!({ "a": 7 })).id("first-only");
-    let done = |id: &str| json!({ "id": id, "state": "done", "value": 8 });
-    let refused = |id: &str| json!({ "id": id, "state": "refused", "reason": "late" });
-    let ask = asker.request(draft(), until);
-    let serve = async {
-        let got = next(&mut taken).await;
-        let m = got.message.as_ref().unwrap().clone();
-        // The subject holds none: stored.
-        assert!(unit.answer_first(&m, done(&m.env.id)).await.unwrap());
-        (m, got)
-    };
-    let (answer, (m, got)) = tokio::join!(ask, serve);
-    assert_eq!(reply(answer).body, done("first-only"));
-    // It holds one: a refusal that comes after it is not stored.
-    assert!(!unit.answer_first(&m, refused("first-only")).await.unwrap());
-    assert_eq!(
-        reply(asker.request(draft(), until).await).body,
-        done("first-only")
-    );
-    // The plain answer replaces, as it always did.
-    unit.answer(&m, refused("first-only")).await.unwrap();
-    assert_eq!(
-        reply(asker.request(draft(), until).await).body,
-        refused("first-only")
-    );
-    // Kept until now: a retry joins a request that is not yet acknowledged.
-    got.ack().await.unwrap();
+    let late = || Reply::refused(crate::way::LATE);
+    for (id, first) in [("late-first", late()), ("done-first", Reply::done())] {
+        let draft = || Draft::new("req.answerer.add", json!({ "a": 7 })).id(id);
+        let ask = asker.request(draft(), until);
+        let serve = async {
+            let got = next(&mut taken).await;
+            let m = got.message.as_ref().unwrap().clone();
+            // The subject holds none: stored, also a late refusal.
+            unit.answer(&m, first.body(id)).await.unwrap();
+            (m, got)
+        };
+        let (answer, (m, got)) = tokio::join!(ask, serve);
+        assert_eq!(reply(answer).body, first.body(id));
+        for (next, kept) in [
+            (Reply::done(), false),
+            // It holds one: a refusal as late that comes after it is not stored.
+            (late(), true),
+            (late().repeated(), false),
+            (late(), true),
+            (Reply::refused("late"), false),
+            (late(), true),
+        ] {
+            let before = reply(asker.request(draft(), until).await).body;
+            unit.answer(&m, next.body(id)).await.unwrap();
+            let after = reply(asker.request(draft(), until).await).body;
+            let want = if kept { before } else { next.body(id) };
+            assert_eq!(after, want, "{next:?}");
+        }
+        // Kept until now: a retry joins a request that is not yet acknowledged.
+        got.ack().await.unwrap();
+    }
 }
 
 struct Intake(tokio::sync::mpsc::UnboundedSender<Message>);
