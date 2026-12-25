@@ -15,7 +15,7 @@ use std::path::Path;
 pub struct Tree;
 
 const LIST_USAGE: &str = "usage: tree list [--local] [--stale] [--repo REPO] [--seat SEAT] \
-                          [--kind task|review|test|debug|gate|main] --json";
+                          [--kind task|review|test|debug|gate|main] [--limit N] [--json]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ListKind {
@@ -52,10 +52,22 @@ pub(crate) struct ListFilter<'a> {
 pub(crate) struct ListAsk<'a> {
     pub stale: bool,
     pub filter: ListFilter<'a>,
+    pub limit: Option<usize>,
 }
 
 fn list_usage(detail: impl std::fmt::Display) -> Usage {
     Usage(format!("{detail}; {LIST_USAGE}"))
+}
+
+fn parse_limit(value: &str) -> std::result::Result<usize, Usage> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(list_usage("--limit requires a positive integer"));
+    }
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| list_usage("--limit requires a positive integer"))
 }
 
 fn next_flag_value<'a>(
@@ -166,6 +178,13 @@ impl<'a> ListAsk<'a> {
                     };
                     ask.filter.kind = Some(kind);
                 }
+                "--limit" => {
+                    if ask.limit.is_some() {
+                        return Err(list_usage("duplicate --limit"));
+                    }
+                    let value = next_flag_value(flag, inline, &mut iter)?;
+                    ask.limit = Some(parse_limit(value)?);
+                }
                 _ => return Err(list_usage(format!("unknown option {flag:?}"))),
             }
         }
@@ -208,8 +227,8 @@ impl Tree {
             Usage(
                 "usage: tree make|copy|free|remove|reopen|set-branch [arguments] --json, \
                  tree list [--local] [--stale] [--repo REPO] [--seat SEAT] \
-                 [--kind task|review|test|debug|gate|main] --json, or \
-                 tree override release KEY --at ID --reason TEXT --json"
+                 [--kind task|review|test|debug|gate|main] [--limit N] [--json], \
+                 or tree override release KEY --at ID --reason TEXT --json"
                     .into(),
             )
         };
@@ -253,7 +272,7 @@ impl Tree {
                     .ok_or_else(|| anyhow::anyhow!("invalid stale_after"))?;
                 let stale = ask.stale.then_some(after);
                 let filter = ask.filter;
-                trees.rows_with_clock(clock, stale, filter, tree_sizes)
+                trees.rows_with_clock(clock, stale, filter, ask.limit, tree_sizes)
             }
             ("make" | "copy", _) => trees.take(request, *cmd == "copy"),
             ("free", _) => trees.free(request),
@@ -273,7 +292,11 @@ impl Tree {
         };
         match result {
             Ok(value) => {
-                let text = value.to_string();
+                let text = if *cmd == "list" {
+                    render_list_table(&value)
+                } else {
+                    value.to_string()
+                };
                 Ok(Done::new(value, text))
             }
             Err(e) => {
@@ -304,6 +327,152 @@ impl Tree {
             }
         }
     }
+}
+
+const CELL_MAX_BYTES: usize = 384;
+const PATH_MAX_BYTES: usize = 512;
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    const TIB: f64 = GIB * 1024.0;
+    let f = bytes as f64;
+    if f >= TIB {
+        format!("{:.1}TiB", f / TIB)
+    } else if f >= GIB {
+        format!("{:.1}GiB", f / GIB)
+    } else if f >= MIB {
+        format!("{:.1}MiB", f / MIB)
+    } else if f >= KIB {
+        format!("{:.1}KiB", f / KIB)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+fn clean_cell(s: &str, max_bytes: usize) -> String {
+    let cleaned = single_line(s, max_bytes);
+    if cleaned.is_empty() {
+        "-".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn clean_path(s: &str) -> String {
+    let cleaned = hgl_ai_kit::redact::cut(
+        hgl_ai_kit::redact::escape(&hgl_ai_kit::redact::credentials(s)),
+        PATH_MAX_BYTES,
+    );
+    if cleaned.is_empty() {
+        "-".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn row_kind(row: &Value) -> &str {
+    match row["kind"].as_str() {
+        Some("task") if row["review"].as_bool() == Some(true) => "review",
+        Some(kind) if !kind.is_empty() => kind,
+        _ => "-",
+    }
+}
+
+fn row_repo(row: &Value) -> &str {
+    row["repo"]
+        .as_str()
+        .or_else(|| row["task"]["repo"].as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("-")
+}
+
+fn row_branch(row: &Value) -> &str {
+    row["branch"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("-")
+}
+
+fn row_user(row: &Value) -> String {
+    let Some(user) = row.get("user").filter(|v| !v.is_null()) else {
+        return "-".to_owned();
+    };
+    match user["kind"].as_str() {
+        Some("turn") => {
+            let seat = serde_json::from_value::<place::Actor>(user["seat"].clone())
+                .ok()
+                .map(|actor| actor.written());
+            let turn = user["turn"].as_str().filter(|s| !s.is_empty());
+            match (seat, turn) {
+                (Some(seat), Some(turn)) => format!("turn:{seat}@{turn}"),
+                (Some(seat), None) => format!("turn:{seat}"),
+                (None, Some(turn)) => format!("turn:{turn}"),
+                (None, None) => "turn".to_owned(),
+            }
+        }
+        Some("build") => match user["build"].as_str().filter(|s| !s.is_empty()) {
+            Some(id) => format!("build:{id}"),
+            None => "build".to_owned(),
+        },
+        Some("run") => match user["run"].as_str().filter(|s| !s.is_empty()) {
+            Some(id) => format!("run:{id}"),
+            None => "run".to_owned(),
+        },
+        Some(other) if !other.is_empty() => other.to_owned(),
+        _ => "-".to_owned(),
+    }
+}
+
+fn render_list_table(value: &Value) -> String {
+    let Some(items) = value.as_array() else {
+        return value.to_string();
+    };
+    if items.is_empty() {
+        return "no trees".to_owned();
+    }
+    const HEADERS: [&str; 7] = ["KEY", "KIND", "REPO", "BRANCH", "USER", "SIZE", "PATH"];
+    let mut rows: Vec<[String; 7]> = Vec::with_capacity(items.len() + 1);
+    rows.push(HEADERS.map(str::to_owned));
+    for row in items {
+        let key = clean_cell(row["key"].as_str().unwrap_or("-"), CELL_MAX_BYTES);
+        let kind = clean_cell(row_kind(row), CELL_MAX_BYTES);
+        let repo = clean_cell(row_repo(row), CELL_MAX_BYTES);
+        let branch = clean_cell(row_branch(row), CELL_MAX_BYTES);
+        let user = clean_cell(&row_user(row), CELL_MAX_BYTES);
+        let size = row["size_bytes"]
+            .as_u64()
+            .map_or_else(|| "-".to_owned(), format_bytes);
+        let path = clean_path(row["path"].as_str().unwrap_or("-"));
+        rows.push([key, kind, repo, branch, user, size, path]);
+    }
+    let mut widths = [0usize; 7];
+    for row in &rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    let mut lines = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let mut line = String::new();
+        for (idx, (cell, width)) in row.iter().zip(widths).enumerate() {
+            if idx > 0 {
+                line.push_str("  ");
+            }
+            if idx + 1 == row.len() {
+                line.push_str(cell);
+            } else {
+                let pad = width - cell.chars().count();
+                line.push_str(cell);
+                for _ in 0..pad {
+                    line.push(' ');
+                }
+            }
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
 }
 
 impl Trees {
@@ -417,18 +586,20 @@ impl Trees {
     ) -> Result<Value> {
         let now = chrono::Utc::now;
         let filter = ListFilter::default();
-        self.rows_with_clock(now, stale, filter, measure)
+        self.rows_with_clock(now, stale, filter, None, measure)
     }
 
     /// Rows and users are read under each place's lock. Filtered-out rows are
     /// dropped before measurement, `clock` is sampled once after row collection,
-    /// and remaining trees are measured after the lock's release, so no command
-    /// waits for a walk (#3892).
+    /// and remaining trees are measured after the lock's release (stopping once
+    /// `limit` surviving rows are collected in key order), so no command waits
+    /// for a walk (#3892).
     pub(crate) fn rows_with_clock(
         &self,
         clock: impl FnOnce() -> chrono::DateTime<chrono::Utc>,
         stale: Option<std::time::Duration>,
         filter: ListFilter<'_>,
+        limit: Option<usize>,
         mut measure: impl FnMut(&Path) -> (u64, Option<u64>),
     ) -> Result<Value> {
         let mut found = Vec::new();
@@ -540,9 +711,13 @@ impl Trees {
                 found.push((tree.dir, row));
             }
         }
+        found.sort_by(|a, b| a.1["key"].as_str().cmp(&b.1["key"].as_str()));
         let now = clock();
         let mut rows = Vec::new();
         for (dir, mut row) in found {
+            if limit.is_some_and(|n| rows.len() >= n) {
+                break;
+            }
             let age = row["created_at"]
                 .as_str()
                 .and_then(parse_stamp)
@@ -564,7 +739,6 @@ impl Trees {
             row["build_bytes"] = build.into();
             rows.push(row);
         }
-        rows.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
         Ok(Value::Array(rows))
     }
 }
@@ -796,6 +970,7 @@ mod tests {
         assert_eq!(
             ListAsk::read(&[
                 "--local", "--stale", "--repo", "demo", "--seat", "w1", "--kind", "review",
+                "--limit", "5",
             ])
             .unwrap(),
             ListAsk {
@@ -805,8 +980,17 @@ mod tests {
                     seat: Some("w1"),
                     kind: Some(ListKind::Review),
                 },
+                limit: Some(5),
             }
         );
+        for (args, expected) in [
+            (&["--limit", "1"][..], 1usize),
+            (&["--limit=25"][..], 25usize),
+            (&["--limit", "100"][..], 100usize),
+        ] {
+            let parsed = ListAsk::read(args).unwrap();
+            assert_eq!(parsed.limit, Some(expected), "{args:?}");
+        }
         for (arg, kind) in [
             ("task", ListKind::Task),
             ("review", ListKind::Review),
@@ -883,6 +1067,22 @@ mod tests {
             &["--kind", "TASK"],
             &["--kind", "worker"],
             &["--kind", "task", "--kind", "main"],
+            &["--limit"],
+            &["--limit="],
+            &["--limit", ""],
+            &["--limit", "--stale"],
+            &["--limit", "0"],
+            &["--limit=0"],
+            &["--limit", "00"],
+            &["--limit", "-1"],
+            &["--limit=-1"],
+            &["--limit", "+1"],
+            &["--limit=+1"],
+            &["--limit", "abc"],
+            &["--limit=1.5"],
+            &["--limit", "99999999999999999999999999999"],
+            &["--limit", "1", "--limit", "2"],
+            &["--limit=1", "--limit=2"],
         ];
         for args in invalid {
             let err = ListAsk::read(args).unwrap_err();
@@ -1015,13 +1215,14 @@ mod tests {
         let legacy_review = write_legacy_tree(&work, "r1", "alpha", 11, true, old);
         let legacy_beta = write_legacy_tree(&work, "w1", "beta", 12, false, fresh);
 
-        let query = |stale: Option<std::time::Duration>, filter: ListFilter<'_>| {
+        let query = |stale: Option<std::time::Duration>, filter: ListFilter<'_>, lim| {
             let mut measured = Vec::new();
             let rows = trees
                 .rows_with_clock(
                     || now,
                     stale,
                     filter,
+                    lim,
                     |dir| {
                         measured.push(dir.to_path_buf());
                         (100, None)
@@ -1031,9 +1232,21 @@ mod tests {
             (rows, measured)
         };
 
-        let (all, measured_all) = query(None, ListFilter::default());
+        let (all, measured_all) = query(None, ListFilter::default(), None);
         assert_eq!(all.as_array().unwrap().len(), 12);
         assert_eq!(measured_all.len(), 12);
+
+        // --limit caps output in key order and skips measuring rows past the limit.
+        let (rows, measured) = query(None, ListFilter::default(), Some(2));
+        assert_eq!(
+            row_keys(&rows),
+            ["host-a.r1.alpha-11-review", "host-a.w1.alpha-10"]
+        );
+        assert_eq!(measured, [legacy_review.clone(), legacy_alpha.clone()]);
+
+        let (rows, measured) = query(None, ListFilter::default(), Some(100));
+        assert_eq!(rows.as_array().unwrap().len(), 12);
+        assert_eq!(measured.len(), 12);
 
         // --repo filters v3 task, review, copy, main and legacy records without measuring others.
         let (rows, measured) = query(
@@ -1042,6 +1255,7 @@ mod tests {
                 repo: Some("beta"),
                 ..ListFilter::default()
             },
+            None,
         );
         assert_eq!(
             row_keys(&rows),
@@ -1058,6 +1272,7 @@ mod tests {
                 repo: Some("missing"),
                 ..ListFilter::default()
             },
+            None,
         );
         assert!(row_keys(&rows).is_empty());
         assert!(measured.is_empty());
@@ -1069,6 +1284,7 @@ mod tests {
                 kind: Some(ListKind::Task),
                 ..ListFilter::default()
             },
+            None,
         );
         assert_eq!(
             row_keys(&rows),
@@ -1092,6 +1308,7 @@ mod tests {
                 kind: Some(ListKind::Review),
                 ..ListFilter::default()
             },
+            None,
         );
         assert_eq!(
             row_keys(&rows),
@@ -1107,6 +1324,7 @@ mod tests {
                 kind: Some(ListKind::Main),
                 ..ListFilter::default()
             },
+            None,
         );
         assert_eq!(row_keys(&rows), ["host-a=alpha", "host-a=beta"]);
         assert_eq!(measured.len(), 2);
@@ -1122,6 +1340,7 @@ mod tests {
                     kind: Some(kind),
                     ..ListFilter::default()
                 },
+                None,
             );
             assert_eq!(row_keys(&rows), [expected_key]);
             assert_eq!(measured, std::slice::from_ref(expected_dir));
@@ -1134,6 +1353,7 @@ mod tests {
                 seat: Some("w1"),
                 ..ListFilter::default()
             },
+            None,
         );
         assert_eq!(row_keys(&rows), ["host-a.w1.alpha-10", "host-a.w1.beta-12"]);
         assert_eq!(measured.len(), 2);
@@ -1160,12 +1380,13 @@ mod tests {
                     seat: Some(seat),
                     ..ListFilter::default()
                 },
+                None,
             );
             assert_eq!(row_keys(&rows), [expected_key], "{seat}");
             assert_eq!(measured, std::slice::from_ref(expected_dir), "{seat}");
         }
 
-        // Combined filters, including with --stale.
+        // Combined filters, including with --stale and --limit.
         let one_hour = Some(std::time::Duration::from_secs(3600));
         let (rows, measured) = query(
             one_hour,
@@ -1174,6 +1395,7 @@ mod tests {
                 seat: None,
                 kind: Some(ListKind::Review),
             },
+            None,
         );
         assert_eq!(row_keys(&rows), ["host-a.r1.alpha-11-review"]);
         assert_eq!(rows[0]["stale"], "old");
@@ -1186,9 +1408,35 @@ mod tests {
                 seat: Some("w1"),
                 kind: Some(ListKind::Task),
             },
+            None,
         );
         assert_eq!(row_keys(&rows), ["host-a.w1.alpha-10"]);
         assert_eq!(rows[0]["stale"], "old");
+        assert_eq!(measured, std::slice::from_ref(&legacy_alpha));
+
+        let (rows, measured) = query(
+            one_hour,
+            ListFilter {
+                repo: Some("alpha"),
+                seat: None,
+                kind: Some(ListKind::Task),
+            },
+            Some(1),
+        );
+        assert_eq!(row_keys(&rows), ["host-a.w1.alpha-10"]);
+        assert_eq!(rows[0]["stale"], "old");
+        assert_eq!(measured, std::slice::from_ref(&legacy_alpha));
+
+        let (rows, measured) = query(
+            None,
+            ListFilter {
+                repo: None,
+                seat: Some("w1"),
+                kind: None,
+            },
+            Some(1),
+        );
+        assert_eq!(row_keys(&rows), ["host-a.w1.alpha-10"]);
         assert_eq!(measured, std::slice::from_ref(&legacy_alpha));
 
         let (rows, measured) = query(
@@ -1198,6 +1446,7 @@ mod tests {
                 seat: Some("r1"),
                 kind: Some(ListKind::Task),
             },
+            None,
         );
         assert!(row_keys(&rows).is_empty());
         assert!(measured.is_empty());
@@ -1235,6 +1484,7 @@ mod tests {
                 },
                 None,
                 ListFilter::default(),
+                None,
                 |_| {
                     assert_eq!(clock_calls.get(), 1);
                     (10, None)
@@ -1281,5 +1531,264 @@ mod tests {
         let stale_w1 = run_list(&host, now, &args);
         assert_eq!(row_keys(&stale_w1), ["host-a.w1.alpha-10"]);
         assert_eq!(stale_w1[0]["stale"], "old");
+
+        let limited = run_list(&host, now, &["--repo", "alpha", "--limit", "2"]);
+        assert_eq!(
+            row_keys(&limited),
+            ["host-a.w1.alpha-10", "host-a.w1.alpha-11"]
+        );
+
+        let limited_stale = run_list(&host, now, &["--stale", "--repo=alpha", "--limit=1"]);
+        assert_eq!(row_keys(&limited_stale), ["host-a.w1.alpha-10"]);
+        assert_eq!(limited_stale[0]["stale"], "old");
+    }
+
+    #[test]
+    fn list_table_renders_empty_rows_escaping_and_redaction() {
+        assert_eq!(render_list_table(&json!([])), "no trees");
+
+        let local_path = ["/", "home", "/op/work/.tasks/alpha#1/alpha#1"].concat();
+        let rows = json!([
+            {
+                "key": "host-a=alpha=1",
+                "kind": "task",
+                "review": false,
+                "task": {"repo": "alpha", "issue": 1},
+                "branch": "v3/q1-fix",
+                "user": {
+                    "kind": "turn",
+                    "seat": {"kind": "worker", "role": "impl", "repo": "alpha", "issue": 1},
+                    "turn": "20261225T100000Z-impl"
+                },
+                "size_bytes": 1536,
+                "path": local_path,
+            },
+            {
+                "key": "host-a=alpha=2",
+                "kind": "task",
+                "review": true,
+                "task": {"repo": "alpha", "issue": 2},
+                "branch": null,
+                "user": {
+                    "kind": "turn",
+                    "seat": {"kind": "worker", "role": "review-final", "repo": "alpha", "issue": 2},
+                    "turn": "20261225T111500Z-review"
+                },
+                "size_bytes": 2 * 1024 * 1024,
+                "path": "/var/work/.tasks/alpha#2/alpha#2",
+            },
+            {
+                "key": "host-a=alpha=1=test",
+                "kind": "test",
+                "review": true,
+                "task": {"repo": "alpha", "issue": 1},
+                "branch": null,
+                "user": {"kind": "run", "run": "20261225-110000-abcdef"},
+                "size_bytes": 512,
+                "path": "/var/work/.tasks/alpha#1/alpha#1-test",
+            },
+            {
+                "key": "host-a=beta",
+                "kind": "main",
+                "repo": "beta",
+                "branch": "main",
+                "user": {"kind": "build", "build": "20261225-111000-654321"},
+                "size_bytes": 3u64 * 1024 * 1024 * 1024,
+                "path": "/var/work/.main/beta",
+            },
+            {
+                "key": "host-a.w1.alpha-10",
+                "kind": "task",
+                "review": false,
+                "task": {"repo": "alpha", "issue": 10},
+                "branch": null,
+                "size_bytes": 0,
+                "path": "/var/work/w1/alpha-10",
+            },
+        ]);
+        let table = render_list_table(&rows);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 6, "{table}");
+        for line in &lines {
+            assert_eq!(*line, line.trim_end(), "trailing whitespace: {line:?}");
+        }
+        let header: Vec<&str> = lines[0].split_whitespace().collect();
+        assert_eq!(
+            header,
+            ["KEY", "KIND", "REPO", "BRANCH", "USER", "SIZE", "PATH"]
+        );
+        assert!(lines[1].contains("host-a=alpha=1"), "{}", lines[1]);
+        assert!(lines[1].contains("task"), "{}", lines[1]);
+        assert!(lines[1].contains("v3/q1-fix"), "{}", lines[1]);
+        assert!(
+            lines[1].contains("turn:impl-alpha#1@20261225T100000Z-impl"),
+            "{}",
+            lines[1]
+        );
+        assert!(lines[1].contains("1.5KiB"), "{}", lines[1]);
+        assert!(lines[1].contains(&local_path), "{}", lines[1]);
+
+        assert!(lines[2].contains("review"), "{}", lines[2]);
+        assert!(
+            lines[2].contains("turn:review-final-alpha#2@20261225T111500Z-review"),
+            "{}",
+            lines[2]
+        );
+        assert!(lines[2].contains("2.0MiB"), "{}", lines[2]);
+
+        assert!(lines[3].contains("test"), "{}", lines[3]);
+        assert!(
+            lines[3].contains("run:20261225-110000-abcdef"),
+            "{}",
+            lines[3]
+        );
+        assert!(lines[3].contains("512B"), "{}", lines[3]);
+
+        assert!(lines[4].contains("main"), "{}", lines[4]);
+        assert!(
+            lines[4].contains("build:20261225-111000-654321"),
+            "{}",
+            lines[4]
+        );
+        assert!(lines[4].contains("3.0GiB"), "{}", lines[4]);
+
+        assert!(lines[5].contains("host-a.w1.alpha-10"), "{}", lines[5]);
+        assert!(lines[5].contains("0B"), "{}", lines[5]);
+
+        // Control characters are escaped and credentials are redacted across columns.
+        let secret = format!("AKIA{}", "0".repeat(16));
+        let dirty = json!([
+            {
+                "key": "host-a=demo=1",
+                "kind": "task",
+                "task": {"repo": "demo", "issue": 1},
+                "branch": format!("feat/{secret}\n\x1b[31mred\x1b[0m\t\r"),
+                "user": {
+                    "kind": "turn",
+                    "seat": {"kind": "control", "name": "ctl\ninjected"},
+                    "turn": "20261225T100000Z-ctl"
+                },
+                "size_bytes": 100,
+                "path": format!("/var/work/{secret}/dir\n\x1b[32mgreen"),
+            },
+        ]);
+        let rendered = render_list_table(&dirty);
+        let dirty_lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(dirty_lines.len(), 2, "{rendered}");
+        assert!(!rendered.contains('\x1b'), "{rendered}");
+        assert!(!rendered.contains('\r'), "{rendered}");
+        assert!(!rendered.contains('\t'), "{rendered}");
+        assert!(!rendered.contains(&secret), "{rendered}");
+        assert!(rendered.contains("[redacted]"), "{rendered}");
+        assert!(rendered.contains(r"\n"), "{rendered}");
+        assert!(rendered.contains(r"\u{1b}"), "{rendered}");
+    }
+
+    #[test]
+    fn list_command_outputs_table_without_json_and_preserves_json_with_flag() {
+        struct FixedTree(chrono::DateTime<chrono::Utc>);
+        impl Command for FixedTree {
+            fn unit(&self) -> &str {
+                Tree.unit()
+            }
+            fn version(&self) -> &str {
+                Tree.version()
+            }
+            fn run(&self, ctx: &Ctx) -> anyhow::Result<Done> {
+                Tree.run_with_clock(ctx, || self.0)
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let host = host_file(&root);
+        let work = root.join("work");
+        let now = parse_stamp("20261225T120000Z").unwrap();
+        let old = "20261220T000000Z";
+
+        let alpha_task = work.join(".tasks/alpha#1/alpha#1");
+        write_v3_tree(
+            &alpha_task,
+            "alpha",
+            1,
+            false,
+            old,
+            Some(json!({
+                "kind": "turn",
+                "seat": {"kind": "worker", "role": "impl", "repo": "alpha", "issue": 1},
+                "turn": "20261225T100000Z-impl"
+            })),
+        );
+        std::fs::create_dir_all(work.join(".main/beta/src")).unwrap();
+        write_legacy_tree(&work, "w1", "alpha", 10, false, old);
+
+        let invoke = |extra: &[&str]| {
+            let mut argv = vec![
+                "--host-file".to_owned(),
+                host.to_str().unwrap().to_owned(),
+                "tree".to_owned(),
+                "list".to_owned(),
+            ];
+            argv.extend(extra.iter().map(|s| (*s).to_owned()));
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = hgl_ai_kit::command::run(
+                &FixedTree(now),
+                &argv,
+                &mut std::io::empty(),
+                &mut out,
+                &mut err,
+            );
+            (
+                code,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        };
+
+        // Without --json: human-readable table bounded by --limit.
+        let (code, out, err) = invoke(&["--limit", "2"]);
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert!(serde_json::from_str::<Value>(&out).is_err(), "{out}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        assert_eq!(
+            lines[0].split_whitespace().collect::<Vec<_>>(),
+            ["KEY", "KIND", "REPO", "BRANCH", "USER", "SIZE", "PATH"]
+        );
+        assert!(lines[1].contains("host-a.w1.alpha-10"), "{}", lines[1]);
+        assert!(lines[2].contains("host-a=alpha=1"), "{}", lines[2]);
+        assert!(
+            lines[2].contains("turn:impl-alpha#1@20261225T100000Z-impl"),
+            "{}",
+            lines[2]
+        );
+
+        // Empty result without --json prints clear empty-state line.
+        let (code, out, err) = invoke(&["--repo", "missing"]);
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "no trees\n", ""));
+
+        // With --json: output schema and fields are completely unchanged.
+        let (code, out, err) = invoke(&["--limit", "2", "--json"]);
+        assert_eq!((code, err.as_str()), (0, ""));
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(row_keys(&parsed), ["host-a.w1.alpha-10", "host-a=alpha=1"]);
+        assert_eq!(parsed[0]["seat"], "w1");
+        assert_eq!(parsed[0]["task"]["repo"], "alpha");
+        assert_eq!(parsed[0]["task"]["issue"], 10);
+        assert_eq!(parsed[0]["kind"], "task");
+        assert!(parsed[0]["size_bytes"].is_u64());
+        assert!(parsed[0].get("build_bytes").is_some());
+        assert_eq!(parsed[1]["kind"], "task");
+        assert_eq!(parsed[1]["task"]["repo"], "alpha");
+        assert_eq!(parsed[1]["task"]["issue"], 1);
+        assert_eq!(parsed[1]["user"]["kind"], "turn");
+        assert_eq!(parsed[1]["user"]["seat"]["role"], "impl");
+        assert_eq!(parsed[1]["age_secs"], 5 * 86_400 + 12 * 3_600);
+        assert!(parsed[1]["size_bytes"].is_u64());
+        assert!(parsed[1].get("build_bytes").is_some());
+
+        // Empty result with --json still prints [].
+        let (code, out, err) = invoke(&["--repo", "missing", "--json"]);
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "[]\n", ""));
     }
 }

@@ -1174,12 +1174,26 @@ mod tests {
             &scope(),
             None,
             &Limits::default(),
+            false,
         );
         assert!(prompt.contains(&link) && prompt.contains(&text));
         for (field, value) in [("link", link), ("text", text)] {
             let mut bad = j.clone();
             bad["notes"][0]["note"]["body"]["review"]["findings"][0][field] = json!(value + "x");
             assert!(Job::parse(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn a_reviewer_is_told_how_to_read_an_issue_where_its_run_has_a_relay() {
+        let job = Job::parse(&request()).unwrap();
+        let review = job.review.as_ref().unwrap();
+        for relay in [true, false] {
+            let limits = Limits::default();
+            let prompt = prompt::review(&job, review, &scope(), None, &limits, relay);
+            let told = prompt.contains("hgl-ai issues show REPO#N");
+            assert_eq!(told, relay, "{prompt}");
+            assert!(!prompt.contains("hgl-ai issue new"), "{prompt}");
         }
     }
 
@@ -1194,6 +1208,7 @@ mod tests {
                 scope,
                 None,
                 &Limits::default(),
+                false,
             )
         };
         let mut scope = scope();
@@ -1260,6 +1275,7 @@ mod tests {
                 &scope(),
                 given,
                 &Limits::default(),
+                false,
             );
             let said = ["\"one\"", "\"two\"", "\"three, edited\""];
             let ids = (1..=3).filter(|n| prompt.contains(said[n - 1]));
