@@ -197,7 +197,16 @@ impl Worker {
         h: &dyn Hub,
         r: &Value,
     ) -> Result<Option<Replacement>> {
-        let rows = records(h).await?;
+        self.replaced_among(h, r, &records(h).await?).await
+    }
+
+    /// [`Self::replaced_input`] by the records `rows`.
+    pub(super) async fn replaced_among(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        rows: &[Value],
+    ) -> Result<Option<Replacement>> {
         let find = |id: &str| rows.iter().find(|v| v["id"] == id);
         // `fresh` marks the build that did the work, which can be a gate that `v` reused.
         let marked = |v: &Value| {
@@ -214,7 +223,7 @@ impl Worker {
                 && rows.iter().any(|v| {
                     v["unit"] == *unit
                         && v["version"] == *version
-                        && package_available(&rows, v, r, &self.lane.cfg.host, os, arch)
+                        && package_available(rows, v, r, &self.lane.cfg.host, os, arch)
                         && self.has_package(work(v))
                 })
         };
@@ -227,7 +236,7 @@ impl Worker {
                 && let Some(by) = from["replaced"]["by"].as_str()
                 && seen.insert(by)
             {
-                if let Some(next) = unsubmitted(from, &rows) {
+                if let Some(next) = unsubmitted(from, rows) {
                     saved = Some((key(field(from, "id")?), next.clone()));
                     last = next;
                     break;
@@ -556,6 +565,14 @@ impl Worker {
                 Err(HubError::Conflict { .. }) => continue,
                 Err(e) => return Err(e.into()),
             }
+        }
+    }
+
+    /// Resume the saved landings. A listing that fails is tried again, also at the start.
+    pub(super) async fn look_at_landings(&self, h: &dyn Hub) {
+        if let Err(error) = self.resume_landings(h).await {
+            tracing::warn!(%error, "listing the landings needs retry");
+            self.retry_landing.notify_one();
         }
     }
 

@@ -79,11 +79,17 @@ fn check(args: &[&str], out: &Output) -> Value {
     }
     let inputs = inputs::Inputs::new();
     let unit = UnitToml::load(&inputs.unit_toml()).unwrap();
-    assert_eq!(unit.provides, ["cmd.cap.run.v2"]);
+    assert_eq!(unit.provides, ["cmd.cap.run.v1", "cmd.cap.run.v2"]);
     assert!(unit.consumes.is_empty());
     let mut schemas = Contracts::open(&[inputs.contracts()]).unwrap();
+    // A 125 without a result is v2's alone. A command's own 125 is in both.
+    let not_admitted = code == 125 && record.get("result").is_none();
     for id in &unit.provides {
         let errors = schemas.check(id, &record);
+        if not_admitted && id == "cmd.cap.run.v1" {
+            assert!(!errors.is_empty(), "{id} takes {record}");
+            continue;
+        }
         assert!(errors.is_empty(), "{id}: {errors:?} {record}");
     }
     record

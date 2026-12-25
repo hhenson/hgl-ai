@@ -11,6 +11,7 @@ pub mod admission;
 pub use admission::{BuildAdmission, SliceRegistration};
 mod capacity;
 mod failed;
+pub(crate) mod figures;
 #[cfg(target_os = "macos")]
 mod mac_cpu;
 pub(crate) mod peaks;

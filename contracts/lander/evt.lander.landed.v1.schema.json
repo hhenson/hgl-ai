@@ -26,7 +26,7 @@
           "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
           "minLength": 40,
           "maxLength": 40,
-          "description": "Added (workflow 5: the landed fact names main before and after; v2 has no field): the main that the head was merged onto, which the gate proved. Required for a landing by the rules or an override; for the owner's hand and on a followed repository where the lander knows it, since evt.forge.pr names no previous main. A full 40-character commit, not all zeros, as check_merge_sha has the other two."
+          "description": "Added (workflow 5: the landed fact names main before and after; v2 has no field): the main that the head was merged onto. The gate can have run on an earlier main or on a staged merge: its pass counts while what it was built and tested from is the same (hgl-ai#4751, hgl-ai#4864). Required for a landing by the rules or an override; for the owner's hand and on a followed repository where the lander knows it, since evt.forge.pr names no previous main. A full 40-character commit, not all zeros, as check_merge_sha has the other two."
         }
       },
       "required": [

@@ -92,6 +92,8 @@ records, logs and packed artifacts. Set `remote.root`, `remote.tree`,
 `remote.checks` and `remote.cap` to paths on the executor. The lane checks
 all three commands there before taking ownership. Tree owns the checkout
 and its removal. The proxy stages requested inputs in remote scratch.
+A stop and a step's time limit also end the setup of the step, such as the copy of
+the helper to the executor.
 A checkout stays with its build until every remote command that may write
 there is proven gone. The build answers at once, and the builder tries to
 free the checkout again every `waits.kept_retry` and at its next start.
@@ -179,6 +181,9 @@ purpose on this host, passed or failed. A step that was stopped does not count.
 - The limit that ends a step stays `memcap_gb` (32 GiB without it), on macOS at most the
   pool. A step that uses more than it reserved goes on, and its new peak counts from the
   next run.
+
+An SDK installation reserves 32 GiB. Once its installer runs it is charged as a running
+step is: what it holds, and a share of the growth still expected.
 
 The build's record has both for each step, `reserved_bytes` and `peak_bytes`, and `build
 status` shows them as `reserved` and `peak`, the latter with the limit. `peak_bytes` is the
@@ -674,8 +679,8 @@ by `fresh`, the builder gives it a new one in both places. A queued release
 waits, without a checkout or a slot, for each build that replaces one of its
 inputs on this host and is pending, or saved and not submitted yet, unless
 another package of that version is there. If an input is replaced after the
-release has left the queue and before it has chosen its packages, the release
-goes back to the queue. Deploy refuses a replaced build, also in
+release has left the queue and before it has chosen its packages, or while it
+waits for the result of an equal release, it goes back to the queue. Deploy refuses a replaced build, also in
 a roll that has already chosen it, and rolls the new one after its tests.
 
 ## Files of the landed commit

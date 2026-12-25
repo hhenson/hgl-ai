@@ -103,6 +103,10 @@ pub struct Plan {
     // Last admission failure for each unit, including while another rolls.
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub stalled: Map<String, String>,
+    // Unit to the version of the signed order that its `stalled` is about. Another order can
+    // have its turn meanwhile. Without one it is about the wanted version.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub stalled_orders: Map<String, String>,
     // Unit to the command that gets it past what `blocked` or `stalled` says.
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub ways: Map<String, String>,
