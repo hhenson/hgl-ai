@@ -718,6 +718,24 @@ fn clear_cut_off(ending: &OwnedFd, b: &Binding) -> io::Result<()> {
     Ok(())
 }
 
+/// Count entries left in `<login>/sessions/.ending/` by an interrupted `forget`.
+/// Read-only and never follows symlinks; returns `Ok(0)` when `sessions/` or `.ending/`
+/// is absent.
+pub fn ending_entries(login: &Path) -> io::Result<usize> {
+    let login_fd = open_dir(CWD, login)?;
+    let sessions = match open_dir(&login_fd, "sessions") {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    let ending = match open_dir(&sessions, ENDING) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(names(&ending)?.len())
+}
+
 /// Delete the transcripts of the tasks that ended `keep` or longer before `now`. One that
 /// cannot be deleted holds up no other.
 pub fn expire(login: &Path, keep: Duration, now: DateTime<Utc>) -> io::Result<()> {

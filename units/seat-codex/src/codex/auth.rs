@@ -7,7 +7,7 @@
 
 use std::fs::OpenOptions;
 use std::io::Read as _;
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
 
 use serde_json::Value;
@@ -31,6 +31,107 @@ fn token(v: &Value) -> bool {
 
 /// The largest small file [`read`] accepts, in bytes.
 pub(crate) const LIMIT: u64 = 256 * 1024;
+
+/// Read-only inspection of `<dir>/auth.json` for `health`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    /// `auth.json` is a private regular file owned by this user with a non-blank token.
+    SignedIn,
+    /// `auth.json` is absent.
+    Missing,
+    /// `auth.json` is safe and parses as a JSON object, but holds no non-blank token.
+    Unsigned,
+    /// `auth.json` is a symlink, not a regular file, not owned by this user, or accessible
+    /// to group or others.
+    Unsafe { detail: String, fix: String },
+    /// `auth.json` cannot be inspected, opened, or read, or exceeds [`LIMIT`].
+    Unreadable(String),
+    /// `auth.json` does not parse as a JSON object.
+    Malformed(String),
+}
+
+/// Inspect `<dir>/auth.json` without spawning the CLI, touching a keyring, or following
+/// symlinks.
+pub fn inspect(dir: &Path) -> Status {
+    let path = dir.join("auth.json");
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Status::Missing,
+        Err(e) => return Status::Unreadable(format!("cannot inspect auth.json: {e}")),
+    };
+    if meta.file_type().is_symlink() {
+        return Status::Unsafe {
+            detail: "auth.json is a symlink".into(),
+            fix: "remove the symlink and sign in again with seat-codex login".into(),
+        };
+    }
+    if !meta.is_file() {
+        return Status::Unsafe {
+            detail: "auth.json is not a regular file".into(),
+            fix: "remove the invalid auth.json and sign in again with seat-codex login".into(),
+        };
+    }
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if meta.uid() != uid {
+        return Status::Unsafe {
+            detail: "auth.json is not owned by this user".into(),
+            fix: "fix ownership and set mode 0600 on auth.json".into(),
+        };
+    }
+    let mode = meta.mode() & 0o7777;
+    if mode & 0o077 != 0 {
+        return Status::Unsafe {
+            detail: format!("auth.json is accessible to group or others (mode {mode:04o})"),
+            fix: "chmod 600 on auth.json".into(),
+        };
+    }
+    if meta.len() > LIMIT {
+        return Status::Unreadable(format!("auth.json exceeds {LIMIT} bytes"));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    let file = match opts.open(&path) {
+        Ok(f) => f,
+        Err(e) => return Status::Unreadable(format!("cannot read auth.json: {e}")),
+    };
+    let fmeta = match file.metadata() {
+        Ok(m) => m,
+        Err(e) => return Status::Unreadable(format!("cannot inspect open auth.json: {e}")),
+    };
+    if !fmeta.is_file() || fmeta.uid() != uid || fmeta.mode() & 0o077 != 0 {
+        return Status::Unsafe {
+            detail: "auth.json changed to an unsafe file".into(),
+            fix: "ensure auth.json is a regular file owned by this user with mode 0600".into(),
+        };
+    }
+    if fmeta.len() > LIMIT {
+        return Status::Unreadable(format!("auth.json exceeds {LIMIT} bytes"));
+    }
+    let mut bytes = Vec::new();
+    if let Err(e) = file.take(LIMIT + 1).read_to_end(&mut bytes) {
+        return Status::Unreadable(format!("cannot read auth.json: {e}"));
+    }
+    if bytes.len() as u64 > LIMIT {
+        return Status::Unreadable(format!("auth.json exceeds {LIMIT} bytes"));
+    }
+    let v: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => return Status::Malformed(format!("auth.json is not valid JSON: {e}")),
+    };
+    if !v.is_object() {
+        return Status::Malformed("auth.json is not a JSON object".into());
+    }
+    if token(&v["OPENAI_API_KEY"])
+        || token(&v["tokens"]["access_token"])
+        || token(&v["tokens"]["refresh_token"])
+    {
+        Status::SignedIn
+    } else {
+        Status::Unsigned
+    }
+}
 
 pub(crate) fn read(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut opts = OpenOptions::new();
