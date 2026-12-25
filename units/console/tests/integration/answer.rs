@@ -1,4 +1,4 @@
-//! An answer from the real program over the real hub: the console's own key may send it.
+//! An answer from the unit's program over the real hub: the console's own key may send it.
 
 use std::{fs, sync::Arc};
 
@@ -8,7 +8,7 @@ use serde_json::json;
 
 use super::{
     layout,
-    signin::{common::*, guarded, start},
+    signin::{common::*, start},
 };
 
 #[tokio::test]
@@ -20,7 +20,7 @@ async fn a_signed_in_owners_answer_reaches_unit_owner_and_its_reply_the_page() {
     let key = keys.path().join("console.nk");
     fs::write(&key, live.credential("console").render()).unwrap();
     let hub = format!("hub = {{ url = {:?}, credential = {key:?} }}", live.url());
-    let h = guarded(&providers, &pem, &hub);
+    let h = Harness::on(&providers, &pem, &hub);
     let (_daemon, base) = start(&h);
     let (mut b, _) = signed_in(&base).await;
 

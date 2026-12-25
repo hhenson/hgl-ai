@@ -1,4 +1,4 @@
-//! A sign-in on the real program and hub, with the rights that the contracts give it.
+//! A sign-in on the unit's program and the real hub, with the rights that the contracts give it.
 
 use std::{
     fs,
@@ -7,9 +7,9 @@ use std::{
     sync::Arc,
 };
 
-use hgl_ai_console::settings::Live;
+use hgl_ai_console::program::Console;
 use hgl_ai_kit::{
-    Hub, UtcClock,
+    Hub, UtcClock, command,
     testing::{hub_process::OwnedDir, layout::LaidOut},
 };
 
@@ -19,48 +19,77 @@ use super::{Daemon, layout, program};
 pub mod common;
 use common::*;
 
-/// A [`Harness`] for the real program, which judges each directory from the root on. A
-/// builder's temporary directory lies below its work directory of mode 775, and the program
-/// rightly takes no users from there. So this takes the first place that the program accepts,
-/// and names what was refused.
-pub fn guarded(providers: &Providers, apple_pem: &str, more: &str) -> Harness {
-    let mut refused = Vec::new();
-    for place in [std::env::temp_dir(), "/tmp".into(), "/var/tmp".into()] {
-        let dir = match tempfile::tempdir_in(&place) {
-            Ok(dir) => dir,
-            Err(e) => {
-                refused.push(format!("{}: {e}", place.display()));
-                continue;
-            }
-        };
-        let h = Harness::within(dir, providers, apple_pem, more);
-        let detail = Live::at(h.file.clone()).check().detail;
-        let Some((why, _)) = detail.split_once("; in force") else {
-            return h;
-        };
-        eprintln!("no host file in {}: {why}", place.display());
-        refused.push(format!("{}: {why}", place.display()));
-    }
-    panic!("no place for the host file: {refused:#?}");
+/// What [`the_program`] says before the program's own output.
+const SAYS: &str = "-- the program says --";
+const ARGS: &str = "CONSOLE_TEST_ARGS";
+
+/// The program for the tests below, in a process of its own: all of it but `main`, which
+/// judges each directory above the host file. A builder's temporary directory lies below one
+/// of mode 775, and nowhere else may a step write, so this judges the test's own alone.
+#[test]
+#[ignore = "started by the tests below"]
+fn the_program() {
+    let Ok(args) = std::env::var(ARGS) else {
+        return;
+    };
+    let file = std::path::PathBuf::from(std::env::var_os("HGL_AI_HOST_FILE").unwrap());
+    let top = file.parent().unwrap().canonicalize().unwrap();
+    hgl_ai_kit::log::init("warn");
+    println!("\n{SAYS}");
+    let args: Vec<String> = args.split(' ').map(str::to_owned).collect();
+    let code = command::run(
+        &Console::below(&top),
+        &args,
+        &mut std::io::empty(),
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    );
+    // Before the test runner says more.
+    std::process::exit(code);
+}
+
+fn console(h: &Harness, args: &str) -> Command {
+    let mut run = Command::new(std::env::current_exe().unwrap());
+    run.args(["--ignored", "--exact", "--nocapture", "signin::the_program"])
+        .env("HGL_AI_HOST_FILE", &h.file)
+        .env(ARGS, args)
+        // As a program's main thread has it. A test's thread has 2 MiB.
+        .env("RUST_MIN_STACK", "8388608");
+    run
 }
 
 pub fn start(h: &Harness) -> (Daemon, String) {
-    let mut daemon = Daemon(
-        Command::new(program())
-            .env("HGL_AI_HOST_FILE", &h.file)
-            .args(["serve"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let mut said = String::new();
-    let mut stdout = BufReader::new(daemon.0.stdout.take().unwrap());
-    stdout.read_line(&mut said).unwrap();
-    let base = said
-        .trim_end()
-        .strip_prefix("the page is at ")
-        .expect(&said);
+    let mut daemon = Daemon(console(h, "serve").stdout(Stdio::piped()).spawn().unwrap());
+    let stdout = BufReader::new(daemon.0.stdout.take().unwrap());
+    let mut lines = stdout.lines().map(Result::unwrap);
+    assert!(lines.any(|line| line == SAYS), "it did not start");
+    let said = lines.next().expect("the page's address");
+    let base = said.strip_prefix("the page is at ").expect(&said);
     (daemon, base.trim_end_matches('/').to_owned())
+}
+
+/// The program that is shipped has no such way: it takes no users from below a directory that
+/// others can write, where the tests' own takes them.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_shipped_program_judges_the_directories_above_the_host_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let open = tempfile::tempdir().unwrap();
+    fs::set_permissions(open.path(), fs::Permissions::from_mode(0o775)).unwrap();
+    let (pem, public) = apple_key();
+    let providers = Providers::start(public).await;
+    let own = tempfile::tempdir_in(&open).unwrap();
+    let h = Harness::within(own, &providers, &pem, "");
+    let mut shipped = Command::new(program());
+    shipped.env("HGL_AI_HOST_FILE", &h.file).arg("passkeys");
+    for (mut run, says) in [
+        (shipped, "set dir in [console.sign_in]"),
+        (console(&h, "passkeys"), "no passkey was registered there"),
+    ] {
+        let run = run.output().unwrap();
+        let said = String::from_utf8_lossy(&run.stderr);
+        assert!(!run.status.success() && said.contains(says), "{run:?}");
+    }
 }
 
 #[tokio::test]
@@ -72,7 +101,7 @@ async fn a_restart_keeps_the_sign_in_and_a_sign_out_ends_it() {
     let key = keys.path().join("console.nk");
     fs::write(&key, live.credential("console").render()).unwrap();
     let hub = format!("hub = {{ url = {:?}, credential = {key:?} }}", live.url());
-    let h = guarded(&providers, &pem, &hub);
+    let h = Harness::on(&providers, &pem, &hub);
 
     let (daemon, base) = start(&h);
     let (mut b, mut passkey) = signed_in(&base).await;
@@ -102,20 +131,20 @@ async fn a_restart_keeps_the_sign_in_and_a_sign_out_ends_it() {
 
     // A lost device's passkey is taken off beside the service, and its sign-in ends.
     let (mut lost, _) = signed_in(&base).await;
-    let passkeys = |args: &[&str]| {
-        let run = Command::new(program())
-            .env("HGL_AI_HOST_FILE", &h.file)
-            .args(["--json", "passkeys"])
-            .args(args)
-            .output()
-            .unwrap();
+    let passkeys = |args: &str| {
+        let run = console(&h, args).output().unwrap();
         assert!(run.status.success(), "{run:?}");
-        serde_json::from_slice::<serde_json::Value>(&run.stdout).unwrap()
+        let text = String::from_utf8(run.stdout).unwrap();
+        let (_, said) = text.split_once(SAYS).unwrap();
+        serde_json::from_str::<serde_json::Value>(said).unwrap()
     };
-    let all = passkeys(&[]);
+    let all = passkeys("--json passkeys");
     assert_eq!(all.as_array().unwrap().len(), 2, "{all}");
     assert_eq!(lost.get("/api/session").await.status(), 200);
-    passkeys(&["remove", all[1]["id"].as_str().unwrap()]);
+    passkeys(&format!(
+        "--json passkeys remove {}",
+        all[1]["id"].as_str().unwrap()
+    ));
     assert_eq!(lost.get("/api/session").await.status(), 401);
     assert_eq!(b.get("/api/session").await.status(), 200);
 
