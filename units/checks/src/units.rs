@@ -2505,11 +2505,9 @@ impl FlowScanner<'_, '_, '_> {
                 decl_off,
                 mut states,
             } = val
+                && states.items.iter().any(|st| st.dirty)
             {
-                let has_dirty = states.items.iter().any(|st| st.dirty);
-                if has_dirty || states.overflow {
-                    self.exec_cmd(&mut states, decl_off, true);
-                }
+                self.exec_cmd(&mut states, decl_off, true);
             }
         }
     }
@@ -3444,7 +3442,7 @@ impl FlowScanner<'_, '_, '_> {
                                 self.scan_expr(a_start, a_end, state);
                             }
                         }
-                        if cmd_set.items.iter().any(|st| st.dirty) || cmd_set.overflow {
+                        if cmd_set.items.iter().any(|st| st.dirty) {
                             self.exec_cmd(&mut cmd_set, pos, true);
                         }
                         pos = chain_end;
