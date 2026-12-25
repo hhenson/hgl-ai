@@ -29,6 +29,11 @@ pub trait Source {
     fn paths(&self) -> Result<Vec<String>>;
     /// A file as text (invalid UTF-8 read lossily), or `None` where the tree has none.
     fn read(&self, path: &str) -> Result<Option<String>>;
+    /// Whether `path` exists in the tree (as a file or a directory), without reading any
+    /// file's content or following a link.
+    fn exists(&self, path: &str) -> Result<bool> {
+        Ok(self.read(path)?.is_some())
+    }
     /// The names of the directories under `units/` that hold a path of the tree.
     fn units(&self) -> Result<BTreeSet<String>> {
         Ok(self.paths()?.iter().filter_map(|p| unit_of(p)).collect())
@@ -199,6 +204,35 @@ impl Source for Checkout {
         Ok(Some(String::from_utf8_lossy(&data).into_owned()))
     }
 
+    fn exists(&self, path: &str) -> Result<bool> {
+        let want_dir = path.ends_with('/');
+        let path = path.strip_suffix('/').unwrap_or(path);
+        if !usable(path) {
+            return Ok(false);
+        }
+        let mut here = self.0.clone();
+        let parts: Vec<&str> = path.split('/').collect();
+        for (i, part) in parts.iter().enumerate() {
+            here.push(part);
+            let meta = match fs::symlink_metadata(&here) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(e).with_context(|| format!("stat {path}")),
+            };
+            if meta.file_type().is_symlink() {
+                return Ok(false);
+            }
+            let last = i + 1 == parts.len();
+            if last {
+                return Ok(meta.is_dir() || (!want_dir && meta.is_file()));
+            }
+            if !meta.is_dir() {
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
+
     /// Without what is in the index and gone from the disk, by git's own word: a submodule
     /// counts, and paths are compared as bytes, since two may be one as lossy text.
     fn units(&self) -> Result<BTreeSet<String>> {
@@ -282,6 +316,19 @@ impl Source for Mem {
 
     fn read(&self, path: &str) -> Result<Option<String>> {
         Ok(self.0.get(path).cloned())
+    }
+
+    fn exists(&self, path: &str) -> Result<bool> {
+        let want_dir = path.ends_with('/');
+        let path = path.strip_suffix('/').unwrap_or(path);
+        if !usable(path) {
+            return Ok(false);
+        }
+        if !want_dir && self.0.contains_key(path) {
+            return Ok(true);
+        }
+        let prefix = format!("{path}/");
+        Ok(self.0.keys().any(|k| k.starts_with(&prefix)))
     }
 }
 

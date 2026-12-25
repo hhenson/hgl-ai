@@ -1,0 +1,165 @@
+//! The `layers` command in git fixtures (integration tier): runs the compiled program on
+//! real checkouts with and without `--root`.
+
+mod support;
+
+use support::{Fixture, assert_output};
+
+const COMMAND: &str = "layers";
+
+const EXAMPLE: &str = "\
+<!-- hgl-ai:layer core; cap 6000; keeper architect -->
+# Core
+
+- Search the earlier rulings before you ask the owner. [WRK-1]
+- A unit test uses virtual time and starts no process. [WRK-12, hgl-ai#305]
+- How a batch is landed by hand. [docs/roles.md]
+
+## Glossary
+
+- Ready: the author's statement that a head passes its checks.
+";
+
+#[test]
+fn passes_the_example_and_prints_each_layer_with_tokens_and_cap() {
+    let repo = Fixture::new();
+    repo.init();
+    repo.write("context/core.md", EXAMPLE);
+    repo.write("docs/roles.md", "# Roles\n");
+    let tokens = (EXAMPLE.len() as u64).div_ceil(4);
+    let summary = format!("context/core.md: core {tokens}/6000 tokens");
+    repo.assert_both_forms(
+        COMMAND,
+        &["context/core.md"],
+        0,
+        &[&summary, "layers: pass"],
+    );
+
+    let (stdout, _) = repo.assert_both_forms(COMMAND, &["context/core.md", "--json"], 0, &[]);
+    let result: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(result["checked"], 1);
+    assert_eq!(result["rules"], serde_json::json!([]));
+    assert_eq!(result["layers"][0]["file"], "context/core.md");
+    assert_eq!(result["layers"][0]["layer"], "core");
+    assert_eq!(result["layers"][0]["tokens"], tokens);
+    assert_eq!(result["layers"][0]["cap"], 6000);
+}
+
+#[test]
+fn discovers_repository_root_from_git_when_root_is_omitted() {
+    let repo = Fixture::new();
+    repo.init();
+    repo.write("context/core.md", EXAMPLE);
+    repo.write("docs/roles.md", "# Roles\n");
+    let out = repo
+        .command()
+        .args([COMMAND, "context/core.md"])
+        .output()
+        .unwrap();
+    assert_output(out, 0, &["context/core.md: core", "layers: pass"]);
+}
+
+#[test]
+fn refuses_windows_line_ends_and_names_the_cause() {
+    let repo = Fixture::new();
+    repo.init();
+    repo.write("context/core.md", &EXAMPLE.replace('\n', "\r\n"));
+    repo.write("docs/roles.md", "# Roles\n");
+    assert_output(
+        repo.check(COMMAND, &["context/core.md"]),
+        3,
+        &["layer-form", "Windows line ends"],
+    );
+}
+
+#[test]
+fn cap_near_cap_and_over_cap_exits() {
+    let repo = Fixture::new();
+    repo.init();
+    let make = |cap: u64, bytes: usize| {
+        let prefix = format!("<!-- hgl-ai:layer core; cap {cap}; keeper architect -->\n- ");
+        let suffix = " [WRK-1]\n";
+        let fill = bytes - prefix.len() - suffix.len();
+        format!("{prefix}{}{suffix}", "a".repeat(fill))
+    };
+
+    repo.write("context/core.md", &make(100, 400));
+    assert_output(
+        repo.check(COMMAND, &["context/core.md"]),
+        0,
+        &[
+            "context/core.md: core 100/100 tokens",
+            "layer-near-cap (advisory)",
+        ],
+    );
+
+    repo.write("context/core.md", &make(100, 401));
+    assert_output(
+        repo.check(COMMAND, &["context/core.md"]),
+        3,
+        &["context/core.md: core 101/100 tokens", "layer-cap"],
+    );
+}
+
+#[test]
+fn refuses_missing_files_bad_options_and_missing_root() {
+    let repo = Fixture::new();
+    repo.init();
+    assert_output(
+        repo.check(COMMAND, &[]),
+        1,
+        &["layers needs at least one file"],
+    );
+    assert_output(
+        repo.check(COMMAND, &["--base", "main", "context/core.md"]),
+        1,
+        &["unknown option --base"],
+    );
+    let missing_root = repo.root().join("no-such-dir");
+    let out = repo
+        .command()
+        .args([COMMAND, "--root"])
+        .arg(&missing_root)
+        .arg("context/core.md")
+        .output()
+        .unwrap();
+    assert_output(out, 1, &["not a directory"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_to_host_files_are_never_followed() {
+    let repo = Fixture::new();
+    repo.init();
+    let outside = Fixture::new();
+    let secret = outside.write(
+        "secret.md",
+        "<!-- hgl-ai:layer core; cap 6000; keeper architect -->\n# Secret\n",
+    );
+    std::fs::create_dir_all(repo.root().join("context")).unwrap();
+    std::fs::create_dir_all(repo.root().join("docs")).unwrap();
+    std::os::unix::fs::symlink(&secret, repo.root().join("context/core.md")).unwrap();
+    std::os::unix::fs::symlink(&secret, repo.root().join("docs/linked.md")).unwrap();
+
+    // Symlinked layer file is read as its link target text, not the target's contents.
+    let (stdout, stderr) = assert_output(
+        repo.check(COMMAND, &["context/core.md"]),
+        3,
+        &["layer-head"],
+    );
+    assert!(
+        !stdout.contains("# Secret") && !stderr.contains("# Secret"),
+        "{stdout}{stderr}"
+    );
+
+    // Symlinked path cited as a record does not count as an existing repository path.
+    repo.write(
+        "context/real.md",
+        "<!-- hgl-ai:layer core; cap 6000; keeper architect -->\n- Link. [docs/linked.md]\n",
+    );
+    assert_output(
+        repo.check(COMMAND, &["context/real.md"]),
+        3,
+        &["layer-record"],
+    );
+}
