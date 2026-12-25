@@ -96,7 +96,9 @@ async fn drain_prompt(
     search: impl std::future::Future<Output = (Option<String>, Option<String>)>,
     wait: Duration,
 ) -> (Option<String>, Option<String>) {
-    tokio::time::timeout(wait, search).await.unwrap_or((None, None))
+    tokio::time::timeout(wait, search)
+        .await
+        .unwrap_or((None, None))
 }
 
 async fn drain<R: AsyncRead + Unpin>(lines: Output<R>) -> Result<(), Failed> {
