@@ -3545,3 +3545,149 @@ fn a_sandboxed_command_that_cannot_start_is_an_error() {
         "{record}"
     );
 }
+
+#[test]
+fn cap_health_cli_matches_health_v1_contract() {
+    let inputs = inputs::Inputs::new();
+    let mut schemas = Contracts::open(&[inputs.contracts()]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let valid_file = dir.path().join("valid-host.toml");
+    let invalid_file = dir.path().join("invalid-host.toml");
+
+    std::fs::write(
+        &valid_file,
+        "[cap]\n\
+         total_gib = 256\n\
+         count_percent = 50\n\
+         reserve_gib = 16\n\
+         start_percent = 20\n\
+         block_for = \"120s\"\n\
+         recheck = \"3s\"\n\
+         report_every = \"2m\"\n\
+         slice_wait = \"2s\"\n\
+         socket_calls = 64\n\
+         census_limit = \"45s\"\n\
+         census_retries = 4\n",
+    )
+    .unwrap();
+    std::fs::write(&invalid_file, "[cap]\ntotal_gib = 0\n").unwrap();
+
+    // Valid settings with `--json` and explicit `--host-file`.
+    let out = Command::new(binary())
+        .args(["cap", "health", "--json", "--host-file"])
+        .arg(&valid_file)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        err(&out)
+    );
+    assert!(out.stderr.is_empty(), "{}", err(&out));
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let errors = schemas.check("health.v1", &value);
+    assert!(errors.is_empty(), "{errors:?}: {value}");
+    assert_eq!(value["unit"], "cap");
+    assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
+    let checks = value["checks"].as_array().unwrap();
+    let find = |name: &str| checks.iter().find(|c| c["name"] == name).unwrap();
+    let settings = find("settings");
+    assert_eq!(settings["level"], "ok");
+    let detail = settings["detail"].as_str().unwrap();
+    for expected in [
+        "total_gib=256",
+        "count_percent=50",
+        "reserve_gib=16",
+        "start_percent=20",
+        "block_for=2m",
+        "recheck=3s",
+        "report_every=2m",
+        "slice_wait=2s",
+        "socket_calls=64",
+        "census_limit=45s",
+        "census_retries=4",
+    ] {
+        assert!(detail.contains(expected), "{expected}: {detail}");
+    }
+    assert!(checks.iter().any(|c| c["name"] == "method"));
+    #[cfg(target_os = "linux")]
+    for name in ["landlock", "seccomp", "sockets"] {
+        assert!(checks.iter().any(|c| c["name"] == name), "missing {name}");
+    }
+    #[cfg(target_os = "macos")]
+    assert!(checks.iter().any(|c| c["name"] == "seatbelt"));
+
+    // Human-readable output without `--json`.
+    let human = Command::new(binary())
+        .args(["cap", "health", "--host-file"])
+        .arg(&valid_file)
+        .output()
+        .unwrap();
+    assert!(human.status.success(), "{}", err(&human));
+    assert!(human.stderr.is_empty(), "{}", err(&human));
+    let text = String::from_utf8(human.stdout).unwrap();
+    assert!(text.starts_with("cap "), "{text}");
+    assert!(text.contains("\nok   settings: "), "{text}");
+
+    // Fallback to HGL_AI_HOST_FILE when --host-file is omitted.
+    let via_env = Command::new(binary())
+        .args(["cap", "health", "--json"])
+        .env(hgl_ai_kit::settings::HOST_FILE_ENV, &valid_file)
+        .output()
+        .unwrap();
+    assert!(via_env.status.success(), "{}", err(&via_env));
+    let env_val: Value = serde_json::from_slice(&via_env.stdout).unwrap();
+    assert!(schemas.check("health.v1", &env_val).is_empty());
+    let env_detail = env_val["checks"][0]["detail"].as_str().unwrap();
+    assert!(env_detail.contains("total_gib=256"));
+
+    // Leading `--json` forms (CLI front and deploy command_health).
+    for argv in [&["--json", "cap", "health"][..], &["--json", "health"][..]] {
+        let out = Command::new(binary())
+            .args(argv)
+            .arg("--host-file")
+            .arg(&valid_file)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{argv:?}: {}", err(&out));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(schemas.check("health.v1", &v).is_empty(), "{argv:?}: {v}");
+    }
+
+    // Invalid [cap] settings: exit 1, valid health.v1 JSON with failing settings check.
+    let bad_json = Command::new(binary())
+        .args(["cap", "health", "--json", "--host-file"])
+        .arg(&invalid_file)
+        .output()
+        .unwrap();
+    assert_eq!(bad_json.status.code(), Some(1));
+    assert!(!bad_json.stderr.is_empty());
+    let bad_val: Value = serde_json::from_slice(&bad_json.stdout).unwrap();
+    let errors = schemas.check("health.v1", &bad_val);
+    assert!(errors.is_empty(), "{errors:?}: {bad_val}");
+    assert_eq!(bad_val["checks"][0]["name"], "settings");
+    assert_eq!(bad_val["checks"][0]["level"], "fail");
+    assert!(bad_val["checks"][0]["fix"].is_string());
+
+    // Invalid [cap] settings without `--json`: exit 1, shows FAIL line and fix.
+    let bad_human = Command::new(binary())
+        .args(["cap", "health", "--host-file"])
+        .arg(&invalid_file)
+        .output()
+        .unwrap();
+    assert_eq!(bad_human.status.code(), Some(1));
+    let bad_text = String::from_utf8(bad_human.stdout).unwrap();
+    assert!(bad_text.contains("\nFAIL settings: "), "{bad_text}");
+    assert!(bad_text.contains("; fix: "), "{bad_text}");
+
+    // Unknown flag to `cap health` returns usage exit 2.
+    let usage = Command::new(binary())
+        .args(["cap", "health", "--no-such-flag"])
+        .output()
+        .unwrap();
+    assert_eq!(usage.status.code(), Some(2));
+    assert!(usage.stdout.is_empty());
+    let usage_err = err(&usage);
+    assert!(usage_err.starts_with("hgl-ai cap: "), "{usage_err}");
+}

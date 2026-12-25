@@ -43,6 +43,7 @@
 pub mod admission;
 pub mod container;
 mod draining;
+pub mod health;
 mod lines;
 pub use lines::SoftLimits;
 pub mod nofile;
@@ -281,7 +282,7 @@ impl Method {
     }
 }
 
-fn runtime_dir() -> PathBuf {
+pub(crate) fn runtime_dir() -> PathBuf {
     match std::env::var_os("XDG_RUNTIME_DIR") {
         Some(d) if !d.is_empty() => PathBuf::from(d),
         // SAFETY: getuid has no preconditions.
@@ -289,7 +290,7 @@ fn runtime_dir() -> PathBuf {
     }
 }
 
-fn find_on_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_on_path(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|d| d.join(name))
         .find(|p| p.is_file())

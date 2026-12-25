@@ -132,3 +132,84 @@ fn release_tests_run_each_program_after_its_tier() {
     let dropped = &text[..text.rfind("[[step]]").unwrap()];
     assert!(check(dropped).is_err());
 }
+
+#[test]
+fn cap_health_reports_match_health_v1_schema() {
+    use hgl_ai_cap::health::{
+        MacOsStack, MethodProbe, SandboxProbe, check_settings, evaluate, report,
+    };
+
+    let inputs = inputs::Inputs::new();
+    let mut contracts = Contracts::open(&[inputs.contracts()]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let host_file = dir.path().join("host.toml");
+
+    // Valid [cap] host settings on Linux.
+    std::fs::write(
+        &host_file,
+        "[cap]\n\
+         total_gib = 256\n\
+         count_percent = 50\n\
+         reserve_gib = 12\n\
+         start_percent = 20\n\
+         block_for = \"180s\"\n\
+         recheck = \"3s\"\n\
+         report_every = \"2m\"\n\
+         slice_wait = \"2s\"\n\
+         socket_calls = 96\n\
+         census_limit = \"90s\"\n\
+         census_retries = 5\n",
+    )
+    .unwrap();
+    let valid_linux = report(&evaluate(
+        check_settings(Some(&host_file)),
+        MethodProbe::Scope,
+        SandboxProbe::Linux {
+            arch: "x86_64",
+            landlock_abi: Ok(6),
+            seccomp_arch: true,
+            seccomp_status: Some((2, Some(1))),
+            sockets: Ok(()),
+        },
+    ));
+    let errors = contracts.check("health.v1", &valid_linux);
+    assert!(errors.is_empty(), "{errors:?}: {valid_linux}");
+    assert_eq!(valid_linux["unit"], "cap");
+    assert_eq!(valid_linux["checks"][0]["name"], "settings");
+    assert_eq!(valid_linux["checks"][0]["level"], "ok");
+
+    // Invalid [cap] host settings on Linux (must still match health.v1 with fail level).
+    std::fs::write(&host_file, "[cap]\ntotal_gib = 0\nsocket_calls = 0\n").unwrap();
+    let invalid_linux = report(&evaluate(
+        check_settings(Some(&host_file)),
+        MethodProbe::LinuxRlimit("user systemd bus not reachable".into()),
+        SandboxProbe::Linux {
+            arch: "x86_64",
+            landlock_abi: Ok(5),
+            seccomp_arch: true,
+            seccomp_status: Some((0, Some(0))),
+            sockets: Err("--sockets needs Linux 6.9 or later".into()),
+        },
+    ));
+    let errors = contracts.check("health.v1", &invalid_linux);
+    assert!(errors.is_empty(), "{errors:?}: {invalid_linux}");
+    assert_eq!(invalid_linux["checks"][0]["level"], "fail");
+    assert!(invalid_linux["checks"][0]["fix"].is_string());
+
+    // macOS Seatbelt readiness report matches health.v1.
+    std::fs::remove_file(&host_file).unwrap();
+    let macos = report(&evaluate(
+        check_settings(Some(&host_file)),
+        MethodProbe::MacOsRlimit,
+        SandboxProbe::MacOs {
+            exec_path: hgl_ai_cap::seatbelt::EXEC,
+            exec_ready: true,
+            confined: Ok(false),
+            stack: Ok(MacOsStack::MultiUser),
+        },
+    ));
+    let errors = contracts.check("health.v1", &macos);
+    assert!(errors.is_empty(), "{errors:?}: {macos}");
+    assert_eq!(macos["checks"][2]["name"], "seatbelt");
+    assert_eq!(macos["checks"][2]["level"], "ok");
+}

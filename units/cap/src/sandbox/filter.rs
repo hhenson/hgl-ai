@@ -281,6 +281,10 @@ fn calls(form: &Calls, allow: Sockets) -> Vec<libc::sock_filter> {
     f
 }
 
+pub(crate) fn arch_supported() -> bool {
+    ARCH.is_some()
+}
+
 fn arch() -> io::Result<u32> {
     ARCH.ok_or_else(|| io::Error::other("no socket filter for this architecture"))
 }

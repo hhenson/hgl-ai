@@ -21,7 +21,11 @@ mod linux;
 #[cfg(target_os = "linux")]
 mod metadata;
 #[cfg(target_os = "linux")]
-pub(crate) use linux::Refusal;
+pub(crate) use broker::supported as sockets_supported;
+#[cfg(target_os = "linux")]
+pub(crate) use filter::arch_supported as seccomp_arch_supported;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{Refusal, landlock_abi};
 #[cfg(target_os = "linux")]
 pub use linux::{STEP, confine_and_exec};
 mod root;
