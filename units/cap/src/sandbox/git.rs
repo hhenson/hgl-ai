@@ -724,8 +724,9 @@ mod tests {
         let scratch = Root::open(&f.session).unwrap();
         let pack = f.common.join("objects/pack");
         fs::create_dir_all(&pack).unwrap();
-        for bad in [
-            f.work.clone(),
+        let cwd = f.src.clone().into_os_string();
+        let seat_args = ["run".into(), "--cwd".into(), cwd];
+        let store_paths = [
             f.work.join("clones"),
             f.work.join("clones/.locks"),
             f.common.clone(),
@@ -733,16 +734,35 @@ mod tests {
             pack,
             f.common.join("refs"),
             f.gitdir.clone(),
-        ] {
+        ];
+        for bad in &store_paths {
             let opts = LaunchOptions::with_home(
                 Profile::Reviewer,
-                std::slice::from_ref(&bad),
+                std::slice::from_ref(bad),
                 Path::new("/bin/sh"),
                 &[],
                 Some(f.root.clone()),
             )
             .unwrap()
             .readable(std::slice::from_ref(&f.src))
+            .unwrap();
+            let err = opts.check_readable(&scratch).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "a writable directory overlaps the reviewer Git store",
+                "{bad:?}"
+            );
+        }
+        // When the checkout comes from `--cwd`, even `work_root` itself is caught
+        // by the Git store overlap check.
+        for bad in std::iter::once(&f.work).chain(&store_paths) {
+            let opts = LaunchOptions::with_home(
+                Profile::Reviewer,
+                std::slice::from_ref(bad),
+                &f.program,
+                &seat_args,
+                Some(f.root.clone()),
+            )
             .unwrap();
             let err = opts.check_readable(&scratch).unwrap_err();
             assert_eq!(
