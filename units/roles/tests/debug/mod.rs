@@ -222,11 +222,11 @@ impl Fixture {
         let state = self.root.join("state/hgl-ai/roles");
         fs::create_dir_all(&state).unwrap();
         let kept = json!({"ask":ask,"src":src,"git":null,"open":true});
-        fs::write(self.kept(), kept.to_string()).unwrap();
+        fs::write(self.record_file(), kept.to_string()).unwrap();
         ask
     }
 
-    fn kept(&self) -> PathBuf {
+    fn record_file(&self) -> PathBuf {
         self.root.join(format!("state/hgl-ai/roles/{KEY}.json"))
     }
 
@@ -281,7 +281,7 @@ fn a_tree_that_another_user_has_is_left_alone() {
     assert_eq!(r["outcome"], "busy", "{r}");
     assert!(r.get("owed_end").is_none());
     assert_eq!(
-        (trial().as_str(), &read(f.kept())["open"]),
+        (trial().as_str(), &read(f.record_file())["open"]),
         ("trial", &json!(true))
     );
     // A refusal that names nobody proves nothing either.
@@ -289,7 +289,7 @@ fn a_tree_that_another_user_has_is_left_alone() {
     let r = f.turn(&owed_alone());
     assert_eq!(r["outcome"], "prep-failed", "{r}");
     assert_eq!(
-        (trial().as_str(), &read(f.kept())["open"]),
+        (trial().as_str(), &read(f.record_file())["open"]),
         ("trial", &json!(true))
     );
 
@@ -299,7 +299,7 @@ fn a_tree_that_another_user_has_is_left_alone() {
     assert_eq!(r["outcome"], "clean", "{r}");
     assert_eq!(r["owed_end"], f.paid());
     assert_eq!(
-        (trial().as_str(), &read(f.kept())["open"]),
+        (trial().as_str(), &read(f.record_file())["open"]),
         ("trial", &json!(false))
     );
 }
@@ -319,7 +319,7 @@ fn a_tree_that_is_not_given_back_leaves_the_round_end_owed() {
     fs::remove_file(f.root.join("free-answer")).unwrap();
     let r = f.turn(&owed_alone());
     assert_eq!(r["owed_end"], f.paid(), "{r}");
-    assert_eq!(read(f.kept())["open"], false);
+    assert_eq!(read(f.record_file())["open"], false);
 }
 
 #[test]
