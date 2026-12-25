@@ -294,26 +294,34 @@ fn strip_indent(line: &str) -> Option<&str> {
 }
 
 /// Strip one CommonMark blockquote marker (`>` with up to 3 leading spaces and one optional
-/// space after `>`).
-fn strip_quote_marker(line: &str) -> Option<&str> {
-    let after = strip_indent(line)?.strip_prefix('>')?;
-    Some(after.strip_prefix(' ').unwrap_or(after))
+/// space after `>`), returning `(next_pos, next_col)`.
+fn strip_quote_marker(line: &str, pos: usize, col: usize) -> Option<(usize, usize)> {
+    let rest = &line[pos..];
+    let spaces = rest.as_bytes().iter().take_while(|&&b| b == b' ').count();
+    if spaces > 3 || rest.as_bytes().get(spaces) != Some(&b'>') {
+        return None;
+    }
+    let after = pos + spaces + 1;
+    let opt = usize::from(line.as_bytes().get(after) == Some(&b' '));
+    Some((after + opt, col + spaces + 1 + opt))
 }
 
-/// Strip `indent` leading columns (spaces, or a tab advancing up to `indent`).
-fn strip_spaces(line: &str, indent: usize) -> Option<&str> {
+/// Strip `indent` leading columns (spaces, or tabs advancing to 4-column stops), returning
+/// `(next_pos, next_col)`.
+fn strip_spaces(line: &str, pos: usize, col: usize, indent: usize) -> Option<(usize, usize)> {
     let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut cols = 0;
-    while i < bytes.len() && cols < indent {
+    let mut i = pos;
+    let mut c = col;
+    let target = col + indent;
+    while i < bytes.len() && c < target {
         match bytes[i] {
-            b' ' => cols += 1,
-            b'\t' => cols += 4 - (cols % 4),
+            b' ' => c += 1,
+            b'\t' => c += 4 - (c % 4),
             _ => break,
         }
         i += 1;
     }
-    (cols >= indent).then(|| &line[i..])
+    (c >= target).then_some((i, c))
 }
 
 /// A Markdown code fence marker at the start of a line: its character (`` ` `` or `~`)
@@ -373,41 +381,78 @@ fn is_setext_underline(line: &str) -> bool {
     trimmed[len..].trim_matches([' ', '\t']).is_empty()
 }
 
-/// CommonMark thematic break: up to 3 leading spaces, then at least 3 matching `*`, `-` or
-/// `_` characters with optional spaces or tabs between or after them.
-fn is_thematic_break(line: &str) -> bool {
-    let Some(rest) = strip_indent(line) else {
-        return false;
-    };
-    let bytes = rest.as_bytes();
-    let Some(&ch) = bytes.first() else {
-        return false;
-    };
-    if !matches!(ch, b'*' | b'-' | b'_') {
-        return false;
+/// For `line`, return `(ch, earliest, third)` where `line[earliest..]` consists solely of
+/// `ch` (`*`, `-`, or `_`), spaces, and tabs, and `third` is the byte index of the third
+/// `ch` from the end. Computed once per line in O(line.len()) so thematic-break checks at
+/// any offset in `line` take O(1).
+fn thematic_break_suffix(line: &str) -> Option<(u8, usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 && matches!(bytes[i - 1], b' ' | b'\t') {
+        i -= 1;
     }
-    let mut count = 0usize;
-    for &b in bytes {
-        if b == ch {
-            count += 1;
-        } else if b != b' ' && b != b'\t' {
-            return false;
-        }
-    }
-    count >= 3
-}
-
-/// If `line` starts a CommonMark list item (and not a thematic break), return
-/// `(content_indent, item_content)`.
-fn strip_list_marker(line: &str) -> Option<(usize, &str)> {
-    if is_thematic_break(line) {
+    if i == 0 {
         return None;
     }
-    let spaces = line.as_bytes().iter().take_while(|&&b| b == b' ').count();
+    let ch = bytes[i - 1];
+    if !matches!(ch, b'*' | b'-' | b'_') {
+        return None;
+    }
+    let mut count = 0usize;
+    let mut third = None;
+    while i > 0 {
+        let b = bytes[i - 1];
+        if b == ch {
+            count += 1;
+            if count == 3 {
+                third = Some(i - 1);
+            }
+        } else if !matches!(b, b' ' | b'\t') {
+            break;
+        }
+        i -= 1;
+    }
+    Some((ch, i, third?))
+}
+
+/// Whether `line[pos..]` is a CommonMark thematic break, in O(1) using `suffix`.
+fn is_thematic_break_at(line: &str, pos: usize, suffix: Option<(u8, usize, usize)>) -> bool {
+    let Some((ch, earliest, third)) = suffix else {
+        return false;
+    };
+    let rest = &line[pos..];
+    let spaces = rest.as_bytes().iter().take_while(|&&b| b == b' ').count();
+    if spaces > 3 {
+        return false;
+    }
+    let start = pos + spaces;
+    start >= earliest && start <= third && line.as_bytes().get(start) == Some(&ch)
+}
+
+struct ListMarker {
+    indent: usize,
+    pos: usize,
+    col: usize,
+    code: bool,
+}
+
+/// If `line[pos..]` (at 0-based display column `col`) starts a CommonMark list item and
+/// not a thematic break, return its indentation and content start.
+fn strip_list_marker(
+    line: &str,
+    pos: usize,
+    col: usize,
+    suffix: Option<(u8, usize, usize)>,
+) -> Option<ListMarker> {
+    if is_thematic_break_at(line, pos, suffix) {
+        return None;
+    }
+    let rest = &line[pos..];
+    let bytes = rest.as_bytes();
+    let spaces = bytes.iter().take_while(|&&b| b == b' ').count();
     if spaces > 3 {
         return None;
     }
-    let bytes = line.as_bytes();
     let after_marker = match bytes.get(spaces) {
         Some(b'-' | b'*' | b'+') => spaces + 1,
         Some(b) if b.is_ascii_digit() => {
@@ -422,28 +467,56 @@ fn strip_list_marker(line: &str) -> Option<(usize, &str)> {
         }
         _ => return None,
     };
-    let rest = &line[after_marker..];
-    if rest.is_empty() {
-        return Some((after_marker + 1, ""));
+    let marker_col = col + after_marker;
+    let tail = &bytes[after_marker..];
+    let mut pad_bytes = 0usize;
+    let mut pad_cols = 0usize;
+    while pad_bytes < tail.len() {
+        match tail[pad_bytes] {
+            b' ' => pad_cols += 1,
+            b'\t' => pad_cols += 4 - ((marker_col + pad_cols) % 4),
+            _ => break,
+        }
+        pad_bytes += 1;
     }
-    if let Some(after_tab) = rest.strip_prefix('\t') {
-        return Some((after_marker + 4 - (after_marker % 4), after_tab));
+    if pad_bytes == tail.len() {
+        return Some(ListMarker {
+            indent: after_marker + 1,
+            pos: line.len(),
+            col: marker_col + pad_cols,
+            code: false,
+        });
     }
-    let gap = rest.as_bytes().iter().take_while(|&&b| b == b' ').count();
-    if gap == 0 {
+    if pad_cols == 0 {
         return None;
     }
-    let used = if gap <= 4 { gap } else { 1 };
-    Some((after_marker + used, &rest[used..]))
+    let code = pad_cols > 4;
+    let indent = if code {
+        after_marker + 1
+    } else {
+        after_marker + pad_cols
+    };
+    Some(ListMarker {
+        indent,
+        pos: pos + after_marker + pad_bytes,
+        col: marker_col + pad_cols,
+        code,
+    })
 }
 
-fn is_block_starter(line: &str) -> bool {
-    is_setext_underline(line)
-        || is_thematic_break(line)
-        || is_heading(line)
-        || fence_start(line).is_some()
-        || strip_list_marker(line).is_some()
-        || strip_quote_marker(line).is_some()
+fn is_block_starter(
+    line: &str,
+    pos: usize,
+    col: usize,
+    suffix: Option<(u8, usize, usize)>,
+) -> bool {
+    let rest = &line[pos..];
+    is_setext_underline(rest)
+        || is_thematic_break_at(line, pos, suffix)
+        || is_heading(rest)
+        || fence_start(rest).is_some()
+        || strip_list_marker(line, pos, col, suffix).is_some()
+        || strip_quote_marker(line, pos, col).is_some()
 }
 
 fn is_repo_byte(b: u8) -> bool {
@@ -584,26 +657,36 @@ fn collect_bare_refs(text: &str, found: &mut Vec<String>) {
     let mut containers: Vec<Container> = Vec::new();
     let mut fence: Option<(usize, u8, usize)> = None;
     let mut para: Vec<&str> = Vec::new();
+    let mut prev_blank = false;
     for line in text.lines() {
         if found.len() > BARE_REF_SHOW {
             return;
         }
-        let mut rest = line;
+        let blank_line = line.trim().is_empty();
+        if prev_blank && blank_line {
+            continue;
+        }
+        prev_blank = blank_line;
+        let suffix = thematic_break_suffix(line);
+        let mut pos = 0usize;
+        let mut col = 0usize;
         let mut matched = 0usize;
         for &c in &containers {
             match c {
                 Container::Quote => {
-                    let Some(after) = strip_quote_marker(rest) else {
+                    let Some((np, nc)) = strip_quote_marker(line, pos, col) else {
                         break;
                     };
-                    rest = after;
+                    pos = np;
+                    col = nc;
                 }
                 Container::List(indent) => {
-                    if !rest.trim().is_empty() {
-                        let Some(after) = strip_spaces(rest, indent) else {
+                    if !line[pos..].trim().is_empty() {
+                        let Some((np, nc)) = strip_spaces(line, pos, col, indent) else {
                             break;
                         };
-                        rest = after;
+                        pos = np;
+                        col = nc;
                     }
                 }
             }
@@ -611,7 +694,7 @@ fn collect_bare_refs(text: &str, found: &mut Vec<String>) {
         }
         if let Some((fdepth, ch, len)) = fence {
             if matched >= fdepth {
-                if matched == fdepth && fence_end(rest, ch, len) {
+                if matched == fdepth && fence_end(&line[pos..], ch, len) {
                     fence = None;
                     containers.truncate(matched);
                 }
@@ -619,39 +702,51 @@ fn collect_bare_refs(text: &str, found: &mut Vec<String>) {
             }
             fence = None;
         }
-        if rest.trim().is_empty() {
+        if line[pos..].trim().is_empty() {
             flush_para(&mut para, found);
             containers.truncate(matched);
             continue;
         }
         if matched < containers.len() {
-            if !para.is_empty() && !is_block_starter(rest) {
-                para.push(rest);
+            if !para.is_empty() && !is_block_starter(line, pos, col, suffix) {
+                para.push(&line[pos..]);
                 continue;
             }
             flush_para(&mut para, found);
             containers.truncate(matched);
         }
-        if !para.is_empty() && is_setext_underline(rest) {
+        if !para.is_empty() && is_setext_underline(&line[pos..]) {
             para.clear();
             continue;
         }
+        let mut indented_code = false;
         loop {
-            if let Some(after) = strip_quote_marker(rest) {
+            if let Some((np, nc)) = strip_quote_marker(line, pos, col) {
                 flush_para(&mut para, found);
                 containers.push(Container::Quote);
-                rest = after;
+                pos = np;
+                col = nc;
                 continue;
             }
-            if let Some((indent, after)) = strip_list_marker(rest) {
+            if let Some(m) = strip_list_marker(line, pos, col, suffix) {
                 flush_para(&mut para, found);
-                containers.push(Container::List(indent));
-                rest = after;
+                containers.push(Container::List(m.indent));
+                pos = m.pos;
+                col = m.col;
+                if m.code {
+                    indented_code = true;
+                    break;
+                }
                 continue;
             }
             break;
         }
+        let rest = &line[pos..];
         if rest.trim().is_empty() {
+            continue;
+        }
+        if indented_code {
+            scan_line_bare_refs(rest, found);
             continue;
         }
         if let Some((ch, len)) = fence_start(rest) {
@@ -659,7 +754,7 @@ fn collect_bare_refs(text: &str, found: &mut Vec<String>) {
             fence = Some((containers.len(), ch, len));
             continue;
         }
-        if is_heading(rest) || is_thematic_break(rest) {
+        if is_heading(rest) || is_thematic_break_at(line, pos, suffix) {
             flush_para(&mut para, found);
             continue;
         }
@@ -1349,18 +1444,27 @@ mod tests {
             ("See 'https://forge.invalid/page'#42", "#42"),
             ("See 'https://forge.invalid/o'neil/'#42", "#42"),
             ("> ```rust\n> #51\nSee #62", "#62"),
+            ("-     # Indented code #42", "#42"),
+            ("-\t  # Tab plus two spaces #42", "#42"),
+            ("- \t\t# Space plus two tabs #42", "#42"),
         ] {
             let reply = json!({"type":"message","text":text});
             let why = check_reply(&reply).unwrap_err().to_string();
             assert!(why.contains(token), "{text:?}: {why}");
         }
 
-        // Many distinct bare references stop after BARE_REF_SHOW + 1 rather than scanning O(N^2).
+        // Many distinct bare references and deeply nested list markers stay O(N).
         let many: String = (1..=20_000).map(|n| format!("#{n} ")).collect();
         let why = check_reply(&json!({"type":"message","text":many}))
             .unwrap_err()
             .to_string();
         assert!(why.contains("#1, #2, #3, #4, #5, ..."), "{why}");
+
+        let nested_ok = json!({"type":"message","text":format!("{}item", "- ".repeat(50_000))});
+        assert!(check_reply(&nested_ok).is_ok());
+        let nested_bad = json!({"type":"message","text":format!("{}See #42", "- ".repeat(50_000))});
+        let why = check_reply(&nested_bad).unwrap_err().to_string();
+        assert!(why.contains("#42"), "{why}");
     }
 
     #[test]
@@ -1439,6 +1543,16 @@ Still inside a 4-backtick fence: #53
         let after_quoted = "> ```\n> #51\n> ```\nNow #63.";
         let why = reply(after_quoted).unwrap_err().to_string();
         assert!(why.contains("#63") && !why.contains("#51"), "{why}");
+
+        // Mixed space and tab padding after a list marker counts in display columns.
+        for ok in [
+            "- \t# Plan for #42",
+            "-  \t# Plan for #42",
+            "-\t# Plan for #42",
+            "- \tPlan for #42\n    ===",
+        ] {
+            assert!(reply(ok).is_ok(), "{ok:?}");
+        }
     }
 
     #[tokio::test]
