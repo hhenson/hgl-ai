@@ -181,6 +181,11 @@
             "type": "string",
             "minLength": 1
           },
+          "integration": {
+            "description": "Added (hgl-ai#5152), in the place of `build` and `run` where the list's row has `integration`: the `run` of the last `doc.integration.run` at the cut.",
+            "type": "string",
+            "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+          },
           "url": {
             "type": "string"
           }
