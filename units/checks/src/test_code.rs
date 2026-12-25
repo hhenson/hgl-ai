@@ -17,8 +17,6 @@ use crate::rust_source::{
     rust_construct_end, skip_space, split_predicates, strip_comments,
 };
 
-/// The `target_os` values the units support; both are `unix`.
-const PLATFORMS: &[&str] = &["linux", "macos"];
 /// Supported `(target_os, target_arch)` pairs for v3 units (all `unix`).
 const TARGETS: &[(&str, &str)] = &[
     ("linux", "x86_64"),
@@ -87,10 +85,6 @@ fn eval_cfg(expr: &str, test: bool, features: &[&str], os: &str, arch: &str) -> 
     }
 }
 
-fn holds(expression: &str, test: bool, features: &[&str], os: &str) -> bool {
-    eval_cfg(expression, test, features, os, "x86_64") == Some(true)
-}
-
 /// Whether the predicate needs `test` or a test feature, whatever its other
 /// conditions (a target, say) turn out to be.
 fn requires_test(expression: &str) -> bool {
@@ -137,14 +131,15 @@ fn excluded_in_production(expr: &str, defaults: &[&str]) -> bool {
         .all(|&(os, arch)| eval_cfg(expr, false, defaults, os, arch) == Some(false))
 }
 
-/// Whether the item is test code: it needs a test configuration, or some platform
+/// Whether the item is test code: it needs a test configuration, or some supported target
 /// compiles it only in one.
 fn test_gated(expression: &str) -> bool {
     requires_test(expression)
-        || PLATFORMS.iter().any(|os| {
-            !holds(expression, false, &[], os)
+        || TARGETS.iter().any(|&(os, arch)| {
+            eval_cfg(expression, false, &[], os, arch) != Some(true)
                 && [&FEATURES[..0], &FEATURES[..]].iter().any(|features| {
-                    holds(expression, true, features, os) || holds(expression, false, features, os)
+                    eval_cfg(expression, true, features, os, arch) == Some(true)
+                        || eval_cfg(expression, false, features, os, arch) == Some(true)
                 })
         })
 }
@@ -591,7 +586,7 @@ fn unit_test_code_for_target(
     target: &str,
     files: &BTreeMap<String, String>,
     manifest: Option<&str>,
-) -> BTreeMap<String, String> {
+) -> BTreeMap<String, (String, String)> {
     let cfg = target_config(target, manifest, files);
     let defaults: Vec<&str> = cfg.default_features.iter().map(String::as_str).collect();
 
@@ -627,6 +622,7 @@ fn unit_test_code_for_target(
         }
         let raw = &files[path];
         let (text, code) = strip_comments(raw);
+        let excluded = excluded_unit_spans(&code, &text, &defaults);
         let unit_cfg =
             |expr: &str| compiled_under_test(expr, &[]) || compiled_under_test(expr, &defaults);
         let selected = if file_cfg(&code, &text, unit_cfg) {
@@ -637,10 +633,11 @@ fn unit_test_code_for_target(
             retain_spans(raw, spans)
         };
         // Mask inactive gates from the original so stacked attributes stay intact.
-        let test = mask(&selected, &excluded_unit_spans(&code, &text, &defaults));
+        let test = mask(&selected, &excluded);
         if !test.trim().is_empty() {
             whole.extend(modules(path, &test, raw, cfg.prod_roots.contains(path)));
-            found.insert(path.clone(), test);
+            let active_full = mask(raw, &excluded);
+            found.insert(path.clone(), (test, active_full));
         }
     }
 
@@ -653,24 +650,24 @@ fn unit_test_code_for_target(
             continue;
         }
         let (text, code) = strip_comments(raw);
-        let test = mask(raw, &excluded_unit_spans(&code, &text, &defaults));
+        let excluded = excluded_unit_spans(&code, &text, &defaults);
+        let test = mask(raw, &excluded);
         if !test.trim().is_empty() {
             let is_root = cfg.enabled_tests.contains(&path) || cfg.prod_roots.contains(&path);
             whole.extend(modules(&path, &test, raw, is_root));
-            found.insert(path, test);
+            found.insert(path, (test.clone(), test));
         }
     }
     found
 }
 
-/// Each file with unit-tier test code, cut to that code; its lines stay where they were.
-/// Integration-tier code (`#[cfg(feature = "integration")]` / `"integration-tests"`,
-/// `#![cfg(...)]`, and `Cargo.toml` `[[test]]` entries gated by `required-features`) is
-/// excluded unless enabled by default features.
+/// Each file with unit-tier test code, returning `(test_slice, active_full_file)` with byte
+/// offsets and lines preserved. Inactive `#[cfg(...)]` / `#![cfg(...)]` gates under default
+/// features and `Cargo.toml` `[[test]]` entries gated by `required-features` are excluded.
 pub fn unit_test_code(
     files: &BTreeMap<String, String>,
     manifests: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
+) -> BTreeMap<String, (String, String)> {
     let mut by_target: BTreeMap<&str, BTreeMap<String, String>> = BTreeMap::new();
     for (path, text) in files {
         if let Some(target) = rust_target(path) {
@@ -686,4 +683,25 @@ pub fn unit_test_code(
         found.extend(unit_test_code_for_target(target, &target_files, manifest));
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_gated_checks_all_supported_os_and_arch_targets() {
+        let lib = concat!(
+            "#[cfg(any(test, target_arch = \"x86_64\"))]\n",
+            "mod cases { fn f() { let _ = 1; } }\n",
+        );
+        let files = BTreeMap::from([("units/demo/src/lib.rs".to_owned(), lib.to_owned())]);
+        let found = test_code(&files);
+        assert!(
+            found
+                .get("units/demo/src/lib.rs")
+                .is_some_and(|code| code.contains("mod cases")),
+            "{found:?}"
+        );
+    }
 }

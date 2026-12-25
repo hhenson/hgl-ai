@@ -260,6 +260,8 @@ impl Imports {
                     let resolved = if let Some(after_super) = canonical.strip_prefix("super::") {
                         let parent = self.parent_mod_scope(scopes, i);
                         self.resolve_in(scopes, parent, after_super, depth + 1)
+                    } else if canonical.split("::").next() != Some(first) {
+                        self.resolve_in(scopes, i, canonical, depth + 1)
                     } else {
                         canonical.clone()
                     };
@@ -308,6 +310,15 @@ impl Imports {
     }
 }
 
+/// Rust keywords that cannot start a path segment before `::` (unlike `crate`, `super`,
+/// `self`, and `Self`), so a `::` after them begins an absolute path.
+const NON_PATH_KEYWORDS: &[&str] = &[
+    "as", "async", "await", "box", "break", "const", "continue", "dyn", "else", "enum", "extern",
+    "false", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut",
+    "pub", "ref", "return", "static", "struct", "trait", "true", "type", "unsafe", "use", "where",
+    "while", "yield",
+];
+
 /// Extracts the Rust path immediately preceding `sep_start` (the `::` before a call).
 fn extract_path_before(code: &str, sep_start: usize) -> Option<(usize, &str)> {
     let bytes = code.as_bytes();
@@ -332,6 +343,10 @@ fn extract_path_before(code: &str, sep_start: usize) -> Option<(usize, &str)> {
         let mut seg_start = prev.len();
         while seg_start > 0 && is_ident_continue(bytes[seg_start - 1]) {
             seg_start -= 1;
+        }
+        if NON_PATH_KEYWORDS.contains(&&code[seg_start..prev.len()]) {
+            start = before_sep.len();
+            break;
         }
         start = seg_start;
     }
@@ -491,12 +506,40 @@ fn ends_with_start_call(rhs: &str) -> bool {
     re!(r"(?:\.|::)\s*(?:start|try_start)$").is_match(before)
 }
 
+fn is_fn_body_header(between: &str) -> bool {
+    let bytes = between.as_bytes();
+    let (mut paren, mut bracket, mut angle) = (0usize, 0usize, 0usize);
+    for (i, &byte) in bytes.iter().enumerate() {
+        let outer = paren == 0 && bracket == 0 && angle == 0;
+        match byte {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'<' if paren == 0 && bracket == 0 => angle += 1,
+            b'>' if paren == 0
+                && bracket == 0
+                && angle > 0
+                && !matches!(bytes.get(i.wrapping_sub(1)), Some(b'-' | b'=')) =>
+            {
+                angle -= 1;
+            }
+            b';' | b'{' | b'}' | b'=' | b'|' if outer => return false,
+            _ => {}
+        }
+    }
+    paren == 0 && bracket == 0 && angle == 0
+}
+
 fn is_hub_options_param(code: &str, block_open: usize, var: &str, imports: &Imports) -> bool {
     let header = code[..block_open].trim_end();
     let Some(fn_match) = re!(r"\bfn\s+[A-Za-z_]\w*").find_iter(header).last() else {
         return false;
     };
     let after_fn = &code[fn_match.end()..block_open];
+    if !is_fn_body_header(after_fn) {
+        return false;
+    }
     let Some(paren_rel) = after_fn.find('(') else {
         return false;
     };
@@ -533,6 +576,28 @@ fn is_hub_options_param(code: &str, block_open: usize, var: &str, imports: &Impo
     false
 }
 
+fn rhs_is_hub_options(
+    code: &str,
+    rhs: (usize, usize),
+    var: &str,
+    before_pos: usize,
+    imports: &Imports,
+    depth: usize,
+) -> bool {
+    let (rhs_start, semi) = rhs;
+    if ends_with_start_call(&code[rhs_start..semi]) {
+        return false;
+    }
+    match extract_receiver(code, semi) {
+        Some(Receiver::Type(pos, ty)) => is_hub_options_type(&imports.resolve(pos, ty)),
+        Some(Receiver::Var(pos, other)) => {
+            let next_pos = if other == var { before_pos } else { pos };
+            is_hub_options_var(code, next_pos, other, imports, depth + 1)
+        }
+        None => false,
+    }
+}
+
 fn is_hub_options_var(
     code: &str,
     var_pos: usize,
@@ -560,14 +625,15 @@ fn is_hub_options_var(
             }
             let whole = cap.get(0).unwrap();
             let abs = block.open + 1 + whole.start();
-            if imports.immediate_scope(abs) == Some(block_idx) {
-                last_let = Some((abs, block.open + 1 + whole.end()));
+            let after = block.open + 1 + whole.end();
+            if imports.immediate_scope(abs) == Some(block_idx)
+                && let Some(semi) = statement_semi(code, after)
+                && semi < var_pos
+            {
+                last_let = Some((abs, after, semi));
             }
         }
-        if let Some((let_abs, after_name)) = last_let {
-            let Some(semi) = statement_semi(code, after_name) else {
-                return false;
-            };
+        if let Some((let_abs, after_name, semi)) = last_let {
             let rest = &code[after_name..semi];
             let (ann, rhs_rel) = match rest.find('=') {
                 Some(eq) => (&rest[..eq], Some(after_name + eq + 1)),
@@ -580,20 +646,45 @@ fn is_hub_options_var(
                     return true;
                 }
             }
+            let assign_slice = &code[semi + 1..var_pos];
+            let mut assigns = Vec::new();
+            for cap in re!(r"\b([A-Za-z_]\w*)\s*=").captures_iter(assign_slice) {
+                if &cap[1] != var {
+                    continue;
+                }
+                let whole = cap.get(0).unwrap();
+                let abs_var = semi + 1 + whole.start();
+                let eq_end = semi + 1 + whole.end();
+                if matches!(code.as_bytes().get(eq_end), Some(b'=' | b'>')) {
+                    continue;
+                }
+                let before = code[..abs_var].trim_end();
+                if before.ends_with(['.', ':', '=', '!', '<', '>'])
+                    || re!(r"\b(?:let|mut)$").is_match(before)
+                {
+                    continue;
+                }
+                assigns.push((abs_var, eq_end));
+            }
+            for (abs_var, rhs_start) in assigns.into_iter().rev() {
+                let Some(assign_semi) = statement_semi(code, rhs_start) else {
+                    continue;
+                };
+                if assign_semi >= var_pos {
+                    continue;
+                }
+                let rhs = (rhs_start, assign_semi);
+                if rhs_is_hub_options(code, rhs, var, abs_var, imports, depth) {
+                    return true;
+                }
+                if imports.immediate_scope(abs_var) == Some(block_idx) {
+                    return false;
+                }
+            }
             let Some(rhs_start) = rhs_rel else {
                 return false;
             };
-            if ends_with_start_call(&code[rhs_start..semi]) {
-                return false;
-            }
-            return match extract_receiver(code, semi) {
-                Some(Receiver::Type(pos, ty)) => is_hub_options_type(&imports.resolve(pos, ty)),
-                Some(Receiver::Var(pos, other)) => {
-                    let next_pos = if other == var { let_abs } else { pos };
-                    is_hub_options_var(code, next_pos, other, imports, depth + 1)
-                }
-                None => false,
-            };
+            return rhs_is_hub_options(code, (rhs_start, semi), var, let_abs, imports, depth);
         }
         if is_hub_options_param(code, block.open, var, imports) {
             return true;
@@ -647,9 +738,9 @@ type Tree = BTreeMap<String, String>;
 
 fn sites(files: &Tree, manifests: &Tree) -> Sites {
     let mut found = Sites::new();
-    for (path, test) in unit_test_code(files, manifests) {
+    for (path, (test, active_full)) in unit_test_code(files, manifests) {
         let raw = &files[&path];
-        let (_, full_code) = strip_comments(raw);
+        let (_, full_code) = strip_comments(&active_full);
         let (_, code) = strip_comments(&test);
         let imports = Imports::parse(&full_code);
         let lines = |offsets: Vec<usize>| -> Vec<usize> {
@@ -946,6 +1037,38 @@ async fn unit() {
     let _ = clock::Instant::now();
 }
 "#;
+        let chained_and_abs = r#"
+use std::time as wall;
+use wall::Instant;
+use std::process as proc;
+use proc::Command;
+#[test]
+fn chained() -> std::time::Instant {
+    let _ = Instant::now();
+    let _ = Command::new("echo");
+    return ::std::time::Instant::now();
+}
+"#;
+        let cfg_gated_wall = r#"
+#[cfg(not(feature = "integration"))]
+use std::time::Instant;
+#[cfg(feature = "integration")]
+use tokio::time::Instant;
+#[test]
+fn wall() {
+    let _ = Instant::now();
+}
+"#;
+        let cfg_gated_tokio = r#"
+#[cfg(feature = "integration")]
+use std::time::Instant;
+#[cfg(not(feature = "integration"))]
+use tokio::time::Instant;
+#[tokio::test(start_paused = true)]
+async fn paused() {
+    let _ = Instant::now();
+}
+"#;
         assert_eq!(
             counted(&[
                 ("units/demo/src/lib.rs", wall),
@@ -954,9 +1077,15 @@ async fn unit() {
                 ("units/alias/src/lib.rs", module_aliases),
                 ("units/stdmod/src/lib.rs", std_mod),
                 ("units/tok/src/lib.rs", bare_tokio_alias),
+                ("units/chain/src/lib.rs", chained_and_abs),
+                ("units/cfgwall/src/lib.rs", cfg_gated_wall),
+                ("units/cfgtok/src/lib.rs", cfg_gated_tokio),
             ]),
             [
                 "clock units/alias/src/lib.rs 1",
+                "clock units/cfgwall/src/lib.rs 1",
+                "clock units/chain/src/lib.rs 2",
+                "process units/chain/src/lib.rs 1",
                 "clock units/demo/src/lib.rs 5",
                 "clock units/sibling/src/lib.rs 1",
                 "clock units/stdmod/src/lib.rs 1",
@@ -1014,13 +1143,28 @@ fn service_start() {
     svc.start();
 }
 "#;
+        let post_assign_and_sibling = r#"
+#[cfg(test)]
+mod tests {
+    fn helper(s: HubOptions) {}
+    const RUN: fn(Service) = |s| { s.start(); };
+    #[test]
+    fn assigned_later() {
+        let options;
+        options = HubOptions::flags();
+        options.start();
+    }
+}
+"#;
         assert_eq!(
             counted(&[
                 ("units/demo/src/lib.rs", lib),
                 ("units/delayed/tests/all.rs", &long_setup),
                 ("units/clean/tests/all.rs", unrelated),
+                ("units/assign/src/lib.rs", post_assign_and_sibling),
             ]),
             [
+                "hub units/assign/src/lib.rs 1",
                 "hub units/delayed/tests/all.rs 1",
                 "process units/demo/src/lib.rs 4",
                 "hub units/demo/src/lib.rs 6",
