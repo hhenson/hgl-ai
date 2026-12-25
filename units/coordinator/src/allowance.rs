@@ -13,7 +13,7 @@
 //! (#4135). Until a reading from after that turn, its account counts as spent.
 use crate::{Rules, Task, UsageRecord};
 use anyhow::Result;
-use futures::{FutureExt, StreamExt, stream::SelectAll};
+use futures::{FutureExt, StreamExt};
 use hgl_ai_kit::{Hub, HubError, Revision, Time, clock::parse_stamp};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -264,7 +264,7 @@ async fn update(hub: &dyn Hub, edit: impl Fn(&mut Known)) -> Result<Known> {
 /// Publish a wake if a listed task can use an account again. One wake offers
 /// the room to every task that waits, so give no more than one for each look.
 /// Gives the time at which the next stop ends by itself.
-async fn look(hub: &dyn Hub, known: &Known) -> Result<Option<Time>> {
+async fn look(hub: &dyn Hub, known: &Known, kept: &crate::Kept) -> Result<Option<Time>> {
     let waits = &known.waits;
     if waits.is_empty() {
         return Ok(None);
@@ -274,12 +274,8 @@ async fn look(hub: &dyn Hub, known: &Known) -> Result<Option<Time>> {
     let Some(rules) = rules.and_then(|d| serde_json::from_value::<Rules>(d.value).ok()) else {
         return Ok(None);
     };
-    let mut usage: Vec<UsageRecord> = Vec::new();
-    for key in hub.doc_keys(ACCOUNTS).await? {
-        let doc = hub.doc_get(&key).await?;
-        usage.extend(doc.and_then(|d| serde_json::from_value(d.value).ok()));
-    }
-    let usage = since_turns(hub, usage).await?;
+    let reading = crate::dispatch::Reading::new(kept, crate::Tuning::default());
+    let usage = reading.usage(hub).await?;
     let now = hub.clock().now();
     let out = known.signed_out();
     for (task, short) in waits {
@@ -302,39 +298,40 @@ async fn look(hub: &dyn Hub, known: &Known) -> Result<Option<Time>> {
 /// Look once at what is listed now.
 pub(crate) async fn wakes(hub: &dyn Hub) -> Result<()> {
     let (known, _) = Known::read(hub).await?;
-    look(hub, &known).await.map(drop)
+    look(hub, &known, &crate::Kept::default()).await.map(drop)
 }
 
 /// Follow the list and, while a task is on it, the usage documents. As in
 /// `wake`, each look follows the opened watches, and a restart resumes from the
 /// list.
-pub(crate) async fn watch(hub: Arc<dyn Hub>) -> Result<()> {
+pub(crate) async fn watch(hub: Arc<dyn Hub>, kept: crate::Kept) -> Result<()> {
     let mut lists = hub.doc_watch(WAITS).await?;
     let clock = hub.clock();
     let (mut known, _) = Known::read(hub.as_ref()).await?;
-    let mut accounts = SelectAll::new();
-    let mut watched = BTreeSet::new();
+    let mut accounts = None;
     loop {
         if known.waits.is_empty() {
-            accounts = SelectAll::new();
-            watched.clear();
-        } else {
-            let written = hub.doc_keys(ACCOUNTS).await?;
-            for key in written.into_iter().chain(known.accounts.iter().cloned()) {
-                if !watched.contains(&key) {
-                    accounts.push(hub.doc_watch(&key).await?);
-                    watched.insert(key);
-                }
-            }
+            accounts = None;
+        } else if accounts.is_none() {
+            accounts = Some(hub.doc_watch_all(ACCOUNTS).await?);
         }
         // One look serves every change that is here already.
-        while let Some(Some(doc)) = accounts.next().now_or_never() {
-            doc?;
+        if let Some(docs) = &mut accounts {
+            while let Some(doc) = docs.next().now_or_never() {
+                let Some(doc) = doc else { return Ok(()) };
+                doc?;
+            }
         }
-        let next = look(hub.as_ref(), &known).await?;
+        let next = look(hub.as_ref(), &known, &kept).await?;
         let due = async {
             match next {
                 Some(at) => clock.until(at).await,
+                None => futures::future::pending().await,
+            }
+        };
+        let account = async {
+            match &mut accounts {
+                Some(docs) => docs.next().await,
                 None => futures::future::pending().await,
             }
         };
@@ -348,7 +345,8 @@ pub(crate) async fn watch(hub: Arc<dyn Hub>) -> Result<()> {
                     Known::decode(doc.value)?
                 };
             }
-            Some(doc) = accounts.next(), if !accounts.is_empty() => {
+            doc = account => {
+                let Some(doc) = doc else { return Ok(()) };
                 doc?;
             }
             () = due => (),

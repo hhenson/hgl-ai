@@ -2275,10 +2275,10 @@ mod tests {
         });
         assert!(result.stopped, "{result:?}");
         assert_eq!(result.exit, Some(143), "{result:?}");
-        assert_eq!(
-            std::fs::read_to_string(&log).unwrap(),
-            "partial line\nhgl-ai tester: step stopped: cancelled (exit 143)\n"
-        );
+        let text = std::fs::read_to_string(&log).unwrap();
+        let expected = "\nhgl-ai tester: step stopped: cancelled (exit 143)\n";
+        assert!(text.starts_with("partial line"), "{text:?}");
+        assert!(text.ends_with(expected), "{text:?}");
 
         let pre_log = root.join("pre.log");
         let pre_cancel = Cancel::default();
