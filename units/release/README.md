@@ -92,8 +92,8 @@ cut that names no release, stops it at once with `hgl-ai release withdraw REPO`.
   id begins with `unread-`: such a name is never an id. A request that names none is refused
   there.
 - **A request that comes twice acts once,** also with others between: what it is for is in
-  `doc.release.acted.ID` before it acts, and then what came of it, a refusal too. That stays, as
-  the kit's own claim of each request does.
+  `doc.release.acted.ID` before it acts, and then what came of it, a refusal too, at the latest
+  before another run begins. That stays, as the kit's own claim of each request does.
 - **A run that cannot be read** starts nothing and goes nowhere. The operator is told, and
   `withdraw` ends it, or `abandon` where its tag may be there. Each part that the contract takes
   is kept, and each abandoned number that can be read, whatever else its row or the run lost.
@@ -101,8 +101,10 @@ cut that names no release, stops it at once with `hgl-ai release withdraw REPO`.
   `withdraw`; where every check held, the first is a stop of its own, `waits`. The next run takes
   the first away when it starts. Of the row it keeps what it landed as, where that can be read,
   and the issue that asks for the review, by `doc.release.asked.REPO.ISSUE`, so no second one is
-  filed; where that does not name one for sure, another is. It keeps no receipt, since a later
-  one can be missing: the review is asked for again.
+  filed; where that does not name one for sure, another is. None of its receipts counts any more,
+  nor one that came while the row could not be read, since one with findings can be lost: the
+  review is asked for again. Each that can be read stays there to tell a copy of it. Where a
+  receipt is lost whole, a copy of it that comes later is not known as one.
 - **A need that never comes** is mended by another cut. With a version file that takes a new
   version too, since the cut is where the version landed: the same one gives the same cut.
 - **No way yet:** a landing that no receipt can name waits for `override publish`
