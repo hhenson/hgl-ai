@@ -592,11 +592,12 @@ plan is a change of this unit, and is in force once it has landed.
   of the kit, and its test program `contracts`. A `recipe.toml` in either
   directory counts for nothing.
 - A first unit, one that main does not have, needs a plan of its name. It also
-  holds `unit.toml`, and the unit's `scripts/`, `rehearsal/` and `rehearsal.toml`
-  if there are any. The candidate must have each of these files with the same
-  mode and content, and no other of the packed ones. This platform must be in its
-  `platforms`. Once the unit is on main its own recipe applies, and the plan can
-  go. A unit on main whose recipe is missing or broken is no first unit.
+  holds `unit.toml`, each file of the unit that a step names, such as `pack.sh`, and
+  the unit's `scripts/`, `rehearsal/` and `rehearsal.toml` if there are any. The
+  candidate must have each of these files with the same mode and content, and no
+  other of the packed ones. This platform must be in its `platforms`. Once the unit
+  is on main its own recipe applies, and the plan can go. A unit on main whose recipe
+  is missing or broken is no first unit.
 
 A plan leaves out nothing: `left_out`, `[release]`, `on` and `paths` are refused,
 as are links, a file without a step for this platform, and a name of another unit
@@ -608,7 +609,9 @@ The work key has the recipe, as ever, and the tree id of the plan's directory: a
 change to `tests.toml` or a script alone is other work. The key of a Ready pass
 has the main that it was built against.
 
-No plan for a first unit is registered.
+One plan for a first unit is registered: `scheduler` (hgl-ai#5242). Its author copies the
+four files unchanged. The test programs that its `tests.toml` names are the library's
+(`hgl_ai_scheduler`), `contracts` and `integration`.
 
 The rules come from v2 at `9fb8f993` (`crates/build-client/src/recipe.rs`, and the
 prepare steps in `crates/build/src/driver.rs`), where a recipe is read from main

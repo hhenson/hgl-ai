@@ -1,0 +1,10 @@
+{
+  "run": "20261226-110000-4d5e6f",
+  "state": "ended",
+  "repo": "hgl-ai",
+  "commit": "fedcba9876543210fedcba9876543210fedcba98",
+  "started_at": "20261226T110000Z",
+  "ended_at": "20261226T110001Z",
+  "asked_by": "operator",
+  "result": "not_run"
+}

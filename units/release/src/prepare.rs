@@ -1,7 +1,8 @@
 //! Preparing a release: what is new, the version, the cut, the needs, and the note or the
 //! issue that asks for it (hgl-ai#4351; the design on hgl-ai#4341, section 3); then the
-//! proofs, the reviews and the blockers ([`prove`], hgl-ai#4352). It publishes nothing. It
-//! writes the unit's documents, asks for builds, and files issues for what is missing.
+//! proofs, the reviews and the blockers ([`prove`], hgl-ai#4352), and the rehearsal on GitHub
+//! ([`rehearse`], hgl-ai#4353). It publishes nothing. It writes the unit's documents, asks for
+//! builds, files issues for what is missing, and makes the branch of the rehearsal.
 //!
 //! Each step first reads what is there and does only what is missing, and the document is
 //! written by its revision. So a run that was stopped anywhere goes on from its document,
@@ -44,11 +45,14 @@ use crate::{
 mod base;
 mod past;
 mod prove;
+mod rehearse;
 
 pub use base::{Stands, Word};
 pub use past::{Act, Asked};
 pub use prove::waits_of;
 use prove::{Looked, STEPS};
+pub use rehearse::steps as on_github;
+use rehearse::{Late, SYNC};
 
 /// What came of a wish to start a run.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,6 +106,9 @@ pub struct Preparer {
     /// The repositories with a run that waits for the settings to name them, each with what
     /// `health` says of it and the command that ends the run.
     idle: Mutex<BTreeMap<String, (String, String)>>,
+    /// The cut that each sync was asked for, and the number of that wish. After a restart it is
+    /// asked for anew, which does no harm.
+    syncs: Mutex<BTreeMap<String, (String, u64)>>,
 }
 
 impl Preparer {
@@ -127,6 +134,7 @@ impl Preparer {
             trouble: Mutex::default(),
             unknown: Mutex::default(),
             idle: Mutex::default(),
+            syncs: Mutex::default(),
         }
     }
 
@@ -430,8 +438,15 @@ impl Preparer {
         let clock = self.hub.clock();
         loop {
             let next = self.advance_all().await;
+            let synced = async {
+                match &self.syncer {
+                    Some(syncer) => syncer.ended().await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 () = self.wake.notified() => {}
+                () = synced => {}
                 () = clock.until(next) => {}
             }
         }
@@ -488,6 +503,22 @@ impl Preparer {
                 again()
             }
         }
+    }
+
+    /// The number of the wish for the sync up to this cut.
+    fn asked_sync(&self, repo: &str, cut: &str) -> Option<u64> {
+        let syncs = self.syncs.lock().unwrap_or_else(PoisonError::into_inner);
+        let asked = syncs.get(repo).filter(|(of, _)| of == cut);
+        asked.map(|(_, asked)| *asked)
+    }
+
+    /// The sync that was asked for. `None`: the next look asks for one.
+    fn set_sync(&self, repo: &str, asked: Option<(String, u64)>) {
+        let mut syncs = self.syncs.lock().unwrap_or_else(PoisonError::into_inner);
+        match asked {
+            Some(asked) => syncs.insert(repo.to_owned(), asked),
+            None => syncs.remove(repo),
+        };
     }
 
     fn set_idle(&self, repo: &str, what: Option<(String, String)>) {
@@ -557,7 +588,9 @@ impl Preparer {
                 return Err(e);
             }
             let steps = ["version", "needs"].into_iter().chain(STEPS);
-            let step = steps.into_iter().find(|step| !held.run.done(step));
+            let step = steps
+                .chain(on_github(r).iter().copied())
+                .find(|step| !held.run.done(step));
             return self
                 .failed(&mut held, step.unwrap_or("reviews"), &e, figures)
                 .await;
@@ -591,6 +624,16 @@ impl Preparer {
                 set_step(&mut held.value, "reviews", open);
                 self.save(&mut held).await?;
                 continue;
+            } else if let Some(step) = on_github(r).iter().find(|step| !held.run.done(step)) {
+                let looked = match *step {
+                    SYNC => self.on_github(r, &mut held, figures).await,
+                    _ => self.rehearse(r, &mut held, figures).await,
+                };
+                match looked {
+                    Ok(Looked::On) => (*step, Ok(Went::On)),
+                    Ok(Looked::Waits(next)) => return Ok(next),
+                    Err(e) => (*step, Err(e)),
+                }
             } else {
                 // The question is the next piece's.
                 return Ok(None);
@@ -900,7 +943,9 @@ impl Preparer {
         let (now, repo) = (self.now(), held.run.repo.clone());
         let step = held.run.step(name).filter(|s| s.state == StepState::Open);
         let tries = step.and_then(|s| s.tries).unwrap_or(0) + 1;
-        let until = step.and_then(|s| parse_stamp(s.until.as_deref()?));
+        // Without a try that failed it is the limit of a workflow.
+        let until = step.filter(|s| s.tries.is_some());
+        let until = until.and_then(|s| parse_stamp(s.until.as_deref()?));
         let until = until.unwrap_or_else(|| whole_second_up(now + figures.retry_for));
         let mut reason = line(&format!("{error:#}"));
         let command = match error.is::<Wrong>() {
@@ -911,6 +956,7 @@ impl Preparer {
                 }
                 "withdraw"
             }
+            false if error.is::<Late>() => "again",
             false if now >= until => {
                 reason.push_str(" (tried until the limit)");
                 "again"

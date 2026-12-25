@@ -215,7 +215,7 @@ impl Unit for Release {
                 }
             }
             Some("sync") => match self.syncer.ask(repo) {
-                Ok(()) => Reply::accepted(),
+                Ok(_) => Reply::accepted(),
                 Err(why) => Reply::refused(line(&why)),
             },
             _ => Reply::refused("the action is not known here"),

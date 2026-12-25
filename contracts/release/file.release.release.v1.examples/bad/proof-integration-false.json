@@ -1,0 +1,23 @@
+{
+  "release": [
+    {
+      "repo": "demo",
+      "version": {
+        "scheme": "semver",
+        "tag": "{version}",
+        "next": "tag",
+        "sources": []
+      },
+      "trigger": {
+        "kind": "none",
+        "timeout": "10m"
+      },
+      "proof": [
+        {
+          "platform": "linux-x86_64",
+          "integration": false
+        }
+      ]
+    }
+  ]
+}

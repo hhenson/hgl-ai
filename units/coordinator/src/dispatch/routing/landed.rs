@@ -153,14 +153,15 @@ struct By {
     class: Requirement,
 }
 
-/// These events in their order, or none if EVT no longer holds one of them.
-async fn kept(hub: &dyn Hub, rows: &[(String, u64)]) -> Result<Option<Vec<Message>>> {
+/// These events in their order, from this many reads at once, or none if EVT no
+/// longer holds one of them.
+async fn kept(hub: &dyn Hub, rows: &[(String, u64)], reads: usize) -> Result<Option<Vec<Message>>> {
     let read: Vec<Option<Message>> = futures::stream::iter(rows.to_vec())
         .map(|(id, at)| async move {
             let m = hub.read_at(&Place::new(EVENTS, at)).await?;
             anyhow::Ok(m.filter(|m| m.env.id == id))
         })
-        .buffered(AHEAD)
+        .buffered(reads)
         .try_collect()
         .await?;
     Ok(read.into_iter().collect())
@@ -209,7 +210,7 @@ fn joined(early: &[Message], late: &[Message]) -> bool {
 async fn opened_before(hub: &dyn Hub, line: &Line, end: u64) -> Result<Option<u64>> {
     let rows = line.of("evt.forge.issue");
     for row in rows.iter().rev().filter(|(_, at)| *at < end) {
-        let Some(found) = kept(hub, std::slice::from_ref(row)).await? else {
+        let Some(found) = kept(hub, std::slice::from_ref(row), 1).await? else {
             return Ok(None);
         };
         let opens = |m: &Message| matches!(fact(m), Ok(Fact::Reopened(_)));
@@ -253,7 +254,7 @@ async fn landing(
     let mut lost = 0;
     let id = landing_id(hub, repo, pr).await?;
     for row in line.of("evt.lander.landed") {
-        let Some(found) = kept(hub, std::slice::from_ref(&row)).await? else {
+        let Some(found) = kept(hub, std::slice::from_ref(&row), 1).await? else {
             if id.as_ref() == Some(&row.0) {
                 return Ok(Landing::Lost);
             }
@@ -287,9 +288,9 @@ async fn landing(
 
 /// The class by the labels of the life that landed. Without all of them the
 /// strictest review does: those of an earlier life were for another change.
-async fn class(hub: &dyn Hub, rows: &[(String, u64)]) -> Result<Requirement> {
+async fn class(hub: &dyn Hub, rows: &[(String, u64)], reads: usize) -> Result<Requirement> {
     let mut labels = crate::review::History::default();
-    for m in kept(hub, rows).await?.unwrap_or_default() {
+    for m in kept(hub, rows, reads).await?.unwrap_or_default() {
         if matches!(fact(&m), Ok(Fact::Labelled(..))) {
             let names = serde_json::from_value(m.body["names"].clone())?;
             labels.issue(&m.env.id, names, true);
@@ -306,7 +307,7 @@ async fn class(hub: &dyn Hub, rows: &[(String, u64)]) -> Result<Requirement> {
 ///
 /// What a later event can still show is not yet. Only what is lost, or is there
 /// and shows no writers, is refused for good.
-async fn wrote(hub: &dyn Hub, ask: &Ask, rules: &Rules) -> Result<Result<By, Said>> {
+async fn wrote(hub: &dyn Hub, ask: &Ask, rules: &Rules, reads: usize) -> Result<Result<By, Said>> {
     let (repo, pr, head) = (&ask.task.repo, ask.pr, ask.head.as_str());
     let unknown = |why: &str| format!("the writers of {repo}#{pr} are not known: {why}");
     let refused = |why: &str| Ok(Err(Said::Refused(unknown(why))));
@@ -340,8 +341,8 @@ async fn wrote(hub: &dyn Hub, ask: &Ask, rules: &Rules) -> Result<Result<By, Sai
         rows.retain(|(_, seq)| *seq < at);
         rows
     };
-    let turns = kept(hub, &before("evt.bridge.turn")).await?;
-    let signoffs = kept(hub, &before("evt.roles.signoff")).await?;
+    let turns = kept(hub, &before("evt.bridge.turn"), reads).await?;
+    let signoffs = kept(hub, &before("evt.roles.signoff"), reads).await?;
     // A lost turn can be a writer's, also where the others have no gap. One of
     // an earlier life can have left what this change began with.
     let Some(mut turns) = turns else {
@@ -381,7 +382,7 @@ async fn wrote(hub: &dyn Hub, ask: &Ask, rules: &Rules) -> Result<Result<By, Sai
         writers,
         contributors,
         signers: signers.collect(),
-        class: class(hub, &issue).await?,
+        class: class(hub, &issue, reads).await?,
     }))
 }
 
@@ -412,7 +413,7 @@ async fn words(hub: &dyn Hub, ask: &Ask, tuning: &Tuning) -> Result<String> {
                 Item {
                     seq,
                     head: format!("\nFindings at EVT {seq}, by {by}:\n\n"),
-                    parts: vec![quoted(text, usize::MAX)],
+                    parts: vec![quoted(text, tuning.sendback_evidence_bytes)],
                 }
             }
             _ => Item {
@@ -619,11 +620,12 @@ impl Handling<'_> {
         {
             return wait(format!("{repo}#{issue} has an author at work"));
         }
-        let by = match wrote(hub, ask, &rules(hub).await?).await? {
+        let tuning = self.tuning.get();
+        let by = match wrote(hub, ask, &rules(hub).await?, tuning.history_reads).await? {
             Ok(by) => by,
             Err(said) => return Ok(said),
         };
-        let words = words(hub, ask, &self.tuning.get()).await?;
+        let words = words(hub, ask, &tuning).await?;
         j.row.routing.drop_landed();
         j.row.routing.landed = Some(Box::new(Landed {
             request: ask.request.clone(),

@@ -254,6 +254,57 @@ async fn a_landed_head_gets_one_review_by_a_reviewer_that_did_not_write_it() {
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
+/// One long finding is cut at its own bound, so the later ones stay in the note.
+#[tokio::test]
+async fn a_long_finding_leaves_room_for_the_later_ones() {
+    let file = HostFile::new("landed-findings");
+    file.set("sendback_evidence_bytes = 64\nsendback_note_bytes = 4096");
+    let (p, unit, ctx) = setup_landed().await;
+    let answering = p.answer_requests(&unit).await;
+    let mut places = Vec::new();
+    for (id, evidence) in [
+        ("long", "x".repeat(9000)),
+        ("short", "The lock is never released.".into()),
+    ] {
+        let mut found = event("roles/evt.roles.receipt.v2.examples/ok/findings", 0);
+        found.env.id = format!("findings-{id}");
+        found.body["evidence"] = json!(evidence);
+        inject(&p, &mut found);
+        places.push(found.place.seq);
+    }
+    let ask = wanted("rel-1", |e| e["body"]["findings"] = json!(places));
+    of_accepted(&file.start(service()).request(&ctx, &ask).await);
+    let note = asks(&p).remove(0);
+    let cut = format!("\n> {}\n> …", "x".repeat(64));
+    assert!(text(&note).contains(&cut), "{}", text(&note));
+    assert!(text(&note).contains("> The lock is never released."));
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn the_landed_history_is_read_with_the_number_of_places_in_force() {
+    let start = writer(0).body["start_head"].as_str().unwrap().to_owned();
+    let mut heads = vec![MAIN.to_owned()];
+    heads.extend((1..7).map(|n| format!("{n:040x}")));
+    heads.push(start);
+    for most in [3, 5] {
+        let file = HostFile::new(&format!("landed-reads-{most}"));
+        file.set(&format!("history_reads = {most}"));
+        let turns = heads.windows(2).enumerate();
+        let turns = turns.map(|(n, h)| turn_between(&format!("turn-{n}"), &h[0], &h[1]));
+        let (p, unit, ctx) = setup_with(14, turns.collect()).await;
+        let answering = p.answer_requests(&unit).await;
+        let hub = Altered::new(&ctx);
+        let reads = hub.reads.clone();
+        let mut ctx = ctx.clone();
+        ctx.hub = Arc::new(hub);
+        let d = file.start(service());
+        of_accepted(&d.request(&ctx, &wanted("rel-1", |_| ())).await);
+        assert_eq!(*reads.lock().unwrap(), (0, most));
+        assert!(answering.findings().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn a_new_request_after_a_receipt_is_a_new_review() {
     let (p, unit, ctx) = setup_landed().await;
@@ -972,7 +1023,12 @@ async fn an_unsent_retry_is_planned_again_when_its_reviewer_is_lost_under_the_sa
             p.hub.cut("evt.coordinator.decision", 0);
             let cut = service().handle(&ctx, &crash).await;
             assert!(matches!(cut, Handled::Stuck(_)), "{at} {cut:?}");
+            let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
+            let order = &pool.unwrap().value["row"]["routing"]["review"];
+            assert_eq!(order["sent"], false, "{at}");
+            assert_eq!(order["intent"]["action"], "review", "{at}");
             let before = ctx.hub.doc_get("doc.rules.rules").await.unwrap().unwrap();
+            assert_eq!(order["revision"], json!(before.revision), "{at}");
             assert_eq!((asks(&p).len(), binds(&p).len()), (1, 1), "{at}");
 
             match cause {
@@ -1019,25 +1075,20 @@ async fn an_unsent_retry_is_planned_again_when_its_reviewer_is_lost_under_the_sa
                 assert_eq!(steps[1].body["supersedes"], steps[0].env.id, "{cause}");
             } else {
                 assert_eq!((asks(&p).len(), binds(&p).len()), (1, 1), "{cause}");
+                // Other rules park too, but only a wait says what for.
+                let mut parked = decisions(&p, "park");
+                parked.retain(|m| m.body.get("for").is_some());
+                let words: Vec<_> = parked.iter().map(|m| &m.body["for"]).collect();
                 match cause {
-                    "spent" => {
-                        let parked = decisions(&p, "park");
-                        assert_eq!(parked.len(), 1);
-                        assert_eq!(parked[0].body["for"], "allowance");
-                    }
-                    "taken" => {
-                        let parked = decisions(&p, "park");
-                        assert_eq!(parked.len(), 1);
-                        assert_eq!(parked[0].body["for"], "room");
-                    }
-                    "signed-out" => {
-                        assert!(decisions(&p, "park").is_empty());
+                    "spent" => assert_eq!(words, ["allowance"]),
+                    "taken" => assert_eq!(words, ["room"]),
+                    _ => {
+                        assert!(words.is_empty(), "{words:?}");
                         let said = decisions(&p, "escalate");
                         assert_eq!(said.len(), 1);
                         let why = reason(&said[0]);
                         assert!(why.contains("signed-out"), "{why}");
                     }
-                    _ => unreachable!(),
                 }
                 let waits = usize::from(cause != "taken");
                 assert_eq!(quota::waiting(&ctx).await, waits, "{cause}");

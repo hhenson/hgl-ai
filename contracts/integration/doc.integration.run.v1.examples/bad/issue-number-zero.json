@@ -1,0 +1,25 @@
+{
+  "run": "20261226-010002-2b3c4d",
+  "state": "ended",
+  "repo": "hgl-ai",
+  "commit": "89abcdef0123456789abcdef0123456789abcdef",
+  "started_at": "20261226T010002Z",
+  "ended_at": "20261226T013105Z",
+  "asked_by": "tick",
+  "result": "failed",
+  "failed": [
+    {
+      "target": "deploy",
+      "test": "integration::helper::starts_a_service"
+    }
+  ],
+  "flaky": [
+    {
+      "target": "tree",
+      "test": "integration::podman::frees_a_tree"
+    }
+  ],
+  "issues": [
+    0
+  ]
+}

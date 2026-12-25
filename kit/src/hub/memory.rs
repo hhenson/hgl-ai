@@ -42,6 +42,7 @@ use crate::hub::{
     control_inbox_filters, covers, event_step, first_after, gap_before, is_host, is_token, matches,
     reply_kind, stream_and_subject, unit_of,
 };
+use crate::way::is_late;
 
 /// The stream that keeps requests until their unit takes them.
 pub const REQUESTS: &str = "REQ";
@@ -1156,8 +1157,9 @@ fn doc_of(w: &Write) -> Doc {
 }
 
 impl MemoryClient {
-    /// [`Hub::answer`]; `first` is [`Hub::answer_first`]: whether the reply was stored.
-    async fn answer_where(&self, request: &Message, body: Value, first: bool) -> Result<bool> {
+    /// [`Hub::answer`].
+    async fn answer_to(&self, request: &Message, body: Value) -> Result<()> {
+        let first = is_late(&body);
         let subject =
             request.env.reply.clone().ok_or_else(|| {
                 HubError::NoRoute(format!("request {} has no reply", request.env.id))
@@ -1203,7 +1205,7 @@ impl MemoryClient {
             let mut state = self.hub.lock();
             // Decided where it is stored, as the stream decides it.
             if first && state.replies.contains_key(&subject) {
-                return Ok(false);
+                return Ok(());
             }
             state.reply_seq += 1;
             reply.place =
@@ -1212,7 +1214,7 @@ impl MemoryClient {
             state.replies.insert(subject, reply);
         }
         self.hub.bump();
-        Ok(true)
+        Ok(())
     }
 
     /// The revisions of the documents of `unit` that `of` takes, watched as `what`.
@@ -1306,6 +1308,9 @@ impl MemoryClient {
 struct HeldHere {
     client: MemoryClient,
     prefix: String,
+    /// The write that the copy has of each name, by its place in [`State::writes`]: what
+    /// tells one write from another, whatever its value, its revision and the clock say.
+    has: BTreeMap<String, usize>,
 }
 
 #[async_trait]
@@ -1317,16 +1322,18 @@ impl Source for HeldHere {
         self.client.check_read(&format!("{prefix}>"))?;
         hub.take_cut(&point)?;
         let state = hub.lock();
-        let gone = |name: &&String| !state.docs.contains_key(*name);
-        let gone: Vec<String> = copy.docs().keys().filter(gone).cloned().collect();
-        for name in gone {
-            copy.set(&name, Ok(None));
-        }
+        self.has.retain(|name, _| {
+            let there = state.docs.contains_key(name);
+            if !there {
+                copy.set(name, Ok(None));
+            }
+            there
+        });
         let held = state.docs.range(prefix.clone()..);
         for (name, at) in held.take_while(|(name, _)| name.starts_with(prefix)) {
-            let doc = doc_of(&state.writes[*at]);
-            if copy.docs().get(name).is_none_or(|had| **had != doc) {
-                copy.set(name, Ok(Some(doc)));
+            if self.has.get(name) != Some(at) {
+                copy.set(name, Ok(Some(doc_of(&state.writes[*at]))));
+                self.has.insert(name.clone(), *at);
             }
         }
         Ok(())
@@ -1457,11 +1464,7 @@ impl Hub for MemoryClient {
     }
 
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        self.answer_where(request, body, false).await.map(drop)
-    }
-
-    async fn answer_first(&self, request: &Message, body: Value) -> Result<bool> {
-        self.answer_where(request, body, true).await
+        self.answer_to(request, body).await
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
@@ -1661,6 +1664,7 @@ impl Hub for MemoryClient {
         Ok(Held::new(HeldHere {
             client: self.clone(),
             prefix: prefix.to_owned(),
+            has: BTreeMap::new(),
         }))
     }
 
@@ -1695,6 +1699,30 @@ mod tests {
     #[tokio::test]
     async fn the_hub_suite() {
         hub_suite::run(&hub_suite::Memory::default()).await;
+    }
+
+    /// A held set tells one write from another by the write alone (hgl-ai#4938): not by the
+    /// value, the revision and the time, which a bucket made again can give once more. What
+    /// was not written stays the same document.
+    #[tokio::test]
+    async fn a_held_set_follows_each_write_and_leaves_the_rest() {
+        let (hub, _) = MemoryHub::scripted();
+        let docs = hub.connect("docs");
+        let held = docs.doc_hold("doc.docs.a.").await.unwrap();
+        let (x, y) = ("doc.docs.a.x", "doc.docs.a.y");
+        let first = docs.doc_create(x, json!(0.0)).await.unwrap();
+        let second = docs.doc_create(y, json!(1)).await.unwrap();
+        let had = held.newest().await.unwrap();
+        docs.doc_update(y, json!(1), second).await.unwrap();
+        let has = held.newest().await.unwrap();
+        assert!(Arc::ptr_eq(&had[x], &has[x]) && !Arc::ptr_eq(&had[y], &has[y]));
+        assert!(Arc::ptr_eq(&has, &held.newest().await.unwrap()));
+        hub.remake_stream("KV_doc_docs");
+        assert_eq!(docs.doc_create(x, json!(-0.0)).await.unwrap(), first);
+        let has = held.newest().await.unwrap();
+        assert_eq!((has.len(), &has[x]), (1, &had[x]), "equal, and yet another");
+        let sign = |doc: &Doc| doc.value.as_f64().unwrap().is_sign_negative();
+        assert!(sign(&has[x]) && !sign(&had[x]));
     }
 
     /// Held back or cut off, a held set gives nothing old, and then all.
