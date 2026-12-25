@@ -17,6 +17,7 @@ hgl-ai-kit = { path = "../../kit" }
 anyhow = "1"
 async-trait = "0.1"
 chrono = "0.4"
+chrono-tz = "0.10"
 futures = "0.3"
 hex = "0.4"
 libc = "0.2"

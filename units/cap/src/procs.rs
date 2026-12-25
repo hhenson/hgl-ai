@@ -31,7 +31,22 @@ pub struct Proc {
 /// Every process visible to this one. An error proves nothing about any process: neither
 /// that one is gone nor that one is there.
 pub fn list() -> io::Result<Vec<Proc>> {
+    #[cfg(target_os = "macos")]
+    if !readable() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot list processes: the sandbox refuses process information",
+        ));
+    }
     Ok(imp::pids()?.into_iter().filter_map(imp::get).collect())
+}
+
+/// Whether this process can read any process, itself included. Under the single-user
+/// Seatbelt rules it gets the pids and nothing about them (hgl-ai#5423): that is a list
+/// that failed, not an empty one.
+#[cfg(target_os = "macos")]
+pub(crate) fn readable() -> bool {
+    imp::get(std::process::id()).is_some()
 }
 
 /// Bound on the macOS pid list: far above `kern.maxproc`.

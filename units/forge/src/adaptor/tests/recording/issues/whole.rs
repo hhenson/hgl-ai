@@ -31,12 +31,17 @@ impl Rig {
 
     /// The issue in all its parts, each text put together, and how many parts there were.
     async fn whole(&self, number: u64) -> (Vec<Value>, usize) {
+        self.whole_within(number, 256 << 10).await
+    }
+
+    async fn whole_within(&self, number: u64, limit: usize) -> (Vec<Value>, usize) {
         let (mut texts, mut parts) = (Vec::<Value>::new(), 0);
         let mut body = json!({"issue":{"repo":"alpha","number":number}});
         let mut goes_on = false;
         loop {
             let part = self.v2(body.clone()).await;
-            assert!(part.to_string().len() <= (256 << 10) + 200);
+            let len = part.to_string().len();
+            assert!(len <= limit, "{len} > {limit}: {part}");
             parts += 1;
             for mut text in part["issue"]["texts"].as_array().unwrap().clone() {
                 let more = text.as_object_mut().unwrap().remove("goes_on").is_some();
@@ -262,6 +267,59 @@ async fn an_issue_with_more_text_than_one_answer_holds_comes_in_parts() {
             (&comment["comment"], &comment["text"]),
             (&json!(id), &json!(text))
         );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn whole_issue_parts_follow_configured_answer_bytes() {
+    let mut rig = Rig::new();
+    let body = "abcdefghij".repeat(20);
+    rig.forge().item(50, "Short", &body, "2026-12-17T00:00:00Z");
+    let figures = FindFigures {
+        answer_bytes: 340,
+        ..FindFigures::default()
+    };
+    let repo = provider(rig.script.clone());
+    let dir = Some(rig.dir.path().to_owned());
+    rig.texts = find::Texts::new(vec![repo], dir, figures, None);
+    rig.once().await;
+    let (texts, parts) = rig.whole_within(50, 340).await;
+    assert!(parts > 1, "{parts}");
+    assert_eq!(texts.len(), 1);
+    assert_eq!(texts[0]["text"], body);
+
+    // Cursor sizing follows the actual cut: 283 bytes fits a 1-byte first page with `-0-1`,
+    // 292 bytes settles on 9 bytes with `-0-9` at the 1-to-2-digit offset boundary without
+    // oscillating, and 282/160 bytes cannot fit minimum content and are refused.
+    for (answer_bytes, expected_len, expected_text, suffix) in
+        [(283, 283, "a", "-0-1"), (292, 291, "abcdefghi", "-0-9")]
+    {
+        let tight = FindFigures {
+            answer_bytes,
+            ..FindFigures::default()
+        };
+        let repo = provider(rig.script.clone());
+        let dir = Some(rig.dir.path().to_owned());
+        rig.texts = find::Texts::new(vec![repo], dir, tight, None);
+        rig.once().await;
+        let first = rig.v2(json!({"issue":{"repo":"alpha","number":50}})).await;
+        assert_eq!(first.to_string().len(), expected_len, "{first}");
+        assert_eq!(first["issue"]["texts"][0]["text"], expected_text);
+        let next = first["next"].as_str().unwrap();
+        assert!(next.ends_with(suffix), "{first}");
+    }
+
+    for small in [282, 160] {
+        let figures = FindFigures {
+            answer_bytes: small,
+            ..FindFigures::default()
+        };
+        let repo = provider(rig.script.clone());
+        let dir = Some(rig.dir.path().to_owned());
+        rig.texts = find::Texts::new(vec![repo], dir, figures, None);
+        rig.once().await;
+        let why = rig.why(json!({"issue":{"repo":"alpha","number":50}})).await;
+        assert!(why.contains("answer_bytes"), "{small}: {why}");
     }
 }
 

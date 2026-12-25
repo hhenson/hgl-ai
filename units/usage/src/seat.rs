@@ -302,7 +302,7 @@ fn read_run(msg: &Message) -> Result<Option<(String, Change)>, String> {
 /// `model` as `doc.usage.seat.v1` takes it. A run's name has no limit in its contract: a
 /// longer one is cut and ends in `…` and 16 hex digits of the whole name's SHA-256, so two
 /// models stay two rows. Without a name its turn would be shown as one that ran no model.
-fn short_model(model: String, id: &str) -> String {
+pub(crate) fn short_model(model: String, id: &str) -> String {
     if model.chars().count() <= MODEL_CHARS {
         return model;
     }

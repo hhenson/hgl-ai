@@ -60,6 +60,9 @@ pub(in crate::dispatch) struct OneMore {
     /// that was not prepared write nothing. None in a row from before this was
     /// kept.
     turn: Option<(u64, String)>,
+    /// The highest EVT place of a `started` turn of the implementor.
+    #[serde(default)]
+    started_at: u64,
 }
 
 impl OneMore {
@@ -102,6 +105,9 @@ impl OneMore {
                 if b["notes"].as_array().is_some_and(|n| !n.is_empty()) {
                     self.stalls
                         .retain(|s| s.trigger > m.place.seq || json!(s.worker.seat()) != b["seat"]);
+                }
+                if implementor {
+                    self.started_at = self.started_at.max(m.place.seq);
                 }
                 if implementor
                     && self.head_at < m.place.seq
@@ -162,6 +168,21 @@ impl OneMore {
     /// The turn of this request did not go out.
     pub(in crate::dispatch) fn take_back(&mut self, request: &str) {
         self.given.retain(|g| g.request != request);
+    }
+
+    /// Whether the implementor started a turn after `trigger`, by this row's
+    /// recorded start or by an open writing turn from an older row.
+    pub(super) fn impl_started_after(
+        &self,
+        trigger: u64,
+        has_ended: impl FnOnce(&str) -> bool,
+    ) -> bool {
+        if self.started_at > trigger {
+            return true;
+        }
+        self.turn
+            .as_ref()
+            .is_some_and(|(at, id)| *at > trigger && !has_ended(id))
     }
 }
 

@@ -814,6 +814,7 @@ async fn the_watcher_wakes_a_parked_row_once_its_timeline_catches_up() {
     let watcher = tokio::spawn(hgl_ai_coordinator::watch(
         ctx.hub.clone(),
         Default::default(),
+        Default::default(),
     ));
     caught_up(&p, 30).await;
     p.hub
@@ -864,6 +865,7 @@ async fn the_watcher_keeps_a_first_wait_written_while_it_starts() {
     };
     let watcher = tokio::spawn(hgl_ai_coordinator::watch(
         Arc::new(late),
+        Default::default(),
         Default::default(),
     ));
     waited.await.unwrap();

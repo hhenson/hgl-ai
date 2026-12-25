@@ -72,7 +72,7 @@ pub struct Record {
     /// before this field has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     proofs: Vec<Proved>,
-    /// The designer's read, of a change of the contracts.
+    /// The designer's read, of a change that needs it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read: Option<crate::contract_read::Read>,
     pub review: Judgement,
@@ -358,11 +358,6 @@ fn request_id<'de, D: serde::Deserializer<'de>>(from: D) -> Result<String, D::Er
     }
 }
 
-/// How many spent requests, drops and fences, of each, one write moves out of
-/// the dispatch document. It ends well inside a lease, and each write that holds
-/// makes the document of an earlier lander smaller.
-const MOVED: usize = 32;
-
 /// The documents of a pull request's fences.
 fn fences_key(repo: &str, pr: u64) -> Result<String> {
     Ok(format!("doc.lander.fence.{}.{pr}.", queue::token(repo)?))
@@ -571,6 +566,7 @@ pub struct Journal {
     reason_chars: usize,
     /// Whether the refusal of a lost ask can be owed: see [Journal::state_owed].
     owes: bool,
+    compact_batch: usize,
     /// Which documents beside the queue were rebuilt.
     mended: Arc<Mended>,
 }
@@ -936,6 +932,7 @@ impl Journal {
                 return Err(err);
             }
         };
+        let defaults = Figures::default();
         let mut journal = Self {
             hub,
             lease,
@@ -944,8 +941,9 @@ impl Journal {
             kept,
             published: false,
             sent: Sent::Lost,
-            count_first: Figures::default().attempts_counted,
-            reason_chars: Figures::default().attempts_reason_chars,
+            count_first: defaults.attempts_counted,
+            reason_chars: defaults.attempts_reason_chars,
+            compact_batch: defaults.dispatch_compact_batch,
             owes: true,
             mended: Default::default(),
         };
@@ -1168,6 +1166,11 @@ impl Journal {
     /// Count this many attempts from now on, each with this much of the forge's reason.
     pub fn count_first(&mut self, attempts: u32, reason_chars: usize) {
         (self.count_first, self.reason_chars) = (attempts, reason_chars);
+    }
+    /// Move at most this many spent requests, fences and drops, of each, out of the dispatch
+    /// document on each save.
+    pub fn compact_batch(&mut self, batch: usize) {
+        self.compact_batch = batch.max(1);
     }
     /// Where to say from now on which documents were rebuilt.
     pub(crate) fn mended_to(&mut self, mended: Arc<Mended>) {
@@ -1495,7 +1498,8 @@ impl Journal {
     /// What a save of `kept` writes. What is moved out of it before that holds already.
     async fn document(&self, kept: &mut Kept) -> Result<Value> {
         Self::check_front(&kept.queue, kept.attempt.as_ref())?;
-        let spent = kept.queue.compact(&self.kept.queue, MOVED);
+        let batch = self.compact_batch;
+        let spent = kept.queue.compact(&self.kept.queue, batch);
         self.archive(&spent).await?;
         // Only those that a save has made hold already.
         let saved = |f: &&Fence| self.kept.fences.contains(f);
@@ -1503,7 +1507,7 @@ impl Journal {
             .fences
             .iter()
             .filter(saved)
-            .take(MOVED)
+            .take(batch)
             .cloned()
             .collect();
         for fence in &old {
@@ -1515,7 +1519,7 @@ impl Journal {
             .drops
             .iter()
             .filter(saved)
-            .take(MOVED)
+            .take(batch)
             .cloned()
             .collect();
         for drop in &old {

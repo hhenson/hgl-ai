@@ -24,12 +24,7 @@ use forge::Told;
 /// The bounds that `override-record.v1` gives for what a way set aside.
 const ENTRIES: usize = 64;
 const ENTRY: usize = 256;
-/// The room of the dropped parts in the whole list of what was set aside, and of one line.
-const LISTED: usize = 256 << 10;
-const LISTED_LINE: usize = 1024;
 const SHORTENED: &str = " (cut: the old document has the part)";
-/// The size at which a page of the plan is full. A document can have more than 1 MiB.
-const PAGE: usize = 256 << 10;
 const TOO_LARGE: &str = "the old document is too large for this record: the lander's private \
                          copy under this request has it whole";
 const LOST: &str = "the lander's saved queue was lost: ask again";
@@ -221,35 +216,94 @@ fn digest(value: &Value) -> String {
     digest[..16].into()
 }
 
-/// Write this list in documents under `name`, as it can be too long for one. Their names.
-async fn write_pages<T: Serialize>(hub: &dyn Hub, name: &str, all: &[T]) -> Result<Vec<String>> {
-    let mut pages = vec![Vec::new()];
+/// The most page keys kept directly in one directory (the plan or a directory page).
+/// Even with maximum-length repo and override IDs, 128 keys stay well inside a hub document.
+const DIR_PAGES: usize = 128;
+/// Deepest nested directory tree accepted when reading a plan (`128^8` pages).
+const MAX_DIR_DEPTH: usize = 8;
+
+/// Write this list in documents under `name`, as it can be too long for one. If there are more
+/// than [DIR_PAGES] pages, group their keys into directory pages so the plan itself stays small
+/// regardless of `page_bytes`.
+async fn write_pages<T: Serialize>(
+    hub: &dyn Hub,
+    name: &str,
+    all: &[T],
+    page_bytes: usize,
+) -> Result<Vec<String>> {
+    let mut pages: Vec<Vec<Value>> = Vec::new();
     let mut size = 0;
     for one in all {
         let one = json!(one);
-        size += one.to_string().len() + 1;
-        if size > PAGE {
-            pages.push(Vec::new());
-            size = one.to_string().len();
+        let len = one.to_string().len();
+        match pages.last_mut() {
+            Some(page) if size + 1 + len <= page_bytes => {
+                page.push(one);
+                size += 1 + len;
+            }
+            _ => {
+                pages.push(vec![one]);
+                size = 2 + len;
+            }
         }
-        pages.last_mut().expect("a page").push(one);
     }
     let mut names = Vec::new();
-    for page in pages.into_iter().filter(|page| !page.is_empty()) {
+    for page in pages {
         let page = Value::Array(page);
         let key = format!("{name}-{}", digest(&page));
         write_once(hub, &key, page).await?;
         names.push(key);
+    }
+    while names.len() > DIR_PAGES {
+        let mut next = Vec::new();
+        for chunk in names.chunks(DIR_PAGES) {
+            let dir = json!({"pages": chunk});
+            let key = format!("{name}-dir-{}", digest(&dir));
+            write_once(hub, &key, dir).await?;
+            next.push(key);
+        }
+        names = next;
     }
     Ok(names)
 }
 
 async fn read_pages<T: DeserializeOwned>(hub: &dyn Hub, names: &[String]) -> Result<Vec<T>> {
     let mut all = Vec::new();
-    for name in names {
-        let page = hub.doc_get(name).await?;
+    let mut open: Vec<(String, usize)> = names.iter().rev().cloned().map(|n| (n, 0)).collect();
+    while let Some((name, depth)) = open.pop() {
+        ensure!(
+            depth <= MAX_DIR_DEPTH,
+            "the plan directory is too deep at {name}"
+        );
+        let page = hub.doc_get(&name).await?;
         let page = page.with_context(|| format!("the plan has lost {name}"))?;
-        all.extend(serde_json::from_value::<Vec<T>>(page.value)?);
+        let (stem, want) = name
+            .rsplit_once('-')
+            .with_context(|| format!("invalid plan page name {name}"))?;
+        ensure!(
+            digest(&page.value) == want,
+            "the plan page {name} was changed"
+        );
+        if let Some(base) = stem.strip_suffix("-dir") {
+            let obj = page
+                .value
+                .as_object()
+                .filter(|obj| obj.len() == 1 && obj.contains_key("pages"))
+                .with_context(|| format!("invalid plan directory {name}"))?;
+            let children: Vec<String> = serde_json::from_value(obj["pages"].clone())?;
+            ensure!(!children.is_empty(), "empty plan directory {name}");
+            let prefix = format!("{base}-");
+            for child in &children {
+                ensure!(
+                    child != &name && child.starts_with(&prefix),
+                    "invalid plan directory entry {child} in {name}"
+                );
+            }
+            open.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
+        } else {
+            ensure!(page.value.is_array(), "invalid plan page {name}");
+            all.extend(serde_json::from_value::<Vec<T>>(page.value)?);
+        }
     }
     Ok(all)
 }
@@ -428,19 +482,27 @@ fn listed(what: &str, requests: &[&str]) -> Vec<String> {
 }
 
 /// Everything that was set aside. The asks are first, and the parts can be too many.
-fn inventory(first: Vec<String>, parts: Vec<String>) -> Vec<String> {
-    let cut = |line: &String| -> String {
+/// The first lines (fault, attempt and lost asks) keep at least [ENTRY] characters so the
+/// public record keeps every lost-ask line whole.
+fn inventory(
+    first: Vec<String>,
+    parts: Vec<String>,
+    max_bytes: usize,
+    line_chars: usize,
+) -> Vec<String> {
+    let cut = |line: &String, limit: usize| -> String {
         let line = redact(line);
-        if line.chars().count() <= LISTED_LINE {
+        if line.chars().count() <= limit {
             return line;
         }
-        let kept: String = line.chars().take(LISTED_LINE).collect();
+        let kept: String = line.chars().take(limit).collect();
         kept + SHORTENED
     };
-    let mut lines: Vec<String> = first.iter().map(cut).collect();
-    let mut room = LISTED;
+    let first_limit = line_chars.max(ENTRY);
+    let mut lines: Vec<String> = first.iter().map(|line| cut(line, first_limit)).collect();
+    let mut room = max_bytes;
     for (i, part) in parts.iter().enumerate() {
-        let part = cut(part);
+        let part = cut(part, line_chars);
         if room < part.len() {
             let more = parts.len() - i;
             lines.push(format!(
@@ -625,6 +687,7 @@ impl Journal {
             count_first: r.figures.attempts_counted,
             reason_chars: r.figures.attempts_reason_chars,
             owes: true,
+            compact_batch: r.figures.dispatch_compact_batch.max(1),
             mended: r.mended.clone(),
         };
         let done = journal.rewrite(raw, &held, r, key).await;
@@ -739,7 +802,13 @@ impl Sorter<'_> {
         if bad_lease.is_some() {
             parts.insert(0, LEASE.into());
         }
-        let mut listed = inventory(first, parts);
+        let figures = self.r.figures;
+        let mut listed = inventory(
+            first,
+            parts,
+            figures.renew_listed_bytes,
+            figures.renew_listed_line_chars,
+        );
         if !self.r.fits(raw, &bounded(&listed)) {
             listed.insert(1, TOO_LARGE.into());
         }
@@ -747,8 +816,20 @@ impl Sorter<'_> {
         let value = kept.value()?;
         let queue = format!("{}.queue-{}", self.copy, digest(&value));
         write_once(hub, &queue, value).await?;
-        let lost = write_pages(hub, &format!("{}.lost", self.copy), &lost).await?;
-        let listed = write_pages(hub, &format!("{}.listed", self.copy), &listed).await?;
+        let lost = write_pages(
+            hub,
+            &format!("{}.lost", self.copy),
+            &lost,
+            figures.page_bytes,
+        )
+        .await?;
+        let listed = write_pages(
+            hub,
+            &format!("{}.listed", self.copy),
+            &listed,
+            figures.page_bytes,
+        )
+        .await?;
         Ok(Plan {
             queue,
             landed: landed.map(|landed| landed.settled),
@@ -1266,7 +1347,11 @@ impl Sorter<'_> {
     /// What the lander's own copy of the events has of a pull request's head, each at its
     /// place: a newer push can have left EVT before an older one that was told late.
     async fn kept_heads(&self, pr: u64) -> Result<BTreeMap<u64, Told>> {
-        let facts = self.r.history.lock().await.of_pull(self.repo, pr).await;
+        let facts = {
+            let mut history = self.r.history.lock().await;
+            history.configure(self.r.figures);
+            history.of_pull(self.repo, pr).await
+        };
         let facts = match facts {
             Err(e) if !e.is::<HubError>() => {
                 let why = redact(&format!("{e:#}"));
@@ -1454,6 +1539,7 @@ impl Sorter<'_> {
         if !stated {
             // The event is for good. So it has the task that Forge names now, and what was
             // saved only where that is not known.
+            r.history.lock().await.configure(r.figures);
             let task = history::task_now(self.hub.as_ref(), r.history, repo, land.pr);
             match task.await {
                 Err(e) if !e.is::<HubError>() && !e.is::<Remade>() => {
@@ -1558,6 +1644,11 @@ mod tests {
 
     #[test]
     fn what_was_set_aside_keeps_to_the_bounds_of_the_record() {
+        let defaults = Figures::default();
+        let (max_bytes, line_chars) = (
+            defaults.renew_listed_bytes,
+            defaults.renew_listed_line_chars,
+        );
         let ids: Vec<String> = (0..9).map(|n| format!("{n}{}", "i".repeat(99))).collect();
         let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
         let lines = listed("lost asks", &ids);
@@ -1565,7 +1656,7 @@ mod tests {
         assert!(lines.iter().all(|line| line.len() <= ENTRY), "{lines:?}");
         assert!(ids.iter().all(|id| lines.iter().any(|l| l.contains(id))));
         let parts = vec!["\u{e9}".repeat(2 * ENTRY); 2 * ENTRIES];
-        let all = inventory(lines.clone(), parts.clone());
+        let all = inventory(lines.clone(), parts.clone(), max_bytes, line_chars);
         assert_eq!(all.len(), 5 + parts.len());
         assert_eq!(all[5..], parts);
         let shown = bounded(&all);
@@ -1579,12 +1670,48 @@ mod tests {
         let one = bounded(&["y".repeat(ENTRY + 1)]);
         assert_eq!(one[0], "y".repeat(ENTRY));
         assert!(one[1].starts_with("0 more lines, and 1 cut here"));
-        let long = inventory(vec!["z".repeat(LISTED_LINE + 1)], Vec::new());
+        let long = inventory(
+            vec!["z".repeat(line_chars + 1)],
+            Vec::new(),
+            max_bytes,
+            line_chars,
+        );
         assert!(long[0].ends_with(SHORTENED));
         assert_eq!(bounded(&lines), lines);
         // However many parts there are, the plan has room for them.
-        let many = inventory(lines, vec!["x".repeat(LISTED_LINE); LISTED / 256]);
-        assert!(many.iter().map(String::len).sum::<usize>() < 2 * LISTED);
+        let many = inventory(
+            lines,
+            vec!["x".repeat(line_chars); max_bytes / 256],
+            max_bytes,
+            line_chars,
+        );
+        assert!(many.iter().map(String::len).sum::<usize>() < 2 * max_bytes);
+        // Even with a small line limit, first lines (such as lost asks) keep at least `ENTRY`
+        // characters so the public audit record never loses an ID, while parts honor the limit.
+        let lost_line = "lost asks, each refused: req-1".to_owned();
+        let tight = inventory(
+            vec![lost_line.clone(), "a".repeat(ENTRY + 25)],
+            vec!["b".repeat(12), "c".repeat(12), "d".repeat(12)],
+            24,
+            10,
+        );
+        assert_eq!(tight[0], lost_line);
+        assert_eq!(tight[1], format!("{}{SHORTENED}", "a".repeat(ENTRY)));
+        assert_eq!(tight[2], "3 more parts, which only the old document shows");
+        let fit = inventory(
+            Vec::new(),
+            vec!["b".repeat(8), "c".repeat(8), "d".repeat(8)],
+            16,
+            10,
+        );
+        assert_eq!(
+            fit,
+            [
+                "b".repeat(8),
+                "c".repeat(8),
+                "1 more parts, which only the old document shows".into()
+            ]
+        );
     }
 
     #[test]
@@ -1651,16 +1778,86 @@ mod tests {
             LandAsk::named("demo", &format!("{n:0>160}"), &about).unwrap()
         };
         let all: Vec<_> = (1..=5000).map(ask).collect();
-        let names = write_pages(&hub, "doc.lander.renewal.demo.r.lost", &all).await?;
+        let page_bytes = Figures::default().page_bytes;
+        let names = write_pages(&hub, "doc.lander.renewal.demo.r.lost", &all, page_bytes).await?;
         assert!(json!(all).to_string().len() > MAX_DOC_BYTES && names.len() > 4);
         let sizes = memory
             .writes()
             .into_iter()
             .map(|w| w.value.to_string().len());
-        assert!(sizes.max() <= Some(PAGE + 2));
+        assert!(sizes.max() <= Some(page_bytes));
         assert_eq!(read_pages::<LandAsk>(&hub, &names).await?, all);
+        // A smaller configured `page_bytes` produces smaller pages.
+        let small: Vec<_> = (1..=20).map(ask).collect();
+        let before = memory.writes().len();
+        let names = write_pages(&hub, "doc.lander.renewal.demo.r.small", &small, 2048).await?;
+        assert!(names.len() > 1);
+        let sizes = memory
+            .writes()
+            .into_iter()
+            .skip(before)
+            .map(|w| w.value.to_string().len());
+        assert!(sizes.max() <= Some(2048));
+        assert_eq!(read_pages::<LandAsk>(&hub, &names).await?, small);
+        // Even with `page_bytes = 1` and more than `DIR_PAGES` pages, the returned directory
+        // stays bounded to `DIR_PAGES` keys and round-trips in order.
+        let many: Vec<String> = (0..DIR_PAGES + 50).map(|n| format!("part {n}")).collect();
+        let before = memory.writes().len();
+        let names = write_pages(&hub, "doc.lander.renewal.demo.r.many", &many, 1).await?;
+        assert!(names.len() <= DIR_PAGES && names.len() == 2);
+        let dir_sizes = memory
+            .writes()
+            .into_iter()
+            .skip(before)
+            .filter(|w| w.value.get("pages").is_some())
+            .map(|w| w.value.to_string().len());
+        assert!(dir_sizes.max().is_some_and(|n| n < MAX_DOC_BYTES));
+        assert_eq!(read_pages::<String>(&hub, &names).await?, many);
+        // A damaged directory document is rejected rather than silently dropping entries.
+        let damaged = &names[0];
+        let rev = hub.doc_get(damaged).await?.unwrap().revision;
+        hub.doc_update(damaged, json!({"pages": []}), rev).await?;
+        let err = read_pages::<String>(&hub, &names).await.unwrap_err();
+        assert!(err.to_string().contains("was changed"), "{err}");
+        // Even with matching digests, empty or malformed directory shapes and leaf non-arrays fail.
+        for (prefix, value, expected) in [
+            (
+                "doc.lander.renewal.demo.r.bad-dir",
+                json!({"pages": []}),
+                "empty plan directory",
+            ),
+            (
+                "doc.lander.renewal.demo.r.bad-dir",
+                json!({"pages": ["doc.lander.renewal.demo.r.bad-0"], "extra": 1}),
+                "invalid plan directory",
+            ),
+            (
+                "doc.lander.renewal.demo.r.bad-dir",
+                json!({"pages": ["doc.lander.renewal.other.r.bad-0"]}),
+                "invalid plan directory entry",
+            ),
+            (
+                "doc.lander.renewal.demo.r.leaf",
+                json!({"pages": []}),
+                "invalid plan page",
+            ),
+        ] {
+            let key = format!("{prefix}-{}", digest(&value));
+            write_once(&hub, &key, value).await?;
+            let err = read_pages::<String>(&hub, &[key]).await.unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+        // A repository name containing `-dir-` does not confuse leaf and directory keys.
+        let dir_repo = write_pages(
+            &hub,
+            "doc.lander.renewal.my-dir-repo.r.lost",
+            &["only".to_owned()],
+            page_bytes,
+        )
+        .await?;
+        assert_eq!(read_pages::<String>(&hub, &dir_repo).await?, ["only"]);
         assert!(
-            write_pages::<LandAsk>(&hub, "doc.x.y", &[])
+            write_pages::<LandAsk>(&hub, "doc.x.y", &[], page_bytes)
                 .await?
                 .is_empty()
         );

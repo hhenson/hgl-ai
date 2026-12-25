@@ -2,7 +2,12 @@
 
 use std::fmt::Write as _;
 
-use crate::build::{BuildStatus, SlotUse, StepStatus, Summary};
+use serde_json::Value;
+
+use crate::{
+    build::{BuildStatus, SlotUse, StepStatus, Summary},
+    flakes::{Groups, ranked},
+};
 
 /// Errors and failing tests shown in the text and kept on the hub.
 pub const SHOWN: usize = 20;
@@ -379,6 +384,142 @@ pub fn human_bytes(b: u64) -> String {
     } else {
         format!("{b} B")
     }
+}
+
+/// Columns as wide as their widest cell, two spaces apart.
+fn table(head: &[&str], rows: &[Vec<String>]) -> String {
+    let head: Vec<String> = head.iter().map(|h| (*h).to_owned()).collect();
+    let lines = || std::iter::once(&head).chain(rows);
+    let wide = |i: usize| lines().map(|l| l[i].chars().count()).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..head.len()).map(wide).collect();
+    let line = |cells: &Vec<String>| {
+        let mut o = String::new();
+        for (cell, width) in cells.iter().zip(&widths) {
+            let _ = write!(o, "{cell:<width$}  ");
+        }
+        o.trim_end().to_owned()
+    };
+    lines().map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// A value of a row as one line, `-` where the row has none.
+fn cell(v: &Value) -> String {
+    match v {
+        Value::Null => "-".to_owned(),
+        Value::String(s) => cut(s, 220),
+        v => v.to_string(),
+    }
+}
+
+/// The columns of `test list`, by their fields' names.
+const RUN: [(&str, &str); 8] = [
+    ("ID", "id"),
+    ("STATUS", "status"),
+    ("REPO", "repo"),
+    ("UNIT", "unit"),
+    ("PLATFORM", "platform"),
+    ("HOST", "host"),
+    ("PURPOSE", "purpose"),
+    ("STARTED AT", "started_at"),
+];
+
+/// The text of `test list`, from the run documents.
+pub fn runs(rows: &[Value]) -> String {
+    if rows.is_empty() {
+        return "no matching test runs".into();
+    }
+    let lines: Vec<_> = rows
+        .iter()
+        .map(|row| RUN.map(|(_, name)| cell(&row[name])).to_vec())
+        .collect();
+    table(&RUN.map(|(title, _)| title), &lines)
+}
+
+/// The text of `test flakes`.
+pub fn flakes(groups: &Groups) -> String {
+    let rows: Vec<_> = ranked(groups)
+        .into_iter()
+        .map(|(key, rate)| {
+            let unit = key.split_once('/').map_or(key, |(_, unit)| unit);
+            let advice = if rate.move_to_integration {
+                "move to integration"
+            } else {
+                ""
+            };
+            vec![
+                rate.repo.clone(),
+                unit.to_owned(),
+                rate.platform.to_string(),
+                rate.step.clone(),
+                format!("{}/{}", rate.flakes, rate.runs),
+                format!("{:.1}%", rate.percent()),
+                advice.to_owned(),
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        return "no matching test ran in the last 7 days".into();
+    }
+    let head = [
+        "REPO",
+        "UNIT",
+        "PLATFORM",
+        "STEP",
+        "FLAKES/RUNS",
+        "7-DAY RATE",
+        "",
+    ];
+    table(&head, &rows)
+}
+
+/// The columns of `test resources` that are figures, by their settings' names.
+const FIGURES: [(&str, &str); 8] = [
+    ("POOL GIB", "step_pool_gib"),
+    ("RESERVE GIB", "step_reserve_gib"),
+    ("BACKFILL S", "step_backfill_seconds"),
+    ("MIN JOBS", "step_min_jobs"),
+    ("PEAK RUNS", "step_peak_runs"),
+    ("MARGIN %", "step_peak_margin_percent"),
+    ("MARGIN MIB", "step_peak_margin_mib"),
+    ("UNMEASURED GIB", "step_unmeasured_gib"),
+];
+
+/// The text of `test resources`, from the rows that the testers wrote.
+pub fn resources(rows: &[Value]) -> String {
+    if rows.is_empty() {
+        return "no tester has shown its figures".into();
+    }
+    let mut head = vec!["HOST", "FOR STEPS"];
+    head.extend(FIGURES.map(|(title, _)| title));
+    head.push("SINCE");
+    let mut lines = Vec::new();
+    let mut notes = String::new();
+    for row in rows {
+        let (host, good) = (cell(&row["host"]), &row["in_force"]);
+        let pool = good["pool_bytes"].as_u64().map_or("-".into(), size);
+        let mut line = vec![host.clone(), pool];
+        line.extend(FIGURES.map(|(_, name)| cell(&good["figures"][name])));
+        line.push(cell(&good["since"]));
+        lines.push(line);
+        let refused = &row["refused"];
+        if !refused.is_null() {
+            let (revision, error) = (cell(&refused["rules_revision"]), cell(&refused["error"]));
+            let _ = write!(
+                notes,
+                "\n{host}: refused rules revision {revision}: {error}"
+            );
+        }
+        let unknown = row["unknown"].as_array().into_iter().flatten();
+        let unknown: Vec<_> = unknown.map(cell).collect();
+        if !unknown.is_empty() {
+            let _ = write!(
+                notes,
+                "\n{host}: unknown in the rules: {}",
+                unknown.join(", ")
+            );
+        }
+    }
+    table(&head, &lines) + &notes
 }
 
 #[test]

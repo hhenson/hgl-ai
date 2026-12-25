@@ -58,7 +58,7 @@ impl Task {
     /// The path as the first task has it.
     fn path(self, path: &str) -> String {
         let Self { issue, branch, pr } = self;
-        if (issue, pr) == (12, 40) {
+        if (issue, branch, pr) == (12, BRANCH, 40) {
             return path.to_owned();
         }
         for (own, first) in [
@@ -110,9 +110,13 @@ struct Forge {
     in_flight: Option<Value>,
     paged: bool,
     fail_page: bool,
+    /// The list of the pull requests lacks this one.
+    unlisted: Option<u64>,
     fail_after_post: bool,
     oversize: bool,
     criss_cross: bool,
+    /// Additional older `main` boundary commits on the head merge, dominated by `BASE`.
+    merges: usize,
     /// Comparison reads get a proxy's page or lose their count, with HTTP 200.
     corrupt: bool,
     capped: bool,
@@ -176,9 +180,11 @@ impl Default for Forge {
             in_flight: None,
             paged: false,
             fail_page: false,
+            unlisted: None,
             fail_after_post: false,
             oversize: false,
             criss_cross: false,
+            merges: 0,
             corrupt: false,
             capped: false,
             unavailable: false,
@@ -341,6 +347,15 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
         ];
         let path = own.iter().find_map(|own| path.strip_prefix(own)).unwrap();
         let task = f.task;
+        // The pull request of a life before.
+        let number = path.strip_prefix("pulls/").and_then(|n| n.parse().ok());
+        if let Some(number) = number.filter(|n: &u64| *n < task.pr) {
+            let found = f.pulls.iter().find(|p| p["number"] == number);
+            return Ok(found.map_or_else(
+                || Reply::new(404, ""),
+                |pull| Reply::new(200, pull.to_string()),
+            ));
+        }
         let path = task.path(path);
         let path = path.as_str();
         if req.method == Method::Post && path == "issues/40/labels" {
@@ -433,6 +448,9 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             "issues/12" => f.issue.clone(),
             "issues?state=open&limit=50" => f.open_items.clone(),
             "issues/41" => issue(41),
+            "issues/40" if !f.pulls.iter().any(|p| p["number"] == task.pr) => {
+                return Ok(Reply::new(404, ""));
+            }
             "issues/40" => json!({"number":task.pr,"pull_request":{}}),
             _ if path.starts_with("activities/feeds?page=") => {
                 let page = path["activities/feeds?page=".len()..]
@@ -475,7 +493,8 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                 if f.fail_after_post && f.posts > 0 || f.fail_page && page == 2 {
                     return Ok(Reply::new(503, ""));
                 }
-                let mut pulls = f.pulls.iter().collect::<Vec<_>>();
+                let listed = |p: &&Value| p["number"].as_u64() != f.unlisted;
+                let mut pulls = f.pulls.iter().filter(listed).collect::<Vec<_>>();
                 pulls.sort_by_key(|p| std::cmp::Reverse(p["number"].as_u64()));
                 let size = if f.paged { 1 } else { 50 };
                 let rows = pulls.chunks(size).nth(page - 1).unwrap_or_default();
@@ -485,7 +504,10 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             "pulls/40" if f.pull_unavailable => return Ok(Reply::new(503, "")),
             "pulls/40" => {
                 let mut pulls = f.pulls.iter();
-                pulls.find(|p| p["number"] == task.pr).unwrap().clone()
+                let Some(pull) = pulls.find(|p| p["number"] == task.pr) else {
+                    return Ok(Reply::new(404, ""));
+                };
+                pull.clone()
             }
             "git/refs/pull/40/head" => {
                 json!([{"ref":"refs/pull/40/head","object":{"type":"commit","sha":head}}])
@@ -530,6 +552,21 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                     json!([{"sha":BASE}])
                 } else {
                     json!([{"sha":head,"parents":[{"sha":BASE},{"sha":NEXT}]}])
+                }
+            }
+            _ if path.starts_with("commits?") && f.merges > 0 => {
+                if path.contains("&limit=1&") {
+                    if path.contains(&format!("&not={BASE}&")) {
+                        json!([])
+                    } else {
+                        json!([{"sha":BASE}])
+                    }
+                } else {
+                    let mut parents: Vec<Value> = (1..=f.merges)
+                        .map(|i| json!({"sha":format!("{i:040x}")}))
+                        .collect();
+                    parents.push(json!({"sha":BASE}));
+                    json!([{"sha":head,"parents":parents}])
                 }
             }
             _ if path.starts_with("commits?") => {
@@ -596,7 +633,8 @@ fn table(rows: Vec<Value>) -> ready::Rows {
 async fn bind(bus: &MemoryHub, repo: &str, issue: u64, host: &str) {
     let seat = worker(repo, issue);
     let key = format!("doc.bridge.seat.{}", seat.key().unwrap());
-    let doc = json!({"seat":seat,"bindings":[{"number":1,"host":host}]});
+    let doc = json!({"seat":seat,"repo":repo,"issue":issue,
+        "bindings":[{"number":1,"host":host}]});
     bus.rights(&json!({"unit":"bridge","identity":"bridge","per_host":true}));
     let made = bus.connect("bridge.host-a").doc_create(&key, doc).await;
     assert!(matches!(
@@ -977,6 +1015,7 @@ mod claim;
 mod feed;
 mod follows;
 mod landed;
+mod life;
 mod reads;
 mod receipt_text;
 mod recovery;

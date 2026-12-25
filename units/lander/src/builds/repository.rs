@@ -2,6 +2,7 @@
 //! either recipe file, by its `on` or its `paths`, and names what the tester
 //! runs. The lander checks that the records agree. It does not plan again.
 use super::{BUILD, Want, string};
+use crate::standing::Unmet;
 use crate::{evidence::carry, git::GitWorkspace, landing::Staged, plan::REPOSITORY};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -53,8 +54,12 @@ impl Change {
         let tests = format!("{}:tests.toml", staged.merge);
         let tests = ws.texts(&[tests]).await?.pop().flatten();
         let tests = tests.context("missing tests.toml in the merge")?;
-        let paths = carry::files(ws, &staged.main, &staged.merge, false).await;
-        Self::of(&tests, &paths.context("the merge cannot be compared")?)
+        let paths = match carry::files(ws, &staged.main, &staged.merge, false).await {
+            Ok(paths) => paths,
+            Err(e) if e.is::<Unmet>() => return Err(e),
+            Err(e) => return Err(e.context("the merge cannot be compared")),
+        };
+        Self::of(&tests, &paths)
     }
 
     pub(super) fn of(tests: &str, paths: &BTreeSet<String>) -> Result<Self> {
