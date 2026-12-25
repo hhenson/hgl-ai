@@ -74,3 +74,61 @@ fn compiled_schemas_match_every_example() {
         }
     }
 }
+
+#[test]
+fn health_output_matches_health_v1_schema() {
+    let dir = staged();
+    let roots = [dir.path().join("contracts")];
+    let cred = dir.path().join("rules.nk");
+    fs::write(&cred, "seed").unwrap();
+    let host = dir.path().join("host.toml");
+    let cred_toml = serde_json::to_string(&cred.display().to_string()).unwrap();
+    let config = format!(
+        "[rules.hub]\nurl = \"nats://hub.example.invalid:4222\"\ncredential = {cred_toml}\n"
+    );
+    fs::write(&host, config).unwrap();
+    let host_str = host.to_str().unwrap().to_owned();
+
+    let forms: [&[&str]; 2] = [&["rules", "health", "--json"], &["health", "--json"]];
+    for words in forms {
+        let mut argv = vec!["--host-file".to_owned(), host_str.clone()];
+        argv.extend(words.iter().map(|s| (*s).to_owned()));
+        let mut out = Vec::new();
+        let code = hgl_ai_kit::command::run(
+            &hgl_ai_rules::health::Rules,
+            &argv,
+            &mut std::io::empty(),
+            &mut out,
+            &mut std::io::sink(),
+        );
+        assert_eq!(code, 0, "{words:?}");
+        let result: Value = serde_json::from_slice(&out).unwrap();
+        let errors = contract::check(&roots, "health.v1", &result);
+        assert!(errors.is_empty(), "{words:?}: {errors:?}\n{result}");
+        assert_eq!(result["unit"], "rules");
+    }
+
+    // Bad settings still emit valid health.v1 JSON with exit 1.
+    fs::write(&host, "[rules]\n").unwrap();
+    let argv = [
+        "--host-file".to_owned(),
+        host_str,
+        "rules".to_owned(),
+        "health".to_owned(),
+        "--json".to_owned(),
+    ];
+    let mut out = Vec::new();
+    let code = hgl_ai_kit::command::run(
+        &hgl_ai_rules::health::Rules,
+        &argv,
+        &mut std::io::empty(),
+        &mut out,
+        &mut std::io::sink(),
+    );
+    assert_eq!(code, 1);
+    let result: Value = serde_json::from_slice(&out).unwrap();
+    let errors = contract::check(&roots, "health.v1", &result);
+    assert!(errors.is_empty(), "{errors:?}\n{result}");
+    assert_eq!(result["checks"][0]["name"], "settings");
+    assert_eq!(result["checks"][0]["level"], "fail");
+}
