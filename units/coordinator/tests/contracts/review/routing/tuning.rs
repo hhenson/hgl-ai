@@ -366,11 +366,15 @@ async fn a_long_review_escalation_is_cut_to_the_note_limit_and_names_its_decisio
     let file = HostFile::new("escalation-cut");
     let (mut p, unit, ctx, m) = setup_route(19, true, false).await;
     let answering = p.answer_requests(&unit).await;
-    let long = "a".repeat(10_000);
+    let globs: Vec<_> = (0..30)
+        .map(|n| format!("g{n:02}-{}", "a".repeat(96)))
+        .collect();
     revise(&p, "rules", "doc.rules.rules", |r| {
-        for rule in r["review"]["rule"].as_array_mut().unwrap() {
-            rule["when"] = json!({"repo":[long]});
-        }
+        let path = r["review"]["rule"][0]["path"].clone();
+        let rules: Vec<_> = (0..4)
+            .map(|i| json!({"id": format!("r{i}"), "when": {"repo": globs}, "path": path}))
+            .collect();
+        r["review"]["rule"] = json!(rules);
     })
     .await;
     file.set("review_value_bytes = 16384\nreview_reason_bytes = 16384\nescalation_bytes = 16384");
