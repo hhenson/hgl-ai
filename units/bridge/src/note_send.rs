@@ -881,7 +881,24 @@ impl Handler {
                 ensure!(!journaled, requests::Unknown(id));
                 return Err(error);
             }
-            requests::submit(&self.bus, &self.doc, draft, false).await
+            let (bus, doc, turn) = (&self.bus, &self.doc, &self.turn);
+            // Whether a turn on workers' lines runs again rests on this.
+            let marked = kind == "req.forge.write" && !bound;
+            if marked {
+                gather::writes(bus, doc, turn, &id).await?;
+            }
+            let sent = requests::submit(bus, doc, draft, false).await;
+            let unrouted = |error: &anyhow::Error| {
+                let error = error.downcast_ref::<kit::HubError>();
+                matches!(error, Some(kit::HubError::NoRoute(_)))
+            };
+            if marked
+                && sent.as_ref().is_err_and(unrouted)
+                && let Err(error) = gather::unwritten(bus, doc, turn, &id).await
+            {
+                tracing::warn!("turn {turn} counts as one that asked the forge: {error:#}");
+            }
+            sent
         } else {
             if once && self.bus.hub.fetch(&id).await?.is_some() {
                 return Ok(json!({"id":id}));
@@ -2471,11 +2488,13 @@ mod relay_tests {
                     inbox: Box::pin(futures::stream::empty()),
                     replays: requests::Replays::new(),
                     owed: Default::default(),
+                    gather: Default::default(),
                     pending: VecDeque::new(),
                     running: Some(RunningTurn {
                         id: job.id.clone(),
                         job: job.id.clone(),
                         delivery: Some(Delivery::detached(note)),
+                        more: Vec::new(),
                         topic: None,
                         claims: None,
                         login: json!("login"),
@@ -2855,11 +2874,13 @@ mod relay_tests {
                     inbox: Box::pin(futures::stream::empty()),
                     replays: requests::Replays::new(),
                     owed: Default::default(),
+                    gather: Default::default(),
                     pending: VecDeque::new(),
                     running: Some(RunningTurn {
                         id: job.id.clone(),
                         job: job.id.clone(),
                         delivery: Some(Delivery::detached(note)),
+                        more: Vec::new(),
                         topic: None,
                         claims: None,
                         login: json!("login"),
@@ -3788,6 +3809,7 @@ mod relay_tests {
             inbox: Box::pin(futures::stream::empty()),
             replays: requests::Replays::new(),
             owed: Default::default(),
+            gather: Default::default(),
             pending: VecDeque::new(),
             running: None,
             retiring: false,
@@ -3905,6 +3927,7 @@ mod relay_tests {
             inbox: Box::pin(futures::stream::empty()),
             replays: requests::Replays::new(),
             owed: Default::default(),
+            gather: Default::default(),
             pending: VecDeque::new(),
             running: None,
             retiring: false,
@@ -4115,11 +4138,13 @@ mod relay_tests {
                     inbox: Box::pin(futures::stream::empty()),
                     replays: requests::Replays::new(),
                     owed: Default::default(),
+                    gather: Default::default(),
                     pending: VecDeque::new(),
                     running: Some(RunningTurn {
                         job: job.id.clone(),
                         id: job.id,
                         delivery: Some(Delivery::detached(note)),
+                        more: Vec::new(),
                         topic: None,
                         claims: None,
                         login: Value::Null,
