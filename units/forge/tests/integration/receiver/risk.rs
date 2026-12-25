@@ -102,7 +102,7 @@ async fn risk_that_changes_after_the_question_refuses_the_landing() {
         let land = r.land_for(&s.task).await;
         let mark = r.mark_after(&r.mark, Some(land));
         r.arm("before");
-        let mut push = Repo::spawn(&mut r.landing(&mark));
+        let mut push = r.spawn("push", &mut r.landing(&mark));
         r.reached("before", &mut push);
         let closes = format!("closes #{other}");
         match change {
@@ -142,7 +142,7 @@ async fn risk_that_changes_after_the_question_refuses_the_landing() {
         assert!(why.contains("changed on the forge"), "{change}: {why}");
         // Asked again, it lands on what is there now.
         let mark = r.mark_after(&r.mark, Some(r.land_for(&s.task).await));
-        ok(&mut r.landing(&mark));
+        r.ok(&mut r.landing(&mark));
         r.assert_landed(&mark);
     }
 }
@@ -156,7 +156,7 @@ async fn a_label_in_another_repository_waits_for_an_accepted_landing() {
     let (api, there, label) = elsewhere(&s, "tools").await;
     let mark = r.mark_after(&r.mark, Some(r.land_for(&s.task).await));
     r.arm("held");
-    let mut push = Repo::spawn(&mut r.landing(&mark));
+    let mut push = r.spawn("push", &mut r.landing(&mark));
     r.reached("held", &mut push);
     let mut db = Command::new("sqlite3");
     db.args(["-batch", "-init", "/dev/null"]);
@@ -186,7 +186,7 @@ async fn each_input_of_the_risk_evidence_changes_the_digest() {
     let sql = |text: &str| {
         let mut db = Command::new("sqlite3");
         db.args(["-batch", "-bail", "-init", "/dev/null"]);
-        ok(db.arg(forge.path("forge.db")).arg(text))
+        s.r.ok(db.arg(forge.path("forge.db")).arg(text))
     };
     let mut last = facts();
     assert_eq!(facts(), last);
@@ -317,7 +317,7 @@ async fn the_adaptor_and_the_receiver_find_the_same_subjects() {
     let sql = |text: &str| {
         let mut db = Command::new("sqlite3");
         db.args(["-batch", "-bail", "-readonly", "-init", "/dev/null"]);
-        ok(db.arg(forge.path("forge.db")).arg(text))
+        s.r.ok(db.arg(forge.path("forge.db")).arg(text))
     };
     // The pull request, the task and what the forge's own record says that it closes.
     let mut wanted = sql(

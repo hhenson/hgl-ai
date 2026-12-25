@@ -21,7 +21,7 @@ async fn a_hub_change_before_the_receivers_read_refuses_both_refs() {
         let mut r = Repo::new(&forge, &format!("hub{n}"), false).await;
         let mark = r.mark_after(&r.mark, Some(r.land().await));
         r.arm("before");
-        let mut push = Repo::spawn(&mut r.landing(&mark));
+        let mut push = r.spawn("push", &mut r.landing(&mark));
         r.reached("before", &mut push);
         match what {
             "freeze" => change(&forge.hub, "rules", RULES).await,
@@ -43,12 +43,12 @@ async fn a_hub_change_before_the_receivers_read_refuses_both_refs() {
         assert!(r.refusals().contains(why), "{what}: {}", r.refusals());
         // Recovery: fence, then read main. It holds no landing.
         let fence = r.mark_after(&r.mark, None);
-        ok(r.push("lander", "owner", &format!("{fence}:{MARK}")));
+        r.ok(r.push("lander", "owner", &format!("{fence}:{MARK}")));
         r.mark = fence;
         r.assert_unmoved(what);
         // A new attempt binds what is there now.
         let mark = r.mark_after(&r.mark, Some(r.land().await));
-        ok(&mut r.landing(&mark));
+        r.ok(&mut r.landing(&mark));
         r.assert_landed(&mark);
     }
 }
@@ -63,7 +63,7 @@ async fn a_freeze_after_the_receivers_read_follows_the_landing() {
     let mark = r.mark_after(&r.mark, Some(r.land().await));
     let late = next.mark_after(&next.mark, Some(next.land().await));
     r.arm("held");
-    let mut push = Repo::spawn(&mut r.landing(&mark));
+    let mut push = r.spawn("push", &mut r.landing(&mark));
     r.reached("held", &mut push);
     change(&forge.hub, "rules", RULES).await;
     r.assert_unmoved("stored before the commit");
@@ -101,7 +101,7 @@ async fn an_absent_hub_or_a_late_check_refuses_both_refs() {
         let r = Repo::new(&forge, &format!("away{n}"), false).await;
         let mark = r.mark_after(&r.mark, Some(r.land().await));
         r.arm("before");
-        let mut push = Repo::spawn(&mut r.landing(&mark));
+        let mut push = r.spawn("push", &mut r.landing(&mark));
         r.reached("before", &mut push);
         let mut other = None;
         let file = r.state().join("receiver.toml");
@@ -121,8 +121,7 @@ async fn an_absent_hub_or_a_late_check_refuses_both_refs() {
             }
         }
         r.open("before");
-        let peers: Vec<_> = other.iter().map(|db| ("db", db.id())).collect();
-        let done = r.wait_output_with("push wait_with_output", push, &peers);
+        let done = r.wait_output("push wait_with_output", push);
         if let Some(db) = other {
             assert!(r.wait_output("holds_database wait", db).status.success());
         }
@@ -302,7 +301,7 @@ async fn a_refusal_states_the_attempt_and_the_place_that_the_hub_passed() {
     // Stored after the early check: only the forge's log has it.
     let late = attempt(Some(r.land().await));
     r.arm("before");
-    let mut push = Repo::spawn(&mut r.landing(&r.mark_with(&r.mark, &late)));
+    let mut push = r.spawn("push", &mut r.landing(&r.mark_with(&r.mark, &late)));
     r.reached("before", &mut push);
     event(&forge.hub, &builder(), "evt.builder.built").await;
     r.open("before");

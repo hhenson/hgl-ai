@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use sha2::Sha256;
 use std::{
     collections::BTreeSet,
-    io::{BufRead, BufReader, Read, Write},
+    io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -30,7 +30,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU8, Ordering},
         mpsc,
     },
@@ -63,12 +63,6 @@ fn ok(cmd: &mut Command) -> String {
     let out = run_output(cmd, Stall::default());
     assert!(out.status.success(), "{cmd:?}: {}", text(&out));
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
-}
-
-fn ok_both(cmd: &mut Command) -> String {
-    let out = run_output(cmd, Stall::default());
-    assert!(out.status.success(), "{cmd:?}: {}", text(&out));
-    text(&out)
 }
 
 /// A line of a branch's history before its time and after it.
@@ -184,28 +178,53 @@ enum Wait {
     TimedOut,
 }
 
+/// An owned process or process group tracked from spawn via pidfd to avoid PID reuse.
+struct Tracked {
+    label: String,
+    pid: u32,
+    pidfd: OwnedFd,
+    /// True for a direct child spawned with `process_group(0)` that has not been reaped yet.
+    group: bool,
+}
+
 /// What a timed-out wait reports and stops.
 #[derive(Default)]
 struct Stall<'a> {
     root: Option<&'a Path>,
-    server: Option<u32>,
+    server: Option<(u32, Option<&'a OwnedFd>)>,
     state: Option<PathBuf>,
-    peers: Vec<(String, u32)>,
+    tracked: Option<&'a Mutex<Vec<Tracked>>>,
+    extra: Vec<(String, u32, Option<OwnedFd>)>,
 }
 
 impl Stall<'_> {
-    fn with_peer(mut self, label: &str, pid: u32) -> Self {
-        if !self.peers.iter().any(|(_, p)| *p == pid) {
-            self.peers.push((label.to_owned(), pid));
+    fn ensure_tracked(&mut self, label: &str, pid: u32) {
+        if let Some(tracked) = self.tracked {
+            let mut list = tracked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !list.iter().any(|t| t.pid == pid)
+                && let Some(pfd) = pidfd(pid)
+            {
+                list.push(Tracked {
+                    label: label.to_owned(),
+                    pid,
+                    pidfd: pfd,
+                    group: true,
+                });
+            }
+        } else if !self.extra.iter().any(|(_, p, _)| *p == pid) {
+            self.extra.push((label.to_owned(), pid, pidfd(pid)));
         }
-        self
     }
 
-    fn with_peers(mut self, peers: &[(&str, u32)]) -> Self {
-        for &(label, pid) in peers {
-            self = self.with_peer(label, pid);
+    fn untrack(&self, pid: u32) {
+        if let Some(tracked) = self.tracked {
+            let mut list = tracked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            list.retain(|t| t.pid != pid);
         }
-        self
     }
 
     fn timeout_report(&self, what: &str) -> String {
@@ -247,15 +266,26 @@ impl Stall<'_> {
     fn describe_processes(&self) -> String {
         let mut seen = BTreeSet::new();
         let mut lines = Vec::new();
-        for (label, pid) in &self.peers {
+        if let Some(tracked) = self.tracked {
+            let active: Vec<(String, u32)> = {
+                let list = tracked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                list.iter().map(|t| (t.label.clone(), t.pid)).collect()
+            };
+            for (label, pid) in active {
+                collect_tree(&label, pid, &mut seen, &mut lines);
+            }
+        }
+        for (label, pid, _) in &self.extra {
             collect_tree(label, *pid, &mut seen, &mut lines);
         }
-        if let Some(server) = self.server {
+        if let Some((server, _)) = self.server {
             collect_tree("forgejo", server, &mut seen, &mut lines);
         }
         if let Some(root) = self.root {
-            for pid in matching_under(root) {
-                collect_tree("forge-child", pid, &mut seen, &mut lines);
+            for pid in holders_under(root) {
+                collect_tree("holder", pid, &mut seen, &mut lines);
             }
         }
         lines.join("\n")
@@ -283,15 +313,30 @@ impl Stall<'_> {
         parts.join("\n")
     }
 
+    /// Signal only processes and process groups owned and tracked by this test.
     fn stop(&self) {
-        for (_, pid) in &self.peers {
+        if let Some(tracked) = self.tracked {
+            let list = tracked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for item in list.iter() {
+                if item.group {
+                    kill_group(item.pid);
+                }
+                kill_pidfd(&item.pidfd);
+            }
+        }
+        for (_, pid, pfd) in &self.extra {
             kill_group(*pid);
+            if let Some(fd) = pfd {
+                kill_pidfd(fd);
+            }
         }
-        if let Some(server) = self.server {
+        if let Some((server, pfd)) = self.server {
             kill_group(server);
-        }
-        if let Some(root) = self.root {
-            stop_under(root);
+            if let Some(fd) = pfd {
+                kill_pidfd(fd);
+            }
         }
     }
 }
@@ -347,7 +392,8 @@ fn collect_tree(label: &str, pid: u32, seen: &mut BTreeSet<u32>, lines: &mut Vec
     }
 }
 
-fn matching_under(root: &Path) -> Vec<u32> {
+/// Read-only lookup of detached `hold` processes for `root` (diagnostics only, never signalled).
+fn holders_under(root: &Path) -> Vec<u32> {
     let needle = root.as_os_str().as_encoded_bytes();
     if needle.is_empty() {
         return Vec::new();
@@ -368,7 +414,7 @@ fn matching_under(root: &Path) -> Vec<u32> {
         let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
             continue;
         };
-        if cmdline.windows(needle.len()).any(|w| w == needle) {
+        if cmdline.windows(needle.len()).any(|w| w == needle) && cmdline.ends_with(b"\0hold\0") {
             found.push(pid);
         }
     }
@@ -389,21 +435,36 @@ fn kill_group(pid: u32) {
         return;
     }
     if let Ok(pgid) = libc::pid_t::try_from(pid) {
-        // SAFETY: sending SIGKILL to a test child's process group and pid.
+        // SAFETY: sending SIGKILL to an unreaped owned child's process group.
         unsafe {
             let _ = libc::kill(-pgid, libc::SIGKILL);
-            let _ = libc::kill(pgid, libc::SIGKILL);
         }
     }
 }
 
-fn stop_under(root: &Path) {
-    for pid in matching_under(root) {
-        if let Ok(pid) = libc::pid_t::try_from(pid) {
-            // SAFETY: sending SIGKILL to a test subprocess whose cmdline names this TempDir.
-            unsafe {
-                let _ = libc::kill(pid, libc::SIGKILL);
-            }
+fn signal_pidfd(fd: &OwnedFd, signal: i32) -> libc::c_long {
+    // SAFETY: `fd` is a valid pidfd, `signal` is an OS signal, siginfo is null, flags is 0.
+    unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            0 as libc::c_uint,
+        )
+    }
+}
+
+fn kill_pidfd(fd: &OwnedFd) {
+    let _ = signal_pidfd(fd, libc::SIGKILL);
+}
+
+fn set_nonblocking(fd: i32) {
+    // SAFETY: `fd` is an open descriptor owned by the caller.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
     }
 }
@@ -433,7 +494,10 @@ fn poll_until(fd: i32, watch: Option<u32>, deadline: Instant) -> Wait {
     // test-sleeps: exception: hang guard for #5558
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        let ms = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+        if left.is_zero() {
+            return Wait::TimedOut;
+        }
+        let ms = i32::try_from(left.as_millis()).unwrap_or(i32::MAX).max(1);
         // SAFETY: `fds` holds `count` valid entries for the length of the call.
         let n = unsafe { libc::poll(fds.as_mut_ptr(), count, ms) };
         if n < 0 {
@@ -455,26 +519,116 @@ fn poll_until(fd: i32, watch: Option<u32>, deadline: Instant) -> Wait {
     }
 }
 
-/// Run `work` on a helper thread and wait up to `WAIT_LIMIT` (or until `watch` exits).
-fn run_guarded<T: Send + 'static>(
-    watch: Option<u32>,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, Wait> {
+/// Reap `child` after signalling it without blocking past `WAIT_LIMIT`.
+fn reap_bounded(child: &mut Child, pfd: Option<&OwnedFd>) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    let fallback = pfd.is_none().then(|| pidfd(child.id())).flatten();
+    let Some(fd) = pfd.or(fallback.as_ref()) else {
+        let _ = child.try_wait();
+        return;
+    };
+    if matches!(
+        poll_until(fd.as_raw_fd(), None, Instant::now() + WAIT_LIMIT),
+        Wait::Ready
+    ) {
+        let _ = child.try_wait();
+    }
+}
+
+/// Drain `pipe` up to EOF or `deadline`, returning `(text, timed_out)`.
+fn drain_until(mut pipe: impl Read + AsRawFd, deadline: Instant) -> (String, bool) {
+    set_nonblocking(pipe.as_raw_fd());
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut timed_out = false;
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                match poll_until(pipe.as_raw_fd(), None, deadline) {
+                    Wait::Ready => {}
+                    Wait::Exited | Wait::TimedOut => {
+                        timed_out = true;
+                        break;
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    (String::from_utf8_lossy(&out).into_owned(), timed_out)
+}
+
+/// Read one line (up to `\n` or EOF) from `pipe` within `WAIT_LIMIT`.
+fn read_line_guarded(
+    pipe: &mut (impl Read + AsRawFd),
+    process: u32,
+    what: &str,
+    stall: &Stall<'_>,
+) -> String {
+    let deadline = Instant::now() + WAIT_LIMIT;
+    let mut bytes = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match poll_until(pipe.as_raw_fd(), Some(process), deadline) {
+            Wait::Ready => match pipe.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => {
+                    bytes.push(byte[0]);
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => panic!("{what}: {err}"),
+            },
+            Wait::Exited => {
+                set_nonblocking(pipe.as_raw_fd());
+                while let Ok(1) = pipe.read(&mut byte) {
+                    bytes.push(byte[0]);
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                }
+                break;
+            }
+            Wait::TimedOut => {
+                let report = stall.timeout_report(what);
+                stall.stop();
+                panic!("{report}");
+            }
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Run `work` on a helper thread and wait up to `WAIT_LIMIT`.
+fn run_guarded<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, Wait> {
     let (done_rx, done_tx) = UnixStream::pair().unwrap();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(work());
         drop(done_tx);
     });
-    match poll_until(done_rx.as_raw_fd(), watch, Instant::now() + WAIT_LIMIT) {
+    match poll_until(done_rx.as_raw_fd(), None, Instant::now() + WAIT_LIMIT) {
         Wait::Ready => Ok(rx.recv().unwrap()),
         other => Err(other),
     }
 }
 
-/// Wait until `fd` can be read, or until the process ends: then false.
-fn readable(fd: &impl AsRawFd, process: u32, what: &str, stall: &Stall<'_>) -> bool {
-    match poll_until(fd.as_raw_fd(), Some(process), Instant::now() + WAIT_LIMIT) {
+/// Wait until `fd` can be read, or until `process` ends (then false), up to `deadline`.
+fn readable_until(
+    fd: &impl AsRawFd,
+    process: u32,
+    deadline: Instant,
+    what: &str,
+    stall: &Stall<'_>,
+) -> bool {
+    match poll_until(fd.as_raw_fd(), Some(process), deadline) {
         Wait::Ready => true,
         Wait::Exited => false,
         Wait::TimedOut => {
@@ -485,15 +639,25 @@ fn readable(fd: &impl AsRawFd, process: u32, what: &str, stall: &Stall<'_>) -> b
     }
 }
 
+/// Wait until `fd` can be read, or until the process ends: then false.
+fn readable(fd: &impl AsRawFd, process: u32, what: &str, stall: &Stall<'_>) -> bool {
+    readable_until(fd, process, Instant::now() + WAIT_LIMIT, what, stall)
+}
+
 /// Wait for `child` to finish and return its output within `WAIT_LIMIT`.
-fn wait_child(what: &str, child: Child, stall: Stall<'_>) -> Output {
+fn wait_child(what: &str, child: Child, mut stall: Stall<'_>) -> Output {
     let pid = child.id();
-    let stall = stall.with_peer("push", pid);
-    match run_guarded(None, move || child.wait_with_output()) {
-        Ok(out) => out.unwrap(),
+    stall.ensure_tracked("push", pid);
+    match run_guarded(move || child.wait_with_output()) {
+        Ok(out) => {
+            stall.untrack(pid);
+            out.unwrap()
+        }
         Err(_) => {
             let report = stall.timeout_report(what);
             stall.stop();
+            // The helper thread still owns `child` and will reap it once killed.
+            stall.untrack(pid);
             panic!("{report}");
         }
     }
@@ -536,6 +700,8 @@ struct Forge {
     hub: LaidOut,
     dir: tempfile::TempDir,
     server: Child,
+    server_pidfd: Option<OwnedFd>,
+    tracked: Mutex<Vec<Tracked>>,
     at: SocketAddr,
     client: reqwest::Client,
     tokens: Vec<(&'static str, String)>,
@@ -543,10 +709,8 @@ struct Forge {
 
 impl Drop for Forge {
     fn drop(&mut self) {
-        kill_group(self.server.id());
-        let _ = self.server.kill();
-        let _ = self.server.wait();
-        stop_under(self.dir.path());
+        self.stall().stop();
+        reap_bounded(&mut self.server, self.server_pidfd.as_ref());
     }
 }
 
@@ -626,19 +790,21 @@ impl Forge {
             .process_group(0)
             .spawn()
             .unwrap();
+        let server_pidfd = pidfd(server.id());
         let mut buf = [0; 512];
         let deadline = Instant::now() + WAIT_LIMIT;
         let stall = Stall {
             root: Some(root),
-            server: Some(server.id()),
+            server: Some((server.id(), server_pidfd.as_ref())),
             state: None,
-            peers: Vec::new(),
+            tracked: None,
+            extra: Vec::new(),
         };
         loop {
             match poll_until(ready.as_raw_fd(), Some(server.id()), deadline) {
                 Wait::Ready => {}
                 Wait::Exited => {
-                    let _ = server.wait();
+                    reap_bounded(&mut server, server_pidfd.as_ref());
                     panic!(
                         "the forge ended: {}",
                         std::fs::read_to_string(root.join("web.log")).unwrap_or_default()
@@ -647,7 +813,7 @@ impl Forge {
                 Wait::TimedOut => {
                     let report = stall.timeout_report("Forge::start waiting for READY=1");
                     stall.stop();
-                    let _ = server.wait();
+                    reap_bounded(&mut server, server_pidfd.as_ref());
                     panic!("{report}");
                 }
             }
@@ -664,6 +830,8 @@ impl Forge {
             hub,
             dir,
             server,
+            server_pidfd,
+            tracked: Mutex::new(Vec::new()),
             at,
             client: reqwest::Client::builder()
                 .tls_backend_preconfigured(tls())
@@ -678,10 +846,72 @@ impl Forge {
     fn stall(&self) -> Stall<'_> {
         Stall {
             root: Some(self.dir.path()),
-            server: Some(self.server.id()),
+            server: Some((self.server.id(), self.server_pidfd.as_ref())),
             state: None,
-            peers: Vec::new(),
+            tracked: Some(&self.tracked),
+            extra: Vec::new(),
         }
+    }
+
+    fn track_child(&self, label: &str, pid: u32) {
+        let mut list = self
+            .tracked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !list.iter().any(|t| t.pid == pid)
+            && let Some(pfd) = pidfd(pid)
+        {
+            list.push(Tracked {
+                label: label.to_owned(),
+                pid,
+                pidfd: pfd,
+                group: true,
+            });
+        }
+    }
+
+    fn track_pid(&self, label: &str, pid: u32) {
+        let mut list = self
+            .tracked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !list.iter().any(|t| t.pid == pid)
+            && let Some(pfd) = pidfd(pid)
+        {
+            list.push(Tracked {
+                label: label.to_owned(),
+                pid,
+                pidfd: pfd,
+                group: false,
+            });
+        }
+    }
+
+    fn spawn(&self, label: &str, cmd: &mut Command) -> Child {
+        let child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        self.track_child(label, child.id());
+        child
+    }
+
+    fn ok(&self, cmd: &mut Command) -> String {
+        let out = run_output(cmd, self.stall());
+        assert!(out.status.success(), "{cmd:?}: {}", text(&out));
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn end(&self, pid: u32, signal: i32) {
+        self.end_with(pid, signal, &self.stall());
+    }
+
+    fn end_with(&self, pid: u32, signal: i32, stall: &Stall<'_>) {
+        let Some(process) = pidfd(pid) else { return };
+        assert_eq!(signal_pidfd(&process, signal), 0);
+        ended_for(&process, &format!("end(pid={pid}, sig={signal})"), stall);
     }
 
     async fn api(&self, who: &str, method: &str, path: &str, body: Value) -> Value {
@@ -768,9 +998,9 @@ impl<'a> Repo<'a> {
             mark: String::new(),
             receiver: String::new(),
         };
-        ok(Command::new("git").args(["init", "-q"]).arg(r.work()));
+        r.ok(Command::new("git").args(["init", "-q"]).arg(r.work()));
         r.base = r.commit("owner", &[]);
-        ok(r.push("owner", "owner", &format!("{}:{MAIN}", r.base)));
+        r.ok(r.push("owner", "owner", &format!("{}:{MAIN}", r.base)));
         let rule = json!({"rule_name": "main", "enable_push": true,
             "enable_push_whitelist": true, "push_whitelist_usernames": ["lander"]});
         forge
@@ -783,9 +1013,9 @@ impl<'a> Repo<'a> {
             r.source = "writer".into();
         }
         r.head = r.commit("writer", &[&r.base]);
-        ok(r.push("writer", &r.source, &format!("{}:{TASK}", r.head)));
+        r.ok(r.push("writer", &r.source, &format!("{}:{TASK}", r.head)));
         // The forge records a pushed branch later, from a queue.
-        ok(&mut Forge::command(
+        r.ok(&mut Forge::command(
             forge.dir.path(),
             &["manager", "flush-queues"],
         ));
@@ -798,7 +1028,7 @@ impl<'a> Repo<'a> {
         r.install();
         r.receiver = r.probe(None).receiver;
         r.mark = r.mark_after("", None);
-        ok(r.push("lander", "owner", &format!("{}:{MARK}", r.mark)));
+        r.ok(r.push("lander", "owner", &format!("{}:{MARK}", r.mark)));
         r
     }
 
@@ -829,10 +1059,8 @@ impl<'a> Repo<'a> {
 
     fn stall(&self) -> Stall<'_> {
         Stall {
-            root: Some(self.forge.dir.path()),
-            server: Some(self.forge.server.id()),
             state: Some(self.state()),
-            peers: Vec::new(),
+            ..self.forge.stall()
         }
     }
 
@@ -846,12 +1074,26 @@ impl<'a> Repo<'a> {
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     }
 
-    fn wait_output(&self, what: &str, child: Child) -> Output {
-        self.wait_output_with(what, child, &[])
+    fn ok_both(&self, cmd: &mut Command) -> String {
+        let out = self.output(cmd);
+        assert!(out.status.success(), "{cmd:?}: {}", text(&out));
+        text(&out)
     }
 
-    fn wait_output_with(&self, what: &str, child: Child, peers: &[(&str, u32)]) -> Output {
-        wait_child(what, child, self.stall().with_peers(peers))
+    fn wait_output(&self, what: &str, child: Child) -> Output {
+        wait_child(what, child, self.stall())
+    }
+
+    fn end(&self, pid: u32, signal: i32) {
+        self.forge.end_with(pid, signal, &self.stall());
+    }
+
+    fn lockers(&self, server: u32) -> [u32; 3] {
+        let [holder, db, git] = lockers(server);
+        self.forge.track_pid("holder", holder);
+        self.forge.track_pid("holder-db", db);
+        self.forge.track_pid("holder-git", git);
+        [holder, db, git]
     }
 
     fn local(&self, owner: &str, args: &[&str]) -> Output {
@@ -862,13 +1104,13 @@ impl<'a> Repo<'a> {
 
     /// A new commit each time, even with the same parents.
     fn commit(&self, who: &str, parents: &[&str]) -> String {
-        let tree = ok(self.git(who).args(["mktree"]).stdin(Stdio::null()));
+        let tree = self.ok(self.git(who).args(["mktree"]).stdin(Stdio::null()));
         let mut cmd = self.git(who);
         cmd.args(["commit-tree", &tree, "-m", &hgl_ai_kit::hub::new_id()]);
         for p in parents {
             cmd.args(["-p", p]);
         }
-        ok(&mut cmd)
+        self.ok(&mut cmd)
     }
 
     fn push_many(&self, who: &str, owner: &str, refs: &[&str]) -> Command {
@@ -923,7 +1165,7 @@ impl<'a> Repo<'a> {
         std::fs::create_dir(&state).unwrap();
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
         self.settings("");
-        ok(&mut self.receive("init"));
+        self.ok(&mut self.receive("init"));
         let run = format!(
             "{} receive --config {s}/receiver.toml --state {s}",
             program().display(),
@@ -1061,13 +1303,13 @@ impl<'a> Repo<'a> {
     }
 
     fn mark_with(&self, previous: &str, attempt: &Attempt) -> String {
-        let tree = ok(self.git("lander").arg("mktree").stdin(Stdio::null()));
+        let tree = self.ok(self.git("lander").arg("mktree").stdin(Stdio::null()));
         let mut cmd = self.git("lander");
         cmd.args(["commit-tree", &tree, "-m", &attempt.message().unwrap()]);
         if !previous.is_empty() {
             cmd.args(["-p", previous]);
         }
-        ok(&mut cmd)
+        self.ok(&mut cmd)
     }
 
     fn landing(&self, mark: &str) -> Command {
@@ -1125,7 +1367,7 @@ impl<'a> Repo<'a> {
 
     fn arm(&self, barrier: &str) {
         for name in [barrier.to_owned(), format!("{barrier}.at")] {
-            ok(Command::new("mkfifo").arg(self.state().join(name)));
+            self.ok(Command::new("mkfifo").arg(self.state().join(name)));
         }
     }
 
@@ -1133,10 +1375,6 @@ impl<'a> Repo<'a> {
     /// that ends first never gets there.
     fn reached(&self, barrier: &str, push: &mut Child) -> u32 {
         self.stands(barrier, push)[0]
-    }
-
-    fn reached_with(&self, barrier: &str, push: &mut Child, peers: &[(&str, u32)]) -> u32 {
-        self.stands_with(barrier, push, peers)[0]
     }
 
     /// Git's process, stopped after its `prepared` hook has ended and before it
@@ -1147,28 +1385,28 @@ impl<'a> Repo<'a> {
         signal(server, libc::SIGSTOP);
         let hook = pidfd(hook).unwrap();
         self.open("held");
-        let stall = self.stall().with_peer("push", push.id());
-        ended_for(&hook, "past_the_hook waiting for hook exit", &stall);
+        ended_for(&hook, "past_the_hook waiting for hook exit", &self.stall());
         server
     }
 
     /// The process that started the script at the barrier, and the script's own.
     fn stands(&self, barrier: &str, push: &mut Child) -> [u32; 2] {
-        self.stands_with(barrier, push, &[])
-    }
-
-    fn stands_with(&self, barrier: &str, push: &mut Child, peers: &[(&str, u32)]) -> [u32; 2] {
         let mut at = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(self.state().join(format!("{barrier}.at")))
             .unwrap();
-        let stall = self.stall().with_peer("push", push.id()).with_peers(peers);
+        let deadline = Instant::now() + WAIT_LIMIT;
+        let stall = self.stall();
         let what = format!("Repo::stands({barrier:?})");
-        if !readable(&at, push.id(), &what, &stall) {
-            let mut said = String::new();
-            let mut err = push.stderr.take().unwrap();
-            err.read_to_string(&mut said).unwrap();
+        if !readable_until(&at, push.id(), deadline, &what, &stall) {
+            let err = push.stderr.take().unwrap();
+            let (said, timed_out) = drain_until(err, deadline);
+            if timed_out {
+                let report = stall.timeout_report(&format!("{what} draining stderr"));
+                stall.stop();
+                panic!("no push at {barrier:?}: {said}\n{report}");
+            }
             panic!("no push at {barrier:?}: {said}{}", self.refusals());
         }
         let mut text = [0; 32];
@@ -1179,34 +1417,41 @@ impl<'a> Repo<'a> {
     }
 
     fn open(&self, barrier: &str) {
-        self.gate(barrier, None, &[]).write_all(b"\n").unwrap();
+        self.gate(barrier, None).write_all(b"\n").unwrap();
     }
 
     /// Only the script that stands at the barrier waits, for a line in this file.
     /// Those that come later pass.
-    fn gate(&self, barrier: &str, watch: Option<&Child>, peers: &[(&str, u32)]) -> std::fs::File {
+    fn gate(&self, barrier: &str, watch: Option<&Child>) -> std::fs::File {
         let path = self.state().join(barrier);
         let open_path = path.clone();
-        let mut stall = self.stall().with_peers(peers);
-        if let Some(push) = watch {
-            stall = stall.with_peer("push", push.id());
-        }
-        let open = move || std::fs::OpenOptions::new().write(true).open(open_path);
-        match run_guarded(watch.map(Child::id), open) {
-            Ok(gate) => {
-                let gate = gate.unwrap();
+        let stall = self.stall();
+        let (done_rx, done_tx) = UnixStream::pair().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(std::fs::OpenOptions::new().write(true).open(open_path));
+            drop(done_tx);
+        });
+        let deadline = Instant::now() + WAIT_LIMIT;
+        match poll_until(done_rx.as_raw_fd(), watch.map(Child::id), deadline) {
+            Wait::Ready => {
+                let gate = rx.recv().unwrap().unwrap();
                 self.disarm(barrier);
                 gate
             }
-            Err(why) => {
+            why => {
                 let report = match why {
                     Wait::TimedOut => stall.timeout_report(&format!("Repo::gate({barrier:?})")),
                     Wait::Exited => stall.report(&format!("Repo::gate({barrier:?}): push exited")),
                     Wait::Ready => unreachable!(),
                 };
-                // Unblock the helper thread's O_WRONLY open on the FIFO before stopping.
-                let mut opts = std::fs::OpenOptions::new();
-                let _ = opts.read(true).custom_flags(libc::O_NONBLOCK).open(&path);
+                // Hold a nonblocking reader until the helper thread's O_WRONLY open finishes.
+                let unblock = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&path);
+                let _ = poll_until(done_rx.as_raw_fd(), None, Instant::now() + WAIT_LIMIT);
+                drop(unblock);
                 stall.stop();
                 panic!("{report}");
             }
@@ -1223,7 +1468,7 @@ impl<'a> Repo<'a> {
     fn back_up(&self) {
         let bare = self.bare("owner");
         let backup = bare.with_extension("backup");
-        ok(Command::new("cp").arg("-a").arg(bare).arg(backup));
+        self.ok(Command::new("cp").arg("-a").arg(bare).arg(backup));
     }
 
     /// Put the refs of the backup back into the same directory.
@@ -1232,20 +1477,16 @@ impl<'a> Repo<'a> {
         let backup = bare.with_extension("backup");
         for part in ["refs", "logs", "packed-refs"] {
             let (from, to) = (backup.join(part), bare.join(part));
-            ok(Command::new("rm").arg("-rf").arg(&to));
+            self.ok(Command::new("rm").arg("-rf").arg(&to));
             if from.exists() {
-                ok(Command::new("cp").arg("-a").arg(from).arg(to));
+                self.ok(Command::new("cp").arg("-a").arg(from).arg(to));
             }
         }
         self.assert_unmoved("restored");
     }
 
-    fn spawn(cmd: &mut Command) -> Child {
-        cmd.stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .unwrap()
+    fn spawn(&self, label: &str, cmd: &mut Command) -> Child {
+        self.forge.spawn(label, cmd)
     }
 
     /// The receiver's own log.
@@ -1284,7 +1525,7 @@ impl<'a> Repo<'a> {
             let mut fetch = Command::new("git");
             fetch.arg("--git-dir").arg(self.bare(&self.source));
             fetch.args(["fetch", "-q", "--no-write-fetch-head"]);
-            ok(fetch.arg(self.work()).arg(to));
+            self.ok(fetch.arg(self.work()).arg(to));
             args.extend([TASK, to, from]);
         }
         let out = self.local(&self.source, &args);
@@ -1338,7 +1579,7 @@ async fn a_source_change_that_wins_refuses_both_refs() {
         let r = Repo::new(&forge, &format!("first{n}"), change == "fork").await;
         let mark = r.mark_after(&r.mark, Some(r.land().await));
         r.arm("before");
-        let mut push = Repo::spawn(&mut r.landing(&mark));
+        let mut push = r.spawn("push", &mut r.landing(&mark));
         r.reached("before", &mut push);
         let next = r.commit("writer", &[&r.head]);
         let pull = json!({"state": "closed"});
@@ -1470,7 +1711,7 @@ async fn a_gc_between_the_question_and_the_landing_changes_no_visit() {
         assert_ne!(file(), before, "{name}: the history is not written again");
         assert_eq!(r.probe(Some("")).source.unwrap().visit, land.visit);
         let mark = r.mark_after(&r.mark, Some(land));
-        ok(&mut r.landing(&mark));
+        r.ok(&mut r.landing(&mark));
         r.assert_landed(&mark);
     }
 }
@@ -1517,7 +1758,7 @@ async fn a_pack_passes_and_a_deletion_of_a_packed_mark_does_not() {
         assert_eq!(r.reports() == reports, pusher.is_some());
     }
     let mark = r.mark_after(&r.mark, Some(r.land().await));
-    ok(&mut r.landing(&mark));
+    r.ok(&mut r.landing(&mark));
     r.assert_landed(&mark);
 }
 
@@ -1539,7 +1780,7 @@ async fn a_writer_cannot_block_the_first_mark() {
         assert_eq!(r.at(name), "");
     }
     let mark = r.mark_after("", None);
-    ok(&mut r.fence(&mark));
+    r.ok(&mut r.fence(&mark));
     assert_eq!(r.at(MARK), mark);
 }
 
@@ -1564,7 +1805,7 @@ async fn the_order_of_the_issues_changes_no_facts() {
     assert_ne!(facts(a.to_string()), evidence.facts);
     evidence.issues = vec![b, a];
     let mark = r.mark_after(&r.mark, Some(land));
-    ok(&mut r.landing(&mark));
+    r.ok(&mut r.landing(&mark));
     r.assert_landed(&mark);
 }
 
@@ -1575,7 +1816,7 @@ async fn a_refused_holder_leaves_no_file() {
     let r = Repo::new(&forge, "left", false).await;
     let mark = r.mark_after(&r.mark, Some(r.land().await));
     r.arm("before");
-    let mut push = Repo::spawn(&mut r.landing(&mark));
+    let mut push = r.spawn("push", &mut r.landing(&mark));
     r.reached("before", &mut push);
     let file = r.state().join(format!("{}.refs", r.id));
     let kept = std::fs::read_to_string(&file).unwrap();
@@ -1597,7 +1838,7 @@ async fn a_refused_holder_leaves_no_file() {
         .collect();
     assert!(left.is_empty(), "{left:?}");
     std::fs::write(&file, kept).unwrap();
-    ok(&mut r.landing(&mark));
+    r.ok(&mut r.landing(&mark));
     r.assert_landed(&mark);
 }
 
@@ -1631,7 +1872,7 @@ async fn an_accepted_landing_commits_before_a_competing_change() {
         let r = Repo::new(&forge, name, fork).await;
         let mark = r.mark_after(&r.mark, Some(r.land().await));
         r.arm("held");
-        let mut push = Repo::spawn(&mut r.landing(&mark));
+        let mut push = r.spawn("push", &mut r.landing(&mark));
         r.reached("held", &mut push);
         let next = r.commit("writer", &[&r.head]);
         for args in [
@@ -1650,9 +1891,9 @@ async fn an_accepted_landing_commits_before_a_competing_change() {
         };
         assert!(text(&dismiss()).contains("locked"));
         r.assert_unmoved("held, not committed");
-        let writer = Repo::spawn(r.push("writer", &r.source, &format!("{next}:{TASK}")));
+        let writer = r.spawn("writer", r.push("writer", &r.source, &format!("{next}:{TASK}")));
         r.open("held");
-        let out = r.wait_output_with("landing wait_with_output", push, &[("writer", writer.id())]);
+        let out = r.wait_output("landing wait_with_output", push);
         assert!(out.status.success(), "{}", text(&out));
         r.assert_landed(&mark);
         let out = r.wait_output("writer wait_with_output", writer);
@@ -1768,7 +2009,7 @@ async fn a_wrong_or_missing_guard_moves_nothing() {
     assert!(!out.status.success());
     r.assert_unmoved("protected");
     let mark = r.mark_after(&r.mark, Some(good));
-    ok(&mut r.landing(&mark));
+    r.ok(&mut r.landing(&mark));
     r.assert_landed(&mark);
 }
 
@@ -1797,7 +2038,7 @@ async fn forge_facts_that_change_first_refuse_rules_and_not_an_override() {
         let land = r.land_for(&issue).await;
         let mark = r.mark_after(&r.mark, Some(land.clone()));
         r.arm("before");
-        let mut push = Repo::spawn(&mut r.landing(&mark));
+        let mut push = r.spawn("push", &mut r.landing(&mark));
         r.reached("before", &mut push);
         if change == "dismiss" {
             let path = format!("{api}/pulls/1/reviews/{review}/dismissals");
@@ -1808,7 +2049,7 @@ async fn forge_facts_that_change_first_refuse_rules_and_not_an_override() {
             let mut find = Command::new("sqlite3");
             find.args(["-readonly", "-init", "/dev/null"]);
             find.arg(forge.path("forge.db"));
-            let comment = ok(find.arg(format!(
+            let comment = r.ok(find.arg(format!(
                 "SELECT id FROM comment WHERE type = 22 AND review_id = {review};"
             )));
             let path = format!("{api}/issues/comments/{comment}");
@@ -1850,7 +2091,7 @@ async fn forge_facts_that_change_first_refuse_rules_and_not_an_override() {
                 ..land
             }),
         );
-        ok(&mut r.landing(&mark));
+        r.ok(&mut r.landing(&mark));
         r.assert_landed(&mark);
     }
 }
@@ -1864,13 +2105,13 @@ async fn every_forge_fact_changes_the_digest() {
     let sql = |text: &str| {
         let mut db = Command::new("sqlite3");
         db.args(["-batch", "-bail", "-init", "/dev/null"]);
-        ok(db.arg(forge.path("forge.db")).arg(text))
+        r.ok(db.arg(forge.path("forge.db")).arg(text))
     };
     let review = json!({"event": "COMMENT", "commit_id": r.head, "body": "P2: slow"});
     let path = "repos/owner/facts/pulls/1/reviews";
     let review = forge.api("writer", "POST", path, review).await["id"].to_string();
     // From here on nothing else uses the database, and Git's part is played.
-    end(forge.server.id(), libc::SIGTERM);
+    forge.end(forge.server.id(), libc::SIGTERM);
     let facts = || {
         let mut hook = r.receive("pre-receive");
         hook.env("GIT_DIR", r.bare("owner"));
@@ -1879,7 +2120,7 @@ async fn every_forge_fact_changes_the_digest() {
         hook.env("GIT_PUSH_OPTION_COUNT", "1");
         hook.env("GIT_PUSH_OPTION_0", "hgl-pr=1");
         hook.stdin(Stdio::piped());
-        let mut hook = Repo::spawn(&mut hook);
+        let mut hook = r.spawn("hook", &mut hook);
         let question = format!("{NONE} {} refs/lander/probe/x\n", r.base);
         let mut stdin = hook.stdin.take().unwrap();
         stdin.write_all(question.as_bytes()).unwrap();
@@ -1943,10 +2184,10 @@ async fn a_fence_refuses_a_late_push_and_keeps_an_accepted_one() {
     let mut r = Repo::new(&forge, "late", false).await;
     let mark = r.mark_after(&r.mark, Some(r.land().await));
     r.arm("late");
-    let mut push = Repo::spawn(&mut r.landing(&mark));
+    let mut push = r.spawn("push", &mut r.landing(&mark));
     r.reached("late", &mut push);
     let fence = r.mark_after(&r.mark, None);
-    ok(r.push("lander", "owner", &format!("{fence}:{MARK}")));
+    r.ok(r.push("lander", "owner", &format!("{fence}:{MARK}")));
     r.mark = fence;
     r.open("late");
     assert!(
@@ -1957,32 +2198,20 @@ async fn a_fence_refuses_a_late_push_and_keeps_an_accepted_one() {
     r.assert_unmoved("fenced");
 
     let mark = r.mark_after(&r.mark, Some(r.land().await));
-    ok(&mut r.landing(&mark));
+    r.ok(&mut r.landing(&mark));
     // The source may move now. Two restarts fence before they read main.
     let next = r.commit("writer", &[&r.head]);
-    ok(r.push("writer", "owner", &format!("{next}:{TASK}")));
+    r.ok(r.push("writer", "owner", &format!("{next}:{TASK}")));
     let mut last = mark.clone();
     for _ in 0..2 {
         assert_eq!(r.probe(None).receiver, r.receiver);
         let fence = r.mark_after(&last, None);
-        ok(r.push("lander", "owner", &format!("{fence}:{MARK}")));
+        r.ok(r.push("lander", "owner", &format!("{fence}:{MARK}")));
         assert_eq!(r.at(MAIN), r.merge);
         last = fence;
     }
     assert!(!r.output(&mut r.landing(&mark)).status.success());
     assert_eq!(r.at(MARK), last);
-}
-
-/// End a process that is not a child of the test, and wait until it is gone.
-fn end(pid: u32, signal: i32) {
-    let Some(process) = pidfd(pid) else { return };
-    // SAFETY: the call takes two integers.
-    assert_eq!(unsafe { libc::kill(pid as i32, signal) }, 0);
-    ended(&process);
-}
-
-fn ended(process: &OwnedFd) {
-    ended_for(process, "ended waiting for process exit", &Stall::default());
 }
 
 fn ended_for(process: &OwnedFd, what: &str, stall: &Stall<'_>) {
@@ -2003,10 +2232,10 @@ async fn a_killed_push_lets_go_and_leaves_its_end_to_the_operator() {
     let mut r = Repo::new(&forge, "killed", false).await;
     let mark = r.mark_after(&r.mark, Some(r.land().await));
     r.arm("held");
-    let mut push = Repo::spawn(&mut r.landing(&mark));
+    let mut push = r.spawn("push", &mut r.landing(&mark));
     let server = r.reached("held", &mut push);
-    let holder = pidfd(lockers(server)[0]).unwrap();
-    end(server, libc::SIGTERM);
+    let holder = pidfd(r.lockers(server)[0]).unwrap();
+    r.end(server, libc::SIGTERM);
     r.open("held");
     assert!(
         !r.wait_output("push wait_with_output", push)
@@ -2028,7 +2257,7 @@ async fn a_killed_push_lets_go_and_leaves_its_end_to_the_operator() {
     // Both refs are where they were. A backup put back looks the same.
     r.assert_unrecorded(&mark);
     // The operator is told what this case needs. To ask changes nothing.
-    let said = ok_both(&mut r.receive("state"));
+    let said = r.ok_both(&mut r.receive("state"));
     assert!(said.contains("no ref shows its move"), "{said}");
     assert!(said.contains(&format!("{MAIN}: now {}", r.base)), "{said}");
     assert!(said.contains(&format!("`renew {}`", r.id)), "{said}");
@@ -2044,7 +2273,7 @@ async fn a_killed_push_lets_go_and_leaves_its_end_to_the_operator() {
     for name in &below {
         set(&[name, &r.head]);
     }
-    let said = ok_both(&mut r.receive("state"));
+    let said = r.ok_both(&mut r.receive("state"));
     let gone = format!("{MAIN}: now nothing, last {}", r.base);
     assert!(said.contains(&gone), "{said}");
     for name in &below {
@@ -2053,36 +2282,35 @@ async fn a_killed_push_lets_go_and_leaves_its_end_to_the_operator() {
     set(&[MAIN, &r.base]);
     r.assert_unrecorded(&mark);
     let next = r.commit("writer", &[&r.head]);
-    ok(r.push("writer", "owner", &format!("{next}:refs/heads/other")));
-    ok(r.receive("renew").args(["--reason", "no backup came back"]));
+    r.ok(r.push("writer", "owner", &format!("{next}:refs/heads/other")));
+    r.ok(r.receive("renew").args(["--reason", "no backup came back"]));
     let said = r.reports();
     assert!(said.contains("was renewed: no backup came back"), "{said}");
     r.receiver = r.probe(None).receiver;
     let mark = r.mark_after(&r.mark, Some(r.land().await));
-    ok(&mut r.landing(&mark));
+    r.ok(&mut r.landing(&mark));
     r.assert_landed(&mark);
-    ok(r.push("writer", "owner", &format!("{next}:{TASK}")));
+    r.ok(r.push("writer", "owner", &format!("{next}:{TASK}")));
     assert_eq!(r.at(TASK), next);
 }
 
 /// Another writer that has the forge's database until its input closes. It does
 /// not wait for the lock: if anything else has it, the test fails here.
 fn holds_database(forge: &Forge) -> Child {
-    let mut writer = Command::new("sqlite3")
-        .args(["-batch", "-bail", "-init", "/dev/null"])
+    let mut cmd = Command::new("sqlite3");
+    cmd.args(["-batch", "-bail", "-init", "/dev/null"])
         .arg(forge.path("forge.db"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .unwrap();
+        .stdin(Stdio::piped());
+    let mut writer = forge.spawn("holds_database", &mut cmd);
     let ask = writer.stdin.as_mut().unwrap();
     ask.write_all(b"BEGIN IMMEDIATE;\n.print held\n").unwrap();
-    let mut said = [0; 5];
-    let say = writer.stdout.as_mut().unwrap();
-    say.read_exact(&mut said)
-        .expect("something else has the forge's database");
-    assert_eq!(&said, b"held\n");
+    let said = read_line_guarded(
+        writer.stdout.as_mut().unwrap(),
+        writer.id(),
+        "holds_database waiting for BEGIN IMMEDIATE",
+        &forge.stall(),
+    );
+    assert_eq!(said, "held\n", "something else has the forge's database");
     writer
 }
 
@@ -2095,11 +2323,11 @@ async fn a_check_that_takes_too_long_moves_nothing() {
     let mark = r.mark_after(&r.mark, Some(r.land().await));
     // The forge's own writes for this push come before the lock.
     r.arm("before");
-    let mut push = Repo::spawn(&mut r.landing(&mark));
+    let mut push = r.spawn("push", &mut r.landing(&mark));
     r.reached("before", &mut push);
     let writer = holds_database(&forge);
     r.open("before");
-    let out = r.wait_output_with("push wait_with_output", push, &[("writer", writer.id())]);
+    let out = r.wait_output("push wait_with_output", push);
     assert!(!out.status.success());
     r.assert_unmoved("slow");
     assert!(r.refusals().contains("took too long"), "{}", r.refusals());
@@ -2107,7 +2335,7 @@ async fn a_check_that_takes_too_long_moves_nothing() {
     let out = r.wait_output("holds_database wait", writer);
     assert!(out.status.success());
     r.settings("");
-    ok(&mut r.landing(&mark));
+    r.ok(&mut r.landing(&mark));
     r.assert_landed(&mark);
 }
 
@@ -2120,7 +2348,7 @@ async fn a_check_that_waits_for_a_file_lock_moves_nothing() {
         r.settings("check_limit = \"1s\"\n");
         let mark = r.mark_after(&r.mark, Some(r.land().await));
         r.arm("before");
-        let mut push = Repo::spawn(&mut r.landing(&mark));
+        let mut push = r.spawn("push", &mut r.landing(&mark));
         r.reached("before", &mut push);
         let other = std::fs::File::open(r.state().join(&name)).unwrap();
         other.lock().unwrap();
@@ -2138,7 +2366,7 @@ async fn a_check_that_waits_for_a_file_lock_moves_nothing() {
     }
     r.settings("");
     let mark = r.mark_after(&r.mark, Some(r.land().await));
-    ok(&mut r.landing(&mark));
+    r.ok(&mut r.landing(&mark));
     r.assert_landed(&mark);
 }
 
@@ -2189,12 +2417,12 @@ async fn a_restart_of_the_forge_keeps_both_locks_until_git_commits() {
     forge.api("owner", "POST", path, review).await;
     // The forge has the commit before the locks, which stop its own writes.
     let next = r.commit("writer", &[&r.head]);
-    ok(r.push("writer", "owner", &format!("{next}:refs/heads/spare")));
+    r.ok(r.push("writer", "owner", &format!("{next}:refs/heads/spare")));
     let mark = r.mark_after(&r.mark, Some(r.land().await));
     r.arm("held");
-    let mut push = Repo::spawn(&mut r.landing(&mark));
+    let mut push = r.spawn("push", &mut r.landing(&mark));
     let server = r.past_the_hook(&mut push);
-    let holders = lockers(server);
+    let holders = r.lockers(server);
     for pid in holders {
         signal(pid, libc::SIGTERM);
         let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
@@ -2229,10 +2457,10 @@ async fn a_restart_of_the_forge_keeps_both_locks_until_git_commits() {
     assert!(out.status.success(), "{}", text(&out));
     r.assert_landed(&mark);
     // The forge's own work after the push may still write to the database.
-    end(forge.server.id(), libc::SIGTERM);
-    ok(&mut source());
+    forge.end(forge.server.id(), libc::SIGTERM);
+    r.ok(&mut source());
     assert_eq!(r.at(TASK), next);
-    assert_eq!(ok(&mut dismiss()), "1");
+    assert_eq!(r.ok(&mut dismiss()), "1");
     assert_eq!(r.reports(), "");
 }
 
@@ -2244,9 +2472,9 @@ async fn a_landing_that_lost_a_lock_is_reported() {
         let r = Repo::new(&forge, name, false).await;
         let mark = r.mark_after(&r.mark, Some(r.land().await));
         r.arm("held");
-        let mut push = Repo::spawn(&mut r.landing(&mark));
+        let mut push = r.spawn("push", &mut r.landing(&mark));
         let server = r.past_the_hook(&mut push);
-        end(lockers(server)[n], libc::SIGKILL);
+        r.end(r.lockers(server)[n], libc::SIGKILL);
         r.assert_unmoved(name);
         signal(server, libc::SIGCONT);
         let out = r.wait_output("push wait_with_output", push);
@@ -2276,7 +2504,7 @@ async fn an_end_that_cannot_be_recorded_is_reported() {
     let mut r = Repo::new(&forge, "unrecorded", false).await;
     let mark = r.mark_after(&r.mark, Some(r.land().await));
     r.arm("held");
-    let mut push = Repo::spawn(&mut r.landing(&mark));
+    let mut push = r.spawn("push", &mut r.landing(&mark));
     let server = r.past_the_hook(&mut push);
     write(&r.state().join(format!("{}.refs", r.id)), "{", 0o600);
     signal(server, libc::SIGCONT);
@@ -2299,9 +2527,9 @@ async fn an_end_that_cannot_be_recorded_is_reported() {
         "{}",
         text(&out)
     );
-    ok(&mut r.receive("renew"));
+    r.ok(&mut r.receive("renew"));
     r.receiver = r.probe(None).receiver;
-    ok(&mut r.fence(&r.mark_after(&mark, None)));
+    r.ok(&mut r.fence(&r.mark_after(&mark, None)));
 }
 
 /// The hub is away when a landing loses a lock, and at the next question. Once it
@@ -2320,9 +2548,9 @@ async fn a_report_that_the_hub_did_not_take_is_sent_again() {
     r.move_hub(forge.hub.url(), &gone);
     let mark = r.mark_after(&r.mark, Some(land));
     r.arm("held");
-    let mut push = Repo::spawn(&mut r.landing(&mark));
+    let mut push = r.spawn("push", &mut r.landing(&mark));
     let server = r.past_the_hook(&mut push);
-    end(lockers(server)[0], libc::SIGKILL);
+    r.end(r.lockers(server)[0], libc::SIGKILL);
     signal(server, libc::SIGCONT);
     let out = r.wait_output("push wait_with_output", push);
     assert!(out.status.success(), "{}", text(&out));
@@ -2336,7 +2564,7 @@ async fn a_report_that_the_hub_did_not_take_is_sent_again() {
 
     r.move_hub(&gone, forge.hub.url());
     let next = r.commit("writer", &[&r.head]);
-    ok(r.push("writer", "owner", &format!("{next}:{TASK}")));
+    r.ok(r.push("writer", "owner", &format!("{next}:{TASK}")));
     assert_eq!(r.waiting(), [file]);
     assert_eq!(reports_of(&forge.hub, "again").await, [] as [Value; 0]);
     for _ in 0..2 {
@@ -2357,7 +2585,7 @@ async fn a_report_that_the_hub_did_not_take_is_sent_again() {
 #[tokio::test]
 async fn a_report_arrives_with_the_documented_hooks() {
     let forge = Forge::start().await;
-    let real = ok(Command::new("sh").args(["-c", "command -v sqlite3"]));
+    let real = forge.ok(Command::new("sh").args(["-c", "command -v sqlite3"]));
     let kill = format!(
         "#!/bin/sh\nwhile IFS= read -r line; do\n\
          case $line in ROLLBACK*) kill -9 $PPID;; esac\n\
@@ -2380,13 +2608,13 @@ async fn a_report_arrives_with_the_documented_hooks() {
             write(&file, &text.replace(forge.hub.url(), &gone), 0o600);
         }
         let mark = r.mark_after(&r.mark, Some(land));
-        ok(&mut r.landing(&mark));
+        r.ok(&mut r.landing(&mark));
         r.assert_landed(&mark);
         let said = r.reports();
         let line = format!("pull request 1 landed at {}, but its locks", r.head);
         assert_eq!(said.matches(&line).count(), 1, "{said}");
         assert_eq!(said.contains("the hub did not take"), !hub, "{said}");
-        let shown = ok_both(&mut r.show());
+        let shown = r.ok_both(&mut r.show());
         assert!(shown.contains(&line), "{shown}");
         let events = forge.hub.admin().get_stream("EVT").await.unwrap();
         let sent = events
@@ -2412,9 +2640,9 @@ async fn a_lock_that_gives_no_answer_is_reported_and_released() {
     r.settings("answer_wait = \"1s\"\n");
     let mark = r.mark_after(&r.mark, Some(r.land().await));
     r.arm("held");
-    let mut push = Repo::spawn(&mut r.landing(&mark));
+    let mut push = r.spawn("push", &mut r.landing(&mark));
     let server = r.past_the_hook(&mut push);
-    let [holder, database, _] = lockers(server);
+    let [holder, database, _] = r.lockers(server);
     let holder = pidfd(holder).unwrap();
     signal(database, libc::SIGSTOP);
     signal(server, libc::SIGCONT);
@@ -2424,7 +2652,7 @@ async fn a_lock_that_gives_no_answer_is_reported_and_released() {
     assert!(r.reports().contains("gave no answer"), "{}", r.reports());
     ended_for(&holder, "holder exit", &r.stall());
     let next = r.commit("writer", &[&r.head]);
-    ok(r.push("writer", "owner", &format!("{next}:{TASK}")));
+    r.ok(r.push("writer", "owner", &format!("{next}:{TASK}")));
 }
 
 /// The hook waits as long as the holder may take for both locks, by the figure
@@ -2437,9 +2665,9 @@ async fn the_hook_and_the_holder_wait_by_the_same_figure() {
         r.settings("answer_wait = \"1s\"\n");
         let mark = r.mark_after(&r.mark, Some(r.land().await));
         r.arm("held");
-        let mut push = Repo::spawn(&mut r.landing(&mark));
+        let mut push = r.spawn("push", &mut r.landing(&mark));
         let server = r.past_the_hook(&mut push);
-        let [holder, database, source] = lockers(server);
+        let [holder, database, source] = r.lockers(server);
         let gone = pidfd(holder).unwrap();
         r.settings(&format!("answer_wait = \"{later}\"\n"));
         let stopped = if name == "both" {
@@ -2480,12 +2708,12 @@ async fn a_holder_killed_before_its_answer_moves_nothing() {
     let r = Repo::new(&forge, "early", false).await;
     let mark = r.mark_after(&r.mark, Some(r.land().await));
     r.arm("before");
-    let mut push = Repo::spawn(&mut r.landing(&mark));
+    let mut push = r.spawn("push", &mut r.landing(&mark));
     r.reached("before", &mut push);
     // The next `sqlite3` is the holder's.
     r.arm("database");
     r.open("before");
-    end(r.reached("database", &mut push), libc::SIGKILL);
+    r.end(r.reached("database", &mut push), libc::SIGKILL);
     assert!(
         !r.wait_output("push wait_with_output", push)
             .status
@@ -2498,7 +2726,7 @@ async fn a_holder_killed_before_its_answer_moves_nothing() {
         "{}",
         r.refusals()
     );
-    ok(&mut r.landing(&mark));
+    r.ok(&mut r.landing(&mark));
     r.assert_landed(&mark);
 }
 
@@ -2510,7 +2738,7 @@ async fn a_source_repository_renamed_under_its_lock_keeps_no_lock() {
     let r = Repo::new(&forge, "moved", true).await;
     let mark = r.mark_after(&r.mark, Some(r.land().await));
     r.arm("held");
-    let mut push = Repo::spawn(&mut r.landing(&mark));
+    let mut push = r.spawn("push", &mut r.landing(&mark));
     r.reached("held", &mut push);
     let (old, new) = (r.bare("writer"), forge.path("repos/writer/other.git"));
     std::fs::rename(&old, &new).unwrap();
@@ -2530,7 +2758,7 @@ async fn a_backup_put_back_in_place_is_refused_until_renewed() {
     let mut r = Repo::new(&forge, "restored", false).await;
     r.back_up();
     let landed = r.mark_after(&r.mark, Some(r.land().await));
-    ok(&mut r.landing(&landed));
+    r.ok(&mut r.landing(&landed));
     r.assert_landed(&landed);
     r.restore();
     let fence = format!("{}:{MARK}", r.mark_after(&r.mark, None));
@@ -2551,14 +2779,14 @@ async fn a_backup_put_back_in_place_is_refused_until_renewed() {
         assert!(!text(&out).contains("hgl-receiver "));
         r.assert_unmoved("restored");
     }
-    ok(&mut r.receive("renew"));
+    r.ok(&mut r.receive("renew"));
     let renewed = r.probe(None).receiver;
     assert_ne!(renewed, r.receiver);
     r.receiver = renewed;
     let out = r.output(r.push("lander", "owner", &fence));
     assert!(text(&out).contains("names another receiver"));
     let mark = r.mark_after(&r.mark, Some(r.land().await));
-    ok(&mut r.landing(&mark));
+    r.ok(&mut r.landing(&mark));
     r.assert_landed(&mark);
 }
 
@@ -2580,18 +2808,17 @@ async fn a_push_that_a_landing_overtakes_leaves_the_record_right() {
         r.arm("late");
         let own = r.commit("owner", &[&r.base]);
         let mut second = r.push_many("owner", "owner", &[&format!("{own}:{MAIN}")]);
-        let mut second = Repo::spawn(second.arg("--no-atomic"));
+        let mut second = r.spawn("second", second.arg("--no-atomic"));
         r.reached("late", &mut second);
-        let mut late = r.gate("late", Some(&second), &[]);
+        let mut late = r.gate("late", Some(&second));
 
         r.arm(barrier);
-        let mut landing = Repo::spawn(&mut r.landing(&mark));
-        r.reached_with(barrier, &mut landing, &[("second", second.id())]);
-        let mut landed = r.gate(barrier, Some(&landing), &[("second", second.id())]);
+        let mut landing = r.spawn("landing", &mut r.landing(&mark));
+        r.reached(barrier, &mut landing);
+        let mut landed = r.gate(barrier, Some(&landing));
         late.write_all(b"\n").unwrap();
         drop(late);
-        let what = format!("second wait_with_output ({barrier})");
-        let out = r.wait_output_with(&what, second, &[("landing", landing.id())]);
+        let out = r.wait_output(&format!("second wait_with_output ({barrier})"), second);
         assert!(!out.status.success(), "{barrier}: {}", text(&out));
 
         landed.write_all(b"\n").unwrap();
@@ -2620,19 +2847,18 @@ async fn a_renewal_waits_for_an_accepted_push() {
             r.fence(&mark)
         };
         r.arm("held");
-        let mut push = Repo::spawn(&mut push);
+        let mut push = r.spawn("push", &mut push);
         let server = r.past_the_hook(&mut push);
         let old = std::fs::read(r.seed()).unwrap();
-        let mut renew = Repo::spawn(&mut r.receive("renew"));
-        let mut said = String::new();
-        let mut err = BufReader::new(renew.stderr.take().unwrap());
-        err.read_line(&mut said).unwrap();
+        let mut renew = r.spawn("renew", &mut r.receive("renew"));
+        let mut err = renew.stderr.take().unwrap();
+        let said = read_line_guarded(&mut err, renew.id(), "renew waiting for stderr", &r.stall());
         // Without a wait it has ended by now, and the old attempt still commits.
         let waits = said.contains(&format!("waiting for push {server}"));
         let kept = std::fs::read(r.seed()).unwrap() == old;
         r.assert_unmoved("not committed yet");
         signal(server, libc::SIGCONT);
-        let out = r.wait_output_with("push wait_with_output", push, &[("renew", renew.id())]);
+        let out = r.wait_output("push wait_with_output", push);
         assert!(waits && kept, "renewed under an accepted push: {said}");
         assert!(out.status.success(), "{}", text(&out));
         assert_eq!(r.at(MARK), mark);
@@ -2644,7 +2870,7 @@ async fn a_renewal_waits_for_an_accepted_push() {
         assert!(text(&late).contains("names another receiver"));
         assert_eq!(r.at(MARK), mark);
         r.receiver = r.probe(None).receiver;
-        ok(&mut r.fence(&r.mark_after(&mark, None)));
+        r.ok(&mut r.fence(&r.mark_after(&mark, None)));
     }
 }
 
@@ -2655,13 +2881,13 @@ async fn a_landing_renewed_before_its_locks_moves_nothing() {
     let r = Repo::new(&forge, "between", false).await;
     let mark = r.mark_after(&r.mark, Some(r.land().await));
     r.arm("before");
-    let mut push = Repo::spawn(&mut r.landing(&mark));
+    let mut push = r.spawn("push", &mut r.landing(&mark));
     r.reached("before", &mut push);
     // The next `sqlite3` is the holder's.
     r.arm("database");
     r.open("before");
     r.reached("database", &mut push);
-    ok(&mut r.receive("renew"));
+    r.ok(&mut r.receive("renew"));
     r.open("database");
     assert!(
         !r.wait_output("push wait_with_output", push)
@@ -2680,15 +2906,14 @@ async fn a_fence_that_waits_for_a_renewal_moves_nothing() {
     let forge = Forge::start().await;
     let r = Repo::new(&forge, "turn", false).await;
     r.arm("before");
-    let mut push = Repo::spawn(&mut r.fence(&r.mark_after(&r.mark, None)));
+    let mut push = r.spawn("push", &mut r.fence(&r.mark_after(&r.mark, None)));
     r.reached("before", &mut push);
     let path = r.state().join(format!("{}.lock", r.id));
     let lock = std::fs::File::open(&path).unwrap();
     lock.lock().unwrap();
     let opened = opening(&path);
     r.open("before");
-    let stall = r.stall().with_peer("push", push.id());
-    let seen = readable(&opened, push.id(), "inotify open record lock", &stall);
+    let seen = readable(&opened, push.id(), "inotify open record lock", &r.stall());
     assert!(seen, "{}", r.refusals());
     write(&r.seed(), &hgl_ai_kit::hub::new_id(), 0o600);
     drop(lock);
@@ -2725,18 +2950,18 @@ async fn a_backup_from_before_an_unrecorded_landing_is_refused() {
         r.back_up();
         let mark = r.mark_after(&r.mark, Some(r.land().await));
         r.arm("after");
-        let mut push = Repo::spawn(&mut r.landing(&mark));
+        let mut push = r.spawn("push", &mut r.landing(&mark));
         let [server, hook] = r.stands("after", &mut push);
         r.assert_landed(&mark);
-        end(hook, libc::SIGKILL);
-        let holder = lockers(server)[0];
+        r.end(hook, libc::SIGKILL);
+        let holder = r.lockers(server)[0];
         let gone = pidfd(holder).unwrap();
         match holder_looks {
             "last" => signal(holder, libc::SIGSTOP),
-            "never" => end(holder, libc::SIGKILL),
+            "never" => r.end(holder, libc::SIGKILL),
             _ => {}
         }
-        end(server, libc::SIGKILL);
+        r.end(server, libc::SIGKILL);
         r.wait_output("push wait_with_output", push);
         r.disarm("after");
         if holder_looks == "last" {
@@ -2757,10 +2982,10 @@ async fn a_backup_from_before_an_unrecorded_landing_is_refused() {
         } else {
             r.assert_unrecorded(&mark);
         }
-        ok(&mut r.receive("renew"));
+        r.ok(&mut r.receive("renew"));
         r.receiver = r.probe(None).receiver;
         let mark = r.mark_after(&r.mark, Some(r.land().await));
-        ok(&mut r.landing(&mark));
+        r.ok(&mut r.landing(&mark));
         r.assert_landed(&mark);
     }
 }
@@ -2800,7 +3025,7 @@ async fn unreadable_settings_stop_only_the_guarded_refs() {
         std::fs::remove_file(r.state().join(name)).unwrap();
     }
     let next = r.commit("writer", &[&r.head]);
-    ok(r.push("writer", "owner", &format!("{next}:{TASK}")));
+    r.ok(r.push("writer", "owner", &format!("{next}:{TASK}")));
     let main = format!("{}:{MAIN}", r.merge);
     for refs in [vec![main.clone()], vec![main, format!("{mark}:{MARK}")]] {
         let refs: Vec<&str> = refs.iter().map(String::as_str).collect();
@@ -2824,7 +3049,7 @@ async fn a_copy_of_the_primary_has_another_identity() {
     let bare = r.bare("owner");
     let real = bare.with_extension("real");
     std::fs::rename(&bare, &real).unwrap();
-    ok(Command::new("cp").arg("-a").arg(&real).arg(&bare));
+    r.ok(Command::new("cp").arg("-a").arg(&real).arg(&bare));
     r.assert_unmoved("the copy has the same refs");
     assert_ne!(r.probe(None).receiver, r.receiver);
     let fence = r.mark_after(&r.mark, None);
@@ -2835,7 +3060,7 @@ async fn a_copy_of_the_primary_has_another_identity() {
     std::fs::remove_dir_all(&bare).unwrap();
     std::fs::rename(&real, &bare).unwrap();
     assert_eq!(r.probe(None).receiver, r.receiver);
-    ok(&mut r.landing(&mark));
+    r.ok(&mut r.landing(&mark));
     r.assert_landed(&mark);
     assert_ne!(r.at(MAIN), NONE);
 }
