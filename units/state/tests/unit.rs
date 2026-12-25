@@ -9301,3 +9301,289 @@ async fn state_list_refuses_unknown_kinds_and_malformed_flags_as_usage() {
         assert!(e.to_string().contains(kinds), "{args:?}: {e}");
     }
 }
+
+async fn status(c: &Ctx, opts: &[&str]) -> anyhow::Result<hgl_ai_kit::command::Done> {
+    let args: Vec<_> = ["status"].iter().chain(opts).copied().collect();
+    let args: Vec<_> = args.into_iter().map(String::from).collect();
+    command::run(c.hub.as_ref(), &args).await
+}
+
+#[tokio::test]
+async fn status_filters_by_wait_cause_and_caps_rows_after_priority_order() {
+    use hgl_ai_kit::Hub;
+    use hgl_ai_kit::command::{EXIT_USAGE, exit_code_for};
+    let (bus, _) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    bus.connect("rules")
+        .doc_create("doc.rules.rules", json!({"queue_priority":["beta"]}))
+        .await
+        .unwrap();
+    let at = "20261218T000000Z";
+    let task = |repo: &str, issue: u64, prio: bool, queued: Option<&str>, state: Value| {
+        let mut doc = json!({"repo":repo,"issue":issue,"priority":prio,"state":state});
+        if let Some(q) = queued {
+            doc["queue"] = json!({"priority":prio,"created_at":q});
+        }
+        doc
+    };
+    let wait = |on: &str| json!({"name":"WAITING","since":at,"place":1,"for":on});
+    let coding = json!({"name":"CODING","since":at,"place":1});
+    let q1 = Some("2026-12-18T00:00:01Z");
+    let q2 = Some("2026-12-18T00:00:02Z");
+    let rows = [
+        ("task.alpha.1", task("alpha", 1, true, q1, wait("owner"))),
+        ("task.beta.2", task("beta", 2, false, q2, wait("owner"))),
+        ("task.alpha.3", task("alpha", 3, false, q1, wait("room"))),
+        ("task.beta.4", task("beta", 4, false, None, coding)),
+    ];
+    for (key, doc) in rows {
+        store(&c, key, doc).await;
+    }
+    let host = json!({"host":"host-a","updated_at":at,"memcap_gb":32,"work_root_free_gb":100});
+    store(&c, "host.host-a", host).await;
+
+    let all = status(&c, &[]).await.unwrap().value;
+    assert_eq!(all["hosts"].as_array().unwrap().len(), 1);
+    let cases: [(&[&str], &[&str]); 10] = [
+        (&["--for", "owner"], &["alpha#1", "beta#2"]),
+        (&["--for", "OWNER"], &["alpha#1", "beta#2"]),
+        (&["--for", "room"], &["alpha#3"]),
+        (&["--for", "review"], &[]),
+        (&["--state", "CODING", "--for", "owner"], &[]),
+        (&["--limit", "2"], &["alpha#1", "beta#2"]),
+        (&["--limit", "1"], &["alpha#1"]),
+        (
+            &["--limit", "10"],
+            &["alpha#1", "beta#2", "alpha#3", "beta#4"],
+        ),
+        (&["--for", "owner", "--limit", "1"], &["alpha#1"]),
+        (
+            &["--repo", "beta", "--for", "owner", "--limit", "5"],
+            &["beta#2"],
+        ),
+    ];
+    for (options, wanted) in cases {
+        let shown = status(&c, options).await.unwrap();
+        let names: Vec<_> = shown.value["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| format!("{}#{}", t["repo"].as_str().unwrap(), t["issue"]))
+            .collect();
+        assert_eq!(names, wanted, "{options:?}");
+        for name in ["alpha#1", "beta#2", "alpha#3", "beta#4"] {
+            let listed = shown.text.lines().any(|l| l.starts_with(name));
+            assert_eq!(listed, wanted.contains(&name), "{options:?}: {name}");
+        }
+        for rest in ["hosts", "seats", "aside", "overrides"] {
+            assert_eq!(shown.value[rest], all[rest], "{options:?}");
+        }
+    }
+    let refused: [&[&str]; 11] = [
+        &["--for"],
+        &["--for", "bogus"],
+        &["--for", "--limit"],
+        &["--for", "owner", "--for", "room"],
+        &["--limit"],
+        &["--limit", "0"],
+        &["--limit", "-1"],
+        &["--limit", "+1"],
+        &["--limit", "abc"],
+        &["--limit", "--for"],
+        &["--limit", "1", "--limit", "2"],
+    ];
+    for options in refused {
+        let why = status(&c, options).await.unwrap_err();
+        assert_eq!(exit_code_for(&why), EXIT_USAGE, "{options:?}: {why}");
+    }
+    let secret = format!("ghp_{}", "a1".repeat(12));
+    let home = ["/", "home", "/alice/creds"].concat();
+    for flag in ["--for", "--limit"] {
+        for sensitive in [secret.as_str(), home.as_str()] {
+            let why = status(&c, &[flag, sensitive]).await.unwrap_err();
+            let msg = why.to_string();
+            assert_eq!(exit_code_for(&why), EXIT_USAGE, "{flag}: {msg}");
+            assert!(!msg.contains(sensitive), "{flag}: {msg}");
+            assert!(msg.contains("[redacted]"), "{flag}: {msg}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn status_day_reads_today_and_named_dates_masks_secrets_and_rejects_bad_input() {
+    use hgl_ai_kit::command::{EXIT_FAIL, EXIT_USAGE, exit_code_for};
+    let (bus, clock) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let missing = status(&c, &["day"]).await.unwrap_err();
+    assert_eq!(exit_code_for(&missing), EXIT_FAIL);
+
+    let secret = format!("ghp_{}", "a1".repeat(12));
+    let home = ["/", "home", "/alice/creds"].concat();
+    let rule_text = format!("cap: uses {secret} at {home}");
+    let day_18 = json!({
+        "day": "2026-12-18",
+        "folded": {"id": "e1", "place": 1},
+        "lines": [
+            {"at": "20261218T090000Z", "kind": "release", "text": "demo v1.4.0",
+             "repo": "demo", "version": "v1.4.0"},
+            {"at": "20261218T100000Z", "kind": "landing", "text": "Fix build",
+             "repo": "demo", "issue": 12, "pr": 40},
+            {"at": "20261218T103000Z", "kind": "landing", "text": "hgl-ai PR #365",
+             "repo": "hgl-ai", "pr": 365},
+            {"at": "20261218T110000Z", "kind": "deploy", "text": "state a1b2c3d rolled",
+             "unit": "state", "version": "a1b2c3d", "hosts": ["host-a"]},
+            {"at": "20261218T120000Z", "kind": "rule", "text": rule_text,
+             "key": "cap", "revision": 2}
+        ]
+    });
+    store(&c, "day.2026-12-18", day_18).await;
+    let day_19 = json!({
+        "day": "2026-12-19",
+        "folded": {"id": "e2", "place": 2},
+        "lines": [{"at": "20261219T080000Z", "kind": "rule", "text": "cap: 4"}],
+        "cut": 3
+    });
+    store(&c, "day.2026-12-19", day_19).await;
+    store(&c, "day.2026-12-20", json!({"withdrawn": true})).await;
+
+    let today = status(&c, &["day"]).await.unwrap();
+    assert_eq!(today.value["day"], "2026-12-18");
+    let lines: Vec<_> = today.text.lines().collect();
+    assert_eq!(lines[0], "2026-12-18 (5 lines)");
+    assert_eq!(lines[1], "20261218T090000Z release demo v1.4.0");
+    assert_eq!(lines[2], "20261218T100000Z landing demo#12: Fix build");
+    assert_eq!(lines[3], "20261218T103000Z landing hgl-ai PR #365");
+    assert_eq!(lines[4], "20261218T110000Z deploy state a1b2c3d rolled");
+    assert!(lines[5].contains("[redacted]"), "{}", lines[5]);
+    assert!(!today.text.contains(&secret) && !today.text.contains(&home));
+    let json_text = today.value.to_string();
+    assert!(!json_text.contains(&secret) && !json_text.contains(&home));
+
+    clock.advance(chrono::Duration::days(1));
+    let next = status(&c, &["day"]).await.unwrap();
+    assert_eq!(next.value["day"], "2026-12-19");
+    assert_eq!(next.value["cut"], 3);
+    assert!(next.text.starts_with("2026-12-19 (1 line, 3 cut)\n"));
+
+    let named = status(&c, &["day", "2026-12-18"]).await.unwrap();
+    assert_eq!(named.value, today.value);
+    assert_eq!(named.text, today.text);
+
+    for absent in ["2026-12-20", "2026-12-21"] {
+        let err = status(&c, &["day", absent]).await.unwrap_err();
+        assert_eq!(exit_code_for(&err), EXIT_FAIL, "{absent}: {err}");
+    }
+    let bad: [&[&str]; 6] = [
+        &["day", "2026-2-5"],
+        &["day", "2026-13-01"],
+        &["day", "2026-02-30"],
+        &["day", "not-a-date"],
+        &["day", "--json"],
+        &["day", "2026-12-18", "extra"],
+    ];
+    for opts in bad {
+        let why = status(&c, opts).await.unwrap_err();
+        assert_eq!(exit_code_for(&why), EXIT_USAGE, "{opts:?}: {why}");
+    }
+    for sensitive in [secret.as_str(), home.as_str()] {
+        let why = status(&c, &["day", sensitive]).await.unwrap_err();
+        let msg = why.to_string();
+        assert_eq!(exit_code_for(&why), EXIT_USAGE, "{msg}");
+        assert!(!msg.contains(sensitive), "{msg}");
+        assert!(msg.contains("[redacted]"), "{msg}");
+    }
+}
+
+#[tokio::test]
+async fn status_usual_reads_one_or_all_repos_masks_secrets_and_rejects_bad_input() {
+    use hgl_ai_kit::command::{EXIT_FAIL, EXIT_USAGE, exit_code_for};
+    let (_, c) = context();
+
+    let empty = status(&c, &["usual"]).await.unwrap();
+    assert_eq!(empty.value, json!([]));
+    assert_eq!(empty.text, "REPO STEP UNIT USUAL COUNT\n");
+    let missing = status(&c, &["usual", "demo"]).await.unwrap_err();
+    assert_eq!(exit_code_for(&missing), EXIT_FAIL);
+
+    let secret = format!("ghp_{}", "a1".repeat(12));
+    let home = ["/", "home", "/alice/creds"].concat();
+    let demo = json!({
+        "repo": "demo",
+        "folded": {"id": "e1", "place": 1},
+        "rows": [
+            {"state": "CODING", "usual_s": 2400, "count": 5, "recent_s": [2400]},
+            {"state": "CODING", "unit": "console", "usual_s": 2100, "count": 3,
+             "recent_s": [2100]},
+            {"state": "WAITING", "for": "room", "usual_s": 600, "count": 1, "recent_s": [600]}
+        ]
+    });
+    let alpha = json!({
+        "repo": "alpha",
+        "folded": {"id": format!("id {secret}"), "place": 2},
+        "rows": [
+            {"state": "BUILDING", "unit": home, "usual_s": 3665, "count": 2, "recent_s": [3665]}
+        ]
+    });
+    let dotted = json!({
+        "repo": "my.repo",
+        "folded": {"id": "e3", "place": 3},
+        "rows": []
+    });
+    store(&c, "usual.demo", demo).await;
+    store(&c, "usual.alpha", alpha).await;
+    let key = format!("usual.{}", hgl_ai_state::token("my.repo"));
+    store(&c, &key, dotted).await;
+    store(&c, "usual.gone", json!({"withdrawn": true})).await;
+
+    let one = status(&c, &["usual", "demo"]).await.unwrap();
+    assert_eq!(one.value["repo"], "demo");
+    assert_eq!(
+        one.text,
+        "REPO STEP UNIT USUAL COUNT\n\
+         demo CODING (all) 40m 5\n\
+         demo CODING console 35m 3\n\
+         demo WAITING:room (all) 10m 1\n"
+    );
+
+    let dot = status(&c, &["usual", "my.repo"]).await.unwrap();
+    assert_eq!(dot.value["repo"], "my.repo");
+    assert_eq!(dot.text, "REPO STEP UNIT USUAL COUNT\n");
+
+    let all = status(&c, &["usual"]).await.unwrap();
+    let list = all.value.as_array().unwrap();
+    let repos: Vec<_> = list.iter().map(|d| d["repo"].as_str().unwrap()).collect();
+    assert_eq!(repos, ["alpha", "demo", "my.repo"]);
+    assert!(all.text.contains("alpha BUILDING [redacted] 1h1m5s 2\n"));
+    assert!(all.text.contains("demo CODING console 35m 3\n"));
+    assert!(!all.text.contains(&secret) && !all.text.contains(&home));
+    let json_text = all.value.to_string();
+    assert!(!json_text.contains(&secret) && !json_text.contains(&home));
+
+    let gone = status(&c, &["usual", "gone"]).await.unwrap_err();
+    assert_eq!(exit_code_for(&gone), EXIT_FAIL);
+
+    let bad: [&[&str]; 4] = [
+        &["usual", ""],
+        &["usual", "--json"],
+        &["usual", "demo#1"],
+        &["usual", "demo", "extra"],
+    ];
+    for opts in bad {
+        let why = status(&c, opts).await.unwrap_err();
+        assert_eq!(exit_code_for(&why), EXIT_USAGE, "{opts:?}: {why}");
+    }
+    let bad_secret = format!("bad#{secret}");
+    for sensitive in [bad_secret.as_str(), home.as_str()] {
+        let why = status(&c, &["usual", sensitive]).await.unwrap_err();
+        let msg = why.to_string();
+        assert_eq!(exit_code_for(&why), EXIT_USAGE, "{msg}");
+        assert!(!msg.contains(&secret) && !msg.contains(&home), "{msg}");
+        assert!(msg.contains("[redacted]"), "{msg}");
+    }
+}
