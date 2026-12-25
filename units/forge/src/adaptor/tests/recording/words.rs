@@ -1087,6 +1087,34 @@ async fn a_correction_with_its_issues_fixed_also_goes_where_an_unskip_wrote() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_start_holds_the_issue_of_an_unskip_for_a_correction_with_its_issues_fixed() {
+    // Each document that the correction's first try after the start reads.
+    let recorded = format!("doc.forge.recorded.{}", crate::fact::digest(&"e-2"));
+    for name in [place_of("dec-1"), recorded, "doc.rules.rules".to_owned()] {
+        let (mut rig, _faults, running) = skipped_and_corrected().await;
+        // Its issue is saved, and the comment there fails.
+        rig.forge(|f| f.answers = [Some(503)].into());
+        rig.later().await;
+        assert_eq!(ask(&rig.bus, "unskip").await, "done");
+        assert_eq!((rig.at(30).len(), rig.all()), (1, 1), "{name}");
+        running.stop().await.unwrap();
+        let faults = rig.faulty();
+        decisions::load(&rig.ingress).await.unwrap();
+        let next = with(decision("dec-3"), json!({"issue":"demo#30"}));
+        let next = rig.message(draft(decisions::DECIDED, "e-3", next, None));
+        let done = decisions::handle(&rig.ingress, rig.ingress.hub.as_ref(), &next).await;
+        assert_eq!(done, Handled::Done);
+        faults.reads.lock().unwrap().push_back(name.clone());
+        rig.go();
+        rig.idle().await;
+        assert!(faults.reads.lock().unwrap().is_empty(), "{name}");
+        assert_eq!(rig.all(), 1, "{name}");
+        rig.later().await;
+        in_order(&rig);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_unskip_after_a_correction_says_that_the_later_one_holds() {
     let mut rig = Rig::new();
     rig.stop();

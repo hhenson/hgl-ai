@@ -351,7 +351,9 @@ impl Decisions {
             to,
             has: BTreeSet::new(),
             unstated: entry.stated.is_none() && item.to.is_empty(),
-            unplaced: entry.decision.is_some() && item.to.is_empty(),
+            // Also where its issues are saved: an unskip can have written an earlier one on
+            // another since, and a start knows that only from the place.
+            unplaced: entry.decision.is_some(),
             decision: entry.decision.clone(),
             failed: false,
             behind: false,
