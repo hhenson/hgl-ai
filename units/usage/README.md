@@ -148,8 +148,9 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
 - The 12-hex account fingerprint and optional `profile` are resolved from the turn's
   login `account` (or the worker's standing binding in `doc.usage.task.*`) through the
   single unambiguous standing non-forgotten, non-replaced `doc.usage.account.*` record on
-  that host and runtime at or before the turn's place and end. Unresolved logins (even
-  12-hex strings) and ambiguous mappings (such as an account switch during or after the
+  that host and runtime at or before the turn's place and with `observed_at` and
+  `collected_at` strictly before the turn's start. Unresolved logins (even 12-hex
+  strings) and ambiguous mappings (such as an account switch at, during, or after the
   turn) are logged with a warning and skipped rather than emitting an invalid or
   misattributed event.
 - A control seat uses its name; a worker or topic seat uses `<role|name>-<issue>` when it

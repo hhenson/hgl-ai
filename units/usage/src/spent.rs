@@ -273,20 +273,18 @@ async fn resolve_account(
     if active.len() != 1 {
         return Ok(None);
     }
-    let rec = active[0];
-    let stamps_at_most = |r: &UsageRecord, limit| {
-        parse_stamp(&r.observed_at).is_some_and(|t| t <= limit)
-            && parse_stamp(&r.collected_at).is_some_and(|t| t <= limit)
+    let limit = started.min(ended);
+    let stamps_before = |r: &UsageRecord| {
+        parse_stamp(&r.observed_at).is_some_and(|t| t < limit)
+            && parse_stamp(&r.collected_at).is_some_and(|t| t < limit)
     };
-    if !stamps_at_most(rec, ended) {
+    // Require strict pre-start evidence on every standing record for this login: stamps
+    // have second precision, and another login sharing the previous vendor account can
+    // overwrite its document's host/login so only the replacement record still matches.
+    if !matching.iter().all(stamps_before) {
         return Ok(None);
     }
-    // When this login has switched accounts (another standing, replaced, or forgotten
-    // record exists for it), require all records to predate the turn's start so a mid-turn
-    // switch is never misattributed.
-    if matching.len() > 1 && !matching.iter().all(|r| stamps_at_most(r, started)) {
-        return Ok(None);
-    }
+    let rec = active[0];
     Ok(Some((rec.account.clone(), rec.profile.clone())))
 }
 

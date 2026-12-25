@@ -333,7 +333,40 @@ async fn ambiguous_account_switch_during_or_after_turn_is_skipped() {
     b.turn(2, "turn-mid-switch", turn).await;
     assert!(b.spent_events().is_empty());
 
-    // 3) Sole standing record first folded AFTER the turn's EVT place is also skipped.
+    // 3) Same-second switch at `started_at` (12:00:00): second precision cannot order them.
+    let b = bench();
+    let mut acct_a = account_reading("host-a", "claude-a", "111111111111", None);
+    acct_a["observed_at"] = json!("20261219T115000Z");
+    acct_a["collected_at"] = json!("20261219T115004Z");
+    b.account("acct-a", "host-a", acct_a).await;
+    let mut acct_b = account_reading("host-a", "claude-a", "222222222222", None);
+    acct_b["observed_at"] = json!("20261219T120000Z");
+    acct_b["collected_at"] = json!("20261219T120000Z");
+    b.account("acct-b", "host-a", acct_b).await;
+    let turn = spent_worker_turn(Some("claude-a"));
+    b.turn(2, "turn-same-second-switch", turn).await;
+    assert!(b.spent_events().is_empty());
+
+    // 4) Another login overwrites shared account A's host/login, then `claude-a` switches to
+    // B mid-turn at 12:10 so only B matches `(host-a, claude-a)`: still skipped.
+    let b = bench();
+    let mut acct_a = account_reading("host-a", "claude-a", "111111111111", None);
+    acct_a["observed_at"] = json!("20261219T115000Z");
+    acct_a["collected_at"] = json!("20261219T115004Z");
+    b.account("acct-a", "host-a", acct_a).await;
+    let mut shared_a = account_reading("host-b", "claude-other", "111111111111", None);
+    shared_a["observed_at"] = json!("20261219T115500Z");
+    shared_a["collected_at"] = json!("20261219T115504Z");
+    b.account("acct-a-shared", "host-b", shared_a).await;
+    let mut acct_b = account_reading("host-a", "claude-a", "222222222222", None);
+    acct_b["observed_at"] = json!("20261219T121000Z");
+    acct_b["collected_at"] = json!("20261219T121004Z");
+    b.account("acct-b", "host-a", acct_b).await;
+    let turn = spent_worker_turn(Some("claude-a"));
+    b.turn(2, "turn-shared-overwrite-switch", turn).await;
+    assert!(b.spent_events().is_empty());
+
+    // 5) Sole standing record first folded AFTER the turn's EVT place is also skipped.
     let b = bench();
     let early_turn = b
         .publish(
