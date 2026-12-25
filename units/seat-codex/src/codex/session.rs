@@ -9,15 +9,15 @@ use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::io::{Read as _, Seek as _, Write as _};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use rustix::fs::{
-    AtFlags, CWD, Dir, FileType, FlockOperation, Mode, OFlags, fchmod, flock, mkdirat, openat,
-    renameat, statat, unlinkat,
+    AtFlags, CWD, Dir, FileType, FlockOperation, Mode, OFlags, fchmod, flock, fstat, mkdirat,
+    openat, renameat, statat, unlinkat,
 };
 use rustix::io::{Errno, retry_on_intr};
 use rustix::path::Arg;
@@ -716,6 +716,53 @@ fn clear_cut_off(ending: &OwnedFd, b: &Binding) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// State of `<login>/sessions/.ending/` for read-only `health` inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    /// Absent or empty.
+    Clean,
+    /// A live `forget` holds the exclusive lock on `sessions/.ending/`.
+    Busy,
+    /// Leftover entries from an interrupted `forget` (no `forget` holds the lock).
+    Leftover(usize),
+}
+
+/// Inspect `<login>/sessions/.ending/` relative to an already-verified login directory
+/// descriptor. Read-only and never follows symlinks.
+pub fn ending_at(login: BorrowedFd<'_>, uid: u32) -> io::Result<Ending> {
+    let sessions = match open_dir(login, "sessions") {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(Ending::Clean),
+        Err(e) => return Err(e.into()),
+    };
+    if fstat(&sessions)?.st_uid != uid {
+        return Err(io::Error::other(
+            "sessions directory is not owned by this user",
+        ));
+    }
+    let ending = match open_dir(&sessions, ENDING) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(Ending::Clean),
+        Err(e) => return Err(e.into()),
+    };
+    if fstat(&ending)?.st_uid != uid {
+        return Err(io::Error::other(
+            "sessions/.ending is not owned by this user",
+        ));
+    }
+    match retry_on_intr(|| flock(&ending, FlockOperation::NonBlockingLockShared)) {
+        Ok(()) => {}
+        Err(Errno::WOULDBLOCK) => return Ok(Ending::Busy),
+        Err(e) => return Err(e.into()),
+    }
+    let count = names(&ending)?.len();
+    Ok(if count == 0 {
+        Ending::Clean
+    } else {
+        Ending::Leftover(count)
+    })
 }
 
 /// Delete the transcripts of the tasks that ended `keep` or longer before `now`. One that

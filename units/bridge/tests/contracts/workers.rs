@@ -150,7 +150,12 @@ if [ -f "sends.$n" ]; then
   IFS= read -r reply <&3
   exec 3>&-
 fi
-if [ -p "gate.$n" ]; then read -r _ < "gate.$n"; fi
+if [ -f "gate.$n" ]; then
+  IFS= read -r gate < "gate.$n"
+  exec 3<> "/dev/tcp/$gate" || exit 1
+  IFS= read -r _ <&3
+  exec 3>&-
+fi
 if [ -f "hold.$n" ]; then read -r line || exit 1; fi
 out=$(fill "$answer")
 echo "$out"
@@ -166,7 +171,10 @@ fi
 /// The task's base: the head of a first writer's tree.
 const H0: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-struct Script(PathBuf);
+struct Script(
+    PathBuf,
+    std::sync::Mutex<BTreeMap<usize, std::net::TcpListener>>,
+);
 
 impl Script {
     fn new(dir: PathBuf, head: PathBuf, answer: Value) -> Self {
@@ -179,7 +187,7 @@ impl Script {
         std::fs::write(dir.join("program"), text).unwrap();
         let mode = std::fs::Permissions::from_mode(0o755);
         std::fs::set_permissions(dir.join("program"), mode).unwrap();
-        let script = Self(dir);
+        let script = Self(dir, Default::default());
         script.answers(answer);
         script
     }
@@ -241,33 +249,32 @@ impl Script {
     }
     /// Hold run N after preparation until [`Self::release`] opens its gate.
     fn gate(&self, run: usize) {
-        let path = self.0.join(format!("gate.{run}"));
-        let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
-        // SAFETY: `path` is a C string that lives through the call.
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::fs::write(
+            self.0.join(format!("gate.{run}")),
+            format!("{}/{}\n", addr.ip(), addr.port()),
+        )
+        .unwrap();
+        self.1.lock().unwrap().insert(run, listener);
     }
     async fn release(&self, hub: &MemoryHub, run: usize) {
-        use std::os::unix::fs::OpenOptionsExt;
-        if let Some(why) = turn_crashed(hub) {
-            panic!("{why}");
-        }
-        let path = self.0.join(format!("gate.{run}"));
-        let write_path = path.clone();
-        let mut writer = tokio::task::spawn_blocking(move || std::fs::write(write_path, "\n"));
+        use tokio::io::AsyncWriteExt;
+        let listener = self
+            .1
+            .lock()
+            .unwrap()
+            .remove(&run)
+            .expect("missing gate listener");
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
         tokio::select! {
             biased;
-            wrote = &mut writer => {
-                wrote.unwrap().unwrap();
+            accepted = listener.accept() => {
+                let (mut stream, _) = accepted.unwrap();
+                let _ = stream.write_all(b"\n").await;
             }
             () = hub.until(|h| turn_crashed(h).is_some()) => {
-                // Open the read end non-blockingly so any blocked O_WRONLY open unblocks,
-                // and wait for the blocking thread to finish before unwinding.
-                let drain = std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(&path);
-                let _ = writer.await;
-                drop(drain);
                 panic!("{}", turn_crashed(hub).unwrap());
             }
         }
@@ -5476,7 +5483,7 @@ async fn waiting_on_a_reply_pipe_fails_when_the_command_does_not_start() {
 }
 
 /// Releasing a turn's gate fails at once when the turn's command cannot start,
-/// unblocking the FIFO open instead of hanging without a reader (hgl-ai#5183).
+/// even when the gate wait is already pending before the failed spawn runs (hgl-ai#5183).
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 #[should_panic(expected = "the turn's command did not start")]
@@ -5486,6 +5493,15 @@ async fn releasing_a_gate_fails_when_the_command_does_not_start() {
     let _running = w.start().await;
     w.bind("impl", 1).await;
     w.roles.gate(1);
+    let admit = w.h.p.hub.gate(&format!("put:{DOC}"));
     w.assign("gated").await;
-    w.roles.release(&w.h.p.hub, 1).await;
+    admit.reached().await;
+    let mut releasing = std::pin::pin!(w.roles.release(&w.h.p.hub, 1));
+    tokio::select! {
+        biased;
+        () = &mut releasing => panic!("release returned before the turn spawned"),
+        () = std::future::ready(()) => {}
+    }
+    admit.open();
+    releasing.await;
 }
