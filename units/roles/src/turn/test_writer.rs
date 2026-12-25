@@ -1,15 +1,12 @@
 //! The turn of a test writer (hgl-ai#5372). It works in the task's test tree, which `tree copy`
 //! puts at the commit of the build under test, and its round end goes to a probe branch. So
 //! nothing of it reaches the task's tree or its branch, and the bridge is told `writes` false.
-use super::*;
+use super::{probe::checkout, *};
 use crate::{
     distil::document,
     test_writer::{Ask, Open, Tested},
 };
 use std::io::ErrorKind;
-
-/// `git` with no hook of the repository.
-const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
 
 /// The open ask of the test tree `key` on this host.
 struct Kept {
@@ -40,75 +37,6 @@ impl Kept {
         serde_json::to_writer(&mut new, &self.open)?;
         new.persist(&self.path)?;
         Ok(())
-    }
-}
-
-/// The checkout of the test tree at `dir`, as the round end takes it: on the probe branch.
-fn checkout(
-    j: &Job,
-    open: &Open,
-    dir: PathBuf,
-    start: &str,
-    control: &Control<'_>,
-) -> Result<Checkout> {
-    let branch = open.branch(j.issue());
-    let meta = json!({"repo":j.repo(),"issue":j.issue(),"start":start,"branch":branch});
-    let file = serde_json::from_value(meta.clone())?;
-    let mut ck = Checkout::open(dir, file, meta, true)?;
-    ck.trees.git.under(control.stop.clone());
-    Ok(ck)
-}
-
-impl Checkout {
-    fn quiet_git(&self, args: &[&str]) -> Result<()> {
-        let args = NO_HOOKS.iter().chain(args);
-        self.trees.git.run(&self.trees.checkout, args)?;
-        Ok(())
-    }
-
-    /// The round end of a test writer: its commit, on the forge at the probe branch.
-    async fn probe_end(&self, start: &str, until: Until) -> (Value, bool) {
-        let (mut end, committed) = self.round_end(start, until).await;
-        end["branch"] = json!("probe");
-        (end, committed)
-    }
-
-    /// Pay the round end of a run that an earlier turn left. What the commit refuses goes:
-    /// `tree copy` moves only a clean tree, and the ask comes again to a new run.
-    async fn settle(&self, start: &str) -> (Value, bool) {
-        let (end, committed) = self.probe_end(start, Until::Push).await;
-        if !matches!(
-            *self.unmade.borrow(),
-            Some(Unmade::Refused(_) | Unmade::Oversized)
-        ) {
-            return (end, committed);
-        }
-        let (kept, saved) = self.probe_end(start, Until::BeforeRepair).await;
-        if !saved || kept.get("refusal").is_some() {
-            return (end, committed);
-        }
-        let dropped = self
-            .quiet_git(&["reset", "--quiet", "--hard", "HEAD"])
-            .and_then(|()| self.quiet_git(&["clean", "-ffdq"]));
-        if let Err(e) = dropped {
-            tracing::warn!("the refused files of a test writer stay: {e}");
-            return (end, committed);
-        }
-        tracing::warn!("files of a test writer are dropped: {}", end["refusal"]);
-        self.probe_end(start, Until::Push).await
-    }
-}
-
-impl Checkout {
-    /// Leave the probe branch, once the forge has it. The clone that the trees share keeps no
-    /// branch for each ask.
-    fn leave(&self, branch: &str) {
-        let left = self
-            .quiet_git(&["switch", "--quiet", "--detach"])
-            .and_then(|()| self.quiet_git(&["branch", "--quiet", "-D", branch]));
-        if let Err(e) = left {
-            tracing::warn!("the probe branch stays in the clone: {e}");
-        }
     }
 }
 
@@ -263,12 +191,13 @@ async fn recover(
     }
     let mut draft = record::Draft::new(j);
     let (start, mut end, committed, handoff) = if let Some((start, dir)) = owing {
-        let ck = checkout(j, kept.open()?, dir, &start, control)?;
-        let (end, committed) = control.step(ck.settle(&start)).await;
+        let branch = kept.open()?.branch(j.issue());
+        let ck = checkout(j, &branch, dir, &start, control)?;
+        let (end, committed, _) = control.step(ck.settle(&start)).await;
         paid(kept.open()?, &end);
         kept.save()?;
         if end["pushed"] == true {
-            ck.leave(&kept.open()?.branch(j.issue()));
+            ck.leave(&branch);
         }
         let handoff = ck.handoff(j, &end, json!(j.asked()));
         (start, end, committed, handoff)
@@ -328,7 +257,8 @@ async fn held(
     );
     check_head(&file.start)?;
     let dir = launch::task_dir(made)?;
-    let ck = checkout(j, kept.open()?, dir.clone(), &file.start, control)?;
+    let branch = kept.open()?.branch(j.issue());
+    let ck = checkout(j, &branch, dir.clone(), &file.start, control)?;
     let start = ck.trees.head()?;
     let open = kept.open()?;
     open.dir = Some(dir);
@@ -360,7 +290,6 @@ async fn held(
         let why = refused.unwrap_or_default();
         return Ok(ck.held_back(j, result, draft, &start, &why, control));
     }
-    let branch = kept.open()?.branch(j.issue());
     ck.trees.work_begin(&ck.dir, stamp(j))?;
     ck.quiet_git(&["switch", "--quiet", "--no-guess", "-C", &branch])?;
     // From here a crash leaves files, and the next turn commits them.
@@ -376,6 +305,7 @@ async fn held(
         scope: None,
         kept: &journal,
         tests: Some(&*open),
+        debug: None,
         out: Default::default(),
     };
     let mut run = Run::default();

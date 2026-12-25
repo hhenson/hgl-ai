@@ -342,7 +342,7 @@ pub fn checks(ctx: &command::Ctx) -> Vec<Check> {
     };
     let credential = check_credential(&config.hub);
     let landing = check_landing(&config.landing);
-    let (tuning, bad) = Tuning::of_command(ctx);
+    let (tuning, bad) = Tuning::from_table(config.tuning.as_ref());
     let tuning = tuning.check(&bad);
     vec![settings, credential, landing, tuning]
 }

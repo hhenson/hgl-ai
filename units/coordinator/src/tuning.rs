@@ -270,21 +270,31 @@ impl Tuning {
     /// The figures of a command that ends, and what its host file asks for in
     /// vain. A turn can have no host file: then the defaults.
     pub fn of_command(ctx: &command::Ctx) -> (Self, Vec<String>) {
-        let mut tuning = Self::default();
         let Ok(path) = ctx.host_file() else {
-            return (tuning, Vec::new());
+            return (Self::default(), Vec::new());
         };
-        let bad = match settings::load_from::<Own>(&path, "coordinator") {
-            Ok(own) => tuning.apply(own.tuning.as_ref()),
+        match settings::load_from::<Own>(&path, "coordinator") {
+            Ok(own) => Self::from_table(own.tuning.as_ref()),
             Err(ConfigError::Read { source, .. }) if source.kind() == ErrorKind::NotFound => {
-                Vec::new()
+                (Self::default(), Vec::new())
             }
             Err(ConfigError::Read { source, .. }) => {
-                vec![format!("the host file cannot be read ({})", source.kind())]
+                let why = format!("the host file cannot be read ({})", source.kind());
+                (Self::default(), vec![why])
             }
             // The parser's error can quote the file, so it is not shown.
-            Err(_) => vec!["the host file does not hold valid coordinator settings".into()],
-        };
+            Err(_) => {
+                let why = "the host file does not hold valid coordinator settings".into();
+                (Self::default(), vec![why])
+            }
+        }
+    }
+
+    /// Validate a parsed `[coordinator.tuning]` table with the same rules as
+    /// [`Self::of_command`], without re-reading the host file.
+    pub(crate) fn from_table(table: Option<&toml::Value>) -> (Self, Vec<String>) {
+        let mut tuning = Self::default();
+        let bad = tuning.apply(table);
         (tuning, bad)
     }
 

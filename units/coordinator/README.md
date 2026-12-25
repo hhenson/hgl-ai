@@ -1662,8 +1662,9 @@ checks what `serve` needs offline without connecting to the hub (#5532):
 - `settings`: `[coordinator]` of the host file loads cleanly and `bind_seconds > 0`;
 - `credential`: `[coordinator.hub]` credential file exists and is readable;
 - `landing`: `coordinator.landing` exists and parses as `LandingSettings`;
-- `tuning`: `[coordinator.tuning]` validated via `Tuning::of_command`, warning
-  when invalid or unknown keys fall back to defaults.
+- `tuning`: `[coordinator.tuning]` validated with the same rules as
+  `Tuning::of_command`, warning when invalid or unknown keys fall back to
+  defaults.
 
 With `--json` it prints `health.v1`; without `--json` it prints
 `coordinator <version>` and one line per check. It exits `0` when no check fails
