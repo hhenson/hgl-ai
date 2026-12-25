@@ -24,7 +24,7 @@ pub(in crate::dispatch) struct Report {
     to: Option<Seat>,
     reason: String,
     text: String,
-    /// Its decision is out. The live service has no note for it yet.
+    /// Its decision is out; its note was held before #3677.
     decided: bool,
     /// The worker had its one more turn at this head, so the owner decides and
     /// nobody is sent a note.
@@ -517,6 +517,8 @@ impl Handling<'_> {
             row.reports.retain(|r| {
                 !r.decided || r.trigger > trigger || json!(r.worker.seat()) != m.body["seat"]
             });
+            row.drop_unserved_escalations(hub, trigger, &m.body["seat"])
+                .await?;
         }
         row.one_more.observe(&row.task, m);
         if !started {
@@ -645,7 +647,7 @@ impl Handling<'_> {
         while at < j.row.reports.len() {
             let report = &j.row.reports[at];
             let over = j.row.work.ended;
-            if report.held.is_some() && !over {
+            if (report.held.is_some() || (report.decided && !j.row.unjudged.is_empty())) && !over {
                 at += 1;
                 continue;
             }
@@ -657,7 +659,9 @@ impl Handling<'_> {
             }
             let body = json!({"text":report.text});
             let to = report.to.as_ref().filter(|_| !over);
-            if let Some(to) = to {
+            if let Some(to) = to
+                && control(&rules(hub).await?, "controller").as_ref() == Some(to)
+            {
                 match self.notes.escalation(body) {
                     Some(note) => {
                         let id = report.id();
