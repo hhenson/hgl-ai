@@ -1,0 +1,87 @@
+{
+  "github": {
+    "gate": {
+      "demo": {
+        "review_receipt": true,
+        "tiers": {
+          "1": {
+            "review_receipt": false
+          }
+        },
+        "tier3_paths": [
+          "sensitive/"
+        ],
+        "tier_paths": {
+          "tier_two_floor": [
+            {
+              "kind": "exact",
+              "value": "docs/roles.md"
+            },
+            {
+              "kind": "exact",
+              "value": "docs/protocol.md"
+            },
+            {
+              "kind": "prefix",
+              "value": ".github/workflows/"
+            },
+            {
+              "kind": "prefix",
+              "value": "recipes/"
+            },
+            {
+              "kind": "prefix",
+              "value": "skill/"
+            },
+            {
+              "kind": "basename",
+              "value": "AGENTS.md"
+            },
+            {
+              "kind": "basename",
+              "value": "Cargo.toml"
+            },
+            {
+              "kind": "basename",
+              "value": "Cargo.lock"
+            }
+          ],
+          "docs_or_tests": [
+            {
+              "kind": "exact",
+              "value": "README.md"
+            },
+            {
+              "kind": "prefix",
+              "value": "docs/"
+            },
+            {
+              "kind": "basename",
+              "value": "tests.rs"
+            },
+            {
+              "kind": "basename_suffix",
+              "value": "_tests.rs"
+            },
+            {
+              "kind": "directory_component",
+              "value": "tests"
+            }
+          ]
+        }
+      },
+      "plain": {
+        "tier3_paths": [],
+        "tier_paths": {
+          "tier_two_floor": [],
+          "docs_or_tests": []
+        }
+      }
+    }
+  },
+  "landing": {
+    "overriders": [
+      "operator"
+    ]
+  }
+}
