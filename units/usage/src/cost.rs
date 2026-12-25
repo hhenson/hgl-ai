@@ -462,9 +462,9 @@ fn turn_task(seat: &Seat, body: &Value, about: Option<&About>) -> Result<Option<
         Seat::Control { .. } => None,
     };
     let from_body: Option<Task> = match body.get("task") {
-        Some(v) if !v.is_null() => Some(
-            serde_json::from_value(v.clone()).map_err(|e| format!("invalid turn task: {e}"))?,
-        ),
+        Some(v) if !v.is_null() => {
+            Some(serde_json::from_value(v.clone()).map_err(|e| format!("invalid turn task: {e}"))?)
+        }
         _ => None,
     };
     let from_target = match body.get("target") {

@@ -594,7 +594,10 @@ async fn invalid_cost_events_are_refused() {
     let mismatch = about("demo", None, Some(41), Some(HEAD_1));
     let body = receipt_body(40, HEAD_1, "clean");
     let d = event("evt.roles.receipt", 2, "bad-rcpt-pr", mismatch, body);
-    bad_cases.push(("receipt-pr-mismatch", b.publish("bridge.host-a", at, d).await));
+    bad_cases.push((
+        "receipt-pr-mismatch",
+        b.publish("bridge.host-a", at, d).await,
+    ));
 
     // Wrong sender (mutated envelope).
     let body = landed_body(MERGE_1);
@@ -605,7 +608,10 @@ async fn invalid_cost_events_are_refused() {
 
     for (name, msg) in bad_cases {
         let handled = b.svc.handle(&b.ctx, &msg).await;
-        assert!(matches!(handled, Handled::Refused(_)), "{name}: {handled:?}");
+        assert!(
+            matches!(handled, Handled::Refused(_)),
+            "{name}: {handled:?}"
+        );
     }
     assert!(b.cost("demo", 40).await.is_none());
 
