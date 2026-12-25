@@ -7,12 +7,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::clock::utc_stamp;
 use crate::hub::memory::MemoryHub;
 use crate::hub::{
-    Answer, Deliveries, Delivery, Doc, Draft, Held, Hub, HubError, Revision, SendReceipt,
+    Answer, Deliveries, Delivery, Doc, Draft, Held, Hub, HubError, Result, Revision, Revisions,
+    SendReceipt,
 };
 use crate::{
     Clock, Ctx, EventStep, Message, Place, Reply, Running, ScriptedClock, Seat, SeatKind, Service,
@@ -109,6 +110,7 @@ pub async fn run(f: &dyn Fixture) {
     gives_each_message_its_place(f).await;
     gives_again_what_is_not_acknowledged(f).await;
     Box::pin(keeps_the_time_of_a_message_set_aside(f)).await;
+    Box::pin(an_effect_may_land_after_its_unskip_is_taken_over(f)).await;
     keeps_what_a_durable_acknowledged(f).await;
     Box::pin(delivers_by_parts(f)).await;
     Box::pin(answer_past_held_notes(f)).await;
@@ -263,6 +265,197 @@ pub async fn keeps_the_time_of_a_message_set_aside(f: &dyn Fixture) {
     assert_eq!(given.recv().await.unwrap(), taken);
     service.stop().await.unwrap();
     clock.set(crate::clock::whole_second_up(clock.now()));
+}
+
+/// A hub that is slow to apply an update: `update` holds it, once the call is made.
+struct SlowHub {
+    hub: Arc<dyn Hub>,
+    made: tokio::sync::Notify,
+    apply: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl Hub for SlowHub {
+    fn identity(&self) -> &str {
+        self.hub.identity()
+    }
+    fn host(&self) -> Option<&str> {
+        self.hub.host()
+    }
+    fn clock(&self) -> Arc<dyn Clock> {
+        self.hub.clock()
+    }
+    async fn publish(&self, event: Draft) -> Result<SendReceipt> {
+        self.hub.publish(event).await
+    }
+    async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
+        self.hub.send_note(seat, note).await
+    }
+    async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt> {
+        self.hub.send_note_to(seat, note).await
+    }
+    async fn request(&self, request: Draft, until: crate::Time) -> Result<Answer> {
+        self.hub.request(request, until).await
+    }
+    async fn requests(&self, unit: &str) -> Result<Deliveries> {
+        self.hub.requests(unit).await
+    }
+    async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
+        self.hub.pass(request, host).await
+    }
+    async fn answer(&self, request: &Message, body: Value) -> Result<()> {
+        self.hub.answer(request, body).await
+    }
+    async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
+        self.hub.consume(durable, filters).await
+    }
+    async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
+        self.hub.settled(identity, durable, place).await
+    }
+    async fn fetch(&self, id: &str) -> Result<Option<Message>> {
+        self.hub.fetch(id).await
+    }
+    async fn read_at(&self, place: &Place) -> Result<Option<Message>> {
+        self.hub.read_at(place).await
+    }
+    async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
+        self.hub.doc_get(name).await
+    }
+    async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
+        self.hub.doc_get_at(name, revision).await
+    }
+    async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
+        self.hub.doc_create(name, value).await
+    }
+    async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
+        if name == LEDGER {
+            self.made.notify_one();
+            self.apply.notified().await;
+        }
+        self.hub.doc_update(name, value, revision).await
+    }
+    async fn doc_watch(&self, name: &str) -> Result<Revisions> {
+        self.hub.doc_watch(name).await
+    }
+    async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        self.hub.doc_keys(prefix).await
+    }
+}
+
+const LEDGER: &str = "doc.aside.ledger";
+
+#[derive(Clone, Copy)]
+enum Keeps {
+    Stuck,
+    Refuses,
+    /// Writes the message's id to [`LEDGER`], unless it is there.
+    Writes,
+}
+
+/// Its write goes on where its handler is stopped, as one that the hub has does.
+struct Keeper {
+    does: Arc<std::sync::Mutex<Keeps>>,
+    wrote: tokio::sync::mpsc::UnboundedSender<Result<Revision>>,
+}
+
+#[async_trait]
+impl Unit for Keeper {
+    async fn handle(&self, ctx: &Ctx, m: &Message) -> crate::Handled {
+        let does = *self.does.lock().unwrap();
+        match does {
+            Keeps::Stuck => return crate::Handled::Stuck("jammed".into()),
+            Keeps::Refuses => return crate::Handled::Refused("not now".into()),
+            Keeps::Writes => {}
+        }
+        let doc = ctx.hub.doc_get(LEDGER).await.unwrap().unwrap();
+        let mut ids = doc.value.as_array().unwrap().clone();
+        if ids.contains(&json!(m.env.id)) {
+            return crate::Handled::Done;
+        }
+        ids.push(json!(m.env.id));
+        let (hub, wrote) = (ctx.hub.clone(), self.wrote.clone());
+        let write = tokio::spawn(async move {
+            let written = hub.doc_update(LEDGER, json!(ids), doc.revision).await;
+            wrote.send(written).unwrap();
+        });
+        write.await.unwrap();
+        crate::Handled::Done
+    }
+}
+
+/// An effect that a unit began in its attempt's lease, and that the hub applies only once
+/// another attempt has taken the `unskip` over and refused it, lands (rule 5 of
+/// `design/v3/3-contracts.md`, hgl-ai#2418). Keyed by the message's id it is there once,
+/// also after the next `unskip`.
+pub async fn an_effect_may_land_after_its_unskip_is_taken_over(f: &dyn Fixture) {
+    let clock = f.clock();
+    let hub = f.connect("aside").await;
+    let asker = f.connect("asker").await;
+    hub.doc_create(LEDGER, json!([])).await.unwrap();
+    let id = "aside-held";
+    let retry = chrono::Duration::seconds(1);
+    let does = Arc::new(std::sync::Mutex::new(Keeps::Stuck));
+    let (wrote, mut written) = tokio::sync::mpsc::unbounded_channel();
+    let start = async |hub: Arc<dyn Hub>| {
+        let keeper = Keeper {
+            does: does.clone(),
+            wrote: wrote.clone(),
+        };
+        Service::new("aside", "v1", hub)
+            .boot(clock.now(), None)
+            .started(clock.now())
+            .retry(retry)
+            .consume(&["evt.aside.held"])
+            .start(keeper)
+            .await
+            .unwrap()
+    };
+    let over = |way: &str, by: &str| {
+        let body = json!({ "way": way, "item": { "id": id }, "reason": "jammed" });
+        let until = clock.now() + chrono::Duration::hours(1);
+        asker.request(Draft::new("req.aside.override", body).id(by), until)
+    };
+    let slow = Arc::new(SlowHub {
+        hub: hub.clone(),
+        made: Default::default(),
+        apply: Default::default(),
+    });
+    let mut a = start(slow.clone()).await;
+    hub.publish(event("evt.aside.held", 1).id(id))
+        .await
+        .unwrap();
+    a.wait(|s| s.stuck.is_some()).await;
+    assert_eq!(reply(over("skip", "held-skip").await).body["state"], "done");
+
+    *does.lock().unwrap() = Keeps::Writes;
+    let first = over("unskip", "held-first");
+    tokio::pin!(first);
+    tokio::select! {
+        () = slow.made.notified() => {}
+        r = &mut first => panic!("answered before the write: {r:?}"),
+    }
+    // The lease of A's attempt ends, two retries, and a retry more: B may take it over.
+    clock.advance(retry * 4);
+    a.wait(|s| s.deferred.iter().any(|d| d == "held-first"))
+        .await;
+    a.stop().await.unwrap();
+    assert!(written.try_recv().is_err());
+    *does.lock().unwrap() = Keeps::Refuses;
+    let b = start(hub.clone()).await;
+    clock.advance(retry);
+    let refused = reply(first.await).body.clone();
+    assert_eq!(refused["state"], "refused", "{refused}");
+    let aside = format!("doc.aside.aside.{id}");
+    assert!(hub.doc_get(&aside).await.unwrap().is_some());
+
+    slow.apply.notify_one();
+    let landed = written.recv().await.unwrap().unwrap();
+    *does.lock().unwrap() = Keeps::Writes;
+    let done = reply(over("unskip", "held-second").await).body.clone();
+    assert_eq!(done["state"], "done", "{done}");
+    let ledger = hub.doc_get(LEDGER).await.unwrap().unwrap();
+    assert_eq!((ledger.value, ledger.revision), (json!([id]), landed));
+    b.stop().await.unwrap();
 }
 
 pub async fn keeps_what_a_durable_acknowledged(f: &dyn Fixture) {
