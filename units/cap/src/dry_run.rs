@@ -360,12 +360,8 @@ impl DryRunPlan {
                 }
             }
         }
-        let argv: Vec<String> = self
-            .command
-            .argv
-            .iter()
-            .map(|a| format!("{:?}", health::sanitize(a)))
-            .collect();
+        let argv = &self.command.argv;
+        let argv: Vec<String> = argv.iter().map(|a| format!("{a:?}")).collect();
         lines.push(format!(
             "command: {} [{}]",
             health::sanitize(&self.command.executable),

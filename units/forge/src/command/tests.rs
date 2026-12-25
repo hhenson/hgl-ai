@@ -398,3 +398,206 @@ fn an_answer_is_printed_without_what_steers_a_terminal() {
         "nothing found\nThe copy of the issues is still being filled, so some can be missing.\n"
     );
 }
+
+#[test]
+fn count_and_sort_parse_without_changing_the_request() {
+    let found = asked(&["find", "passkey", "--count"]).unwrap();
+    assert_eq!((found.kind, found.v, found.view), (FIND, 2, View::Count));
+    assert_eq!(found.body, json!({"words": "passkey"}));
+
+    let expected = json!({"repos": ["demo"], "state": "open"});
+    let check = |extra: &[&str], view: View| {
+        let parsed = asked(&[&["list", "--repo", "demo"], extra].concat()).unwrap();
+        assert_eq!((parsed.kind, parsed.v, parsed.view), (FIND, 2, view));
+        assert_eq!(parsed.body, expected, "{extra:?}");
+    };
+    let sorted = View::Sorted;
+    let num = Some(Sort::Number);
+    let upd = Some(Sort::Updated);
+    check(&[], View::Default);
+    check(&["--count"], View::Count);
+    check(&["--sort", "number"], sorted(num, false));
+    check(&["--sort", "updated"], sorted(upd, false));
+    check(&["--sort", "number", "--reverse"], sorted(num, true));
+    check(&["--sort", "updated", "--reverse"], sorted(upd, true));
+    check(&["--reverse"], sorted(None, true));
+
+    assert!(TEXT.contains("--count"));
+    assert!(TEXT.contains("--sort number|updated"));
+    assert!(TEXT.contains("--reverse"));
+}
+
+#[test]
+fn count_and_sort_reject_invalid_arguments_as_usage() {
+    for args in [
+        &["--count"][..],
+        &["x", "--count", "--count"],
+        &["x", "--sort", "number"],
+        &["x", "--reverse"],
+    ] {
+        assert!(body(args).unwrap_err().is::<Usage>(), "{args:?}");
+    }
+    let list = |extra: &[&str]| asked(&[&["list", "--repo", "demo"], extra].concat());
+    for extra in [
+        &["--sort"][..],
+        &["--sort", ""],
+        &["--sort", "created"],
+        &["--sort", "NUMBER"],
+        &["--sort", "number", "--sort", "updated"],
+        &["--reverse", "--reverse"],
+        &["--count", "--count"],
+        &["--count", "--sort", "number"],
+        &["--count", "--sort", "updated"],
+        &["--count", "--reverse"],
+        &["--count", "--sort", "updated", "--reverse"],
+    ] {
+        assert!(list(extra).err().unwrap().is::<Usage>(), "{extra:?}");
+    }
+    for args in [
+        &["list", "--sort", "number"][..],
+        &["show", "demo#1", "--count"],
+        &["show", "demo#1", "--sort", "number"],
+    ] {
+        assert!(asked(args).err().unwrap().is::<Usage>(), "{args:?}");
+    }
+}
+
+#[test]
+fn count_renders_text_and_json() {
+    let row = json!({"repo":"demo","issue":1,"title":"A","state":"open","labels":[],
+        "created_at":"20261220T090000Z","updated_at":"20261223T160500Z"});
+    let exact = json!({"issues":[row.clone(), row.clone()],"as_of":"20261223T165900Z"});
+    let done = rendered(exact, View::Count);
+    assert_eq!(
+        done.value,
+        json!({"count": 2, "more": false, "as_of": "20261223T165900Z"})
+    );
+    assert_eq!(done.text, "2\nAs of 2026-12-23 16:59 UTC\n");
+
+    let paged = json!({"issues":[row.clone(), row],"next":"n-\u{1b}[2J1",
+        "as_of":"20261223T165900Z","withheld":["other"]});
+    let done = rendered(paged, View::Count);
+    assert_eq!(
+        done.value,
+        json!({"count": 2, "more": true, "after": "n-\u{1b}[2J1",
+            "as_of": "20261223T165900Z", "withheld": ["other"]})
+    );
+    assert_eq!(
+        done.text,
+        "2+\nThere is more: the same with --after n- [2J1\nAs of 2026-12-23 16:59 UTC\n\
+         Not searched, since they are private or not known to be public: other\n"
+    );
+
+    let filling = json!({"issues":[],"as_of":"19700101T000000Z","filling":true});
+    let done = rendered(filling, View::Count);
+    assert_eq!(
+        done.value,
+        json!({"count": 0, "more": false, "as_of": "19700101T000000Z", "filling": true})
+    );
+    assert_eq!(
+        done.text,
+        "0\nThe copy of the issues is still being filled, so some can be missing.\n"
+    );
+}
+
+#[test]
+fn sort_orders_returned_list_items_deterministically() {
+    let row = |repo: &str, issue: u64, updated: &str| {
+        json!({"repo": repo, "issue": issue, "title": format!("T{issue}"), "state": "open",
+            "labels": [], "created_at": "20261220T090000Z", "updated_at": updated})
+    };
+    let value = json!({
+        "issues": [
+            row("beta", 10, "20261221T100000Z"),
+            row("alpha", 2, "20261223T100000Z"),
+            row("beta", 2, "20261223T100000Z"),
+            row("alpha", 5, "20261223T100000Z"),
+            row("alpha", 1, "20261222T100000Z"),
+        ],
+        "as_of": "20261223T165900Z",
+    });
+    let ids = |done: &Done| -> Vec<String> {
+        let rows = done.value["issues"].as_array().unwrap();
+        let id = |r: &Value| format!("{}#{}", r["repo"].as_str().unwrap(), r["issue"]);
+        rows.iter().map(id).collect()
+    };
+    let check = |view: View, expected: &[&str]| {
+        let done = rendered(value.clone(), view);
+        assert_eq!(ids(&done), expected, "{view:?}");
+        let lines: Vec<_> = done.text.lines().take(expected.len()).collect();
+        for (line, id) in lines.iter().zip(expected) {
+            assert!(line.contains(&format!("  {id}  ")), "{view:?}: {line}");
+        }
+    };
+
+    let by_default = ["beta#10", "alpha#2", "beta#2", "alpha#5", "alpha#1"];
+    let reversed = ["alpha#1", "alpha#5", "beta#2", "alpha#2", "beta#10"];
+    let by_num = ["alpha#1", "alpha#2", "beta#2", "alpha#5", "beta#10"];
+    let by_num_rev = ["beta#10", "alpha#5", "beta#2", "alpha#2", "alpha#1"];
+    let by_upd = ["alpha#5", "alpha#2", "beta#2", "alpha#1", "beta#10"];
+    let by_upd_rev = ["beta#10", "alpha#1", "beta#2", "alpha#2", "alpha#5"];
+    check(View::Default, &by_default);
+    check(View::Sorted(None, true), &reversed);
+    check(View::Sorted(Some(Sort::Number), false), &by_num);
+    check(View::Sorted(Some(Sort::Number), true), &by_num_rev);
+    check(View::Sorted(Some(Sort::Updated), false), &by_upd);
+    check(View::Sorted(Some(Sort::Updated), true), &by_upd_rev);
+}
+
+/// Ask `args` against a scripted hub that answers with `reply`, returning the request body
+/// and the command's outcome.
+async fn asked_with(args: &[&str], reply: Value) -> (Value, Result<Done>) {
+    let (bus, _) = MemoryHub::scripted();
+    bus.only(FIND, &["operator"]);
+    let forge = bus.connect("forge");
+    let mut requests = forge.requests("forge").await.unwrap();
+    let operator = bus.connect("operator");
+    let asked = asked(args).unwrap();
+    let caller = Caller::default();
+    let mut err = std::io::sink();
+    let served = async {
+        let given = requests.next().await.unwrap().unwrap();
+        let msg = given.message.clone().unwrap();
+        let body = msg.body.clone();
+        let reply = Reply::value(reply);
+        forge.answer(&msg, reply.body(&msg.env.id)).await.unwrap();
+        body
+    };
+    let (done, body) = tokio::join!(ask(&operator, asked, &caller, &mut err), served);
+    (body, done)
+}
+
+#[tokio::test(start_paused = true)]
+async fn count_and_sort_work_through_ask() {
+    let r1 = json!({"repo":"demo","issue":1,"title":"Old","state":"open","labels":["a"],
+        "created_at":"20261220T090000Z","updated_at":"20261221T100000Z"});
+    let r2 = json!({"repo":"demo","issue":2,"title":"New","state":"open","labels":["a"],
+        "created_at":"20261220T090000Z","updated_at":"20261223T100000Z"});
+    let reply = json!({"issues":[r1, r2],"next":"n-1","as_of":"20261223T165900Z"});
+
+    let (req, done) = asked_with(&["find", "x", "--count"], reply.clone()).await;
+    assert_eq!(req, json!({"words": "x"}));
+    let done = done.unwrap();
+    assert_eq!(
+        done.value,
+        json!({"count": 2, "more": true, "after": "n-1", "as_of": "20261223T165900Z"})
+    );
+    assert!(done.text.starts_with("2+\n"), "{}", done.text);
+
+    let list_args = ["list", "--repo", "demo", "--sort", "updated"];
+    let (req, done) = asked_with(&list_args, reply).await;
+    assert_eq!(req, json!({"repos": ["demo"], "state": "open"}));
+    let done = done.unwrap();
+    let issues = done.value["issues"].as_array().unwrap();
+    assert_eq!(issues[0]["issue"], 2);
+    assert_eq!(issues[1]["issue"], 1);
+    let lines: Vec<_> = done.text.lines().collect();
+    assert!(lines[0].contains("demo#2  open  New"), "{}", done.text);
+    assert!(lines[1].contains("demo#1  open  Old"), "{}", done.text);
+
+    // Unfiltered v1 replies are still refused when `--count` is used with `--label`.
+    let v1 = json!({"issues":[{"repo":"demo","issue":1,"title":"T","state":"open",
+        "updated_at":"20261223T160500Z"}],"as_of":"20261223T165900Z"});
+    let (_, err) = asked_with(&["find", "x", "--label", "a", "--count"], v1).await;
+    assert!(err.unwrap_err().to_string().contains("not filtered"));
+}
