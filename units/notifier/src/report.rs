@@ -17,16 +17,20 @@ use hgl_ai_kit::{
     way::{SKIP, UNSKIP},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::to_value;
+use serde_json::{Value, to_value};
 
 use crate::{
     gate_speed,
     item::{Asked, QUESTION, shown},
-    schema,
+    redact, schema,
     service::{ANSWER, OVERRIDES, contract, is_override},
 };
 
 pub const NAME: &str = "doc.notifier.report";
+const TASKS: &str = "doc.state.task.";
+const HOSTS: &str = "doc.state.host.";
+const DAYS: &str = "doc.state.day.";
+const RULES: &str = "doc.rules.rules";
 /// v2's digest version.
 const VERSION: u32 = 2;
 /// The most bytes of one report's body.
@@ -542,7 +546,9 @@ pub async fn list(hub: &dyn Hub, cmd: &Cmd) -> anyhow::Result<Done> {
         Cmd::List { days, max } => {
             let from = hub.clock().now() - Duration::days((*days).into());
             let listed = read(hub).await?.listed(from, *max as usize);
-            Ok(Done::new(to_value(&listed)?, listed.text()))
+            let mut text = listed.text();
+            text.push_str(&appended(hub).await);
+            Ok(Done::new(to_value(&listed)?, text))
         }
         Cmd::Periodic(start) => {
             let report = read(hub).await?;
@@ -572,6 +578,567 @@ pub async fn list(hub: &dyn Hub, cmd: &Cmd) -> anyhow::Result<Done> {
             Ok(Done::new(serde_json::json!({ "hours": hours }), text))
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct TaskRow {
+    repo: String,
+    issue: u64,
+    state: Option<String>,
+    since: Option<String>,
+    wait: Option<String>,
+    pr: Option<u64>,
+    workers: String,
+    headline: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct TaskSection {
+    rows: Vec<TaskRow>,
+    unreadable: usize,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct PausedHost {
+    host: String,
+    reasons: Vec<String>,
+}
+
+enum HostDoc {
+    Active,
+    Paused(PausedHost),
+    Unreadable,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ActiveHold {
+    id: u64,
+    target: String,
+    reason: String,
+    by: String,
+    until: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct HostsSection {
+    paused: Vec<PausedHost>,
+    holds: Vec<ActiveHold>,
+    unreadable_hosts: usize,
+    hosts_error: Option<String>,
+    rules_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct LandingLine {
+    at: String,
+    repo: Option<String>,
+    pr: Option<u64>,
+    issue: Option<u64>,
+    text: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum DayState {
+    Present {
+        landings: Vec<LandingLine>,
+        cut: Option<u64>,
+    },
+    Missing,
+    Unavailable(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct LandingsSection {
+    day: String,
+    state: DayState,
+}
+
+fn push_line(out: &mut String, line: &str) {
+    out.push_str(line);
+    out.push('\n');
+}
+
+fn field_str<'a>(map: &'a serde_json::Map<String, Value>, key: &str) -> &'a str {
+    map.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn parse_task(v: &Value) -> Option<TaskRow> {
+    if !schema::accepts("doc.state.task.v1", v) {
+        return None;
+    }
+    let repo = v["repo"].as_str()?;
+    let issue = v["issue"].as_u64()?;
+    let state = v["state"]["name"].as_str().map(str::to_owned);
+    let since = v["state"]["since"].as_str().map(str::to_owned);
+    let wait = task_wait(v);
+    let pr = v["pr"]["number"].as_u64();
+    let workers = task_workers(v);
+    let headline = v["headline"].as_str();
+    let headline = headline.map(|s| redact::single_line(s, 160));
+    Some(TaskRow {
+        repo: redact::single_line(repo, 100),
+        issue,
+        state,
+        since,
+        wait,
+        pr,
+        workers,
+        headline,
+    })
+}
+
+fn task_wait(v: &Value) -> Option<String> {
+    let (reason, detail) = if let Some(why) = v["state"]["for"].as_str() {
+        (why, v["state"]["detail"].as_str())
+    } else if let Some(on) = v["waits"]["on"].as_str() {
+        (on, v["waits"]["detail"].as_str())
+    } else {
+        return None;
+    };
+    let reason = redact::single_line(reason, 64);
+    Some(match detail {
+        Some(detail) => {
+            let detail = redact::single_line(detail, 120);
+            format!("{reason} ({detail})")
+        }
+        None => reason,
+    })
+}
+
+fn task_workers(v: &Value) -> String {
+    let Some(list) = v["workers"].as_array() else {
+        return String::new();
+    };
+    let rendered: Vec<String> = list
+        .iter()
+        .filter_map(|w| {
+            let role = w["worker"]["role"].as_str()?;
+            let host = w["host"].as_str()?;
+            let entry = if role == "pin" {
+                format!("pin ({host})")
+            } else {
+                let model = w["model"].as_str().unwrap_or_default();
+                let account = w["account"].as_str().unwrap_or_default();
+                format!("{role} {model}@{account} ({host})")
+            };
+            Some(redact::single_line(&entry, 128))
+        })
+        .collect();
+    rendered.join(", ")
+}
+
+async fn read_tasks(hub: &dyn Hub) -> TaskSection {
+    let keys = match hub.doc_keys(TASKS).await {
+        Ok(keys) => keys,
+        Err(e) => {
+            return TaskSection {
+                error: Some(redact::single_line(&e.to_string(), 200)),
+                ..TaskSection::default()
+            };
+        }
+    };
+    let mut section = TaskSection::default();
+    for name in keys {
+        let doc = match hub.doc_get(&name).await {
+            Ok(Some(doc)) => doc,
+            Ok(None) => continue,
+            Err(_) => {
+                section.unreadable += 1;
+                continue;
+            }
+        };
+        if doc.value["withdrawn"] == true {
+            continue;
+        }
+        match parse_task(&doc.value) {
+            Some(row) => section.rows.push(row),
+            None => section.unreadable += 1,
+        }
+    }
+    let rows = &mut section.rows;
+    rows.sort_by(|a, b| a.repo.cmp(&b.repo).then_with(|| a.issue.cmp(&b.issue)));
+    section
+}
+
+impl TaskSection {
+    fn render(&self, out: &mut String) {
+        push_line(out, "--- tasks ---");
+        if let Some(err) = &self.error {
+            push_line(out, &format!("unavailable: {err}"));
+            return;
+        }
+        if self.rows.is_empty() {
+            push_line(out, "none");
+        } else {
+            push_line(out, "TASK STATE SINCE WAIT PR WORKERS");
+            for r in &self.rows {
+                let task = format!("{}#{}", r.repo, r.issue);
+                let state = r.state.as_deref().unwrap_or("-");
+                let since = r.since.as_deref().unwrap_or("-");
+                let wait = r.wait.as_deref().unwrap_or("-");
+                let pr = match r.pr {
+                    Some(n) => format!("#{n}"),
+                    None => "-".into(),
+                };
+                let workers = if r.workers.is_empty() {
+                    "-"
+                } else {
+                    r.workers.as_str()
+                };
+                let tail = match &r.headline {
+                    Some(h) => format!(" — {h}"),
+                    None => String::new(),
+                };
+                let row = format!("{task} {state} {since} {wait} {pr} {workers}{tail}");
+                push_line(out, &row);
+            }
+        }
+        if self.unreadable > 0 {
+            let n = self.unreadable;
+            let msg = format!("({n} unreadable task document(s) skipped)");
+            push_line(out, &msg);
+        }
+    }
+}
+
+fn parse_paused_host(v: &Value) -> HostDoc {
+    if !schema::accepts("doc.state.host.v1", v) {
+        return HostDoc::Unreadable;
+    }
+    let Some(host) = v["host"].as_str() else {
+        return HostDoc::Unreadable;
+    };
+    let mut reasons = Vec::new();
+    if let Some(state) = v["power"]["state"].as_str().filter(|s| *s != "awake") {
+        reasons.push(redact::single_line(state, 64));
+    }
+    if let Some(since) = v["bridge"]["draining_since"].as_str() {
+        let since = redact::single_line(since, 32);
+        reasons.push(format!("draining since {since}"));
+    }
+    if let Some(drain) = v["drain"].as_object() {
+        let drain_boot = drain.get("boot").and_then(Value::as_str);
+        let same_boot = match (v["boot"].as_str(), drain_boot) {
+            (Some(boot), Some(drain_boot)) => boot == drain_boot,
+            _ => true,
+        };
+        let stopped = drain.get("outcome").and_then(Value::as_str) == Some("stopped");
+        if same_boot && stopped {
+            let hold = drain
+                .get("hold")
+                .and_then(Value::as_u64)
+                .map(|id| format!(" (hold #{id})"))
+                .unwrap_or_default();
+            reasons.push(format!("drained{hold}"));
+        }
+    }
+    if let Some(seats) = v["seats"].as_array() {
+        for s in seats {
+            let Some(held) = s.get("held").and_then(Value::as_object) else {
+                continue;
+            };
+            let seat = s["seat"].as_str().unwrap_or("seat");
+            let seat = redact::single_line(seat, 64);
+            let id = held
+                .get("id")
+                .and_then(Value::as_u64)
+                .map(|n| format!(" #{n}"))
+                .unwrap_or_default();
+            let reason = redact::single_line(field_str(held, "reason"), 200);
+            reasons.push(format!("seat {seat} held{id}: {reason}"));
+        }
+    }
+    if reasons.is_empty() {
+        return HostDoc::Active;
+    }
+    HostDoc::Paused(PausedHost {
+        host: redact::single_line(host, 64),
+        reasons,
+    })
+}
+
+fn seat_parts_label(v: &Value) -> String {
+    let label = match v["kind"].as_str().unwrap_or_default() {
+        "control" => v["name"].as_str().unwrap_or_default().to_owned(),
+        "worker" => {
+            let role = v["role"].as_str().unwrap_or_default();
+            let repo = v["repo"].as_str().unwrap_or_default();
+            let issue = v["issue"].as_u64().unwrap_or_default();
+            format!("{role}-{repo}#{issue}")
+        }
+        "topic" => {
+            let name = v["name"].as_str().unwrap_or_default();
+            let repo = v["repo"].as_str().unwrap_or_default();
+            let issue = v["issue"].as_u64().unwrap_or_default();
+            format!("{name}-{repo}#{issue}")
+        }
+        other => other.to_owned(),
+    };
+    redact::single_line(&label, 128)
+}
+
+fn hold_target(h: &Value) -> String {
+    if let Some(covers) = h["covers"].as_object() {
+        let field = |k: &str| redact::single_line(field_str(covers, k), 64);
+        return match field_str(covers, "kind") {
+            "fleet" => "fleet".into(),
+            "host" => format!("host {}", field("host")),
+            "account" => format!("account {}", field("account")),
+            "role" => format!("role {}", field("role")),
+            "task" => {
+                let task = covers.get("task").unwrap_or(&Value::Null);
+                let repo = task["repo"].as_str().unwrap_or_default();
+                let repo = redact::single_line(repo, 100);
+                let issue = task["issue"].as_u64().unwrap_or_default();
+                format!("task {repo}#{issue}")
+            }
+            "seat" => {
+                let seat = covers.get("seat").unwrap_or(&Value::Null);
+                format!("seat {}", seat_parts_label(seat))
+            }
+            other => redact::single_line(other, 64),
+        };
+    }
+    let mut parts = Vec::new();
+    match h["host"].as_str() {
+        Some(host) => parts.push(format!("host {}", redact::single_line(host, 64))),
+        None => parts.push("all hosts".into()),
+    }
+    if h["restart"].as_bool() == Some(true) {
+        parts.push("restart".into());
+    }
+    if let Some(seats) = h["seats"].as_array().filter(|s| !s.is_empty()) {
+        let names: Vec<String> = seats
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| redact::single_line(s, 64))
+            .collect();
+        if !names.is_empty() {
+            parts.push(format!("seats: {}", names.join(", ")));
+        }
+    }
+    parts.join(", ")
+}
+
+fn parse_rules_holds(v: &Value, now: Time) -> Option<Vec<ActiveHold>> {
+    if !v.is_object() {
+        return None;
+    }
+    let Some(section) = v.get("dispatch_hold") else {
+        return Some(Vec::new());
+    };
+    let wrapped = serde_json::json!({ "dispatch_hold": section });
+    if !schema::accepts("doc.rules.v2", &wrapped) {
+        return None;
+    }
+    let Some(holds) = section["holds"].as_array() else {
+        return Some(Vec::new());
+    };
+    let mut active = Vec::new();
+    for h in holds {
+        let until = h["until"].as_str().map(str::to_owned);
+        let end = until.as_deref().and_then(parse_stamp);
+        if end.is_some_and(|end| end <= now) {
+            continue;
+        }
+        let Some(id) = h["id"].as_u64() else {
+            continue;
+        };
+        let reason = h["reason"].as_str().unwrap_or_default();
+        let reason = redact::single_line(reason, 200);
+        let by = h["by"].as_str().unwrap_or_default();
+        let by = redact::single_line(by, 64);
+        active.push(ActiveHold {
+            id,
+            target: hold_target(h),
+            reason,
+            by,
+            until,
+        });
+    }
+    active.sort_by_key(|h| h.id);
+    Some(active)
+}
+
+async fn read_hosts_and_holds(hub: &dyn Hub) -> HostsSection {
+    let mut section = HostsSection::default();
+    match hub.doc_keys(HOSTS).await {
+        Ok(keys) => {
+            for name in keys {
+                let doc = match hub.doc_get(&name).await {
+                    Ok(Some(doc)) => doc,
+                    Ok(None) => continue,
+                    Err(_) => {
+                        section.unreadable_hosts += 1;
+                        continue;
+                    }
+                };
+                if doc.value["withdrawn"] == true {
+                    continue;
+                }
+                match parse_paused_host(&doc.value) {
+                    HostDoc::Paused(paused) => section.paused.push(paused),
+                    HostDoc::Active => {}
+                    HostDoc::Unreadable => section.unreadable_hosts += 1,
+                }
+            }
+            section.paused.sort_by(|a, b| a.host.cmp(&b.host));
+        }
+        Err(e) => {
+            section.hosts_error = Some(redact::single_line(&e.to_string(), 200));
+        }
+    }
+    let now = hub.clock().now();
+    match hub.doc_get(RULES).await {
+        Ok(None) => {}
+        Ok(Some(doc)) => match parse_rules_holds(&doc.value, now) {
+            Some(holds) => section.holds = holds,
+            None => section.rules_error = Some(format!("{RULES} is not readable")),
+        },
+        Err(e) => {
+            section.rules_error = Some(redact::single_line(&e.to_string(), 200));
+        }
+    }
+    section
+}
+
+impl HostsSection {
+    fn render(&self, out: &mut String) {
+        push_line(out, "--- paused hosts and holds ---");
+        if self.paused.is_empty()
+            && self.holds.is_empty()
+            && self.hosts_error.is_none()
+            && self.rules_error.is_none()
+            && self.unreadable_hosts == 0
+        {
+            push_line(out, "none");
+            return;
+        }
+        for host in &self.paused {
+            let reasons = host.reasons.join("; ");
+            let line = format!("host {}: {reasons}", host.host);
+            push_line(out, &line);
+        }
+        for hold in &self.holds {
+            let until = match &hold.until {
+                Some(stamp) => format!(", until {stamp}"),
+                None => String::new(),
+            };
+            let line = format!(
+                "hold #{} ({}): {} (by {}{until})",
+                hold.id, hold.target, hold.reason, hold.by
+            );
+            push_line(out, &line);
+        }
+        if let Some(err) = &self.hosts_error {
+            let msg = format!("hosts unavailable: {err}");
+            push_line(out, &msg);
+        }
+        if self.unreadable_hosts > 0 {
+            let n = self.unreadable_hosts;
+            let msg = format!("({n} unreadable host document(s) skipped)");
+            push_line(out, &msg);
+        }
+        if let Some(err) = &self.rules_error {
+            let msg = format!("rules holds unavailable: {err}");
+            push_line(out, &msg);
+        }
+    }
+}
+
+fn parse_day_landings(v: &Value) -> Option<(Vec<LandingLine>, Option<u64>)> {
+    if !schema::accepts("doc.state.day.v1", v) {
+        return None;
+    }
+    let lines = v["lines"].as_array()?;
+    let landings = lines
+        .iter()
+        .filter(|l| l["kind"].as_str() == Some("landing"))
+        .filter_map(|l| {
+            let at = l["at"].as_str()?.to_owned();
+            let text = redact::single_line(l["text"].as_str()?, 200);
+            let repo = l["repo"].as_str();
+            let repo = repo.map(|s| redact::single_line(s, 100));
+            let pr = l["pr"].as_u64();
+            let issue = l["issue"].as_u64();
+            Some(LandingLine {
+                at,
+                repo,
+                pr,
+                issue,
+                text,
+            })
+        })
+        .collect();
+    let cut = v["cut"].as_u64();
+    Some((landings, cut))
+}
+
+async fn read_yesterday_landings(hub: &dyn Hub) -> LandingsSection {
+    let yesterday = hub.clock().now() - Duration::days(1);
+    let yesterday = yesterday.format("%Y-%m-%d").to_string();
+    let key = format!("{DAYS}{yesterday}");
+    let state = match hub.doc_get(&key).await {
+        Ok(None) => DayState::Missing,
+        Ok(Some(doc)) if doc.value["withdrawn"] == true => DayState::Missing,
+        Ok(Some(doc)) => match parse_day_landings(&doc.value) {
+            Some((landings, cut)) => DayState::Present { landings, cut },
+            None => DayState::Unavailable(format!("{key} is not readable")),
+        },
+        Err(e) => DayState::Unavailable(redact::single_line(&e.to_string(), 200)),
+    };
+    LandingsSection {
+        day: yesterday,
+        state,
+    }
+}
+
+impl LandingsSection {
+    fn render(&self, out: &mut String) {
+        let day = &self.day;
+        let heading = format!("--- yesterday's landings ({day}) ---");
+        push_line(out, &heading);
+        match &self.state {
+            DayState::Missing => push_line(out, "no day record"),
+            DayState::Unavailable(why) => push_line(out, &format!("unavailable: {why}")),
+            DayState::Present { landings, cut } => {
+                let cut_note = match cut {
+                    Some(n) => format!(" ({n} older line(s) cut)"),
+                    None => String::new(),
+                };
+                let count = landings.len();
+                push_line(out, &format!("landings: {count}{cut_note}"));
+                for l in landings {
+                    let target = match (l.repo.as_deref(), l.pr, l.issue) {
+                        (Some(repo), Some(pr), Some(issue)) => {
+                            format!("{repo} PR #{pr} (#{issue}): ")
+                        }
+                        (Some(repo), Some(pr), None) => format!("{repo} PR #{pr}: "),
+                        (Some(repo), None, Some(issue)) => format!("{repo}#{issue}: "),
+                        (Some(repo), None, None) => format!("{repo}: "),
+                        (None, Some(pr), _) => format!("PR #{pr}: "),
+                        (None, None, _) => String::new(),
+                    };
+                    let (at, text) = (&l.at, &l.text);
+                    push_line(out, &format!("  {at} {target}{text}"));
+                }
+            }
+        }
+    }
+}
+
+/// The state and rules sections appended to the human-readable report view.
+/// Missing or unreadable documents degrade their own section without failing `report list`.
+async fn appended(hub: &dyn Hub) -> String {
+    let tasks = read_tasks(hub).await;
+    let hosts = read_hosts_and_holds(hub).await;
+    let landings = read_yesterday_landings(hub).await;
+    let mut out = String::new();
+    tasks.render(&mut out);
+    hosts.render(&mut out);
+    landings.render(&mut out);
+    out
 }
 
 #[cfg(test)]
