@@ -8,7 +8,7 @@
 //! what a run could leave its profile by.
 use super::*;
 use crate::requests::WORKERS;
-use hgl_ai_kit::Check;
+use hgl_ai_kit::{Check, Level};
 
 /// The private directory, in the person's home.
 const STATE: &str = ".hgl-v3-single-user";
@@ -88,6 +88,15 @@ exec "$@" >&3 2>&3 3>&-"#;
 /// bits above 0777.
 fn exactly(mode: u32, wanted: u32) -> bool {
     mode & 0o7777 == wanted
+}
+
+/// [`files::directory`] and [`files::child_dir`] let the bits above 0777 pass.
+fn private(dir: &File) -> Result<()> {
+    ensure!(
+        exactly(dir.metadata()?.mode(), 0o700),
+        "is not a private directory (0700, and no bit above it)"
+    );
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -225,6 +234,10 @@ impl Login {
             "{} is no single-user stack",
             self.root.display()
         );
+        let mut rows = self.layout().into_iter();
+        if let Some(bad) = rows.find(|row| row.level == Level::Fail) {
+            anyhow::bail!("{}. {}", bad.detail, bad.fix.unwrap_or_default());
+        }
         Ok(host)
     }
 
@@ -233,7 +246,8 @@ impl Login {
         let name = "single-user stack";
         let fix = "run install prepare --single-user. It changes no directory that is there: \
                    give one of yours the mode 0700";
-        let root = match files::directory(&self.root, false) {
+        let whole = |dir: Result<File>| dir.and_then(|dir| private(&dir).map(|()| dir));
+        let root = match whole(files::directory(&self.root, false)) {
             Ok(root) => root,
             Err(e) => {
                 let why = format!("{}: {e}", self.root.display());
@@ -241,7 +255,7 @@ impl Login {
             }
         };
         let bad = DIRS.iter().filter_map(|dir| {
-            let e = files::child_dir(&root, dir, false).err()?;
+            let e = whole(files::child_dir(&root, dir, false)).err()?;
             Some(Check::fail(name, format!("{dir}: {e}"), fix))
         });
         let mut out: Vec<_> = bad.collect();
@@ -313,10 +327,7 @@ impl Login {
         let root = files::directory(&self.root, false)?;
         let logs = files::child_dir(&root, "logs", false)?;
         for (name, dir) in [("the stack", &root), ("logs", &logs)] {
-            ensure!(
-                exactly(dir.metadata()?.mode(), 0o700),
-                "{name} is not a private directory (0700)"
-            );
+            private(dir).context(name)?;
         }
         let mut flags = OFlags::WRONLY | OFlags::APPEND | OFlags::CLOEXEC;
         flags |= OFlags::NOFOLLOW | OFlags::NONBLOCK;
@@ -737,7 +748,7 @@ pub(super) mod tests {
     use super::mac::home::{keeps, put};
     use super::*;
     use crate::sys::Output;
-    use hgl_ai_kit::{Level, testing::hub_process::OwnedDir};
+    use hgl_ai_kit::testing::hub_process::OwnedDir;
     use std::cell::Cell;
 
     /// launchd, cap and the account records of a Mac with one person.
@@ -1290,10 +1301,21 @@ pub(super) mod tests {
 
         // Neither is `logs` one that leads elsewhere, or that the job's shell refuses.
         let (logs, kept) = (stack.login.root.join("logs"), stack.login.home.join("kept"));
-        if keeps(&logs, 0o1700)? {
-            stack.refused(&s, "logs is not a private directory");
+        let root = stack.login.root.clone();
+        for dir in [&logs, &root] {
+            if keeps(dir, 0o1700)? {
+                // Every command says so, and doctor names the directory and not the log.
+                for e in [stack.apply(&s), stack.login.prepare(&stack.mac)] {
+                    let e = e.expect_err("not refused").to_string();
+                    assert!(e.contains("is not a private directory"), "{e}");
+                }
+                let rows = stack.login.layout();
+                assert!(rows.len() == 1 && rows[0].level == Level::Fail, "{rows:?}");
+                assert!(rows[0].detail.contains("is not a private directory"));
+                assert_eq!(stack.mac.asked(), "");
+            }
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         }
-        fs::set_permissions(&logs, fs::Permissions::from_mode(0o700))?;
         fs::rename(&logs, &kept)?;
         std::os::unix::fs::symlink(&kept, &logs)?;
         assert!(stack.login.log("bridge", true).is_err());

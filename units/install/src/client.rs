@@ -819,17 +819,27 @@ impl Host {
         );
         let mut cmd = Cmd::new(path.to_str().context("bad program path")?)
             .cwd(&self.home)
-            .env("PATH", self.service_path())
+            .env("PATH", self.seat_path())
             .env("HOME", self.home.display().to_string())
             .env("HGL_AI_HOST_FILE", self.file.display().to_string())
             .bounded_output(1 << 20);
-        if self.role.builds() {
+        if self.role == Role::Build {
             cmd = cmd.env("CARGO_HOME", self.home.join("cargo").display().to_string());
         }
         Ok(cmd)
     }
 
-    /// Where the services of this home find their tools.
+    /// Where a staged command finds its tools: a vendor CLI is found here just when the
+    /// bridge's launcher finds it.
+    fn seat_path(&self) -> String {
+        match self.role {
+            Role::Single => mac::single_path(&self.home),
+            _ => self.service_path(),
+        }
+    }
+
+    /// Where the services of this home find their tools. On a person's own Mac these are
+    /// the workers: the bridge and its roles have [`mac::single_path`].
     pub fn service_path(&self) -> String {
         if self.role.builds() {
             mac::service_path(&self.home)

@@ -206,7 +206,11 @@ impl Bundle {
         let path = if host.home == host.base {
             let bin = arg(&host.commands().join("bin"))?;
             let local = arg(&host.home.join(".local/bin"))?;
-            let cargo = arg(&host.home.join(".cargo/bin"))?;
+            let mut cargo = arg(&host.home.join(".cargo/bin"))?;
+            // As `mac::single_path` has it. A seat's own home has no toolchain.
+            if host.role == Role::Single {
+                cargo = format!("{}:{cargo}", arg(&host.home.join("toolchain/bin"))?);
+            }
             format!(
                 r#"bin={bin}
 gitdir=

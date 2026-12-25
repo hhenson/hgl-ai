@@ -29,8 +29,10 @@ fn token(v: &Value) -> bool {
     v.as_str().is_some_and(|s| !s.trim().is_empty())
 }
 
+/// The largest small file [`read`] accepts, in bytes.
+pub(crate) const LIMIT: u64 = 256 * 1024;
+
 pub(crate) fn read(path: &Path) -> std::io::Result<Vec<u8>> {
-    const LIMIT: u64 = 256 * 1024;
     let mut opts = OpenOptions::new();
     opts.read(true);
     opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);

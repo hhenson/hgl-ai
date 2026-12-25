@@ -354,6 +354,10 @@ session. No Mac has run this yet: its tests play launchd, the account records an
 | `install stop [SERVICE...]` | Ends all or these, and removes their definitions. The stack stays. Do it before a stage that replaces a program, for all services before one that replaces `cap`, then `apply` |
 | `doctor` | Also has rows for the directories, for each LaunchAgent and for each profile's confinement. After `prepare` alone it has the first two |
 
+Put a vendor CLI in `.local/bin` or `.cargo/bin` of the stack: its sign-in, `doctor` and the
+bridge's turns look there, and in `toolchain/bin`. The workers have `cargo/bin` in place of
+`.cargo/bin`.
+
 The services' output is in `logs/<service>.log` of the stack. Each start opens it anew and
 runs nothing where it or its directory is a link or not private, or it has a second name.
 A cut-off command is run again.
@@ -1751,13 +1755,26 @@ separately before live use.
 
 The local archive checks, dump age and SQLite integrity check come from
 v2 `forge/backup.rs` at the revision above. Use a frozen 0700 staging
-directory containing only the cold `store/` and one Forgejo capture. Use
+directory containing only the cold `store/`, one Forgejo capture and, if
+wanted, the repositories in `repos/`. Use
 the v2 SQLite `.backup` output `forge.db` with optional `app.ini` (both
 0600), or the existing 0600 `forge.zip` format. The SQLite path requires
 `sqlite3` and checks the repository table and database integrity
 read-only, however long that takes. ZIP contents are opaque. Keep the
-original dump modification time. Prepare the two halves together while
+original dump modification time. Prepare all parts together while
 writes are quiescent.
+
+`repos/` holds a bare mirror of each repository as the forge names it,
+`repos/OWNER/NAME.git` in lower case. Bundles are refused. Directories are
+0700. Files are the owner's alone, with one link and no symbolic links. A
+mirror borrows nothing: no alternates, no shallow or partial clone. Each
+passes `git fsck` and has refs if it has objects. With `forge.db`, every
+repository that the database names must be there. If old history has a flaw
+that `git fsck` refuses, set `fsck.<msg-id>` in that mirror's `config`, which
+the backup keeps. The manifest records each file's SHA-256 and, of `repos/`,
+each directory and which files are executable. A backup without `repos/` has
+the same manifest as before, and older backups still restore. An older
+`install` refuses a backup with `repos/`.
 
 1. Run `install backup SRC DEST` with an empty private destination on an
    operator-mounted off-host volume. Keep the printed manifest SHA-256
@@ -1767,19 +1784,42 @@ writes are quiescent.
    `buckets`, the store is checked against that hub's buckets, else against
    today's contracts. After a restore of such a store, put that file in place of
    `nats/buckets`. The next `apply` then makes only the buckets that are new.
-2. Run `doctor backup DEST MANIFEST_SHA256 [--max-age-secs SECS] [--json]`
+2. Run `doctor backup DEST MANIFEST_SHA256 [--max-age-secs SECS]
+   [--verify-restore DIR] [--json]`
    directly against the mounted copy. This checks the inventory, file
    digests and original dump age without connecting to a service. The
    default limit is two hours with five minutes of future clock skew.
+   `--verify-restore DIR` also practises the restore: into a private directory
+   made in DIR, with every check of step 3. It reports as `forge restore` and
+   removes that directory. DIR needs room for the whole backup. If the command
+   is killed, remove `hgl-v3-restore-*` there by hand.
 3. Run `install restore SRC DEST MANIFEST_SHA256` from the mounted copy
    into an empty private recovery directory. Age never prevents recovery.
    Older file-map manifests remain restorable but cannot prove freshness.
+   The whole backup is copied to `.restore-ID` in DEST and checked there
+   (digests, hub store, SQLite, Git) before anything is moved into place. If the
+   command is killed, remove that stage by hand: no restore removes a
+   directory that it did not make.
+   With `--replace`, DEST may hold live data in the layout of a backup. Stop
+   its servers first. What the backup replaces, with the old database's
+   journals, moves to `.replaced-ID` in DEST and is never deleted. Other
+   entries stay. A bad backup or a failed move leaves DEST as it was. It is
+   refused if DEST has `repos/`, `app.ini` or `buckets` and the backup does
+   not. If the command is killed during the moves, run it again: the old data
+   is then spread over the `.replaced-ID` directories.
+4. To limit how many are kept, name each DEST by its UTC time,
+   `YYYYMMDDTHHMMSSZ`, in one private (0700) directory, and run
+   `install prune-backups DIR --keep COUNT`. It keeps the newest
+   COUNT and removes the older ones. It first checks each whole against its own
+   manifest, so a run reads them all. One that is damaged, in use or holds
+   anything else is reported, stays and does not count. Other names stay.
 
 The commands never provision, stop or import a server. The integration
 fixture restores a disposable SQLite repository table and restarts an
 isolated JetStream from the recovered store without reprovisioning.
 It exercises the data path only. Operators still own quiescence, transport,
-repository mirrors, credential recovery and a full service rehearsal.
+making the mirrors, the schedule, credential recovery and a full service
+rehearsal.
 
 Run `sh ci/v3-gate.sh install` from the checkout. Integration runs real
 programs, played peers and disposable local JetStream servers, including

@@ -251,6 +251,13 @@ pub(super) fn service_path(home: &Path) -> String {
     format!("{h}/.local/bin/v3/bin:{h}/toolchain/bin:{SYSTEM_PATH}:{h}/.local/bin:{h}/cargo/bin")
 }
 
+/// The path of the bridge and its roles on a person's own Mac, which `Bundle::role` writes
+/// too. cap grants a seat the toolchain and `.cargo/bin`, and not the workers' `cargo/bin`.
+pub(super) fn single_path(home: &Path) -> String {
+    let h = home.display();
+    format!("{h}/.local/bin/v3/bin:{SYSTEM_PATH}:{h}/.local/bin:{h}/toolchain/bin:{h}/.cargo/bin")
+}
+
 /// The files of a contract tree by their path in it. An installed one is
 /// private. The reviewed digest covers the bytes read here, and only those are
 /// published, so the modes of a source do not matter.
@@ -1210,8 +1217,29 @@ echo confined
         // The bridge alone needs no toolchain, and the workers do.
         let cargo = home.join("toolchain/bin/cargo");
         fs::remove_file(&cargo)?;
-        let old = f.table("bridge.one", "#!/bin/sh\necho old\n", "")?;
-        f.stage(&layout, &old, false)?;
+        let code = "#!/bin/sh\necho \"$PATH ${CARGO_HOME-none}\"\ncommand -v vendor\n\
+                    command -v own || echo none\ncommand -v made\n";
+        f.stage(&layout, &f.table("bridge.one", code, "")?, false)?;
+        // A seat has the same tools at its sign-in, in doctor and in a turn of the bridge.
+        for (dir, tool) in [
+            (".cargo", "vendor"),
+            ("cargo", "own"),
+            ("toolchain", "made"),
+        ] {
+            fs::create_dir_all(home.join(dir).join("bin"))?;
+            put(&home.join(dir).join("bin").join(tool), "#!/bin/sh\n", 0o755)?;
+        }
+        let host = f.home.open()?;
+        let cmd = host.command(&host.settings()?, "bridge")?;
+        drop(host);
+        let path = cmd.env.iter().find(|(name, _)| name == "PATH");
+        let path = &path.context("no PATH")?.1;
+        assert!(cmd.env.iter().all(|(name, _)| name != "CARGO_HOME"));
+        let at = home.display();
+        assert_eq!(
+            f.launch("bridge", SYSTEM_PATH)?,
+            format!("{path} none\n{at}/.cargo/bin/vendor\nnone\n{at}/toolchain/bin/made\n")
+        );
         let all = tools + &f.workers("", "")?;
         f.refused(&layout, &all, "no cargo in toolchain/bin")?;
         put(&cargo, "#!/bin/sh\n", 0o755)?;
