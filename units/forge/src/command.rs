@@ -459,13 +459,19 @@ fn counted(v: &Value) -> Done {
 
 /// Sort the returned page of `issues` deterministically before rendering.
 fn sort_issues(value: &mut Value, sort: Option<Sort>, reverse: bool) {
+    fn num(v: &Value) -> u64 {
+        v["issue"].as_u64().unwrap_or(0)
+    }
+    fn repo(v: &Value) -> &str {
+        v["repo"].as_str().unwrap_or_default()
+    }
+    fn updated(v: &Value) -> &str {
+        v["updated_at"].as_str().unwrap_or_default()
+    }
     let Some(issues) = value.get_mut("issues").and_then(Value::as_array_mut) else {
         return;
     };
     let compare = |a: &Value, b: &Value, sort: Sort| {
-        let num = |v: &Value| v["issue"].as_u64().unwrap_or(0);
-        let repo = |v: &Value| v["repo"].as_str().unwrap_or_default();
-        let updated = |v: &Value| v["updated_at"].as_str().unwrap_or_default();
         let ord = match sort {
             Sort::Number => (num(a), repo(a)).cmp(&(num(b), repo(b))),
             Sort::Updated => (updated(b), num(b), repo(a)).cmp(&(updated(a), num(a), repo(b))),
