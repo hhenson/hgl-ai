@@ -13,7 +13,8 @@ use hgl_ai_kit::{Check, Hub, HubError, Time};
 use serde_json::to_value;
 
 use crate::{
-    item::{Failed, Item, ItemState, Said},
+    digest,
+    item::{Failed, Item, ItemState, QUESTION, Said, asked_at, thread_closed},
     notify::{self, Notification, Notifier},
     settings::{Live, Settings},
     wake::{Hold, Waker},
@@ -232,6 +233,13 @@ impl Sender {
         }
     }
 
+    async fn settle_digest(&self, item: &Item) -> Result<(), HubError> {
+        if let Some(source) = item.source.as_ref().filter(|s| s.kind == digest::TICK) {
+            digest::settle(self.hub.as_ref(), &item.id, source.seq).await?;
+        }
+        Ok(())
+    }
+
     async fn one(
         &self,
         name: &str,
@@ -257,8 +265,32 @@ impl Sender {
             };
             if took.is_none() {
                 if item.state != ItemState::Unsent {
+                    if item.state == ItemState::Sent {
+                        self.settle_digest(&item).await?;
+                    }
                     self.queue.remove(name);
                     return Ok(());
+                }
+                if let Some(source) = item.source.as_ref().filter(|s| s.kind == QUESTION) {
+                    let ask = match &item.asked {
+                        Some(asked) => Some(asked.ask.clone()),
+                        None => asked_at(self.hub.as_ref(), source).await?.map(|a| a.ask),
+                    };
+                    if let Some(ask) = ask
+                        && thread_closed(self.hub.as_ref(), &ask).await?
+                    {
+                        item.state = ItemState::Dropped;
+                        item.next_at = None;
+                        let value = to_value(&item).expect("an item is JSON");
+                        match self.hub.doc_update(name, value, doc.revision).await {
+                            Ok(_) => {
+                                self.queue.remove(name);
+                                return Ok(());
+                            }
+                            Err(HubError::Conflict { .. }) => continue,
+                            Err(e) => return Err(e),
+                        }
+                    }
                 }
                 let sent = match channels {
                     Ok(channels) => channels.send(&item.notification()).await,
@@ -306,6 +338,10 @@ impl Sender {
                         };
                     }
                 }
+            } else if item.state == ItemState::Sent {
+                self.settle_digest(&item).await?;
+                self.queue.remove(name);
+                return Ok(());
             }
             let sent = took.as_ref().expect("a channel took it");
             item.state = ItemState::Sent;
@@ -318,6 +354,7 @@ impl Sender {
             let value = to_value(&item).expect("an item is JSON");
             match self.hub.doc_update(name, value, doc.revision).await {
                 Ok(_) => {
+                    self.settle_digest(&item).await?;
                     self.queue.remove(name);
                     return Ok(());
                 }

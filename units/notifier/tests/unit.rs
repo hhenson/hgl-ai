@@ -25,6 +25,8 @@ use tokio::{sync::mpsc, task::JoinHandle};
 mod inputs;
 use inputs::CONTRACTS;
 
+#[path = "support/digest.rs"]
+mod digest;
 #[path = "support/instead.rs"]
 mod instead;
 #[path = "support/wakes.rs"]

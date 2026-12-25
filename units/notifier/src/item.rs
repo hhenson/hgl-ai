@@ -4,7 +4,12 @@
 
 use std::{collections::BTreeMap, fmt};
 
-use hgl_ai_kit::{About, Message, Time, adaptor::stamp::sha256_hex, redact::redact};
+use hgl_ai_kit::{
+    About, Hub, Message, Place, Time,
+    adaptor::stamp::sha256_hex,
+    hub::{self, EVENTS},
+    redact::redact,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -17,6 +22,7 @@ use crate::{
 
 pub const PREFIX: &str = "doc.notifier.item.";
 pub(crate) const QUESTION: &str = "evt.roles.question";
+pub(crate) const THREAD_PREFIX: &str = "doc.owner.thread.";
 /// The most bytes of the deputy's message that go out. All of it is in its thread.
 const SAID_BYTES: usize = 1500;
 /// A message is not cut to fewer bytes than this: it is left out.
@@ -114,6 +120,7 @@ impl Item {
             let link = settings.link(msg.env.about.as_ref());
             (title, Priority::Urgent, link)
         };
+        let ask = msg.env.kind == QUESTION && msg.body["type"] == "ask";
         Self {
             id: msg.env.id.clone(),
             title,
@@ -124,7 +131,37 @@ impl Item {
                 id: msg.env.id.clone(),
                 seq: Some(msg.place.seq),
             }),
-            asked: Asked::of(msg).filter(|_| msg.env.kind == QUESTION),
+            asked: Asked::of(msg).filter(|_| ask),
+            state: ItemState::Unsent,
+            channel: None,
+            failures: Vec::new(),
+            created_at: Some(now),
+            sent_at: None,
+            next_at: Some(now),
+            wake: None,
+            said: None,
+        }
+    }
+
+    /// The item of a scheduled digest tick, to be sent now.
+    pub fn digest(
+        msg: &Message,
+        title: String,
+        priority: Priority,
+        link: String,
+        now: Time,
+    ) -> Self {
+        Self {
+            id: msg.env.id.clone(),
+            title,
+            priority,
+            link,
+            source: Some(Source {
+                kind: msg.env.kind.clone(),
+                id: msg.env.id.clone(),
+                seq: Some(msg.place.seq),
+            }),
+            asked: None,
             state: ItemState::Unsent,
             channel: None,
             failures: Vec::new(),
@@ -251,8 +288,31 @@ pub fn rows(rules: &Value) -> Result<Vec<Row>, String> {
     }
 }
 
+/// Whose question an item is that an earlier version wrote without it. It is read by its
+/// place: a `fetch` looks among the notes too, which this unit may not read. `None`: the
+/// event has expired or was not an `ask`.
+pub(crate) async fn asked_at(hub: &dyn Hub, source: &Source) -> hub::Result<Option<Asked>> {
+    let Some(seq) = source.seq else {
+        return Ok(None);
+    };
+    let msg = hub.read_at(&Place::new(EVENTS, seq)).await?;
+    Ok(msg
+        .filter(|m| m.env.id == source.id && m.body["type"] == "ask")
+        .and_then(|m| Asked::of(&m)))
+}
+
+/// Whether `doc.owner.thread.<ask>` exists and is no longer open (answered, withdrawn or
+/// closed). Absent: not yet folded or no owner unit, so the question stays open here.
+pub(crate) async fn thread_closed(hub: &dyn Hub, ask: &str) -> hub::Result<bool> {
+    let Some(doc) = hub.doc_get(&format!("{THREAD_PREFIX}{ask}")).await? else {
+        return Ok(false);
+    };
+    let state = doc.value.get("state").and_then(Value::as_str);
+    Ok(state.is_some_and(|state| state != "open"))
+}
+
 /// `demo#12`, with the pull request where there is one.
-fn about(about: Option<&About>) -> String {
+pub(crate) fn about(about: Option<&About>) -> String {
     let Some(a) = about else {
         return "the fleet".into();
     };
@@ -314,6 +374,12 @@ fn title(msg: &Message, max: usize) -> String {
         "evt.receiver.report" => format!("landing on {on}: {}", text("text")),
         "evt.builder.fault" => format!("{on} {}: {}", text("step"), text("text")),
         "evt.release.stopped" => return stopped(&on, b, max),
+        "evt.lander.landed" => match text("mark") {
+            "" | "rules" => format!("landed {on}"),
+            mark => format!("landed {on} ({mark})"),
+        },
+        "evt.owner.answer" => format!("{} answered: {}", text("id"), text("choice")),
+        "evt.scheduler.tick" => format!("tick {} #{}", text("schedule"), b["seq"]),
         // `evt.<unit>.override`.
         kind => {
             let unit = kind.split('.').nth(1).unwrap_or_default();
