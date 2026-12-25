@@ -113,9 +113,14 @@ impl Host {
             .spawn()
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(input).unwrap();
+        let sent = stdin.write_all(input);
         drop(stdin);
         let out = child.wait_with_output().unwrap();
+        // A refused call may exit without reading its input. Its exit is still checked.
+        if let Err(e) = sent {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+            assert!(matches!(out.status.code(), Some(1 | 2)), "{out:?}");
+        }
         let stdout = String::from_utf8(out.stdout).unwrap();
         let lines = stdout
             .lines()
@@ -1266,4 +1271,87 @@ fn a_run_ended_from_outside_after_started_leaves_its_session_named() {
     );
     assert_eq!(export(name).result()["code"], "forgotten");
     assert_eq!(export(&id).result()["code"], "forgotten");
+}
+
+/// #5407 (#2735): an oversized imported tag is refused for both full and replay before
+/// mutating the binding, preserving the prior session and tag.
+#[test]
+fn oversized_import_tags_are_refused_without_overwriting_the_binding() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let first = h.run("codex-a", 1, MODEL, None, "do the task");
+    let id = first.result()["session_id"].as_str().unwrap().to_string();
+    let dir = h.where_("codex-a", 1);
+    let rollout = file(&dir, &id);
+    let day = rollout.parent().unwrap();
+    let original_rollout = std::fs::read(&rollout).unwrap();
+    let original_tag = std::fs::read(dir.join("hgl-session.json")).unwrap();
+
+    let bundle = h.root.join("bundle.jsonl");
+    let exported = h.request(
+        "export",
+        json!({"account": "codex-a", "binding": binding(1),
+               "session": id, "out": bundle.to_string_lossy()}),
+    );
+    assert_eq!(exported.code, 0, "{}{}", exported.stdout, exported.stderr);
+
+    let max = hgl_ai_seat_codex::codex::session::MAX_TAG as usize;
+    let versions = ["v".repeat(max), "\"".repeat(max / 2)];
+    for (level, model) in [("full", MODEL), ("replay", OTHER)] {
+        for version in &versions {
+            let tags = json!({
+                "runtime": "codex",
+                "runtime_version": version,
+                "model": MODEL,
+                "account": "codex-a",
+            });
+            let out = h.request(
+                "import",
+                json!({
+                    "account": "codex-a",
+                    "binding": binding(1),
+                    "level": level,
+                    "in": bundle.to_string_lossy(),
+                    "tags": tags,
+                    "model": model,
+                }),
+            );
+            assert_eq!(out.code, 1, "{level}: {}", out.stdout);
+            assert_eq!(out.result()["code"], "not-accepted", "{level}");
+            assert_eq!(std::fs::read(&rollout).unwrap(), original_rollout);
+            let tag = std::fs::read(dir.join("hgl-session.json")).unwrap();
+            assert_eq!(tag, original_tag);
+            assert_eq!(std::fs::read_dir(day).unwrap().count(), 1);
+        }
+    }
+
+    // The prior binding still resumes and exports cleanly.
+    let again = h.run("codex-a", 1, MODEL, Some("gpt-5-[impl-demo#12]"), "go on");
+    assert_eq!(again.result()["session_id"], id);
+    let after = h.root.join("after.jsonl");
+    let exported = h.request(
+        "export",
+        json!({"account": "codex-a", "binding": binding(1),
+               "session": "gpt-5-[impl-demo#12]", "out": after.to_string_lossy()}),
+    );
+    assert_eq!(exported.code, 0, "{}{}", exported.stdout, exported.stderr);
+}
+
+/// #5407 (#3094): a refused call that exits before draining a large stdin still checks
+/// its exit status and output without panicking on BrokenPipe.
+#[test]
+fn refused_calls_accept_broken_pipe_while_checking_exit_and_output() {
+    let h = Host::new();
+    let payload = vec![b'x'; 256 * 1024];
+
+    let run = h.call(&["run", "--bogus"], &payload);
+    assert_eq!(run.code, 1, "{}", run.stdout);
+    assert_eq!(run.lines.len(), 1);
+    assert_eq!(run.result()["ended"]["kind"], "cannot-start");
+    assert!(run.stderr.contains("usage"), "{}", run.stderr);
+
+    let forget = h.call(&["forget", "--bogus"], &payload);
+    assert_eq!(forget.code, 2, "{}{}", forget.stdout, forget.stderr);
+    assert!(forget.stdout.is_empty(), "{}", forget.stdout);
+    assert!(forget.stderr.contains("usage"), "{}", forget.stderr);
 }
