@@ -1472,7 +1472,10 @@ async fn write_settle_clock_starts_at_http_dispatch() {
         // Pre-dispatch hub save takes 5 s before the HTTP request goes out.
         rig.clock.advance(chrono::Duration::seconds(5));
         saving.open();
-        assert!(poll(&mut asked).is_none(), "{point}: expected retry wait after Lost");
+        assert!(
+            poll(&mut asked).is_none(),
+            "{point}: expected retry wait after Lost"
+        );
         assert_eq!(rig.writes().len(), 1, "{point}");
         // At t0 + 31 s and t0 + 35 s (30 s after dispatch), the write must not be resent.
         for step in [26, 4] {
