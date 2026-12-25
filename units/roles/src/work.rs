@@ -2356,7 +2356,7 @@ impl Trees {
             let show: [std::ffi::OsString; 3] = ["cat-file".into(), "blob".into(), blob];
             let text = self.git.run_bytes_env(src, show, &[])?;
             let text = String::from_utf8_lossy(&text);
-            lines.extend(conflict_markers(&text, base, ancestor.trim(), &is_path));
+            lines.extend(conflict_markers(&text, base, ancestor.trim(), is_path));
         }
         Ok(lines)
     }
