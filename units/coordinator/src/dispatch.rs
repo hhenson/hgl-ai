@@ -32,6 +32,7 @@ mod seats;
 mod step;
 mod triage;
 use closing::Lands;
+pub(crate) use held::Questions;
 pub use reading::Kept;
 pub(crate) use reading::{Reading, Text};
 
@@ -431,7 +432,7 @@ impl Row {
         &self,
         hub: &dyn Hub,
         reading: &Reading,
-        open: &[Value],
+        open: &Questions,
     ) -> Result<Vec<crate::question::Question>> {
         if self.work.ended {
             return Ok(Vec::new());
@@ -857,22 +858,21 @@ async fn beside<T: serde::de::DeserializeOwned>(hub: &dyn Hub, key: &str) -> Res
 /// request that the coordinator knows of it. This only reads.
 pub(crate) async fn holding(
     hub: &dyn Hub,
-    open: &[Value],
+    reading: &Reading,
+    open: &Questions,
     tasks: BTreeSet<Task>,
-    tuning: crate::Tuning,
 ) -> Result<Vec<(Task, Vec<crate::question::Question>)>> {
     let mut found = Vec::new();
     if tasks.is_empty() {
         return Ok(found);
     }
     let pool = beside::<Journal>(hub, KEY).await?.map(|j| j.row);
-    let reading = Reading::new(&Kept::default(), tuning);
     for task in tasks {
         let questions = match &pool {
-            Some(row) if row.task == task => row.asks_of(hub, &reading, open).await?,
+            Some(row) if row.task == task => row.asks_of(hub, reading, open).await?,
             _ => {
                 let row = Row::look(hub, &task).await?;
-                row.asks_of(hub, &reading, open).await?
+                row.asks_of(hub, reading, open).await?
             }
         };
         found.push((task, questions));
@@ -920,19 +920,23 @@ impl std::fmt::Display for Unanswered {
 
 impl std::error::Error for Unanswered {}
 
-/// The mix gives a helper's role no model for the task's class, so no wait ends
+/// The mix gives a helper's role no account for the task's class, so no wait ends
 /// with the ask served (#4333). The asker is told at once (`helper.rs`). Any other
 /// error of [`Dispatch::reserve_ask`] is no such refusal.
 #[derive(Debug, PartialEq, Eq)]
 pub struct NotInMix {
     pub role: String,
-    /// The role has a row, but none for this class.
+    /// The role has a row with an account, but none for this class.
     pub class: Option<Complexity>,
 }
 
 impl std::fmt::Display for NotInMix {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the mix has no row for the role {}", self.role)?;
+        write!(
+            f,
+            "the mix has no row with an account for the role {}",
+            self.role
+        )?;
         match self.class {
             Some(class) => write!(f, " and the class {class:?}"),
             None => Ok(()),

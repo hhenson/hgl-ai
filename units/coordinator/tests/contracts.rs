@@ -625,6 +625,7 @@ async fn binds_due(p: &Player, ctx: &Ctx, n: usize) -> Vec<Message> {
     let watch = tokio::spawn(hgl_ai_coordinator::watch(
         ctx.hub.clone(),
         Default::default(),
+        Default::default(),
     ));
     p.hub.until(|_| due().len() >= n).await;
     watch.abort();
@@ -1811,7 +1812,7 @@ async fn an_ask_for_a_role_that_the_mix_lacks_is_refused_and_does_not_wait() {
 
         let pool = async || hub.doc_get("doc.coordinator.pool").await.unwrap().unwrap();
         let (before, stored) = (pool().await, p.hub.stored().len());
-        let text = format!("the mix has no row for the role {role}");
+        let text = format!("the mix has no row with an account for the role {role}");
         let place = |r: &Value| {
             let mut rows = r["mix"].as_array().unwrap().iter();
             rows.position(|row| row["role"] == role).unwrap()

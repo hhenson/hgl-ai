@@ -357,7 +357,8 @@ impl Rules {
             .flat_map(|row| &row.models)
     }
 
-    /// Why no change of room, usage or holds gives this worker a model.
+    /// Why no change of room, usage or holds gives this worker a model. An offer
+    /// without an account is none.
     pub(crate) fn not_in_mix(&self, w: &Worker, class: Option<Complexity>) -> Option<NotInMix> {
         let refused = |class| {
             Some(NotInMix {
@@ -365,11 +366,12 @@ impl Rules {
                 class,
             })
         };
-        if self.offered(w, None).next().is_none() {
+        let lacks = |class| self.offered(w, class).all(|o| o.accounts.is_empty());
+        if lacks(None) {
             return refused(None);
         }
         let class = class?;
-        if self.offers(w, class).next().is_none() {
+        if lacks(Some(class)) {
             return refused(Some(class));
         }
         None

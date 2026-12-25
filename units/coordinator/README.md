@@ -349,8 +349,8 @@ A later debugger or test-writer ask reserves its current binding by ask ID.
 Opening the ask transfers the slot to the task row in one pool revision.
 Completion or cancellation releases only the matching ask. The task row
 keeps ended IDs per helper until closure so replay cannot take the slot
-again. If the mix has no row for the helper's role, or none for the task's
-class, the reservation fails with `NotInMix` before any limit is looked at
+again. If the mix has no row with an account for the helper's role, or none for
+the task's class, the reservation fails with `NotInMix` before any limit is looked at
 (#4333), since no wait ends with that ask served. Tests exercise the
 reservation methods directly until ask routing is wired.
 

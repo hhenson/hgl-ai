@@ -72,7 +72,7 @@ async fn the_asker_is_told_once_and_at_once() {
 
         let (said, notes) = (refusals(&p), sent(&p, "note.report"));
         assert_eq!((said.len(), notes.len()), (1, 1), "{role}");
-        let reason = format!("the mix has no row for the role {role}");
+        let reason = format!("the mix has no row with an account for the role {role}");
         assert_eq!(said[0].body["reason"], reason);
         assert_eq!(said[0].body["state"], "not-acted");
         assert_eq!(said[0].body["trigger"], m.place.seq);
@@ -153,4 +153,65 @@ async fn an_ask_of_another_tasks_worker_is_refused_as_an_event() {
     let outcome = dispatch().handle(&ctx, &m).await;
     assert!(matches!(outcome, Handled::Refused(_)), "{outcome:?}");
     assert!(refusals(&p).is_empty() && sent(&p, "note.report").is_empty());
+}
+
+/// The task's class is known, so a row of another class does not serve it. Nor
+/// does an offer without an account, whatever the class.
+#[tokio::test]
+async fn a_row_of_another_class_or_without_an_account_serves_nobody() {
+    type Edit = fn(&mut Vec<Value>);
+    let none: Edit = |rows| empty(&mut rows[1]);
+    let other: Edit = |rows| rows[1]["class"] = json!("simple");
+    let both: Edit = |rows| {
+        let mut simple = rows[1].clone();
+        simple["class"] = json!("simple");
+        rows.push(simple);
+        empty(&mut rows[1]);
+    };
+    let role = "the mix has no row with an account for the role debug";
+    let class = format!("{role} and the class Complex");
+    for (labelled, edit, want) in [
+        (false, none, role),
+        (true, none, role),
+        (true, other, class.as_str()),
+        (true, both, class.as_str()),
+    ] {
+        let (p, unit, ctx, label) = setup().await;
+        let answering = p.answer_requests(&unit).await;
+        if labelled {
+            assert_eq!(dispatch().handle(&ctx, &label).await, Handled::Done);
+        }
+        mix(&p, &["impl", "debug"]).await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            edit(r["mix"].as_array_mut().unwrap());
+        })
+        .await;
+        let m = asked(&p, "worker-debug-build-shaped-id", worker());
+        assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+        let (said, notes) = (refusals(&p), sent(&p, "note.report"));
+        assert_eq!((said.len(), notes.len()), (1, 1), "{want}");
+        assert_eq!(said[0].body["reason"], want);
+        assert!(notes[0].body["text"].as_str().unwrap().contains(want));
+        assert!(answering.findings().is_empty());
+    }
+}
+
+/// Take the accounts of each offer of this row.
+fn empty(row: &mut Value) {
+    for offer in row["models"].as_array_mut().unwrap() {
+        offer["accounts"] = json!([]);
+    }
+}
+
+/// The settings alone make the difference: served, the same ask is refused.
+#[tokio::test]
+async fn an_ask_in_a_followed_repository_is_left_alone() {
+    let (p, _, ctx, _) = setup().await;
+    mix(&p, &["impl"]).await;
+    let m = asked(&p, "worker-debug-build-shaped-id", worker());
+    let follows = super::followed::follows();
+    assert_eq!(follows.handle(&ctx, &m).await, Handled::Done);
+    assert!(refusals(&p).is_empty() && sent(&p, "note.report").is_empty());
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    assert_eq!((refusals(&p).len(), sent(&p, "note.report").len()), (1, 1));
 }
