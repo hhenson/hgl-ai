@@ -8,6 +8,7 @@ pub mod auth;
 pub mod capture;
 mod child;
 pub mod command;
+pub mod keychain;
 pub mod login;
 pub mod parser;
 pub mod renewal;
@@ -24,7 +25,6 @@ use serde::Deserialize;
 
 use hgl_ai_kit::adaptor::login::Logins;
 use hgl_ai_kit::adaptor::proc::{Limits, LoginEnv};
-use hgl_ai_kit::adaptor::unattended;
 
 /// The runtime, as the contracts name it.
 pub const RUNTIME: &str = "claude";
@@ -45,6 +45,9 @@ const LOGIN_ENV: LoginEnv<'static> = LoginEnv {
     exclude: &[
         VARIABLE,
         "CLAUDE_CODE_OAUTH_TOKEN",
+        // With it `claude auth login` asks no person.
+        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+        "CLAUDE_CODE_OAUTH_SCOPES",
         "CODEX_HOME",
         "OPENAI_API_KEY",
         "CODEX_API_KEY",
@@ -76,9 +79,10 @@ const UNATTENDED: &[(&str, &str)] = &[
     ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1"),
 ];
 
-/// Whether this platform keeps a login in a directory of its own: v2's login profiles
-/// require Linux (`login::checked_dir_with`). Elsewhere `describe` says not available.
-pub const LOGIN_DIR: bool = cfg!(target_os = "linux");
+/// Whether this platform keeps a login in a directory of its own. v2's login profiles
+/// require Linux (`login::checked_dir_with`); on macOS [`keychain`] makes it so
+/// (hgl-ai#5426). Elsewhere `describe` says not available.
+pub const LOGIN_DIR: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 
 /// The commands that sign `quoted_dir` in from a remote terminal, and that show the
 /// result (v2 `login::sign_in`, the claude arm).
@@ -234,6 +238,8 @@ pub struct Config {
     pub env: Vec<(OsString, OsString)>,
     pub login_dir: bool,
     pub device: bool,
+    /// Whether the CLI's own renewal wants a keychain ([`renewal`]).
+    pub keychain: bool,
     pub logins: Logins,
     pub program: PathBuf,
     pub host: String,
@@ -285,6 +291,7 @@ impl Config {
             env: LOGIN_ENV.inherited(ctx),
             login_dir: LOGIN_DIR,
             device: false,
+            keychain: keychain::PREFERRED,
             logins: Logins {
                 root: logins,
                 native: home.as_ref().map(|h| h.join(".claude")),
@@ -344,7 +351,7 @@ const MAX_VERSION_OUTPUT: usize = 4096;
 /// The CLI's version (`claude --version`: `2.1.0 (Claude Code)`).
 pub async fn version(cfg: &Config) -> Result<String, NoVersion> {
     use child::Failure;
-    let mut cmd = unattended::command(&cfg.program, &cfg.env, UNATTENDED)
+    let mut cmd = keychain::command(&cfg.program, &cfg.env, None)
         .map_err(|e| NoVersion::other(format!("cannot prepare the CLI: {e}")))?;
     cmd.arg("--version").stderr(std::process::Stdio::null());
     let (ok, bytes) = child::output(cmd, MAX_VERSION_OUTPUT, cfg.usage_timeout)
@@ -394,6 +401,7 @@ fn host_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hgl_ai_kit::adaptor::unattended;
 
     /// v2's `claude_and_codex_name_their_login_variable_and_sign_in`, the claude arm.
     #[test]
@@ -408,7 +416,11 @@ mod tests {
             status,
             "env -u CLAUDE_CODE_OAUTH_TOKEN -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN CLAUDE_CONFIG_DIR='/state/claude-b' claude auth status"
         );
-        for key in OVERRIDING_CREDENTIALS {
+        let exchange = [
+            "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+            "CLAUDE_CODE_OAUTH_SCOPES",
+        ];
+        for key in OVERRIDING_CREDENTIALS.iter().chain(&exchange) {
             assert!(!LOGIN_ENV.allows(key.as_ref()), "{key}");
         }
     }

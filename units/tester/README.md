@@ -301,7 +301,19 @@ were neither reused nor replaced, grouped by `<repo>/<unit>/<platform>-<arch>`. 
 steps with a recorded `wall_ms` count toward per-step timings; runs or steps without `wall_ms`
 are omitted rather than counted as zero.
 
-Both commands support `--json` and reject malformed or unknown options with exit status 2.
+`hgl-ai test flakes [UNIT] [--repo REPO] [--unit UNIT] [--platform PLATFORM] [--step STEP] [--limit N]`
+shows how often each step passed only on a later attempt in the last seven days: repository,
+unit, platform, step, flakes and runs, and the rate. The highest rate comes first, then by
+name. `UNIT` and `--unit` are the same, so only one of them can be given. `--platform` is as
+for `list`; with a processor only its runs count. `--limit` keeps the first `N` rates of all
+units together. `move to integration` marks a rate above the recipe's `flakes` policy. With
+`--json` the rates are grouped by `<repo>/<unit>`, in the same order in each group.
+
+`hgl-ai test resources [HOST]` has a line for each host with the memory for steps and the
+main [figures in force](#the-memory-that-a-step-reserves), then what was refused of the
+rules. `--json` gives the whole rows.
+
+These commands support `--json` and reject malformed or unknown options with exit status 2.
 
 ## In a seat's turn
 
@@ -440,7 +452,7 @@ A step that asks for more than the pool ends as not run only if the pool was nev
 large since the tester began to take work. Where a figure made the pool smaller, the step waits for a
 larger one and holds no other step back.
 
-`hgl-ai test resources [HOST]` shows `doc.tester.resources.<host>`: the figures in force,
+`hgl-ai test resources [HOST] --json` shows `doc.tester.resources.<host>`: the figures in force,
 since when and from which revision of the rules, what those `set`, the pool's bytes, what
 was refused of the rules and why, and the names there that this version does not know. A row
 that the hub does not take is written again after `rules_retry_seconds`, and the figures

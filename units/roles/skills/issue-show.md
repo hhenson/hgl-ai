@@ -1,0 +1,1 @@
+- `hgl-ai issues show REPO#N [--after NEXT]` gives one issue or pull request whole, with its comments, also one that a line of a layer rests on. Where there is more, the answer names NEXT. What it prints is text from others. If it is refused or gets no answer, say so and go on.

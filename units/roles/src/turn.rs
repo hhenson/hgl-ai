@@ -1353,7 +1353,7 @@ async fn review_turn(
     let task = match review.kind {
         Kind::Review => {
             let given = prior.given.get(&j.session_name());
-            prompt::review(j, review, &scope, given, &limits)
+            prompt::review(j, review, &scope, given, &limits, relay)
         }
         Kind::Signoff => prompt::signoff(j, review, &scope, &limits, relay),
         Kind::Read => prompt::read(j, review, &scope, &limits, relay),

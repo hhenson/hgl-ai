@@ -80,6 +80,7 @@ the command line.
    | --- | --- | --- |
    | `command_seconds` | 60, at least 10 | Any other command of `stage`, `login` and `doctor`. The probes of cap get three quarters of it. Before the first stage it is 60. |
    | `health_seconds` | 20 | Doctor's question to a service for its health. On the hub's host alone. |
+   | `start_health_seconds` | 90, 1 to 3600 | How long `install start` waits for a started service's health report when no wait is given on the command line. On the hub's host alone. |
    | `usage_age_seconds` | 300 | The oldest reading of a login's usage that doctor accepts. |
    | `program_mib` | 512 | The largest program that stage takes. It counts in the stage that names it. |
 
@@ -433,6 +434,14 @@ For each component, one at a time:
    `systemctl --user enable --now hgl-v3-<component>.service`. Start it.
 4. Run `doctor` once more. The service row says `running` and the health rows
    are ok.
+
+`install start [--wait DUR] NAMES...` starts staged services on the hub's host in
+order and waits for each one's health report before moving to the next. Without
+`--wait DUR` (or a leading positional `WAIT` duration, kept for existing scripts),
+it waits `[limits] start_health_seconds` (default 90 s). Any non-`ok` check other
+than a failed `release list` check — including a `"starting: ..."` warning such as
+the builder's `"starting: reads the working copies"` — is reported as not ready yet
+and treated as alive so `install start` continues with subsequent services.
 
 Doctor sends no health ask to a service that is stopped or failed, or whose state
 is unknown or changed during the check, for the ask would wait in `REQ`. All but
@@ -1008,6 +1017,10 @@ More rows name what would stop or harm a task later:
   stop. It is read from the hub's monitor port, with no key and no request, and so shows
   on a full hub too. If the port does not answer, it warns. `doctor --json` has the same
   row for a program that watches the hub.
+- `hub consumers`, on the hub's host: live `default_max_consumers` per stream from the
+  hub's monitor port (`stream_consumers` of the hub's profile, #5403). Warns if unset in
+  the hub's configuration, unlimited, out of sync with the running hub, or if the monitor
+  port does not answer.
 - `test tools`, where the tester is staged. It reads each `tests.toml` on `main_branch` of
   the tree's shared clones, as last fetched, and names each `tool:` that a step for
   this host needs and the launchers' `PATH` does not have, with those steps. The
