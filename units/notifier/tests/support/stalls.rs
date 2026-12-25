@@ -2,7 +2,7 @@
 //! on the hub in memory with scripted time (no sleeps).
 
 use super::*;
-use hgl_ai_kit::clock::utc_stamp;
+use hgl_ai_kit::{Clock as _, clock::utc_stamp};
 use hgl_ai_notifier::{schema, stall};
 
 fn stall_example(name: &str) -> Value {
