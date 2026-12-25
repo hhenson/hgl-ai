@@ -810,12 +810,20 @@ async fn an_activation_of_a_linux_first_unit_passes_on_mac_and_routes_ready_to_l
     let mut passer = mac.serve().await;
     let until = bridge.clock().now() + chrono::Duration::minutes(1);
     let ask = bridge.request(draft, until);
-    let serve = async {
-        passer.wait(|s| !s.passed.is_empty()).await;
-        home.site.serve().await
-    };
-    let (answer, linux) = tokio::join!(ask, serve);
-    let answer = reply(answer);
+    tokio::pin!(ask);
+    tokio::select! {
+        status = passer.wait(|s| !s.settled.is_empty()) => {
+            assert!(
+                !status.passed.is_empty(),
+                "mac did not pass ready: {status:?}"
+            );
+        }
+        answer = &mut ask => {
+            panic!("ready finished before mac passed it: {answer:?}");
+        }
+    }
+    let linux = home.site.serve().await;
+    let answer = reply(ask.await);
     assert_eq!(answer.env.sender, format!("builder.{LINUX}"));
     assert_eq!(answer.body["state"], "accepted", "{}", answer.body);
     home.site.worker.drained().await;
