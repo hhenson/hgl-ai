@@ -20,15 +20,41 @@ const READ: u32 =
 // The filesystem rights of ABI 3 occupy consecutive bits through TRUNCATE.
 const ALL: u32 = (LANDLOCK_ACCESS_FS_TRUNCATE << 1) - 1;
 
+struct GitView {
+    _dir: tempfile::TempDir,
+    direct: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    path: Option<OsString>,
+}
+
 pub(super) struct Rules {
     fd: OwnedFd,
     scratch: tempfile::TempDir,
+    // Projected read-only Git views kept alive until the run ends.
+    git_view: Option<GitView>,
     // The granted file the flag named. The child's environment names the same one.
     host_file: Option<std::path::PathBuf>,
     // What the supervisor does for the run while it runs.
     served: Option<Arc<Served>>,
     // Whether the run may make the network's sockets.
     network: bool,
+}
+
+/// Query the kernel's Landlock ABI version without creating a ruleset.
+pub(crate) fn landlock_abi() -> io::Result<u32> {
+    // SAFETY: NULL attr with size 0 and LANDLOCK_CREATE_RULESET_VERSION queries
+    // the highest supported ABI version without modifying process state.
+    let abi = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<landlock_ruleset_attr>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION as libc::c_uint,
+        )
+    };
+    if abi < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    u32::try_from(abi).map_err(|_| io::Error::other("invalid Landlock ABI version"))
 }
 
 // Pin the regular file itself. A replacement link must not redirect the grant.
@@ -44,7 +70,7 @@ pub(super) fn open_login_file(path: &Path) -> io::Result<File> {
 }
 
 impl Rules {
-    pub(super) fn new(opts: &LaunchOptions) -> io::Result<Self> {
+    pub(super) fn new(opts: &LaunchOptions, program: &Path) -> io::Result<Self> {
         if opts.sockets.is_some() {
             broker::supported()?;
         }
@@ -91,9 +117,10 @@ impl Rules {
         } else {
             opts.sockets.clone().map(Served::Sockets)
         };
-        let rules = Self {
+        let mut rules = Self {
             fd,
             scratch,
+            git_view: None,
             host_file,
             served: served.map(Arc::new),
             network: opts.role != Role::Source,
@@ -153,7 +180,55 @@ impl Rules {
             }
         }
         for path in opts.read.iter().chain(&opts.host) {
+            if opts.pinned_cwds.iter().any(|root| root.path == *path) {
+                continue;
+            }
             rules.grant(path, READ)?;
+        }
+        for root in &opts.pinned_cwds {
+            rules.grant_fd(&root.dir, READ)?;
+        }
+        let grants: Vec<_> = opts.git.iter().filter_map(|g| g.grant.as_ref()).collect();
+        if !grants.is_empty() {
+            let (direct_git, path_git) = super::git::resolve_git_executables(program)?;
+            if direct_git.is_some() || path_git.is_some() {
+                let exe = std::env::current_exe()?;
+                let view_tmp = tempfile::Builder::new()
+                    .permissions(std::fs::Permissions::from_mode(0o700))
+                    .tempdir_in(std::env::temp_dir().canonicalize()?)?;
+                let view = super::git::materialize_all(
+                    view_tmp.path(),
+                    &grants,
+                    &exe,
+                    direct_git.as_deref(),
+                    path_git.as_deref(),
+                )?;
+                let view_root = Root::open(&view.root)?;
+                rules.grant_fd(&view_root.dir, READ)?;
+                rules.grant(&exe, READ)?;
+                if let Some(path_git) = &path_git {
+                    rules.grant(path_git, READ)?;
+                }
+                for grant in &grants {
+                    for dir in &grant.dirs {
+                        rules.grant_fd(&dir.dir, READ)?;
+                    }
+                    for file in &grant.files {
+                        rules.grant_fd(file, LANDLOCK_ACCESS_FS_READ_FILE)?;
+                    }
+                }
+                let direct = direct_git.zip(view.direct_shim);
+                let path = view
+                    .bin_dir
+                    .as_deref()
+                    .map(super::git::prepend_path)
+                    .transpose()?;
+                rules.git_view = Some(GitView {
+                    _dir: view_tmp,
+                    direct,
+                    path,
+                });
+            }
         }
         if let Some(path) = &opts.credential {
             rules.grant_fd(&open_login_file(path)?, LANDLOCK_ACCESS_FS_READ_FILE)?;
@@ -208,6 +283,14 @@ impl Rules {
         Ok(())
     }
 
+    pub(super) fn direct_git_shim(&self, program: &Path) -> Option<&Path> {
+        self.git_view
+            .as_ref()
+            .and_then(|view| view.direct.as_ref())
+            .filter(|(selected, _)| selected == program)
+            .map(|(_, shim)| shim.as_path())
+    }
+
     /// The hidden step for one start of the command. It inherits the ruleset and the
     /// refusal pipe, and opens nothing by name.
     pub(super) fn step(&self) -> io::Result<Step> {
@@ -234,6 +317,7 @@ impl Rules {
                 calls: Arc::default(),
             },
             scratch: self.scratch.path().into(),
+            git_path: self.git_view.as_ref().and_then(|view| view.path.clone()),
             host_file: self.host_file.clone(),
             served,
             network: self.network,
@@ -258,6 +342,7 @@ pub(crate) struct Step {
     refused: OwnedFd,
     refusal: Refusal,
     scratch: std::path::PathBuf,
+    git_path: Option<OsString>,
     host_file: Option<std::path::PathBuf>,
     // The step's end of the line, the supervisor's, and what it serves.
     served: Option<(OwnedFd, UnixStream, Arc<Served>)>,
@@ -290,6 +375,9 @@ impl Step {
     pub(crate) fn inherit(&self, cmd: &mut Command) {
         cmd.env("TMPDIR", &self.scratch)
             .env("CLAUDE_CODE_TMPDIR", &self.scratch);
+        if let Some(path) = &self.git_path {
+            cmd.env("PATH", path);
+        }
         // The seat reads this file; any hgl-ai command it runs must too, not the
         // default the grant leaves denied.
         if let Some(host) = &self.host_file {
@@ -470,7 +558,7 @@ fn a_parent_changed_after_the_check_does_not_redirect_a_grant() {
         .unwrap();
     fs::rename(root.join("checked"), root.join("moved")).unwrap();
     fs::rename(root.join("other"), root.join("checked")).unwrap();
-    let rules = Rules::new(&opts).unwrap();
+    let rules = Rules::new(&opts, program).unwrap();
     let mut cmd = Command::new(program);
     cmd.current_dir("/").arg("-ec").arg(
         r#"cd "$1"

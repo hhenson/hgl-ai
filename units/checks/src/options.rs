@@ -1,9 +1,9 @@
-//! The options of every command: `--root DIR` and `--base REV`.
+//! The options of every command: `--root DIR`, `--base REV` and `--rule RULE`.
 
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
-use hgl_ai_kit::command::Ctx;
+use hgl_ai_kit::command::{Ctx, Usage};
 
 /// The arguments beginning at the operation name, with at most one leading `checks` group.
 pub(crate) fn command_args(ctx: &Ctx) -> &[String] {
@@ -17,6 +17,15 @@ pub(crate) fn command_args(ctx: &Ctx) -> &[String] {
 pub struct Options {
     pub root: Option<PathBuf>,
     pub base: Option<String>,
+    /// Report only the findings of these rules; all of them where empty.
+    pub rules: Vec<String>,
+}
+
+/// The value of a `--rule`: a missing or an empty one is a usage error.
+pub(crate) fn rule(value: Option<String>) -> Result<String, Usage> {
+    value
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| Usage("--rule needs the name of a rule".into()))
 }
 
 impl Options {
@@ -39,11 +48,14 @@ impl Options {
             match flag {
                 "--root" => options.root = Some(PathBuf::from(value("--root")?)),
                 "--base" if base_ok => options.base = Some(value("--base")?),
+                "--rule" => options.rules.push(rule(value("--rule").ok())?),
                 _ => bail!("unknown option {arg}"),
             }
         }
-        if ctx.request.is_some() && (options.root.is_some() || options.base.is_some()) {
-            bail!("a request gives the tree: --root and --base are not taken with it");
+        if ctx.request.is_some()
+            && (options.root.is_some() || options.base.is_some() || !options.rules.is_empty())
+        {
+            bail!("a request gives the tree: --root, --base and --rule are not taken with it");
         }
         Ok(options)
     }
@@ -52,6 +64,7 @@ impl Options {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hgl_ai_kit::command::{EXIT_FAIL, EXIT_USAGE, exit_code_for};
     use serde_json::json;
 
     fn ctx(args: &[&str]) -> Ctx {
@@ -138,5 +151,46 @@ mod tests {
                 .to_string()
                 .contains("a request gives the tree")
         );
+    }
+
+    #[test]
+    fn rule_is_repeatable_and_takes_both_forms() {
+        for (args, expected) in [
+            (&["units"][..], &[][..]),
+            (&["units", "--rule", "recipe"][..], &["recipe"][..]),
+            (&["units", "--rule=recipe"][..], &["recipe"][..]),
+            (
+                &["checks", "units", "--rule", "recipe", "--rule=tests"][..],
+                &["recipe", "tests"][..],
+            ),
+        ] {
+            let options = Options::parse(&ctx(args), false).unwrap();
+            assert_eq!(options.rules, expected, "{args:?}");
+        }
+        let options =
+            Options::parse(&ctx(&["change", "--rule=one-area", "--base", "main"]), true).unwrap();
+        assert_eq!(options.rules, ["one-area"]);
+        assert_eq!(options.base.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn rule_refuses_an_empty_value_and_a_request() {
+        for args in [
+            &["units", "--rule"][..],
+            &["units", "--rule="][..],
+            &["units", "--rule", ""][..],
+            &["units", "--rule", " "][..],
+            &["units", "--rule=recipe", "--rule="][..],
+        ] {
+            let err = Options::parse(&ctx(args), false).unwrap_err();
+            assert_eq!(exit_code_for(&err), EXIT_USAGE, "{args:?}: {err:#}");
+            assert!(err.to_string().contains("--rule needs"), "{err:#}");
+        }
+
+        let mut req = ctx(&["units", "--rule", "recipe"]);
+        req.request = Some(json!({ "tree": {} }));
+        let err = Options::parse(&req, false).unwrap_err();
+        assert_eq!(exit_code_for(&err), EXIT_FAIL, "{err:#}");
+        assert!(err.to_string().contains("a request gives the tree"));
     }
 }

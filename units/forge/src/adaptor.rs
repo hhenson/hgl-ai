@@ -12,7 +12,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
-use hgl_ai_kit::{Hub, Service, settings::HubSettings};
+use hgl_ai_kit::{Check, Hub, Service, settings::HubSettings};
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::Value;
@@ -22,6 +22,7 @@ use tokio::sync::Mutex;
 use url::{Host, Url};
 
 use super::ForgejoForge;
+pub use crate::comparison::Figures as ComparisonFigures;
 use crate::{
     Result,
     http::{Http, Transport},
@@ -63,6 +64,35 @@ pub use write::Figures as WriteFigures;
 
 pub const ROLE: &str = "forge";
 
+/// `[forge.http]` of the host file. Read at the start only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpFigures {
+    /// How long one HTTP request to the forge may take.
+    pub timeout_s: u32,
+}
+
+impl Default for HttpFigures {
+    fn default() -> Self {
+        Self {
+            timeout_s: crate::http::TIMEOUT_S,
+        }
+    }
+}
+
+impl HttpFigures {
+    pub(crate) fn valid(self) -> Result<Self> {
+        if self.timeout_s == 0 {
+            return Err(invalid("a figure of [forge.http] is 0"));
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn timeout(self) -> Duration {
+        Duration::from_secs(self.timeout_s.into())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -84,6 +114,10 @@ pub struct Settings {
     pub landing_settings: Option<String>,
     pub review_bot: String,
     #[serde(default)]
+    pub http: HttpFigures,
+    #[serde(default, rename = "override")]
+    pub overrides: crate::way::Figures,
+    #[serde(default)]
     pub risk: Figures,
     #[serde(default)]
     pub read: ReadFigures,
@@ -99,6 +133,36 @@ pub struct Settings {
     pub receipt: ReceiptFigures,
     #[serde(default)]
     pub find: FindFigures,
+    #[serde(default)]
+    pub comparison: ComparisonFigures,
+}
+
+struct Comparison {
+    figures: figures::Source<ComparisonFigures>,
+}
+
+impl Comparison {
+    fn new(figures: ComparisonFigures, file: Option<PathBuf>) -> Self {
+        Self {
+            figures: figures::Source::new(figures, file, |cfg| cfg.comparison.valid()),
+        }
+    }
+
+    fn now(&self) -> ComparisonFigures {
+        self.figures.now().0
+    }
+
+    fn check(&self) -> Check {
+        let (figures, wrong) = self.figures.now();
+        match wrong {
+            None => Check::ok("comparison", figures.to_string()),
+            Some(why) => Check::warn(
+                "comparison",
+                format!("{figures}, as last read: {why}"),
+                "correct [forge.comparison] in the host file",
+            ),
+        }
+    }
 }
 
 const SIGNATURE: &str = "x-forgejo-signature";
@@ -114,6 +178,7 @@ struct Ingress {
     subscriptions: Vec<String>,
     rows: ready::Rows,
     refusals: ready::Refusals,
+    comparison: Comparison,
     turns: ready::Turns,
     claims: ready::Claims,
     queues: ready::Queues,
@@ -162,9 +227,9 @@ pub struct Receiver {
 
 impl Receiver {
     /// `file` is the host file that `cfg` came from: `[[forge.ready]]`, `[forge.refused]`,
-    /// `[forge.risk]`, `[forge.read]`, `[forge.tier]`, `[forge.landed]`, `[forge.decided]`,
-    /// `[forge.write]`, `[forge.receipt]` and `[forge.find]` are read again there, and
-    /// the landing settings in their own file.
+    /// `[forge.comparison]`, `[forge.risk]`, `[forge.read]`, `[forge.tier]`, `[forge.landed]`,
+    /// `[forge.decided]`, `[forge.write]`, `[forge.receipt]` and `[forge.find]` are read again
+    /// there, and the landing settings in their own file.
     pub async fn bind(cfg: &Settings, file: Option<PathBuf>, hub: Arc<dyn Hub>) -> Result<Self> {
         if hub.identity() != ROLE {
             return Err(invalid("expected the forge hub identity"));
@@ -176,16 +241,23 @@ impl Receiver {
         {
             return Err(invalid("no supported webhook subscriptions"));
         }
+        let http_figures = cfg.http.valid()?;
+        cfg.overrides.valid()?;
         let rows = ready::Rows::new(ready::valid(cfg)?, file.clone())
             .following(followed::Followed::open(cfg.landing_settings.as_deref())?);
         let refusals = ready::Refusals::new(cfg.refused.valid()?, file.clone());
+        let comparison = Comparison::new(cfg.comparison.valid()?, file.clone());
         let figures = cfg.risk.valid()?;
         let pulls = pulls::Pulls::new(cfg.read.valid()?, file.clone());
         let tiers = tiers::Tiers::new(cfg.tier.valid()?, file.clone());
         let landings = landings::Landings::new(cfg.landed.valid()?, file.clone());
         let decided = cfg.decided.clone().valid()?;
         let decisions = decisions::Decisions::new(decided, file.clone());
-        let writes = write::Writes::new(cfg.write.valid()?, file.clone());
+        let writes = write::Writes::new(
+            cfg.write.valid_for(http_figures.timeout_s)?,
+            http_figures.timeout_s,
+            file.clone(),
+        );
         let receipts = receipts::Receipts::new(cfg.receipt.valid()?, file.clone());
         let texts = cfg.find.clone().valid()?;
         let (addr, path) = endpoint(&cfg.url)?;
@@ -217,7 +289,7 @@ impl Receiver {
         {
             return Err(invalid("missing or invalid forge repository settings"));
         }
-        let http: Arc<dyn Transport> = Arc::new(Http::new()?);
+        let http: Arc<dyn Transport> = Arc::new(Http::with_timeout(http_figures.timeout())?);
         let others = find::Others::default();
         let transport = Arc::new(find::Counted {
             inner: http.clone(),
@@ -254,6 +326,7 @@ impl Receiver {
                 subscriptions: cfg.events.clone(),
                 rows,
                 refusals,
+                comparison,
                 turns: Default::default(),
                 claims: Default::default(),
                 queues: Default::default(),
@@ -450,7 +523,10 @@ fn hear(ingress: &Ingress, payload: &Value) {
     let Some(repo) = ingress.repos.get(&name.to_ascii_lowercase()) else {
         return;
     };
-    if repository["private"] == true || repository["internal"] == true {
+    // Where it does not say, the copy's own question to the forge decides.
+    let owner = &repository["owner"]["visibility"];
+    let hidden = !owner.is_null() && owner != "public";
+    if repository["private"] == true || repository["internal"] == true || hidden {
         ingress.find.hide(&repo.repo);
     }
     let mut items = ["issue", "pull_request"].into_iter();

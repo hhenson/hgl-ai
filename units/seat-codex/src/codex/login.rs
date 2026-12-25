@@ -8,12 +8,19 @@ use regex::Regex;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
 
+use super::child::Cli;
 use super::{Config, VARIABLE, auth};
 use hgl_ai_kit::adaptor::binding::account_ok;
 use hgl_ai_kit::adaptor::{proc, unattended};
 
-/// The most time a sign-in may take, from the start of the CLI.
+/// The default most time a sign-in may take, from the start of the CLI.
 pub const TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// The sign-in deadline from `cfg.login_timeout()`.
+pub fn deadline(cfg: &Config) -> tokio::time::Sleep {
+    tokio::time::sleep(cfg.login_timeout())
+}
+
 /// The most of the CLI's output read for the address, in lines and in all.
 const MAX_LINES: usize = 200;
 const MAX_OUTPUT: u64 = 1 << 20;
@@ -121,98 +128,106 @@ pub async fn login(
         .prefix(".device-")
         .tempdir_in(&dir)
         .map_err(|e| local(format!("preparing sign-in: {e}")))?;
-    let base = unattended::command(&cfg.program, &cfg.env, super::UNATTENDED)
+    let cleanup = cfg.cleanup();
+    let mut cmd = unattended::command(&cfg.program, &cfg.env, super::UNATTENDED)
         .map_err(|e| local(format!("cannot prepare the CLI: {e}")))?;
-    let mut cmd = tokio::process::Command::from(base);
     let marker = format!("seat-codex-login-{}", uuid::Uuid::new_v4());
     cmd.env(VARIABLE, fresh.path())
         .env(proc::MARKER, &marker)
         .args(["login", "-c", super::FILE_STORE, "--device-auth"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(|e| {
+        .stderr(Stdio::piped());
+    let mut cli = Cli::spawn_marked(cmd, marker, cleanup).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             failed("not-available", "the CLI is not installed")
         } else {
             local(format!("could not start the CLI: {e}"))
         }
     })?;
-    // The CLI leads its own session (`unattended::command`), so its group is its id.
-    let group = child
-        .id()
-        .and_then(|p| i32::try_from(p).ok())
-        .filter(|g| *g > 1);
+    let stdout = cli.child.stdout.take().unwrap();
+    let stderr = cli.child.stderr.take().unwrap();
+    let waiting = |e| local(format!("waiting for the CLI: {e}"));
+    let mut shown = None;
     let flow = async {
-        let mut stdout = BufReader::new(child.stdout.take().unwrap().take(MAX_OUTPUT)).lines();
-        let mut stderr = BufReader::new(child.stderr.take().unwrap().take(MAX_OUTPUT)).lines();
-        // Never pair a diagnostic on one stream with a challenge on the other.
-        let mut on_stdout = Challenge::default();
-        let mut on_stderr = Challenge::default();
-        let (mut end_out, mut end_err) = (false, false);
-        let mut shown = None;
-        for _ in 0..MAX_LINES {
-            let (stream, line) = tokio::select! {
-                line = stdout.next_line(), if !end_out => match line {
-                    Ok(Some(l)) => (&mut on_stdout, l),
-                    _ => { end_out = true; continue; }
-                },
-                line = stderr.next_line(), if !end_err => match line {
-                    Ok(Some(l)) => (&mut on_stderr, l),
-                    _ => { end_err = true; continue; }
-                },
-                else => break,
-            };
-            if shown.is_some() {
-                continue;
+        let mut read = Box::pin(read_challenge(stdout, stderr, &mut out, &mut shown));
+        let status = tokio::select! {
+            r = &mut read => {
+                r?;
+                cli.wait().await.map_err(waiting)?
             }
-            if let Some((address, code)) = stream.line(&line) {
-                out(&json!({"line":"code","address":address,"code":code}));
-                shown = Some(code.to_owned());
+            status = cli.wait() => {
+                let status = status.map_err(waiting)?;
+                if let Ok(r) = tokio::time::timeout(cleanup.drain, &mut read).await {
+                    r?;
+                }
+                status
             }
-        }
-        if !end_out || !end_err {
-            return Err(failed("refused", "too much sign-in output"));
-        }
-        let shown = shown.ok_or_else(|| failed("refused", "the CLI showed no device challenge"))?;
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| local(format!("waiting for the CLI: {e}")))?;
-        Ok::<_, Failed>((status.success(), shown))
+        };
+        Ok::<_, Failed>(status.success())
     };
     let done = tokio::select! {
         r = flow => Some(r),
         () = give_up => None,
     };
-    if !matches!(done, Some(Ok(_))) {
-        // A sign-in that failed or was given up takes its CLI with it: its group killed
-        // while the CLI is not yet waited for (so the group is still its own), then the
-        // CLI waited for.
-        if let Some(g) = group {
-            // SAFETY: killpg(2) only sends a signal.
-            unsafe { libc::killpg(g, libc::SIGKILL) };
+    let ok = match done {
+        Some(Ok(ok)) => ok,
+        failure => {
+            cli.kill().await;
+            return Err(match failure {
+                Some(Err(e)) => e,
+                _ => failed("timed-out", "the sign-in was not done in time"),
+            });
         }
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-    }
-    // Even a normally exited CLI can leave a helper with its pipes closed.
-    let tree = proc::TreeId {
-        marker: Some(marker),
-        pgid: group,
     };
-    proc::reap(&tree, Duration::ZERO, cfg.limits.kill_grace).await;
-    let (ok, shown) = match done {
-        Some(r) => r?,
-        None => return Err(failed("timed-out", "the sign-in was not done in time")),
-    };
+    let shown = shown.ok_or_else(|| failed("refused", "the CLI showed no device challenge"))?;
     if !ok || !auth::present(fresh.path()).map_err(|e| local(format!("reading auth.json: {e}")))? {
         return Err(failed("refused", "the CLI did not sign the login in"));
     }
     std::fs::rename(fresh.path().join("auth.json"), dir.join("auth.json"))
         .map_err(|e| local(format!("installing auth.json: {e}")))?;
     Ok(json!({"account": account, "signed_in": true, "code": shown}))
+}
+
+async fn read_challenge(
+    stdout: impl tokio::io::AsyncRead + Unpin,
+    stderr: impl tokio::io::AsyncRead + Unpin,
+    out: &mut impl FnMut(&Value),
+    shown: &mut Option<String>,
+) -> Result<(), Failed> {
+    let mut stdout = BufReader::new(stdout.take(MAX_OUTPUT)).lines();
+    let mut stderr = BufReader::new(stderr.take(MAX_OUTPUT)).lines();
+    // Never pair a diagnostic on one stream with a challenge on the other.
+    let mut on_stdout = Challenge::default();
+    let mut on_stderr = Challenge::default();
+    let (mut end_out, mut end_err) = (false, false);
+    for _ in 0..MAX_LINES {
+        let (stream, line) = tokio::select! {
+            line = stdout.next_line(), if !end_out => match line {
+                Ok(Some(l)) => (&mut on_stdout, l),
+                _ => { end_out = true; continue; }
+            },
+            line = stderr.next_line(), if !end_err => match line {
+                Ok(Some(l)) => (&mut on_stderr, l),
+                _ => { end_err = true; continue; }
+            },
+            else => break,
+        };
+        if shown.is_some() {
+            continue;
+        }
+        if let Some((address, code)) = stream.line(&line) {
+            out(&json!({"line":"code","address":address,"code":code}));
+            *shown = Some(code.to_owned());
+        }
+    }
+    if !end_out || !end_err {
+        return Err(failed("refused", "too much sign-in output"));
+    }
+    if shown.is_none() {
+        return Err(failed("refused", "the CLI showed no device challenge"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -294,5 +309,20 @@ mod tests {
         assert_eq!(err.code, None, "{err:?}");
         assert!(err.error.contains("separate"), "{err:?}");
         assert!(!native.exists());
+    }
+
+    #[tokio::test]
+    async fn closed_streams_without_a_challenge_fail_immediately() {
+        let (out_w, out_r) = tokio::io::duplex(64);
+        let (err_w, err_r) = tokio::io::duplex(64);
+        drop((out_w, err_w));
+        let mut lines = Vec::new();
+        let mut shown = None;
+        let res = read_challenge(out_r, err_r, &mut |v| lines.push(v.clone()), &mut shown).await;
+        let err = res.unwrap_err();
+        assert_eq!(err.code, Some("refused"));
+        assert_eq!(err.error, "the CLI showed no device challenge");
+        assert!(lines.is_empty());
+        assert!(shown.is_none());
     }
 }

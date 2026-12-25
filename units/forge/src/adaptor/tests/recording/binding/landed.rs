@@ -10,8 +10,8 @@ const MERGE: &str = "dddddddddddddddddddddddddddddddddddddddd";
 const COMMENT: &str = "POST issues/40/comments";
 const PULL: &str = "PATCH pulls/40";
 const ISSUE: &str = "PATCH issues/12";
-const QUIET: &str = "retry_s 30";
-const LEFT: &str = "retry_s 30; issues left open: demo#12 by #40";
+const QUIET: &str = "retry_s 30, shown 5";
+const LEFT: &str = "retry_s 30, shown 5; issues left open: demo#12 by #40";
 
 struct Rig {
     bus: MemoryHub,
@@ -298,7 +298,7 @@ async fn the_check_names_five_issues_left_open_and_only_in_repositories_of_ours(
         left("demo", issue).await;
     }
     rig.restart().await;
-    let five = "retry_s 30; issues left open: demo#21 by #51, demo#22 by #52, \
+    let five = "retry_s 30, shown 5; issues left open: demo#21 by #51, demo#22 by #52, \
                 demo#23 by #53, demo#24 by #54, demo#25 by #55";
     assert_eq!(rig.trouble(), five);
     for issue in [26, 27] {
@@ -306,6 +306,40 @@ async fn the_check_names_five_issues_left_open_and_only_in_repositories_of_ours(
     }
     rig.restart().await;
     assert_eq!(rig.trouble(), format!("{five} and 2 more"));
+
+    // `[forge.landed] shown` sets how many open issues the health check names.
+    for bad in [
+        LandedFigures {
+            retry_s: 0,
+            ..Default::default()
+        },
+        LandedFigures {
+            shown: 0,
+            ..Default::default()
+        },
+    ] {
+        assert!(bad.valid().is_err());
+    }
+    let custom = LandedFigures {
+        retry_s: 30,
+        shown: 2,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("host.toml");
+    let host = "[forge]\nurl='http://127.0.0.1:1/x'\nevents=[]\nsecret_file='s'\ntoken_file='t'\n\
+                api_base='https://forge.example'\nowner='o'\nrepositories=[]\nmain_branch='main'\n\
+                review_bot=''\n[forge.hub]\nurl='nats://h'\ncredential='c'\n\
+                [forge.landed]\nshown = 2\n";
+    std::fs::write(&file, host).unwrap();
+    rig.stop();
+    rig.ingress = start(&rig.bus, &rig.state);
+    let landings = landings::Landings::new(custom.valid().unwrap(), Some(file));
+    Arc::get_mut(&mut rig.ingress).unwrap().landings = landings;
+    landings::load(&rig.ingress).await.unwrap();
+    assert_eq!(
+        rig.trouble(),
+        "retry_s 30, shown 2; issues left open: demo#21 by #51, demo#22 by #52 and 5 more"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -590,6 +624,58 @@ async fn what_somebody_did_already_is_not_done_again() {
     rig.forge(|f| f.issue["state"] = json!("closed"));
     rig.hear(event(Some(12))).await;
     assert_eq!(rig.written(), [COMMENT]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_issue_that_is_gone_ends_the_landing_and_is_not_read_again() {
+    let mut rig = Rig::bound().await;
+    rig.forge(|f| f.issue = Value::Null);
+    rig.hear(event(Some(12))).await;
+    for _ in 0..2 {
+        assert_eq!(rig.written(), [COMMENT, PULL]);
+        assert_eq!(rig.trouble(), QUIET);
+        assert!(!rig.ingress.landings.holds("demo", 12));
+        let item = ("demo".to_owned(), 12);
+        assert!(!rig.ingress.deferred.items().contains_key(&item));
+        rig.restart().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landed_pull_request_that_is_gone_ends_its_deferred_read() {
+    let rig = Rig::bound().await;
+    rig.forge(|f| f.pulls.retain(|p| p["number"] != 40));
+    rig.hear(event(Some(12))).await;
+    assert_eq!(rig.written(), Vec::<String>::new());
+    assert_eq!(rig.trouble(), LEFT);
+    assert!(!rig.ingress.landings.holds("demo", 40));
+    let repo = rig.ingress.repos.values().next().unwrap();
+    let pr = ("demo".to_owned(), 40);
+    assert!(rig.ingress.deferred.items().contains_key(&pr));
+    let tracked = rig.ingress.hub.doc_keys("doc.forge.open.").await.unwrap();
+    assert_eq!(tracked.len(), 1);
+
+    rig.ingress.refresh(repo, 40).await;
+    assert!(!rig.ingress.deferred.items().contains_key(&pr));
+    let tracked = rig.ingress.hub.doc_keys("doc.forge.open.").await.unwrap();
+    assert!(tracked.is_empty());
+
+    // An issue left open that is deleted before its deferred read clears the check too.
+    rig.forge(|f| f.issue = Value::Null);
+    rig.ingress.refresh(repo, 12).await;
+    let issue = ("demo".to_owned(), 12);
+    assert!(!rig.ingress.deferred.items().contains_key(&issue));
+    assert_eq!(rig.trouble(), QUIET);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pull_request_that_is_named_as_the_issue_is_not_closed() {
+    let rig = Rig::bound().await;
+    rig.forge(|f| f.issue["pull_request"] = json!({"merged":false}));
+    rig.hear(event(Some(12))).await;
+    assert_eq!(rig.written(), [COMMENT, PULL]);
+    assert_eq!(rig.states(), ["closed", "open"]);
+    assert_eq!(rig.trouble(), LEFT);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1162,6 +1248,40 @@ async fn an_unskip_after_a_lost_answer_tells_the_issue_as_closed() {
     assert_eq!(rig.written(), written);
     assert_eq!(rig.trouble(), QUIET);
     running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unskip_tells_no_longer_of_an_issue_that_is_gone() {
+    // Whether the hub's answer to the settlement is lost.
+    for lost in [false, true] {
+        let mut rig = Rig::bound().await;
+        rig.stop();
+        let mut ingress = start(&rig.bus, &rig.state);
+        let faults = Arc::new(FailReads::new(ingress.hub.clone()));
+        Arc::get_mut(&mut ingress).unwrap().hub = faults.clone();
+        rig.ingress = ingress;
+        let running = serve(&rig, event(Some(12))).await;
+        rig.forge(|f| f.write_answers = vec![Some(403)]);
+        landings::once(&rig.ingress).await;
+        assert_eq!(ask(&rig.bus, "skip").await, "done");
+        landings::once(&rig.ingress).await;
+        assert_eq!(rig.trouble(), LEFT);
+
+        rig.forge(|f| f.issue = Value::Null);
+        if lost {
+            let key = crate::fact::digest(&("demo", 40, MERGE));
+            let key = format!("doc.forge.landed.{key}");
+            faults.answers.lock().unwrap().push_back((key, true));
+            assert_eq!(ask(&rig.bus, "unskip").await, "refused");
+            assert!(faults.answers.lock().unwrap().is_empty());
+        }
+        assert_eq!(ask(&rig.bus, "unskip").await, "done");
+        assert_eq!(rig.trouble(), QUIET, "{lost}");
+        running.stop().await.unwrap();
+        // Nor does a start.
+        rig.restart().await;
+        assert_eq!(rig.trouble(), QUIET, "{lost}");
+    }
 }
 
 /// A try waits for the forge. The same landing, given again, does not wait for that try.

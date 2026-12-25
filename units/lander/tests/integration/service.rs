@@ -22,6 +22,7 @@ mod loss;
 mod matrix;
 mod merge;
 mod queue_renew;
+mod read_paths;
 mod renew;
 mod repository;
 mod skip;
@@ -1561,6 +1562,217 @@ async fn a_generated_file_or_a_local_path_does_not_land() -> Result<()> {
         assert!(fleet.gates.lock().unwrap().is_empty());
         running.stop().await?;
     }
+    Ok(())
+}
+
+/// hgl-ai#5308: change-sized Git outputs are bounded; past the limit line 1 fails and
+/// the ask waits without requesting a gate.
+#[tokio::test]
+async fn oversize_diff_log_or_path_list_fails_line_one() -> Result<()> {
+    let huge_diff = format!("{}\n", "a".repeat(4 << 20));
+    let huge_msg = "m".repeat((1 << 20) + 1);
+    for (case, why) in [
+        (
+            "diff",
+            "the change's diff exceeds 4194304 bytes, and the lander reads 4194304 at most",
+        ),
+        (
+            "log",
+            "the change's commit log exceeds 1048576 bytes, and the lander reads 1048576 at most",
+        ),
+        (
+            "paths",
+            "the change's path list exceeds 1048576 bytes, and the lander reads 1048576 at most",
+        ),
+    ] {
+        let (mut fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+        let (ws, main) = (fleet.rig.primary.clone(), fleet.rig.staged.main.clone());
+        let head = match case {
+            "diff" => {
+                let big = huge_diff.as_str();
+                let files = [("a", "1\n"), ("big", big), ("tests.toml", TESTS)];
+                unit_commit(&ws, &[&main], "demo", &files).await?
+            }
+            "log" => {
+                let files = [("a", "1\n"), ("b", "2\n"), ("tests.toml", TESTS)];
+                let commit = unit_commit(&ws, &[&main], "demo", &files).await?;
+                let tree = ws.tree_of(&commit).await?;
+                let who = CommitIdentity {
+                    name: "test".into(),
+                    email: "test@example.invalid".into(),
+                };
+                ws.commit_tree(&tree, &[&main], &huge_msg, &who, Time::UNIX_EPOCH)
+                    .await?
+            }
+            "paths" => {
+                let empty = ws
+                    .run_checked(&["hash-object", "-w", "--stdin"], None, Some(b""))
+                    .await?;
+                let empty = empty.trim();
+                let tests = ws
+                    .run_checked(
+                        &["hash-object", "-w", "--stdin"],
+                        None,
+                        Some(TESTS.as_bytes()),
+                    )
+                    .await?;
+                let mut rows = format!("100644 blob {}\ttests.toml\n", tests.trim());
+                let pad = "p".repeat(200);
+                for n in 0..5000_u32 {
+                    rows += &format!("100644 blob {empty}\t{pad}-{n:04}\n");
+                }
+                let demo = ws
+                    .run_checked(&["mktree"], None, Some(rows.as_bytes()))
+                    .await?;
+                let units = ws
+                    .run_checked(
+                        &["mktree"],
+                        None,
+                        Some(format!("040000 tree {}\tdemo\n", demo.trim()).as_bytes()),
+                    )
+                    .await?;
+                let root = ws
+                    .run_checked(
+                        &["mktree"],
+                        None,
+                        Some(format!("040000 tree {}\tunits\n", units.trim()).as_bytes()),
+                    )
+                    .await?;
+                let who = CommitIdentity {
+                    name: "test".into(),
+                    email: "test@example.invalid".into(),
+                };
+                ws.commit_tree(root.trim(), &[&main], "demo", &who, Time::UNIX_EPOCH)
+                    .await?
+            }
+            _ => unreachable!(),
+        };
+        for to in [SOURCE, "refs/pull/34/head"] {
+            ws.run_checked(&["update-ref", to, &head], None, None)
+                .await?;
+        }
+        let remote = &fleet.rig.remote;
+        fleet.rig.staged = remote.stage(34, &main, &head, Time::UNIX_EPOCH).await?;
+        fleet.publish(&fleet.facts().await?).await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        fleet.ask("coordinator", fleet.landing()).await?;
+        until(&lander, &hub, |hub| {
+            landed(hub)
+                || ended(hub)
+                || stated(hub, STATUS)
+                    .last()
+                    .is_some_and(|m| row(m, 1) == ("fails", why))
+        })
+        .await;
+        assert!(!landed(&hub) && !ended(&hub), "{case}");
+        assert!(fleet.gates.lock().unwrap().is_empty(), "{case}");
+        assert_eq!(fleet.on(MAIN).await?, main, "{case}");
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// hgl-ai#5308: a large nested `units/` tree without many top-level units does not
+/// trip the inventory limit when checking for `unit.toml`.
+#[tokio::test]
+async fn large_nested_units_directory_does_not_trip_inventory_limit() -> Result<()> {
+    let ws = GitWorkspace::new().await?;
+    let empty = ws
+        .run_checked(&["hash-object", "-w", "--stdin"], None, Some(b""))
+        .await?;
+    let empty = empty.trim();
+    let mut rows = String::new();
+    let pad = "p".repeat(200);
+    for n in 0..5000_u32 {
+        rows += &format!("100644 blob {empty}\t{pad}-{n:04}\n");
+    }
+    let misc = ws
+        .run_checked(&["mktree"], None, Some(rows.as_bytes()))
+        .await?;
+    let units = ws
+        .run_checked(
+            &["mktree"],
+            None,
+            Some(format!("040000 tree {}\tmisc\n", misc.trim()).as_bytes()),
+        )
+        .await?;
+    let root = ws
+        .run_checked(
+            &["mktree"],
+            None,
+            Some(format!("040000 tree {}\tunits\n", units.trim()).as_bytes()),
+        )
+        .await?;
+    let who = CommitIdentity {
+        name: "test".into(),
+        email: "test@example.invalid".into(),
+    };
+    let commit = ws
+        .commit_tree(root.trim(), &[], "nested", &who, Time::UNIX_EPOCH)
+        .await?;
+    assert_eq!(ws.first_unit(&commit).await?, None);
+
+    // Adding a real unit.toml is still discovered cleanly.
+    let demo = ws
+        .run_checked(
+            &["mktree"],
+            None,
+            Some(format!("100644 blob {empty}\tunit.toml\n").as_bytes()),
+        )
+        .await?;
+    let both = format!(
+        "040000 tree {}\tdemo\n040000 tree {}\tmisc\n",
+        demo.trim(),
+        misc.trim()
+    );
+    let units = ws
+        .run_checked(&["mktree"], None, Some(both.as_bytes()))
+        .await?;
+    let root = ws
+        .run_checked(
+            &["mktree"],
+            None,
+            Some(format!("040000 tree {}\tunits\n", units.trim()).as_bytes()),
+        )
+        .await?;
+    let commit = ws
+        .commit_tree(root.trim(), &[&commit], "unit", &who, Time::UNIX_EPOCH)
+        .await?;
+    assert_eq!(
+        ws.first_unit(&commit).await?.as_deref(),
+        Some("units/demo/unit.toml")
+    );
+
+    // A gitlink named unit.toml whose target commit is absent locally is still detected.
+    let absent = "1".repeat(40);
+    let sub = ws
+        .run_checked(
+            &["mktree"],
+            None,
+            Some(format!("160000 commit {absent}\tunit.toml\n").as_bytes()),
+        )
+        .await?;
+    let units = ws
+        .run_checked(
+            &["mktree"],
+            None,
+            Some(format!("040000 tree {}\tsub\n", sub.trim()).as_bytes()),
+        )
+        .await?;
+    let root = ws
+        .run_checked(
+            &["mktree"],
+            None,
+            Some(format!("040000 tree {}\tunits\n", units.trim()).as_bytes()),
+        )
+        .await?;
+    let commit = ws
+        .commit_tree(root.trim(), &[&commit], "sub", &who, Time::UNIX_EPOCH)
+        .await?;
+    assert_eq!(
+        ws.first_unit(&commit).await?.as_deref(),
+        Some("units/sub/unit.toml")
+    );
     Ok(())
 }
 

@@ -54,6 +54,7 @@ fn setup() -> Result<(OwnedDir, Profile, Paths, PathBuf)> {
         monitor: 0,
         memory_mib: 128,
         file_mib: 256,
+        stream_consumers: crate::stream_consumers(),
         reload_seconds: 30,
         reply_age_seconds: None,
         reload_check_ms: 100,
@@ -512,9 +513,9 @@ impl FixtureManager {
         self.starts.set(self.starts.get() + 1);
     }
 
-    /// The profile with the port that the running server chose for its monitor.
-    fn monitored(&self) -> Result<Profile> {
-        let mut profile = self.profile.clone();
+    /// `profile` with the port that the running server chose for its monitor.
+    fn monitored_with(&self, profile: &Profile) -> Result<Profile> {
+        let mut profile = profile.clone();
         let logs = fs::read_to_string(self.dir.join("nats-server.stderr"))?;
         let addr = logs
             .lines()
@@ -522,6 +523,11 @@ impl FixtureManager {
             .context("monitor")?;
         profile.monitor = addr.parse::<std::net::SocketAddr>()?.port();
         Ok(profile)
+    }
+
+    /// The profile with the port that the running server chose for its monitor.
+    fn monitored(&self) -> Result<Profile> {
+        self.monitored_with(&self.profile)
     }
 
     /// The running server reads `conf`, with what `launch` changed in its file.
@@ -556,6 +562,9 @@ impl Manager for FixtureManager {
     }
     fn health(&self, paths: &Paths) -> Result<()> {
         crate::linux::health(&self.monitored()?, paths)
+    }
+    fn live_limits_match(&self, p: &Profile, paths: &Paths) -> Result<bool> {
+        crate::linux::live_limits_match(&self.monitored_with(p)?, paths)
     }
     fn inspect(&self, paths: &Paths, installed: bool) -> Result<Option<u32>> {
         if installed {
@@ -1544,7 +1553,7 @@ async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Resu
         assert_eq!(keys.apart, [("console".to_owned(), key.clone())]);
         assert_eq!(crate::components::apart(&host), ["console"]);
         // The user manager still has the old service, which must not come back.
-        let wait = std::time::Duration::ZERO;
+        let wait = Some(std::time::Duration::ZERO);
         let start = crate::start::run(&host, &["console"], wait, |args| panic!("{args:?}"));
         let why = start.await.unwrap_err().to_string();
         assert!(why.contains("a login of its own here"), "{why}");

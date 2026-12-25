@@ -1,7 +1,9 @@
 use anyhow::Result;
-use hgl_ai_coordinator::{Dispatch, Live, Settings, Tuning, one_more, step, why};
+use hgl_ai_coordinator::{
+    Dispatch, Kept, Live, Settings, Tuning, accounts, blocked, health, one_more, step, triage, why,
+};
 use hgl_ai_kit::{
-    Service, UtcClock, command,
+    Check, Service, UtcClock, command,
     hub::nats::NatsHub,
     settings::{self, HubSettings},
 };
@@ -45,7 +47,44 @@ impl command::Command for Coordinator {
         env!("CARGO_PKG_VERSION")
     }
 
+    fn checks(&self, ctx: &command::Ctx) -> Vec<Check> {
+        health::checks(ctx)
+    }
+
     fn run(&self, ctx: &command::Ctx) -> Result<command::Done> {
+        if health::asked(ctx)? {
+            return health::run(self, ctx);
+        }
+        if let Some(asked) = accounts::asked(ctx)? {
+            return tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async {
+                    // A turn has its relay, and may have no host file.
+                    let hub = command::hub(ctx, || reader(&ctx.host_file()?)).await?;
+                    accounts::show(hub.as_ref(), &asked).await
+                });
+        }
+        if let Some(asked) = blocked::asked(ctx)? {
+            return tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async {
+                    // A turn has its relay, and may have no host file.
+                    let hub = command::hub(ctx, || reader(&ctx.host_file()?)).await?;
+                    blocked::show(hub.as_ref(), &asked).await
+                });
+        }
+        if let Some(asked) = triage::asked(ctx)? {
+            return tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async {
+                    // A turn has its relay, and may have no host file.
+                    let hub = command::hub(ctx, || reader(&ctx.host_file()?)).await?;
+                    triage::show(hub.as_ref(), &asked).await
+                });
+        }
         if let Some(asked) = one_more::asked(ctx)? {
             return tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -93,19 +132,20 @@ async fn serve(path: PathBuf) -> Result<()> {
     anyhow::ensure!(config.bind_seconds > 0, "invalid bind_seconds");
     let hub: Arc<dyn hgl_ai_kit::Hub> = Arc::new(connect(&config.hub).await?);
     let service = Service::new("coordinator", env!("CARGO_PKG_VERSION"), hub.clone());
+    let kept = Kept::default();
     let dispatch = Dispatch {
         notes: Arc::new(hgl_ai_coordinator::Inbox),
         landing: toml::from_str(&std::fs::read_to_string(config.landing)?)?,
         bind_seconds: config.bind_seconds,
         tuning: Live::at(path.clone()),
-        kept: Default::default(),
+        kept: kept.clone(),
     };
     let running = dispatch.start(service).await?;
     // Parked rows wake when their task timeline catches up (wake.rs).
     tokio::select! {
         done = running.join() => done?,
-        never = hgl_ai_coordinator::watch_accounts(hub.clone(), Live::at(path.clone())) => match never {},
-        watched = hgl_ai_coordinator::watch(hub, Live::at(path)) => {
+        never = hgl_ai_coordinator::watch_accounts(hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
+        watched = hgl_ai_coordinator::watch(hub, Live::at(path), kept) => {
             watched?;
             anyhow::bail!("the wait watch ended");
         }
@@ -114,5 +154,23 @@ async fn serve(path: PathBuf) -> Result<()> {
 }
 
 fn main() -> std::process::ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let checked = accounts::check_raw(&args)
+        .and_then(|_| blocked::check_raw(&args))
+        .and_then(|_| triage::check_raw(&args))
+        .and_then(|_| health::check_raw(&args));
+    if let Err(err) = checked {
+        hgl_ai_kit::log::init("warn");
+        let mut stdin = std::io::stdin().lock();
+        let code = command::run_parsed(
+            &Coordinator,
+            &args,
+            Err(err),
+            &mut stdin,
+            &mut command::stdout(),
+            &mut std::io::stderr(),
+        );
+        return std::process::ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
     command::main(&Coordinator)
 }

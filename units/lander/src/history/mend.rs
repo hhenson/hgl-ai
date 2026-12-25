@@ -6,11 +6,6 @@ use crate::unread;
 use hgl_ai_kit::Doc;
 use serde::de::DeserializeOwned;
 
-/// The size of the pages written here, as `figures.page_bytes` has it by default.
-const PAGE_BYTES: usize = 128 << 10;
-/// The most ranges that the new head names. Past that some are made one, and the facts
-/// between those are given up ([fewer]).
-pub(super) const RANGES: usize = 4096;
 /// The most pages that one document of [LEFT] names.
 const NAMED: usize = 4096;
 /// After [ENDED]: the pages that a rebuilt copy does not rest on.
@@ -67,8 +62,12 @@ fn part<T: DeserializeOwned>(value: &Value, key: &str) -> Option<T> {
     serde_json::from_value(value.get(key)?.clone()).ok()
 }
 
-async fn earlier(hub: &Arc<dyn Hub>) -> Result<Earlier> {
-    let mut index = Index::new(hub.clone(), WIDE);
+async fn earlier(hub: &Arc<dyn Hub>, figures: &Figures) -> Result<Earlier> {
+    let mut index = Index::new(
+        hub.clone(),
+        figures.evidence_index_rows,
+        figures.evidence_index_cache,
+    );
     let mut found = Earlier {
         named: BTreeSet::new(),
         sure: true,
@@ -82,10 +81,16 @@ async fn earlier(hub: &Arc<dyn Hub>) -> Result<Earlier> {
         found.same.extend(part::<Time>(&value, "same"));
         let made = part(&value, "made");
         if made.is_some() || !name[ENDED.len()..].starts_with(LEFT) {
-            found.before = Some(Before {
+            let before = Before {
                 made: made.unwrap_or(Time::UNIX_EPOCH),
                 through: part(&value, "through").unwrap_or(0),
-            });
+            };
+            if found
+                .before
+                .is_none_or(|old| (before.made, before.through) > (old.made, old.through))
+            {
+                found.before = Some(before);
+            }
         }
         match part::<Vec<String>>(&value, "pages") {
             Some(pages) => found.named.extend(pages),
@@ -150,9 +155,13 @@ async fn pages(hub: &dyn Hub, not: &BTreeSet<String>, now: Time) -> Result<Vec<P
 }
 
 /// The pages that this head names, by itself or in what is left of its index.
-async fn named_by(hub: &Arc<dyn Hub>, head: &Value) -> Result<BTreeSet<String>> {
+async fn named_by(hub: &Arc<dyn Hub>, head: &Value, figures: &Figures) -> Result<BTreeSet<String>> {
     let root = part::<Ref>(head, "root");
-    let mut index = Index::new(hub.clone(), WIDE);
+    let mut index = Index::new(
+        hub.clone(),
+        figures.evidence_index_rows,
+        figures.evidence_index_cache,
+    );
     let rows = index.left(root.as_ref(), FACT).await?;
     let listed = head["pages"].as_array().into_iter().flatten();
     let all = listed.chain(rows.iter().map(|(_, page)| page));
@@ -243,20 +252,22 @@ async fn write_pages(
     hub: &dyn Hub,
     made: Time,
     facts: Vec<&Message>,
+    page_bytes: usize,
 ) -> Result<Vec<(String, BTreeSet<u64>)>> {
+    let base = serde_json::to_vec(&page_of(made, &[]))?.len();
     let mut parts: Vec<Vec<Value>> = Vec::new();
     let mut size = 0;
     for m in facts {
         let row = row(m);
-        let more = serde_json::to_vec(&row)?.len() + 1;
+        let len = serde_json::to_vec(&row)?.len();
         match parts.last_mut() {
-            Some(part) if size + more <= PAGE_BYTES => {
+            Some(part) if size + 1 + len <= page_bytes => {
                 part.push(row);
-                size += more;
+                size += 1 + len;
             }
             _ => {
                 parts.push(vec![row]);
-                size = more;
+                size = base + len;
             }
         }
     }
@@ -304,15 +315,18 @@ async fn leave(hub: &dyn Hub, pages: &[Page], ended: Option<Before>, now: Time) 
     Ok(())
 }
 
-/// Name these pages, each with the places that count in it, in the head: the last [LISTED]
-/// by itself and all earlier ones in a new index. So it stays small with any number.
+/// Name these pages, each with the places that count in it, in the head: the last
+/// `figures.evidence_head_pages` by itself and all earlier ones in a new index. So it stays
+/// small with any number.
 async fn name_pages(
     hub: &Arc<dyn Hub>,
     head: &mut Head,
     pages: &[(String, BTreeSet<u64>)],
     found: &BTreeMap<u64, Message>,
+    figures: &Figures,
 ) -> Result<()> {
-    let (away, listed) = pages.split_at(pages.len().saturating_sub(LISTED));
+    let keep = figures.evidence_head_pages.max(1);
+    let (away, listed) = pages.split_at(pages.len().saturating_sub(keep));
     // A place in two pages counts once, in the later one, as in [History::load].
     let mut of = BTreeMap::new();
     for (id, places) in away {
@@ -326,7 +340,12 @@ async fn name_pages(
     for (name, pull) in pulls(facts.iter().map(|(_, m)| *m)) {
         pull_rows(&mut changes, &name, &pull);
     }
-    let (root, _) = Index::new(hub.clone(), WIDE).update(None, changes).await?;
+    let mut index = Index::new(
+        hub.clone(),
+        figures.evidence_index_rows,
+        figures.evidence_index_cache,
+    );
+    let (root, _) = index.update(None, changes).await?;
     head.root = root;
     head.indexed = of.len() as u64;
     head.pages = listed.iter().map(|(id, _)| id.clone()).collect();
@@ -335,8 +354,11 @@ async fn name_pages(
 
 /// Write a new head for the one that [History::load] refused for this reason. Returns
 /// what the health check says of it. A [HubError::Conflict]: another instance was first.
-/// `most`: the ranges that it can name.
-pub(super) async fn mend(hub: &Arc<dyn Hub>, why: &anyhow::Error, most: usize) -> Result<String> {
+pub(super) async fn mend(
+    hub: &Arc<dyn Hub>,
+    why: &anyhow::Error,
+    figures: &Figures,
+) -> Result<String> {
     let saved = hub.doc_get(HEAD).await?;
     let kept = match &saved {
         Some(doc) => format!(
@@ -353,7 +375,7 @@ pub(super) async fn mend(hub: &Arc<dyn Hub>, why: &anyhow::Error, most: usize) -
         sure,
         before: ended,
         same: shown_before,
-    } = earlier(hub).await?;
+    } = earlier(hub, figures).await?;
     // Only then is a page known to be of this EVT.
     let sure = sure && made == Some(now);
     let own = part::<Before>(&raw, "before");
@@ -365,7 +387,7 @@ pub(super) async fn mend(hub: &Arc<dyn Hub>, why: &anyhow::Error, most: usize) -
         // that lost. Only the head of this EVT shows that it is not: the times in its
         // envelopes are of the clocks of their senders.
         let shown = match made == Some(now) {
-            true => named_by(hub, &raw).await?,
+            true => named_by(hub, &raw, figures).await?,
             false => BTreeSet::new(),
         };
         for page in pages.iter_mut().filter(|page| !page.of_now) {
@@ -442,6 +464,7 @@ pub(super) async fn mend(hub: &Arc<dyn Hub>, why: &anyhow::Error, most: usize) -
     let read = all && old.through >= after;
     // Of the later places the bridge's documents tell, also where a fact is given up.
     let early = found.range(..=after).count();
+    let most = figures.evidence_missing_ranges.max(1);
     head.missing = fewer(lost, most, if read { after } else { 0 });
     found.retain(|seq, _| !within(&head.missing, *seq));
     head.facts = found.len() as u64;
@@ -458,11 +481,17 @@ pub(super) async fn mend(hub: &Arc<dyn Hub>, why: &anyhow::Error, most: usize) -
     let mut covered = BTreeSet::new();
     let mut whole: Vec<_> = pages
         .iter()
-        .filter(|page| sure && page.whole && page.facts.iter().all(|m| evt.allows(m)))
+        .filter(|page| {
+            sure && page.whole
+                && page
+                    .facts
+                    .iter()
+                    .all(|m| found.get(&m.place.seq) == Some(m))
+        })
         .filter_map(|page| {
-            let places = page.facts.iter().map(|m| m.place.seq);
-            let places: BTreeSet<_> = places.filter(|seq| found.contains_key(seq)).collect();
-            Some((*places.first()?, &page.id, places))
+            let places: BTreeSet<_> = page.facts.iter().map(|m| m.place.seq).collect();
+            let first = *places.first()?;
+            (places.len() == page.facts.len()).then_some((first, &page.id, places))
         })
         .collect();
     whole.sort_unstable();
@@ -474,8 +503,8 @@ pub(super) async fn mend(hub: &Arc<dyn Hub>, why: &anyhow::Error, most: usize) -
     let named = all.len();
     let rest = found.iter().filter(|(seq, _)| !covered.contains(seq));
     let rest = rest.map(|(_, m)| m).collect();
-    all.extend(write_pages(hub.as_ref(), now, rest).await?);
-    name_pages(hub, &mut head, &all, &found).await?;
+    all.extend(write_pages(hub.as_ref(), now, rest, figures.page_bytes).await?);
+    name_pages(hub, &mut head, &all, &found, figures).await?;
 
     let revision = saved.map(|doc| doc.revision);
     write(hub.as_ref(), HEAD, json!(head), revision).await?;
@@ -512,11 +541,63 @@ mod tests {
         for w in writes {
             assert!(w.value["pages"].as_array().unwrap().len() <= NAMED);
         }
-        let found = earlier(&own).await.unwrap();
+        let found = earlier(&own, &Figures::default()).await.unwrap();
         assert!(found.sure && found.before.is_none());
         assert_eq!(found.same, [now; 3]);
         let ids: BTreeSet<_> = pages.into_iter().map(|page| page.id).collect();
         assert_eq!(found.named, ids);
+    }
+
+    /// hgl-ai#5254.
+    #[tokio::test]
+    async fn earlier_picks_the_latest_ended_copy_by_made_not_key_order() {
+        let (hub, clock) = MemoryHub::scripted();
+        let own: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+        clock.advance(chrono::Duration::seconds(60));
+        let t1 = own.clock().now();
+        clock.advance(chrono::Duration::seconds(60));
+        let t2 = own.clock().now();
+        keep(
+            own.as_ref(),
+            t1,
+            json!({"made": t1, "through": 100, "pages": []}),
+        )
+        .await
+        .unwrap();
+        keep(
+            own.as_ref(),
+            t2,
+            json!({"made": t2, "through": 500, "pages": []}),
+        )
+        .await
+        .unwrap();
+        let epoch = Before {
+            made: Time::UNIX_EPOCH,
+            through: 0,
+        };
+        leave(own.as_ref(), &[], Some(epoch), t2).await.unwrap();
+        // `before.pages-...` sorts after `before.<timestamp>`.
+        let keys = own.doc_keys(ENDED).await.unwrap();
+        assert!(keys.last().unwrap()[ENDED.len()..].starts_with(LEFT));
+
+        let found = earlier(&own, &Figures::default()).await.unwrap();
+        assert_eq!(
+            found.before,
+            Some(Before {
+                made: t2,
+                through: 500
+            })
+        );
+
+        clock.advance(chrono::Duration::seconds(60));
+        let t3 = own.clock().now();
+        let newer = Before {
+            made: t3,
+            through: 700,
+        };
+        leave(own.as_ref(), &[], Some(newer), t3).await.unwrap();
+        let found = earlier(&own, &Figures::default()).await.unwrap();
+        assert_eq!(found.before, Some(newer));
     }
 
     #[test]

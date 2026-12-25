@@ -2,8 +2,8 @@
 //! document, one transient failure for each selected read, or a write whose
 //! answer is lost.
 use hgl_ai_kit::{
-    Answer, Clock, Deliveries, Doc, Draft, Hub, HubError, Message, NoteInbox, Place, Revision,
-    Revisions, Seat, SendReceipt, Time, hub::Result,
+    Answer, Clock, Deliveries, Doc, Draft, EventStep, Hub, HubError, Message, NoteInbox, Place,
+    Revision, Revisions, Seat, SendReceipt, StreamState, Time, hub::Result,
 };
 use serde_json::Value;
 use std::{
@@ -12,12 +12,21 @@ use std::{
 };
 use tokio::sync::Notify;
 
+/// A read whose answer is late: what it read is old once it is given.
+#[derive(Default)]
+pub(in super::super::super) struct Late {
+    pub read: Notify,
+    pub give: Notify,
+}
+
 pub(in super::super::super) struct FailReads {
     pub hub: Arc<dyn Hub>,
     pub invalid: Option<&'static str>,
     pub reads: Mutex<VecDeque<String>>,
     /// For each next update of a document named here, whether its answer is lost.
     pub answers: Mutex<VecDeque<(String, bool)>>,
+    /// The documents whose next read is late.
+    pub late: Mutex<Vec<(String, Arc<Late>)>>,
     pub failed: Notify,
 }
 
@@ -28,6 +37,7 @@ impl FailReads {
             invalid: None,
             reads: Default::default(),
             answers: Default::default(),
+            late: Default::default(),
             failed: Default::default(),
         }
     }
@@ -119,7 +129,17 @@ impl Hub for FailReads {
                 reason: "one failed document read".into(),
             });
         }
-        self.hub.doc_get(name).await
+        let doc = self.hub.doc_get(name).await;
+        let late = {
+            let mut late = self.late.lock().unwrap();
+            let at = late.iter().position(|(next, _)| next == name);
+            at.map(|at| late.remove(at))
+        };
+        if let Some((_, late)) = late {
+            late.read.notify_one();
+            late.give.notified().await;
+        }
+        doc
     }
 
     async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
@@ -153,6 +173,19 @@ impl Hub for FailReads {
 
     async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
         self.hub.doc_delete(name, revision).await
+    }
+
+    async fn stream_state(&self, of: &str) -> Result<StreamState> {
+        self.hub.stream_state(of).await
+    }
+
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+    ) -> Result<EventStep> {
+        self.hub.event_next(filters, after, through).await
     }
 
     async fn events_tail(&self) -> Result<Place> {

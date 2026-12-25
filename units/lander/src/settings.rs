@@ -96,8 +96,29 @@ pub struct Figures {
     /// How long its answer is kept in memory for the kit to ask again. The time that the
     /// front waits for other overrides does not count.
     pub override_late_seconds: u32,
-    /// The size at which an evidence page is full.
+    /// How many judgement-and-push attempts one `override merge` makes.
+    pub override_merge_tries: u32,
+    /// The size at which an evidence page or `queue-renew` plan page is full.
     pub page_bytes: usize,
+    /// How many pages the evidence head names itself before they move into the index.
+    pub evidence_head_pages: usize,
+    /// How many earlier evidence pages stay in memory after a read.
+    pub evidence_page_cache: usize,
+    /// The most rows or child references in one evidence index document.
+    pub evidence_index_rows: usize,
+    /// How many evidence index documents stay in memory after a read.
+    pub evidence_index_cache: usize,
+    /// The most missing ranges that a rebuilt evidence head keeps before merging the oldest.
+    pub evidence_missing_ranges: usize,
+    /// How many spent requests, fences and drops, of each, one save moves out of the dispatch
+    /// document.
+    pub dispatch_compact_batch: usize,
+    /// Bytes of dropped-part lines kept in the private `queue-renew` plan.
+    pub renew_listed_bytes: usize,
+    /// Characters kept of one line in the private `queue-renew` plan before cutting.
+    pub renew_listed_line_chars: usize,
+    /// Characters kept of the forge receiver error in a `queue-renew` diagnostic.
+    pub receiver_error_chars: usize,
     /// How many of a repository's first landing attempts are counted.
     pub attempts_counted: u32,
     /// Characters kept of the forge's reason for refusing one of them.
@@ -140,7 +161,17 @@ impl Default for Figures {
             override_wait_seconds: 5,
             override_judge_seconds: 60,
             override_late_seconds: 600,
+            override_merge_tries: 3,
             page_bytes: 128 << 10,
+            evidence_head_pages: 16,
+            evidence_page_cache: 32,
+            evidence_index_rows: 256,
+            evidence_index_cache: 64,
+            evidence_missing_ranges: 4096,
+            dispatch_compact_batch: 32,
+            renew_listed_bytes: 256 << 10,
+            renew_listed_line_chars: 1024,
+            receiver_error_chars: 100,
             attempts_counted: 20,
             attempts_reason_chars: 200,
             overdue_seconds: 30 * 60,
@@ -162,6 +193,9 @@ const ATTEMPTS: usize = hgl_ai_kit::hub::nats::MAX_DOC_BYTES / 2;
 const ATTEMPT: usize = 512;
 /// Bytes of one character at most, as JSON writes it.
 const CHAR: usize = 6;
+/// Worst-case bytes of one page ID and one missing range in `doc.lander.evidence`.
+const HEAD_PAGE: usize = 64;
+const HEAD_RANGE: usize = 48;
 
 impl Figures {
     /// Of `[lander]` in the host file, for one run of a command. It has no last good
@@ -196,11 +230,26 @@ impl Figures {
             ("git_seconds", self.git_seconds),
             ("override_wait_seconds", self.override_wait_seconds),
             ("override_judge_seconds", self.override_judge_seconds),
+            ("override_merge_tries", self.override_merge_tries),
             ("overdue_seconds", self.overdue_seconds),
             ("override_request_seconds", self.override_request_seconds),
         ] {
             ensure!(value > 0, "{name} is zero");
         }
+        for (name, value) in [
+            ("evidence_head_pages", self.evidence_head_pages),
+            ("evidence_missing_ranges", self.evidence_missing_ranges),
+            ("dispatch_compact_batch", self.dispatch_compact_batch),
+            ("renew_listed_bytes", self.renew_listed_bytes),
+            ("receiver_error_chars", self.receiver_error_chars),
+        ] {
+            ensure!(value > 0, "{name} is zero");
+        }
+        // The private renewal plan keeps at least the 256 characters of `override-record.v1`.
+        ensure!(
+            self.renew_listed_line_chars >= 256,
+            "renew_listed_line_chars is below 256"
+        );
         ensure!(
             (2..=self.lease_seconds.max(2)).contains(&self.lease_refreshes),
             "lease_refreshes is below 2 or above lease_seconds"
@@ -219,6 +268,20 @@ impl Figures {
         ensure!(
             (1..=hgl_ai_kit::hub::nats::MAX_DOC_BYTES).contains(&self.page_bytes),
             "page_bytes is zero or above a hub document"
+        );
+        // An index document needs at least two children per internal node to terminate.
+        ensure!(
+            (2..=2048).contains(&self.evidence_index_rows),
+            "evidence_index_rows is not from 2 to 2048"
+        );
+        // The evidence head keeps its inline page names and missing ranges in one document.
+        let head = self
+            .evidence_head_pages
+            .saturating_mul(HEAD_PAGE)
+            .saturating_add(self.evidence_missing_ranges.saturating_mul(HEAD_RANGE));
+        ensure!(
+            head <= ATTEMPTS,
+            "evidence_head_pages with evidence_missing_ranges is above half of a hub document"
         );
         // The dispatch document keeps each attempt with its reason.
         let each = self.attempts_reason_chars.saturating_mul(CHAR);
@@ -263,8 +326,12 @@ impl Figures {
         format!(
             "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
              recheck_seconds {}, ask_seconds {}, gates_ahead {}, stack_ahead {}, risk_seconds {}, \
-             git_seconds {}, override_wait_seconds {}, override_judge_seconds {}, override_late_seconds {}, \
-             page_bytes {}, attempts_counted {}, attempts_reason_chars {}, \
+             git_seconds {}, override_wait_seconds {}, override_judge_seconds {}, \
+             override_late_seconds {}, override_merge_tries {}, page_bytes {}, \
+             evidence_head_pages {}, evidence_page_cache {}, evidence_index_rows {}, \
+             evidence_index_cache {}, evidence_missing_ranges {}, dispatch_compact_batch {}, \
+             renew_listed_bytes {}, renew_listed_line_chars {}, receiver_error_chars {}, \
+             attempts_counted {}, attempts_reason_chars {}, \
              attempts_hub_percent {}, overdue_seconds {}, override_request_seconds {}, \
              review_search_limit {}, review_value_bytes {}, review_reason_bytes {}, \
              policy_id_bytes {}, policy_error_bytes {}",
@@ -281,7 +348,17 @@ impl Figures {
             self.override_wait_seconds,
             self.override_judge_seconds,
             self.override_late_seconds,
+            self.override_merge_tries,
             self.page_bytes,
+            self.evidence_head_pages,
+            self.evidence_page_cache,
+            self.evidence_index_rows,
+            self.evidence_index_cache,
+            self.evidence_missing_ranges,
+            self.dispatch_compact_batch,
+            self.renew_listed_bytes,
+            self.renew_listed_line_chars,
+            self.receiver_error_chars,
             self.attempts_counted,
             self.attempts_reason_chars,
             self.attempts_hub_percent,
@@ -473,6 +550,92 @@ mod tests {
         assert_eq!(figures, Figures::default());
         assert!(why.unwrap().contains("overdue_seconds"));
         assert_eq!(Figures::of_command(None), (Figures::default(), None));
+        Ok(())
+    }
+
+    #[test]
+    fn internal_tuning_figures_have_defaults_and_bounds() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let write = |tail: &str| std::fs::write(file.path(), format!("{FILE}{tail}"));
+        write("")?;
+        let live = Live::open(file.path())?;
+        let d = live.current().figures;
+        assert_eq!(d.override_merge_tries, 3);
+        assert_eq!(d.evidence_head_pages, 16);
+        assert_eq!(d.evidence_page_cache, 32);
+        assert_eq!(d.evidence_index_rows, 256);
+        assert_eq!(d.evidence_index_cache, 64);
+        assert_eq!(d.evidence_missing_ranges, 4096);
+        assert_eq!(d.dispatch_compact_batch, 32);
+        assert_eq!(d.renew_listed_bytes, 256 << 10);
+        assert_eq!(d.renew_listed_line_chars, 1024);
+        assert_eq!(d.receiver_error_chars, 100);
+
+        let set = "[lander.figures]\n\
+            override_merge_tries=5\n\
+            evidence_head_pages=8\n\
+            evidence_page_cache=0\n\
+            evidence_index_rows=2\n\
+            evidence_index_cache=0\n\
+            evidence_missing_ranges=128\n\
+            dispatch_compact_batch=4\n\
+            renew_listed_bytes=4096\n\
+            renew_listed_line_chars=256\n\
+            receiver_error_chars=24\n";
+        write(set)?;
+        let f = live.current().figures;
+        assert_eq!(f.override_merge_tries, 5);
+        assert_eq!(f.evidence_head_pages, 8);
+        assert_eq!(f.evidence_page_cache, 0);
+        assert_eq!(f.evidence_index_rows, 2);
+        assert_eq!(f.evidence_index_cache, 0);
+        assert_eq!(f.evidence_missing_ranges, 128);
+        assert_eq!(f.dispatch_compact_batch, 4);
+        assert_eq!(f.renew_listed_bytes, 4096);
+        assert_eq!(f.renew_listed_line_chars, 256);
+        assert_eq!(f.receiver_error_chars, 24);
+        let (line, why) = live.shown();
+        assert!(why.is_none(), "{why:?}");
+        for expected in [
+            "override_merge_tries 5",
+            "evidence_head_pages 8",
+            "evidence_page_cache 0",
+            "evidence_index_rows 2",
+            "evidence_index_cache 0",
+            "evidence_missing_ranges 128",
+            "dispatch_compact_batch 4",
+            "renew_listed_bytes 4096",
+            "renew_listed_line_chars 256",
+            "receiver_error_chars 24",
+        ] {
+            assert!(line.contains(expected), "{line}");
+        }
+
+        write("[lander.figures]\nevidence_index_rows=2048\n")?;
+        assert_eq!(live.current().figures.evidence_index_rows, 2048);
+        assert!(live.shown().1.is_none());
+
+        for bad in [
+            "override_merge_tries=0",
+            "evidence_head_pages=0",
+            "evidence_page_cache=-1",
+            "evidence_index_rows=0",
+            "evidence_index_rows=1",
+            "evidence_index_rows=2049",
+            "evidence_index_cache=-1",
+            "evidence_missing_ranges=0",
+            "evidence_head_pages=20000",
+            "evidence_missing_ranges=20000",
+            "dispatch_compact_batch=0",
+            "renew_listed_bytes=0",
+            "renew_listed_line_chars=0",
+            "renew_listed_line_chars=255",
+            "receiver_error_chars=0",
+        ] {
+            write(&format!("[lander.figures]\n{bad}\n"))?;
+            assert_eq!(live.current().figures.evidence_index_rows, 2048, "{bad}");
+            assert!(live.shown().1.is_some(), "{bad}");
+        }
         Ok(())
     }
 
