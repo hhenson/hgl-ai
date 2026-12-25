@@ -1,7 +1,8 @@
 //! What one message reads of the hub, once for all the tasks that it judges
-//! (#4854). Each prefix is read at its first use, so a message that needs none
-//! reads none. It stands beside the hub: what must be newest is asked of the hub
-//! itself.
+//! (#4854). Each prefix is asked for at its first use, so a message that needs none
+//! asks for none. The documents are held from message to message (`held.rs`), and
+//! each use gets all that the hub had when it asked. The rest stands beside the hub:
+//! what must be newest is asked of the hub itself.
 //!
 //! A refusal by an old reading does no harm, since what changed since comes with a
 //! message of its own. Nothing takes new work back, so:
@@ -11,7 +12,9 @@
 //!   document is seen to differ.
 //! - New work goes out only by a reading that began after its task's journal was
 //!   loaded, whether or not it takes a place. Else the task is judged again.
+use super::held::{Pulls, Questions, Seats, Sets, Tasks};
 use super::*;
+use hgl_ai_kit::HeldDocs;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::OnceCell;
 
@@ -19,38 +22,69 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The tasks' rows, kept from message to message. Only the coordinator writes
-/// them, each with a save of the pool, so they are good for one revision of it.
+/// What is kept from message to message.
 #[derive(Clone, Default)]
-pub struct Kept(Arc<Mutex<Rows>>);
+pub struct Kept {
+    rows: Arc<Mutex<Rows>>,
+    /// The documents of the other units.
+    sets: Arc<Sets>,
+}
 
+/// The tasks' rows. Only the coordinator writes them, each with a save of the
+/// pool, so they are good for one revision of it.
 #[derive(Default)]
 struct Rows {
     /// The pool's revision that they are good for.
     at: Option<Revision>,
     /// Whether every task's row is here.
     whole: bool,
+    /// Whether they were asked for since the copy began.
+    asked: bool,
     /// The key of the row that the pool holds.
     pool: String,
     /// By the key of the archive.
     rows: BTreeMap<String, Arc<Row>>,
+    /// The keys of those whose task has not ended.
+    open: BTreeSet<String>,
+}
+
+impl Rows {
+    fn put(&mut self, key: String, row: Arc<Row>) {
+        if row.work.ended {
+            self.open.remove(&key);
+        } else {
+            self.open.insert(key.clone());
+        }
+        self.rows.insert(key, row);
+    }
 }
 
 impl Kept {
     /// The pool was read at this revision, with this row. If the copy is of
-    /// another, another instance wrote.
-    pub(super) fn read(&self, at: Revision, row: &Row) -> Result<()> {
-        if lock(&self.0).at == Some(at) {
-            return Ok(());
-        }
+    /// another, another instance wrote. A copy that is not whole is filled here, so
+    /// the first message reads the history and none after it does.
+    async fn read(&self, hub: &dyn Hub, reads: usize, at: Revision, row: &Row) -> Result<()> {
+        let before = {
+            let kept = lock(&self.rows);
+            if kept.at == Some(at) && (kept.whole || kept.asked) {
+                return Ok(());
+            }
+            kept.at
+        };
         let row = Row::deserialize(serde_json::to_value(row)?)?;
-        self.fill(at, row, None);
+        // A row that cannot be read stops the steps that need every row (`rows`),
+        // and not each message.
+        let archived = Box::pin(archived(hub, reads)).await.ok();
+        if lock(&self.rows).at == before {
+            self.fill(at, row, archived);
+            lock(&self.rows).asked = true;
+        }
         Ok(())
     }
 
     /// The pool was saved over `before`, with this row as it now reads there.
     pub(super) fn saved(&self, before: Option<Revision>, at: Revision, row: Row) {
-        let mut kept = lock(&self.0);
+        let mut kept = lock(&self.rows);
         if before.is_none() || kept.at != before {
             drop(kept);
             return self.fill(at, row, None);
@@ -58,42 +92,42 @@ impl Kept {
         kept.at = Some(at);
         kept.pool = Row::key(&row.task);
         let key = kept.pool.clone();
-        kept.rows.insert(key, Arc::new(row));
+        kept.put(key, Arc::new(row));
     }
 
     /// Start anew from the pool's row, with every archived row if they are given.
     fn fill(&self, at: Revision, row: Row, archived: Option<Vec<Row>>) {
         let pool = Row::key(&row.task);
         let whole = archived.is_some();
-        let archived = archived.into_iter().flatten();
-        let mut rows: BTreeMap<_, _> = archived.map(|r| (Row::key(&r.task), Arc::new(r))).collect();
-        // It is newer than its archived copy.
-        rows.insert(pool.clone(), Arc::new(row));
-        *lock(&self.0) = Rows {
+        let mut kept = Rows {
             at: Some(at),
             whole,
-            pool,
-            rows,
+            pool: pool.clone(),
+            ..Rows::default()
         };
+        for row in archived.into_iter().flatten() {
+            kept.put(Row::key(&row.task), Arc::new(row));
+        }
+        // It is newer than its archived copy.
+        kept.put(pool, Arc::new(row));
+        *lock(&self.rows) = kept;
     }
 
-    /// Every row, the pool's first, if they are all here for this revision.
-    fn all(&self, at: Revision) -> Option<Vec<Arc<Row>>> {
-        let kept = lock(&self.0);
+    /// The row of each task that has not ended, the pool's first, if all rows are
+    /// here for this revision.
+    fn open(&self, at: Revision) -> Option<Vec<Arc<Row>>> {
+        let kept = lock(&self.rows);
         if !kept.whole || kept.at != Some(at) {
             return None;
         }
-        let own = kept.rows.get(&kept.pool);
-        let others = kept.rows.iter().filter(|(key, _)| **key != kept.pool);
-        Some(
-            own.into_iter()
-                .chain(others.map(|(_, r)| r))
-                .cloned()
-                .collect(),
-        )
+        let own = kept.open.get(&kept.pool);
+        let others = kept.open.iter().filter(|key| **key != kept.pool);
+        let keys = own.into_iter().chain(others);
+        Some(keys.map(|key| kept.rows[key].clone()).collect())
     }
 
-    /// Every task's row, and the pool revision that they are of.
+    /// The row of each task that has not ended, and the pool revision that they are
+    /// of.
     pub(super) async fn rows(
         &self,
         hub: &dyn Hub,
@@ -103,16 +137,13 @@ impl Kept {
             return Ok(None);
         };
         let at = doc.revision;
-        if let Some(rows) = self.all(at) {
+        if let Some(rows) = self.open(at) {
             return Ok(Some((rows, at)));
         }
         let journal: Journal = crate::evidence::decode(hub, doc.value).await?;
-        let mut archived = Vec::new();
-        for saved in documents(hub, "doc.coordinator.task.", reads).await? {
-            archived.push(crate::evidence::decode::<Archive>(hub, saved).await?.row);
-        }
+        let archived = archived(hub, reads).await?;
         self.fill(at, journal.row, Some(archived));
-        let rows = self.all(at).context("pool moved during selection")?;
+        let rows = self.open(at).context("pool moved during selection")?;
         Ok(Some((rows, at)))
     }
 
@@ -120,7 +151,7 @@ impl Kept {
     async fn row(&self, hub: &dyn Hub, task: &Task) -> Result<Arc<Row>> {
         let key = Row::key(task);
         let at = {
-            let kept = lock(&self.0);
+            let kept = lock(&self.rows);
             if let Some(row) = kept.rows.get(&key) {
                 return Ok(row.clone());
             }
@@ -130,27 +161,36 @@ impl Kept {
             kept.at
         };
         let row = Arc::new(Row::look(hub, task).await?);
-        let mut kept = lock(&self.0);
+        let mut kept = lock(&self.rows);
         // A save during the read can have replaced it.
         if at.is_some() && kept.at == at && !kept.whole {
-            kept.rows.insert(key, row.clone());
+            kept.put(key, row.clone());
         }
         Ok(row)
     }
 }
 
-/// The seat documents, and the places that they show.
-pub(super) struct Seats {
-    pub docs: BTreeMap<String, Value>,
-    snapshot: Snapshot,
+/// Every row that is out of the pool.
+async fn archived(hub: &dyn Hub, reads: usize) -> Result<Vec<Row>> {
+    let mut rows = Vec::new();
+    for saved in documents(hub, "doc.coordinator.task.", reads).await? {
+        rows.push(crate::evidence::decode::<Archive>(hub, saved).await?.row);
+    }
+    Ok(rows)
 }
 
-/// An open pull request, as state holds it.
-struct Open {
-    repo: String,
-    number: u64,
-    task: Option<Task>,
-    folded: Option<u64>,
+/// The seat documents, and the places that they show.
+pub(super) struct Seated {
+    docs: HeldDocs,
+    seats: Arc<Seats>,
+}
+
+impl Seated {
+    /// The documents of this task by their keys, in order.
+    pub fn of(&self, task: &Task) -> impl Iterator<Item = (&String, &Value)> {
+        let keys = self.seats.keys(task);
+        keys.filter_map(move |key| Some((key, &self.docs.get(key)?.value)))
+    }
 }
 
 /// The reading of one message.
@@ -194,10 +234,10 @@ impl Current {
 
 #[derive(Default)]
 struct Once {
-    seats: OnceCell<Arc<Seats>>,
-    tasks: OnceCell<Arc<Vec<(Task, Value)>>>,
-    pulls: OnceCell<Arc<Vec<Open>>>,
-    questions: OnceCell<Arc<Vec<Value>>>,
+    seats: OnceCell<Arc<Seated>>,
+    tasks: OnceCell<Arc<Tasks>>,
+    pulls: OnceCell<Arc<Pulls>>,
+    questions: OnceCell<Arc<Questions>>,
     texts: Mutex<BTreeMap<Task, Arc<Text>>>,
     usage: OnceCell<Vec<crate::UsageRecord>>,
 }
@@ -256,10 +296,15 @@ impl Reading {
     }
 
     /// A journal was loaded, with this row in the pool. Gives when.
-    pub(super) fn loaded(&self, pool: Option<(Revision, &Row)>) -> Result<u64> {
+    pub(super) async fn loaded(
+        &self,
+        hub: &dyn Hub,
+        pool: Option<(Revision, &Row)>,
+    ) -> Result<u64> {
         if let Some((at, row)) = pool {
             self.pool_at(at);
-            self.kept.read(at, row)?;
+            let reads = self.document_reads();
+            self.kept.read(hub, reads, at, row).await?;
         }
         let mut state = lock(&self.state);
         state.step += 1;
@@ -272,7 +317,8 @@ impl Reading {
         self.kept.saved(before, at, row);
     }
 
-    /// Every task's row, and the pool revision that they are of.
+    /// The row of each task that has not ended, and the pool revision that they are
+    /// of.
     pub(super) async fn rows(&self, hub: &dyn Hub) -> Result<Option<(Vec<Arc<Row>>, Revision)>> {
         let read = self.kept.rows(hub, self.document_reads()).await?;
         if let Some((_, at)) = &read {
@@ -281,30 +327,32 @@ impl Reading {
         Ok(read)
     }
 
-    pub(super) async fn seat_documents(&self, hub: &dyn Hub) -> Result<Arc<Seats>> {
+    pub(super) async fn seat_documents(&self, hub: &dyn Hub) -> Result<Arc<Seated>> {
         let once = self.once();
         let read = once.seats.get_or_try_init(|| async {
-            let docs = keyed(hub, "doc.bridge.seat.", self.document_reads()).await?;
-            let docs: BTreeMap<_, _> = docs.into_iter().collect();
-            let mut snapshot = Snapshot::default();
-            for (key, doc) in &docs {
-                snapshot.take(key, doc);
-            }
-            anyhow::Ok(Arc::new(Seats { docs, snapshot }))
+            let (seats, docs) = self.kept.sets.seats.newest(hub).await?;
+            anyhow::Ok(Arc::new(Seated { docs, seats }))
         });
         Ok(read.await?.clone())
     }
 
-    /// Every seat that the bridges have on record.
-    pub(super) async fn seats(&self, hub: &dyn Hub) -> Result<Snapshot> {
-        Ok(self.seat_documents(hub).await?.snapshot.clone())
+    /// The seats that the bridges have on record: of each task with a worker that is
+    /// not cleared, and of the named ones. A cleared worker of another task takes no
+    /// place, and is left out.
+    pub(super) async fn seats(&self, hub: &dyn Hub, named: &[&Task]) -> Result<Snapshot> {
+        Ok(self.seat_documents(hub).await?.seats.snapshot(named))
+    }
+
+    /// The tasks that the bridges show with a worker that is not cleared.
+    pub(crate) async fn with_worker(&self, hub: &dyn Hub) -> Result<BTreeSet<Task>> {
+        Ok(self.seat_documents(hub).await?.seats.with_worker())
     }
 
     /// A seat's document was read by itself. If the reading has another, it is old.
     pub(super) fn seen(&self, key: &str, doc: Option<&Value>) {
         let mut state = lock(&self.state);
         let seats = state.once.seats.get();
-        if seats.is_some_and(|seats| seats.docs.get(key) != doc) {
+        if seats.is_some_and(|seats| seats.docs.get(key).map(|d| &d.value) != doc) {
             state.end();
         }
     }
@@ -322,12 +370,12 @@ impl Reading {
         Ok(answer?)
     }
 
-    /// Every open question to the owner, as its thread.
-    pub(super) async fn questions(&self, hub: &dyn Hub) -> Result<Arc<Vec<Value>>> {
+    /// Every open question to the owner.
+    pub(crate) async fn questions(&self, hub: &dyn Hub) -> Result<Arc<Questions>> {
         let once = self.once();
         let read = once.questions.get_or_try_init(|| async {
-            let open = crate::question::all(hub, self.document_reads()).await?;
-            anyhow::Ok(Arc::new(open))
+            let (open, _) = self.kept.sets.questions.newest(hub).await?;
+            anyhow::Ok(open)
         });
         Ok(read.await?.clone())
     }
@@ -347,9 +395,8 @@ impl Reading {
     pub(crate) async fn usage(&self, hub: &dyn Hub) -> Result<Vec<crate::UsageRecord>> {
         let once = self.once();
         let read = once.usage.get_or_try_init(|| async {
-            let docs = documents(hub, "doc.usage.account.", self.document_reads()).await?;
-            let read = docs.into_iter().map(serde_json::from_value);
-            anyhow::Ok(read.collect::<Result<Vec<_>, _>>()?)
+            let (usage, _) = self.kept.sets.usage.newest(hub).await?;
+            anyhow::Ok(usage.records())
         });
         allowance::since_turns(hub, read.await?.clone()).await
     }
@@ -359,47 +406,31 @@ impl Reading {
         self.kept.row(hub, task).await
     }
 
-    /// Read the slots and PR links that `state` holds into the snapshot.
-    pub(super) async fn slots(
-        &self,
-        hub: &dyn Hub,
-        s: &mut Snapshot,
-    ) -> Result<Arc<Vec<(Task, Value)>>> {
+    /// Read the slots that `state` holds into the snapshot, and the PR links of the
+    /// tasks that can count in it.
+    pub(super) async fn slots(&self, hub: &dyn Hub, s: &mut Snapshot) -> Result<Arc<Tasks>> {
         let once = self.once();
         let read = once.tasks.get_or_try_init(|| async {
-            let docs = documents(hub, "doc.state.task.", self.document_reads()).await?;
-            let task = |doc: Value| anyhow::Ok((Task::deserialize(&doc)?, doc));
-            let tasks = docs.into_iter().map(task).collect::<Result<Vec<_>>>()?;
-            anyhow::Ok(Arc::new(tasks))
+            let (tasks, _) = self.kept.sets.tasks.newest(hub).await?;
+            anyhow::Ok(tasks)
         });
         let tasks = read.await?.clone();
-        for (task, doc) in tasks.iter() {
-            if doc["slot"].is_object() {
-                s.slots.insert(task.clone());
-            }
-            if let Some(n) = doc["pr"]["number"].as_u64() {
+        s.slots.extend(tasks.slots().iter().cloned());
+        let workers = s.workers.keys().chain(s.pending.keys());
+        let counted: BTreeSet<_> = workers.map(|w| &w.task).chain(&s.slots).collect();
+        for task in counted {
+            if let Some(n) = tasks.pull(task) {
                 s.task_prs.insert(task.clone(), n);
             }
         }
         Ok(tasks)
     }
 
-    async fn pulls(&self, hub: &dyn Hub) -> Result<Arc<Vec<Open>>> {
+    async fn pulls(&self, hub: &dyn Hub) -> Result<Arc<Pulls>> {
         let once = self.once();
         let read = once.pulls.get_or_try_init(|| async {
-            let mut open = Vec::new();
-            for pr in documents(hub, "doc.state.pr.", self.document_reads()).await? {
-                if pr["closed"] == true || pr.get("landed").is_some() {
-                    continue;
-                }
-                open.push(Open {
-                    repo: pr["repo"].as_str().context("missing repo")?.into(),
-                    number: pr["number"].as_u64().context("missing PR")?,
-                    task: pr.get("task").map(Task::deserialize).transpose()?,
-                    folded: pr["folded"]["place"].as_u64(),
-                });
-            }
-            anyhow::Ok(Arc::new(open))
+            let (pulls, _) = self.kept.sets.pulls.newest(hub).await?;
+            anyhow::Ok(pulls)
         });
         Ok(read.await?.clone())
     }
@@ -410,8 +441,8 @@ impl Reading {
         current: &Task,
         s: &mut Snapshot,
     ) -> Result<()> {
-        // A bridge retains its history after landing. Restore the task's
-        // end marker and its own writers before counting those bindings.
+        // A bridge can clear a worker long after its task landed. Restore the
+        // task's end marker and its own writers before counting its bindings.
         let mut ends = BTreeMap::new();
         let tasks: BTreeSet<_> = s
             .workers
@@ -437,7 +468,7 @@ impl Reading {
             ends.insert(task.clone(), row);
             s.tasks.insert(task, work);
         }
-        for pr in self.pulls(hub).await?.iter() {
+        for pr in self.pulls(hub).await?.open() {
             // State can be behind the end that made this room, and nothing
             // offers the room again once it has caught up.
             if let (Some(task), Some(folded)) = (&pr.task, pr.folded) {
@@ -506,7 +537,7 @@ mod tests {
 
     /// The last number of the worker, as the reading shows it.
     async fn number(reading: &Reading, hub: &dyn Hub) -> u64 {
-        let s = reading.seats(hub).await.unwrap();
+        let s = reading.seats(hub, &[]).await.unwrap();
         s.workers[&task(7).worker("impl")].last_number
     }
 
@@ -558,6 +589,39 @@ mod tests {
         assert_eq!(number(&reading, &own).await, 0);
         reading.rows(&own).await.unwrap().unwrap();
         assert_eq!(number(&reading, &own).await, 1);
+    }
+
+    /// The first load of the pool brings the rows that are out of it. The list leaves
+    /// out those of the tasks that ended, which a look by task still finds.
+    #[tokio::test]
+    async fn the_list_of_the_rows_is_of_the_open_tasks_and_is_read_at_the_first_load() {
+        let (_hub, _, [_, own], reading) = read().await;
+        let load = async || {
+            let loaded = Journal::load(&own, &reading, &task(7), None, 1).await;
+            loaded.unwrap()
+        };
+        let archive = async |issue: u64, ended: bool| {
+            let mut row = Row::new(&task(issue));
+            row.work.ended = ended;
+            let doc = json!({"revision":1,"row":row});
+            own.doc_create(&Row::key(&task(issue)), doc).await.unwrap();
+        };
+        let issues = async || {
+            let (rows, _) = reading.rows(&own).await.unwrap().unwrap();
+            rows.iter().map(|r| r.task.issue).collect::<Vec<_>>()
+        };
+        archive(8, true).await;
+        archive(9, false).await;
+        let (j, rev) = load().await;
+        j.save(&own, rev).await.unwrap();
+        let (mut j, rev) = load().await;
+        // The pool has not moved, so only another listing would show this one.
+        archive(10, false).await;
+        assert_eq!(issues().await, [7, 9]);
+        assert!(reading.row(&own, &task(8)).await.unwrap().work.ended);
+        j.row.work.ended = true;
+        j.save(&own, rev).await.unwrap();
+        assert_eq!(issues().await, [9]);
     }
 
     #[tokio::test]

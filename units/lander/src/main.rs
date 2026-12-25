@@ -1,6 +1,6 @@
 //! The landing service (`serve`), and the land pending and override commands.
-use anyhow::{Result, bail, ensure};
-use hgl_ai_kit::{UtcClock, command, hub, hub::nats::NatsHub, settings};
+use anyhow::{Result, bail};
+use hgl_ai_kit::{Draft, Hub, UtcClock, command, hub, hub::nats::NatsHub, settings};
 use hgl_ai_lander::{
     overrides,
     queue::{PendingLandAsk, read_pending},
@@ -13,6 +13,131 @@ use std::sync::Arc;
 struct Settings {
     hub: settings::HubSettings,
     figures: Option<toml::Value>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PendingFilter {
+    repo: Option<String>,
+    overdue: bool,
+    limit: Option<usize>,
+}
+
+enum Action {
+    Serve,
+    Override(Box<Draft>),
+    Pending(PendingFilter),
+}
+
+fn is_pending_repo(repo: &str) -> bool {
+    !repo.starts_with('-') && hub::is_repo(repo)
+}
+
+fn usage(why: impl Into<String>) -> command::Usage {
+    command::Usage(why.into())
+}
+
+fn parse_limit(value: &str) -> std::result::Result<usize, command::Usage> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(usage("--limit requires a positive integer"));
+    }
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| usage("--limit requires a positive integer"))
+}
+
+fn take_option<'a>(
+    arg: &'a str,
+    flag: &str,
+    it: &mut std::slice::Iter<'a, String>,
+) -> std::result::Result<Option<&'a str>, command::Usage> {
+    if arg == flag {
+        let next = it.next().map(String::as_str);
+        let value = next.ok_or_else(|| usage(format!("{flag} requires a value")))?;
+        return Ok(Some(value));
+    }
+    let Some(rest) = arg.strip_prefix(flag) else {
+        return Ok(None);
+    };
+    Ok(rest.strip_prefix('='))
+}
+
+impl PendingFilter {
+    fn parse(args: &[String]) -> std::result::Result<Self, command::Usage> {
+        let mut filter = Self::default();
+        let mut positional_repo = false;
+        let mut flag_repo = false;
+        let mut it = args.iter();
+        while let Some(arg) = it.next() {
+            if arg == "--overdue" {
+                if filter.overdue {
+                    return Err(usage("duplicate --overdue option"));
+                }
+                filter.overdue = true;
+            } else if let Some(value) = take_option(arg, "--repo", &mut it)? {
+                if flag_repo {
+                    return Err(usage("duplicate --repo option"));
+                }
+                if positional_repo {
+                    return Err(usage("cannot specify both positional REPO and --repo"));
+                }
+                if !is_pending_repo(value) {
+                    return Err(usage("invalid repository name"));
+                }
+                flag_repo = true;
+                filter.repo = Some(value.to_owned());
+            } else if let Some(value) = take_option(arg, "--limit", &mut it)? {
+                if filter.limit.is_some() {
+                    return Err(usage("duplicate --limit option"));
+                }
+                filter.limit = Some(parse_limit(value)?);
+            } else if arg.starts_with('-') {
+                return Err(usage("unknown pending option"));
+            } else {
+                if flag_repo {
+                    return Err(usage("cannot specify both positional REPO and --repo"));
+                }
+                if positional_repo {
+                    return Err(usage("expected at most one repository name"));
+                }
+                if !is_pending_repo(arg) {
+                    return Err(usage("invalid repository name"));
+                }
+                positional_repo = true;
+                filter.repo = Some(arg.clone());
+            }
+        }
+        Ok(filter)
+    }
+
+    fn apply(&self, mut asks: Vec<PendingLandAsk>) -> Vec<PendingLandAsk> {
+        if self.overdue {
+            asks.retain(|ask| ask.overdue);
+        }
+        if let Some(limit) = self.limit {
+            asks.truncate(limit);
+        }
+        asks
+    }
+}
+
+async fn run_pending(
+    hub: &dyn Hub,
+    filter: &PendingFilter,
+    overdue_seconds: u32,
+) -> Result<command::Done> {
+    let asks = read_pending(hub, filter.repo.as_deref(), overdue_seconds).await?;
+    let asks = filter.apply(asks);
+    let text = if asks.is_empty() {
+        "No open Land asks.".into()
+    } else {
+        asks.iter()
+            .map(PendingLandAsk::line)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    Ok(command::Done::new(serde_json::to_value(asks)?, text))
 }
 
 struct Land;
@@ -33,8 +158,8 @@ impl command::Command for Land {
             args => (false, args),
         };
         let serve = args == ["serve"] || (args.is_empty() && !front && ctx.request.is_none());
-        let (repo, request) = match args {
-            _ if serve => (None, None),
+        let action = match args {
+            _ if serve => Action::Serve,
             [cmd, args @ ..] if cmd == "override" => {
                 if args.is_empty() && ctx.request.is_none() {
                     return Ok(command::Done::new(
@@ -42,16 +167,15 @@ impl command::Command for Land {
                         overrides::WAYS.join("\n"),
                     ));
                 }
-                (None, Some(overrides::draft(args, ctx.request.as_ref())?))
+                Action::Override(Box::new(overrides::draft(args, ctx.request.as_ref())?))
             }
             [cmd, args @ ..] if cmd == "pending" => {
-                ensure!(ctx.request.is_none(), "pending takes no request");
-                let repo = match args {
-                    [] => None,
-                    [repo] if !repo.starts_with('-') && hub::is_repo(repo) => Some(repo.as_str()),
-                    _ => bail!("expected land pending [REPO]"),
-                };
-                (repo, None)
+                let wrap = |u| command::WithValue::new(u, serde_json::json!({}));
+                if ctx.request.is_some() {
+                    return Err(wrap(usage("pending takes no request")).into());
+                }
+                let filter = PendingFilter::parse(args).map_err(wrap)?;
+                Action::Pending(filter)
             }
             _ => bail!("expected land pending, override or serve"),
         };
@@ -70,26 +194,21 @@ impl command::Command for Land {
                     Arc::new(UtcClock),
                 )
                 .await?;
-                if serve {
-                    let live = Live::open(&ctx.host_file()?)?;
-                    let lander = Lander::open(Arc::new(hub), Box::new(Hosts), live).await?;
-                    lander.run(self.version()).await?;
-                    return Ok(command::Done::new(serde_json::Value::Null, ""));
+                match action {
+                    Action::Serve => {
+                        let live = Live::open(&ctx.host_file()?)?;
+                        let lander = Lander::open(Arc::new(hub), Box::new(Hosts), live).await?;
+                        lander.run(self.version()).await?;
+                        Ok(command::Done::new(serde_json::Value::Null, ""))
+                    }
+                    Action::Override(draft) => {
+                        let wait = seconds(figures.override_request_seconds);
+                        overrides::send(&hub, *draft, wait).await
+                    }
+                    Action::Pending(filter) => {
+                        run_pending(&hub, &filter, figures.overdue_seconds).await
+                    }
                 }
-                if let Some(draft) = request {
-                    let wait = seconds(figures.override_request_seconds);
-                    return overrides::send(&hub, draft, wait).await;
-                }
-                let asks = read_pending(&hub, repo, figures.overdue_seconds).await?;
-                let text = if asks.is_empty() {
-                    "No open Land asks.".into()
-                } else {
-                    asks.iter()
-                        .map(PendingLandAsk::line)
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                };
-                Ok(command::Done::new(serde_json::to_value(asks)?, text))
             })
     }
 }
@@ -138,11 +257,17 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hgl_ai_kit::{clock::parse_stamp, hub::memory::MemoryHub};
+    use serde_json::json;
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
 
     #[test]
     fn the_group_word_of_the_front_changes_no_answer() {
         let answer = |args: &[&str]| {
-            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let args = strings(args);
             let parsed = command::parse(&args, &mut std::io::empty());
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let code = run(&args, parsed, &mut std::io::empty(), &mut out, &mut err);
@@ -158,6 +283,8 @@ mod tests {
             &["override", "merge", "demo#34", "short", "--reason", "test"],
             &["pending", "--all"],
             &["pending", "demo", "--host-file", none],
+            &["pending", "--repo", "demo", "--host-file", none],
+            &["pending", "--overdue", "--limit=1", "--host-file", none],
             &["serve", "--host-file", none],
             &["other"],
         ] {
@@ -170,6 +297,250 @@ mod tests {
             assert_eq!((code, out.as_str()), (1, ""), "{args:?}");
             assert_eq!(err, "lander: expected land pending, override or serve\n");
         }
+    }
+
+    #[test]
+    fn pending_parses_valid_filters() -> Result<()> {
+        assert_eq!(PendingFilter::parse(&[])?, PendingFilter::default());
+        let demo = PendingFilter {
+            repo: Some("demo".into()),
+            overdue: false,
+            limit: None,
+        };
+        for args in [&["demo"][..], &["--repo", "demo"], &["--repo=demo"]] {
+            assert_eq!(PendingFilter::parse(&strings(args))?, demo, "{args:?}");
+        }
+        assert_eq!(
+            PendingFilter::parse(&strings(&["--overdue"]))?,
+            PendingFilter {
+                repo: None,
+                overdue: true,
+                limit: None,
+            }
+        );
+        for args in [&["--limit", "3"][..], &["--limit=3"]] {
+            assert_eq!(
+                PendingFilter::parse(&strings(args))?,
+                PendingFilter {
+                    repo: None,
+                    overdue: false,
+                    limit: Some(3),
+                },
+                "{args:?}"
+            );
+        }
+        let combined = PendingFilter {
+            repo: Some("a.b_c".into()),
+            overdue: true,
+            limit: Some(2),
+        };
+        for args in [
+            &["a.b_c", "--overdue", "--limit", "2"][..],
+            &["--overdue", "--limit=2", "a.b_c"],
+            &["--repo", "a.b_c", "--overdue", "--limit", "2"],
+            &["--limit", "2", "--repo=a.b_c", "--overdue"],
+        ] {
+            assert_eq!(PendingFilter::parse(&strings(args))?, combined, "{args:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pending_rejects_invalid_filters_and_flags() -> Result<()> {
+        let cases: &[(&[&str], &str)] = &[
+            (
+                &["demo", "--repo", "demo"],
+                "both positional REPO and --repo",
+            ),
+            (
+                &["--repo", "demo", "demo"],
+                "both positional REPO and --repo",
+            ),
+            (&["demo", "--repo=other"], "both positional REPO and --repo"),
+            (&["demo", "other"], "at most one repository name"),
+            (&["--repo", "demo", "--repo", "other"], "duplicate --repo"),
+            (&["--repo=demo", "--repo=demo"], "duplicate --repo"),
+            (&["--overdue", "--overdue"], "duplicate --overdue"),
+            (&["--limit", "1", "--limit", "2"], "duplicate --limit"),
+            (&["--limit=1", "--limit=2"], "duplicate --limit"),
+            (&["--repo"], "--repo requires a value"),
+            (&["--limit"], "--limit requires a value"),
+            (&["--limit", "0"], "positive integer"),
+            (&["--limit=0"], "positive integer"),
+            (&["--limit", "-1"], "positive integer"),
+            (&["--limit", "+1"], "positive integer"),
+            (&["--limit", "abc"], "positive integer"),
+            (&["--limit="], "positive integer"),
+            (
+                &["--limit", "99999999999999999999999999999"],
+                "positive integer",
+            ),
+            (&["hgl ai"], "invalid repository name"),
+            (&["--repo", "hgl ai"], "invalid repository name"),
+            (&["--repo="], "invalid repository name"),
+            (&["--repo", "-demo"], "invalid repository name"),
+            (&["--repo", "--overdue"], "invalid repository name"),
+            (&[""], "invalid repository name"),
+            (&["--all"], "unknown pending option"),
+            (&["-r", "demo"], "unknown pending option"),
+            (&["--overdue=true"], "unknown pending option"),
+            (&["--repository=demo"], "unknown pending option"),
+            (&["--"], "unknown pending option"),
+            (&["-"], "unknown pending option"),
+        ];
+        for &(args, expected) in cases {
+            let err: command::Usage = PendingFilter::parse(&strings(args)).unwrap_err();
+            assert!(err.to_string().contains(expected), "{args:?}: {err}");
+            let mut argv = vec!["--json".into(), "land".into(), "pending".into()];
+            argv.extend(strings(args));
+            let direct = command::parse(&argv, &mut std::io::empty())?;
+            let direct_err = command::Command::run(&Land, &direct).unwrap_err();
+            let wrapped = direct_err.downcast_ref::<command::WithValue>().unwrap();
+            assert!(wrapped.error.is::<command::Usage>(), "{args:?}");
+            assert_eq!(command::exit_code_for(&direct_err), command::EXIT_FAIL);
+            let parsed = command::parse(&argv, &mut std::io::empty());
+            let (mut out, mut err_out) = (Vec::new(), Vec::new());
+            let code = run(&argv, parsed, &mut std::io::empty(), &mut out, &mut err_out);
+            assert_eq!(code, 1, "{args:?}");
+            let value: serde_json::Value = serde_json::from_slice(&out)?;
+            let message = value["error"].as_str().unwrap_or("");
+            assert!(message.contains(expected), "{args:?}: {value}");
+            let stderr = String::from_utf8(err_out)?;
+            assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        }
+        let argv = strings(&["--json", "pending", "--request", "-"]);
+        let mut stdin = &b"{}"[..];
+        let direct = command::parse(&argv, &mut stdin)?;
+        let direct_err = command::Command::run(&Land, &direct).unwrap_err();
+        let wrapped = direct_err.downcast_ref::<command::WithValue>().unwrap();
+        assert!(wrapped.error.is::<command::Usage>());
+        assert_eq!(command::exit_code_for(&direct_err), command::EXIT_FAIL);
+        let mut stdin = &b"{}"[..];
+        let parsed = command::parse(&argv, &mut stdin);
+        let (mut out, mut err_out) = (Vec::new(), Vec::new());
+        let code = run(&argv, parsed, &mut std::io::empty(), &mut out, &mut err_out);
+        assert_eq!(code, 1);
+        let value: serde_json::Value = serde_json::from_slice(&out)?;
+        assert_eq!(value, json!({"error": "pending takes no request"}));
+        assert_eq!(
+            String::from_utf8(err_out)?,
+            "lander: pending takes no request\n"
+        );
+        // Untrusted option values are not echoed in diagnostics.
+        for args in [
+            &["--json", "pending", "--repo", "token=example"][..],
+            &["--json", "pending", "--limit", "token=example"],
+            &["--json", "pending", "--token=example"],
+        ] {
+            let argv = strings(args);
+            let parsed = command::parse(&argv, &mut std::io::empty());
+            let (mut out, mut err_out) = (Vec::new(), Vec::new());
+            let code = run(&argv, parsed, &mut std::io::empty(), &mut out, &mut err_out);
+            assert_eq!(code, 1, "{args:?}");
+            let stdout = String::from_utf8(out)?;
+            let stderr = String::from_utf8(err_out)?;
+            assert!(!stdout.contains("example"), "{args:?}: {stdout}");
+            assert!(!stderr.contains("example"), "{args:?}: {stderr}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_filters_asks_by_repo_overdue_and_limit() -> Result<()> {
+        let (hub, clock) = MemoryHub::scripted();
+        let lander = hub.connect("lander");
+        let reader = hub.connect("reader");
+        hub.reads("reader", &["doc.lander.queue.>".into()]);
+        clock.set(parse_stamp("20261218T204000Z").unwrap());
+        let ask = |repo: &str, pr: u64, head: &str, asked_at: &str, request: &str| {
+            json!({
+                "repo": repo,
+                "pr": pr,
+                "head": head.repeat(40),
+                "asked_at": asked_at,
+                "revision": 1,
+                "request": request,
+            })
+        };
+        let alpha = json!({
+            "repo": "alpha",
+            "asks": [
+                ask("alpha", 10, "a", "20261218T200000Z", "land-10"),
+                ask("alpha", 12, "b", "20261218T200500Z", "land-12"),
+                ask("alpha", 11, "c", "20261218T202000Z", "land-11"),
+            ],
+        });
+        let beta = json!({
+            "repo": "beta",
+            "asks": [
+                ask("beta", 20, "d", "20261218T200200Z", "land-20"),
+                ask("beta", 21, "e", "20261218T203000Z", "land-21"),
+            ],
+        });
+        let gamma = json!({
+            "repo": "gamma",
+            "asks": [ask("gamma", 30, "f", "20261218T203500Z", "land-30")],
+        });
+        lander.doc_create("doc.lander.queue.alpha", alpha).await?;
+        lander.doc_create("doc.lander.queue.beta", beta).await?;
+        lander.doc_create("doc.lander.queue.gamma", gamma).await?;
+
+        let ids = |done: &command::Done| -> Vec<String> {
+            let rows = done.value.as_array().unwrap();
+            let mut out = Vec::new();
+            for row in rows {
+                let repo = row["repo"].as_str().unwrap();
+                out.push(format!("{repo}#{}", row["pr"]));
+            }
+            out
+        };
+        let run_filter = |args: &[&str]| {
+            let filter = PendingFilter::parse(&strings(args));
+            let reader = &reader;
+            async move { run_pending(reader, &filter?, 1800).await }
+        };
+
+        let all = run_filter(&[]).await?;
+        let expected = "alpha#10 beta#20 alpha#12 alpha#11 beta#21 gamma#30";
+        assert_eq!(ids(&all).join(" "), expected);
+
+        let by_pos = run_filter(&["alpha"]).await?;
+        let by_flag = run_filter(&["--repo", "alpha"]).await?;
+        let by_inline = run_filter(&["--repo=alpha"]).await?;
+        assert_eq!(by_pos, by_flag);
+        assert_eq!(by_pos, by_inline);
+        assert_eq!(ids(&by_pos), ["alpha#10", "alpha#12", "alpha#11"]);
+
+        let overdue = run_filter(&["--overdue"]).await?;
+        assert_eq!(ids(&overdue), ["alpha#10", "beta#20", "alpha#12"]);
+        let rows = overdue.value.as_array().unwrap();
+        assert!(rows.iter().all(|r| r["overdue"].as_bool() == Some(true)));
+
+        let limited = run_filter(&["--limit", "2"]).await?;
+        assert_eq!(ids(&limited), ["alpha#10", "beta#20"]);
+        assert_eq!(
+            ids(&run_filter(&["--limit", "10"]).await?).join(" "),
+            expected
+        );
+
+        let combined = run_filter(&["--repo", "alpha", "--overdue", "--limit", "1"]).await?;
+        let combined_pos = run_filter(&["alpha", "--overdue", "--limit=1"]).await?;
+        assert_eq!(combined, combined_pos);
+        assert_eq!(ids(&combined), ["alpha#10"]);
+        assert!(combined.text.contains("alpha#10"));
+        assert!(combined.text.contains("overdue"));
+
+        let beta_overdue = run_filter(&["--repo", "beta", "--overdue", "--limit", "5"]).await?;
+        assert_eq!(ids(&beta_overdue), ["beta#20"]);
+
+        let empty_overdue = run_filter(&["--repo", "gamma", "--overdue"]).await?;
+        assert_eq!(empty_overdue.value, json!([]));
+        assert_eq!(empty_overdue.text, "No open Land asks.");
+
+        let missing = run_filter(&["--repo", "missing"]).await?;
+        assert_eq!(missing.value, json!([]));
+        assert_eq!(missing.text, "No open Land asks.");
+        Ok(())
     }
 
     #[test]

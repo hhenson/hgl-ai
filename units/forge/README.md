@@ -43,9 +43,18 @@ hgl-ai forge override read REPO N --reason TEXT [--thread ID] [--id ID]
 hgl-ai forge override skip|unskip MESSAGE --reason TEXT [--thread ID] [--id ID]
 ```
 
-The operator's own `[hub]` sends it. `override` alone lists the ways. Without an answer the
+The operator's own `[hub]` sends it. `override` alone lists the ways. Without an answer in
+`answer_wait_s` of `[forge.override]` (default `300`, read on the caller's own host) the
 outcome is not known: ask again with the `--id` that the command prints. In the table a
 command without its group is one of these.
+
+```toml
+[forge.http]
+timeout_s = 30        # how long one HTTP request to the forge may take (read at start only)
+
+[forge.override]
+answer_wait_s = 300   # how long `hgl-ai forge override` waits for the answer
+```
 
 | What stalls | The way past it |
 | --- | --- |
@@ -129,8 +138,10 @@ A file that is not valid leaves the last good ones in force, and the health chec
 **The worker.** A Ready names its task's worker in `seat_parts`: `impl` from the
 role `implementor`, `pin` from the role `pin-updater`. All else is the same for both.
 The adaptor reads `doc.bridge.seat.<worker>` at each attempt. The Ready is taken if
-the worker is not cleared and a binding that is not void names the host whose bridge
-sent it. An earlier binding counts once a finished turn has proven it: a Ready can
+the worker is not cleared and a binding of the task's present life that is not void
+names the host whose bridge sent it. The record keeps the bindings of the lives before
+the task was opened again: they count no more, and a Ready from before that is refused
+on any host (#5275). An earlier binding counts once a finished turn has proven it: a Ready can
 wait while its task moves to another host, and the check of the live head decides
 whether it is current. The bridge voids an unproven one at a move, and its Ready is
 refused. A repeat of a published Ready is done and never refused, whatever has changed
@@ -144,7 +155,8 @@ another task has claimed are refused.
 `ready`, which shows the newest ones, one for each task. A task's refusal goes once a
 Ready of it is taken, and at a restart. A Ready for a repository with no row is
 refused too. If the hub or the record cannot be read, nothing is refused: the Ready
-waits.
+waits. A record without its `repo`, `issue` or `bindings`, or of another task, counts
+as one that cannot be read.
 
 Each refused Ready is published as `evt.forge.refused.v1` before it is settled, from
 the direct path and from the queue. `to` is `worker` for the causes `outside` and
@@ -161,6 +173,26 @@ and in health only:
   first refusal, each unskip gets the same answer, and only a new Ready helps. An
   unskip asks the hub for it if the adaptor has not saved that it is there. Until
   then an unskip is checked afresh.
+
+**A task that was opened again** starts its claim anew at the first create of the later
+life, on a new branch or the same one, with a new marker. The claim goes by the `life` of
+the bindings and, where the bind that began the life named none, by that binding's number.
+A turn of the life before can still run after the opening. So a Ready is of this life only
+if it came after the coordinator's decision for the worker's first binding of it that is not
+void (`step`). It waits while the hub does not have that decision, also if the hub has dropped
+it: `skip` such a Ready, and have the coordinator start the task again. The claim keeps the
+place in `since` from the first look on. Where no bind names the life, the claim keeps its
+workers in `begun`: the one that began it, and each other once a Ready of it is published. A
+new binding of one of them begins the next life. Another worker is of the claim's life if both
+were bound since the issue was last said to be open or closed, or if it was bound later and a
+worker of that life still has it. Else its Ready waits: its bridge clears it if its own life has
+ended, and a worker that the claim has begins the next life with its new binding.
+It keeps the pull requests before in `past`, once the forge showed that they were the
+task's. They stay the task's, and a closed one of them does not count for the branch. A
+create without a known pull request can still arrive for `settle_s`, so the later life
+waits for that. A number that the create's answer gave is also read by itself, since the
+list can lack it. If the last one is still open, the later life goes on with it from the
+first Ready that is published, and a Ready on another branch is refused until it is closed.
 
 A task is in hand from its saved claim (`doc.forge.binding.*`) on, also after its
 row has left the settings: scans, webhooks and the start follow its branch and its
@@ -190,15 +222,21 @@ Uncertain outcomes keep the claim spent, including malformed success
 replies and server or gateway failures that may follow creation. If the
 forge then shows no pull request of the branch for `settle_s` of
 `[forge.write]`, counted from the last try, the next attempt sends the
-creation again with the same marker (#4307). If the first one arrives after
-all, the forge refuses the second, and the next attempt finds the first.
+creation again (#4307), with the same marker and the number of the try. If the first
+one arrives after all, the forge refuses the second with HTTP 409, and the next attempt
+finds the first. Any other permanent rejection refuses the Ready, unless the forge shows
+the first one by then. The rejection is saved before that look, and nothing is sent until
+the look succeeds. The claim stays spent, and a new Ready sends the creation again.
+A try that made nothing for sure, as with HTTP 429, starts no new wait.
+The claim keeps the branch tips of all tries. The number in the marker says which of them
+the pull request can have been at (#5275).
 The adaptor saves any returned number before the next read. After a lost
 reply or restart, it reconciles by branch, writer, marker, any saved
 number and current PR fields. The start finds one that closed meanwhile the
 same way, and publishes its closure. No answer can rule out an in-flight
 write, so only time does. The same holds after a crash before sending or
 before recording a rejection. Keep the marker until
-the binding is confirmed. Never reuse a task branch. A push updates
+the binding is confirmed. Never reuse a branch within one life of the task. A push updates
 the PR on the forge. Each subsequent Ready rechecks the association
 and comparison. A stamped PR must agree.
 
@@ -507,6 +545,7 @@ closes it then and there, with the task's issue also where only the binding name
 ```toml
 [forge.landed]
 retry_s = 30   # the wait after a comment or closure that could not be made
+shown = 5      # so many open issues the health check `landed` names
 ```
 
 It works like `[forge.risk]` below. The health check `landed` shows it.
@@ -566,9 +605,11 @@ or skipped first.
 
 ```toml
 [forge.decided]
-retry_s = 30    # the wait after a comment that could not be written
-quoted = 4000   # the most characters of one text; at most 20000
-console_url = "https://console.example"  # no default; the link is <console_url>/t/<thread>
+retry_s = 30        # the wait after a comment that could not be written
+quoted = 4000       # the most characters of one text; at most most_quoted
+most_quoted = 20000 # upper ceiling on quoted
+short = 400         # the most characters of a title, an option line or a sanitized name
+console_url = "https://console.example"  # no default; the link is <console_url>/#thread/<thread>
 ```
 
 It works like `[forge.risk]` below. Without `console_url` a comment names the thread and
@@ -611,7 +652,7 @@ that the forge named in its answer to the other key is passed over. Both are
 found again by that last line and the account, a new issue among those updated since its
 `first_attempt`. A change of a label or a dependency is found by the state of the issue
 and, if somebody changed it back since, by the account's own row in the timeline. So a
-repeat does not undo what came later. Only the rows from ten minutes before the write on are
+repeat does not undo what came later. Only the rows from `skew_s` before the write on are
 read, in one answer (`page=0&since=`), so an old and long timeline holds no write back.
 Where that answer is too large, as long after a lost write, the time is read in parts
 (`before=`). A dependency's answer always has the state of now.
@@ -652,8 +693,9 @@ take that one.
 ```toml
 [forge.write]
 retry_s = 5     # the wait before the forge is looked at again
-settle_s = 120  # so long a write with no answer can still arrive; at least 60
+settle_s = 120  # so long a write with no answer can still arrive; more than [forge.http] timeout_s
 limit_s = 300   # the time of a request that names no `until`
+skew_s = 600    # clock-skew lookback subtracted from `?since=` when reading back a write
 ```
 
 It works like `[forge.risk]` below. The health check `write` shows it.
@@ -1126,9 +1168,12 @@ Outside a turn an unknown key of `[forge]` in the host file, or a wrong `[forge.
   a repository neither private nor internal, and hides it all the same. A bridge's
   search leaves it out and names it in `withheld`, or is refused where it asks for it or where
   nothing else is left. The forge is asked for this at a start, before any full read, and every
-  `visibility_s`. A failed answer counts as not known, and a good one holds for three of these
-  at most; after that the health check warns. A webhook that says so counts at once.
-- **Bounds:** a hit has at most 1000 characters.
+  `visibility_s`. A failed answer counts as not known, and a good one holds for
+  `visibility_looks` of these at most; after that the health check warns. A webhook that says
+  so counts at once.
+- **Bounds:** a hit has at most `hit_chars` characters, and one encoded answer holds at most
+  `answer_bytes` bytes (leaving at least 16 KiB of a hub message); a page that cannot fit its
+  minimum content is refused.
 - **Not searched:** the text of reviews and their inline comments.
 
 `filling` and `withheld` are in `forge-find-result.v2`. Version 1 gets them too, and its
@@ -1137,15 +1182,20 @@ readers ignore them.
 ```toml
 [forge.find]
 # dir = "/an/absolute/path"  # else hgl-ai/forge/issues in $XDG_STATE_HOME, or in .local/state at home
-pace_ms = 1000      # between two requests of the copy
-every_s = 21600     # from one full read to the next
-visibility_s = 60   # from one question whether a repository is public to the next
-retry_s = 60        # the wait after a failure
-rows = 20           # the issues of one answer, at most
-hits = 5            # the places shown of one issue
-side_chars = 200    # of the sentence, on each side of a hit
-slow_ms = 500       # the health check warns of a slower search
-answer_wait_s = 30  # how long the command waits, on its own host
+pace_ms = 1000         # between two requests of the copy
+every_s = 21600        # from one full read to the next
+visibility_s = 60      # from one question whether a repository is public to the next
+visibility_looks = 3   # how many of visibility_s a public check holds
+retry_s = 60           # the wait after a failure
+skew_s = 3600          # clock-skew lookback when listing edited comments
+comment_tries = 3      # total attempts for a comment list that changes while read
+rows = 20              # the issues of one answer, at most
+hits = 5               # the places shown of one issue
+hit_chars = 1000       # the longest hit in characters
+side_chars = 200       # of the sentence, on each side of a hit
+answer_bytes = 262144  # the most encoded bytes of one answer page
+slow_ms = 500          # the health check warns of a slower search
+answer_wait_s = 30     # how long the command waits, on its own host
 ```
 
 It is read again each time, but `dir` only at a start. The health check `issues` shows how far

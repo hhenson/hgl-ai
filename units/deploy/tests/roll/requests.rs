@@ -441,9 +441,9 @@ async fn a_bad_setting_keeps_the_last_good_ones_and_deploy_status_says_why() {
     for (bad, why) in [
         ("[deploy.requests]\nwait = \"0h\"\nclosed = 9\n", "wait"),
         ("[deploy.requests]\nwait = \"soon\"\n", "wait"),
-        ("[deploy.requests]\nclosed = -1\n", "invalid value"),
-        ("[deploy.requests]\nwiat = \"1h\"\n", "unknown field"),
-        ("[deploy", ""),
+        ("[deploy.requests]\nclosed = -1\n", "a value out of range"),
+        ("[deploy.requests]\nwiat = \"1h\"\n", "unknown key `wiat`"),
+        ("[deploy", "cannot parse at line 3, column "),
     ] {
         settings(&f, bad);
         let p = f.tick().await;
@@ -454,8 +454,8 @@ async fn a_bad_setting_keeps_the_last_good_ones_and_deploy_status_says_why() {
     let path = f.dir.path().join("host.toml");
     // Cut short during a rewrite in place, and no table at all.
     for (bad, why) in [
-        ("", "missing field `host`"),
-        ("[deploy]\n", "missing field `host`"),
+        ("", "missing key `host`"),
+        ("[deploy]\n", "missing key `host`"),
         ("deploy = 1\n", "[deploy] is not a table"),
     ] {
         std::fs::write(&path, bad).unwrap();

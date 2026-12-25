@@ -698,9 +698,7 @@ async fn a_restart_after_the_turn_spoke_ends_its_note() {
     w.roles.sends(1, message("Yes."));
     let running = w.start().await;
     let first = w.said("first", CHAT, None).await;
-    w.h.p
-        .hub
-        .until(|hub| !messages(hub, "evt.roles.question").is_empty())
+    w.h.until(|hub| !messages(hub, "evt.roles.question").is_empty())
         .await;
     let running = w.cut(running).await;
     w.h.ack(&first).await;

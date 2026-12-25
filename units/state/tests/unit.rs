@@ -262,6 +262,108 @@ async fn state_priority_and_cost_are_read_from_the_producers() {
 }
 
 #[tokio::test]
+async fn status_lists_the_tasks_of_a_repository_and_a_state() {
+    use hgl_ai_kit::command::{EXIT_USAGE, exit_code_for};
+    let (_, c) = context();
+    let p = Projector::default();
+    let closed = example("evt.forge.issue.v1", "closed");
+    let mut other = closed.clone();
+    other["env"]["about"]["repo"] = json!("demo");
+    apply(&p, &c, closed, 1).await;
+    apply(&p, &c, other, 2).await;
+    apply(&p, &c, example("evt.builder.progress.v1", "step-starts"), 3).await;
+    // Each tree of a host makes a row of its task.
+    let mut host = example("evt.bridge.host.v1", "host");
+    host["body"]["trees"] = json!([]);
+    apply(&p, &c, host, 4).await;
+    let all = command::run(c.hub.as_ref(), &args(&["status"]))
+        .await
+        .unwrap()
+        .value;
+    assert_eq!(all["tasks"].as_array().unwrap().len(), 3);
+    assert_eq!(all["hosts"].as_array().unwrap().len(), 1);
+    let (done, building) = ("hgl-ai#2385", "hgl-ai#2448");
+    let cases: [(&[&str], &[&str]); 7] = [
+        (&["--repo", "hgl-ai"], &[done, building]),
+        (&["--repo", "demo"], &["demo#2385"]),
+        (&["--repo", "none"], &[]),
+        (&["--state", "DONE"], &["demo#2385", done]),
+        (&["--state", "building"], &[building]),
+        (&["--repo", "hgl-ai", "--state", "DONE"], &[done]),
+        (&["--state", "BUILDING", "--repo", "demo"], &[]),
+    ];
+    for (options, wanted) in cases {
+        let line = args(&[&["status"][..], options].concat());
+        let shown = command::run(c.hub.as_ref(), &line).await.unwrap();
+        let mut names: Vec<_> = shown.value["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| format!("{}#{}", t["repo"].as_str().unwrap(), t["issue"]))
+            .collect();
+        names.sort();
+        assert_eq!(names, wanted, "{options:?}");
+        for name in ["demo#2385", done, building] {
+            let listed = shown.text.lines().any(|l| l.starts_with(name));
+            assert_eq!(listed, wanted.contains(&name), "{options:?}: {name}");
+        }
+        // Only the tasks are filtered.
+        for rest in ["hosts", "seats", "aside", "overrides"] {
+            assert_eq!(shown.value[rest], all[rest], "{options:?}");
+        }
+    }
+    let refused: [&[&str]; 11] = [
+        &["--repo"],
+        &["--state"],
+        &["--other"],
+        &["--other", "x"],
+        &["--repo", "--state"],
+        &["--repo", "demo#2385"],
+        &["--repo", ""],
+        &["--state", "LOST"],
+        &["--repo", "demo", "--repo", "hgl-ai"],
+        &["--state", "DONE", "--state", "DONE"],
+        &["demo#2385", "--repo", "demo"],
+    ];
+    for options in refused {
+        let line = args(&[&["status"][..], options].concat());
+        let why = command::run(c.hub.as_ref(), &line).await.unwrap_err();
+        assert_eq!(exit_code_for(&why), EXIT_USAGE, "{options:?}: {why}");
+    }
+}
+
+#[tokio::test]
+async fn status_of_a_task_starts_with_its_state_and_cost() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let line = args(&["status", "hgl-ai#2448"]);
+    apply(&p, &c, example("evt.builder.progress.v1", "step-starts"), 1).await;
+    let shown = command::run(c.hub.as_ref(), &line).await.unwrap();
+    let first = shown.text.lines().next().unwrap();
+    assert!(first.starts_with("hgl-ai#2448 BUILDING "), "{first}");
+    assert!(!first.contains("cost"), "{first}");
+
+    let mut cost = example("evt.usage.cost.v1", "two-workers-one-bound-again");
+    apply(&p, &c, cost.clone(), 2).await;
+    let shown = command::run(c.hub.as_ref(), &line).await.unwrap();
+    let first = shown.text.lines().next().unwrap();
+    let stated = " cost 5.31 USD, 222100 tokens in, 29200 out";
+    assert!(first.ends_with(stated), "{first}");
+    // The value is still the list of rows, and each has its line.
+    let rows = get(&c, "timeline.hgl-ai.2448").await["rows"].clone();
+    assert_eq!(shown.value, rows);
+    let lines = shown.text.lines().count();
+    assert_eq!(lines, rows.as_array().unwrap().len() + 1);
+
+    cost["body"]["cost"] = json!({"input_tokens":222100,"output_tokens":29200});
+    apply(&p, &c, cost, 3).await;
+    let shown = command::run(c.hub.as_ref(), &line).await.unwrap();
+    let first = shown.text.lines().next().unwrap();
+    let stated = " cost 222100 tokens in, 29200 out";
+    assert!(first.ends_with(stated), "{first}");
+}
+
+#[tokio::test]
 async fn zero_head_cannot_end_a_task() {
     let (_, c) = context();
     let mut v = example("evt.lander.landed.v1", "by-rules");
@@ -9059,5 +9161,143 @@ async fn the_line_of_an_escalate_block_or_park_has_its_reason() {
             "{cut}"
         );
         assert!(cut.len() <= 200 && cut.ends_with('\u{2026}'), "{cut}");
+    }
+}
+
+async fn listed(c: &Ctx, args: &[&str]) -> anyhow::Result<hgl_ai_kit::command::Done> {
+    let args: Vec<_> = ["state", "list"].iter().chain(args).copied().collect();
+    let args: Vec<_> = args.into_iter().map(String::from).collect();
+    command::run(c.hub.as_ref(), &args).await
+}
+async fn store(c: &Ctx, key: &str, value: Value) {
+    let key = format!("doc.state.{key}");
+    c.hub.doc_create(&key, value).await.unwrap();
+}
+
+#[tokio::test]
+async fn state_list_gives_the_documents_of_each_kind() {
+    let (_, c) = context();
+    let keys = [
+        "host.host-a",
+        "seat.worker.impl.demo.7",
+        "unit.state",
+        "task.demo.7",
+        "pr.demo.8",
+        "timeline.demo.7",
+        "thread.demo.7",
+        "usual.demo",
+        "day.2026-12-22",
+    ];
+    for key in keys {
+        store(&c, key, json!({"of":key})).await;
+    }
+    for key in keys {
+        let kind = key.split('.').next().unwrap();
+        let shown = listed(&c, &[kind]).await.unwrap();
+        assert_eq!(shown.text, format!("{key}\n"));
+        let rows = shown.value.as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{kind}");
+        assert_eq!(rows[0]["key"], key);
+        assert_eq!(rows[0]["value"], json!({"of":key}));
+        // What is listed is what `state get` takes and gives.
+        let args = ["state", "get", key].map(String::from);
+        let got = command::run(c.hub.as_ref(), &args).await.unwrap();
+        assert_eq!(rows[0], got.value);
+    }
+}
+
+#[tokio::test]
+async fn state_list_filters_by_prefix_and_can_be_empty() {
+    let (_, c) = context();
+    let none = listed(&c, &["task"]).await.unwrap();
+    assert_eq!((none.value, none.text.as_str()), (json!([]), ""));
+    for key in ["task.demo.12", "task.demo.7", "task.demo-b.1"] {
+        store(&c, key, json!({})).await;
+    }
+    for (prefix, text) in [
+        ("demo.", "task.demo.12\ntask.demo.7\n"),
+        ("demo.1", "task.demo.12\n"),
+        ("demo-", "task.demo-b.1\n"),
+        ("other", ""),
+        ("no such", ""),
+    ] {
+        let shown = listed(&c, &["task", "--prefix", prefix]).await.unwrap();
+        assert_eq!(shown.text, text, "{prefix}");
+        assert_eq!(shown.value.as_array().unwrap().len(), text.lines().count());
+    }
+}
+
+#[tokio::test]
+async fn state_list_leaves_out_withdrawn_documents_and_later_parts() {
+    let (_, c) = context();
+    for kind in ["thread.demo", "timeline.demo", "unit"] {
+        store(&c, &format!("{kind}.7"), json!({"parts":2})).await;
+        store(&c, &format!("{kind}.7.2"), json!({"part":2})).await;
+        store(&c, &format!("{kind}.8"), json!({"withdrawn":true})).await;
+        let shown = listed(&c, &[kind.split('.').next().unwrap()])
+            .await
+            .unwrap();
+        assert_eq!(shown.text, format!("{kind}.7\n"));
+        assert_eq!(shown.value[0]["value"]["parts"], 2);
+    }
+}
+
+#[tokio::test]
+async fn state_list_leaves_out_a_timeline_that_state_get_refuses() {
+    use hgl_ai_kit::Hub;
+    let (bus, clock) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    bus.connect("rules")
+        .doc_create("doc.rules.rules", json!({"timeline_kept":"5m"}))
+        .await
+        .unwrap();
+    let closed = example("evt.forge.issue.v1", "closed");
+    apply(&Projector::default(), &c, closed, 1).await;
+    let key = "timeline.hgl-ai.2385\n";
+    assert_eq!(listed(&c, &["timeline"]).await.unwrap().text, key);
+    clock.advance(chrono::Duration::minutes(5));
+    assert_eq!(listed(&c, &["timeline"]).await.unwrap().text, "");
+    assert_eq!(
+        listed(&c, &["task"]).await.unwrap().text,
+        "task.hgl-ai.2385\n"
+    );
+}
+
+#[tokio::test]
+async fn state_list_masks_secrets() {
+    let (_, c) = context();
+    let secret = format!("ghp_{}", "a1".repeat(12));
+    let title = format!("uses {secret}");
+    store(&c, "thread.demo.7", json!({"rows":[{"title":title}]})).await;
+    let shown = listed(&c, &["thread"]).await.unwrap();
+    assert_eq!(
+        shown.value[0]["value"]["rows"][0]["title"],
+        "uses [redacted]"
+    );
+    assert!(!shown.text.contains(&secret));
+}
+
+#[tokio::test]
+async fn state_list_refuses_unknown_kinds_and_malformed_flags_as_usage() {
+    let (_, c) = context();
+    let malformed: [&[&str]; 9] = [
+        &[],
+        &["event"],
+        &["tasks"],
+        &["--prefix", "demo"],
+        &["task", "--prefix"],
+        &["task", "--prefix", "--prefix"],
+        &["task", "--prefix", "a", "--prefix", "b"],
+        &["task", "--other", "a"],
+        &["task", "demo"],
+    ];
+    for args in malformed {
+        let e = listed(&c, args).await.unwrap_err();
+        assert!(e.is::<hgl_ai_kit::command::Usage>(), "{args:?}: {e}");
+        let kinds = "host, seat, unit, task, pr, timeline, thread, usual, day";
+        assert!(e.to_string().contains(kinds), "{args:?}: {e}");
     }
 }

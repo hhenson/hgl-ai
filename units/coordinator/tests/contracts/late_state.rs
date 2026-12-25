@@ -86,6 +86,7 @@ async fn a_label_before_its_document_stops_no_other_task_and_starts_when_it_come
     let watcher = tokio::spawn(hgl_ai_coordinator::watch(
         ctx.hub.clone(),
         Default::default(),
+        Default::default(),
     ));
     written(&p, doc).await;
     p.hub.until(|_| !wakes(&p).is_empty()).await;
@@ -102,6 +103,28 @@ async fn a_label_before_its_document_stops_no_other_task_and_starts_when_it_come
     assert_eq!(assigned(&p), [77, 2385]);
     assert!(answering.findings().is_empty());
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// The held copy of state's tasks is of before the document came, and what brings the
+/// rest is held back (#4861).
+#[tokio::test]
+async fn a_wake_waits_for_the_held_tasks_and_then_starts_its_task() {
+    let (p, unit, ctx, m, doc) = early().await;
+    let answering = p.answer_requests(&unit).await;
+    let d = dispatch();
+    assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+    written(&p, doc).await;
+    let wake = woken(&p, &ctx).await;
+    let gate = p.hub.gate("newest:doc.state.task.");
+    let (outcome, ()) = tokio::join!(d.handle(&ctx, &wake), async {
+        gate.reached().await;
+        assert_eq!(assigned(&p), Vec::<u64>::new());
+        gate.open();
+    });
+    assert_eq!(outcome, Handled::Done);
+    assert_eq!(assigned(&p), [2385]);
+    assert_eq!(waits(&ctx).await, json!([]));
+    assert!(answering.findings().is_empty());
 }
 
 #[tokio::test]

@@ -7,7 +7,7 @@ use crate::{
     note_send::{Draft, TurnHandler},
     open::Wanted,
     prepared::Bridge,
-    relay,
+    relay, test_writer,
 };
 use futures::FutureExt as _;
 use hgl_ai_kit::command::MAX_REQUEST_BYTES as MAX_NOTE_BYTES;
@@ -37,13 +37,14 @@ struct Request {
     #[serde(flatten)]
     asked: Map<String, Value>,
 }
-/// `draft` is `note send`'s, `ask` is `ask`'s, `merge_again` is `roles merge-again`'s and
-/// `record` is `record`'s.
+/// `draft` is `note send`'s, `ask` is `ask`'s, `merge_again` is `roles merge-again`'s,
+/// `run_tests` is `roles run-tests`'s and `record` is `record`'s.
 /// The others are the bridge's.
-const OPERATIONS: [&str; 11] = [
+const OPERATIONS: [&str; 12] = [
     "draft",
     "ask",
     "merge_again",
+    "run_tests",
     "record",
     "read",
     "list",
@@ -158,6 +159,10 @@ impl Endpoint {
         timeout(EXCHANGE_TIMEOUT, write.write_all(&reply)).await??;
         if let Some((name, value)) = read {
             handler.job.reads.reply(handler.job, &name, &value, &reply);
+            let (found, searched) = crate::deputy::found(handler.job, &value, &reply);
+            let mut out = handler.out.borrow_mut();
+            out.found.extend(found);
+            out.searched.extend(searched);
         }
         Ok(())
     }
@@ -182,8 +187,13 @@ impl Endpoint {
         let (name, value) = operation(request.asked).ok_or(NO_REQUEST)?;
         let sent = match name.as_str() {
             "draft" => handler.send(given::<Draft>(value)?)?,
-            "ask" => handler.ask(given::<Words>(value)?, gone).await?,
+            "ask" => {
+                let words = given::<Words>(value)?;
+                crate::deputy::look(bridge, handler.job, &handler.out, words.thread()).await?;
+                handler.ask(words, gone).await?
+            }
             "merge_again" => handler.merge_again(given::<Again>(value)?, gone).await?,
+            "run_tests" => handler.run_tests(given::<test_writer::Wanted>(value)?)?,
             "record" => handler.record(given::<Wanted>(value)?, gone).await?,
             "read" | "list" | "send" => {
                 let line = relay::pass(bridge, handler.job, &name, &value).await?;
