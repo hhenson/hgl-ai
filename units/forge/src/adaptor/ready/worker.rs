@@ -104,12 +104,12 @@ async fn decided(hub: &dyn Hub, binding: &Binding, name: &str, attempt: Attempt)
 /// The task's life now, if the worker of it sent the Ready. An earlier binding of
 /// that life counts too: a Ready can wait while its task moves to another host.
 /// Whether it is current is for the check of the live head. `place`: the Ready's in EVT.
-/// `known`: what the claim has of the life that no bind named.
+/// `known`: what the claim has of lives that no bind named.
 pub(super) async fn check(
     hub: &dyn Hub,
     work: &Work,
     place: Option<u64>,
-    known: Option<Begun>,
+    known: Vec<Begun>,
     attempt: Attempt,
 ) -> Result<Life> {
     let worker = Seat::Worker {
@@ -162,7 +162,7 @@ pub(super) async fn check(
     if current().any(|b| b.host == host && !void(b)) {
         let begun = match begun {
             None => None,
-            Some(b) => match known.filter(|known| known.binding == b.number) {
+            Some(b) => match known.into_iter().find(|known| known.binding == b.number) {
                 None => Some(Begun {
                     binding: b.number,
                     place: decided(hub, b, &name, attempt).await?,

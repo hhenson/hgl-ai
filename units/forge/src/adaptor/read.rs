@@ -214,10 +214,21 @@ impl Ingress {
         key: &str,
         id: &str,
     ) -> std::result::Result<bool, StatusCode> {
+        self.finish_request_in(hub, key, &[key], id).await
+    }
+
+    /// As [`record::completed_in`].
+    pub(super) async fn finish_request_in(
+        &self,
+        hub: &dyn Hub,
+        key: &str,
+        keys: &[&str],
+        id: &str,
+    ) -> std::result::Result<bool, StatusCode> {
         loop {
             let outcome = {
                 let _guard = self.lock(key).await;
-                record::completed(hub, &self.docs, key, id).await
+                record::completed_in(hub, &self.docs, key, keys, id).await
             };
             match outcome {
                 Err(StatusCode::SERVICE_UNAVAILABLE) => backoff(hub).await,

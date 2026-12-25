@@ -252,6 +252,79 @@ async fn a_published_ready_takes_it_into_the_later_life_also_if_the_claim_is_not
     assert_eq!(state.lock().unwrap().posts, 1);
 }
 
+/// The third life goes on with the second one's pull request, #41. The receipt of the
+/// Ready is for that one, and not for #40, which the claim names first.
+#[tokio::test(start_paused = true)]
+async fn a_lost_save_is_made_up_for_also_with_a_pull_request_of_an_ended_life() {
+    const THIRD: u64 = LIFE + 50;
+    let (bus, state, ingress) = super::transitions::opened().await;
+    close(&state);
+    reopen(&bus, "host-b").await;
+    next_pull(&state, LATER);
+    let second = later(&ingress, "second", LATER, "host-b");
+    assert_eq!(apply(&ingress, &second).await, Handled::Done);
+    record(&bus, |doc| {
+        let bindings = doc["bindings"].as_array_mut().unwrap();
+        bindings.push(json!({"number":3,"host":"host-b","again":true,"life":THIRD}));
+    })
+    .await;
+    let key = format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12)));
+    bus.cut(&key, 1);
+    let third = later(&ingress, "third", LATER, "host-b");
+    assert_eq!(apply(&ingress, &third).await, Handled::Done);
+    let saved = claim(&ingress).await;
+    assert_eq!(saved["past"], json!([{"pr":40}]));
+    assert_eq!((&saved["pr"], &saved["life"]), (&json!(41), &json!(LIFE)));
+
+    // An unskip of it finds the same receipt.
+    let ingress = start(&bus, &state);
+    let hub = ingress.hub.as_ref();
+    let taken = json!({"request":"unskip","attempt":"one","until":"20261218T170000Z"});
+    let aside = json!({"message":third.to_json(),"place":third.place,"unskip":taken});
+    let aside_key = format!("doc.forge.aside.{}", third.env.id);
+    hub.doc_create(&aside_key, aside).await.unwrap();
+    assert_eq!(ready::handle(&ingress, hub, &third).await, Handled::Done);
+
+    let other = later(&ingress, "other", BRANCH, "host-b");
+    let why = refusal(apply(&ingress, &other).await);
+    assert!(why.contains("branch"), "{why}");
+    let saved = claim(&ingress).await;
+    assert_eq!((&saved["pr"], &saved["life"]), (&json!(41), &json!(THIRD)));
+    // Nor does a repeat wait once its worker is cleared.
+    record(&bus, |doc| doc["cleared"] = json!(true)).await;
+    assert_eq!(apply(&ingress, &third).await, Handled::Done);
+    assert_eq!(state.lock().unwrap().posts, 2);
+}
+
+/// The hub drops the decision before the claim says that the Ready was published.
+#[tokio::test(start_paused = true)]
+async fn a_lost_save_is_made_up_for_also_without_the_decision() {
+    let (bus, state, ingress) = super::transitions::opened().await;
+    let step = decide(&bus, 2).await;
+    let decision = ingress.hub.fetch(&step).await.unwrap().unwrap();
+    record(&bus, |doc| {
+        let bindings = doc["bindings"].as_array_mut().unwrap();
+        bindings.push(json!({"number":2,"host":"host-b","again":true,"step":step}));
+    })
+    .await;
+    let key = format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12)));
+    bus.cut(&key, 1);
+    let same = later(&ingress, "same", BRANCH, "host-b");
+    assert_eq!(apply(&ingress, &same).await, Handled::Done);
+    assert!(claim(&ingress).await["begun"].is_null());
+
+    bus.remove(&decision.place);
+    let ingress = start(&bus, &state);
+    let other = later(&ingress, "other", LATER, "host-b");
+    let why = refusal(apply(&ingress, &other).await);
+    assert!(why.contains("branch"), "{why}");
+    let begun = json!({"binding":2,"place":decision.place.seq});
+    let saved = claim(&ingress).await;
+    assert_eq!(saved["begun"]["impl"], begun);
+    assert!(saved["passing"].is_null());
+    assert_eq!(state.lock().unwrap().posts, 1);
+}
+
 /// The first life's pull request is #40. Each later one has the binding that began it.
 #[tokio::test(start_paused = true)]
 async fn a_life_that_no_bind_names_gets_its_own_pull_request_too() {

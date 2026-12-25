@@ -201,6 +201,21 @@ impl Intent {
         self.past.iter().map(|past| past.pr).chain(self.pr)
     }
 
+    /// The cursor of each of [`Self::prs`].
+    fn keys(&self, repo: &str) -> Vec<String> {
+        self.prs().map(|pr| record::key(repo, pr)).collect()
+    }
+
+    /// The places that it has of lives of this worker that no bind named. That of a
+    /// Ready whose publication it does not know yet counts too.
+    fn places(&self, worker: &str) -> Vec<Begun> {
+        let passing = self.passing.as_ref().map(|passing| &passing.begun);
+        let begun = std::iter::once(&self.begun).chain(passing);
+        begun
+            .filter_map(|begun| begun.get(worker).copied())
+            .collect()
+    }
+
     /// Whether it is of a life before the one that this worker's record has.
     fn is_before(&self, life: &Life, worker: &str) -> bool {
         let number = |begun: Option<&Begun>| begun.map_or(0, |begun| begun.binding);
@@ -785,11 +800,12 @@ async fn resume_unskip(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Resul
     let intent: Intent = serde_json::from_value(saved.value).map_err(|_| hub_away())?;
     // The ordinary delivery can commit before the deferral write fails.
     // Either attempt may already have a receipt, including after startup.
-    for pr in intent.prs() {
-        let pending = record::key(repo, pr);
+    let keys = intent.keys(repo);
+    let keys = keys.iter().map(String::as_str).collect::<Vec<_>>();
+    for pending in &keys {
         for attempt in [Attempt::Unskip, Attempt::Delivery] {
             if ingress
-                .finish_request(hub, &pending, &attempt.request(&msg.env.id))
+                .finish_request_in(hub, pending, &keys, &attempt.request(&msg.env.id))
                 .await
                 .map_err(unfinished)?
             {
@@ -866,12 +882,13 @@ async fn is_passed(
     intent: &Intent,
     id: &str,
 ) -> Result<bool> {
-    for pr in intent.prs() {
-        let pending = record::key(repo, pr);
-        let _guard = ingress.lock(&pending).await;
+    let keys = intent.keys(repo);
+    let keys = keys.iter().map(String::as_str).collect::<Vec<_>>();
+    for pending in &keys {
+        let _guard = ingress.lock(pending).await;
         for attempt in [Attempt::Delivery, Attempt::Unskip] {
             let request = attempt.request(id);
-            if record::completed(hub, &ingress.docs, &pending, &request)
+            if record::completed_in(hub, &ingress.docs, pending, &keys, &request)
                 .await
                 .map_err(unfinished)?
             {
@@ -944,10 +961,10 @@ async fn publish(
     // The original of a queued Ready has the place that an older slot lacks.
     let original = || held.as_deref().and_then(queue::Held::event);
     let place = work.place.or_else(original);
-    let begun = saved
+    let known = saved
         .as_ref()
-        .and_then(|(intent, _)| intent.begun.get(&work.worker));
-    let life = worker::check(hub, work, place, begun.copied(), attempt).await?;
+        .map(|(intent, _)| intent.places(&work.worker));
+    let life = worker::check(hub, work, place, known.unwrap_or_default(), attempt).await?;
     if let Some((intent, revision)) = saved.as_mut()
         && intent.is_before(&life, &work.worker)
     {

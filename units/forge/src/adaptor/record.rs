@@ -977,7 +977,7 @@ pub(super) async fn resume(
     if let Some(request) = doc.value["request"].as_str()
         && request.starts_with(UNSKIP)
     {
-        if !recorded(hub, key, request).await? {
+        if !recorded(hub, &[key], request).await? {
             return Err(StatusCode::LOCKED);
         }
         return put(hub, key, Value::Null, Some(doc.revision))
@@ -989,13 +989,13 @@ pub(super) async fn resume(
         .map(Some)
 }
 
-async fn recorded(hub: &dyn Hub, key: &str, request: &str) -> Outcome<bool> {
+async fn recorded(hub: &dyn Hub, keys: &[&str], request: &str) -> Outcome<bool> {
     match hub
         .doc_get(&read_key(request))
         .await
         .map_err(lookup_error)?
     {
-        Some(doc) if doc.value != key => Err(BAD),
+        Some(doc) if !keys.iter().any(|key| doc.value == *key) => Err(BAD),
         doc => Ok(doc.is_some()),
     }
 }
@@ -1008,14 +1008,27 @@ pub(super) async fn completed(
     key: &str,
     request: &str,
 ) -> Outcome<bool> {
-    if recorded(hub, key, request).await? {
+    completed_in(hub, docs, key, &[key], request).await
+}
+
+/// As [`completed`], where the request can be of any pull request in `keys`: its
+/// receipt names only the one that it was published for. The caller holds the lock
+/// of `key`, whose unfinished snapshot is looked at.
+pub(super) async fn completed_in(
+    hub: &dyn Hub,
+    docs: &Documents,
+    key: &str,
+    keys: &[&str],
+    request: &str,
+) -> Outcome<bool> {
+    if recorded(hub, keys, request).await? {
         return Ok(true);
     }
     if let Some(doc) = hub.doc_get(key).await.map_err(lookup_error)?
         && doc.value["request"] == request
     {
         drain(hub, docs, key, doc.value, doc.revision, true).await?;
-        return recorded(hub, key, request).await;
+        return recorded(hub, keys, request).await;
     }
     Ok(false)
 }
