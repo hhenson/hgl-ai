@@ -4,33 +4,71 @@ use regex::Regex;
 use serde_json::Value;
 use std::{collections::HashMap, sync::LazyLock};
 
-static FILES: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/schemas.json"))).unwrap()
-});
-static PATTERNS: LazyLock<HashMap<String, Regex>> = LazyLock::new(|| {
-    fn collect(v: &Value, out: &mut HashMap<String, Regex>) {
-        match v {
-            Value::Object(m) => {
-                if let Some(p) = v["pattern"].as_str() {
-                    out.entry(p.into())
-                        .or_insert_with(|| Regex::new(p).unwrap());
-                }
-                for field in m.values() {
-                    collect(field, out);
-                }
+const SCHEMAS_JSON: &str = include_str!(concat!(env!("OUT_DIR"), "/schemas.json"));
+
+struct Compiled {
+    files: Value,
+    patterns: HashMap<String, Regex>,
+}
+
+static COMPILED: LazyLock<Result<Compiled, String>> = LazyLock::new(|| compile(SCHEMAS_JSON));
+
+fn collect_patterns(v: &Value, out: &mut HashMap<String, Regex>) -> Result<(), String> {
+    match v {
+        Value::Object(m) => {
+            if let Some(p) = v["pattern"].as_str()
+                && !out.contains_key(p)
+            {
+                let re = Regex::new(p).map_err(|e| format!("invalid regex pattern {p:?}: {e}"))?;
+                out.insert(p.to_owned(), re);
             }
-            Value::Array(a) => {
-                for field in a {
-                    collect(field, out);
-                }
+            for field in m.values() {
+                collect_patterns(field, out)?;
             }
-            _ => {}
         }
+        Value::Array(a) => {
+            for field in a {
+                collect_patterns(field, out)?;
+            }
+        }
+        _ => {}
     }
-    let mut out = HashMap::new();
-    collect(&FILES, &mut out);
-    out
-});
+    Ok(())
+}
+
+fn compile(raw: &str) -> Result<Compiled, String> {
+    let files: Value =
+        serde_json::from_str(raw).map_err(|e| format!("built-in schemas JSON invalid: {e}"))?;
+    let Some(map) = files.as_object() else {
+        return Err("built-in schemas JSON is not an object".into());
+    };
+    if map.is_empty() {
+        return Err("built-in schemas set is empty".into());
+    }
+    let mut patterns = HashMap::new();
+    collect_patterns(&files, &mut patterns)?;
+    Ok(Compiled { files, patterns })
+}
+
+/// Verify that the built-in contract schemas parse and every regex pattern compiles.
+/// Returns `(schema_count, pattern_count)`.
+pub fn verify() -> Result<(usize, usize), String> {
+    match &*COMPILED {
+        Ok(compiled) => Ok((
+            compiled.files.as_object().map_or(0, serde_json::Map::len),
+            compiled.patterns.len(),
+        )),
+        Err(why) => Err(why.clone()),
+    }
+}
+
+fn matches_pattern(p: &str, text: &str) -> bool {
+    COMPILED
+        .as_ref()
+        .ok()
+        .and_then(|c| c.patterns.get(p))
+        .is_some_and(|re| re.is_match(text))
+}
 
 const MAX_DEPTH: usize = 64; // Match the kit's schema checker.
 
@@ -40,7 +78,10 @@ fn resolve<'a>(root: &'a Value, r: &str) -> Option<(&'a Value, &'a Value)> {
     let root = if file.is_empty() {
         root
     } else {
-        FILES.get(file.rsplit('/').next()?.strip_suffix(".schema.json")?)?
+        let compiled = COMPILED.as_ref().ok()?;
+        compiled
+            .files
+            .get(file.rsplit('/').next()?.strip_suffix(".schema.json")?)?
     };
     // As in the kit's schema_at, a schema collection needs a name or index.
     let mut steps = pointer.split('/').skip(1);
@@ -66,7 +107,11 @@ fn resolve<'a>(root: &'a Value, r: &str) -> Option<(&'a Value, &'a Value)> {
 }
 
 pub fn accepts(id: &str, v: &Value) -> bool {
-    FILES.get(id).is_some_and(|s| check(s, s, v, 0))
+    COMPILED
+        .as_ref()
+        .ok()
+        .and_then(|c| c.files.get(id))
+        .is_some_and(|s| check(s, s, v, 0))
 }
 
 fn of_type(t: &Value, v: &Value) -> bool {
@@ -124,7 +169,7 @@ fn check(root: &Value, s: &Value, v: &Value, depth: usize) -> bool {
         Value::String(text) => {
             s["pattern"]
                 .as_str()
-                .is_none_or(|p| PATTERNS[p].is_match(text))
+                .is_none_or(|p| matches_pattern(p, text))
                 && s["maxLength"]
                     .as_u64()
                     .is_none_or(|n| text.chars().count() <= n as usize)
@@ -223,5 +268,16 @@ mod tests {
             let schema = json!({ "$ref": r, "properties": { "a": {} } });
             assert!(!check(&schema, &schema, &json!(1), 0), "{r}");
         }
+    }
+
+    #[test]
+    fn built_in_schemas_verify_and_bad_inputs_fail() {
+        let (schemas, patterns) = verify().unwrap();
+        assert!(schemas > 0);
+        assert!(patterns > 0);
+        assert!(compile("{").is_err());
+        assert!(compile("[]").is_err());
+        assert!(compile("{}").is_err());
+        assert!(compile(r#"{"bad":{"pattern":"[unclosed"}}"#).is_err());
     }
 }
