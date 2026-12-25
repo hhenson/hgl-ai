@@ -25,6 +25,15 @@ pub(super) struct Away {
     listed: Arc<watch::Sender<usize>>,
     /// The reads of a build record.
     reads: Arc<Mutex<usize>>,
+    /// The kit's `up`: it goes through, is to be kept back, or is.
+    up: Arc<watch::Sender<Up>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Up {
+    Goes,
+    Stops,
+    Stopped,
 }
 
 impl Away {
@@ -41,6 +50,7 @@ impl Away {
             lists: Arc::new(watch::Sender::new((0, usize::MAX))),
             listed: Arc::new(watch::Sender::new(0)),
             reads: Default::default(),
+            up: Arc::new(watch::Sender::new(Up::Goes)),
         }
     }
     /// How often a build record was read since this was last asked.
@@ -81,12 +91,12 @@ impl Away {
     fn back(&self) {
         *self.is_down.lock().unwrap() = false;
     }
-    async fn fails(&self, calls: usize) {
+    pub(super) async fn fails(&self, calls: usize) {
         let mut failed = self.failed.subscribe();
         failed.wait_for(|n| *n >= calls).await.unwrap();
     }
     /// The hub stays away for `secs`: each try in that time fails.
-    async fn stays(&self, h: &H, secs: i64) {
+    pub(super) async fn stays(&self, h: &H, secs: i64) {
         self.fails(1).await;
         for _ in 0..secs / 2 {
             let failed = *self.failed.borrow();
@@ -173,6 +183,10 @@ impl Hub for Away {
     }
     async fn publish(&self, event: Draft) -> hub::Result<SendReceipt> {
         let (kind, body) = (event.kind.clone(), event.body.clone());
+        if kind == "evt.bridge.up" && *self.up.borrow() == Up::Stops {
+            self.up.send_replace(Up::Stopped);
+            std::future::pending::<()>().await;
+        }
         self.call(&kind, &body, self.hub.publish(event)).await
     }
     async fn send_note(&self, seat: &str, note: Draft) -> hub::Result<SendReceipt> {
@@ -447,9 +461,38 @@ async fn a_stop_in_an_outage_ends_a_served_bridge() {
     hub.fails(1).await;
     stop.send(()).unwrap();
     tokio::select! {
-        ended = served => drop(ended.unwrap()),
+        // It was asked to stop, so this is no failure.
+        ended = served => ended.unwrap().unwrap(),
         () = hub.stays(&h, 50) => panic!("the stop waited for the hub"),
     }
+}
+
+/// The service still waits for the hub to take its `up`, and a stop drops that start. The
+/// seat loop would have had a turn by then.
+#[tokio::test(start_paused = true)]
+async fn no_seat_is_taken_before_the_service_is_up() {
+    let h = H::new(json!([])).await;
+    h.send("early").await;
+    let hub = Away::new(&h, false);
+    hub.up.send_replace(Up::Stops);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(Bridge::serve(
+        Arc::new(hub.clone()),
+        h.opts.clone(),
+        h.p.clock.now(),
+        None,
+        async { stopped.await.unwrap() },
+    ));
+    let mut up = hub.up.subscribe();
+    up.wait_for(|up| *up == Up::Stopped).await.unwrap();
+    // The logins are read beside the loop, so there was time for it too.
+    h.p.hub
+        .until(|hub| messages(hub, "evt.bridge.account").len() == 2)
+        .await;
+    stop.send(()).unwrap();
+    served.await.unwrap().unwrap();
+    assert!(h.p.hub.writes().iter().all(|w| w.name != SEAT));
+    assert!(h.events("evt.bridge.turn").is_empty());
 }
 
 /// The hub comes back with the seat at another host.

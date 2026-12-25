@@ -35,7 +35,7 @@ pub(super) const SUBJECT: &str = "evt.roles.ready";
 pub(super) struct Turns(std::sync::Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<()>>>>);
 
 impl Turns {
-    async fn of(&self, task: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(super) async fn of(&self, task: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let turn = {
             let mut turns = self.0.lock().unwrap_or_else(|e| e.into_inner());
             turns.retain(|_, turn| turn.strong_count() > 0);
@@ -895,6 +895,8 @@ async fn publish(
             if let Some(own) = known.or(work.pr).filter(|own| *own != pr) {
                 return Err(other_pr(pr, own));
             }
+            // The answer to its creation can have been lost.
+            ingress.changed(name, pr);
         } else if let Some(own) = known {
             return Err(retry(format_args!(
                 "the forge does not show pull request #{own} yet. If it was deleted there, make \
@@ -996,7 +998,8 @@ async fn publish(
             r,
         ),
         prior => {
-            if again && existing.is_some() {
+            if again && let Some(pr) = existing {
+                ingress.changed(name, pr);
                 return Err(retry("the pull request has appeared on the forge just now"));
             }
             if let Some(pr) = existing {
@@ -1064,6 +1067,10 @@ async fn publish(
                     intent.restore(hub, &key, claim).await?;
                     return Err(reason);
                 }
+            }
+            // Whatever becomes of this Ready, the forge has the pull request.
+            if let Some(pr) = intent.created {
+                ingress.changed(name, pr);
             }
             let saved = hub
                 .doc_update(&key, json!(intent), claim)

@@ -30,6 +30,26 @@ fn a_missing_contract_tree_fails_the_gate() {
     assert!(caught.is_err());
 }
 
+/// A refused record without its `refusal` that has one value both ways breaks two rules.
+/// The schema refuses it, though no example may break two (hgl-ai#2719).
+#[test]
+fn a_refused_record_with_a_value_both_ways_is_refused_without_its_refusal_too() {
+    let root = data::contracts();
+    for side in ["before", "after"] {
+        let file = format!(
+            "common/override-record.v1.examples/bad/refused-{side}-inline-and-in-parts.json"
+        );
+        let text = std::fs::read(root.join(file)).unwrap();
+        let mut record: serde_json::Value = serde_json::from_slice(&text).unwrap();
+        for _ in 0..2 {
+            let found = contract::check(std::slice::from_ref(&root), "override-record.v1", &record);
+            assert!(!found.is_empty(), "{side}");
+            let body = record["body"].as_object_mut().unwrap();
+            body.remove("refusal");
+        }
+    }
+}
+
 #[test]
 fn every_example_of_the_kit_fixtures() {
     contract::examples(&data::sample_contracts()).assert_clean();

@@ -50,7 +50,7 @@ impl Default for Figures {
 }
 
 impl Figures {
-    pub(super) fn valid(self) -> crate::Result<Self> {
+    pub(crate) fn valid(self) -> crate::Result<Self> {
         if self.retry_s == 0 || self.limit_s == 0 {
             return Err(crate::invalid("a figure of [forge.write] is 0"));
         }
@@ -355,6 +355,17 @@ impl Saved<'_> {
     }
 }
 
+/// The forge shows this write, so the copy of the issues has to read it. `made`: a new issue.
+fn copy(ingress: &Ingress, asked: &Asked, made: Option<u64>) {
+    if let Op::Rename { from, .. } = &asked.op {
+        let now = ingress.hub.clock().now();
+        ingress.find.hear_label(&asked.repo, from, now);
+    }
+    if let Some(number) = asked.number().or(made) {
+        ingress.changed(&asked.repo, number);
+    }
+}
+
 async fn attempt(
     ingress: &Ingress,
     hub: &dyn Hub,
@@ -402,8 +413,12 @@ async fn attempt(
     let clock = hub.clock();
     loop {
         let plan = match target.look(&saved.record, *wrote).await? {
-            Look::There(value) => return saved.settle(asked, value).await,
+            Look::There(value) => {
+                copy(ingress, asked, value["number"].as_u64());
+                return saved.settle(asked, value).await;
+            }
             Look::Unlabelled(number, labels) => {
+                copy(ingress, asked, Some(number));
                 let why = format!(
                     "issue #{number} was made without {}: the forge token may not set labels",
                     labels.join(", ")
@@ -417,6 +432,7 @@ async fn attempt(
                 return Err(Stop::Refused(why));
             }
             Look::Commented => {
+                copy(ingress, asked, None);
                 saved.record.commented = true;
                 saved.record.sent = None;
                 saved.save().await?;

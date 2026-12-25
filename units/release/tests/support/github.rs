@@ -150,10 +150,14 @@ pub struct State<S> {
     pub annotated: BTreeMap<String, String>,
     /// The answer to this many writes from now is lost, though each is done.
     pub lose: Option<usize>,
+    /// The limit of requests is reached for each path that ends so.
+    pub limits: Option<&'static str>,
     /// An answer in place of the next one.
     pub next: Option<Reply>,
     /// How often a read of this path still answers 404 once there is something.
     pub unseen: BTreeMap<String, usize>,
+    /// Its workflows: the name, the file and the state.
+    pub workflows: Vec<(&'static str, &'static str, &'static str)>,
     /// Whether a push of a commit that `main` has needs the right to workflows too.
     pub guarded: bool,
     /// A token makes a tag whatever its rights are.
@@ -239,8 +243,10 @@ impl<S: Store> GitHub<S> {
             issues: Vec::new(),
             annotated: BTreeMap::new(),
             lose: None,
+            limits: None,
             next: None,
             unseen: BTreeMap::new(),
+            workflows: vec![("Proof", "hgl-ai-proof.yml", "active")],
             guarded: true,
             loose: false,
             another_tree: false,
@@ -309,6 +315,10 @@ impl<S: Store> GitHub<S> {
             .push(format!("{method} {}", path[3..].join("/")));
         if let Some(reply) = self.state().next.take() {
             return Ok(reply);
+        }
+        let limits = self.state().limits;
+        if limits.is_some_and(|end| path.join("/").ends_with(end)) {
+            return Ok(refuse(429, "Too Many Requests"));
         }
         let ["repos", OWNER, repo, path @ ..] = &path[..] else {
             return Ok(refuse(404, "Not Found"));
@@ -528,6 +538,16 @@ impl<S: Store> GitHub<S> {
                     200,
                     json!({ "total_count": runs.len(), "workflow_runs": runs }),
                 )
+            }
+            ("GET", ["actions", "workflows"]) => {
+                let all = self.state().workflows.clone().into_iter();
+                let row = |(name, file, state)| {
+                    json!({
+                        "name": name, "path": format!(".github/workflows/{file}"), "state": state,
+                    })
+                };
+                let all: Vec<_> = all.map(row).collect();
+                answer(200, json!({ "total_count": all.len(), "workflows": all }))
             }
             ("GET", ["actions", "workflows", _]) => {
                 let mut state = self.state();

@@ -34,7 +34,11 @@ async fn health_shows_the_values_in_force_and_what_was_refused() {
                     failed_turn_tries 3 (default 3), \
                     accounts_look_seconds 5 (default 5), \
                     forge_conflicts 0 (default 0), \
-                    seat_repeat_s 300 (default 300)";
+                    seat_repeat_s 300 (default 300), \
+                    document_reads 64 (default 64), \
+                    not_run_wait_seconds 60 (default 60), \
+                    override_request_seconds 300 (default 300), \
+                    again_request_seconds 70 (default 70)";
     let now = shown().await;
     assert_eq!((now.level, now.detail.as_str()), (Level::Ok, defaults));
 

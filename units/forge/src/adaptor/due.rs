@@ -49,6 +49,14 @@ impl Due {
         self.wake.notify_one();
     }
 
+    /// Drop a waiting retry whose item was already settled elsewhere.
+    pub fn remove(&self, key: &str) {
+        let mut entries = self.entries.lock().unwrap();
+        if entries.get(key).is_some_and(|e| e.due.is_some()) {
+            entries.remove(key);
+        }
+    }
+
     // The next one, or until when there is none.
     fn take(&self, now: Time) -> Result<String, Option<Time>> {
         let mut entries = self.entries.lock().unwrap();

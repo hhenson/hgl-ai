@@ -286,7 +286,9 @@ fn parse_head(line: &str) -> std::result::Result<Head, String> {
         return Err(format!("expected `cap N`, found `{cap_part}`"));
     };
     if !re!(r"^[1-9][0-9]*$").is_match(cap_str) {
-        return Err(format!("invalid cap `{cap_str}`: expected a whole number above 0"));
+        return Err(format!(
+            "invalid cap `{cap_str}`: expected a whole number above 0"
+        ));
     }
     let cap: u64 = cap_str
         .parse()
@@ -562,7 +564,10 @@ mod tests {
             "```markdown\n# Not a heading\n- Not a record\n```\n",
         );
         check_form("tilde code block", "~~~\n- Also ignored inside\n~~~\n");
-        check_form("multiline item", "- First line. [WRK-1]\n  continued line\n");
+        check_form(
+            "multiline item",
+            "- First line. [WRK-1]\n  continued line\n",
+        );
         check_form("indented item", "  - Indented. [WRK-1]\n");
         check_form("tab indented", "\t- Indented. [WRK-1]\n");
         check_form("empty item", "- \n");

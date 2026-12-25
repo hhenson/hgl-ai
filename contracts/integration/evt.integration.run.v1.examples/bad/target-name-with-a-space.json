@@ -1,0 +1,26 @@
+{
+  "env": {
+    "id": "run-20261226-093000-3c4d5e",
+    "kind": "evt.integration.run",
+    "v": 1,
+    "time": "20261226T093412Z",
+    "sender": "integration",
+    "about": {
+      "repo": "hgl-ai"
+    }
+  },
+  "body": {
+    "run": "20261226-093000-3c4d5e",
+    "repo": "hgl-ai",
+    "commit": "fedcba9876543210fedcba9876543210fedcba98",
+    "started_at": "20261226T093000Z",
+    "ended_at": "20261226T093412Z",
+    "asked_by": "release",
+    "result": "failed",
+    "failed": [
+      {
+        "target": "seat claude"
+      }
+    ]
+  }
+}

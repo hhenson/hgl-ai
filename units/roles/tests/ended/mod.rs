@@ -17,8 +17,8 @@ if [ -f "$root/hold-on" ]; then
 fi"#;
 
 impl Fixture {
-    /// Run `req` and end it where its command with the word `on` waits.
-    pub fn ended_at(&self, req: &Value, on: &str) -> Value {
+    /// The Git command with the words in `hold-on` waits, as [`HOLD`] says.
+    pub fn holds_git(&self) {
         for name in ["hold", "started"] {
             if !self.root.join(name).exists() {
                 self.fifo(name);
@@ -31,6 +31,11 @@ impl Fixture {
                 self.root.display()
             ),
         );
+    }
+
+    /// Run `req` and end it where its command with the word `on` waits.
+    pub fn ended_at(&self, req: &Value, on: &str) -> Value {
+        self.holds_git();
         fs::write(self.root.join("hold-on"), on).unwrap();
         self.end_when_started(req)
     }
