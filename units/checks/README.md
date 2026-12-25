@@ -9,6 +9,14 @@ finding, 1 a run that could not judge. A finding may be advisory (`unprovided`,
 `lock-lag`, `layer-near-cap`): it is reported and does not fail the run, since units land
 one at a time and a layer near its cap only calls for a back-test.
 
+`--rule RULE` reports only the findings of that rule, and only they count toward the exit.
+Give it more than once for more rules: `hgl-ai checks units --rule recipe --rule tests`.
+Every command below but `health` takes it. It is for work on one rule: the last line
+names the rules (`units (only recipe): pass`), and the exit says nothing of the others, so
+no gate and no caller that selects by the exit passes it. The name is not compared with
+the table: one that the command does not have finds nothing and passes. An empty name is
+exit 2, and with `--request` the option is refused, as `--root` and `--base` are.
+
 | Command | Rules |
 | --- | --- |
 | `change` | `one-area`, `unit-name`, `test-sleeps`, `test-time` |
@@ -109,7 +117,7 @@ directory with a refused name whole.
 
 ## Context layers
 
-`hgl-ai checks layers [--root DIR] FILE...` checks each named context layer file whole
+`hgl-ai checks layers [--root DIR] [--rule RULE]... FILE...` checks each named context layer file whole
 (`design/v3/2-architecture.md`, "The file of a layer"), whether or not the change touches
 it. It reads only the named files and never reads the hub; for a repository path named as
 a record it checks only that the path exists. It prints each layer's token count and cap
