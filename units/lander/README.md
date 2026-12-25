@@ -574,6 +574,9 @@ No ask, label or result adds to it or takes from it.
   builder sends them. Its areas have to be those that the lander sees. A refusal ends the
   ask. No answer, or another one, leaves line 1 `missing`. Where `lander.checks` is set it
   judges each change of a repository with units.
+- **A file over 1 MiB** is not read: a `unit.toml`, `tests.toml` or `release.toml`. Line 1
+  `fails` with its path and size, no build is asked for and the ask waits. In a merge by hand such
+  a `unit.toml` leaves its unit unrecorded, with a warning in the log.
 - **The tests** of `kit` and `contracts` are the reviewed plan on main,
   `units/builder/plans/<repo>/<target>/tests.toml`. A unit's are its own in the merge.
 - **One request** goes out for each target on each platform, and each has its own build and
@@ -612,12 +615,15 @@ Several asks have their gates at once, and landings stay one at a time (#4751, `
   `install`, and `rules` and `checks` do not. `repository`, `kit`, `contracts` and
   `release` pass nothing that waits, and nothing passes them.
 - **That holds for each ask ahead that waits**: for its gate, for a place, for those that its
-  gate is to stand on, or with its pass for one ahead of it. So a landing makes no gate ahead
-  void, and nobody is passed over without end. One that may not pass waits, and line 1 names the
-  first pull request that holds it up. A gate that is still to be asked for is asked for before
+  gate is to stand on, or with its pass until it has landed, whatever stops its attempt. So a
+  landing makes no gate ahead void, and nobody is passed over without end. One that may not pass
+  waits, and line 1 names the first pull request that holds it up. A gate that is still to be asked for is asked for before
   anything lands past it.
 - An ask that lacks other evidence, or whose gate cannot be planned or is not taken by the
-  builder, holds up no other, wherever it is in the queue. A gate runs once the builder has its
+  builder, holds up no other, wherever it is in the queue. One that is not taken has no place in
+  `gates_ahead` and is asked for again after `retry_seconds` all the same. That holds too where
+  one platform is not taken and no work runs on another. So more than the figure
+  can be under way for a time once a builder is back. A gate runs once the builder has its
   record: a lost reply or a lower `gates_ahead` costs it no place.
 - **Which asks:** those that lack only their gate, in queue order. One with its pass takes no
   place.
@@ -643,7 +649,8 @@ such a base, and the gate is not run.
   top meanwhile.
 - **A result decides nothing before its base counts on `main`.** A failure can be the fault of one
   below: the ask waits, line 5 says so, and no later ask is stacked on it. It ends the ask once
-  those below have landed. The same goes for "not run".
+  those below have landed. The same goes for "not run". A failure on `main` alone ends no ask
+  while one before it holds it up: it is gated on top then.
 - **A late ask goes on top.** If one that depends on it has an older gate that still counts, it
   lands after that one, whatever its place in the queue. After a restart the lander reads from Git what each ask
   changes before it orders them.
@@ -687,7 +694,9 @@ A later `evt.roles.blocked` or a turn of the designer that could write undoes it
 A review takes the last stage only if it was asked for after that end. The turn that took
 the receipt's request in names the note, and the coordinator's `review` decision for that
 note has to be later than the end: it goes out before its note. Of a request made again
-(`asked`) the note is first, so the request that it repeats has to be later. If no decision
+the note is first, so the request that it repeats has to be later. The operator's (`override`)
+names that one. The controller's (`asked`) names the escalation that it answers, so there it is
+the last request before it to the same reviewer. If no decision
 shows the order, the review does not count. The copy of the events has `review` decisions
 only from this version on. Where the settings waive the review, the read is needed all the
 same. An attempt binds these event kinds too then.
@@ -873,7 +882,7 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `figures.recheck_seconds` | 60 | longest wait before another look, within the share above |
 | `figures.retry_seconds` | 30 | wait after an error |
 | `figures.ask_seconds` | 30 | wait for the builder's reply |
-| `figures.gates_ahead` | 6 | how many asks have a gate under way [at once](#gates-ahead), at least 1. With 1 only the first in line. The builder's own limits say what runs |
+| `figures.gates_ahead` | 6 | how many asks have a gate under way [at once](#gates-ahead), at least 1. With 1 only the first in line, and those that no builder took before. The builder's own limits say what runs |
 | `figures.stack_ahead` | 0 | on how many changes ahead of it a gate [may stand](#a-gate-on-top-of-those-ahead). With 0 on none |
 | `figures.risk_seconds` | 60 | wait for the forge to read the risk again, never past the lease |
 | `figures.git_seconds` | 60 | limit of one Git command |

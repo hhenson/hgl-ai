@@ -140,6 +140,8 @@ struct Known {
     refused: bool,
     /// The head is the one that Forge last named, and it is not certain that the ask is of it.
     latest: bool,
+    /// It is here only because its refusal is still owed. So it does not say what landed.
+    owed_only: bool,
 }
 
 /// What has ended asks before, for those that the old queue does not show as open.
@@ -1049,7 +1051,10 @@ impl Sorter<'_> {
         // One whose refusal was not told is in no list any more. Its request says what is owed.
         let sent = |id: &str| read.accepted.contains_key(id);
         for id in untold(self.hub.as_ref(), self.repo, sent).await? {
-            all.entry(id).or_default();
+            all.entry(id).or_insert_with(|| Known {
+                owed_only: true,
+                ..Known::default()
+            });
         }
         let own = &raw["attempt"]["ask"];
         if !by_override(raw)
@@ -1299,8 +1304,11 @@ impl Sorter<'_> {
         if !same && !own && (stated || other) {
             return Ok(None);
         }
-        let ask = known.values().filter_map(|k| k.ask.as_ref()).find(of_land);
-        let ask = match ask.cloned() {
+        // The attempt's own ask says best what landed: another can name the same head with
+        // another issue.
+        let others = known.values().filter(|k| !k.own && !k.owed_only);
+        let mut asks = owned().chain(others).filter_map(|k| k.ask.as_ref());
+        let ask = match asks.find(of_land).cloned() {
             Some(ask) => Some(ask),
             None if named => LandAsk::named(repo, &id, &attempt["ask"]),
             None => {

@@ -302,3 +302,37 @@ async fn a_request_says_what_a_document_that_is_no_json_owes() -> Result<()> {
     }
     Ok(())
 }
+
+/// The refusal of an earlier ask for the head of 34 is owed, and that ask named another issue.
+/// The landing that a renewal finds is of the attempt's own ask, and ends what is owed.
+#[tokio::test]
+async fn a_refusal_that_is_owed_does_not_say_what_landed() -> Result<()> {
+    const MARK_33: &str = "doc.lander.lost.demo.land-33";
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    left_open(&fleet, &hub, true).await?;
+    let own = fleet.hub("lander");
+    own.doc_create(MARK_33, json!({"request":"land-33"}))
+        .await?;
+    let (at, _) = edit(&fleet, |value| {
+        let mut sent = value["accepted"]["land-34"].clone();
+        let seq = sent["seq"].as_u64().unwrap() + 1;
+        sent["seq"] = json!(seq);
+        sent["fixed"]["id"] = json!("land-33");
+        sent["fixed"]["about"]["issue"] = json!(13);
+        value["accepted"]["land-33"] = sent;
+        value["through"] = json!(seq);
+        value["attempt"]["nonce"] = json!(7);
+    })
+    .await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    done(renewal(&fleet, at).await?);
+    let landed = stated(&hub, LANDED);
+    assert_eq!(landed.len(), 1);
+    let about = landed[0].env.about.as_ref().unwrap();
+    assert_eq!((about.pr, about.issue), (Some(34), Some(12)));
+    assert!(refused(&hub).is_empty());
+    let mark = json!({"request":"land-33","told":true});
+    assert_eq!(last_of(&hub, MARK_33), mark);
+    running.stop().await?;
+    Ok(())
+}

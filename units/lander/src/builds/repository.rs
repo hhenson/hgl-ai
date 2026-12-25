@@ -51,8 +51,8 @@ fn covers(listed: &str, path: &str) -> bool {
 impl Change {
     pub async fn read(ws: &GitWorkspace, staged: &Staged) -> Result<Self> {
         let tests = format!("{}:tests.toml", staged.merge);
-        let tests = ws.run_checked(&["show", &tests], None, None).await;
-        let tests = tests.ok().context("missing tests.toml in the merge")?;
+        let tests = ws.texts(&[tests]).await?.pop().flatten();
+        let tests = tests.context("missing tests.toml in the merge")?;
         let paths = carry::files(ws, &staged.main, &staged.merge, false).await;
         Self::of(&tests, &paths.context("the merge cannot be compared")?)
     }
