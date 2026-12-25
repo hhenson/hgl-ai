@@ -1074,9 +1074,8 @@ impl Trees {
                         })?;
                 }
                 let made = file.as_ref().map(|f| f.start.as_str());
-                salvage = self
-                    .salvage_tree(&src, seat, task, &dir, &tips, SalvageOrigin::Legacy(made))?
-                    .map(|(patch, _)| patch);
+                let origin = SalvageOrigin::Legacy(made);
+                salvage = self.salvage_tree(seat, task, &dir, &tips, origin, &mut Vec::new())?;
             } else if let Some(c) = &clone {
                 if checkout {
                     tracing::warn!(src = %src.display(), "worktree metadata unavailable; its uncommitted changes are not salvaged");
@@ -1172,18 +1171,19 @@ impl Trees {
 
     /// Salvage a tree being removed: its uncommitted changes (untracked files included),
     /// and every commit of its `HEAD` and of `tips` (the branch the removal deletes) that
-    /// origin lacks ([`Trees::save`]). `None` when there is nothing. The second path is the
-    /// separate patch of its staged changes.
+    /// origin lacks ([`Trees::save`]). `None` when there is nothing. `written` gets each patch
+    /// once it is there, the separate one of its staged changes too, also where a later step
+    /// fails.
     fn salvage_tree(
         &self,
-        src: &Path,
         seat: &Seat,
         task: &TaskKey,
         dir: &Path,
         tips: &[String],
         origin: SalvageOrigin<'_>,
-    ) -> Result<Option<(PathBuf, Option<PathBuf>)>> {
-        let mut beside = None;
+        written: &mut Vec<PathBuf>,
+    ) -> Result<Option<PathBuf>> {
+        let src = &dir.join("src");
         let checkout = self.checkout_head(src)?;
         // Read-only on the tree's own index: no optional locks, and the untracked files are
         // added to a copy of it, so a held or stale `index.lock` cannot stop the salvage.
@@ -1251,7 +1251,7 @@ impl Trees {
                     let mut both = format!("{STAGED_PATCH}{}\n", path.display()).into_bytes();
                     both.extend(diff);
                     diff = both;
-                    beside = Some(path);
+                    written.push(path);
                 }
                 if diff.is_empty() {
                     return Err(TreeError::Invalid(
@@ -1269,7 +1269,9 @@ impl Trees {
             tips,
             diff,
         };
-        Ok(self.save(src, seat, task, s)?.map(|patch| (patch, beside)))
+        let patch = self.save(src, seat, task, s)?;
+        written.extend(patch.clone());
+        Ok(patch)
     }
 
     /// The one salvage (PROTO-14, hgl-ai#89), before anything deletes or resets a ref: every
@@ -1451,7 +1453,12 @@ impl Trees {
         if let Some(b) = bundle {
             b(&path.with_extension("bundle"))?;
         }
-        std::fs::write(&path, patch).map_err(|e| TreeError::io(&path, e))?;
+        std::fs::write(&path, patch).map_err(|e| {
+            // No caller hears of these names, and a retry would take new ones.
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path.with_extension("bundle"));
+            TreeError::io(&path, e)
+        })?;
         Ok(path)
     }
 

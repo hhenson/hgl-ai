@@ -4634,3 +4634,52 @@ fn a_foreign_set_aside_record_deletes_no_branch() {
     let name = format!("refs/heads/{branch}");
     assert_eq!(e.git.run(&clone, ["rev-parse", &name]).unwrap().trim(), tip);
 }
+
+/// hgl-ai#5097: the staged changes are saved first. Where the rest of the salvage fails, the
+/// error or the record of the kept place names their patch, and a retry writes no other.
+#[test]
+fn a_staged_patch_of_a_salvage_that_fails_is_named() {
+    let e = env();
+    let make = serde_json::json!({"task":task(12),"create":{"kind":"implement","title":"Fix"},
+        "user":{"kind":"turn","seat":{"kind":"worker","role":"impl","repo":"demo","issue":12},
+            "turn":"20261219T103000Z-impl"}});
+    let dir = PathBuf::from(e.trees.take(&make, false).unwrap()["dir"].as_str().unwrap());
+    std::fs::remove_file(dir.join("user.json")).unwrap();
+    let src = dir.join("src");
+    commit(&e.git, &src, "mine", "mine\n", "mine");
+    std::fs::write(src.join("mine"), "staged only\n").unwrap();
+    e.git.run(&src, ["add", "mine"]).unwrap();
+    std::fs::write(src.join("mine"), "unstaged instead\n").unwrap();
+
+    // The bundle comes just before the outer patch. A directory in the place of the
+    // journal stops the removal that keeps the place whole too.
+    let (trees, marker) = faulty_trees(&e);
+    std::fs::write(&marker, "bundle").unwrap();
+    let journal = dir.parent().unwrap().join(".removal.json");
+    std::fs::create_dir(&journal).unwrap();
+    let mut patches = Vec::new();
+    for _ in 0..2 {
+        let Err(TreeError::Stalled(_, way)) = trees.remove_place("build-1=demo=12", true) else {
+            panic!("the removal names no way")
+        };
+        patches = salvage_patches(&e, "task", 12);
+        assert_eq!(patches.len(), 1, "{patches:?}");
+        let name = patches[0].file_name().unwrap().to_str().unwrap();
+        assert!(way.contains(&format!("salvage/{name}")), "{way}");
+        assert!(way.contains("tree-remove"), "{way}");
+        assert!(src.join("mine").is_file());
+    }
+    let text = std::fs::read_to_string(&patches[0]).unwrap();
+    assert!(text.contains("+staged only"), "{text}");
+
+    std::fs::remove_dir(&journal).unwrap();
+    let done = trees.remove_place("build-1=demo=12", true).unwrap();
+    let kept = done["salvage"].as_str().unwrap();
+    let note = std::fs::read(format!("{kept}.json")).unwrap();
+    let note: serde_json::Value = serde_json::from_slice(&note).unwrap();
+    let files = note["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{note}");
+    assert_eq!(files[0]["path"], serde_json::json!(patches[0]));
+    assert_eq!(salvage_patches(&e, "task", 12), patches);
+    assert!(Path::new(kept).join("demo#12/src/mine").is_file());
+}

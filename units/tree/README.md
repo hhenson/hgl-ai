@@ -184,6 +184,8 @@ from its branch, so Git reads it, its index and its submodules there, and the ta
 can have the branch again. A patch that was written before the salvage stopped holds
 part of the same work: `files` in that JSON file lists it, and `reopen` waits for it
 too. Delete all of them once the work is dealt with.
+Where the removal fails and the place stays, the error names each such file. Asked
+again with the same work, tree writes no second one.
 
 Build output and the gate tree go. What cannot be deleted of them, or of a place
 whose work is saved, moves to `.left-<place>-*` beside the places, and the receipt
