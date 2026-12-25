@@ -46,9 +46,9 @@ static NAME: LazyLock<Regex> = LazyLock::new(|| {
     .expect("name pattern")
 });
 
-/// The white space between a scheme without a name and its credential.
+/// The white space after a scheme without a name, up to where its credential is measured.
 static BLANK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(concat!("^", blank!(), "+")).expect("blank pattern"));
+    LazyLock::new(|| Regex::new(r"^(?:[ \t]+|\\+t)").expect("blank pattern"));
 
 /// Whether a value under this name, as of an environment variable, is masked as a credential.
 pub fn is_credential(name: &str) -> bool {
@@ -131,6 +131,9 @@ enum Step {
     },
     /// The quote `close` closed a fragment that `open` opened.
     Closed { close: usize, open: Quote },
+    /// Text in a shell's quote `open` around the field, of a value that has quotes of its
+    /// own there, as in `sh -c 'TOKEN='\''a b'\'' x'`: whether it is `quoted` in those.
+    Nested { open: usize, quoted: bool },
 }
 
 /// The line of a name, with its quotes read once for all names on it. No value goes on after
@@ -244,6 +247,32 @@ impl Line {
         let open = self.joined(first)?;
         let last = last.filter(|last| quote.slashes > last.slashes)?;
         (self.quotes[open].quote == last).then(|| opens(open))
+    }
+
+    /// The quote that opens a shell's text in the quotes `outer` again right after `close`
+    /// closed it, for a quote that the text has: `'\''` or `'"'"'`.
+    fn reopened(&self, close: usize, outer: Quote) -> Option<usize> {
+        match self.quoted_quote(self.joined(close)?, Some(outer))? {
+            Step::Opens { open, .. } if self.quotes[open].quote == outer => Some(open),
+            _ => None,
+        }
+    }
+
+    /// The end of the text in the shell's `$'` at `open` if the first quote that closes it is
+    /// an escaped one in `json`.
+    fn json_end(&self, open: usize, json: impl Fn(Quote) -> bool) -> Option<usize> {
+        let close = |after| self.closed(after, self.quotes[open].quote, true);
+        let mut last = close(open)?.0;
+        if !json(self.quotes[last].quote) {
+            return None;
+        }
+        while json(self.quotes[last].quote) {
+            let Some((next, _)) = close(last) else {
+                return Some(self.end);
+            };
+            last = next;
+        }
+        Some(self.quotes[last].at)
     }
 
     /// How the value goes on at the quote `at`, after a fragment in the quote `last` or after
@@ -375,7 +404,7 @@ impl Line {
                     }
                     fragments = true;
                 }
-                Step::Ends(_) | Step::Word(_) | Step::Stops(_) => break,
+                Step::Ends(_) | Step::Word(_) | Step::Stops(_) | Step::Nested { .. } => break,
             }
         }
         ends.extend(passed.into_iter().map(|step| (step, end)));
@@ -474,10 +503,11 @@ fn value_ends(s: &str, at: usize) -> bool {
 /// The byte ranges of the named fields in `s`, each from its name to the end of its value.
 /// A value ends at its closing quote, or at white space, a comma, a semicolon or a closing
 /// bracket outside quotes; a bracket inside a word does not end it, nor does a quote. The
-/// fragments that a shell joins to one word are one value. A quote that stays open ends
-/// with its line. After the scheme `Digest` the value is the rest of the line, or of the
-/// quotes around the header. Each name is found on its own, so no value can take the name
-/// of the field after it (hgl-ai#3506).
+/// fragments that a shell joins to one word are one value. Where a quote stands right before
+/// a name with `=`, as a shell quotes a whole word, the value has all text in it. A quote
+/// that stays open ends with its line. After the scheme `Digest` the value is the rest of
+/// the line, or of the quotes around the header. Each name is found on its own, so no value
+/// can take the name of the field after it (hgl-ai#3506).
 fn fields(s: &str) -> Vec<Range<usize>> {
     // Names can share a run of schemes and a value's end. These keep the search linear in
     // the text: the last two runs, before and in a quote, and whether `Digest` is in them,
@@ -545,13 +575,37 @@ fn fields(s: &str) -> Vec<Range<usize>> {
         // the field is in.
         let is_open = |quote| open.iter().all(|open| open.places.contains_key(&quote));
         let around = |quote| is_open(quote) && before_quote != Some(quote);
+        // Whether the backslashes write an escaped quote in a JSON string around the field:
+        // inside n other strings, 2 to the power n + 1 of them write one.
+        let json = |quote: Quote| {
+            let level = quote.slashes.trailing_zeros();
+            quote.slashes > 0
+                && level > 0
+                && open[0].places.contains_key(&Quote {
+                    slashes: (1 << (level - 1)) - 1,
+                    mark: b'"',
+                })
+        };
+        let word = first.is_none()
+            && name.as_str().ends_with('=')
+            && before_quote.is_some_and(|quote| open.iter().any(|o| o.places.contains_key(&quote)));
         if named && digest && name.start() >= digest_end {
             digest_end = header.map_or(line.end, |open| {
                 line.enclosed(s, open, true, around, &mut HashMap::new()).0
             });
             found.push(name.start()..digest_end);
         } else if let Some(open) = before
-            && let (end, true) = line.enclosed(s, open, false, around, enclosed)
+            && let (end, fragments) = line.enclosed(s, open, false, around, enclosed)
+            && (fragments || word)
+        {
+            found.push(name.start()..end);
+        }
+
+        if let Some(open) = before
+            && word
+            && line.is_literal(s, open)
+            && line.quotes[open].quote.slashes == 0
+            && let Some(end) = line.json_end(open, json)
         {
             found.push(name.start()..end);
         }
@@ -576,6 +630,12 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                     unclosed: Unclosed::Line,
                 }
             })];
+            if let Some(first) = first
+                && line.quotes[first].quote.mark == b'\''
+                && let Some(open) = line.reopened(first, line.quotes[first].quote)
+            {
+                steps.push(Step::Nested { open, quoted: true });
+            }
             // Where a quote can be read in two ways, the value has the text of both. A step
             // that an earlier name went through adds what that name's value has.
             while let Some(step) = steps.pop() {
@@ -609,8 +669,16 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                             Unclosed::Apostrophe => Step::Word(line.quotes[after].text()),
                             Unclosed::Outside => Step::Ends(line.quotes[open].at),
                         };
-                        match line.closed(after, quote, line.is_literal(s, open)) {
+                        let literal = line.is_literal(s, open);
+                        match line.closed(after, quote, literal) {
                             Some((close, shell)) => {
+                                if literal && quote.slashes == 0 && json(line.quotes[close].quote) {
+                                    steps.push(Step::Opens {
+                                        open,
+                                        after: close,
+                                        unclosed,
+                                    });
+                                }
                                 steps.push(Step::Closed { close, open: quote });
                                 if shell {
                                     let close = line.closed(close, quote, true);
@@ -630,6 +698,35 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                         }
                         None => steps.push(on(line.quotes[close].text())),
                     },
+                    Step::Nested { open, quoted } => {
+                        let quote = line.quotes[open].quote;
+                        let text = line.quotes[open].text();
+                        let Some((close, _)) = line.closed(open, quote, false) else {
+                            steps.push(Step::Ends(line.end));
+                            continue;
+                        };
+                        let inside = &s[text..line.quotes[close].at];
+                        read(inside.len());
+                        let stop = |c: char| c.is_whitespace() || ",;\"".contains(c);
+                        if !quoted && let Some(stop) = inside.find(stop) {
+                            steps.push(Step::Ends(text + stop));
+                            continue;
+                        }
+                        let Some(open) = line.reopened(close, quote) else {
+                            steps.push(Step::Ends(line.quotes[close].at));
+                            continue;
+                        };
+                        // Outside its own quotes the value can have an escaped quote.
+                        let escaped = !quoted && line.quotes[close].quote.slashes > quote.slashes;
+                        let quoted = !quoted && !escaped;
+                        let at = line.quotes[open].text();
+                        let ends = !quoted && !escaped && value_ends(s, at);
+                        steps.push(if ends && !s[at..].starts_with(['\\', '\'']) {
+                            Step::Ends(at)
+                        } else {
+                            Step::Nested { open, quoted }
+                        });
+                    }
                     Step::Stops(quote) => steps.push(line.next(s, quote, None, around)),
                     Step::Word(at) => {
                         if !plain.contains(&at) {
@@ -976,6 +1073,12 @@ mod tests {
             ("'token=a'\\''", "x"),
             ("token='a'\"'\"'", "x"),
             ("token=a\"'\"", "x"),
+            ("'token=", "x"),
+            ("token='\\''", "x"),
+            ("token='\\''a", "x"),
+            ("token='\"'\"'a ", "x"),
+            ("token='\\''\\'\\''", "x"),
+            ("\"token=$'a\\\\'", "x"),
             ("token=$'\\n", "x"),
             ("token=", &format!("{slashes}\"")),
             ("token=", &format!("{slashes}\"x")),
