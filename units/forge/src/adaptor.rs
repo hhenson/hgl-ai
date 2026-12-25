@@ -22,12 +22,12 @@ use tokio::sync::Mutex;
 use url::{Host, Url};
 
 use super::ForgejoForge;
+pub use crate::comparison::Figures as ComparisonFigures;
 use crate::{
     Result,
     http::{Http, Transport},
     invalid, private_text,
 };
-pub use crate::comparison::Figures as ComparisonFigures;
 mod decisions;
 pub use decisions::Figures as DecidedFigures;
 mod due;

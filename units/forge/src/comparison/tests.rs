@@ -383,7 +383,10 @@ async fn a_branch_that_merged_main_forty_times_has_a_complete_comparison() {
     let files = rev.compare(MAIN, HEAD).await.unwrap();
     assert_eq!(files, ["units/forge/src/comparison.rs"]);
     let rev_calls = count_calls(&rev);
-    assert!(rev_calls <= 2 * MERGES, "expected linear calls: {rev_calls}");
+    assert!(
+        rev_calls <= 2 * MERGES,
+        "expected linear calls: {rev_calls}"
+    );
 
     // Lowering max_boundary refuses before asking any ancestry question, naming count and limit.
     let tight = make(false);

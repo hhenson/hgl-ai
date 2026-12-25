@@ -931,7 +931,11 @@ async fn comparison_limits_reload_from_host_file_and_refusal_names_count_and_lim
     write("[forge.comparison]\nmax_boundary = 3\n");
     let check = service.comparison.check();
     assert_eq!(check.level, Level::Ok);
-    assert!(check.detail.starts_with("max_boundary 3,"), "{}", check.detail);
+    assert!(
+        check.detail.starts_with("max_boundary 3,"),
+        "{}",
+        check.detail
+    );
 
     let second = super::taken::ready(&service, "second", 12, BRANCH, "host-a");
     assert_eq!(ready::handle(&service, hub, &second).await, Handled::Done);
