@@ -1366,7 +1366,12 @@ fn eval_concat(
 /// Extract `(from_manifest_dir, path)` from the argument list of `include_str!`,
 /// `include_bytes!`, or `include!`. When evaluation stops at a dynamic argument, any
 /// trailing incomplete path component is dropped so a partial name is not misreported.
-fn include_path_arg(env: &ScanEnv<'_>, start: usize, end: usize) -> Option<(bool, String)> {
+fn include_path_arg(
+    env: &ScanEnv<'_>,
+    start: usize,
+    end: usize,
+    windows: bool,
+) -> Option<(bool, String)> {
     let args = split_args(env.code, start, end);
     let &(first_start, first_end) = args.first()?;
     let lit = single_literal(
@@ -1388,33 +1393,87 @@ fn include_path_arg(env: &ScanEnv<'_>, start: usize, end: usize) -> Option<(bool
         16,
     )?;
     if truncated {
-        truncate_to_sep(&mut joined, env.windows);
+        truncate_to_sep(&mut joined, windows);
     }
     (!joined.is_empty()).then_some((from_manifest, joined))
 }
 
 /// For a non-crate-root, non-`mod.rs` submodule file (e.g. `src/outer.rs`), return its
 /// file stem (`"outer"`) because inline `mod inner { ... }` blocks inside it resolve
-/// `#[path]` from `src/outer/inner/`.
+/// `#[path]` from `src/outer/inner/`. Cargo directory-style crate roots
+/// (`tests/<name>/main.rs` and `src/bin/<name>/main.rs`) return `None`.
 fn submodule_stem(rel: &str) -> Option<&str> {
     if rel == "build.rs" || rel == "src/lib.rs" || rel == "src/main.rs" {
         return None;
     }
-    if let Some(rest) = rel.strip_prefix("src/bin/")
-        && !rest.contains('/')
-    {
-        return None;
-    }
-    if let Some(rest) = rel.strip_prefix("tests/")
-        && !rest.contains('/')
-    {
-        return None;
+    for prefix in ["src/bin/", "tests/"] {
+        if let Some(rest) = rel.strip_prefix(prefix) {
+            let dir_root = rest
+                .strip_suffix("/main.rs")
+                .is_some_and(|dir| !dir.contains('/'));
+            if !rest.contains('/') || dir_root {
+                return None;
+            }
+        }
     }
     let file = rel.rsplit('/').next()?;
     if file == "mod.rs" {
         return None;
     }
     file.strip_suffix(".rs")
+}
+
+/// Whether a `cfg(...)` predicate excludes Windows (so backslashes are literal Unix chars).
+fn cfg_excludes_windows(pred: &str) -> bool {
+    let pred = pred.trim();
+    if pred == "unix" {
+        return true;
+    }
+    if let Some((key, val)) = pred.split_once('=') {
+        let (k, v) = (key.trim(), val.trim().trim_matches('"'));
+        let unix_os = matches!(v, "linux" | "macos" | "freebsd" | "netbsd" | "openbsd");
+        return (k == "target_family" && v == "unix") || (k == "target_os" && unix_os);
+    }
+    if let Some(call) = re!(r"^not\s*\(").captures(pred)
+        && let Some(inner) = rust_source::predicate_args(pred, &call)
+    {
+        let inner = inner.trim();
+        if inner == "windows" {
+            return true;
+        }
+        if let Some((key, val)) = inner.split_once('=') {
+            let (k, v) = (key.trim(), val.trim().trim_matches('"'));
+            return matches!(k, "target_os" | "target_family") && v == "windows";
+        }
+        return false;
+    }
+    if let Some(call) = re!(r"^all\s*\(").captures(pred)
+        && let Some(args) = rust_source::predicate_args(pred, &call)
+    {
+        return rust_source::split_predicates(args)
+            .into_iter()
+            .any(cfg_excludes_windows);
+    }
+    if let Some(call) = re!(r"^any\s*\(").captures(pred)
+        && let Some(args) = rust_source::predicate_args(pred, &call)
+    {
+        let parts = rust_source::split_predicates(args);
+        return !parts.is_empty() && parts.into_iter().all(cfg_excludes_windows);
+    }
+    false
+}
+
+/// Spans gated by `#[cfg(...)]` or `#![cfg(...)]` predicates that exclude Windows.
+fn unix_only_spans(code: &str, no_comments: &str) -> Vec<(usize, usize)> {
+    for attr in re!(r"#\s*!\s*\[\s*cfg\s*\(").find_iter(code) {
+        let open = attr.end() - 1;
+        if let Some(close) = rust_source::matching_delimiter(code, open, b'(', b')')
+            && cfg_excludes_windows(rust_source::cfg_predicate(&no_comments[open + 1..close]))
+        {
+            return vec![(0, code.len())];
+        }
+    }
+    rust_source::cfg_spans_in(code, no_comments, cfg_excludes_windows)
 }
 
 /// Each `#[...]` attribute span in `code` with a `path = "..."` literal:
@@ -1539,6 +1598,93 @@ struct ScanEnv<'a> {
     literals: &'a BTreeMap<usize, String>,
     unit_dir: [&'a str; 2],
     windows: bool,
+    unix_only: Vec<(usize, usize)>,
+}
+
+impl ScanEnv<'_> {
+    fn windows_at(&self, offset: usize) -> bool {
+        self.windows && !in_spans(&self.unix_only, offset)
+    }
+}
+
+/// Either a relative path whose base working directory is chosen at use time (e.g.
+/// `Path::new("cap/unit.toml")` used under `Command::current_dir("..")`), or a path
+/// already anchored to the repository root (`current_dir()`, `CARGO_MANIFEST_DIR`).
+#[derive(Clone)]
+enum PathVal {
+    Relative(Vec<String>),
+    Anchored(Vec<String>),
+}
+
+impl PathVal {
+    fn from_relative(rel: &str, windows: bool) -> Option<Self> {
+        if rel.is_empty() || is_abs_path(rel) || rel.contains("://") {
+            return None;
+        }
+        let mut segs: Vec<String> = Vec::new();
+        let is_sep = |c: char| c == '/' || (windows && c == '\\');
+        for seg in rel.split(is_sep) {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    if segs.last().is_some_and(|s| s != "..") {
+                        segs.pop();
+                    } else {
+                        segs.push("..".to_owned());
+                    }
+                }
+                other => segs.push(other.to_owned()),
+            }
+        }
+        Some(Self::Relative(segs))
+    }
+
+    fn join(&self, rel: &str, windows: bool) -> Option<Self> {
+        if rel.is_empty() || is_abs_path(rel) || rel.contains("://") {
+            return None;
+        }
+        match self {
+            Self::Anchored(parts) => {
+                let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+                Some(Self::Anchored(resolve_repo_path(&refs, rel, windows)?))
+            }
+            Self::Relative(segs) => {
+                let mut out = segs.clone();
+                let is_sep = |c: char| c == '/' || (windows && c == '\\');
+                for seg in rel.split(is_sep) {
+                    match seg {
+                        "" | "." => {}
+                        ".." => {
+                            if out.last().is_some_and(|s| s != "..") {
+                                out.pop();
+                            } else {
+                                out.push("..".to_owned());
+                            }
+                        }
+                        other => out.push(other.to_owned()),
+                    }
+                }
+                Some(Self::Relative(out))
+            }
+        }
+    }
+
+    fn resolve(&self, base: &[&str]) -> Option<Vec<String>> {
+        match self {
+            Self::Anchored(parts) => Some(parts.clone()),
+            Self::Relative(segs) => {
+                let mut parts: Vec<String> = base.iter().map(|&s| s.to_owned()).collect();
+                for seg in segs {
+                    if seg == ".." {
+                        parts.pop()?;
+                    } else {
+                        parts.push(seg.clone());
+                    }
+                }
+                Some(parts)
+            }
+        }
+    }
 }
 
 const FS_READ_FNS: [&str; 7] = [
@@ -1551,14 +1697,26 @@ const FS_READ_FNS: [&str; 7] = [
     "copy",
 ];
 
-/// Names imported from `std::fs` / `tokio::fs` / `fs` via `use` statements (including
-/// aliases and glob imports).
-fn imported_fs_fns(code: &str) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
+fn enclosing_block_start(code: &str, pos: usize) -> usize {
+    let mut depth = 0usize;
+    for i in (0..pos).rev() {
+        match code.as_bytes()[i] {
+            b'}' => depth += 1,
+            b'{' if depth == 0 => return i + 1,
+            b'{' => depth -= 1,
+            _ => {}
+        }
+    }
+    0
+}
+
+/// Scoped `use` imports of `fs` read functions: `(local_name, orig_name, scope_start, scope_end)`.
+fn imported_fs_fns(code: &str) -> Vec<(String, String, usize, usize)> {
+    let mut imports = Vec::new();
     let use_re = re!(r"\buse\s+([^;]+);");
-    let fs_re = re!(r"(?:^|::)fs::(.+)$");
+    let fs_re = re!(r"(?s)(?:^|::)fs::(.+)$");
     for cap in use_re.captures_iter(code) {
-        let Some(tree) = cap.get(1) else {
+        let (Some(whole), Some(tree)) = (cap.get(0), cap.get(1)) else {
             continue;
         };
         let tree = tree.as_str().trim();
@@ -1580,11 +1738,13 @@ fn imported_fs_fns(code: &str) -> BTreeSet<String> {
         } else {
             vec![rest.split(['}', ',']).next().unwrap_or(rest)]
         };
+        let scope_start = enclosing_block_start(code, whole.start());
+        let scope_end = enclosing_block_end(code, whole.start());
         for item in items {
             let item = item.trim();
             if item == "*" {
                 for f in FS_READ_FNS {
-                    names.insert(f.to_owned());
+                    imports.push((f.to_owned(), f.to_owned(), scope_start, scope_end));
                 }
                 continue;
             }
@@ -1593,43 +1753,84 @@ fn imported_fs_fns(code: &str) -> BTreeSet<String> {
                 None => (item, item),
             };
             if FS_READ_FNS.contains(&orig) && !local.is_empty() {
-                names.insert(local.to_owned());
+                imports.push((local.to_owned(), orig.to_owned(), scope_start, scope_end));
             }
         }
     }
-    names
+    imports
 }
 
-/// Return `(after_pos, resolved_parts, dir_ok)` if `env.code[pos..]` starts with a path
-/// root (`Path::new`, `PathBuf::from`, `current_dir()`, `env::var[_os]("CARGO_MANIFEST_DIR")`,
-/// or `env!("CARGO_MANIFEST_DIR")`), resolving relative `Path::new`/`PathBuf::from` against
-/// `rel_base`.
-fn parse_anchored_root(
-    env: &ScanEnv<'_>,
-    rel_base: &[&str],
-    pos: usize,
-) -> Option<(usize, Vec<String>, bool)> {
+/// Return the original `fs` function name if `name` at `at` resolves to an in-scope `use`
+/// import (respecting inline `mod` boundaries unless the child module has `use super::*`).
+fn lookup_imported_fs<'a>(
+    code: &str,
+    imports: &'a [(String, String, usize, usize)],
+    mods: &[(usize, usize, String)],
+    name: &str,
+    at: usize,
+) -> Option<&'a str> {
+    let super_glob = re!(r"\buse\s+super::\*");
+    for (local, orig, start, end) in imports {
+        if local != name || at < *start || at >= *end {
+            continue;
+        }
+        let blocked = mods.iter().any(|&(m_open, m_close, _)| {
+            *start <= m_open
+                && m_open < at
+                && at < m_close
+                && !super_glob.is_match(&code[m_open..m_close])
+        });
+        if !blocked {
+            return Some(orig.as_str());
+        }
+    }
+    None
+}
+
+fn strip_ref_prefix(code: &str, no_comments: &str, mut start: usize, end: usize) -> usize {
+    loop {
+        start = rust_source::skip_space(no_comments, start);
+        if start >= end {
+            return start;
+        }
+        if code.as_bytes()[start] == b'&' {
+            start = rust_source::skip_space(no_comments, start + 1);
+            if let Some(m) = re!(r"^mut\b").find(&code[start..end]) {
+                start += m.end();
+            }
+            continue;
+        }
+        return start;
+    }
+}
+
+/// Return `(after_pos, path_value, dir_ok)` if `env.code[pos..]` starts with a path root
+/// (`Path::new`, `PathBuf::from`, `current_dir()`, `env::var[_os]("CARGO_MANIFEST_DIR")`,
+/// or `env!("CARGO_MANIFEST_DIR")`).
+fn parse_path_root(env: &ScanEnv<'_>, pos: usize) -> Option<(usize, PathVal, bool)> {
     let slice = &env.code[pos..];
+    let windows = env.windows_at(pos);
     let path_re = re!(r"^(?:(?:std::)?path::)?(?:Path::new|PathBuf::from)\s*\(");
     if let Some(m) = path_re.find(slice) {
         let open = pos + m.end() - 1;
         let close = rust_source::matching_delimiter(env.code, open, b'(', b')')?;
         let args = split_args(env.code, open + 1, close);
         let &(a_start, a_end) = args.first()?;
+        let a_start = strip_ref_prefix(env.code, env.no_comments, a_start, a_end);
         if let Some(lit) = single_literal(env.code, env.no_comments, env.literals, a_start, a_end) {
-            let parts = resolve_repo_path(rel_base, lit, env.windows)?;
-            return Some((close + 1, parts, ends_with_sep(lit, env.windows)));
+            let val = PathVal::from_relative(lit, windows)?;
+            return Some((close + 1, val, ends_with_sep(lit, windows)));
         }
         if is_manifest_dir_env(env.code, env.no_comments, env.literals, a_start, a_end) {
             let parts = env.unit_dir.iter().map(|&s| s.to_owned()).collect();
-            return Some((close + 1, parts, true));
+            return Some((close + 1, PathVal::Anchored(parts), true));
         }
         return None;
     }
     let cwd_re = re!(r"^(?:(?:std::)?env::)?current_dir\s*\(\s*\)");
     if let Some(m) = cwd_re.find(slice) {
         let parts = env.unit_dir.iter().map(|&s| s.to_owned()).collect();
-        return Some((pos + m.end(), parts, true));
+        return Some((pos + m.end(), PathVal::Anchored(parts), true));
     }
     let var_re = re!(r"^(?:(?:std::)?env::)?var(?:_os)?\s*\(");
     if let Some(m) = var_re.find(slice) {
@@ -1640,7 +1841,7 @@ fn parse_anchored_root(
         let lit = single_literal(env.code, env.no_comments, env.literals, a_start, a_end);
         if lit == Some("CARGO_MANIFEST_DIR") {
             let parts = env.unit_dir.iter().map(|&s| s.to_owned()).collect();
-            return Some((close + 1, parts, true));
+            return Some((close + 1, PathVal::Anchored(parts), true));
         }
         return None;
     }
@@ -1652,7 +1853,7 @@ fn parse_anchored_root(
         let close = rust_source::matching_delimiter(env.code, open, open_b, close_b)?;
         if is_manifest_dir_env(env.code, env.no_comments, env.literals, pos, close + 1) {
             let parts = env.unit_dir.iter().map(|&s| s.to_owned()).collect();
-            return Some((close + 1, parts, true));
+            return Some((close + 1, PathVal::Anchored(parts), true));
         }
     }
     None
@@ -1663,9 +1864,9 @@ fn parse_anchored_root(
 fn walk_join_chain(
     env: &ScanEnv<'_>,
     mut pos: usize,
-    mut parts: Vec<String>,
+    mut val: PathVal,
     mut dir_ok: bool,
-) -> (usize, Option<(Vec<String>, bool)>) {
+) -> (usize, Option<(PathVal, bool)>) {
     let join_re = re!(r"^\.\s*join\s*\(");
     let pass_re = re!(r"^\.\s*(?:unwrap|expect|canonicalize|as_path|to_path_buf|clone)\s*\(");
     loop {
@@ -1690,12 +1891,12 @@ fn walk_join_chain(
             else {
                 break;
             };
-            let base_refs: Vec<&str> = parts.iter().map(String::as_str).collect();
-            let Some(resolved) = resolve_repo_path(&base_refs, lit, env.windows) else {
+            let windows = env.windows_at(next);
+            let Some(joined) = val.join(lit, windows) else {
                 return (close + 1, None);
             };
-            parts = resolved;
-            dir_ok = ends_with_sep(lit, env.windows);
+            val = joined;
+            dir_ok = ends_with_sep(lit, windows);
             pos = close + 1;
             continue;
         }
@@ -1709,17 +1910,17 @@ fn walk_join_chain(
         }
         break;
     }
-    (pos, Some((parts, dir_ok)))
+    (pos, Some((val, dir_ok)))
 }
 
 /// Block-scoped local binding (`let [mut] name = ...;` or reassignment `name = ...;`)
-/// tracking whether `name` holds an anchored checkout path (`Some`) or was shadowed /
-/// reassigned to an unanchored value (`None`).
+/// tracking whether `name` holds a tracked path (`Some`) or was shadowed / reassigned to
+/// an untracked value (`None`).
 struct AnchoredVar {
     name: String,
     start: usize,
     scope_end: usize,
-    value: Option<(Vec<String>, bool)>,
+    value: Option<(PathVal, bool)>,
 }
 
 fn enclosing_block_end(code: &str, start: usize) -> usize {
@@ -1739,7 +1940,7 @@ fn lookup_anchored_var<'a>(
     vars: &'a [AnchoredVar],
     name: &str,
     at: usize,
-) -> Option<&'a (Vec<String>, bool)> {
+) -> Option<&'a (PathVal, bool)> {
     let found = vars
         .iter()
         .rev()
@@ -1775,13 +1976,13 @@ fn find_expr_end(code: &str, start: usize) -> Option<(u8, usize)> {
 
 /// Collect block-scoped `let [mut] <ident> = <expr>` bindings (including `if let` /
 /// `while let` scoped strictly to their branch) and `<ident> = <expr>;` reassignments
-/// in source order.
+/// (extending to the outer binding's scope even when performed inside a nested block).
 fn collect_anchored_vars(env: &ScanEnv<'_>) -> Vec<AnchoredVar> {
     let let_re = re!(r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\b");
     let assign_re = re!(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=");
     let ident_re = re!(r"^([A-Za-z_][A-Za-z0-9_]*)\b");
-    // `(stmt_start, ident, rhs_start, is_cond_let)`
-    let mut events: Vec<(usize, &str, usize, bool)> = Vec::new();
+    // `(stmt_start, ident, rhs_start, is_let, is_cond_let)`
+    let mut events: Vec<(usize, &str, usize, bool, bool)> = Vec::new();
     let bytes = env.code.as_bytes();
 
     for cap in let_re.captures_iter(env.code) {
@@ -1817,7 +2018,7 @@ fn collect_anchored_vars(env: &ScanEnv<'_>) -> Vec<AnchoredVar> {
             || preceded_by_keyword(env.code, whole.start(), "while")
             || env.code[..whole.start()].trim_end().ends_with("&&");
         let rhs = rust_source::skip_space(env.no_comments, eq_pos + 1);
-        events.push((whole.start(), ident.as_str(), rhs, cond));
+        events.push((whole.start(), ident.as_str(), rhs, true, cond));
     }
 
     for cap in assign_re.captures_iter(env.code) {
@@ -1832,16 +2033,16 @@ fn collect_anchored_vars(env: &ScanEnv<'_>) -> Vec<AnchoredVar> {
             continue;
         }
         let rhs = rust_source::skip_space(env.no_comments, eq_pos + 1);
-        events.push((ident.start(), ident.as_str(), rhs, false));
+        events.push((ident.start(), ident.as_str(), rhs, false, false));
     }
 
     events.sort_by_key(|e| e.0);
-    let mut vars = Vec::new();
-    for (stmt_start, name, rhs, cond) in events {
+    let mut vars: Vec<AnchoredVar> = Vec::new();
+    for (stmt_start, name, rhs, is_let, cond) in events {
         let Some((term, term_pos)) = find_expr_end(env.code, rhs) else {
             continue;
         };
-        let (bind_start, scope_end) = if cond || term == b'{' {
+        let (bind_start, scope_end) = if is_let && (cond || term == b'{') {
             if term != b'{' {
                 continue;
             }
@@ -1850,23 +2051,30 @@ fn collect_anchored_vars(env: &ScanEnv<'_>) -> Vec<AnchoredVar> {
                 continue;
             };
             (term_pos + 1, close)
+        } else if !is_let {
+            let outer_end = vars
+                .iter()
+                .rev()
+                .find(|v| v.name == name && v.start <= stmt_start && stmt_start < v.scope_end)
+                .map_or_else(|| enclosing_block_end(env.code, stmt_start), |v| v.scope_end);
+            (term_pos + 1, outer_end)
         } else {
             (term_pos + 1, enclosing_block_end(env.code, stmt_start))
         };
-        let base =
-            if let Some((after, parts, dir_ok)) = parse_anchored_root(env, &env.unit_dir, rhs) {
-                Some((after, parts, dir_ok))
-            } else if let Some(ic) = ident_re.captures(&env.code[rhs..term_pos])
-                && let Some(im) = ic.get(1)
-                && let Some((parts, dir_ok)) = lookup_anchored_var(&vars, im.as_str(), rhs)
-            {
-                Some((rhs + im.end(), parts.clone(), *dir_ok))
-            } else {
-                None
-            };
+        let rhs_pos = strip_ref_prefix(env.code, env.no_comments, rhs, term_pos);
+        let base = if let Some((after, val, dir_ok)) = parse_path_root(env, rhs_pos) {
+            Some((after, val, dir_ok))
+        } else if let Some(ic) = ident_re.captures(&env.code[rhs_pos..term_pos])
+            && let Some(im) = ic.get(1)
+            && let Some((val, dir_ok)) = lookup_anchored_var(&vars, im.as_str(), rhs_pos)
+        {
+            Some((rhs_pos + im.end(), val.clone(), *dir_ok))
+        } else {
+            None
+        };
         let mut value = None;
-        if let Some((after, parts, dir_ok)) = base {
-            let (end_pos, resolved) = walk_join_chain(env, after, parts, dir_ok);
+        if let Some((after, val, dir_ok)) = base {
+            let (end_pos, resolved) = walk_join_chain(env, after, val, dir_ok);
             if end_pos <= term_pos && env.code[end_pos..term_pos].trim().is_empty() {
                 value = resolved;
             }
@@ -1915,39 +2123,41 @@ fn method_chain<'a>(
     calls
 }
 
-/// Resolve an expression slice `env.code[start..end]` if it is a string literal, a
-/// `Path::new`/`PathBuf::from` expression (resolved relative to `rel_base`), an anchored
-/// root, or an anchored local variable, optionally followed by `.join(...)` calls.
+/// Resolve an expression slice `env.code[start..end]` (stripping leading `&`/`&mut`) if it
+/// is a string literal, a `Path::new`/`PathBuf::from` expression, an anchored root, or a
+/// tracked local variable, optionally followed by `.join(...)` calls, against `rel_base`.
 fn resolve_path_arg(
     env: &ScanEnv<'_>,
     vars: &[AnchoredVar],
     rel_base: &[&str],
     (start, end): (usize, usize),
 ) -> Option<(Vec<String>, bool)> {
-    if let Some(lit) = single_literal(env.code, env.no_comments, env.literals, start, end) {
-        let parts = resolve_repo_path(rel_base, lit, env.windows)?;
-        return Some((parts, ends_with_sep(lit, env.windows)));
-    }
-    let pos = rust_source::skip_space(env.no_comments, start);
+    let pos = strip_ref_prefix(env.code, env.no_comments, start, end);
     if pos >= end {
         return None;
     }
-    let base = if let Some((after, parts, dir_ok)) = parse_anchored_root(env, rel_base, pos) {
-        Some((after, parts, dir_ok))
+    let windows = env.windows_at(pos);
+    if let Some(lit) = single_literal(env.code, env.no_comments, env.literals, pos, end) {
+        let parts = resolve_repo_path(rel_base, lit, windows)?;
+        return Some((parts, ends_with_sep(lit, windows)));
+    }
+    let base = if let Some((after, val, dir_ok)) = parse_path_root(env, pos) {
+        Some((after, val, dir_ok))
     } else if let Some(ic) = re!(r"^([A-Za-z_][A-Za-z0-9_]*)\b").captures(&env.code[pos..end])
         && let Some(im) = ic.get(1)
-        && let Some((parts, dir_ok)) = lookup_anchored_var(vars, im.as_str(), pos)
+        && let Some((val, dir_ok)) = lookup_anchored_var(vars, im.as_str(), pos)
     {
-        Some((pos + im.end(), parts.clone(), *dir_ok))
+        Some((pos + im.end(), val.clone(), *dir_ok))
     } else {
         None
     };
-    let (after, parts, dir_ok) = base?;
-    let (chain_end, resolved) = walk_join_chain(env, after, parts, dir_ok);
+    let (after, val, dir_ok) = base?;
+    let (chain_end, resolved) = walk_join_chain(env, after, val, dir_ok);
     if chain_end > end || !env.code[chain_end..end].trim().is_empty() {
         return None;
     }
-    resolved
+    let (final_val, final_dir_ok) = resolved?;
+    Some((final_val.resolve(rel_base)?, final_dir_ok))
 }
 
 fn in_spans(spans: &[(usize, usize)], pos: usize) -> bool {
@@ -1958,7 +2168,6 @@ struct ReadHits<'a> {
     text: &'a str,
     own_unit: &'a str,
     units: &'a BTreeSet<&'a str>,
-    windows: bool,
     hits: Vec<(usize, String, String)>,
 }
 
@@ -1970,16 +2179,145 @@ impl ReadHits<'_> {
         }
     }
 
-    fn path(&mut self, offset: usize, base: &[&str], raw: &str, dir_ok: bool, known: bool) {
-        if let Some(parts) = resolve_repo_path(base, raw, self.windows) {
+    fn path(
+        &mut self,
+        offset: usize,
+        base: &[&str],
+        raw: &str,
+        dir_ok: bool,
+        known: bool,
+        windows: bool,
+    ) {
+        if let Some(parts) = resolve_repo_path(base, raw, windows) {
             self.parts(offset, &parts, raw, dir_ok, known);
         }
     }
 }
 
-/// Scan `OpenOptions` and `Command` (both constructor chains and block-scoped locals),
-/// recording any handled argument spans so the independent path-root scan does not
-/// re-evaluate them against the wrong working directory.
+/// Find method calls `<var>.<method>(...)` inside `code[start..block_end]` while honoring
+/// nested block shadows (`{ let var = ...; }` skips only the nested block) and stopping at
+/// an outer-block `let var` or `var = ...` reassignment.
+fn builder_var_calls(code: &str, var: &str, start: usize, block_end: usize) -> Vec<usize> {
+    let bytes = code.as_bytes();
+    let ident_re = re!(r"^[A-Za-z_][A-Za-z0-9_]*");
+    let mut out = Vec::new();
+    let mut brace_stack: Vec<usize> = Vec::new();
+    let mut pos = start;
+    while pos < block_end {
+        match bytes[pos] {
+            b'{' => {
+                brace_stack.push(pos);
+                pos += 1;
+            }
+            b'}' => {
+                brace_stack.pop();
+                pos += 1;
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let word = ident_re
+                    .find(&code[pos..block_end])
+                    .map(|m| m.as_str())
+                    .unwrap_or("");
+                let word_end = pos + word.len();
+                if word == "let" {
+                    let after_let = rust_source::skip_space(code, word_end);
+                    let name_pos = if let Some(m) = re!(r"^mut\b").find(&code[after_let..block_end])
+                    {
+                        rust_source::skip_space(code, after_let + m.end())
+                    } else {
+                        after_let
+                    };
+                    if let Some(m) = ident_re.find(&code[name_pos..block_end])
+                        && m.as_str() == var
+                    {
+                        if let Some(inner_open) = brace_stack.pop() {
+                            if let Some(close) =
+                                rust_source::matching_delimiter(code, inner_open, b'{', b'}')
+                            {
+                                pos = close + 1;
+                                continue;
+                            }
+                            break;
+                        }
+                        break;
+                    }
+                } else if word == var && !preceded_by_dot_or_colon(code, pos) {
+                    let after = rust_source::skip_space(code, word_end);
+                    if after < block_end {
+                        if bytes[after] == b'='
+                            && !matches!(bytes.get(after + 1), Some(b'=' | b'>'))
+                            && at_statement_start(code, pos)
+                        {
+                            break;
+                        }
+                        if bytes[after] == b'.' {
+                            out.push(word_end);
+                        }
+                    }
+                }
+                pos = word_end;
+            }
+            _ => pos += 1,
+        }
+    }
+    out
+}
+
+/// If `rhs_start` is the right-hand side of `let [mut] <ident> [: ...] = [path::]<rhs>;`
+/// or statement-start `<ident> = [path::]<rhs>;`, return `(ident, block_end, semi_offset)`.
+fn binding_lhs_of(code: &str, rhs_start: usize) -> Option<(String, usize, usize)> {
+    let mut before = code[..rhs_start].trim_end();
+    if let Some(m) = re!(r"(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)+$").find(before) {
+        before = before[..m.start()].trim_end();
+    }
+    let eq_pos = before.len().checked_sub(1)?;
+    if before.as_bytes()[eq_pos] != b'=' || before[..eq_pos].ends_with('=') {
+        return None;
+    }
+    let stmt_before = &before[..eq_pos];
+    let (term, term_pos) = find_expr_end(code, rhs_start)?;
+    if term != b';' {
+        return None;
+    }
+    let let_re = re!(r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\b");
+    if let Some(cap) = let_re.captures_iter(stmt_before).last()
+        && let (Some(whole), Some(ident)) = (cap.get(0), cap.get(1))
+        && !stmt_before[whole.end()..].contains([';', '{', '}'])
+    {
+        let block_end = enclosing_block_end(code, whole.start());
+        return Some((ident.as_str().to_owned(), block_end, term_pos));
+    }
+    let trimmed = stmt_before.trim_end();
+    let ident_m = re!(r"([A-Za-z_][A-Za-z0-9_]*)$").find(trimmed)?;
+    if !at_statement_start(code, ident_m.start()) {
+        return None;
+    }
+    let name = ident_m.as_str();
+    let block_end = find_decl_block_end(code, name, ident_m.start());
+    Some((name.to_owned(), block_end, term_pos))
+}
+
+/// Enclosing block end of the `let [mut] <name>` declaration visible at `at` (or the
+/// current block end if no outer declaration is found).
+fn find_decl_block_end(code: &str, name: &str, at: usize) -> usize {
+    let let_re = re!(r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\b");
+    let caps: Vec<_> = let_re.captures_iter(&code[..at]).collect();
+    for cap in caps.into_iter().rev() {
+        if let (Some(whole), Some(ident)) = (cap.get(0), cap.get(1))
+            && ident.as_str() == name
+        {
+            let end = enclosing_block_end(code, whole.start());
+            if at < end {
+                return end;
+            }
+        }
+    }
+    enclosing_block_end(code, at)
+}
+
+/// Scan `OpenOptions` and `Command` (both constructor chains and block-scoped locals,
+/// across nested shadows and reassignments), recording any handled argument spans so the
+/// independent path-root scan does not re-evaluate them against the wrong working directory.
 fn scan_builders(
     env: &ScanEnv<'_>,
     vars: &[AnchoredVar],
@@ -1989,7 +2327,7 @@ fn scan_builders(
     let mut handled: Vec<(usize, usize)> = Vec::new();
     let unit_vec: Vec<String> = env.unit_dir.iter().map(|&s| s.to_owned()).collect();
 
-    // 1. `OpenOptions::new()...open(...)` and local `let [mut] opts = OpenOptions::new()...;`
+    // 1. `OpenOptions::new()...open(...)` and local `let [mut] opts` / `opts = OpenOptions::new()`
     let oo_re = re!(r"\bOpenOptions::new\s*\(\s*\)");
     let mut oo_locals: Vec<(String, usize, usize)> = Vec::new();
     for m in oo_re.find_iter(env.code) {
@@ -2006,25 +2344,13 @@ fn scan_builders(
                 }
             }
         }
-        if !opened && let Some((ident, stmt_start, term_pos)) = let_lhs_of(env.code, m.start()) {
-            let block_end = enclosing_block_end(env.code, stmt_start);
-            let scope_end = effective_scope_end(env.code, &ident, term_pos + 1, block_end);
-            oo_locals.push((ident, term_pos + 1, scope_end));
+        if !opened && let Some((ident, block_end, term_pos)) = binding_lhs_of(env.code, m.start()) {
+            oo_locals.push((ident, term_pos + 1, block_end));
         }
     }
-    let var_call_re = re!(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\.");
-    for (var_name, start, scope_end) in oo_locals {
-        for cap in var_call_re.captures_iter(&env.code[start..scope_end]) {
-            let Some(ident) = cap.get(1) else {
-                continue;
-            };
-            let abs = start + ident.start();
-            if ident.as_str() != var_name || preceded_by_dot_or_colon(env.code, abs) {
-                continue;
-            }
-            for (name, a_start, a_end, off) in
-                method_chain(env.code, env.no_comments, start + ident.end())
-            {
+    for (var_name, start, block_end) in oo_locals {
+        for call_end in builder_var_calls(env.code, &var_name, start, block_end) {
+            for (name, a_start, a_end, off) in method_chain(env.code, env.no_comments, call_end) {
                 if name == "open" {
                     handled.push((a_start, a_end));
                     if let Some((parts, dir_ok)) =
@@ -2038,19 +2364,19 @@ fn scan_builders(
         }
     }
 
-    // 2. `Command::new(...)...` and local `let [mut] cmd = Command::new(...)...;`
+    // 2. `Command::new(...)...` and local `let [mut] cmd` / `cmd = Command::new(...)`
+    //    Args are retained across `.status()`/`.output()`/`.spawn()` calls.
     let cmd_re = re!(r"\bCommand::new\s*\(");
-    let mut flush_args = |cwd: &Option<Vec<String>>, pending: &mut Vec<(usize, (usize, usize))>| {
+    let mut check_args = |cwd: &Option<Vec<String>>, args: &[(usize, (usize, usize))]| {
         if let Some(cwd_parts) = cwd {
             let cwd_refs: Vec<&str> = cwd_parts.iter().map(String::as_str).collect();
-            for &(off, span) in pending.iter() {
+            for &(off, span) in args {
                 if let Some((parts, dir_ok)) = resolve_path_arg(env, vars, &cwd_refs, span) {
                     let raw = parts.join("/");
                     hits.parts(off, &parts, &raw, is_build_rs || dir_ok, !is_build_rs);
                 }
             }
         }
-        pending.clear();
     };
 
     for m in cmd_re.find_iter(env.code) {
@@ -2059,109 +2385,54 @@ fn scan_builders(
             continue;
         };
         let mut cwd: Option<Vec<String>> = Some(unit_vec.clone());
-        let mut pending: Vec<(usize, (usize, usize))> = Vec::new();
+        let mut args: Vec<(usize, (usize, usize))> = Vec::new();
+        let mut dirty = false;
         let mut ran = false;
         for (name, a_start, a_end, off) in method_chain(env.code, env.no_comments, close + 1) {
             if name == "current_dir" {
                 handled.push((a_start, a_end));
                 cwd = resolve_path_arg(env, vars, &env.unit_dir, (a_start, a_end)).map(|(p, _)| p);
+                dirty = true;
             } else if name == "arg" {
                 handled.push((a_start, a_end));
-                pending.push((off, (a_start, a_end)));
+                args.push((off, (a_start, a_end)));
+                dirty = true;
             } else if matches!(name, "status" | "output" | "spawn") {
+                check_args(&cwd, &args);
+                dirty = false;
                 ran = true;
             }
         }
         if ran {
-            flush_args(&cwd, &mut pending);
             continue;
         }
-        if let Some((cmd_var, stmt_start, term_pos)) = let_lhs_of(env.code, m.start()) {
-            let block_end = enclosing_block_end(env.code, stmt_start);
-            let scan_start = term_pos + 1;
-            let scope_end = effective_scope_end(env.code, &cmd_var, scan_start, block_end);
-            for cap in var_call_re.captures_iter(&env.code[scan_start..scope_end]) {
-                let Some(ident) = cap.get(1) else {
-                    continue;
-                };
-                let abs = scan_start + ident.start();
-                if ident.as_str() != cmd_var || preceded_by_dot_or_colon(env.code, abs) {
-                    continue;
-                }
+        if let Some((cmd_var, block_end, term_pos)) = binding_lhs_of(env.code, m.start()) {
+            for call_end in builder_var_calls(env.code, &cmd_var, term_pos + 1, block_end) {
                 for (name, a_start, a_end, off) in
-                    method_chain(env.code, env.no_comments, scan_start + ident.end())
+                    method_chain(env.code, env.no_comments, call_end)
                 {
                     if name == "current_dir" {
                         handled.push((a_start, a_end));
                         cwd = resolve_path_arg(env, vars, &env.unit_dir, (a_start, a_end))
                             .map(|(p, _)| p);
+                        dirty = true;
                     } else if name == "arg" {
                         handled.push((a_start, a_end));
-                        pending.push((off, (a_start, a_end)));
+                        args.push((off, (a_start, a_end)));
+                        dirty = true;
                     } else if matches!(name, "status" | "output" | "spawn") {
-                        flush_args(&cwd, &mut pending);
+                        check_args(&cwd, &args);
+                        dirty = false;
                     }
                 }
             }
         }
-        flush_args(&cwd, &mut pending);
+        if dirty {
+            check_args(&cwd, &args);
+        }
     }
 
     handled
-}
-
-/// Stop scanning a builder local if it is shadowed by `let <var>` or reassigned at
-/// statement start within its block.
-fn effective_scope_end(code: &str, var: &str, start: usize, block_end: usize) -> usize {
-    let slice = &code[start..block_end];
-    let let_re = re!(r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\b");
-    let assign_re = re!(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=");
-    let mut end = block_end;
-    for cap in let_re.captures_iter(slice) {
-        if let (Some(whole), Some(ident)) = (cap.get(0), cap.get(1))
-            && ident.as_str() == var
-        {
-            end = end.min(start + whole.start());
-            break;
-        }
-    }
-    let bytes = code.as_bytes();
-    for cap in assign_re.captures_iter(slice) {
-        if let (Some(whole), Some(ident)) = (cap.get(0), cap.get(1))
-            && ident.as_str() == var
-        {
-            let abs_eq = start + whole.end() - 1;
-            if !matches!(bytes.get(abs_eq + 1), Some(b'=' | b'>'))
-                && at_statement_start(code, start + ident.start())
-            {
-                end = end.min(start + ident.start());
-                break;
-            }
-        }
-    }
-    end
-}
-
-/// If `rhs_start` is the right-hand side of `let [mut] <ident> [: ...] = [path::]<rhs>;`,
-/// return `(ident, let_start, semicolon_offset)`.
-fn let_lhs_of(code: &str, rhs_start: usize) -> Option<(String, usize, usize)> {
-    let mut before = code[..rhs_start].trim_end();
-    if let Some(m) = re!(r"(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)+$").find(before) {
-        before = before[..m.start()].trim_end();
-    }
-    let eq_pos = before.len().checked_sub(1)?;
-    if before.as_bytes()[eq_pos] != b'=' || before[..eq_pos].ends_with('=') {
-        return None;
-    }
-    let stmt_before = &before[..eq_pos];
-    let let_re = re!(r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\b");
-    let cap = let_re.captures_iter(stmt_before).last()?;
-    let (whole, ident) = (cap.get(0)?, cap.get(1)?);
-    if stmt_before[whole.end()..].contains([';', '{', '}']) {
-        return None;
-    }
-    let (term, term_pos) = find_expr_end(code, rhs_start)?;
-    (term == b';').then(|| (ident.as_str().to_owned(), whole.start(), term_pos))
 }
 
 /// Cross-unit file references found in one Rust source file: `(line, target_unit, raw_path)`.
@@ -2175,12 +2446,18 @@ fn rust_unit_reads(
 ) -> Vec<(usize, String, String)> {
     let (no_comments, code) = rust_source::strip_comments(text);
     let literals: BTreeMap<_, _> = rust_source::string_literals(text).into_iter().collect();
+    let unix_only = if windows {
+        unix_only_spans(&code, &no_comments)
+    } else {
+        Vec::new()
+    };
     let env = ScanEnv {
         code: &code,
         no_comments: &no_comments,
         literals: &literals,
         unit_dir: ["units", own_unit],
         windows,
+        unix_only,
     };
     let file_dir: Vec<&str> = match path.rsplit_once('/') {
         Some((dir, _)) => dir.split('/').collect(),
@@ -2190,7 +2467,6 @@ fn rust_unit_reads(
         text,
         own_unit,
         units,
-        windows,
         hits: Vec::new(),
     };
 
@@ -2203,25 +2479,21 @@ fn rust_unit_reads(
         let Some(close) = rust_source::matching_delimiter(&code, open, open_b, close_b) else {
             continue;
         };
-        let Some((from_manifest, raw)) = include_path_arg(&env, open + 1, close) else {
+        let win = env.windows_at(m.start());
+        let Some((from_manifest, raw)) = include_path_arg(&env, open + 1, close, win) else {
             continue;
         };
         if from_manifest {
-            let trimmed = if windows {
+            let trimmed = if win {
                 raw.trim_start_matches(['/', '\\'])
             } else {
                 raw.trim_start_matches('/')
             };
-            let dir_ok = ends_with_sep(trimmed, windows);
-            hits.path(m.start(), &env.unit_dir, trimmed, dir_ok, false);
+            let dir_ok = ends_with_sep(trimmed, win);
+            hits.path(m.start(), &env.unit_dir, trimmed, dir_ok, false, win);
         } else {
-            hits.path(
-                m.start(),
-                &file_dir,
-                &raw,
-                ends_with_sep(&raw, windows),
-                false,
-            );
+            let dir_ok = ends_with_sep(&raw, win);
+            hits.path(m.start(), &file_dir, &raw, dir_ok, false, win);
         }
     }
 
@@ -2231,6 +2503,7 @@ fn rust_unit_reads(
     let mods = inline_mod_spans(&code, &attrs);
     let stem = submodule_stem(rel);
     for (attr_start, _, path_off, lit) in attrs {
+        let win = env.windows_at(path_off);
         let mut base: Vec<String> = file_dir.iter().map(|&s| s.to_owned()).collect();
         let mut ok = true;
         let mut pushed_stem = false;
@@ -2243,7 +2516,7 @@ fn rust_unit_reads(
                     pushed_stem = true;
                 }
                 let base_refs: Vec<&str> = base.iter().map(String::as_str).collect();
-                let Some(next) = resolve_repo_path(&base_refs, seg, windows) else {
+                let Some(next) = resolve_repo_path(&base_refs, seg, win) else {
                     ok = false;
                     break;
                 };
@@ -2252,71 +2525,40 @@ fn rust_unit_reads(
         }
         if ok {
             let base_refs: Vec<&str> = base.iter().map(String::as_str).collect();
-            hits.path(path_off, &base_refs, &lit, false, false);
+            hits.path(path_off, &base_refs, &lit, false, false, win);
         }
     }
 
     // 3. Build-time and test-time path expressions anchored at the unit directory.
     let is_build_rs = rel == "build.rs";
     let vars = collect_anchored_vars(&env);
-    let handled = scan_builders(&env, &vars, is_build_rs, &mut hits);
+    let mut handled = scan_builders(&env, &vars, is_build_rs, &mut hits);
 
-    // 3a. Anchored path chains (`Path::new`, `PathBuf::from`, `current_dir()`, manifest env).
-    let root_re = re!(r"\b(?:Path::new|PathBuf::from|current_dir|var|var_os)\s*\(");
-    for m in root_re.find_iter(&code) {
-        if preceded_by_dot(&code, m.start()) || in_spans(&handled, m.start()) {
-            continue;
-        }
-        let Some((after, parts, dir_ok)) = parse_anchored_root(&env, &env.unit_dir, m.start())
-        else {
-            continue;
-        };
-        let (_, resolved) = walk_join_chain(&env, after, parts, dir_ok);
-        if let Some((final_parts, final_dir_ok)) = resolved {
-            let raw = final_parts.join("/");
-            let allow_dir = is_build_rs || final_dir_ok;
-            hits.parts(m.start(), &final_parts, &raw, allow_dir, !is_build_rs);
-        }
-    }
-
-    // 3b. `.join(...)` chains on local variables anchored to the unit directory.
-    let var_join_re = re!(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*join\s*\(");
-    for cap in var_join_re.captures_iter(&code) {
-        let Some(ident) = cap.get(1) else {
-            continue;
-        };
-        if preceded_by_dot_or_colon(&code, ident.start()) || in_spans(&handled, ident.start()) {
-            continue;
-        }
-        let name = ident.as_str();
-        let Some((parts, dir_ok)) = lookup_anchored_var(&vars, name, ident.start()) else {
-            continue;
-        };
-        let (_, resolved) = walk_join_chain(&env, ident.end(), parts.clone(), *dir_ok);
-        if let Some((final_parts, final_dir_ok)) = resolved {
-            let raw = final_parts.join("/");
-            let allow_dir = is_build_rs || final_dir_ok;
-            hits.parts(ident.start(), &final_parts, &raw, allow_dir, !is_build_rs);
-        }
-    }
-
-    // 3c. Qualified `fs::*` / `File::open` and imported unqualified `fs` calls (input arg 0).
-    let qual_fs_re = re!("(?:\\bFile::open|\\bfs::(?:read|read_to_string|read_dir\
+    // 3a. Qualified `fs::*` / `File::open` and scope-resolved imported `fs` calls (input arg 0).
+    //     For `copy(src, dst)`, suppress the destination arg span from the root scan below.
+    let qual_fs_re = re!("(?:\\bFile::open|\\bfs::(read|read_to_string|read_dir\
          |canonicalize|metadata|symlink_metadata|copy))\\s*\\(");
-    for m in qual_fs_re.find_iter(&code) {
-        if preceded_by_dot(&code, m.start()) {
+    for cap in qual_fs_re.captures_iter(&code) {
+        let Some(whole) = cap.get(0) else {
+            continue;
+        };
+        if preceded_by_dot(&code, whole.start()) {
             continue;
         }
-        let open = m.end() - 1;
+        let open = whole.end() - 1;
         let Some(close) = rust_source::matching_delimiter(&code, open, b'(', b')') else {
             continue;
         };
         let args = split_args(&code, open + 1, close);
+        if cap.get(1).is_some_and(|m| m.as_str() == "copy") && let Some(&dst) = args.get(1) {
+            handled.push(dst);
+        }
         if let Some(&(s, e)) = args.first()
             && let Some(lit) = single_literal(&code, &no_comments, &literals, s, e)
         {
-            let allow_dir = is_build_rs || ends_with_sep(lit, windows);
-            hits.path(m.start(), &env.unit_dir, lit, allow_dir, !is_build_rs);
+            let win = env.windows_at(whole.start());
+            let allow_dir = is_build_rs || ends_with_sep(lit, win);
+            hits.path(whole.start(), &env.unit_dir, lit, allow_dir, !is_build_rs, win);
         }
     }
     let imported_fs = imported_fs_fns(&code);
@@ -2326,22 +2568,71 @@ fn rust_unit_reads(
             let (Some(whole), Some(ident)) = (cap.get(0), cap.get(1)) else {
                 continue;
             };
-            if !imported_fs.contains(ident.as_str())
-                || preceded_by_dot_or_colon(&code, ident.start())
-            {
+            if preceded_by_dot_or_colon(&code, ident.start()) {
                 continue;
             }
+            let Some(orig) =
+                lookup_imported_fs(&code, &imported_fs, &mods, ident.as_str(), ident.start())
+            else {
+                continue;
+            };
             let open = whole.end() - 1;
             let Some(close) = rust_source::matching_delimiter(&code, open, b'(', b')') else {
                 continue;
             };
             let args = split_args(&code, open + 1, close);
+            if orig == "copy" && let Some(&dst) = args.get(1) {
+                handled.push(dst);
+            }
             if let Some(&(s, e)) = args.first()
                 && let Some(lit) = single_literal(&code, &no_comments, &literals, s, e)
             {
-                let allow_dir = is_build_rs || ends_with_sep(lit, windows);
-                hits.path(ident.start(), &env.unit_dir, lit, allow_dir, !is_build_rs);
+                let win = env.windows_at(ident.start());
+                let allow_dir = is_build_rs || ends_with_sep(lit, win);
+                hits.path(ident.start(), &env.unit_dir, lit, allow_dir, !is_build_rs, win);
             }
+        }
+    }
+
+    // 3b. Path root chains (`Path::new`, `PathBuf::from`, `current_dir()`, manifest env).
+    let root_re = re!(r"\b(?:Path::new|PathBuf::from|current_dir|var|var_os)\s*\(");
+    for m in root_re.find_iter(&code) {
+        if preceded_by_dot(&code, m.start()) || in_spans(&handled, m.start()) {
+            continue;
+        }
+        let Some((after, val, dir_ok)) = parse_path_root(&env, m.start()) else {
+            continue;
+        };
+        let (_, resolved) = walk_join_chain(&env, after, val, dir_ok);
+        if let Some((final_val, final_dir_ok)) = resolved
+            && let Some(final_parts) = final_val.resolve(&env.unit_dir)
+        {
+            let raw = final_parts.join("/");
+            let allow_dir = is_build_rs || final_dir_ok;
+            hits.parts(m.start(), &final_parts, &raw, allow_dir, !is_build_rs);
+        }
+    }
+
+    // 3c. `.join(...)` chains on tracked local variables.
+    let var_join_re = re!(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*join\s*\(");
+    for cap in var_join_re.captures_iter(&code) {
+        let Some(ident) = cap.get(1) else {
+            continue;
+        };
+        if preceded_by_dot_or_colon(&code, ident.start()) || in_spans(&handled, ident.start()) {
+            continue;
+        }
+        let name = ident.as_str();
+        let Some((val, dir_ok)) = lookup_anchored_var(&vars, name, ident.start()) else {
+            continue;
+        };
+        let (_, resolved) = walk_join_chain(&env, ident.end(), val.clone(), *dir_ok);
+        if let Some((final_val, final_dir_ok)) = resolved
+            && let Some(final_parts) = final_val.resolve(&env.unit_dir)
+        {
+            let raw = final_parts.join("/");
+            let allow_dir = is_build_rs || final_dir_ok;
+            hits.parts(ident.start(), &final_parts, &raw, allow_dir, !is_build_rs);
         }
     }
 
@@ -3602,13 +3893,18 @@ mod tests {
                 "`cap`",
             ),
             (
+                "units/tree/tests/suite/main.rs",
+                "mod inner { #[path = \"../../../../cap/src/part.rs\"] mod part; }\n",
+                "`cap`",
+            ),
+            (
                 "units/tree/build.rs",
                 "fn main() { let _ = std::path::Path::new(\"../cap/unit.toml\"); }\n",
                 "`cap`",
             ),
             (
                 "units/tree/build.rs",
-                "use std::fs::read_to_string;\nfn main() { let _ = read_to_string(\"../cap/unit.toml\"); }\n",
+                "use std::fs::{\n    read_to_string,\n};\nfn main() { let _ = read_to_string(\"../cap/unit.toml\"); }\n",
                 "`cap`",
             ),
             (
@@ -3623,7 +3919,7 @@ mod tests {
             ),
             (
                 "units/tree/build.rs",
-                "fn main() { let mut base = std::path::PathBuf::from(\"src\"); base = std::path::PathBuf::from(\"..\"); let _ = std::fs::read(base.join(\"cap/unit.toml\")); }\n",
+                "fn main() { let mut base = std::path::PathBuf::from(\"src\"); { base = std::path::PathBuf::from(\"..\"); } let _ = std::fs::read(base.join(\"cap/unit.toml\")); }\n",
                 "`cap`",
             ),
             (
@@ -3638,22 +3934,37 @@ mod tests {
             ),
             (
                 "units/tree/tests/integration.rs",
-                "fn t() { let _ = std::fs::OpenOptions::new().read(true).open(\"../cap/unit.toml\"); }\n",
+                "fn t() { let _ = std::fs::OpenOptions::new().read(true).open(&std::path::Path::new(\"../cap/unit.toml\")); }\n",
                 "`cap`",
             ),
             (
                 "units/tree/tests/integration.rs",
-                "fn t() { let mut opts = std::fs::OpenOptions::new(); opts.read(true); let _ = opts.open(\"../cap/unit.toml\"); }\n",
+                "fn t() { let mut opts = std::fs::OpenOptions::new(); { let opts = 0; let _ = opts; } opts.read(true); let _ = opts.open(\"../cap/unit.toml\"); }\n",
                 "`cap`",
             ),
             (
                 "units/tree/tests/integration.rs",
-                "fn t() { let _ = std::process::Command::new(\"cargo\").arg(\"../cap/Cargo.toml\"); }\n",
+                "fn t() { let _ = std::process::Command::new(\"cargo\").arg(&std::path::Path::new(\"../cap/Cargo.toml\")); }\n",
                 "`cap`",
             ),
             (
                 "units/tree/tests/integration.rs",
-                "fn t() { let mut cmd = std::process::Command::new(\"cat\"); let _ = cmd.arg(\"../cap/unit.toml\").status(); }\n",
+                "fn t() { let mut cmd = std::process::Command::new(\"cat\"); { let cmd = 0; let _ = cmd; } let _ = cmd.arg(\"../cap/unit.toml\").status(); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/tests/integration.rs",
+                "fn t() { let mut cmd = std::process::Command::new(\"echo\"); cmd = std::process::Command::new(\"cat\"); let _ = cmd.arg(\"../cap/unit.toml\").status(); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/tests/integration.rs",
+                "fn t() { let mut cmd = std::process::Command::new(\"cat\"); let _ = cmd.arg(\"cap/unit.toml\").status(); let _ = cmd.current_dir(\"..\").status(); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/tests/integration.rs",
+                "fn t() { let p = std::path::Path::new(\"cap/unit.toml\"); let _ = std::process::Command::new(\"cat\").current_dir(\"..\").arg(p).status(); }\n",
                 "`cap`",
             ),
             (
@@ -3751,8 +4062,11 @@ mod tests {
              let _ = std::path::Path::new(\"../tree/unit.toml\");\n\
              let _ = std::path::Path::new(\"src\").join(\"../cap/unit.toml\");\n\
              let _ = copy(\"input\", \"../cap/output\");\n\
+             let _ = std::fs::copy(\"input\", std::path::Path::new(\"../cap/output\"));\n\
              let _ = store::read(\"../cap/unit.toml\");\n\
-             }\n",
+             }\n\
+             mod a { use std::fs::read_to_string; }\n\
+             mod b { fn read_to_string(_: &str) {} fn f() { read_to_string(\"../cap/unit.toml\"); } }\n",
         );
         set(
             &mut mem,
@@ -3776,7 +4090,7 @@ mod tests {
                  let _ = std::process::Command::new(\"cargo\").current_dir(temp.path()).arg(\"../cap/Cargo.toml\");\n\
                  let _ = std::process::Command::new(\"cat\").current_dir(\"src\").arg(std::path::Path::new(\"../cap/unit.toml\"));\n\
                  let mut base = std::path::PathBuf::from(\"..\");\n\
-                 base = temp.path().to_path_buf();\n\
+                 { base = std::path::PathBuf::from(\"src\"); }\n\
                  let _ = std::fs::read(base.join(\"cap/unit.toml\"));\n\
                  if let local = std::path::PathBuf::from(\"..\") { let _ = local; }\n\
                  let _ = local.join(\"cap/unit.toml\");\n\
@@ -3784,18 +4098,20 @@ mod tests {
         );
         assert_eq!(judged(mem), []);
 
-        // A unit targeting Windows splits both `\` and `/` (including mixed separators).
+        // A unit targeting both Unix and Windows respects `#[cfg(unix)]` while splitting
+        // `\` and `/` (including mixed separators) on Windows-reachable items.
         let mut win = with_unit_reads(None);
         set(
             &mut win,
             "units/tree/unit.toml",
-            "name = \"tree\"\njob = \"x\"\nplatforms = [\"windows-x86_64\"]\n\
+            "name = \"tree\"\njob = \"x\"\nplatforms = [\"linux-x86_64\", \"windows-x86_64\"]\n\
              provides = [\"evt.tree.changed.v1\"]\n",
         );
         set(
             &mut win,
             "units/tree/src/lib.rs",
-            "const MIXED: &str = include_str!(r\"..\\..\\cap/unit.toml\");\n",
+            "#[cfg(unix)]\nconst UNIX_ONLY: &str = include_str!(r\"..\\..\\cap\\unit.toml\");\n\
+             const MIXED: &str = include_str!(r\"..\\..\\cap/unit.toml\");\n",
         );
         let found = findings(win);
         assert_eq!(found.len(), 1, "{found:?}");
