@@ -287,11 +287,27 @@ impl Config {
 
     /// `[seat-agy]` of `path`; a host file that is not there is an empty table.
     pub fn load(path: &std::path::Path, ctx: &Ctx) -> anyhow::Result<Self> {
-        Self::load_with(ctx, || match std::fs::read_to_string(path) {
+        Self::load_with(ctx, || Self::read(path))
+    }
+
+    /// `load` for `health`: it makes, locks and writes nothing, and says what would keep
+    /// the next command from doing so.
+    pub fn look(path: &std::path::Path, ctx: &Ctx) -> anyhow::Result<Self> {
+        let defaults = Self::resolve_kept(&Settings::default());
+        let mut seen = Self::resolve(&Self::read(path)?, ctx)?;
+        let root = seen.logins.root.clone();
+        if seen.kept.recall(&root, defaults.good()) {
+            seen.kept.foresee(&root);
+        }
+        Ok(seen)
+    }
+
+    fn read(path: &std::path::Path) -> anyhow::Result<Settings> {
+        match std::fs::read_to_string(path) {
             Ok(text) => Ok(hgl_ai_kit::settings::parse_at(&text, path, UNIT)?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
             Err(e) => anyhow::bail!("reading {}: {e}", path.display()),
-        })
+        }
     }
 
     /// `load`, from settings that can change between two calls of `read`.
