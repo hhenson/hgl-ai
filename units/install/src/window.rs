@@ -488,7 +488,9 @@ pub async fn lander(host: &Host, repo: &str) -> Result<()> {
     if let Err(e) = shown(host, &settings, repo, &mut out).await {
         out.unknown = Some(format!("{e:#}"));
     }
-    report!("{}", serde_json::to_string(&out)?);
+    // `report!` runs its arguments in a closure, which takes no `?`.
+    let said = serde_json::to_string(&out)?;
+    report!("{said}");
     Ok(())
 }
 

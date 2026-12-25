@@ -530,8 +530,9 @@ fn released(answer: &str, ok: bool, halt: &mut Halt) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::Host as Shared;
     use super::*;
-    use crate::sys::Output;
+    use crate::sys::{Input, Output};
     use hgl_ai_kit::testing::hub_process::OwnedDir;
 
     const GOOD: &str = r#"[{"name":"lander lease","level":"ok","detail":"absent"},
@@ -722,6 +723,173 @@ mod tests {
         owner.note(&record_name("o/one"), "{}").unwrap();
         let why = owner.withheld(&repos).unwrap_err().to_string();
         assert!(why.contains("cannot be read"), "{why}");
+    }
+
+    /// The host of `install landing` with a forge and both stacks, for whole runs.
+    struct Whole {
+        host: Shared,
+        repo: String,
+        seen: RefCell<Seen>,
+        /// Who may push after each write, and how many administrators are left.
+        writes: RefCell<Vec<Vec<String>>>,
+        administrators: Cell<i32>,
+        /// The answer to the next write is lost.
+        lose: Cell<bool>,
+    }
+
+    impl System for Whole {
+        fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
+            let line = cmd.line();
+            let said = if line.ends_with(" install window-forge") {
+                let Input::Secret(input) = &cmd.input else {
+                    panic!("no request")
+                };
+                let request: Request = serde_json::from_slice(input).unwrap();
+                assert_eq!(request.repo, self.repo);
+                let mut seen = self.seen.borrow_mut();
+                match request.step {
+                    Step::Open => self.administrators.set(self.administrators.get() + 1),
+                    Step::Close => self.administrators.set(self.administrators.get() - 1),
+                    Step::Look => (),
+                    Step::Write => {
+                        let change = request.change.unwrap();
+                        assert_eq!(change.seen, *seen);
+                        for (key, value) in change.fields.as_object().unwrap() {
+                            seen.rule[key] = value.clone();
+                        }
+                        let push = access::listed(&seen.rule, "push_whitelist_usernames");
+                        self.writes.borrow_mut().push(push);
+                        if self.lose.take() {
+                            return Ok(Output::success(""));
+                        }
+                    }
+                }
+                serde_json::to_string(&*seen).unwrap()
+            } else if line.contains(" install window-lander ") {
+                let lander = Lander {
+                    running: true,
+                    ..Lander::default()
+                };
+                serde_json::to_string(&lander).unwrap()
+            } else if line.contains(" doctor --landing-released ") {
+                return Ok(Output::success(GOOD));
+            } else {
+                return self.host.run(cmd);
+            };
+            let said = serde_json::json!({"ok": true, "messages": [said]});
+            Ok(Output::success(said.to_string()))
+        }
+    }
+
+    impl Whole {
+        /// v3 has the window, and v2 is off but listed.
+        fn new() -> Self {
+            let host = Shared::new();
+            let plan = fs::read_to_string(host.file("plan.toml")).unwrap();
+            let plan: toml::Table = toml::from_str(&plan).unwrap();
+            let repo = plan["receiver"]["repositories"][0].as_str().unwrap();
+            let name = repo.rsplit('/').next().unwrap();
+            let v2 = format!("[github]\nrepos = [{name:?}]\n");
+            fs::write(host.file("base/v2.toml"), v2).unwrap();
+            let hooks = host.file(&format!("base/f/repos/{}.git/hooks", repo.to_lowercase()));
+            fs::create_dir_all(hooks.join("pre-receive.d")).unwrap();
+            for hook in ["reference-transaction", "pre-receive.d/receiver"] {
+                fs::write(hooks.join(hook), "").unwrap();
+            }
+            let landing = host.file("plan.toml");
+            let file = format!(
+                "landing = {landing:?}\nrepository = {repo:?}\n[v2]\nprincipal = 'v2-bot'\n\
+                 user = 'v2'\ncheck = ['v2']\nsettings = ['/v2.toml']\nrunners = []\n\
+                 stopped = []\nscripts = []\n"
+            );
+            let path = host.file("window.toml");
+            fs::write(&path, file).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            let seen = Seen {
+                rule: serde_json::json!({
+                    "enable_push": true, "enable_push_whitelist": true,
+                    "push_whitelist_usernames": ["v3-lander"],
+                    "enable_merge_whitelist": true, "merge_whitelist_usernames": [],
+                    "apply_to_admins": true, "required_approvals": 1,
+                }),
+                main: "c1".into(),
+                mark: None,
+                may_write: true,
+                statuses: BTreeMap::new(),
+            };
+            let whole = Self {
+                repo: repo.into(),
+                host,
+                seen: RefCell::new(seen),
+                writes: Default::default(),
+                administrators: Default::default(),
+                lose: Default::default(),
+            };
+            whole.follow(false);
+            whole
+        }
+
+        /// The landing rules in force, as `install landing FILE --policy` leaves them.
+        fn follow(&self, on: bool) {
+            let rules = fs::read_to_string(self.host.file("landing.toml")).unwrap();
+            let mut rules: toml::Table = toml::from_str(&rules).unwrap();
+            let name = self.repo.rsplit('/').next().unwrap();
+            let gate = rules["github"]["gate"][name].as_table_mut().unwrap();
+            gate.insert("followed".into(), on.into());
+            let dir = self.host.file("base/etc/hgl-v3");
+            fs::create_dir_all(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let path = dir.join("landing.toml");
+            fs::write(&path, toml::to_string(&rules).unwrap()).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        /// One run: what it said, or its error after that.
+        fn go(&self, to: Option<Holder>) -> std::result::Result<String, String> {
+            let owner = Owner {
+                sys: self,
+                uid: unsafe { libc::geteuid() },
+                base: self.host.file("base"),
+                installer: self.host.file("installer"),
+            };
+            crate::MESSAGES.set(Some(vec![]));
+            let done = owner.window(&self.host.file("window.toml"), to);
+            let said = crate::MESSAGES.take().unwrap().join("\n");
+            assert_eq!(self.administrators.get(), 0, "{said}");
+            match done {
+                Ok(()) => Ok(said),
+                Err(e) => Err(format!("{said}\n{e:#}")),
+            }
+        }
+    }
+
+    #[test]
+    fn whole_runs_hand_the_window_over_past_a_lost_answer() {
+        let w = Whole::new();
+        let said = w.go(Some(Holder::V2)).unwrap_err();
+        assert!(said.contains("DO: v3's lander has nothing left"), "{said}");
+        assert!(w.writes.borrow().is_empty());
+        w.follow(true);
+        w.lose.set(true);
+        let said = w.go(Some(Holder::V2)).unwrap_err();
+        assert!(said.contains("did not end well"), "{said}");
+        assert_eq!(*w.writes.borrow(), [Vec::<String>::new()]);
+        // The next run finds the first write done and goes on from there.
+        let said = w.go(Some(Holder::V2)).unwrap();
+        assert!(said.contains("v2 has the landing window"), "{said}");
+        assert!(said.contains("v2 is still stopped there"), "{said}");
+        assert_eq!(w.writes.take(), [vec![], vec!["v2-bot".to_owned()]]);
+        assert_eq!(w.seen.borrow().rule["required_approvals"], 1);
+        // A second run, and a look, write nothing.
+        w.go(Some(Holder::V2)).unwrap();
+        let said = w.go(None).unwrap();
+        assert!(said.contains("now can land: neither"), "{said}");
+        assert!(w.writes.borrow().is_empty());
+
+        w.go(Some(Holder::V3)).unwrap();
+        w.follow(false);
+        let said = w.go(None).unwrap();
+        assert!(said.contains("now can land: v3"), "{said}");
     }
 
     #[test]

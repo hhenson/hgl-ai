@@ -2033,7 +2033,7 @@ mod tests {
     const KEY: &str = "the receiver's private key";
 
     /// The host's commands, played. `refuse` names one that fails.
-    struct Host {
+    pub(super) struct Host {
         dir: OwnedDir,
         ran: RefCell<Vec<(String, String)>>,
         /// The seconds that each command of the installer may take.
@@ -2310,7 +2310,7 @@ mod tests {
     }
 
     impl Host {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let dir = OwnedDir::new("owner").unwrap();
             let at = |p: &str| dir.path().join(p);
             fs::create_dir_all(at("base/etc/f")).unwrap();
@@ -2468,7 +2468,7 @@ mod tests {
             fs::write(self.file("base/etc/f/app.ini"), ini).unwrap();
         }
 
-        fn file(&self, name: &str) -> PathBuf {
+        pub(super) fn file(&self, name: &str) -> PathBuf {
             self.dir.path().join(name)
         }
 

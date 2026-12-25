@@ -184,7 +184,8 @@ impl Request {
             Step::Look => self.look(&self.door.api(sys)?)?,
             Step::Write => self.write(&self.door.api(sys)?)?,
         };
-        report!("{}", serde_json::to_string(&seen)?);
+        let said = serde_json::to_string(&seen)?;
+        report!("{said}");
         Ok(())
     }
 }
