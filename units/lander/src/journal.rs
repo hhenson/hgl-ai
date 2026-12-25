@@ -362,6 +362,9 @@ struct Kept {
     /// The request of the active entry, where `queue-renew` made its drop pending and no
     /// operator's drop of it is known. If its push missed, its asker is told.
     untold: Option<String>,
+    /// The lost asks whose refusal is still to be stated. They have left the queue, so none
+    /// holds up another ask.
+    owed: Vec<LandAsk>,
 }
 
 impl Kept {
@@ -377,7 +380,23 @@ impl Kept {
             gates: Vec::new(),
             renewed: BTreeMap::new(),
             untold: None,
+            owed: Vec::new(),
         })
+    }
+
+    /// The refusal of this lost ask is still to be stated.
+    fn owe(&mut self, ask: LandAsk) {
+        if self.owed.iter().all(|a| a.request != ask.request) {
+            self.owed.push(ask);
+        }
+    }
+
+    /// Whether a refusal can be stated of this ask.
+    fn can_owe(repo: &str, ask: &LandAsk) -> bool {
+        ask.repo == repo
+            && ask.pr > 0
+            && hub::is_id(&ask.request)
+            && crate::git::full_head(&ask.head)
     }
 
     /// The dispatch document with this in it.
@@ -407,6 +426,9 @@ impl Kept {
         }
         if let Some(untold) = &self.untold {
             value["untold"] = json!(untold);
+        }
+        if !self.owed.is_empty() {
+            value["owed"] = json!(self.owed);
         }
         Ok(value)
     }
@@ -511,6 +533,34 @@ async fn state_once(hub: &dyn Hub, event: Draft) -> Result<()> {
         ensure!(prior.is_some_and(|m| says(&m)), conflict());
     }
     Ok(())
+}
+
+/// What [queue::lost_key] holds.
+fn lost_mark(id: &str) -> Value {
+    json!({"request": id})
+}
+
+/// Whether a document says that this ask was refused.
+async fn marked_lost(hub: &dyn Hub, repo: &str, id: &str) -> Result<bool> {
+    let key = queue::lost_key(repo, id)?;
+    let Some(doc) = hub.doc_get(&key).await? else {
+        return Ok(false);
+    };
+    match doc.value == lost_mark(id) {
+        true => Ok(true),
+        false => Err(anyhow::anyhow!("{key} does not name its ask").context(BESIDE)),
+    }
+}
+
+/// Whether the hub still has the event of this ask's refusal. Any sender can take its ID.
+async fn told_refused(hub: &dyn Hub, id: &str) -> Result<bool> {
+    let told = hub.fetch(&crate::standing::refused_id(id)).await?;
+    Ok(told.is_some_and(|m| {
+        m.place.stream == hub::EVENTS
+            && m.env.sender == "lander"
+            && m.env.kind == "evt.lander.refused"
+            && m.body["request"] == id
+    }))
 }
 
 /// Why the dispatch document cannot be read, at this revision of it.
@@ -670,6 +720,12 @@ impl Journal {
             false => Err(anyhow::anyhow!("no drop of it is pending")),
         };
         in_part("untold", named)?;
+        let owed: Vec<LandAsk> = part(value, "owed")?.unwrap_or_default();
+        let sound = match owed.iter().all(|ask| Kept::can_owe(repo, ask)) {
+            true => Ok(()),
+            false => Err(anyhow::anyhow!("no refusal can be stated of an ask in it")),
+        };
+        in_part("owed", sound)?;
         Ok(Kept {
             queue,
             attempt,
@@ -681,6 +737,7 @@ impl Journal {
             gates: part(value, "gates")?.unwrap_or_default(),
             renewed: part(value, "renewed")?.unwrap_or_default(),
             untold,
+            owed,
         })
     }
 
@@ -865,17 +922,8 @@ impl Journal {
     /// however old, and keeps events for a time only, so the document counts first
     /// (hgl-ai#5258).
     async fn was_refused(&self, id: &str) -> Result<bool> {
-        let lost = queue::lost_key(&self.repo, id)?;
-        if self.hub.doc_get(&lost).await?.is_some() {
-            return Ok(true);
-        }
-        let told = self.hub.fetch(&crate::standing::refused_id(id)).await?;
-        Ok(told.is_some_and(|m| {
-            m.place.stream == hub::EVENTS
-                && m.env.sender == "lander"
-                && m.env.kind == "evt.lander.refused"
-                && m.body["request"] == id
-        }))
+        let hub = self.hub.as_ref();
+        Ok(marked_lost(hub, &self.repo, id).await? || told_refused(hub, id).await?)
     }
 
     /// What is kept beside the queue of this ask and of its pull request.
@@ -1338,6 +1386,34 @@ impl Journal {
         self.save(kept).await
     }
 
+    /// State the refusal of each lost ask that is owed. The answer says why one cannot be
+    /// stated, as where its event's ID is taken: it stays owed, and nothing waits for it. An
+    /// error is of the hub or of the save.
+    pub async fn state_owed(&mut self) -> Result<Option<String>> {
+        let (mut left, mut why) = (Vec::new(), None);
+        for ask in &self.kept.owed {
+            match state_once(self.hub.as_ref(), renew::lost_event(ask)).await {
+                Ok(()) => {}
+                Err(e) if e.is::<HubError>() => return Err(e),
+                Err(e) => {
+                    why.get_or_insert_with(|| {
+                        let LandAsk {
+                            repo, pr, request, ..
+                        } = ask;
+                        format!("{repo}#{pr}: {request} is lost, and that cannot be stated: {e:#}")
+                    });
+                    left.push(ask.clone());
+                }
+            }
+        }
+        if left.len() < self.kept.owed.len() {
+            let mut kept = self.kept.clone();
+            kept.owed = left;
+            self.save(kept).await?;
+        }
+        Ok(why)
+    }
+
     /// The identity of the forge, where an attempt can be made on it. Before any
     /// write: the receiver that answered for the change takes it.
     async fn primary(&self, remote: &Remotes, gate: &Gate<'_>) -> Result<String> {
@@ -1657,9 +1733,8 @@ impl Journal {
                 } else {
                     if record.over.is_none() {
                         if kept.untold.as_ref() == Some(&record.ask.request) {
-                            // The fence made the miss final, so a repeat states the same. The
-                            // saved refusal can be another ask's, which holds up nothing here.
-                            state_once(self.hub.as_ref(), renew::lost_event(&record.ask)).await?;
+                            // Saved with the miss, and stated after it: see `state_owed`.
+                            kept.owe(record.ask.clone());
                         }
                         kept.queue.settle(&record.ask, false)?;
                     }

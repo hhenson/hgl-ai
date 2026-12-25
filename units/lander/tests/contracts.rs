@@ -730,6 +730,8 @@ async fn an_unreadable_dispatch_document_stays_as_it_is_and_its_bad_part_is_name
     let saved = h.doc_get(NAME).await?.unwrap();
     let (good, mut revision) = (saved.value, saved.revision);
 
+    let no_pull = json!({"repo":"hgl-ai","pr":0,"head":"d".repeat(40),
+        "asked_at":"20261201T000000Z","request":"land-1","revision":1});
     let mut cases = Vec::new();
     for shape in [json!(null), json!([]), json!("text"), json!(7)] {
         cases.push((shape, "it is not an object".to_owned()));
@@ -749,6 +751,8 @@ async fn an_unreadable_dispatch_document_stays_as_it_is_and_its_bad_part_is_name
         ("counted", json!({})),
         ("renewed", json!(7)),
         ("untold", json!("other")),
+        ("owed", json!(7)),
+        ("owed", json!([no_pull])),
         ("_lease", json!(7)),
     ] {
         let mut value = good.clone();

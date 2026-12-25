@@ -1350,7 +1350,13 @@ impl Lander {
             self.show_count(&lane.repo, journal);
             let unsettled = settled.is_err();
             let stated = match settled {
-                Ok(()) => journal.state_refusal().await,
+                Ok(()) => match journal.state_owed().await {
+                    Ok(owed) => {
+                        trouble = owed;
+                        journal.state_refusal().await
+                    }
+                    Err(e) => Err(e),
+                },
                 Err(e) => Err(e),
             };
             let queue = journal.queue();

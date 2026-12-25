@@ -908,7 +908,7 @@ async fn a_saved_drop_is_not_refused_while_the_queue_cannot_be_read() -> Result<
 /// of it, or where none of it reads the record of the `set-aside`.
 #[tokio::test]
 async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> Result<()> {
-    for left in ["attempt", "ask", "staged", "aside"] {
+    for left in ["attempt", "stale", "ask", "staged", "aside"] {
         let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
         left_open(&fleet, &hub, true).await?;
         let main = fleet.on(MAIN).await?;
@@ -926,7 +926,7 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
                 return;
             }
             value.as_object_mut().unwrap().remove("drops");
-            if left != "attempt" {
+            if left == "ask" || left == "staged" {
                 value["attempt"] = json!({});
                 value["attempt"][left] = json!({"pr":35});
                 return;
@@ -937,8 +937,11 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
             let mut attempt = open.clone();
             attempt["ask"] = row.clone();
             attempt["nonce"] = json!("nonce-35");
-            attempt["staged"]["pr"] = json!(35);
-            attempt["staged"]["head"] = json!(head);
+            // Else these two still name the landing of 34, and all the rest does not.
+            if left == "attempt" {
+                attempt["staged"]["pr"] = json!(35);
+                attempt["staged"]["head"] = json!(head);
+            }
             attempt["staged"]["merge"] = json!("d".repeat(40));
             attempt["mark"] = json!(7);
             value["attempt"] = attempt;
@@ -960,7 +963,7 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
         assert!(said.contains("the attempt did not land"), "{said}");
         assert_eq!(fleet.asks().await?[0]["request"], "land-35");
         assert_eq!(fleet.on(MAIN).await?, main);
-        if left == "attempt" {
+        if left == "attempt" || left == "stale" {
             let counted = last_of(&hub, KEY)["counted"].clone();
             let lost = json!({"nonce":"nonce-35","outcome":"lost"});
             assert!(counted.as_array().unwrap().contains(&lost), "{counted}");
@@ -970,8 +973,28 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
     Ok(())
 }
 
+/// Zero is no pull request, so it names no other attempt than the one that landed.
+#[tokio::test]
+async fn a_pull_request_of_zero_does_not_hide_a_landing() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    left_open(&fleet, &hub, true).await?;
+    let main = fleet.on(MAIN).await?;
+    let (at, _) = edit(&fleet, |value| {
+        value["asks"] = json!([]);
+        value["attempt"] = json!({"ask":{"pr":0},"staged":{"pr":0}});
+    })
+    .await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    done(renewal(&fleet, at).await?);
+    let landed = stated(&hub, LANDED);
+    assert_eq!(landed.len(), 1);
+    assert_eq!(landed[0].body["merge"]["merge_commit"], main);
+    running.stop().await?;
+    Ok(())
+}
+
 /// No drop of it is known. It never comes back, and its asker is told: at once, or where the
-/// attempt reads once its push is known to have missed.
+/// attempt reads once its push is known to have missed, also if the hub fails just then.
 #[tokio::test]
 async fn the_ask_of_an_attempt_is_refused_where_a_drop_cannot_be_read_and_none_is_known()
 -> Result<()> {
@@ -1009,7 +1032,11 @@ async fn the_ask_of_an_attempt_is_refused_where_a_drop_cannot_be_read_and_none_i
         done(renewal(&fleet, at).await?);
         assert_eq!(attempt_of(&hub).is_object(), stays, "{n}");
         assert_eq!(refused(&hub).is_empty(), stays, "{n}");
-        retried(&fleet, &lander, &hub, &idle, emptied).await;
+        if stays {
+            hub.cut(REFUSED, 0);
+        }
+        let told = |hub: &MemoryHub| emptied(hub) && !refused(hub).is_empty();
+        retried(&fleet, &lander, &hub, &idle, told).await;
         assert_eq!(refused(&hub), ["land-34"], "{n}");
         assert!(stated(&hub, LANDED).is_empty(), "{n}");
         assert_eq!(fleet.on(MAIN).await?, main, "{n}");
@@ -1078,13 +1105,112 @@ async fn a_refusal_that_cannot_be_stated_does_not_hold_up_the_end_of_another_ask
     let (lander, running) = fleet.start(fleet.site()).await?;
     done(renewal(&fleet, at).await?);
     assert_eq!(last_of(&hub, KEY)["refusal"]["ask"]["request"], "land-35");
-    let id = hgl_ai_lander::standing::refused_id("land-35");
-    let taken = Draft::new("evt.coordinator.decision", json!({})).id(id);
-    fleet.hub("coordinator").publish(taken).await?;
+    take_refused_id(&fleet, "land-35").await?;
     let told = |hub: &MemoryHub| !refused(hub).is_empty();
     retried(&fleet, &lander, &hub, &idle, told).await;
     assert_eq!(refused(&hub), ["land-34"]);
     assert!(stated(&hub, LANDED).is_empty());
+    running.stop().await?;
+    Ok(())
+}
+
+/// Take the ID that the event of this ask's refusal has, by an event that is no refusal.
+async fn take_refused_id(fleet: &Fleet, request: &str) -> Result<()> {
+    let id = hgl_ai_lander::standing::refused_id(request);
+    let taken = Draft::new("evt.coordinator.decision", json!({})).id(id);
+    fleet.hub("coordinator").publish(taken).await?;
+    Ok(())
+}
+
+/// The attempt of 34 missed, and its own refusal cannot be stated. The miss is saved, the
+/// refusal stays owed, and 35 lands.
+#[tokio::test]
+async fn a_miss_whose_refusal_cannot_be_stated_holds_up_no_other_ask() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    left_open(&fleet, &hub, false).await?;
+    let (at, _) = edit(&fleet, |value| value["dropping"] = json!(7)).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    done(renewal(&fleet, at).await?);
+    take_refused_id(&fleet, "land-34").await?;
+    let missed = |hub: &MemoryHub| attempt_of(hub)["state"] == "Missed";
+    retried(&fleet, &lander, &hub, &idle, missed).await;
+    assert_eq!(last_of(&hub, KEY)["owed"][0]["request"], "land-34");
+
+    let (head, facts) = second_change(&fleet).await?;
+    let turn = |m: &Message| m.env.kind == "evt.bridge.turn";
+    let work = facts.iter().position(turn).unwrap();
+    fleet.publish(&facts[..work]).await?;
+    let seen = |hub: &MemoryHub| last_of(hub, VISITS)["seen"]["35"].is_object();
+    retried(&fleet, &lander, &hub, &idle, seen).await;
+    fleet.publish(&facts[work..]).await?;
+    ask_35(&fleet, &head).await?;
+    retried(&fleet, &lander, &hub, &idle, landed).await;
+    let landed = stated(&hub, LANDED).pop().unwrap();
+    assert_eq!(landed.env.about.unwrap().pr, Some(35));
+    assert!(refused(&hub).is_empty());
+    assert_eq!(last_of(&hub, KEY)["owed"][0]["request"], "land-34");
+    running.stop().await?;
+    Ok(())
+}
+
+/// An event has the ID of the refusal of 34 and is none. An ask that reads stays. One that is
+/// lost is marked, also over a mark that names another, and its refusal is owed.
+#[tokio::test]
+async fn an_event_that_only_has_the_id_of_a_refusal_is_none() -> Result<()> {
+    const MARK_34: &str = "doc.lander.lost.demo.land-34";
+    for lost in [false, true] {
+        let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+        left_queued(&fleet).await?;
+        take_refused_id(&fleet, "land-34").await?;
+        let (at, _) = edit(&fleet, |value| match lost {
+            true => value["accepted"]["land-34"] = json!(7),
+            false => value["fences"] = json!(7),
+        })
+        .await?;
+        if lost {
+            let other = json!({"request":"another-id"});
+            fleet.hub("lander").doc_create(MARK_34, other).await?;
+        }
+        let (_lander, running) = fleet.start(fleet.site()).await?;
+        done(renewal(&fleet, at).await?);
+        assert!(refused(&hub).is_empty());
+        let (asks, saved) = (fleet.asks().await?, last_of(&hub, KEY));
+        if lost {
+            assert_eq!(asks, json!([]));
+            assert_eq!(saved["owed"][0]["request"], "land-34");
+            assert_eq!(last_of(&hub, MARK_34), json!({"request":"land-34"}));
+        } else {
+            assert_eq!(asks[0]["request"], "land-34");
+            assert!(saved.get("owed").is_none());
+            assert_eq!(last_of(&hub, MARK_34), Value::Null);
+        }
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// The renewal finds the refusal of 34 and stops before its plan is saved. The hub no longer
+/// has that event when it goes on.
+#[tokio::test]
+async fn a_refused_ask_stays_out_where_the_renewal_stopped_before_its_plan() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    left_queued(&fleet).await?;
+    let id = hgl_ai_lander::standing::refused_id("land-34");
+    let body = json!({"failure":"blocked","kind":"BLOCKED","line":"demo#34: stopped BLOCKED",
+        "retry":false,"request":"land-34"});
+    let event = Draft::new(REFUSED, body).id(id);
+    fleet.hub("lander").publish(event).await?;
+    let (at, _) = edit(&fleet, |value| value["fences"] = json!(7)).await?;
+    let (_lander, mut running) = fleet.start(fleet.site()).await?;
+    hub.cut(PLAN, 0);
+    let ask = renewal(&fleet, at);
+    tokio::pin!(ask);
+    put_off(ask.as_mut(), &mut running, 1).await;
+    hub.remove(&stated(&hub, REFUSED)[0].place);
+    fleet.clock.advance(seconds(RETRY));
+    done(ask.await?);
+    assert_eq!(fleet.asks().await?, json!([]));
+    assert_eq!(last_of(&hub, KEY)["asks"], json!([]));
     running.stop().await?;
     Ok(())
 }

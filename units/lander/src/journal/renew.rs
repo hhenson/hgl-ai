@@ -136,8 +136,11 @@ struct Known {
     pr: Option<u64>,
     /// The old queue has it as open.
     open: bool,
-    /// It was refused, by whatever way.
+    /// It was refused, by whatever way, and the hub still has the event of that.
     refused: bool,
+    /// A document says that it was refused, and the hub has no event of it. So it does not
+    /// stay, and is refused again: an earlier renewal can have stopped before it told anyone.
+    marked: bool,
     /// The head is the one that Forge last named, and it is not certain that the ask is of it.
     latest: bool,
 }
@@ -622,11 +625,14 @@ impl Journal {
         };
         let queue = hub.doc_get(&plan.queue).await?;
         let queue = queue.context("the plan has lost its queue")?;
-        let kept = Self::restore(&repo, &queue.value)?;
+        let mut kept = Self::restore(&repo, &queue.value)?;
         let set_aside = kept.renewed.get(r.by).cloned();
         let set_aside = set_aside.context("the plan has no answer")?;
         self.while_held(r.holds()).await?;
-        self.while_held(sorter.carry_out(&plan)).await?;
+        let owed = self.while_held(sorter.carry_out(&plan)).await?;
+        for ask in owed {
+            kept.owe(ask);
+        }
         self.while_held(r.holds()).await?;
         self.lease.refresh().await?;
         self.save_if(kept, r.allowed).await?;
@@ -709,8 +715,9 @@ impl Sorter<'_> {
     }
 
     /// State what landed and what is lost, and end the fences of the landing. A repeat finds
-    /// what is done.
-    async fn carry_out(&self, plan: &Plan) -> Result<()> {
+    /// what is done. The answer has the lost asks whose refusal cannot be stated, as where its
+    /// event's ID is taken: the new queue owes them.
+    async fn carry_out(&self, plan: &Plan) -> Result<Vec<LandAsk>> {
         let hub = self.hub.as_ref();
         if let Some(landed) = &plan.landed
             && let Some(body) = &landed.event
@@ -726,17 +733,31 @@ impl Sorter<'_> {
                 Err(e) => return Err(e.into()),
             }
         }
+        let mut owed = Vec::new();
         for ask in read_pages::<LandAsk>(hub, &plan.lost).await? {
             self.mark_lost(&ask.request).await?;
-            state_once(hub, lost_event(&ask)).await?;
+            match state_once(hub, lost_event(&ask)).await {
+                Ok(()) => {}
+                Err(e) if e.is::<HubError>() => return Err(e),
+                Err(_) => owed.push(ask),
+            }
         }
-        Ok(())
+        Ok(owed)
     }
 
     /// Keep for good that this ask was refused, so that it is not taken when it comes again.
+    /// A document there that does not say so is written over.
     async fn mark_lost(&self, id: &str) -> Result<()> {
+        let (hub, mark) = (self.hub.as_ref(), lost_mark(id));
         let key = queue::lost_key(self.repo, id)?;
-        write_once(self.hub.as_ref(), &key, json!({"request": id})).await
+        match hub.doc_get(&key).await? {
+            None => write_once(hub, &key, mark).await?,
+            Some(doc) if doc.value == mark => {}
+            Some(doc) => {
+                hub.doc_update(&key, mark, doc.revision).await?;
+            }
+        }
+        Ok(())
     }
 
     /// What stays, what landed and what is lost. `whole`: as much as reads. Else no ask and
@@ -796,7 +817,8 @@ impl Sorter<'_> {
         };
         let is_decided = |id: &str| decided.as_ref().is_some_and(|d| d.ask.request == id);
         let stays = |a: &LandAsk| {
-            let open = known.get(&a.request).is_some_and(|k| !k.refused);
+            let k = known.get(&a.request);
+            let open = k.is_some_and(|k| !k.refused && !k.marked);
             whole && open && !undecided(&a.request)
         };
 
@@ -997,6 +1019,8 @@ impl Sorter<'_> {
         kept.ends = by_request(raw, "ends", dropped);
         kept.renewed = by_request(raw, "renewed", dropped);
         kept.counted = Counted::of(rows(raw, "counted", |_| true, dropped));
+        let sound = |ask: &LandAsk| Kept::can_owe(self.repo, ask);
+        kept.owed = rows(raw, "owed", sound, dropped);
         // Without its row the gate is asked for again.
         let sound = |gate: &AskedOn| crate::git::full_head(&gate.main);
         kept.gates = rows(raw, "gates", sound, dropped);
@@ -1048,18 +1072,22 @@ impl Sorter<'_> {
         for (id, k) in &mut all {
             k.ask = ask_of(self.repo, id, raw, public, read);
             let mut abouts = abouts(id, raw, public).into_iter();
-            k.pr = abouts.find_map(|about| about["pr"].as_u64());
+            k.pr = abouts.find_map(|about| about["pr"].as_u64().filter(|pr| *pr > 0));
         }
         if all.values().any(|k| k.ask.is_none()) {
             self.find(&mut all, raw, public).await?;
         }
         for (id, k) in &mut all {
-            let told = self.hub.fetch(&refused_id(id)).await?;
-            let told = told.filter(|m| m.place.stream == hub::EVENTS);
-            k.refused = told.is_some();
+            k.refused = told_refused(self.hub.as_ref(), id).await?;
             if k.refused {
                 self.mark_lost(id).await?;
+                continue;
             }
+            k.marked = match marked_lost(self.hub.as_ref(), self.repo, id).await {
+                // It says nothing of this ask.
+                Err(e) if e.is::<NotNow>() => false,
+                marked => marked?,
+            };
         }
         Ok(all)
     }
@@ -1239,15 +1267,12 @@ impl Sorter<'_> {
         let of_land = |a: &&LandAsk| a.pr == land.pr && a.head == land.head;
         // Any one part of the attempt can be the damaged one.
         let staged = &attempt["staged"];
-        let same = named
-            || attempt["nonce"] == made.nonce
-            || staged["merge"] == merge
-            || staged["pr"] == land.pr && staged["head"] == land.head;
+        let certain = named || attempt["nonce"] == made.nonce || staged["merge"] == merge;
         let owned = || known.values().filter(|k| k.own);
         let own = owned().filter_map(|k| k.ask.as_ref()).any(|a| of_land(&a));
         // Whether what is left names another attempt than the one that landed.
         // Each part counts alone, as the others can be the damaged ones.
-        let other_pr = |pr: Option<u64>| pr.is_some_and(|pr| pr != land.pr);
+        let other_pr = |pr: Option<u64>| pr.is_some_and(|pr| pr > 0 && pr != land.pr);
         let other_commit = |commit: &Value, landed: &str| {
             let commit = commit.as_str().filter(|c| crate::git::full_head(c));
             commit.is_some_and(|commit| commit != landed)
@@ -1264,6 +1289,10 @@ impl Sorter<'_> {
                 Some(ask) => ask.pr != land.pr || !k.latest,
                 None => other_pr(k.pr),
             });
+        // These two can be left of an earlier attempt, so they count only where nothing names
+        // another one.
+        let paired = staged["pr"] == land.pr && staged["head"] == land.head;
+        let same = certain || paired && !other;
         if !same && !own && (stated || other) {
             return Ok(None);
         }
