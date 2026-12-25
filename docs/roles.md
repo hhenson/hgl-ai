@@ -787,7 +787,8 @@ owner's 2026-12-01 preference in hgl-ai#641 within ROLE-11's eligibility rules.
   resident-memory watchdog. A tree in `/dev/shm` counts as memory; whoever makes
   one removes it when the run ends (the cap does not).
   On Linux a cap starts only when the host can hold it (hgl-ai#3051): the sizes of all
-  running caps, of every user, and its own are at most `[cap] total_gib` (400), and
+  running caps, of every user, and its own, each counted at `count_percent` (40) of its
+  size since few come near their limit, are at most `[cap] total_gib` (400), and
   `MemAvailable` is at least `reserve_gib` (20) plus `start_percent` (25) of its size.
   Else it waits and says for what and how long; `--time` starts with the command. The
   oldest waiting cap goes first: it keeps later ones from starting for `block_for` (300
