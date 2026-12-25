@@ -1541,3 +1541,167 @@ async fn an_act_without_its_proposal_is_not_asked_for_again() {
         assert_eq!(gate.fleet.thread(Q).await["state"], "answered");
     }
 }
+
+/// Closing an open question without an answer sends the asker one `note.answer` with `closed`
+/// true, no `by` and no `evt.owner.answer`. Replaying the override sends no second note, and
+/// `evt.bridge.note` writes no `taken_by` on the operator's message.
+#[tokio::test]
+async fn closing_an_open_question_sends_note_answer_with_closed_true() {
+    let fleet = Fleet::new().await;
+    let mut up = fleet.start().await;
+    fleet.question(&mut up).await;
+    let body = json!({
+        "way": "close",
+        "item": { "id": Q },
+        "reason": "asked again as q-feedf00e.",
+    });
+    let reply = fleet
+        .request("operator", "req.owner.override", "o-1", body.clone())
+        .await;
+    assert_eq!(reply.state, State::Done, "{reply:?}");
+    assert_eq!(fleet.thread(Q).await["state"], "closed");
+    assert!(fleet.events().is_empty());
+
+    let notes = fleet.notes(1).await;
+    assert_eq!(notes.len(), 1);
+    let (subject, env, note_body) = &notes[0];
+    assert_eq!(subject, "note.worker.impl.demo.12");
+    assert_eq!(env["kind"], "note.answer");
+    assert_eq!(env["sender"], "owner");
+    assert_eq!(
+        env["about"],
+        json!({ "repo": "demo", "issue": 12, "ask": Q })
+    );
+    assert_eq!(note_body["closed"], true);
+    assert!(note_body["by"].is_null());
+    assert_eq!(
+        note_body["text"],
+        "[operator] Question q-0123abcd was closed with no answer: asked again as q-feedf00e.\n"
+    );
+    assert!(hgl_ai_owner::schema::accepts("note.answer.v1", note_body));
+
+    // The same request asked again sends no second note.
+    let again = fleet
+        .request("operator", "req.owner.override", "o-1", body)
+        .await;
+    assert_eq!(again.state, State::Done, "{again:?}");
+    assert_eq!(fleet.sent("note.").len(), 1);
+    assert!(fleet.events().is_empty());
+
+    // The bridge's end event for the close note is handled cleanly and writes no `taken_by` on
+    // the operator's message.
+    let note_id = env["id"].as_str().unwrap();
+    let taken = json!({ "end": "turn", "turn": "20261225T090000Z-host-a-1" });
+    fleet.note_ended(&mut up, "e-end", note_id, taken).await;
+    assert!(fleet.thread(Q).await["messages"][0]["taken_by"].is_null());
+}
+
+/// Closing a control seat's question or a renamed deputy's question sends `note.answer` with
+/// `closed` true to the seat that an answer would go to now.
+#[tokio::test]
+async fn closing_a_control_or_renamed_deputy_question_reaches_its_seat() {
+    let fleet = Fleet::new().await;
+    fleet.give_deputy(None, &["quick"]).await;
+    let mut up = fleet.start().await;
+
+    let q_ctl = "q-11111111";
+    let ctl = Seat::Control {
+        name: "seat-ctl".into(),
+    };
+    fleet.seat_says(ctl, q_ctl, "ask-1", ask()).await;
+    assert_eq!(handled(&mut up, "ask-1").await, Handled::Done);
+    assert_eq!(fleet.closes("o-1", q_ctl).await.state, State::Done);
+
+    let q_dep = "q-22222222";
+    fleet.deputy_says("deputy", q_dep, "ask-2", ask()).await;
+    assert_eq!(handled(&mut up, "ask-2").await, Handled::Done);
+    fleet.give_deputy(Some("peer"), &["quick"]).await;
+    assert_eq!(fleet.closes("o-2", q_dep).await.state, State::Done);
+
+    let notes = fleet.notes(2).await;
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[0].0, "note.control.seat-ctl");
+    assert_eq!(notes[0].1["to"], "seat-ctl");
+    assert_eq!(
+        notes[0].1["about"],
+        json!({ "repo": "demo", "issue": 12, "ask": q_ctl })
+    );
+    assert_eq!(notes[0].2["closed"], true);
+    assert!(notes[0].2["by"].is_null());
+
+    assert_eq!(notes[1].0, "note.control.peer");
+    assert_eq!(notes[1].1["to"], "peer");
+    assert_eq!(notes[1].1["about"], json!({ "ask": q_dep }));
+    assert_eq!(notes[1].2["closed"], true);
+    assert!(notes[1].2["by"].is_null());
+    assert!(fleet.events().is_empty());
+}
+
+/// Closing a conversation, or closing an already-answered question to mend its record, sends no
+/// `note.answer` with `closed` true.
+#[tokio::test]
+async fn closing_a_conversation_or_answered_question_sends_no_close_note() {
+    let fleet = Fleet::new().await;
+    let mut up = fleet.start().await;
+    let c = fleet.said("r-1", start("Release cadence")).await;
+    fleet.notes(1).await;
+    assert_eq!(fleet.closes("o-1", &c).await.state, State::Done);
+    assert_eq!(fleet.thread(&c).await["state"], "closed");
+    assert_eq!(fleet.sent("note.").len(), 1);
+
+    fleet.question(&mut up).await;
+    fleet.said("r-2", accept(Q)).await;
+    fleet.notes(2).await;
+    fleet
+        .breaks(&format!("doc.owner.thread.{Q}"), json!({ "seq": "?" }))
+        .await;
+    assert_eq!(fleet.closes("o-2", Q).await.state, State::Done);
+    assert_eq!(fleet.thread(Q).await["state"], "answered");
+    let notes = fleet.sent("note.");
+    assert_eq!(notes.len(), 2);
+    assert!(notes.iter().all(|(_, _, body)| body["closed"].is_null()));
+}
+
+/// A close whose note is denied waits until the grant arrives, and one stopped after sending its
+/// note sends no second note on restart.
+#[tokio::test]
+async fn a_close_note_denied_or_stopped_is_sent_once() {
+    let fleet = Fleet::without_notes().await;
+    let mut up = fleet.start().await;
+    fleet.question(&mut up).await;
+    let back = async {
+        up.wait(|s| s.deferred.iter().any(|id| id == "o-1")).await;
+        assert_eq!(fleet.thread(Q).await["state"], "closed");
+        assert!(fleet.sent("note.").is_empty());
+        assert!(fleet.sent("evt.owner.override").is_empty());
+        fleet.bus.grant("owner", "note.>");
+        fleet.clock.advance(Duration::seconds(30));
+    };
+    let (done, ()) = tokio::join!(fleet.closes("o-1", Q), back);
+    assert_eq!(done.state, State::Done, "{done:?}");
+    let notes = fleet.sent("note.");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].1["kind"], "note.answer");
+    assert_eq!(notes[0].2["closed"], true);
+    let records = fleet.sent("evt.owner.override");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].2["outcome"], "done");
+    assert_eq!(records[0].2["before"]["state"], "open");
+    assert_eq!(records[0].2["after"]["state"], "closed");
+    up.stop().await.unwrap();
+
+    let fleet = Fleet::new().await;
+    let mut up = fleet.start().await;
+    fleet.question(&mut up).await;
+    fleet.bus.cut("doc.owner.override.o-1", 0);
+    let stops = async {
+        assert!(up.join().await.is_err());
+        assert_eq!(fleet.sent("note.").len(), 1);
+        assert!(fleet.sent("evt.owner.override").is_empty());
+        fleet.start().await
+    };
+    let (done, _up) = tokio::join!(fleet.closes("o-1", Q), stops);
+    assert_eq!(done.state, State::Done, "{done:?}");
+    assert_eq!(fleet.sent("note.").len(), 1);
+    assert_eq!(fleet.sent("evt.owner.override").len(), 1);
+}
