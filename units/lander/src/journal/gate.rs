@@ -595,10 +595,10 @@ impl Gate<'_> {
             .await;
         let gate = st.take(5, gate);
         let bases = gate.iter().flat_map(|(_, _, bases)| bases.iter().flatten());
-        let mains: BTreeSet<_> = bases.map(|base| &base.main[..12]).collect();
+        let mains: BTreeSet<_> = bases.map(Base::name).collect();
         if !mains.is_empty() {
             let mains = mains.into_iter().collect::<Vec<_>>().join(", ");
-            let why = format!("ok: passed on main {mains}, and its inputs are the same now");
+            let why = format!("ok: passed on {mains}, and its inputs are the same now");
             st.says(5, &why);
         }
         let tier = tier.and_then(|tier| st.take(1, tier));

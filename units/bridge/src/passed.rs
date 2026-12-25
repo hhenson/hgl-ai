@@ -7,6 +7,9 @@ use super::*;
 use kit::Check;
 use std::collections::BTreeSet;
 
+/// Why a note waits whose document cannot be read.
+pub(super) const NOTE_UNREAD: &str = "its document cannot be read, and only a drop gets past it";
+
 /// Why every seat is held while the rules are not to be read.
 pub(super) const UNREAD: &str = "the rules could not be read";
 
@@ -55,6 +58,11 @@ impl Known {
     /// No turn of this seat can take it now, whatever holds there are.
     pub fn stays(&self, msg: &Message) -> bool {
         self.away.contains(&msg.env.id) || self.unread.contains(&msg.env.id)
+    }
+
+    /// Its document cannot be read. It is still this seat's as far as anybody knows.
+    pub fn unread(&self, msg: &Message) -> bool {
+        self.unread.contains(&msg.env.id)
     }
 
     pub fn away(&self, msg: &Message) -> bool {
@@ -289,7 +297,7 @@ impl Known {
                 continue;
             }
             let why = if self.unread.contains(id) {
-                Some("its document cannot be read, and only a drop gets past it".into())
+                Some(NOTE_UNREAD.into())
             } else {
                 held(msg).or_else(|| self.why.get(id).cloned())
             };
@@ -360,6 +368,9 @@ impl Bridge {
         let mut rows = Vec::new();
         for (name, seat) in &self.seats {
             rows.extend(seat.known.list(name, &seat.pending, |msg| {
+                if deputy::is(&seat.cfg) && !state.stopped && !state.invalid {
+                    return seat.desk.why(&msg.env.id);
+                }
                 let task = dispatch::task(msg);
                 held_back(state, &seat.cfg, &task, now).or_else(|| {
                     // A hold can cover the note's topic alone. Its binding is the seat's.

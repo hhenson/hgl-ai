@@ -26,6 +26,7 @@ pub mod risk;
 mod schema;
 pub mod service;
 pub mod settings;
+mod stack;
 pub mod standing;
 pub mod tier;
 mod unread;

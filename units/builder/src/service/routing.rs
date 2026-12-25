@@ -3,7 +3,7 @@
 //! for an artifact whether another builder has more of its packages by now.
 use super::*;
 use crate::{
-    lane::{Peer, reserved_check},
+    lane::{Peer, Settings, reserved_check},
     placement::{BuilderRecord, ChangeSlot, choose_serving, sdk},
 };
 
@@ -70,16 +70,20 @@ pub(super) async fn control(h: &dyn Hub, host: &str) -> Result<String> {
     }
 }
 
+pub(crate) fn check_identity(h: &dyn Hub, cfg: &Settings) -> Result<()> {
+    ensure!(
+        match h.host() {
+            Some(host) => host == cfg.host,
+            None => cfg.peers.is_empty(),
+        },
+        "builder inventory does not match hub identity"
+    );
+    Ok(())
+}
+
 impl Worker {
     pub(super) fn check_identity(&self, h: &dyn Hub) -> Result<()> {
-        ensure!(
-            match h.host() {
-                Some(host) => host == self.lane.cfg.host,
-                None => self.lane.cfg.peers.is_empty(),
-            },
-            "builder inventory does not match hub identity"
-        );
-        Ok(())
+        check_identity(h, &self.lane.cfg)
     }
 
     /// The builders that `target` may mean, and why each unreachable one is so.

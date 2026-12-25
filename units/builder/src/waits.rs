@@ -67,6 +67,9 @@ pub struct Waits {
     /// back later is told again.
     #[serde(with = "text")]
     pub fault_known: Duration,
+    /// After how long the hub gives a request again that a standby returned.
+    #[serde(with = "text")]
+    pub standby_return: Duration,
 }
 
 impl Default for Waits {
@@ -89,6 +92,7 @@ impl Default for Waits {
             artifact_copy: Duration::from_secs(60),
             artifact_retry: Duration::from_secs(5),
             fault_known: Duration::from_secs(7 * 86400),
+            standby_return: Duration::from_secs(2),
         }
     }
 }
@@ -116,6 +120,7 @@ impl Waits {
                 "artifact_copy" => &mut waits.artifact_copy,
                 "artifact_retry" => &mut waits.artifact_retry,
                 "fault_known" => &mut waits.fault_known,
+                "standby_return" => &mut waits.standby_return,
                 _ => return Err("waits has a key that is not known".into()),
             };
             *field = value
@@ -152,6 +157,7 @@ impl Waits {
         within("artifact_copy", self.artifact_copy, 0, 600)?;
         within("artifact_retry", self.artifact_retry, 1, 60)?;
         within("fault_known", self.fault_known, 3600, 90 * 86400)?;
+        within("standby_return", self.standby_return, 1, 300)?;
         within("alive_every", self.alive_every, 1, 1800)?;
         // One sign may be late or lost.
         let two = 2 * self.alive_every.as_secs();
@@ -351,6 +357,10 @@ mod tests {
             (
                 "[builder.waits]\nfault_known = '59m'\n",
                 "waits.fault_known is not from 3600s to 7776000s",
+            ),
+            (
+                "[builder.waits]\nstandby_return = '0s'\n",
+                "waits.standby_return is not from 1s to 300s",
             ),
             (
                 "[builder.waits]\nalive_every = '70s'\n",

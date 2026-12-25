@@ -67,14 +67,30 @@ the key and never its value.
 | `artifact_copy` | `1m` | 0 s to 10 min | how long the copy of an artifact is tried again after a fault of the host, from its first fault; 0: one try |
 | `artifact_retry` | `5s` | 1 s to 60 s | between two of those tries |
 | `fault_known` | `7d` | 1 h to 90 days | how long a fault of main is known after the last build that met it; one that comes back later is told again |
+| `standby_return` | `2s` | 1 s to 5 min | after how long the hub gives a request again that a standby gave back |
 
 Each piece of an artifact is a reply that the hub would keep for the age of
 its stream. A short answer takes its place once the asker names it as
 `taken` in its next request, else after `reply_kept` (hgl-ai#3940).
 
 `serve` holds `builder.lock` in its `root` until its last build has ended. Another
-`serve` with that `root` ends at once with `already serving` and changes nothing. The
-builds that a handover left queued start under the next `serve` after that (#3229).
+`serve` with that `root` is a standby (#4090): it sends its `up` and answers `health`,
+whose `standby` check says so, and touches nothing of the lane. It gives any other
+request back, for the other builder or for itself later, and takes no event. Once the
+other has ended, however it ended, the standby takes the lock and starts as any `serve`
+does: it ends the commands that were left, and then runs the builds that are still
+queued (#3229). A signal ends a standby at once.
+
+The first SIGTERM or SIGINT does what `handover` does, but writes no control record: no
+queued build starts, those that run finish, and then `serve` ends with exit 0. A
+second signal ends the builds that run as not run (`ended`), also after a handover.
+Queued builds stay queued through both. A signal during a start waits for that start.
+The service manager must signal the builder alone and give it that time: with systemd
+`KillMode=mixed` and a long `TimeoutStopSec`. Else systemd also signals each cap, which
+ends its step, and kills what is left after 90 seconds.
+
+From the signal until its last build ends the host starts no other build. So **the
+builder must not roll by itself** until the new one can build meanwhile (#4955).
 
 A start takes over each pending build record of its host by writing its
 owner revision (`owner`) in it. After that a former builder of the host
@@ -95,8 +111,18 @@ and its removal. The proxy stages requested inputs in remote scratch.
 A checkout stays with its build until every remote command that may write
 there is proven gone. The build answers at once, and the builder tries to
 free the checkout again every `waits.kept_retry` and at its next start.
-Not looked for after a normal end: a process that left its command's
-session (#3209).
+After a normal end the builder also ends each process that left its
+command's session, by the record's nonce in its environment. It finds
+none that has started with another environment or whose environment
+cannot be read, and on macOS none at all.
+The commands that take, prepare and free the checkout of a `build shell`
+are recorded under the marker of the builder that owns the remote. The
+interactive session itself is not: nothing ends or waits for what it
+leaves running. The proxy notes these commands, and those of the builder
+except its steps, in `remote-commands` until their end is proven. So the
+builder and the shells end what any of them has lost. A shell needs a
+builder that has started on the remote, and is refused while one is still
+ending the commands of its predecessor.
 A restart applies the same rule to the records of the former builder. It
 stops each cap that still runs and, on Linux, all that it finds of the
 command. A checkout is free again once cap has reported its result
@@ -280,7 +306,9 @@ of the dependency fetch.
   settings and registry credentials do not apply.
 - The fetch of main runs in the shared clone and writes only that. It gets no
   grant of the checkout, but the account's settings for the checkout and its
-  branch apply. A standalone repository is fetched in its checkout.
+  branch apply. A standalone repository is fetched in its checkout. On a remote, a lost
+  fetch ends before the next fetch of the same clone starts, from whatever checkout and
+  also between the builder and a `build shell`.
 - On macOS the dependency fetch of a unit reads the whole checkout, but no `.git` in it,
   as the unit's manifest names packages beside the unit. It also reads the rustup home.
   Where the Cargo on `PATH` is no rustup proxy, it reads that Cargo's distribution
@@ -819,3 +847,6 @@ Linux only, as `usage` has no macOS build. It needs
 that `tests.toml` does not name. The same target builds the kit and the
 contracts of this tree by their plans and runs each suite from its pack, with
 the checkout gone.
+`serve` starts the built program on a `nats-server` from `PATH`, two of it for a roll,
+and stops it by real signals (#4090). It runs on Linux only: its cap double says that
+it used a scope, which macOS does not have.

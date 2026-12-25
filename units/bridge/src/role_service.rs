@@ -62,26 +62,9 @@ pub(super) async fn turn(
     };
     let (result, ()) = tokio::join!(run, endpoint.serve(stopped, &handler));
     let result = result?;
-    let mut out = job.outcome(&handler.bus, &result)?;
-    if let Some(beyond) = handler.beyond(&result).await {
-        // Nothing that it says of its own work is taken, nor sent.
-        let mut failed = TurnOut::failed("crashed");
-        let why = match beyond {
-            prepared::Beyond::Unprepared => {
-                failed.result = json!({});
-                if let Some(paid) = result.get("owed_end") {
-                    failed.result["owed_end"] = paid.clone();
-                }
-                "the turn acted without preparing"
-            }
-            // It gives no result: what the model left in the tree is unknown.
-            prepared::Beyond::Model => {
-                failed.model_ran = true;
-                "the turn ran a model that it had not prepared"
-            }
-        };
-        failed.diagnostics.insert("error".into(), json!(why));
-        return Ok(failed);
+    let (mut out, sends) = take(&job, &handler, &result).await?;
+    if !sends {
+        return Ok(out);
     }
     // A close may run again: its notes keep their ids, one per place in
     // its list, so each goes once (roles, close: the layers in order).
@@ -127,6 +110,57 @@ pub(super) async fn turn(
     }
     out.said = handler.said();
     Ok(out)
+}
+
+/// What stands of the command's result, and whether its messages may go. Its
+/// own work counts only under a preparation that was accepted.
+pub(super) async fn take(job: &Job, handler: &Handler, result: &Value) -> Result<(TurnOut, bool)> {
+    use prepared::Beyond;
+    let mut out = job.outcome(&handler.bus, result)?;
+    if handler.unconfirmed() {
+        // Whatever it says, a close has not run: [`work::ended`] has it again.
+        out.result["unconfirmed"] = json!(true);
+    }
+    let Some(beyond) = handler.beyond(result).await else {
+        return Ok((out, true));
+    };
+    let handoff = handler.recovered(&job.turn, result).await;
+    let mut failed = TurnOut::failed("crashed");
+    let why = match beyond {
+        Beyond::Stated => {
+            let kept = out.result.as_object_mut().context("no result")?;
+            for key in ["handoff", "layers", "record"] {
+                kept.remove(key);
+            }
+            if let Some(handoff) = handoff {
+                kept.insert("handoff".into(), handoff);
+            }
+            return Ok((out, true));
+        }
+        // Only the recovery of its debt stands.
+        Beyond::Unprepared => {
+            failed.result = json!({});
+            if let Some(paid) = result.get("owed_end") {
+                failed.result["owed_end"] = paid.clone();
+            }
+            if let Some(handoff) = handoff {
+                failed.result["handoff"] = handoff;
+            }
+            "the turn acted without preparing"
+        }
+        // These give no result: what was left in the tree is unknown, and the
+        // saved start and checkpoint are what the recovery goes by.
+        Beyond::Unconfirmed => {
+            failed.model_ran = out.model_ran;
+            "the turn acted before its preparation was confirmed"
+        }
+        Beyond::Model => {
+            failed.model_ran = true;
+            "the turn ran a model that it had not prepared"
+        }
+    };
+    failed.diagnostics.insert("error".into(), json!(why));
+    Ok((failed, false))
 }
 
 impl Job {

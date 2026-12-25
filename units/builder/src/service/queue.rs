@@ -105,7 +105,32 @@ impl Worker {
         }
     }
 
+    /// Start no queued build from now on. Those that run go on, and requests are answered
+    /// until the service has stopped.
+    pub(crate) fn close(&self) {
+        self.closing.cancel();
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing.is_cancelled()
+    }
+
+    pub(crate) async fn closed(&self) {
+        cancelled(&self.closing).await;
+    }
+
+    /// End the builds that run as not run.
+    pub(crate) fn end_running(&self) {
+        self.close();
+        self.ending.cancel();
+    }
+
+    pub(crate) async fn ended_running(&self) {
+        cancelled(&self.ending).await;
+    }
+
     pub fn quiesce(&self) {
+        self.close();
         self.shutdown.cancel();
     }
 
@@ -150,7 +175,7 @@ impl Worker {
         let wake = stop.clone();
         let _end = cancel.hook(move || wake.notify_one());
         let wake = stop.clone();
-        let _shutdown = self.shutdown.hook(move || wake.notify_one());
+        let _closing = self.closing.hook(move || wake.notify_one());
         let host = self.lane.cfg.host.clone();
         let in_tree = checkout(&d.value);
         let mut row = Row::of(d);
@@ -160,7 +185,7 @@ impl Worker {
         };
         loop {
             ensure!(!cancel.is_cancelled(), "ended");
-            if self.shutdown.is_cancelled() {
+            if self.closing.is_cancelled() {
                 return Ok(None);
             }
             if let Some(gate) = h.doc_get(&control).await? {
@@ -233,7 +258,7 @@ impl Worker {
             let slot = acquire(&self.slots, cancel);
             let slot = self.wait_for(h, &mut row, &mut place, (For::Slot, why), slot);
             let slot = slot.await?;
-            if self.shutdown.is_cancelled() {
+            if self.closing.is_cancelled() {
                 return Ok(None);
             }
             // An input can have been replaced while this waited, and its new build needs

@@ -1,0 +1,140 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override.release, v3 (hgl-ai#4984, from hgl-ai#4783): the ways of req.release.override, the body of the request: `override.v2` (contracts/common), by `$ref`, with what each way names. New, which a closed list takes only with the next number: `base REPO COMMIT TAG` (state a fact that the unit cannot read). It says which landing of the forge's `main` GitHub's last tag stands for, as the operator read it, where the unit does not guess: no landing has the tag's commit or its tree, or several have its tree and its second parent does not say which. No run can start until then, so there is none to `abandon`. The unit checks that COMMIT is on the forge's `main` and that TAG is GitHub's last tag, and refuses the request where either is not so. It holds for that tag and no other: the next release's tag is read as before. What is taken for released is never reviewed, so a commit that is too late leaves landings out of the review; where the operator is in doubt, the earlier landing is the safe one. It moves no tag, and stands for no proof, no review and no yes. The record (`override-record.v1`) names the tag and the commit in its `item`. The other ways are `override.release.v2`'s, unchanged. `publish REPO COMMIT` (override a constraint): the question to the owner goes out though a proof, a review or a rehearsal is missing or failed, or a blocker stays, and it names each one. The owner's yes is still needed, and no way out stands in for it. `settle REPO STEP` (bypass a control): sets aside one check after publication that cannot be done, such as PyPI that does not answer, and the record names it (`evt.release.published`, `set_aside`). It names a `check-` step only: never the tag, never the yes. `skip MESSAGE` and `unskip MESSAGE` are the kit's and name the message by its envelope id. Commands: `hgl-ai release override base REPO COMMIT TAG`, `publish REPO COMMIT`, `settle REPO STEP`, `skip MESSAGE`, `unskip MESSAGE`, each with `--reason R [--thread ID] [--id ID]`. `override.release.v2` stays while a unit reads it.",
+  "$ref": "../common/override.v2.schema.json",
+  "type": "object",
+  "properties": {
+    "way": {
+      "type": "string",
+      "enum": [
+        "base",
+        "publish",
+        "settle",
+        "skip",
+        "unskip"
+      ]
+    },
+    "item": {
+      "description": "base: `repo`, `head`, the commit of `main` that the tag stands for, and `tag`. publish: `repo` and `head`, the commit of `main`. settle: `repo` and `step`, and `id` where the sender names the run that it read. skip, unskip: `id`, the message's envelope id.",
+      "type": "object"
+    },
+    "thread": {
+      "description": "The thread of the owner's direction, where there is one.",
+      "type": "string",
+      "pattern": "^[qc]-[0-9a-f]{8}$"
+    }
+  },
+  "oneOf": [
+    {
+      "description": "`base REPO COMMIT TAG`.",
+      "properties": {
+        "way": {
+          "const": "base"
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "repo",
+            "head",
+            "tag"
+          ],
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+            },
+            "head": {
+              "description": "The landing that the tag stands for: its full commit on the forge's `main`, not the tag's commit on GitHub where that is another.",
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "tag": {
+              "description": "GitHub's last tag, whole, as the operator read it. Where GitHub's last tag is another by now, the request is refused.",
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_@][A-Za-z0-9._+/@-]{0,254}$"
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "`publish REPO COMMIT`.",
+      "properties": {
+        "way": {
+          "const": "publish"
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "repo",
+            "head"
+          ],
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "`settle REPO STEP`.",
+      "properties": {
+        "way": {
+          "const": "settle"
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "repo",
+            "step"
+          ],
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+            },
+            "step": {
+              "description": "The check, by its name in the `steps` of `doc.release.run`, as `hgl-ai release status` shows it.",
+              "type": "string",
+              "pattern": "^check-[A-Za-z0-9][A-Za-z0-9._-]{0,93}$"
+            },
+            "id": {
+              "description": "The `id` of the run that the sender read. Where the repository has another run by now, the request is refused.",
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$"
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "`skip MESSAGE`, `unskip MESSAGE`: the kit's.",
+      "properties": {
+        "way": {
+          "enum": [
+            "skip",
+            "unskip"
+          ]
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$"
+            }
+          }
+        }
+      }
+    }
+  ]
+}
