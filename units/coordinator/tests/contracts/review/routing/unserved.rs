@@ -283,7 +283,14 @@ async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
     );
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 
-    for case in ["stands", "ready", "ended-before", "ended-after"] {
+    for case in [
+        "stands",
+        "ready",
+        "started-before",
+        "started-after",
+        "ended-before",
+        "ended-after",
+    ] {
         let (mut p, unit, ctx) = coding().await;
         let ready = sent(&p, &ctx, "ready-1").await;
         let m = refused(&p, &ready, "operator");
@@ -293,6 +300,15 @@ async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
         let mut closed = event("forge/evt.forge.issue.v1.examples/ok/closed", 0);
         closed.env.about.as_mut().unwrap().repo = Some("demo".into());
         closed.body["number"] = json!(12);
+        let mut started = event("bridge/evt.bridge.turn.v2.examples/ok/started", 0);
+        started.env.id = "started-1".into();
+        started.env.about.as_mut().unwrap().issue = Some(12);
+        started.body["id"] = json!("20261220T100000Z-host-a-started-1");
+        started.body["seat"] = writer(3).body["seat"].clone();
+        started.body["task"] = json!({"repo":"demo","issue":12});
+        started.body["family"] = json!("gpt");
+        started.body["model"] = json!("model-a");
+        started.body["start_head"] = json!(HEAD);
         match case {
             "stands" => {
                 // First visit after upgrade sends once; second restart sends none.
@@ -318,6 +334,18 @@ async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
                 play(&ctx, &m).await;
                 assert!(all(&p, "note.escalate").is_empty());
             }
+            "started-before" => {
+                inject(&p, &mut started);
+                assert_eq!(pre_upgrade().handle(&ctx, &started).await, Handled::Done);
+                play(&ctx, &m).await;
+                assert!(all(&p, "note.escalate").is_empty());
+            }
+            "started-after" => {
+                inject(&p, &mut started);
+                play(&ctx, &started).await;
+                play(&ctx, &m).await;
+                assert!(all(&p, "note.escalate").is_empty());
+            }
             "ended-before" => {
                 inject(&p, &mut closed);
                 assert_eq!(pre_upgrade().handle(&ctx, &closed).await, Handled::Done);
@@ -331,6 +359,41 @@ async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
                 assert!(all(&p, "note.escalate").is_empty());
             }
         }
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+
+    // Pending under one controller, then rules change before delivery.
+    for change in ["removed", "two", "renamed"] {
+        let (mut p, unit, ctx) = coding().await;
+        let ready = sent(&p, &ctx, "ready-1").await;
+        let m = refused(&p, &ready, "operator");
+        assert_eq!(pre_upgrade().handle(&ctx, &m).await, Handled::Done);
+        assert_eq!(handed(&p).len(), 1, "{change}");
+        assert!(all(&p, "note.escalate").is_empty(), "{change}");
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            let list = r["seat"].as_array_mut().unwrap();
+            let seat = |name: &str| {
+                json!({
+                    "name": name,
+                    "role": "controller",
+                    "account": "claude-a",
+                    "model": "claude-opus-5-5"
+                })
+            };
+            match change {
+                "removed" => list.retain(|s| s["role"] != "controller"),
+                "two" => list.push(seat("controller-2")),
+                _ => {
+                    list.retain(|s| s["role"] != "controller");
+                    list.push(seat("controller-2"));
+                }
+            }
+        })
+        .await;
+        play(&ctx, &m).await;
+        play(&ctx, &m).await;
+        assert_eq!(handed(&p).len(), 1, "{change}");
+        assert!(all(&p, "note.escalate").is_empty(), "{change}");
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
 

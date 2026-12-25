@@ -163,6 +163,10 @@ pub(super) enum Work {
     /// Passes all but this target. Its build is recorded, no reply about it can be read,
     /// and it has no verdict. `true`: the build passes.
     Lost(&'static str, bool),
+    /// Passes all but this target. Its requests for another system than Linux come too late.
+    /// The build for Linux is recorded and does not end, and the first reply about it cannot
+    /// be read.
+    LateAndLost(&'static str),
     /// Passes, with another test recipe for this target.
     Swapped(&'static str),
 }
@@ -274,6 +278,9 @@ impl Fleet {
         let made = lander.stream_state("evt.forge.pr").await?.created;
         let seen =
             |pr| json!({"visit":visit_of(&rig.visit, pr),"after":0,"made":made,"told":u64::MAX});
+        // Its head is there before any other document. The next start adds the time of the seats.
+        let head = json!({"made":made,"through":0,"missing":[],"pages":[],"facts":0});
+        lander.doc_create(EVIDENCE, head).await?;
         lander
             .doc_create(VISITS, json!({"seen":{"34":seen(34),"35":seen(35)}}))
             .await?;
@@ -462,6 +469,9 @@ async fn play_gate(
             Work::Late(unit) | Work::LateAndSlow(unit, _) if m.body["unit"] == unit => {
                 Some("late: received after its until")
             }
+            Work::LateAndLost(unit) if m.body["unit"] == unit && m.body["platform"] != "linux" => {
+                Some("late: received after its until")
+            }
             _ => None,
         };
         if let Some(why) = refusal {
@@ -478,9 +488,10 @@ async fn play_gate(
             .await?
             .is_some();
         let slow = match work {
-            Work::Slow(unit) | Work::LateAndSlow(_, unit) | Work::Lost(unit, _) => {
-                m.body["unit"] == unit
-            }
+            Work::Slow(unit)
+            | Work::LateAndSlow(_, unit)
+            | Work::Lost(unit, _)
+            | Work::LateAndLost(unit) => m.body["unit"] == unit,
             _ => false,
         };
         // As the builder does, before its answer.
@@ -491,7 +502,7 @@ async fn play_gate(
         }
         let silent = match work {
             Work::Silent => true,
-            Work::Slow(_) | Work::LateAndSlow(..) => slow,
+            Work::Slow(_) | Work::LateAndSlow(..) | Work::LateAndLost(_) => slow,
             Work::Lost(_, built) => slow && !built,
             Work::Without(unit, os) => m.body["unit"] == unit && m.body["platform"] == os,
             Work::LinuxAsX86 => m.body["platform"] != "linux",
@@ -508,6 +519,7 @@ async fn play_gate(
         let body = match work {
             // It states no outcome, so the lander knows as much as without a reply.
             Work::Lost(..) if slow => json!({"id":m.env.id}),
+            Work::LateAndLost(_) if slow && !known => json!({"id":m.env.id}),
             _ => reply.body(&m.env.id),
         };
         builder.answer(&m, body).await?;
@@ -2938,6 +2950,105 @@ async fn an_evt_made_again_after_the_attempt_was_saved_stops_the_push() -> Resul
     assert!(stated(&hub, LANDED).is_empty());
     assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
     assert!(health(&fleet).await?.contains(REMADE));
+    running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#5255: every other request waits behind an ask, so it does not wait for the lease of
+/// another holder.
+#[tokio::test]
+async fn an_ask_does_not_wait_for_the_lease_of_another() -> Result<()> {
+    let (fleet, _) = Fleet::on_memory(Work::Silent).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let hub = fleet.hub("lander");
+    let other = hgl_ai_kit::lock_acquire(hub, KEY, "other", seconds(200)).await?;
+    // The clock stands still.
+    let reply = fleet.ask("coordinator", fleet.landing()).await?;
+    not_now(&reply, "is held by other");
+    assert!(other.release().await?);
+    let next = fleet.landing().id("land-34-2");
+    let reply = fleet.ask("coordinator", next).await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#5255: the drop could not begin, and the repository is followed when the kit asks
+/// again. A dispatch document would say that this lander had served it.
+#[tokio::test]
+async fn a_drop_that_did_nothing_makes_no_queue_of_a_repository_followed_since() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    let (_lander, mut running) = fleet.start(fleet.site()).await?;
+    hub.cut(KEY, 0);
+    let item = json!({"repo":"demo","pr":34,"head":fleet.rig.staged.head,"at":1,"id":"land-34"});
+    let body = json!({"way":"drop","item":item,"reason":"stuck"});
+    let request = Draft::new("req.lander.override", body).id("drop-1");
+    let (reply, changed) = tokio::join!(fleet.ask("operator", request), async {
+        running.wait(|s| s.deferred.len() == 1).await;
+        let changed = follow::settings(&fleet, "followed=true");
+        fleet.clock.advance(seconds(30));
+        changed
+    });
+    changed?;
+    let reply = reply?;
+    assert_eq!(reply.state, Said::Refused, "{reply:?}");
+    assert!(reply.reason.unwrap().contains("another lander"));
+    assert_eq!(fleet.hub("lander").doc_get(KEY).await?, None);
+    assert!(!health(&fleet).await?.contains("holds a lease"));
+    running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#5255: the save of an ask fails, and so does letting go of the lease. That is this
+/// lander's own lease, so the ask does not wait for its end.
+#[tokio::test]
+async fn an_ask_takes_back_the_lease_that_its_own_lander_could_not_let_go() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Silent).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let reply = fleet.ask("coordinator", fleet.landing()).await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    let writes = || hub.writes().into_iter().filter(|w| w.name == KEY);
+    let token = |w: hgl_ai_kit::Doc| w.value["_lease"]["token"].clone();
+    let before = fleet.hub("lander").doc_get(KEY).await?.map(token);
+    let known = writes().count();
+    // The save, then the release.
+    hub.cut(KEY, 0);
+    hub.cut(KEY, 0);
+    let next = fleet.landing().id("land-34-2");
+    // The clock stands still.
+    let reply = tokio::select! {
+        biased;
+        reply = fleet.ask("coordinator", next) => reply?,
+        () = idle.notified() => panic!("the ask waits for its own lease"),
+    };
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    let after = fleet.hub("lander").doc_get(KEY).await?.map(token);
+    assert_ne!(after, before);
+    // No write let the lease go.
+    assert!(writes().skip(known).all(|w| w.value["_lease"].is_object()));
+    running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#5255: a dropped head whose fence cannot be read is met after EVT was made again. The
+/// copy of the old EVT cannot say whether the branch came back since, so nothing is decided.
+#[tokio::test]
+async fn a_lost_fence_is_not_judged_by_the_evidence_of_another_evt() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let ask = async |who: &str, id: &str| fleet.ask(who, fleet.landing().id(id)).await;
+    ask("owner", "owner-1").await?;
+    dropped(&fleet, "owner-1", "drop-1").await?;
+    // Its save moves the fence to its document.
+    assert_eq!(ask("owner", "owner-2").await?.state, Said::Accepted);
+    let head = &fleet.rig.staged.head;
+    let fence = format!("doc.lander.fence.demo.34.12.{head}");
+    unread::spoil(&fleet, &fence, &json!("text")).await?;
+    hub.remake_stream("EVT");
+    let reply = ask("coordinator", "late-1").await?;
+    not_now(&reply, "not known to be of this EVT");
+    assert_eq!(fleet.asks().await?[0]["request"], "owner-2");
     running.stop().await?;
     Ok(())
 }

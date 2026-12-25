@@ -445,7 +445,7 @@ impl Order {
             again.unwrap_or_default()
         );
         let text = if i.action == "escalate" {
-            crate::redact::bound(text, unserved::ESCALATION)
+            bound_escalation(text, &self.id)
         } else {
             text
         };
@@ -478,6 +478,21 @@ impl Order {
             ..self.about(t)
         })
     }
+}
+
+/// Bound the text of a routing `note.escalate.v1` to the contract limit,
+/// naming the decision that holds the full reason when cut.
+fn bound_escalation(text: String, decision_id: &str) -> String {
+    if text.len() <= unserved::ESCALATION {
+        return text;
+    }
+    let tail = format!("… (cut here; decision {decision_id} has the rest)");
+    let room = unserved::ESCALATION.saturating_sub(tail.len());
+    let mut end = text.len().min(room);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{tail}", &text[..end])
 }
 
 #[allow(clippy::too_many_arguments)]

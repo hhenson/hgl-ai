@@ -760,7 +760,7 @@ async fn record(
     let mut noted = later.is_some();
     for (issue, lacks) in free {
         if let Some(lacks) = lacks {
-            match post(&lacks, &text, held.as_deref_mut()).await {
+            match post(ingress, &lacks, &text, held.as_deref_mut()).await {
                 Ok(()) => (),
                 Err(Failed::Forge(why)) => {
                     owed.get_or_insert(why);
@@ -768,6 +768,9 @@ async fn record(
                 }
                 Err(Failed::Hub(why)) => return Err(why),
             }
+        } else {
+            // An earlier try wrote it, and its answer can have come before the comment.
+            ingress.changed(&issue.repo, issue.issue);
         }
         // At once, as a skip can end it before the others have it.
         if !noted && let Some(decision) = &entry.decision {
@@ -875,6 +878,7 @@ enum Failed {
 }
 
 async fn post(
+    ingress: &Ingress,
     lacks: &Lacks<'_>,
     text: &str,
     held: Option<&mut ready::Held<'_>>,
@@ -882,7 +886,12 @@ async fn post(
     let Lacks { issue, repo, path } = lacks;
     let body = json!({"body":text});
     let what = format!("the comment on {issue}");
-    let write = landings::write(repo, Method::Post, path, &body, &what);
+    let write = async {
+        let wrote = landings::write(repo, Method::Post, path, &body, &what).await;
+        // Also after an error, which can be a lost answer, and before the hub can fail.
+        ingress.changed(&issue.repo, issue.issue);
+        wrote
+    };
     let Some(held) = held else {
         return write.await.map_err(Failed::Forge);
     };

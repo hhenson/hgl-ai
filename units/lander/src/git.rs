@@ -11,6 +11,7 @@ use std::time::Duration;
 use chrono::{DateTime, SecondsFormat, Utc};
 use tokio::io::AsyncWriteExt;
 
+use crate::standing::fails;
 use anyhow::Result;
 
 /// The all-zero ref sentinel never names an object, even at full width.
@@ -31,6 +32,19 @@ pub struct CommitIdentity {
 }
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The largest file of a commit that is read whole. A change can hold one of any size.
+const MOST_BYTES: u64 = 1 << 20;
+
+/// A larger file is not read. The fault is the commit's, so the error is an
+/// [Unmet](crate::standing::Unmet), which no fault of git is.
+pub(crate) fn small_enough(path: &str, size: u64) -> Result<()> {
+    if size <= MOST_BYTES {
+        return Ok(());
+    }
+    let why = format!("{path} has {size} bytes, and the lander reads {MOST_BYTES} at most");
+    Err(fails(1, why))
+}
 
 /// What a push of refs that move together came to. A push that was not taken
 /// can still have moved them: only the remote's refs say.
@@ -512,13 +526,19 @@ impl GitWorkspace {
         Ok(files.split_terminator('\0').find(unit).map(String::from))
     }
 
-    /// The text of each `COMMIT:PATH`, in this order. `None`: there is no such file.
+    /// The text of each `COMMIT:PATH`, in this order. `None`: there is no such file. All
+    /// their sizes are known before git gives any of them ([small_enough]).
     pub async fn texts(&self, names: &[String]) -> Result<Vec<Option<String>>> {
         anyhow::ensure!(
             names.iter().all(|name| !name.contains('\n')),
             "invalid Git object name"
         );
         let asked: String = names.iter().map(|name| format!("{name}\n")).collect();
+        let args = ["cat-file", "--batch-check=%(objecttype) %(objectsize)"];
+        let sizes = self
+            .run_checked(&args, None, Some(asked.as_bytes()))
+            .await?;
+        check_sizes(&sizes, names)?;
         let args = ["cat-file", "--batch=%(objecttype) %(objectsize)"];
         let out = self
             .run_checked(&args, None, Some(asked.as_bytes()))
@@ -647,6 +667,45 @@ impl GitWorkspace {
                 .env("GIT_CONFIG_VALUE_0", format!("Authorization: {header}"));
         }
         Ok(cmd)
+    }
+}
+
+/// The answer of `cat-file --batch-check` with a type and a size in each line. What is no
+/// file is held to the same size, as git would give that whole too.
+fn check_sizes(out: &str, names: &[String]) -> Result<()> {
+    let lines: Vec<_> = out.split_terminator('\n').collect();
+    anyhow::ensure!(lines.len() == names.len(), "incomplete Git object sizes");
+    for (line, name) in lines.into_iter().zip(names) {
+        if line.strip_prefix(name.as_str()) == Some(" missing") {
+            continue;
+        }
+        let size = line.split_once(' ').and_then(|(_, n)| n.parse().ok());
+        let size = size.ok_or_else(|| invalid("invalid Git object size"))?;
+        let path = name.split_once(':').map_or(name.as_str(), |(_, path)| path);
+        small_enough(path, size)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn a_file_that_is_too_large_is_refused_by_its_size() {
+    let names = ["a:x".to_owned(), "a:gone".into(), "a:units/y".into()];
+    let sizes = |last: u64| format!("blob 4\na:gone missing\nblob {last}\n");
+    check_sizes(&sizes(MOST_BYTES), &names).unwrap();
+    let e = check_sizes(&sizes(MOST_BYTES + 1), &names).unwrap_err();
+    assert!(e.is::<crate::standing::Unmet>());
+    let why = "units/y has 1048577 bytes, and the lander reads 1048576 at most";
+    assert_eq!(e.to_string(), why);
+    let tree = format!("blob 4\na:gone missing\ntree {}\n", MOST_BYTES + 1);
+    assert!(check_sizes(&tree, &names).is_err());
+    for bad in [
+        "",
+        "blob 4\na:gone missing\n",
+        "blob 4\na:gone missing\nblob\n",
+    ] {
+        let e = check_sizes(bad, &names).unwrap_err();
+        assert!(!e.is::<crate::standing::Unmet>(), "{bad:?}");
     }
 }
 

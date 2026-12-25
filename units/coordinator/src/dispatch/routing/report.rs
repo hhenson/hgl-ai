@@ -493,6 +493,8 @@ impl Handling<'_> {
             row.reports.retain(|r| {
                 !r.decided || r.trigger > trigger || json!(r.worker.seat()) != m.body["seat"]
             });
+            row.drop_unserved_escalations(hub, trigger, &m.body["seat"])
+                .await?;
         }
         row.one_more.observe(&row.task, m);
         if !started {
@@ -625,7 +627,9 @@ impl Handling<'_> {
             }
             let body = json!({"text":report.text});
             let to = report.to.as_ref().filter(|_| !over);
-            if let Some(to) = to {
+            if let Some(to) = to
+                && control(&rules(hub).await?, "controller").as_ref() == Some(to)
+            {
                 match self.notes.escalation(body) {
                     Some(note) => {
                         let id = report.id();

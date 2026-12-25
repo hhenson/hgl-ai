@@ -161,6 +161,32 @@ enum Handed {
     Waits,
 }
 
+impl Row {
+    /// Drop any pending refused-Ready escalation whose decision is already out
+    /// once a later turn of the implementor has started.
+    pub(super) async fn drop_unserved_escalations(
+        &mut self,
+        hub: &dyn Hub,
+        trigger: u64,
+        seat: &Value,
+    ) -> Result<()> {
+        if *seat != json!(self.task.worker("impl").seat()) {
+            return Ok(());
+        }
+        let mut keep = Vec::with_capacity(self.unserved.len());
+        for back in std::mem::take(&mut self.unserved) {
+            let pending = back.worker().is_none()
+                && back.trigger <= trigger
+                && hub.fetch(&id(&self.task, back.trigger)).await?.is_some();
+            if !pending {
+                keep.push(back);
+            }
+        }
+        self.unserved = keep;
+        Ok(())
+    }
+}
+
 impl Handling<'_> {
     /// Judge a refusal and keep what follows from it. Gives why the event
     /// itself is refused.
@@ -306,6 +332,9 @@ impl Handling<'_> {
         let Some(to) = back.to.as_ref().filter(|_| current) else {
             return Ok(Handed::Over(false));
         };
+        if control(&rules(hub).await?, "controller").as_ref() != Some(to) {
+            return Ok(Handed::Over(false));
+        }
         let Some(note) = self.notes.escalation(json!({"text":back.text})) else {
             return Ok(Handed::Waits);
         };

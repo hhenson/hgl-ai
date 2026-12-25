@@ -602,6 +602,39 @@ async fn a_kept_note_goes_out_once_or_ends_with_the_next_turn() {
         }
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
+    // Pending under one controller, then rules change before delivery.
+    for change in ["removed", "two", "renamed"] {
+        let (mut p, unit, ctx) = coding().await;
+        let m = blocked(&p, "blocked-1", worker());
+        assert_eq!(pre_upgrade().handle(&ctx, &m).await, Handled::Done);
+        assert_eq!(told(&p).len(), 1, "{change}");
+        assert!(all(&p, "note.escalate").is_empty(), "{change}");
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            let list = r["seat"].as_array_mut().unwrap();
+            let seat = |name: &str| {
+                json!({
+                    "name": name,
+                    "role": "controller",
+                    "account": "claude-a",
+                    "model": "claude-opus-5-5"
+                })
+            };
+            match change {
+                "removed" => list.retain(|s| s["role"] != "controller"),
+                "two" => list.push(seat("controller-2")),
+                _ => {
+                    list.retain(|s| s["role"] != "controller");
+                    list.push(seat("controller-2"));
+                }
+            }
+        })
+        .await;
+        play(&ctx, &m).await;
+        play(&ctx, &m).await;
+        assert_eq!(told(&p).len(), 1, "{change}");
+        assert!(all(&p, "note.escalate").is_empty(), "{change}");
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
     for seats in [0usize, 2] {
         let (mut p, unit, ctx) = coding().await;
         revise(&p, "rules", "doc.rules.rules", |r| {
