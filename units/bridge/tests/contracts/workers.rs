@@ -5332,3 +5332,82 @@ async fn a_refused_ending_is_published_once_as_v3_and_kept_in_the_seat_record() 
     running.stop().await.unwrap();
     w.check();
 }
+
+/// Review turns targeting two PRs that share the same head stamp each admitted
+/// note's `about.repo`, `about.issue`, and `about.pr` onto both `started` and
+/// `ended` `evt.bridge.turn` envelopes, including across a restart before the
+/// end is published.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn review_turns_stamp_admitted_about_pr_across_restart_for_shared_head_prs() {
+    const REVIEW: &str = "doc.bridge.seat.worker.review.demo.12";
+    let mut w = W::new().await;
+    w.roles.answers(json!({"outcome":"clean","messages":[],
+        "run":{"session":"model-a-[review-demo#12]","result_ok":true}}));
+    let running = w.start().await;
+    w.bind("review", 1).await;
+    // Let started go out; cut the first publish of ended before stopping.
+    w.h.p.hub.cut("evt.bridge.turn", 1);
+    let hub = w.h.p.connect("coordinator");
+    let review_note = |id: &str, pr: u64| {
+        let body = json!({"text":format!("Review PR {pr}."),"review":{"round":1}});
+        Draft::new("note.review", body)
+            .id(id)
+            .about(kit::About {
+                repo: Some("demo".into()),
+                issue: Some(12),
+                pr: Some(pr),
+                head: Some(H1.into()),
+                ..Default::default()
+            })
+    };
+    let first = hub
+        .send_note_to(&worker("review"), review_note("look-40", 40))
+        .await
+        .unwrap()
+        .place;
+    let decided = |d: &Value| d.get("turn").is_none() && d["turns"][0]["published"] == false;
+    let doc = w.until(REVIEW, decided).await;
+    let expected_40 = kit::About {
+        repo: Some("demo".into()),
+        issue: Some(12),
+        pr: Some(40),
+        ..Default::default()
+    };
+    assert_eq!(doc["turns"][0]["about"], json!(expected_40));
+    running.stop().await.unwrap();
+    assert!(w.turns("ended").is_empty());
+
+    let running = w.start().await;
+    w.h.ack(&first).await;
+    let published = |d: &Value| d["turns"][0]["published"] == true;
+    w.until(REVIEW, published).await;
+    let second = hub
+        .send_note_to(&worker("review"), review_note("look-41", 41))
+        .await
+        .unwrap()
+        .place;
+    w.h.ack(&second).await;
+    let both = |d: &Value| {
+        d["turns"]
+            .as_array()
+            .is_some_and(|t| t.len() == 2 && t[1]["published"] == true)
+    };
+    w.until(REVIEW, both).await;
+
+    let expected_41 = kit::About {
+        repo: Some("demo".into()),
+        issue: Some(12),
+        pr: Some(41),
+        ..Default::default()
+    };
+    let starts = w.turns("started");
+    let ended = w.turns("ended");
+    assert_eq!((starts.len(), ended.len()), (2, 2));
+    assert_eq!(starts[0].env.about.as_ref(), Some(&expected_40));
+    assert_eq!(ended[0].env.about.as_ref(), Some(&expected_40));
+    assert_eq!(starts[1].env.about.as_ref(), Some(&expected_41));
+    assert_eq!(ended[1].env.about.as_ref(), Some(&expected_41));
+    running.stop().await.unwrap();
+    w.check();
+}
