@@ -625,8 +625,10 @@ plan is a change of this unit, and is in force once it has landed.
 
 A plan leaves out nothing: `left_out`, `[release]`, `on` and `paths` are refused,
 as are links, a file without a step for this platform, and a name of another unit
-or repository. A step may not name a tracked file of the candidate that is not in
-the plan. A gate or Ready build by a plan takes no `steps`, and there is no
+or repository. `recipe activate` installs a plan on every builder host without the
+checks for this platform, so another host can pass a request on; a build still
+requires this platform. A step may not name a tracked file of the candidate that is
+not in the plan. A gate or Ready build by a plan takes no `steps`, and there is no
 artifact by one.
 
 The work key has the recipe, as ever, and the tree id of the plan's directory: a
