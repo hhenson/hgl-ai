@@ -32,6 +32,10 @@ v3 URL and credential for identity `forge`. In `[forge]` set the webhook
 `review_bot`. Use a separate v3 hook, private signing key and private API
 token. By default no Ready can write to the forge.
 
+Only `serve`, or no words at all, starts the adaptor, and it takes no `--json`.
+`--host-file FILE` and `--json` can stand before `forge`, `issues` or `help`. Any other flag
+there, also the front's `--config`, is a usage error.
+
 ## Ways out
 
 ```
@@ -496,7 +500,7 @@ While something could not be done, the health check `landed` names the pull requ
 the reason and the landing's ID, and it is tried again. Other events do not wait.
 `hgl-ai forge override skip` for that ID ends it, once a try has failed and the hub has
 settled the delivery: what is open stays open, and the issue is read again. `unskip`
-closes it then and there.
+closes it then and there, with the task's issue also where only the binding names it.
 
 ```toml
 [forge.landed]
@@ -544,12 +548,13 @@ What is not written yet is owed: without an issue and the rule, without a row, o
 the forge or the hub is away. The health check `decided` names the first with the event's
 ID and the reason, and it is tried again. `hgl-ai forge override skip` for that ID ends it, once a
 try has failed and the hub has settled the delivery. `unskip` writes it then and there,
-after the one that the worker is writing just then. It is refused while a later event of the
-same decision is not settled and no comment of a later one is known: the forge can have taken
-that one and its answer be lost. Ask again once that one is written or skipped. A skipped one
-is looked for on its issues once more, so that a comment whose answer was lost is known.
+after the one that the worker is writing just then.
 If a later event of the same decision is written already, the comment says that that one
-holds, and where it is.
+holds, and where it is. The answer to a comment can be lost, so `doc.forge.decided.*` names
+each one before it is sent, and a skip does not take it out. Before an older event is written,
+the forge is asked for those. While it does not answer, or for `settle_s` of `[forge.write]`
+after one was sent that it does not show, the older one is not written and `unskip` is
+refused: ask again later.
 
 ```toml
 [forge.decided]

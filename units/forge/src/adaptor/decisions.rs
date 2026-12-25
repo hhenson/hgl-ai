@@ -12,7 +12,9 @@ use super::{
     ready,
 };
 use crate::{fact::digest, http::Method};
-use hgl_ai_kit::{Check, Doc, Handled, Hub, HubError, Message, Place, Time, hub::is_repo};
+use hgl_ai_kit::{
+    Check, Doc, Handled, Hub, HubError, Message, Place, Revision, Time, hub::is_repo,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -27,7 +29,7 @@ mod text;
 pub(super) const DECIDED: &str = "evt.owner.decided";
 pub(super) const ANSWER: &str = "evt.owner.answer";
 const PREFIX: &str = "doc.forge.recorded.";
-/// Where the newest comment of a decision is, by its thread and id.
+/// Which comments a decision has, by its thread and id.
 const PLACED: &str = "doc.forge.decided.";
 /// How far the events of each kind are saved: a start reads on from there.
 const DECISIONS: &str = "doc.forge.decisions";
@@ -36,8 +38,8 @@ const RULES: &str = "doc.rules.rules";
 const THREAD: &str = "doc.owner.thread.";
 const HUB: &str = "the hub could not be read or written";
 const BEHIND: &str = "it waits for an earlier one on the same issue or of the same decision";
-const UNSURE: &str = "a later event of the same decision is not settled, and may be on its issue \
-    already: ask again once it is written or skipped";
+const UNSURE: &str = "a later comment of the same decision was sent, and the forge does not \
+    say yet whether it is there";
 /// The most that `quoted` may be.
 const MOST_QUOTED: usize = 20_000;
 
@@ -155,13 +157,6 @@ impl Item {
         }
     }
 
-    /// Its place in the worker's queue: in the order of the places, as the worker takes
-    /// what is due at one time.
-    fn key(&self, id: &str) -> String {
-        let made = self.stream.timestamp_nanos_opt().unwrap_or_default();
-        format!("{made:020}.{:020}.{}", self.place.seq, digest(&id))
-    }
-
     fn entry(&self) -> Option<Entry> {
         Entry::read(self.message.as_ref()?, self.made.as_deref())
     }
@@ -174,12 +169,127 @@ struct At {
     seq: u64,
 }
 
-/// The document of a decision.
+/// Where the newest comment of a decision is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Placed {
     on: Issue,
     /// Of the event that the comment is of.
     at: At,
+}
+
+/// A comment that was sent, or was about to be. Its answer can have been lost.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Begun {
+    event: String,
+    at: At,
+    /// The issues that it goes to.
+    to: Vec<Issue>,
+    /// When it was last sent.
+    sent: Time,
+}
+
+/// The document of a decision.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Known {
+    #[serde(flatten)]
+    placed: Option<Placed>,
+    /// The events after `placed` that may be on an issue all the same. They stay here
+    /// whatever becomes of their own documents, as by a skip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    begun: Vec<Begun>,
+}
+
+/// [`Known`], as it was read or written last. Only who has the turn has it.
+struct Words<'a> {
+    hub: &'a dyn Hub,
+    name: String,
+    revision: Option<Revision>,
+    known: Known,
+}
+
+impl<'a> Words<'a> {
+    async fn read(hub: &'a dyn Hub, decision: &str) -> Result<Self, HubError> {
+        let name = format!("{PLACED}{decision}");
+        let doc = hub.doc_get(&name).await?;
+        Ok(Self {
+            hub,
+            name,
+            revision: doc.as_ref().map(|doc| doc.revision),
+            known: doc
+                .and_then(|doc| serde_json::from_value(doc.value).ok())
+                .unwrap_or_default(),
+        })
+    }
+
+    async fn save(&mut self, known: Known) -> Result<(), HubError> {
+        if known == self.known {
+            return Ok(());
+        }
+        let value = json!(known);
+        let saved = match self.revision {
+            Some(revision) => self.hub.doc_update(&self.name, value, revision).await,
+            None => self.hub.doc_create(&self.name, value).await,
+        };
+        self.revision = Some(saved?);
+        self.known = known;
+        Ok(())
+    }
+
+    /// The newest comment, if it is of a later event than this.
+    fn later(&self, at: &At) -> Option<&Placed> {
+        self.known.placed.as_ref().filter(|p| p.at > *at)
+    }
+
+    /// Before the comment is sent.
+    async fn begin(&mut self, begun: Begun) -> Result<(), HubError> {
+        let mut known = self.known.clone();
+        if known.placed.as_ref().is_some_and(|p| p.at >= begun.at) {
+            return Ok(());
+        }
+        known.begun.retain(|other| other.at != begun.at);
+        known.begun.push(begun);
+        self.save(known).await
+    }
+
+    /// The forge has it there.
+    async fn place(&mut self, on: &Issue, at: &At) -> Result<(), HubError> {
+        let mut known = self.known.clone();
+        known.begun.retain(|begun| begun.at > *at);
+        known.placed = Some(Placed {
+            on: on.clone(),
+            at: at.clone(),
+        });
+        self.save(known).await
+    }
+
+    /// Ask the forge for each comment that may be there and is of a later event than this
+    /// and than the newest known one. An error: it cannot be said yet which is the newest.
+    async fn reconcile(&mut self, ingress: &Ingress, at: &At) -> Result<(), String> {
+        let from = self.later(at).map_or(at, |placed| &placed.at);
+        let begun = self.known.begun.iter().filter(|begun| begun.at > *from);
+        let mut begun: Vec<Begun> = begun.cloned().collect();
+        begun.sort_by(|a, b| b.at.cmp(&a.at));
+        let settle = chrono::Duration::seconds(ingress.writes.settle_s().into());
+        for begun in begun {
+            let marker = marker(&begun.event);
+            let mut unread = false;
+            for issue in &begun.to {
+                match lacking(ingress, issue, &marker).await {
+                    Ok(None) => {
+                        let placed = self.place(issue, &begun.at).await;
+                        return placed.map_err(|_| HUB.into());
+                    }
+                    Ok(Some(_)) => (),
+                    Err(_) => unread = true,
+                }
+            }
+            // One with no answer can still arrive for so long.
+            if unread || self.hub.clock().now() < begun.sent + settle {
+                return Err(UNSURE.into());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What is read of an event.
@@ -240,11 +350,11 @@ impl Entry {
         let on = on.map(|issue| format!(" on {issue}")).unwrap_or_default();
         format!("{what}{on} (event {})", self.id)
     }
+}
 
-    /// In the comment, so that a repeat finds it.
-    fn marker(&self) -> String {
-        format!("<!-- forge-owner-{} -->", digest(&self.id))
-    }
+/// In the comment of this event, so that a repeat finds it.
+fn marker(event: &str) -> String {
+    format!("<!-- forge-owner-{} -->", digest(&event))
 }
 
 fn valid(msg: &Message) -> bool {
@@ -342,7 +452,9 @@ impl Decisions {
     }
 
     fn add(&self, item: &Item, entry: &Entry, now: Time) {
-        let key = item.key(&entry.id);
+        // In the order of the places, as the worker takes what is due at one time.
+        let made = item.stream.timestamp_nanos_opt().unwrap_or_default();
+        let key = format!("{made:020}.{:020}.{}", item.place.seq, digest(&entry.id));
         let mut to: BTreeSet<_> = item.to.iter().cloned().collect();
         to.extend(entry.stated.clone());
         to.extend(entry.was.clone());
@@ -371,13 +483,6 @@ impl Decisions {
         let open = self.open.lock().unwrap();
         let mut earlier = open.iter().take_while(|(other, _)| other.as_str() < key);
         earlier.any(|(_, open)| like(open))
-    }
-
-    /// Whether a later one of its decision is not settled.
-    fn before(&self, key: &str, decision: &str) -> bool {
-        let open = self.open.lock().unwrap();
-        let mut later = open.iter().filter(|(other, _)| other.as_str() > key);
-        later.any(|(_, open)| open.decision.as_deref() == Some(decision))
     }
 
     /// Whether an earlier one still goes to this issue. `rule`: where those go that state
@@ -597,12 +702,10 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
         match hold().await {
             Ok(Some(held)) => Some(held),
             Ok(None) => {
-                let found = found(ingress, hub, &item, &entry).await;
-                let found = found.map_err(|_| trouble(HUB.into()))?;
                 item.skipped = true;
                 let settled = settle(hub, &name, item, &doc).await;
                 settled.map_err(|why| trouble(why.into()))?;
-                tracing::warn!(event=%entry.id, found, "a decision or an answer was skipped: unless it was found, it is not known to be on an issue");
+                tracing::warn!(event=%entry.id, "a decision or an answer was skipped: it is not known to be on its issue");
                 decisions.over(key, hub.clock().now());
                 return Ok(());
             }
@@ -646,44 +749,6 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
             Err(trouble(why))
         }
     }
-}
-
-/// Whether one that a skip ends is on an issue all the same: the answer to its comment can
-/// have been lost. Then its decision's document says so, for an unskip of an earlier one. A
-/// forge that does not answer does not hold the skip.
-async fn found(
-    ingress: &Ingress,
-    hub: &dyn Hub,
-    item: &Item,
-    entry: &Entry,
-) -> Result<bool, HubError> {
-    let followed = ingress.rows.followed();
-    for issue in item.to.iter().filter(|issue| !followed.has(&issue.repo)) {
-        if !matches!(lacking(ingress, issue, entry).await, Ok(None)) {
-            continue;
-        }
-        let Some(decision) = &entry.decision else {
-            return Ok(true);
-        };
-        let name = format!("{PLACED}{decision}");
-        let now = Placed {
-            on: issue.clone(),
-            at: item.at(),
-        };
-        match hub.doc_get(&name).await? {
-            Some(doc) => {
-                let placed = serde_json::from_value::<Placed>(doc.value).ok();
-                if placed.is_none_or(|placed| placed.at < now.at) {
-                    hub.doc_update(&name, json!(now), doc.revision).await?;
-                }
-            }
-            None => {
-                hub.doc_create(&name, json!(now)).await?;
-            }
-        }
-        return Ok(true);
-    }
-    Ok(false)
 }
 
 /// The operator gives one again that a skip ended. The kit waits for the outcome, so it
@@ -738,28 +803,16 @@ async fn record(
     let away = |_: HubError| HUB.to_owned();
     let decisions = &ingress.decisions;
     let rule = rule(hub).await?;
-    let last = match &entry.decision {
-        Some(decision) => hub.doc_get(&format!("{PLACED}{decision}")).await,
-        None => Ok(None),
+    let at = item.at();
+    let mut words = match &entry.decision {
+        Some(decision) => Some(Words::read(hub, decision).await.map_err(away)?),
+        None => None,
     };
-    let last = last.map_err(away)?;
-    let placed = last
-        .as_ref()
-        .and_then(|doc| serde_json::from_value::<Placed>(doc.value.clone()).ok());
-    // An unskip can write one after a later one of its decision.
-    let later = placed.as_ref().filter(|p| p.at > item.at());
-    // The forge can have taken a later one whose answer was lost, and no document says so.
-    // This one would then stand after it as if it were the newest.
-    if key.is_none()
-        && later.is_none()
-        && let Some(decision) = &entry.decision
-        && decisions.before(&item.key(&entry.id), decision)
-    {
-        return Err(UNSURE.into());
-    }
     let fixed = !item.to.is_empty();
     if !fixed {
-        let before = placed.as_ref().filter(|_| later.is_none());
+        let placed = words.as_ref().and_then(|words| words.known.placed.as_ref());
+        // An unskip can write one after a later one of its decision.
+        let before = placed.filter(|placed| placed.at <= at);
         item.to = targets(entry, rule.as_ref(), before.map(|p| &p.on))?;
     }
     // Where v3 only follows, nothing is written and nothing is owed.
@@ -777,6 +830,12 @@ async fn record(
             return Err(BEHIND.into());
         }
     }
+    let mut later = None;
+    if let Some(words) = &mut words {
+        words.reconcile(ingress, &at).await?;
+        later = words.later(&at).map(|placed| placed.on.clone());
+    }
+    let marker = marker(&entry.id);
     let mut owed = None;
     let mut waits = false;
     let mut free = Vec::new();
@@ -785,7 +844,7 @@ async fn record(
             waits = true;
             continue;
         }
-        match lacking(ingress, issue, entry).await {
+        match lacking(ingress, issue, &marker).await {
             Ok(lacks) => free.push((issue, lacks)),
             Err(why) => {
                 owed.get_or_insert(why);
@@ -823,13 +882,22 @@ async fn record(
         thread.as_ref(),
         &item.to,
         &unwritten,
-        later.map(|p| &p.on),
+        later.as_ref(),
         &figures,
     );
-    let text = format!("{text}\n\n{}", entry.marker());
+    let text = format!("{text}\n\n{marker}");
     let mut noted = later.is_some();
     for (issue, lacks) in free {
         if let Some(lacks) = lacks {
+            if !noted && let Some(words) = &mut words {
+                let begun = Begun {
+                    event: entry.id.clone(),
+                    at: at.clone(),
+                    to: to.clone(),
+                    sent: hub.clock().now(),
+                };
+                words.begin(begun).await.map_err(away)?;
+            }
             match post(&lacks, &text, held.as_deref_mut()).await {
                 Ok(()) => (),
                 Err(Failed::Forge(why)) => {
@@ -840,19 +908,8 @@ async fn record(
             }
         }
         // At once, as a skip can end it before the others have it.
-        if !noted && let Some(decision) = &entry.decision {
-            let now = Placed {
-                on: issue.clone(),
-                at: item.at(),
-            };
-            if placed.as_ref() != Some(&now) {
-                let name = format!("{PLACED}{decision}");
-                let saved = match &last {
-                    Some(doc) => hub.doc_update(&name, json!(now), doc.revision).await,
-                    None => hub.doc_create(&name, json!(now)).await,
-                };
-                saved.map_err(away)?;
-            }
+        if !noted && let Some(words) = &mut words {
+            words.place(issue, &at).await.map_err(away)?;
             noted = true;
         }
         if let Some(key) = key {
@@ -921,7 +978,7 @@ struct Lacks<'a> {
 async fn lacking<'a>(
     ingress: &'a Ingress,
     issue: &'a Issue,
-    entry: &Entry,
+    marker: &str,
 ) -> Result<Option<Lacks<'a>>, String> {
     let (repo, writer) = forge(ingress, issue)?;
     let api = repo.repo_api(&repo.repo).map_err(|e| e.to_string())?;
@@ -931,8 +988,7 @@ async fn lacking<'a>(
     // Only the adaptor's own, and only as the last line: anyone can write the marker, and
     // `req.forge.write` posts the texts of others by the same account. Those end with a
     // marker of their own.
-    let marker = entry.marker();
-    let last = |body: &str| body.trim_end().lines().next_back() == Some(marker.as_str());
+    let last = |body: &str| body.trim_end().lines().next_back() == Some(marker);
     let told = |row: &Value| row["user"]["id"] == writer && row["body"].as_str().is_some_and(last);
     let lacks = Lacks { issue, repo, path };
     Ok((!rows.iter().any(told)).then_some(lacks))

@@ -1006,7 +1006,7 @@ async fn an_unskip_sees_the_correction_that_the_worker_is_writing() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_unskip_is_refused_while_a_later_one_may_be_on_the_issue() {
+async fn an_unskip_finds_the_correction_whose_answer_was_lost_meanwhile() {
     let first = with(decision("dec-1"), json!({"issue":"demo#12"}));
     let line = json!({"what":"corrected","line":"Every three weeks."});
     let second = with(first.clone(), line);
@@ -1039,11 +1039,10 @@ async fn an_unskip_is_refused_while_a_later_one_may_be_on_the_issue() {
         () = &mut work => unreachable!(),
         done = &mut given => done,
     };
-    assert!(matches!(done, Handled::Stuck(why) if why.contains("a later event")));
+    assert_eq!(done, Handled::Done);
     leased.open();
-    assert_eq!(unskip.await, "refused");
-    assert_eq!(rig.at(12).len(), 1);
-    // The worker finds the correction. Then the first one says that it is not the newest.
+    assert_eq!(unskip.await, "done");
+    // The worker finds the correction too, and writes nothing more.
     let wait = DecidedFigures::default().retry_s.into();
     rig.clock.advance(chrono::Duration::seconds(wait));
     tokio::select! {
@@ -1051,35 +1050,119 @@ async fn an_unskip_is_refused_while_a_later_one_may_be_on_the_issue() {
         () = &mut work => unreachable!(),
         () = rig.idle() => (),
     }
-    assert_eq!((rig.at(12).len(), rig.owed()), (1, None));
-    assert_eq!(ask(&rig.bus, "unskip").await, "done");
+    assert_eq!(rig.owed(), None);
     let texts = rig.at(12);
     assert_eq!(texts.len(), 2);
     has(&texts[0], &["Correction", "> Every three weeks."]);
-    let told = "not the newest word on this decision:** a later one is on demo#12";
-    has(&texts[1], &[told, "**Decision of the owner `dec-1`**"]);
+    has(
+        &texts[1],
+        &[&not_newest(12), "**Decision of the owner `dec-1`**"],
+    );
     running.stop().await.unwrap();
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_skipped_one_whose_answer_was_lost_still_counts_as_the_newest() {
+fn not_newest(on: u64) -> String {
+    format!("not the newest word on this decision:** a later one is on demo#{on}")
+}
+
+/// A decision and the correction of its line, both on demo#12.
+fn corrected() -> Vec<(&'static str, Value)> {
     let first = with(decision("dec-1"), json!({"issue":"demo#12"}));
     let line = json!({"what":"corrected","line":"Every three weeks."});
     let second = with(first.clone(), line);
-    let (mut rig, running, _) = skipped(vec![("blocked", first), ("later", second)]).await;
+    vec![("blocked", first), ("later", second)]
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_skip_does_not_forget_a_comment_whose_answer_was_lost() {
+    let (mut rig, running, _) = skipped(corrected()).await;
     rig.forge(|f| f.answers = [None].into());
     rig.go();
     rig.idle().await;
     has(&rig.owed().unwrap(), &["event later"]);
     assert_eq!(ask_for(&rig.bus, "skip", "later").await, "done");
-    // The worker has not come to it yet.
-    assert_eq!(ask(&rig.bus, "unskip").await, "refused");
+    // The forge does not show the issue while the skip ends it, nor to the unskip.
+    rig.forge(|f| f.gone = 12);
     rig.later().await;
-    assert_eq!((rig.at(12).len(), rig.owed()), (1, None));
+    assert_eq!(rig.owed(), None);
+    rig.restart().await;
+    assert_eq!(ask(&rig.bus, "unskip").await, "refused");
+    rig.forge(|f| f.gone = 0);
+    assert_eq!(rig.at(12).len(), 1);
     assert_eq!(ask(&rig.bus, "unskip").await, "done");
     let texts = rig.at(12);
     assert_eq!(texts.len(), 2);
-    let told = "not the newest word on this decision:** a later one is on demo#12";
-    has(&texts[1], &[told, "**Decision of the owner `dec-1`**"]);
+    has(
+        &texts[1],
+        &[&not_newest(12), "**Decision of the owner `dec-1`**"],
+    );
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unskip_whose_own_answer_was_lost_counts_for_an_older_one() {
+    let (mut rig, running, _) = skipped(corrected()).await;
+    rig.forge(|f| f.answers = [Some(503)].into());
+    rig.go();
+    rig.idle().await;
+    assert_eq!(ask_for(&rig.bus, "skip", "later").await, "done");
+    rig.later().await;
+    assert_eq!((rig.all(), rig.owed()), (0, None));
+    // Both are skipped. The forge takes the later one, and its answer is lost.
+    rig.forge(|f| f.answers = [None].into());
+    assert_eq!(ask_for(&rig.bus, "unskip", "later").await, "refused");
+    assert_eq!(rig.at(12).len(), 1);
+    assert_eq!(ask(&rig.bus, "unskip").await, "done");
+    has(&rig.at(12)[1], &[&not_newest(12)]);
+    assert_eq!(ask_for(&rig.bus, "unskip", "later").await, "done");
+    assert_eq!(rig.at(12).len(), 2);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_correction_counts_though_an_earlier_one_has_its_place() {
+    let (mut rig, mut running, _) = skipped(corrected()).await;
+    rig.go();
+    rig.idle().await;
+    assert_eq!((rig.at(12).len(), rig.owed()), (1, None));
+    // The next one moves it. The forge takes both comments, and both answers are lost.
+    rig.forge(|f| f.answers = [None, None].into());
+    let moved = json!({"what":"corrected","issue":"demo#13","was_issue":"demo#12"});
+    let moved = draft(
+        decisions::DECIDED,
+        "moved",
+        with(decision("dec-1"), moved),
+        None,
+    );
+    let owner = rig.bus.connect("owner");
+    owner.publish(moved).await.unwrap();
+    running
+        .wait(|s| s.handled.iter().any(|(_, id, _)| id == "moved"))
+        .await;
+    rig.idle().await;
+    assert_eq!((rig.at(12).len(), rig.at(13).len()), (2, 1));
+    has(&rig.owed().unwrap(), &["event moved"]);
+    assert_eq!(ask(&rig.bus, "unskip").await, "done");
+    has(&rig.at(12)[2], &[&not_newest(13)]);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_that_never_arrived_does_not_hold_an_older_one_for_good() {
+    let (mut rig, running, _) = skipped(corrected()).await;
+    rig.forge(|f| f.answers = [Some(503)].into());
+    rig.go();
+    rig.idle().await;
+    assert_eq!(ask_for(&rig.bus, "skip", "later").await, "done");
+    rig.later().await;
+    // It can still arrive.
+    assert_eq!(ask(&rig.bus, "unskip").await, "refused");
+    assert_eq!(rig.all(), 0);
+    let settle = WriteFigures::default().settle_s.into();
+    rig.clock.advance(chrono::Duration::seconds(settle));
+    assert_eq!(ask(&rig.bus, "unskip").await, "done");
+    let text = rig.at(12).remove(0);
+    has(&text, &["**Decision of the owner `dec-1`**"]);
+    assert!(!text.contains("newest word"), "{text}");
     running.stop().await.unwrap();
 }
