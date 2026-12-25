@@ -1863,23 +1863,28 @@ impl Lander {
         {
             return Ok(asks);
         }
-        let remotes = lane.remotes.as_ref().context("no Git remotes")?;
-        let (ws, forge) = (&remotes.ws, &remotes.forge);
-        let main = ws.fetch_ref_history(forge, MAIN, "refs/hgl/main").await?;
-        let main = main.context("main is absent")?;
-        // After a restart no look has told yet. An ask whose change cannot be read holds up
-        // no other here: its own look says why.
-        for (ask, _) in &asks {
-            if !lane.changes.contains_key(&ask.request)
-                && let Ok(change) = changed(remotes, s, ask, &main).await
-            {
-                lane.changes.insert(ask.request.clone(), change);
+        let main = {
+            let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+            let (ws, forge) = (&remotes.ws, &remotes.forge);
+            let main = ws.fetch_ref_history(forge, MAIN, "refs/hgl/main").await?;
+            let main = main.context("main is absent")?;
+            // After a restart no look has told yet. An ask whose change cannot be read holds up
+            // no other here: its own look says why.
+            for (ask, _) in &asks {
+                if !lane.changes.contains_key(&ask.request)
+                    && let Ok(change) = changed(remotes, s, ask, &main).await
+                {
+                    lane.changes.insert(ask.request.clone(), change);
+                }
             }
-        }
+            main
+        };
         Box::pin(self.reconcile_wide_gates(lane, r, s, &asks, &main)).await?;
         if lane.gates.is_empty() {
             return Ok(asks);
         }
+        let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+        let ws = &remotes.ws;
         let requests: Vec<_> = asks.iter().map(|(ask, _)| ask.request.as_str()).collect();
         let mut live = BTreeSet::new();
         for request in &requests {
