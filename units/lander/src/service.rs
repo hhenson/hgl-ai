@@ -132,6 +132,9 @@ struct Lane {
     /// The asks with a gate request that the builder refused or did not answer. One stays
     /// here while any of its gates waits to be asked for again.
     untaken: BTreeSet<String>,
+    /// Wide (`kit/` or `contracts/`) asks whose saved gates on `main` were found neither
+    /// running nor ready on the last look, so they do not hold up another wide ask.
+    wide_idle: BTreeSet<String>,
     /// What each open ask changes, as the last look saw it.
     changes: BTreeMap<String, Changes>,
     /// The asks of this round that a later one can stand on.
@@ -164,6 +167,7 @@ impl Lane {
             words: BTreeMap::new(),
             gates: Vec::new(),
             untaken: BTreeSet::new(),
+            wide_idle: BTreeSet::new(),
             changes: BTreeMap::new(),
             stack: Stack::default(),
             kept: None,
@@ -207,6 +211,8 @@ const UNPROVEN: &str = "the forge is to read the risk again for the landing";
 const UNFENCED: &str = "the forge holds no unused mark, so no attempt can start. The health \
                         check landing has the forge's reason. If a push there has no recorded \
                         end, the way past it is the receiver's renew (units/forge/README.md)";
+/// Line 5 while `wide.at_once` is 0.
+const WIDE_HELD: &str = "no build yet: kit/ and contracts/ landings are held (wide.at_once is 0)";
 
 #[derive(Default)]
 struct Judged {
@@ -355,8 +361,56 @@ impl Judged {
 struct Ahead {
     /// How many more asks can have one.
     left: u32,
+    /// All open asks of this round (`request -> pr`), to see saved wide gates ahead of their turn.
+    prs: BTreeMap<String, u64>,
+    /// Wide (`kit/` or `contracts/`) asks judged active in this round (`request -> pr`).
+    wide_active: BTreeMap<String, u64>,
+    /// Asks already judged in this round.
+    wide_seen: BTreeSet<String>,
+    /// Later asks assumed active from `lane.gates` when an earlier wide ask waited on them.
+    wide_assumed: BTreeSet<String>,
+    /// One of `wide_assumed` was no longer active when judged, so look again at once.
+    wide_recheck: bool,
     /// The requests to send once every ask was looked at.
     open: Vec<Asking>,
+}
+
+impl Ahead {
+    /// Other wide asks currently active: already judged active in this round, or saved on
+    /// `main` for a later ask in this round that is neither untaken nor known idle.
+    fn wide_busy(
+        &self,
+        self_request: &str,
+        main: Option<&str>,
+        lane: &Lane,
+    ) -> Vec<(String, u64, bool)> {
+        let mut busy: BTreeMap<String, (u64, bool)> = BTreeMap::new();
+        for (req, &pr) in &self.wide_active {
+            if req != self_request {
+                busy.insert(req.clone(), (pr, false));
+            }
+        }
+        if let Some(main) = main {
+            for row in &lane.gates {
+                if row.request != self_request
+                    && row.main == main
+                    && plan::is_area(&row.unit)
+                    && !self.wide_seen.contains(&row.request)
+                    && !lane.untaken.contains(&row.request)
+                    && !lane.wide_idle.contains(&row.request)
+                    && let Some(&pr) = self.prs.get(&row.request)
+                {
+                    busy.entry(row.request.clone()).or_insert((pr, true));
+                }
+            }
+        }
+        let mut out: Vec<_> = busy
+            .into_iter()
+            .map(|(req, (pr, assumed))| (req, pr, assumed))
+            .collect();
+        out.sort_by_key(|(_, pr, _)| *pr);
+        out
+    }
 }
 
 enum Next {
@@ -1470,6 +1524,7 @@ impl Lander {
         lane.told.retain(|request, _| open(request));
         lane.unproven.retain(|request, _| open(request));
         lane.untaken.retain(open);
+        lane.wide_idle.retain(open);
         lane.changes.retain(|request, _| open(request));
         lane.asked.retain(|_, (request, _)| open(request));
         // As soon as a head is known: evidence counts only from here on.
@@ -1487,8 +1542,17 @@ impl Lander {
         self.bases(lane, &r, s.figures.stack_ahead).await?;
         let asks = self.in_order(lane, &s, asks).await?;
         lane.stack = Stack::new(s.figures.stack_ahead);
+        let prs = asks
+            .iter()
+            .map(|(ask, _)| (ask.request.clone(), ask.pr))
+            .collect();
         let mut ahead = Ahead {
             left: s.figures.gates_ahead,
+            prs,
+            wide_active: BTreeMap::new(),
+            wide_seen: BTreeSet::new(),
+            wide_assumed: BTreeSet::new(),
+            wide_recheck: false,
             open: Vec::new(),
         };
         for (ask, place) in &asks {
@@ -1522,7 +1586,7 @@ impl Lander {
             return Ok((true, trouble));
         }
         // After an error the rest is read at the next look.
-        let more = more && trouble.is_none();
+        let more = (more || ahead.wide_recheck) && trouble.is_none();
         if more {
             // `keep` runs the next round at once and does not say that this one was well.
             self.note(&lane.repo, None);
@@ -1958,6 +2022,55 @@ impl Lander {
         }
         let asked = asked.as_ref().map_err(String::as_str);
         judged.standing.word = lane.words.get(&ask.request).cloned();
+        let wide = judged
+            .change
+            .as_ref()
+            .is_some_and(|c| plan::is_area(&c.unit));
+        // A wide ask whose gate has already begun (work running or a proof passed on this main)
+        // may finish even after `wide.hours` ends or `wide.at_once` falls.
+        let begun = judged.running || !judged.work.is_empty();
+        if wide && judged.standing.end().is_none() && !begun && judged.gating {
+            let now = self.now();
+            let only_gate_pre = !judged.standing.holds() && judged.standing.only_gate_open();
+            let defer = if s.wide.at_once == 0 {
+                Some(WIDE_HELD.into())
+            } else if let Some(until) = s.wide.next_open(now) {
+                Some(format!(
+                    "no build yet: kit/ and contracts/ landings wait until {} \
+                     (wide.hours is {} UTC)",
+                    hgl_ai_kit::clock::utc_stamp(until),
+                    s.wide.hours
+                ))
+            } else if only_gate_pre {
+                let busy = ahead.wide_busy(&ask.request, judged.main.as_deref(), lane);
+                if busy.len() >= s.wide.at_once as usize {
+                    for (req, _, assumed) in &busy {
+                        if *assumed {
+                            ahead.wide_assumed.insert(req.clone());
+                        }
+                    }
+                    let names = busy
+                        .iter()
+                        .map(|(_, pr, _)| format!("#{pr}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    Some(format!(
+                        "no build yet: kit/ and contracts/ landings wait for {names} to land \
+                         (wide.at_once is {})",
+                        s.wide.at_once
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(why) = defer {
+                judged.standing.replace(5, on(5, why));
+                judged.unplanned();
+                judged.stands = false;
+            }
+        }
         let body = judged.status(ask, place)?;
         let end = judged.standing.end();
         let waits = end.is_none() && !judged.standing.holds();
@@ -1971,6 +2084,21 @@ impl Lander {
         let placed = lacks_gate && !untaken && ahead.left > 0;
         ahead.left -= u32::from(placed);
         let gates = placed || lacks_gate && untaken;
+        ahead.wide_seen.insert(ask.request.clone());
+        if wide && end.is_none() {
+            let active = judged.running
+                || judged.standing.holds()
+                || (gates && (!untaken || !judged.open.is_empty()));
+            if active {
+                lane.wide_idle.remove(&ask.request);
+                ahead.wide_active.insert(ask.request.clone(), ask.pr);
+            } else {
+                lane.wide_idle.insert(ask.request.clone());
+                if ahead.wide_assumed.contains(&ask.request) {
+                    ahead.wide_recheck = true;
+                }
+            }
+        }
         let change = judged.change.take();
         if let Some(change) = &change {
             let ready = judged.standing.holds() || judged.standing.only_gate_open();

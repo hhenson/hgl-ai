@@ -27,6 +27,7 @@ mod renew;
 mod repository;
 mod skip;
 mod unread;
+mod wide;
 
 pub(super) const LANDED: &str = "evt.lander.landed";
 pub(super) const REFUSED: &str = "evt.lander.refused";
@@ -237,6 +238,18 @@ impl Fleet {
         let text = std::fs::read_to_string(&file)?;
         let text = text.split("[lander.figures]").next().unwrap();
         std::fs::write(&file, format!("{text}[lander.figures]\n{figures}\n"))?;
+        Ok(())
+    }
+
+    pub fn wide(&self, wide: &str) -> Result<()> {
+        let file = self.dir.path().join("host.toml");
+        let text = std::fs::read_to_string(&file)?;
+        let (head, figures) = match text.split_once("[lander.figures]") {
+            Some((head, tail)) => (head, format!("[lander.figures]{tail}")),
+            None => (text.as_str(), String::new()),
+        };
+        let head = head.split("[lander.wide]").next().unwrap();
+        std::fs::write(&file, format!("{head}[lander.wide]\n{wide}\n{figures}"))?;
         Ok(())
     }
 

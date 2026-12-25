@@ -26,7 +26,7 @@ const PROOFS: [(&str, &str); 7] = [
     ("next", "macos"),
 ];
 
-fn rows(without: &str) -> String {
+pub(super) fn rows(without: &str) -> String {
     ROWS.iter()
         .filter(|(target, _)| *target != without)
         .map(|(target, on)| format!("[github.gate.demo.units.{target}]\nverdicts={on}\n"))
@@ -93,7 +93,7 @@ pub(super) async fn rig_with(more: &[(&str, &str)], files: &[(&str, &str)]) -> R
 }
 
 /// Install the played `checks` and name it in the host's settings.
-fn install_checks(fleet: &Fleet) -> Result<()> {
+pub(super) fn install_checks(fleet: &Fleet) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let program = fleet.dir.path().join("checks");
     std::fs::write(&program, include_str!("checks.sh"))?;

@@ -1,0 +1,344 @@
+//! Wide (`kit/` and `contracts/`) landing limits: allowed UTC hours and how many
+//! run at once (hgl-ai#5659), from real Git against played peers.
+use super::ahead::Run;
+use super::matrix::{ask_read, designers, install_checks, read, rig, rows};
+use super::repository::with_text;
+use super::*;
+use hgl_ai_kit::clock::parse_stamp;
+
+fn stamp(s: &str) -> Time {
+    parse_stamp(s).unwrap()
+}
+
+fn waived_rows() -> String {
+    format!("tiers.2.review_receipt=false\n{}", rows(""))
+}
+
+fn told(hub: &MemoryHub, pr: u64) -> Vec<Message> {
+    let mut all = stated(hub, STATUS);
+    all.retain(|m| m.body["pr"] == pr);
+    all
+}
+
+fn says_line5(hub: &MemoryHub, pr: u64, what: &str) -> bool {
+    told(hub, pr)
+        .iter()
+        .any(|m| row(m, 5).0 == "missing" && row(m, 5).1.contains(what))
+}
+
+fn landings(hub: &MemoryHub) -> Vec<u64> {
+    stated(hub, LANDED)
+        .iter()
+        .map(|m| m.env.about.as_ref().unwrap().pr.unwrap())
+        .collect()
+}
+
+fn gates_of(hub: &MemoryHub, pr: u64) -> usize {
+    let mut seen = std::collections::BTreeSet::new();
+    stated(hub, GATE)
+        .into_iter()
+        .filter(|m| seen.insert(m.env.id.clone()))
+        .filter(|m| m.body["issue"] == pr)
+        .count()
+}
+
+fn kit_building(hub: &MemoryHub, pr: u64, main: &str) -> bool {
+    told(hub, pr).iter().any(|m| {
+        let (_, rec) = row(m, 5);
+        m.body["main"] == json!(main)
+            && rec.contains("kit linux-x86_64: build ")
+            && rec.contains("kit macos-arm64: build ")
+    })
+}
+
+async fn finish_unit(run: &Run, pr: u64, unit: &str) -> Result<()> {
+    let main = run.fleet.on(MAIN).await?;
+    let mut seen = std::collections::BTreeSet::new();
+    let matching: Vec<_> = stated(&run.hub, GATE)
+        .into_iter()
+        .filter(|m| seen.insert(m.env.id.clone()))
+        .filter(|m| {
+            m.body["issue"] == pr && m.body["unit"] == unit && m.body["base"] == json!(main)
+        })
+        .collect();
+    assert!(!matching.is_empty(), "no gate for #{pr} {unit} on {main}");
+    let (builder, tester) = (run.fleet.hub("builder"), run.fleet.hub("tester"));
+    for m in &matching {
+        let [id, base, head] = ["id", "base", "head"].map(|k| m.body[k].as_str().unwrap());
+        let tree = run.fleet.rig.primary.merge_tree(base, head).await?.unwrap();
+        answer_gate(builder.as_ref(), tester.as_ref(), Work::Pass, m, id, &tree).await?;
+    }
+    Ok(())
+}
+
+/// Set up a fleet at `at` with these files as PRs 34, 35, ... and `wide` settings.
+/// `late_34`: omit this event kind when publishing PR 34's facts.
+async fn start_wide(
+    at: &str,
+    work: Work,
+    files: &[&str],
+    wide: &str,
+    late_34: &str,
+) -> Result<(Run, Vec<Message>)> {
+    let rig = rig(&[files[0]]).await?;
+    let clock = ScriptedClock::new(stamp(at));
+    let idle = Arc::new(tokio::sync::Notify::new());
+    let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
+    let of = hub.clone();
+    let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
+    let fleet = Fleet::of(connect, clock, work, rig, &waived_rows()).await?;
+    install_checks(&fleet)?;
+    fleet.wide(wide)?;
+    let lease = 3 * RETRY;
+    fleet.figures(&format!(
+        "retry_seconds={RETRY}\nlease_seconds={lease}\ngates_ahead=6"
+    ))?;
+
+    let s = &fleet.rig.staged;
+    let ws = &fleet.rig.primary;
+    let own = fleet.hub("lander");
+    let mut seen = own.doc_get(VISITS).await?.unwrap();
+    for pr in 36..(34 + files.len() as u64) {
+        let mut row = seen.value["seen"]["34"].clone();
+        row["visit"] = json!(visit_of(&fleet.rig.visit, pr));
+        seen.value["seen"][pr.to_string()] = row;
+    }
+    own.doc_update(VISITS, seen.value, seen.revision).await?;
+
+    let facts = fleet.facts().await?;
+    let told_34: Vec<_> = facts
+        .iter()
+        .filter(|m| m.env.kind != late_34)
+        .cloned()
+        .collect();
+    fleet.publish(&told_34).await?;
+    let mut asks = vec![fleet.landing()];
+    for (n, file) in (1u64..).zip(&files[1..]) {
+        let pr = 34 + n;
+        let head = with_text(ws, &s.main, file, &format!("{pr}\n")).await?;
+        let name = format!("refs/pull/{pr}/head");
+        ws.run_checked(&["update-ref", &name, &head], None, None)
+            .await?;
+        fleet.publish(&for_other(&facts, &s.head, &head, n)).await?;
+        let mut ask = fleet.landing_of(&format!("land-{pr}"), pr, &head);
+        ask.about.as_mut().unwrap().issue = Some(12 + n);
+        asks.push(ask);
+    }
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    for ask in asks {
+        let reply = fleet.ask("coordinator", ask).await?;
+        assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    }
+    let run = Run {
+        fleet,
+        hub,
+        idle,
+        lander,
+        running,
+    };
+    Ok((run, facts))
+}
+
+#[tokio::test]
+async fn outside_wide_hours_a_kit_ask_waits_without_a_gate_and_holds_up_nobody() -> Result<()> {
+    let files = ["kit/src/lib.rs", "units/demo/src/a"];
+    let wide = "at_once=1\nhours='01:00-07:00'";
+    let (run, _) = start_wide("20261218T000000Z", Work::Pass, &files, wide, "").await?;
+    let wait = "wait until 20261218T010000Z (wide.hours is 01:00-07:00 UTC)";
+    run.until(|hub| landings(hub) == [35] && says_line5(hub, 34, wait))
+        .await?;
+    assert_eq!(landings(&run.hub), [35]);
+    assert_eq!(gates_of(&run.hub, 34), 0);
+    assert!(stated(&run.hub, REFUSED).is_empty());
+
+    run.fleet.clock.set(stamp("20261218T010000Z"));
+    run.until(|hub| landings(hub) == [35, 34]).await?;
+    assert_eq!(gates_of(&run.hub, 34), 7);
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn outside_wide_hours_a_contracts_ask_waits_and_holds_up_nobody() -> Result<()> {
+    let files = ["contracts/b.json", "units/demo/src/a"];
+    let wide = "at_once=1\nhours='01:00-07:00'";
+    let (run, _) = start_wide("20261218T120000Z", Work::Pass, &files, wide, "").await?;
+    designers(&run.fleet, &["designer"]).await?;
+    let trigger = run.fleet.hub("lander").events_tail().await?.seq;
+    ask_read(&run.fleet, trigger).await?;
+    read(&run.fleet).await?;
+
+    let wait = "wait until 20261219T010000Z (wide.hours is 01:00-07:00 UTC)";
+    run.until(|hub| landings(hub) == [35] && says_line5(hub, 34, wait))
+        .await?;
+    assert_eq!(landings(&run.hub), [35]);
+    assert_eq!(gates_of(&run.hub, 34), 0);
+    assert!(stated(&run.hub, REFUSED).is_empty());
+
+    run.fleet.clock.set(stamp("20261219T010000Z"));
+    run.until(|hub| landings(hub) == [35, 34]).await?;
+    assert_eq!(gates_of(&run.hub, 34), 2);
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wide_gate_that_has_begun_finishes_after_wide_hours_end() -> Result<()> {
+    let files = ["kit/src/lib.rs"];
+    let wide = "at_once=1\nhours='01:00-07:00'";
+    let (run, _) = start_wide("20261218T065000Z", Work::Slow("kit"), &files, wide, "").await?;
+    let main = run.fleet.rig.staged.main.clone();
+    run.until(|hub| kit_building(hub, 34, &main)).await?;
+    assert!(landings(&run.hub).is_empty());
+
+    // Hours end and the lander restarts; the begun gate still finishes and lands.
+    run.fleet.clock.set(stamp("20261218T073000Z"));
+    let run = run.restarted().await?;
+    let before = told(&run.hub, 34).len();
+    let resumed = |hub: &MemoryHub| {
+        told(hub, 34)[before..].iter().any(|m| {
+            let (_, rec) = row(m, 5);
+            m.body["main"] == json!(main)
+                && rec.contains("kit linux-x86_64: build ")
+                && rec.contains("kit macos-arm64: build ")
+        })
+    };
+    run.until(resumed).await?;
+    assert!(
+        !told(&run.hub, 34)[before..]
+            .iter()
+            .any(|m| row(m, 5).1.contains("wait until")),
+        "{:?}",
+        told(&run.hub, 34)[before..]
+    );
+    finish_unit(&run, 34, "kit").await?;
+    run.until(|hub| landings(hub) == [34]).await?;
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn wide_at_once_limits_concurrent_wide_gates_and_second_waits() -> Result<()> {
+    let files = ["kit/src/a.rs", "kit/src/b.rs"];
+    let wide = "at_once=1\nhours='01:00-07:00'";
+    let (run, _) = start_wide("20261218T020000Z", Work::Slow("kit"), &files, wide, "").await?;
+    let main = run.fleet.rig.staged.main.clone();
+    let wait = "wait for #34 to land (wide.at_once is 1)";
+    run.until(|hub| kit_building(hub, 34, &main) && says_line5(hub, 35, wait))
+        .await?;
+    assert_eq!(gates_of(&run.hub, 34), 7);
+    assert_eq!(gates_of(&run.hub, 35), 0);
+
+    // Finish #34: #34 lands, then #35 starts its gate on the new main.
+    finish_unit(&run, 34, "kit").await?;
+    run.until(|hub| landings(hub) == [34]).await?;
+    let next_main = run.fleet.on(MAIN).await?;
+    run.until(|hub| kit_building(hub, 35, &next_main)).await?;
+    finish_unit(&run, 35, "kit").await?;
+    run.until(|hub| landings(hub) == [34, 35]).await?;
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_running_wide_gate_behind_a_late_wide_ask_blocks_it_at_once_one() -> Result<()> {
+    let files = ["kit/src/a.rs", "kit/src/b.rs"];
+    let wide = "at_once=1\nhours='01:00-07:00'";
+    let late = "evt.forge.review";
+    let at = "20261218T020000Z";
+    let (run, facts) = start_wide(at, Work::Slow("kit"), &files, wide, late).await?;
+    let main = run.fleet.rig.staged.main.clone();
+    // #34 lacks review facts so #35 starts its wide gate first.
+    run.until(|hub| kit_building(hub, 35, &main)).await?;
+    assert_eq!(gates_of(&run.hub, 34), 0);
+
+    // #34 now becomes ready, ahead in queue order, and must wait for #35.
+    let missing: Vec<_> = facts.into_iter().filter(|m| m.env.kind == late).collect();
+    run.fleet.publish(&missing).await?;
+    let wait = "wait for #35 to land (wide.at_once is 1)";
+    run.until(|hub| says_line5(hub, 34, wait)).await?;
+    assert_eq!(gates_of(&run.hub, 34), 0);
+    assert!(landings(&run.hub).is_empty());
+
+    // Once #35 lands, #34 starts its gate and lands.
+    finish_unit(&run, 35, "kit").await?;
+    run.until(|hub| landings(hub) == [35]).await?;
+    let next_main = run.fleet.on(MAIN).await?;
+    run.until(|hub| kit_building(hub, 34, &next_main)).await?;
+    finish_unit(&run, 34, "kit").await?;
+    run.until(|hub| landings(hub) == [35, 34]).await?;
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn wide_settings_are_live_shown_in_health_and_bad_values_keep_last_good() -> Result<()> {
+    let files = ["kit/src/lib.rs"];
+    let wide = "at_once=1\nhours='01:00-07:00'";
+    let (run, _) = start_wide("20261218T120000Z", Work::Pass, &files, wide, "").await?;
+    let wait = "wait until 20261219T010000Z (wide.hours is 01:00-07:00 UTC)";
+    run.until(|hub| says_line5(hub, 34, wait)).await?;
+    assert_eq!(gates_of(&run.hub, 34), 0);
+
+    let shown = health(&run.fleet).await?;
+    assert!(
+        shown.contains("wide.at_once 1, wide.hours 01:00-07:00"),
+        "{shown}"
+    );
+    assert!(!shown.contains("last good in force"), "{shown}");
+
+    // Bad hours keep the last good settings and warn in health check `settings`.
+    run.fleet.wide("at_once=1\nhours='25:00-07:00'")?;
+    let shown = health(&run.fleet).await?;
+    assert!(shown.contains("last good in force"), "{shown}");
+    assert!(
+        shown.contains("wide.at_once 1, wide.hours 01:00-07:00"),
+        "{shown}"
+    );
+    assert_eq!(gates_of(&run.hub, 34), 0);
+
+    // Setting at_once = 0 pauses wide landings even inside open hours.
+    run.fleet.wide("at_once=0\nhours='00:00-24:00'")?;
+    let shown = health(&run.fleet).await?;
+    assert!(!shown.contains("last good in force"), "{shown}");
+    assert!(
+        shown.contains("wide.at_once 0, wide.hours 00:00-24:00"),
+        "{shown}"
+    );
+    run.until(|hub| says_line5(hub, 34, "wide.at_once is 0"))
+        .await?;
+    assert_eq!(gates_of(&run.hub, 34), 0);
+
+    // Opening the window live lets the waiting ask start its gate and land.
+    run.fleet.wide("at_once=1\nhours='11:00-13:00'")?;
+    let shown = health(&run.fleet).await?;
+    assert!(
+        shown.contains("wide.at_once 1, wide.hours 11:00-13:00"),
+        "{shown}"
+    );
+    run.until(|hub| landings(hub) == [34]).await?;
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn midnight_wrapping_wide_hours_hold_outside_and_allow_past_midnight() -> Result<()> {
+    let files = ["kit/src/lib.rs"];
+    let wide = "at_once=1\nhours='21:00-03:00'";
+    let (run, _) = start_wide("20261218T203000Z", Work::Pass, &files, wide, "").await?;
+    let wait = "wait until 20261218T210000Z (wide.hours is 21:00-03:00 UTC)";
+    run.until(|hub| says_line5(hub, 34, wait)).await?;
+    assert_eq!(gates_of(&run.hub, 34), 0);
+
+    run.fleet.clock.set(stamp("20261219T013000Z"));
+    run.until(|hub| landings(hub) == [34]).await?;
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}

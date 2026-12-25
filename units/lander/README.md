@@ -632,6 +632,24 @@ Several asks have their gates at once, and landings stay one at a time (#4751, `
 - **Which asks:** those that lack only their gate, in queue order. One with its pass takes no
   place.
 
+### Wide landings
+
+A landing of `kit/` or `contracts/` voids every other gate, and nothing passes one whose gate
+is under way. Two live settings under `[lander.wide]` hold new wide gates to quiet hours and
+bound how many run at once (#5659):
+
+- `wide.at_once` (default `1`): how many wide asks may have a gate or land at once. With `0`,
+  no new wide gate starts while any already begun may finish.
+- `wide.hours` (default `"00:00-24:00"`): UTC hours `HH:MM-HH:MM` when new wide gates may
+  begin. It may wrap midnight (for example `"21:00-03:00"`), and `end` may be `24:00`.
+- An ask outside them waits without a gate and holds up nobody: it takes no place in
+  `gates_ahead`, nothing is stacked on it, and later asks land past it. Line 5 is `missing`
+  and says until when (the next opening time in UTC, the wide pull requests ahead of it, or
+  that `wide.at_once` is `0`).
+- One whose gate has already begun on the current `main` (work running or a proof passed) may
+  finish and land even after `wide.hours` ends or `wide.at_once` falls. `override merge` is
+  unaffected.
+
 ### A gate on top of those ahead
 
 With `figures.stack_ahead` above 0, a change that depends on asks ahead of it is gated on the
@@ -901,6 +919,8 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `forge`, `mirror` | | URL with `{repo}`, refused with a password or an HTTP user in it; `credential`: a 0600 file with the Authorization value |
 | `checks` | | absolute path of the installed `hgl-ai-checks`. Without it `kit` and `contracts` have no gate |
 | `hold_labels` | `["hold", "freeze"]` | labels that keep a pull request from landing, in every repository. An empty list is a bad value |
+| `wide.at_once` | 1 | how many `kit/` and `contracts/` landings may have a gate or land [at once](#wide-landings). With 0 new ones wait |
+| `wide.hours` | `"00:00-24:00"` | UTC hours `HH:MM-HH:MM` (may wrap midnight) when new `kit/` and `contracts/` gates [may begin](#wide-landings) |
 | `figures.lease_seconds` | 120 | repository lease. A change takes a new lease at the next look |
 | `figures.lease_refreshes` | 3 | looks within one lease, at least 2 |
 | `figures.lease_retries` | 1 | new leases tried for one ask after a lost one |
@@ -937,7 +957,7 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `figures.receiver_error_chars` | 100 | characters kept of a forge receiver error in a `queue-renew` diagnostic, at least 1 |
 
 A change acts on the running service. A bad value keeps the last good one. The
-health check `settings` shows the figures and hold labels in force and the length of each held
+health check `settings` shows the figures, wide settings and hold labels in force and the length of each held
 lease. `hub` needs a restart. The commands `pending` and `override` read `figures` at each
 run. They have no last good value: with a bad one they go by the defaults and say so.
 
@@ -1128,7 +1148,10 @@ of an override, a failure of each write, and another lander after each step.
 `tests/integration/matrix.rs` does so for the kit and the contracts, with three units on two
 systems. `checks.sh` plays `hgl-ai-checks`. One result is withheld, one is of another
 recipe, main moves, an inventory does not fit, the designer's read is late, and a head has
-merged a newer main than the forge first shows, by whoever moved it.
+merged a newer main than the forge first shows, by whoever moved it. `tests/integration/wide.rs`
+covers `wide.hours` (including midnight wrap), `wide.at_once` (including `0` and a running wide
+gate behind a late ask), finishing a begun gate past the hours, waiting without holding up
+other asks, live changes and bad values in the `settings` health check.
 
 `read_paths.rs` has the same read for the owner's `read_paths` in a repository whose only row is
 `repository`: with it and without it, a rename, a waived review, the architect's bar, and a line
