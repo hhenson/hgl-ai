@@ -339,7 +339,7 @@ impl Stall<'_> {
         }
         if let Some(root) = self.root {
             for holder in find_holders(root, None) {
-                for child in find_child_handles(holder.pid, None) {
+                for child in find_child_handles(&holder, None) {
                     kill_pidfd(&child.pidfd);
                 }
                 kill_pidfd(&holder.pidfd);
@@ -405,6 +405,32 @@ fn collect_tree(label: &str, pid: u32, seen: &mut BTreeSet<u32>, lines: &mut Vec
     }
 }
 
+fn proc_ppid(pid: u32) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("PPid:"))
+        .and_then(|s| s.trim().parse::<u32>().ok())
+}
+
+fn is_descendant_of(mut pid: u32, ancestor: u32) -> bool {
+    let mut hops = 16;
+    while hops > 0 {
+        hops -= 1;
+        let Some(ppid) = proc_ppid(pid) else {
+            return false;
+        };
+        if ppid == ancestor {
+            return true;
+        }
+        if ppid <= 1 || ppid == pid {
+            return false;
+        }
+        pid = ppid;
+    }
+    false
+}
+
 fn pidfd_alive(fd: &OwnedFd) -> bool {
     let mut pfd = libc::pollfd {
         fd: fd.as_raw_fd(),
@@ -415,14 +441,37 @@ fn pidfd_alive(fd: &OwnedFd) -> bool {
     unsafe { libc::poll(&mut pfd, 1, 0) == 0 }
 }
 
+/// Verify that an already-open `handle` is a live `hold` process for `root` (and `server`).
+fn is_owned_holder(root: &Path, handle: &Handle, server: Option<u32>) -> bool {
+    let Ok(expected_exe) = std::fs::canonicalize(program()) else {
+        return false;
+    };
+    let Ok(exe) = std::fs::read_link(format!("/proc/{}/exe", handle.pid)) else {
+        return false;
+    };
+    let Ok(exe) = std::fs::canonicalize(exe) else {
+        return false;
+    };
+    if exe != expected_exe {
+        return false;
+    }
+    let Ok(cmdline) = std::fs::read(format!("/proc/{}/cmdline", handle.pid)) else {
+        return false;
+    };
+    let state_prefix = format!("\0--state\0{}/", root.display());
+    let has_state = cmdline
+        .windows(state_prefix.len())
+        .any(|w| w == state_prefix.as_bytes());
+    let matches_hold = match server {
+        Some(s) => cmdline.ends_with(format!("\0--push\0{s}\0hold\0").as_bytes()),
+        None => cmdline.ends_with(b"\0hold\0"),
+    };
+    has_state && matches_hold && pidfd_alive(&handle.pidfd)
+}
+
 /// Open verified pidfds for detached `hold` processes belonging to `root` (and optionally
 /// `server`), checking `exe` and `cmdline` while each pidfd is already open and alive.
 fn find_holders(root: &Path, server: Option<u32>) -> Vec<Handle> {
-    let Ok(expected_exe) = std::fs::canonicalize(program()) else {
-        return Vec::new();
-    };
-    let state_prefix = format!("\0--state\0{}", root.display());
-    let suffix = server.map(|s| format!("\0--push\0{s}\0hold\0"));
     let self_pid = std::process::id();
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
@@ -438,45 +487,24 @@ fn find_holders(root: &Path, server: Option<u32>) -> Vec<Handle> {
         }
         // Open pidfd first so later PID reuse cannot redirect signals to another process.
         let Some(pfd) = pidfd(pid) else { continue };
-        let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) else {
-            continue;
-        };
-        let Ok(exe) = std::fs::canonicalize(exe) else {
-            continue;
-        };
-        if exe != expected_exe {
-            continue;
-        }
-        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
-            continue;
-        };
-        let has_state = cmdline
-            .windows(state_prefix.len())
-            .any(|w| w == state_prefix.as_bytes());
-        let matches_hold = match &suffix {
-            Some(s) => cmdline.ends_with(s.as_bytes()),
-            None => cmdline.ends_with(b"\0hold\0"),
-        };
-        if has_state && matches_hold && pidfd_alive(&pfd) {
-            found.push(Handle { pid, pidfd: pfd });
+        let handle = Handle { pid, pidfd: pfd };
+        if is_owned_holder(root, &handle, server) {
+            found.push(handle);
         }
     }
     found
 }
 
 /// Open verified pidfds for live direct children of `parent`, optionally matching `comm`.
-fn find_child_handles(parent: u32, comm: Option<&str>) -> Vec<Handle> {
+/// Re-checks `parent`'s pidfd after verification so `parent.pid` cannot have been reused.
+fn find_child_handles(parent: &Handle, comm: Option<&str>) -> Vec<Handle> {
+    if !pidfd_alive(&parent.pidfd) {
+        return Vec::new();
+    }
     let mut found = Vec::new();
-    for pid in proc_children(parent) {
+    for pid in proc_children(parent.pid) {
         let Some(pfd) = pidfd(pid) else { continue };
-        let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
-            continue;
-        };
-        let ppid = status
-            .lines()
-            .find_map(|line| line.strip_prefix("PPid:"))
-            .and_then(|s| s.trim().parse::<u32>().ok());
-        if ppid != Some(parent) {
+        if proc_ppid(pid) != Some(parent.pid) {
             continue;
         }
         if let Some(want) = comm {
@@ -490,6 +518,9 @@ fn find_child_handles(parent: u32, comm: Option<&str>) -> Vec<Handle> {
         if pidfd_alive(&pfd) {
             found.push(Handle { pid, pidfd: pfd });
         }
+    }
+    if !pidfd_alive(&parent.pidfd) {
+        return Vec::new();
     }
     found
 }
@@ -560,21 +591,6 @@ fn remaining(deadline: Instant) -> Duration {
 
 fn expired(deadline: Instant) -> bool {
     remaining(deadline).is_zero()
-}
-
-fn drain_inotify(fd: i32, deadline: Instant) {
-    let mut buf = [0u8; 4096];
-    while !expired(deadline) {
-        // SAFETY: `fd` is a nonblocking inotify descriptor; `buf` is valid for writes.
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-        if n > 0 {
-            continue;
-        }
-        if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-        break;
-    }
 }
 
 /// Poll `fds` up to `deadline`, enforcing absolute expiry before calling `libc::poll`.
@@ -699,19 +715,31 @@ fn drain_until(mut pipe: impl Read + AsRawFd, deadline: Instant) -> (String, boo
     (String::from_utf8_lossy(&out).into_owned(), timed_out)
 }
 
-/// Drain nonblocking `pipe` into `dst` until `WouldBlock`, `deadline`, or EOF (returns `true`).
-fn drain_nonblocking(pipe: &mut impl Read, dst: &mut Vec<u8>, deadline: Instant) -> bool {
+const MAX_OUTPUT: usize = 4 * 1024 * 1024;
+
+/// Outcome of one nonblocking chunk read from a child pipe.
+enum Chunk {
+    Read,
+    WouldBlock,
+    Eof,
+}
+
+/// Read at most one chunk from nonblocking `pipe`, retaining up to `MAX_OUTPUT` bytes.
+fn read_chunk_nonblocking(pipe: &mut impl Read, dst: &mut Vec<u8>) -> Chunk {
     let mut buf = [0u8; 4096];
     loop {
-        if expired(deadline) {
-            return false;
-        }
         match pipe.read(&mut buf) {
-            Ok(0) => return true,
-            Ok(n) => dst.extend_from_slice(&buf[..n]),
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return false,
+            Ok(0) => return Chunk::Eof,
+            Ok(n) => {
+                let room = MAX_OUTPUT.saturating_sub(dst.len());
+                if room > 0 {
+                    dst.extend_from_slice(&buf[..n.min(room)]);
+                }
+                return Chunk::Read;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Chunk::WouldBlock,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return true,
+            Err(_) => return Chunk::Eof,
         }
     }
 }
@@ -796,7 +824,6 @@ fn readable(fd: &impl AsRawFd, process: u32, what: &str, stall: &Stall<'_>) -> b
 fn wait_child(what: &str, mut child: Child, mut stall: Stall<'_>) -> Output {
     let pid = child.id();
     stall.ensure_tracked("push", pid);
-    let pfd = pidfd(pid);
     drop(child.stdin.take());
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
@@ -810,24 +837,54 @@ fn wait_child(what: &str, mut child: Child, mut stall: Stall<'_>) -> Output {
     {
         err_pipe = None;
     }
+    let mut status = None;
+    let pfd = match pidfd(pid) {
+        Some(fd) => Some(fd),
+        None => match child.try_wait() {
+            Ok(Some(done)) => {
+                stall.untrack(pid);
+                status = Some(done);
+                None
+            }
+            _ => {
+                let report = stall.report(&format!("{what}: pidfd_open failed for pid {pid}"));
+                stall.stop();
+                stall.untrack(pid);
+                let _ = child.try_wait();
+                panic!("{report}");
+            }
+        },
+    };
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let mut exited = pfd.is_none();
+    let mut exited = status.is_some();
     let deadline = Instant::now() + WAIT_LIMIT;
     let mut timed_out = false;
     loop {
-        if let Some(ref mut f) = out_pipe
-            && drain_nonblocking(f, &mut stdout, deadline)
-        {
-            out_pipe = None;
+        if expired(deadline) {
+            timed_out = true;
+            break;
         }
-        if let Some(ref mut f) = err_pipe
-            && drain_nonblocking(f, &mut stderr, deadline)
-        {
-            err_pipe = None;
+        let mut progressed = false;
+        if let Some(ref mut f) = out_pipe {
+            match read_chunk_nonblocking(f, &mut stdout) {
+                Chunk::Read => progressed = true,
+                Chunk::WouldBlock => {}
+                Chunk::Eof => out_pipe = None,
+            }
+        }
+        if let Some(ref mut f) = err_pipe {
+            match read_chunk_nonblocking(f, &mut stderr) {
+                Chunk::Read => progressed = true,
+                Chunk::WouldBlock => {}
+                Chunk::Eof => err_pipe = None,
+            }
         }
         if exited && out_pipe.is_none() && err_pipe.is_none() {
             break;
+        }
+        if progressed {
+            continue;
         }
         let mut fds = [
             libc::pollfd {
@@ -869,8 +926,25 @@ fn wait_child(what: &str, mut child: Child, mut stall: Stall<'_>) -> Output {
         reap_bounded(&mut child, pfd.as_ref());
         panic!("{report}");
     }
-    stall.untrack(pid);
-    let status = child.wait().unwrap();
+    let status = match status {
+        Some(done) => done,
+        None => {
+            stall.untrack(pid);
+            match child.try_wait() {
+                Ok(Some(done)) => done,
+                _ => {
+                    let report = stall.report(&format!("{what}: child {pid} not reapable"));
+                    kill_group(pid);
+                    if let Some(fd) = &pfd {
+                        kill_pidfd(fd);
+                    }
+                    stall.stop();
+                    reap_bounded(&mut child, pfd.as_ref());
+                    panic!("{report}");
+                }
+            }
+        }
+    };
     Output {
         status,
         stdout,
@@ -1334,7 +1408,7 @@ impl<'a> Repo<'a> {
             return;
         }
         for holder in find_holders(self.forge.dir.path(), Some(server)) {
-            for child in find_child_handles(holder.pid, None) {
+            for child in find_child_handles(&holder, None) {
                 self.forge.track_handle("holder-child", &child);
             }
             self.forge.track_handle("holder", &holder);
@@ -1345,8 +1419,8 @@ impl<'a> Repo<'a> {
         let mut holders = find_holders(self.forge.dir.path(), Some(server));
         assert_eq!(holders.len(), 1, "expected one holder for push {server}");
         let holder = holders.remove(0);
-        let mut db = find_child_handles(holder.pid, Some("sqlite3"));
-        let mut git = find_child_handles(holder.pid, Some("git"));
+        let mut db = find_child_handles(&holder, Some("sqlite3"));
+        let mut git = find_child_handles(&holder, Some("git"));
         assert_eq!(db.len(), 1, "expected one sqlite3 child of {}", holder.pid);
         assert_eq!(git.len(), 1, "expected one git child of {}", holder.pid);
         let db = db.remove(0);
@@ -1437,7 +1511,7 @@ impl<'a> Repo<'a> {
             &hooks.join("pre-receive.d/receiver"),
             &format!(
                 "#!/bin/sh\nin=$(cat)\nprintf '%s\\n' \"$in\" | {run} --push $PPID pre-receive || exit 1\n\
-                 case \"$in\" in *{MAIN}*) [ -p {s}/late ] && {{ echo > {s}/late.at; read x < {s}/late; }};; esac\nexit 0\n",
+                 case \"$in\" in *{MAIN}*) [ -p {s}/late ] && {{ exec 9<>{s}/late; echo > {s}/late.at; read x <&9; exec 9<&-; }};; esac\nexit 0\n",
                 s = state.display()
             ),
             0o700,
@@ -1446,7 +1520,7 @@ impl<'a> Repo<'a> {
         write(
             &state.join("bin/sqlite3"),
             &format!(
-                "#!/bin/sh\n[ -p {s}/database ] && {{ echo $PPID $$ > {s}/database.at; read x < {s}/database; }}\n\
+                "#!/bin/sh\n[ -p {s}/database ] && {{ exec 9<>{s}/database; echo $PPID $$ > {s}/database.at; read x <&9; exec 9<&-; }}\n\
                  PATH=${{PATH#*:}}\nexec sqlite3 \"$@\"\n",
                 s = state.display()
             ),
@@ -1456,7 +1530,7 @@ impl<'a> Repo<'a> {
             &hooks.join("reference-transaction"),
             &format!(
                 "#!/bin/sh\nPATH={s}/bin:$PATH\nin=$(cat)\n\
-                 stop() {{ [ -p {s}/$1 ] || return 0; echo $PPID $$ > {s}/$1.at; read x < {s}/$1; }}\n\
+                 stop() {{ [ -p {s}/$1 ] || return 0; exec 9<>{s}/$1; echo $PPID $$ > {s}/$1.at; read x <&9; exec 9<&-; }}\n\
                  case \"$1 $in\" in prepared*{MARK}*) stop before;; committed*{MAIN}*) stop after;; esac\n\
                  printf '%s\\n' \"$in\" | {run} --push $PPID $1 2>> {s}/refusals; rc=$?\n\
                  case \"$1 $in\" in committed*{MAIN}*) stop done;; esac\n\
@@ -1655,21 +1729,50 @@ impl<'a> Repo<'a> {
 
     /// Verified handles for the process that started the script at the barrier and the script.
     fn stands_handles(&self, barrier: &str, push: &mut Child) -> [Handle; 2] {
-        let [parent, script] = self.stands(barrier, push);
+        let [parent, script] = self.stands_raw(barrier, push);
         assert!(parent != 0 && script != 0, "no pids at {barrier:?}");
         let parent = Handle {
             pid: parent,
-            pidfd: pidfd(parent).unwrap(),
+            pidfd: pidfd(parent).expect("barrier parent exited"),
         };
         let script = Handle {
             pid: script,
-            pidfd: pidfd(script).unwrap(),
+            pidfd: pidfd(script).expect("barrier script exited"),
         };
+        let root = self.forge.dir.path();
+        let canonical_root = std::fs::canonicalize(root).ok();
+        let root_dir = format!("{}/", root.display());
+        let cwd = std::fs::read_link(format!("/proc/{}/cwd", script.pid));
+        let script_cwd_ok = cwd.is_ok_and(|cwd| {
+            cwd.starts_with(root)
+                || canonical_root
+                    .as_ref()
+                    .is_some_and(|canon| cwd.starts_with(canon))
+        });
+        let cmd = std::fs::read(format!("/proc/{}/cmdline", script.pid));
+        let script_cmd_ok =
+            cmd.is_ok_and(|cmd| cmd.windows(root_dir.len()).any(|w| w == root_dir.as_bytes()));
+        let script_ok =
+            proc_ppid(script.pid) == Some(parent.pid) && (script_cwd_ok || script_cmd_ok);
+        let server_alive = self.forge.server_pidfd.as_ref().is_some_and(pidfd_alive);
+        let from_server = server_alive && is_descendant_of(parent.pid, self.forge.server.id());
+        let parent_ok = from_server || is_owned_holder(root, &parent, None);
+        assert!(
+            script_ok && parent_ok && pidfd_alive(&parent.pidfd) && pidfd_alive(&script.pidfd),
+            "barrier participants at {barrier:?} could not be verified"
+        );
+        self.track_holder_for(parent.pid);
         [parent, script]
     }
 
     /// The process that started the script at the barrier, and the script's own.
     fn stands(&self, barrier: &str, push: &mut Child) -> [u32; 2] {
+        let ids = self.stands_raw(barrier, push);
+        self.track_holder_for(ids[0]);
+        ids
+    }
+
+    fn stands_raw(&self, barrier: &str, push: &mut Child) -> [u32; 2] {
         let mut at = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
@@ -1692,9 +1795,7 @@ impl<'a> Repo<'a> {
         let n = at.read(&mut text).unwrap();
         let text = std::str::from_utf8(&text[..n]).unwrap();
         let mut ids = text.split_whitespace().map(|id| id.parse().unwrap());
-        let ids = [(); 2].map(|()| ids.next().unwrap_or_default());
-        self.track_holder_for(ids[0]);
-        ids
+        [(); 2].map(|()| ids.next().unwrap_or_default())
     }
 
     fn open(&self, barrier: &str, push: &Child) {
@@ -1712,38 +1813,25 @@ impl<'a> Repo<'a> {
         self.gate_watching(barrier, watch.id())
     }
 
+    /// Nonblocking open of the barrier FIFO; the hook opens it `O_RDWR` before writing `.at`.
     fn gate_watching(&self, barrier: &str, watch: u32) -> std::fs::File {
         let path = self.state().join(barrier);
-        let watched = opening(&path);
         let stall = self.stall();
-        let deadline = Instant::now() + WAIT_LIMIT;
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).custom_flags(libc::O_NONBLOCK);
-        loop {
-            match opts.open(&path) {
-                Ok(gate) => {
-                    clear_nonblocking(gate.as_raw_fd());
-                    self.disarm(barrier);
-                    return gate;
-                }
-                Err(err) if err.raw_os_error() == Some(libc::ENXIO) => {
-                    match poll_until(watched.as_raw_fd(), Some(watch), deadline) {
-                        Wait::Ready => drain_inotify(watched.as_raw_fd(), deadline),
-                        Wait::Exited => {
-                            let report =
-                                stall.report(&format!("Repo::gate({barrier:?}): push exited"));
-                            stall.stop();
-                            panic!("{report}");
-                        }
-                        Wait::TimedOut => {
-                            let report = stall.timeout_report(&format!("Repo::gate({barrier:?})"));
-                            stall.stop();
-                            panic!("{report}");
-                        }
-                    }
-                }
-                Err(err) => panic!("Repo::gate({barrier:?}): {err}"),
+        match opts.open(&path) {
+            Ok(gate) => {
+                clear_nonblocking(gate.as_raw_fd());
+                self.disarm(barrier);
+                gate
             }
+            Err(err) if err.raw_os_error() == Some(libc::ENXIO) => {
+                let what = format!("Repo::gate({barrier:?}): no reader (watch pid={watch})");
+                let report = stall.report(&what);
+                stall.stop();
+                panic!("{report}");
+            }
+            Err(err) => panic!("Repo::gate({barrier:?}): {err}"),
         }
     }
 
