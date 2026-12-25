@@ -575,7 +575,10 @@ fn retry_limit_before_launch_appends_reason_and_preserves_first_ranges() {
     let slice = crate::log::read(&build.opts.log_dir, &s, Some("unit"), Some("0-12")).unwrap();
     assert_eq!(slice, b"error: first");
     let log = crate::log::read(&build.opts.log_dir, &s, Some("unit"), None).unwrap();
-    assert_eq!(log, b"error: first\nhgl-ai tester: step stopped: reached its 5m time limit\n");
+    assert_eq!(
+        log,
+        b"error: first\nhgl-ai tester: step stopped: reached its 5m time limit\n"
+    );
     assert_eq!(s.steps[0].log_bytes, log.len() as u64);
 }
 
@@ -676,7 +679,10 @@ fn stop_diagnostic_stays_outside_parsed_child_output() {
     let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
     assert_eq!(s.errors_total, 0, "{:?}", s.errors);
     let log = std::fs::read_to_string(build.opts.log_dir.join("suite.log")).unwrap();
-    assert_eq!(log, "hgl-ai tester: step stopped: reached its 5m time limit (exit 143)\n");
+    assert_eq!(
+        log,
+        "hgl-ai tester: step stopped: reached its 5m time limit (exit 143)\n"
+    );
 }
 
 #[test]
