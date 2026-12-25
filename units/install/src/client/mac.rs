@@ -1214,7 +1214,7 @@ echo confined
             f.launch(app, SYSTEM_PATH)?;
         }
 
-        // Stage starts nothing. Apply does, and changes nothing of the stack.
+        // Stage starts nothing. Apply does, and adds only the empty logs to the stack.
         let person = home.parent().context("home")?;
         files::directory(&person.join("Library"), true)?;
         let mac = Mac::new(person);
@@ -1224,7 +1224,15 @@ echo confined
             login.apply(&mac, &host, &host.settings()?, None)
         };
         apply()?;
-        assert_eq!(f.state()?, state);
+        let applied = f.state()?;
+        let (logs, rest): (BTreeMap<_, _>, BTreeMap<_, _>) = applied
+            .clone()
+            .into_iter()
+            .partition(|(path, _)| path.starts_with(home.join("logs")));
+        assert_eq!(rest, state);
+        let empty = |app: &str| logs[&home.join(format!("logs/{app}.log"))].1.is_empty();
+        assert!(logs.len() == 3 && single_user::SERVICES.into_iter().all(empty));
+        let state = applied;
         let agents = person.join("Library/LaunchAgents");
         assert_eq!(fs::read_dir(&agents)?.count(), 3);
 
