@@ -12,7 +12,8 @@ report ("The report") and times the gates ("Gate speed"). The digest and stalls 
 - Consumes `evt.coordinator.decision.v2`, `evt.roles.question.v1`,
   `evt.deploy.rolled_back.v1`, `evt.receiver.report.v1`, `evt.builder.fault.v1`,
   `evt.release.published.v1`, `evt.release.stopped.v1`, every `evt.<unit>.override`
-  (`override-record.v1`) and `doc.rules.v2`. For the report `evt.owner.answer.v1`, and for the
+  (`override-record.v1`) and `doc.rules.v2`. For the report `evt.owner.answer.v1`,
+  `doc.state.task.v1`, `doc.state.host.v1` and `doc.state.day.v1`, and for the
   gate speed `evt.scheduler.tick.v1`, `doc.builder.build.v2` and `doc.tester.run.v2`.
 - Commands: `hgl-ai notifier serve`, `health`, `wakes`, `override skip|unskip MESSAGE --reason ...`;
   `hgl-ai report post`, `report list`.
@@ -183,9 +184,13 @@ The events are read by their places on the hub, so a restart loses and repeats n
 and the `seat` of a question, are the notifier's own parts of the document.
 
 `hgl-ai report list [--days N] [--max N]` shows the reports of 7 days, at most 20, the newest
-first, and what the newest covers. `--periodic YYYYMMDDTHHMMSSZ` looks for the report whose first
-line is `Periodic status for` that time. It says `absent` only where the document still holds each
-report since then, and fails otherwise.
+first, and what the newest covers. In its text view it appends the task table from
+`doc.state.task.*` (one row per task, deriving nothing of its own), paused hosts and active
+dispatch holds from `doc.state.host.*` and `doc.rules.rules`, and yesterday's landings from
+`doc.state.day.<YYYY-MM-DD>`. Missing or unreadable state or rules documents degrade only their
+own section, and secrets and home paths are masked. `--periodic YYYYMMDDTHHMMSSZ` looks for the
+report whose first line is `Periodic status for` that time. It says `absent` only where the
+document still holds each report since then, and fails otherwise.
 
 ## Gate speed
 
@@ -303,8 +308,9 @@ From units: the line layout of `redact.rs` and the shape of `settings.rs` from t
 - The digest at `evt.scheduler.tick`, with the hourly `p2` batch, `evt.lander.landed`, the
   overrides and what is set aside. It can read the events by place, so nothing that is
   passed over now is lost to it while the hub holds it.
-- What v2 appended to a report: the paused hosts, yesterday's landing times and the review table.
-  The card also asks for the table of tasks as **state** has it.
+- What v2 appended to a report that still remains: the review table (paused hosts and active
+  holds, yesterday's landings from `doc.state.day`, and the task table from `doc.state.task`
+  are appended in `report list`).
 - A report from a role's turn: v2's controller posted it there. It needs a request to the notifier,
   which no contract has (hgl-ai#5344).
 - No unit sends `evt.scheduler.tick` yet, so no gate-speed report is made until the scheduler is
