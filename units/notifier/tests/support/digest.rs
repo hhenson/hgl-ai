@@ -623,7 +623,7 @@ async fn a_pending_p2_digest_is_dropped_when_its_question_is_answered() {
 
     fleet.thread_doc("q-00000102", "answered").await;
     fleet.after(30);
-    fleet.settled("tick-digest-2", "dropped", "").await;
+    fleet.settled("tick-digest-2", "dropped", "HTTP 500").await;
     fleet
         .once(digest::RECORD, |v| {
             v["through"] == seq2 && v.get("pending").is_none()
@@ -751,7 +751,7 @@ async fn an_answer_already_in_evt_drops_a_question_even_without_a_closed_thread_
     fleet.answer("ans-1", "q-00000131").await;
     fleet.after(30);
     let _up = fleet.start().await;
-    fleet.settled("ask-1", "dropped", "").await;
+    fleet.settled("ask-1", "dropped", "down").await;
     assert!(fleet.attempts.try_recv().is_err(), "never resent");
 
     // 2. First-delivery backlog: both ask and answer already in EVT, no thread document.
