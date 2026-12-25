@@ -286,25 +286,37 @@ fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
 /// hgl-ai#4997: the line between the two sides has no label.
 #[test]
 fn a_separator_left_alone_is_refused_at_any_size_and_path() {
-    for (attributes, keeps) in [
-        ("both -diff conflict-marker-size=10\nmoved -diff\n", "moved"),
-        ("both conflict-marker-size=10\n", "moved"),
-        ("both -diff conflict-marker-size=10\n", "both"),
-        ("", "both"),
+    let hidden = "both -diff conflict-marker-size=10\nmoved -diff\n";
+    let visible = "both conflict-marker-size=10\n";
+    let title = "Title\n==========\n";
+    // `left` gets the separator, without the heading, and a settled line after it.
+    for (attributes, shared, moves, keeps) in [
+        (hidden, "", "rm both; mv left moved", "moved"),
+        (visible, "", "rm both; mv left moved", "moved"),
+        // The old name is used again.
+        (hidden, "", "mv left moved; echo new >both", "moved"),
+        (visible, "", "mv left moved; echo new >both", "moved"),
+        // Both sides have a heading with such a line.
+        (hidden, title, "rm both; mv left moved", "moved"),
+        (visible, title, "rm both; mv left moved", "moved"),
+        (hidden, title, "mv left both", "both"),
+        (hidden, "", "mv left both", "both"),
+        ("", "", "mv left both", "both"),
     ] {
         let f = Fixture::new();
-        f.shared(&[(".gitattributes", attributes), ("both", "base\n")]);
-        f.commit_files(&[("both", "task\n")]);
+        let text = |side: &str| format!("{shared}{side}\n");
+        f.shared(&[(".gitattributes", attributes), ("both", &text("base"))]);
+        f.commit_files(&[("both", &text("task"))]);
         f.at(&["push", "-q", "origin", "q12-fix"]);
-        f.land(&[("both", "main\n")]);
+        f.land(&[("both", &text("main"))]);
         let before = f.head();
         f.model(&format!(
-            "grep '^==*$' both >left; rm both; mv left {keeps}; echo settled >>{keeps}; {READY}"
+            "grep '^==*$' both | tail -n 1 >left; echo settled >>left; {moves}; {READY}"
         ));
         let r = f.turn(&findings());
         let refusal = r["round_end"]["refusal"].as_str().unwrap();
         let why = format!("unresolved conflict: {keeps}:1");
-        assert!(refusal.contains(&why), "{refusal}");
+        assert!(refusal.contains(&why), "{moves}: {refusal}");
         assert!(find(&r, "req.builder.run").is_none(), "{r}");
         assert_eq!((f.head(), f.merges()), (before, 0));
     }
@@ -312,18 +324,37 @@ fn a_separator_left_alone_is_refused_at_any_size_and_path() {
 
 /// hgl-ai#4997: a quote, a redirection and a heading's line are no markers.
 #[test]
-fn text_like_a_marker_of_another_size_goes_with_the_merge() {
+fn text_like_a_marker_goes_with_the_merge() {
+    for settles in ["echo settled >both", "rm both"] {
+        let f = Fixture::new();
+        let main = f.conflicting();
+        let notes = format!("> {main}\n< HEAD\nHeading\n=======\n");
+        f.model(&format!(
+            "printf '> {main}\\n< HEAD\\nHeading\\n=======\\n' >notes; {settles}; rm gone"
+        ));
+        let r = f.turn(&findings());
+        assert_eq!(r["outcome"], "clean", "{r}");
+        f.pushed(&r);
+        assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
+        assert_eq!(f.at(&["show", "HEAD:notes"]), notes);
+    }
+}
+
+/// hgl-ai#4997: a heading that both sides have moves with its file.
+#[test]
+fn a_heading_kept_from_a_moved_file_goes_with_the_merge() {
     let f = Fixture::new();
-    let main = f.conflicting();
-    let notes = format!("> {main}\n< HEAD\nHeading\n=======\n");
-    f.model(&format!(
-        "printf '> {main}\\n< HEAD\\nHeading\\n=======\\n' >notes; echo settled >both; rm gone"
-    ));
+    let text = |side: &str| format!("Title\n=======\n{side}\n");
+    f.shared(&[("both", &text("base"))]);
+    f.commit_files(&[("both", &text("task"))]);
+    f.at(&["push", "-q", "origin", "q12-fix"]);
+    let main = f.land(&[("both", &text("main"))]);
+    f.model("rm both; printf 'Title\\n=======\\nsettled\\n' >moved");
     let r = f.turn(&findings());
     assert_eq!(r["outcome"], "clean", "{r}");
     f.pushed(&r);
     assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
-    assert_eq!(f.at(&["show", "HEAD:notes"]), notes);
+    assert_eq!(f.at(&["show", "HEAD:moved"]), text("settled"));
 }
 
 #[test]

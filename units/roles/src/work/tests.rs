@@ -930,18 +930,10 @@ fn the_markers_of_a_merge_are_known_by_their_labels_and_the_sizes_it_used() {
         let mut labels = Labels {
             heads: vec![main.clone()],
             bases: vec![base.clone()],
+            sizes: Some([n].into()),
             ..Default::default()
         };
         let line = |c: &str, label: &str| format!("{} {label}", c.repeat(n));
-        assert!(!labels.mark(&line("<", "HEAD")), "nothing was written");
-        let hunk = format!(
-            "{}\na\n{}\nb\n{}\nc\n{}\n",
-            line("<", "HEAD"),
-            line("|", short),
-            "=".repeat(n),
-            line(">", &main)
-        );
-        labels.read(b"old".to_vec(), &hunk);
         let mark = |c: &str, label: &str| labels.mark(&line(c, label));
         assert!(mark("<", "HEAD") && mark("<", "HEAD:old name") && mark("<", "HEAD\r"));
         assert!(mark(">", &main) && mark(">", &format!("{main}:new")));
@@ -953,20 +945,107 @@ fn the_markers_of_a_merge_are_known_by_their_labels_and_the_sizes_it_used() {
         // Text of another size is a quote, or a shell's redirection.
         assert!(!labels.mark(&format!("{} {main}", ">".repeat(n + 1))));
         assert!(!labels.mark(&format!("{} HEAD", "<".repeat(n + 1))));
-
-        let (own, longer) = ("=".repeat(n), "=".repeat(n + 1));
-        assert!(labels.separator(b"old", &own) && !labels.separator(b"old", &longer));
-        assert!(!labels.separator(b"new", &own), "a heading's line");
-        labels.gone.insert(b"old".to_vec());
-        assert!(labels.separator(b"new", &own) && !labels.separator(b"new", &longer));
-        // The file has such a line of its own too: it is not told from the marker.
-        let mut labels = Labels {
-            heads: vec![main.clone()],
-            ..Default::default()
-        };
-        labels.read(b"old".to_vec(), &format!("Title\n{own}\n{hunk}"));
-        assert!(!labels.separator(b"old", &own) && labels.mark(&line("<", "HEAD")));
+        // Where Git kept no result, the labels tell all but those.
+        labels.sizes = None;
+        assert_eq!(labels.mark(&line("<", "HEAD")), n > 2);
+        labels.sizes = Some(Default::default());
+        assert!(
+            !labels.mark(&line("<", "HEAD")),
+            "a merge without a conflict"
+        );
     }
+}
+
+/// hgl-ai#4997: which `===` lines of a merged file are a side's own.
+#[test]
+fn a_side_s_own_rules_are_told_from_the_merge_s() {
+    let main = "a1".repeat(20);
+    let labels = Labels {
+        heads: vec![main.clone()],
+        bases: vec!["b2".repeat(20)],
+        sizes: Some([7].into()),
+        ..Default::default()
+    };
+    let own = |theirs: &str| {
+        let text = format!(
+            "Title\n=======\n<<<<<<< HEAD\nOurs\n=======\n||||||| b2b2b2b\nbase\n=======\n{theirs}>>>>>>> {main}\nEnd\n=======\n"
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        labels.own_rules(&lines)
+    };
+    assert_eq!(own("theirs\n"), [1, 4, 11]);
+    // Two between the base and the end: neither is told. Another size is no marker's.
+    assert_eq!(own("New\n=======\n"), [1, 4, 12]);
+    assert_eq!(own("New\n===\n"), [1, 4, 9, 12]);
+
+    let text = "Heading\n=======\n\n=======\nChapter\n=======\n=======\nsettled";
+    let lines: Vec<&str> = text.lines().collect();
+    let titles: Vec<_> = (0..lines.len()).map(|i| heading(&lines, i)).collect();
+    let (one, two) = (Some("Heading"), Some("Chapter"));
+    assert_eq!(titles, [None, one, None, two, None, two, None, None]);
+}
+
+/// hgl-ai#4997: a merged file can be more than the memory holds, whatever settled it.
+#[cfg(feature = "integration")]
+#[test]
+fn a_conflicted_file_over_the_size_limit_is_not_read() {
+    let e = env();
+    let big = |side: &str| format!("{}{side}\n", "line\n".repeat(20));
+    commit(&e.git, &e.src(), "c.txt", &big("ours"), "ours");
+    commit(&e.git, &e.seed, "c.txt", &big("theirs"), "theirs");
+    let base = e.land(&[]);
+    e.shown(&base);
+    let tree = e.rev(&e.src(), "AUTO_MERGE");
+    let blob = e.rev(&e.src(), "AUTO_MERGE:c.txt");
+    let read = e.root.join("read");
+    for name in [&blob, &format!("{tree}:c.txt")] {
+        e.at(name, &format!(": >'{}'\n", read.display()));
+    }
+    e.write("c.txt", "=======\nsettled\n");
+    match e.turn_end().unwrap_err() {
+        Refused::Conflict(n) => assert_eq!(n.items, ["c.txt:1"]),
+        other => panic!("{other:?}"),
+    }
+    e.write("c.txt", "settled\n");
+    e.turn_end().unwrap();
+    assert!(!read.exists());
+}
+
+/// hgl-ai#4997: a merge result that cannot be read is an error, not one without markers.
+#[cfg(feature = "integration")]
+#[test]
+fn a_merge_result_that_cannot_be_read_commits_nothing() {
+    let e = env();
+    commit(&e.git, &e.src(), "c.txt", "ours\n", "ours");
+    commit(&e.git, &e.seed, "c.txt", "theirs\n", "theirs");
+    let base = e.land(&[]);
+    e.shown(&base);
+    let before = e.head();
+    let blob = e.rev(&e.src(), "AUTO_MERGE:c.txt");
+    let objects = [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "objects",
+    ];
+    let objects = e.git.run(&e.src(), objects).unwrap();
+    let object = Path::new(objects.trim()).join(&blob[..2]).join(&blob[2..]);
+    let kept = e.root.join("kept");
+    std::fs::rename(&object, &kept).unwrap();
+    // Moved, and changed: staging the same text would write the object again.
+    let marked = std::fs::read_to_string(e.src().join("c.txt")).unwrap();
+    std::fs::remove_file(e.src().join("c.txt")).unwrap();
+    e.write("moved.txt", &format!("{marked}more\n"));
+    let end = || {
+        let mut rules = rules();
+        rules.max_file_bytes = 4096;
+        e.trees.work_turn_end(&e.dir, &e.file, &rules).now()
+    };
+    let why = end().unwrap_err().to_string();
+    assert!(why.contains("grep AUTO_MERGE"), "{why}");
+    assert_eq!(e.head(), before);
+    std::fs::rename(&kept, &object).unwrap();
+    assert!(matches!(end().unwrap(), Err(Refused::Conflict(_))));
 }
 
 /// Review 14993 P2: no hook runs in a step, the fetch of origin's head included.
