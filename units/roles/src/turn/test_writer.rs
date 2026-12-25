@@ -228,9 +228,9 @@ async fn recover(
     } else {
         // Nothing of it is left here: the forge has all that there is.
         let open = kept.open.as_mut();
-        let head = open.and_then(|o| {
+        let head = open.map(|o| {
             o.owes = None;
-            Some(o.head.clone().unwrap_or_else(|| o.tested.head.clone()))
+            o.head.clone().unwrap_or_else(|| o.tested.head.clone())
         });
         let before = j.handoff.as_ref();
         let before = before.and_then(|h| h["record"]["role"]["head"].as_str());
