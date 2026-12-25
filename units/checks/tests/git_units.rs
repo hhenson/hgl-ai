@@ -139,6 +139,20 @@ fn platform_and_release_list_checks_in_a_git_checkout() {
     repo.commit();
     assert_output(repo.check("units", &[]), 0, &["units: pass"]);
 
+    // Deleting the compile/pack step when `pack.sh` exists is rejected even with `fmt` left.
+    repo.write("units/tree/pack.sh", "#!/bin/sh\n");
+    repo.write(
+        "units/tree/recipe.toml",
+        "repo = \"demo\"\nunit = \"tree\"\n\
+         [[step]]\nname = \"fmt\"\nrun = \"cargo fmt --check\"\n",
+    );
+    repo.commit();
+    assert_output(
+        repo.check("units", &[]),
+        3,
+        &["units/tree/recipe.toml: recipe: no step builds on linux-x86_64"],
+    );
+
     // Missing a unit platform in `recipe.toml` is rejected.
     repo.write(
         "units/tree/unit.toml",

@@ -34,20 +34,23 @@ every property.
 valid (`design/v3/5-build-and-change.md`):
 - Each platform in a unit's `unit.toml` `platforms`, each platform on which
   `units/release/release.toml` carries that unit, and (for `release`) each package's
-  `made_on` platform must have a non-omitted, non-no-op pull-request step in the unit's
-  `recipe.toml` for that OS and architecture, or be recorded in `left_out`
-  (`what = "platform"`).
+  `made_on` platform must have a non-omitted pull-request step in the unit's `recipe.toml`
+  for that OS and architecture that reaches a non-no-op command (and, when `pack.sh` is
+  present in the unit, a build or pack command rather than format/lint alone), or be
+  recorded in `left_out` (`what = "platform"`).
 - When `units/release/release.toml` has `[[release.platform]]` rows, each carried unit's
   `recipe.toml` must cover pull-request, main and release triggers (in one step or split
-  across steps) in `cwd = "."` with `target` equal to the release target, no build-altering
-  `env`, and a `cargo build` (or `cargo rustc`) command passing `--target` and the exact
-  release `options` (allowing only output-formatting flags), or record the target
-  (`what = "target"`) or platform (`what = "platform"`) in `left_out`.
+  across steps) in `cwd = "."` with `target` equal to the release target, not omitted by
+  `left_out`, no build-altering `env`, and a `cargo build` (or `cargo rustc`) command
+  (preceded only by plain `cargo` commands) passing `--target` and the exact release
+  `options` (allowing only output-formatting flags, preserving the order of repeated
+  override flags such as `--config`), or record the target (`what = "target"`) or platform
+  (`what = "platform"`) in `left_out`.
 - When `units/release/release.toml` has `[[release.package]]` rows,
   `units/release/recipe.toml` must cover pull-request, main and release triggers on
-  `made_on` in `cwd = "."` with `package` equal to the package name and a non-no-op
-  command, or record the package (`what = "package"`) or `made_on` platform
-  (`what = "platform"`) in `left_out`.
+  `made_on` in `cwd = "."` with `package` equal to the package name, not omitted by
+  `left_out`, and a reachable non-format/lint build or pack command, or record the package
+  (`what = "package"`) or `made_on` platform (`what = "platform"`) in `left_out`.
 
 `release-list` checks `units/release/release.toml` for TOML syntax, required `release`
 entries (`version` with `scheme` and `tag`, `trigger` with `kind`), `sync` entries with
@@ -128,15 +131,19 @@ when `"tool:git"` is also listed in `needs`.
 ## Waits in tests
 
 `test-sleeps` (hgl-ai#3250, hgl-ai#1941): the test code of a unit or of the kit, in every
-tier, gains no sleep, polling loop or time-out. v2 counts `crates/` and keeps a baseline
+tier, gains no sleep, polling loop, time-out or interval timer. v2 counts `crates/` and keeps a baseline
 file; here the base of the change is the baseline, so there is no file to keep. The counts
 are of one target, so a test may move between its files; a new file or unit starts at
 none, also where its tests are copied from v2. A rise is a finding on each file that rose.
 
 A time-out that only guards a hang around an event wait may stay (`docs/roles.md`). A new
 one is marked for the reviewer, `// test-sleeps: exception: <why>` on its line or above
-it, and is not counted. Real time, real processes and timer loops are still held by
-review.
+it, and is not counted. The same mark leaves out any other counted line.
+
+A timer is a call of `interval` or `interval_at`, also by a renamed import; a method or a
+type's own function of that name is not one. A loop that checks `SystemTime::now()` is a
+polling loop, as with `Instant::now()` (hgl-ai#5350). Other reads of real time and real
+processes are still held by review.
 
 ## The native selection
 
@@ -188,8 +195,8 @@ of `crates/`.
 
 Not carried: `crates/ci/src/workspace.rs` and its census, the role image tooling, the
 crate group counts and every baseline with its count check, and the rules of `AGENTS.md`
-on real time and timer loops in tests (a later task of this unit). The level rule of
-`contracts` (hgl-ai#2445) comes as a later change.
+on other real time and real processes in tests (a later task of this unit). The level rule
+of `contracts` (hgl-ai#2445) comes as a later change.
 
 Tests: `cargo test` runs the unit tier and `tests/contracts.rs`, which plays every
 example of the unit's contracts through the kit; `cargo test --features integration`

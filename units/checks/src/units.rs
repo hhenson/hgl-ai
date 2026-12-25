@@ -349,45 +349,96 @@ fn runs_on_trigger(step: &Step, trigger: StepTrigger) -> bool {
     step.on.as_ref().is_none_or(|on| on.contains(&trigger))
 }
 
-fn is_noop_command(raw: &[&str]) -> bool {
+fn has_pr_step(recipe: &Recipe, os: Platform, arch: Arch) -> bool {
+    recipe
+        .steps
+        .iter()
+        .any(|s| runs_on_trigger(s, StepTrigger::PullRequest) && s.run_on(os, arch).is_some())
+}
+
+fn is_plain_cargo(raw: &[&str]) -> bool {
+    let Some(words): Option<Vec<&str>> = raw.iter().copied().map(unquote_word).collect() else {
+        return false;
+    };
+    let start = words
+        .iter()
+        .position(|w| !is_env_assignment(w))
+        .unwrap_or(words.len());
+    for env in &words[..start] {
+        if let Some((name, _)) = env.split_once('=')
+            && alters_build_var(name)
+        {
+            return false;
+        }
+    }
+    words.get(start).copied() == Some("cargo")
+}
+
+fn is_always_false(raw: &[&str]) -> bool {
     let start = raw
         .iter()
         .position(|w| !is_env_assignment(w))
         .unwrap_or(raw.len());
-    match raw.get(start).copied() {
-        None => true,
-        Some(prog) => matches!(prog, "true" | ":" | "echo" | "printf" | "exit" | "set"),
-    }
+    raw.get(start).copied() == Some("false")
 }
 
-/// Whether `run` contains at least one executable non-no-op command.
-fn run_is_not_noop(run: &str) -> bool {
-    const BLANK: [char; 2] = [' ', '\t'];
-    fn words(command: &str) -> Vec<&str> {
-        command.split(BLANK).filter(|w| !w.is_empty()).collect()
-    }
-    for line in run.split('\n') {
-        let stripped = strip_comment(line).trim_matches(BLANK);
-        if stripped.is_empty() {
-            continue;
-        }
-        if stripped
-            .split("&&")
-            .map(words)
-            .any(|cmd| !is_noop_command(&cmd))
-        {
-            return true;
-        }
-    }
-    false
+fn is_non_noop_command(raw: &[&str]) -> bool {
+    let Some(words): Option<Vec<&str>> = raw.iter().copied().map(unquote_word).collect() else {
+        return false;
+    };
+    let start = words
+        .iter()
+        .position(|w| !is_env_assignment(w))
+        .unwrap_or(words.len());
+    let Some(&prog) = words.get(start) else {
+        return false;
+    };
+    !matches!(
+        prog,
+        "true" | ":" | "echo" | "printf" | "exit" | "return" | "set" | "false"
+    ) && !is_control_word(prog)
 }
 
-/// Whether the recipe has a non-omitted pull-request step that runs on `(os, arch)`.
-fn builds_platform(recipe: &Recipe, os: Platform, arch: Arch) -> bool {
+fn is_cargo_check_only(cmd: &[&str]) -> bool {
+    if cmd.first().copied() != Some("cargo") {
+        return false;
+    }
+    let sub = match cmd.get(1).copied() {
+        Some(first) if first.starts_with('+') => cmd.get(2).copied(),
+        other => other,
+    };
+    matches!(sub, Some("fmt" | "clippy" | "check" | "doc"))
+        || matches!(sub, Some("metadata" | "pkgid" | "tree" | "version"))
+        || sub.is_some_and(|s| s.starts_with('-'))
+}
+
+fn is_build_or_pack_command(raw: &[&str]) -> bool {
+    if !is_non_noop_command(raw) {
+        return false;
+    }
+    let Some(words): Option<Vec<&str>> = raw.iter().copied().map(unquote_word).collect() else {
+        return false;
+    };
+    let start = words
+        .iter()
+        .position(|w| !is_env_assignment(w))
+        .unwrap_or(words.len());
+    !is_cargo_check_only(&words[start..])
+}
+
+/// Whether the recipe has a non-omitted pull-request step that builds `(os, arch)`.
+/// Units with `pack.sh` require a build or pack command rather than format/lint alone.
+fn builds_platform(recipe: &Recipe, os: Platform, arch: Arch, has_pack: bool) -> bool {
+    let pred: fn(&[&str]) -> bool = if has_pack {
+        is_build_or_pack_command
+    } else {
+        is_non_noop_command
+    };
     recipe.steps.iter().any(|s| {
         runs_on_trigger(s, StepTrigger::PullRequest)
             && !step_omitted(recipe, s, os, arch)
-            && s.run_on(os, arch).is_some_and(run_is_not_noop)
+            && s.run_on(os, arch)
+                .is_some_and(|run| run_executes(run, pred, false))
     })
 }
 
@@ -398,7 +449,9 @@ fn builds_package(recipe: &Recipe, os: Platform, arch: Arch, pkg: &str) -> bool 
             runs_on_trigger(s, trigger)
                 && s.cwd == "."
                 && s.package.as_deref() == Some(pkg)
-                && s.run_on(os, arch).is_some_and(run_is_not_noop)
+                && !step_omitted(recipe, s, os, arch)
+                && s.run_on(os, arch)
+                    .is_some_and(|run| run_executes(run, is_build_or_pack_command, false))
         })
     })
 }
@@ -456,13 +509,51 @@ fn unquote_word(word: &str) -> Option<&str> {
 }
 
 fn sets_errexit(words: &[&str]) -> bool {
-    words.first() == Some(&"set")
-        && words[1..].iter().any(|w| {
-            w.starts_with('-')
-                && !w.starts_with("--")
-                && w[1..].bytes().all(|b| b.is_ascii_alphabetic())
-                && w[1..].contains('e')
-        })
+    if words.first() != Some(&"set") {
+        return false;
+    }
+    let mut errexit = false;
+    let mut i = 1;
+    while i < words.len() {
+        let w = words[i];
+        if w == "-o" {
+            let Some(&opt) = words.get(i + 1) else {
+                return false;
+            };
+            if opt == "errexit" {
+                errexit = true;
+            } else if !matches!(opt, "nounset" | "pipefail" | "xtrace") {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if w.starts_with('-')
+            && !w.starts_with("--")
+            && w.len() > 1
+            && w[1..].bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            if w[1..].contains('e') {
+                errexit = true;
+            }
+            if w[1..].ends_with('o') {
+                let Some(&opt) = words.get(i + 1) else {
+                    return false;
+                };
+                if opt == "errexit" {
+                    errexit = true;
+                } else if !matches!(opt, "nounset" | "pipefail" | "xtrace") {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+    errexit
 }
 
 fn is_control_word(word: &str) -> bool {
@@ -519,8 +610,8 @@ fn expected_options(options: &[String]) -> Vec<Vec<&str>> {
     groups
 }
 
-/// Whether `remaining` carries the exact build options listed in `options`, in any order,
-/// with no extra build-altering flags.
+/// Whether `remaining` carries the exact build options listed in `options`, with no extra
+/// build-altering flags and preserving the relative order of repeated override flags.
 fn exact_options(remaining: &[&str], options: &[String]) -> bool {
     let mut actual: Vec<&str> = Vec::with_capacity(remaining.len());
     for &arg in remaining {
@@ -532,13 +623,15 @@ fn exact_options(remaining: &[&str], options: &[String]) -> bool {
         }
     }
     let mut used = vec![false; actual.len()];
+    let mut last_end: BTreeMap<&str, usize> = BTreeMap::new();
     for group in expected_options(options) {
         let len = group.len();
-        if actual.len() < len {
+        let start = last_end.get(group[0]).copied().unwrap_or(0);
+        if start + len > actual.len() {
             return false;
         }
         let mut pos = None;
-        for i in 0..=actual.len() - len {
+        for i in start..=actual.len() - len {
             if !used[i..i + len].iter().any(|&u| u) && actual[i..i + len] == group[..] {
                 pos = Some(i);
                 break;
@@ -548,16 +641,9 @@ fn exact_options(remaining: &[&str], options: &[String]) -> bool {
             return false;
         };
         used[pos..pos + len].fill(true);
+        last_end.insert(group[0], pos + len);
     }
     used.into_iter().all(|u| u)
-}
-
-fn is_cargo_command(raw: &[&str]) -> bool {
-    let start = raw
-        .iter()
-        .position(|w| !is_env_assignment(w))
-        .unwrap_or(raw.len());
-    raw.get(start).copied() == Some("cargo")
 }
 
 fn command_builds_target(raw: &[&str], target: &str, options: &[String]) -> bool {
@@ -631,9 +717,11 @@ fn command_builds_target(raw: &[&str], target: &str, options: &[String]) -> bool
     saw_target && exact_options(&remaining, options)
 }
 
-/// Whether `run` executes a `cargo` command that builds `target` with `options` and fails
-/// where that command fails.
-fn run_builds_target(run: &str, target: &str, options: &[String]) -> bool {
+/// Whether `run` reaches a command satisfying `pred` and fails where that command fails.
+/// Rejects control flow, `||`, `;`, `|`, `&`, `exit`, `return`, and any later `set`
+/// (including `set -e +e`). When `only_cargo_before` is true, every command before the
+/// matching command must be a plain `cargo` command with no build-altering env prefix.
+fn run_executes(run: &str, pred: impl Fn(&[&str]) -> bool, only_cargo_before: bool) -> bool {
     const BLANK: [char; 2] = [' ', '\t'];
     fn words(command: &str) -> Vec<&str> {
         command.split(BLANK).filter(|w| !w.is_empty()).collect()
@@ -661,20 +749,39 @@ fn run_builds_target(run: &str, target: &str, options: &[String]) -> bool {
     }) {
         return false;
     }
+    let mut prior_ok = true;
     for (at, list) in lists.iter().enumerate() {
         if at + 1 == lists.len() {
-            for (i, cmd) in list.iter().enumerate() {
-                if command_builds_target(cmd, target, options)
-                    && list[..i].iter().all(|prev| is_cargo_command(prev))
-                {
+            let mut chain_ok = prior_ok;
+            for cmd in list {
+                if chain_ok && pred(cmd) {
                     return true;
                 }
+                if only_cargo_before {
+                    chain_ok &= is_plain_cargo(cmd);
+                } else {
+                    chain_ok &= !is_always_false(cmd);
+                }
             }
-        } else if stops && list.len() == 1 && command_builds_target(&list[0], target, options) {
-            return true;
+        } else if stops && list.len() == 1 {
+            if prior_ok && pred(&list[0]) {
+                return true;
+            }
+            if only_cargo_before {
+                prior_ok &= is_plain_cargo(&list[0]);
+            }
+        } else if only_cargo_before {
+            prior_ok &= list.iter().all(|cmd| is_plain_cargo(cmd));
         }
     }
     false
+}
+
+/// Whether `run` executes a `cargo` command that builds `target` with `options` and fails
+/// where that command fails.
+fn run_builds_target(run: &str, target: &str, options: &[String]) -> bool {
+    let ok = |cmd: &[&str]| command_builds_target(cmd, target, options);
+    run_executes(run, ok, true)
 }
 
 /// Whether the unit's recipe builds `target` with `options` on `(os, arch)` for every trigger.
@@ -693,6 +800,7 @@ fn builds_release_target(
             runs_on_trigger(step, trigger)
                 && step.cwd == "."
                 && step.target.as_deref() == Some(target)
+                && !step_omitted(recipe, step, os, arch)
                 && !env_alters_build(&step.env)
                 && step
                     .run_on(os, arch)
@@ -946,10 +1054,11 @@ pub fn check(input: &Input) -> Result<Report> {
                 required.insert(pkg.made_on.as_str(), (pkg.os, pkg.arch));
             }
         }
+        let has_pack = tracked.contains(format!("units/{unit}/pack.sh").as_str());
         let missing: Vec<&str> = required
             .iter()
             .filter(|&(_, &(os, arch))| {
-                !platform_left_out(recipe, os, arch) && !builds_platform(recipe, os, arch)
+                !platform_left_out(recipe, os, arch) && !builds_platform(recipe, os, arch, has_pack)
             })
             .map(|(&name, _)| name)
             .collect();
@@ -1004,10 +1113,11 @@ pub fn check(input: &Input) -> Result<Report> {
                 .iter()
                 .map(String::as_str)
                 .filter(|p| {
-                    platform(p).is_some_and(|(os, arch)| {
-                        builds_platform(recipe, os, arch)
-                            && !lints_every_feature(recipe, (os, arch))
-                    })
+                    !missing.contains(p)
+                        && platform(p).is_some_and(|(os, arch)| {
+                            has_pr_step(recipe, os, arch)
+                                && !lints_every_feature(recipe, (os, arch))
+                        })
                 })
                 .collect();
             if !without.is_empty() {
@@ -1509,8 +1619,28 @@ mod tests {
             [("recipe", "units/tree/recipe.toml".to_owned())]
         );
 
+        // Deleting the compile/pack step from a unit with `pack.sh` leaves only format/lint
+        // and is rejected.
+        let mut with_pack = with("units/tree/unit.toml", Some(all_platforms));
+        set(&mut with_pack, "units/tree/pack.sh", "#!/bin/sh\n");
+        let fmt_and_clippy = "repo = \"r\"\nunit = \"tree\"\n\
+             [[step]]\nname = \"fmt\"\nrun = \"cargo fmt --check\"\n\
+             [[step]]\nname = \"clippy\"\nrun = \"cargo clippy --all-targets --locked -- -D warnings\"\n";
+        set(&mut with_pack, "units/tree/recipe.toml", fmt_and_clippy);
+        assert_eq!(
+            judged(with_pack.clone()),
+            [("recipe", "units/tree/recipe.toml".to_owned())]
+        );
+        let with_compile = format!(
+            "{fmt_and_clippy}\
+             [[step]]\nname = \"compile\"\nrun = \"sh pack.sh\"\n"
+        );
+        set(&mut with_pack, "units/tree/recipe.toml", &with_compile);
+        assert_eq!(judged(with_pack), []);
+
         // A unit with `integration` may leave out a platform that has no steps, but a
-        // `left_out` beside a still-applicable step does not bypass the lint check.
+        // `left_out` beside a still-applicable step (normal or omitted-target) does not
+        // bypass the lint check.
         let lint_left_out = format!(
             "repo = \"r\"\nunit = \"tree\"\n\
              [[step]]\nname = \"clippy\"\nrun = \"{LINT}\"\nplatforms = [\"linux\"]\narch = [\"x86_64\"]\n\
@@ -1531,18 +1661,34 @@ mod tests {
         );
         set(&mut integ, "units/tree/recipe.toml", &lint_left_out);
         assert_eq!(judged(integ.clone()), []);
-        let bypass = format!(
-            "repo = \"r\"\nunit = \"tree\"\n\
-             [[step]]\nname = \"compile\"\nrun = \"sh pack.sh\"\n\
-             [[step]]\nname = \"clippy\"\nrun = \"{LINT}\"\nplatforms = [\"linux\"]\narch = [\"x86_64\"]\n\
-             [[left_out]]\nwhat = \"platform\"\nplatform = \"linux\"\narch = \"aarch64\"\n\
-             by = \"owner\"\non = \"2026-12-25\"\nwhy = \"no arm64 builder\"\n"
-        );
-        set(&mut integ, "units/tree/recipe.toml", &bypass);
-        assert_eq!(
-            judged(integ),
-            [("recipe", "units/tree/recipe.toml".to_owned())]
-        );
+        for bypass in [
+            format!(
+                "repo = \"r\"\nunit = \"tree\"\n\
+                 [[step]]\nname = \"compile\"\nrun = \"sh pack.sh\"\n\
+                 [[step]]\nname = \"clippy\"\nrun = \"{LINT}\"\nplatforms = [\"linux\"]\narch = [\"x86_64\"]\n\
+                 [[left_out]]\nwhat = \"platform\"\nplatform = \"linux\"\narch = \"aarch64\"\n\
+                 by = \"owner\"\non = \"2026-12-25\"\nwhy = \"no arm64 builder\"\n"
+            ),
+            format!(
+                "repo = \"r\"\nunit = \"tree\"\n\
+                 [[step]]\nname = \"clippy\"\nrun = \"{LINT}\"\nplatforms = [\"linux\"]\narch = [\"x86_64\"]\n\
+                 [[step]]\nname = \"arm-musl\"\nplatforms = [\"linux\"]\narch = [\"aarch64\"]\n\
+                 target = \"aarch64-unknown-linux-musl\"\n\
+                 run = \"cargo build --release --locked --target aarch64-unknown-linux-musl\"\n\
+                 [[left_out]]\nwhat = \"target\"\nplatform = \"linux\"\narch = \"aarch64\"\n\
+                 target = \"aarch64-unknown-linux-musl\"\nby = \"owner\"\non = \"2026-12-25\"\nwhy = \"pending\"\n\
+                 [[left_out]]\nwhat = \"platform\"\nplatform = \"linux\"\narch = \"aarch64\"\n\
+                 by = \"owner\"\non = \"2026-12-25\"\nwhy = \"no arm64 builder\"\n"
+            ),
+        ] {
+            let mut mem = integ.clone();
+            set(&mut mem, "units/tree/recipe.toml", &bypass);
+            assert_eq!(
+                judged(mem),
+                [("recipe", "units/tree/recipe.toml".to_owned())],
+                "{bypass}"
+            );
+        }
     }
 
     #[test]
@@ -1615,12 +1761,17 @@ mod tests {
             // Options hidden in a comment or after `--`.
             "target = \"x86_64-unknown-linux-musl\"\nrun = \"cargo build --locked # --release --target x86_64-unknown-linux-musl\"",
             "target = \"x86_64-unknown-linux-musl\"\nrun = \"cargo build --release --locked --target x86_64-unknown-linux-musl -- -C opt-level=0\"",
-            // Failure swallowed, skipped before `&&`, `set +e`, or trigger-restricted.
+            // Failure swallowed, skipped before `&&`, `set +e` / `set -e +e`, prior `export`/`cd`, or trigger-restricted.
             "target = \"x86_64-unknown-linux-musl\"\nrun = \"cargo build --release --locked --target x86_64-unknown-linux-musl || true\"",
             "target = \"x86_64-unknown-linux-musl\"\nrun = \"false && cargo build --release --locked --target x86_64-unknown-linux-musl\"",
             "target = \"x86_64-unknown-linux-musl\"\nrun = \"set -e\\nset +e\\ncargo build --release --locked --target x86_64-unknown-linux-musl\\ntrue\"",
+            "target = \"x86_64-unknown-linux-musl\"\nrun = \"set -e +e\\ncargo build --release --locked --target x86_64-unknown-linux-musl\\ntrue\"",
+            "target = \"x86_64-unknown-linux-musl\"\nrun = \"export RUSTFLAGS=-Copt-level=0\\ncargo build --release --locked --target x86_64-unknown-linux-musl\"",
+            "target = \"x86_64-unknown-linux-musl\"\nrun = \"cd sub\\ncargo build --release --locked --target x86_64-unknown-linux-musl\"",
             "target = \"x86_64-unknown-linux-musl\"\nrun = \"cargo build --release --locked --target x86_64-unknown-linux-musl\"\non = [\"release\"]",
             "target = \"x86_64-unknown-linux-musl\"\nrun = \"if false; then\\ncargo build --release --locked --target x86_64-unknown-linux-musl\\nfi\"",
+            // Step skipped by `left_out` on another field (`package`) does not cover `target`.
+            "target = \"x86_64-unknown-linux-musl\"\npackage = \"assets\"\nrun = \"cargo build --release --locked --target x86_64-unknown-linux-musl\"\n[[left_out]]\nwhat = \"package\"\npackage = \"assets\"\nby = \"owner\"\non = \"2026-12-25\"\nwhy = \"skip pkg\"",
         ] {
             let recipe = format!(
                 "repo = \"r\"\nunit = \"tree\"\n\
@@ -1634,6 +1785,34 @@ mod tests {
                 "{bad_step}"
             );
         }
+
+        // Repeated override flags (such as `--config`) preserve order.
+        let ordered_list = "\
+            [[release]]\n\
+            version = { scheme = \"year.month.count\", tag = \"{version}\", sources = [] }\n\
+            trigger = { kind = \"none\", timeout = \"10m\" }\n\
+            [[release.platform]]\n\
+            name = \"linux-x86_64\"\n\
+            target = \"x86_64-unknown-linux-musl\"\n\
+            options = [\"--release\", \"--config=profile.release.opt-level=0\", \"--config=profile.release.opt-level=3\"]\n\
+            units = [\"tree\"]\n";
+        let ordered_ok = "repo = \"r\"\nunit = \"tree\"\n\
+             [[step]]\nname = \"musl\"\nplatforms = [\"linux\"]\narch = [\"x86_64\"]\n\
+             target = \"x86_64-unknown-linux-musl\"\n\
+             run = \"cargo build --config=profile.release.opt-level=0 --release --config=profile.release.opt-level=3 --target x86_64-unknown-linux-musl\"\n";
+        let ordered_swapped = ordered_ok
+            .replace("opt-level=0", "TMP_OPT")
+            .replace("opt-level=3", "opt-level=0")
+            .replace("TMP_OPT", "opt-level=3");
+        let mut mem_ok = with_release_unit(ordered_list, release_recipe);
+        set(&mut mem_ok, "units/tree/recipe.toml", ordered_ok);
+        assert_eq!(judged(mem_ok), []);
+        let mut mem_bad = with_release_unit(ordered_list, release_recipe);
+        set(&mut mem_bad, "units/tree/recipe.toml", &ordered_swapped);
+        assert_eq!(
+            judged(mem_bad),
+            [("recipe", "units/tree/recipe.toml".to_owned())]
+        );
 
         // Recording the target in `left_out` (`what = "target"`) accepts the omission.
         let left_out_target = format!(
@@ -1709,7 +1888,8 @@ mod tests {
             "{found:?}"
         );
 
-        // Step on the wrong platform, trigger, no-op run, or wrong left_out does not cover `tap`.
+        // Step on the wrong platform, trigger, no-op/unreachable/lint-only run, omitted
+        // target, or wrong left_out does not cover `tap`.
         for bad in [
             "[[step]]\nname = \"pack-tap\"\nplatforms = [\"linux\"]\narch = [\"x86_64\"]\n\
              package = \"tap\"\nrun = \"sh pack-tap.sh\"\n",
@@ -1717,6 +1897,14 @@ mod tests {
              package = \"tap\"\nrun = \"sh pack-tap.sh\"\non = [\"nightly\"]\n",
             "[[step]]\nname = \"pack-tap\"\nplatforms = [\"macos\"]\narch = [\"aarch64\"]\n\
              package = \"tap\"\nrun = \"true\"\n",
+            "[[step]]\nname = \"pack-tap\"\nplatforms = [\"macos\"]\narch = [\"aarch64\"]\n\
+             package = \"tap\"\nrun = \"exit 0\\nsh pack-tap.sh\"\n",
+            "[[step]]\nname = \"pack-tap\"\nplatforms = [\"macos\"]\narch = [\"aarch64\"]\n\
+             package = \"tap\"\nrun = \"cargo fmt --check\"\n",
+            "[[step]]\nname = \"pack-tap\"\nplatforms = [\"macos\"]\narch = [\"aarch64\"]\n\
+             package = \"tap\"\ntarget = \"aarch64-apple-darwin\"\nrun = \"sh pack-tap.sh\"\n\
+             [[left_out]]\nwhat = \"target\"\nplatform = \"macos\"\narch = \"aarch64\"\n\
+             target = \"aarch64-apple-darwin\"\nby = \"owner\"\non = \"2026-12-25\"\nwhy = \"skip target\"\n",
             "[[left_out]]\nwhat = \"package\"\npackage = \"tap\"\n\
              platform = \"linux\"\narch = \"x86_64\"\n\
              by = \"owner\"\non = \"2026-12-25\"\nwhy = \"wrong platform\"\n",
