@@ -1,6 +1,7 @@
-//! `hgl-ai usage show|seats|task|label|forget`, and `override`, which is v3's.
+//! `hgl-ai usage show|seats|task|pr|costs|label|forget`, and `override`, which is v3's.
 //! `collect` belongs to the bridge and seat adaptors.
 
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, anyhow, bail};
@@ -10,7 +11,8 @@ use hgl_ai_kit::{Hub, Seat, key_token, read_key_token};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::display::{self, SeatSummary, TaskStatementView};
+use crate::cost;
+use crate::display::{self, PrCostView, SeatSummary, TaskStatementView};
 use crate::record::{Runtime, check_account, check_label};
 use crate::schema;
 use crate::store;
@@ -19,8 +21,10 @@ use crate::way;
 
 const SEAT_PREFIX: &str = "doc.usage.seat.";
 const SEAT_CONTROL_PREFIX: &str = "doc.usage.seat.control.";
+const COST_PREFIX: &str = "doc.usage.cost.";
 const USAGE_TEXT: &str = "usage: hgl-ai usage <serve|show [--all] [--runtime RUNTIME] \
-[--host HOST]|seats [SEAT]|task REPO#N|label ACCOUNT LABEL|forget ACCOUNT|override ...>";
+[--host HOST]|seats [SEAT]|task REPO#N|pr REPO#PR|costs [--repo REPO] [--limit N]|\
+label ACCOUNT LABEL|forget ACCOUNT|override ...>";
 
 fn usage_err(why: impl std::fmt::Display) -> anyhow::Error {
     Usage(format!("{why}\n{USAGE_TEXT}")).into()
@@ -28,6 +32,10 @@ fn usage_err(why: impl std::fmt::Display) -> anyhow::Error {
 
 fn bad_seat(seat: &str, err: impl std::fmt::Display) -> anyhow::Error {
     usage_err(format!("invalid seat {seat:?}: {err}"))
+}
+
+fn bad_repo(repo: &str, err: impl std::fmt::Display) -> anyhow::Error {
+    usage_err(format!("invalid repo {repo:?}: {err}"))
 }
 
 fn fail_with(why: String, value: Value, text: String) -> anyhow::Error {
@@ -45,19 +53,60 @@ pub fn serves(args: &[String]) -> Result<bool> {
     }
 }
 
-pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
+/// A parsed CLI command, validated before connecting to the hub.
+#[derive(Debug)]
+pub struct Parsed(Action);
+
+#[derive(Debug)]
+enum Action {
+    Show(ShowFilter),
+    Seats(Option<String>),
+    Task(Task),
+    Pr(PrTarget),
+    Costs(CostsFilter),
+    Label(String, String),
+    Forget(String),
+    OverrideList,
+    Override(Box<way::Order>),
+}
+
+/// Parse and validate CLI arguments without connecting to the hub.
+pub fn parse(args: &[String]) -> Result<Parsed> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let args = args.strip_prefix(&["usage"]).unwrap_or(&args);
-    match args {
-        ["show", rest @ ..] => show(hub, parse_show_filter(rest)?).await,
-        ["seats", rest @ ..] => seats(hub, parse_seat_arg(rest)?).await,
-        ["task", rest @ ..] => task(hub, parse_task_arg(rest)?).await,
-        ["label", account, label] => set_label(hub, account, label).await,
-        ["forget", account] => forget(hub, account).await,
-        ["override"] => Ok(way::list()),
-        ["override", rest @ ..] => way::parse(rest)?.send(hub).await,
-        _ => Err(Usage(USAGE_TEXT.into()).into()),
+    let action = match args {
+        ["show", rest @ ..] => Action::Show(parse_show_filter(rest)?),
+        ["seats", rest @ ..] => Action::Seats(parse_seat_arg(rest)?.map(str::to_owned)),
+        ["task", rest @ ..] => Action::Task(parse_task_arg(rest)?),
+        ["pr", rest @ ..] => Action::Pr(parse_pr_arg(rest)?),
+        ["costs", rest @ ..] => Action::Costs(parse_costs_filter(rest)?),
+        ["label", account, label] => Action::Label((*account).to_owned(), (*label).to_owned()),
+        ["forget", account] => Action::Forget((*account).to_owned()),
+        ["override"] => Action::OverrideList,
+        ["override", rest @ ..] => Action::Override(Box::new(way::parse(rest)?)),
+        _ => return Err(Usage(USAGE_TEXT.into()).into()),
+    };
+    Ok(Parsed(action))
+}
+
+impl Parsed {
+    pub async fn run(self, hub: &dyn Hub) -> Result<Done> {
+        match self.0 {
+            Action::Show(filter) => show(hub, filter).await,
+            Action::Seats(named) => seats(hub, named.as_deref()).await,
+            Action::Task(t) => task(hub, t).await,
+            Action::Pr(target) => pr(hub, target).await,
+            Action::Costs(filter) => costs(hub, filter).await,
+            Action::Label(account, label) => set_label(hub, &account, &label).await,
+            Action::Forget(account) => forget(hub, &account).await,
+            Action::OverrideList => Ok(way::list()),
+            Action::Override(order) => order.send(hub).await,
+        }
     }
+}
+
+pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
+    parse(args)?.run(hub).await
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -131,25 +180,94 @@ fn parse_seat_arg<'a>(args: &[&'a str]) -> Result<Option<&'a str>> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrTarget {
+    repo: String,
+    pr: u64,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CostsFilter {
+    repo: Option<String>,
+    limit: Option<usize>,
+}
+
+fn parse_repo_number(raw: &str) -> Option<(String, u64)> {
+    let (repo, n) = raw.split_once('#')?;
+    if !is_repo(repo)
+        || n.is_empty()
+        || n.starts_with('0')
+        || !n.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let number = n.parse::<u64>().ok().filter(|&v| v > 0)?;
+    Some((repo.to_owned(), number))
+}
+
 fn parse_task_arg(args: &[&str]) -> Result<Task> {
     let [raw] = args else {
         return Err(usage_err("task needs one issue, REPO#N"));
     };
-    raw.split_once('#')
-        .filter(|(repo, n)| {
-            is_repo(repo)
-                && !n.is_empty()
-                && !n.starts_with('0')
-                && n.bytes().all(|b| b.is_ascii_digit())
-        })
-        .and_then(|(repo, n)| {
-            let issue = n.parse::<u64>().ok().filter(|&i| i > 0)?;
-            Some(Task {
-                repo: repo.to_owned(),
-                issue,
-            })
-        })
-        .ok_or_else(|| usage_err(format!("{raw:?} is not a task, expected REPO#N")))
+    let Some((repo, issue)) = parse_repo_number(raw) else {
+        return Err(usage_err(format!("{raw:?} is not a task, expected REPO#N")));
+    };
+    Ok(Task { repo, issue })
+}
+
+fn parse_pr_arg(args: &[&str]) -> Result<PrTarget> {
+    let [raw] = args else {
+        return Err(usage_err("pr needs one pull request, REPO#PR"));
+    };
+    let Some((repo, pr)) = parse_repo_number(raw) else {
+        return Err(usage_err(format!("{raw:?} is not a pull request, expected REPO#PR")));
+    };
+    Ok(PrTarget { repo, pr })
+}
+
+fn parse_limit(value: &str) -> Result<usize> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(usage_err("--limit requires a positive integer"));
+    }
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| usage_err("--limit requires a positive integer"))
+}
+
+fn parse_costs_filter(args: &[&str]) -> Result<CostsFilter> {
+    let mut filter = CostsFilter::default();
+    let mut rest = args;
+    while let [arg, tail @ ..] = rest {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (*arg, None),
+        };
+        match flag {
+            "--repo" => {
+                let (value, next) = take_option_value(flag, inline, tail)?;
+                if filter.repo.is_some() {
+                    return Err(usage_err("--repo is given twice"));
+                }
+                if !is_repo(value) {
+                    return Err(usage_err(format!("invalid repo {value:?}")));
+                }
+                filter.repo = Some(value.to_owned());
+                rest = next;
+            }
+            "--limit" => {
+                let (value, next) = take_option_value(flag, inline, tail)?;
+                if filter.limit.is_some() {
+                    return Err(usage_err("--limit is given twice"));
+                }
+                filter.limit = Some(parse_limit(value)?);
+                rest = next;
+            }
+            _ => return Err(usage_err(format!("unexpected argument {arg:?}"))),
+        }
+    }
+    Ok(filter)
 }
 
 async fn show(hub: &dyn Hub, filter: ShowFilter) -> Result<Done> {
@@ -440,6 +558,95 @@ async fn task(hub: &dyn Hub, task: Task) -> Result<Done> {
     };
     let text = display::task_table(&view);
     Ok(Done::new(statement, text))
+}
+
+fn parse_cost_doc(name: &str, value: Value) -> Result<(PrCostView, Value)> {
+    if !schema::accepts("doc.usage.cost.v1", &value) {
+        bail!("{name} does not match doc.usage.cost.v1");
+    }
+    let view: PrCostView = serde_json::from_value(value.clone())?;
+    let expected = cost::cost_doc_name(&view.repo, view.pr)?;
+    if expected != name {
+        bail!("{name} holds the cost of {}#{}", view.repo, view.pr);
+    }
+    if let Err(why) = view.totals() {
+        bail!("{name}: {why}");
+    }
+    Ok((view, value))
+}
+
+fn cost_order(a: &PrCostView, b: &PrCostView) -> Ordering {
+    let a_key = (Reverse(a.folded.place), a.repo.as_str(), Reverse(a.pr));
+    let b_key = (Reverse(b.folded.place), b.repo.as_str(), Reverse(b.pr));
+    a_key.cmp(&b_key)
+}
+
+async fn pr(hub: &dyn Hub, target: PrTarget) -> Result<Done> {
+    let label = format!("{}#{}", target.repo, target.pr);
+    let name = cost::cost_doc_name(&target.repo, target.pr)?;
+    let Some(doc) = hub.doc_get(&name).await? else {
+        let why = format!("no cost record for pull request {label}");
+        let text = format!("{why}\n");
+        let value = json!({ "repo": target.repo, "pr": target.pr });
+        return Err(fail_with(why, value, text));
+    };
+    let Ok((view, raw)) = parse_cost_doc(&name, doc.value) else {
+        let key = name.strip_prefix(COST_PREFIX).unwrap_or(&name);
+        let why = format!("{name} cannot be read");
+        let text = format!("{key}: its record cannot be read\n");
+        let value = json!({ "repo": target.repo, "pr": target.pr, "unreadable": [key] });
+        return Err(fail_with(why, value, text));
+    };
+    let text = display::pr_cost_summary(&view);
+    Ok(Done::new(raw, text))
+}
+
+async fn costs(hub: &dyn Hub, filter: CostsFilter) -> Result<Done> {
+    let prefix = match &filter.repo {
+        Some(repo) => {
+            let token = key_token(repo).map_err(|e| bad_repo(repo, e))?;
+            format!("{COST_PREFIX}{token}.")
+        }
+        None => COST_PREFIX.to_owned(),
+    };
+    let mut entries: Vec<(PrCostView, Value)> = Vec::new();
+    let mut unreadable = Vec::new();
+    for name in hub.doc_keys(&prefix).await? {
+        let Some(doc) = hub.doc_get(&name).await? else {
+            continue;
+        };
+        match parse_cost_doc(&name, doc.value) {
+            Ok((view, raw)) => entries.push((view, raw)),
+            Err(_) => {
+                let key = name.strip_prefix(COST_PREFIX).unwrap_or(&name);
+                unreadable.push(key.to_owned());
+            }
+        }
+    }
+    entries.sort_by(|(a, _), (b, _)| cost_order(a, b));
+    if let Some(limit) = filter.limit {
+        entries.truncate(limit);
+    }
+    unreadable.sort();
+
+    let (views, items): (Vec<PrCostView>, Vec<Value>) = entries.into_iter().unzip();
+    let mut text = if views.is_empty() {
+        if filter.repo.is_some() {
+            "no matching cost records\n".to_owned()
+        } else {
+            "no cost records\n".to_owned()
+        }
+    } else {
+        display::pr_costs_table(&views)
+    };
+    for key in &unreadable {
+        text.push_str(&format!("{key}: its record cannot be read\n"));
+    }
+    let mut value = json!({ "costs": items });
+    if !unreadable.is_empty() {
+        value["unreadable"] = json!(unreadable);
+    }
+    Ok(Done::new(value, text))
 }
 
 async fn set_label(hub: &dyn Hub, account: &str, raw_label: &str) -> Result<Done> {

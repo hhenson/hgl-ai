@@ -616,6 +616,300 @@ pub fn task_table(stmt: &TaskStatementView) -> String {
     render_rows(&rows)
 }
 
+/// Linked task reference in `doc.usage.cost.v1`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PrCostTaskView {
+    pub repo: String,
+    pub issue: u64,
+}
+
+/// Landing metadata in `doc.usage.cost.v1`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PrCostLandedView {
+    pub merge_commit: String,
+    #[serde(default)]
+    pub at: Option<String>,
+}
+
+/// Fold cursor in `doc.usage.cost.v1`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PrCostFoldedView {
+    pub place: u64,
+    pub id: String,
+}
+
+/// One turn entry in `doc.usage.cost.v1`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PrCostTurnView {
+    pub id: String,
+    pub seat: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub family: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub ended_at: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    pub outcome: String,
+    #[serde(default)]
+    pub input_tokens: Option<u64>,
+    #[serde(default)]
+    pub output_tokens: Option<u64>,
+}
+
+/// Display view of `doc.usage.cost.v1`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PrCostView {
+    pub repo: String,
+    pub pr: u64,
+    #[serde(default)]
+    pub task: Option<PrCostTaskView>,
+    #[serde(default)]
+    pub turns: Vec<PrCostTurnView>,
+    #[serde(default)]
+    pub review_rounds: Option<u64>,
+    #[serde(default)]
+    pub escaped: Option<u64>,
+    #[serde(default)]
+    pub landed: Option<PrCostLandedView>,
+    pub folded: PrCostFoldedView,
+}
+
+/// Aggregated turn and token totals for a PR or `(role, model)` group.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrCostTotals {
+    pub turns: usize,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub unknown_turns: usize,
+}
+
+impl PrCostTotals {
+    fn add_turn(&mut self, turn: &PrCostTurnView) -> Result<(), &'static str> {
+        self.turns += 1;
+        if let Some(n) = turn.input_tokens {
+            let prev = self.input_tokens.unwrap_or(0);
+            let sum = prev.checked_add(n).ok_or("cost input_tokens overflow")?;
+            self.input_tokens = Some(sum);
+        }
+        if let Some(n) = turn.output_tokens {
+            let prev = self.output_tokens.unwrap_or(0);
+            let sum = prev.checked_add(n).ok_or("cost output_tokens overflow")?;
+            self.output_tokens = Some(sum);
+        }
+        if turn.input_tokens.is_none() || turn.output_tokens.is_none() {
+            self.unknown_turns += 1;
+        }
+        Ok(())
+    }
+
+    fn format_tokens(&self) -> (String, String) {
+        if self.turns == 0 {
+            return ("0".to_owned(), "0".to_owned());
+        }
+        let fmt = |v: Option<u64>| match v {
+            Some(n) => n.to_string(),
+            None => "-".to_owned(),
+        };
+        (fmt(self.input_tokens), fmt(self.output_tokens))
+    }
+}
+
+impl PrCostView {
+    /// Sum known tokens across all turns; returns `Err` on `u64` overflow.
+    pub fn totals(&self) -> Result<PrCostTotals, &'static str> {
+        let mut out = PrCostTotals::default();
+        for turn in &self.turns {
+            out.add_turn(turn)?;
+        }
+        Ok(out)
+    }
+}
+
+fn count_unknown_turns(turns: &[PrCostTurnView]) -> usize {
+    turns
+        .iter()
+        .filter(|t| t.input_tokens.is_none() || t.output_tokens.is_none())
+        .count()
+}
+
+fn format_pr_status(landed: Option<&PrCostLandedView>) -> String {
+    match landed {
+        Some(l) => match &l.at {
+            Some(at) => format!("landed ({}, {})", sanitize(at), sanitize(&l.merge_commit)),
+            None => format!("landed ({})", sanitize(&l.merge_commit)),
+        },
+        None => "open".to_owned(),
+    }
+}
+
+fn short_commit(commit: &str) -> String {
+    sanitize(commit).chars().take(12).collect()
+}
+
+/// The `usage pr` summary: PR status/landing info, review rounds, escaped defects,
+/// total turns/tokens, and a breakdown table by `(role, model)`.
+pub fn pr_cost_summary(view: &PrCostView) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("PR:            {}#{}\n", sanitize(&view.repo), view.pr));
+    if let Some(task) = &view.task {
+        out.push_str(&format!("Task:          {}#{}\n", sanitize(&task.repo), task.issue));
+    }
+    out.push_str(&format!("Status:        {}\n", format_pr_status(view.landed.as_ref())));
+    out.push_str(&format!("Review rounds: {}\n", view.review_rounds.unwrap_or(0)));
+    out.push_str(&format!("Escaped:       {}\n", view.escaped.unwrap_or(0)));
+    out.push_str(&format!("Turns:         {}\n", view.turns.len()));
+
+    let (total_in, total_out, total_unknown) = match view.totals() {
+        Ok(t) => {
+            let (i, o) = t.format_tokens();
+            (i, o, t.unknown_turns)
+        }
+        Err(_) => ("?".to_owned(), "?".to_owned(), count_unknown_turns(&view.turns)),
+    };
+    if total_unknown > 0 {
+        out.push_str(&format!(
+            "Tokens:        {total_in} in, {total_out} out ({total_unknown} unknown)\n"
+        ));
+    } else {
+        out.push_str(&format!("Tokens:        {total_in} in, {total_out} out\n"));
+    }
+
+    if view.turns.is_empty() {
+        return out;
+    }
+
+    let mut by_group: BTreeMap<_, Result<PrCostTotals, &'static str>> = BTreeMap::new();
+    for turn in &view.turns {
+        let (role_missing, role) = match turn.role.as_deref() {
+            Some(r) => (false, sanitize(r)),
+            None => (true, "-".to_owned()),
+        };
+        let (model_missing, model) = match turn.model.as_deref() {
+            Some(m) => (false, sanitize(m)),
+            None => (true, "-".to_owned()),
+        };
+        let entry = by_group
+            .entry((role_missing, role, model_missing, model))
+            .or_insert_with(|| Ok(PrCostTotals::default()));
+        if let Ok(acc) = entry
+            && let Err(why) = acc.add_turn(turn)
+        {
+            *entry = Err(why);
+        }
+    }
+
+    let show_unknown = total_unknown > 0;
+    let mut head = vec!["ROLE", "MODEL", "TURNS", "INPUT", "OUTPUT"];
+    if show_unknown {
+        head.push("UNKNOWN");
+    }
+    let mut rows: Vec<Vec<String>> = vec![head.into_iter().map(str::to_owned).collect()];
+    for ((_, role, _, model), group) in by_group {
+        let (turns, input, output, unknown) = match group {
+            Ok(g) => {
+                let (i, o) = g.format_tokens();
+                let u = if g.unknown_turns > 0 {
+                    g.unknown_turns.to_string()
+                } else {
+                    "-".to_owned()
+                };
+                (g.turns.to_string(), i, o, u)
+            }
+            Err(_) => ("?".to_owned(), "?".to_owned(), "?".to_owned(), "?".to_owned()),
+        };
+        let mut row = vec![role, model, turns, input, output];
+        if show_unknown {
+            row.push(unknown);
+        }
+        rows.push(row);
+    }
+    let mut total_row = vec![
+        "total".to_owned(),
+        "-".to_owned(),
+        view.turns.len().to_string(),
+        total_in,
+        total_out,
+    ];
+    if show_unknown {
+        total_row.push(total_unknown.to_string());
+    }
+    rows.push(total_row);
+
+    out.push('\n');
+    out.push_str(&render_rows(&rows));
+    out
+}
+
+/// The `usage costs` table: one row per PR with task, status, turns, tokens, review rounds,
+/// escaped defects, and landing timestamp or short merge commit.
+pub fn pr_costs_table(costs: &[PrCostView]) -> String {
+    let totals: Vec<_> = costs.iter().map(PrCostView::totals).collect();
+    let show_unknown = costs.iter().any(|c| count_unknown_turns(&c.turns) > 0);
+    let mut head = vec!["PR", "TASK", "STATUS", "TURNS", "INPUT", "OUTPUT"];
+    if show_unknown {
+        head.push("UNKNOWN");
+    }
+    head.extend(["REVIEWS", "ESCAPED", "LANDED"]);
+    let mut rows: Vec<Vec<String>> = vec![head.into_iter().map(str::to_owned).collect()];
+    for (view, tot) in costs.iter().zip(&totals) {
+        let pr_cell = format!("{}#{}", sanitize(&view.repo), view.pr);
+        let task_cell = match &view.task {
+            Some(t) => format!("{}#{}", sanitize(&t.repo), t.issue),
+            None => "-".to_owned(),
+        };
+        let (status_cell, landed_cell) = match &view.landed {
+            Some(l) => {
+                let at = match l.at.as_deref() {
+                    Some(at) => sanitize(at),
+                    None => short_commit(&l.merge_commit),
+                };
+                ("landed".to_owned(), at)
+            }
+            None => ("open".to_owned(), "-".to_owned()),
+        };
+        let (input_cell, output_cell, unknown_cell) = match tot {
+            Ok(t) => {
+                let (i, o) = t.format_tokens();
+                let u = if t.unknown_turns > 0 {
+                    t.unknown_turns.to_string()
+                } else {
+                    "-".to_owned()
+                };
+                (i, o, u)
+            }
+            Err(_) => ("?".to_owned(), "?".to_owned(), "?".to_owned()),
+        };
+        let mut row = vec![
+            pr_cell,
+            task_cell,
+            status_cell,
+            view.turns.len().to_string(),
+            input_cell,
+            output_cell,
+        ];
+        if show_unknown {
+            row.push(unknown_cell);
+        }
+        row.push(view.review_rounds.unwrap_or(0).to_string());
+        row.push(view.escaped.unwrap_or(0).to_string());
+        row.push(landed_cell);
+        rows.push(row);
+    }
+    render_rows(&rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -946,6 +1240,190 @@ impl              total    -       -         -                182000  24100   4.
 review-final      1        host-b  codex-b   gpt-6.2-sol      40100   5100    0.49 USD
 control:designer  -        -       -         -                9000    1200    0.20 USD
 total             -        -       -         -                231100  30400   5.51 USD
+"
+        );
+    }
+
+    #[test]
+    fn pr_cost_summary_renders_open_landed_and_empty() {
+        let open: PrCostView = serde_json::from_value(serde_json::json!({
+            "repo": "hgl-ai",
+            "pr": 2410,
+            "task": { "repo": "hgl-ai", "issue": 2385 },
+            "turns": [
+                {
+                    "id": "20261218T163400Z-impl-1-1",
+                    "seat": "impl-1",
+                    "role": "implementor",
+                    "model": "claude-opus-5-5",
+                    "outcome": "clean",
+                    "input_tokens": 1_800_000,
+                    "output_tokens": 95_000
+                },
+                {
+                    "id": "20261218T170000Z-impl-1-2",
+                    "seat": "impl-1",
+                    "role": "implementor",
+                    "model": "claude-opus-5-5",
+                    "outcome": "clean",
+                    "input_tokens": 200_000,
+                    "output_tokens": 5_000
+                },
+                {
+                    "id": "20261218T190000Z-rev-1-1",
+                    "seat": "rev-1",
+                    "role": "reviewer",
+                    "outcome": "clean",
+                    "input_tokens": null,
+                    "output_tokens": null
+                }
+            ],
+            "review_rounds": 1,
+            "folded": { "place": 88_800, "id": "evt-1" }
+        }))
+        .unwrap();
+        assert_eq!(
+            pr_cost_summary(&open),
+            "\
+PR:            hgl-ai#2410
+Task:          hgl-ai#2385
+Status:        open
+Review rounds: 1
+Escaped:       0
+Turns:         3
+Tokens:        2000000 in, 100000 out (1 unknown)
+
+ROLE         MODEL            TURNS  INPUT    OUTPUT  UNKNOWN
+implementor  claude-opus-5-5  2      2000000  100000  -
+reviewer     -                1      -        -       1
+total        -                3      2000000  100000  1
+"
+        );
+
+        let landed: PrCostView = serde_json::from_value(serde_json::json!({
+            "repo": "demo",
+            "pr": 12,
+            "turns": [
+                {
+                    "id": "20261218T163400Z-impl-1-1",
+                    "seat": "impl-1",
+                    "role": "implementor",
+                    "model": "gpt-6.2-sol",
+                    "outcome": "clean",
+                    "input_tokens": 50_000,
+                    "output_tokens": 3_000
+                }
+            ],
+            "review_rounds": 2,
+            "escaped": 1,
+            "landed": {
+                "merge_commit": "0123456789abcdef0123456789abcdef01234567",
+                "at": "20261224T120000Z"
+            },
+            "folded": { "place": 90_000, "id": "evt-2" }
+        }))
+        .unwrap();
+        assert_eq!(
+            pr_cost_summary(&landed),
+            "\
+PR:            demo#12
+Status:        landed (20261224T120000Z, 0123456789abcdef0123456789abcdef01234567)
+Review rounds: 2
+Escaped:       1
+Turns:         1
+Tokens:        50000 in, 3000 out
+
+ROLE         MODEL        TURNS  INPUT  OUTPUT
+implementor  gpt-6.2-sol  1      50000  3000
+total        -            1      50000  3000
+"
+        );
+
+        let empty: PrCostView = serde_json::from_value(serde_json::json!({
+            "repo": "demo",
+            "pr": 13,
+            "turns": [],
+            "landed": {
+                "merge_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "folded": { "place": 91_000, "id": "evt-3" }
+        }))
+        .unwrap();
+        assert_eq!(
+            pr_cost_summary(&empty),
+            "\
+PR:            demo#13
+Status:        landed (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)
+Review rounds: 0
+Escaped:       0
+Turns:         0
+Tokens:        0 in, 0 out
+"
+        );
+    }
+
+    #[test]
+    fn pr_costs_table_renders_rows_and_optional_unknown_column() {
+        let landed: PrCostView = serde_json::from_value(serde_json::json!({
+            "repo": "demo",
+            "pr": 12,
+            "task": { "repo": "demo", "issue": 4 },
+            "turns": [{
+                "id": "20261218T163400Z-impl-1-1",
+                "seat": "impl-1",
+                "role": "implementor",
+                "outcome": "clean",
+                "input_tokens": 50_000,
+                "output_tokens": 3_000
+            }],
+            "review_rounds": 2,
+            "escaped": 1,
+            "landed": {
+                "merge_commit": "0123456789abcdef0123456789abcdef01234567",
+                "at": "20261224T120000Z"
+            },
+            "folded": { "place": 90_000, "id": "evt-2" }
+        }))
+        .unwrap();
+        assert_eq!(
+            pr_costs_table(std::slice::from_ref(&landed)),
+            "\
+PR       TASK    STATUS  TURNS  INPUT  OUTPUT  REVIEWS  ESCAPED  LANDED
+demo#12  demo#4  landed  1      50000  3000    2        1        20261224T120000Z
+"
+        );
+
+        let landed_no_at: PrCostView = serde_json::from_value(serde_json::json!({
+            "repo": "hgl-ai",
+            "pr": 2410,
+            "turns": [{
+                "id": "20261218T190000Z-rev-1-1",
+                "seat": "rev-1",
+                "role": "reviewer",
+                "outcome": "clean",
+                "input_tokens": null,
+                "output_tokens": null
+            }],
+            "landed": {
+                "merge_commit": "abcdef0123456789abcdef0123456789abcdef01"
+            },
+            "folded": { "place": 88_800, "id": "evt-1" }
+        }))
+        .unwrap();
+        let open: PrCostView = serde_json::from_value(serde_json::json!({
+            "repo": "demo",
+            "pr": 15,
+            "turns": [],
+            "folded": { "place": 88_000, "id": "evt-0" }
+        }))
+        .unwrap();
+        assert_eq!(
+            pr_costs_table(&[landed, landed_no_at, open]),
+            "\
+PR           TASK    STATUS  TURNS  INPUT  OUTPUT  UNKNOWN  REVIEWS  ESCAPED  LANDED
+demo#12      demo#4  landed  1      50000  3000    -        2        1        20261224T120000Z
+hgl-ai#2410  -       landed  1      -      -       1        0        0        abcdef012345
+demo#15      -       open    0      0      0       -        0        0        -
 "
         );
     }
