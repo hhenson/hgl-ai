@@ -589,8 +589,9 @@ function countsPart() {
         days.length > DAYS ? fold("deputy counts", some(days.length - DAYS, "older day"), countTable(days.slice(DAYS))) : null]);
 }
 
-/** It has no button. To let an act through at once is a change of `powers`, and a card of the
- *  deputy's does that, with the touch of the passkey (tap.js). */
+/** It has no button. To let an act through at once is a change of `powers`, and the plain act of
+ *  `req.owner.answer.v2` has no field for the value that the page showed, so unit owner refuses it
+ *  for a rule. A card of the deputy's does the same, with the touch of the passkey (tap.js). */
 function deputyView() {
   const { status } = state;
   const wrong = status.sources[RULES] || (status.refused.includes(RULES) && "they are not what their contract says");

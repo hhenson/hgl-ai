@@ -371,10 +371,11 @@ takes one out, each with one tap.
   null to take it out. It goes to unit owner as `req.owner.answer.v2`, type `act`, act `way`,
   with the `req.rules.set` for `ways.<id>`. It holds from each role's next turn.
 - **Nobody's change is lost:** a line that is no longer as it was shown is not sent, but shown
-  again. The request has the revision that was looked at (`if_revision`), so unit owner refuses it
-  if the line changed after that.
-- **"Taken" is only unit owner's `done`.** Where it refuses, the page says that the change was not
-  taken. The right to send is the same as for an answer, and is withheld in the same way.
+  again. The request has the revision that was looked at (`if_revision`), so rules refuses it
+  if anything in the rules changed after that. Then the same tap can be tried again.
+- **"Taken" is only unit owner's `done`.** Until it takes a plain act (hgl-ai#3974) it refuses
+  each one, and the page says that the change was not taken. The right to send is the same as
+  for an answer, and is withheld in the same way.
 - **Taking a change back** is a change like any other: an earlier version is put back as it
   was. `GET api/ways` has the versions, from `doc.rules.archive.r<N>`, each with the time from
   which it held. No contract describes the archive; units/rules/README.md does. What was read
@@ -396,10 +397,11 @@ takes one out, each with one tap.
   Without `powers` each act is never done, and the counts of the cards stay.
 - **"Enough to let it do this by itself"** stands on a row with unit owner's `offer`, where the act
   still waits for a tap when the deputy does it unasked (`alone`) and its limit of a day is not 0.
-- **No button for it, nor to take it back,** on this page. The owner asks the deputy, whose card for a
-  key of `powers` takes the new touch ("The owner's tap"). Where the rules have no deputy, or
-  `powers.rule` is never done when asked, no card can come, and the page names the operator's
-  command.
+- **No button for it, nor to take it back.** The plain act of `req.owner.answer.v2` has no field for
+  the value that the page showed: `shown` is for `accept` alone. So unit owner refuses each plain act
+  for a rule. Until then the owner asks the deputy, whose card for a key of `powers` takes the new
+  touch ("The owner's tap"). Where the rules have no deputy, or `powers.rule` is never done when
+  asked, no card can come, and the page names the operator's command.
 - **Its turns by day,** in UTC, from `days` of `doc.usage.seat.control.<name>`: for messages (`said`),
   for events (`wake`) and for all else, with what is known of the cost. The name is written as the
   kit writes a seat in a key: `aide_1` is `aide_5f1`. "At least" stands where a turn has no full
@@ -428,8 +430,9 @@ takes one out, each with one tap.
 - **"Take it back"** is on a rule that was set, the last change of its key, within that day. It
   sends `act` with the key's earlier value, never a `revert`. The console looks into the rules
   first: where the key no longer has what the card gave it, nothing is sent and the card says what
-  it has. The request names the revision that was read (`if_revision`), so where the key changed in
-  between, also by a first tap, unit owner refuses it.
+  it has. The request names the revision that was read (`if_revision`), so a change in between, or
+  a second tap, is refused by unit rules. Unit owner refuses `act` until hgl-ai#3974, and the card
+  says so.
 - **A card with selected text** changes only as a whole, once the selection is over, so its
   buttons never say more than its text (`data-whole`).
 - **Once:** the buttons are off from the tap until the record goes on or the card shows something
