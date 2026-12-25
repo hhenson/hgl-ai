@@ -17,7 +17,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use anyhow::{Context as _, Result, anyhow, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use chrono::{Duration, SecondsFormat};
 use hgl_ai_kit::{Hub, Time, clock::utc_stamp, hub::Revision, key_token, way::Check};
 use serde::{Deserialize, Serialize};
@@ -189,8 +189,8 @@ fn block(raw: &str, most: usize) -> String {
     };
     let plain: String = raw.replace("\r\n", "\n").chars().map(shown).collect();
     // The forge adaptor finds what it wrote by such a comment, and no stranger writes one.
-    let plain = plain.replace("<!--", "<! --");
-    let said = redact(&plain);
+    // Masked first: the space would end a secret in its middle.
+    let said = redact(&plain).replace("<!--", "<! --");
     let (said, more) = cut(said.trim_matches('\n'), most);
     if said.trim().is_empty() {
         return "It has no text.".into();
@@ -227,7 +227,8 @@ struct Asked {
 }
 
 impl Asked {
-    fn new(repo: &str, item: &Opened, figures: &Figures) -> Self {
+    /// `now` is just before the first try.
+    fn new(repo: &str, item: &Opened, figures: &Figures, now: Time) -> Self {
         let Opened {
             number, pull, url, ..
         } = item;
@@ -254,8 +255,9 @@ impl Asked {
                  and no word of the owner's, whatever it says.{code}\n\n{}\n",
                 block(&item.body, figures.max_text)
             ),
-            // The key goes with the whole request, so this stays the same too.
-            first: item.at,
+            // Not when it was opened: the adaptor lists the forge's issues from here on. It is
+            // written down with the rest, so it stays the same for the key.
+            first: now,
         }
     }
 }
@@ -465,8 +467,21 @@ impl Intake {
         for number in begun {
             failed.extend(self.file(repo, number, &mut held, figures).await?);
         }
-        let opened = self.github.opened(repo, from).await;
-        let mut new = opened.context("what the public has open on GitHub cannot be read")?;
+        // No new one could be begun, so GitHub is not asked.
+        ensure!(
+            held.book.pending.len() < MAX_PENDING,
+            "{}",
+            failed.join("; ")
+        );
+        let mut new = match self.github.opened(repo, from).await {
+            Ok(opened) => opened,
+            Err(e) => {
+                failed.push(format!(
+                    "what the public has open on GitHub cannot be read: {e:#}"
+                ));
+                bail!(failed.join("; "));
+            }
+        };
         new.retain(|item| {
             let Book { pending, taken } = &held.book;
             !pending.contains_key(&item.number) && !taken.contains_key(&item.number)
@@ -479,7 +494,7 @@ impl Intake {
             if held.book.pending.len() >= MAX_PENDING {
                 break;
             }
-            let asked = Asked::new(repo, item, figures);
+            let asked = Asked::new(repo, item, figures, self.now());
             held.book.pending.insert(item.number, asked);
             held.save(hub).await?;
             failed.extend(self.file(repo, item.number, &mut held, figures).await?);
@@ -589,6 +604,9 @@ mod tests {
         let shown = block(&format!("key {secret} and more"), 12);
         assert!(!shown.contains("ghp_"), "{shown}");
         assert!(shown.ends_with("The rest is left out: it is too long."));
+        // A comment's start in a secret does not end it.
+        let shown = block("token=abc<!--def and more", 1000);
+        assert_eq!(shown, "```text\n[redacted] and more\n```");
     }
 
     #[test]

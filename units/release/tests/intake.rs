@@ -2,7 +2,7 @@
 //! and with its text shown as a stranger's. On the kit's hub in memory, with a scripted
 //! forge and GitHub; the read of GitHub's list is tested in `github.rs`. Time is the scripted
 //! clock's.
-use chrono::Duration;
+use chrono::{Duration, SecondsFormat};
 use hgl_ai_kit::{Draft, Hub, Time, clock::utc_stamp, way::Level};
 use hgl_ai_release::{command, intake::Intake, sources::Opened, status};
 use serde_json::{Value, json};
@@ -74,6 +74,9 @@ async fn each_becomes_one_issue_the_oldest_first() {
     ];
     assert_eq!(titles, expected);
     assert_eq!(issues[0]["repo"], REPO);
+    // The adaptor lists the forge's issues from then on, so it is not when it was opened.
+    let now = bench.now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    assert_eq!(issues[0]["first_attempt"], now.as_str());
     assert!(issues[0].get("labels").is_none());
     let body = word(&issues[0], "body");
     for part in [
@@ -135,7 +138,9 @@ async fn one_that_was_cut_off_is_asked_again_with_the_same_text() {
     assert_eq!(bench.issues.all().len(), 1);
     assert!(book(&bench).await["pending"]["7"].is_object());
 
-    // It was edited since, and then closed. Another start finds the issue under its key.
+    // It was edited since, and then closed. Another start on a later day finds the issue
+    // under its key, by the same request.
+    bench.pass(1);
     bench.world.opened(REPO, Vec::new());
     bench.board.lock().unwrap().no_number = false;
     assert_eq!(all(&bench.intake()).await, None);
@@ -173,6 +178,15 @@ async fn a_failure_is_tried_until_the_limit_and_then_shown_with_its_command() {
     let shown = status::status(&bench.unit(), &bench.list, &checks).await;
     let shown = shown.unwrap().text;
     assert!(shown.contains("  stop at intake: 1 of GitHub"), "{shown}");
+
+    // With no room for a new one GitHub is not read, and the forge's reason stays.
+    bench.world.fails(REPO, Some("opened"));
+    assert!(intake.ask(REPO));
+    assert!(intake.pass().await.is_some());
+    let (_, detail, _) = stand(&intake);
+    assert!(detail.contains("the forge is closed"), "{detail}");
+    assert!(!detail.contains("opened failed"), "{detail}");
+    bench.world.fails(REPO, None);
 
     forge.stop().await.unwrap();
     let _forge = bench.adaptor(None).await;
