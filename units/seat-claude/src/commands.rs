@@ -858,7 +858,10 @@ mod tests {
 
         let regular = d.path().join("bundle.jsonl");
         std::fs::write(&regular, b"{\"sessionId\":\"id-1\"}\n").unwrap();
-        assert_eq!(read_bundle(&regular).unwrap(), b"{\"sessionId\":\"id-1\"}\n");
+        assert_eq!(
+            read_bundle(&regular).unwrap(),
+            b"{\"sessionId\":\"id-1\"}\n"
+        );
 
         let link = d.path().join("link.jsonl");
         symlink(&regular, &link).unwrap();
