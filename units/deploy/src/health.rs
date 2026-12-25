@@ -4,7 +4,7 @@ use crate::{Options, files, local, proto::HostKeys};
 use anyhow::Result;
 use hgl_ai_kit::{
     Check,
-    command::{Command, Ctx, Done, Usage, WithValue, read_bounded, run_parsed},
+    command::{Command, Ctx, Done, Usage, WithValue, run_parsed},
     hub::cred::Credential,
     way,
 };
@@ -16,7 +16,6 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 pub const USAGE: &str = "usage: hgl-ai deploy health [--json] [--host-file FILE]";
-const MAX_CREDENTIAL_BYTES: usize = 64 * 1024;
 
 /// Check raw CLI arguments for `health` usage errors (extra arguments or `--request`)
 /// before `hgl_ai_kit::command::parse` reads and decodes any request payload, so
@@ -243,15 +242,16 @@ fn check_signer(path: &Path, keys: &HostKeys) -> Check {
     if path.as_os_str().is_empty() {
         return Check::fail("signer", "empty signer path", fix);
     }
-    let file = match open_regular_file(path) {
+    let mut file = match open_regular_file(path) {
         Ok(file) => file,
         Err(detail) => return Check::fail("signer", sanitize(&detail), fix),
     };
     let shown = display_path(path);
-    let text = match read_bounded(file, &shown, MAX_CREDENTIAL_BYTES) {
-        Ok(text) => text,
-        Err(error) => return Check::fail("signer", sanitize(&format!("{error:#}")), fix),
-    };
+    let mut text = String::new();
+    if let Err(error) = file.read_to_string(&mut text) {
+        let detail = sanitize(&format!("reading the hub credential {shown}: {error}"));
+        return Check::fail("signer", detail, fix);
+    }
     match Credential::parse(&text) {
         Ok(cred) => {
             let public = cred.public_key();
@@ -945,6 +945,28 @@ mod tests {
         assert_eq!((code, err.as_str()), (EXIT_OK, ""));
         let report = assert_health_v1(&out);
         assert_eq!(check_by_name(&report, "signer")["level"], "warn");
+
+        // Preserve Credential::read semantics for valid signer files larger than 64 KiB.
+        let large_signer = dir.path().join("large-signer.nk");
+        let large_text = format!("{}# {}\n", signer.render(), "a".repeat(70 * 1024));
+        std::fs::write(&large_signer, large_text).unwrap();
+        let large_cfg = json!({
+            "deploy": {
+                "repo": "hgl-ai",
+                "host": "demo",
+                "hub": "nats://127.0.0.1:1",
+                "credential": cred,
+                "signer": large_signer,
+                "keys": {
+                    "install": [signer.public_key()],
+                },
+            }
+        });
+        let host_large = write_host(dir.path(), &large_cfg);
+        let (code, out, err) = invoke_host(&["deploy", "health", "--json"], &host_large);
+        assert_eq!((code, err.as_str()), (EXIT_OK, ""));
+        let report = assert_health_v1(&out);
+        assert_eq!(check_by_name(&report, "signer")["level"], "ok");
     }
 
     #[test]
