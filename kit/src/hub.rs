@@ -690,7 +690,8 @@ impl Message {
 pub struct Draft {
     pub kind: String,
     pub v: u32,
-    /// `None`: a new id. The same id publishes once, and asks a request again.
+    /// `None`: a new id. The same id publishes once in a day ([`Hub::publish`]), and asks
+    /// a request again.
     pub id: Option<String>,
     pub about: Option<About>,
     pub seat: Option<String>,
@@ -1054,10 +1055,15 @@ pub trait Hub: Send + Sync {
     /// The clock that stamps the envelope and that a request's `until` is read against.
     fn clock(&self) -> Arc<dyn Clock>;
 
-    /// Publish an event, `evt.<unit>.<name>`, once for its id.
+    /// Publish an event, `evt.<unit>.<name>`, once for its id, which holds for
+    /// [`DUPLICATE_WINDOW`](crate::testing::layout::DUPLICATE_WINDOW) (a day) from when the hub stored it: under an id used again later
+    /// it is another message. That is far more than the longest that an `unskip` takes to be
+    /// taken over, three times [`Service::retry`](crate::Service::retry) (90 s by default), so
+    /// what each of its attempts publishes under one id is there once.
     async fn publish(&self, event: Draft) -> Result<SendReceipt>;
 
-    /// Send a note, of kind `note.<kind>`, to `note.<seat>`, once for its id.
+    /// Send a note, of kind `note.<kind>`, to `note.<seat>`, once for its id as
+    /// [`publish`](Self::publish).
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt>;
 
     /// Send to `note.<key>`. Use [Seat::note_filters] to take the notes of this seat.

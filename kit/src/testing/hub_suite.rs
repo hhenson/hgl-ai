@@ -15,6 +15,7 @@ use crate::hub::{
     Answer, Deliveries, Delivery, Doc, Draft, Held, Hub, HubError, Result, Revision, Revisions,
     SendReceipt,
 };
+use crate::testing::layout::DUPLICATE_WINDOW;
 use crate::{
     Clock, Ctx, EventStep, Message, Place, Reply, Running, ScriptedClock, Seat, SeatKind, Service,
     Unit,
@@ -36,6 +37,8 @@ pub trait Fixture: Send + Sync {
     async fn remove(&self, place: &Place);
     /// Delete `stream` with all that it holds, and make it again as it was made.
     async fn remake(&self, stream: &str);
+    /// How long an id is admitted once in `stream`.
+    async fn window(&self, stream: &str) -> Duration;
     /// Check the first delivery against the hub before advancing the clock.
     async fn check_request_time(&self, message: &Message);
     /// The clock that the hub's connections wait on.
@@ -88,6 +91,11 @@ impl Fixture for Memory {
 
     async fn remake(&self, stream: &str) {
         self.hub.remake_stream(stream);
+    }
+
+    /// Of every stream: the hub in memory shows it by its clock (`hub/memory.rs`).
+    async fn window(&self, _: &str) -> Duration {
+        DUPLICATE_WINDOW
     }
 
     async fn check_request_time(&self, message: &Message) {
@@ -168,6 +176,9 @@ pub async fn stamps_the_envelope(f: &dyn Fixture) {
 }
 
 pub async fn publishes_once_for_an_id(f: &dyn Fixture) {
+    for stream in [crate::hub::EVENTS, crate::hub::NOTES] {
+        assert_eq!(f.window(stream).await, DUPLICATE_WINDOW, "{stream}");
+    }
     let hub = f.connect("once").await;
     let first = hub.publish(event("evt.once.x", 1).id("e1")).await.unwrap();
     let again = hub.publish(event("evt.once.x", 2).id("e1")).await.unwrap();
