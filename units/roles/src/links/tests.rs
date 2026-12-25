@@ -26,12 +26,17 @@ fn job(record: Value) -> Job {
     j
 }
 
-/// Whether a message of `j` may link the record `to`.
+/// Whether a message of `j` may link the record `to`, whatever thread it goes to.
 fn may(j: &Job, to: &str) -> bool {
+    may_in(j, None, to)
+}
+
+/// The same of a message in `thread`.
+fn may_in(j: &Job, thread: Option<&str>, to: &str) -> bool {
     let dir = tempfile::tempdir().unwrap();
     let limits = limits(dir.path());
     match target(&limits, to) {
-        Ok(Target::Record(key)) => stands(&j.reads.records(&limits), &key),
+        Ok(Target::Record(key)) => stands(&j.reads.records(&limits, thread), &key),
         other => panic!("{to} is no record: {other:?}"),
     }
 }
@@ -47,6 +52,95 @@ fn read(j: &Job, doc: &str, ok: Value) {
     let reply = json!({"ok":ok}).to_string();
     j.reads
         .reply(j, "read", &json!({"doc":doc}), reply.as_bytes());
+}
+
+/// The job for an event that woke the deputy.
+fn woken(title: &str, link: &str) -> Job {
+    let mut v = example("deputy-answers");
+    v.as_object_mut().unwrap().remove("owner_thread");
+    v["notes"][0]["note"] = crate::job::contract("roles/note.wake.v1.examples/ok/beside.json");
+    let event = &mut v["notes"][0]["note"]["body"]["event"];
+    event["title"] = json!(title);
+    event["link"] = json!(link);
+    let j = Job::parse(&v).unwrap();
+    j.reads.begin(&j);
+    j
+}
+
+#[test]
+fn a_wake_may_link_what_the_thread_that_it_writes_in_names() {
+    let j = woken("A roll-back", "https://console.example/deploy");
+    let (chosen, other) = (Some("c-39470001"), Some("c-39470002"));
+    assert!(!may_in(&j, chosen, "demo#7"));
+    let record = json!({"id":"c-39470001","title":"Lander queue",
+        "messages":[{"sender":"owner","body":"See demo#7."},
+            {"sender":"deputy","body":"Or demo#90."}]});
+    let doc = "doc.owner.thread.c-39470001";
+    read(&j, doc, json!({"value":record,"revision":7}));
+    assert!(may_in(&j, chosen, "demo#7") && !may_in(&j, chosen, "demo#90"));
+    // The thread itself was read. What it names stands in no other.
+    assert!(may_in(&j, other, "c-39470001") && !may_in(&j, other, "demo#7"));
+    assert!(!may(&j, "demo#7"));
+    let page = json!({"thread":"c-39470002",
+        "messages":[{"sender":"owner","body":"See demo#8."}]});
+    sent(&j, THREADS, json!({"thread":"c-39470002"}), page);
+    assert!(may_in(&j, other, "demo#8") && !may_in(&j, chosen, "demo#8"));
+}
+
+#[tokio::test]
+async fn a_wake_links_its_event_by_a_word_whatever_the_link_is() {
+    let stop = Stop::new(&Env::new());
+    for link in [
+        "https://console.example/?at=1&by='a'",
+        "evt.deploy.rolled_back evt-1",
+    ] {
+        let j = woken("A roll-back", link);
+        let mut body = json!({"links":[{"to":EVENT,"text":"The event"},{"to":"c-39470001"}]});
+        name_event(&j, &mut body);
+        let named = json!([{"to":link,"text":"The event"},{"to":"c-39470001"}]);
+        assert_eq!(body["links"], named);
+        let own = json!({"links":[named[0]]});
+        assert_eq!(check(&j, &stop, None, &own).await, Ok(()), "{link}");
+    }
+    // The owner's words are no event.
+    let owners = job(json!({}));
+    let mut body = json!({"links":[{"to":EVENT}]});
+    name_event(&owners, &mut body);
+    assert_eq!(body, json!({"links":[{"to":EVENT}]}));
+    let why = check(&owners, &stop, None, &body).await.unwrap_err();
+    assert!(why.contains("names no record"), "{why}");
+}
+
+#[tokio::test]
+async fn a_wake_may_link_its_event_where_that_has_no_page() {
+    let bare = "evt.deploy.rolled_back evt-1";
+    let link = |to: &str| json!({"links":[{"to":to}]});
+    let stop = Stop::new(&Env::new());
+    let j = woken("A roll-back", bare);
+    assert_eq!(check(&j, &stop, None, &link(bare)).await, Ok(()));
+    for other in ["evt.deploy.rolled_back evt-2", "evt-1"] {
+        let why = check(&j, &stop, None, &link(other)).await.unwrap_err();
+        assert!(why.contains("names no record"), "{why}");
+    }
+    let owners = job(json!({}));
+    assert!(check(&owners, &stop, None, &link(bare)).await.is_err());
+}
+
+#[test]
+fn a_wake_may_link_its_event_and_what_the_event_names() {
+    let page = "https://console.example/deploy";
+    let j = woken("demo#12 needs a decision: two ways", page);
+    assert!(may(&j, page) && may(&j, "demo#12"));
+    assert!(!may(&j, "demo#13") && !may(&j, "c-39470001"));
+    let j = woken("A pull request", "https://forge.invalid/team/demo/pulls/40");
+    assert!(may(&j, "demo#40"));
+    // The thread of the event is the turn's own, so what its record names stands in it.
+    let j = woken("A thread", "https://console.example/t/c-39470001");
+    assert!(may(&j, "c-39470001") && !may(&j, "demo#7"));
+    let record = json!({"id":"c-39470001","messages":[{"sender":"owner","body":"See demo#7."}]});
+    let doc = "doc.owner.thread.c-39470001";
+    read(&j, doc, json!({"value":record,"revision":7}));
+    assert!(may(&j, "demo#7"));
 }
 
 #[test]
@@ -336,7 +430,7 @@ async fn a_page_of_the_forge_that_stands_in_the_thread_may_be_linked() {
     let wiki = "https://forge.invalid/team/demo/wiki/Home";
     let j = job(json!({"messages":[{"id":"m-1","sender":"owner","body":format!("See {wiki}.")}]}));
     let link = |to: &str| json!({"links":[{"to":to}]});
-    assert_eq!(check(&j, &stop, &link(wiki)).await, Ok(()));
+    assert_eq!(check(&j, &stop, None, &link(wiki)).await, Ok(()));
     // The thread is no way past the check of what can be checked.
     for bad in [
         "https://forge.invalid/team/demo/src/branch/main/docs/../missing.md",
@@ -351,10 +445,10 @@ async fn a_page_of_the_forge_that_stands_in_the_thread_may_be_linked() {
     ] {
         let j =
             job(json!({"messages":[{"id":"m-1","sender":"owner","body":format!("See {bad}")}]}));
-        assert!(check(&j, &stop, &link(bad)).await.is_err(), "{bad}");
+        assert!(check(&j, &stop, None, &link(bad)).await.is_err(), "{bad}");
     }
     let other = "https://forge.invalid/team/demo/wiki/Other";
-    let why = check(&j, &stop, &link(other)).await.unwrap_err();
+    let why = check(&j, &stop, None, &link(other)).await.unwrap_err();
     assert!(why.contains("does not stand in the thread"), "{why}");
 }
 
@@ -364,13 +458,15 @@ async fn a_refusal_that_does_not_fit_says_how_much_is_missing() {
     let long = format!("https://other.invalid/{}", "x".repeat(5000));
     let mut links = vec![json!({"to":long}), json!({"to":"#12"})];
     let stop = Stop::new(&Env::new());
-    let why = check(&j, &stop, &json!({"links":links})).await.unwrap_err();
+    let why = check(&j, &stop, None, &json!({"links":links}))
+        .await
+        .unwrap_err();
     assert!(why.len() < 1024 && why.contains("--link #12"), "{why}");
     // As the endpoint shows it, which doubles each backslash.
     let slashes: Vec<_> = (0..12)
         .map(|_| json!({"to":format!("#{}", "\\".repeat(59))}))
         .collect();
-    let why = check(&j, &stop, &json!({"links":slashes}))
+    let why = check(&j, &stop, None, &json!({"links":slashes}))
         .await
         .unwrap_err();
     let shown = single_line(&why, 1024);
@@ -378,7 +474,9 @@ async fn a_refusal_that_does_not_fit_says_how_much_is_missing() {
     let rest = format!(" {} more links are refused.", 12 - listed);
     assert!(listed > 0 && shown.ends_with(&rest), "{shown}");
     links.extend((0..50).map(|n| json!({"to":format!("demo#{}", n + 100)})));
-    let why = check(&j, &stop, &json!({"links":links})).await.unwrap_err();
+    let why = check(&j, &stop, None, &json!({"links":links}))
+        .await
+        .unwrap_err();
     assert!(why.len() < 1024, "{why}");
     assert!(why.contains("send the message again"), "{why}");
     assert!(why.ends_with("more links are refused."), "{why}");
