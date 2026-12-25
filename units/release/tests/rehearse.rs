@@ -126,6 +126,8 @@ impl Case {
             "context": "windows",
             "state": "success",
             "by": "windows-check",
+            "at": "20261224T055500Z",
+            "text": "",
             "url": "https://builds.example/1",
         });
         self.bench

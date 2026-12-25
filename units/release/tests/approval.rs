@@ -102,6 +102,8 @@ impl Case {
             "context": "windows",
             "state": state,
             "by": by,
+            "at": "20261224T055500Z",
+            "text": "",
             "url": "https://builds.example/1",
         });
         self.bench
