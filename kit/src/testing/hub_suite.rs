@@ -1731,6 +1731,58 @@ async fn a_request_stays_with_its_host_until_that_is_silent() {
     }
 }
 
+/// A request passed to A was refused while A was away, and its copy is still queued there. A
+/// later record under its id is passed to A too. A, back, drops the first copy, also one
+/// that is late by then, and acts on the second alone (hgl-ai#3122).
+#[cfg(test)]
+#[tokio::test]
+async fn a_copy_of_a_refused_record_is_not_taken_for_a_later_one() {
+    for late in [false, true] {
+        let f = Memory::default();
+        let unit = Chooser::default();
+        unit.next(&[Some("host-a")]);
+        let retry = chrono::Duration::seconds(1);
+        silence(&f, "host-a").await;
+        let mut b = start_chooser(&f, "host-b", &unit, retry).await;
+        let asker = f.connect("asker").await;
+        let work = Draft::new("req.per-host.work.item", json!({})).id("again");
+        let ask = asker.request(work, f.clock.now() + chrono::Duration::seconds(30));
+        tokio::pin!(ask);
+        tokio::select! {
+            _ = b.wait(|s| s.passed.len() == 1) => {}
+            r = &mut ask => panic!("answered before it was passed: {r:?}"),
+        }
+        f.clock.advance(retry);
+        assert_eq!(reply(ask.await).body["state"], "refused");
+        if late {
+            f.clock.advance(chrono::Duration::seconds(30));
+        }
+
+        // Asked again under the id, once the hub no longer knows it.
+        let stored = f.hub.stored();
+        let first = stored.iter().find(|s| s.place == Place::new("REQ", 1));
+        let mut again: Value = serde_json::from_slice(&first.unwrap().bytes).unwrap();
+        again["env"]["until"] = json!(utc_stamp(f.clock.now() + chrono::Duration::hours(1)));
+        let again = serde_json::to_vec(&again).unwrap();
+        let second = f.hub.inject("req.per-host.work.item", again);
+        let status = b.wait(|s| s.passed.len() == 2).await;
+        assert_eq!(status.passed[1].0, second);
+        let copies = [status.passed[0].1.clone(), status.passed[1].1.clone()];
+        assert!(copies[0] < second && second < copies[1], "{copies:?}");
+
+        let mut a = start_chooser(&f, "host-a", &unit, retry).await;
+        let status = a.wait(|s| s.settled.len() == 2).await;
+        assert_eq!(status.settled, copies);
+        assert_eq!(status.answered, ["again"], "late: {late}");
+        assert_eq!(unit.did(), ["host-a"]);
+        let last = f.hub.replies().pop().unwrap().1;
+        assert_eq!(last.env.sender, "per-host.host-a");
+        assert_eq!(last.body["state"], "done", "{}", last.body);
+        a.stop().await.unwrap();
+        b.stop().await.unwrap();
+    }
+}
+
 /// What an earlier kit left does not say whether A took its copy. Its choice stays, and so
 /// does one where A's claim is there.
 #[cfg(test)]

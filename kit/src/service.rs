@@ -777,6 +777,10 @@ struct Route {
     /// How often another choice took the place of the last one.
     #[serde(default)]
     moves: u32,
+    /// The original that the host was chosen for: a copy from before it is of an earlier
+    /// record under the id. An earlier kit did not write it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from: Option<Place>,
     /// No host has it: refused, as the one that it is for is away.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refused: Option<Unserved>,
@@ -1145,6 +1149,7 @@ impl<U: Unit> Runner<U> {
             taken: host == here,
             host,
             moves,
+            from: Some(m.place.clone()),
             refused: None,
         })
     }
@@ -1232,7 +1237,9 @@ impl<U: Unit> Runner<U> {
     }
 
     /// Whether this host acts on its copy of a request passed to it: it says so before it
-    /// does, at the revision that it read. `false`: the request was moved meanwhile.
+    /// does, at the revision that it read. `false`: the request was moved meanwhile, or the
+    /// copy is of an earlier record under its id, which was refused before a later one was
+    /// passed here.
     async fn take(&self, m: &Message, here: &str) -> Result<bool> {
         let key = self.route_name(m);
         loop {
@@ -1242,10 +1249,14 @@ impl<U: Unit> Runner<U> {
                 passed: true,
                 taken: true,
                 moves: found.as_ref().map_or(0, |(route, _)| route.moves),
+                from: found.as_ref().and_then(|(route, _)| route.from.clone()),
                 refused: None,
             };
             let written = match found {
                 Some((route, _)) if route.host != here || route.refused.is_some() => {
+                    return Ok(false);
+                }
+                Some((route, _)) if route.from.as_ref().is_some_and(|from| m.place <= *from) => {
                     return Ok(false);
                 }
                 Some((route, _)) if route.taken => return Ok(true),
@@ -1323,7 +1334,7 @@ impl<U: Unit> Runner<U> {
             && let Some(here) = here
             && !self.take(&m, here).await?
         {
-            tracing::info!(unit = %self.ctx.unit, %id, "moved to another host meanwhile");
+            tracing::info!(unit = %self.ctx.unit, %id, "a copy that is no longer this host's to act on");
             d.ack().await?;
             self.note(|s| s.settled.push(m.place));
             return Ok(());

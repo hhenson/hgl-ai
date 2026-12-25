@@ -142,7 +142,8 @@ taken its copy (hgl-ai#3122). The original stays at the hub and is looked at aga
 id stores nothing new. A host is away once its `alive.v1` is older than three of its beats,
 by the hub's times. `request_host` is then asked again. Another host gets the request; the
 same one, or one that is away too, refuses it with the reason, as does one that is late by
-then. A copy that finds its request moved is dropped. One that was taken stays with its host,
+then. A copy that finds its request moved is dropped, and so is one of an earlier record
+under the id, refused before a later one was passed to the same host. One that was taken stays with its host,
 also where that is down. A service whose identity's host is not the name in its `up.v1` moves
 nothing, and neither is a request moved that only reads. The player runs a named or passed example
 under the destination identity and checks its reply.
@@ -380,7 +381,7 @@ The kit's own documents, which no other unit reads (`units/README.md`, rule 8):
 
 | Document | |
 | --- | --- |
-| `doc.<unit>.request-host.<kind>.<id>` | The choice of host for a shared request, whether it was passed and whether that host has `taken` its copy, so a redelivery follows the same decision. A host writes `taken` before it acts; until then another instance may write another choice (`moves` counts them) or `refused` over it, where the host is away. Each is put-if-revision, so never both. None for a request that only reads. |
+| `doc.<unit>.request-host.<kind>.<id>` | The choice of host for a shared request, whether it was passed and whether that host has `taken` its copy, so a redelivery follows the same decision. A host writes `taken` before it acts; until then another instance may write another choice (`moves` counts them, `from` is the original that it was made for) or `refused` over it, where the host is away. Each is put-if-revision, so never both. None for a request that only reads. |
 | `doc.<unit>.request-claim.<kind>.<id>` | What was first decided of a request of the unit's own, taken in time or refused as late, with the digest of its fixed envelope and body and its place: written once, before the unit is asked or the refusal is sent, so of two deliveries the first to write decides for both. One taken goes to the unit again however late it comes, as where the unit stopped before the hub had its answer; another request under its id is refused. One refused as late and asked again, a later record, is decided anew. Kept, as the other documents of a request are: a purge would leave a marker of its size under the same key. None for a request that only reads. |
 | `doc.<unit>.override-claim.<id>` | An override's first write: a refusal (late, or no override), which is spent; or the claim to act, with the fixed envelope, the body and the event's id; then that its record is published. A unit's way that answers not yet (`Unit::way_or_later`) leaves the claim with no record and no reply, and is asked again each `Service::retry`, until it is done or refused. |
 | `doc.<unit>.override.<id>` | Its record (`override-record.v1`), written once, also of a refusal of a well-formed override; `evt.<unit>.override` is published from it. A request over a bound of `override.v2` is refused before the way runs, and its record has `cut`. A `set_aside` over the contract's bounds is cut, and its last entry says so. |
