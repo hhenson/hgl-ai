@@ -125,9 +125,18 @@ impl Worker {
     /// or a start could not end it. `None`: a job has it after all, or something else wrote
     /// its record, so the caller looks again.
     pub(super) async fn end_lost(&self, h: &dyn Hub, id: &str) -> Result<Option<Doc>> {
+        let mut finished = self.finished.subscribe();
         let Some(_reserved) = self.reserve(id) else {
             return Ok(None);
         };
+        // While another process of this host runs it, only that one may end it. If it puts
+        // the build back in the queue, the reservation keeps it from starting here.
+        while self.held_beside(id) {
+            tokio::select! {
+                changed = finished.changed() => changed?,
+                () = cancelled(&self.fenced) => bail!("successor took over"),
+            }
+        }
         let end = self.insist(h, id, || async {
             // Here too the hub can be away. A dispatch that came meanwhile did nothing, so
             // a build left queued now would have no job.

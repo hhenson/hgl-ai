@@ -25,6 +25,7 @@ use std::{
 mod admin;
 mod alive;
 pub use admin::Admin;
+mod beside;
 pub(crate) use alive::stand_in;
 mod fault;
 mod gone;
@@ -359,6 +360,9 @@ pub struct Worker {
     faults: Arc<tokio::sync::Notify>,
     cleanup: Arc<tokio::sync::Mutex<()>>,
     kept: Arc<owner::Kept>,
+    /// The builds that this process runs, for the others of this host.
+    live: Arc<crate::live::Live>,
+    beside: Arc<beside::Known>,
     admits: Arc<tokio::sync::watch::Sender<bool>>,
     signs: Arc<tokio::sync::Mutex<alive::Signs>>,
     /// A stop has come: no queued build starts any more. Requests are still answered.
@@ -384,6 +388,8 @@ impl Worker {
         let slots = lane.cfg.resources.concurrency.max(1) as usize;
         let lane = Arc::new(lane);
         Self {
+            live: Arc::new(crate::live::Live::new(&lane.cfg.root)),
+            beside: Default::default(),
             finished: Default::default(),
             shows: Default::default(),
             admin: lane.clone(),
@@ -474,6 +480,10 @@ impl Worker {
     /// Run the queued build `id` on the worker's own connection. `h` is the caller's, and
     /// serves only a worker that was never started.
     fn dispatch(&self, h: Bus, id: String) {
+        // Looked at again once that process has let it go.
+        if self.held_beside(&id) {
+            return;
+        }
         let h = self.own.lock().unwrap().clone().unwrap_or(h);
         let cancel = Cancel::default();
         let mut active = self.active.lock().unwrap();
@@ -509,7 +519,15 @@ impl Worker {
                 tracing::warn!(%id, "build left to the successor");
                 worker.leave(h.as_ref(), &id).await;
             }
-            worker.active.lock().unwrap().remove(&id);
+            {
+                let mut active = worker.active.lock().unwrap();
+                active.remove(&id);
+                // Under the lock, so that no new job for it has the file by now. A checkout
+                // that is not free keeps it: see `free_kept`.
+                if !worker.kept.has(&id) && !worker.lane.holds(&id) {
+                    worker.live.release(&id);
+                }
+            }
             worker.finished.send_replace(());
         });
     }
@@ -1101,26 +1119,15 @@ impl Worker {
             let Some(d) = h.doc_get(&name).await? else {
                 continue;
             };
-            if d.value["host"] != self.lane.cfg.host {
+            let id = name.strip_prefix(PREFIX).unwrap_or(&name);
+            if d.value["host"] != self.lane.cfg.host || self.held_beside(id) {
                 continue;
             }
             if let Err(error) = self.reconcile_run(&h, d, &mut later).await {
-                let id = name.strip_prefix(PREFIX).unwrap_or(&name);
                 self.pass_over(h.as_ref(), id, error).await?;
             }
         }
-        // A release packs the others' new work.
-        later
-            .replacements
-            .sort_by_key(|(_, r)| r["unit"] == "release");
-        for (old, r) in later.replacements {
-            if let Err(error) = self.submit_replacement(&h, &old, r).await {
-                self.pass_over(h.as_ref(), &old, error).await?;
-            }
-        }
-        for id in later.releases {
-            self.dispatch(h.clone(), id);
-        }
+        self.submit_later(&h, later).await?;
         self.free_kept(h.as_ref(), None).await;
         if h.host().is_some() {
             self.resume_artifacts(h.clone(), true).await?;
@@ -1128,6 +1135,21 @@ impl Worker {
             owner::replace(h.as_ref(), landing::WAKE, json!({})).await?;
         }
         self.look_at_landings(h.as_ref()).await;
+        Ok(())
+    }
+    async fn submit_later(&self, h: &Bus, mut later: Later) -> Result<()> {
+        // A release packs the others' new work.
+        later
+            .replacements
+            .sort_by_key(|(_, r)| r["unit"] == "release");
+        for (old, r) in later.replacements {
+            if let Err(error) = self.submit_replacement(h, &old, r).await {
+                self.pass_over(h.as_ref(), &old, error).await?;
+            }
+        }
+        for id in later.releases {
+            self.dispatch(h.clone(), id);
+        }
         Ok(())
     }
     /// One record that cannot be settled must not keep the others waiting.

@@ -31,8 +31,15 @@ enum Ask {
 
 /// The places of the host, the checkouts in use and the builds that wait.
 struct Held {
-    free: usize,
-    trees: BTreeSet<Tree>,
+    /// Below 0 while the builders beside this one run more builds than there are places.
+    free: isize,
+    /// The places that the builds of this builder have.
+    used: usize,
+    /// No build may start: the roots that all share are about to be replaced.
+    stopped: bool,
+    /// By how many. A build of another builder can have freed its checkout, and is counted
+    /// until it ends.
+    trees: BTreeMap<Tree, usize>,
     /// The last number given to a build.
     last: u64,
     /// Who waits, by number, so in the order asked.
@@ -48,7 +55,7 @@ impl Held {
             gates_first(kept.collect::<Vec<_>>(), |(_, (turn, _))| *turn)
         };
         let can_start = |ask: &Ask| match ask {
-            Ask::Build(tree) => !self.trees.contains(tree),
+            Ask::Build(tree) => !self.trees.contains_key(tree),
             Ask::Inputs | Ask::Resume => false,
             #[cfg(test)]
             Ask::Slot => true,
@@ -102,18 +109,51 @@ pub(super) struct Places(Arc<watch::Sender<Held>>);
 /// A place on the host, or a checkout, until this is dropped.
 pub(super) struct Hold {
     places: Places,
-    /// `None` for a place.
-    tree: Option<Tree>,
+    what: What,
+}
+
+enum What {
+    Place,
+    Tree(Tree),
+    /// The place of a build that another builder of this host runs, and its checkout.
+    Beside(Option<Tree>),
+}
+
+impl Held {
+    fn leave(&mut self, tree: &Tree) {
+        if let Some(users) = self.trees.get_mut(tree) {
+            *users -= 1;
+            if *users == 0 {
+                self.trees.remove(tree);
+            }
+        }
+    }
 }
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        self.places.0.send_modify(|held| match &self.tree {
-            Some(tree) => {
-                held.trees.remove(tree);
+        self.places.0.send_modify(|held| match &self.what {
+            What::Tree(tree) => held.leave(tree),
+            What::Place => {
+                held.free += 1;
+                held.used -= 1;
             }
-            None => held.free += 1,
+            What::Beside(tree) => {
+                held.free += 1;
+                if let Some(tree) = tree {
+                    held.leave(tree);
+                }
+            }
         });
+    }
+}
+
+/// No build starts until this is dropped.
+pub(super) struct Stopped<'a>(&'a Places);
+
+impl Drop for Stopped<'_> {
+    fn drop(&mut self) {
+        self.0.0.send_modify(|held| held.stopped = false);
     }
 }
 
@@ -144,26 +184,28 @@ impl Asker<'_> {
     fn take(&self) -> Option<(Option<Hold>, Hold)> {
         let mut got = None;
         self.places.0.send_if_modified(|held| {
-            if held.free == 0 || held.order().first() != Some(&(self.asked, For::Slot)) {
+            let own = (self.asked, For::Slot);
+            if held.free <= 0 || held.stopped || held.order().first() != Some(&own) {
                 return false;
             }
             held.free -= 1;
+            held.used += 1;
             got = held.line.remove(&self.asked);
             if let Some((_, Ask::Build(tree))) = &got {
-                held.trees.insert(tree.clone());
+                *held.trees.entry(tree.clone()).or_default() += 1;
             }
             true
         });
-        let hold = |tree| Hold {
+        let hold = |what| Hold {
             places: self.places.clone(),
-            tree,
+            what,
         };
         got.map(|(_, ask)| {
             let tree = match ask {
-                Ask::Build(tree) => Some(hold(Some(tree))),
+                Ask::Build(tree) => Some(hold(What::Tree(tree))),
                 _ => None,
             };
-            (tree, hold(None))
+            (tree, hold(What::Place))
         })
     }
 
@@ -189,7 +231,9 @@ impl Asker<'_> {
 impl Places {
     pub(super) fn new(free: usize) -> Self {
         Self(Arc::new(watch::Sender::new(Held {
-            free,
+            free: free.try_into().unwrap_or(isize::MAX),
+            used: 0,
+            stopped: false,
             trees: Default::default(),
             last: 0,
             line: Default::default(),
@@ -205,6 +249,31 @@ impl Places {
             false
         });
         number
+    }
+
+    /// Count a build that another builder of this host runs, whose checkout is `tree` if that
+    /// is known. It has its place already, so this waits for none.
+    pub(super) fn beside(&self, tree: Option<Tree>) -> Hold {
+        self.0.send_modify(|held| {
+            held.free -= 1;
+            if let Some(tree) = &tree {
+                *held.trees.entry(tree.clone()).or_default() += 1;
+            }
+        });
+        Hold {
+            places: self.clone(),
+            what: What::Beside(tree),
+        }
+    }
+
+    /// Start no build from now on, and wait until none of this builder has a place.
+    pub(super) async fn stopped(&self) -> Stopped<'_> {
+        let stopped = Stopped(self);
+        self.0.send_modify(|held| held.stopped = true);
+        let mut changes = self.0.subscribe();
+        let idle = changes.wait_for(|held| held.used == 0).await.map(drop);
+        idle.expect("the sender lives in self");
+        stopped
     }
 
     fn ask(&self, asked: u64, turn: Turn, ask: Ask) -> Asker<'_> {
@@ -232,11 +301,15 @@ impl Places {
     pub(super) fn try_main(&self) -> Option<Hold> {
         let free = self.0.send_if_modified(|held| {
             let waits = |(_, ask): &(Turn, Ask)| matches!(ask, Ask::Build(None));
-            !held.line.values().any(waits) && held.trees.insert(None)
+            let free = !held.line.values().any(waits) && !held.trees.contains_key(&None);
+            if free {
+                held.trees.insert(None, 1);
+            }
+            free
         });
         free.then(|| Hold {
             places: self.clone(),
-            tree: Some(None),
+            what: What::Tree(None),
         })
     }
 
@@ -248,7 +321,7 @@ impl Places {
 
     #[cfg(test)]
     pub(super) fn available_permits(&self) -> usize {
-        self.0.borrow().free
+        self.0.borrow().free.try_into().unwrap_or(0)
     }
 }
 
@@ -439,6 +512,13 @@ impl Worker {
             self.settle(h, &mut row).await?;
             // The hub's answers above can have taken long enough for a stop to come.
             if self.closing.is_cancelled() {
+                return Ok(None);
+            }
+            // Before the record says so: the next builder tells by the file whether the
+            // build still runs.
+            let id = field(&row.doc.value, "id")?;
+            if !self.live.take(id).context("cannot hold the build")? {
+                tracing::error!(%id, "another process of this host runs this queued build");
                 return Ok(None);
             }
             waits_no_more(&mut row.doc.value);

@@ -503,6 +503,24 @@ impl Local {
             .collect())
     }
 
+    /// Whether a command with these roots, `None` for unknown ones, may write in a root of
+    /// the current generation.
+    fn may_write(&self, roots: &Option<Vec<String>>) -> bool {
+        let Some(roots) = roots else {
+            return true;
+        };
+        let mut current = vec![self.jobs_dir(), self.clones_dir(), self.cargo_cache_dir()];
+        current.extend(
+            ["fetch", "toolchain", "stepcache", "sources"]
+                .iter()
+                .filter_map(|k| self.generation_dir(k)),
+        );
+        roots.iter().any(|r| {
+            let r = Path::new(r);
+            current.iter().any(|c| r.starts_with(c) || c.starts_with(r))
+        })
+    }
+
     /// What a Git command may write: the clones, and the job directories and build slots
     /// its worktrees are in.
     fn git_roots(&self) -> [PathBuf; 3] {
@@ -2209,23 +2227,10 @@ cargo fetch --offline --locked --target "$host""#;
         let survey = self.launcher.take_over().map_err(failed)?;
         let proves = self.launcher.proves_empty() == Some(true);
         let n = generation.load(Ordering::SeqCst);
-        let mut current = vec![self.jobs_dir(), self.clones_dir(), self.cargo_cache_dir()];
-        current.extend(
-            ["fetch", "toolchain", "stepcache", "sources"]
-                .iter()
-                .filter_map(|k| self.generation_dir(k)),
-        );
-        let touches = |roots: &Option<Vec<String>>| match roots {
-            None => true,
-            Some(roots) => roots.iter().any(|r| {
-                let r = Path::new(r);
-                current.iter().any(|c| r.starts_with(c) || c.starts_with(r))
-            }),
-        };
         // A session proves nothing, for a command cut off and for one that ended by
         // itself alike: every root is replaced at each start. A cgroup's roots are kept
         // unless a container that holds one does not empty.
-        let replaced = !proves || survey.unproven.iter().any(touches);
+        let replaced = !proves || survey.unproven.iter().any(|roots| self.may_write(roots));
         if replaced {
             write_generation(&self.root, n + 1).map_err(failed)?;
             generation.store(n + 1, Ordering::SeqCst);
@@ -2234,12 +2239,13 @@ cargo fetch --offline --locked --target "$host""#;
         // Every writable root of this generation is a directory of the lane's own before
         // anything is made in it (hgl-ai#778 r3 7180 F4).
         self.own_roots()?;
-        // What a crash cut off while it was published. An outgoing builder that still
-        // runs a command may publish too: then a later start removes them.
-        if survey.live == 0
-            && let Err(e) = super::source::drop_partials(&self.sources_dir().join("archives"))
-        {
-            tracing::warn!("removing partial source archives: {e}");
+        // What a crash cut off while it was published, and empty slices. An outgoing builder
+        // may still publish and use its own slice: then a later start removes them.
+        if survey.live == 0 && !crate::live::shared(&self.root).map_err(failed)? {
+            self.launcher.drop_slices();
+            if let Err(e) = super::source::drop_partials(&self.sources_dir().join("archives")) {
+                tracing::warn!("removing partial source archives: {e}");
+            }
         }
         if let Some(cache) = hgraph_sdk::Cache::configured(self)
             && let Err(e) = cache.startup()
@@ -2257,6 +2263,15 @@ cargo fetch --offline --locked --target "$host""#;
             killed: survey.killed,
             live: survey.live,
         })
+    }
+
+    fn end_left(&self, owner: u32) -> Result<bool, HostError> {
+        let left = self.launcher.end_left(owner).map_err(|e| {
+            HostError::Failed(format!("ending what another builder left here: {e}"))
+        })?;
+        // Where containers prove nothing each start has roots of its own.
+        Ok(self.launcher.proves_empty() == Some(true)
+            && left.iter().any(|roots| self.may_write(roots)))
     }
 
     fn cargo_cache_slots(&self) -> Result<Vec<String>, HostError> {
@@ -2765,6 +2780,63 @@ mod tests {
         .unwrap();
         assert!(local.take_over(&Cancel::default()).unwrap().replaced);
         assert_eq!(local.generation(), Some(3));
+    }
+
+    /// hgl-ai#4955: the roots stay while builds may run in them. Only a command that is not
+    /// proven gone and may write there asks for new ones, and only where both builders share
+    /// them.
+    #[test]
+    fn what_another_builder_left_is_ended_and_the_roots_stay() {
+        use crate::exec::record::{Container, Record, Records};
+        for (method, asks) in [(Method::Scope, true), (Method::Rlimit, false)] {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path().join("builder");
+            let local = Local::new(root.clone(), BTreeMap::new(), Git::default())
+                .recorded_with(method)
+                .unwrap();
+            let records = Records::new(root.join("records"));
+            let left = |nonce: &str, place: &Path, container: Container| {
+                let boot = crate::procs::boot_id();
+                let record = Record {
+                    container,
+                    boot,
+                    ..record(nonce, &[place])
+                };
+                drop(records.create(record).unwrap());
+            };
+            // No process has this id and token, and no cap has said that it ended.
+            let unproven = || Container::Session {
+                sid: Some(std::process::id()),
+                leader: Some(1),
+            };
+            let never = Container::Session {
+                sid: None,
+                leader: None,
+            };
+            left(
+                "0123456789abcdef0123456789abcdef",
+                &local.jobs_dir().join("j1"),
+                never,
+            );
+            assert!(!local.end_left(1).unwrap());
+            assert_eq!(records.live().unwrap(), 0, "it never ran");
+            left(
+                "fedcba9876543210fedcba9876543210",
+                &fixture.path().join("checkout"),
+                unproven(),
+            );
+            assert!(!local.end_left(1).unwrap());
+            assert!(local.unsettled());
+            left(
+                "00112233445566778899aabbccddeeff",
+                &local.jobs_dir().join("j2"),
+                unproven(),
+            );
+            assert_eq!(local.end_left(1).unwrap(), asks);
+            // Asked again, as for the next build of the same process.
+            assert_eq!(local.end_left(1).unwrap(), asks);
+            assert_eq!(local.generation(), Some(1));
+        }
     }
 
     /// hgl-ai#3017

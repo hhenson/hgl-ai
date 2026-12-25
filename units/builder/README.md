@@ -18,7 +18,7 @@ and launch boundaries are on #2406.
 | v2 source | Builder |
 | --- | --- |
 | build service, publication, admit and jobs | service, service/owner, lane, admit and the integration proof |
-| build driver, selection, exec, parse, summary, log, store, live and lock | same modules, including the scripted driver, executor and parser tests |
+| build driver, selection, exec, parse, summary, log, store and lock | same modules, including the scripted driver, executor and parser tests; live is rewritten (#4955) |
 | build-client recipe, request, summary and selection | recipe, request, client (including preflight) and placement |
 | cap remote helper, LAN resolver and process records | cap, lan, procs and exec |
 | build and builder commands, build speed | cli |
@@ -90,6 +90,17 @@ start that fails keeps the lock until the builds that it began have ended.
 The service manager must signal the builder alone and give it that time: with systemd
 `KillMode=mixed` and a long `TimeoutStopSec`. Else systemd also signals each cap, which
 ends its step, and kills what is left after 90 seconds.
+
+A builder holds a file in `live` of its `root` for itself, and one for each build that it
+runs: from before the record says `running` until the result is published and the checkout
+is free. A builder that starts and finds such a file held by another process leaves that
+build alone. It does not end, start or free it, and counts its place and its checkout as
+taken. Once the file is free it does for that build what a start does. If the other process
+is gone without letting the file go, it first ends the commands that were left. On Linux
+both have the same roots: if such a command is not proven gone and may write there, no build
+starts until those that run have ended, and then the builder takes new roots. For now
+`builder.lock` keeps two builders from running builds at once, so this waits for the second
+part of #4955.
 
 From the signal until its last build ends the host starts no other build. So **the
 builder must not roll by itself** until the new one can build meanwhile (#4955).
@@ -210,6 +221,10 @@ purpose on this host, passed or failed. A step that was stopped does not count.
 - The limit that ends a step stays `memcap_gb` (32 GiB without it), on macOS at most the
   pool. A step that uses more than it reserved goes on, and its new peak counts from the
   next run.
+
+On macOS the pool counts each step's record. One of a builder that is gone, which holds no
+file in `ledger` any more, pauses the pool until its command is ended. One of a living
+builder whose ledger does not cover it closes the pool until a restart.
 
 An SDK installation reserves 32 GiB. Once its installer runs it is charged as a running
 step is: what it holds, and a share of the growth still expected.

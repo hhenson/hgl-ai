@@ -888,10 +888,13 @@ impl Host {
         let rules = self.rules();
         let mut pool = rules.total;
         let mut running: Vec<_> = state.running.values().cloned().collect();
-        let peers = match &self.ledger {
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut peers = match &self.ledger {
             Some(ledger) => ledger.peers(&mut running, since, now)?,
             None => Peers::default(),
         };
+        #[cfg(target_os = "macos")]
+        peers.living.insert(std::process::id());
         let paused = peers.blocked || peers.held;
         if paused {
             pool = 0;
@@ -966,13 +969,18 @@ impl Host {
                 .collect();
             use crate::exec::record::ProfileCheck;
             let check = records
-                .check_profiles(&profiles, &peers.missing_details, peers.unmapped_full_hold)
+                .check_profiles(
+                    &profiles,
+                    &peers.missing_details,
+                    &peers.living,
+                    peers.unmapped_full_hold,
+                )
                 .inspect_err(|e| {
                     let _ = self.fence.set(e.to_string());
                 })?;
             match check {
                 ProfileCheck::Covered => {}
-                ProfileCheck::MissingDetails => {
+                ProfileCheck::Paused => {
                     pool = 0;
                     view.paused = true;
                 }
@@ -2003,6 +2011,9 @@ struct Peers {
     unmapped_full_hold: bool,
     #[cfg(target_os = "macos")]
     missing_details: std::collections::BTreeSet<u32>,
+    /// The processes that hold a ledger.
+    #[cfg(target_os = "macos")]
+    living: std::collections::BTreeSet<u32>,
 }
 
 impl Ledger {
@@ -2143,6 +2154,15 @@ impl Ledger {
                 }
                 continue;
             }
+            #[cfg(target_os = "macos")]
+            let owner = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix(LEDGER_PREFIX))
+                .and_then(|name| name.split_once('.'))
+                .and_then(|(pid, _)| pid.parse::<u32>().ok());
+            #[cfg(target_os = "macos")]
+            peers.living.extend(owner);
             let held = match std::fs::read_to_string(&path) {
                 Ok(text) => text,
                 // Removed since it was listed: by its pool, which is gone and holds
@@ -2224,15 +2244,7 @@ impl Ledger {
                 }
             } else {
                 #[cfg(target_os = "macos")]
-                if let Some(pid) = entry
-                    .file_name()
-                    .to_str()
-                    .and_then(|name| name.strip_prefix(LEDGER_PREFIX))
-                    .and_then(|name| name.split_once('.'))
-                    .and_then(|(pid, _)| pid.parse::<u32>().ok())
-                {
-                    peers.missing_details.insert(pid);
-                }
+                peers.missing_details.extend(owner);
                 if whole {
                     peers.held = true;
                     peers.unmapped_full_hold = true;
@@ -3858,8 +3870,8 @@ mod tests {
         assert!(incoming.fence.get().is_none());
         assert!(peer.take(1, false).is_none());
 
-        // The same hold cannot excuse a readable profile owned by a
-        // different process with no ledger. Check with a fresh successor.
+        // A readable profile of a process with no ledger is one of a builder that is
+        // gone: it pauses the pool too, and the unreadable one is still named.
         let uncovered = records
             .create(Record {
                 nonce: "abcdef0123456789abcdef0123456789".into(),
@@ -3869,8 +3881,9 @@ mod tests {
             .unwrap();
         let mut verifier = shared_pool(dir.path());
         Arc::get_mut(&mut verifier).unwrap().records = Some(records.clone());
-        assert!(verifier.repair().is_err());
-        assert!(verifier.fence.get().unwrap().contains("60 bytes"));
+        let err = verifier.repair().unwrap_err();
+        assert!(err.to_string().contains("InvalidData"));
+        assert!(verifier.fence.get().is_none());
         uncovered.remove().unwrap();
 
         std::fs::write(&json, saved).unwrap();
@@ -3885,7 +3898,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn an_uncovered_profile_fences_a_successor_during_takeover() {
+    fn an_uncovered_profile_fences_a_successor_only_while_its_builder_lives() {
         use crate::exec::record::{Container, Record, Records};
         let dir = tempfile::tempdir().unwrap();
         let records = Records::new(dir.path().join("records"));
@@ -3944,13 +3957,29 @@ mod tests {
         assert!(incoming.fence.get().is_none());
         outgoing.repair().unwrap();
         assert!(new.take(1, false).is_none());
-        drop(record);
-        // Lost the pool owner before the worker, including its ledger.
+        let uncovered = record.record().clone();
+        record.remove().unwrap();
         drop((held, old, outgoing));
+        assert!(new.take(100, false).is_some());
+        // Its builder is gone: nobody holds a ledger of that process. That a takeover has
+        // the record's lock by now changes nothing.
+        let gone = Record {
+            owner: std::process::id() + 1,
+            ..uncovered.clone()
+        };
+        drop(records.create(gone).unwrap());
+        assert!(new.take(1, false).is_none());
         let recovering = records.dead().unwrap().pop().unwrap();
         assert!(new.take(1, false).is_none());
-        assert!(incoming.fence.get().unwrap().contains("60 bytes"));
+        incoming.repair().unwrap();
+        assert!(incoming.fence.get().is_none());
         recovering.remove().unwrap();
+        assert!(new.take(100, false).is_some());
+        // One of a process that holds a ledger, which does not cover it.
+        let living = records.create(uncovered).unwrap();
+        assert!(new.take(1, false).is_none());
+        assert!(incoming.fence.get().unwrap().contains("60 bytes"));
+        living.remove().unwrap();
         assert!(pool().build().client(|| {}).take(100, false).is_some());
     }
 

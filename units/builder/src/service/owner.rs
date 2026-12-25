@@ -95,7 +95,6 @@ impl Kept {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn has(&self, id: &str) -> bool {
         self.0.lock().unwrap().contains_key(id)
     }
@@ -311,6 +310,11 @@ impl Worker {
             match self.free_kept_build(h, &id).await {
                 Ok(true) => {
                     self.kept.0.lock().unwrap().remove(&id);
+                    // A job that still states the result lets the build go itself.
+                    let active = self.active.lock().unwrap();
+                    if !active.contains_key(&id) {
+                        self.live.release(&id);
+                    }
                 }
                 Ok(false) => {}
                 Err(error) => tracing::warn!(%id, %error, "cannot free a kept checkout"),
@@ -387,6 +391,7 @@ impl Worker {
             };
             if d.value["host"] == self.lane.cfg.host
                 && !pending(&d.value)
+                && !self.held_beside(&id)
                 && !self.active.lock().unwrap().contains_key(&id)
             {
                 self.kept.hold(&d.value);
@@ -447,6 +452,8 @@ impl Worker {
     pub async fn start(&self, h: Bus) -> Result<tokio::task::JoinHandle<Result<()>>> {
         self.check_identity(h.as_ref())?;
         *self.own.lock().unwrap() = Some(h.clone());
+        // Before the first command, and before anything here is ended or freed.
+        let beside = self.look_beside(h.as_ref()).await?;
         let owner = owner_doc(&self.lane.cfg.host);
         let known = match h.doc_get(&owner).await? {
             Some(_) => None,
@@ -548,6 +555,7 @@ impl Worker {
             tokio::select! {
                 result = fence => result,
                 result = joins => result,
+                result = worker.follow_beside(&h, beside) => result,
                 () = waits => unreachable!("the waits are read for ever"),
                 () = kept => unreachable!("the kept checkouts are retried for ever"),
                 () = worker.tell_faults(h.as_ref()) => unreachable!("faults are told for ever"),

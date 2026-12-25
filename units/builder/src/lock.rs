@@ -29,6 +29,18 @@ fn open(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
+pub(crate) fn open_existing(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path);
+    match file {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Whether `f` has its lock now.
 fn try_flock(f: &std::fs::File) -> std::io::Result<bool> {
     try_flock_as(f, libc::LOCK_EX)
@@ -73,14 +85,8 @@ impl FileLock {
     }
 
     fn try_existing(path: &Path, kind: libc::c_int) -> std::io::Result<Option<FileLock>> {
-        let f = match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-        {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
+        let Some(f) = open_existing(path)? else {
+            return Ok(None);
         };
         Ok(try_flock_as(&f, kind)?.then(|| FileLock(f)))
     }
@@ -144,7 +150,11 @@ impl FileLock {
 
     /// Wait for it.
     pub fn lock(path: &Path) -> std::io::Result<FileLock> {
-        let f = open(path)?;
+        Self::lock_open(open(path)?)
+    }
+
+    /// Wait for the lock on a file that the caller opened.
+    pub(crate) fn lock_open(f: std::fs::File) -> std::io::Result<FileLock> {
         loop {
             // SAFETY: a valid descriptor.
             if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0 {
@@ -156,6 +166,27 @@ impl FileLock {
             }
         }
     }
+
+    /// [`FileLock::lock`] on a file that exists. `None`: there is none.
+    pub(crate) fn lock_existing(path: &Path) -> std::io::Result<Option<FileLock>> {
+        match open_existing(path)? {
+            Some(f) => Self::lock_open(f).map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+/// `work` on a thread of its own, which does not hold up the end of the program as a
+/// blocking task of the runtime would. If nobody waits any longer its result is dropped,
+/// and so is a lock in it.
+pub(crate) async fn apart<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<T> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("lock".into())
+        .spawn(move || drop(tx.send(work())))?;
+    rx.await.map_err(std::io::Error::other)
 }
 
 /// Take the lock on `path` with `lock` until `path` names the locked file: another process

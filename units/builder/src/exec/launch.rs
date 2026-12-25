@@ -327,6 +327,27 @@ impl Launcher {
         let Some(r) = &self.recorder else {
             return Ok(Survey::default());
         };
+        self.end_dead(r)
+    }
+
+    /// End the commands that the process `owner` left, which ran beside this one and is gone.
+    /// Gives the roots of those that are not proven gone, as [`Survey::unproven`] has them.
+    pub fn end_left(&self, owner: u32) -> io::Result<Vec<Option<Vec<String>>>> {
+        let Some(r) = &self.recorder else {
+            return Ok(Vec::new());
+        };
+        let known = r.kept().iter().map(|d| d.nonce().to_owned()).collect();
+        r.records.let_go(owner, &known)?;
+        self.end_dead(r)?;
+        let kept = r.kept();
+        let records = kept.iter().map(|dead| dead.record.as_ref());
+        Ok(records
+            .filter(|record| record.is_none_or(|record| record.owner == owner))
+            .map(|record| record.map(|record| record.roots.clone()))
+            .collect())
+    }
+
+    fn end_dead(&self, r: &Recorder) -> io::Result<Survey> {
         let grace = self.waits.get().cap_grace;
         let mut s = Survey::default();
         // All are kept from the start, so a failure here leaves none out.
@@ -395,10 +416,15 @@ impl Launcher {
         }
         // The kept ones are locked by this process.
         s.live = r.records.live()?.saturating_sub(r.kept().len());
-        if s.live == 0 {
+        Ok(s)
+    }
+
+    /// Have the user manager forget the slices of former starts. Only where no other builder
+    /// runs here: the slice of one is empty between two commands.
+    pub fn drop_slices(&self) {
+        if let Some(r) = &self.recorder {
             r.drop_slices();
         }
-        Ok(s)
     }
 
     /// Its `changed` returns when a command is kept as not proven gone, or no longer.
