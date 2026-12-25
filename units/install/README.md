@@ -1008,6 +1008,10 @@ More rows name what would stop or harm a task later:
   stop. It is read from the hub's monitor port, with no key and no request, and so shows
   on a full hub too. If the port does not answer, it warns. `doctor --json` has the same
   row for a program that watches the hub.
+- `hub consumers`, on the hub's host: live `default_max_consumers` per stream from the
+  hub's monitor port (`stream_consumers` of the hub's profile, #5403). Warns if unset in
+  the hub's configuration, unlimited, out of sync with the running hub, or if the monitor
+  port does not answer.
 - `test tools`, where the tester is staged. It reads each `tests.toml` on `main_branch` of
   the tree's shared clones, as last fetched, and names each `tool:` that a step for
   this host needs and the launchers' `PATH` does not have, with those steps. The
