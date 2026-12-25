@@ -2,7 +2,7 @@
 //! once a Ready of that task is taken. The log has each of them.
 use super::{Hub, Ingress, rows::Rows};
 use crate::adaptor::figures::Source;
-use hgl_ai_kit::{Check, Time, clock::utc_stamp};
+use hgl_ai_kit::{Check, Time, clock::utc_stamp, redact::redact};
 use serde::Deserialize;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -69,7 +69,7 @@ impl Refusals {
         newest.retain(|refusal| refusal.task != task);
         newest.push_front(Refusal {
             task,
-            why: why.to_owned(),
+            why: redact(why),
             at: hub.clock().now(),
         });
         newest.truncate(shown);
