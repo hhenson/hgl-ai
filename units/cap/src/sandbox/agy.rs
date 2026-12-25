@@ -257,7 +257,10 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert!(directory(&opts.writable[0].path).is_err());
         #[cfg(target_os = "macos")]
-        assert!(crate::sandbox::Launch::seat(&opts, &program).is_err());
+        assert!({
+            let stack = crate::seatbelt::Stack::MULTI_USER;
+            crate::sandbox::Launch::seat(&opts, &program, stack).is_err()
+        });
     }
 
     #[test]

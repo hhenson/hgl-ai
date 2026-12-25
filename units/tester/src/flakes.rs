@@ -6,7 +6,7 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{cmp::Ordering, collections::BTreeMap};
 type Samples = BTreeMap<String, Sample>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Sample {
@@ -74,10 +74,16 @@ impl Window {
         (self.0.timestamp() - 7 * 86400 + 1..=self.0.timestamp()).contains(&ended)
     }
 }
+/// The rates by `<repo>/<unit>`, those of each in the order of [`by_rate`].
+pub type Groups = BTreeMap<String, Vec<Rate>>;
+
+/// The rates of the runs that `counts` takes. A unit's policy is that of its newest run,
+/// also where `counts` leaves that run out.
 pub fn rates(
     rows: Vec<serde_json::Value>,
     now: DateTime<Utc>,
-) -> anyhow::Result<serde_json::Value> {
+    counts: impl Fn(&serde_json::Value) -> bool,
+) -> anyhow::Result<Groups> {
     let mut units = BTreeMap::<String, (Samples, FlakePolicy)>::new();
     let mut latest = BTreeMap::new();
     for r in rows {
@@ -94,18 +100,58 @@ pub fn rates(
                 latest.insert(key, stamp);
                 *policy = serde_json::from_value(p.clone())?;
             }
-            samples.insert(s.id, sample);
+            if counts(&r) {
+                samples.insert(s.id, sample);
+            }
         }
     }
-    let mut groups = BTreeMap::new();
+    let mut groups = Groups::new();
     for (unit, (samples, policy)) in units {
         let mut rows = aggregate(samples, Window(now), |_| true);
         for rate in &mut rows {
             rate.move_to_integration = exceeds(rate, policy)
         }
+        rows.sort_by(|a, b| by_rate((&unit, a), (&unit, b)));
         groups.insert(unit, rows);
     }
-    Ok(serde_json::to_value(groups)?)
+    Ok(groups)
+}
+
+/// The highest rate first, then by unit, step and platform. Each rate has a run.
+fn by_rate((unit_a, a): (&str, &Rate), (unit_b, b): (&str, &Rate)) -> Ordering {
+    (b.flakes * a.runs)
+        .cmp(&(a.flakes * b.runs))
+        .then_with(|| unit_a.cmp(unit_b))
+        .then_with(|| a.step.cmp(&b.step))
+        .then_with(|| a.platform.cmp(&b.platform))
+}
+
+/// The rates of all groups in one line, in the order of [`by_rate`].
+pub fn ranked(groups: &Groups) -> Vec<(&str, &Rate)> {
+    let mut all: Vec<_> = groups
+        .iter()
+        .flat_map(|(unit, rates)| rates.iter().map(move |rate| (unit.as_str(), rate)))
+        .collect();
+    all.sort_by(|a, b| by_rate(*a, *b));
+    all
+}
+
+/// The first `limit` rates of all groups together, of `step` alone where one is named.
+/// A group without a rate is left out.
+pub fn narrow(mut groups: Groups, step: Option<&str>, limit: Option<usize>) -> Groups {
+    if let Some(step) = step {
+        for rates in groups.values_mut() {
+            rates.retain(|rate| rate.step == step);
+        }
+    }
+    let mut kept = Groups::new();
+    for (unit, rate) in ranked(&groups)
+        .into_iter()
+        .take(limit.unwrap_or(usize::MAX))
+    {
+        kept.entry(unit.to_owned()).or_default().push(rate.clone());
+    }
+    kept
 }
 fn aggregate(samples: Samples, window: Window, include: impl Fn(&str) -> bool) -> Vec<Rate> {
     let mut rates = BTreeMap::new();
@@ -224,10 +270,16 @@ mod tests {
             row("20261218-000000-001102", "20261218T000000Z", 2),
         ];
         let now = parse_stamp("20261218T000000Z").unwrap();
-        let first = rates(rows.clone(), now).unwrap();
+        let first = rates(rows.clone(), now, |_| true).unwrap();
         rows.reverse();
-        assert_eq!(first, rates(rows, now).unwrap());
-        assert_eq!(first["demo/demo"][0]["move_to_integration"], true);
+        assert_eq!(first, rates(rows.clone(), now, |_| true).unwrap());
+        assert!(first["demo/demo"][0].move_to_integration);
+        // The policy is the newest run's also where that run does not count.
+        rows.push(row("20261216-000000-001103", "20261216T000000Z", 40));
+        let older = |r: &serde_json::Value| r["id"] != "20261218-000000-001102";
+        let groups = rates(rows, now, older).unwrap();
+        let rate = &groups["demo/demo"][0];
+        assert_eq!((rate.runs, rate.move_to_integration), (2, true));
     }
 
     #[test]

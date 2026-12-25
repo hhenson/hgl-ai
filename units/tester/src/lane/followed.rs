@@ -5,7 +5,7 @@ use crate::{
     config::{Builder, Figures},
     driver::figures::{self, Rules},
 };
-use hgl_ai_kit::settings::{ConfigError, load_from};
+use hgl_ai_kit::settings::load_from;
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
@@ -35,6 +35,8 @@ pub(super) struct Followed {
     file: Option<PathBuf>,
     /// The host's memory.
     ram: u64,
+    /// What of it the start's settings keep for scratch.
+    scratch: u64,
     now: Mutex<InForce>,
     /// Told when the host file changed a step figure.
     changed: watch::Sender<()>,
@@ -44,11 +46,13 @@ impl Followed {
     /// The figures of the start, by the host file alone.
     pub fn new(cfg: &Settings, ram: u64) -> Result<Self, String> {
         cfg.figures.check()?;
+        cfg.check_scratch()?;
+        let scratch = cfg.scratch_memory();
         let set = json!({});
         let now = InForce {
             figures: cfg.figures.clone(),
             resources: cfg.resources.clone(),
-            rules: together(&cfg.resources, &set, ram)?,
+            rules: together(&cfg.resources, &set, ram, scratch)?,
             set,
             refused: None,
         };
@@ -56,6 +60,7 @@ impl Followed {
         Ok(Self {
             file: cfg.host_file.clone(),
             ram,
+            scratch,
             now: Mutex::new(now),
             changed: watch::channel(()).0,
         })
@@ -70,20 +75,14 @@ impl Followed {
         };
         // All settings, so that a file cut short does not pass for defaults.
         let read = load_from::<Settings>(path, "tester")
-            .map_err(|e| match e {
-                // The parser goes on to quote the line, whatever it holds.
-                ConfigError::Parse { source, .. } => {
-                    let text = source.to_string();
-                    text.lines().next().unwrap_or_default().to_owned()
-                }
-                e => e.to_string(),
-            })
+            .map_err(|e| e.to_string())
             .and_then(|s| {
                 s.figures.check()?;
+                s.check_scratch()?;
                 // It must be good alone too, as at a start: the rules document may take
                 // back what it sets at any time.
-                together(&s.resources, &json!({}), self.ram)?;
-                let rules = together(&s.resources, &now.set, self.ram)?;
+                together(&s.resources, &json!({}), self.ram, self.scratch)?;
+                let rules = together(&s.resources, &now.set, self.ram, self.scratch)?;
                 Ok((s, rules))
             });
         match read {
@@ -115,7 +114,7 @@ impl Followed {
     pub fn set(&self, set: Value) -> Result<(), String> {
         let mut now = self.read();
         let both = figures::over(&now.resources, &set)?;
-        now.rules = Rules::new(&both, self.ram)?;
+        now.rules = Rules::new(&both, self.ram)?.without(self.scratch)?;
         now.set = set;
         Ok(())
     }
@@ -125,9 +124,77 @@ impl Followed {
     }
 }
 
-/// The step figures of the host file with those of `set` in their place.
-fn together(file: &Builder, set: &Value, ram: u64) -> Result<Rules, String> {
+/// The step figures of the host file with those of `set` in their place, and the pool
+/// without the memory for `scratch`.
+fn together(file: &Builder, set: &Value, ram: u64, scratch: u64) -> Result<Rules, String> {
     figures::over(file, set)
         .and_then(|both| Rules::new(&both, ram))
         .map_err(|e| format!("resources.{e}"))
+        .and_then(|rules| rules.without(scratch))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    const RAM: u64 = 128 << 30;
+    const SENTINEL: &str = "SECRETMARK";
+
+    fn host_toml(root: &Path, body: &str) -> String {
+        format!("[tester]\nhost='test-a'\nroot={root:?}\n{body}")
+    }
+
+    fn setup() -> (tempfile::TempDir, PathBuf, Followed) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.toml");
+        std::fs::write(&path, host_toml(dir.path(), "artifact_tries = 5\n")).unwrap();
+        let mut cfg: Settings = load_from(&path, "tester").unwrap();
+        cfg.host_file = Some(path.clone());
+        let followed = Followed::new(&cfg, RAM).unwrap();
+        (dir, path, followed)
+    }
+
+    #[test]
+    fn parse_error_refusal_omits_raw_file_text() {
+        let (_dir, path, followed) = setup();
+        for text in [
+            format!("[other]\nok = 1\nbroken line {SENTINEL}\n"),
+            format!("[other]\nkey = \"{SENTINEL}\nnext = 1\n"),
+            format!("[other]\n{SENTINEL} = 1\n{SENTINEL} = 2\n"),
+        ] {
+            std::fs::write(&path, &text).unwrap();
+            let now = followed.read();
+            let refused = now.refused.as_deref().expect("parse error refused");
+            assert!(refused.starts_with("parsing "), "{refused}");
+            assert!(refused.contains("at line "), "{refused}");
+            assert!(!refused.contains(SENTINEL), "{text:?}: {refused}");
+            assert_eq!(now.figures.artifact_tries, 5);
+        }
+    }
+
+    #[test]
+    fn table_type_mismatch_refusal_omits_field_value() {
+        let (dir, path, followed) = setup();
+        for body in [
+            format!("artifact_tries = {SENTINEL:?}\n"),
+            format!("sdk = {SENTINEL:?}\n"),
+            format!("[tester.resources]\nconcurrency={SENTINEL:?}\n"),
+        ] {
+            let text = host_toml(dir.path(), &body);
+            std::fs::write(&path, text).unwrap();
+            let now = followed.read();
+            let refused = now.refused.as_deref().expect("type mismatch refused");
+            assert!(refused.starts_with("[tester] of "), "{refused}");
+            assert!(refused.contains("a value of the wrong type"), "{refused}");
+            assert!(!refused.contains(SENTINEL), "{body:?}: {refused}");
+            assert_eq!(now.figures.artifact_tries, 5);
+        }
+
+        let valid = host_toml(dir.path(), "artifact_tries = 6\n");
+        std::fs::write(&path, valid).unwrap();
+        let now = followed.read();
+        assert_eq!(now.refused, None);
+        assert_eq!(now.figures.artifact_tries, 6);
+    }
 }

@@ -277,3 +277,32 @@ fn overlong_bracketed_component_is_treated_as_absent_path() {
         &["layer-record"],
     );
 }
+
+#[test]
+fn rule_reports_and_counts_only_the_named_rules() {
+    let repo = Fixture::new();
+    repo.init();
+    repo.write(
+        "context/core.md",
+        "<!-- hgl-ai:layer core; cap 6000; keeper architect -->\n# Core\n\n- An item without a record.\n",
+    );
+    repo.assert_both_forms(
+        COMMAND,
+        &["--rule", "layer-record", "context/core.md"],
+        3,
+        &["layer-record: ", "layers (only layer-record): 1 finding(s)"],
+    );
+    let (stdout, _) = repo.assert_both_forms(
+        COMMAND,
+        &["context/core.md", "--rule=layer-cap", "--rule=layer-line"],
+        0,
+        &["layers (only layer-cap, layer-line): pass"],
+    );
+    assert!(!stdout.contains("layer-record"), "{stdout}");
+    repo.assert_both_forms(
+        COMMAND,
+        &["context/core.md", "--rule="],
+        2,
+        &["--rule needs"],
+    );
+}

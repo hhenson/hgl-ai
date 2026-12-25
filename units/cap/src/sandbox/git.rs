@@ -102,6 +102,18 @@ impl GitBoundary {
         }
         Root::open(&self.locks).is_ok_and(|locks| locks.within(write) || write.within(&locks))
     }
+
+    /// Whether a fresh scratch directory created inside `parent` would intersect the
+    /// shared clone store, this worktree's metadata, or `clones/.locks`.
+    pub(super) fn overlaps_child_in(&self, parent: &Root) -> bool {
+        if parent.within(&self.common) || parent.within(&self.gitdir) {
+            return true;
+        }
+        if parent.path == self.locks || parent.path.starts_with(&self.locks) {
+            return true;
+        }
+        Root::open(&self.locks).is_ok_and(|locks| parent.within(&locks))
+    }
 }
 
 /// Read-only Git store grants and credential-free config projection for one
@@ -109,6 +121,7 @@ impl GitBoundary {
 pub(super) struct GitGrant {
     pub src_path: PathBuf,
     pub common_path: PathBuf,
+    pub worktree_path: PathBuf,
     pub projected_config: String,
     /// Validated `HEAD` copied as a regular file from `<gitdir>/HEAD`.
     pub worktree_head: String,
@@ -120,20 +133,17 @@ pub(super) struct GitGrant {
     pub worktree_links: Vec<&'static str>,
     /// Existing entries in `<common>` symlinked into the common view.
     pub common_links: Vec<&'static str>,
-    /// Pinned read-only directories: `<common>/worktrees/<entry>`,
-    /// `<common>/objects`, `<common>/refs`, and `<common>/info` (when present).
+    /// Pinned read-only directories: `<common>/objects`, `<common>/refs`,
+    /// `<common>/info` (when present), and allowlisted `<gitdir>` subdirectories
+    /// (`logs`, `modules`, `refs` when present). `<gitdir>` itself is never
+    /// granted so non-allowlisted files such as `FETCH_HEAD` stay unreadable.
     pub dirs: Vec<Root>,
     /// Optional store directories absent at launch (`<common>/info`, macOS).
     #[cfg(target_os = "macos")]
     pub absent_dirs: Vec<PathBuf>,
-    /// Optional read-only store files (`packed-refs`, `HEAD`, `shallow`).
+    /// Optional read-only store files (`<common>/{packed-refs,HEAD,shallow}`
+    /// and existing regular `<gitdir>/{index,shallow}`).
     pub files: Vec<StoreFile>,
-}
-
-impl GitGrant {
-    pub(super) fn worktree_dir(&self) -> &Path {
-        &self.dirs[0].path
-    }
 }
 
 /// A materialized read-only Git view holding per-checkout projected views, the
@@ -179,9 +189,8 @@ pub(super) fn materialize_all(
         for (name, content) in &grant.worktree_refs {
             write_ro(&worktree_dir.join(name), content)?;
         }
-        let gitdir = grant.worktree_dir();
         for name in &grant.worktree_links {
-            symlink(gitdir.join(name), worktree_dir.join(name))?;
+            symlink(grant.worktree_path.join(name), worktree_dir.join(name))?;
         }
         entries.push((grant.src_path.as_path(), worktree_dir));
     }
@@ -843,31 +852,12 @@ fn build_grant(src: &Root, common: &Root, gitdir: &Root) -> Option<GitGrant> {
             worktree_refs.push((*name, content));
         }
     }
-    let mut worktree_links = Vec::new();
-    for name in WORKTREE_FILE_LINKS {
-        if let Ok(st) = rustix::fs::statat(&gitdir.dir, *name, AtFlags::SYMLINK_NOFOLLOW)
-            && FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
-        {
-            worktree_links.push(*name);
-        }
-    }
-    for name in WORKTREE_DIR_LINKS {
-        if let Ok(st) = rustix::fs::statat(&gitdir.dir, *name, AtFlags::SYMLINK_NOFOLLOW)
-            && FileType::from_raw_mode(st.st_mode) == FileType::Directory
-        {
-            worktree_links.push(*name);
-        }
-    }
-    let gitdir_grant = gitdir.open_no_symlinks(Path::new(".")).ok()?;
-    if !gitdir_grant.same(gitdir) || gitdir_grant.path != gitdir.path {
-        return None;
-    }
     let objects = common.open_no_symlinks(Path::new("objects")).ok()?;
     let refs = common.open_no_symlinks(Path::new("refs")).ok()?;
     if objects.path != common.path.join("objects") || refs.path != common.path.join("refs") {
         return None;
     }
-    let mut dirs = vec![gitdir_grant, objects, refs];
+    let mut dirs = vec![objects, refs];
     let mut common_links = vec!["objects", "refs"];
     #[cfg(target_os = "macos")]
     let mut absent_dirs = Vec::new();
@@ -913,9 +903,43 @@ fn build_grant(src: &Root, common: &Root, gitdir: &Root) -> Option<GitGrant> {
             files.push(common.path.join(name));
         }
     }
+    let mut worktree_links = Vec::new();
+    for name in WORKTREE_FILE_LINKS {
+        #[cfg(target_os = "linux")]
+        if let Ok(fd) = rustix::fs::openat(
+            &gitdir.dir,
+            *name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            let file: File = fd.into();
+            if file.metadata().is_ok_and(|meta| meta.is_file()) {
+                files.push(file);
+                worktree_links.push(*name);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(st) = rustix::fs::statat(&gitdir.dir, *name, AtFlags::SYMLINK_NOFOLLOW)
+            && FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
+        {
+            files.push(gitdir.path.join(name));
+            worktree_links.push(*name);
+        }
+    }
+    for name in WORKTREE_DIR_LINKS {
+        if let Ok(st) = rustix::fs::statat(&gitdir.dir, *name, AtFlags::SYMLINK_NOFOLLOW)
+            && FileType::from_raw_mode(st.st_mode) == FileType::Directory
+            && let Ok(sub) = gitdir.open_no_symlinks(Path::new(name))
+            && sub.path == gitdir.path.join(name)
+        {
+            dirs.push(sub);
+            worktree_links.push(*name);
+        }
+    }
     Some(GitGrant {
         src_path: src.path.clone(),
         common_path: common.path.clone(),
+        worktree_path: gitdir.path.clone(),
         projected_config,
         worktree_head,
         common_head,
@@ -1028,12 +1052,12 @@ mod tests {
         assert_eq!(
             dir_paths,
             [
-                f.gitdir.as_path(),
                 f.common.join("objects").as_path(),
                 f.common.join("refs").as_path(),
                 f.common.join("info").as_path(),
             ]
         );
+        assert!(!dir_paths.contains(&f.gitdir.as_path()));
         assert!(grant.projected_config.contains("bare = true"));
         assert!(!grant.projected_config.contains("forge.example.invalid"));
         assert!(!grant.projected_config.contains("hooksPath"));
@@ -1133,6 +1157,120 @@ mod tests {
         fs::remove_file(&dot_git).unwrap();
         fs::create_dir(&dot_git).unwrap();
         assert!(resolve(&f.open_src()).is_none());
+    }
+
+    #[test]
+    fn worktree_grants_allowlist_non_credential_entries_and_skip_symlinks() {
+        let f = Fixture::new();
+        let fetch_head = f.gitdir.join("FETCH_HEAD");
+        let worktree_cfg = f.gitdir.join("config.worktree");
+        let index = f.gitdir.join("index");
+        let shallow = f.gitdir.join("shallow");
+        let logs = f.gitdir.join("logs");
+        let modules = f.gitdir.join("modules");
+        let refs = f.gitdir.join("refs");
+        fs::write(
+            &fetch_head,
+            "0123456789abcdef0123456789abcdef01234567\t\tbranch of https://u:secret@x/\n",
+        )
+        .unwrap();
+        fs::write(
+            &worktree_cfg,
+            "[http]\n\textraHeader = Authorization: Bearer secret\n",
+        )
+        .unwrap();
+        fs::write(&index, "DIRC").unwrap();
+        fs::write(&shallow, "0123456789abcdef0123456789abcdef01234567\n").unwrap();
+        for dir in [&logs, &modules, &refs] {
+            fs::create_dir(dir).unwrap();
+        }
+
+        let grant = resolve(&f.open_src()).unwrap().grant.unwrap();
+        let dir_paths: Vec<&Path> = grant.dirs.iter().map(|r| r.path.as_path()).collect();
+        assert!(!dir_paths.contains(&f.gitdir.as_path()));
+        assert_eq!(
+            dir_paths,
+            [
+                f.common.join("objects").as_path(),
+                f.common.join("refs").as_path(),
+                f.common.join("info").as_path(),
+                logs.as_path(),
+                modules.as_path(),
+                refs.as_path(),
+            ]
+        );
+        assert_eq!(
+            grant.worktree_links,
+            ["index", "shallow", "logs", "modules", "refs"]
+        );
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let file_id = |p: &Path| {
+                let m = fs::symlink_metadata(p).unwrap();
+                (m.dev(), m.ino())
+            };
+            let granted_ids: Vec<(u64, u64)> = grant
+                .files
+                .iter()
+                .map(|file| {
+                    let m = file.metadata().unwrap();
+                    (m.dev(), m.ino())
+                })
+                .collect();
+            assert!(granted_ids.contains(&file_id(&index)));
+            assert!(granted_ids.contains(&file_id(&shallow)));
+            assert!(!granted_ids.contains(&file_id(&fetch_head)));
+            assert!(!granted_ids.contains(&file_id(&worktree_cfg)));
+            assert!(!granted_ids.contains(&file_id(&f.gitdir.join("HEAD"))));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(grant.files.contains(&index));
+            assert!(grant.files.contains(&shallow));
+            assert!(!grant.files.contains(&fetch_head));
+            assert!(!grant.files.contains(&worktree_cfg));
+            assert!(!grant.files.contains(&f.gitdir.join("HEAD")));
+        }
+
+        // Symlinked worktree files and subdirectories are never followed or granted.
+        let secret_file = f.root.join("secret-file");
+        let secret_dir = f.root.join("secret-dir");
+        fs::write(&secret_file, "private").unwrap();
+        fs::create_dir(&secret_dir).unwrap();
+        fs::remove_file(&index).unwrap();
+        fs::remove_dir(&logs).unwrap();
+        symlink(&secret_file, &index).unwrap();
+        symlink(&secret_dir, &logs).unwrap();
+
+        let narrowed = resolve(&f.open_src()).unwrap().grant.unwrap();
+        let narrowed_dirs: Vec<&Path> = narrowed.dirs.iter().map(|r| r.path.as_path()).collect();
+        assert!(!narrowed_dirs.contains(&f.gitdir.as_path()));
+        assert!(!narrowed_dirs.contains(&logs.as_path()));
+        assert!(!narrowed_dirs.contains(&secret_dir.as_path()));
+        assert_eq!(narrowed.worktree_links, ["shallow", "modules", "refs"]);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let secret_meta = fs::symlink_metadata(&secret_file).unwrap();
+            let secret_id = (secret_meta.dev(), secret_meta.ino());
+            let granted_ids: Vec<(u64, u64)> = narrowed
+                .files
+                .iter()
+                .map(|file| {
+                    let m = file.metadata().unwrap();
+                    (m.dev(), m.ino())
+                })
+                .collect();
+            assert!(!granted_ids.contains(&secret_id));
+            assert_eq!(narrowed.files.len(), 3);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!narrowed.files.contains(&index));
+            assert!(!narrowed.files.contains(&secret_file));
+            assert!(narrowed.files.contains(&shallow));
+        }
     }
 
     #[test]

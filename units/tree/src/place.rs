@@ -36,6 +36,16 @@ pub(crate) fn build_id(s: &str) -> bool {
 pub(crate) fn turn_id(s: &str) -> bool {
     pattern(s, "^[0-9]{8}T[0-9]{6}Z-[a-zA-Z0-9_-]{1,143}$")
 }
+pub(crate) fn worker_role(role: &str) -> bool {
+    matches!(role, "impl" | "review" | "debug" | "test" | "pin")
+        || role.strip_prefix("review-").is_some_and(|stage| {
+            (1..=31).contains(&stage.len())
+                && stage.as_bytes()[0].is_ascii_lowercase()
+                && stage
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -61,6 +71,40 @@ pub(crate) enum Actor {
         name: String,
     },
 }
+
+impl Actor {
+    /// Human-readable seat name (`seat-parts.v1`).
+    pub fn written(&self) -> String {
+        match self {
+            Self::Worker { role, repo, issue } => format!("{role}-{repo}#{issue}"),
+            Self::Topic { name, repo, issue } => format!("{name}-{repo}#{issue}"),
+            Self::Control { name } => name.clone(),
+        }
+    }
+
+    /// Reversible dot-separated seat key (`seat-parts.v1`).
+    pub fn key(&self) -> Option<String> {
+        match self {
+            Self::Worker { role, repo, issue } => {
+                let repo = hgl_ai_kit::key_token(repo).ok()?;
+                Some(format!("worker.{role}.{repo}.{issue}"))
+            }
+            Self::Topic { name, repo, issue } => {
+                let name = hgl_ai_kit::key_token(name).ok()?;
+                let repo = hgl_ai_kit::key_token(repo).ok()?;
+                Some(format!("topic.{name}.{repo}.{issue}"))
+            }
+            Self::Control { name } => {
+                let name = hgl_ai_kit::key_token(name).ok()?;
+                Some(format!("control.{name}"))
+            }
+        }
+    }
+
+    pub fn matches_seat(&self, seat: &str) -> bool {
+        self.written() == seat || self.key().as_deref() == Some(seat)
+    }
+}
 /// The way past a claim that no service will end (`release.rs`).
 fn release(key: &str, at: &str) -> String {
     format!(
@@ -79,10 +123,7 @@ impl User {
                     Actor::Worker { role, repo, issue } => {
                         *issue > 0
                             && check_task_repo(repo).is_ok()
-                            && pattern(
-                                role,
-                                "^(impl|review|debug|test|pin|review-[a-z][a-z0-9-]{0,30})$",
-                            )
+                            && worker_role(role)
                             && v["seat"].get("name").is_none()
                     }
                     Actor::Topic { name, repo, issue } => {
