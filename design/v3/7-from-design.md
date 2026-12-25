@@ -242,8 +242,10 @@ v3: a release publishes a commit that has already landed, once every unit's whol
 has passed there. `design/` has the owner's tag mark it. In v3 the release unit tags it,
 with no question to the owner when every proof is there. What was published is checked, as
 written.
-Why: a unit's version is its commit, so there is no version change to land. The owner
-decided on 2026-12-24 that a release with every proof there needs no yes (hgl-ai#4341).
+Why: a unit's version is its commit, so a roll has no version change to land. Only what is
+published has a number: the next one after the last tag, or the one in the repository's
+version file, whose change lands first, as any other. The owner decided on 2026-12-24 that
+a release with every proof there needs no yes (hgl-ai#4341).
 
 **What a gate runs (builder 2 and 9; requirement 3).** `design/`: one recipe for each
 repository; the changed paths choose the steps.

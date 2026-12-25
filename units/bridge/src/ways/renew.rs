@@ -28,9 +28,8 @@ const NAMED: [&str; 13] = [
     "turn", "turns", "bindings", "voided", "ended", "closing", "cleared", "asks", "topics",
     "handoff", "events", "serving", "renewed",
 ];
-/// How old the oldest event is, at least, of a hub that lets events go by their age. It keeps
-/// each for 14 days (kit, README), less a day for a quiet one.
-const KEPT: chrono::TimeDelta = chrono::TimeDelta::days(13);
+/// How long the hub keeps an event (kit, README), and a second, as a stamp has no part of one.
+const KEPT: chrono::TimeDelta = chrono::TimeDelta::seconds(14 * 86_400 + 1);
 /// What stands for the names that have no room.
 const REST: &str = "other";
 
@@ -136,14 +135,13 @@ fn ordered(names: impl Iterator<Item = String>) -> Vec<String> {
     first
 }
 
-/// The last place of what aged out: of the gap that the stream begins with, where the hub
-/// keeps the first event after it about as long as it keeps any. A younger one says that the
-/// gap is a loss, which state may not have seen before it.
-fn aged(feed: &feed::Feed, now: Time) -> u64 {
-    let first = feed.events.first().and_then(Message::accepted_at);
-    if first.is_none_or(|at| now - at < KEPT) {
-        return 0;
-    }
+/// The last place of what aged out: of the gap that the stream begins with, up to the last
+/// event of the task that is known to be older than the hub keeps any. Places rise with time,
+/// so each one before it is older too. What comes after it can have been lost while young,
+/// before state saw it.
+fn aged(feed: &feed::Feed, line: &Line, now: Time) -> u64 {
+    let old = line.rows.iter().filter(|row| now - row.at >= KEPT);
+    let old = old.map(|row| row.place).max().unwrap_or(0);
     let mut aged = 0;
     for (first, last) in &feed.gaps {
         if *first != aged + 1 || feed.unread.contains(first) {
@@ -151,7 +149,7 @@ fn aged(feed: &feed::Feed, now: Time) -> u64 {
         }
         aged = *last;
     }
-    aged
+    aged.min(old)
 }
 
 /// How many places after `place` the hub does not show. Each can have had one number.
@@ -164,10 +162,16 @@ fn hidden(gaps: &[(u64, u64)], place: u64) -> u64 {
 
 /// What state's timeline of the task says there was, also where the hub shows it no more.
 struct Line {
-    /// The place, the id and the kind of each event on the task.
-    rows: Vec<(u64, String, String)>,
-    /// The last place that it is folded through.
-    through: u64,
+    /// Each event on the task.
+    rows: Vec<Row>,
+}
+
+struct Row {
+    place: u64,
+    id: String,
+    kind: String,
+    /// When the hub took it.
+    at: Time,
 }
 
 impl Line {
@@ -213,12 +217,16 @@ impl Line {
         }
         let rows = parts.iter().flat_map(|part| list(part, "rows"));
         let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
-        let rows = rows
-            .filter_map(|row| Some((row["place"].as_u64()?, text(&row["id"]), text(&row["kind"]))));
-        let through = first["folded"]["place"].as_u64().unwrap_or(0);
+        let rows = rows.filter_map(|row| {
+            Some(Row {
+                place: row["place"].as_u64()?,
+                id: text(&row["id"]),
+                kind: text(&row["kind"]),
+                at: kit::clock::parse_stamp(row["at"].as_str()?)?,
+            })
+        });
         Ok(Some(Self {
             rows: rows.collect(),
-            through,
         }))
     }
 }
@@ -523,27 +531,32 @@ impl<'a> Draw<'a> {
     /// says which. Each other hidden place can have had one: state may not have seen it.
     fn unseen(&self, place: u64, kinds: &[&str]) -> u64 {
         let gaps = self.gaps();
-        let now = self.bus.hub.clock().now();
-        let aged = self.feed.as_ref().map_or(0, |feed| aged(feed, now));
-        let mut through = place;
-        let mut known = 0;
-        if let Some(line) = &self.line {
-            through = place.max(line.through);
-            let rows = line.rows.iter().filter(|(at, _, kind)| {
-                *at > place && *at <= aged && kinds.contains(&kind.as_str())
-            });
-            known = rows.count() as u64;
-        }
-        known
-            .saturating_add(aged.saturating_sub(through))
-            .saturating_add(hidden(gaps, place.max(aged)))
+        let (Some(feed), Some(line)) = (&self.feed, &self.line) else {
+            return hidden(gaps, place);
+        };
+        let aged = aged(feed, line, self.bus.hub.clock().now());
+        let rows = line.rows.iter().filter(|row| {
+            row.place > place && row.place <= aged && kinds.contains(&row.kind.as_str())
+        });
+        let known = rows.count() as u64;
+        known.saturating_add(hidden(gaps, place.max(aged)))
     }
 
-    /// The seat's first start after `place`. The run alone of an owed round end, which has no
-    /// note, is not one: it can start before the end of the turn that owes it.
+    /// The seat's first start after `place`. The run alone of an owed round end can start before
+    /// the end of the turn that owes it. It has no note, and names the end that it is for: it
+    /// counts only where that is known to be another turn's. A close that runs again has no
+    /// note either, and names none.
     fn next_start(&self, place: u64) -> Option<u64> {
+        let known = |end: &Value| {
+            let mut ends = list(&self.next, "turns").iter();
+            ends.any(|row| row["id"] == *end)
+                || self
+                    .stated(&["ended", "failed"])
+                    .any(|msg| *end == msg.env.id)
+        };
         let mut starts = self.stated(&["started"]).filter(|msg| {
-            !list(&msg.body, "notes").is_empty() || msg.body.get("override").is_some()
+            let alone = list(&msg.body, "notes").is_empty() && msg.body.get("override").is_none();
+            !alone || msg.body.get("from_turn").is_none_or(known)
         });
         let next = starts.find(|msg| msg.place.seq > place);
         next.map(|msg| msg.place.seq)
@@ -578,7 +591,7 @@ impl<'a> Draw<'a> {
         let place = start.place.seq;
         let listed = |id: &str| {
             let mut rows = self.line.iter().flat_map(|line| &line.rows);
-            rows.any(|(at, row, kind)| *at > place && row == id && kind == TURN)
+            rows.any(|row| row.place > place && row.id == id && row.kind == TURN)
         };
         let mut gaps = self.gaps().iter();
         end_id.is_some_and(listed)
@@ -1217,9 +1230,10 @@ mod tests {
 
         /// State's timeline of the task, folded through the place `through`.
         async fn timeline(&self, rows: &[(u64, &str)], through: u64) {
+            let at = utc_stamp(self.ways.bus.hub.clock().now());
             let row = |(place, kind): &(u64, &str)| {
                 json!({"place":place,"id":format!("row-{place}"),"kind":kind,
-                    "at":"20261219T120000Z","state":"CODING"})
+                    "at":at,"state":"CODING"})
             };
             let rows: Vec<_> = rows.iter().map(row).collect();
             let doc = json!({"repo":"demo","issue":12,"rows":rows,
@@ -1424,10 +1438,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_timeline_says_which_events_aged_out() {
         for (first, days, kind, voided) in [
-            (true, 14, DECISION, json!([2])),
-            (true, 14, "evt.forge.pr", Value::Null),
-            (true, 1, "evt.forge.pr", json!([2])),
-            (false, 14, "evt.forge.pr", json!([2])),
+            (true, 15, DECISION, json!([2])),
+            (true, 15, "evt.forge.pr", Value::Null),
+            (true, 13, "evt.forge.pr", json!([2])),
+            (false, 15, "evt.forge.pr", json!([2])),
         ] {
             let r = R::new();
             if !first {
@@ -1440,6 +1454,46 @@ mod tests {
             r.p.clock.advance(chrono::Duration::days(days));
             let doc = r.renews(bad()).await;
             assert_eq!(doc["voided"], voided, "{first} {days} {kind}");
+        }
+    }
+
+    /// The decision was lost before state saw it. The timeline has a later event alone, which is
+    /// as old as that, or it has none that is old enough.
+    #[tokio::test(start_paused = true)]
+    async fn a_loss_that_is_not_known_to_be_old_can_have_had_a_number() {
+        for (days, rows) in [(13, true), (15, false)] {
+            let r = R::new();
+            let gone = r.decide(2).await;
+            let last = r.state("end-1", ended(T1)).await;
+            let row = [(last.seq, TURN)];
+            r.timeline(&row[..usize::from(rows)], last.seq).await;
+            r.p.hub.remove(&gone);
+            r.p.clock.advance(chrono::Duration::days(days));
+            assert_eq!(r.renews(bad()).await["voided"], json!([2]), "{days}");
+        }
+    }
+
+    /// A start without a note shows that the turn before was over, but for the run alone of the
+    /// round end that this one can owe.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_that_runs_again_shows_that_a_hidden_end_was_out() {
+        for alone in [false, true] {
+            let r = R::new();
+            let mut first = began(T1);
+            first["can_write"] = json!(true);
+            r.state(T1, first).await;
+            let gone = r.decide(1).await;
+            let mut next = began(T2);
+            next["notes"] = json!([]);
+            if alone {
+                next["from_turn"] = json!("end-1");
+            }
+            r.state(T2, next).await;
+            r.p.hub.remove(&gone);
+            let mut raw = bad();
+            raw["turn"] = json!({ "id": T1 });
+            r.renews(raw).await;
+            assert_eq!(r.ends(T1).len(), usize::from(alone));
         }
     }
 

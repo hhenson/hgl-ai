@@ -372,9 +372,10 @@ without its group is one of these.
   read, or is too large, only the seat, its binding numbers and `renewed` are written.
   - `voided` gets each number that no kept binding has, up to the greatest that the raw
     document, `evt.coordinator.decision` or `evt.bridge.turn` shows. Each place after the last
-    decision or start that the hub does not show can have had one more. Of what aged out (a gap at
-    the start of the stream, with a first event about as old as the hub keeps any) only
-    the events of these kinds in state's timeline of the task count. Where the list does
+    decision or start that the hub does not show can have had one more. Of what aged
+    out (the gap at the start of the stream, up to the last event in state's timeline of the
+    task that is older than the hub keeps any) only the events of these kinds in that timeline
+    count. Where the list does
     not fit beside the parts that read, one void binding of the answering host has the highest
     number and stands for it: no such part goes to make room.
   - Without all of `bindings`, `voided`, `ended`, `closing` and `cleared` each kept binding is

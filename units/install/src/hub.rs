@@ -227,6 +227,33 @@ pub fn principals(layout: &Layout, hosts: &[String]) -> Result<Vec<(String, Stri
     Ok(out)
 }
 
+/// The deploy unit, its one identity, and the principal of its agent on the hub's host.
+pub const DEPLOY: &str = "deploy";
+pub const AGENT: &str = "deploy-agent";
+
+/// The principal of the deploy agent on another host. Its key is its own, under the one
+/// identity of deploy, so it can be revoked alone (hgl-ai#2777).
+pub fn agent_on(host: &str) -> String {
+    format!("{AGENT}.{host}")
+}
+
+/// The principals of the deploy agents on these other hosts, in one order for every caller.
+/// A host has one only where the profile names it, not because it has a bridge.
+pub fn remote_agents(layout: &Layout, hosts: &[String]) -> Result<Vec<(String, String)>> {
+    let deploy = layout.units.iter().find(|u| u.unit == DEPLOY);
+    let deploy = deploy.context("missing service contract")?;
+    ensure!(
+        !deploy.per_host && deploy.identity.as_deref() == Some(DEPLOY),
+        "unexpected host scope"
+    );
+    let hosts: BTreeSet<_> = hosts.iter().collect();
+    let named = hosts.into_iter().map(|host| {
+        ensure!(is_host(host), "invalid host");
+        Ok((agent_on(host), DEPLOY.to_owned()))
+    });
+    named.collect()
+}
+
 pub struct Keys {
     pub admin: Credential,
     pub users: Vec<Credential>,
@@ -523,8 +550,15 @@ pub struct Next {
 /// it. Any other change gets a name that no server from before can have: `earlier` are those
 /// that may run now, and one that has taken more by a reload still has the name of what it
 /// was started with. A reload also takes rights away. Only `takes` does that, for a caller that
-/// knows that no version in use needs them.
-pub fn next(old: &str, conf: &str, earlier: &[&str], takes: bool) -> Result<Next> {
+/// knows that no version in use needs them. The keys of `ended` go by a reload too: each is
+/// one of several of its identity, so no other principal loses anything with it.
+pub fn next(
+    old: &str,
+    conf: &str,
+    earlier: &[&str],
+    takes: bool,
+    ended: &[String],
+) -> Result<Next> {
     let name = checked_name(old)?;
     let body = |conf: &'_ str| conf.split_once('\n').map(|(_, body)| body.to_owned());
     let (was, body) = body(old).zip(body(conf)).context("unknown config")?;
@@ -532,7 +566,7 @@ pub fn next(old: &str, conf: &str, earlier: &[&str], takes: bool) -> Result<Next
         let (conf, change) = (old.into(), Change::default());
         return Ok(Next { conf, change });
     }
-    let change = change::between(old, conf).unwrap_or_else(|e| Change {
+    let change = change::ending(old, conf, ended).unwrap_or_else(|e| Change {
         settings: vec![format!("the file in force cannot be compared: {e}")],
         ..Default::default()
     });
@@ -855,6 +889,20 @@ mod tests {
         }
         let made = principals(&layout, std::slice::from_ref(&long)).unwrap();
         assert!(made.iter().any(|(_, id)| *id == format!("bridge.{long}")));
+    }
+
+    /// hgl-ai#2777: a bridge brings no agent, and an agent no identity.
+    #[test]
+    fn a_remote_agent_is_selected_and_has_the_one_identity_of_deploy() {
+        let layout = contracts().unwrap();
+        let hosts = ["one", "two", "three"].map(String::from);
+        let made = principals(&layout, &hosts).unwrap();
+        assert!(made.iter().all(|(p, _)| !p.starts_with("deploy-agent.")));
+        let agents = remote_agents(&layout, &["two".into(), "three".into()]).unwrap();
+        let wanted =
+            ["deploy-agent.three", "deploy-agent.two"].map(|p| (p.into(), "deploy".into()));
+        assert_eq!(agents, wanted);
+        assert!(remote_agents(&layout, &["../two".into()]).is_err());
     }
 
     /// hgl-ai#3931: which key of the console may ask, now and once `ASK_NOTHING` lets it.
