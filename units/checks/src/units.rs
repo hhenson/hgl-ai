@@ -2551,7 +2551,12 @@ fn is_pure_path_dest(
         }
         cur = a_end + 1;
     }
-    while cur < end && matches!(env.code.as_bytes()[cur], b' ' | b'\t' | b'\r' | b'\n' | b'?') {
+    while cur < end
+        && matches!(
+            env.code.as_bytes()[cur],
+            b' ' | b'\t' | b'\r' | b'\n' | b'?'
+        )
+    {
         cur += 1;
     }
     cur == end
