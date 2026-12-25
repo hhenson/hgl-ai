@@ -2244,13 +2244,14 @@ chmod 755 bin/df bin/hdiutil bin/diskutil bin/chmod bin/rmdir
         let (stdout, stderr, calls) = run()?;
         assert_eq!(stdout, "started\n");
         assert_eq!(stderr, "");
+        let mount_call = format!("diskutil mount -mountPoint {target_str} /dev/disk10s1");
         assert_eq!(
             calls,
             [
                 "hdiutil attach -nomount ram://67108864",
                 "diskutil erasevolume APFS hgl-scratch /dev/disk9",
                 "diskutil unmount /dev/disk10s1",
-                format!("diskutil mount -mountPoint {target_str} /dev/disk10s1"),
+                mount_call.as_str(),
             ]
         );
         assert_eq!(target.metadata()?.mode() & 0o777, 0o700);
