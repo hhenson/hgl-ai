@@ -269,7 +269,9 @@ async fn lost_visits_stay_unsure_across_an_evt_remake() -> Result<()> {
     assert_eq!((visits.began(12), visits.began(50)), (Some(2), Some(4)));
     // A second rebuild at EVT 3 invalidates PR 13's earlier opening at EVT 2, not a later one.
     let doc = lander.doc_get(name).await?.unwrap();
-    lander.doc_update(name, json!({"seen":1}), doc.revision).await?;
+    lander
+        .doc_update(name, json!({"seen":1}), doc.revision)
+        .await?;
     let mut visits = Visits::load(lander, "demo").await?;
     assert_eq!(visits.unsure.unwrap().after, 3);
     visits.note(13, "a", 2, opened_13).await?;
