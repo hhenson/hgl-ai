@@ -603,14 +603,17 @@ leaves only after a successful run and a final checkout check.
 ## Contract read
 
 A designer's turn takes one `note.assign.v1` from the coordinator, its request
-for the read of a contract change, in the designer's topic of the task
-(#2692). Its `about` has the step, the pull request and the head, and the
-note's ID is `note-` and the step. Any other note but the owner's words and the
-task's end is refused.
+for the read of a change, in the designer's topic of the task (#2692). Its
+`about` has the step, the pull request and the head, and the note's ID is
+`note-` and the step. Any other note but the owner's words and the task's end is
+refused.
 
-The checkout, the diff, the sandbox and the session are a sign-off's. A change
-that touches no file of `contracts/`, or whose `main` is not on the forge, is
-`prep-failed` before the run. The prompt has `skills/read.md`.
+The checkout, the diff, the sandbox and the session are a sign-off's. Which
+changes are read is the coordinator's to say. One that changes no file when it is
+merged onto `main`, or whose `main` is not on the forge, is `prep-failed` before
+the run. The prompt has `skills/read-contract.md` where the change touches
+`contracts/` and else `skills/read-change.md` (#5143), then `skills/read.md` on
+the answer.
 
 The turn sends one answer:
 
