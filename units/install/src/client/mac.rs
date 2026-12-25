@@ -925,9 +925,9 @@ mod tests {
         }
         let script = parse("scratch = '/Volumes/hgl-scratch'\nscratch_memory_gib = 32")?;
         for part in [
-            "scratch='/Volumes/hgl-scratch'",
+            "scratch=/Volumes/hgl-scratch",
             "ram://67108864",
-            "diskutil erasevolume APFS 'hgl-scratch' \"$dev\"",
+            "diskutil erasevolume APFS hgl-scratch \"$dev\"",
             "chmod 700 \"$scratch\"",
             ") || :\n",
         ] {
@@ -936,7 +936,7 @@ mod tests {
         assert!(!script.contains("<<"), "{script}");
         let one = parse("scratch = '/Volumes/HGL_Scratch.1'\nscratch_memory_gib = 1")?;
         assert!(one.contains("ram://2097152"), "{one}");
-        assert!(one.contains("'HGL_Scratch.1'"), "{one}");
+        assert!(one.contains("APFS HGL_Scratch.1"), "{one}");
         for (bad, why) in [
             ("scratch = 123", "absolute path"),
             ("scratch = ''", "absolute path"),
@@ -2032,7 +2032,7 @@ chmod 755 bin/df bin/hdiutil bin/diskutil bin/chmod
             assert_eq!(cfg["tester"]["scratch_memory_gib"].as_integer(), Some(32));
             let launcher = fs::read_to_string(home.join("bin/tester"))?;
             assert!(launcher.contains("ram://67108864"), "{launcher}");
-            let erase = "diskutil erasevolume APFS 'hgl-v3-test-scratch-5563'";
+            let erase = "diskutil erasevolume APFS hgl-v3-test-scratch-5563";
             assert!(launcher.contains(erase), "{launcher}");
 
             // A failing hdiutil warns on stderr and still executes the tester.
