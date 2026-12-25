@@ -19,19 +19,7 @@ impl Method {
         {
             static METHOD: std::sync::OnceLock<Method> = std::sync::OnceLock::new();
             *METHOD.get_or_init(|| {
-                let out =
-                    cap_command(std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into()))
-                        .args([
-                            "1G",
-                            "--time",
-                            "10s",
-                            "--profile",
-                            PROFILE,
-                            "--",
-                            "/usr/bin/true",
-                        ])
-                        .stdin(Stdio::null())
-                        .output();
+                let out = probe().stdin(Stdio::null()).output();
                 if let Ok(out) = out
                     && out.status.success()
                     && let Ok(CapReply::Result(r)) =
@@ -49,6 +37,18 @@ impl Method {
             Method::Rlimit
         }
     }
+}
+
+/// The cap that [`Method::detect`] runs. It asks the host for no share of its memory, which
+/// it does not need: a full host would keep it waiting, outside `--time`, or refuse it
+/// (125), and neither says whether scopes work (hgl-ai#5028).
+#[cfg(target_os = "linux")]
+fn probe() -> Command {
+    let mut cap = cap_command(std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into()));
+    mark_pooled(&mut cap, true);
+    cap.args(["1G", "--time", "10s", "--profile", PROFILE])
+        .args(["--", "/usr/bin/true"]);
+    cap
 }
 
 /// Read while a child is between its fork and its exec.
@@ -1663,6 +1663,15 @@ dd if=/dev/zero bs=1048576 count="$1" >&2
             let found = gated.get_envs().find(|(k, _)| *k == POOLED_ENV).unwrap();
             assert_eq!(found.1.and_then(|v| v.to_str()), value);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_probe_for_scopes_never_waits_for_room_on_the_host() {
+        let probe = probe();
+        let pooled = probe.get_envs().find(|(k, _)| *k == POOLED_ENV).unwrap();
+        assert_eq!(pooled.1.and_then(|v| v.to_str()), Some("1"));
+        assert!(probe.get_args().any(|a| a == "/usr/bin/true"));
     }
 
     #[cfg(feature = "integration")]

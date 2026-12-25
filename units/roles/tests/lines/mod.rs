@@ -47,7 +47,7 @@ exec run/program "$@"
     }
 
     /// A repository of the forge that `clone_url` names, with `file` in two commits.
-    fn layer(&self, repo: &str, file: &str, texts: [&str; 2]) -> [String; 2] {
+    pub fn layer(&self, repo: &str, file: &str, texts: [&str; 2]) -> [String; 2] {
         let work = self.root.join("layers").join(repo);
         fs::create_dir_all(work.join(file).parent().unwrap()).unwrap();
         self.git.run(&work, ["init", "-q", "-b", "main"]).unwrap();
@@ -65,7 +65,7 @@ exec run/program "$@"
         commits
     }
 
-    fn host_file(&self, text: &str) {
+    pub fn host_file(&self, text: &str) {
         let config = self.root.join("config/hgl-ai");
         fs::create_dir_all(&config).unwrap();
         fs::write(config.join("host.toml"), text).unwrap();
@@ -109,7 +109,7 @@ fn distil(name: &str) -> Value {
 }
 
 /// Answer the turn's read of the rules.
-fn rules(bridge: &TcpListener, context: &Value) {
+pub fn rules(bridge: &TcpListener, context: &Value) {
     let taken = Taken::next(bridge);
     assert_eq!(taken.1["read"], json!({"doc":"doc.rules"}));
     let reply = json!({"ok":{"revision":7,"value":{"context":context}}});

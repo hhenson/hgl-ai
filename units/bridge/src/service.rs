@@ -263,7 +263,10 @@ pub(super) async fn start(
     let replay_bus = bus.clone();
     let (stops, stopped) = mpsc::channel(1);
     let serving = link.serving();
+    // Beside the loop: a long history must not hold up a lease.
+    let index = replies::follow(&bus);
     let task = tokio::spawn(async move {
+        let _index = index;
         let result = tokio::select! {
             result = bridge.serve_inbox(rules, rx, stopped) => result,
             result = requests::serve_replays(replay_bus) => result,

@@ -64,6 +64,12 @@ fn fixtures(player: &mut Player) {
             "control.designer",
             example("bridge/doc.bridge.seat.v2.examples/ok/control-seat.json"),
         )
+        // The same document: without one, the player writes each v3 example.
+        .doc(
+            "doc.bridge.seat.v3",
+            "control.designer",
+            example("bridge/doc.bridge.seat.v3.examples/ok/control-seat.json"),
+        )
         .reply("req.bridge.bind.v1", Reply::done())
         .reply("req.lander.land.v1", Reply::accepted())
         .doc(

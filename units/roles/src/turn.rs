@@ -599,6 +599,9 @@ async fn execute(
     if j.triage.is_some() {
         return crate::triage::turn(env, j, out, control).await;
     }
+    if j.deputy() {
+        return crate::deputy::turn(env, j, out, control).await;
+    }
     if j.has_lines() {
         return crate::lines::turn(env, j, out, control).await;
     }
