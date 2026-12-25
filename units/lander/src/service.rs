@@ -143,7 +143,7 @@ struct Lane {
     pending_wide: Vec<Vec<AskedOn>>,
     /// Per-round cache of `doc.builder.build.<asked_at>-*` IDs keyed by `ask_stamp`, shared
     /// between `reconcile_wide_gates` and `Lander::gate` for wide asks.
-    wide_recorded: Mutex<BTreeMap<String, BTreeSet<String>>>,
+    wide_recorded: std::sync::Mutex<BTreeMap<String, BTreeSet<String>>>,
     /// What each open ask changes, as the last look saw it.
     changes: BTreeMap<String, Changes>,
     /// The asks of this round that a later one can stand on.
@@ -179,7 +179,7 @@ impl Lane {
             wide_begun: BTreeMap::new(),
             wide_idle: BTreeSet::new(),
             pending_wide: Vec::new(),
-            wide_recorded: Mutex::new(BTreeMap::new()),
+            wide_recorded: std::sync::Mutex::new(BTreeMap::new()),
             changes: BTreeMap::new(),
             stack: Stack::default(),
             kept: None,
