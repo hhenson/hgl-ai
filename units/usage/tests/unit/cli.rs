@@ -1208,6 +1208,10 @@ fn usage_health_reports_healthy_config_plain_and_json() {
     assert_eq!(lines[2], "ok   credential: readable");
     assert!(lines[3].starts_with("ok   schemas: "), "{out_a}");
 
+    fn check_name(c: &Value) -> &str {
+        c["name"].as_str().unwrap()
+    }
+
     let mut json_outputs = Vec::new();
     for args in [
         &["health", "--json"][..],
@@ -1219,8 +1223,7 @@ fn usage_health_reports_healthy_config_plain_and_json() {
         assert_eq!(v["unit"], "usage");
         assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
         let checks = v["checks"].as_array().unwrap();
-        let name = |c: &Value| c["name"].as_str().unwrap();
-        let names: Vec<&str> = checks.iter().map(name).collect();
+        let names: Vec<&str> = checks.iter().map(check_name).collect();
         assert_eq!(names, ["settings", "credential", "schemas"]);
         assert!(checks.iter().all(|c| c["level"] == "ok"), "{v}");
         json_outputs.push(v);
