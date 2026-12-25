@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use futures::FutureExt as _;
-use hgl_ai_deploy::{Boot, Deploy, Options, command, serve, status, upgrade};
+use hgl_ai_deploy::{Boot, Deploy, Options, command, health, serve, status, upgrade};
 use hgl_ai_kit::{
-    UtcClock,
+    Check, UtcClock,
     clock::utc_stamp,
     hub::{cred::Credential, nats::NatsHub},
     way::boot_id,
@@ -20,7 +20,13 @@ impl Command for Cli {
     fn version(&self) -> &str {
         env!("CARGO_PKG_VERSION")
     }
+    fn checks(&self, ctx: &Ctx) -> Vec<Check> {
+        health::checks(ctx)
+    }
     fn run(&self, ctx: &Ctx) -> Result<Done> {
+        if let Some(done) = health::try_run(self, ctx) {
+            return done;
+        }
         if status::is_status_args(&ctx.args) {
             status::parse_args(&ctx.args[2..])?;
         }

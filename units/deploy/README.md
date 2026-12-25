@@ -134,6 +134,14 @@ here, as two providers may each do a part: `roles` forms `evt.roles.ready` and
 the bridge publishes it. To move a contract to another unit, use
 `hgl-ai deploy override roll`.
 
+Use `hgl-ai deploy health [--json]` (or `hgl-ai-deploy health [--json]`) for
+offline host readiness checks without connecting to the hub. It verifies that
+`[deploy]` loads (`settings`), the hub credential file is readable
+(`credential`), any configured `signer` file parses as an NKey credential
+(`signer`), and configured local staging or program paths are accessible
+read-only (`paths`), emitting `health.v1` JSON under `--json` or concise check
+lines in plain text.
+
 Use `hgl-ai deploy status [--host HOST] [--unit UNIT] [--waiting]`,
 `hgl-ai deploy rollback UNIT` and `hgl-ai restart HOST`. Without `--json`,
 `hgl-ai deploy status` prints a tabular summary of active and waiting flights,
