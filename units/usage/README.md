@@ -146,9 +146,15 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   `allowance-spent`, or `phase` is `ended` with `outcome` `quota`), usage publishes
   `evt.usage.spent.v1` (`kind: "quota_refusal"`).
 - The 12-hex account fingerprint and optional `profile` are resolved from the turn's
-  `account` (or the worker's standing binding in `doc.usage.task.*`) through the standing
-  non-forgotten, non-replaced `doc.usage.account.*` record on that host and runtime, or
-  used directly when the turn already carries a 12-hex fingerprint.
+  login `account` (or the worker's standing binding in `doc.usage.task.*`) through the
+  single unambiguous standing non-forgotten, non-replaced `doc.usage.account.*` record on
+  that host and runtime at or before the turn's place and end. Unresolved logins (even
+  12-hex strings) and ambiguous mappings (such as an account switch during or after the
+  turn) are logged with a warning and skipped rather than emitting an invalid or
+  misattributed event.
+- A control seat uses its name; a worker or topic seat uses `<role|name>-<issue>` when it
+  fits the 32-character seat token, or a bounded `<prefix>_<16-hex>` SHA-256 identity
+  derived from the canonical seat key to preserve distinctions.
 - If a required contract field (such as runtime, family, model, host, timestamp, or the
   12-hex account fingerprint) cannot be determined, usage logs a warning and skips
   publication rather than emitting an invalid event.

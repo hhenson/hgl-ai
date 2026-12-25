@@ -5,6 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::StreamExt;
 use hgl_ai_kit::testing::{
@@ -414,13 +415,30 @@ async fn live_spent_over_a_restart() {
         bridge.publish(draft).await.unwrap();
     };
 
+    let limit = Duration::from_secs(30);
+    let mut next_spent = async |label: &str| {
+        // test-sleeps: exception: generous hang guard around live spent event wait
+        let delivery = tokio::time::timeout(limit, spent_events.next())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
+            .unwrap()
+            .unwrap();
+        delivery.ack().await.unwrap();
+        delivery.message.unwrap()
+    };
+
     let daemon = serve();
 
     let account = example("bridge/evt.bridge.account.v1.examples/ok/spent.json");
     let acct_id = account["env"]["id"].as_str().unwrap();
     let draft = Draft::new("evt.bridge.account", account["body"].clone());
     bridge.publish(draft.id(acct_id)).await.unwrap();
-    let written = account_writes.next().await.unwrap().unwrap();
+    // test-sleeps: exception: generous hang guard around live account doc watch
+    let written = tokio::time::timeout(limit, account_writes.next())
+        .await
+        .expect("timed out waiting for account doc write")
+        .unwrap()
+        .unwrap();
     assert_eq!(written.value["account"], "5e1f0c2a9b77");
 
     // Non-spent turn and unresolvable-account turn must emit no `evt.usage.spent`.
@@ -442,9 +460,7 @@ async fn live_spent_over_a_restart() {
     spent_one["account"] = json!("claude-a");
     send_turn(2, "turn-spent-1", spent_one.clone()).await;
 
-    let delivery = spent_events.next().await.unwrap().unwrap();
-    delivery.ack().await.unwrap();
-    let first = delivery.message.unwrap();
+    let first = next_spent("first spent event").await;
     let first_id = spent::event_id(
         "20261219T120000Z-host-a-impl-demo-16-1-1",
         "20261219T123700Z",
@@ -481,9 +497,7 @@ async fn live_spent_over_a_restart() {
     send_turn(3, "turn-spent-2", spent_two).await;
 
     // The very next spent event must be Turn 2, proving Turn 1's replay emitted no duplicate.
-    let delivery = spent_events.next().await.unwrap().unwrap();
-    delivery.ack().await.unwrap();
-    let second = delivery.message.unwrap();
+    let second = next_spent("second spent event after restart").await;
     let second_id = spent::event_id("20261223T160500Z-host-a-deputy-1-2", "20261223T160600Z");
     assert_eq!(second.env.id, second_id);
     assert_eq!(

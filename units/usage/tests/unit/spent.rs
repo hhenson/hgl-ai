@@ -1,6 +1,7 @@
 //! Quota refusals (`evt.usage.spent.v1`) published from `evt.bridge.turn` v2 and v3
 //! (hgl-ai#5370, slice of hgl-ai#2398), with the contracts' examples as input.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use hgl_ai_kit::hub::memory::MemoryHub;
@@ -118,7 +119,7 @@ fn event_id_matches_v2_for_refusal() {
 }
 
 /// v2 and v3 allowance-spent turns publish `evt.usage.spent.v1`, resolving the 12-hex
-/// account fingerprint and optional profile from standing account/binding records or directly.
+/// account fingerprint and optional profile from standing account records.
 #[tokio::test]
 async fn v2_and_v3_allowance_spent_turns_publish_quota_refusal() {
     let b = bench();
@@ -146,14 +147,8 @@ async fn v2_and_v3_allowance_spent_turns_publish_quota_refusal() {
     assert_eq!(doc.value["turns"], 1);
     assert_eq!(doc.value["outcomes"]["quota"], 1);
 
-    // 3) Direct 12-hex fingerprint on the turn (no standing account doc needed).
-    let mut direct_turn = spent_worker_turn(Some("0a1b2c3d4e5f"));
-    direct_turn["id"] = json!("20261219T124000Z-host-a-impl-demo-16-1-2");
-    direct_turn["ended_at"] = json!("20261219T124100Z");
-    b.turn(3, "turn-v3-direct", direct_turn).await;
-
     let events = b.spent_events();
-    assert_eq!(events.len(), 3);
+    assert_eq!(events.len(), 2);
 
     let first_id = spent::event_id(
         "20261219T120000Z-host-a-impl-demo-16-1-1",
@@ -195,20 +190,39 @@ async fn v2_and_v3_allowance_spent_turns_publish_quota_refusal() {
         })
     );
     assert!(events[1].env.about.is_none());
+}
 
-    assert_eq!(
-        events[2].body,
-        json!({
-            "kind": "quota_refusal",
-            "runtime": "claude",
-            "account": "0a1b2c3d4e5f",
-            "host": "host-a",
-            "seat": "impl-16",
-            "family": "claude",
-            "model": "claude-opus-5-5",
-            "at": "20261219T124100Z",
-        })
-    );
+/// A login whose name happens to be 12 lowercase hex digits is never emitted as a vendor
+/// fingerprint without a standing account record mapping that login.
+#[tokio::test]
+async fn hex_looking_login_without_standing_record_is_skipped() {
+    let b = bench();
+
+    // Unseen 12-hex login must skip publication.
+    let unseen = spent_worker_turn(Some("deadbeef1234"));
+    b.turn(2, "turn-unseen-hex", unseen).await;
+    assert!(b.spent_events().is_empty());
+
+    // Login `0a1b2c3d4e5f` maps to vendor fingerprint `5e1f0c2a9b77`.
+    let reading = account_reading("host-a", "0a1b2c3d4e5f", "5e1f0c2a9b77", None);
+    b.account("acct-hex-login", "host-a", reading).await;
+
+    let mut mapped = spent_worker_turn(Some("0a1b2c3d4e5f"));
+    mapped["id"] = json!("20261219T121000Z-host-a-impl-demo-16-1-2");
+    b.turn(2, "turn-mapped-hex", mapped).await;
+    let events = b.spent_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].body["account"], "5e1f0c2a9b77");
+
+    // After forgetting the standing record, the next turn skips rather than emitting the login.
+    store::forget_account(b.ctx.hub.as_ref(), "5e1f0c2a9b77")
+        .await
+        .unwrap();
+    let mut after_forget = spent_worker_turn(Some("0a1b2c3d4e5f"));
+    after_forget["id"] = json!("20261219T125000Z-host-a-impl-demo-16-1-3");
+    after_forget["ended_at"] = json!("20261219T125500Z");
+    b.turn(2, "turn-after-forget", after_forget).await;
+    assert_eq!(b.spent_events().len(), 1);
 }
 
 /// When the turn omits `account` or `model`, usage resolves them from the worker's standing
@@ -247,12 +261,13 @@ async fn standing_binding_supplies_account_and_model() {
     assert!(events[0].body.get("profile").is_none());
 }
 
-/// Replaced and forgotten account records are ignored when resolving a login.
+/// Replaced and forgotten account records are ignored when resolving a login, and a clean
+/// switch before the turn's start resolves to the replacement account.
 #[tokio::test]
 async fn replaced_and_forgotten_records_are_not_resolved() {
     let b = bench();
 
-    // First account under `claude-a`, later replaced by a second account under the same login.
+    // First account under `claude-a`, replaced before the turn started by a second account.
     let first = account_reading("host-a", "claude-a", "111111111111", None);
     b.account("acct-old", "host-a", first).await;
     let second = account_reading("host-a", "claude-a", "222222222222", None);
@@ -273,6 +288,105 @@ async fn replaced_and_forgotten_records_are_not_resolved() {
     later["ended_at"] = json!("20261219T130500Z");
     b.turn(2, "turn-2", later).await;
     assert_eq!(b.spent_events().len(), 1);
+}
+
+/// When an account switch occurs during the turn or after the turn before delayed delivery,
+/// standing account documents are ambiguous and publication is skipped rather than
+/// misattributing the refusal to the newer account.
+#[tokio::test]
+async fn ambiguous_account_switch_during_or_after_turn_is_skipped() {
+    // 1) Switch AFTER turn before delayed delivery: A at place 1, turn at place 2, B at place 3.
+    let b = bench();
+    let a = account_reading("host-a", "claude-a", "111111111111", None);
+    b.account("acct-a", "host-a", a).await;
+    let delayed_turn = b
+        .publish(
+            "evt.bridge.turn",
+            2,
+            "turn-delayed",
+            "host-a",
+            spent_worker_turn(Some("claude-a")),
+        )
+        .await;
+    let mut acct_b = account_reading("host-a", "claude-a", "222222222222", None);
+    acct_b["observed_at"] = json!("20261219T124000Z");
+    acct_b["collected_at"] = json!("20261219T124004Z");
+    b.account("acct-b", "host-a", acct_b).await;
+    assert_eq!(
+        b.svc.handle(&b.ctx, &delayed_turn).await,
+        Handled::Done,
+        "delayed turn after switch"
+    );
+    assert!(b.spent_events().is_empty());
+
+    // 2) Switch DURING turn: A before start (11:50), turn runs 12:00..12:37, B reported at 12:10.
+    let b = bench();
+    let mut acct_a = account_reading("host-a", "claude-a", "111111111111", None);
+    acct_a["observed_at"] = json!("20261219T115000Z");
+    acct_a["collected_at"] = json!("20261219T115004Z");
+    b.account("acct-a", "host-a", acct_a).await;
+    let mut acct_b = account_reading("host-a", "claude-a", "222222222222", None);
+    acct_b["observed_at"] = json!("20261219T121000Z");
+    acct_b["collected_at"] = json!("20261219T121004Z");
+    b.account("acct-b", "host-a", acct_b).await;
+    let turn = spent_worker_turn(Some("claude-a"));
+    b.turn(2, "turn-mid-switch", turn).await;
+    assert!(b.spent_events().is_empty());
+
+    // 3) Sole standing record first folded AFTER the turn's EVT place is also skipped.
+    let b = bench();
+    let early_turn = b
+        .publish(
+            "evt.bridge.turn",
+            2,
+            "turn-before-acct",
+            "host-a",
+            spent_worker_turn(Some("claude-a")),
+        )
+        .await;
+    let late_acct = account_reading("host-a", "claude-a", "5e1f0c2a9b77", None);
+    b.account("acct-late", "host-a", late_acct).await;
+    assert_eq!(b.svc.handle(&b.ctx, &early_turn).await, Handled::Done);
+    assert!(b.spent_events().is_empty());
+}
+
+/// Long review roles (32+ chars) and long topic names use bounded hashed tokens that fit
+/// `evt.usage.spent.v1` and keep distinct workers, topics, and control seats apart.
+#[tokio::test]
+async fn long_worker_roles_and_topics_keep_distinct_bounded_seats() {
+    let b = bench();
+    let reading = account_reading("host-a", "claude-a", "5e1f0c2a9b77", None);
+    b.account("acct-1", "host-a", reading).await;
+
+    let role_32 = format!("review-{}", "a".repeat(25));
+    let role_38_a = format!("review-{}a", "b".repeat(30));
+    let role_38_b = format!("review-{}b", "b".repeat(30));
+    let topic_30 = "t".repeat(30);
+
+    let seats = [
+        json!({"kind": "worker", "role": role_32, "repo": "demo", "issue": 1}),
+        json!({"kind": "worker", "role": role_32, "repo": "demo", "issue": 2}),
+        json!({"kind": "worker", "role": role_38_a, "repo": "demo", "issue": 1}),
+        json!({"kind": "worker", "role": role_38_b, "repo": "demo", "issue": 1}),
+        json!({"kind": "topic", "name": topic_30, "repo": "demo", "issue": 100}),
+        json!({"kind": "topic", "name": topic_30, "repo": "demo", "issue": 200}),
+        json!({"kind": "control", "name": topic_30}),
+    ];
+    for (n, seat) in seats.into_iter().enumerate() {
+        let mut body = spent_worker_turn(Some("claude-a"));
+        body["id"] = json!(format!("20261219T120000Z-host-a-seat-1-{}", n + 1));
+        body["seat"] = seat;
+        b.turn(2, &format!("turn-long-{n}"), body).await;
+    }
+
+    let events = b.spent_events();
+    assert_eq!(events.len(), 7);
+    let unique: BTreeSet<&str> = events
+        .iter()
+        .map(|e| e.body["seat"].as_str().unwrap())
+        .collect();
+    assert_eq!(unique.len(), 7);
+    assert!(unique.contains(topic_30.as_str()));
 }
 
 #[tokio::test]
@@ -310,24 +424,26 @@ async fn non_spent_turn_endings_publish_nothing() {
 async fn missing_or_unresolvable_fields_skip_without_error() {
     let b = bench();
 
-    // Register `claude-a` on `host-b` only, so `host-a` turns cannot resolve it.
-    let other_host = account_reading("host-b", "claude-a", "5e1f0c2a9b77", None);
+    // Register `claude-a` on `host-a`, and `claude-b` on `host-b` only.
+    let own_host = account_reading("host-a", "claude-a", "5e1f0c2a9b77", None);
+    b.account("acct-own", "host-a", own_host).await;
+    let other_host = account_reading("host-b", "claude-b", "0a1b2c3d4e5f", None);
     b.account("acct-other", "host-b", other_host).await;
 
-    let mut no_runtime = spent_worker_turn(Some("0a1b2c3d4e5f"));
+    let mut no_runtime = spent_worker_turn(Some("claude-a"));
     no_runtime.as_object_mut().unwrap().remove("runtime");
 
-    let mut null_family = spent_worker_turn(Some("0a1b2c3d4e5f"));
+    let mut null_family = spent_worker_turn(Some("claude-a"));
     null_family["family"] = Value::Null;
 
-    let mut no_model = spent_worker_turn(Some("0a1b2c3d4e5f"));
+    let mut no_model = spent_worker_turn(Some("claude-a"));
     no_model.as_object_mut().unwrap().remove("model");
 
     let no_account = spent_worker_turn(None);
     let unknown_login = spent_worker_turn(Some("claude-unknown"));
-    let wrong_host_login = spent_worker_turn(Some("claude-a"));
+    let wrong_host_login = spent_worker_turn(Some("claude-b"));
 
-    let mut bad_host = spent_worker_turn(Some("0a1b2c3d4e5f"));
+    let mut bad_host = spent_worker_turn(Some("claude-a"));
     bad_host["host"] = json!("host.with.dot");
 
     for (n, (label, mut body)) in [

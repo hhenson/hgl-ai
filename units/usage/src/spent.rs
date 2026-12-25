@@ -2,8 +2,8 @@
 //! `crates/proto/src/usage.rs::QuotaRefusal` and `crates/proto/src/events.rs::Event::for_refusal`.
 //!
 //! When `evt.bridge.turn` (v2 or v3) reports an `allowance-spent` turn ending, usage resolves
-//! the 12-hex vendor account fingerprint from the turn or standing binding/account records and
-//! publishes `evt.usage.spent.v1` idempotently under a deterministic event id.
+//! the 12-hex vendor account fingerprint from standing binding/account records tied to the
+//! turn and publishes `evt.usage.spent.v1` idempotently under a deterministic event id.
 
 use anyhow::{Result, bail};
 use hgl_ai_kit::clock::parse_stamp;
@@ -77,19 +77,23 @@ fn is_allowance_spent(body: &Value) -> bool {
 }
 
 /// A seat's parts formatted as v2's seat token (`^[a-z0-9][a-z0-9_-]{0,31}$`) for
-/// `evt.usage.spent.v1`.
+/// `evt.usage.spent.v1`. When `<role|name>-<issue>` exceeds 32 bytes, a bounded
+/// `<prefix>_<16-hex>` token hashed from the canonical seat key preserves distinctions.
 fn seat_name(seat: &Seat) -> String {
+    let bounded = |base: &str| {
+        let key = seat.key().unwrap_or_else(|_| seat.written());
+        let digest = format!("{:x}", Sha256::digest(key));
+        let prefix: String = base.chars().take(15).collect();
+        format!("{prefix}_{}", &digest[..16])
+    };
     match seat {
         Seat::Control { name } => name.clone(),
         Seat::Worker { role, issue, .. } => {
             let candidate = format!("{role}-{issue}");
             if is_seat(&candidate) {
                 candidate
-            } else if is_seat(role) {
-                role.clone()
             } else {
-                // `role` is ASCII `[a-z0-9-]` starting with `[a-z]`; 32 bytes fit `is_seat`.
-                role.chars().take(32).collect()
+                bounded(role)
             }
         }
         Seat::Topic { name, issue, .. } => {
@@ -97,7 +101,7 @@ fn seat_name(seat: &Seat) -> String {
             if is_seat(&candidate) {
                 candidate
             } else {
-                name.clone()
+                bounded(name)
             }
         }
     }
@@ -105,11 +109,13 @@ fn seat_name(seat: &Seat) -> String {
 
 struct SpentTurn {
     source_id: String,
+    place: u64,
     turn_id: String,
     runtime: Runtime,
     host: String,
     seat: Seat,
     family: String,
+    started_at: String,
     at: String,
     model: Option<String>,
     account: Option<String>,
@@ -150,6 +156,11 @@ fn read_turn(msg: &Message) -> Option<SpentTurn> {
         warn_skip(id, turn_id, "missing or invalid family");
         return None;
     };
+    let started = body["started_at"].as_str();
+    let Some(started_at) = started.filter(|s| check_stamp(s).is_ok()) else {
+        warn_skip(id, turn_id, "missing or invalid started_at timestamp");
+        return None;
+    };
     let at = body["ended_at"].as_str();
     let Some(at) = at.filter(|s| check_stamp(s).is_ok()) else {
         warn_skip(id, turn_id, "missing or invalid ended_at timestamp");
@@ -170,11 +181,13 @@ fn read_turn(msg: &Message) -> Option<SpentTurn> {
         .map(str::to_owned);
     Some(SpentTurn {
         source_id: msg.env.id.clone(),
+        place: msg.place.seq,
         turn_id: turn_id.to_owned(),
         runtime,
         host: host.to_owned(),
         seat,
         family: family.to_owned(),
+        started_at: started_at.to_owned(),
         at: at.to_owned(),
         model: non_empty_str(&body["model"]),
         account: non_empty_str(&body["account"]),
@@ -208,29 +221,21 @@ async fn standing_binding(hub: &dyn Hub, turn: &SpentTurn) -> Result<Option<Boun
         .cloned())
 }
 
-fn newest<'a>(iter: impl Iterator<Item = &'a UsageRecord>) -> Option<&'a UsageRecord> {
-    iter.max_by(|a, b| {
-        let key = |r: &'a UsageRecord| {
-            (
-                r.place,
-                parse_stamp(&r.collected_at),
-                parse_stamp(&r.observed_at),
-                &r.account,
-            )
-        };
-        key(a).cmp(&key(b))
-    })
-}
-
 async fn resolve_account(
     hub: &dyn Hub,
-    runtime: Runtime,
-    host: &str,
+    turn: &SpentTurn,
     named: &str,
 ) -> Result<Option<(String, Option<String>)>> {
-    let prefix = format!("doc.usage.account.{runtime}.");
+    let Some(started) = parse_stamp(&turn.started_at) else {
+        return Ok(None);
+    };
+    let Some(ended) = parse_stamp(&turn.at) else {
+        return Ok(None);
+    };
+    let prefix = format!("doc.usage.account.{}.", turn.runtime);
     let forgotten = store::read_forgotten(hub).await?;
-    let mut records = Vec::new();
+    let mut by_login = Vec::new();
+    let mut by_profile = Vec::new();
     for name in hub.doc_keys(&prefix).await? {
         let Some(doc) = hub.doc_get(&name).await? else {
             continue;
@@ -239,35 +244,50 @@ async fn resolve_account(
             tracing::warn!(name, "skipping unreadable usage record");
             continue;
         };
-        if !store::is_forgotten(&record, &forgotten) {
-            records.push(record);
+        if record.host != turn.host {
+            continue;
+        }
+        if record.login.as_deref() == Some(named) {
+            by_login.push(record);
+        } else if record.login.is_none() && record.profile.as_deref() == Some(named) {
+            by_profile.push(record);
         }
     }
-    let by_login = records
+    let matching = if !by_login.is_empty() {
+        by_login
+    } else {
+        by_profile
+    };
+    if matching.is_empty() {
+        return Ok(None);
+    }
+    // If any standing record for this login moved past the turn's EVT place, standing
+    // documents alone cannot prove which account was active when the turn ran.
+    if matching.iter().any(|r| r.place > turn.place) {
+        return Ok(None);
+    }
+    let active: Vec<&UsageRecord> = matching
         .iter()
-        .filter(|r| r.host == host && r.login.as_deref() == Some(named) && r.replaced_by.is_none());
-    if let Some(rec) = newest(by_login) {
-        return Ok(Some((rec.account.clone(), rec.profile.clone())));
+        .filter(|r| r.replaced_by.is_none() && !store::is_forgotten(r, &forgotten))
+        .collect();
+    if active.len() != 1 {
+        return Ok(None);
     }
-    let by_profile = records.iter().filter(|r| {
-        r.host == host
-            && r.login.is_none()
-            && r.profile.as_deref() == Some(named)
-            && r.replaced_by.is_none()
-    });
-    if let Some(rec) = newest(by_profile) {
-        return Ok(Some((rec.account.clone(), rec.profile.clone())));
+    let rec = active[0];
+    let stamps_at_most = |r: &UsageRecord, limit| {
+        parse_stamp(&r.observed_at).is_some_and(|t| t <= limit)
+            && parse_stamp(&r.collected_at).is_some_and(|t| t <= limit)
+    };
+    if !stamps_at_most(rec, ended) {
+        return Ok(None);
     }
-    if check_account(named).is_ok() {
-        let on_host = records
-            .iter()
-            .filter(|r| r.account == named && r.host == host);
-        let any_host = || newest(records.iter().filter(|r| r.account == named));
-        let rec = newest(on_host).or_else(any_host);
-        let profile = rec.and_then(|r| r.profile.clone());
-        return Ok(Some((named.to_owned(), profile)));
+    // When this login has switched accounts (another standing, replaced, or forgotten
+    // record exists for it), require all records to predate the turn's start so a mid-turn
+    // switch is never misattributed.
+    if matching.len() > 1 && !matching.iter().all(|r| stamps_at_most(r, started)) {
+        return Ok(None);
     }
-    Ok(None)
+    Ok(Some((rec.account.clone(), rec.profile.clone())))
 }
 
 /// Publish `evt.usage.spent.v1` if `msg` is a validated `evt.bridge.turn` (v2 or v3) ending
@@ -299,7 +319,7 @@ pub async fn publish_if_spent(hub: &dyn Hub, msg: &Message) -> Result<bool> {
         warn_skip(&turn.source_id, &turn.turn_id, "missing account");
         return Ok(false);
     };
-    let resolved = resolve_account(hub, turn.runtime, &turn.host, &named).await?;
+    let resolved = resolve_account(hub, &turn, &named).await?;
     let Some((account, record_profile)) = resolved else {
         warn_skip(
             &turn.source_id,
