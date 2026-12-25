@@ -16,8 +16,33 @@ mod imp {
     use super::Found;
     use std::{
         io::{Error, ErrorKind, Result},
-        path::Path,
+        path::{Path, PathBuf},
     };
+
+    /// How a process's files are looked up. A test can deny one.
+    pub(super) struct Lookup {
+        pub link: fn(&Path) -> Result<PathBuf>,
+        pub files: fn(&Path) -> Result<Vec<PathBuf>>,
+    }
+
+    pub(super) const KERNEL: Lookup = Lookup { link, files };
+
+    fn link(path: &Path) -> Result<PathBuf> {
+        std::fs::read_link(path)
+    }
+
+    /// The entries of a process's `fd`, but for those closed meanwhile.
+    fn files(dir: &Path) -> Result<Vec<PathBuf>> {
+        let mut found = Vec::new();
+        for file in std::fs::read_dir(dir)? {
+            match file {
+                Ok(file) => found.push(file.path()),
+                Err(e) if ended(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(found)
+    }
 
     /// The inode of the host's own PID namespace, which the kernel fixes
     /// (`PROC_PID_INIT_INO`).
@@ -31,10 +56,11 @@ mod imp {
         }
         // SAFETY: geteuid has no preconditions.
         let account = unsafe { libc::geteuid() };
-        scan(Path::new("/proc"), std::process::id(), account, root)
+        let own = std::process::id();
+        scan(&KERNEL, Path::new("/proc"), own, account, root)
     }
 
-    pub(super) fn scan(proc: &Path, own: u32, account: u32, root: &Path) -> Found {
+    pub(super) fn scan(lookup: &Lookup, proc: &Path, own: u32, account: u32, root: &Path) -> Found {
         let (mut listed, mut closed) = (false, None);
         for entry in std::fs::read_dir(proc).map_err(|e| format!("/proc: {e}"))? {
             let entry = entry.map_err(|e| format!("/proc: {e}"))?;
@@ -47,7 +73,7 @@ mod imp {
                 continue;
             }
             let failed = |e: Error| format!("process {pid}: {e}");
-            match uses(&entry.path(), root).map_err(failed)? {
+            match uses(lookup, &entry.path(), root).map_err(failed)? {
                 Some(true) => return Ok(Some(pid)),
                 Some(false) => {}
                 // One further on may be seen in the tree, which says more.
@@ -71,9 +97,9 @@ mod imp {
 
     /// Whether the process is in the tree. `None` where it hides something, and what it shows
     /// is not in the tree.
-    fn uses(process: &Path, root: &Path) -> Result<Option<bool>> {
+    fn uses(lookup: &Lookup, process: &Path, root: &Path) -> Result<Option<bool>> {
         let mut shown = true;
-        let mut below = |link: &Path| match std::fs::read_link(link) {
+        let mut below = |link: &Path| match (lookup.link)(link) {
             Ok(path) => Ok(path.starts_with(root)),
             Err(e) if ended(&e) => Ok(false),
             Err(e) if e.kind() == ErrorKind::PermissionDenied => {
@@ -85,14 +111,11 @@ mod imp {
         if below(&process.join("cwd"))? {
             return Ok(Some(true));
         }
-        match std::fs::read_dir(process.join("fd")) {
+        match (lookup.files)(&process.join("fd")) {
             Ok(files) => {
                 for file in files {
-                    match file {
-                        Ok(file) if below(&file.path())? => return Ok(Some(true)),
-                        Ok(_) => {}
-                        Err(e) if ended(&e) => {}
-                        Err(e) => return Err(e),
+                    if below(&file)? {
+                        return Ok(Some(true));
                     }
                 }
             }
@@ -104,8 +127,8 @@ mod imp {
     }
 
     /// The name of a process that hides its files, if it may be a worker: one of this account.
-    /// Two kinds that each login has are none: the helper of the account's service manager,
-    /// and the SSH server's process of a session.
+    /// Two that each login has are none, each known by itself and by the parent that it alone
+    /// has: the helper of the account's service manager, and the SSH server's of a session.
     fn hidden_worker(proc: &Path, pid: u32, account: u32) -> Result<Option<String>> {
         let Some(status) = Status::read(proc, pid)? else {
             return Ok(None);
@@ -113,18 +136,24 @@ mod imp {
         if !status.accounts.contains(&account) {
             return Ok(None);
         }
-        let group = std::fs::read_to_string(proc.join(format!("{pid}/cgroup")));
-        // The manager keeps this scope for itself. What it starts has another.
-        if group.is_ok_and(|group| group.lines().any(|line| line.ends_with("/init.scope"))) {
-            return Ok(None);
-        }
-        if let Some(parent) = Status::read(proc, status.parent)?
-            && parent.name.starts_with("sshd")
-            && parent.accounts.iter().all(|id| *id == 0)
-        {
-            return Ok(None);
-        }
-        Ok(Some(status.name))
+        let Some(parent) = Status::read(proc, status.parent)? else {
+            return Ok(Some(status.name));
+        };
+        let known = match status.name.as_str() {
+            "(sd-pam)" => {
+                // The manager keeps this scope for itself. What it starts has another.
+                let own = format!("/user@{account}.service/init.scope");
+                let group = std::fs::read_to_string(proc.join(format!("{pid}/cgroup")));
+                parent.name == "systemd"
+                    && group.is_ok_and(|group| group.lines().any(|line| line.ends_with(&own)))
+            }
+            // Only the server itself starts one of its name. A session's command has its own.
+            "sshd" | "sshd-session" => {
+                parent.name == status.name && parent.accounts.iter().all(|id| *id == 0)
+            }
+            _ => false,
+        };
+        Ok((!known).then_some(status.name))
     }
 
     /// What every account can read of a process.
@@ -170,19 +199,39 @@ mod imp {
 
 #[cfg(not(target_os = "linux"))]
 mod imp {
-    use super::{Found, Listing, whole};
+    use super::{Found, Listing, Seen};
     use std::{
         path::Path,
-        process::{Command, Stdio},
+        process::{Command, Output, Stdio},
     };
 
     pub fn running_in(root: &Path) -> Found {
         // SAFETY: geteuid has no preconditions.
         let account = unsafe { libc::geteuid() };
+        let (seen, out) = list(root, None)?;
+        if account != 0 {
+            // Lsof shows some of other accounts' files and cannot read the rest, so only a
+            // second list, of this account alone, can be without a gap.
+            if !matches!(out.status.code(), Some(0 | 1)) {
+                return Err(format!("lsof: {}", out.status));
+            }
+            if let Some(pid) = seen.visible()? {
+                return Ok(Some(pid));
+            }
+            return judge(list(root, Some(account))?);
+        }
+        judge((seen, out))
+    }
+
+    fn judge((seen, out): (Seen, Output)) -> Found {
+        let diagnostics = String::from_utf8_lossy(&out.stderr);
+        seen.whole(out.status.success(), &diagnostics)
+    }
+
+    fn list(root: &Path, account: Option<u32>) -> Result<(Seen, Output), String> {
         let start = |program: &str| {
             let mut lsof = Command::new(program);
-            if account != 0 {
-                // Of others it can read no files, which would leave each listing unproved.
+            if let Some(account) = account {
                 lsof.args(["-u", &account.to_string()]);
             }
             lsof.args(["-n", "-P", "+w", "-R", "-F", "pRfn"])
@@ -199,23 +248,49 @@ mod imp {
         let lsof = child.id();
         let out = child.wait_with_output().map_err(|e| format!("lsof: {e}"))?;
         let own = std::process::id();
-        let found = Listing { root, own, lsof }.read(&String::from_utf8_lossy(&out.stdout));
-        whole(
-            found,
-            out.status.success(),
-            &String::from_utf8_lossy(&out.stderr),
-        )
+        let seen = Listing { root, own, lsof }.read(&String::from_utf8_lossy(&out.stdout))?;
+        Ok((seen, out))
     }
 }
 
-/// A listing proves that nobody is in the tree only if lsof had nothing to report. Who it
-/// shows in the tree is there in any case.
+/// What a listing shows of the tree.
 #[cfg(any(test, not(target_os = "linux")))]
-fn whole(found: Found, success: bool, diagnostics: &str) -> Found {
-    match (found, diagnostics.trim().lines().next()) {
-        (Ok(None), Some(first)) => Err(format!("lsof: {first}")),
-        (Ok(None), None) if !success => Err("lsof failed".into()),
-        (found, _) => found,
+#[derive(Debug, PartialEq)]
+struct Seen {
+    /// One that is in the tree.
+    found: Option<u32>,
+    /// One whose files lsof could not read.
+    unread: Option<u32>,
+    /// Whether it shows lsof itself in the tree.
+    proved: bool,
+}
+
+#[cfg(any(test, not(target_os = "linux")))]
+impl Seen {
+    /// Who is seen in the tree, where a gap is no matter.
+    fn visible(&self) -> Found {
+        if self.found.is_none() && !self.proved {
+            return Err("lsof does not list itself in the tree".into());
+        }
+        Ok(self.found)
+    }
+
+    /// A listing proves that nobody is in the tree only without a gap, and if lsof had
+    /// nothing to report. Who it shows in the tree is there in any case.
+    fn whole(&self, success: bool, diagnostics: &str) -> Found {
+        if self.visible()?.is_some() {
+            return Ok(self.found);
+        }
+        if let Some(pid) = self.unread {
+            return Err(format!("lsof could not read the files of process {pid}"));
+        }
+        if let Some(first) = diagnostics.trim().lines().next() {
+            return Err(format!("lsof: {first}"));
+        }
+        if !success {
+            return Err("lsof failed".into());
+        }
+        Ok(None)
     }
 }
 
@@ -229,7 +304,7 @@ struct Listing<'a> {
 
 #[cfg(any(test, not(target_os = "linux")))]
 impl Listing<'_> {
-    fn read(&self, text: &str) -> Found {
+    fn read(&self, text: &str) -> Result<Seen, String> {
         let (mut pid, mut parent, mut file) = (0u32, 0u32, "");
         let (mut proved, mut found, mut unread) = (false, None, None);
         for line in text.lines() {
@@ -267,13 +342,11 @@ impl Listing<'_> {
                 _ => {}
             }
         }
-        if let (None, Some(pid)) = (found, unread) {
-            return Err(format!("lsof could not read the files of process {pid}"));
-        }
-        if found.is_none() && !proved {
-            return Err("lsof does not list itself in the tree".into());
-        }
-        Ok(found)
+        Ok(Seen {
+            found,
+            unread,
+            proved,
+        })
     }
 }
 
@@ -284,7 +357,7 @@ mod tests {
     fn read(text: &str) -> Found {
         let root = Path::new("/work/demo#12");
         let (own, lsof) = (7, 8);
-        Listing { root, own, lsof }.read(text)
+        Listing { root, own, lsof }.read(text)?.whole(true, "")
     }
     const OWN: &str = "p7\nR1\nfcwd\nn/work/demo#12\np8\nR7\nfcwd\nn/work/demo#12\n\
                        p9\nR8\nfcwd\nn/work/demo#12\n";
@@ -320,10 +393,19 @@ mod tests {
             let text = format!("{text}p21\nR1\nfcwd\nn/work/demo#12\n");
             assert_eq!(read(&text), Ok(Some(21)), "{gap}");
         }
-        assert_eq!(whole(Ok(None), true, ""), Ok(None));
-        assert!(whole(Ok(None), false, "").is_err());
-        assert!(whole(Ok(None), true, "lsof: WARNING: no\n").is_err());
-        assert_eq!(whole(Ok(Some(21)), false, "lsof: no"), Ok(Some(21)));
+        let seen = |found, unread| Seen {
+            found,
+            unread,
+            proved: true,
+        };
+        assert_eq!(seen(None, None).whole(true, ""), Ok(None));
+        assert!(seen(None, None).whole(false, "").is_err());
+        let warning = "lsof: WARNING: no\n";
+        assert!(seen(None, None).whole(true, warning).is_err());
+        assert_eq!(seen(Some(21), None).whole(false, warning), Ok(Some(21)));
+        // The list of every account has gaps, and still names who it shows.
+        assert_eq!(seen(None, Some(20)).visible(), Ok(None));
+        assert_eq!(seen(Some(21), Some(20)).visible(), Ok(Some(21)));
     }
 
     /// A `/proc` of files, in which this command is process 7 of account 5.
@@ -345,53 +427,90 @@ mod tests {
             let status = format!("Name:\t{name}\nPPid:\t{parent}\nUid:\t{ids}\n");
             std::fs::write(dir.join("status"), status).unwrap();
         }
-        fn hide(&self, pid: u32, hidden: bool) {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = if hidden { 0 } else { 0o700 };
-            let mode = std::fs::Permissions::from_mode(mode);
-            std::fs::set_permissions(self.0.path().join(format!("{pid}/fd")), mode).unwrap();
+        fn open(&self, pid: u32, file: &str) {
+            let link = self.0.path().join(format!("{pid}/fd/3"));
+            std::os::unix::fs::symlink(file, link).unwrap();
+        }
+        /// Deny the lookup of `what`, `cwd` or `fd`, as the kernel does.
+        fn hide(&self, pid: u32, what: &str) {
+            let mark = self.0.path().join(format!("{pid}/{what}.denied"));
+            std::fs::write(mark, "").unwrap();
+        }
+        fn group(&self, pid: u32, group: &str) {
+            let path = self.0.path().join(format!("{pid}/cgroup"));
+            std::fs::write(path, format!("0::{group}\n")).unwrap();
         }
         fn scan(&self) -> Found {
-            imp::scan(self.0.path(), 7, 5, Path::new("/work/demo#12"))
+            fn denied(path: &Path) -> std::io::Result<()> {
+                if path.with_extension("denied").exists() {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                Ok(())
+            }
+            let lookup = imp::Lookup {
+                link: |path| denied(path).and_then(|()| (imp::KERNEL.link)(path)),
+                files: |path| denied(path).and_then(|()| (imp::KERNEL.files)(path)),
+            };
+            let root = Path::new("/work/demo#12");
+            imp::scan(&lookup, self.0.path(), 7, 5, root)
         }
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn a_worker_that_hides_its_files_leaves_the_tree_unproved() {
+        for what in ["cwd", "fd"] {
+            let all = Processes::new();
+            all.add(20, "agent", 1, 5, "/");
+            assert_eq!(all.scan(), Ok(None));
+            all.hide(20, what);
+            let why = all.scan().unwrap_err();
+            assert!(why.contains("process 20 (agent)"), "{why}");
+            // Who is seen in the tree goes first, in whatever order they are listed.
+            all.add(21, "sh", 1, 5, "/work/demo#12/src");
+            all.add(19, "sh", 1, 5, "/");
+            assert_eq!(all.scan(), Ok(Some(21)));
+        }
+        // What it does show counts.
         let all = Processes::new();
         all.add(20, "agent", 1, 5, "/");
-        assert_eq!(all.scan(), Ok(None));
-        all.hide(20, true);
-        let why = all.scan().unwrap_err();
-        assert!(why.contains("process 20 (agent)"), "{why}");
-        // Who is seen in the tree goes first, in whatever order they are listed.
-        all.add(21, "sh", 1, 5, "/work/demo#12/src");
-        all.add(19, "sh", 1, 5, "/");
-        assert_eq!(all.scan(), Ok(Some(21)));
-        all.hide(20, false);
+        all.open(20, "/work/demo#12/build/log");
+        all.hide(20, "cwd");
+        assert_eq!(all.scan(), Ok(Some(20)));
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn a_hidden_process_that_is_no_worker_is_passed_over() {
+        const MANAGER: &str = "/user.slice/user@5.service/init.scope";
         let all = Processes::new();
         all.add(20, "other", 1, 6, "/");
         all.add(30, "sshd", 1, 0, "/");
         all.add(31, "sshd", 30, 5, "/");
-        all.add(40, "(sd-pam)", 1, 5, "/");
-        let group = "0::/user.slice/user@5.service/init.scope\n";
-        std::fs::write(all.0.path().join("40/cgroup"), group).unwrap();
-        // The name alone proves nothing.
-        all.add(50, "sshd", 1, 5, "/");
+        all.add(39, "systemd", 1, 5, "/");
+        all.add(40, "(sd-pam)", 39, 5, "/");
+        all.group(40, MANAGER);
         for pid in [20, 31, 40] {
-            all.hide(pid, true);
+            all.hide(pid, "fd");
         }
         assert_eq!(all.scan(), Ok(None));
-        all.hide(50, true);
-        assert!(all.scan().unwrap_err().contains("process 50"));
-        for pid in [20, 31, 40, 50] {
-            all.hide(pid, false);
+
+        // Neither the name, the parent nor the group alone tells that it is no worker.
+        for (name, parent, group) in [
+            ("worker", 30, "/"),
+            ("sshd", 39, "/"),
+            ("worker", 39, MANAGER),
+            ("(sd-pam)", 39, "/app.slice/init.scope"),
+            ("(sd-pam)", 30, MANAGER),
+        ] {
+            let all = Processes::new();
+            all.add(30, "sshd", 1, 0, "/");
+            all.add(39, "systemd", 1, 5, "/");
+            all.add(50, name, parent, 5, "/");
+            all.group(50, group);
+            all.hide(50, "fd");
+            let why = all.scan().unwrap_err();
+            assert!(why.contains("process 50"), "{name} {parent} {group}: {why}");
         }
     }
 
@@ -400,8 +519,7 @@ mod tests {
     fn an_open_file_counts_and_a_listing_without_this_command_does_not() {
         let all = Processes::new();
         all.add(20, "cat", 1, 6, "/");
-        let file = all.0.path().join("20/fd/3");
-        std::os::unix::fs::symlink("/work/demo#12/build/log", file).unwrap();
+        all.open(20, "/work/demo#12/build/log");
         assert_eq!(all.scan(), Ok(Some(20)));
         std::fs::remove_dir_all(all.0.path().join("20")).unwrap();
         std::fs::remove_dir_all(all.0.path().join("7")).unwrap();

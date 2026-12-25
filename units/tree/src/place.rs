@@ -208,6 +208,8 @@ pub(crate) struct Place {
     pub repo: String,
     pub task: Option<TaskKey>,
     pub suffix: Option<&'static str>,
+    /// Where the host keeps what is saved of any place.
+    pub salvage: PathBuf,
 }
 impl Place {
     pub fn parse(t: &Trees, key: &str) -> Result<Self> {
@@ -253,6 +255,7 @@ impl Place {
             repo: repo.to_string(),
             task,
             suffix,
+            salvage: t.layout.salvage_dir(),
         })
     }
     pub fn primary(&self, t: &Trees) -> Result<Self> {
