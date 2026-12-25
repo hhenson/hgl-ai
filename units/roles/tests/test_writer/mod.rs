@@ -214,7 +214,13 @@ if hgl-ai note send --kind blocked --body stuck >no-blocked 2>&1; then exit 1; f
     assert_eq!(f.head(), task);
     assert!(!f.src.join("drain-test").exists());
     let prompt = said("prompt");
-    for part in [BUILD, "runs 5 times", "roles run-tests", "--kind report"] {
+    for part in [
+        BUILD,
+        "runs 5 times",
+        "roles run-tests",
+        "--kind report",
+        "hgl-ai issues show REPO#N",
+    ] {
         assert!(prompt.contains(part), "{part}: {prompt}");
     }
 

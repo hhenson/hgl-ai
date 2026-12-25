@@ -133,6 +133,25 @@ Roll back to a version before hgl-ai#3804, whose bindings need links, in this or
 In `cap` a binding that keeps its copy under the earlier version ends "not signed in".
 Without a sandbox it runs on that copy until the next renewal, which reaches no other.
 
+## A login on macOS
+
+There the CLI prefers the user's keychain, which on a single-user Mac is the person's own
+(hgl-ai#5426, `src/claude/keychain.rs`). A login is a file in its own directory all the same:
+
+- Each start of the CLI is under a Seatbelt profile that denies the users' keychains. The
+  CLI then keeps the sign-in in `.credentials.json`, as the vendor documents for a keychain
+  that rejects the write. If it does not, `login` fails and nobody is signed in.
+- In a sandbox already the CLI starts as it is, since profiles do not nest. `cap`'s denies
+  the keychains. In one that allows them no CLI starts, and the command says so.
+- `cap` hides the login's `.credentials.json` from a run there, so the run goes by its
+  binding's copy. That the login was signed out since is then seen by `usage`, not by `run`.
+- The CLI's own renewal wants to write the keychain (2.1.354: "can't save to the Keychain").
+  So `where`, `usage` and `forget` renew by `claude auth login` with the refresh token in
+  `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, which asks no person. An answer 400 or 401 is a refusal.
+  All else under "One sign-in for a login's bindings" holds.
+- No setup token (v2's `claude.oauth`): its scope is `user:inference` alone, so `/usage` has
+  no figures for it, and the bridge starts no turn under a login without figures.
+
 ## MCP servers
 
 A run has none (hgl-ai#3661). A worker reads text that others wrote and runs with no
@@ -297,5 +316,7 @@ from the credentials that would override a login; a login is placed by its accou
   adaptor keeps the file in the binding directory even when given `HGL_AI_TASK_DIR`.
 - For #2450, on the real CLI: that it signs in without a terminal, and finds a session
   moved into its cwd's project for `--resume`.
-- On macOS a login's own directory is not available (v2: login profiles need Linux).
+- On macOS (hgl-ai#5426) nothing has run against the real CLI yet: that its sign-in falls
+  back to the file under the profile, that a running worker's CLI reads the file again after
+  a renewal, and that the sign-in of a run in `cap` is found.
 - `recipe.toml` and `tests.toml` have no settled format yet.

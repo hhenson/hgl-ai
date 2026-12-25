@@ -101,6 +101,9 @@ pub struct Limits {
     /// How long doctor waits for a service's health report.
     #[serde(skip_serializing_if = "is_health")]
     pub health_seconds: u32,
+    /// How long `install start` waits for a started service's health report.
+    #[serde(skip_serializing_if = "is_start_health")]
+    pub start_health_seconds: u32,
     /// The oldest reading of a login's usage that doctor accepts.
     #[serde(skip_serializing_if = "is_usage_age")]
     pub usage_age_seconds: u32,
@@ -120,6 +123,7 @@ const LIMITS: Limits = Limits {
     adaptor_seconds: 300,
     command_seconds: crate::sys::TIME_LIMIT.as_secs() as u32,
     health_seconds: 20,
+    start_health_seconds: 90,
     usage_age_seconds: 300,
     program_mib: 512,
     store_warn_percent: 60,
@@ -131,6 +135,9 @@ fn is_command(seconds: &u32) -> bool {
 }
 fn is_health(seconds: &u32) -> bool {
     *seconds == LIMITS.health_seconds
+}
+fn is_start_health(seconds: &u32) -> bool {
+    *seconds == LIMITS.start_health_seconds
 }
 fn is_usage_age(seconds: &u32) -> bool {
     *seconds == LIMITS.usage_age_seconds
@@ -151,6 +158,7 @@ struct Figures {
     adaptor_seconds: Option<u32>,
     command_seconds: Option<u32>,
     health_seconds: Option<u32>,
+    start_health_seconds: Option<u32>,
     usage_age_seconds: Option<u32>,
     program_mib: Option<u32>,
     store_warn_percent: Option<u32>,
@@ -163,6 +171,7 @@ impl Figures {
             self.adaptor_seconds,
             self.command_seconds,
             self.health_seconds,
+            self.start_health_seconds,
             self.usage_age_seconds,
             self.program_mib,
             self.store_warn_percent,
@@ -174,17 +183,21 @@ impl Figures {
     fn over(self, now: Limits, role: Role) -> Result<Limits> {
         let hubs = [
             self.health_seconds,
+            self.start_health_seconds,
             self.store_warn_percent,
             self.store_fail_percent,
         ];
         ensure!(
             role == Role::Hub || (hubs.iter().all(Option::is_none) && self.pair.is_none()),
-            "limits.health_seconds, limits.store_warn_percent, limits.store_fail_percent and limits.pair act on the hub's host alone"
+            "limits.health_seconds, limits.start_health_seconds, limits.store_warn_percent, limits.store_fail_percent and limits.pair act on the hub's host alone"
         );
         let limits = Limits {
             adaptor_seconds: self.adaptor_seconds.unwrap_or(now.adaptor_seconds),
             command_seconds: self.command_seconds.unwrap_or(now.command_seconds),
             health_seconds: self.health_seconds.unwrap_or(now.health_seconds),
+            start_health_seconds: self
+                .start_health_seconds
+                .unwrap_or(now.start_health_seconds),
             usage_age_seconds: self.usage_age_seconds.unwrap_or(now.usage_age_seconds),
             program_mib: self.program_mib.unwrap_or(now.program_mib),
             store_warn_percent: self.store_warn_percent.unwrap_or(now.store_warn_percent),
@@ -204,6 +217,8 @@ fn adaptor_seconds_least() -> u32 {
 }
 /// Less would leave the probes of cap no time to start.
 const COMMAND_SECONDS_LEAST: u32 = 10;
+/// Bounds for `install start`'s health-report wait.
+const START_HEALTH_SECONDS: std::ops::RangeInclusive<u32> = 1..=3600;
 impl Default for Limits {
     fn default() -> Self {
         LIMITS
@@ -222,6 +237,12 @@ impl Limits {
         ensure!(
             self.command_seconds >= COMMAND_SECONDS_LEAST,
             "limits.command_seconds must be at least {COMMAND_SECONDS_LEAST}"
+        );
+        ensure!(
+            START_HEALTH_SECONDS.contains(&self.start_health_seconds),
+            "limits.start_health_seconds must be {} to {}",
+            START_HEALTH_SECONDS.start(),
+            START_HEALTH_SECONDS.end()
         );
         for (name, figure) in [
             ("health_seconds", self.health_seconds),
@@ -1513,6 +1534,7 @@ mod tests {
                 .and_then(|f| f.over(now, role))
         };
         let first = Limits::default();
+        assert_eq!(first.start_health_seconds, 90);
         assert_eq!(
             (first.store_warn_percent, first.store_fail_percent),
             (60, 85)
@@ -1521,7 +1543,7 @@ mod tests {
         let own = stage("store_warn_percent=70", own, Role::Hub).unwrap();
         let own = stage("store_fail_percent=90", own, Role::Hub).unwrap();
         let own = stage(
-            "command_seconds=90\nhealth_seconds=30\nusage_age_seconds=600\nprogram_mib=64",
+            "command_seconds=90\nhealth_seconds=30\nstart_health_seconds=120\nusage_age_seconds=600\nprogram_mib=64",
             own,
             Role::Hub,
         )
@@ -1530,6 +1552,7 @@ mod tests {
             adaptor_seconds: 600,
             command_seconds: 90,
             health_seconds: 30,
+            start_health_seconds: 120,
             usage_age_seconds: 600,
             program_mib: 64,
             store_warn_percent: 70,
@@ -1537,6 +1560,11 @@ mod tests {
             ..first
         };
         assert_eq!(own, wanted);
+        for valid in [1, 3600] {
+            let text = format!("start_health_seconds={valid}");
+            let set = stage(&text, own, Role::Hub).unwrap();
+            assert_eq!(set.start_health_seconds, valid);
+        }
         assert_eq!(
             (own.cap_time(), first.cap_time()),
             ("67s".into(), "45s".into())
@@ -1552,13 +1580,21 @@ mod tests {
             "store_percent=60",
             "command_seconds=9",
             "health_seconds=0",
+            "start_health_seconds=0",
+            "start_health_seconds=3601",
+            "start_health_seconds=-1",
+            "start_health_seconds='90s'",
             "usage_age_seconds=0",
             "usage_age_seconds='5m'",
             "program_mib=0",
         ] {
             assert!(stage(bad, own, Role::Hub).is_err(), "{bad}");
         }
-        for hubs in ["store_warn_percent=50", "health_seconds=30"] {
+        for hubs in [
+            "store_warn_percent=50",
+            "health_seconds=30",
+            "start_health_seconds=120",
+        ] {
             assert!(stage(hubs, own, Role::Seat).is_err(), "{hubs}");
         }
         // What is kept, by this installer and by one from before the store's figures.
