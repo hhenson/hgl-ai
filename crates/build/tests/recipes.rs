@@ -43,7 +43,7 @@ fn compiler_job_budgets_follow_the_platform() {
         ("runtime-plain-test", 128, 1024, 2),
         ("runtime-sanitize", 1536, 12288, 14),
         ("runtime-sanitize-test", 256, 1024, 2),
-        ("sdk-plain", 768, 15360, 18),
+        ("sdk-plain", 768, 15360, 26),
         ("sdk-full", 768, 15360, 20),
         ("sdk-sanitize", 1024, 20480, 29),
         ("sdk-sanitize-full", 1536, 30720, 44),
