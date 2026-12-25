@@ -158,6 +158,14 @@ pub(crate) fn act_id(thread: &str, proposal: &str) -> String {
     derived("act", &format!("{thread}.{proposal}"))
 }
 
+/// Whether the decision `id` is one that the deputy proposed in `thread`: it came by no message.
+pub(crate) async fn has_decided(hub: &dyn Hub, thread: &str, id: &str) -> Result<bool> {
+    let of = format!("{PROPOSED}{thread}.");
+    let names = hub.doc_keys(&of).await?;
+    let mut all = names.iter().filter_map(|name| name.strip_prefix(&of));
+    Ok(all.any(|proposal| decision_id(&act_id(thread, proposal)) == id))
+}
+
 /// Whether `request` is one that this unit sent for a proposal of `thread`.
 pub(crate) async fn sent(hub: &dyn Hub, thread: &str, request: &str) -> Result<bool> {
     let prefix = format!("{PROPOSED}{thread}.");

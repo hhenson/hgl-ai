@@ -216,6 +216,12 @@ async fn a_struck_decision_is_undone() {
     let id = t["decisions"][0]["id"].as_str().unwrap().to_owned();
     gate.fleet.decides("r-2", strike(&gate.thread, &id)).await;
     gate.row("decision", [1, 1, 0, 0, 1]).await;
+    // It came by no message, and is told with the one that it rests on.
+    let told = gate.fleet.decided().pop().unwrap().1;
+    assert_eq!(
+        (&told["what"], &told["message"]["text"]),
+        (&json!("struck"), &json!("Weekly?"))
+    );
 }
 
 /// Within one second too.

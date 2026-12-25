@@ -31,7 +31,7 @@ use serde_json::{Value, json, to_value};
 use crate::{
     event::{Ask, Body, Event, Refused, Sender, Signed, fold, note_text, refuse},
     gate,
-    import::mark_id,
+    import::{answer_decision, mark_id},
     mend,
     model::{
         self, Answer, Change, ChangeKind, Choice, Decision, DecisionRef, Fate, Leave, Left, Limits,
@@ -863,33 +863,41 @@ pub(crate) async fn message(hub: &dyn Hub, t: &Thread, id: &str) -> Result<Optio
 /// with, as the record was damaged: it was said after the decision, or its place or the decision's own
 /// message is in doubt.
 async fn unfit(hub: &dyn Hub, t: &Thread, m: &model::Message, d: &Decision) -> Result<bool> {
-    let own = |m: &&model::Message| m.id.as_deref().is_some_and(|id| d.came_by(id));
-    if m.at > d.at || t.messages.iter().filter(own).any(|m| !d.is_said_in(m)) {
+    if m.at > d.at {
         return Ok(true);
     }
     let id = m.id.as_deref().unwrap_or_default();
     // Of one second, the places tell.
-    let said = places(hub, t, &|other| other == id).await?;
-    let decided = places(hub, t, &|other| d.came_by(other)).await?;
+    let said = places(hub, t, &|other| other == id, &|_| true).await?;
+    let decided = places(hub, t, &|other| d.came_by(other), &|m| d.is_said_in(m)).await?;
     Ok(match (said.as_deref(), decided.as_deref()) {
-        // The deputy's decision and that of an imported answer came by no message.
-        (Some([_]), Some([])) => false,
+        // Any other has lost its own.
+        (Some([_]), Some([])) => {
+            d.id != answer_decision(&t.id) && !gate::has_decided(hub, &t.id, &d.id).await?
+        }
         (Some([said]), Some([decided])) => said > decided,
         _ => true,
     })
 }
 
 /// The numbers in `t` of the messages whose id `is` the one: in the record, and where the record has
-/// dropped one. `None` where one is kept beside the record that has no number of a dropped one, and is
-/// not the whole one of the record's either.
+/// dropped one. `None` where one is in doubt: it is not `fit` to be that message, or it is kept beside the
+/// record with no number of a dropped one, and is not the whole one of the record's either.
 pub(crate) async fn places(
     hub: &dyn Hub,
     t: &Thread,
     is: &(dyn Fn(&str) -> bool + Send + Sync),
+    fit: &(dyn Fn(&model::Message) -> bool + Send + Sync),
 ) -> Result<Option<Vec<u64>>> {
-    let kept = (t.older..).zip(&t.messages);
-    let kept = kept.filter(|(_, m)| m.id.as_deref().is_some_and(is));
-    let mut all: Vec<u64> = kept.map(|(n, _)| n).collect();
+    let mut all = Vec::new();
+    for (n, m) in (t.older..).zip(&t.messages) {
+        if m.id.as_deref().is_some_and(is) {
+            if !fit(m) {
+                return Ok(None);
+            }
+            all.push(n);
+        }
+    }
     if t.older == 0 {
         return Ok(Some(all));
     }
@@ -907,6 +915,9 @@ pub(crate) async fn places(
         let Some(Whole { message, n }) = whole else {
             return Ok(None);
         };
+        if message.id.as_deref() != Some(id) || !fit(&message) {
+            return Ok(None);
+        }
         match n.filter(|n| *n < t.older) {
             Some(n) => all.push(n),
             None => {

@@ -1139,14 +1139,16 @@ async fn a_decision_is_not_told_with_later_words() {
     for case in [
         "later",
         "at once",
+        "lost",
         "another's id",
+        "another's id, dropped",
         "dropped",
         "twice",
         "no place",
         "twice and no place",
     ] {
         let seconds = if case == "later" { 30 } else { 0 };
-        let dropped = !["later", "at once", "another's id"].contains(&case);
+        let dropped = !["later", "at once", "lost", "another's id"].contains(&case);
         let fleet = Fleet::new().await;
         let mut up = fleet.start().await;
         fleet.question(&mut up).await;
@@ -1159,6 +1161,7 @@ async fn a_decision_is_not_told_with_later_words() {
         fleet.said("r-4", say(Q, "Last.")).await;
         let t = fleet.thread(Q).await;
         let (decided, mut last) = (&t["messages"][1], t["messages"][3].clone());
+        // Its own message is not there at all where that is lost.
         if case.starts_with("twice") || case == "another's id" {
             last["id"] = json!("r-2");
         }
@@ -1166,13 +1169,21 @@ async fn a_decision_is_not_told_with_later_words() {
         assert_eq!(other["at"] == t["decisions"][0]["at"], seconds == 0);
         other["id"] = json!("r-1");
         let change = match dropped {
-            false if case == "another's id" => json!({ "messages": [other, last] }),
+            false if ["lost", "another's id"].contains(&case) => {
+                json!({ "messages": [other, last] })
+            }
             false => json!({ "messages": [decided, other, last] }),
             true => json!({ "messages": [last], "older": 2 }),
         };
         fleet.breaks(&format!("doc.owner.thread.{Q}"), change).await;
         if dropped {
-            for (n, message) in [decided, &other].into_iter().enumerate() {
+            let mut another = t["messages"][3].clone();
+            another["id"] = json!("r-2");
+            let both = match case {
+                "another's id, dropped" => [&other, &another],
+                _ => [decided, &other],
+            };
+            for (n, message) in both.into_iter().enumerate() {
                 let name = format!("doc.owner.whole.{Q}.{}", message["id"].as_str().unwrap());
                 let mut whole = json!({ "message": message, "n": n });
                 if case.ends_with("no place") && n == 0 {

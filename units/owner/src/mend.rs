@@ -137,7 +137,7 @@ pub(crate) async fn one_each(hub: &dyn Hub, t: &mut Thread, request: &str) -> Re
         let all = decisions.as_deref().unwrap_or_default();
         let mut rests = Vec::new();
         for d in all.iter().filter(|d| d.message.as_ref() == Some(&id)) {
-            let decided = places(hub, t, &|other| d.came_by(other)).await?;
+            let decided = places(hub, t, &|other| d.came_by(other), &|m| d.is_said_in(m)).await?;
             // Where that is in doubt, only the first message is surely from before it.
             let decided = decided.map_or(Some(0), |all| all.into_iter().min());
             rests.push((d, decided));

@@ -224,6 +224,8 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
   that its cookies name, and another user's if the page key came too. A session whose cookie
   the browser no longer has is not reached by that, nor by a sign-out: it lasts for its
   `session_days`, or until its passkey is removed.
+- **A sign-out ends its own session, on the server,** and leaves the cookie, which opens nothing
+  from then on (hgl-ai#5000). Clearing it could take a newer sign-in's, if the answer comes late.
 - **A route that acts for the user** calls `signin::poster` first. It gives the user, or
   refuses: without the cookie and its page key, or another page's request. One that only reads
   for the user calls `signin::session`. The page sends with `send(path, said)` of `session.js`,
@@ -354,10 +356,12 @@ takes one out, each with one tap.
   for events (`wake`) and for all else, with what is known of the cost. The name is written as the
   kit writes a seat in a key: `aide_1` is `aide_5f1`. "At least" stands where a turn has no full
   figure or no price.
-- **What wakes it:** each row of `wakes` in words, with the times as notifier caps them (a day). Not how often it counted: that is in
-  `doc.notifier.wakes`, which has no contract, so the hub gives the console no right to read it.
-  The page says that the counts are not there yet; they are a task of their own (hgl-ai#3993, comment 162836).
-  `hgl-ai notifier wakes` shows it.
+- **What wakes it:** each row of `wakes` in words, with the times as notifier caps them (a day).
+- **How often each row counted,** by day in UTC, from `days` of `doc.notifier.wakes`: the row, its
+  stage, and the wakes, events and notes (units/notifier/README.md, "What wakes the deputy"). It is
+  what was counted, so a row that the rules no longer have is there too, and one at another stage is
+  another row. Rows counted together (`(rows)=others`) are shown as a sum, and a single row of that
+  day, event and stage as "at least".
 
 ## The owner's tap
 
