@@ -1137,27 +1137,158 @@ export function services(docs, now) {
 
 const WINDOWS = { "5h": "5 hours", week: "Week", month: "Month" };
 
-/** Each account with its windows as they were last read. One that another replaced is left out. */
+const windowName = (window, scope) =>
+  [WINDOWS[window] ?? window, !scope || scope === "all" ? "" : scope].filter(Boolean).join(", ");
+
+/** Why an account or a model gets no work from the coordinator, in the contract's order.
+ *  tests/contracts.rs compares them with `doc.coordinator.accounts.v1`. */
+export const CAUSES = {
+  full: "Full",
+  stop: "Stopped by rules",
+  spent: "Spent",
+  reserved: "Reserved",
+  unread: "No current reading",
+  "signed-out": "Signed out",
+  hold: "Held",
+  off: "Off",
+};
+
+const CAUSE_MARKS = {
+  full: "",
+  stop: "warn",
+  spent: "bad",
+  reserved: "warn",
+  unread: "warn",
+  "signed-out": "bad",
+  hold: "warn",
+  off: "",
+};
+
+/** One account's or model's work eligibility from `doc.coordinator.accounts`. */
+function standing(entry, name = "", host = "") {
+  const workers = entry.workers ?? 0;
+  const limit = entry.limit ?? null;
+  if (entry.open) {
+    return { open: true, cause: null, says: "Takes work", mark: "good", until: null, reason: "", detail: "", window: "", stop: null, workers, limit };
+  }
+  const cause = entry.cause ?? "";
+  const window = windowName(entry.window, entry.scope);
+  const stop = entry.stop_at_pct ?? null;
+  const detail = entry.detail ?? "";
+  let reason = "";
+  if (cause === "signed-out") {
+    const extra = detail && detail !== "signed-out" ? detail : "";
+    if (name) {
+      const act = host ? `Sign ${name} in again on ${host}` : `Sign ${name} in again`;
+      reason = extra ? `${act} (${extra})` : act;
+    } else reason = extra;
+  } else if (cause === "spent" && window) {
+    reason = detail ? `${window}: ${detail}` : window;
+  } else if (detail) {
+    reason = detail;
+  } else if (window) {
+    reason = stop !== null ? `${window}, stop at ${stop}%` : window;
+  }
+  return {
+    open: false,
+    cause,
+    says: CAUSES[cause] ?? (cause || "Not open"),
+    mark: CAUSE_MARKS[cause] ?? "",
+    until: entry.until ?? null,
+    reason,
+    detail,
+    window,
+    stop,
+    workers,
+    limit,
+  };
+}
+
+/** An account's eligibility and its offered models from `doc.coordinator.accounts`. */
+function workOf(name, entry) {
+  const base = standing(entry, name, entry.host);
+  const models = Object.entries(entry.models ?? {})
+    .map(([model, m]) => ({
+      name: model,
+      ...standing(m),
+      stops: (m.stops ?? []).map((s) => ({ name: windowName(s.window, s.scope), stop: s.stop_at_pct })),
+    }))
+    .sort((a, b) => text(a.name, b.name));
+  const closed = models.filter((m) => !m.open);
+  if (base.open && closed.length) {
+    return {
+      name,
+      ...base,
+      says: `Takes work (${models.length - closed.length} of ${models.length} models)`,
+      reason: closed.map((m) => `${m.name}: ${m.says.toLowerCase()}`).join("; "),
+      models,
+    };
+  }
+  return { name, ...base, models };
+}
+
+/**
+ * Each account with its windows as they were last read and its work eligibility from
+ * `doc.coordinator.accounts` where present. One that another replaced is left out.
+ */
 export function accounts(docs) {
-  return under(docs, ACCOUNT)
-    .filter(([, a]) => !a.replaced_by)
-    .map(([id, a]) => ({
+  const allUsage = under(docs, ACCOUNT);
+  const usageDocs = allUsage.filter(([, a]) => !a.replaced_by);
+  const coordEntries = Object.entries(docs[OPEN]?.accounts ?? {});
+  const byUsageId = new Map();
+  const matched = new Set();
+  const pair = (id, name, c) => { byUsageId.set(id, [name, c]); matched.add(name); };
+  // Pair only where the coordinator names a reading (`usage`) and the reading still belongs
+  // to the same login, host and runtime (units/coordinator/src/rotation.rs). Absent `usage`
+  // means no reading was used; conflicting or unreferenced readings stay separate.
+  const sameAccount = (a, name, c) => a.login === name && a.host === c.host && a.runtime === c.runtime;
+  for (const [name, c] of coordEntries) {
+    if (!c.usage) continue;
+    const hit = usageDocs.find(([id, a]) => id === c.usage && !byUsageId.has(id) && sameAccount(a, name, c));
+    if (hit) pair(hit[0], name, c);
+  }
+  for (const [name, c] of coordEntries) {
+    if (matched.has(name) || !c.usage) continue;
+    const hit = usageDocs.find(([id, a]) => `${a.runtime}.${a.account}` === c.usage && !byUsageId.has(id) && sameAccount(a, name, c));
+    if (hit) pair(hit[0], name, c);
+  }
+  const usedIds = new Set(allUsage.map(([id]) => id));
+  const rows = usageDocs.map(([id, a]) => {
+    const coord = byUsageId.get(id);
+    return {
       id,
       name: a.label ?? a.login ?? a.account,
-      login: a.label && a.login ? a.login : "",
+      login: a.label && a.login && a.label !== a.login ? a.login : "",
       runtime: a.runtime,
       plan: a.plan ?? "",
       host: a.host,
       read: a.observed_at,
       limit: a.limit_reached ?? "",
       windows: a.buckets.map((b) => ({
-        name: [WINDOWS[b.window] ?? b.window, b.scope === "all" ? "" : b.scope].filter(Boolean).join(", "),
+        name: windowName(b.window, b.scope),
         used: b.used_pct,
         resets: b.resets_at ?? null,
         spent: a.forecast?.find((f) => f.scope === b.scope && f.window === b.window)?.spent_at ?? null,
       })),
-    }))
-    .sort((a, b) => text(a.runtime, b.runtime) || text(a.name, b.name) || text(a.id, b.id));
+      work: coord ? workOf(coord[0], coord[1]) : null,
+    };
+  });
+  for (const [name, c] of coordEntries) {
+    if (matched.has(name)) continue;
+    rows.push({
+      id: usedIds.has(name) ? `coordinator.${name}` : name,
+      name,
+      login: "",
+      runtime: c.runtime ?? "",
+      plan: "",
+      host: c.host ?? "",
+      read: null,
+      limit: "",
+      windows: [],
+      work: workOf(name, c),
+    });
+  }
+  return rows.sort((a, b) => text(a.runtime, b.runtime) || text(a.name, b.name) || text(a.id, b.id));
 }
 
 /** How long a window is, by its name; `null` for one whose name does not say it. */
@@ -1168,7 +1299,8 @@ function span(window) {
 
 /**
  * Each account in short: its longest window with the use that would last until the reset
- * at an even pace, its other windows, the workers bound to it, and whether it is spent.
+ * at an even pace, its other windows, the workers bound to it, whether it is spent, and
+ * its work eligibility from `doc.coordinator.accounts` where present.
  * The pace is in whole percents, so the page does not change with each second.
  */
 export function allowances(docs, now) {
@@ -1178,24 +1310,26 @@ export function allowances(docs, now) {
     for (const w of t.workers ?? []) if (w.account) bound.set(w.account, (bound.get(w.account) ?? 0) + 1);
   }
   return accounts(docs).map((x) => {
-    const a = docs[ACCOUNT + x.id];
-    const windows = a.buckets.map((b, i) => ({ ...x.windows[i], scope: b.scope, long: span(b.window) }));
+    const a = x.read !== null ? docs[ACCOUNT + x.id] : null;
+    const windows = (a?.buckets ?? []).map((b, i) => ({ ...x.windows[i], scope: b.scope, long: span(b.window) }));
     const all = windows.filter((w) => w.scope === "all");
     const [main = null] = [...(all.length ? all : windows)].sort((p, q) => (q.long ?? Infinity) - (p.long ?? Infinity));
     const left = main?.long && main.resets ? time(main.resets) - now : null;
     const pace = left === null || left < 0 || left > main.long ? null : Math.round(100 * (1 - left / main.long));
     // Spent for all its models. Of several windows the last reset counts.
     const spent = [...all.filter((w) => w.used >= 100).map((w) => w.resets),
-      ...(a.exhaustion ?? []).filter((e) => e.scope === "all").map((e) => e.resets_at)]
+      ...(a?.exhaustion ?? []).filter((e) => e.scope === "all").map((e) => e.resets_at)]
       .filter((r) => r === null || time(r) > now).sort().at(-1);
     const soon = windows.filter((w) => w.spent && time(w.spent) > now && (!w.resets || time(w.spent) < time(w.resets))).map((w) => w.spent).sort()[0];
+    const work = x.work ? { ...x.work, until: x.work.until && time(x.work.until) > now ? x.work.until : null } : null;
     return {
-      id: x.id, name: x.name, runtime: x.runtime, read: x.read, main, pace,
+      id: x.id, name: x.name, login: x.login, runtime: x.runtime, read: x.read, main, pace,
       others: windows.filter((w) => w !== main),
-      workers: bound.get(a.login) ?? 0,
+      workers: work ? work.workers : bound.get(a?.login) ?? 0,
       spent: Boolean(x.limit) || spent !== undefined,
       until: spent ?? null,
       soon: soon ?? null,
+      work,
     };
   });
 }
