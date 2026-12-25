@@ -649,19 +649,37 @@ test("each account has its work eligibility and refusal cause from doc.coordinat
   // Lost sign-ins remain in the top "For a person" section.
   assert.deepEqual(forPerson(all).signIns, [{ name: "kimi-b", act: "Sign kimi-b in again on build-2" }]);
 
-  // Allowances carries eligibility, uses coordinator worker counts, and includes accounts with no reading yet.
+  // Allowances carries eligibility, login for labelled accounts, coordinator worker counts, and accounts with no reading yet.
   const short = Object.fromEntries(model.allowances(all, NOW).map((x) => [x.name, x]));
   assert.deepEqual([short["claude-a"].workers, short["claude-a"].work.limit, short["claude-a"].work.says], [3, 5, "Takes work (1 of 2 models)"]);
   assert.deepEqual([short["codex-a"].workers, short["codex-a"].work.limit, short["codex-a"].work.says], [4, 4, "Full"]);
+  assert.deepEqual([short.Second.login, short.Second.work.name, short.Second.work.cause], ["codex-b", "codex-b", "hold"]);
   assert.deepEqual([short["agy-a"].work.until, short["agy-a"].work.says], ["20261223T180000Z", "Spent"]);
   assert.deepEqual([short["kimi-a"].main, short["kimi-a"].read, short["kimi-a"].workers, short["kimi-a"].work.cause], [null, null, 0, "unread"]);
 });
 
-test("account eligibility matches by login, drops past end times on Now, and shows unknown causes as stated", () => {
+test("conflicting or unreferenced readings stay separate, past end times drop on Now, and unknown causes stay as stated", () => {
   const all = {
-    "doc.usage.account.codex.1": {
-      runtime: "codex", account: "aaaaaaaaaaaa", login: "codex-z", label: "Label Z", host: "build-2",
+    // Shared vendor document whose reading now belongs to login-b on build-2 while login-a still points at it.
+    "doc.usage.account.claude.aaaaaaaaaaaa": {
+      runtime: "claude", account: "aaaaaaaaaaaa", login: "login-b", label: "Shared", host: "build-2",
+      observed_at: "20261223T115900Z", buckets: [{ scope: "all", window: "week", used_pct: 20, resets_at: "20261225T060000Z" }],
+    },
+    // Old reading on another host for an account whose coordinator entry omits `usage`.
+    "doc.usage.account.codex.bbbbbbbbbbbb": {
+      runtime: "codex", account: "bbbbbbbbbbbb", login: "codex-z", label: "Label Z", host: "build-1",
       observed_at: "20261223T115900Z", buckets: [],
+    },
+    // Usage key matches by runtime.account with matching login, host and runtime; also preserves limit_reached and forecast.
+    "doc.usage.account.codex.custom": {
+      runtime: "codex", account: "cccccccccccc", login: "codex-f", host: "build-2",
+      observed_at: "20261223T115900Z", limit_reached: "primary", buckets: [],
+    },
+    "doc.usage.account.codex.dddddddddddd": {
+      runtime: "codex", account: "dddddddddddd", login: "codex-h", label: "codex-h", host: "build-2",
+      observed_at: "20261223T115900Z",
+      buckets: [{ scope: "all", window: "week", used_pct: 80, resets_at: "20261225T060000Z" }],
+      forecast: [{ scope: "all", window: "week", spent_at: "20261224T000000Z" }],
     },
     // Replaced usage doc whose key matches a coordinator account name must not leak into it.
     "doc.usage.account.kimi-a": {
@@ -671,18 +689,33 @@ test("account eligibility matches by login, drops past end times on Now, and sho
     },
     "doc.coordinator.accounts": {
       accounts: {
+        "login-a": { host: "build-1", runtime: "claude", usage: "claude.aaaaaaaaaaaa", open: false, cause: "hold", detail: "maintenance", workers: 0, models: {} },
         "codex-z": { host: "build-2", runtime: "codex", open: false, cause: "signed-out", workers: 0, models: {} },
+        "codex-f": { host: "build-2", runtime: "codex", usage: "codex.cccccccccccc", open: false, cause: "full", detail: "account limit", workers: 2, limit: 2, models: {} },
+        "codex-h": { host: "build-2", runtime: "codex", usage: "codex.dddddddddddd", open: false, cause: "hold", detail: "check", workers: 1, models: {} },
         "kimi-a": { host: "build-1", runtime: "kimi", open: false, cause: "stop", until: "20261223T110000Z", scope: "all", window: "week", stop_at_pct: 65, workers: 0, models: {} },
         "other-a": { host: "build-1", runtime: "claude", open: false, cause: "cooldown", detail: "cooling down", workers: 0, models: {} },
       },
     },
   };
-  const by = Object.fromEntries(model.accounts(all).map((x) => [x.name, x]));
-  assert.equal(by["Label Z"].work.reason, "Sign codex-z in again on build-2");
+  const rows = model.accounts(all);
+  const by = Object.fromEntries(rows.map((x) => [x.name, x]));
+  // login-a's hold is not attached to login-b's shared usage document.
+  assert.deepEqual([by.Shared.login, by.Shared.host, by.Shared.work], ["login-b", "build-2", null]);
+  assert.deepEqual([by["login-a"].host, by["login-a"].read, by["login-a"].windows, by["login-a"].work.cause], ["build-1", null, [], "hold"]);
+  // Absent `usage` does not attach to an unreferenced reading on another host.
+  assert.deepEqual([by["Label Z"].login, by["Label Z"].host, by["Label Z"].work], ["codex-z", "build-1", null]);
+  assert.deepEqual([by["codex-z"].host, by["codex-z"].read, by["codex-z"].work.reason], ["build-2", null, "Sign codex-z in again on build-2"]);
+  // runtime.account match pairs when login, host and runtime agree; identical label and login are not duplicated.
+  assert.deepEqual([by["codex-f"].work.cause, by["codex-f"].limit], ["full", "primary"]);
+  assert.deepEqual([by["codex-h"].login, by["codex-h"].work.cause], ["", "hold"]);
   assert.deepEqual([by["kimi-a"].read, by["kimi-a"].windows, by["kimi-a"].work.until, by["kimi-a"].work.reason], [null, [], "20261223T110000Z", "Week, stop at 65%"]);
   assert.deepEqual([by["other-a"].work.says, by["other-a"].work.mark, by["other-a"].work.reason], ["cooldown", "", "cooling down"]);
 
   const short = Object.fromEntries(model.allowances(all, NOW).map((x) => [x.name, x]));
+  // Usage spent/forecast warnings stay available alongside closed work causes.
+  assert.deepEqual([short["codex-f"].spent, short["codex-f"].work.cause], [true, "full"]);
+  assert.deepEqual([short["codex-h"].soon, short["codex-h"].work.cause], ["20261224T000000Z", "hold"]);
   // End time that has already passed is not shown on Now, and replaced usage buckets are ignored.
   assert.deepEqual([short["kimi-a"].main, short["kimi-a"].work.until], [null, null]);
 });

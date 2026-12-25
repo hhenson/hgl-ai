@@ -1238,30 +1238,27 @@ export function accounts(docs) {
   const byUsageId = new Map();
   const matched = new Set();
   const pair = (id, name, c) => { byUsageId.set(id, [name, c]); matched.add(name); };
-  // First by exact usage document key, then by runtime.account, then by login name.
+  // Pair only where the coordinator names a reading (`usage`) and the reading still belongs
+  // to the same login, host and runtime (units/coordinator/src/rotation.rs). Absent `usage`
+  // means no reading was used; conflicting or unreferenced readings stay separate.
+  const sameAccount = (a, name, c) => a.login === name && a.host === c.host && a.runtime === c.runtime;
   for (const [name, c] of coordEntries) {
     if (!c.usage) continue;
-    const hit = usageDocs.find(([id]) => id === c.usage && !byUsageId.has(id));
+    const hit = usageDocs.find(([id, a]) => id === c.usage && !byUsageId.has(id) && sameAccount(a, name, c));
     if (hit) pair(hit[0], name, c);
   }
   for (const [name, c] of coordEntries) {
     if (matched.has(name) || !c.usage) continue;
-    const hit = usageDocs.find(([id, a]) => `${a.runtime}.${a.account}` === c.usage && !byUsageId.has(id));
-    if (hit) pair(hit[0], name, c);
-  }
-  for (const [name, c] of coordEntries) {
-    if (matched.has(name)) continue;
-    const hit = usageDocs.find(([id, a]) => a.login === name && !byUsageId.has(id));
+    const hit = usageDocs.find(([id, a]) => `${a.runtime}.${a.account}` === c.usage && !byUsageId.has(id) && sameAccount(a, name, c));
     if (hit) pair(hit[0], name, c);
   }
   const usedIds = new Set(allUsage.map(([id]) => id));
   const rows = usageDocs.map(([id, a]) => {
     const coord = byUsageId.get(id);
-    const login = a.login ?? coord?.[0];
     return {
       id,
-      name: a.label ?? login ?? a.account,
-      login: a.label && login ? login : "",
+      name: a.label ?? a.login ?? a.account,
+      login: a.label && a.login && a.label !== a.login ? a.login : "",
       runtime: a.runtime,
       plan: a.plan ?? "",
       host: a.host,
@@ -1313,8 +1310,7 @@ export function allowances(docs, now) {
     for (const w of t.workers ?? []) if (w.account) bound.set(w.account, (bound.get(w.account) ?? 0) + 1);
   }
   return accounts(docs).map((x) => {
-    const raw = docs[ACCOUNT + x.id];
-    const a = raw && !raw.replaced_by ? raw : null;
+    const a = x.read !== null ? docs[ACCOUNT + x.id] : null;
     const windows = (a?.buckets ?? []).map((b, i) => ({ ...x.windows[i], scope: b.scope, long: span(b.window) }));
     const all = windows.filter((w) => w.scope === "all");
     const [main = null] = [...(all.length ? all : windows)].sort((p, q) => (q.long ?? Infinity) - (p.long ?? Infinity));
@@ -1327,7 +1323,7 @@ export function allowances(docs, now) {
     const soon = windows.filter((w) => w.spent && time(w.spent) > now && (!w.resets || time(w.spent) < time(w.resets))).map((w) => w.spent).sort()[0];
     const work = x.work ? { ...x.work, until: x.work.until && time(x.work.until) > now ? x.work.until : null } : null;
     return {
-      id: x.id, name: x.name, runtime: x.runtime, read: x.read, main, pace,
+      id: x.id, name: x.name, login: x.login, runtime: x.runtime, read: x.read, main, pace,
       others: windows.filter((w) => w !== main),
       workers: work ? work.workers : bound.get(a?.login) ?? 0,
       spent: Boolean(x.limit) || spent !== undefined,

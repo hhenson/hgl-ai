@@ -624,8 +624,10 @@ const workersLine = (count, limit) =>
 
 const allowance = (x) => {
   const w = x.work;
+  const login = x.login || (w && w.name !== x.name ? w.name : "");
   return h("li", { class: "card", "data-row": x.id },
     h("div", { class: "ends" }, h("b", null, x.name), figure("strong", x.main ? `${Math.round(x.main.used)}%` : "")),
+    login ? h("small", null, login) : null,
     x.main ? [
       bar(x.main.used, x.pace, x.spent || w?.cause === "spent"),
       h("small", null, [x.main.name, x.pace !== null && `${x.pace}% would last`].filter(Boolean).join(", ")),
@@ -636,8 +638,8 @@ const allowance = (x) => {
       h("small", { class: w.mark || null }, `${WORK_MARKS[w.mark] ?? ""}${w.says}${w.until ? ` until ${clock(w.until)}` : ""}`),
       w.reason ? h("small", { title: w.reason }, w.reason) : null,
     ] : null,
-    (!w || w.open) && x.spent ? h("small", { class: "bad" }, x.until ? `✕ Spent until ${clock(x.until)}` : "✕ Its limit is reached")
-      : (!w || w.open || w.cause === "full") && !x.spent && x.soon ? h("small", { class: "warn" }, `▲ Spent by ${clock(x.soon)} at this pace`) : null,
+    x.spent && w?.cause !== "spent" ? h("small", { class: "bad" }, x.until ? `✕ Spent until ${clock(x.until)}` : "✕ Its limit is reached")
+      : !x.spent && x.soon ? h("small", { class: "warn" }, `▲ Spent by ${clock(x.soon)} at this pace`) : null,
     h("small", null, workersLine(x.workers, w?.limit)));
 };
 
