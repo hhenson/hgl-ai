@@ -1,5 +1,6 @@
 //! Offline portion of v2 forge/backup.rs. The operator supplies a frozen
-//! capture. Publish a manifest only after both halves have been verified.
+//! capture. Publish a manifest only after every part has been verified. A
+//! restore stages and checks the whole backup before it moves anything.
 use super::store::Inventory;
 use crate::{
     client::digest,
@@ -9,19 +10,25 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::Check;
-use rustix::fs::{Mode, OFlags, openat};
+use rustix::fs::{AtFlags, CWD, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     fs::{self, File},
     io,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
 const MANIFEST: &str = "manifest.json";
 const LIMIT: u64 = 64 << 20;
+/// Bare mirrors, as the forge keeps them: `repos/OWNER/NAME.git`.
+const REPOS: &str = "repos";
+/// A restore in progress, and what a restore took the place of.
+const STAGE: &str = ".restore-";
+const REPLACED: &str = ".replaced-";
 pub const MAX_AGE_SECS: i64 = 2 * 60 * 60;
 type Sums = BTreeMap<PathBuf, String>;
 
@@ -51,6 +58,80 @@ fn sha256_file(path: &Path) -> Result<String> {
 struct LatestDump {
     unix_secs: i64,
     files: Sums,
+    /// Those of `repos/`: Git refuses a repository without its empty `refs/`.
+    /// Absent in a manifest of a backup that has no repositories.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    directories: BTreeSet<PathBuf>,
+}
+
+impl LatestDump {
+    fn repositories(&self) -> impl Iterator<Item = &PathBuf> {
+        self.directories.iter().filter(|d| d.iter().count() == 3)
+    }
+
+    fn add_repositories(&mut self, root: &Path, dir: &Path, device: u64) -> Result<()> {
+        // Git would find what is missing elsewhere, or not call it missing.
+        const BORROWS: [&str; 4] = [
+            "commondir",
+            "shallow",
+            "objects/info/alternates",
+            "objects/info/http-alternates",
+        ];
+        let uid = unsafe { libc::geteuid() };
+        let depth = dir.iter().count();
+        let m = root.join(dir).symlink_metadata()?;
+        ensure!(
+            depth < 64
+                && m.is_dir()
+                && m.uid() == uid
+                && m.dev() == device
+                && m.mode() & 0o777 == 0o700,
+            "unsafe repository entry {}",
+            dir.display()
+        );
+        self.directories.insert(dir.into());
+        for entry in fs::read_dir(root.join(dir))? {
+            let name = dir.join(entry?.file_name());
+            let m = root.join(&name).symlink_metadata()?;
+            if m.is_dir() {
+                ensure!(
+                    depth != 2 || name.extension().is_some_and(|e| e == "git"),
+                    "expected a bare mirror OWNER/NAME.git: {}",
+                    name.display()
+                );
+                self.add_repositories(root, &name, device)?;
+                continue;
+            }
+            ensure!(
+                depth > 2
+                    && m.is_file()
+                    && m.nlink() == 1
+                    && m.uid() == uid
+                    && m.dev() == device
+                    && m.mode() & 0o7077 == 0,
+                "unsafe repository entry {}",
+                name.display()
+            );
+            let inner: PathBuf = name.iter().skip(3).collect();
+            ensure!(
+                !BORROWS.map(Path::new).contains(&inner.as_path())
+                    && inner.extension().is_none_or(|e| e != "promisor"),
+                "the mirror is not complete in itself: {}",
+                name.display()
+            );
+            let sum = sha256_file(&root.join(&name))?;
+            self.files.insert(name, sum);
+        }
+        Ok(())
+    }
+}
+
+fn present(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn capture(root: &Path) -> Result<(LatestDump, Inventory)> {
@@ -80,7 +161,10 @@ fn capture(root: &Path) -> Result<(LatestDump, Inventory)> {
     for entry in fs::read_dir(root)? {
         let name = entry?.file_name();
         ensure!(
-            name == "store" || name == MANIFEST || names.iter().any(|n| name == *n),
+            name == "store"
+                || name == REPOS
+                || name == MANIFEST
+                || names.iter().any(|n| name == *n),
             "unexpected snapshot entry"
         );
     }
@@ -99,17 +183,25 @@ fn capture(root: &Path) -> Result<(LatestDump, Inventory)> {
         let name = Path::new("store").join(name);
         files.insert(name.clone(), sha256_file(&root.join(name))?);
     }
-    Ok((LatestDump { unix_secs, files }, inventory))
+    let mut dump = LatestDump {
+        unix_secs,
+        files,
+        directories: BTreeSet::new(),
+    };
+    if present(&root.join(REPOS))? {
+        dump.add_repositories(root, Path::new(REPOS), root.metadata()?.dev())?;
+        ensure!(
+            dump.repositories().next().is_some(),
+            "repos/ holds no repository"
+        );
+    }
+    Ok((dump, inventory))
 }
 
-fn verify_database(system: &impl System, root: &Path, files: &Sums) -> Result<()> {
-    if !files.contains_key(Path::new("forge.db")) {
-        return Ok(());
-    }
-    // v2 restore_from_dump checks SQLite integrity before restoring. Keep
-    // the frozen input read-only and never use paths from the copied ini.
-    // The check takes minutes on a large database. As in v2, it has no limit.
-    let cmd = Cmd::new("sqlite3")
+// Keep the frozen input read-only and never use paths from the copied ini.
+// The check takes minutes on a large database. As in v2, it has no limit.
+fn sqlite(root: &Path, query: &str) -> Cmd {
+    Cmd::new("sqlite3")
         .cwd(root)
         .args([
             "-batch",
@@ -118,18 +210,90 @@ fn verify_database(system: &impl System, root: &Path, files: &Sums) -> Result<()
             "-readonly",
             "file:forge.db?immutable=1",
         ])
-        .arg(
-            "PRAGMA trusted_schema=OFF; PRAGMA integrity_check;
+        .arg(query)
+        .time_limit(None)
+}
+
+fn verify_database(system: &impl System, root: &Path, files: &Sums) -> Result<()> {
+    if !files.contains_key(Path::new("forge.db")) {
+        return Ok(());
+    }
+    // v2 restore_from_dump checks SQLite integrity before restoring.
+    let cmd = sqlite(
+        root,
+        "PRAGMA trusted_schema=OFF; PRAGMA integrity_check;
               SELECT lower_name, owner_name, is_archived FROM repository LIMIT 0;",
-        )
-        .bounded_output(4096)
-        .time_limit(None);
+    )
+    .bounded_output(4096);
     let result = system.run(&cmd).context("cannot check SQLite dump")?;
     ensure!(
         result.ok() && result.stdout.trim() == "ok",
         "invalid Forgejo SQLite dump"
     );
     Ok(())
+}
+
+/// Every mirror is whole, and the database names none that is missing.
+fn verify_repositories(system: &impl System, root: &Path, dump: &LatestDump) -> Result<()> {
+    if dump.directories.is_empty() {
+        return Ok(());
+    }
+    if dump.files.contains_key(Path::new("forge.db")) {
+        let cmd = sqlite(
+            root,
+            "PRAGMA trusted_schema=OFF;
+              SELECT lower(owner_name) || '/' || lower_name || '.git' FROM repository;",
+        )
+        .bounded_output(LIMIT);
+        let named = system.run(&cmd).context("cannot list the repositories")?;
+        ensure!(named.ok(), "cannot list the repositories");
+        for name in named.stdout.lines() {
+            ensure!(
+                dump.directories.contains(&Path::new(REPOS).join(name)),
+                "repos/ has no {name}, which the database names"
+            );
+        }
+    }
+    for repo in dump.repositories() {
+        let git = |args: &[&str]| {
+            let cmd = Cmd::new("git")
+                .cwd(root.join(repo))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["--git-dir", "."])
+                .args(args.iter().copied())
+                .bounded_output(1 << 20)
+                .time_limit(None);
+            system
+                .run(&cmd)
+                .with_context(|| format!("cannot check {}", repo.display()))
+        };
+        ensure!(
+            git(&["fsck", "--full", "--no-dangling", "--no-progress"])?.ok(),
+            "git fsck refuses {}",
+            repo.display()
+        );
+        // To fsck, a repository that lost its refs is only an empty one.
+        let refs = git(&["for-each-ref", "--count=1"])?;
+        let objects = repo.join("objects");
+        let holds = dump.files.keys().any(|f| {
+            f.strip_prefix(&objects).is_ok_and(|f| {
+                f.extension().is_some_and(|e| e == "pack")
+                    || f.parent().is_some_and(|d| d.as_os_str().len() == 2)
+            })
+        });
+        ensure!(
+            refs.ok() && (!holds || !refs.stdout.trim().is_empty()),
+            "{} has objects and no refs",
+            repo.display()
+        );
+    }
+    Ok(())
+}
+
+fn verify_contents(root: &Path, dump: &LatestDump) -> Result<()> {
+    verify_database(&RealSystem, root, &dump.files)?;
+    verify_repositories(&RealSystem, root, dump)
 }
 
 struct Verified {
@@ -139,17 +303,17 @@ struct Verified {
 
 // Never derive a path from the manifest. Compare against an independent
 // inventory, including unexpected files and every JetStream block.
-fn verify(from: &File, sums: &Sums, pin: &str) -> Result<Verified> {
+fn verify(from: &File, dump: &LatestDump, pin: &str) -> Result<Verified> {
     let bytes = files::read_at(from, MANIFEST, LIMIT)?;
     ensure!(digest(&bytes) == pin, "backup manifest digest mismatch");
-    let unix_secs = if bytes == serde_json::to_vec(sums)? {
+    let unix_secs = if dump.directories.is_empty() && bytes == serde_json::to_vec(&dump.files)? {
         // #2721 wrote only the file map. It can still be restored, but
         // supplies no trustworthy timestamp for the freshness check.
         None
     } else {
         let latest: LatestDump = serde_json::from_slice(&bytes)?;
         ensure!(
-            latest.files == *sums,
+            latest.files == dump.files && latest.directories == dump.directories,
             "backup contents differ from manifest"
         );
         Some(latest.unix_secs)
@@ -174,8 +338,8 @@ pub fn doctor_check(root: &Path, pin: &str, now: i64, limit: i64) -> Check {
     let check = || -> Result<()> {
         let from = files::DirectoryLock::acquire(files::directory(root, false)?)?;
         let (dump, _) = capture(root)?;
-        let verified = verify(&from, &dump.files, pin)?;
-        verify_database(&RealSystem, root, &dump.files)?;
+        let verified = verify(&from, &dump, pin)?;
+        verify_contents(root, &dump)?;
         check_manifest_age(
             verified.unix_secs.context("backup has no timestamp")?,
             now,
@@ -185,7 +349,7 @@ pub fn doctor_check(root: &Path, pin: &str, now: i64, limit: i64) -> Check {
     match check() {
         Ok(()) => Check::ok(
             "forge backup",
-            "dump and hub store match the pin and age limit",
+            "dump, hub store and any repositories match the pin and age limit",
         ),
         Err(e) => Check::fail(
             "forge backup",
@@ -195,63 +359,300 @@ pub fn doctor_check(root: &Path, pin: &str, now: i64, limit: i64) -> Check {
     }
 }
 
-// Capture and recovery share the same no-overwrite copy. Create components
-// relative to the locked destination and sync each new directory entry.
-fn copy(from: &Path, to: &File, name: &Path) -> Result<()> {
+/// Restore the backup into a directory of its own in `within`, with every check of a
+/// restore, and remove that again.
+pub fn practise(root: &Path, pin: &str, within: &Path) -> Check {
+    let run = || -> Result<()> {
+        let scratch = Scratch::new(within, "hgl-v3-restore-")?;
+        carry(root, &scratch.0, Some(pin), false)?;
+        fs::remove_dir_all(&scratch.0).context("cannot remove the scratch directory")
+    };
+    match run() {
+        Ok(()) => Check::ok("forge restore", "the backup restores whole"),
+        Err(e) => Check::fail(
+            "forge restore",
+            format!("{e:#}"),
+            "check the space for the scratch copy, sqlite3 and git, or take a new backup",
+        ),
+    }
+}
+
+/// A private directory that goes with its owner.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(within: &Path, prefix: &str) -> Result<Self> {
+        let path = within.join(format!("{prefix}{}", hgl_ai_kit::hub::new_id()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .context("cannot create a scratch directory")?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+// Create components relative to the locked destination and sync each new
+// directory entry.
+fn make(to: &File, dir: &Path) -> Result<File> {
     let mut parent = to.try_clone()?;
-    for part in name.parent().context("no parent")? {
+    for part in dir {
         let part = part.to_str().context("invalid snapshot name")?;
         let child = files::child_dir(&parent, part, true)?;
         parent.sync_all()?;
         parent = child;
     }
+    Ok(parent)
+}
+
+// Capture and recovery share the same no-overwrite copy.
+fn copy(from: &Path, to: &File, name: &Path) -> Result<()> {
+    let parent = make(to, name.parent().context("no parent")?)?;
+    let mut input = source(&from.join(name))?;
+    // A repository's hooks stay executable.
+    let hook = name.starts_with(REPOS) && input.metadata()?.mode() & 0o100 != 0;
     let mut out = File::from(openat(
         &parent,
         name.file_name().context("missing file name")?,
         OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
+        if hook {
+            Mode::RWXU
+        } else {
+            Mode::RUSR | Mode::WUSR
+        },
     )?);
-    io::copy(&mut source(&from.join(name))?, &mut out)?;
+    io::copy(&mut input, &mut out)?;
     out.sync_all()?;
     parent.sync_all()?;
     Ok(())
 }
 
+fn rename(from: &Path, to: &Path) -> Result<()> {
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)
+        .with_context(|| format!("cannot move {} to {}", from.display(), to.display()))
+}
+
+/// Move a checked stage into the destination. What it takes the place of goes to a
+/// directory beside it, which is returned. A move that fails undoes those before it.
+fn place(stage: &Path, dst: &Path) -> Result<Option<PathBuf>> {
+    // The manifest leaves first and comes last. A journal of the old database
+    // must not meet the new one.
+    const OLD: [&str; 10] = [
+        MANIFEST,
+        "store",
+        "forge.db",
+        "forge.db-wal",
+        "forge.db-shm",
+        "forge.db-journal",
+        "forge.zip",
+        "app.ini",
+        crate::plan::BUCKETS,
+        REPOS,
+    ];
+    let mut new = fs::read_dir(stage)?
+        .map(|e| Ok(e?.file_name()))
+        .collect::<Result<Vec<OsString>>>()?;
+    new.sort_by_key(|n| n == MANIFEST);
+    let mut old = vec![];
+    for name in OLD {
+        if present(&dst.join(name))? {
+            old.push(name);
+        }
+    }
+    for name in ["app.ini", crate::plan::BUCKETS, REPOS] {
+        ensure!(
+            !old.contains(&name) || new.iter().any(|n| n == name),
+            "the destination holds {name} and the backup does not"
+        );
+    }
+    let aside = if old.is_empty() {
+        None
+    } else {
+        let path = dst.join(format!("{REPLACED}{}", hgl_ai_kit::hub::new_id()));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Some(path)
+    };
+    let mut moves = vec![];
+    if let Some(aside) = &aside {
+        moves.extend(old.iter().map(|n| (dst.join(n), aside.join(n))));
+    }
+    moves.extend(new.iter().map(|n| (stage.join(n), dst.join(n))));
+    for (done, (from, to)) in moves.iter().enumerate() {
+        #[cfg(test)]
+        let moved = crate::managed::cut().and_then(|()| rename(from, to));
+        #[cfg(not(test))]
+        let moved = rename(from, to);
+        if let Err(e) = moved {
+            for (from, to) in moves[..done].iter().rev() {
+                rename(to, from).with_context(|| format!("cannot undo a restore ({e:#})"))?;
+            }
+            if let Some(aside) = &aside {
+                let _ = fs::remove_dir(aside);
+            }
+            return Err(e);
+        }
+    }
+    if let Some(aside) = &aside {
+        File::open(aside)?.sync_all()?;
+    }
+    File::open(dst)?.sync_all()?;
+    Ok(aside)
+}
+
+/// Back up without `expected`, else restore the backup of that manifest.
 pub fn transfer(src: &Path, dst: &Path, expected: Option<&str>) -> Result<()> {
+    let (pin, _) = carry(src, dst, expected, false)?;
+    report!("verified manifest {pin}");
+    Ok(())
+}
+
+/// Restore into a directory that is in use, whose servers the operator has stopped.
+pub fn replace(src: &Path, dst: &Path, pin: &str) -> Result<()> {
+    let (pin, aside) = carry(src, dst, Some(pin), true)?;
+    report!("verified manifest {pin}");
+    if let Some(aside) = aside {
+        report!("kept what was there in {}", aside.display());
+    }
+    Ok(())
+}
+
+fn carry(
+    src: &Path,
+    dst: &Path,
+    expected: Option<&str>,
+    replace: bool,
+) -> Result<(String, Option<PathBuf>)> {
     let from = files::DirectoryLock::acquire(files::directory(src, false)?)?;
     let to = files::DirectoryLock::acquire(files::directory(dst, false)?)?;
     let src = src.canonicalize()?;
     let dst = dst.canonicalize()?;
     ensure!(
-        !src.starts_with(&dst) && !dst.starts_with(&src) && fs::read_dir(&dst)?.next().is_none(),
+        !src.starts_with(&dst) && !dst.starts_with(&src),
+        "need a separate destination"
+    );
+    if expected.is_some() {
+        // The lock is held, so the stage of another restore is one that was cut off.
+        for entry in fs::read_dir(&dst)? {
+            let entry = entry?;
+            let stage = entry.file_name().to_string_lossy().starts_with(STAGE);
+            if stage && entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
+    }
+    ensure!(
+        replace || fs::read_dir(&dst)?.next().is_none(),
         "need a separate empty private destination"
     );
     let (dump, inventory) = capture(&src)?;
     let bytes = if let Some(pin) = expected {
-        verify(&from, &dump.files, pin)?.bytes
+        verify(&from, &dump, pin)?.bytes
     } else {
         ensure!(
-            matches!(src.join(MANIFEST).symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound),
+            !present(&src.join(MANIFEST))?,
             "use restore for an existing backup"
         );
         serde_json::to_vec(&dump)?
     };
     ensure!(bytes.len() as u64 <= LIMIT, "oversized backup manifest");
-    verify_database(&RealSystem, &src, &dump.files)?;
-    for name in dump.files.keys() {
-        copy(&src, &to, name)?;
+    let stage = if expected.is_some() {
+        Some(Scratch::new(&dst, STAGE)?)
+    } else {
+        verify_contents(&src, &dump)?;
+        None
+    };
+    let target = stage.as_ref().map_or(dst.as_path(), |s| s.0.as_path());
+    let into = files::directory(target, false)?;
+    for dir in &dump.directories {
+        make(&into, dir)?;
     }
-    for (stage, dir) in [("copy", &dst), ("source", &src)] {
+    for name in dump.files.keys() {
+        copy(&src, &into, name)?;
+    }
+    for (step, dir) in [("copy", target), ("source", src.as_path())] {
         let (after, seen) = capture(dir)?;
-        inventory.verify_capture(stage, &seen)?;
-        ensure!(dump.files == after.files, "snapshot changed during copy");
+        inventory.verify_capture(step, &seen)?;
+        ensure!(
+            dump.files == after.files && dump.directories == after.directories,
+            "snapshot changed during copy"
+        );
     }
     if let Some(pin) = expected {
-        verify(&from, &dump.files, pin)?;
+        verify(&from, &dump, pin)?;
+        verify_contents(target, &dump)?;
     }
-    let managed = Managed::new(&dst, to.metadata()?.uid());
-    managed.write(&dst.join(MANIFEST), std::str::from_utf8(&bytes)?, None)?;
-    report!("verified manifest {}", digest(&bytes));
+    let managed = Managed::new(target, to.metadata()?.uid());
+    managed.write(&target.join(MANIFEST), std::str::from_utf8(&bytes)?, None)?;
+    let aside = match &stage {
+        Some(stage) => place(&stage.0, &dst)?,
+        None => None,
+    };
+    Ok((digest(&bytes), aside))
+}
+
+/// `YYYYMMDDTHHMMSSZ`, in UTC. The order of these names is that of their times.
+fn timestamped(name: &str) -> bool {
+    name.len() == 16
+        && name.bytes().enumerate().all(|(i, b)| match i {
+            8 => b == b'T',
+            15 => b == b'Z',
+            _ => b.is_ascii_digit(),
+        })
+}
+
+/// Remove all but the newest `keep` complete backups that `dir` holds under a time as
+/// their name. Anything else there stays.
+pub fn prune(dir: &Path, keep: usize) -> Result<()> {
+    ensure!(keep > 0, "keep at least one backup");
+    let held = files::DirectoryLock::acquire(files::directory(dir, false)?)?;
+    let mut whole = vec![];
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !timestamped(&name) || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        if present(&entry.path().join(MANIFEST))? {
+            whole.push(name);
+        } else {
+            report!("left {name}, which has no manifest");
+        }
+    }
+    whole.sort();
+    let Some(old) = whole.len().checked_sub(keep).filter(|n| *n > 0) else {
+        return Ok(());
+    };
+    // Its own manifest is no pin, but shows a backup that lost files since.
+    let check = |name: &str| -> Result<()> {
+        let path = dir.join(name);
+        let from = files::DirectoryLock::acquire(files::directory(&path, false)?)?;
+        let pin = digest(&files::read_at(&from, MANIFEST, LIMIT)?);
+        verify(&from, &capture(&path)?.0, &pin)?;
+        Ok(())
+    };
+    let newest = &whole[whole.len() - 1];
+    check(newest).with_context(|| format!("{newest} is not whole, so nothing is removed"))?;
+    for name in &whole[..old] {
+        let remove = || -> Result<()> {
+            let path = dir.join(name);
+            let lock = files::DirectoryLock::acquire(files::directory(&path, false)?)?;
+            // Cut off after this, it no longer counts as a backup.
+            unlinkat(&*lock, MANIFEST, AtFlags::empty())?;
+            lock.sync_all()?;
+            fs::remove_dir_all(&path)?;
+            Ok(())
+        };
+        remove().with_context(|| format!("cannot remove {name}"))?;
+        report!("removed {name}");
+    }
+    held.sync_all()?;
     Ok(())
 }
 
@@ -273,6 +674,28 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_without_repositories_reads_and_writes_as_before() {
+        let old = r#"{"unix_secs":7,"files":{"forge.db":"00"}}"#;
+        let dump: LatestDump = serde_json::from_str(old).unwrap();
+        assert!(dump.directories.is_empty());
+        assert_eq!(serde_json::to_string(&dump).unwrap(), old);
+    }
+
+    #[test]
+    fn only_a_time_names_a_backup_that_may_go() {
+        assert!(timestamped("20261225T112037Z"));
+        for name in [
+            "",
+            "20261225",
+            "20261225T112037",
+            "20261225t112037Z",
+            "store",
+        ] {
+            assert!(!timestamped(name), "{name}");
+        }
+    }
+
+    #[test]
     fn doctor_checks_dump_age_and_future_skew() {
         let stamp = 10_000;
         assert!(check_manifest_age(stamp, stamp + 7200, MAX_AGE_SECS).is_ok());
@@ -288,7 +711,328 @@ mod tests {
 mod fixtures {
     use super::*;
     use crate::forge::store;
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use hgl_ai_kit::{Level, testing::hub_process::OwnedDir};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Command;
+
+    const REPO: &str = "repos/example/active.git";
+
+    fn put(path: &Path, data: &str) {
+        fs::write(path, data).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn private(path: PathBuf) -> PathBuf {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        path
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "user.name=x", "-c", "user.email=x@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().into()
+    }
+
+    fn owner_only(path: &Path) {
+        let dir = path.is_dir();
+        let mode = if dir { 0o700 } else { 0o600 };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        if dir {
+            for entry in path.read_dir().unwrap() {
+                owner_only(&entry.unwrap().path());
+            }
+        }
+    }
+
+    /// Every file and directory below `root`.
+    fn tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        let mut all = BTreeMap::new();
+        let mut left = vec![root.to_path_buf()];
+        while let Some(dir) = left.pop() {
+            for entry in dir.read_dir().unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.strip_prefix(root).unwrap().to_path_buf();
+                if path.is_dir() {
+                    all.insert(name, None);
+                    left.push(path);
+                } else {
+                    all.insert(name, Some(fs::read(path).unwrap()));
+                }
+            }
+        }
+        all
+    }
+
+    /// A snapshot with an opaque dump, whose text is `dump`.
+    fn snapshot(path: PathBuf, dump: &str, repository: bool) -> PathBuf {
+        let root = private(path);
+        put(&root.join("forge.zip"), dump);
+        for name in store::required_streams(None).unwrap() {
+            let dir = private(root.join("store/jetstream/HUB/streams").join(name));
+            put(&dir.join("meta.inf"), "header");
+            put(&dir.join("meta.sum"), "header");
+            put(&private(dir.join("msgs")).join("1.blk"), dump);
+        }
+        if repository {
+            let repo = private(root.join(REPO));
+            git(&repo, &["init", "--quiet", "--bare", "--template="]);
+            let tree = git(&repo, &["hash-object", "-w", "-t", "tree", "/dev/null"]);
+            let commit = git(&repo, &["commit-tree", &tree, "-m", dump]);
+            git(&repo, &["update-ref", "refs/heads/main", &commit]);
+            // This leaves directories with no file in them.
+            git(&repo, &["pack-refs", "--all"]);
+            owner_only(&root.join(REPOS));
+        }
+        root
+    }
+
+    fn back_up(from: &Path, to: PathBuf) -> (PathBuf, String) {
+        let to = private(to);
+        transfer(from, &to, None).unwrap();
+        let pin = sha256_file(&to.join(MANIFEST)).unwrap();
+        (to, pin)
+    }
+
+    #[test]
+    fn a_backup_holds_whole_repositories_and_restores_them() -> Result<()> {
+        let tmp = OwnedDir::new("repos")?;
+        let root = tmp.path();
+        let src = snapshot(root.join("source"), "one", true);
+        let hook = private(src.join(REPO).join("hooks")).join("update");
+        put(&hook, "hook");
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o700))?;
+        let (off, pin) = back_up(&src, root.join("off"));
+        let manifest: LatestDump = serde_json::from_slice(&fs::read(off.join(MANIFEST))?)?;
+        for file in ["HEAD", "packed-refs", "hooks/update"] {
+            let name = Path::new(REPO).join(file);
+            assert_eq!(manifest.files[&name], sha256_file(&src.join(&name))?);
+        }
+        let back = private(root.join("back"));
+        transfer(&off, &back, Some(&pin))?;
+        assert!(tree(&back) == tree(&off));
+        assert!(back.join(REPO).join("refs/heads").is_dir());
+        let mode = back.join(REPO).join("hooks/update").metadata()?.mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let log = |root: &Path| git(&root.join(REPO), &["log", "--format=%H %s", "main"]);
+        assert_eq!(log(&back), log(&src));
+        // A directory with no file in it is part of the backup.
+        fs::remove_dir(off.join(REPO).join("refs/heads"))?;
+        assert!(transfer(&off, &private(root.join("cut")), Some(&pin)).is_err());
+
+        // What the source may not hold.
+        let none = private(root.join("none"));
+        let refused = |why: &str| {
+            let error = format!("{:#}", transfer(&src, &none, None).unwrap_err());
+            assert!(error.contains(why), "{error}");
+            assert!(none.read_dir().unwrap().next().is_none());
+        };
+        let repo = src.join(REPO);
+        let extra = repo.join("extra");
+        symlink("HEAD", &extra)?;
+        refused("unsafe repository entry");
+        fs::remove_file(&extra)?;
+        fs::hard_link(repo.join("HEAD"), &extra)?;
+        refused("unsafe repository entry");
+        fs::remove_file(&extra)?;
+        put(&extra, "x");
+        fs::set_permissions(&extra, fs::Permissions::from_mode(0o640))?;
+        refused("unsafe repository entry");
+        fs::remove_file(&extra)?;
+        fs::set_permissions(repo.join("refs"), fs::Permissions::from_mode(0o750))?;
+        refused("unsafe repository entry");
+        fs::set_permissions(repo.join("refs"), fs::Permissions::from_mode(0o700))?;
+        let alternates = private(repo.join("objects/info")).join("alternates");
+        put(&alternates, "/elsewhere");
+        refused("not complete in itself");
+        fs::remove_file(alternates)?;
+        let bundle = src.join("repos/example/active.bundle");
+        put(&bundle, "x");
+        refused("unsafe repository entry");
+        fs::remove_file(bundle)?;
+        let refs = fs::read_to_string(repo.join("packed-refs"))?;
+        let commit = git(&repo, &["rev-parse", "main"]);
+        fs::remove_file(repo.join("packed-refs"))?;
+        refused("no refs");
+        put(&repo.join("packed-refs"), &refs);
+        let object = repo.join("objects").join(&commit[..2]).join(&commit[2..]);
+        let bytes = fs::read(&object)?;
+        fs::remove_file(&object)?;
+        refused("git fsck refuses");
+        fs::write(&object, bytes)?;
+        fs::set_permissions(&object, fs::Permissions::from_mode(0o600))?;
+
+        // The database names each repository that has to be there.
+        fs::remove_file(src.join("forge.zip"))?;
+        let run = |sql: &str| {
+            let db = src.join("forge.db").display().to_string();
+            let cmd = Cmd::new("sqlite3").args(["-batch", "-init", "/dev/null", &db, sql]);
+            assert!(RealSystem.run(&cmd).unwrap().ok());
+            fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        run(
+            "CREATE TABLE repository(owner_name TEXT, lower_name TEXT, is_archived INTEGER);
+             INSERT INTO repository VALUES ('Example','active',0),('Example','other',0);",
+        );
+        refused("no example/other.git");
+        run("DELETE FROM repository WHERE lower_name = 'other'");
+        transfer(&src, &none, None)
+    }
+
+    #[test]
+    fn a_failed_restore_leaves_live_data_and_a_good_one_keeps_it_aside() -> Result<()> {
+        let tmp = OwnedDir::new("replace")?;
+        let root = tmp.path();
+        let src = snapshot(root.join("source"), "new", true);
+        let (off, pin) = back_up(&src, root.join("off"));
+        let live = snapshot(root.join("live"), "old", true);
+        put(&live.join("forge.db-wal"), "journal");
+        put(&live.join("notes"), "not of a backup");
+        let before = tree(&live);
+        let unchanged = |result: Result<()>| {
+            assert!(result.is_err());
+            assert!(tree(&live) == before, "the live data changed");
+        };
+        unchanged(transfer(&off, &live, Some(&pin)));
+        unchanged(replace(&off, &live, &"0".repeat(64)));
+        for name in [
+            "forge.zip",
+            "store/jetstream/HUB/streams/KV_doc_state/meta.inf",
+            "repos/example/active.git/HEAD",
+        ] {
+            let path = off.join(name);
+            let good = fs::read_to_string(&path)?;
+            put(&path, "corrupt");
+            unchanged(replace(&off, &live, &pin));
+            fs::remove_file(&path)?;
+            unchanged(replace(&off, &live, &pin));
+            put(&path, &good);
+        }
+        // A backup without repositories does not take those that are there.
+        let bare = snapshot(root.join("bare"), "bare", false);
+        let (bare, bare_pin) = back_up(&bare, root.join("bare-off"));
+        unchanged(replace(&bare, &live, &bare_pin));
+
+        // Cut off at the manifest, then at each move.
+        let mut cuts = 0;
+        loop {
+            crate::managed::CUT.set(Some(cuts));
+            let result = replace(&off, &live, &pin);
+            crate::managed::CUT.set(None);
+            if result.is_ok() {
+                break;
+            }
+            unchanged(result);
+            cuts += 1;
+        }
+        // The manifest, four that go and four that come.
+        assert_eq!(cuts, 9);
+        let mut after = tree(&live);
+        let notes = after.remove(Path::new("notes"));
+        assert!(notes.is_some());
+        let aside = after
+            .keys()
+            .find(|p| p.to_string_lossy().starts_with(REPLACED))
+            .unwrap()
+            .clone();
+        let mut kept = tree(&live.join(&aside));
+        kept.insert("notes".into(), notes.unwrap());
+        assert!(kept == before);
+        after.retain(|path, _| !path.starts_with(&aside));
+        assert!(after == tree(&off));
+
+        // The stage of a restore that was killed does not stand in the way.
+        let back = private(root.join("back"));
+        put(
+            &private(back.join(".restore-dead")).join("forge.zip"),
+            "half",
+        );
+        transfer(&off, &back, Some(&pin))?;
+        assert!(tree(&back) == tree(&off));
+        Ok(())
+    }
+
+    #[test]
+    fn a_practised_restore_passes_or_fails_and_leaves_nothing() -> Result<()> {
+        let tmp = OwnedDir::new("practise")?;
+        let root = tmp.path();
+        let scratch = private(root.join("scratch"));
+        let level = |off: &Path, pin: &str| {
+            let check = practise(off, pin, &scratch);
+            assert!(scratch.read_dir().unwrap().next().is_none());
+            check.level
+        };
+        let src = snapshot(root.join("source"), "one", true);
+        let (off, pin) = back_up(&src, root.join("off"));
+        assert_eq!(level(&off, &pin), Level::Ok);
+        assert_eq!(level(&off, &"0".repeat(64)), Level::Fail);
+
+        // The digests hold and the repository is not whole: only Git can tell.
+        fs::remove_file(off.join(MANIFEST))?;
+        put(&off.join(REPO).join("HEAD"), "nothing");
+        let manifest = serde_json::to_string(&capture(&off)?.0)?;
+        put(&off.join(MANIFEST), &manifest);
+        assert_eq!(level(&off, &digest(manifest.as_bytes())), Level::Fail);
+
+        // One from before repositories, with the first form of the manifest too.
+        let src = snapshot(root.join("bare"), "one", false);
+        let (off, pin) = back_up(&src, root.join("bare-off"));
+        assert!(!fs::read_to_string(off.join(MANIFEST))?.contains("directories"));
+        assert_eq!(level(&off, &pin), Level::Ok);
+        let first = serde_json::to_string(&capture(&off)?.0.files)?;
+        put(&off.join(MANIFEST), &first);
+        assert_eq!(level(&off, &digest(first.as_bytes())), Level::Ok);
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_keeps_the_newest_backups_and_whatever_is_no_backup() -> Result<()> {
+        let tmp = OwnedDir::new("prune")?;
+        let root = tmp.path();
+        let src = snapshot(root.join("source"), "one", false);
+        let all = private(root.join("all"));
+        let day = |n: u32| all.join(format!("202612{n:02}T000000Z"));
+        for n in 1..=4 {
+            back_up(&src, day(n));
+        }
+        // One that was cut off, one under another name and a link.
+        put(&private(day(5)).join("forge.zip"), "half");
+        back_up(&src, all.join("by-hand"));
+        symlink(day(4), day(6))?;
+        let held = || -> BTreeSet<PathBuf> {
+            let entries = all.read_dir().unwrap();
+            entries.map(|e| e.unwrap().path()).collect()
+        };
+        let before = held();
+        assert!(prune(&all, 0).is_err());
+        prune(&all, 4)?;
+        assert_eq!(held(), before);
+        // The newest has to be good before an older one goes.
+        put(&day(4).join("forge.zip"), "lost");
+        assert!(prune(&all, 2).is_err());
+        assert_eq!(held(), before);
+        put(&day(4).join("forge.zip"), "one");
+        // One that is being read stays.
+        let lock = files::DirectoryLock::acquire(File::open(day(1))?)?;
+        assert!(prune(&all, 2).is_err());
+        drop(lock);
+        assert_eq!(held(), before);
+        prune(&all, 2)?;
+        let gone: BTreeSet<_> = before.difference(&held()).cloned().collect();
+        assert_eq!(gone, BTreeSet::from([day(1), day(2)]));
+        Ok(())
+    }
+
     #[test]
     fn backup_copies_forge_dump_and_hub_store_off_host_and_verifies_restore() -> Result<()> {
         let root = hgl_ai_kit::testing::hub_process::OwnedDir::new("cold")?;
