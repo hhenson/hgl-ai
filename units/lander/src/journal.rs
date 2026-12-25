@@ -587,6 +587,20 @@ async fn mark_of(hub: &dyn Hub, repo: &str, id: &str) -> Result<Option<bool>> {
     }
 }
 
+/// The requests of these whose mark says that they were refused, and not that this is over.
+async fn untold(hub: &dyn Hub, repo: &str, of: impl Fn(&str) -> bool) -> Result<BTreeSet<String>> {
+    let under = queue::lost_under(repo)?;
+    let keys = hub.doc_keys(&under).await?;
+    let ids = keys.iter().filter_map(|key| queue::spare_id(&under, key));
+    let mut ids: BTreeSet<_> = ids.filter(|id| of(id)).map(str::to_owned).collect();
+    for id in ids.clone() {
+        if mark_of(hub, repo, &id).await? != Some(false) {
+            ids.remove(&id);
+        }
+    }
+    Ok(ids)
+}
+
 /// Keep for good that this ask was refused, so that it is not taken when it comes again, and
 /// whether that is over. A document there that does not say so is written over. Past one that
 /// is no JSON the next name is used.
@@ -857,20 +871,24 @@ impl Journal {
         Ok(journal)
     }
 
-    /// Correct the target of each refusal that is owed by its request. A later save moves the
-    /// request out of the queue, and then nothing else says what it was for.
+    /// Correct the target of each refusal that is owed by its request. Where only the mark says
+    /// that one is owed, as its document is gone or cannot be read, it gets a document again. A
+    /// later save moves the request out of the queue, and then nothing else says what it was for.
     async fn mend_owed(&mut self) -> Result<()> {
         let (hub, repo) = (self.hub.clone(), self.repo.clone());
         let (hub, queue) = (hub.as_ref(), self.kept.queue.clone());
         let work = async {
+            let mut owed = untold(hub, &repo, |id| queue.asked(id).is_some()).await?;
             let under = queue::owed_under(&repo)?;
             for key in hub.doc_keys(&under).await? {
-                let id = queue::spare_id(&under, &key);
-                if let Some(ask) = id.and_then(|id| queue.asked(id))
+                if let Some(id) = queue::spare_id(&under, &key)
                     && let Some(Ok(_)) = read_spare(hub, &key).await?
                 {
-                    owe(hub, &repo, &ask, true).await?;
+                    owed.insert(id.to_owned());
                 }
+            }
+            for ask in owed.iter().filter_map(|id| queue.asked(id)) {
+                owe(hub, &repo, &ask, true).await?;
             }
             anyhow::Ok(())
         };
@@ -1672,12 +1690,23 @@ impl Journal {
             // It is refused, so it cannot land.
             let mut open = self.queue().asks().iter();
             let open = open.find(|ask| ask.request == id && !ask.under_way);
-            if let Some(ask) = open.cloned() {
+            let open = open.cloned();
+            let mut ask = open.clone();
+            if ask.is_none()
+                && doc.is_err()
+                && self.while_held(mark_of(hub, &repo, id)).await? == Some(false)
+            {
+                // Its request can still say what the document no longer does.
+                ask = self.queue().asked(id);
+            }
+            if let Some(ask) = ask {
                 // What is owed is as the entry has it before that goes.
                 self.while_held(owe(hub, &repo, &ask, true)).await?;
-                let mut kept = self.kept.clone();
-                kept.queue.refuse(&ask)?;
-                self.save(kept).await?;
+                if let Some(open) = &open {
+                    let mut kept = self.kept.clone();
+                    kept.queue.refuse(open)?;
+                    self.save(kept).await?;
+                }
                 let owed = self.while_held(find_owed(hub, &repo, id)).await?;
                 // What was there before has its own turn.
                 let new = owed

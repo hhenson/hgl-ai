@@ -267,3 +267,38 @@ async fn a_landing_ends_what_is_owed_beside_a_document_that_is_no_json() -> Resu
     running.stop().await?;
     Ok(())
 }
+
+/// The document that owes the refusal of 35 is no JSON, and 35 is in no queue any more. While 34
+/// lands, the accepted request of 35 still says what is owed.
+#[tokio::test]
+async fn a_request_says_what_a_document_that_is_no_json_owes() -> Result<()> {
+    for renewed in [false, true] {
+        let (mut fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+        left_open(&fleet, &hub, true).await?;
+        garble(&mut fleet, "doc.lander.owed.demo.land-35").await?;
+        let mark = json!({"request":"land-35"});
+        let own = fleet.hub("lander");
+        own.doc_create("doc.lander.lost.demo.land-35", mark).await?;
+        let (at, _) = edit(&fleet, |value| {
+            refusing_35(value);
+            value["refusal"] = Value::Null;
+            value["asks"].as_array_mut().unwrap().pop();
+            if renewed {
+                value["attempt"]["nonce"] = json!(7);
+            }
+        })
+        .await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        if renewed {
+            done(renewal(&fleet, at).await?);
+        }
+        let told = |hub: &MemoryHub| landed(hub) && !refused(hub).is_empty();
+        retried(&fleet, &lander, &hub, &idle, told).await;
+        assert_eq!(refused(&hub), ["land-35"], "{renewed}");
+        let about = stated(&hub, REFUSED).remove(0).env.about.unwrap();
+        assert_eq!((about.pr, about.issue), (Some(35), Some(13)));
+        assert_eq!(stated(&hub, LANDED).len(), 1);
+        running.stop().await?;
+    }
+    Ok(())
+}

@@ -451,7 +451,8 @@ is the document's, and `ID` the identity that the forge's receiver has now.
   document that says otherwise what the ask was for. Where the document is not JSON, which the
   hub cannot write over, `doc.lander.owed.<repo>.<id>.<n>` takes its place, with `<n>` from 1 to
   99. `doc.lander.lost` has such names too. A landing of the head ends what is owed of it. What
-  the request asked for counts there, not a document that says otherwise.
+  the request asked for counts there, not a document that says otherwise. Where only the mark in
+  `doc.lander.lost` is left, the accepted request says what is owed.
   One that only the public queue, an accepted request or the attempt names is passed over where
   its asker has heard: its landing is stated in a later second than the ask, it was dropped, or a newer ask took its place.
 - **The rest** is kept row by row. A gate whose base is no commit ID is dropped and asked for

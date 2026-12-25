@@ -1046,6 +1046,11 @@ impl Sorter<'_> {
                 all.entry(id.clone()).or_default();
             }
         }
+        // One whose refusal was not told is in no list any more. Its request says what is owed.
+        let sent = |id: &str| read.accepted.contains_key(id);
+        for id in untold(self.hub.as_ref(), self.repo, sent).await? {
+            all.entry(id).or_default();
+        }
         let own = &raw["attempt"]["ask"];
         if !by_override(raw)
             && let Some(id) = own["request"].as_str().filter(|id| hub::is_id(id))
@@ -1070,14 +1075,16 @@ impl Sorter<'_> {
             let owed = find_owed(hub, repo, id).await?;
             let mark = mark_of(hub, repo, id).await?;
             let told = mark == Some(true) || told_refused(hub, id).await?;
-            // Where a document cannot be read, nobody may have been told.
-            k.refused = told || !owed.docs.is_empty() || owed.unread.is_none() && mark.is_some();
-            if !k.refused {
-                continue;
-            }
             // The request as it was accepted says best what is owed.
             let sent = read.accepted.get(id);
             let sent = sent.and_then(|sent| sent.asked(repo, id));
+            // Where a document cannot be read, nobody may have been told. Then it is owed anew,
+            // if the target is known.
+            let known = owed.unread.is_none() || sent.is_some() || k.ask.is_some();
+            k.refused = told || !owed.docs.is_empty() || mark.is_some() && known;
+            if !k.refused {
+                continue;
+            }
             let sure = sent.is_some();
             match sent.as_ref().or(k.ask.as_ref()) {
                 // Also where only the mark is left: else nobody would tell its asker.

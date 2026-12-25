@@ -1234,22 +1234,35 @@ async fn a_landing_does_not_end_the_refusal_that_is_owed_of_another_change() -> 
     Ok(())
 }
 
-/// Only the mark says that 34 was refused, and not that this was told. The renewal owes it.
+/// Only the mark says that 34 was refused, and not that this was told. The renewal owes it, also
+/// where the ask has left both queues and only its accepted request is there.
 #[tokio::test]
 async fn a_renewal_owes_the_refusal_of_which_only_the_mark_is_left() -> Result<()> {
-    let (fleet, hub, idle) = Fleet::watched(Work::Silent).await?;
-    left_queued(&fleet).await?;
-    let own = fleet.hub("lander");
-    own.doc_create(LOST, json!({"request":"land-34"})).await?;
-    let (at, _) = edit(&fleet, |value| value["fences"] = json!(7)).await?;
-    let (lander, running) = fleet.start(fleet.site()).await?;
-    done(renewal(&fleet, at).await?);
-    assert_eq!(fleet.asks().await?, json!([]));
-    let told = |hub: &MemoryHub| !refused(hub).is_empty();
-    retried(&fleet, &lander, &hub, &idle, told).await;
-    assert_eq!(refused(&hub), ["land-34"]);
-    assert_refusal_of_34(&fleet, &hub);
-    running.stop().await?;
+    for open in [true, false] {
+        let (fleet, hub, idle) = Fleet::watched(Work::Silent).await?;
+        left_queued(&fleet).await?;
+        let own = fleet.hub("lander");
+        own.doc_create(LOST, json!({"request":"land-34"})).await?;
+        if !open {
+            owe_public(&fleet, json!([])).await?;
+        }
+        let (at, _) = edit(&fleet, |value| {
+            value["fences"] = json!(7);
+            if !open {
+                value["asks"] = json!([]);
+            }
+        })
+        .await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        done(renewal(&fleet, at).await?);
+        assert_eq!(fleet.asks().await?, json!([]));
+        assert!(set_aside(&hub).contains("land-34"), "{open}");
+        let told = |hub: &MemoryHub| !refused(hub).is_empty();
+        retried(&fleet, &lander, &hub, &idle, told).await;
+        assert_eq!(refused(&hub), ["land-34"], "{open}");
+        assert_refusal_of_34(&fleet, &hub);
+        running.stop().await?;
+    }
     Ok(())
 }
 
