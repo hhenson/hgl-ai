@@ -661,16 +661,9 @@ fn since(j: &Job, news: Option<&News>, limits: &Limits, s: &mut String) {
     }
 }
 
-/// The architect's turn for a worker's lines for a context layer (hgl-ai#3433).
+/// The architect's turn for workers' lines for context layers (hgl-ai#3433, hgl-ai#5110).
 pub fn lines(j: &Job, limits: &Limits) -> String {
     let b = &j.binding;
-    let place = match j.layer.get() {
-        Some(place) => match &place.path {
-            Some(path) => format!("`{path}` in {}", place.repo),
-            None => format!("the `AGENTS.md` and the docs of {}", place.repo),
-        },
-        None => "a place that is not known".into(),
-    };
     let mut s = j.base.get().map(start).unwrap_or_default();
     if let Some(topics) = j.topics.as_ref().filter(|t| !t.is_empty()) {
         s.push_str("Your open topics\n");
@@ -678,21 +671,82 @@ pub fn lines(j: &Job, limits: &Limits) -> String {
             let _ = writeln!(s, "{topic}");
         }
     }
+    let intro = if j.items().len() == 1 {
+        "A worker's task is over, and its handoff had lines for a context layer. Decide whether the layer should change."
+    } else {
+        "Workers' tasks are over, and their handoffs had lines for context layers. Decide which layers should change."
+    };
     let _ = write!(
         s,
-        "You are seat `{}` (architect) on host `{}`, running {} with {} model `{}`.\nA worker's task is over, and its handoff had lines for {}, which is {place}. Decide whether the layer should change. This turn belongs to no task and has no checkout: the current directory is empty and read-only. Do not build, test or push.\n{}",
+        "You are seat `{}` (architect) on host `{}`, running {} with {} model `{}`.\n{intro} This turn belongs to no task and has no checkout: the current directory is empty and read-only. Do not build, test or push.\n{}",
         j.serves(),
         b.host,
         b.runtime,
         b.family,
         b.model,
-        crate::lines::layer(j),
         include_str!("../skills/lines.md")
     );
     s.push_str(&crate::relay::commands(&j.role, limits));
-    s.push_str("The note, with text from the worker\n");
-    let note = &j.items()[0].note;
-    let _ = writeln!(s, "{}\n{}", note["env"], note["body"]);
+    let Some(plan) = j.lines.get() else {
+        return s;
+    };
+    let unusable: Vec<_> = plan
+        .groups
+        .iter()
+        .filter_map(|g| Some((g, g.state.as_ref().err()?)))
+        .collect();
+    if !unusable.is_empty() {
+        s.push_str("Layers that cannot be used in this turn (no task can be opened for them)\n");
+        for (group, why) in unusable {
+            let _ = writeln!(
+                s,
+                "- `{}` ({}): {}",
+                group.layer.flag(),
+                group.layer.in_words(),
+                single_line(why, 300)
+            );
+        }
+    }
+    s.push_str("Notes by layer, with text from the workers\n");
+    for group in &plan.groups {
+        let Ok(usable) = &group.state else {
+            continue;
+        };
+        let place = match &usable.place.path {
+            Some(path) => format!("`{path}` in {}", usable.place.repo),
+            None => format!("the `AGENTS.md` and the docs of {}", usable.place.repo),
+        };
+        let _ = writeln!(
+            s,
+            "Layer `{}` ({}, {place})",
+            group.layer.flag(),
+            group.layer.in_words()
+        );
+        match &usable.open {
+            crate::lines::Open::Task { number, title } => {
+                let title = single_line(&escape(title), 200);
+                let _ = writeln!(
+                    s,
+                    "Open task: {}#{number} ({title}). A proposal for this layer posts a comment there; no new task is opened.",
+                    usable.place.repo
+                );
+            }
+            crate::lines::Open::None => {
+                s.push_str("No open task was found for this layer.\n");
+            }
+            crate::lines::Open::Unknown(why) => {
+                let _ = writeln!(
+                    s,
+                    "Whether a task is open for this layer could not be checked: {}.",
+                    single_line(why, 300)
+                );
+            }
+        }
+        for &i in &group.notes {
+            let note = &j.items()[i].note;
+            let _ = writeln!(s, "{}\n{}", note["env"], note["body"]);
+        }
+    }
     s
 }
 

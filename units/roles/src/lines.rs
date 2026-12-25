@@ -1,6 +1,7 @@
-//! The architect's turn for one `note.distil` (hgl-ai#3433; workflow 13): the lines that a
-//! worker's handoff held for a context layer. The note names no task, so the turn has no
-//! topic, no tree and no round end. It opens a task for a change to the layer, or none.
+//! The architect's turn for `note.distil` notes (hgl-ai#3433, hgl-ai#5110; workflow 13):
+//! the lines that workers' handoffs held for context layers. The notes name no task, so the
+//! turn has no topic, no tree and no round end. It opens at most one task per layer, or adds
+//! a comment to the layer's open task.
 use crate::{
     Env,
     bare::{Bare, stopped},
@@ -8,27 +9,168 @@ use crate::{
     distil::MARKER,
     job::{Job, id, matches},
     limits::Limits,
+    prepared::Bridge,
     prompt,
-    relay::{self, WRITE},
+    redact::single_line,
+    relay::{self, FIND, WRITE},
     soft_limit::Control,
 };
 use anyhow::{Context as _, Result, ensure};
+use hgl_ai_kit::{Reply, State};
 use serde_json::{Value, json};
-use std::io::Write;
+use std::{cell::RefCell, collections::BTreeMap, io::Write};
 
 const NOTE: &str = "note.distil";
+/// The most `distil` notes that one turn takes (hgl-ai#5110).
+pub const MAX_NOTES: usize = 50;
 pub const REPO: &str = r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$";
+const ROLE: &str = r"^[a-z][a-z-]{0,31}$";
 
 /// Why `note send` and `ask` are refused: the turn has no task that they could be about.
 pub const NOTHING_SENT: &str = "a turn for a layer's lines sends no note and no question. Open a \
      task with `hgl-ai issue new`, or end with why there is none";
 
 /// Where a layer is kept.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Place {
     pub repo: String,
     /// None for a project's layer, which no row of the rules places.
     pub path: Option<String>,
+}
+
+/// One context layer named by notes of the turn.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Layer {
+    Core,
+    Project(String),
+    Role(String),
+}
+
+impl Layer {
+    pub fn from_note(body: &Value) -> Option<Self> {
+        match body["layer"].as_str()? {
+            "core" => Some(Self::Core),
+            "project" => body["repo"].as_str().map(|s| Self::Project(s.into())),
+            "role" => body["role"].as_str().map(|s| Self::Role(s.into())),
+            _ => None,
+        }
+    }
+
+    /// As `--layer` on `hgl-ai issue new` names it.
+    pub fn parse(s: &str) -> std::result::Result<Self, String> {
+        if s == "core" {
+            return Ok(Self::Core);
+        }
+        if let Some(repo) = s.strip_prefix("project:")
+            && matches(repo, REPO)
+        {
+            return Ok(Self::Project(repo.into()));
+        }
+        if let Some(role) = s.strip_prefix("role:")
+            && matches(role, ROLE)
+        {
+            return Ok(Self::Role(role.into()));
+        }
+        Err("expected --layer core, project:REPO or role:ROLE".into())
+    }
+
+    /// Its `--layer` spelling.
+    pub fn flag(&self) -> String {
+        match self {
+            Self::Core => "core".into(),
+            Self::Project(repo) => format!("project:{repo}"),
+            Self::Role(role) => format!("role:{role}"),
+        }
+    }
+
+    /// The layer in words.
+    pub fn in_words(&self) -> String {
+        match self {
+            Self::Core => "the core layer".into(),
+            Self::Project(repo) => format!("the project layer of {repo}"),
+            Self::Role(role) => format!("the layer of the role {role}"),
+        }
+    }
+
+    /// The standalone line in a layer-change task's own text, used to find open tasks.
+    pub fn marker_line(&self) -> String {
+        match self {
+            Self::Core => "Layer: core".into(),
+            Self::Project(repo) => format!("Layer: project {repo}"),
+            Self::Role(role) => format!("Layer: role {role}"),
+        }
+    }
+
+    /// How the title of a layer-change task starts, matching `distil::title`.
+    pub fn title_prefix(&self) -> String {
+        match self {
+            Self::Core => "Core layer: ".into(),
+            Self::Project(repo) => format!("Project layer of {repo}: "),
+            Self::Role(role) => format!("Layer of the role {role}: "),
+        }
+    }
+}
+
+/// Whether an open task for the layer was found before the run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Open {
+    /// The lowest-numbered open task for this layer.
+    Task { number: u64, title: String },
+    /// The search succeeded and found none.
+    None,
+    /// The search gave no answer; the turn goes on.
+    Unknown(String),
+}
+
+/// What a usable layer needs during the run.
+pub struct Usable {
+    pub place: Place,
+    pub open: Open,
+    /// The write already sent for this layer: `(key, body)`.
+    written: RefCell<Option<(String, Value)>>,
+}
+
+impl Usable {
+    pub fn new(place: Place, open: Open) -> Self {
+        Self {
+            place,
+            open,
+            written: RefCell::new(None),
+        }
+    }
+}
+
+/// One layer named by notes of the turn, with its notes in delivery order.
+pub struct Group {
+    pub layer: Layer,
+    /// Indices into [`Job::items`].
+    pub notes: Vec<usize>,
+    pub state: std::result::Result<Usable, String>,
+}
+
+/// What [`prepare`] settled for each layer before the run.
+pub struct Plan {
+    /// Sorted by [`Layer`]: core, projects, roles.
+    pub groups: Vec<Group>,
+}
+
+impl Plan {
+    /// The layer map for `hgl-ai issue new` (`HGL_AI_TURN_LAYERS`).
+    pub fn env_json(&self) -> String {
+        let map: BTreeMap<String, Option<&str>> = self
+            .groups
+            .iter()
+            .map(|g| {
+                let repo = g.state.as_ref().ok().map(|u| u.place.repo.as_str());
+                (g.layer.flag(), repo)
+            })
+            .collect();
+        serde_json::to_string(&map).expect("layer map JSON")
+    }
+
+    fn group(&self, layer: &Layer) -> Option<&Group> {
+        self.groups.iter().find(|g| g.layer == *layer)
+    }
 }
 
 /// Whether the request is this module's.
@@ -37,12 +179,18 @@ pub fn is(v: &Value) -> bool {
     v["role"] == "architect" && v["notes"].as_array().is_some_and(|a| a.iter().any(distil))
 }
 
-/// The one note of the turn. [`Job::parse`] has checked the seat and the binding.
+/// The notes of the turn (1 to 50 `distil` notes). [`Job::parse`] has checked the seat and
+/// the binding.
 pub fn check(j: &Job) -> Result<()> {
-    let [item] = j.items() else {
-        anyhow::bail!("deliver a distil note alone")
-    };
-    let (env, body) = (&item.note["env"], &item.note["body"]);
+    let items = j.items();
+    ensure!(
+        (1..=MAX_NOTES).contains(&items.len()),
+        "expected 1 to {MAX_NOTES} distil notes"
+    );
+    ensure!(
+        j.create.is_none() && j.owed.is_none() && j.life.is_none() && j.resume().is_none(),
+        "expected a bridge's distil note to this seat, which names no task"
+    );
     let text = |v: &Value, pattern: &str| v.as_str().is_some_and(|s| matches(s, pattern));
     let line = |l: &Value| {
         l["line"]
@@ -50,37 +198,33 @@ pub fn check(j: &Job) -> Result<()> {
             .is_some_and(|s| (1..=400).contains(&s.chars().count()))
             && l["rests_on"].as_str().is_some_and(|s| !s.is_empty())
     };
-    ensure!(
-        j.create.is_none()
-            && j.owed.is_none()
-            && j.life.is_none()
-            && j.resume().is_none()
-            && item.delivery > 0
-            && item.seq > 0
-            && env["id"].as_str().is_some_and(id)
-            && env["v"] == 1
-            && text(&env["sender"], r"^bridge\.[a-z0-9][a-z0-9-]{0,31}$")
-            && env["to"] == j.seat["name"]
-            && env.get("to_parts").is_none()
-            && env["about"].get("issue").is_none(),
-        "expected a bridge's distil note to this seat, which names no task"
-    );
-    ensure!(
-        match body["layer"].as_str() {
-            Some("core") => true,
-            Some("project") => text(&body["repo"], REPO),
-            Some("role") => text(&body["role"], r"^[a-z][a-z-]{0,31}$"),
-            _ => false,
-        } && body["lines"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty() && a.iter().all(line)),
-        "a distil note has a layer and at least one line with its record"
-    );
+    for item in items {
+        let (env, body) = (&item.note["env"], &item.note["body"]);
+        ensure!(
+            env["kind"] == NOTE
+                && item.delivery > 0
+                && item.seq > 0
+                && env["id"].as_str().is_some_and(id)
+                && env["v"] == 1
+                && text(&env["sender"], r"^bridge\.[a-z0-9][a-z0-9-]{0,31}$")
+                && env["to"] == j.seat["name"]
+                && env.get("to_parts").is_none()
+                && env["about"].get("issue").is_none(),
+            "expected a bridge's distil note to this seat, which names no task"
+        );
+        ensure!(
+            match body["layer"].as_str() {
+                Some("core") => true,
+                Some("project") => text(&body["repo"], REPO),
+                Some("role") => text(&body["role"], ROLE),
+                _ => false,
+            } && body["lines"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty() && a.iter().all(line)),
+            "a distil note has a layer and at least one line with its record"
+        );
+    }
     Ok(())
-}
-
-fn body(j: &Job) -> &Value {
-    &j.items()[0].note["body"]
 }
 
 pub async fn turn(
@@ -102,33 +246,64 @@ pub async fn turn(
     Ok(bare.finish(j, result, Some(&run)))
 }
 
-/// The layer in words.
-pub fn layer(j: &Job) -> String {
-    let body = body(j);
-    let part = |key: &str| body[key].as_str().unwrap_or_default();
-    match part("layer") {
-        "project" => format!("the project layer of {}", part("repo")),
-        "role" => format!("the layer of the role {}", part("role")),
-        _ => "the core layer".into(),
-    }
-}
-
-/// Find the layer's place before the run, since its repository is where a proposal goes, and
-/// read the base that the session starts from.
+/// Find each layer's place and any open task for it before the run, and read the base layers
+/// plus the usable layers named by the notes. A layer that cannot be used is named in the
+/// prompt with its reason; only where none can be used does preparation fail.
 async fn prepare(env: &Env, j: &Job, control: &mut Control<'_>) -> Result<()> {
-    ensure!(
-        control.bridge.is_some(),
-        "this turn has no bridge, and could open no task"
-    );
-    let rules = match rules(control).await {
-        // The note itself places a project's layer. The rest of the base is then not at hand.
-        Err(e) if body(j)["layer"] != "project" => return Err(e),
-        rules => rules.map_err(|e| e.to_string()),
-    };
-    let own = place(j, rules.as_ref().unwrap_or(&Value::Null))?;
-    let base = base::load(env, j, rules, Some(&own), control).await;
+    let bridge = control
+        .bridge
+        .clone()
+        .context("this turn has no bridge, and could open no task")?;
+    let mut grouped: BTreeMap<Layer, Vec<usize>> = BTreeMap::new();
+    for (i, item) in j.items().iter().enumerate() {
+        let layer = Layer::from_note(&item.note["body"]).context("a distil note has no layer")?;
+        grouped.entry(layer).or_default().push(i);
+    }
+    let rules = rules(control).await.map_err(|e| e.to_string());
+    if control.ended().is_some() {
+        return Ok(());
+    }
+    let mut placed: Vec<(Layer, Vec<usize>, std::result::Result<Place, String>)> = grouped
+        .into_iter()
+        .map(|(layer, notes)| {
+            let state = place_of(&layer, &rules);
+            (layer, notes, state)
+        })
+        .collect();
+    if placed.iter().all(|(_, _, state)| state.is_err()) {
+        if placed.len() == 1 {
+            anyhow::bail!("{}", placed.pop().unwrap().2.unwrap_err());
+        }
+        let reasons: Vec<_> = placed
+            .into_iter()
+            .filter_map(|(_, _, state)| state.err())
+            .collect();
+        anyhow::bail!("no layer in this turn can be used: {}", reasons.join("; "));
+    }
+    let mut groups = Vec::with_capacity(placed.len());
+    let mut extra = Vec::new();
+    for (layer, notes, state) in placed {
+        let state = match state {
+            Ok(place) => {
+                let open = if control.ended().is_some() {
+                    Open::Unknown("the turn ended".into())
+                } else {
+                    control.step(find_open(&bridge, &layer, &place)).await
+                };
+                extra.push((layer.in_words(), place.clone()));
+                Ok(Usable::new(place, open))
+            }
+            Err(why) => Err(why),
+        };
+        groups.push(Group {
+            layer,
+            notes,
+            state,
+        });
+    }
+    let base = base::load(env, j, rules, &extra, control).await;
     // The turn runs once, so nothing was set before.
-    let _ = j.layer.set(own);
+    let _ = j.lines.set(Plan { groups });
     let _ = j.base.set(base);
     Ok(())
 }
@@ -157,61 +332,338 @@ pub fn row(row: &Value) -> Option<Place> {
     })
 }
 
-fn place(j: &Job, rules: &Value) -> Result<Place> {
-    let body = body(j);
+fn place_of(
+    layer: &Layer,
+    rules: &std::result::Result<Value, String>,
+) -> std::result::Result<Place, String> {
+    if let Layer::Project(repo) = layer {
+        return Ok(Place {
+            repo: repo.clone(),
+            path: None,
+        });
+    }
+    let rules = rules.as_ref().map_err(Clone::clone)?;
     let context = &rules["context"];
-    let (found, key) = match body["layer"].as_str() {
-        Some("project") => {
-            let repo = body["repo"].as_str().context("no repository")?.to_owned();
-            return Ok(Place { repo, path: None });
-        }
-        Some("role") => {
-            let role = body["role"].as_str().context("no role")?;
-            (&context["layers"][role], format!("context.layers.{role}"))
-        }
-        _ => (&context["core"], "context.core".to_owned()),
+    let (found, key) = match layer {
+        Layer::Core => (&context["core"], "context.core".to_owned()),
+        Layer::Role(role) => (&context["layers"][role], format!("context.layers.{role}")),
+        Layer::Project(_) => unreachable!(),
     };
-    row(found).with_context(|| {
+    row(found).ok_or_else(|| {
         format!(
             "no task can be opened for {}: the rules document has no place for it in `{key}`",
-            layer(j)
+            layer.in_words()
         )
     })
 }
 
-/// The run's request to the forge as it goes to the bridge: a new issue in the layer's
-/// repository and no other write. Its first lines mark it as a change to a layer, so that the
-/// closing turn of that task proposes nothing more, and say where it comes from. The same
-/// request gives the same one, so the forge makes no second issue.
-pub fn proposal(j: &Job, send: &Value) -> Result<Value, String> {
-    let place = j.layer.get().ok_or("the layer's place is not known")?;
-    let mut body = send["body"].clone();
+/// Look for open tasks for `layer` in `place.repo`.
+async fn find_open(bridge: &Bridge, layer: &Layer, place: &Place) -> Open {
+    let words = format!("\"{}\"", layer.marker_line());
+    let asked = json!({
+        "kind": FIND,
+        "body": {
+            "words": words,
+            "repos": [place.repo],
+            "state": "open"
+        }
+    });
+    match relay::own(bridge, "send", &asked).await {
+        Ok(Some(line)) => find_in_reply(&line, layer, &place.repo),
+        Ok(None) => Open::Unknown("no answer came".into()),
+        Err(why) => Open::Unknown(single_line(&why, 300)),
+    }
+}
+
+/// Match an open layer-change task from a `req.forge.find` reply: open state, matching repo
+/// and title prefix, and the `Layer:` line standing alone in the issue's own text (not a
+/// comment or quote). Where several match, the lowest issue number wins.
+fn find_in_reply(line: &[u8], layer: &Layer, repo: &str) -> Open {
+    let reply: Value = match serde_json::from_slice(line) {
+        Ok(v) => v,
+        Err(_) => return Open::Unknown("the answer is no JSON".into()),
+    };
+    if let Some(why) = reply["error"].as_str() {
+        return Open::Unknown(single_line(why, 300));
+    }
+    let Some((_, reply)) = Reply::of(&reply["ok"]) else {
+        return Open::Unknown("the answer is no reply".into());
+    };
+    if reply.state == State::Refused {
+        let why = reply.with_reason().reason.unwrap_or_default();
+        return Open::Unknown(single_line(&why, 300));
+    }
+    if reply.state != State::Done {
+        return Open::Unknown("the search did not finish".into());
+    }
+    let Some(issues) = reply.value.as_ref().and_then(|v| v["issues"].as_array()) else {
+        return Open::Unknown("the search gave no issues".into());
+    };
+    let (prefix, marker) = (layer.title_prefix(), layer.marker_line());
+    let names = |hit: &Value| {
+        let empty = |key: &str| hit[key].as_str().is_none_or(str::is_empty);
+        hit["comment"].is_null() && hit["hit"] == marker && empty("before") && empty("after")
+    };
+    let found = issues
+        .iter()
+        .filter(|i| {
+            i["repo"] == repo
+                && i["state"] == "open"
+                && i["title"].as_str().is_some_and(|t| t.starts_with(&prefix))
+                && i["hits"].as_array().is_some_and(|h| h.iter().any(names))
+        })
+        .filter_map(|i| {
+            let number = i["issue"].as_u64().filter(|n| *n > 0)?;
+            let title = i["title"].as_str()?.to_owned();
+            Some((number, title))
+        })
+        .min_by_key(|(number, _)| *number);
+    match found {
+        Some((number, title)) => Open::Task { number, title },
+        None => Open::None,
+    }
+}
+
+enum PreparedWrite {
+    Issue {
+        write: Value,
+    },
+    Comment {
+        write: Value,
+        repo: String,
+        number: u64,
+    },
+}
+
+impl PreparedWrite {
+    fn write(&self) -> &Value {
+        match self {
+            Self::Issue { write } | Self::Comment { write, .. } => write,
+        }
+    }
+}
+
+/// Build the forge write for a run's proposal: either `create_issue` (with layer title prefix,
+/// marker, `Layer:` line and origin) or `post_comment` on the open task settled before the run.
+fn prepare_write<'a>(
+    j: &'a Job,
+    send: &Value,
+) -> std::result::Result<(&'a Group, &'a Usable, String, PreparedWrite), String> {
+    let plan = j.lines.get().ok_or("the layers' places are not known")?;
+    let body = &send["body"];
     if body["op"] != "create_issue" {
         return Err("this turn may ask the forge for a new issue only (create_issue)".into());
     }
-    if body["repo"] != place.repo {
-        return Err(format!(
-            "this turn may open a task only in the repository of the layer: {}",
-            place.repo
-        ));
-    }
+    let layer = match send.get("layer").filter(|v| !v.is_null()) {
+        Some(raw) => {
+            let raw = raw
+                .as_str()
+                .ok_or("expected --layer core, project:REPO or role:ROLE")?;
+            Layer::parse(raw)?
+        }
+        None if plan.groups.len() == 1 => plan.groups[0].layer.clone(),
+        None => return Err("missing --layer: name which layer this proposal is for".into()),
+    };
+    let group = plan
+        .group(&layer)
+        .ok_or_else(|| format!("this turn has no note for `{}`", layer.flag()))?;
+    let usable = group
+        .state
+        .as_ref()
+        .map_err(|why| format!("no task can be opened for {}: {why}", layer.in_words()))?;
     if body
         .get("labels")
         .is_some_and(|l| l.as_array().is_none_or(|l| !l.is_empty()))
     {
         return Err("a task for a layer takes no label: leave out --unit".into());
     }
-    let text = body["body"].as_str().ok_or("the new issue has no text")?;
-    let at = match &place.path {
+    let key = body["key"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("the write has no key")?;
+    let title = body["title"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("the new issue has no title")?;
+    let text = body["body"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("the new issue has no text")?;
+    let ids: Vec<_> = group
+        .notes
+        .iter()
+        .map(|&i| j.items()[i].note["env"]["id"].as_str().unwrap_or_default())
+        .collect();
+    let origin = match ids.as_slice() {
+        [one] => format!("the lines of a worker in the note `{one}`"),
+        many => {
+            let list = many
+                .iter()
+                .map(|id| format!("`{id}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("the lines of workers in the notes {list}")
+        }
+    };
+    let at = match &usable.place.path {
         Some(path) => format!(" (`{path}`)"),
         None => String::new(),
     };
-    body["body"] = json!(format!(
-        "{MARKER}\nProposed by the architect for {}{at}, from the lines of a worker in the note `{}`.\n\n{text}",
-        layer(j),
-        j.items()[0].note["env"]["id"].as_str().unwrap_or_default()
-    ));
-    Ok(json!({"kind":WRITE,"body":body}))
+    let prepared = match &usable.open {
+        Open::Task { number, .. } => {
+            let comment = format!(
+                "Proposed by the architect for {}{at}, from {origin}.\n\n**{title}**\n\n{text}",
+                group.layer.in_words()
+            );
+            let write = json!({
+                "op": "post_comment",
+                "key": key,
+                "repo": usable.place.repo,
+                "number": number,
+                "body": comment
+            });
+            PreparedWrite::Comment {
+                write,
+                repo: usable.place.repo.clone(),
+                number: *number,
+            }
+        }
+        Open::None | Open::Unknown(_) => {
+            let prefix = group.layer.title_prefix();
+            let full_title = if title
+                .strip_prefix(&prefix)
+                .is_some_and(|rest| !rest.trim().is_empty())
+            {
+                title.to_owned()
+            } else {
+                format!("{prefix}{title}")
+            };
+            let issue_body = format!(
+                "{MARKER}\nProposed by the architect for {}{at}, from {origin}.\n\n{}\n\n{text}",
+                group.layer.in_words(),
+                group.layer.marker_line()
+            );
+            let mut write = json!({
+                "op": "create_issue",
+                "key": key,
+                "repo": usable.place.repo,
+                "title": full_title,
+                "body": issue_body,
+                "labels": []
+            });
+            if let Some(first) = body.get("first_attempt") {
+                write["first_attempt"] = first.clone();
+            }
+            PreparedWrite::Issue { write }
+        }
+    };
+    Ok((group, usable, key.to_owned(), prepared))
+}
+
+/// Hold at most one write per layer: the first call claims the slot, the exact same call again
+/// passes, and any other call for that layer is refused. Returns whether this call claimed it.
+fn claim(
+    group: &Group,
+    usable: &Usable,
+    key: &str,
+    write: &Value,
+) -> std::result::Result<bool, String> {
+    let mut written = usable.written.borrow_mut();
+    match written.as_ref() {
+        None => {
+            *written = Some((key.to_owned(), write.clone()));
+            Ok(true)
+        }
+        Some((k, w)) if k == key && w == write => Ok(false),
+        Some(_) => Err(format!(
+            "this turn already has a proposal for {}: at most one task or comment is written per \
+             layer. If the first command had no answer, run the exact same command again",
+            group.layer.in_words()
+        )),
+    }
+}
+
+/// Transform a `post_comment` bridge reply into `cmd.roles.issue`'s shape: `posted` becomes
+/// `{key, number, commented}` and `declined` becomes a refusal with the reason.
+fn comment_reply(line: &[u8], key: &str, repo: &str, number: u64) -> Vec<u8> {
+    let Ok(reply) = serde_json::from_slice::<Value>(line) else {
+        return line.to_vec();
+    };
+    if reply.get("error").is_some() {
+        return line.to_vec();
+    }
+    let Some((id, parsed)) = Reply::of(&reply["ok"]) else {
+        return line.to_vec();
+    };
+    if parsed.state != State::Done {
+        return line.to_vec();
+    }
+    let value = parsed.value.unwrap_or_default();
+    if value["op"] != "post_comment" || value["key"] != key {
+        return line.to_vec();
+    }
+    let out = match value["outcome"].as_str() {
+        Some("posted") => json!({
+            "ok": {
+                "id": id,
+                "state": "done",
+                "value": {
+                    "key": key,
+                    "number": number,
+                    "commented": number
+                }
+            }
+        }),
+        Some("declined") => json!({
+            "ok": {
+                "id": id,
+                "state": "refused",
+                "reason": format!("the forge declined the comment on {repo}#{number}")
+            }
+        }),
+        _ => return line.to_vec(),
+    };
+    let mut bytes = serde_json::to_vec(&out).expect("reply JSON");
+    bytes.push(b'\n');
+    bytes
+}
+
+/// Pass one layer-change write through the bridge, holding at most one task or comment per
+/// layer and translating `post_comment` replies back to `cmd.roles.issue`.
+pub async fn send(
+    bridge: Option<&Bridge>,
+    j: &Job,
+    value: &Value,
+) -> std::result::Result<Option<Vec<u8>>, String> {
+    let (group, usable, key, prepared) = prepare_write(j, value)?;
+    let bridge = bridge.ok_or("this turn has no bridge to pass it to")?;
+    let fresh = claim(group, usable, &key, prepared.write())?;
+    let asked = json!({"kind": WRITE, "body": prepared.write()});
+    let reply = relay::own(bridge, "send", &asked).await;
+    match reply {
+        Err(why) => {
+            if fresh {
+                *usable.written.borrow_mut() = None;
+            }
+            Err(why)
+        }
+        Ok(None) => Ok(None),
+        Ok(Some(line)) => {
+            if fresh
+                && let Ok(v) = serde_json::from_slice::<Value>(&line)
+                && v["error"].is_string()
+                && v.get("unknown").is_none()
+            {
+                *usable.written.borrow_mut() = None;
+            }
+            match prepared {
+                PreparedWrite::Issue { .. } => Ok(Some(line)),
+                PreparedWrite::Comment { repo, number, .. } => {
+                    Ok(Some(comment_reply(&line, &key, &repo, number)))
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -232,13 +684,21 @@ mod tests {
         v
     }
 
+    fn note_item(seq: u64, id: &str, body: Value) -> Value {
+        let mut item = distil("role")["notes"][0].clone();
+        item["seq"] = json!(seq);
+        item["note"]["env"]["id"] = json!(id);
+        item["note"]["body"] = body;
+        item
+    }
+
     fn rules() -> Value {
         json!({"context":{"core":{"repo":"wrapper","path":"docs/core.md"},
             "layers":{"reviewer":{"repo":"wrapper","path":"roles/reviewer.md"}}}})
     }
 
     #[test]
-    fn the_architect_takes_a_distil_note_without_a_topic_and_writes_nothing() {
+    fn the_architect_takes_1_to_50_distil_notes_without_a_topic_and_writes_nothing() {
         for name in ["project", "role"] {
             let j = Job::parse(&distil(name)).unwrap();
             assert!(j.has_lines() && j.control() && !j.writes() && !j.escalated());
@@ -249,10 +709,34 @@ mod tests {
             );
             assert!(j.resume().is_none());
         }
-        // Each note has a session directory of its own, so a run finds nothing of another's.
+        // Each batch has a session directory of its own, from its first note's seq.
         let mut next = distil("role");
         next["notes"][0]["seq"] = json!(115901);
         assert_eq!(Job::parse(&next).unwrap().copy()["number"], 115901);
+
+        // 50 notes pass; 51 and mixed kinds are refused.
+        let mut fifty = distil("role");
+        let base = fifty["notes"][0].clone();
+        fifty["notes"] = json!(
+            (0..MAX_NOTES)
+                .map(|i| {
+                    let mut n = base.clone();
+                    n["seq"] = json!(115900 + i as u64);
+                    n["note"]["env"]["id"] = json!(format!("note-{i}"));
+                    n
+                })
+                .collect::<Vec<_>>()
+        );
+        assert!(Job::parse(&fifty).is_ok());
+        fifty["notes"].as_array_mut().unwrap().push(base.clone());
+        assert!(Job::parse(&fifty).is_err());
+
+        let mut mixed = distil("role");
+        let mut other = base.clone();
+        other["note"]["env"]["kind"] = json!("note.said");
+        mixed["notes"].as_array_mut().unwrap().push(other);
+        assert!(Job::parse(&mixed).is_err());
+
         let v = distil("role");
         for (path, value) in [
             ("/role", json!("designer")),
@@ -269,10 +753,7 @@ mod tests {
             ("/binding/session", json!("an-earlier-session")),
             ("/life", json!(118204)),
             ("/owed", json!({"turn":"evt-1"})),
-            (
-                "/notes",
-                json!([v["notes"][0].clone(), v["notes"][0].clone()]),
-            ),
+            ("/notes", json!([])),
             ("/notes/0/note/env/v", json!(2)),
             ("/notes/0/note/env/sender", json!("coordinator")),
             ("/notes/0/note/env/to", json!("other")),
@@ -302,61 +783,243 @@ mod tests {
 
     #[test]
     fn a_layer_is_where_the_note_or_the_rules_place_it() {
-        let found = |v: &Value, rules: &Value| place(&Job::parse(v).unwrap(), rules);
-        let project = found(&distil("project"), &Value::Null).unwrap();
+        let project = place_of(&Layer::Project("demo".into()), &Err("away".into())).unwrap();
         assert_eq!((project.repo.as_str(), project.path), ("demo", None));
-        let role = found(&distil("role"), &rules()).unwrap();
+        let role = place_of(&Layer::Role("reviewer".into()), &Ok(rules())).unwrap();
         assert_eq!(role.repo, "wrapper");
         assert_eq!(role.path.as_deref(), Some("roles/reviewer.md"));
-        let mut core = distil("role");
-        core["notes"][0]["note"]["body"]["layer"] = json!("core");
-        let core = found(&core, &rules()).unwrap();
+        let core = place_of(&Layer::Core, &Ok(rules())).unwrap();
         assert_eq!(core.path.as_deref(), Some("docs/core.md"));
-        let why = found(&distil("role"), &json!({})).unwrap_err().to_string();
+        let why = place_of(&Layer::Role("reviewer".into()), &Ok(json!({}))).unwrap_err();
         assert!(why.contains("`context.layers.reviewer`"), "{why}");
+        let away = place_of(&Layer::Core, &Err("hub away".into())).unwrap_err();
+        assert_eq!(away, "hub away");
     }
 
     #[test]
-    fn a_proposal_is_one_kind_of_write_with_its_origin() {
-        let j = Job::parse(&distil("role")).unwrap();
+    fn an_open_task_is_matched_by_state_title_and_standalone_layer_line() {
+        let layer = Layer::Role("reviewer".into());
+        let row = |issue: u64, state: &str, title: &str, hit: Value| {
+            json!({"repo":"wrapper","issue":issue,"state":state,"title":title,"hits":[hit]})
+        };
+        let search = |issues: Value| {
+            let reply = json!({"ok":{"id":"req-1","state":"done",
+                "value":{"as_of":"20261219T100000Z","issues":issues}}});
+            find_in_reply(reply.to_string().as_bytes(), &layer, "wrapper")
+        };
+        let title = "Layer of the role reviewer: Existing";
+        let line = json!({"hit":"Layer: role reviewer"});
+        let open_80 = row(80, "open", "Layer of the role reviewer: Newer", line.clone());
+        let open_42 = row(42, "open", title, line.clone());
+        // Lowest number wins when several open tasks match.
+        assert_eq!(
+            search(json!([open_80.clone(), open_42.clone()])),
+            Open::Task {
+                number: 42,
+                title: title.into()
+            }
+        );
+        // Closed task, comment quote, inline quote, longer line, wrong title or repo are ignored.
+        let mut comment = line.clone();
+        comment["comment"] = json!(901);
+        let mut quoted = line.clone();
+        quoted["before"] = json!("> ");
+        let mut longer = line.clone();
+        longer["after"] = json!("-extra");
+        for other in [
+            json!([]),
+            json!([row(12, "closed", title, line.clone())]),
+            json!([row(12, "open", title, comment)]),
+            json!([row(12, "open", title, quoted)]),
+            json!([row(12, "open", title, longer)]),
+            json!([row(12, "open", "About that layer", line.clone())]),
+            json!([row(12, "open", "Layer of the role designer: T", line.clone())]),
+            json!([json!({"repo":"other","issue":12,"state":"open","title":title,"hits":[line]})]),
+        ] {
+            assert_eq!(search(other.clone()), Open::None, "{other}");
+        }
+        // Unanswered / error / refused search gives Open::Unknown.
+        for bad in [
+            json!({"error":"no route"}),
+            json!({"ok":{"id":"req-1","state":"refused","reason":"away"}}),
+        ] {
+            assert!(
+                matches!(
+                    find_in_reply(bad.to_string().as_bytes(), &layer, "wrapper"),
+                    Open::Unknown(_)
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_proposal_creates_an_issue_or_comments_and_holds_one_write_per_layer() {
+        let mut v = distil("role");
+        v["notes"] = json!([
+            note_item(
+                115900,
+                "note-rev-1",
+                json!({"layer":"role","role":"reviewer","lines":[{"line":"L1","rests_on":"R1"}]})
+            ),
+            note_item(
+                115901,
+                "note-core-1",
+                json!({"layer":"core","lines":[{"line":"C1","rests_on":"R2"}]})
+            ),
+            note_item(
+                115902,
+                "note-rev-2",
+                json!({"layer":"role","role":"reviewer","lines":[{"line":"L2","rests_on":"R3"}]})
+            ),
+        ]);
+        let j = Job::parse(&v).unwrap();
         let body = json!({"op":"create_issue","key":"issue:1","repo":"wrapper","title":"A line",
             "body":"Read the changed tests first. (REV-3)","labels":[],
             "first_attempt":"2026-12-19T11:10:00Z"});
-        let send = json!({"kind":WRITE,"body":body,"about":{"repo":"demo","issue":12}});
-        assert!(proposal(&j, &send).is_err(), "no place yet");
-        j.layer.set(place(&j, &rules()).unwrap()).unwrap();
-        let sent = proposal(&j, &send).unwrap();
-        assert_eq!(sent, proposal(&j, &send).unwrap());
-        assert!(sent.get("about").is_none());
-        let mut whole = body;
-        whole["body"] = json!(
-            "<!-- hgl-ai:layer-change -->\nProposed by the architect for the layer of the role reviewer \
-             (`roles/reviewer.md`), from the lines of a worker in the note `note-0311-7c1e`.\n\n\
-             Read the changed tests first. (REV-3)"
+        let send = json!({"kind":WRITE,"body":body,"layer":"role:reviewer"});
+        assert!(prepare_write(&j, &send).is_err(), "not prepared yet");
+
+        let plan = Plan {
+            groups: vec![
+                Group {
+                    layer: Layer::Core,
+                    notes: vec![1],
+                    state: Ok(Usable::new(
+                        place_of(&Layer::Core, &Ok(rules())).unwrap(),
+                        Open::Task {
+                            number: 42,
+                            title: "Core layer: Existing".into(),
+                        },
+                    )),
+                },
+                Group {
+                    layer: Layer::Role("reviewer".into()),
+                    notes: vec![0, 2],
+                    state: Ok(Usable::new(
+                        place_of(&Layer::Role("reviewer".into()), &Ok(rules())).unwrap(),
+                        Open::None,
+                    )),
+                },
+            ],
+        };
+        j.lines.set(plan).ok().unwrap();
+
+        // Missing --layer is refused when multiple layers are in the turn.
+        let no_layer = json!({"kind":WRITE,"body":body});
+        assert!(prepare_write(&j, &no_layer).err().unwrap().contains("missing --layer"));
+
+        // New issue for role:reviewer names both reviewer notes, not core's, and adds title prefix + Layer: line.
+        let (group, usable, key, prepared) = prepare_write(&j, &send).unwrap();
+        assert_eq!(
+            *prepared.write(),
+            json!({
+                "op": "create_issue",
+                "key": "issue:1",
+                "repo": "wrapper",
+                "title": "Layer of the role reviewer: A line",
+                "body": "<!-- hgl-ai:layer-change -->\nProposed by the architect for the layer of the role reviewer (`roles/reviewer.md`), from the lines of workers in the notes `note-rev-1`, `note-rev-2`.\n\nLayer: role reviewer\n\nRead the changed tests first. (REV-3)",
+                "labels": [],
+                "first_attempt": "2026-12-19T11:10:00Z"
+            })
         );
-        assert_eq!(sent["body"], whole);
-        for (key, value, why) in [
+        // First claim succeeds, identical repeat succeeds, different call is refused.
+        assert_eq!(claim(group, usable, &key, prepared.write()), Ok(true));
+        assert_eq!(claim(group, usable, &key, prepared.write()), Ok(false));
+        let mut other = send.clone();
+        other["body"]["key"] = json!("issue:2");
+        other["body"]["title"] = json!("Another line");
+        let (g2, u2, k2, p2) = prepare_write(&j, &other).unwrap();
+        assert!(claim(g2, u2, &k2, p2.write()).unwrap_err().contains("at most one"));
+
+        // Open task for core produces post_comment on #42, naming only note-core-1.
+        let mut core_send = send.clone();
+        core_send["layer"] = json!("core");
+        core_send["body"]["key"] = json!("issue:core");
+        let (_, _, _, core_prep) = prepare_write(&j, &core_send).unwrap();
+        assert_eq!(
+            *core_prep.write(),
+            json!({
+                "op": "post_comment",
+                "key": "issue:core",
+                "repo": "wrapper",
+                "number": 42,
+                "body": "Proposed by the architect for the core layer (`docs/core.md`), from the lines of a worker in the note `note-core-1`.\n\n**A line**\n\nRead the changed tests first. (REV-3)"
+            })
+        );
+
+        // comment_reply maps posted -> {key, number, commented} and declined -> refused.
+        let posted = json!({"ok":{"id":"r1","state":"done","value":{"op":"post_comment","key":"issue:core","outcome":"posted","created_at":"2026-12-19T11:10:00Z"}}});
+        let got: Value = serde_json::from_slice(&comment_reply(
+            posted.to_string().as_bytes(),
+            "issue:core",
+            "wrapper",
+            42,
+        ))
+        .unwrap();
+        assert_eq!(
+            got,
+            json!({"ok":{"id":"r1","state":"done","value":{"key":"issue:core","number":42,"commented":42}}})
+        );
+        let declined = json!({"ok":{"id":"r1","state":"done","value":{"op":"post_comment","key":"issue:core","outcome":"declined"}}});
+        let got: Value = serde_json::from_slice(&comment_reply(
+            declined.to_string().as_bytes(),
+            "issue:core",
+            "wrapper",
+            42,
+        ))
+        .unwrap();
+        assert_eq!(got["ok"]["state"], "refused");
+        assert!(got["ok"]["reason"].as_str().unwrap().contains("wrapper#42"));
+
+        // Unknown layer and bad fields are refused.
+        let mut unknown = send.clone();
+        unknown["layer"] = json!("project:demo");
+        assert!(prepare_write(&j, &unknown).err().unwrap().contains("no note"));
+        for (field, value, why) in [
             ("op", json!("close_issue"), "create_issue"),
-            ("repo", json!("demo"), "wrapper"),
             ("labels", json!(["unit:roles"]), "--unit"),
             ("labels", json!("ready"), "--unit"),
             ("body", Value::Null, "no text"),
         ] {
             let mut bad = send.clone();
-            bad["body"][key] = value;
-            let got = proposal(&j, &bad).unwrap_err();
-            assert!(got.contains(why), "{key}: {got}");
+            bad["body"][field] = value;
+            let got = prepare_write(&j, &bad).err().unwrap();
+            assert!(got.contains(why), "{field}: {got}");
         }
     }
 
     #[test]
     fn the_prompt_has_the_layer_its_place_the_lines_and_the_command() {
         let j = Job::parse(&distil("role")).unwrap();
-        j.layer.set(place(&j, &rules()).unwrap()).unwrap();
+        let rev_place = place_of(&Layer::Role("reviewer".into()), &Ok(rules())).unwrap();
+        j.lines
+            .set(Plan {
+                groups: vec![
+                    Group {
+                        layer: Layer::Role("designer".into()),
+                        notes: vec![],
+                        state: Err("no place in `context.layers.designer`".into()),
+                    },
+                    Group {
+                        layer: Layer::Role("reviewer".into()),
+                        notes: vec![0],
+                        state: Ok(Usable::new(
+                            rev_place.clone(),
+                            Open::Task {
+                                number: 42,
+                                title: "Layer of the role reviewer: Open".into(),
+                            },
+                        )),
+                    },
+                ],
+            })
+            .ok()
+            .unwrap();
         let layer = |key, name: &str, text| base::Layer {
             key,
             name: name.into(),
-            place: j.layer.get().unwrap().clone(),
+            place: rev_place.clone(),
             version: None,
             placed: false,
             read: text,
@@ -393,7 +1056,10 @@ mod tests {
             "seat `architect` (architect)",
             "the layer of the role reviewer",
             "`roles/reviewer.md` in wrapper",
-            "hgl-ai issue new",
+            "role:designer",
+            "context.layers.designer",
+            "Open task: wrapper#42",
+            "hgl-ai issue new --layer LAYER",
             "hgl-ai issues find",
             "Read the changed tests first.",
             "REV-3",
