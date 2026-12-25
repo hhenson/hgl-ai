@@ -192,31 +192,35 @@ impl Config {
                     "[{UNIT}] home: expected a non-root absolute path with no `.`, `..`, \
                      repeated or trailing `/`"
                 );
-                check_home_components(&h)?;
-                Some(h)
+                h
             }
-            None => ctx
-                .env
-                .get(OsStr::new("HOME"))
-                .filter(|h| !h.is_empty())
-                .map(PathBuf::from),
-        };
-        let expand = |p: &str| -> anyhow::Result<PathBuf> {
-            if p == "~" || p.starts_with("~/") {
-                let dir = home
-                    .as_ref()
+            None => {
+                let h = ctx
+                    .env
+                    .get(OsStr::new("HOME"))
+                    .filter(|h| !h.is_empty())
+                    .map(PathBuf::from)
                     .ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
-                Ok(match p.strip_prefix("~/") {
-                    Some(rest) => dir.join(rest),
-                    None => dir.clone(),
-                })
+                anyhow::ensure!(
+                    hgl_ai_kit::adaptor::login::plain_absolute(&h) && h.parent().is_some(),
+                    "expected a non-root absolute HOME"
+                );
+                h
+            }
+        };
+        check_home_components(&home)?;
+        let expand = |p: &str| -> PathBuf {
+            if p == "~" {
+                home.clone()
+            } else if let Some(rest) = p.strip_prefix("~/") {
+                home.join(rest)
             } else {
-                Ok(p.into())
+                p.into()
             }
         };
         let logins = match &s.logins {
-            Some(p) => expand(p)?,
-            None => expand("~")?.join(".config/hgl-ai/seat-agy/logins"),
+            Some(p) => expand(p),
+            None => home.join(".config/hgl-ai/seat-agy/logins"),
         };
         let usage_timeout = match &s.usage_timeout {
             Some(t) => hgl_ai_kit::settings::parse_duration(t)
@@ -227,14 +231,9 @@ impl Config {
         if let Some(n) = s.max_line {
             limits.max_line = n;
         }
-        let home = expand("~")?;
-        anyhow::ensure!(
-            hgl_ai_kit::adaptor::login::plain_absolute(&home) && home.parent().is_some(),
-            "expected a non-root absolute HOME"
-        );
         let program = match &s.program {
             Some(p) => {
-                let program = expand(p)?;
+                let program = expand(p);
                 anyhow::ensure!(
                     valid_program(&program),
                     "[{UNIT}] program: expected a bare command name or an absolute path: {p}"
@@ -471,9 +470,10 @@ mod tests {
     #[test]
     fn settings_resolve_and_refuse_what_they_do_not_know() {
         let d = tempfile::tempdir().unwrap();
-        let host = d.path().join("host.toml");
+        let home = d.path().canonicalize().unwrap();
+        let host = home.join("host.toml");
         let mut ctx = Ctx::default();
-        ctx.env.insert("HOME".into(), d.path().into());
+        ctx.env.insert("HOME".into(), home.into());
         assert_eq!(
             Config::load(&host, &ctx).unwrap().program,
             PathBuf::from("agy"),
@@ -513,10 +513,11 @@ mod tests {
     #[test]
     fn a_bad_cleanup_setting_keeps_the_last_good_one() {
         let d = tempfile::tempdir().unwrap();
-        let host = d.path().join("host.toml");
+        let home = d.path().canonicalize().unwrap();
+        let host = home.join("host.toml");
         let mut ctx = Ctx::default();
-        ctx.env.insert("HOME".into(), d.path().into());
-        let root = d.path().join("logins");
+        ctx.env.insert("HOME".into(), home.clone().into());
+        let root = home.join("logins");
         // The waits in force, and how many of the file's values are bad.
         let load = |settings: &str| {
             let text = format!("[seat-agy]\nlogins = \"{}\"\n{settings}\n", root.display());
@@ -568,10 +569,11 @@ mod tests {
     #[test]
     fn a_bad_time_for_transcripts_keeps_the_last_good_one() {
         let d = tempfile::tempdir().unwrap();
-        let host = d.path().join("host.toml");
+        let home = d.path().canonicalize().unwrap();
+        let host = home.join("host.toml");
         let mut ctx = Ctx::default();
-        ctx.env.insert("HOME".into(), d.path().into());
-        let root = d.path().join("logins");
+        ctx.env.insert("HOME".into(), home.clone().into());
+        let root = home.join("logins");
         // The days in force, whether the value is bad, and whether they are in doubt.
         let load = |setting: &str| {
             let text = format!("[seat-agy]\nlogins = \"{}\"\n{setting}\n", root.display());
@@ -608,9 +610,10 @@ mod tests {
     #[test]
     fn a_slow_command_keeps_no_older_setting_over_a_newer_one() {
         let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
         let mut ctx = Ctx::default();
-        ctx.env.insert("HOME".into(), d.path().into());
-        let logins = |name: &str| d.path().join(name);
+        ctx.env.insert("HOME".into(), home.clone().into());
+        let logins = |name: &str| home.join(name);
         let at = |root: &str, wait: &str| Settings {
             logins: Some(logins(root).to_str().unwrap().into()),
             cleanup_timeout: Some(wait.into()),
@@ -725,7 +728,8 @@ mod tests {
     }
 
     /// #2846: cap opens login paths without following symlinks, so a root or
-    /// symlinked `[seat-agy] home` would grant no login files.
+    /// symlinked effective home (explicit `[seat-agy] home` or inherited `HOME`)
+    /// would grant no login files.
     #[test]
     fn home_refuses_root_and_symlinked_components() {
         let d = tempfile::tempdir().unwrap();
@@ -738,7 +742,7 @@ mod tests {
         std::os::unix::fs::symlink(root.join("missing"), &dangling).unwrap();
         let nested = link.join("nested");
 
-        let resolve = |home: &std::path::Path| {
+        let explicit = |home: &std::path::Path| {
             Config::resolve(
                 &Settings {
                     home: Some(home.to_string_lossy().into_owned()),
@@ -748,11 +752,28 @@ mod tests {
                 &Ctx::default(),
             )
         };
-        assert!(resolve(std::path::Path::new("/")).is_err());
-        assert!(resolve(&link).is_err());
-        assert!(resolve(&nested).is_err());
-        assert!(resolve(&dangling).is_err());
-        assert_eq!(resolve(&real).unwrap().home, real);
+        let inherited = |home: &std::path::Path| {
+            let mut ctx = Ctx::default();
+            ctx.env.insert("HOME".into(), home.into());
+            Config::resolve(
+                &Settings {
+                    host: Some("h".into()),
+                    ..Settings::default()
+                },
+                &ctx,
+            )
+        };
+        for bad in [
+            std::path::Path::new("/"),
+            link.as_path(),
+            nested.as_path(),
+            dangling.as_path(),
+        ] {
+            assert!(explicit(bad).is_err(), "explicit {}", bad.display());
+            assert!(inherited(bad).is_err(), "inherited {}", bad.display());
+        }
+        assert_eq!(explicit(&real).unwrap().home, real);
+        assert_eq!(inherited(&real).unwrap().home, real);
     }
 
     /// #2816: `[seat-agy] program` allows a bare command name or an absolute path,
@@ -760,8 +781,9 @@ mod tests {
     #[test]
     fn program_refuses_relative_multi_component_paths() {
         let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
         let mut ctx = Ctx::default();
-        ctx.env.insert("HOME".into(), d.path().into());
+        ctx.env.insert("HOME".into(), home.into());
         let resolve = |program: &str| {
             Config::resolve(
                 &Settings {

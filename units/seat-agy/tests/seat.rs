@@ -1332,11 +1332,6 @@ fn where_and_run_select_the_same_layout_as_the_installed_cli() {
         fs::write(native.join(selected), "disposable").unwrap();
         fs::write(native.join(stale), "stale").unwrap();
         fs::set_permissions(native.join(LEGACY), fs::Permissions::from_mode(0o600)).unwrap();
-        fs::write(
-            native.join("log/cli-20261127_214126.log"),
-            include_bytes!("../fixtures/agy-cli.log"),
-        )
-        .unwrap();
         let usage = h.call(&["usage", "--account", "agy-a"], b"");
         assert_eq!(usage.code, 0, "{}", usage.stdout);
         let dir = h.where_("agy-a", 1).join(NATIVE);

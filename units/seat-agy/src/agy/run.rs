@@ -467,6 +467,7 @@ mod tests {
     }
 
     fn config(root: &Path) -> Config {
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         Config::resolve(
             &Settings {
                 account: Some("agy-a".into()),
@@ -486,7 +487,7 @@ mod tests {
     /// A signed-in login and a binding file of `impl-demo#12`, number 1.
     fn setup(root: &Path) -> (Config, PathBuf) {
         let cfg = config(root);
-        let native = root.join(super::super::auth::NATIVE);
+        let native = cfg.home.join(super::super::auth::NATIVE);
         private_dir(&native).unwrap();
         use std::os::unix::fs::PermissionsExt as _;
         for (name, text) in [(auth::UNIFIED, "fixture"), (auth::SIDECAR, "session")] {

@@ -776,6 +776,7 @@ mod tests {
     }
 
     fn cfg(root: &Path) -> Config {
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         Config::resolve(
             &crate::agy::Settings {
                 account: Some("agy-a".into()),
@@ -1036,15 +1037,16 @@ mod tests {
     fn describe_uses_an_empty_disposable_home() {
         use std::os::unix::fs::PermissionsExt as _;
         let d = tempfile::tempdir().unwrap();
-        let unreadable = d.path().join("unreadable");
+        let root = d.path().canonicalize().unwrap();
+        let unreadable = root.join("unreadable");
         std::fs::create_dir(&unreadable).unwrap();
         std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
         let mut cfg = cfg(&unreadable);
-        cfg.env.push(("TMPDIR".into(), d.path().into()));
+        cfg.env.push(("TMPDIR".into(), root.clone().into()));
         let mut seen_home = None;
         let result = describe_with(&cfg, |confined| {
             assert_ne!(confined.home, cfg.home);
-            assert!(confined.home.starts_with(d.path()));
+            assert!(confined.home.starts_with(&root));
             assert_eq!(std::fs::read_dir(&confined.home).unwrap().count(), 0);
             let homes: Vec<_> = confined
                 .env

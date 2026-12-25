@@ -69,6 +69,9 @@ case "$1" in
   models) echo fixture-model; exit 0 ;;
   -p)
     test "$*" = '-p /usage --output-format json'
+    if test -f "$dir/log/cli-20261127_214126.log"; then
+        cat "$dir/log/cli-20261127_214126.log" >> "$dir/log/cli-usage.log"
+    fi
     cat "$HOME/usage.json"
     exit 0 ;;
 esac
