@@ -441,13 +441,10 @@ impl Auth {
         self.set_cookie(name, value, self.set().figures.pending())
     }
 
+    /// Take a [`Self::pending_cookie`] away. Never the session's: the browser can have a newer
+    /// one by the time it hears this.
     pub fn clear_cookie(&self, name: &str) -> String {
-        let path = if matches!(name, FLOW_COOKIE | LOGIN_COOKIE) {
-            "/auth"
-        } else {
-            "/"
-        };
-        format!("{name}=; Path={path}; HttpOnly; Secure; SameSite=Strict; Max-Age=0")
+        format!("{name}=; Path=/auth; HttpOnly; Secure; SameSite=Strict; Max-Age=0")
     }
 
     /// Every verified value of cookie `name`. A browser sends several of one name if their

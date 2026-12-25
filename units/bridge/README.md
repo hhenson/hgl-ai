@@ -360,11 +360,10 @@ without its group is one of these.
   the others, as do the record's `set_aside` and the command. A field whose name the contract
   does not take is `other_<digest>` there. Where the result still cannot be
   read, or is too large, only the seat, its binding numbers and `renewed` are written.
-  - `voided` gets each number that no kept binding has. The highest is the greatest of the raw
-    document, `evt.coordinator.decision` and `evt.bridge.turn`. Where the raw document lacks a
-    number, each place that the hub does not show after the last known one counts as one more,
-    so a number can be left out and none is given twice. More than 10,000 are not listed: one
-    void binding has the highest.
+  - `voided` gets each number that no kept binding has, up to the greatest that the raw
+    document, `evt.coordinator.decision` or `evt.bridge.turn` shows. Each place that the hub
+    does not show after that one's last decision or start can have had one more: a void
+    binding stands above those. It stands for the others too where they do not fit.
   - Without all of `bindings`, `voided`, `ended`, `closing` and `cleared` each kept binding is
     void, and the coordinator binds the worker again. A turn of such a binding gets its end
     too, as no bridge would end it and a bind waits for it.

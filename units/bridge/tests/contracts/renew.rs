@@ -172,7 +172,14 @@ async fn a_control_seat_lists_its_open_topics_again() {
     let doc = h.record().await;
     assert_eq!(doc["topics"], json!([topic(12)]));
     assert_eq!(doc["serving"], PLAYED_HOST);
-    assert_eq!(doc["renewed"], lost(at, true, &["asks[0]", "topics[0]"]));
+    assert_eq!(
+        doc["renewed"],
+        lost(
+            at,
+            true,
+            &["asks[0]", "topics[0]", "topics[1]", "topics[2]"]
+        )
+    );
     let waits = h.send("waits").await;
     h.p.clock.advance(chrono::Duration::seconds(31));
     h.ack(&waits).await;

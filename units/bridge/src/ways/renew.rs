@@ -2,17 +2,16 @@
 //! read. The raw document is kept whole first. Then each part of it that reads is written
 //! again as it was, and the rest is dropped and named in the document's `renewed`.
 use super::*;
-use kit::hub::{is_host, is_id, key_token, nats::MAX_MESSAGE_BYTES};
+use kit::hub::{
+    is_host, is_id, key_token,
+    nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES},
+};
 use std::collections::BTreeSet;
 
 /// The fields that are read row by row.
 const ROWED: [&str; 5] = ["bindings", "turns", "asks", "topics", "events"];
 /// Without one of these it is not known which binding is in force.
 const FORCE: [&str; 5] = ["bindings", "voided", "ended", "closing", "cleared"];
-/// The most numbers that `voided` lists one by one. For more, one void binding has the highest.
-const LISTED: u64 = 10_000;
-/// The most bytes of the names of what was dropped, where little else is written.
-const NAMES: usize = 256 << 10;
 /// The bounds that `override-record.v1` gives for what a way set aside.
 const ENTRIES: usize = 64;
 const ENTRY: usize = 256;
@@ -73,33 +72,40 @@ fn usable(field: &str, value: &Value) -> bool {
     }
 }
 
-/// The highest binding number that the raw document has, and whether it seems whole: each
-/// number up to it is there. Rows at its end can be gone all the same.
-fn numbers(raw: &Value) -> (u64, bool) {
-    let mut all = BTreeSet::new();
-    let mut whole = raw.is_object();
-    for field in ["bindings", "voided"] {
-        match raw.get(field) {
-            None => whole &= field == "voided",
-            Some(Value::Array(rows)) => {
-                for row in rows {
-                    let own = if field == "bindings" {
-                        &row["number"]
-                    } else {
-                        row
-                    };
-                    whole &= number(own).is_some();
-                    all.extend(number(own));
-                }
-            }
-            Some(_) => whole = false,
-        }
+/// The highest binding number that the raw document has.
+fn highest(raw: &Value) -> u64 {
+    let bindings = list(raw, "bindings").iter().map(|row| &row["number"]);
+    let ends = list(raw, "turns").iter().map(|end| &end["body"]["binding"]);
+    let all = bindings.chain(list(raw, "voided")).chain(ends);
+    let all = all.chain([&raw["turn"]["binding"]]);
+    all.filter_map(number).max().unwrap_or(0)
+}
+
+fn push_id(ids: &mut Value, id: &Value) {
+    if let Some(ids) = ids.as_array_mut() {
+        ids.push(id.clone());
     }
-    all.extend(number(&raw["turn"]["binding"]));
-    let ends = list(raw, "turns").iter();
-    all.extend(ends.filter_map(|end| number(&end["body"]["binding"])));
-    let highest = all.last().copied().unwrap_or(0);
-    (highest, whole && highest == all.len() as u64)
+}
+
+/// As many of these names as have room, and `other` for the rest.
+fn trimmed(names: &[String], mut room: usize) -> Vec<String> {
+    const REST: &str = "other";
+    // Each has its quotes and a comma.
+    let size = |name: &str| name.len() + 3;
+    if names.iter().map(|name| size(name)).sum::<usize>() <= room {
+        return names.to_vec();
+    }
+    room = room.saturating_sub(size(REST));
+    let mut kept: Vec<String> = Vec::new();
+    for name in names {
+        if size(name) > room {
+            break;
+        }
+        room -= size(name);
+        kept.push(name.clone());
+    }
+    kept.push(REST.into());
+    kept
 }
 
 /// How many places after `place` the hub does not show. Each can have had one number.
@@ -170,7 +176,7 @@ fn shown(lost: &[&str], raw: &Value) -> Vec<String> {
 }
 
 /// What the rewrite set aside, for the record: what somebody has to act on is first. There
-/// is room for one line more.
+/// is room for two lines more.
 fn lines(seat: &Seat, lost: &[&str], raw: &Value) -> Vec<String> {
     const UNNAMED: &str = "a host that its row does not name";
     let mut lines: Vec<String> = Vec::new();
@@ -218,14 +224,16 @@ fn lines(seat: &Seat, lost: &[&str], raw: &Value) -> Vec<String> {
     let (trees, more) = packed(&what, &hosts, ENTRIES / 2);
     lines.extend(trees);
     if more > 0 {
-        lines.push(format!("{tree} may hold such work on {more} more hosts"));
+        lines.push(format!(
+            "{tree} may hold such work on {more} more hosts: `turns` of the old document has them"
+        ));
     }
-    let room = ENTRIES - 2 - lines.len();
+    let room = ENTRIES - 3 - lines.len();
     let (parts, more) = packed("dropped", &shown(lost, raw), room);
     lines.extend(parts);
     if more > 0 {
         lines.push(format!(
-            "dropped: {more} more parts, each named by `after.renewed.lost` of this record"
+            "dropped: {more} more parts: `renewed` in the seat's document, or the old one, has them"
         ));
     }
     lines
@@ -401,13 +409,16 @@ impl<'a> Draw<'a> {
             let id = &msg.body["id"];
             !self.has_end(id) && self.end_of(id).is_none()
         };
-        // One that nothing names can have its end where the hub shows nothing.
+        // One that nothing names is the document's turn where no other can be open: a worker's
+        // or a topic's document keeps every end. A control seat's does not, so there the end
+        // can be where the hub shows nothing.
+        let ends = self.bound() && !dropped(&self.lost, "turns");
         let sure = |msg: &&Message| {
             let gaps = self
                 .feed
                 .as_ref()
                 .map_or(&[][..], |feed| feed.gaps.as_slice());
-            open(msg) && hidden(gaps, msg.place.seq) == 0
+            open(msg) && (ends || hidden(gaps, msg.place.seq) == 0)
         };
         let all = || starts.iter().copied();
         all()
@@ -435,17 +446,26 @@ impl<'a> Draw<'a> {
             return Ok(turn);
         };
         let msg = self.note(note).await?;
-        // What the note ended: as its statement says, and by the rule for a turn that has
-        // only its note.
-        let mut answers = match &msg {
-            Some(msg) => dispatch::admitted_before(&self.next, msg),
-            None => json!([]),
-        };
+        // What the note ended: as its statement says, by its closure of the task, and by the
+        // proof that its admission would need.
+        let mut answers = json!([]);
+        if let Some(msg) = &msg {
+            answers = dispatch::closed(&self.next, msg);
+            for ask in list(&self.next, "asks") {
+                match replies::prove(self.bus, &self.next, ask, msg).await {
+                    Ok(Some(_)) => push_id(&mut answers, &ask["id"]),
+                    Ok(None) => {}
+                    Err(error) if outage::away(&error) => return Err(error),
+                    Err(error) => {
+                        tracing::warn!("a reply to {} proves nothing: {error:#}", self.name)
+                    }
+                }
+            }
+        }
         let said = self.bus.hub.fetch(&completion::notice_id(id)).await?;
         let said = said.filter(|m| m.env.kind == "evt.bridge.note" && m.body["turn"] == id);
-        let ask = said.and_then(|m| m.env.about).and_then(|about| about.ask);
-        if let (Some(ask), Some(answers)) = (ask, answers.as_array_mut()) {
-            answers.push(json!(ask));
+        if let Some(ask) = said.and_then(|m| m.env.about).and_then(|about| about.ask) {
+            push_id(&mut answers, &json!(ask));
         }
         turn["answers"] = answers;
         if self.bound() {
@@ -489,10 +509,17 @@ impl<'a> Draw<'a> {
         {
             turn["again"] = json!({"note":note,"turn":doc.value["end"]["turn"]});
         }
-        // The bridge names the note in each message of the deputy.
+        // The bridge names the note in each message of the deputy. An ask or a withdrawal has
+        // no note: one that came after the start is of this turn, as one runs at a time.
         let events = self.feed.iter().flat_map(|feed| &feed.events);
-        let out =
-            events.filter(|m| m.env.kind == SAID && m.place.seq > began && m.body["note"] == note);
+        let out = events.filter(|m| {
+            let own = m.env.from_seat().as_ref() == Some(self.seat)
+                && m.env.sender.strip_prefix("bridge.").is_some_and(is_host);
+            m.env.kind == SAID
+                && m.place.seq > began
+                && own
+                && m.body.get("note").is_none_or(|of| of == note)
+        });
         let mut spoke: Vec<_> = out.map(|m| json!(m.env.id)).collect();
         for draft in list(&self.next, "events") {
             if draft["turn"] == turn["id"] && !spoke.contains(&draft["id"]) {
@@ -553,7 +580,14 @@ impl<'a> Draw<'a> {
             if self.bound() {
                 work::ended(&next, &out, None, true, self.bus.hub.clock().now())
             } else {
-                completion::decided(self.bus, next, &out)
+                // That takes out the ends that are marked, as the seat needs them no more.
+                // Here each that reads stays.
+                let mut ends = list(&next, "turns").to_vec();
+                completion::decided(self.bus, next, &out).map(|mut next| {
+                    ends.extend(list(&next, "turns").last().cloned());
+                    next["turns"] = json!(ends);
+                    next
+                })
             }
         };
         let decided = decided.ok().filter(|next| self.reads(next));
@@ -610,62 +644,63 @@ impl<'a> Draw<'a> {
         self.end(turn).await
     }
 
-    /// The highest binding number that was used, or one above it. The events count in every
-    /// case: a list that was cut short looks whole.
-    async fn highest(&mut self) -> Result<u64> {
-        let (mut highest, whole) = numbers(self.raw);
+    /// The highest binding number that is known to be used, and one that is above each that
+    /// can have been. The events count in every case: a list that was cut short looks whole.
+    async fn used(&mut self) -> Result<(u64, u64)> {
         self.read_events().await?;
         let feed = self.feed.as_ref().context("no events")?;
-        let mut last = 0;
+        let (mut top, mut last) = (0, 0);
         for msg in &feed.events {
             let binding = &msg.body["binding"];
-            let used = if msg.env.kind == DECISION {
+            let (used, ended) = if msg.env.kind == DECISION {
                 let to = serde_json::from_value::<Seat>(binding["worker"].clone());
                 let ours = msg.env.sender == "coordinator" && to.is_ok_and(|to| to == *self.seat);
-                ours.then(|| number(&binding["number"]))
+                (ours.then(|| number(&binding["number"])), false)
             } else {
-                self.of_turn(msg).then(|| number(binding))
+                let used = self.of_turn(msg).then(|| number(binding));
+                (used, msg.body["phase"] != "started")
             };
-            if let Some(used) = used.flatten() {
-                highest = highest.max(used);
-                last = msg.place.seq;
+            // Numbers rise from one decision or start to the next. An end can be of an
+            // earlier binding, and come late.
+            if let Some(used) = used.flatten()
+                && (used > top || (used == top && !ended))
+            {
+                (top, last) = (used, msg.place.seq);
             }
         }
-        // Numbers only rise, so what is hidden before the last one that shows is below it.
-        // After it each hidden place can have had one more, and a number may be left out.
-        if !whole {
-            highest = highest.saturating_add(hidden(&feed.gaps, last));
-        }
-        Ok(highest.min(u64::MAX - 1))
+        let known = highest(self.raw).max(top);
+        // Each hidden place after that can have had one more.
+        let above = known.saturating_add(hidden(&feed.gaps, last));
+        Ok((known, above.min(u64::MAX - 1)))
     }
 
-    /// No number up to `highest` is given again. `host`: where the binding is that stands
-    /// for them all, where they are too many to list.
-    fn void_unbound(next: &mut Value, highest: u64, host: &str) -> Result<()> {
-        let numbers = |rows: &[Value], field: Option<&str>| -> BTreeSet<u64> {
-            let own = rows
-                .iter()
-                .map(|row| field.map_or(row, |field| &row[field]));
-            own.filter_map(Value::as_u64).collect()
-        };
-        let kept = numbers(list(next, "bindings"), Some("number"));
+    /// No number up to `known` is given again: `voided` gets each that no binding has. With
+    /// `list` false, or where they are too many, one void binding on `host` stands for them.
+    /// It stands for the numbers up to `above` too, which only can have been used.
+    fn void_unbound(
+        next: &mut Value,
+        (known, above): (u64, u64),
+        host: &str,
+        list_all: bool,
+    ) -> Result<()> {
+        let bindings = list(next, "bindings").iter();
+        let kept: BTreeSet<_> = bindings.filter_map(|b| b["number"].as_u64()).collect();
         let mut voided = list(next, "voided").to_vec();
-        let mut known = numbers(&voided, None);
-        known.extend(&kept);
-        let there = known.range(..=highest).count() as u64;
-        if highest - there > LISTED {
-            if kept.last().is_none_or(|last| *last < highest) {
-                let row = json!({"number":highest,"host":host,"void":true});
-                push(next, "bindings", row)?;
-            }
-            return Ok(());
+        let mut there = kept.clone();
+        there.extend(voided.iter().filter_map(Value::as_u64));
+        let missing = known - there.range(..=known).count() as u64;
+        // Each takes two bytes or more.
+        let listed = missing == 0 || (list_all && missing <= MAX_DOC_BYTES as u64 / 2);
+        if listed {
+            let unbound = (1..=known).filter(|n| !there.contains(n));
+            voided.extend(unbound.map(|n| json!(n)));
         }
-        voided.extend(
-            (1..=highest)
-                .filter(|n| !known.contains(n))
-                .map(|n| json!(n)),
-        );
-        if !voided.is_empty() {
+        if (above > known || !listed) && kept.last().is_none_or(|last| *last < above) {
+            voided.retain(|n| *n != above);
+            let row = json!({"number":above,"host":host,"void":true});
+            push(next, "bindings", row)?;
+        }
+        if !voided.is_empty() || next.get("voided").is_some() {
             next["voided"] = json!(voided);
         }
         Ok(())
@@ -679,7 +714,7 @@ impl<'a> Draw<'a> {
         };
         let token = key_token(name).map_err(anyhow::Error::msg)?;
         let of = format!("{}topic.{token}.", seat::SEATS);
-        let mut topics = Vec::new();
+        let mut open = Vec::new();
         for key in self.bus.hub.doc_keys(&of).await? {
             let Ok(topic) = seat::parts(seat::name_of(&key)) else {
                 continue;
@@ -690,10 +725,26 @@ impl<'a> Draw<'a> {
                 doc => doc?.is_none_or(|doc| doc.value["cleared"] == true),
             };
             if !cleared {
-                topics.push(json!(topic));
+                open.push(topic);
             }
         }
-        if !topics.is_empty() || self.next.get("topics").is_some() {
+        let had = self.next.get("topics").is_some();
+        let mut topics = Vec::new();
+        for (i, row) in list(self.raw, "topics").iter().enumerate() {
+            let part = format!("topics[{i}]");
+            // One that does not read is written anew.
+            let topic = serde_json::from_value::<Seat>(row.clone()).ok();
+            let topic = topic.filter(|_| !self.lost.contains(&part));
+            match open.iter().position(|open| Some(open) == topic.as_ref()) {
+                Some(at) => {
+                    open.remove(at);
+                    topics.push(row.clone());
+                }
+                None => self.lose(part),
+            }
+        }
+        topics.extend(open.iter().map(|topic| json!(topic)));
+        if had || !topics.is_empty() {
             self.next["topics"] = json!(topics);
         }
         Ok(())
@@ -711,22 +762,24 @@ impl<'a> Draw<'a> {
             }
         }
         let turn = self.settle_turn(forced).await?;
-        let highest = if bound { self.highest().await? } else { 0 };
+        let used = if bound { self.used().await? } else { (0, 0) };
         self.list_topics().await?;
         let whole = turn
             && self.raw.is_object()
             && !dropped(&self.lost, "turns")
             && !dropped(&self.lost, "renewed");
         let renewed = |whole: bool, lost: &[String]| json!({"request":request,"revision":at.0,"turns_whole":whole,"lost":lost});
-        let mut next = self.next.clone();
         let host = self.bus.host()?;
-        Self::void_unbound(&mut next, highest, host)?;
-        push(&mut next, "renewed", renewed(whole, &self.lost))?;
-        if self.reads(&next) && recovery::seat_write_fits(&next, at)? {
-            return Ok(next);
+        let fits = |next: &Value| recovery::seat_write_fits(next, at);
+        for list_all in [true, false] {
+            let mut next = self.next.clone();
+            Self::void_unbound(&mut next, used, host, list_all)?;
+            push(&mut next, "renewed", renewed(whole, &self.lost))?;
+            if self.reads(&next) && fits(&next)? {
+                return Ok(next);
+            }
         }
         // Too large, or its parts do not read together: this always gets past.
-        let mut least = self.base.clone();
         let raw = self.raw;
         let fields = raw.as_object().into_iter().flatten();
         let fields = fields.filter(|(f, _)| !matches!(f.as_str(), "seat" | "repo" | "issue"));
@@ -735,18 +788,25 @@ impl<'a> Draw<'a> {
         let mut names: BTreeSet<_> = lost.filter(|part| !part.contains('[')).collect();
         names.extend(fields.map(|(field, _)| part(field)));
         self.lost = names.into_iter().collect();
-        let mut room = NAMES;
-        let all = self.lost.len();
-        self.lost.retain(|part| {
-            room = room.saturating_sub(part.len() + 3);
-            room > 0
-        });
-        if self.lost.len() < all {
-            self.lost.push("other".into());
+        for list_all in [true, false] {
+            let mut least = self.base.clone();
+            Self::void_unbound(&mut least, used, host, list_all)?;
+            let bare = least.clone();
+            push(&mut least, "renewed", renewed(false, &self.lost))?;
+            if fits(&least)? {
+                return Ok(least);
+            }
+            least = bare;
+            if !list_all {
+                // The row without its names, and the header of the write.
+                let row = renewed(false, &[]).to_string().len();
+                let taken = least.to_string().len() + row + 256;
+                let lost = trimmed(&self.lost, MAX_DOC_BYTES.saturating_sub(taken));
+                push(&mut least, "renewed", renewed(false, &lost))?;
+                return Ok(least);
+            }
         }
-        Self::void_unbound(&mut least, highest, host)?;
-        push(&mut least, "renewed", renewed(false, &self.lost))?;
-        Ok(least)
+        anyhow::bail!("no document fits")
     }
 }
 
@@ -782,12 +842,14 @@ impl Ways {
                 return refused(format!("there is no {key}, so nothing to renew"));
             };
             let at = doc.revision;
-            let mut rows = list(&doc.value, "renewed").iter();
+            // The rewrite adds its row as the last, at a later revision than it names. Another
+            // row can say the same. Only with the copy that went before it is it this one's.
+            let mut rows = list(&doc.value, "renewed").iter().rev();
             let row = rows.find(|row| {
-                let asked = row["revision"].as_u64().map(At::Revision);
-                row["request"] == request && asked == ov.item.at
+                let asked = row["revision"].as_u64().filter(|asked| *asked < at.0);
+                row["request"] == request
+                    && asked.is_some_and(|asked| ov.item.at == Some(At::Revision(asked)))
             });
-            // Only with the copy that went before it is the row this request's own.
             if let Some(row) = row
                 && let Some(kept) = self.bus.hub.doc_get(&copy).await?
             {
@@ -876,12 +938,22 @@ impl Ways {
             ..Default::default()
         };
         // The record repeats the request, and has an envelope of its own.
-        let size = json!([changed, req.body]).to_string().len() + 2048;
-        if size > MAX_MESSAGE_BYTES {
+        let fits = |changed: &Changed| {
+            json!([changed, req.body]).to_string().len() + 2048 <= MAX_MESSAGE_BYTES
+        };
+        if !fits(&changed) {
             changed.before = None;
             changed.set_aside.push(format!(
                 "the old document is too large for this record: {copy} has it whole"
             ));
+        }
+        if !fits(&changed) {
+            changed.after = None;
+            changed.set_aside.push(
+                "the names of what was dropped are too many for this record: `renewed` in the \
+                 seat's document has them"
+                    .into(),
+            );
         }
         done(changed)
     }
@@ -890,7 +962,6 @@ impl Ways {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kit::hub::nats::MAX_DOC_BYTES;
 
     const KEY: &str = "doc.bridge.seat.worker.impl.demo.12";
     const T1: &str = "20261219T120000Z-one-1";
@@ -1002,21 +1073,27 @@ mod tests {
     }
 
     #[test]
-    fn a_list_of_numbers_seems_whole_only_where_each_one_is_there() {
-        for (raw, highest, whole) in [
-            (json!({"bindings":[]}), 0, true),
-            (json!({"bindings":[{"number":1}],"voided":[2]}), 2, true),
-            // The row is bad, and still says its number.
-            (json!({"bindings":[{"number":1},{"number":2}]}), 2, true),
-            (json!({"bindings":[{"number":1},{"number":"2"}]}), 1, false),
-            (json!({"bindings":[{"number":10_001}]}), 10_001, false),
-            (json!({"bindings":[{"number":1}],"voided":"2"}), 1, false),
-            (json!({"voided":[1]}), 1, false),
-            (json!({"bindings":[{"number":u64::MAX}]}), 0, false),
-            (json!("text"), 0, false),
+    fn the_highest_number_is_taken_from_wherever_the_document_has_one() {
+        for (raw, found) in [
+            (json!({"bindings":[]}), 0),
+            (json!({"bindings":[{"number":1}],"voided":[2]}), 2),
+            (json!({"bindings":[{"number":1},{"number":"2"}]}), 1),
+            (json!({"bindings":[{"number":10_001}]}), 10_001),
+            (json!({"bindings":[{"number":u64::MAX}],"voided":"2"}), 0),
+            (json!({"bindings":[],"turn":{"binding":3}}), 3),
+            (json!({"turns":[{"body":{"binding":4}}]}), 4),
+            (json!("text"), 0),
         ] {
-            assert_eq!(numbers(&raw), (highest, whole), "{raw}");
+            assert_eq!(highest(&raw), found, "{raw}");
         }
+    }
+
+    #[test]
+    fn names_that_have_no_room_are_other() {
+        let names = ["aaa", "bbb", "ccc"].map(str::to_owned);
+        assert_eq!(trimmed(&names, 18), names);
+        assert_eq!(trimmed(&names, 17), ["aaa", "other"]);
+        assert_eq!(trimmed(&names, 3), ["other"]);
     }
 
     #[test]
@@ -1059,7 +1136,7 @@ mod tests {
         assert!(said.len() < ENTRIES, "{}", said.len());
         assert!(said.iter().all(|line| line.chars().count() <= ENTRY));
         assert!(said.iter().any(|line| line.contains("more hosts")));
-        assert!(said.last().unwrap().contains("`after.renewed.lost`"));
+        assert!(said.last().unwrap().contains("more parts"));
     }
 
     #[test]
@@ -1099,29 +1176,58 @@ mod tests {
         assert_eq!(bindings::next_number(&doc), 3);
     }
 
+    /// The decision for 2 is gone, and the list looks whole. An end of 1 came after it.
     #[tokio::test(start_paused = true)]
     async fn a_hidden_event_can_have_had_a_number() {
         let r = R::new();
         r.decide(1).await;
         let gone = r.decide(2).await;
+        r.state("end-1", ended(T1)).await;
         r.p.hub.remove(&gone);
-        let mut raw = bad();
-        raw["bindings"][0]["number"] = json!("1");
-        let doc = r.renews(raw).await;
-        assert_eq!(doc["voided"], json!([1, 2]));
+        let doc = r.renews(bad()).await;
+        assert!(doc.get("voided").is_none());
+        let row = json!({"number":2,"host":"one","void":true});
+        assert_eq!(doc["bindings"], json!([bad()["bindings"][0], row]));
+        assert_eq!(bindings::next_number(&doc), 3);
+        assert_eq!(bindings::in_force(&doc).unwrap()["number"], 1);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn numbers_that_are_too_many_to_list_are_behind_one_void_binding() {
+    async fn each_missing_number_is_listed_as_long_as_that_fits() {
+        for (highest, listed) in [(10_002_u64, true), (4_000_000_000, false)] {
+            let r = R::new();
+            let mut raw = bad();
+            raw["bindings"] = json!([{"number":1,"host":"one"},{"number":highest}]);
+            let doc = r.renews(raw).await;
+            if listed {
+                assert_eq!(doc["voided"], json!((2..=highest).collect::<Vec<_>>()));
+                assert_eq!(doc["bindings"].as_array().unwrap().len(), 1);
+            } else {
+                assert!(doc.get("voided").is_none());
+                let last = json!({"number":highest,"host":"one","void":true});
+                assert_eq!(doc["bindings"][1], last);
+            }
+            assert_eq!(bindings::next_number(&doc), highest + 1);
+            assert!(bindings::in_force(&doc).is_none());
+        }
+    }
+
+    /// A row that says what this request's would, and is not of it.
+    #[tokio::test(start_paused = true)]
+    async fn the_row_of_the_rewrite_is_told_from_one_that_was_there() {
         let r = R::new();
         let mut raw = bad();
-        raw["bindings"] = json!([{"number":1,"host":"one"},{"number":4_000_000_000_u64}]);
-        let doc = r.renews(raw).await;
-        assert!(doc.get("voided").is_none());
-        let last = json!({"number":4_000_000_000_u64,"host":"one","void":true});
-        assert_eq!(doc["bindings"][1], last);
-        assert_eq!(bindings::next_number(&doc), 4_000_000_001);
-        assert!(bindings::in_force(&doc).is_none());
+        // The first document of the hub has the first revision.
+        raw["renewed"] = json!([{"request":"r1","revision":1,"turns_whole":true,
+            "lost":["handoff"]}]);
+        let at = r.write(&raw).await;
+        assert_eq!(at.0, 1);
+        let outcome = r.go(at).await;
+        let Some(WayOutcome::Done(changed)) = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!(changed.set_aside, ["dropped: asks[0]"]);
+        assert_eq!(list(&r.doc().await, "renewed").len(), 2);
     }
 
     /// The row names this request, and no copy went before it.
@@ -1196,6 +1302,89 @@ mod tests {
         assert_eq!(r.ends(T1).len(), 1);
     }
 
+    /// The hub lost an event of somebody else after the start.
+    #[tokio::test(start_paused = true)]
+    async fn a_gap_after_the_only_open_start_does_not_hide_the_turn() {
+        let r = R::new();
+        r.state(T1, began(T1)).await;
+        let gone = r.state(T2, began(T2)).await;
+        r.decide(1).await;
+        r.p.hub.remove(&gone);
+        let mut raw = bad();
+        raw["asks"] = json!([]);
+        raw["turn"] = json!({});
+        let doc = r.renews(raw).await;
+        assert_eq!(r.ends(T1).len(), 1);
+        assert_eq!(doc["renewed"][0]["turns_whole"], true);
+    }
+
+    /// The note cites a live wait, and is the reply to a build that this did not ask for.
+    #[tokio::test(start_paused = true)]
+    async fn a_note_that_only_cites_an_ask_does_not_end_it() {
+        let r = R::new();
+        let about = json!({"repo":"demo","issue":12,"ask":"req-1"});
+        let note = Draft::new("note.build", json!({"id":"20261217-000000-000002"}))
+            .id("gone")
+            .about(serde_json::from_value(about).unwrap());
+        let builder = r.p.hub.connect("builder.build-a");
+        builder.send_note_to(&worker(), note).await.unwrap();
+        r.state(T1, began(T1)).await;
+        let mut raw = bad();
+        raw["asks"] = json!([{"id":"req-1","kind":"build","turn":T2,
+            "ref":"20261217-000000-000001","task":{"repo":"demo","issue":12}}]);
+        raw["turn"] = json!({ "id": T1 });
+        let doc = r.renews(raw.clone()).await;
+        assert_eq!(doc["asks"], raw["asks"]);
+        assert_eq!(r.ends(T1).len(), 1);
+    }
+
+    /// What a control seat's start or end says: it names no binding and no task.
+    fn of_desk(mut body: Value, seat: &Seat, role: &str) -> Value {
+        body["seat"] = json!(seat);
+        body["role"] = json!(role);
+        let fields = body.as_object_mut().unwrap();
+        fields.remove("binding");
+        fields.remove("task");
+        body
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_control_seat_keeps_its_marked_end_beside_the_new_one() {
+        let r = R::new();
+        let desk = Seat::from_key("control.desk").unwrap();
+        r.state(T2, of_desk(began(T2), &desk, "designer")).await;
+        let old = json!({"id":"end-1","body":of_desk(ended(T1), &desk, "designer"),
+            "model_ran":true,"published":true});
+        let raw = json!({"seat":desk,"turns":[old],"turn":{"id":T2}});
+        let draw = Draw::new(&r.ways.bus, &desk, &raw).unwrap();
+        let next = draw.finish(Revision(5), "r1").await.unwrap();
+        let ends = list(&next, "turns");
+        assert_eq!(ends.len(), 2);
+        assert_eq!(ends[0], old);
+        assert_eq!(ends[1]["body"]["id"], T2);
+        assert_eq!(next["renewed"][0]["turns_whole"], true);
+    }
+
+    /// An ask or a withdrawal of the deputy names no note, and is speech all the same.
+    #[tokio::test(start_paused = true)]
+    async fn a_deputy_that_only_asked_has_spoken() {
+        for spoke in [false, true] {
+            let r = R::new();
+            let seat = Seat::from_key("control.deputy").unwrap();
+            r.state(T1, of_desk(began(T1), &seat, deputy::ROLE)).await;
+            if spoke {
+                let ask = Draft::new(SAID, json!({"type":"withdraw"}));
+                let ask = ask.from_seat("deputy", deputy::ROLE);
+                r.ways.bus.hub.publish(ask).await.unwrap();
+            }
+            let raw = json!({"seat":seat,"turn":{"id":T1}});
+            let draw = Draw::new(&r.ways.bus, &seat, &raw).unwrap();
+            let next = draw.finish(Revision(5), "r1").await.unwrap();
+            assert_eq!(deputy::owed(&next, "gone").is_some(), !spoke);
+            assert_eq!(next["turns"][0].get("died").is_some(), spoke);
+        }
+    }
+
     /// Another part makes the bindings void, and no note was admitted to the turn.
     #[tokio::test(start_paused = true)]
     async fn a_turn_that_is_taken_back_is_said_to_be_lost() {
@@ -1259,21 +1448,23 @@ mod tests {
         assert_eq!(copy.unwrap().value, raw);
     }
 
-    /// Every name of what was lost would be as large as the document was.
+    /// The names of what was lost are nearly as large as the document was.
     #[tokio::test(start_paused = true)]
-    async fn the_least_document_fits_whatever_the_old_one_had() {
+    async fn the_least_document_fits_and_names_every_part() {
         let r = R::new();
         let mut raw = bad();
-        raw["bindings"] = json!([{"number":LISTED}]);
+        raw["bindings"] = json!([{"number":10_000}]);
         let fields = raw.as_object_mut().unwrap();
         for n in 0..18_500 {
             fields.insert(format!("f{n:054}"), json!(0));
         }
-        assert!(raw.to_string().len() < MAX_DOC_BYTES);
+        raw["pad"] = json!("");
+        let room = MAX_DOC_BYTES - 60 - raw.to_string().len();
+        raw["pad"] = json!("x".repeat(room));
         let doc = r.renews(raw).await;
         assert!(recovery::seat_write_fits(&doc, Revision(u64::MAX)).unwrap());
-        assert_eq!(list(&doc, "voided").len() as u64, LISTED);
-        let lost = list(&doc["renewed"][0], "lost");
-        assert_eq!(lost.last().unwrap(), "other");
+        assert_eq!(bindings::next_number(&doc), 10_001);
+        // Those, `asks`, `bindings` and `pad`.
+        assert_eq!(list(&doc["renewed"][0], "lost").len(), 18_503);
     }
 }

@@ -88,10 +88,17 @@ impl Plan {
         self.ways = ways;
     }
 
+    /// The version that a stalled unit waits for: that of its signed order, which can be
+    /// another one than the fleet wants.
+    pub(crate) fn stalled_version(&self, unit: &str) -> Option<&String> {
+        let ordered = self.stalled_orders.get(unit);
+        ordered.or_else(|| self.wanted.get(unit))
+    }
+
     // An override needs a passed artifact that nothing replaced, for each platform on which
     // a host runs the unit. Without one the way is the builder's.
     fn way_past(&self, unit: &str, fit: &Fit) -> Option<String> {
-        let version = self.wanted.get(unit)?;
+        let version = self.stalled_version(unit)?;
         let (mut builds, mut named) = (Vec::new(), false);
         for platform in self.targets.get(unit)? {
             let last = self.latest_attempt(unit, version, platform, None);

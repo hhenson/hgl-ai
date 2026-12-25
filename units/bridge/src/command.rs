@@ -241,6 +241,12 @@ impl Order {
                     }
                     value["set_aside"] = json!(bindings::list(&doc.value, "set_aside"));
                     value["renewed"] = doc.value["after"]["renewed"].clone();
+                    // The lines above have bounds, and this has none.
+                    let lost = bindings::list(&value["renewed"], "lost").iter();
+                    let lost: Vec<_> = lost.filter_map(Value::as_str).collect();
+                    if !lost.is_empty() {
+                        text += &format!("  every part: {}\n", lost.join(", "));
+                    }
                 }
                 _ => text += &format!("  what it dropped could not be read: {record} has it\n"),
             }

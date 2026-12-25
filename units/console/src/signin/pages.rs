@@ -12,9 +12,7 @@ use webauthn_rs::prelude::{
     PublicKeyCredential, RegisterPublicKeyCredential, RequestChallengeResponse,
 };
 
-use super::auth::{
-    AuthError, FLOW_COOKIE, LOGIN_COOKIE, OWN_COOKIES, Provider, SESSION_COOKIE, Session,
-};
+use super::auth::{AuthError, FLOW_COOKIE, LOGIN_COOKIE, OWN_COOKIES, Provider, Session};
 use super::settings::Identity;
 use super::store::Known;
 use crate::web::App;
@@ -513,18 +511,17 @@ pub async fn remove(State(app): AppState, h: HeaderMap, Json(r): Json<Removal>) 
     }
 }
 
+/// End the session of the request. Its cookie stays, and opens nothing: an answer that takes it
+/// away can reach the browser after a new sign-in, and would take that one's (hgl-ai#5000).
 pub async fn signout(State(app): AppState, h: HeaderMap) -> Response {
     let s = match poster(&app, &h) {
         Ok(s) => s,
         Err(r) => return r.into_response(),
     };
-    if let Err(e) = app.auth.sign_out(&s) {
-        return json_auth_error(e);
+    match app.auth.sign_out(&s) {
+        Ok(()) => Redirect::to("/").into_response(),
+        Err(e) => json_auth_error(e),
     }
-    with_cookies(
-        Redirect::to("/").into_response(),
-        [Ok(app.auth.clear_cookie(SESSION_COOKIE))],
-    )
 }
 
 #[cfg(test)]

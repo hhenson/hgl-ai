@@ -556,11 +556,18 @@ impl Provision<'_> {
                 .arg(tag)
                 .arg(stage.join("sdk"));
             let time = crate::driver::SDK_BUILD.saturating_sub(started.elapsed());
-            let cap = crate::cap::CapSpec::new(MEM).with_time(time);
+            // With a permit the pool holds the memory, and cap asks the host for none.
+            let cap = crate::cap::CapSpec::new(MEM)
+                .with_time(time)
+                .with_pooled(reservation.is_some());
             let result = local
                 .launcher
                 .start(what, writable, readable)
-                .map(|l| l.run_piped(&cmd, cap, &self.opts.log_dir.join(log), self.cancel))
+                .map(|mut launch| {
+                    // As for a step, the pool then charges what it holds.
+                    launch.registration = reservation.as_ref().map(|r| r.0.registration());
+                    launch.run_piped(&cmd, cap, &self.opts.log_dir.join(log), self.cancel)
+                })
                 .map_err(|e| format!("starting installer: {e}"))?;
             if result.stopped || self.cancel.is_cancelled() {
                 return Err("stopped".to_owned());
