@@ -221,6 +221,7 @@ const hex = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.t
 
 const EMPTY = Object.freeze({ text: "", model: null, keep: false });
 const FULL = "It was not sent: this browser has no room to keep it until it is recorded. Your text is still here. Make room in the browser's site data, or shorten it.";
+const LOST = "It was refused. This browser had no room to keep the reason.";
 const NO_ROOM = "This tab has no room to keep it in the box, so it stays here.";
 const OUT = "You are no longer signed in. It is kept here, and goes out once you have signed in again.";
 /** With these the console says that a message is not recorded and will not be (src/chat.rs). */
@@ -232,7 +233,7 @@ const MOST_ASKED = 50;
  * The owner's side of the chat. `storage` is the browser's, for what every tab has to know, and
  * `tab` this tab's alone: each has drafts of its own, and what it shows is what it sends. `send`
  * and `signedIn` are the session's, `docs` gives the documents, `now` the hub's time, `draw` draws the page. `went(message, thread)` is called once a
- * message is recorded that this tab has sent.
+ * message is recorded that this page has sent.
  *
  * A message has its id from the tap on. It is kept, and sent again under that id, until unit
  * owner has said that it is recorded or its thread shows it. So it is recorded once, and a page
@@ -245,6 +246,9 @@ export function chatting({ storage, tab, send, signedIn, docs, now, draw, went, 
   /** Why a message is not recorded yet, by its id, and why one was refused, by its box. */
   const why = new Map();
   const refused = new Map();
+  /** What this page has sent. In memory alone: a tab that is duplicated takes `tab` along, and then
+   *  nobody could say which of the two is the one that sent it. */
+  const sent = new Map();
   let busy = null;
   let going = null;
   /** One more with each change of the user: an answer to an earlier one is nothing to the next. */
@@ -277,15 +281,34 @@ export function chatting({ storage, tab, send, signedIn, docs, now, draw, went, 
   function unsent() {
     if (!signedIn()) return [];
     const its = mine("out ");
-    return kept.names().filter((name) => name.startsWith(its)).map((name) => kept.get(name)).filter(Boolean)
+    return kept.names().filter((name) => name.startsWith(its)).map((name) => kept.get(name)).filter((m) => m?.id && m.text)
       .sort((a, b) => a.at - b.at || a.n - b.n)
-      .map((m) => ({ ...m, busy: busy === m.id, why: why.get(m.id) ?? "" }));
+      .map((m) => ({ ...m, busy: busy === m.id, why: why.get(m.id) ?? "", refused: refusal(m.id) }));
+  }
+
+  /** Whether a message was refused stands beside it: 0 from the tap on, then 1, which needs no more
+   *  room. So it is never written over, and one that another tab has taken off stays off. */
+  const refusal = (id) => (kept.get(mine(`shut ${id}`)) ? kept.get(mine(`reason ${id}`)) ?? LOST : "");
+  function refuse(id, because) {
+    kept.set(mine(`shut ${id}`), 1);
+    kept.set(mine(`reason ${id}`), because, true);
   }
 
   const sendable = () => unsent().filter((m) => !m.refused);
 
   const has = (m) => kept.get(mine(`out ${m.id}`)) !== null;
-  const drop = (m) => { kept.drop(mine(`out ${m.id}`)); why.delete(m.id); };
+  const drop = (m) => {
+    for (const what of ["out", "shut", "reason"]) kept.drop(mine(`${what} ${m.id}`));
+    why.delete(m.id);
+  };
+  /** What a refusal left beside a message that another tab had taken off just then. */
+  function sweep() {
+    const all = new Set(kept.names());
+    for (const name of all) {
+      const [, user, id] = /^(\S+) (?:shut|reason) (\S+)$/.exec(name) ?? [];
+      if (id && !all.has(`${user} out ${id}`)) kept.drop(name);
+    }
+  }
 
   function recorded(m, thread) {
     // Its thread can show it before the reply comes, and the other way round. Another tab can
@@ -298,9 +321,7 @@ export function chatting({ storage, tab, send, signedIn, docs, now, draw, went, 
       // Unit owner takes the model of the first message for the whole thread.
       else if (!m.to && m.model !== m.stands) kept.set(mine(`model ${thread}`), { row: null });
     }
-    if (!own.get(mine(`sent ${m.id}`))) return;
-    own.drop(mine(`sent ${m.id}`));
-    went(m, thread);
+    if (sent.delete(m.id)) went(m, thread);
   }
 
   /** Put the text of a message in this tab's box again, before what was written there since. It is
@@ -314,16 +335,17 @@ export function chatting({ storage, tab, send, signedIn, docs, now, draw, went, 
       why.set(id, NO_ROOM);
       return false;
     }
+    const because = refusal(id);
     drop(m);
-    own.drop(mine(`sent ${id}`));
-    if (m.refused) refused.set(m.where, m.refused);
+    sent.delete(id);
+    if (because) refused.set(m.where, because);
     return true;
   }
 
-  /** What was refused goes back by itself in the tab that sent it. Another tab shows it, and has
-   *  it in its box only where the reader asks for that. */
+  /** What was refused goes back by itself in the page that sent it. Another one, also the same tab
+   *  once it is loaded again, shows it, and has it in its box only where the reader asks for that. */
   function reclaim() {
-    for (const m of unsent()) if (m.refused && own.get(mine(`sent ${m.id}`))) back(m.id);
+    for (const m of unsent()) if (m.refused && sent.has(m.id)) back(m.id);
   }
 
   /** Send one. Whether the next one may go. */
@@ -352,8 +374,8 @@ export function chatting({ storage, tab, send, signedIn, docs, now, draw, went, 
       if (!has(m)) next = true;
       else if (e.status === 401 || e.changed) why.set(m.id, OUT);
       else if (REFUSED.includes(e.status)) {
-        // Kept with its reason, so that it outlives this tab and is not sent again.
-        kept.set(mine(`out ${m.id}`), { ...kept.get(mine(`out ${m.id}`)), refused: e.message });
+        // It outlives this page, and is not sent again.
+        refuse(m.id, e.message);
         next = true;
       } else why.set(m.id, e.status ? e.message : `The console did not reply, so it is not known whether your message was recorded (${e.message}). It is kept here until it is.`);
     }
@@ -417,13 +439,13 @@ export function chatting({ storage, tab, send, signedIn, docs, now, draw, went, 
         model: typed ? row(to, written.model) : stands, stands, own: typed, keep: typed && written.keep,
       };
       // Only what the browser has is taken out of the box.
-      if (!kept.set(mine(`out ${m.id}`), m, true)) {
-        kept.drop(mine(`out ${m.id}`));
+      if (!kept.set(mine(`out ${m.id}`), m, true) || !kept.set(mine(`shut ${m.id}`), 0, true)) {
+        drop(m);
         if (!typed && !written.text.includes(words)) change(where, { text: [written.text, words].filter(Boolean).join("\n\n") });
         this.fail(where, FULL);
         return null;
       }
-      own.set(mine(`sent ${m.id}`), { id: m.id, to, where, from, own: typed });
+      sent.set(m.id, m);
       if (typed) change(where, EMPTY);
       refused.delete(where);
       draw();
@@ -432,10 +454,10 @@ export function chatting({ storage, tab, send, signedIn, docs, now, draw, went, 
 
     /** Take off what its thread shows by now. What stood behind it goes on. */
     settle() {
+      sweep();
       const before = sendable().length;
-      // Also what this tab has sent and another one has taken off: its thread opens here.
-      const sent = own.names().filter((name) => name.startsWith(mine("sent "))).map((name) => own.get(name));
-      const waiting = new Map([...sent, ...unsent()].map((m) => [m.id, m]));
+      // Also what this page has sent and another one has taken off: its thread opens here.
+      const waiting = new Map([...sent.values(), ...unsent()].map((m) => [m.id, m]));
       if (!waiting.size) return;
       const threads = under(docs(), THREAD);
       for (const m of waiting.values()) {
@@ -460,6 +482,7 @@ export function chatting({ storage, tab, send, signedIn, docs, now, draw, went, 
       [busy, going] = [null, null];
       why.clear();
       refused.clear();
+      sent.clear();
     },
 
     /** The user has signed out: nothing of theirs stays. */

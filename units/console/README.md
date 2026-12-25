@@ -168,8 +168,8 @@ hgl-ai#3963; `design/v3/9-chat.md`, "The deputy" and "When something fails". The
   It is taken off once unit owner has said `done`, or its thread shows it. Until then the page shows it as not recorded, with the reason, and sends it again under the
   same id: when it is loaded, after a sign-in, when the hub or the console is back, and by "Send again".
   They go out one after another. One that was refused is not sent again.
-  It goes back into the box of the tab that sent it. Another tab shows it with the reason, and has it in
-  its box only by "Put it back in the box". It leaves the browser's storage once the tab has kept it. "Sign out" deletes all of
+  It goes back into the box of the page that sent it. Any other, also the same tab once it is loaded
+  again or its duplicate, shows it with the reason, and has it in its box only by "Put it back in the box". It leaves the browser's storage once the tab has kept it. "Sign out" deletes all of
   it, and so does the page once another user is signed in.
 - **Unit owner is stopped:** the hub keeps the request for `message_minutes`. The page is told after
   `answer_seconds` that no reply came, and sees the message in its thread once it is recorded.

@@ -251,6 +251,77 @@ test("a message that another tab is refused stays for the one that sent it", asy
   assert.deepEqual([one.chat.draft("home").text, one.chat.refused("home"), texts(two)], ["Of the first", "It was refused: too long", []]);
 });
 
+/** A tab's storage as a duplicate of the tab has it. */
+function copy(from) {
+  const to = storage();
+  for (const [k, v] of from.kept) to.kept.set(k, v);
+  return to;
+}
+
+test("a duplicate of a tab is not the one that sent its message", async () => {
+  const one = page();
+  one.answer = async () => { throw failure(504, "no reply"); };
+  for (const text of ["Refused", "Recorded"]) {
+    one.write(text);
+    await one.chat.say("home", null);
+  }
+  one.write("A draft");
+  const two = page(one.store, rules(), copy(one.tab));
+  assert.equal(two.chat.draft("home").text, "A draft");
+  two.write("Another draft");
+  two.answer = async ({ text }) => { if (text === "Refused") throw failure(409, "It was refused: no"); return { thread: T }; };
+  await two.chat.run();
+  // It has neither the one in its box, nor opens the thread of the other.
+  assert.deepEqual([two.chat.draft("home").text, texts(two), two.went], ["Another draft", ["Refused"], []]);
+  one.docs = { ...one.docs, ...thread(T, [owner(two.asked[1][1].id, 0)]) };
+  one.chat.settle();
+  assert.deepEqual([one.chat.draft("home").text, texts(one), one.went.length], ["Refused\n\nA draft", [], 1]);
+});
+
+test("a browser with no room for the reason still knows that a message was refused", async () => {
+  const one = page();
+  one.answer = async () => { throw failure(504, "no reply"); };
+  one.write("Of the first");
+  await one.chat.say("home", null);
+  // From here on nothing fits that is longer than what stands there.
+  const { store } = one;
+  const tight = { ...store, get length() { return store.length; }, setItem(k, v) {
+    if (v.length > (store.kept.get(k)?.length ?? -1)) throw new Error("QuotaExceededError");
+    store.setItem(k, v);
+  } };
+  const two = page(tight);
+  two.answer = async () => { throw failure(409, "It was refused: no"); };
+  await two.chat.run();
+  // Neither that page nor one that is loaded later sends it again.
+  const later = page(store);
+  for (const p of [two, later]) {
+    const asked = p.asked.length;
+    await p.chat.run();
+    assert.equal(p.asked.length, asked);
+    assert.match(p.chat.unsent()[0].refused, /refused.*no room to keep the reason/);
+  }
+  later.chat.unsend(later.chat.unsent()[0].id);
+  assert.equal(later.chat.draft("home").text, "Of the first");
+  assert.equal([...store.kept.keys()].some((name) => / (out|shut|reason) /.test(name)), false);
+});
+
+test("a refusal does not bring back what another tab has taken off", async () => {
+  const one = page();
+  one.answer = async () => { throw failure(504, "no reply"); };
+  one.write("Of the first");
+  await one.chat.say("home", null);
+  // It is taken off in the moment between the look and the write.
+  const { store } = one;
+  const out = [...store.kept.keys()].find((name) => name.includes(" out "));
+  const two = page({ ...store, get length() { return store.length; }, setItem(k, v) { store.kept.delete(out); store.setItem(k, v); } });
+  two.answer = async () => { throw failure(409, "It was refused: no"); };
+  await two.chat.run();
+  assert.deepEqual([two.asked.length, two.chat.unsent(), store.kept.has(out)], [1, [], false]);
+  // What the refusal wrote beside it goes too.
+  two.chat.settle();
+  assert.equal(store.kept.size, 0);
+});
+
 test("a refused message stays where it is kept while its tab has no room for it", async () => {
   const p = page();
   const { tab } = p;
