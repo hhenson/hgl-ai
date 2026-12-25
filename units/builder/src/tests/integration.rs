@@ -2035,7 +2035,7 @@ fn real_cap_lets_a_fetch_run_the_plain_rust_of_the_home() {
 /// it. The dependency fetch reads the checkout that has both, and nothing beside that. On
 /// macOS the rest of the way to a build runs under its profiles too. A builder step there is
 /// under a profile already and profiles cannot nest, so in one the fetch must be refused
-/// (hgl-ai#5198): `.github/workflows/ci.yml` runs the rest on a Mac outside any profile.
+/// (hgl-ai#5198). The rest needs a Mac outside any profile (hgl-ai#5212).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn real_cap_lets_a_fetch_read_the_packages_beside_its_unit() {
