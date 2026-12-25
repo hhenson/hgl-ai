@@ -20,7 +20,65 @@ const HEALTH_USAGE: &str = "usage: tree health [--json]";
 const HEALTH_DETAIL_MAX_BYTES: usize = 512;
 const HEALTH_MAX_LOCK_FINDINGS: usize = 64;
 const HEALTH_SAMPLE_FINDINGS: usize = 5;
-const HEALTH_MAX_GIT_DEPTH: usize = 8;
+const HEALTH_MAX_GIT_DEPTH: usize = 32;
+
+/// Check raw CLI arguments for `health` usage errors (extra arguments or `--request`)
+/// before `hgl_ai_kit::command::parse` reads and decodes any request payload, so
+/// malformed JSON or an open stdin still returns `Usage` (exit 2) without blocking.
+pub fn health_usage_error(args: &[String]) -> Option<Usage> {
+    let mut words = Vec::new();
+    let mut has_request = false;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(f, v)| (f, Some(v)));
+        match flag {
+            "--json" if inline.is_none() => {}
+            "--host-file" => {
+                if inline.is_none() {
+                    it.next();
+                }
+            }
+            "--request" => {
+                has_request = true;
+                if inline.is_none() {
+                    it.next();
+                }
+            }
+            _ => words.push(arg.as_str()),
+        }
+    }
+    let rest = match words.as_slice() {
+        ["tree", "health", rest @ ..] | ["health", rest @ ..] => rest,
+        _ => return None,
+    };
+    if let Some(extra) = rest.first() {
+        let msg = format!("unexpected argument {extra:?}; {HEALTH_USAGE}");
+        return Some(Usage(msg));
+    }
+    if has_request {
+        let msg = format!("health takes no --request; {HEALTH_USAGE}");
+        return Some(Usage(msg));
+    }
+    None
+}
+
+/// Dispatch CLI arguments while rejecting invalid `health` invocations before decoding
+/// any `--request` payload.
+pub fn run_args(
+    args: &[String],
+    parse: impl FnOnce(&[String], &mut dyn std::io::Read) -> anyhow::Result<Ctx>,
+    stdin: &mut dyn std::io::Read,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> i32 {
+    let parsed = match health_usage_error(args) {
+        Some(usage) => Err(usage.into()),
+        None => parse(args, stdin),
+    };
+    hgl_ai_kit::command::run_parsed(&Tree, args, parsed, stdin, out, err)
+}
 
 const LIST_USAGE: &str = "usage: tree list [--local] [--stale] [--repo REPO] [--seat SEAT] \
                           [--kind task|review|test|debug|gate|main] [--limit N] [--json]";
@@ -217,7 +275,8 @@ impl Command for Tree {
         env!("CARGO_PKG_VERSION")
     }
     fn checks(&self, ctx: &Ctx) -> Vec<Check> {
-        self.checks_with(ctx, |path| probe_git(&Git::default(), path))
+        let git = |p| probe_git(&Git::default(), p);
+        self.checks_with(ctx, git, &probe_git_lock)
     }
     fn words(&self, id: &str) -> Vec<String> {
         id.split('.').skip(1).take(2).map(str::to_owned).collect()
@@ -232,6 +291,7 @@ impl Tree {
         &self,
         ctx: &Ctx,
         git_probe: impl FnOnce(Option<&OsStr>) -> std::result::Result<String, String>,
+        lock_probe: &dyn Fn(&Path) -> GitLockState,
     ) -> Vec<Check> {
         let (settings_check, work_root) = check_settings(ctx);
         let mut checks = vec![settings_check];
@@ -245,7 +305,7 @@ impl Tree {
         if let Some(root) = &work_root
             && scan_locks
         {
-            checks.push(check_locks(root));
+            checks.push(check_locks(root, lock_probe));
         }
         checks
     }
@@ -255,6 +315,7 @@ impl Tree {
         ctx: &Ctx,
         args: &[&str],
         git_probe: impl FnOnce(Option<&OsStr>) -> std::result::Result<String, String>,
+        lock_probe: &dyn Fn(&Path) -> GitLockState,
     ) -> anyhow::Result<Done> {
         if let Some(arg) = args.first() {
             return Err(Usage(format!("unexpected argument {arg:?}; {HEALTH_USAGE}")).into());
@@ -262,7 +323,7 @@ impl Tree {
         if ctx.request.is_some() {
             return Err(Usage(format!("health takes no --request; {HEALTH_USAGE}")).into());
         }
-        let checks = self.checks_with(ctx, git_probe);
+        let checks = self.checks_with(ctx, git_probe, lock_probe);
         let value = way::health(self.unit(), self.version(), &checks);
         let lines: Vec<String> = checks.iter().map(Check::line).collect();
         let joined = lines.join("\n");
@@ -295,7 +356,8 @@ impl Tree {
             return Err(usage().into());
         };
         if *cmd == "health" {
-            return self.run_health_with(ctx, args, |path| probe_git(&Git::default(), path));
+            let git = |p| probe_git(&Git::default(), p);
+            return self.run_health_with(ctx, args, git, &probe_git_lock);
         }
         let legacy_remove = |args: &[&str]| {
             matches!(
@@ -514,17 +576,22 @@ fn check_settings(ctx: &Ctx) -> (Check, Option<PathBuf>) {
             None,
         );
     }
-    if !config.remote.branch_prefix.is_empty()
-        && check_branch(&slug::branch_name(&config.remote.branch_prefix, 1, "check")).is_err()
-    {
-        return (
-            Check::fail(
-                "settings",
-                format!("[tree] of {shown_host}: invalid `branch_prefix`"),
-                "set [tree] branch_prefix to a valid Git branch prefix",
-            ),
-            None,
-        );
+    // Reserve space for the longest supported issue number (19 digits, place::number)
+    // and slug (slug::SLUG_MAX) under check_branch's 255-byte limit.
+    const MAX_ISSUE_NUMBER: u64 = 9_999_999_999_999_999_999;
+    if !config.remote.branch_prefix.is_empty() {
+        let max_slug = "a".repeat(slug::SLUG_MAX);
+        let sample = slug::branch_name(&config.remote.branch_prefix, MAX_ISSUE_NUMBER, &max_slug);
+        if check_branch(&sample).is_err() {
+            return (
+                Check::fail(
+                    "settings",
+                    format!("[tree] of {shown_host}: invalid `branch_prefix`"),
+                    "set [tree] branch_prefix to a valid Git branch prefix",
+                ),
+                None,
+            );
+        }
     }
     let stale_raw = config.stale_after.as_deref().unwrap_or("3d");
     if settings::parse_duration(stale_raw).is_none() {
@@ -554,8 +621,11 @@ fn check_settings(ctx: &Ctx) -> (Check, Option<PathBuf>) {
 }
 
 fn check_work_root(work_root: &Path) -> (Check, bool) {
+    // Strip trailing slashes and redundant `.` components so symlink_metadata inspects
+    // the final component itself instead of following a directory symlink.
+    let target_path: PathBuf = work_root.components().collect();
     let shown = clean_path(&work_root.display().to_string());
-    let lmeta = match std::fs::symlink_metadata(work_root) {
+    let lmeta = match std::fs::symlink_metadata(&target_path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return (
@@ -580,11 +650,11 @@ fn check_work_root(work_root: &Path) -> (Check, bool) {
     };
 
     let target_shown = if lmeta.file_type().is_symlink() {
-        match std::fs::metadata(work_root) {
+        match std::fs::metadata(&target_path) {
             Ok(meta) if meta.is_dir() => {
-                let target = work_root
+                let target = target_path
                     .canonicalize()
-                    .or_else(|_| std::fs::read_link(work_root))
+                    .or_else(|_| std::fs::read_link(&target_path))
                     .map(|p| clean_path(&p.display().to_string()))
                     .unwrap_or_else(|_| "unknown".to_owned());
                 Some(target)
@@ -634,7 +704,7 @@ fn check_work_root(work_root: &Path) -> (Check, bool) {
     };
 
     if let Err(e) = rustix::fs::access(
-        work_root,
+        &target_path,
         rustix::fs::Access::READ_OK | rustix::fs::Access::EXEC_OK,
     ) {
         return (
@@ -646,7 +716,7 @@ fn check_work_root(work_root: &Path) -> (Check, bool) {
             false,
         );
     }
-    if let Err(e) = rustix::fs::access(work_root, rustix::fs::Access::WRITE_OK) {
+    if let Err(e) = rustix::fs::access(&target_path, rustix::fs::Access::WRITE_OK) {
         let label = match target_shown {
             Some(target) => format!("{shown} (symlink to {target}) is not writable: {e}"),
             None => format!("{shown} is not writable: {e}"),
@@ -715,6 +785,8 @@ fn check_git(
 struct LockFindings {
     items: Vec<String>,
     truncated: bool,
+    held_git_locks: usize,
+    unknown_git_locks: usize,
 }
 
 impl LockFindings {
@@ -729,6 +801,22 @@ impl LockFindings {
     fn full(&self) -> bool {
         self.truncated
     }
+
+    fn record_git_lock(
+        &mut self,
+        path: &Path,
+        rel: String,
+        lock_probe: &dyn Fn(&Path) -> GitLockState,
+    ) {
+        match lock_probe(path) {
+            GitLockState::Held => self.held_git_locks += 1,
+            GitLockState::Stale => self.push(format!("{rel} (stale)")),
+            GitLockState::Unknown => {
+                self.unknown_git_locks += 1;
+                self.push(format!("{rel} (status unknown)"));
+            }
+        }
+    }
 }
 
 fn is_temp_artifact(name: &str) -> bool {
@@ -740,14 +828,49 @@ fn is_temp_artifact(name: &str) -> bool {
         || name.starts_with(".removal.unread-")
 }
 
+fn parse_turn_lock_companion(name: &str) -> Option<(String, bool)> {
+    let lower = name.to_ascii_lowercase();
+    let (rest, is_lock) = if let Some(rest) = lower.strip_suffix(".lock") {
+        (rest, true)
+    } else if let Some(rest) = lower.strip_suffix(".owner") {
+        (rest, false)
+    } else {
+        return None;
+    };
+    let hash = rest.strip_prefix("turn-")?;
+    if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some((hash.to_owned(), is_lock))
+    } else {
+        None
+    }
+}
+
+fn is_valid_clone_lock_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".lock") else {
+        return false;
+    };
+    if let Some(reserved) = name.strip_prefix('.') {
+        let Some(repo) = reserved.strip_suffix(".lock") else {
+            return false;
+        };
+        return crate::work_locks::is_turn_lock(reserved) && check_task_repo(repo).is_ok();
+    }
+    !crate::work_locks::is_turn_lock(name) && check_task_repo(stem).is_ok()
+}
+
 fn scan_git_dir(
     dir: &Path,
     rel_prefix: &str,
     depth: usize,
     in_refs: bool,
+    lock_probe: &dyn Fn(&Path) -> GitLockState,
     findings: &mut LockFindings,
 ) {
-    if findings.full() || depth > HEALTH_MAX_GIT_DEPTH {
+    if findings.full() {
+        return;
+    }
+    if depth > HEALTH_MAX_GIT_DEPTH {
+        findings.push(format!("scan depth limit reached: {rel_prefix}"));
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -769,28 +892,44 @@ fn scan_git_dir(
             findings.push(format!("unreadable: {rel}"));
             continue;
         };
-        if is_temp_artifact(&name_str) || name_str.ends_with(".lock") {
+        if is_temp_artifact(&name_str) {
             findings.push(rel);
+            continue;
+        }
+        if !ty.is_dir() && name_str.ends_with(".lock") {
+            findings.record_git_lock(&entry.path(), rel, lock_probe);
             continue;
         }
         if !ty.is_dir() {
             continue;
         }
+        let path = entry.path();
+        let next = depth + 1;
         if in_refs {
-            scan_git_dir(&entry.path(), &rel, depth + 1, true, findings);
+            scan_git_dir(&path, &rel, next, true, lock_probe, findings);
         } else {
             match name_str.as_ref() {
-                "refs" => scan_git_dir(&entry.path(), &rel, depth + 1, true, findings),
-                "worktrees" => scan_worktrees_dir(&entry.path(), &rel, depth + 1, findings),
-                "modules" => scan_modules_dir(&entry.path(), &rel, depth + 1, findings),
+                "refs" => scan_git_dir(&path, &rel, next, true, lock_probe, findings),
+                "worktrees" => scan_worktrees_dir(&path, &rel, next, lock_probe, findings),
+                "modules" => scan_modules_dir(&path, &rel, next, lock_probe, findings),
                 _ => {}
             }
         }
     }
 }
 
-fn scan_worktrees_dir(dir: &Path, rel_prefix: &str, depth: usize, findings: &mut LockFindings) {
-    if findings.full() || depth > HEALTH_MAX_GIT_DEPTH {
+fn scan_worktrees_dir(
+    dir: &Path,
+    rel_prefix: &str,
+    depth: usize,
+    lock_probe: &dyn Fn(&Path) -> GitLockState,
+    findings: &mut LockFindings,
+) {
+    if findings.full() {
+        return;
+    }
+    if depth > HEALTH_MAX_GIT_DEPTH {
+        findings.push(format!("scan depth limit reached: {rel_prefix}"));
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -812,16 +951,29 @@ fn scan_worktrees_dir(dir: &Path, rel_prefix: &str, depth: usize, findings: &mut
             findings.push(format!("unreadable: {rel}"));
             continue;
         };
-        if is_temp_artifact(&name_str) || name_str.ends_with(".lock") {
+        if is_temp_artifact(&name_str) {
             findings.push(rel);
+        } else if !ty.is_dir() && name_str.ends_with(".lock") {
+            findings.record_git_lock(&entry.path(), rel, lock_probe);
         } else if ty.is_dir() {
-            scan_git_dir(&entry.path(), &rel, depth + 1, false, findings);
+            let path = entry.path();
+            scan_git_dir(&path, &rel, depth + 1, false, lock_probe, findings);
         }
     }
 }
 
-fn scan_modules_dir(dir: &Path, rel_prefix: &str, depth: usize, findings: &mut LockFindings) {
-    if findings.full() || depth > HEALTH_MAX_GIT_DEPTH {
+fn scan_modules_dir(
+    dir: &Path,
+    rel_prefix: &str,
+    depth: usize,
+    lock_probe: &dyn Fn(&Path) -> GitLockState,
+    findings: &mut LockFindings,
+) {
+    if findings.full() {
+        return;
+    }
+    if depth > HEALTH_MAX_GIT_DEPTH {
+        findings.push(format!("scan depth limit reached: {rel_prefix}"));
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -843,8 +995,12 @@ fn scan_modules_dir(dir: &Path, rel_prefix: &str, depth: usize, findings: &mut L
             findings.push(format!("unreadable: {rel}"));
             continue;
         };
-        if is_temp_artifact(&name_str) || name_str.ends_with(".lock") {
+        if is_temp_artifact(&name_str) {
             findings.push(rel);
+            continue;
+        }
+        if !ty.is_dir() && name_str.ends_with(".lock") {
+            findings.record_git_lock(&entry.path(), rel, lock_probe);
             continue;
         }
         if !ty.is_dir() {
@@ -853,12 +1009,12 @@ fn scan_modules_dir(dir: &Path, rel_prefix: &str, depth: usize, findings: &mut L
         let path = entry.path();
         let head = path.join("HEAD");
         if head.symlink_metadata().is_ok_and(|m| m.is_file()) {
-            scan_git_dir(&path, &rel, depth + 1, false, findings);
+            scan_git_dir(&path, &rel, depth + 1, false, lock_probe, findings);
         } else if !matches!(
             name_str.as_ref(),
             "objects" | "logs" | "hooks" | "info" | "branches"
         ) {
-            scan_modules_dir(&path, &rel, depth + 1, findings);
+            scan_modules_dir(&path, &rel, depth + 1, lock_probe, findings);
         }
     }
 }
@@ -868,6 +1024,8 @@ fn scan_locks_dir(dir: &Path, findings: &mut LockFindings) {
         findings.push("unreadable: clones/.locks".to_owned());
         return;
     };
+    let mut turn_locks: BTreeMap<String, String> = BTreeMap::new();
+    let mut turn_owners: BTreeMap<String, String> = BTreeMap::new();
     for entry in rd {
         if findings.full() {
             break;
@@ -883,16 +1041,70 @@ fn scan_locks_dir(dir: &Path, findings: &mut LockFindings) {
             findings.push(format!("unreadable: {rel}"));
             continue;
         };
-        let expected_lock = ty.is_file()
-            && !is_temp_artifact(&name_str)
-            && (name_str.ends_with(".lock") || name_str.ends_with(".owner"));
-        if !expected_lock {
+        if !ty.is_file() || is_temp_artifact(&name_str) {
+            findings.push(rel);
+            continue;
+        }
+        if let Some((hash, is_lock)) = parse_turn_lock_companion(&name_str) {
+            if is_lock {
+                turn_locks.insert(hash, name_str.into_owned());
+            } else {
+                turn_owners.insert(hash, name_str.into_owned());
+            }
+        } else if !is_valid_clone_lock_name(&name_str) {
+            findings.push(rel);
+        }
+    }
+    for (hash, name) in &turn_locks {
+        if findings.full() {
+            break;
+        }
+        if !turn_owners.contains_key(hash) {
+            findings.push(format!("clones/.locks/{name} (missing .owner companion)"));
+        }
+    }
+    for (hash, name) in &turn_owners {
+        if findings.full() {
+            break;
+        }
+        if !turn_locks.contains_key(hash) {
+            findings.push(format!("clones/.locks/{name} (missing .lock companion)"));
+        }
+    }
+}
+
+fn scan_tree_tmp_dir(dir: &Path, rel_prefix: &str, findings: &mut LockFindings) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        findings.push(format!("unreadable: {rel_prefix}"));
+        return;
+    };
+    for entry in rd {
+        if findings.full() {
+            break;
+        }
+        let Ok(entry) = entry else {
+            findings.push(format!("unreadable: {rel_prefix}"));
+            continue;
+        };
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let rel = format!("{rel_prefix}/{name_str}");
+        let Ok(ty) = entry.file_type() else {
+            findings.push(format!("unreadable: {rel}"));
+            continue;
+        };
+        if is_temp_artifact(&name_str) || (!ty.is_dir() && name_str.ends_with(".lock")) {
             findings.push(rel);
         }
     }
 }
 
-fn scan_tree_dir(dir: &Path, rel_prefix: &str, findings: &mut LockFindings) {
+fn scan_tree_dir(
+    dir: &Path,
+    rel_prefix: &str,
+    lock_probe: &dyn Fn(&Path) -> GitLockState,
+    findings: &mut LockFindings,
+) {
     if findings.full() {
         return;
     }
@@ -910,18 +1122,39 @@ fn scan_tree_dir(dir: &Path, rel_prefix: &str, findings: &mut LockFindings) {
         };
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if is_temp_artifact(&name_str) || name_str.ends_with(".lock") {
-            findings.push(format!("{rel_prefix}/{name_str}"));
+        let rel = format!("{rel_prefix}/{name_str}");
+        let Ok(ty) = entry.file_type() else {
+            findings.push(format!("unreadable: {rel}"));
+            continue;
+        };
+        if is_temp_artifact(&name_str) || (!ty.is_dir() && name_str.ends_with(".lock")) {
+            findings.push(rel);
+        } else if name_str == "tmp" {
+            if ty.is_dir() {
+                scan_tree_tmp_dir(&entry.path(), &rel, findings);
+            } else {
+                findings.push(format!("{rel} (not a real directory)"));
+            }
+        } else if name_str == "src" {
+            if ty.is_dir() {
+                let dot_git = entry.path().join(".git");
+                if dot_git.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                    let git_rel = format!("{rel}/.git");
+                    scan_git_dir(&dot_git, &git_rel, 0, false, lock_probe, findings);
+                }
+            } else if ty.is_symlink() {
+                findings.push(format!("{rel} (symlink)"));
+            }
         }
-    }
-    let dot_git = dir.join("src/.git");
-    if dot_git.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        let rel = format!("{rel_prefix}/src/.git");
-        scan_git_dir(&dot_git, &rel, 0, false, findings);
     }
 }
 
-fn scan_place_dir(dir: &Path, rel_prefix: &str, findings: &mut LockFindings) {
+fn scan_place_dir(
+    dir: &Path,
+    rel_prefix: &str,
+    lock_probe: &dyn Fn(&Path) -> GitLockState,
+    findings: &mut LockFindings,
+) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         findings.push(format!("unreadable: {rel_prefix}"));
         return;
@@ -941,15 +1174,21 @@ fn scan_place_dir(dir: &Path, rel_prefix: &str, findings: &mut LockFindings) {
             findings.push(format!("unreadable: {rel}"));
             continue;
         };
-        if is_temp_artifact(&name_str) || name_str.ends_with(".lock") {
+        if is_temp_artifact(&name_str) {
             findings.push(rel);
         } else if !name_str.starts_with('.') && name_str != "released" && ty.is_dir() {
-            scan_tree_dir(&entry.path(), &rel, findings);
+            scan_tree_dir(&entry.path(), &rel, lock_probe, findings);
+        } else if !ty.is_dir() && name_str.ends_with(".lock") {
+            findings.push(rel);
         }
     }
 }
 
-fn scan_tasks_dir(dir: &Path, findings: &mut LockFindings) {
+fn scan_tasks_dir(
+    dir: &Path,
+    lock_probe: &dyn Fn(&Path) -> GitLockState,
+    findings: &mut LockFindings,
+) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         findings.push("unreadable: .tasks".to_owned());
         return;
@@ -969,15 +1208,21 @@ fn scan_tasks_dir(dir: &Path, findings: &mut LockFindings) {
             findings.push(format!("unreadable: {rel}"));
             continue;
         };
-        if is_temp_artifact(&name_str) || name_str.ends_with(".lock") {
+        if is_temp_artifact(&name_str) {
             findings.push(rel);
         } else if !name_str.starts_with('.') && ty.is_dir() {
-            scan_place_dir(&entry.path(), &rel, findings);
+            scan_place_dir(&entry.path(), &rel, lock_probe, findings);
+        } else if !ty.is_dir() && name_str.ends_with(".lock") {
+            findings.push(rel);
         }
     }
 }
 
-fn scan_main_dir(dir: &Path, findings: &mut LockFindings) {
+fn scan_main_dir(
+    dir: &Path,
+    lock_probe: &dyn Fn(&Path) -> GitLockState,
+    findings: &mut LockFindings,
+) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         findings.push("unreadable: .main".to_owned());
         return;
@@ -997,18 +1242,21 @@ fn scan_main_dir(dir: &Path, findings: &mut LockFindings) {
             findings.push(format!("unreadable: {rel}"));
             continue;
         };
-        if is_temp_artifact(&name_str)
-            || name_str.starts_with(".removed-")
-            || name_str.ends_with(".lock")
-        {
+        if is_temp_artifact(&name_str) || name_str.starts_with(".removed-") {
             findings.push(rel);
         } else if !name_str.starts_with('.') && ty.is_dir() {
-            scan_tree_dir(&entry.path(), &rel, findings);
+            scan_tree_dir(&entry.path(), &rel, lock_probe, findings);
+        } else if !ty.is_dir() && name_str.ends_with(".lock") {
+            findings.push(rel);
         }
     }
 }
 
-fn scan_clones_dir(dir: &Path, findings: &mut LockFindings) {
+fn scan_clones_dir(
+    dir: &Path,
+    lock_probe: &dyn Fn(&Path) -> GitLockState,
+    findings: &mut LockFindings,
+) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         findings.push("unreadable: clones".to_owned());
         return;
@@ -1034,10 +1282,12 @@ fn scan_clones_dir(dir: &Path, findings: &mut LockFindings) {
             } else {
                 findings.push("clones/.locks (not a real directory)".to_owned());
             }
-        } else if is_temp_artifact(&name_str) || name_str.ends_with(".lock") {
+        } else if is_temp_artifact(&name_str) {
             findings.push(rel);
         } else if !name_str.starts_with('.') && ty.is_dir() {
-            scan_git_dir(&entry.path(), &rel, 0, false, findings);
+            scan_git_dir(&entry.path(), &rel, 0, false, lock_probe, findings);
+        } else if !ty.is_dir() && name_str.ends_with(".lock") {
+            findings.push(rel);
         }
     }
 }
@@ -1057,13 +1307,23 @@ fn scan_salvage_dir(dir: &Path, findings: &mut LockFindings) {
         };
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if is_temp_artifact(&name_str) || name_str.ends_with(".lock") {
-            findings.push(format!("salvage/{name_str}"));
+        let rel = format!("salvage/{name_str}");
+        let Ok(ty) = entry.file_type() else {
+            findings.push(format!("unreadable: {rel}"));
+            continue;
+        };
+        if is_temp_artifact(&name_str) || (!ty.is_dir() && name_str.ends_with(".lock")) {
+            findings.push(rel);
         }
     }
 }
 
-fn scan_legacy_seat_dir(dir: &Path, seat: &str, findings: &mut LockFindings) {
+fn scan_legacy_seat_dir(
+    dir: &Path,
+    seat: &str,
+    lock_probe: &dyn Fn(&Path) -> GitLockState,
+    findings: &mut LockFindings,
+) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         findings.push(format!("unreadable: {seat}"));
         return;
@@ -1083,15 +1343,17 @@ fn scan_legacy_seat_dir(dir: &Path, seat: &str, findings: &mut LockFindings) {
             findings.push(format!("unreadable: {rel}"));
             continue;
         };
-        if is_temp_artifact(&name_str) || name_str.ends_with(".lock") {
+        if is_temp_artifact(&name_str) {
             findings.push(rel);
         } else if !name_str.starts_with('.') && name_str != layout::INBOX && ty.is_dir() {
-            scan_tree_dir(&entry.path(), &rel, findings);
+            scan_tree_dir(&entry.path(), &rel, lock_probe, findings);
+        } else if !ty.is_dir() && name_str.ends_with(".lock") {
+            findings.push(rel);
         }
     }
 }
 
-fn check_locks(work_root: &Path) -> Check {
+fn check_locks(work_root: &Path, lock_probe: &dyn Fn(&Path) -> GitLockState) -> Check {
     let mut findings = LockFindings::default();
     let Ok(rd) = std::fs::read_dir(work_root) else {
         let shown = clean_path(&work_root.display().to_string());
@@ -1112,28 +1374,28 @@ fn check_locks(work_root: &Path) -> Check {
             findings.push(format!("unreadable: {name_str}"));
             continue;
         };
-        if is_temp_artifact(&name_str) || name_str.ends_with(".lock") {
+        if is_temp_artifact(&name_str) || (!ty.is_dir() && name_str.ends_with(".lock")) {
             findings.push(name_str.into_owned());
             continue;
         }
         match name_str.as_ref() {
             ".tasks" => {
                 if ty.is_dir() {
-                    scan_tasks_dir(&entry.path(), &mut findings);
+                    scan_tasks_dir(&entry.path(), lock_probe, &mut findings);
                 } else {
                     findings.push(".tasks (not a real directory)".to_owned());
                 }
             }
             ".main" => {
                 if ty.is_dir() {
-                    scan_main_dir(&entry.path(), &mut findings);
+                    scan_main_dir(&entry.path(), lock_probe, &mut findings);
                 } else {
                     findings.push(".main (not a real directory)".to_owned());
                 }
             }
             layout::CLONES => {
                 if ty.is_dir() {
-                    scan_clones_dir(&entry.path(), &mut findings);
+                    scan_clones_dir(&entry.path(), lock_probe, &mut findings);
                 } else {
                     findings.push("clones (not a real directory)".to_owned());
                 }
@@ -1145,13 +1407,22 @@ fn check_locks(work_root: &Path) -> Check {
             }
             layout::SNAPSHOTS => {}
             _ if !name_str.starts_with('.') && ty.is_dir() => {
-                scan_legacy_seat_dir(&entry.path(), &name_str, &mut findings);
+                scan_legacy_seat_dir(&entry.path(), &name_str, lock_probe, &mut findings);
             }
             _ => {}
         }
     }
+    let held_note = match findings.held_git_locks {
+        0 => None,
+        1 => Some("1 active git lock held".to_owned()),
+        n => Some(format!("{n} active git locks held")),
+    };
     if findings.items.is_empty() {
-        return Check::ok("locks", "no stale locks or temporary directories");
+        let detail = match held_note {
+            Some(note) => format!("no stale locks or temporary directories ({note})"),
+            None => "no stale locks or temporary directories".to_owned(),
+        };
+        return Check::ok("locks", detail);
     }
     findings.items.sort();
     let sample: Vec<String> = findings
@@ -1161,7 +1432,7 @@ fn check_locks(work_root: &Path) -> Check {
         .map(|item| clean_path(item))
         .collect();
     let extra = findings.items.len().saturating_sub(sample.len());
-    let detail = if findings.truncated {
+    let mut detail = if findings.truncated {
         format!(
             "found {HEALTH_MAX_LOCK_FINDINGS}+ stale lock or temporary entries: {}, and more",
             sample.join(", ")
@@ -1184,11 +1455,16 @@ fn check_locks(work_root: &Path) -> Check {
             sample.join(", ")
         )
     };
-    Check::warn(
-        "locks",
-        detail,
-        "inspect and clean up stale locks or leftover directories once no tree command is running",
-    )
+    if let Some(note) = held_note {
+        detail.push_str(&format!("; {note}"));
+    }
+    let fix = if findings.unknown_git_locks > 0 {
+        "verify no Git or tree process holds locks with unknown status before removing \
+         stale locks or leftover directories"
+    } else {
+        "inspect and clean up stale locks or leftover directories once no tree command is running"
+    };
+    Check::warn("locks", detail, fix)
 }
 
 fn row_kind(row: &Value) -> &str {
@@ -2613,18 +2889,28 @@ mod tests {
 
     struct StubHealthTree {
         git: std::result::Result<String, String>,
+        lock_state: GitLockState,
     }
 
     impl StubHealthTree {
         fn ok() -> Self {
             Self {
                 git: Ok("git version 2.47.1".to_owned()),
+                lock_state: GitLockState::Stale,
+            }
+        }
+
+        fn with_lock_state(lock_state: GitLockState) -> Self {
+            Self {
+                git: Ok("git version 2.47.1".to_owned()),
+                lock_state,
             }
         }
 
         fn fail(reason: &str) -> Self {
             Self {
                 git: Err(reason.to_owned()),
+                lock_state: GitLockState::Stale,
             }
         }
     }
@@ -2637,12 +2923,14 @@ mod tests {
             Tree.version()
         }
         fn checks(&self, ctx: &Ctx) -> Vec<Check> {
-            Tree.checks_with(ctx, |_| self.git.clone())
+            let state = self.lock_state;
+            Tree.checks_with(ctx, |_| self.git.clone(), &move |_| state)
         }
         fn run(&self, ctx: &Ctx) -> anyhow::Result<Done> {
             let words: Vec<_> = ctx.args.iter().map(String::as_str).collect();
             if let ["tree", "health", args @ ..] = words.as_slice() {
-                return Tree.run_health_with(ctx, args, |_| self.git.clone());
+                let state = self.lock_state;
+                return Tree.run_health_with(ctx, args, |_| self.git.clone(), &move |_| state);
             }
             Tree.run(ctx)
         }
@@ -3034,5 +3322,270 @@ mod tests {
         assert!(out.contains(r"\u{1b}"), "{out}");
         assert!(!out.contains('\x1b'), "{out}");
         assert!(!out.contains(&secret), "{out}");
+    }
+
+    #[test]
+    fn health_distinguishes_held_stale_and_unknown_git_locks() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let work = root.join("work");
+        let lock = work.join("clones/demo/worktrees/demo-1/index.lock");
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, "").unwrap();
+        let host = host_file(&root);
+
+        // Held lock is ok (active), never recommended for cleanup.
+        let held = StubHealthTree::with_lock_state(GitLockState::Held);
+        let (code, out, err) = run_stub_health(&held, &host, &["tree", "health", "--json"], "");
+        assert_eq!((code, err.as_str()), (0, ""), "{out}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let locks = &v["checks"][3];
+        assert_eq!(locks["level"], "ok", "{v}");
+        let detail = locks["detail"].as_str().unwrap();
+        assert!(detail.contains("1 active git lock held"), "{detail}");
+        assert!(locks.get("fix").is_none(), "{v}");
+
+        // Unknown lock warns distinctly and tells operator to verify first.
+        let unknown = StubHealthTree::with_lock_state(GitLockState::Unknown);
+        let (code, out, err) = run_stub_health(&unknown, &host, &["tree", "health", "--json"], "");
+        assert_eq!((code, err.as_str()), (0, ""), "{out}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let locks = &v["checks"][3];
+        assert_eq!(locks["level"], "warn", "{v}");
+        let detail = locks["detail"].as_str().unwrap();
+        assert!(detail.contains("(status unknown)"), "{detail}");
+        let fix = locks["fix"].as_str().unwrap();
+        assert!(fix.contains("verify"), "{fix}");
+
+        // Stale lock warns as stale and leaves file untouched.
+        let stale = StubHealthTree::with_lock_state(GitLockState::Stale);
+        let (code, out, err) = run_stub_health(&stale, &host, &["tree", "health", "--json"], "");
+        assert_eq!((code, err.as_str()), (0, ""), "{out}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let locks = &v["checks"][3];
+        assert_eq!(locks["level"], "warn", "{v}");
+        let detail = locks["detail"].as_str().unwrap();
+        assert!(detail.contains("(stale)"), "{detail}");
+        assert!(lock.exists());
+    }
+
+    #[test]
+    fn health_checks_tree_tmp_scratch_and_does_not_follow_src_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let work = root.join("work");
+        let scratch = work.join(".tasks/demo#1/demo#1/tmp/.tmpABC123");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join("salvage.index"), "").unwrap();
+
+        // External checkout pointed to by `.main/demo/src` symlink must not be traversed.
+        let external = root.join("external-checkout");
+        std::fs::create_dir_all(external.join(".git")).unwrap();
+        std::fs::write(external.join(".git/secret-outside.lock"), "").unwrap();
+        std::fs::create_dir_all(work.join(".main/demo")).unwrap();
+        symlink(&external, work.join(".main/demo/src")).unwrap();
+
+        let host = host_file(&root);
+        let stub = StubHealthTree::ok();
+        let (code, out, err) = run_stub_health(&stub, &host, &["tree", "health", "--json"], "");
+        assert_eq!((code, err.as_str()), (0, ""), "{out}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let locks = &v["checks"][3];
+        assert_eq!(locks["level"], "warn", "{v}");
+        let detail = locks["detail"].as_str().unwrap();
+        let scratch_rel = ".tasks/demo#1/demo#1/tmp/.tmpABC123";
+        assert!(detail.contains(scratch_rel), "{detail}");
+        assert!(detail.contains(".main/demo/src (symlink)"), "{detail}");
+        assert!(!detail.contains("secret-outside.lock"), "{detail}");
+    }
+
+    #[test]
+    fn health_validates_clones_locks_names_and_companions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let work = root.join("work");
+        let locks_dir = work.join("clones/.locks");
+        std::fs::create_dir_all(&locks_dir).unwrap();
+        let hash_ok = "a".repeat(64);
+        let hash_no_owner = "b".repeat(64);
+        let hash_no_lock = "c".repeat(64);
+        let hash_repo = "d".repeat(64);
+
+        // Valid persistent locks: paired turn lock+owner, normal repo lock, reserved repo lock.
+        std::fs::write(locks_dir.join(format!("turn-{hash_ok}.lock")), "").unwrap();
+        std::fs::write(locks_dir.join(format!("turn-{hash_ok}.owner")), "").unwrap();
+        std::fs::write(locks_dir.join("demo.lock"), "").unwrap();
+        std::fs::write(locks_dir.join("demo.lock.lock"), "").unwrap();
+        std::fs::write(locks_dir.join(format!(".turn-{hash_repo}.lock")), "").unwrap();
+
+        let host = host_file(&root);
+        let stub = StubHealthTree::ok();
+        let (code, out, _) = run_stub_health(&stub, &host, &["tree", "health", "--json"], "");
+        assert_eq!(code, 0, "{out}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["checks"][3]["level"], "ok", "{v}");
+
+        // Orphan owner, missing companions, and invalid dot-lock must all warn.
+        std::fs::write(locks_dir.join("orphan.owner"), "").unwrap();
+        std::fs::write(locks_dir.join(format!("turn-{hash_no_owner}.lock")), "").unwrap();
+        std::fs::write(locks_dir.join(format!("turn-{hash_no_lock}.owner")), "").unwrap();
+        std::fs::write(locks_dir.join(".hidden.lock"), "").unwrap();
+
+        let (code, out, _) = run_stub_health(&stub, &host, &["tree", "health", "--json"], "");
+        assert_eq!(code, 0, "{out}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let locks = &v["checks"][3];
+        assert_eq!(locks["level"], "warn", "{v}");
+        let detail = locks["detail"].as_str().unwrap();
+        assert!(detail.contains("found 4 "), "{detail}");
+        assert!(detail.contains("clones/.locks/orphan.owner"), "{detail}");
+        assert!(detail.contains("missing .owner companion"), "{detail}");
+        assert!(detail.contains("missing .lock companion"), "{detail}");
+        assert!(detail.contains("clones/.locks/.hidden.lock"), "{detail}");
+    }
+
+    #[test]
+    fn health_handles_repo_named_with_lock_suffix_and_deep_ref_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let work = root.join("work");
+        std::fs::create_dir_all(work.join("clones/demo.lock/refs/heads")).unwrap();
+        let clone_head = work.join("clones/demo.lock/HEAD");
+        std::fs::write(&clone_head, "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(work.join(".main/demo.lock/src/.git")).unwrap();
+        let main_head = work.join(".main/demo.lock/src/.git/HEAD");
+        std::fs::write(&main_head, "ref: refs/heads/main\n").unwrap();
+        let host = host_file(&root);
+        let stub = StubHealthTree::ok();
+
+        // Clean repo named `demo.lock` must not be flagged as a stale lock.
+        let (code, out, _) = run_stub_health(&stub, &host, &["tree", "health", "--json"], "");
+        assert_eq!(code, 0, "{out}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["checks"][3]["level"], "ok", "{v}");
+
+        // Deep ref lock inside `demo.lock` clone (> old depth 8) is found.
+        let deep_rel = "clones/demo.lock/refs/heads/a/b/c/d/e/f/g/topic.lock";
+        let deep = work.join(deep_rel);
+        std::fs::create_dir_all(deep.parent().unwrap()).unwrap();
+        std::fs::write(&deep, "").unwrap();
+        let (code, out, _) = run_stub_health(&stub, &host, &["tree", "health", "--json"], "");
+        assert_eq!(code, 0, "{out}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["checks"][3]["level"], "warn", "{v}");
+        let detail = v["checks"][3]["detail"].as_str().unwrap();
+        assert!(detail.contains(deep_rel), "{detail}");
+        std::fs::remove_file(&deep).unwrap();
+
+        // Exceeding HEALTH_MAX_GIT_DEPTH reports incomplete scan coverage instead of silent ok.
+        let mut too_deep = work.join("clones/demo.lock/refs/heads");
+        for i in 0..=HEALTH_MAX_GIT_DEPTH {
+            too_deep.push(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&too_deep).unwrap();
+        let (code, out, _) = run_stub_health(&stub, &host, &["tree", "health", "--json"], "");
+        assert_eq!(code, 0, "{out}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["checks"][3]["level"], "warn", "{v}");
+        let detail = v["checks"][3]["detail"].as_str().unwrap();
+        assert!(detail.contains("scan depth limit reached"), "{detail}");
+    }
+
+    #[test]
+    fn health_warns_on_symlink_work_root_with_trailing_slash_or_dot() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let real = root.join("real-work");
+        std::fs::create_dir(&real).unwrap();
+        let link = root.join("link-work");
+        symlink(&real, &link).unwrap();
+        let host = root.join("host.toml");
+        let stub = StubHealthTree::ok();
+
+        for suffix in ["/", "/.", "/./"] {
+            let configured = format!("{}{suffix}", link.display());
+            std::fs::write(
+                &host,
+                format!(
+                    "[tree]\nhost='host-a'\nwork_root='{configured}'\n\
+                     clone_url='{}/{{repo}}.git'\n",
+                    root.display()
+                ),
+            )
+            .unwrap();
+            let (code, out, _) = run_stub_health(&stub, &host, &["tree", "health", "--json"], "");
+            assert_eq!(code, 0, "{suffix}: {out}");
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["checks"][1]["level"], "warn", "{suffix}: {v}");
+            let detail = v["checks"][1]["detail"].as_str().unwrap();
+            assert!(detail.contains("symlink to"), "{suffix}: {detail}");
+        }
+    }
+
+    #[test]
+    fn health_rejects_overlong_branch_prefix_and_preparse_request_without_reading_stdin() {
+        struct NeverRead;
+        impl std::io::Read for NeverRead {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                panic!("stdin must not be read for health --request");
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let work = root.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let host = root.join("host.toml");
+        let stub = StubHealthTree::ok();
+
+        // 195-byte prefix exceeds 255-byte limit with 19-digit issue + 40-byte slug; 194 passes.
+        for (len, expected_level) in [(247, "fail"), (195, "fail"), (194, "ok")] {
+            let prefix = "a".repeat(len);
+            std::fs::write(
+                &host,
+                format!(
+                    "[tree]\nhost='host-a'\nwork_root='{}'\nclone_url='{}/{{repo}}.git'\n\
+                     branch_prefix='{prefix}'\n",
+                    work.display(),
+                    root.display()
+                ),
+            )
+            .unwrap();
+            let (code, out, _) = run_stub_health(&stub, &host, &["tree", "health", "--json"], "");
+            let expected_code = if expected_level == "ok" {
+                0
+            } else {
+                hgl_ai_kit::command::EXIT_FAIL
+            };
+            assert_eq!(code, expected_code, "len={len}: {out}");
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["checks"][0]["level"], expected_level, "len={len}: {v}");
+        }
+
+        // Pre-parse rejection never touches stdin and returns EXIT_USAGE (2).
+        for raw in [
+            &["tree", "health", "--request", "-"][..],
+            &["tree", "health", "--json", "--request=-"][..],
+            &["health", "--request", "-"][..],
+            &["health", "extra"][..],
+        ] {
+            let args: Vec<String> = raw.iter().map(|s| (*s).to_owned()).collect();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run_args(
+                &args,
+                hgl_ai_kit::command::parse,
+                &mut NeverRead,
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code, hgl_ai_kit::command::EXIT_USAGE, "{raw:?}");
+            assert!(out.is_empty(), "{raw:?}");
+            let err_str = String::from_utf8(err).unwrap();
+            assert!(err_str.contains(HEALTH_USAGE), "{raw:?}: {err_str}");
+        }
     }
 }

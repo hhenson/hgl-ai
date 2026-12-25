@@ -12,9 +12,11 @@ The binary takes the words after `hgl-ai`, including `tree`. Its host file's
 `health.v1` JSON under `--json` and concise check lines in plain text for
 `settings` (`[tree]` table fields), `work-root` (existence, directory type,
 and write access), `git` (`git --version`), and `locks` (warns on stale/orphan
-lock files or leftover temporary directories under `work_root` without
-modifying trees or removing locks), rejecting extra arguments or `--request`
-with usage exit 2. `list [--local] [--stale] [--repo REPO] [--seat SEAT]
+lock files, locks with unknown status, or leftover temporary directories under
+`work_root` without modifying trees or removing locks; active Git locks held by
+a running process are not flagged as stale), rejecting extra arguments or
+`--request` before reading any request payload with usage exit 2.
+`list [--local] [--stale] [--repo REPO] [--seat SEAT]
 [--kind task|review|test|debug|gate|main] [--limit N] [--json]` is local;
 staleness uses age only. `--repo` matches the repository of task, review and
 main trees; `--seat` matches a legacy tree's seat or the seat of the turn

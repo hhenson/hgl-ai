@@ -2338,3 +2338,40 @@ fn free_in_use_names_the_holder_when_error_is_redacted() {
     assert_eq!((code, &refused["code"]), (1, &json!("in-use")), "{refused}");
     assert_eq!(refused["holder"], build(), "{refused}");
 }
+
+#[test]
+fn health_rejects_malformed_request_before_decoding_and_reports_ok_on_binary() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.root.join("work")).unwrap();
+
+    // Healthy binary run via `tree health --json`.
+    let (code, v) = f.call(&["health"], Value::Null);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["unit"], "tree");
+    let checks = v["checks"].as_array().unwrap();
+    assert!(checks.iter().all(|c| c["level"] == "ok"), "{v}");
+
+    // `--request -` with malformed JSON returns Usage (exit 2), not parse failure (1).
+    for args in [
+        &["tree", "health", "--request", "-"][..],
+        &["tree", "health", "--json", "--request", "-"][..],
+        &["health", "--request", "-"][..],
+        &["health", "extra"][..],
+    ] {
+        let mut cmd = Command::new(binary());
+        cmd.env("HGL_AI_HOST_FILE", f.root.join("host.toml"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        if let Some(mut input) = child.stdin.take() {
+            let _ = write!(input, "{{not valid json");
+        }
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("usage: tree health [--json]"), "{args:?}: {err}");
+    }
+}

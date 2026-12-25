@@ -4919,10 +4919,25 @@ fn health_command_detects_bad_settings_work_root_git_locks_and_usage() {
         .unwrap();
     assert_eq!(git_check["level"], "fail", "{v}");
 
-    // Stale lock warns without removing it.
+    // Live held Git lock is not flagged as stale; once released it warns as stale without removal.
     let stale_lock = work.join("clones/demo/refs/heads/main.lock");
     std::fs::create_dir_all(stale_lock.parent().unwrap()).unwrap();
     std::fs::write(&stale_lock, "").unwrap();
+    let held = std::fs::File::open(&stale_lock).unwrap();
+    let (code, out, _) = run(&host, &["tree", "health", "--json"], "", None);
+    assert_eq!(code, 0, "{out}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let locks = v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "locks")
+        .unwrap();
+    assert_eq!(locks["level"], "ok", "{v}");
+    let detail = locks["detail"].as_str().unwrap();
+    assert!(detail.contains("1 active git lock held"), "{detail}");
+    drop(held);
+
     let (code, out, _) = run(&host, &["tree", "health", "--json"], "", None);
     assert_eq!(code, 0, "{out}");
     assert!(stale_lock.exists());
@@ -4934,15 +4949,29 @@ fn health_command_detects_bad_settings_work_root_git_locks_and_usage() {
         .find(|c| c["name"] == "locks")
         .unwrap();
     assert_eq!(locks["level"], "warn", "{v}");
+    let detail = locks["detail"].as_str().unwrap();
+    assert!(detail.contains("(stale)"), "{detail}");
 
-    // Extra positional argument and --request are rejected with EXIT_USAGE.
+    // Extra positional argument and --request (even with malformed JSON) return EXIT_USAGE.
     let (code, out, err) = run(&host, &["tree", "health", "unexpected"], "", None);
     assert_eq!(code, hgl_ai_kit::command::EXIT_USAGE);
     assert!(out.is_empty());
     assert!(err.contains("usage: tree health [--json]"), "{err}");
 
-    let (code, out, err) = run(&host, &["tree", "health", "--request", "-"], "{}", None);
+    let h = host.to_str().unwrap();
+    let raw = ["--host-file", h, "tree", "health", "--request", "-"];
+    let raw_args: Vec<String> = raw.into_iter().map(str::to_owned).collect();
+    let mut bad_json = b"{not valid json".as_slice();
+    let (mut out_buf, mut err_buf) = (Vec::new(), Vec::new());
+    let code = crate::command::run_args(
+        &raw_args,
+        hgl_ai_kit::command::parse,
+        &mut bad_json,
+        &mut out_buf,
+        &mut err_buf,
+    );
     assert_eq!(code, hgl_ai_kit::command::EXIT_USAGE);
-    assert!(out.is_empty());
+    assert!(out_buf.is_empty());
+    let err = String::from_utf8(err_buf).unwrap();
     assert!(err.contains("usage: tree health [--json]"), "{err}");
 }
