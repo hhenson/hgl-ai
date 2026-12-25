@@ -1414,7 +1414,7 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
     if matches!(body, Body::Accept { .. } | Body::Act { .. }) {
         gate::proved(msg)?;
     }
-    if let Body::Accept { touched_at, .. } = &body
+    if let Body::Accept { touched_at, .. } | Body::Act { touched_at, .. } = &body
         && touched_at.is_some()
         && signed.via != Some(Via::Page)
     {
@@ -1671,7 +1671,12 @@ fn kept_size(mut t: Thread, id: &str, limits: &Limits) -> usize {
 
 /// The plain button that the input is.
 fn button(i: &Input) -> Option<gate::Button> {
-    let Body::Act { act, request } = &i.ev.body else {
+    let Body::Act {
+        act,
+        request,
+        touched_at,
+    } = &i.ev.body
+    else {
         return None;
     };
     Some(gate::Button {
@@ -1679,6 +1684,8 @@ fn button(i: &Input) -> Option<gate::Button> {
         user: i.signed.user.clone().filter(|user| !user.is_empty()),
         act: *act,
         asks: request.clone(),
+        relayed: i.signed.relayed,
+        touched_at: touched_at.clone(),
     })
 }
 

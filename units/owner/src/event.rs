@@ -142,6 +142,9 @@ pub enum Body {
     Act {
         act: Act,
         request: Value,
+        /// When the passkey was touched anew for this button.
+        #[serde(default)]
+        touched_at: Option<String>,
     },
     /// A decision of the owner in one line.
     Decide {
@@ -483,7 +486,7 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
                     ..opened(ThreadKind::Conversation, seat, title, issue)
                 })
             }
-            (Body::Act { act, request }, _) => {
+            (Body::Act { act, request, .. }, _) => {
                 let said = ask::sentence(*act, request);
                 let title: String = said.chars().take(TITLE_MAX).collect();
                 Ok(opened(ThreadKind::Conversation, seat, &title, &None))

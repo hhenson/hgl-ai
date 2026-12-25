@@ -182,8 +182,18 @@ does it as the act's row in `powers` of the rules says. Design: page 9, "What it
 It is taken as an `accept` is: from the page with a passkey session, or relayed. The act's row must
 let it, in the column `asked`. One that cannot be done is refused before anything is written. Where
 it names no thread it gets a conversation of its own, and no seat gets a note of it. An issue or a
-comment that it files links that thread. A button for a rule or a
-way is refused for now: it does not say which value its page showed.
+comment that it files links that thread.
+
+A button for a `rule` or a `way` goes out as a tapped card does, with `by` as `owner`, also in an
+entry that says who made it.
+
+- **What its page showed** is the key's value at the request's `if_revision`. Where the key has another
+  one now, or the hub no longer has that revision, the button is refused. A change of another key
+  since then spoils nothing. Without `if_revision` it is for the value of now; the console always
+  names one.
+- **Changed after that check:** nothing goes out, and the card waits for a tap with the value of now.
+  The button is refused where it still waits for its answer.
+- **A change of `powers`** needs `touched_at`, as a tap does.
 
 ## How each act does by its own cards
 
