@@ -2,32 +2,38 @@
 //!
 //! Roles takes a task's tree for a turn and frees it at the turn's end. A turn that
 //! the bridge's stop cut short frees nothing, and tree clears a claim for its own user
-//! alone. So the start frees it: first that of each turn that a seat's document still
-//! names, with the tree kept from all work until tree has answered, as the round end of
-//! that turn runs under another id. Then that of each turn in the first listing of the
-//! trees that does not run here: no document may name it any more.
+//! alone. So the bridge frees it: that of each turn which a seat's document names as its
+//! recovery reads it ([`left`]), and that of each turn in the first listing of the trees
+//! which does not run here. Nothing starts in the tree until its claim is settled, as
+//! the round end of the turn runs under another id.
+//!
+//! A run can outlive its role, and goes on writing. A claim is freed only once the locks
+//! of roles show that nothing of the turn is left ([`ended`]).
 use super::*;
 use accounts::Adaptor;
-use std::io::Write as _;
+use std::{
+    fs::{File, TryLockError},
+    io::{ErrorKind, Read as _, Write as _},
+    path::Path,
+};
 
-/// A claim that is still not freed after so many tries waits for the next start.
-const TRIES: u32 = 10;
+/// Names a run in its environment (roles, `run_lock.rs`).
+const RUN_ENV: &str = "HGL_AI_RUN";
 
+/// A tree, and the turns that may have it.
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Claim {
     key: String,
-    /// The turns that may have it: a round end alone can be cut short too.
     users: Vec<Value>,
-    tries: u32,
-    /// Nothing starts in the tree meanwhile.
-    holds: bool,
 }
 
 pub(super) enum Freed {
     /// None of its turns has the tree.
     Yes,
-    /// Another user has it, or a command of tree is at it.
-    InUse,
-    Failed(String),
+    /// Not known yet, or something of the turn still runs.
+    Later(String),
+    /// Tree does not take the request, now or later.
+    Refused(String),
 }
 
 pub(super) enum Step {
@@ -36,49 +42,74 @@ pub(super) enum Step {
     Freed(Claim, Freed),
 }
 
+/// For health: the trees that are held for longer than one try, and why.
+#[derive(Clone, Default)]
+pub(super) struct Shown(Arc<Mutex<BTreeMap<String, String>>>);
+
+impl Shown {
+    pub fn check(&self) -> kit::Check {
+        const NAME: &str = "claims";
+        let held = self.0.lock().unwrap();
+        if held.is_empty() {
+            return kit::Check::ok(NAME, "no tree waits for the claim of a turn cut short");
+        }
+        let rows = held
+            .iter()
+            .map(|(key, why)| format!("nothing starts in {key}: {why}"));
+        kit::Check::warn(
+            NAME,
+            rows.collect::<Vec<_>>().join("; "),
+            "it is tried again every 30 s; if it stays, look at the processes of that task \
+             and at `hgl-ai tree list --local --json` on the host",
+        )
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Claims {
     /// None only where no loop serves (tests).
     tree: Option<Arc<dyn Adaptor>>,
-    shown: tuning::Shown,
+    /// Where roles keeps its locks.
+    locks: Option<PathBuf>,
+    tuning: tuning::Shown,
+    shown: Shown,
     listed: Option<oneshot::Receiver<Vec<Value>>>,
     frees: tokio::task::JoinSet<(Claim, Freed)>,
     /// Tried again at the next beat.
     waiting: Vec<Claim>,
-    /// The tree of each claim that holds one.
-    held: Vec<String>,
+    /// Every claim that is not settled. Nothing starts in its tree.
+    held: Vec<Claim>,
 }
 
 impl Claims {
     pub fn new(
         opts: &Options,
-        shown: &tuning::Shown,
+        tuning: &tuning::Shown,
         listed: oneshot::Receiver<Vec<Value>>,
     ) -> Self {
         Self {
             tree: Some(ways::tree(opts)),
-            shown: shown.clone(),
+            locks: locks(),
+            tuning: tuning.clone(),
             listed: Some(listed),
             ..Default::default()
         }
     }
 
-    /// The trees in which nothing may start yet.
-    pub fn held(&self) -> impl Iterator<Item = &String> {
-        self.held.iter()
+    pub fn shown(&self) -> Shown {
+        self.shown.clone()
     }
 
-    fn end(&mut self, bus: &Bus, key: &str, users: Vec<Value>) {
-        if self.tree.is_none() {
+    /// The trees in which nothing may start yet.
+    pub fn held(&self) -> impl Iterator<Item = &String> {
+        self.held.iter().map(|claim| &claim.key)
+    }
+
+    fn end(&mut self, bus: &Bus, claim: Claim) {
+        if self.tree.is_none() || claim.users.is_empty() || self.held.contains(&claim) {
             return;
         }
-        self.held.push(key.to_owned());
-        let claim = Claim {
-            key: key.to_owned(),
-            users,
-            tries: 0,
-            holds: true,
-        };
+        self.held.push(claim.clone());
         self.free(bus, claim);
     }
 
@@ -86,16 +117,17 @@ impl Claims {
         let Some(tree) = self.tree.clone() else {
             return;
         };
-        let (bus, limit) = (bus.clone(), self.shown.tuning().tree_limit_s);
+        let (bus, locks) = (bus.clone(), self.locks.clone());
+        let limit = self.tuning.tuning().tree_limit_s;
         self.frees.spawn(async move {
             let clock = bus.hub.clock();
             let until = clock.now() + chrono::Duration::seconds(limit.into());
             let freed = tokio::select! {
                 biased;
-                freed = free(&bus, &*tree, &claim) => {
-                    freed.unwrap_or_else(|error| Freed::Failed(format!("{error:#}")))
+                freed = free(&bus, &*tree, locks, &claim) => {
+                    freed.unwrap_or_else(|error| Freed::Later(format!("{error:#}")))
                 }
-                () = clock.until(until) => Freed::Failed(format!("no result in {limit} s")),
+                () = clock.until(until) => Freed::Later(format!("no result in {limit} s")),
             };
             (claim, freed)
         });
@@ -126,36 +158,30 @@ impl Claims {
         }
     }
 
-    fn settle(&mut self, mut claim: Claim, freed: Freed) {
-        let why = match freed {
-            Freed::Yes => return self.release(&mut claim),
-            Freed::InUse => "it is in use".to_owned(),
-            // Without tree no turn runs there, and each says so itself.
-            Freed::Failed(why) => {
-                self.release(&mut claim);
-                why
+    fn settle(&mut self, claim: Claim, freed: Freed) {
+        let key = claim.key.clone();
+        let mut shown = self.shown.0.lock().unwrap();
+        match freed {
+            Freed::Later(why) => {
+                if shown.get(&key) != Some(&why) {
+                    tracing::warn!("the claim of a turn cut short on {key} is kept: {why}");
+                }
+                shown.insert(key, why);
+                self.waiting.push(claim);
+                return;
             }
-        };
-        claim.tries += 1;
-        let key = &claim.key;
-        if claim.tries < TRIES {
-            tracing::warn!("the claim of a turn cut short on {key} is freed later: {why}");
-            self.waiting.push(claim);
-        } else {
-            tracing::warn!("the claim of a turn cut short on {key} is not freed: {why}");
-            self.release(&mut claim);
+            Freed::Refused(why) => {
+                tracing::warn!("the claim of a turn cut short on {key} is not freed: {why}");
+            }
+            Freed::Yes => {}
         }
-    }
-
-    fn release(&mut self, claim: &mut Claim) {
-        if std::mem::take(&mut claim.holds)
-            && let Some(at) = self.held.iter().position(|key| *key == claim.key)
-        {
+        shown.remove(&key);
+        if let Some(at) = self.held.iter().position(|held| *held == claim) {
             self.held.swap_remove(at);
         }
     }
 
-    /// At a beat: try again what is not freed yet.
+    /// At a beat: try again what is not settled yet.
     pub fn again(&mut self, bus: &Bus) {
         for claim in std::mem::take(&mut self.waiting) {
             self.free(bus, claim);
@@ -163,10 +189,94 @@ impl Claims {
     }
 }
 
-/// `hgl-ai tree free` for each turn that may have the tree.
-async fn free(bus: &Bus, tree: &dyn Adaptor, claim: &Claim) -> Result<Freed> {
+/// The state directory of roles, which runs with this process's environment.
+fn locks() -> Option<PathBuf> {
+    let absolute = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    absolute("XDG_STATE_HOME")
+        .or_else(|| absolute("HOME").map(|home| home.join(".local/state")))
+        .map(|state| state.join("hgl-ai/roles"))
+}
+
+/// Whether nothing of a turn in the tree `key` is left, by the locks that roles keeps in
+/// `dir`: the role's claim lock, and the run's, which every process of a run inherits.
+/// The claim lock comes back held: no role begins there, nor takes this process for a
+/// run, until it is dropped. A lock that is not there was never taken. The error says
+/// what is left.
+fn ended(dir: &Path, key: &str) -> Result<std::result::Result<Option<File>, &'static str>> {
+    // Roles names the task's locks alone, also for a test or debug tree.
+    let task = key.split('=').take(3).collect::<Vec<_>>().join("=");
+    let open = |name: String| match File::options().read(true).write(true).open(dir.join(name)) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    let taken = |file: &File| match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(e)) => Err(e),
+    };
+    let claim = open(format!("{task}.lock")).context("the lock of roles")?;
+    if let Some(claim) = &claim
+        && !taken(claim)?
+    {
+        return Ok(Err("a roles process of the task still runs"));
+    }
+    if let Some(mut run) = open(format!("{task}.run.lock")).context("the lock of a run")? {
+        const RUNS: &str = "a run that outlived its role still goes on";
+        if !taken(&run)? {
+            return Ok(Err(RUNS));
+        }
+        // A child can have closed the lock. Its environment still names the run.
+        let mut name = String::new();
+        (&mut run).take(64).read_to_string(&mut name)?;
+        if !name.is_empty() && carried(&format!("{RUN_ENV}={name}"))? {
+            return Ok(Err(RUNS));
+        }
+    }
+    Ok(Ok(claim))
+}
+
+/// Whether a live process has `variable` in its environment.
+#[cfg(target_os = "linux")]
+fn carried(variable: &str) -> Result<bool> {
+    for entry in std::fs::read_dir("/proc")? {
+        let path = entry?.path().join("environ");
+        // Another user's process, and one that just ended, cannot be read.
+        if std::fs::read(path).is_ok_and(|env| {
+            env.split(|byte| *byte == 0)
+                .any(|v| v == variable.as_bytes())
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// No other process's environment can be read here: the lock alone tells.
+#[cfg(not(target_os = "linux"))]
+fn carried(_: &str) -> Result<bool> {
+    Ok(false)
+}
+
+/// `hgl-ai tree free` for each turn that may have the tree, once they all have ended.
+async fn free(
+    bus: &Bus,
+    tree: &dyn Adaptor,
+    locks: Option<PathBuf>,
+    claim: &Claim,
+) -> Result<Freed> {
+    let locks = locks.context("no state directory of roles")?;
+    let key = claim.key.clone();
+    let proof = tokio::task::spawn_blocking(move || ended(&locks, &key)).await??;
+    let _claim = match proof {
+        Ok(claim) => claim,
+        Err(left) => return Ok(Freed::Later(left.into())),
+    };
     let key = &claim.key;
-    let mut last = Freed::Yes;
     for user in &claim.users {
         let request = json!({"key":key,"user":user});
         let mut file = tempfile::NamedTempFile::new()?;
@@ -174,13 +284,21 @@ async fn free(bus: &Bus, tree: &dyn Adaptor, claim: &Claim) -> Result<Freed> {
         let path = file.path().to_str().context("no path for the request")?;
         let said = tree.ask(&["free", "--request", path, "--json"]).await;
         let said = said.map_err(|fault| anyhow::anyhow!("tree free {}", fault.why))?;
-        if said.exit != 0 && said.result["code"] == "in-use" {
-            last = Freed::InUse;
-            continue;
+        if said.exit != 0 {
+            let why = said.result["error"].as_str().unwrap_or_default();
+            // Its words can name a path: only the code goes on.
+            let code = said.result["code"].as_str().unwrap_or("no code");
+            match code {
+                // The one `in-use` that names no other user (tree, `inspect_lock`).
+                "in-use" if why.contains("place lock") => {
+                    return Ok(Freed::Later("another command of tree is at it".into()));
+                }
+                // Another has the tree, so this turn owes no free (cmd.tree.free.v1).
+                "in-use" => continue,
+                "bad-request" => return Ok(Freed::Refused(format!("tree free: {code}"))),
+                _ => anyhow::bail!("tree free failed: {code}"),
+            }
         }
-        // Its words can name a path: only the code goes on.
-        let code = said.result["code"].as_str().unwrap_or("no code");
-        ensure!(said.exit == 0, "tree free failed: {code}");
         let record = json!({"args":["--request","free.json","--json"],"request":request,
             "exit":0,"result":said.result});
         bus.check("cmd.tree.free.v1", &record)
@@ -190,53 +308,49 @@ async fn free(bus: &Bus, tree: &dyn Adaptor, claim: &Claim) -> Result<Freed> {
             "tree free answered for another tree"
         );
         // Freed now, or nobody has it.
-        return Ok(Freed::Yes);
+        break;
     }
-    Ok(last)
+    Ok(Freed::Yes)
 }
 
-/// The tree and the users of the turn that the seat's document `value` names, where it
-/// is this host's.
-fn cut(value: &Value, host: &str) -> Option<(String, Vec<Value>)> {
-    let turn = value.get("turn")?;
-    if bindings::host(value) != Some(host) {
-        return None;
-    }
+/// What the turns of the seat document `value` may have left on `host`, the newest
+/// first: its turn, with the round end alone that runs under an id of its own, each end
+/// that is owed here, and the last ones where a restart cut them. A turn that is there
+/// no more can have ended before its claim was freed.
+pub(super) fn left(value: &Value, host: &str) -> Option<Claim> {
     let seat: kit::hub::Seat = serde_json::from_value(value["seat"].clone()).ok()?;
     let key = seat::tree(&seat, host).or_else(|| seat::task_tree(&seat::task(&seat), host))?;
-    // The newest first: a round end alone runs under an id of its own.
-    let ids = [&turn["first"]["id"], &turn["id"]];
+    let mut ids = Vec::new();
+    if bindings::host(value) == Some(host) {
+        ids.extend([&value["turn"]["first"]["id"], &value["turn"]["id"]]);
+    }
+    let owing: Vec<_> = bindings::owing(value, host).collect();
+    let turns = bindings::list(value, "turns").iter().rev().enumerate();
+    ids.extend(
+        turns
+            .filter(|(back, end)| {
+                let body = &end["body"];
+                let cut = body["host"] == host && body["ending"]["kind"] == "restart";
+                (*back < 2 && cut) || owing.contains(end)
+            })
+            .map(|(_, end)| &end["body"]["id"]),
+    );
     let ids = ids.into_iter().filter(|id| id.is_string());
-    let users = ids.map(|id| json!({"kind":"turn","seat":seat,"turn":id}));
-    Some((key, users.collect()))
+    let users: Vec<_> = ids
+        .map(|id| json!({"kind":"turn","seat":seat,"turn":id}))
+        .collect();
+    (!users.is_empty()).then_some(Claim { key, users })
 }
 
 impl Bridge {
-    /// Before any recovery, which takes the turn out of its document. A document that
-    /// cannot be read now is left to the listing.
-    pub(super) async fn free_cut(&mut self) -> Result<()> {
-        for key in self.bus.hub.doc_keys(seat::SEATS).await? {
-            if !seat::is_bound(seat::name_of(&key)) {
-                continue;
-            }
-            match self.bus.hub.doc_get(&key).await {
-                Ok(Some(doc)) => {
-                    if let Some((tree, users)) = cut(&doc.value, &self.opts.host) {
-                        self.claims.end(&self.bus, &tree, users);
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => tracing::warn!("the claim of {key} is looked up later: {error}"),
-            }
-        }
-        Ok(())
+    /// Before anything starts: free what the recoveries since the last pass found.
+    pub(super) fn free_left(&mut self) {
+        let left = std::mem::take(&mut *self.bus.bound.left.lock().unwrap());
+        self.free_ended(left);
     }
 
-    pub(super) fn claim_step(&mut self, step: Step) {
-        let rows = match step {
-            Step::Freed(claim, freed) => return self.claims.settle(claim, freed),
-            Step::Listed(rows) => rows,
-        };
+    /// Free those claims of `claims` whose turns do not run here.
+    fn free_ended(&mut self, claims: Vec<Claim>) {
         // A turn is noted here before its command starts, so before it has a tree.
         let bound = self.bound.values().filter_map(|b| b.running.as_ref());
         let seats = self.seats.values().flat_map(|seat| {
@@ -245,67 +359,215 @@ impl Bridge {
         });
         let running: std::collections::BTreeSet<_> =
             bound.chain(seats).map(|run| run.job.clone()).collect();
-        for row in rows {
-            let (Some(key), user) = (row["key"].as_str(), &row["user"]) else {
-                continue;
-            };
-            if user["kind"] == "turn"
-                && user["turn"]
+        for mut claim in claims {
+            claim.users.retain(|user| {
+                user["turn"]
                     .as_str()
                     .is_some_and(|id| !running.contains(id))
-            {
-                self.claims.end(&self.bus, key, vec![user.clone()]);
-            }
+            });
+            self.claims.end(&self.bus, claim);
         }
+    }
+
+    pub(super) fn claim_step(&mut self, step: Step) {
+        let rows = match step {
+            Step::Freed(claim, freed) => return self.claims.settle(claim, freed),
+            Step::Listed(rows) => rows,
+        };
+        let turns = rows.iter().filter(|row| row["user"]["kind"] == "turn");
+        let claims = turns.filter_map(|row| {
+            Some(Claim {
+                key: row["key"].as_str()?.to_owned(),
+                users: vec![row["user"].clone()],
+            })
+        });
+        self.free_ended(claims.collect());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kit::testing::player::Player;
 
+    const KEY: &str = "host-a=demo=12";
     const CUT: &str = "20261224T220800Z-host-a-impl-demo-12-1-1";
     const ALONE: &str = "20261224T220900Z-host-a-impl-demo-12-1-2";
 
-    #[test]
-    fn a_cut_turn_is_named_as_roles_named_it_to_tree() {
-        let seat = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
-        let mut doc = json!({"seat":seat,"bindings":[{"number":1,"host":"host-a"}]});
-        assert!(cut(&doc, "host-a").is_none(), "no turn");
-        doc["turn"] = json!({"id":CUT});
-        let user = |id: &str| json!({"kind":"turn","seat":seat,"turn":id});
-        let (key, users) = cut(&doc, "host-a").unwrap();
-        assert_eq!(key, "host-a=demo=12");
-        assert_eq!(users, [user(CUT)]);
-        doc["turn"]["first"] = json!({"id":ALONE});
-        assert_eq!(cut(&doc, "host-a").unwrap().1, [user(ALONE), user(CUT)]);
-        assert!(cut(&doc, "host-b").is_none(), "another host's");
+    fn user(id: &str) -> Value {
+        json!({"kind":"turn","turn":id,
+            "seat":{"kind":"worker","role":"impl","repo":"demo","issue":12}})
+    }
+
+    fn claim(ids: &[&str]) -> Claim {
+        Claim {
+            key: KEY.into(),
+            users: ids.iter().map(|id| user(id)).collect(),
+        }
     }
 
     #[test]
-    fn a_tree_is_held_while_it_is_in_use_and_not_for_ever() {
-        let key = "host-a=demo=12";
-        let claim = |tries| Claim {
-            key: key.into(),
-            users: Vec::new(),
-            tries,
-            holds: true,
-        };
-        let mut claims = Claims {
-            held: vec![key.into(), key.into()],
-            ..Default::default()
-        };
-        claims.settle(claim(0), Freed::InUse);
-        assert_eq!((claims.held.len(), claims.waiting.len()), (2, 1));
-        // Each claim lets go of its own hold alone.
-        claims.settle(claim(0), Freed::Yes);
-        assert_eq!((claims.held.len(), claims.waiting.len()), (1, 1));
-        claims.settle(claim(TRIES - 1), Freed::InUse);
-        assert_eq!((claims.held.len(), claims.waiting.len()), (0, 1));
-        // A tree that does not work holds nothing, and is asked again.
-        claims.held.push(key.into());
-        claims.settle(claim(0), Freed::Failed("cannot run".into()));
-        assert_eq!((claims.held.len(), claims.waiting.len()), (0, 2));
-        assert!(!claims.waiting[1].holds);
+    fn a_document_names_the_turns_that_may_still_have_its_tree() {
+        let mut doc = json!({"seat":user(CUT)["seat"],
+            "bindings":[{"number":1,"host":"host-a"}]});
+        assert_eq!(left(&doc, "host-a"), None, "no turn");
+        doc["turn"] = json!({"id":CUT});
+        assert_eq!(left(&doc, "host-a"), Some(claim(&[CUT])));
+        doc["turn"]["first"] = json!({"id":ALONE});
+        assert_eq!(left(&doc, "host-a"), Some(claim(&[ALONE, CUT])));
+        assert_eq!(left(&doc, "host-b"), None, "another host's");
+
+        // The turn is out of the document, and its round end is owed.
+        doc.as_object_mut().unwrap().remove("turn");
+        let body = json!({"id":CUT,"host":"host-a","binding":1});
+        doc["turns"] = json!([{"id":"end","body":body,"owed":{"host":"host-a"}}]);
+        assert_eq!(left(&doc, "host-a"), Some(claim(&[CUT])));
+        doc["turns"][0]["owed"]["done"] = json!({});
+        assert_eq!(left(&doc, "host-a"), None, "paid");
+        // One that owed nothing was ended by a restart.
+        doc["turns"][0]["body"]["ending"] = json!({"kind":"restart"});
+        assert_eq!(left(&doc, "host-a"), Some(claim(&[CUT])));
+    }
+
+    #[test]
+    fn a_turn_has_ended_once_nothing_holds_the_locks_of_roles() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = |key: &str| ended(dir.path(), key).unwrap().map(|lock| lock.is_some());
+        assert_eq!(state(KEY), Ok(false), "roles never ran there");
+        let role = File::create(dir.path().join(format!("{KEY}.lock"))).unwrap();
+        let run = File::create(dir.path().join(format!("{KEY}.run.lock"))).unwrap();
+        assert_eq!(state(KEY), Ok(true));
+        role.lock().unwrap();
+        assert!(state(KEY).unwrap_err().contains("roles process"));
+        role.unlock().unwrap();
+        run.lock().unwrap();
+        for key in [KEY.to_owned(), format!("{KEY}=debug")] {
+            assert!(state(&key).unwrap_err().contains("outlived"));
+        }
+        run.unlock().unwrap();
+        assert_eq!(state(KEY), Ok(true));
+        // While it is freed, no role begins there.
+        let held = ended(dir.path(), KEY).unwrap().unwrap();
+        assert!(role.try_lock().is_err());
+        drop(held);
+        role.try_lock().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_is_known_by_its_environment() {
+        let own = std::fs::read("/proc/self/environ").unwrap();
+        let first = own.split(|byte| *byte == 0).next().unwrap();
+        assert!(carried(std::str::from_utf8(first).unwrap()).unwrap());
+        assert!(!carried("HGL_AI_RUN=no run has this name").unwrap());
+    }
+
+    /// A tree that gives these answers in turn, and the claims that ask it.
+    struct T {
+        bus: Bus,
+        claims: Claims,
+        dir: tempfile::TempDir,
+        asked: Arc<Mutex<usize>>,
+    }
+
+    impl T {
+        fn new(answers: Vec<(i32, Value)>) -> Self {
+            let paths = [PathBuf::from("../../contracts")];
+            let p = Player::new(&paths).unwrap();
+            let bus = Bus {
+                hub: p.connect(&p.identity("bridge")),
+                contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
+                publications: Default::default(),
+                bound: Default::default(),
+                senders: Default::default(),
+                link: None,
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let asked = Arc::new(Mutex::new(0));
+            let count = asked.clone();
+            let tree: PlayedTree = Arc::new(move |_| {
+                let mut count = count.lock().unwrap();
+                *count += 1;
+                answers[*count - 1].clone()
+            });
+            let claims = Claims {
+                tree: Some(ways::played(tree)),
+                locks: Some(dir.path().into()),
+                ..Default::default()
+            };
+            Self {
+                bus,
+                claims,
+                dir,
+                asked,
+            }
+        }
+
+        /// The answer to the try that is under way.
+        async fn step(&mut self) {
+            let Step::Freed(claim, freed) = self.claims.next().await.unwrap() else {
+                panic!("a listing");
+            };
+            self.claims.settle(claim, freed);
+        }
+
+        fn state(&self) -> (usize, usize) {
+            (*self.asked.lock().unwrap(), self.claims.held().count())
+        }
+    }
+
+    fn freed(freed: bool) -> (i32, Value) {
+        (0, json!({"key":KEY,"freed":freed}))
+    }
+
+    fn in_use(why: &str) -> (i32, Value) {
+        (1, json!({"code":"in-use","error":why}))
+    }
+
+    #[tokio::test]
+    async fn a_failure_or_a_busy_place_keeps_the_tree_until_it_is_freed() {
+        let mut t = T::new(vec![
+            (1, json!({"code":"tree","error":"private words"})),
+            (0, json!({"key":"host-a=demo=13","freed":true})),
+            in_use("another command holds the place lock"),
+            freed(true),
+        ]);
+        t.claims.end(&t.bus, claim(&[CUT]));
+        // The same one again is one claim.
+        t.claims.end(&t.bus, claim(&[CUT]));
+        for tried in 1..4 {
+            t.step().await;
+            assert_eq!(t.state(), (tried, 1));
+            let line = t.claims.shown().check().line();
+            assert!(line.starts_with("warn") && line.contains(KEY), "{line}");
+            assert!(!line.contains("private"), "{line}");
+            t.claims.again(&t.bus);
+        }
+        t.step().await;
+        assert_eq!(t.state(), (4, 0));
+        assert!(t.claims.shown().check().line().starts_with("ok"));
+    }
+
+    #[tokio::test]
+    async fn a_tree_of_another_user_is_not_held() {
+        let build = r#"{"kind":"build","build":"20261219-085000-4c2a19"} has host-a=demo=12"#;
+        let mut t = T::new(vec![in_use(build), in_use(build)]);
+        t.claims.end(&t.bus, claim(&[ALONE, CUT]));
+        t.step().await;
+        assert_eq!(t.state(), (2, 0));
+    }
+
+    #[tokio::test]
+    async fn a_run_that_outlived_its_role_keeps_its_claim() {
+        let mut t = T::new(vec![freed(true)]);
+        let run = File::create(t.dir.path().join(format!("{KEY}.run.lock"))).unwrap();
+        run.lock().unwrap();
+        t.claims.end(&t.bus, claim(&[CUT]));
+        t.step().await;
+        assert_eq!(t.state(), (0, 1), "tree is not asked");
+        run.unlock().unwrap();
+        t.claims.again(&t.bus);
+        t.step().await;
+        assert_eq!(t.state(), (1, 0));
     }
 }

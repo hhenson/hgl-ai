@@ -100,8 +100,8 @@ esac
 /// tree. It waits while the pipe `trees` is there and not written to. The file `user`
 /// has the user of the tree. The pipe `freed` is given what `tree free` is asked.
 const FRONT: &str = r#"#!/usr/bin/env bash
-if [ "$1 $2 $3" = "tree free --request" ] && [ -p "DIR/freed" ]; then
-  cat "$4" > "DIR/freed"
+if [ "$1 $2 $3" = "tree free --request" ]; then
+  if [ -p "DIR/freed" ]; then cat "$4" > "DIR/freed"; fi
   echo '{"key":"HOST=demo=12","freed":true}'
   exit
 fi

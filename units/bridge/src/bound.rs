@@ -15,11 +15,15 @@ const ANY_TREE: &str = "*";
 /// One record per bound document in this process, so its writers take turns.
 /// A record lives as long as a seat or a task holds it.
 #[derive(Default)]
-pub(super) struct Documents(Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<Record>>>>);
+pub(super) struct Documents {
+    open: Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<Record>>>>,
+    /// The claims on trees that a recovery found, for the next pass of the loop to free.
+    pub left: Mutex<Vec<claims::Claim>>,
+}
 
 impl Documents {
     pub fn open(&self, name: &str) -> Document {
-        let mut open = self.0.lock().unwrap();
+        let mut open = self.open.lock().unwrap();
         if let Some(doc) = open.get(name).and_then(Weak::upgrade) {
             return doc;
         }
@@ -1632,7 +1636,7 @@ impl Bridge {
                 Err(_) => trees.add(format!("{host}={ANY_TREE}=0"), name, Tree::Busy),
             }
         }
-        // A turn cut short may still have it for tree.
+        // A turn cut short may still have it for tree, or a run of it may go on there.
         for tree in self.claims.held() {
             trees.add(tree.clone(), "", Tree::Busy);
         }

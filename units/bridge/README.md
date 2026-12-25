@@ -422,12 +422,16 @@ read, and every write is guarded by its revision.
   fresh read shows that end published. Each host settles its own copy, also
   one whose binding is void and released, and holds it through a failed read.
 - `claims.rs`: the claims on trees that turns cut short left (#5032). Tree clears a claim
-  for its own user alone, and a round end alone runs under another id, so the start asks
-  `hgl-ai tree free` for the turn that each document here names, before any recovery.
-  Nothing starts in that tree until tree has answered. While the tree is in use the
-  bridge asks again at each beat, at most ten times. A free that fails otherwise is asked
-  again as often and holds nothing. Then the first good listing of the trees names the
-  claims that no document does: each of a turn that does not run here is freed too.
+  for its own user alone, and a round end alone runs under another id, so the bridge asks
+  `hgl-ai tree free` for each turn that a document names as its recovery reads it: the
+  turn itself, and those whose round end is owed or that a restart ended. The first good
+  listing of the trees names the claims that no document does.
+  A run can outlive its role, so a claim is freed only once nobody holds the locks that
+  roles keeps for the task, and on Linux no process has the run's name in its
+  environment. The claim lock of roles is held while tree is asked.
+  Nothing starts in the tree until then. Each beat tries again, also after a failure of
+  tree, and health (`claims`) names the tree and why. Where another user has the tree the
+  turn owes no free, and nothing is held for it.
 - `chores.rs`: forgetting a copy and clearing. A failure is tried again at the
   next beat. The adaptor is not run for a binding that no turn ran under.
 - `topics.rs`: a control seat's note that names a task runs in the topic's

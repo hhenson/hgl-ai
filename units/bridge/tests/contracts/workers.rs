@@ -1318,6 +1318,26 @@ async fn a_restart_runs_the_cut_turns_round_end_before_it_states_the_failure() {
     w.check();
 }
 
+/// `hgl-ai tree free`, played: these answers, and then each tree is freed. What it is
+/// asked comes by the channel.
+fn frees(
+    first: Vec<(i32, Value)>,
+) -> (
+    hgl_ai_bridge::PlayedTree,
+    tokio::sync::watch::Receiver<Vec<Value>>,
+) {
+    let (asked, asks) = tokio::sync::watch::channel(Vec::<Value>::new());
+    let tree: hgl_ai_bridge::PlayedTree = std::sync::Arc::new(move |words| {
+        let request = freeing(words);
+        let key = request["key"].clone();
+        let at = asked.borrow().len();
+        asked.send_modify(|all| all.push(request));
+        let freed = (0, json!({"key":key,"freed":true}));
+        first.get(at).cloned().unwrap_or(freed)
+    });
+    (tree, asks)
+}
+
 /// The turn that a stop cut short still has the tree, and its round end runs under
 /// another id: that waits until tree has freed it (hgl-ai#5032).
 #[cfg(feature = "integration")]
@@ -1336,17 +1356,14 @@ async fn a_restart_frees_the_cut_turns_tree_before_its_round_end_runs() {
         .await;
     running.stop().await.unwrap();
 
-    // A command of tree is at the place when it is first asked.
-    let (asked, mut asks) = tokio::sync::watch::channel(Vec::<Value>::new());
-    let tree: hgl_ai_bridge::PlayedTree = std::sync::Arc::new(move |words| {
-        let request = freeing(words);
-        let key = request["key"].clone();
-        asked.send_modify(|all| all.push(request));
-        if asked.borrow().len() == 1 {
-            return (1, json!({"error":"tree is at it","code":"in-use"}));
-        }
-        (0, json!({"key":key,"freed":true}))
-    });
+    // A command of tree is at the place when it is first asked, and the next one fails.
+    let (tree, mut asks) = frees(vec![
+        (
+            1,
+            json!({"error":"another command holds the place lock","code":"in-use"}),
+        ),
+        (1, json!({"error":"no space","code":"tree"})),
+    ]);
     w.h.opts.played_tree = Some(tree);
     std::fs::remove_file(w.roles.0.join("hold.1")).unwrap();
     for run in [1, 2] {
@@ -1359,11 +1376,54 @@ async fn a_restart_frees_the_cut_turns_tree_before_its_round_end_runs() {
     assert!(w.h.doc(DOC).await["turn"].get("first").is_none());
     w.beats(1).await;
     asks.wait_for(|all| all.len() == 2).await.unwrap();
+    w.bind("review", 1).await;
+    assert!(w.h.doc(DOC).await["turn"].get("first").is_none());
+    w.beats(1).await;
+    asks.wait_for(|all| all.len() == 3).await.unwrap();
     w.until(DOC, |d| d["turns"][0]["owed"]["done"]["published"] == true)
         .await;
     let user = json!({"kind":"turn","seat":worker("impl"),"turn":cut});
     let request = json!({"key":format!("{PLAYED_HOST}=demo=12"),"user":user});
-    assert_eq!(*asks.borrow(), [request.clone(), request]);
+    assert_eq!(*asks.borrow(), vec![request; 3]);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The document has the turn no more, and owes its round end. No listing came: this
+/// bridge has no host file (hgl-ai#5032).
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_restart_frees_the_tree_of_an_owed_round_end_before_the_next_turn() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    w.roles.answer(1, refused(H1));
+    let place = w.assign("owes").await;
+    let doc = w
+        .until(DOC, |d| {
+            d.get("turn").is_none() && d["turns"][0]["published"] == true
+        })
+        .await;
+    assert!(doc["turns"][0]["owed"].is_object());
+    w.h.ack(&place).await;
+    running.stop().await.unwrap();
+
+    let busy = json!({"error":"another command holds the place lock","code":"in-use"});
+    let (tree, mut asks) = frees(vec![(1, busy)]);
+    w.h.opts.played_tree = Some(tree);
+    w.roles.hold(2);
+    let running = w.start().await;
+    asks.wait_for(|all| all.len() == 1).await.unwrap();
+    assert_eq!(
+        asks.borrow()[0]["user"]["turn"],
+        doc["turns"][0]["body"]["id"]
+    );
+    w.assign("more").await;
+    w.bind("review", 1).await;
+    assert!(w.h.doc(DOC).await.get("turn").is_none());
+    w.beats(1).await;
+    asks.wait_for(|all| all.len() == 2).await.unwrap();
+    w.until(DOC, |d| d.get("turn").is_some()).await;
     running.stop().await.unwrap();
     w.check();
 }

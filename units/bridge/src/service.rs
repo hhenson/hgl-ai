@@ -17,6 +17,7 @@ struct Inbox {
     load: load::Load,
     room: host::Room,
     waiting: passed::Waiting,
+    claims: claims::Shown,
     ways: ways::Ways,
     /// What the start did to a drain record that could not be read.
     rebuilt: Option<String>,
@@ -43,6 +44,7 @@ impl Unit for Inbox {
             self.load.check(),
             self.room.check(),
             self.waiting.check(),
+            self.claims.check(),
             self.waiting
                 .check_seats(self.bus.host().unwrap_or_default()),
         ];
@@ -206,6 +208,7 @@ pub(super) async fn start(
     let (first, listed) = oneshot::channel();
     let room = host::Room::start(&bus, &host, opts.file.clone(), &shown, first);
     let claims = claims::Claims::new(&opts, &shown, listed);
+    let held = claims.shown();
     // Before the rules are read: they may name only a login that is reported.
     let mut reports = accounts::Accounts::default();
     reports.set(&bus, &opts, &opts.tuning, &Value::Null);
@@ -262,6 +265,7 @@ pub(super) async fn start(
             load,
             room,
             waiting,
+            claims: held,
             ways,
             rebuilt,
         })
@@ -550,6 +554,7 @@ impl Bridge {
 
     pub(super) async fn reconcile(&mut self) -> Result<()> {
         let bus = self.bus.waiting();
+        self.free_left();
         self.remember_holds().await?;
         let current = !self.state.invalid && dispatch::current(&bus, self.state.revision).await?;
         self.forget_sessions().await;

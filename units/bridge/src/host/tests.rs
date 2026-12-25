@@ -12,6 +12,8 @@ type Answer = oneshot::Sender<Result<Said, Fault>>;
 struct Play {
     asks: mpsc::UnboundedSender<Answer>,
     free: Mutex<Option<u64>>,
+    /// The volume does not answer.
+    stuck: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -24,6 +26,9 @@ impl Look for Play {
 
     async fn free(&self, work: &Path) -> Option<u64> {
         assert_eq!(work, Path::new("/work"));
+        if self.stuck.load(std::sync::atomic::Ordering::Relaxed) {
+            return std::future::pending().await;
+        }
         *self.free.lock().unwrap()
     }
 }
@@ -55,7 +60,11 @@ impl T {
         std::fs::write(&file, "[tree]\nwork_root = '/work'\n").unwrap();
         let (asks, asked) = mpsc::unbounded_channel();
         let free = Mutex::new(Some(41_999_999_999));
-        let play = Arc::new(Play { asks, free });
+        let play = Arc::new(Play {
+            asks,
+            free,
+            stuck: Default::default(),
+        });
         let tuning = tuning::Shown::default();
         let (first, listed) = oneshot::channel();
         let room = Room::of(&bus, PLAYED_HOST, Some(file), &tuning, play.clone(), first);
@@ -298,4 +307,17 @@ async fn the_first_listing_that_is_good_is_handed_on_with_its_users() {
     let rows = t.first.try_recv().unwrap();
     assert_eq!(json!(rows), t.events()[0].body["trees"]);
     assert!(rows.iter().any(|row| row["user"]["kind"] == "build"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_volume_that_does_not_answer_keeps_no_listing_back() {
+    let mut t = T::new();
+    t.play
+        .stuck
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    t.answer(0, listing()).await;
+    settle().await;
+    let rows = t.first.try_recv().unwrap();
+    assert_eq!(rows.len(), listing().as_array().unwrap().len());
+    assert!(t.events().is_empty());
 }

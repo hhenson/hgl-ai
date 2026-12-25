@@ -452,10 +452,14 @@ fn closes(found: &Found) -> Option<String> {
     ))
 }
 
+pub(super) fn played(tree: PlayedTree) -> Arc<dyn Adaptor> {
+    Arc::new(ScriptedTree(tree))
+}
+
 /// `hgl-ai tree`, or what a test plays for it.
 pub(super) fn tree(opts: &Options) -> Arc<dyn Adaptor> {
     match &opts.played_tree {
-        Some(played) => Arc::new(ScriptedTree(played.clone())),
+        Some(tree) => played(tree.clone()),
         None => Arc::new(Program("hgl-ai".into(), vec!["tree".into()])),
     }
 }

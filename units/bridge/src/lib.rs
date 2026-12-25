@@ -508,8 +508,6 @@ impl Bridge {
             .await?;
         // A stop during the start ends it, as a crash does.
         let start = async {
-            // Before anything recovers a turn: its document names it only until then.
-            self.free_cut().await?;
             // A host can restart before the rules document exists. Recover
             // saved decisions without inferring that a pending hold was cleared.
             let ruled = self.bus.hub.doc_get(RULES).await?.is_some();

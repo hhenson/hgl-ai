@@ -900,6 +900,11 @@ pub(super) async fn recover(bus: &Bus, doc: &Document, rules: &Value) -> Result<
         sweep_handoff(bus, &mut doc).await?;
         doc.value.clone()
     };
+    // Read with the turn, before it leaves the document: nothing starts in its tree until
+    // the claim is settled.
+    if let Some(claim) = claims::left(&value, bus.host()?) {
+        bus.bound.left.lock().unwrap().push(claim);
+    }
     let Some(cut) = cut(bus, &value, rules).await? else {
         return Ok(());
     };
