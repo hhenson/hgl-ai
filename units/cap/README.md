@@ -40,23 +40,26 @@ form. A sandboxed child gets a private directory for `TMPDIR` and
 `CLAUDE_CODE_TMPDIR`.
 
 In the `reviewer` profile, when `--cwd` (for a `seat-*` adaptor) or `--readable`
-names a linked Git worktree whose regular `.git` file has a validated two-way
-registration under `<work_root>/clones/<repo>/worktrees/<entry>` (with the
-checkout under `<work_root>` and outside `clones/`, bound to the pinned
+names one or more linked Git worktrees whose regular `.git` files have validated
+two-way registrations under `<work_root>/clones/<repo>/worktrees/<entry>` (with
+each checkout under `<work_root>` and outside `clones/`, bound to the pinned
 checkout directory descriptor with no symlink components in `.git`,
-`commondir`, or reverse `gitdir`), cap grants read-only access to the
-checkout's own worktree folder (`worktrees/<entry>`) and the shared store's
+`commondir`, or reverse `gitdir`), cap grants read-only access to each
+checkout's own worktree folder (`worktrees/<entry>`) and its shared store's
 `objects`, `refs`, `info`, `packed-refs`, `HEAD` and `shallow` so `git`
 inspection commands (`git log`, `git diff`, `git show`, `git status`) work.
 The shared `<common>/config` file is never granted on either host: cap reads
-it once (`O_NOFOLLOW`), synthesizes a credential-free projection containing
-only safe `[core]` and `[extensions]` repository-format entries (omitting
-`[remote]`, `[http]`, `[credential]`, `[include]`, comments and subsections;
-failing closed on non-bare repos or unsupported format extensions), and serves
-it from a private read-only view via `GIT_DIR` and `GIT_WORK_TREE` (when one
-linked worktree is present). A `--writable` directory that overlaps the
-registered clone store, worktree metadata or `clones/.locks` is refused before
-exec, even if Git grants fail closed. Never granted: `clones/`,
+it once (`O_NOFOLLOW`) and synthesizes a credential-free projection containing
+only strictly validated `[core]` and `[extensions]` boolean/enum literals
+(omitting `[remote]`, `[http]`, `[credential]`, `[include]`, comments and
+subsections; failing closed on non-bare repos, invalid setting values or
+unsupported format extensions). A read-only `git` shim (`hgl-ai cap-git`,
+prepended to `PATH` and used when the capped command itself is `git`) scopes
+each checkout's projected `GIT_DIR` and `GIT_WORK_TREE` only to `git` commands
+targeting that checkout, leaving normal Git discovery untouched for other
+directories, standalone repositories and submodules. A `--writable` directory
+that overlaps a registered clone store, worktree metadata or `clones/.locks` is
+refused before exec, even if Git grants fail closed. Never granted: `clones/`,
 `clones/.locks`, `<common>/config`, other worktrees, other clones, credentials
 or any write. Other profiles do not add these grants.
 - On Linux (Landlock), `--cwd` and `--readable` checkouts, `worktrees/<entry>`,

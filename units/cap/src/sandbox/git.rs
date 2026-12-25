@@ -5,16 +5,23 @@
 //! registration against the pinned checkout descriptor with no symlink
 //! components, and synthesize a credential-free projection of `[core]` and
 //! `[extensions]` from `<common>/config` so `<common>/config` itself is never
-//! granted on either host. Never grant `clones/`, `clones/.locks`,
-//! `<common>/config`, other worktrees, other clones, credentials, or any write.
+//! granted on either host. A scoped `git` shim (`hgl-ai cap-git` on `PATH`)
+//! applies each checkout's projected view only to commands targeting that
+//! checkout, leaving Git discovery outside those checkouts untouched.
 use super::Root;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Hidden subcommand name for the scoped `git` shim.
+pub const SHIM: &str = "cap-git";
 
 /// Optional read-only metadata files in the shared bare clone that Git probes
 /// during inspection commands (`git log`, `git diff`, `git show`, `git status`).
@@ -44,7 +51,8 @@ const COMMON_LINKS: &[&str] = &["objects", "refs", "info", "packed-refs", "HEAD"
 /// Upper bound on `<common>/config` bytes read for projection.
 const CONFIG_MAX: u64 = 64 << 10;
 
-/// Safe `[core]` boolean/enum keys copied into the projected config.
+/// Safe `[core]` boolean/enum keys copied (with strictly validated values) into
+/// the projected config.
 const PROJECTED_CORE_KEYS: &[&str] = &[
     "filemode",
     "ignorecase",
@@ -111,54 +119,245 @@ pub(super) struct GitGrant {
     pub files: Vec<StoreFile>,
 }
 
-/// A materialized read-only Git view whose `common/config` is cap's synthesized
-/// credential-free file and whose other entries symlink to the granted store.
-pub(super) struct ProjectedView {
-    pub root: PathBuf,
-    pub git_dir: PathBuf,
-    pub work_tree: PathBuf,
-}
-
 impl GitGrant {
     pub(super) fn worktree_dir(&self) -> &Path {
         &self.dirs[0].path
     }
+}
 
-    /// Populate an empty private `dir` (mode 0700) with `common/` and
-    /// `worktree/` subdirectories so `GIT_DIR` + `GIT_WORK_TREE` use the
-    /// projected credential-free config without ever opening `<common>/config`.
-    pub(super) fn materialize(&self, dir: &Path) -> io::Result<ProjectedView> {
-        let common_dir = dir.join("common");
-        let worktree_dir = dir.join("worktree");
+/// A materialized read-only Git view holding per-checkout projected views, the
+/// NUL-delimited checkout map, and the `bin/git` shim.
+pub(super) struct MaterializedView {
+    pub root: PathBuf,
+    pub bin_dir: PathBuf,
+    pub shim: PathBuf,
+    pub real_git: PathBuf,
+}
+
+/// Populate an empty private `dir` (mode 0700) with projected views for all
+/// `grants`, a `map` file, and a read-only `bin/git` shim invoking `cap-git`.
+pub(super) fn materialize_all(
+    dir: &Path,
+    grants: &[&GitGrant],
+    exe: &Path,
+    real_git: &Path,
+) -> io::Result<MaterializedView> {
+    let repos_dir = dir.join("repos");
+    let bin_dir = dir.join("bin");
+    fs::create_dir(&repos_dir)?;
+    fs::create_dir(&bin_dir)?;
+    let mut entries = Vec::with_capacity(grants.len());
+    for (index, grant) in grants.iter().enumerate() {
+        let slot = repos_dir.join(index.to_string());
+        let common_dir = slot.join("common");
+        let worktree_dir = slot.join("worktree");
+        fs::create_dir(&slot)?;
         fs::create_dir(&common_dir)?;
         fs::create_dir(&worktree_dir)?;
-        write_ro(&common_dir.join("config"), &self.projected_config)?;
+        write_ro(&common_dir.join("config"), &grant.projected_config)?;
         for name in COMMON_LINKS {
-            symlink(self.common_path.join(name), common_dir.join(name))?;
+            symlink(grant.common_path.join(name), common_dir.join(name))?;
         }
         write_ro(&worktree_dir.join("commondir"), "../common\n")?;
-        let dot_git = format!("{}\n", self.src_path.join(".git").display());
+        let dot_git = format!("{}\n", grant.src_path.join(".git").display());
         write_ro(&worktree_dir.join("gitdir"), &dot_git)?;
-        let gitdir = self.worktree_dir();
+        let gitdir = grant.worktree_dir();
         for name in WORKTREE_LINKS {
             symlink(gitdir.join(name), worktree_dir.join(name))?;
         }
-        Ok(ProjectedView {
-            root: dir.to_path_buf(),
-            git_dir: worktree_dir,
-            work_tree: self.src_path.clone(),
-        })
+        entries.push((grant.src_path.as_path(), worktree_dir));
     }
+    let map_path = dir.join("map");
+    write_map(&map_path, &entries)?;
+    let shim = bin_dir.join("git");
+    write_shim(&shim, exe, &map_path, real_git)?;
+    Ok(MaterializedView {
+        root: dir.to_path_buf(),
+        bin_dir,
+        shim,
+        real_git: real_git.to_path_buf(),
+    })
 }
 
-pub(super) struct ResolvedGit {
-    pub boundary: GitBoundary,
-    pub grant: Option<GitGrant>,
+/// Prepend `bin_dir` to the current `PATH`.
+pub(super) fn prepend_path(bin_dir: &Path) -> io::Result<OsString> {
+    let current = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+    let mut dirs = vec![bin_dir.to_path_buf()];
+    dirs.extend(std::env::split_paths(&current));
+    std::env::join_paths(dirs).map_err(|e| io::Error::other(format!("invalid PATH: {e}")))
 }
 
 fn write_ro(path: &Path, content: &str) -> io::Result<()> {
     fs::write(path, content)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o444))
+}
+
+fn write_map(path: &Path, entries: &[(&Path, PathBuf)]) -> io::Result<()> {
+    let mut bytes = Vec::new();
+    for (src, git_dir) in entries {
+        bytes.extend_from_slice(src.as_os_str().as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(git_dir.as_os_str().as_bytes());
+        bytes.push(0);
+    }
+    fs::write(path, bytes)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o444))
+}
+
+fn read_map(path: &Path) -> io::Result<Vec<(PathBuf, PathBuf)>> {
+    let bytes = fs::read(path)?;
+    let mut parts = bytes.split(|&b| b == 0);
+    let mut entries = Vec::new();
+    while let Some(src) = parts.next() {
+        if src.is_empty() {
+            break;
+        }
+        let Some(git_dir) = parts.next() else {
+            return Err(io::Error::other("truncated git view map"));
+        };
+        if git_dir.is_empty() {
+            return Err(io::Error::other("empty git view target"));
+        }
+        entries.push((
+            PathBuf::from(OsStr::from_bytes(src)),
+            PathBuf::from(OsStr::from_bytes(git_dir)),
+        ));
+    }
+    Ok(entries)
+}
+
+fn sh_quote(s: &OsStr) -> Vec<u8> {
+    let mut out = vec![b'\''];
+    for &b in s.as_bytes() {
+        if b == b'\'' {
+            out.extend_from_slice(b"'\\''");
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(b'\'');
+    out
+}
+
+fn write_shim(path: &Path, exe: &Path, map: &Path, real_git: &Path) -> io::Result<()> {
+    let mut script = Vec::from(b"#!/bin/sh\nexec ".as_slice());
+    script.extend_from_slice(&sh_quote(exe.as_os_str()));
+    script.extend_from_slice(b" ");
+    script.extend_from_slice(SHIM.as_bytes());
+    script.extend_from_slice(b" --map ");
+    script.extend_from_slice(&sh_quote(map.as_os_str()));
+    script.extend_from_slice(b" --git ");
+    script.extend_from_slice(&sh_quote(real_git.as_os_str()));
+    script.extend_from_slice(b" -- \"$@\"\n");
+    fs::write(path, script)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o555))
+}
+
+/// Entry point of `hgl-ai cap-git`: inspect global Git options to locate the
+/// target checkout, apply its projected read-only view only when it matches an
+/// entry in `map`, and `exec` the real `git` binary.
+pub fn run_shim(map: &Path, real_git: &Path, args: &[OsString]) -> i32 {
+    let mut cmd = Command::new(real_git);
+    cmd.args(args);
+    if let Ok(entries) = read_map(map)
+        && let Ok(cwd) = std::env::current_dir()
+        && let Some((git_dir, work_tree)) = select_projected_view(
+            &cwd,
+            args,
+            &entries,
+            std::env::var_os("GIT_DIR").is_some(),
+        )
+    {
+        cmd.env("GIT_DIR", git_dir);
+        if let Some(tree) = work_tree
+            && std::env::var_os("GIT_WORK_TREE").is_none()
+        {
+            cmd.env("GIT_WORK_TREE", tree);
+        }
+    }
+    let error = cmd.exec();
+    let (code, reason) = crate::exec_error(&error);
+    eprintln!(
+        "{}: {}: {reason}",
+        crate::PREFIX,
+        real_git.to_string_lossy().escape_debug()
+    );
+    code
+}
+
+/// Choose `(GIT_DIR, Option<GIT_WORK_TREE>)` when `args` target a checkout in
+/// `entries`, or `None` to leave Git's normal repository discovery untouched.
+fn select_projected_view(
+    cwd: &Path,
+    args: &[OsString],
+    entries: &[(PathBuf, PathBuf)],
+    env_has_git_dir: bool,
+) -> Option<(PathBuf, Option<PathBuf>)> {
+    if env_has_git_dir {
+        return None;
+    }
+    let mut dir = cwd.to_path_buf();
+    let mut has_work_tree = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let bytes = arg.as_bytes();
+        if bytes == b"--" || !bytes.starts_with(b"-") {
+            break;
+        }
+        if bytes == b"--bare" || bytes == b"--git-dir" || bytes.starts_with(b"--git-dir=") {
+            return None;
+        }
+        if bytes == b"-C" {
+            let next = iter.next()?;
+            dir = dir.join(next);
+            continue;
+        }
+        if let Some(rest) = bytes.strip_prefix(b"-C") {
+            dir = dir.join(OsStr::from_bytes(rest));
+            continue;
+        }
+        if bytes == b"--work-tree" {
+            has_work_tree = true;
+            iter.next();
+            continue;
+        }
+        if bytes.starts_with(b"--work-tree=") {
+            has_work_tree = true;
+            continue;
+        }
+        if matches!(
+            bytes,
+            b"-c" | b"--config-env" | b"--namespace" | b"--super-prefix" | b"--attr-source"
+        ) {
+            iter.next();
+        }
+    }
+    let mut cur = canonical_dir(&dir)?;
+    loop {
+        if cur.join(".git").symlink_metadata().is_ok() {
+            let (_, git_dir) = entries.iter().find(|(src, _)| *src == cur)?;
+            let work_tree = (!has_work_tree).then_some(cur);
+            return Some((git_dir.clone(), work_tree));
+        }
+        let parent = cur.parent()?;
+        cur = parent.to_path_buf();
+    }
+}
+
+fn canonical_dir(path: &Path) -> Option<PathBuf> {
+    let canon = path.canonicalize().ok()?;
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(root) = Root::open(&canon) {
+            return Some(root.path);
+        }
+    }
+    Some(canon)
+}
+
+pub(super) struct ResolvedGit {
+    pub boundary: GitBoundary,
+    pub grant: Option<GitGrant>,
 }
 
 fn open_regular_at(dir: &File, name: &str) -> Option<File> {
@@ -211,7 +410,6 @@ fn parse_section_header(rest: &str) -> Option<(String, bool)> {
     let (has_sub, tail) = if let Some(tail) = after_name.strip_prefix(']') {
         (false, tail)
     } else if let Some(sub) = after_name.strip_prefix('.') {
-        // Legacy `[section.subsection]` syntax.
         let end = sub.find(']')?;
         (true, &sub[end + 1..])
     } else {
@@ -294,23 +492,85 @@ fn parse_entry(line: &str) -> Option<(String, Option<String>)> {
     Some((key, Some(val)))
 }
 
-fn is_short_token(val: &str) -> bool {
-    !val.is_empty()
-        && val.len() <= 16
-        && val
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+fn bool_literal(val: &str) -> Option<&'static str> {
+    if val.eq_ignore_ascii_case("true") {
+        Some("true")
+    } else if val.eq_ignore_ascii_case("false") {
+        Some("false")
+    } else {
+        None
+    }
 }
 
-fn is_bool_token(val: &str) -> bool {
-    val.eq_ignore_ascii_case("true") || val.eq_ignore_ascii_case("false")
+/// Validate and normalize one projected `[core]` key to compile-time `'static`
+/// key and value literals. Returns `None` if the value is not a valid setting
+/// for that key (fail closed).
+fn allowed_core_value(key: &str, value: Option<&str>) -> Option<(&'static str, &'static str)> {
+    let raw = value.unwrap_or("true");
+    let lower = raw.to_ascii_lowercase();
+    let val = match key {
+        "filemode" => ("filemode", bool_literal(&lower)?),
+        "ignorecase" => ("ignorecase", bool_literal(&lower)?),
+        "precomposeunicode" => ("precomposeunicode", bool_literal(&lower)?),
+        "symlinks" => ("symlinks", bool_literal(&lower)?),
+        "quotepath" => ("quotepath", bool_literal(&lower)?),
+        "trustctime" => ("trustctime", bool_literal(&lower)?),
+        "protecthfs" => ("protecthfs", bool_literal(&lower)?),
+        "protectntfs" => ("protectntfs", bool_literal(&lower)?),
+        "autocrlf" => (
+            "autocrlf",
+            match lower.as_str() {
+                "true" => "true",
+                "false" => "false",
+                "input" => "input",
+                _ => return None,
+            },
+        ),
+        "safecrlf" => (
+            "safecrlf",
+            match lower.as_str() {
+                "true" => "true",
+                "false" => "false",
+                "warn" => "warn",
+                _ => return None,
+            },
+        ),
+        "eol" => (
+            "eol",
+            match lower.as_str() {
+                "lf" => "lf",
+                "crlf" => "crlf",
+                "native" => "native",
+                _ => return None,
+            },
+        ),
+        "hidedotfiles" => (
+            "hidedotfiles",
+            match lower.as_str() {
+                "true" => "true",
+                "false" => "false",
+                "dotgitonly" => "dotGitOnly",
+                _ => return None,
+            },
+        ),
+        "checkstat" => (
+            "checkstat",
+            match lower.as_str() {
+                "minimal" => "minimal",
+                "default" => "default",
+                _ => return None,
+            },
+        ),
+        _ => return None,
+    };
+    Some(val)
 }
 
-/// Extract only safe `[core]` and `[extensions]` repository-format entries into
-/// a fresh config string. Every other section (`[remote]`, `[http]`,
-/// `[credential]`, `[url]`, `[include]`, `[branch]`, `[submodule]`, comments,
-/// subsections) is omitted so no URL, header or credential can ever be exposed.
-/// Fails closed if the repo is not bare or uses an unsupported format/extension.
+/// Synthesize a credential-free config containing only strictly validated
+/// `[core]` and `[extensions]` `'static` key/value literals. Every other
+/// section (`[remote]`, `[http]`, `[credential]`, `[url]`, `[include]`,
+/// `[branch]`, `[submodule]`, comments, subsections) is omitted. Fails closed
+/// on non-bare repos, invalid boolean/enum values, or unsupported extensions.
 fn project_config_text(text: &str) -> Option<String> {
     if text
         .bytes()
@@ -321,8 +581,8 @@ fn project_config_text(text: &str) -> Option<String> {
     let mut section: Option<(String, bool)> = None;
     let mut format_version: u32 = 0;
     let mut bare: Option<bool> = None;
-    let mut core_entries: BTreeMap<&'static str, String> = BTreeMap::new();
-    let mut ext_entries: BTreeMap<&'static str, String> = BTreeMap::new();
+    let mut core_entries: BTreeMap<&'static str, &'static str> = BTreeMap::new();
+    let mut ext_entries: BTreeMap<&'static str, &'static str> = BTreeMap::new();
     let mut unknown_extension = false;
     let mut continued = false;
 
@@ -355,8 +615,7 @@ fn project_config_text(text: &str) -> Option<String> {
         if sec == "core" {
             match key.as_str() {
                 "repositoryformatversion" => {
-                    let val = value.as_deref()?;
-                    format_version = match val {
+                    format_version = match value.as_deref()? {
                         "0" => 0,
                         "1" => 1,
                         _ => return None,
@@ -371,43 +630,34 @@ fn project_config_text(text: &str) -> Option<String> {
                     }
                 }
                 other => {
-                    if let Some(&allowed) = PROJECTED_CORE_KEYS.iter().find(|&&k| k == other) {
-                        let val = value.as_deref().unwrap_or("true");
-                        if !is_short_token(val) {
-                            return None;
-                        }
-                        core_entries.insert(allowed, val.to_owned());
+                    if PROJECTED_CORE_KEYS.contains(&other) {
+                        let (k, v) = allowed_core_value(other, value.as_deref())?;
+                        core_entries.insert(k, v);
                     }
                 }
             }
         } else {
             match key.as_str() {
                 "objectformat" => {
-                    let val = value.as_deref()?.to_ascii_lowercase();
-                    if !matches!(val.as_str(), "sha1" | "sha256") {
-                        return None;
-                    }
+                    let val = match value.as_deref()?.to_ascii_lowercase().as_str() {
+                        "sha1" => "sha1",
+                        "sha256" => "sha256",
+                        _ => return None,
+                    };
                     ext_entries.insert("objectFormat", val);
                 }
                 "refstorage" => {
-                    let val = value.as_deref()?.to_ascii_lowercase();
-                    if val != "files" {
+                    if !value.as_deref()?.eq_ignore_ascii_case("files") {
                         return None;
                     }
-                    ext_entries.insert("refStorage", val);
+                    ext_entries.insert("refStorage", "files");
                 }
                 "preciousobjects" => {
-                    let val = value.as_deref().unwrap_or("true").to_ascii_lowercase();
-                    if !is_bool_token(&val) {
-                        return None;
-                    }
+                    let val = bool_literal(value.as_deref().unwrap_or("true"))?;
                     ext_entries.insert("preciousObjects", val);
                 }
                 "worktreeconfig" | "relativeworktrees" => {
-                    let val = value.as_deref().unwrap_or("true");
-                    if !is_bool_token(val) {
-                        return None;
-                    }
+                    let _ = bool_literal(value.as_deref().unwrap_or("true"))?;
                 }
                 _ => unknown_extension = true,
             }
@@ -432,12 +682,6 @@ fn project_config_text(text: &str) -> Option<String> {
 
 /// Resolve the registered linked-worktree boundary and optional read-only Git
 /// grants for the already-pinned checkout `src`.
-///
-/// Returns `None` when `src` is not a validated linked worktree under
-/// `<work_root>/clones/<repo>/worktrees/<entry>`. Once the two-way worktree
-/// registration is validated, always returns `Some(ResolvedGit { boundary, .. })`
-/// so writable-overlap checks protect the clone store even when `grant` fails
-/// closed (`None`).
 pub(super) fn resolve(src: &Root) -> Option<ResolvedGit> {
     let text = pointer_at(&src.dir, ".git")?;
     let target = text.strip_prefix("gitdir: ")?;
@@ -664,7 +908,6 @@ mod tests {
                 f.common.join("info").as_path(),
             ]
         );
-        // `<common>/config` is never in `files`; a credential-free projection is synthesized.
         assert!(grant.projected_config.contains("bare = true"));
         assert!(!grant.projected_config.contains("forge.example.invalid"));
         assert!(!grant.projected_config.contains("hooksPath"));
@@ -767,11 +1010,12 @@ mod tests {
     }
 
     #[test]
-    fn projected_config_strips_all_remotes_headers_and_subsections_and_fails_closed() {
+    fn projected_config_validates_every_value_and_strips_non_format_sections() {
         let f = Fixture::new();
         let config = f.common.join("config");
         for noisy in [
-            "[core]\n\tbare = true\n\tfilemode = true\n\
+            "[core]\n\tbare = true\n\tfilemode = TRUE\n\tautocrlf = input\n\
+             \teol = lf\n\thidedotfiles = dotgitonly\n\tcheckstat = minimal\n\
              [remote \"origin\"]\n\turl = https://user:secret@forge.invalid/o/demo.git\n",
             "[core]\n\tbare = true\n\
              [remote \"https://user:secret@forge.invalid/demo.git\"]\n\
@@ -800,9 +1044,17 @@ mod tests {
                 );
             }
         }
-        // Non-bare, unsupported format version, unknown extension, or missing/symlinked
-        // config fails closed (grant is None) while keeping the store boundary intact.
+        // Arbitrary strings in boolean/enum keys (e.g. `core.filemode = secret`),
+        // non-bare, unsupported format version, unknown extension, or missing/symlinked
+        // config fail closed (`grant` is None) while keeping the boundary intact.
         for bad in [
+            "[core]\n\tbare = true\n\tfilemode = secret\n",
+            "[core]\n\tbare = true\n\tignorecase = maybe\n",
+            "[core]\n\tbare = true\n\tautocrlf = secret\n",
+            "[core]\n\tbare = true\n\tsafecrlf = secret\n",
+            "[core]\n\tbare = true\n\teol = secret\n",
+            "[core]\n\tbare = true\n\thidedotfiles = secret\n",
+            "[core]\n\tbare = true\n\tcheckstat = secret\n",
             "[core]\n\tbare = false\n",
             "[core]\n\tbare = true\n\trepositoryformatversion = 2\n",
             "[core]\n\tbare = true\n\trepositoryformatversion = 1\n\
@@ -821,6 +1073,84 @@ mod tests {
         assert!(resolve(&f.open_src()).unwrap().grant.is_none());
         symlink(&secret, &config).unwrap();
         assert!(resolve(&f.open_src()).unwrap().grant.is_none());
+    }
+
+    #[test]
+    fn git_shim_scopes_projection_to_matching_checkout_only() {
+        let f = Fixture::new();
+        let subdir = f.src.join("nested/dir");
+        let submod = f.src.join("submod");
+        let standalone = f.root.join("standalone");
+        for dir in [&subdir, &submod, &standalone.join(".git")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(submod.join(".git"), "gitdir: ../fake\n").unwrap();
+        let view0 = f.root.join("view/repos/0/worktree");
+        let view1 = f.root.join("view/repos/1/worktree");
+        let entries = vec![
+            (f.src.clone(), view0.clone()),
+            (f.other_src.clone(), view1.clone()),
+        ];
+        // Map serialization round-trip preserves multiple entries.
+        let map_path = f.root.join("map");
+        let pairs: Vec<_> = entries
+            .iter()
+            .map(|(s, g)| (s.as_path(), g.clone()))
+            .collect();
+        write_map(&map_path, &pairs).unwrap();
+        assert_eq!(read_map(&map_path).unwrap(), entries);
+
+        let pick = |cwd: &Path, args: &[&str], env_git_dir: bool| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            select_projected_view(cwd, &args, &entries, env_git_dir)
+        };
+        let src_s = f.src.to_str().unwrap();
+        let other_s = f.other_src.to_str().unwrap();
+        let sub_s = subdir.to_str().unwrap();
+        let sess_s = f.session.to_str().unwrap();
+        let stand_s = standalone.to_str().unwrap();
+        let submod_s = submod.to_str().unwrap();
+        let work_s = f.work.to_str().unwrap();
+
+        assert_eq!(
+            pick(&f.root, &["-C", src_s, "log", "-1"], false),
+            Some((view0.clone(), Some(f.src.clone())))
+        );
+        assert_eq!(
+            pick(&f.root, &["-C", sub_s, "diff", "A", "B"], false),
+            Some((view0.clone(), Some(f.src.clone())))
+        );
+        assert_eq!(
+            pick(&f.root, &["-C", other_s, "log", "-1"], false),
+            Some((view1.clone(), Some(f.other_src.clone())))
+        );
+        let multi = [
+            "-c",
+            "color.ui=never",
+            "-C",
+            work_s,
+            "-C",
+            ".tasks/demo#1/demo#1/src",
+            "log",
+        ];
+        assert_eq!(
+            pick(&f.root, &multi, false),
+            Some((view0.clone(), Some(f.src.clone())))
+        );
+        // Outside any checkout, standalone repo, or nested submodule: no override.
+        assert_eq!(pick(&f.root, &["-C", sess_s, "log", "-1"], false), None);
+        assert_eq!(pick(&f.session, &["log", "-1"], false), None);
+        assert_eq!(pick(&f.root, &["-C", stand_s, "log", "-1"], false), None);
+        assert_eq!(pick(&f.root, &["-C", submod_s, "log", "-1"], false), None);
+        // Explicit --git-dir, --bare, or inherited GIT_DIR: no override.
+        assert_eq!(
+            pick(&f.src, &["--git-dir=/other", "log", "-1"], false),
+            None
+        );
+        assert_eq!(pick(&f.src, &["--bare", "log", "-1"], false), None);
+        assert_eq!(pick(&f.src, &["log", "-1"], true), None);
+        // `-C` after the subcommand does not alter discovery.
+        assert_eq!(pick(&f.session, &["log", "-C", src_s], false), None);
     }
 
     #[test]
@@ -855,7 +1185,6 @@ mod tests {
             f.common.join("refs"),
             f.gitdir.clone(),
         ];
-        // Check both with a valid config and with a config that makes grants fail closed.
         for fail_closed in [false, true] {
             if fail_closed {
                 let bad = "[core]\n\tbare = true\n\trepositoryformatversion = 1\n\
@@ -917,7 +1246,6 @@ mod tests {
         .unwrap();
         assert_eq!(opts.pinned_cwds.len(), 1);
         assert!(opts.pinned_cwds[0].same(&original));
-        // Replacing the directory at `f.src` does not change the pinned descriptor.
         let saved = f.work.join("saved-src");
         fs::rename(&f.src, &saved).unwrap();
         fs::rename(&f.other_src, &f.src).unwrap();
@@ -942,8 +1270,8 @@ mod tests {
         assert_eq!(reviewer.git.len(), 1);
         let both = reviewer.readable(std::slice::from_ref(&f.src)).unwrap();
         assert_eq!(both.git.len(), 1);
-
-        let via_readable = LaunchOptions::with_home(
+        // A second distinct linked checkout is also resolved and retained.
+        let two = LaunchOptions::with_home(
             Profile::Reviewer,
             std::slice::from_ref(&f.session),
             Path::new("/bin/sh"),
@@ -951,9 +1279,9 @@ mod tests {
             Some(f.root.clone()),
         )
         .unwrap()
-        .readable(std::slice::from_ref(&f.src))
+        .readable(&[f.src.clone(), f.other_src.clone()])
         .unwrap();
-        assert_eq!(via_readable.git.len(), 1);
+        assert_eq!(two.git.len(), 2);
 
         for profile in [
             Profile::Seat,

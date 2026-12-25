@@ -293,7 +293,12 @@ impl TurnHandler<'_> {
             anyhow::bail!(why);
         }
         ensure!(!j.escalated(), crate::escalate::NO_NOTE);
-        ensure!(!j.owners_words(), crate::said::NO_NOTE);
+        let no_note = if crate::said::closed(j) {
+            crate::said::NO_NOTE_CLOSED
+        } else {
+            crate::said::NO_NOTE
+        };
+        ensure!(!j.owners_words(), no_note);
         if j.triage.is_some() {
             return self.count(d);
         }

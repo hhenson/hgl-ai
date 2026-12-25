@@ -15,6 +15,7 @@ mod broker;
 #[cfg(target_os = "linux")]
 mod filter;
 mod git;
+pub use git::{SHIM as GIT_SHIM, run_shim as run_git_shim};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -410,6 +411,8 @@ pub struct Launch {
     #[cfg(target_os = "macos")]
     tree: crate::procs::macos::StepTree,
     #[cfg(target_os = "macos")]
+    git_shim: Option<PathBuf>,
+    #[cfg(target_os = "macos")]
     _control: tempfile::TempDir,
 }
 
@@ -453,10 +456,25 @@ impl Launch {
     }
 
     pub fn command(&self, program: &Path) -> io::Result<Command> {
+        let is_git = program.file_name() == Some(OsStr::new("git"));
         #[cfg(target_os = "linux")]
-        return Ok(Command::new(program));
+        {
+            let target = if is_git {
+                self.rules.git_shim().unwrap_or(program)
+            } else {
+                program
+            };
+            Ok(Command::new(target))
+        }
         #[cfg(target_os = "macos")]
-        self.launch.command(program)
+        {
+            let target = if is_git {
+                self.git_shim.as_deref().unwrap_or(program)
+            } else {
+                program
+            };
+            self.launch.command(target)
+        }
     }
 
     pub(crate) fn track(&self, _child: &mut CapChild) {
@@ -564,22 +582,30 @@ impl Launch {
             run.deny_resolved_tree(&resolved.boundary.locks)?;
         }
         let grants: Vec<_> = opts.git.iter().filter_map(|g| g.grant.as_ref()).collect();
-        if let [grant] = grants.as_slice() {
+        let mut git_shim = None;
+        if !grants.is_empty()
+            && let Ok(real_git) = executable(OsStr::new("git"))
+        {
+            let exe = std::env::current_exe()?;
             let view_dir = root.join("git");
             std::fs::create_dir(&view_dir)?;
-            let view = grant.materialize(&view_dir)?;
+            let view = git::materialize_all(&view_dir, &grants, &exe, &real_git)?;
             run.grant_readable(&view.root)?;
-            for dir in &grant.dirs {
-                run.grant_readable(&dir.path)?;
+            run.grant(&exe, false)?;
+            run.grant(&view.real_git, false)?;
+            for grant in &grants {
+                for dir in &grant.dirs {
+                    run.grant_readable(&dir.path)?;
+                }
+                for dir in &grant.absent_dirs {
+                    run.grant_readable(dir)?;
+                }
+                for file in &grant.files {
+                    run.grant_resolved_file(file)?;
+                }
             }
-            for dir in &grant.absent_dirs {
-                run.grant_readable(dir)?;
-            }
-            for file in &grant.files {
-                run.grant_resolved_file(file)?;
-            }
-            run.set_env("GIT_DIR", &view.git_dir);
-            run.set_env("GIT_WORK_TREE", &view.work_tree);
+            run.set_env("PATH", git::prepend_path(&view.bin_dir)?);
+            git_shim = Some(view.shim);
         }
         if fetch {
             for root in &opts.readable {
@@ -591,6 +617,7 @@ impl Launch {
         Ok(Self {
             launch: run,
             tree,
+            git_shim,
             _control: control,
         })
     }
@@ -649,20 +676,21 @@ fn seatbelt_grants_reviewer_linked_git_read_only_and_denies_locks_and_credential
     let launch = Launch::seat(&opts, &program).unwrap();
     let command = launch.command(&program).unwrap();
     let view_root = launch._control.path().canonicalize().unwrap().join("git");
-    let projected = std::fs::read_to_string(view_root.join("common/config")).unwrap();
+    let projected = std::fs::read_to_string(view_root.join("repos/0/common/config")).unwrap();
     assert!(projected.contains("bare = true"));
     assert!(!projected.contains("secret") && !projected.contains("extraHeader"));
-    let git_dir_env = view_root.join("worktree");
-    assert!(
-        command
-            .get_envs()
-            .any(|(k, v)| k == "GIT_DIR" && v == Some(git_dir_env.as_os_str()))
-    );
-    assert!(
-        command
-            .get_envs()
-            .any(|(k, v)| k == "GIT_WORK_TREE" && v == Some(src.as_os_str()))
-    );
+    assert!(view_root.join("bin/git").is_file());
+    let bin_prefix = format!("{}:", view_root.join("bin").display());
+    assert!(command.get_envs().any(|(k, v)| {
+        k == "PATH"
+            && v.and_then(OsStr::to_str)
+                .is_some_and(|p| p.starts_with(&bin_prefix))
+    }));
+    // Global GIT_DIR / GIT_WORK_TREE are never exported; discovery stays scoped.
+    let has_git_env = command
+        .get_envs()
+        .any(|(k, _)| k == "GIT_DIR" || k == "GIT_WORK_TREE");
+    assert!(!has_git_env);
     let argv: Vec<_> = command
         .get_args()
         .map(|arg| arg.to_str().unwrap())

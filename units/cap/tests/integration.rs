@@ -1323,6 +1323,7 @@ fn reviewer_reads_linked_worktree_git_history_without_store_writes() {
     };
 
     let seed = root.join("seed");
+    let standalone = root.join("standalone");
     let work = root.join("work");
     let common = work.join("clones/demo");
     let locks = work.join("clones/.locks");
@@ -1333,6 +1334,7 @@ fn reviewer_reads_linked_worktree_git_history_without_store_writes() {
     let session = login.join("sessions/mine");
     for path in [
         &seed,
+        &standalone,
         &locks,
         &other_clone,
         other_src.parent().unwrap(),
@@ -1341,6 +1343,11 @@ fn reviewer_reads_linked_worktree_git_history_without_store_writes() {
     ] {
         fs::create_dir_all(path).unwrap();
     }
+    git(&standalone, &["init", "--quiet"]);
+    fs::write(standalone.join("solo.txt"), "solo\n").unwrap();
+    git(&standalone, &["add", "solo.txt"]);
+    git(&standalone, &["commit", "--quiet", "-m", "solo"]);
+    let standalone_rev = git(&standalone, &["rev-parse", "HEAD"]);
     git(&seed, &["init", "--quiet"]);
     git(&seed, &["checkout", "--quiet", "-b", "topic"]);
     fs::write(seed.join("file.txt"), "first\n").unwrap();
@@ -1380,6 +1387,8 @@ diff_out=$(git -C "$SRC" diff "$REV_A" "$REV_B")
 printf '%s\n' "$diff_out" | grep -q -- '-first'
 printf '%s\n' "$diff_out" | grep -q -- '+second'
 test "$(git -C "$SRC" rev-parse refs/heads/topic)" = "$REV_B"
+if git -C "$SESSION" log -1 >/dev/null 2>&1; then exit 10; fi
+test "$(git -C "$STANDALONE" log -1 --format=%H)" = "$STANDALONE_REV"
 if printf 'forbidden-store-write-canary\n' | git -C "$SRC" hash-object -w --stdin >/dev/null 2>&1; then exit 11; fi
 if git -C "$SRC" update-ref refs/heads/forbidden "$REV_B" 2>/dev/null; then exit 12; fi
 if git -C "$SRC" tag forbidden "$REV_B" 2>/dev/null; then exit 13; fi
@@ -1410,6 +1419,8 @@ printf '%s' "$head_log"
                 "reviewer",
                 "--writable",
                 session.to_str().unwrap(),
+                "--readable",
+                standalone.to_str().unwrap(),
                 "--",
                 "./seat-example",
                 "run",
@@ -1424,6 +1435,8 @@ printf '%s' "$head_log"
                 session.to_str().unwrap(),
                 "--readable",
                 src.to_str().unwrap(),
+                "--readable",
+                standalone.to_str().unwrap(),
                 "--",
                 "sh",
                 "-c",
@@ -1439,6 +1452,8 @@ printf '%s' "$head_log"
                 .env_remove("XDG_CONFIG_HOME")
                 .env("SESSION", &session)
                 .env("SRC", &src)
+                .env("STANDALONE", &standalone)
+                .env("STANDALONE_REV", &standalone_rev)
                 .env("WORK", &work)
                 .env("COMMON", &common)
                 .env("GITDIR", &gitdir)
@@ -1454,6 +1469,82 @@ printf '%s' "$head_log"
                 assert_eq!(out.stdout, rev_b.as_bytes());
             }
         }
+    }
+
+    // Two distinct readable linked checkouts work side-by-side without
+    // interfering with each other, a standalone repo, or `$SESSION`.
+    let two_script = r#"set -eu
+export HOME="$SESSION"
+test "$(git -C "$SRC" log -1 --format=%H)" = "$REV_B"
+test "$(git -C "$OTHER_SRC" log -1 --format=%H)" = "$REV_A"
+test "$(git -C "$STANDALONE" log -1 --format=%H)" = "$STANDALONE_REV"
+if git -C "$SESSION" log -1 >/dev/null 2>&1; then exit 20; fi
+echo both
+"#;
+    let two_args = [
+        "1G",
+        "--profile",
+        "reviewer",
+        "--writable",
+        session.to_str().unwrap(),
+        "--readable",
+        src.to_str().unwrap(),
+        "--readable",
+        other_src.to_str().unwrap(),
+        "--readable",
+        standalone.to_str().unwrap(),
+        "--",
+        "sh",
+        "-c",
+        two_script,
+    ];
+    let out = cap(&two_args)
+        .current_dir(&root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("HGL_AI_HOST_FILE")
+        .env_remove("XDG_CONFIG_HOME")
+        .env("SESSION", &session)
+        .env("SRC", &src)
+        .env("OTHER_SRC", &other_src)
+        .env("STANDALONE", &standalone)
+        .env("STANDALONE_REV", &standalone_rev)
+        .env("REV_A", &rev_a)
+        .env("REV_B", &rev_b)
+        .output()
+        .unwrap();
+    if checked_sandbox_run(&two_args, &out) {
+        assert_eq!(out.stdout, b"both\n");
+    }
+
+    // Direct `git` invocation as the capped command also uses the scoped shim.
+    let direct_args = [
+        "1G",
+        "--profile",
+        "reviewer",
+        "--writable",
+        session.to_str().unwrap(),
+        "--readable",
+        src.to_str().unwrap(),
+        "--",
+        "git",
+        "-C",
+        src.to_str().unwrap(),
+        "log",
+        "-1",
+        "--format=%H",
+    ];
+    let out = cap(&direct_args)
+        .current_dir(&root)
+        .env("HOME", &session)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("HGL_AI_HOST_FILE")
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap();
+    if checked_sandbox_run(&direct_args, &out) {
+        assert_eq!(out.stdout, format!("{rev_b}\n").as_bytes());
     }
     for path in [
         common.join("objects/forbidden"),

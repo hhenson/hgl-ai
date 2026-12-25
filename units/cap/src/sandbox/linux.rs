@@ -23,9 +23,9 @@ const ALL: u32 = (LANDLOCK_ACCESS_FS_TRUNCATE << 1) - 1;
 pub(super) struct Rules {
     fd: OwnedFd,
     scratch: tempfile::TempDir,
-    // Projected read-only Git view (kept alive until the run ends) plus its
-    // `GIT_DIR` and `GIT_WORK_TREE` values.
-    git_view: Option<(tempfile::TempDir, std::path::PathBuf, std::path::PathBuf)>,
+    // Projected read-only Git views (kept alive until the run ends), the
+    // `bin/git` shim path, and the updated `PATH` with `view/bin` prepended.
+    git_view: Option<(tempfile::TempDir, std::path::PathBuf, OsString)>,
     // The granted file the flag named. The child's environment names the same one.
     host_file: Option<std::path::PathBuf>,
     // What the supervisor does for the run while it runs.
@@ -166,20 +166,28 @@ impl Rules {
             rules.grant_fd(&root.dir, READ)?;
         }
         let grants: Vec<_> = opts.git.iter().filter_map(|g| g.grant.as_ref()).collect();
-        if let [grant] = grants.as_slice() {
+        if !grants.is_empty()
+            && let Ok(real_git) = super::executable(std::ffi::OsStr::new("git"))
+        {
+            let exe = std::env::current_exe()?;
             let view_tmp = tempfile::Builder::new()
                 .permissions(std::fs::Permissions::from_mode(0o700))
                 .tempdir_in(std::env::temp_dir().canonicalize()?)?;
-            let view = grant.materialize(view_tmp.path())?;
+            let view = super::git::materialize_all(view_tmp.path(), &grants, &exe, &real_git)?;
             let view_root = Root::open(&view.root)?;
             rules.grant_fd(&view_root.dir, READ)?;
-            for dir in &grant.dirs {
-                rules.grant_fd(&dir.dir, READ)?;
+            rules.grant(&exe, READ)?;
+            rules.grant(&view.real_git, READ)?;
+            for grant in &grants {
+                for dir in &grant.dirs {
+                    rules.grant_fd(&dir.dir, READ)?;
+                }
+                for file in &grant.files {
+                    rules.grant_fd(file, LANDLOCK_ACCESS_FS_READ_FILE)?;
+                }
             }
-            for file in &grant.files {
-                rules.grant_fd(file, LANDLOCK_ACCESS_FS_READ_FILE)?;
-            }
-            rules.git_view = Some((view_tmp, view.git_dir, view.work_tree));
+            let path_env = super::git::prepend_path(&view.bin_dir)?;
+            rules.git_view = Some((view_tmp, view.shim, path_env));
         }
         if let Some(path) = &opts.credential {
             rules.grant_fd(&open_login_file(path)?, LANDLOCK_ACCESS_FS_READ_FILE)?;
@@ -234,6 +242,10 @@ impl Rules {
         Ok(())
     }
 
+    pub(super) fn git_shim(&self) -> Option<&Path> {
+        self.git_view.as_ref().map(|(_, shim, _)| shim.as_path())
+    }
+
     /// The hidden step for one start of the command. It inherits the ruleset and the
     /// refusal pipe, and opens nothing by name.
     pub(super) fn step(&self) -> io::Result<Step> {
@@ -260,10 +272,7 @@ impl Rules {
                 calls: Arc::default(),
             },
             scratch: self.scratch.path().into(),
-            git_env: self
-                .git_view
-                .as_ref()
-                .map(|(_, git_dir, work_tree)| (git_dir.clone(), work_tree.clone())),
+            git_path: self.git_view.as_ref().map(|(_, _, path)| path.clone()),
             host_file: self.host_file.clone(),
             served,
             network: self.network,
@@ -288,7 +297,7 @@ pub(crate) struct Step {
     refused: OwnedFd,
     refusal: Refusal,
     scratch: std::path::PathBuf,
-    git_env: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    git_path: Option<OsString>,
     host_file: Option<std::path::PathBuf>,
     // The step's end of the line, the supervisor's, and what it serves.
     served: Option<(OwnedFd, UnixStream, Arc<Served>)>,
@@ -321,8 +330,8 @@ impl Step {
     pub(crate) fn inherit(&self, cmd: &mut Command) {
         cmd.env("TMPDIR", &self.scratch)
             .env("CLAUDE_CODE_TMPDIR", &self.scratch);
-        if let Some((git_dir, work_tree)) = &self.git_env {
-            cmd.env("GIT_DIR", git_dir).env("GIT_WORK_TREE", work_tree);
+        if let Some(path) = &self.git_path {
+            cmd.env("PATH", path);
         }
         // The seat reads this file; any hgl-ai command it runs must too, not the
         // default the grant leaves denied.
