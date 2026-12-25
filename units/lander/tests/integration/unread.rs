@@ -3,6 +3,7 @@
 //! rebuild by itself.
 use super::follow::{merged, recorded, told};
 use super::loss::{is_turn, keep_worker, start};
+use super::renew::second_change;
 use super::repository::with_text;
 use super::skip::{COMMAND, SKIPPED, astray, shown, skip};
 use super::*;
@@ -216,5 +217,44 @@ async fn an_unreadable_dispatch_document_is_named_with_its_part_and_revision() -
     };
     retried(&fleet, &lander, &hub, &idle, taken).await;
     running.stop().await?;
+    Ok(())
+}
+
+/// What was kept of the dropped ask of 34 cannot be read. An ask for another pull request can
+/// be made again, and is taken once that is mended (hgl-ai#5258).
+#[tokio::test]
+async fn a_document_beside_the_queue_that_cannot_be_read_burns_no_ask() -> Result<()> {
+    for of in ["newest", "fence", "spent", "place"] {
+        let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+        let (_lander, running) = fleet.start(fleet.site()).await?;
+        fleet.ask("coordinator", fleet.landing()).await?;
+        dropped(&fleet, "land-34", "drop-1").await?;
+        let (head, _) = second_change(&fleet).await?;
+        let all = hub.stored();
+        let mut asks = all.iter().filter_map(|s| s.decode().ok());
+        let place = asks.find(|m| m.env.id == "land-34").unwrap().place.seq;
+        let name = match of {
+            "newest" => "doc.lander.newest.demo.34".to_owned(),
+            "fence" => format!("doc.lander.fence.demo.34.12.{}", fleet.rig.staged.head),
+            "spent" => "doc.lander.spent.demo.land-34".to_owned(),
+            _ => format!("doc.lander.place.demo.{place}"),
+        };
+        let own = fleet.hub("lander");
+        let bad = own.doc_create(&name, json!("text")).await?;
+        let ask = |id: &str| {
+            let mut ask = fleet.landing_of(id, 35, &head);
+            ask.about.as_mut().unwrap().issue = Some(13);
+            ask
+        };
+        let reply = fleet.ask("coordinator", ask("land-35")).await?;
+        assert_eq!(reply.state, Said::Refused, "{of}: {reply:?}");
+        assert_eq!(reply.value, Some(json!({"again":true})), "{of}: {reply:?}");
+        let why = reply.reason.unwrap();
+        assert!(why.contains(&name), "{why}");
+        own.doc_delete(&name, bad).await?;
+        let reply = fleet.ask("coordinator", ask("land-again")).await?;
+        assert_eq!(reply.state, Said::Accepted, "{of}: {reply:?}");
+        running.stop().await?;
+    }
     Ok(())
 }

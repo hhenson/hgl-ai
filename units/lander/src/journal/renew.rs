@@ -250,7 +250,7 @@ async fn read_pages<T: DeserializeOwned>(hub: &dyn Hub, names: &[String]) -> Res
     Ok(all)
 }
 
-fn lost_body(ask: &LandAsk) -> Value {
+pub(super) fn lost_body(ask: &LandAsk) -> Value {
     let end = End {
         failure: "blocked",
         kind: "BLOCKED",
@@ -768,6 +768,9 @@ impl Sorter<'_> {
                 && read.asks.iter().any(|a| same(&a));
             sound.then_some(decided)
         });
+        // An operator's drop is saved here in the same write as `dropping`.
+        let drops = self.drops(&kept).await?;
+        let recorded = |id: &str| drops.iter().any(|drop| drop["ask"]["request"] == id);
         let undecided = |id: &str| {
             let names = |refusal: &Value| {
                 refusal["ask"]["request"] == id || refusal["body"]["request"] == id
@@ -798,7 +801,7 @@ impl Sorter<'_> {
         let settled = record.is_some() || none || is_over(raw);
         let landed = match settled {
             true => None,
-            false => self.landed_last(raw, known).await?,
+            false => self.landed_last(raw, known, &drops).await?,
         };
         let mut lines = vec![match Journal::restore(repo, raw) {
             Ok(_) => LEASE.into(),
@@ -821,14 +824,19 @@ impl Sorter<'_> {
         }
 
         // Where a pending drop cannot be read, the operator may have dropped the attempt's
-        // ask, and a dropped ask never comes back.
+        // ask, and a dropped ask never comes back. Only where the drop is known does the
+        // operator's record tell of it. Else the ask is refused (hgl-ai#5258).
         let no_drop = raw.get("dropping").is_some_and(Value::is_null);
         let active = record.as_ref().filter(|r| r.outstanding());
         let active = active.filter(|r| r.over.is_none()).map(|r| r.ask.clone());
         let is_active = |id: &str| active.as_ref().is_some_and(|a| a.request == id);
+        let any_own = known.values().any(|k| k.own);
+        let names_drop = |id: &str| raw["dropping"]["request"] == id && raw["untold"] != id;
+        let of_lost = |k: &Known| record.is_none() && k.own && !no_drop;
         let is_dropped = |id: &str, k: &Known| {
-            let of_lost = record.is_none() && k.own && !no_drop;
-            !is_active(id) && (of_lost || raw["dropping"]["request"] == id)
+            // Only the ask of an attempt can have a pending drop.
+            let named = names_drop(id) && (k.own || !any_own || recorded(id));
+            whole && !is_active(id) && (named || of_lost(k) && recorded(id))
         };
         // One that is decided ends by its own refusal, also where an override landed the head.
         let has_landed = |id: &str, k: &Known| {
@@ -842,7 +850,7 @@ impl Sorter<'_> {
         for ask in &read.asks {
             let id = ask.request.as_str();
             let Some(k) = known.get(id) else { continue };
-            if has_landed(id, k) || is_dropped(id, k) || !stays(ask) {
+            if has_landed(id, k) || is_dropped(id, k) || of_lost(k) || !stays(ask) {
                 continue;
             }
             // Its attempt is lost, also where its row does not show one under way.
@@ -876,7 +884,7 @@ impl Sorter<'_> {
                 if !k.open {
                     let known = match ends.take() {
                         Some(known) => known,
-                        None => self.ends(&kept).await?,
+                        None => self.ends(&drops).await?,
                     };
                     let closed = self.is_closed(ask, read, &known).await?;
                     ends = Some(known);
@@ -910,6 +918,8 @@ impl Sorter<'_> {
             false => BTreeMap::new(),
         };
         let dropping = active.clone().filter(|_| !no_drop);
+        let untold = dropping.as_ref().map(|ask| ask.request.clone());
+        kept.untold = untold.filter(|id| !names_drop(id) && !recorded(id));
         if refusal.is_some() {
             // The row can have another revision than the decision.
             kept.refusal = decided.as_ref().and_then(|decided| {
@@ -1108,14 +1118,19 @@ impl Sorter<'_> {
         Ok(told.collect())
     }
 
-    async fn ends(&self, kept: &Kept) -> Result<Ends> {
-        let mut dropped: BTreeSet<_> = kept.drops.iter().map(|d| d.ask.request.clone()).collect();
+    /// What operators dropped or set aside, each as it was saved ([Dropped]).
+    async fn drops(&self, kept: &Kept) -> Result<Vec<Value>> {
+        let mut drops: Vec<_> = kept.drops.iter().map(|drop| json!(drop)).collect();
         let under = format!("doc.lander.dropped.{}.", queue::token(self.repo)?);
         for key in self.hub.doc_keys(&under).await? {
-            let doc = self.hub.doc_get(&key).await?;
-            let request = doc.map(|doc| doc.value["ask"]["request"].clone());
-            dropped.extend(request.and_then(|id| id.as_str().map(str::to_owned)));
+            drops.extend(self.hub.doc_get(&key).await?.map(|doc| doc.value));
         }
+        Ok(drops)
+    }
+
+    async fn ends(&self, drops: &[Value]) -> Result<Ends> {
+        let requests = drops.iter().filter_map(|d| d["ask"]["request"].as_str());
+        let dropped = requests.map(str::to_owned).collect();
         let merges = self.r.remotes.merges().await?;
         Ok(Ends { dropped, merges })
     }
@@ -1170,12 +1185,14 @@ impl Sorter<'_> {
         Ok(named.then(|| id.to_owned()))
     }
 
-    /// The last landing on the forge, if it is the lost attempt's: one that is not stated,
-    /// or that what is left of the attempt names.
+    /// The last landing on the forge, if it is the lost attempt's: one that what is left of
+    /// the attempt names, or that is not stated where nothing names another. An older one can
+    /// be unstated for good, as after a `set-aside` as missed (hgl-ai#5258).
     async fn landed_last(
         &self,
         raw: &Value,
         known: &BTreeMap<String, Known>,
+        drops: &[Value],
     ) -> Result<Option<Landed>> {
         let r = self.r;
         let Some((made, merge)) = r.remotes.last_landing().await? else {
@@ -1184,6 +1201,13 @@ impl Sorter<'_> {
         let Some(land) = made.land else {
             return Ok(None);
         };
+        // An operator set it aside, and its landing is not to be stated.
+        let missed = |aside: &Value| {
+            aside["attempt"] == made.nonce && aside["outcome"] != Said::Landed.word()
+        };
+        if drops.iter().any(|drop| missed(&drop["aside"])) {
+            return Ok(None);
+        }
         let repo = self.repo;
         let id = landed_id(repo, land.pr, &merge);
         let stated = self.hub.fetch(&id).await?;
@@ -1193,9 +1217,19 @@ impl Sorter<'_> {
         let of_land = |a: &&LandAsk| a.pr == land.pr && a.head == land.head;
         // Any one part of the attempt can be the damaged one.
         let same = named || attempt["nonce"] == made.nonce || attempt["staged"]["merge"] == merge;
-        let own = known.values().filter(|k| k.own);
-        let own = own.filter_map(|k| k.ask.as_ref()).any(|a| of_land(&a));
-        if stated && !same && !own {
+        let owned = || known.values().filter(|k| k.own);
+        let own = owned().filter_map(|k| k.ask.as_ref()).any(|a| of_land(&a));
+        // Whether what is left names another attempt than the one that landed.
+        let full = |head: &Value| head.as_str().is_some_and(crate::git::full_head);
+        let other = attempt["nonce"].as_str().is_some_and(hub::is_id)
+            || full(&attempt["staged"]["merge"])
+            || attempt["ask"]["pr"].is_u64() && full(&attempt["ask"]["head"])
+            || owned().any(|k| {
+                // A head that is a guess names none.
+                let ask = k.ask.as_ref();
+                ask.is_some_and(|a| a.pr != land.pr || !k.latest)
+            });
+        if !same && !own && (stated || other) {
             return Ok(None);
         }
         let ask = known.values().filter_map(|k| k.ask.as_ref()).find(of_land);

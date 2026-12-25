@@ -184,12 +184,15 @@ impl Lander {
                 Ok(None) | Err(_) => Err(why),
             };
         }
-        match Journal::of_override(self.hub.as_ref(), repo, &req.env.id).await {
+        let hub = self.hub.as_ref();
+        // Before the override is looked for: a renewal can come between.
+        let unread = Journal::is_unread(hub, repo).await;
+        match Journal::of_override(hub, repo, &req.env.id).await {
             Ok(Some(Some(ended))) => answer(&ended).map(Some),
             // The repository's loop settles it.
             Ok(Some(None)) => Ok(None),
             Err(e) if lease_lost(&e) => Ok(None),
-            Ok(None) | Err(_) => Err(why),
+            Ok(None) | Err(_) => refused_unless(unread, why),
         }
     }
 
@@ -345,7 +348,8 @@ impl Lander {
         let mut slot = r.slot.lock().await;
         let open = match self.journal(&mut slot, repo, &s.figures).await {
             Ok(journal) => journal.outstanding(),
-            Err(e) if lease_lost(&e) => return Ok(Some(None)),
+            // It can have landed, also where the saved queue cannot be read.
+            Err(e) if unknown(&e) => return Ok(Some(None)),
             Err(e) => return Err(e),
         };
         // Only settling a push moves the mark. Else the loop's own stays good.

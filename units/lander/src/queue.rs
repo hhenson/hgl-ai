@@ -843,6 +843,11 @@ impl Queue {
         }
     }
 
+    /// The active entry's drop is pending no more.
+    pub(crate) fn undrop(&mut self) {
+        self.dropping = None;
+    }
+
     /// Match before reconciliation, while the revision is still the one
     /// named by the operator. Save the obligation with the active entry.
     pub fn withdraw(&mut self, item: &Value) -> Result<Withdrawal> {

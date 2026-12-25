@@ -445,6 +445,23 @@ fn lease_lost(e: &anyhow::Error) -> bool {
     e.is::<LeaseError>() || e.is::<HubError>()
 }
 
+/// Whether it is not known what the journal holds: an override can be saved there. No answer
+/// is given then, as the kit records it for good. A document that cannot be read has an
+/// operator's way past it, and the kit asks again until then (hgl-ai#5258).
+fn unknown(e: &anyhow::Error) -> bool {
+    lease_lost(e) || e.is::<Unread>()
+}
+
+/// The refusal `no` of an override of which nothing is found. Not yet where the saved queue
+/// is `unread`, or where that is not known.
+fn refused_unless(unread: Result<bool>, no: anyhow::Error) -> Result<Option<Changed>> {
+    match unread {
+        Ok(true) => Ok(None),
+        Err(e) if lease_lost(&e) => Ok(None),
+        Ok(false) | Err(_) => Err(no),
+    }
+}
+
 /// Whether waiting can end this fault. A missing right or a document that
 /// cannot be read stays as it is.
 fn passes(e: &anyhow::Error) -> bool {
@@ -930,13 +947,16 @@ impl Lander {
                 return self.saved_drop(repo, id, &s, no).await;
             }
             // So can one that an earlier run or another instance allowed.
-            return match Journal::dropped(self.hub.as_ref(), repo, id).await {
+            let hub = self.hub.as_ref();
+            // Before the drop is looked for: a renewal can come between.
+            let unread = Journal::is_unread(hub, repo).await;
+            return match Journal::dropped(hub, repo, id).await {
                 Ok(Some((ask, after))) => {
                     self.poke(Some(repo));
                     Ok(Some(dropped(&ask, after)))
                 }
                 Err(e) if lease_lost(&e) => Ok(None),
-                _ => Err(no),
+                _ => refused_unless(unread, no),
             };
         }
         let repo = ov.item.repo.as_deref().context("missing repository")?;
@@ -979,7 +999,7 @@ impl Lander {
         // journal says whether the entry was dropped.
         let (ask, after) = match tried {
             Ok(done) => done.context("entry changed")?,
-            Err(e) if lease_lost(&e) => {
+            Err(e) if unknown(&e) => {
                 later(&e);
                 self.let_go(repo, &mut slot).await;
                 return Ok(None);
@@ -1084,7 +1104,10 @@ impl Lander {
 
     /// The kit asks for this `drop` or `set-aside` again.
     fn drop_later(&self, repo: &str, id: &str, why: &anyhow::Error) {
-        self.note(repo, Some(format!("override {id}: {why:#}")));
+        // The loop shows an unread queue, with the command past it.
+        if !why.is::<Unread>() {
+            self.note(repo, Some(format!("override {id}: {why:#}")));
+        }
         self.waiting.lock().expect("overrides").insert(id.into());
     }
 
@@ -1111,7 +1134,7 @@ impl Lander {
                 Ok(Some(dropped(&ask, after)))
             }
             Ok(None) => Err(no),
-            Err(e) if lease_lost(&e) => {
+            Err(e) if unknown(&e) => {
                 self.drop_later(repo, id, &e);
                 self.let_go(repo, &mut slot).await;
                 Ok(None)
@@ -3183,7 +3206,7 @@ impl Unit for Front {
         }
         match self.0.drop_(req, ov).await {
             Ok(changed) => changed.map(WayOutcome::Done),
-            Err(e) => refused(e.to_string()),
+            Err(e) => refused(format!("{e:#}")),
         }
     }
 }

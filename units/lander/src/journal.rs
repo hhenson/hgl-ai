@@ -309,14 +309,27 @@ impl Fence {
     }
 }
 
+const BESIDE: NotNow = NotNow("the lander cannot use a document beside its queue");
+
+/// Read a document beside the queue. That it does not read says nothing of an ask, which can
+/// even be for another pull request (hgl-ai#5258).
+fn beside<T: serde::de::DeserializeOwned>(doc: Doc) -> Result<T> {
+    let Doc { name, value, .. } = doc;
+    let read = serde_json::from_value(value);
+    read.with_context(|| format!("{name} cannot be read"))
+        .context(BESIDE)
+}
+
 /// Write a document that never changes.
 async fn write_once(hub: &dyn Hub, key: &str, value: Value) -> Result<()> {
     match hub.doc_create(key, value.clone()).await {
         Ok(_) => Ok(()),
         Err(HubError::Conflict { .. }) => {
             let same = hub.doc_get(key).await?.is_some_and(|d| d.value == value);
-            ensure!(same, "conflicting document {key}");
-            Ok(())
+            match same {
+                true => Ok(()),
+                false => Err(anyhow::anyhow!("conflicting document {key}").context(BESIDE)),
+            }
         }
         Err(e) => Err(e.into()),
     }
@@ -346,6 +359,9 @@ struct Kept {
     /// By the request of each `queue-renew` whose answer the kit has not recorded: what
     /// it set aside.
     renewed: BTreeMap<String, Vec<String>>,
+    /// The request of the active entry, where `queue-renew` made its drop pending and no
+    /// operator's drop of it is known. If its push missed, its asker is told.
+    untold: Option<String>,
 }
 
 impl Kept {
@@ -360,6 +376,7 @@ impl Kept {
             counted: Counted::default(),
             gates: Vec::new(),
             renewed: BTreeMap::new(),
+            untold: None,
         })
     }
 
@@ -387,6 +404,9 @@ impl Kept {
         }
         if !self.renewed.is_empty() {
             value["renewed"] = json!(self.renewed);
+        }
+        if let Some(untold) = &self.untold {
+            value["untold"] = json!(untold);
         }
         Ok(value)
     }
@@ -653,6 +673,7 @@ impl Journal {
             counted: part(value, "counted")?.unwrap_or_default(),
             gates: part(value, "gates")?.unwrap_or_default(),
             renewed: part(value, "renewed")?.unwrap_or_default(),
+            untold: part(value, "untold")?,
         })
     }
 
@@ -829,9 +850,19 @@ impl Journal {
 
     async fn spent(hub: &dyn Hub, repo: &str, id: &str) -> Result<Option<Spent>> {
         let key = queue::spent_key(repo, id)?;
-        let doc = hub.doc_get(&key).await?;
-        let spent = doc.map(|d| serde_json::from_value(d.value));
-        spent.transpose().context("invalid spent Land request")
+        hub.doc_get(&key).await?.map(beside).transpose()
+    }
+
+    /// Whether the refusal of this ask is stated. After a `queue-renew` no document can know
+    /// the ask, and the hub can still give it again (hgl-ai#5258).
+    async fn was_refused(&self, id: &str) -> Result<bool> {
+        let told = self.hub.fetch(&crate::standing::refused_id(id)).await?;
+        Ok(told.is_some_and(|m| {
+            m.place.stream == hub::EVENTS
+                && m.env.sender == "lander"
+                && m.env.kind == "evt.lander.refused"
+                && m.body["request"] == id
+        }))
     }
 
     /// What is kept beside the queue of this ask and of its pull request.
@@ -845,14 +876,13 @@ impl Journal {
             past.spent = Self::spent(self.hub.as_ref(), &self.repo, &msg.env.id).await?;
         }
         let key = queue::newest_key(&self.repo, pr)?;
-        let doc = self.hub.doc_get(&key).await?;
-        let newest = doc.map(|d| serde_json::from_value(d.value));
+        past.newest = self.hub.doc_get(&key).await?.map(beside).transpose()?;
         let place = queue::place_key(&self.repo, msg.place.seq)?;
         if let Some(doc) = self.hub.doc_get(&place).await? {
             let id = doc.value["request"].as_str();
-            past.place = Some(id.context("invalid spent REQ place")?.into());
+            let id = id.with_context(|| format!("{place} names no request"));
+            past.place = Some(id.context(BESIDE)?.into());
         }
-        past.newest = newest.transpose().context("invalid newest Land request")?;
         Ok(past)
     }
 
@@ -878,10 +908,10 @@ impl Journal {
                 hub.doc_create(&key, json!(new)).await?;
                 continue;
             };
-            let known: Newest =
-                serde_json::from_value(old.value).context("invalid newest Land request")?;
+            let at = old.revision;
+            let known: Newest = beside(old)?;
             if known.seq < new.seq {
-                hub.doc_update(&key, json!(new), old.revision).await?;
+                hub.doc_update(&key, json!(new), at).await?;
             }
         }
         Ok(())
@@ -895,10 +925,11 @@ impl Journal {
             hub.doc_create(&key, json!(fence)).await?;
             return Ok(());
         };
-        let known: Fence = serde_json::from_value(old.value).context("invalid fence")?;
+        let at = old.revision;
+        let known: Fence = beside(old)?;
         // The places of two EVTs do not compare. The one made later is newer.
         if (known.made, known.after) < (fence.made, fence.after) {
-            hub.doc_update(&key, json!(fence), old.revision).await?;
+            hub.doc_update(&key, json!(fence), at).await?;
         }
         Ok(())
     }
@@ -996,6 +1027,10 @@ impl Journal {
         let asks = kept.queue.asks();
         kept.gates
             .retain(|gate| asks.iter().any(|ask| ask.request == gate.request));
+        let active = kept.queue.active().map(|ask| &ask.request);
+        if kept.untold.as_ref() != active {
+            kept.untold = None;
+        }
         kept.value()
     }
 
@@ -1023,6 +1058,12 @@ impl Journal {
 
     pub async fn enqueue(&mut self, msg: &Message, intake: Time) -> Result<()> {
         let past = self.past(msg).await?;
+        let id = &msg.env.id;
+        let known = self.queue().holds(id) || past.spent.is_some();
+        ensure!(
+            known || !self.was_refused(id).await?,
+            "this ask was refused before: ask again under another ID"
+        );
         let mut kept = self.kept.clone();
         kept.queue.apply_after(msg, intake, past)?;
         if kept.queue == self.kept.queue {
@@ -1079,6 +1120,10 @@ impl Journal {
         let mut kept = self.kept.clone();
         // Its refusal could not be stated, and is not tried again (#4306).
         kept.refusal = kept.refusal.filter(|r| r.ask != ask);
+        if ask.under_way {
+            // The operator's record tells of it from now on.
+            kept.untold = None;
+        }
         let action = kept.queue.withdraw(item)?;
         kept.drops.push(Dropped {
             by: by.into(),
@@ -1246,7 +1291,7 @@ impl Journal {
         let Some(doc) = self.hub.doc_get(&key).await? else {
             return Ok(None);
         };
-        let fence: Fence = serde_json::from_value(doc.value).context("invalid fence")?;
+        let fence: Fence = beside(doc)?;
         Ok(Some(after(&fence)))
     }
 
@@ -1582,6 +1627,10 @@ impl Journal {
         };
         match record.state {
             State::Dispatched => {
+                if self.kept.untold.is_some() {
+                    // A miss can need the one place of a saved refusal.
+                    self.state_refusal().await?;
+                }
                 let (_, landed) = remote
                     .resume(&record.staged, &record.mark, &record.primary)
                     .await?;
@@ -1598,7 +1647,20 @@ impl Journal {
                     record.state = State::Landed;
                 } else {
                     if record.over.is_none() {
+                        let request = &record.ask.request;
+                        let untold = kept.untold.as_ref() == Some(request);
+                        if untold {
+                            kept.queue.undrop();
+                        }
                         kept.queue.settle(&record.ask, false)?;
+                        if untold {
+                            // It ends all the same, by a refusal.
+                            let mut asks = kept.queue.asks().iter();
+                            let ask = asks.find(|a| a.request == *request);
+                            let ask = ask.context("attempt changed")?.clone();
+                            let body = renew::lost_body(&ask);
+                            kept.refusal = Some(Refusal { ask, body });
+                        }
                     }
                     record.state = State::Missed;
                 }

@@ -19,7 +19,9 @@ One loop for each repository of the landing settings, beside the kit's service:
    ID, as the hub keeps the answer to the old one (#3407). There is no answer while
    it is not known whether the ask was saved, as long as waiting can help. Where the
    queue cannot be read for want of a right or as it is damaged, this refusal names
-   the fault, and the ask can be in the queue all the same.
+   the fault, and the ask can be in the queue all the same. So too where a document beside
+   the queue cannot be read, which can be of another pull request. An ask whose
+   `evt.lander.refused` is stated is not taken again under its ID.
    Only `coordinator`, `owner` and `operator` may ask. An ask from `owner` or
    `operator` is at the owner's word: line 8 of the status names the sender and the
    thread. It goes through the same gate. An ask that `console` or `slack` made
@@ -421,9 +423,12 @@ is the document's, and `ID` the identity that the forge's receiver has now.
   on the forge that states a landing says what landed last. If `main` holds that merge and it is
   not stated, the lander states it: mark `rules` with the units from git and no review, or of an
   override `override`, and `owner` where what was saved of the override does not read. In every
-  other case the attempt missed.
+  other case the attempt missed. So too where what reads of the attempt names another one than
+  that mark, or an operator set the marked one aside as missed: no landing is stated then.
 - **The asks** stay if they read, and are judged as always. The attempt's own waits again, unless
-  it landed or its drop waited. If `dropping` cannot be read, it counts as dropped: ask again.
+  it landed or its drop waited. If `dropping` cannot be read, it does not wait again: ask again.
+  Where no operator's drop of it is saved, it is refused as lost: at once, or where the attempt
+  stays once its push is known to have missed.
   One whose refusal was decided ends by it.
 - **Lost asks** are those that the old document or `doc.lander.queue.<repo>` names and that do not
   read. Each gets `evt.lander.refused`, whose line says to ask again. What it was for is read from
@@ -445,6 +450,8 @@ is the document's, and `ID` the identity that the forge's receiver has now.
   document, the receiver or the settings have changed.
 - If the lease alone cannot be read, one write drops it, and nothing else changes.
 - It waits for the end of another lander's lease.
+- Until it is done, a `merge`, `drop` or `set-aside` has no answer, as it can be saved in the
+  document. The kit asks again, so one that was not carried out before is carried out then.
 - Nothing lands by it.
 
 ### A saved document that cannot be read
