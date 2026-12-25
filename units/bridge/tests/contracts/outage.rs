@@ -21,6 +21,8 @@ pub(super) struct Away {
     failed: Arc<watch::Sender<usize>>,
     /// The lists of the build records that were begun, and how many of them may end.
     lists: Arc<watch::Sender<(usize, usize)>>,
+    /// How many of them have ended.
+    listed: Arc<watch::Sender<usize>>,
     /// The reads of a build record.
     reads: Arc<Mutex<usize>>,
 }
@@ -37,6 +39,7 @@ impl Away {
             is_down: Default::default(),
             failed: Arc::new(watch::Sender::new(0)),
             lists: Arc::new(watch::Sender::new((0, usize::MAX))),
+            listed: Arc::new(watch::Sender::new(0)),
             reads: Default::default(),
         }
     }
@@ -47,6 +50,12 @@ impl Away {
     /// Each later list of the build records takes until it is let go.
     pub(super) fn lists_slowly(&self) {
         self.lists.send_replace((0, 0));
+        self.listed.send_replace(0);
+    }
+    /// Wait until `n` of those lists have ended, and the bridge has what they gave.
+    pub(super) async fn listed(&self, n: usize) {
+        let mut listed = self.listed.subscribe();
+        listed.wait_for(|ended| *ended >= n).await.unwrap();
     }
     /// Wait until `n` of those lists were begun.
     pub(super) async fn lists(&self, n: usize) {
@@ -245,14 +254,19 @@ impl Hub for Away {
         self.hub.doc_watch_all(prefix).await
     }
     async fn doc_keys(&self, prefix: &str) -> hub::Result<Vec<String>> {
-        if prefix == "doc.builder.build." {
+        let builds = prefix == "doc.builder.build.";
+        if builds {
             self.lists.send_modify(|(begun, _)| *begun += 1);
             let mut lists = self.lists.subscribe();
             let n = lists.borrow().0;
             lists.wait_for(|(_, ends)| *ends >= n).await.unwrap();
         }
-        self.call(prefix, &Value::Null, self.hub.doc_keys(prefix))
-            .await
+        let names = self.call(prefix, &Value::Null, self.hub.doc_keys(prefix));
+        let names = names.await;
+        if builds {
+            self.listed.send_modify(|ended| *ended += 1);
+        }
+        names
     }
 }
 

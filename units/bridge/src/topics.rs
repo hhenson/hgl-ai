@@ -854,7 +854,7 @@ impl SeatRt {
         drop((held, parent));
         self.settle_claim(bus, &doc).await?;
         match begun {
-            work::Begun::Not => Ok(Taken::Waits),
+            work::Begun::Not | work::Begun::Unproven => Ok(Taken::Waits),
             // The seat's own wait that the note answers is over before the note is.
             work::Begun::Over if !self.answered(bus, &msg).await? => Ok(Taken::Waits),
             work::Begun::Over => self.over(i).await,

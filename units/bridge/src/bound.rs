@@ -1052,13 +1052,13 @@ impl Bound {
         let owing = bindings::owing(&self.seen, host).last();
         let barred = state.barred(&cfg, &seat::task(&self.seat), now).is_some();
         let mut i = 0;
-        // An `assign` waits for the records of the work: the later ones wait behind it.
-        let mut looks = false;
+        // An `assign` is not known to end the waits yet: the later ones wait behind it.
+        let mut unproven = false;
         while let Some(d) = self.pending.get(i) {
             let msg = d.message.as_ref().unwrap();
             let passes = self.known.delivers(msg);
             if self.owed.holds(msg, now)
-                || (looks && dispatch::assigns(&self.seen, msg))
+                || (unproven && dispatch::assigns(&self.seen, msg))
                 || self.known.stays(msg)
                 || (held && !passes)
                 || (dispatch::waits(&bus.senders, &self.seen, msg) && !self.gives_up(msg))
@@ -1136,9 +1136,9 @@ impl Bound {
                     return self.ack_settled(bus).await;
                 }
                 // The watch gives the write that came between.
-                work::Begun::Not => {
-                    looks |= dispatch::assigns(&self.seen, &whole)
-                        && bus.bound.kin.awaits(&whole.env.id, false);
+                work::Begun::Not => i += 1,
+                work::Begun::Unproven => {
+                    unproven |= dispatch::assigns(&self.seen, &whole);
                     i += 1;
                 }
             }

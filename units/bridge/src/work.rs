@@ -486,6 +486,9 @@ pub(super) enum Begun {
     Started,
     /// Nothing is written. The note waits for another look at the document.
     Not,
+    /// As [`Begun::Not`]: a wait that the note would end is not known to be over. That
+    /// can have changed since, so it is said here and not looked up after.
+    Unproven,
     /// The note has its end already.
     Over,
 }
@@ -540,9 +543,10 @@ pub(super) async fn begin(
         let journal = dispatch::journal(bus, &doc.name, &doc.value).await?;
         let older = parent.is_some_and(|(_, v)| dispatch::replies_to(&bus.senders, v, msg));
         given_up = replies::given_up(bus, &doc.value, msg).await;
-        if (dispatch::waits(&bus.senders, &doc.value, msg) && !older && given_up.is_empty())
-            || dispatch::publishing(&bus.senders, &doc.value, &journal, msg)
-        {
+        if dispatch::waits(&bus.senders, &doc.value, msg) && !older && given_up.is_empty() {
+            return Ok(Begun::Unproven);
+        }
+        if dispatch::publishing(&bus.senders, &doc.value, &journal, msg) {
             return Ok(Begun::Not);
         }
         let key = dispatch::note_key(&msg.env.id);
@@ -622,7 +626,7 @@ pub(super) async fn begin(
         && !replies::still_given_up(bus, &doc.value, msg, &given_up).await
     {
         withdraw(bus, &mut doc, &job.id).await?;
-        return Ok(Begun::Not);
+        return Ok(Begun::Unproven);
     }
     if let Some((key, value, old)) = note {
         match bus.put(&key, value, old).await {

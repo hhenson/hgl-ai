@@ -161,20 +161,28 @@ async fn service() {
     .assert_clean();
 }
 /// The builder's documents reach a run through one reader, whichever way they
-/// are found.
+/// are found. Of the rules document the tester reads its own section alone, and a bad
+/// one of another unit stops nothing: `driver::figures` and `service::resources` test it.
 #[tokio::test(start_paused = true)]
 async fn build_documents() {
     let e = examples::Examples::new();
     let dir = tempfile::tempdir().unwrap();
     let lane = std::sync::Arc::new(lane(dir.path()));
+    let contracts = Contracts::open(&e.roots()).unwrap();
+    let contracts = std::sync::Arc::new(std::sync::Mutex::new(contracts));
     contract::documents_with(
         &e.roots(),
         &e.manifest(),
         |p| p.fixtures = builds_by_id(),
         |hub, name| {
-            let lane = lane.clone();
+            let (lane, contracts) = (lane.clone(), contracts.clone());
             async move {
                 let doc = hub.doc_get(&name).await.unwrap().unwrap();
+                if name.starts_with("doc.rules.") {
+                    let mut contracts = contracts.lock().unwrap();
+                    let errors = contracts.check_value("doc.rules.v2", &doc.value);
+                    return errors.is_empty().then_some(()).ok_or(errors.join(", "));
+                }
                 lane.check_build(&name, &doc.value)
                     .map_err(|e| e.to_string())
             }

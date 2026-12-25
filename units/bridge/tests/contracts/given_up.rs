@@ -128,6 +128,61 @@ async fn waits_on(w: &W, status: &str) -> (Running, Away) {
     (running, hub)
 }
 
+/// The builder writes a record that is of no build.
+async fn write(w: &W, n: usize) {
+    let kind = "doc.builder.resources.v1";
+    let (examples, _) = w.h.p.contracts.examples(kind).unwrap();
+    let other = examples.into_iter().next().unwrap().value;
+    let builder = w.h.p.connect(&w.h.p.identity("builder"));
+    let name = format!("doc.builder.resources.other-{n}");
+    builder.doc_create(&name, other).await.unwrap();
+}
+
+/// The note `id` is in the queue of the worker.
+async fn queued(w: &W, id: &str) {
+    w.h.p
+        .hub
+        .until(|hub| {
+            let events = messages(hub, "evt.bridge.note");
+            events.iter().any(|e| e.body["note"] == id)
+        })
+        .await;
+}
+
+/// The last look of the first assign asks for a list, which ends while the start of its
+/// turn is withdrawn. The records are all known by then, and the second still waits.
+#[tokio::test(start_paused = true)]
+async fn a_later_assign_does_not_go_first_as_the_list_ends_in_a_withdrawal() {
+    let mut w = W::new().await;
+    let (running, hub) = waits_on(&w, "not-run").await;
+    hub.lists_slowly();
+    write(&w, 0).await;
+    let first = w.assign("first").await;
+    w.assign("second").await;
+    hub.lists(1).await;
+    queued(&w, "second").await;
+    write(&w, 1).await;
+    let put = format!("put:{DOC}");
+    let (start, back) = (w.h.p.hub.gate(&put), w.h.p.hub.gate(&put));
+    hub.let_go(1);
+    start.reached().await;
+    start.open();
+    back.reached().await;
+    assert!(w.h.doc(DOC).await.get("turn").is_some());
+    hub.lists(2).await;
+    hub.let_go(2);
+    hub.listed(2).await;
+    back.open();
+    w.h.ack(&first).await;
+    w.until(DOC, |d| d["turns"][0]["published"] == true).await;
+    let mut runs = w.roles.runs();
+    runs.retain(|r| r.get("notes").is_some());
+    assert_eq!(notes_of(&runs)[0], "first");
+    // The turn of the second can be under way.
+    running.stop().await.unwrap();
+    w.h.check();
+}
+
 /// The queue of a worker has no limit. However many assigns wait behind work under way,
 /// a beat reads the records of that work as often as for one.
 #[tokio::test(start_paused = true)]
@@ -143,14 +198,7 @@ async fn many_assigns_behind_running_work_cost_the_reads_of_one() {
     for n in 1..30 {
         w.assign(&format!("assign-{n}")).await;
     }
-    // The last of them is in the queue.
-    w.h.p
-        .hub
-        .until(|hub| {
-            let events = messages(hub, "evt.bridge.note");
-            events.iter().any(|e| e.body["note"] == "assign-29")
-        })
-        .await;
+    queued(&w, "assign-29").await;
     w.beats(2).await;
     hub.reads();
     w.beats(4).await;
@@ -173,22 +221,11 @@ async fn an_assign_goes_though_each_list_of_the_builds_takes_long() {
     let mut w = W::new().await;
     let (running, hub) = waits_on(&w, "not-run").await;
     hub.lists_slowly();
-    let builder = w.h.p.connect(&w.h.p.identity("builder"));
-    let (examples, _) =
-        w.h.p
-            .contracts
-            .examples("doc.builder.resources.v1")
-            .unwrap();
-    let other = examples.into_iter().next().unwrap().value;
-    let write = async |n: usize| {
-        let name = format!("doc.builder.resources.other-{n}");
-        builder.doc_create(&name, other.clone()).await.unwrap();
-    };
-    write(0).await;
+    write(&w, 0).await;
     let place = w.assign("override").await;
     for n in [1, 2] {
         hub.lists(n).await;
-        write(n).await;
+        write(&w, n).await;
         w.beats(2).await;
         assert!(w.roles.runs().is_empty(), "list {n}");
         hub.let_go(n);
