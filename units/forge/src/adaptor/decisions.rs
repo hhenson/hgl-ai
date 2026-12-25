@@ -409,9 +409,8 @@ impl Decisions {
             console_url,
         } = figures;
         let console = console_url.as_deref().unwrap_or("not set");
-        let mut detail = format!(
-            "retry_s {retry_s}, quoted {quoted}, short {short}, console_url {console}"
-        );
+        let mut detail =
+            format!("retry_s {retry_s}, quoted {quoted}, short {short}, console_url {console}");
         let mut fix = None;
         if let Some(((name, why), more)) = self.due.trouble() {
             detail += &format!("; owed: {name}: {why}; {more} more");

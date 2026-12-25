@@ -324,7 +324,10 @@ mod tests {
 
         let file = dir.path().join("host.toml");
         std::fs::write(&file, "[forge.override]\nanswer_wait_s = 45\n").unwrap();
-        assert_eq!(Figures::for_command(&file), (Figures { answer_wait_s: 45 }, None));
+        assert_eq!(
+            Figures::for_command(&file),
+            (Figures { answer_wait_s: 45 }, None)
+        );
 
         for bad in [
             "[forge.override]\nanswer_wait_s = 0\n",

@@ -1304,7 +1304,10 @@ async fn write_skew_setting_controls_since_lookback() {
     let comment_read = format!("issues/12/comments?since={expected}");
     let timeline_read = format!("issues/12/timeline?page=0&since={expected}");
     assert!(reads.iter().any(|r| r.contains(&comment_read)), "{reads:?}");
-    assert!(reads.iter().any(|r| r.contains(&timeline_read)), "{reads:?}");
+    assert!(
+        reads.iter().any(|r| r.contains(&timeline_read)),
+        "{reads:?}"
+    );
 }
 
 /// The service as the program runs it, with the worker that answers.

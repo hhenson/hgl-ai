@@ -588,7 +588,13 @@ impl Texts {
         let name = repo.clone();
         let read = tokio::task::spawn_blocking(move || {
             let item = files?.item(number)?;
-            Some(whole::part(&name, &item, &fields, after.as_deref(), answer_bytes))
+            Some(whole::part(
+                &name,
+                &item,
+                &fields,
+                after.as_deref(),
+                answer_bytes,
+            ))
         });
         let Some(part) = read.await.map_err(|_| "the issue could not be read")? else {
             self.hear(&repo, number, clock.now());
