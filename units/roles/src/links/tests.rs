@@ -100,7 +100,6 @@ fn a_link_is_to_a_record_or_into_a_repository() {
     for start in [
         "https://FORGE.invalid/team",
         "https://forge.invalid:443/team",
-        "http://forge.invalid:80/team",
         "https://forge.invalid./team",
         "https://forge.invalid:0443/team",
         "https:///forge.invalid/team",
@@ -114,6 +113,8 @@ fn a_link_is_to_a_record_or_into_a_repository() {
         "https://forge.invalid/Team",
         "https://forge.invalid//team",
         "https://user@forge.invalid/team",
+        "http://forge.invalid/team",
+        "http://forge.invalid:80/team",
     ] {
         let link = format!("{start}/demo/src/branch/main/a.md");
         assert!(to(&link).is_err(), "{link}");
@@ -127,6 +128,9 @@ fn a_link_is_to_a_record_or_into_a_repository() {
     }
     for page in [
         "https://forge.invalid:8443/team/demo/src/branch/main/a.md",
+        // The usual port of the other scheme.
+        "https://forge.invalid:80/team/demo/src/branch/main/a.md",
+        "http://forge.invalid:443/team/demo/src/branch/main/a.md",
         "https://forge.invalid/team/demo/wiki/a%2Fb",
         "https://forge.invalid/team",
         "https://forge.invalid/other/demo/src/branch/main/a.md",
@@ -399,4 +403,23 @@ fn the_forge_s_own_path_is_compared_as_it_is_read() {
         };
         assert_eq!(target(&limits, &link), Ok(file), "{link}");
     }
+}
+
+#[test]
+fn a_forge_on_the_other_scheme_s_port_is_not_the_one_without_a_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("host.toml");
+    let set = "[roles]\nclone_url = \"https://forge.invalid:80/{repo}.git\"\n";
+    std::fs::write(&file, set).unwrap();
+    let limits = Limits::read(&Env::from([
+        ("HGL_AI_HOST_FILE".into(), file.into()),
+        ("XDG_STATE_HOME".into(), dir.path().into()),
+    ]));
+    let bare = "https://forge.invalid/demo/src/branch/main/a.md";
+    assert_eq!(target(&limits, bare), Ok(Target::Record(bare.into())));
+    let own = target(
+        &limits,
+        "https://forge.invalid:80/demo/src/branch/main/a.md",
+    );
+    assert!(matches!(own, Ok(Target::Repository { .. })), "{own:?}");
 }

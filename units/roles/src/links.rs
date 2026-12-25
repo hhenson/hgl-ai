@@ -113,16 +113,18 @@ fn decoded(part: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// Whether two addresses have one host and, on the web, one port. The port that a scheme has
-/// anyway and a dot at the end of the name make no other host.
+fn web(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+}
+
+/// Whether two addresses have one host and, on the web, one port, where [`Url::port`] leaves
+/// out the one that the scheme has anyway. A dot at the end of the name makes no other host.
 fn one_host(forge: &Url, other: &Url) -> bool {
     let name = |url: &Url| {
         let name = url.host_str().unwrap_or_default();
         name.trim_end_matches('.').to_ascii_lowercase()
     };
-    let port = |url: &Url| url.port().filter(|port| ![80, 443].contains(port));
-    let web = matches!(forge.scheme(), "http" | "https");
-    name(forge) == name(other) && (!web || port(forge) == port(other))
+    name(forge) == name(other) && (!web(forge) || forge.port() == other.port())
 }
 
 /// The repository of the forge that the address `url` is in, and what follows it there, both
@@ -139,6 +141,10 @@ fn placed<'a>(
     let Some(forge) = Url::parse(before).ok().filter(|f| one_host(f, url)) else {
         return Ok(None);
     };
+    if web(&forge) && forge.scheme() != url.scheme() {
+        // Another service, though it may well lead to the forge.
+        return Err(format!("write it with {}://", forge.scheme()));
+    }
     if path.contains("//") {
         return Err("its path cannot be read: a part of it is empty".into());
     }

@@ -34,14 +34,16 @@ pub(crate) use landing::{CLAIMS, claim_doc};
 mod owner;
 #[cfg(test)]
 pub(crate) use owner::replace;
-pub(crate) use owner::waits_doc;
+pub(crate) use owner::{follow_waits, restore_waits, waits_doc};
 mod progress;
 use progress::{Row, cut_short, waits_no_more};
 mod queue;
 mod replies;
 pub(crate) mod resources;
 mod routing;
+pub(crate) use routing::check_identity;
 mod stalls;
+pub(crate) mod standby;
 pub(crate) use stalls::note_written;
 #[cfg(test)]
 mod tests;
@@ -359,7 +361,11 @@ pub struct Worker {
     kept: Arc<owner::Kept>,
     admits: Arc<tokio::sync::watch::Sender<bool>>,
     signs: Arc<tokio::sync::Mutex<alive::Signs>>,
+    /// A stop has come: no queued build starts any more. Requests are still answered.
+    closing: Cancel,
     shutdown: Cancel,
+    /// A second stop: the builds that run end as not run.
+    ending: Cancel,
     /// A successor owns the lane: its records are no longer this worker's to write.
     fenced: Cancel,
     /// The revision of the owner document that this worker wrote, 0 before it did. The
@@ -392,7 +398,9 @@ impl Worker {
             kept: Default::default(),
             admits: Default::default(),
             signs: Default::default(),
+            closing: Cancel::default(),
             shutdown: Cancel::default(),
+            ending: Cancel::default(),
             fenced: Cancel::default(),
             generation: Default::default(),
             own: Default::default(),
@@ -774,6 +782,9 @@ impl Worker {
         let Some((mut main_guard, slot)) = claimed else {
             return Ok(());
         };
+        // Only a build that has begun: a queued one stays for the next builder.
+        let stop = cancel.clone();
+        let _ending = self.ending.hook(move || stop.cancel());
         let r = &mut d.value;
         let b = asked_body(&r["asked"]);
         if b["platform"]
