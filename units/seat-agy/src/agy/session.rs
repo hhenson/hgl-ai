@@ -1194,7 +1194,8 @@ pub struct Leftovers {
 }
 
 /// Look for [`Leftovers`]. It only reads, and takes no lock: a lock would refuse a command
-/// that starts meanwhile. So an import that runs now can be among them.
+/// that starts meanwhile. So an import that runs now can be among them. A binding whose own
+/// permissions a turn took is not: the next command gives them back before it looks.
 pub fn leftovers(login: &Path) -> io::Result<Leftovers> {
     let entries = |relative: &str| -> io::Result<Vec<fs::DirEntry>> {
         match fs::read_dir(local(login, Path::new(relative))?) {
@@ -1209,10 +1210,14 @@ pub fn leftovers(login: &Path) -> io::Result<Leftovers> {
     for entry in entries("sessions")? {
         let name = entry.file_name().to_string_lossy().into_owned();
         // No binding's key begins with a dot.
-        if !name.starts_with('.')
-            && entry.file_type()?.is_dir()
-            && transaction::check(&entry.path()).is_err()
-        {
+        if name.starts_with('.') || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let closed = |e: &io::Error| {
+            e.kind() == io::ErrorKind::PermissionDenied
+                && entry.metadata().is_ok_and(|m| m.mode() & 0o700 != 0o700)
+        };
+        if transaction::check(&entry.path()).is_err_and(|e| !closed(&e)) {
             found.imports.push(name);
         }
     }

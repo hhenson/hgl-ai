@@ -81,19 +81,21 @@ Git configuration and GitHub CLI configuration follow the binding home.
 
 ## Health
 
-`health` starts no CLI. Beside the settings, the CLI and the native login’s safety it
-shows (#5472):
+`health` starts no CLI and writes nothing, the kept settings neither. Beside the
+settings, the CLI and the native login’s safety it shows (#5472):
 
 - `logins`: a warning when the native login is safe but has no sign-in token. With no
   CLI version at hand, a token that either CLI layout reads counts.
-- `logins-root`: a failure when the binding root is a symlink, no directory, or
-  writable by group or others. One that is not there yet is no fault.
+- `logins-root`: a failure when the binding root is a symlink, no directory, another
+  user’s, or writable by group or others. One that is not there yet is no fault.
 - `imports`: a warning with the bindings of the selected account whose unfinished
   import blocks export and turns. Health takes no lock, so an import that is running
-  can show.
+  can show. A binding whose own permissions a turn took is left out: the next command
+  gives them back.
 - `ending`: a warning when `sessions/.ending/` has entries. This adaptor’s `forget`
   does not write there and nothing here clears it.
-- `bindings`: a warning when the bindings cannot be read.
+- `bindings`: a failure when the commands would refuse the account’s directory, as a
+  symlink, and a warning when the bindings in it cannot be read.
 
 The last four are there only when something is wrong.
 

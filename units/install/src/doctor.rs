@@ -643,7 +643,7 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         _ => Check::fail("disk", "missing or exhausted", "check free space"),
     });
     if host.role == Role::Hub {
-        checks.push(crate::store::check(&system, host, &s.limits));
+        checks.extend(crate::store::checks(&system, host, &s.limits));
     }
     if let Ok(limits) = fs::read_to_string("/proc/self/limits")
         && let Some((soft, hard)) = parse_nofile_limits(&limits)
