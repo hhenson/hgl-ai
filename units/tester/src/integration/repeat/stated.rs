@@ -58,6 +58,10 @@ impl Gate {
             end = ended => panic!("the run ended before its program was at the gate: {end:?}"),
         }
     }
+    /// The directory that a program has to be granted.
+    pub(super) fn pipes(&self) -> std::path::PathBuf {
+        self.dir.path().into()
+    }
     pub(super) fn open(&mut self) {
         std::io::Write::write_all(&mut self.line, b"go\n").unwrap();
     }
@@ -71,7 +75,7 @@ pub(super) async fn start_gated(
     gates: &[&Gate],
 ) -> (Worker, Running) {
     let mut lane = lane(dir);
-    let pipes = gates.iter().map(|gate| gate.dir.path().into());
+    let pipes = gates.iter().map(|gate| gate.pipes());
     lane.launcher.marks.extend(pipes);
     let (w, h) = (Worker::new(lane), p.connect("tester"));
     w.start(h.clone()).await.unwrap();

@@ -136,14 +136,23 @@ fn stops() -> Result<impl Stream<Item = ()> + Unpin> {
 pub(crate) async fn serve(
     h: Arc<dyn Hub>,
     cfg: Settings,
+    stops: impl Stream<Item = ()> + Unpin,
+) -> Result<Done> {
+    serve_lane(h, cfg, stops, Lane::new).await
+}
+/// `serve`, with the lane that `lane` makes of the settings once `tester.lock` was tried.
+pub(crate) async fn serve_lane(
+    h: Arc<dyn Hub>,
+    cfg: Settings,
     mut stops: impl Stream<Item = ()> + Unpin,
+    lane: impl FnOnce(Settings) -> Result<Lane>,
 ) -> Result<Done> {
     let contracts = Contracts::built().map_err(anyhow::Error::msg)?;
     std::fs::create_dir_all(&cfg.root)?;
     let path = cfg.root.join("tester.lock");
     let mut lock = FileLock::try_lock(&path)?;
     let host = cfg.host.clone();
-    let worker = Worker::new(Lane::new(cfg)?);
+    let worker = Worker::new(lane(cfg)?);
     let served: Result<()> = async {
         let (hub, open) = if lock.is_some() {
             // A start waits for a cap that an earlier process left.

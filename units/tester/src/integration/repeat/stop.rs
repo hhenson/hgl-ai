@@ -89,7 +89,13 @@ async fn serve_ends_with_its_run_or_at_the_second_signal() {
         let cfg = json!({"host":"test-a","root":dir.path()});
         let cfg = serde_json::from_value(cfg).unwrap();
         let (signal, signals) = futures::channel::mpsc::unbounded();
-        let served = tokio::spawn(crate::cli::serve(h.clone(), cfg, signals));
+        let pipes = gate.pipes();
+        let granted = |cfg| -> anyhow::Result<Lane> {
+            let mut lane = Lane::new(cfg)?;
+            lane.launcher.marks.push(pipes);
+            Ok(lane)
+        };
+        let served = tokio::spawn(crate::cli::serve_lane(h.clone(), cfg, signals, granted));
         let run = format!("doc.tester.run.{GATE_RUN}");
         let mut record = h.doc_watch(&run).await.unwrap();
         p.give_raw("evt.builder.built.v1", &built).unwrap();
