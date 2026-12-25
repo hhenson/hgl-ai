@@ -1,7 +1,7 @@
 //! A thin runner over the `git` command line (docs/design.md §1: no git library).
 
 use std::ffi::{OsStr, OsString};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -123,10 +123,19 @@ impl Git {
         env: &[(&str, &OsStr)],
         read: impl FnOnce(&mut dyn BufRead) -> std::io::Result<T>,
     ) -> Result<T> {
+        let io = |e| TreeError::io(&self.program, e);
+        let ended = |status: std::process::ExitStatus, stderr: &[u8]| {
+            if status.success() {
+                return Ok(());
+            }
+            let stderr = String::from_utf8_lossy(stderr);
+            Err(failed(args, status.code(), &stderr))
+        };
         #[cfg(test)]
         if let Some(script) = &self.script {
-            let out = script.next(args).stdout;
-            return read(&mut out.as_slice()).map_err(|e| TreeError::io(&self.program, e));
+            let out = script.next(args);
+            let value = read(&mut out.stdout.as_slice()).map_err(io)?;
+            return ended(out.status, &out.stderr).map(|()| value);
         }
         let mut child = self.when_free(|| {
             self.command(cwd, args, env)
@@ -135,19 +144,21 @@ impl Git {
                 .spawn()
         })?;
         let mut stdout = BufReader::new(child.stdout.take().expect("piped above"));
-        let value = read(&mut stdout);
-        // Closed before the wait: a command that still prints ends.
-        drop(stdout);
-        let out = child
-            .wait_with_output()
-            .map_err(|e| TreeError::io(&self.program, e))?;
-        let value = value.map_err(|e| TreeError::io(&self.program, e))?;
-        if out.status.success() {
-            Ok(value)
-        } else {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            Err(failed(args, out.status.code(), &stderr))
-        }
+        let mut stderr = child.stderr.take().expect("piped above");
+        // Both at once: a command that fills the one waits, and does not end the other.
+        let (value, told) = std::thread::scope(|scope| {
+            let told = scope.spawn(move || {
+                let mut told = vec![];
+                stderr.read_to_end(&mut told).map(|_| told)
+            });
+            let value = read(&mut stdout);
+            // Closed before the wait: a command that still prints ends.
+            drop(stdout);
+            (value, told.join().expect("the reader of stderr"))
+        });
+        let status = child.wait().map_err(io)?;
+        let value = value.map_err(io)?;
+        ended(status, &told.map_err(io)?).map(|()| value)
     }
 
     /// Start a command, again where its program was busy.

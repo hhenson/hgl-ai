@@ -1034,6 +1034,47 @@ fn a_merge_journals_the_sizes_of_its_markers() {
     }
 }
 
+/// hgl-ai#4997: more than a pipe holds, before the text itself.
+#[cfg(feature = "integration")]
+#[test]
+fn a_merged_file_is_read_beside_all_that_git_says() {
+    let e = env();
+    commit(&e.git, &e.src(), "c.txt", "ours\n", "ours");
+    commit(&e.git, &e.seed, "c.txt", "theirs\n", "theirs");
+    let base = e.land(&[]);
+    e.at("blob", "head -c 300000 /dev/zero | tr '\\0' x >&2\n");
+    e.shown(&base);
+    assert!(e.root.join("at-blob.run").exists());
+    assert_eq!(e.record().merging.unwrap().sizes, Some([7].into()));
+}
+
+#[test]
+fn a_file_that_git_cannot_read_is_an_error_and_not_an_empty_one() {
+    let f = crate::scripted::fixture();
+    let read = || {
+        let blob = args(&["cat-file", "blob", "x"]);
+        f.trees.git.read(&f.dir.join("src"), &blob, |text| {
+            let mut all = String::new();
+            text.read_to_string(&mut all).map(|_| all)
+        })
+    };
+    f.script.expect(&[("cat-file blob x", 0, "text")]);
+    assert_eq!(read().unwrap(), "text");
+    f.script.expect(&[("cat-file blob x", 128, "")]);
+    let why = read().unwrap_err();
+    assert!(
+        matches!(
+            why,
+            TreeError::Git {
+                code: Some(128),
+                ..
+            }
+        ),
+        "{why}"
+    );
+    f.script.done();
+}
+
 /// Review 14993 P2: no hook runs in a step, the fetch of origin's head included.
 #[cfg(feature = "integration")]
 #[test]
