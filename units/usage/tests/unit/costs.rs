@@ -1117,8 +1117,7 @@ async fn inactive_inferred_link_does_not_alter_other_pr_costs() {
                 assert_eq!(b.svc.handle(&b.ctx, &m_open).await, Handled::Done);
                 assert_eq!(b.svc.handle(&b.ctx, &m_write).await, Handled::Done);
                 let rcpt_about = about("demo", Some(13), Some(41), Some(HEAD_2));
-                let mut rcpt = receipt_body(41, HEAD_2, "clean");
-                rcpt["reviewer"]["issue"] = json!(13);
+                let rcpt = receipt_body(41, HEAD_2, "clean");
                 let d_rcpt = event("evt.roles.receipt", 2, "rcpt-41", rcpt_about, rcpt);
                 b.give("bridge.host-a", at, d_rcpt).await;
             }

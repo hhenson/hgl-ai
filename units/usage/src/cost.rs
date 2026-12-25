@@ -765,22 +765,13 @@ fn turn_task(seat: &Seat, body: &Value, about: Option<&About>) -> Result<Option<
             issue,
         })
     });
-    let mut chosen: Option<Task> = None;
-    for candidate in [from_seat, from_body, from_target, from_about]
-        .into_iter()
-        .flatten()
-    {
-        if !is_repo(&candidate.repo) || candidate.issue == 0 {
-            return Err("invalid task in turn".into());
-        }
-        if let Some(held) = &chosen
-            && held != &candidate
-        {
-            return Err("turn names contradicting tasks".into());
-        }
-        chosen = Some(candidate);
+    let Some(task) = from_seat.or(from_body).or(from_target).or(from_about) else {
+        return Ok(None);
+    };
+    if !is_repo(&task.repo) || task.issue == 0 {
+        return Err("invalid task in turn".into());
     }
-    Ok(chosen)
+    Ok(Some(task))
 }
 
 fn read_turn(msg: &Message) -> Result<Option<Change>, String> {
