@@ -44,8 +44,10 @@ names one or more linked Git worktrees whose regular `.git` files have validated
 two-way registrations under `<work_root>/clones/<repo>/worktrees/<entry>` (with
 each checkout under `<work_root>` and outside `clones/`, bound to the pinned
 checkout directory descriptor with no symlink components in `.git`,
-`commondir`, or reverse `gitdir`), cap grants read-only access to each
-checkout's own worktree folder (`worktrees/<entry>`) and its shared store's
+`commondir`, or reverse `gitdir`), cap grants read-only access only to the
+allowlisted non-credential entries inside each checkout's worktree folder
+(`worktrees/<entry>/{index,shallow,logs,modules,refs}` when present as regular
+files/directories) and its shared store's
 `objects`, `refs`, `info`, `packed-refs`, `HEAD` and `shallow` so `git`
 inspection commands (`git log`, `git diff`, `git show`, `git status`) work.
 The shared `<common>/config` file is never granted on either host: cap reads
@@ -60,21 +62,28 @@ targeting that checkout, leaving normal Git discovery untouched for other
 directories, standalone repositories and submodules. A `--writable` directory
 that overlaps a registered clone store, worktree metadata or `clones/.locks` is
 refused before exec, even if Git grants fail closed. Never granted: `clones/`,
-`clones/.locks`, `<common>/config`, other worktrees, other clones, credentials
-or any write. Other profiles do not add these grants.
-- On Linux (Landlock), `--cwd` and `--readable` checkouts, `worktrees/<entry>`,
-  `objects`, `refs`, `info` (when present) and the private read-only Git view
+`clones/.locks`, `<common>/config`, `worktrees/<entry>` itself or
+non-allowlisted worktree files such as `FETCH_HEAD` and `config.worktree`,
+other worktrees, other clones, credentials or any write. Other profiles do not
+add these grants.
+- On Linux (Landlock), `--cwd` and `--readable` checkouts, allowlisted
+  `worktrees/<entry>/{logs,modules,refs}` subdirectories, `objects`, `refs`,
+  `info` (when present) and the private read-only Git view
   are granted as read-only directory descriptors, and existing regular
-  `packed-refs`, `HEAD` and `shallow` files are pinned read-only by file
-  descriptor (`O_NOFOLLOW`) at launch; a metadata file created or atomically
-  replaced afterwards gets a new inode outside the ruleset, while absent files
-  return `ENOENT`.
-- On macOS (Seatbelt), `worktrees/<entry>`, `objects`, `refs`, `info` and the
-  private read-only Git view are granted as read-only canonical subpaths, and
-  `packed-refs`, `HEAD` and `shallow` as read-only literal paths when regular
-  or absent at launch (never symlinks), so absent optional files return
-  `ENOENT` rather than `EPERM`; `clones/.locks` is also explicitly denied after
-  all grants, and `<common>/config` stays denied even if replaced concurrently.
+  `worktrees/<entry>/{index,shallow}` and `<common>/{packed-refs,HEAD,shallow}`
+  files are pinned read-only by file descriptor (`O_NOFOLLOW`) at launch; a
+  metadata file created or atomically replaced afterwards gets a new inode
+  outside the ruleset, while absent files return `ENOENT`.
+- On macOS (Seatbelt), allowlisted `worktrees/<entry>/{logs,modules,refs}`
+  subdirectories (when present), `objects`, `refs`, `info` and the
+  private read-only Git view are granted as read-only canonical subpaths,
+  existing regular `worktrees/<entry>/{index,shallow}` as read-only literal
+  paths, and `<common>/{packed-refs,HEAD,shallow}` as read-only literal paths
+  when regular or absent at launch (never symlinks), so absent optional files
+  return `ENOENT` rather than `EPERM`; `clones/.locks` is also explicitly denied
+  after all grants, and `<common>/config`, `worktrees/<entry>` itself, and
+  non-allowlisted worktree files such as `FETCH_HEAD` stay denied even if
+  replaced concurrently.
 
 `--readable` grants a directory to read and never write, in every profile. A
 readable directory that is or is inside a writable one is refused. A step may

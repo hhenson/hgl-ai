@@ -115,6 +115,8 @@ struct TurnEnd {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     start_head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     written_head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pr: Option<u64>,
@@ -285,6 +287,19 @@ impl TurnEntry {
             .or_else(|| self.round_end.as_ref().map(|re| re.head.as_str()))
     }
 
+    /// Commit head used to scope a turn across a task's active PRs. Writer turns use their
+    /// committed `written_head`; read-only turns (e.g. reviewers, where the bridge stamps
+    /// `start_head` from `roles` preparation and/or `target.head` without `env.about`) use
+    /// their checked-out head without creating branch-head task links.
+    fn scope_head(&self) -> Option<&str> {
+        self.written_head().or_else(|| {
+            let end = self.end.as_ref()?;
+            (!end.can_write)
+                .then(|| end.start_head.as_deref().or(end.target_head.as_deref()))
+                .flatten()
+        })
+    }
+
     fn max_folded(&self) -> Folded {
         let mut best = Folded::default();
         if let Some(end) = &self.end {
@@ -394,7 +409,11 @@ struct PrState {
     /// Explicit task links (`about.issue` or reviewer worker/topic seat): issue -> place.
     #[serde(default)]
     explicit_tasks: BTreeMap<u64, u64>,
-    /// Branch-head inferred task links: used only when `explicit_tasks` is empty.
+    /// Explicit task links contributed by retained `evt.roles.run` events:
+    /// event id -> (issue, place). Removed if an earlier overflowing run displaces the run.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    run_explicit_tasks: BTreeMap<String, (u64, u64)>,
+    /// Branch-head inferred task links: used only when no explicit task is active.
     #[serde(default)]
     inferred_tasks: BTreeMap<u64, u64>,
     /// Branch head SHAs observed for this PR.
@@ -434,24 +453,40 @@ impl PrState {
             .or_insert(place);
     }
 
+    fn all_explicit_tasks(&self) -> BTreeMap<u64, u64> {
+        let mut out = self.explicit_tasks.clone();
+        for &(issue, place) in self.run_explicit_tasks.values() {
+            out.entry(issue)
+                .and_modify(|held| *held = (*held).min(place))
+                .or_insert(place);
+        }
+        out
+    }
+
+    fn is_run_explicit_task(&self, issue: u64) -> bool {
+        self.run_explicit_tasks.values().any(|&(i, _)| i == issue)
+    }
+
     /// Explicit task bindings take precedence over branch-head inferences.
-    fn active_tasks(&self) -> &BTreeMap<u64, u64> {
-        if !self.explicit_tasks.is_empty() {
-            &self.explicit_tasks
+    fn active_tasks(&self) -> BTreeMap<u64, u64> {
+        let explicit = self.all_explicit_tasks();
+        if !explicit.is_empty() {
+            explicit
         } else {
-            &self.inferred_tasks
+            self.inferred_tasks.clone()
         }
     }
 
     /// Inferred tasks currently excluded because at least one explicit task is present.
     fn inactive_inferred_tasks(&self) -> Vec<u64> {
-        if self.explicit_tasks.is_empty() {
+        let explicit = self.all_explicit_tasks();
+        if explicit.is_empty() {
             return Vec::new();
         }
         self.inferred_tasks
             .keys()
             .copied()
-            .filter(|issue| !self.explicit_tasks.contains_key(issue))
+            .filter(|issue| !explicit.contains_key(issue))
             .collect()
     }
 
@@ -495,10 +530,16 @@ struct RoundEndInfo {
 struct TaskCostState {
     repo: String,
     issue: u64,
-    /// Active PRs in `repo` linked to this task.
+    /// Permanent explicit PRs in `repo` linked to this task.
     #[serde(default)]
-    prs: BTreeSet<u64>,
-    /// PRs whose explicit task binding excluded this task, blocking stale inferred links.
+    explicit_prs: BTreeSet<u64>,
+    /// PRs linked by retained `evt.roles.run` events: event id -> pr.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    run_explicit_prs: BTreeMap<String, u64>,
+    /// Branch-head inferred PRs in `repo` linked to this task.
+    #[serde(default)]
+    inferred_prs: BTreeSet<u64>,
+    /// PRs whose permanent explicit binding excluded this task, blocking stale inferred links.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     revoked_inferred_prs: BTreeSet<u64>,
     /// Branch head SHAs known for each actively linked PR.
@@ -510,6 +551,25 @@ struct TaskCostState {
     /// `round-end-done` events keyed by their owing end's envelope id (`from_turn`).
     #[serde(default)]
     round_ends: BTreeMap<String, RoundEndInfo>,
+}
+
+impl TaskCostState {
+    fn active_prs(&self) -> BTreeSet<u64> {
+        let mut out = self.explicit_prs.clone();
+        out.extend(self.run_explicit_prs.values().copied());
+        for &pr in &self.inferred_prs {
+            if !self.revoked_inferred_prs.contains(&pr) {
+                out.insert(pr);
+            }
+        }
+        out
+    }
+
+    fn has_active_pr(&self, pr: u64) -> bool {
+        self.explicit_prs.contains(&pr)
+            || self.run_explicit_prs.values().any(|&p| p == pr)
+            || (self.inferred_prs.contains(&pr) && !self.revoked_inferred_prs.contains(&pr))
+    }
 }
 
 /// `doc.usage.cost-head.<repo>.<sha>`.
@@ -639,7 +699,6 @@ enum What {
     },
     TaskRun {
         task: Task,
-        pr: Option<u64>,
         turn: String,
         run: Box<RunInfo>,
         folded: Folded,
@@ -836,6 +895,10 @@ fn read_turn(msg: &Message) -> Result<Option<Change>, String> {
         .as_str()
         .filter(|h| is_head(h))
         .map(str::to_owned);
+    let target_head = body["target"]["head"]
+        .as_str()
+        .filter(|h| is_head(h))
+        .map(str::to_owned);
     let written_head = body["end_head"]
         .as_str()
         .filter(|eh| can_write && is_head(eh) && start_head.as_deref() != Some(*eh))
@@ -861,6 +924,7 @@ fn read_turn(msg: &Message) -> Result<Option<Change>, String> {
             not_started,
             can_write,
             start_head,
+            target_head,
             written_head,
             pr,
             started_at: text("started_at"),
@@ -896,6 +960,7 @@ fn read_turn(msg: &Message) -> Result<Option<Change>, String> {
             not_started,
             can_write,
             start_head,
+            target_head,
             written_head,
             pr: Some(pr),
             started_at: text("started_at"),
@@ -950,7 +1015,6 @@ fn read_run(msg: &Message) -> Result<Option<Change>, String> {
             };
             let what = What::TaskRun {
                 task,
-                pr,
                 turn,
                 run: Box::new(info),
                 folded: folded(msg),
@@ -1412,11 +1476,12 @@ async fn link_task_pr(
         state.repo = repo.to_owned();
         state.issue = issue;
         if explicit {
-            state.revoked_inferred_prs.remove(&pr);
+            state.explicit_prs.insert(pr);
         } else if state.revoked_inferred_prs.contains(&pr) {
             return Ok(BTreeSet::new());
+        } else {
+            state.inferred_prs.insert(pr);
         }
-        state.prs.insert(pr);
         if !heads.is_empty() {
             let entry = state.pr_heads.entry(pr).or_default();
             for sha in heads {
@@ -1425,32 +1490,88 @@ async fn link_task_pr(
         }
         // Always return all sibling PRs so a retry after a failed sibling publish still
         // republishes every affected sibling (no-op when already up to date).
-        let siblings: BTreeSet<u64> = state.prs.iter().copied().filter(|&p| p != pr).collect();
+        let siblings: BTreeSet<u64> = state
+            .active_prs()
+            .into_iter()
+            .filter(|&p| p != pr)
+            .collect();
         if put(hub, &name, doc.as_ref(), json!(state)).await? {
             return Ok(siblings);
         }
     }
 }
 
-async fn unlink_task_pr(hub: &dyn Hub, repo: &str, issue: u64, pr: u64) -> Result<BTreeSet<u64>> {
+async fn sync_task_pr_heads(
+    hub: &dyn Hub,
+    repo: &str,
+    issue: u64,
+    pr: u64,
+    heads: &BTreeSet<String>,
+) -> Result<BTreeSet<u64>> {
     let name = task_state_name(repo, issue)?;
     loop {
         let (doc, mut state) = load::<TaskCostState>(hub, &name).await?;
         state.repo = repo.to_owned();
         state.issue = issue;
-        state.revoked_inferred_prs.insert(pr);
-        state.prs.remove(&pr);
-        state.pr_heads.remove(&pr);
-        let remaining: BTreeSet<u64> = state.prs.iter().copied().filter(|&p| p != pr).collect();
+        if state.has_active_pr(pr) && !heads.is_empty() {
+            let entry = state.pr_heads.entry(pr).or_default();
+            for sha in heads {
+                entry.insert(sha.clone());
+            }
+        }
+        let siblings: BTreeSet<u64> = state
+            .active_prs()
+            .into_iter()
+            .filter(|&p| p != pr)
+            .collect();
+        if put(hub, &name, doc.as_ref(), json!(state)).await? {
+            return Ok(siblings);
+        }
+    }
+}
+
+async fn unlink_inferred_task_pr(
+    hub: &dyn Hub,
+    repo: &str,
+    issue: u64,
+    pr: u64,
+    permanent_revoke: bool,
+) -> Result<BTreeSet<u64>> {
+    let name = task_state_name(repo, issue)?;
+    loop {
+        let (doc, mut state) = load::<TaskCostState>(hub, &name).await?;
+        state.repo = repo.to_owned();
+        state.issue = issue;
+        if permanent_revoke {
+            state.revoked_inferred_prs.insert(pr);
+        }
+        state.inferred_prs.remove(&pr);
+        // Protect explicit and run-explicit PR links against stale inferred revocations.
+        if !state.has_active_pr(pr) {
+            state.pr_heads.remove(&pr);
+        }
+        let remaining: BTreeSet<u64> = state
+            .active_prs()
+            .into_iter()
+            .filter(|&p| p != pr)
+            .collect();
         if put(hub, &name, doc.as_ref(), json!(state)).await? {
             return Ok(remaining);
         }
     }
 }
 
+#[derive(Clone, Copy)]
+enum TaskPrLinkKind {
+    PermanentExplicit,
+    RunExplicit,
+    Inferred,
+}
+
 struct PrTaskLink {
     is_active: bool,
-    is_explicit: bool,
+    kind: Option<TaskPrLinkKind>,
+    permanent_revoke: bool,
     inactive_inferred: Vec<u64>,
     heads: BTreeSet<String>,
 }
@@ -1473,14 +1594,25 @@ async fn link_pr_task(
         } else {
             state.link_inferred_task(issue, link_place);
         }
-        let is_active = state.active_tasks().contains_key(&issue);
-        let is_explicit = state.explicit_tasks.contains_key(&issue);
+        let active = state.active_tasks();
+        let is_active = active.contains_key(&issue);
+        let kind = if !is_active {
+            None
+        } else if state.explicit_tasks.contains_key(&issue) {
+            Some(TaskPrLinkKind::PermanentExplicit)
+        } else if state.is_run_explicit_task(issue) {
+            Some(TaskPrLinkKind::RunExplicit)
+        } else {
+            Some(TaskPrLinkKind::Inferred)
+        };
+        let permanent_revoke = !state.explicit_tasks.is_empty();
         let inactive_inferred = state.inactive_inferred_tasks();
         let heads = state.heads.clone();
         if put(hub, &name, doc.as_ref(), json!(state)).await? {
             return Ok(PrTaskLink {
                 is_active,
-                is_explicit,
+                kind,
+                permanent_revoke,
                 inactive_inferred,
                 heads,
             });
@@ -1498,8 +1630,70 @@ async fn link_explicit_pr(
     let link = link_pr_task(hub, repo, pr, issue, link_place, true).await?;
     let mut affected = link_task_pr(hub, repo, issue, pr, &link.heads, true).await?;
     for old_issue in link.inactive_inferred {
-        let remaining = unlink_task_pr(hub, repo, old_issue, pr).await?;
-        affected.extend(remaining);
+        let rem = unlink_inferred_task_pr(hub, repo, old_issue, pr, link.permanent_revoke).await?;
+        affected.extend(rem);
+    }
+    Ok(affected)
+}
+
+async fn reconcile_run_pr_link(
+    hub: &dyn Hub,
+    repo: &str,
+    issue: u64,
+    event_id: &str,
+    pr: u64,
+    place: u64,
+) -> Result<BTreeSet<u64>> {
+    let name = pr_state_name(repo, pr)?;
+    let (inactive_inferred, permanent_revoke, heads) = loop {
+        let (doc, mut state) = load::<PrState>(hub, &name).await?;
+        state.repo = repo.to_owned();
+        state.pr = pr;
+        state.run_explicit_tasks.insert(event_id.to_owned(), (issue, place));
+        let inactive = state.inactive_inferred_tasks();
+        let perm = !state.explicit_tasks.is_empty();
+        let heads = state.heads.clone();
+        if put(hub, &name, doc.as_ref(), json!(state)).await? {
+            break (inactive, perm, heads);
+        }
+    };
+    let mut affected = sync_task_pr_heads(hub, repo, issue, pr, &heads).await?;
+    affected.insert(pr);
+    for old_issue in inactive_inferred {
+        let rem = unlink_inferred_task_pr(hub, repo, old_issue, pr, permanent_revoke).await?;
+        affected.extend(rem);
+    }
+    Ok(affected)
+}
+
+async fn reconcile_displaced_run_pr_link(
+    hub: &dyn Hub,
+    repo: &str,
+    event_id: &str,
+    pr: u64,
+) -> Result<BTreeSet<u64>> {
+    let name = pr_state_name(repo, pr)?;
+    let (restore_inferred, heads) = loop {
+        let (doc, mut state) = load::<PrState>(hub, &name).await?;
+        if doc.is_none() {
+            return Ok(BTreeSet::new());
+        }
+        state.run_explicit_tasks.remove(event_id);
+        let restore: Vec<u64> = if state.all_explicit_tasks().is_empty() {
+            state.inferred_tasks.keys().copied().collect()
+        } else {
+            Vec::new()
+        };
+        let heads = state.heads.clone();
+        if put(hub, &name, doc.as_ref(), json!(state)).await? {
+            break (restore, heads);
+        }
+    };
+    let mut affected = BTreeSet::new();
+    affected.insert(pr);
+    for issue in restore_inferred {
+        let more = link_task_pr(hub, repo, issue, pr, &heads, false).await?;
+        affected.extend(more);
     }
     Ok(affected)
 }
@@ -1580,12 +1774,14 @@ fn turn_applies_to_pr(entry: &TurnEntry, pr_state: &PrState, task_state: &TaskCo
     if let Some(target_pr) = entry.explicit_pr() {
         return target_pr == pr_state.pr;
     }
-    // 2. A turn whose committed head is known on specific active PR(s) of the task belongs there.
-    if let Some(sha) = entry.written_head() {
+    let active_prs = task_state.active_prs();
+    // 2. A turn whose committed or reviewed head is known on specific active PR(s) of the
+    //    task belongs there.
+    if let Some(sha) = entry.scope_head() {
         let matched: Vec<u64> = task_state
             .pr_heads
             .iter()
-            .filter(|(pr, heads)| task_state.prs.contains(pr) && heads.contains(sha))
+            .filter(|(pr, heads)| active_prs.contains(pr) && heads.contains(sha))
             .map(|(&pr, _)| pr)
             .collect();
         if !matched.is_empty() {
@@ -1595,7 +1791,7 @@ fn turn_applies_to_pr(entry: &TurnEntry, pr_state: &PrState, task_state: &TaskCo
     // 3. Unassigned fallback: once a PR lands and the task has another active PR, post-landing
     //    turns do not leak back onto the already-landed PR.
     if let Some(landed) = &pr_state.landed
-        && task_state.prs.len() > 1
+        && active_prs.len() > 1
     {
         if let Some(end) = &entry.end
             && end.place > landed.place
@@ -1718,33 +1914,49 @@ where
     F: FnMut(&mut PrState) -> Result<(), String>,
 {
     let pr_key = pr_state_name(repo, pr)?;
-    let (active_issues, inactive_inferred, heads) = loop {
+    let (active_issues, inactive_inferred, permanent_revoke, heads) = loop {
         let (doc, mut state) = load::<PrState>(hub, &pr_key).await?;
         state.repo = repo.to_owned();
         state.pr = pr;
         if let Err(why) = update(&mut state) {
             return Ok(Err(why));
         }
-        let active_issues: Vec<(u64, bool)> = state
+        let active_issues: Vec<(u64, TaskPrLinkKind)> = state
             .active_tasks()
             .keys()
             .copied()
-            .map(|i| (i, state.explicit_tasks.contains_key(&i)))
+            .map(|i| {
+                let kind = if state.explicit_tasks.contains_key(&i) {
+                    TaskPrLinkKind::PermanentExplicit
+                } else if state.is_run_explicit_task(i) {
+                    TaskPrLinkKind::RunExplicit
+                } else {
+                    TaskPrLinkKind::Inferred
+                };
+                (i, kind)
+            })
             .collect();
         let inactive_inferred = state.inactive_inferred_tasks();
+        let permanent_revoke = !state.explicit_tasks.is_empty();
         let heads = state.heads.clone();
         if put(hub, &pr_key, doc.as_ref(), json!(state)).await? {
-            break (active_issues, inactive_inferred, heads);
+            break (active_issues, inactive_inferred, permanent_revoke, heads);
         }
     };
     let mut siblings = BTreeSet::new();
-    for (issue, explicit) in active_issues {
-        let more = link_task_pr(hub, repo, issue, pr, &heads, explicit).await?;
+    for (issue, kind) in active_issues {
+        let more = match kind {
+            TaskPrLinkKind::PermanentExplicit => {
+                link_task_pr(hub, repo, issue, pr, &heads, true).await?
+            }
+            TaskPrLinkKind::RunExplicit => sync_task_pr_heads(hub, repo, issue, pr, &heads).await?,
+            TaskPrLinkKind::Inferred => link_task_pr(hub, repo, issue, pr, &heads, false).await?,
+        };
         siblings.extend(more);
     }
     for old_issue in inactive_inferred {
-        let remaining = unlink_task_pr(hub, repo, old_issue, pr).await?;
-        siblings.extend(remaining);
+        let rem = unlink_inferred_task_pr(hub, repo, old_issue, pr, permanent_revoke).await?;
+        siblings.extend(rem);
     }
     if let Err(why) = publish_pr(hub, repo, pr).await? {
         return Ok(Err(why));
@@ -1772,20 +1984,29 @@ async fn link_writer_heads(
             if link.is_active {
                 let mut heads = link.heads;
                 heads.insert(sha.clone());
-                let siblings = link_task_pr(
+                let siblings = match link.kind {
+                    Some(TaskPrLinkKind::PermanentExplicit) => {
+                        link_task_pr(hub, &task.repo, task.issue, head_pr, &heads, true).await?
+                    }
+                    Some(TaskPrLinkKind::RunExplicit) => {
+                        sync_task_pr_heads(hub, &task.repo, task.issue, head_pr, &heads).await?
+                    }
+                    Some(TaskPrLinkKind::Inferred) | None => {
+                        link_task_pr(hub, &task.repo, task.issue, head_pr, &heads, false).await?
+                    }
+                };
+                affected.insert(head_pr);
+                affected.extend(siblings);
+            } else {
+                let rem = unlink_inferred_task_pr(
                     hub,
                     &task.repo,
                     task.issue,
                     head_pr,
-                    &heads,
-                    link.is_explicit,
+                    link.permanent_revoke,
                 )
                 .await?;
-                affected.insert(head_pr);
-                affected.extend(siblings);
-            } else {
-                let remaining = unlink_task_pr(hub, &task.repo, task.issue, head_pr).await?;
-                affected.extend(remaining);
+                affected.extend(rem);
             }
         }
     }
@@ -1807,14 +2028,13 @@ where
         state.repo = task.repo.clone();
         state.issue = task.issue;
         if let Some((pr, _)) = explicit_pr {
-            state.revoked_inferred_prs.remove(&pr);
-            state.prs.insert(pr);
+            state.explicit_prs.insert(pr);
         }
         let writer_heads = match update(&mut state) {
             Ok(heads) => heads,
             Err(why) => return Ok(Err(why)),
         };
-        let prs = state.prs.clone();
+        let prs = state.active_prs();
         if put(hub, &tkey, doc.as_ref(), json!(state)).await? {
             break (prs, writer_heads);
         }
@@ -1958,33 +2178,55 @@ pub async fn count(hub: &dyn Hub, change: &Change) -> Result<Result<(), String>>
         }
         What::TaskRun {
             task,
-            pr,
             turn,
             run,
             folded,
         } => {
-            let explicit_pr = pr.map(|pr| (pr, folded.place));
             let tkey = task_state_name(&task.repo, task.issue)?;
-            let (mut all_prs, accepted) = loop {
+            let (mut all_prs, accepted, retained_links, displaced_links) = loop {
                 let (doc, mut state) = load::<TaskCostState>(hub, &tkey).await?;
                 state.repo = task.repo.clone();
                 state.issue = task.issue;
                 let entry = state.turns.entry(turn.clone()).or_default();
                 let accepted = entry.record_run(&folded.id, run);
-                if accepted && let Some((pr, _)) = explicit_pr {
-                    state.revoked_inferred_prs.remove(&pr);
-                    state.prs.insert(pr);
+                let retained = entry.retained();
+                let mut retained_links = Vec::new();
+                let mut displaced_links = Vec::new();
+                for (eid, info) in &entry.runs {
+                    let Some(run_pr) = info.pr else {
+                        continue;
+                    };
+                    if retained.contains_key(eid) {
+                        state.run_explicit_prs.insert(eid.clone(), run_pr);
+                        retained_links.push((eid.clone(), run_pr, info.place));
+                    } else {
+                        state.run_explicit_prs.remove(eid);
+                        displaced_links.push((eid.clone(), run_pr));
+                    }
                 }
-                let prs = state.prs.clone();
+                for (_, run_pr) in &displaced_links {
+                    if !state.has_active_pr(*run_pr) {
+                        state.pr_heads.remove(run_pr);
+                    }
+                }
+                let mut prs = state.active_prs();
+                for (_, run_pr) in &displaced_links {
+                    prs.insert(*run_pr);
+                }
                 if put(hub, &tkey, doc.as_ref(), json!(state)).await? {
-                    break (prs, accepted);
+                    break (prs, accepted, retained_links, displaced_links);
                 }
             };
             if !accepted {
                 return Ok(Err("the tokens are too many to count".into()));
             }
-            if let Some((pr, link_place)) = explicit_pr {
-                let more = link_explicit_pr(hub, &task.repo, pr, task.issue, link_place).await?;
+            let repo = &task.repo;
+            for (eid, run_pr) in displaced_links {
+                let more = reconcile_displaced_run_pr_link(hub, repo, &eid, run_pr).await?;
+                all_prs.extend(more);
+            }
+            for (eid, run_pr, at) in retained_links {
+                let more = reconcile_run_pr_link(hub, repo, task.issue, &eid, run_pr, at).await?;
                 all_prs.extend(more);
             }
             for pr in all_prs {

@@ -1230,3 +1230,235 @@ async fn concurrent_escape_and_landing_reconcile_against_latest_head() {
     assert!(b.cost("demo", 40).await.unwrap().get("escaped").is_none());
     assert_eq!(b.cost("demo", 41).await.unwrap()["escaped"], 1);
 }
+
+/// Three-run overflow reconciles explicit PR links from the full retained set, both when
+/// a rejected run with `about.pr` is later restored and when an overflowing run with
+/// `about.pr` is displaced by an earlier run.
+#[tokio::test]
+async fn three_run_overflow_reconciles_retained_and_displaced_pr_links() {
+    let at = "20261219T120000Z";
+    let t_id = "20261219T083000Z-host-a-impl-demo-12-1-1";
+    let opened = example("forge/evt.forge.pr.v1.examples/ok/opened.json");
+    let task12 = || about("demo", Some(12), None, None);
+    let task12_pr41 = || about("demo", Some(12), Some(41), None);
+    let orders = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+
+    // Case 1: only r3 carries about.pr=41 (end stays on 40); r3 is rejected in order 2,3,1
+    // and later restored by r1, linking PR 41 identically across all 6 permutations.
+    let mut expected_case1: Option<(Value, Value)> = None;
+    for order in orders {
+        let b = bench();
+        let a40 = about("demo", Some(12), Some(40), Some(HEAD_1));
+        let d = event("evt.forge.pr", 1, "open-40", a40, opened.clone());
+        b.give("forge", at, d).await;
+        let a41 = about("demo", None, Some(41), Some(HEAD_2));
+        let d = event("evt.forge.pr", 1, "open-41", a41, opened.clone());
+        b.give("forge", at, d).await;
+
+        let turn_about = about("demo", Some(12), Some(40), None);
+        let body = worker_turn(t_id, "implementor", "impl", 12, None);
+        let d = event("evt.bridge.turn", 2, "ovf3-turn", turn_about, body);
+        b.give("bridge.host-a", at, d).await;
+
+        let runs = [
+            ("ovf3-r1", task12(), json!(u64::MAX), json!(0)),
+            ("ovf3-r2", task12(), json!(1), json!(u64::MAX)),
+            ("ovf3-r3", task12_pr41(), json!(0), json!(1)),
+        ];
+        let mut msgs = Vec::new();
+        for (id, ab, inp, out) in runs {
+            let body = worker_run(t_id, "impl", 12, inp, out);
+            let d = event("evt.roles.run", 2, id, ab, body);
+            msgs.push(b.publish("bridge.host-a", at, d).await);
+        }
+        for idx in order {
+            let _ = b.svc.handle(&b.ctx, &msgs[idx]).await;
+        }
+        let p40 = b.cost("demo", 40).await.unwrap();
+        let p41 = b.cost("demo", 41).await.unwrap();
+        assert_eq!(p40["turns"][0]["input_tokens"], u64::MAX, "{order:?}");
+        assert_eq!(p40["turns"][0]["output_tokens"], 1, "{order:?}");
+        assert_eq!(p40["folded"]["id"], "ovf3-r3", "{order:?}");
+        assert_eq!(p41["task"], json!({"repo": "demo", "issue": 12}), "{order:?}");
+        if let Some(first) = &expected_case1 {
+            assert_eq!((&p40, &p41), (&first.0, &first.1), "{order:?}");
+        } else {
+            expected_case1 = Some((p40, p41));
+        }
+    }
+
+    // Case 2: only r2 carries about.pr=41 (end has no about.pr); when r1 displaces r2,
+    // PR 41 loses its displaced run link and PR 40 keeps the turn across all 6 permutations.
+    let mut expected_case2: Option<(Value, Value)> = None;
+    for order in orders {
+        let b = bench();
+        let a40 = about("demo", Some(12), Some(40), Some(HEAD_1));
+        let d = event("evt.forge.pr", 1, "open-40", a40, opened.clone());
+        b.give("forge", at, d).await;
+        let a41 = about("demo", None, Some(41), Some(HEAD_2));
+        let d = event("evt.forge.pr", 1, "open-41", a41, opened.clone());
+        b.give("forge", at, d).await;
+
+        let body = worker_turn(t_id, "implementor", "impl", 12, None);
+        let d = event("evt.bridge.turn", 2, "ovf3-turn", task12(), body);
+        b.give("bridge.host-a", at, d).await;
+
+        let runs = [
+            ("ovf3-r1", task12(), json!(u64::MAX), json!(0)),
+            ("ovf3-r2", task12_pr41(), json!(1), json!(u64::MAX)),
+            ("ovf3-r3", task12(), json!(0), json!(1)),
+        ];
+        let mut msgs = Vec::new();
+        for (id, ab, inp, out) in runs {
+            let body = worker_run(t_id, "impl", 12, inp, out);
+            let d = event("evt.roles.run", 2, id, ab, body);
+            msgs.push(b.publish("bridge.host-a", at, d).await);
+        }
+        for idx in order {
+            let _ = b.svc.handle(&b.ctx, &msgs[idx]).await;
+        }
+        let p40 = b.cost("demo", 40).await.unwrap();
+        let p41 = b.cost("demo", 41).await.unwrap();
+        assert_eq!(p40["turns"][0]["input_tokens"], u64::MAX, "{order:?}");
+        assert_eq!(p40["turns"][0]["output_tokens"], 1, "{order:?}");
+        assert_eq!(p40["folded"]["id"], "ovf3-r3", "{order:?}");
+        assert!(p41.get("task").is_none(), "{order:?}");
+        assert!(p41["turns"].as_array().unwrap().is_empty(), "{order:?}");
+        if let Some(first) = &expected_case2 {
+            assert_eq!((&p40, &p41), (&first.0, &first.1), "{order:?}");
+        } else {
+            expected_case2 = Some((p40, p41));
+        }
+    }
+}
+
+/// A stale inferred revocation from a paused writer must not remove a concurrently added
+/// explicit PR link or its heads from the task's active PR set.
+#[tokio::test]
+async fn concurrent_explicit_link_survives_stale_inferred_revocation() {
+    let b = bench();
+    let at = "20261219T120000Z";
+    let opened = example("forge/evt.forge.pr.v1.examples/ok/opened.json");
+    let task12 = || about("demo", Some(12), None, None);
+
+    let a40 = about("demo", Some(12), Some(40), Some(HEAD_1));
+    let land40 = landed_body(MERGE_1);
+    let d = event("evt.lander.landed", 1, "land-40", a40, land40);
+    b.give("lander", at, d).await;
+
+    let t_post = "20261219T090000Z-host-a-impl-demo-12-2-1";
+    let post = worker_turn(t_post, "implementor", "impl", 12, None);
+    let d = event("evt.bridge.turn", 2, "t-post", task12(), post);
+    b.give("bridge.host-a", at, d).await;
+
+    let a41 = about("demo", Some(13), Some(41), Some(HEAD_2));
+    let d = event("evt.forge.pr", 1, "open-41", a41, opened);
+    b.give("forge", at, d).await;
+
+    let t_writer = "20261219T100000Z-host-a-impl-demo-12-3-1";
+    let writer = worker_turn(t_writer, "implementor", "impl", 12, Some(HEAD_2));
+    let d_writer = event("evt.bridge.turn", 2, "t-writer", task12(), writer);
+    let m_writer = b.publish("bridge.host-a", at, d_writer).await;
+
+    let t_exp = "20261219T103000Z-host-a-impl-demo-12-4-1";
+    let exp_body = worker_turn(t_exp, "implementor", "impl", 12, None);
+    let a_exp = about("demo", Some(12), Some(41), None);
+    let d_exp = event("evt.bridge.turn", 2, "t-exp-41", a_exp, exp_body);
+    let m_exp = b.publish("bridge.host-a", at, d_exp).await;
+
+    // Pause the writer inside `unlink_inferred_task_pr` right after `link_pr_task` saw PR 41
+    // explicitly bound only to issue 13.
+    let task_write_read = b.bus.gate("get:doc.usage.cost-task.demo.12");
+    let unlink_read = b.bus.gate("get:doc.usage.cost-task.demo.12");
+    let ctx1 = b.ctx.clone();
+    let slow = tokio::spawn(async move {
+        let svc1 = UsageService::default();
+        svc1.handle(&ctx1, &m_writer).await
+    });
+    task_write_read.reached().await;
+    task_write_read.open();
+    unlink_read.reached().await;
+
+    // While the writer is paused, an explicit issue 12 turn about PR 41 completes.
+    let svc2 = UsageService::default();
+    assert_eq!(svc2.handle(&b.ctx, &m_exp).await, Handled::Done);
+    assert!(
+        b.cost("demo", 40).await.unwrap()["turns"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Resuming the writer must keep the explicit link to PR 41 and not leak t-post onto 40.
+    unlink_read.open();
+    assert_eq!(slow.await.unwrap(), Handled::Done);
+    let p40 = b.cost("demo", 40).await.unwrap();
+    let p41 = b.cost("demo", 41).await.unwrap();
+    assert!(p40["turns"].as_array().unwrap().is_empty());
+    let ids41: Vec<&str> = p41["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids41, [t_post, t_writer, t_exp]);
+}
+
+/// Real bridge review turns publish without `env.about` and with task-only `evt.roles.run`,
+/// carrying the reviewed commit in `start_head` (or `target.head`). With two open PRs on one
+/// issue, the review turn and its tokens scope exclusively to the reviewed PR.
+#[tokio::test]
+async fn real_bridge_review_turn_without_about_scopes_to_reviewed_pr() {
+    let at = "20261219T120000Z";
+    let opened = example("forge/evt.forge.pr.v1.examples/ok/opened.json");
+    let t_rev = "20261219T113430Z-host-a-review-final-demo-12-2-2";
+
+    for (mode, use_start_head) in [("bridge-start-head", true), ("contract-target-head", false)] {
+        let b = bench();
+        let a40 = about("demo", Some(12), Some(40), Some(HEAD_1));
+        let d = event("evt.forge.pr", 1, "open-40", a40, opened.clone());
+        b.give("forge", at, d).await;
+        let a41 = about("demo", Some(12), Some(41), Some(HEAD_2));
+        let d = event("evt.forge.pr", 1, "open-41", a41, opened.clone());
+        b.give("forge", at, d).await;
+
+        let mut rev = example("bridge/evt.bridge.turn.v2.examples/ok/ended-with-effort.json");
+        rev["id"] = json!(t_rev);
+        rev["host"] = json!("host-a");
+        if use_start_head {
+            rev["start_head"] = json!(HEAD_2);
+            rev["target"].as_object_mut().unwrap().remove("head");
+        } else {
+            rev["target"]["head"] = json!(HEAD_2);
+        }
+        // No env.about on either evt.bridge.turn or evt.roles.run, matching bridge/roles.
+        let d_turn = bare_event("evt.bridge.turn", 3, "t-rev-41", rev);
+        b.give("bridge.host-a", at, d_turn).await;
+        let run = worker_run(t_rev, "review-final", 12, json!(900), json!(150));
+        let d_run = bare_event("evt.roles.run", 2, "r-rev-41", run);
+        b.give("bridge.host-a", at, d_run).await;
+
+        let rcpt_about = about("demo", Some(12), Some(41), Some(HEAD_2));
+        let rcpt = receipt_body(41, HEAD_2, "clean");
+        let d_rcpt = event("evt.roles.receipt", 2, "rcpt-41", rcpt_about, rcpt);
+        b.give("bridge.host-a", at, d_rcpt).await;
+
+        let p40 = b.cost("demo", 40).await.unwrap();
+        let p41 = b.cost("demo", 41).await.unwrap();
+        assert!(p40["turns"].as_array().unwrap().is_empty(), "{mode}");
+        assert!(p40.get("review_rounds").is_none(), "{mode}");
+        assert_eq!(p41["review_rounds"], 1, "{mode}");
+        let turns41 = p41["turns"].as_array().unwrap();
+        assert_eq!(turns41.len(), 1, "{mode}");
+        assert_eq!(turns41[0]["id"], t_rev, "{mode}");
+        assert_eq!(turns41[0]["input_tokens"], 900, "{mode}");
+        assert_eq!(turns41[0]["output_tokens"], 150, "{mode}");
+    }
+}
