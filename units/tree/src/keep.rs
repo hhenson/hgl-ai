@@ -134,10 +134,16 @@ impl Trees {
         clone: &Path,
         why: &TreeError,
         written: &[PathBuf],
+        ask: crate::retire::Remove<'_>,
     ) -> Result<Value> {
         let files = list(written)?;
         let kept = self.kept_dir(&p.root)?;
         let life = p.life_left();
+        let ended_life = if p.task.is_some() && !life.unknown {
+            ask.life.map_or(life.life, |req| req.max(life.life))
+        } else {
+            life.life
+        };
         let branch = p
             .task
             .as_ref()
@@ -150,13 +156,25 @@ impl Trees {
             .filter(|tree| tree.suffix.is_some() && real_dir(&tree.dir).unwrap_or(false))
             .map(|tree| tree.key)
             .collect();
-        let receipt = json!({"key":p.key,"dir":p.root,"branch":branch,"local_branch":null,
+        let mut receipt = json!({"key":p.key,"dir":p.root,"branch":branch,"local_branch":null,
             "freed_bytes":0,"trees":copies,"salvage":kept.path(),
             "deregistered":false,"marked":p.task.is_some()});
+        if p.task.is_some() && !life.unknown {
+            receipt["life"] = ended_life.into();
+        }
+        if let Some(id) = ask.id {
+            receipt["id"] = id.into();
+        }
         // No local branch goes: `old` is null.
-        let journal = json!({"result":receipt,"old":null,"life":life.life,
+        let mut journal = json!({"result":receipt,"old":null,"life":ended_life,
             "unknown":life.unknown,"opened":life.opened,"disposal":"keep",
             "kept":kept.path(),"saved":[kept.path()],"files":files,"why":reason(why)});
+        if p.task.is_none() {
+            let earlier = self.earlier_main(p)?;
+            if !earlier.is_empty() {
+                journal["earlier"] = json!(earlier);
+            }
+        }
         self.pin(clone, &p.root, &p.root, &p.kept_trees(self)?)?;
         self.commit_removal(p, &journal)?;
         let _ = kept.keep();
@@ -165,7 +183,12 @@ impl Trees {
 
     /// [`Trees::finish_place`] for the operator. `again` says that an earlier command has
     /// already tried it: then what still stops it is left out, and never the work.
-    pub(crate) fn finish_or_keep(&self, p: &Place, again: bool) -> Result<Value> {
+    pub(crate) fn finish_or_keep(
+        &self,
+        p: &Place,
+        again: bool,
+        ask: crate::retire::Remove<'_>,
+    ) -> Result<Value> {
         let known = self.journal(p).map(|(_, journal)| journal);
         if again
             && let Ok(journal) = &known
@@ -176,31 +199,32 @@ impl Trees {
             clear_stale_lock(&clone.join(format!("refs/heads/{branch}.lock")));
         }
         let mut why = match self.finish_place(p) {
-            Ok(done) => return Ok(done),
+            Ok(done) => return self.attach_id(p, done, ask.id),
             Err(why) => why,
         };
         // As it is now: the try may have added to it.
         let mut journal = match self.journal(p) {
             Ok((_, journal)) => journal,
-            Err(_) => return self.keep_rest(p, None, &why),
+            Err(_) => return self.keep_rest(p, None, &why, ask),
         };
         let undeletable = matches!(why, TreeError::Remove { .. });
         if !again && !undeletable {
             return Err(why);
         }
         if journal["disposal"] == "keep" {
-            return self.keep_rest(p, Some(journal), &why);
+            return self.keep_rest(p, Some(journal), &why, ask);
         }
         if !undeletable && !journal["result"]["local_branch"].is_null() {
             // The branch stays in the clone. `old` still guards a reopening by hand.
             journal["result"]["local_branch"] = Value::Null;
             publish(&p.journal_path(&p.retired()), &journal)?;
             why = match self.finish_place(p) {
-                Ok(done) => return Ok(done),
+                Ok(done) => return self.attach_id(p, done, ask.id),
                 Err(why) => why,
             };
         }
-        self.leave_rest(p, journal, &why)
+        let done = self.leave_rest(p, journal, &why)?;
+        self.attach_id(p, done, ask.id)
     }
 
     /// The journal says that the work is saved or on the forge, and `why` stops the
@@ -234,6 +258,7 @@ impl Trees {
         p: &Place,
         known: Option<Value>,
         why: &TreeError,
+        ask: crate::retire::Remove<'_>,
     ) -> Result<Value> {
         let clone = self.layout.clone_dir(&p.repo)?;
         let path = p.journal_path(&p.retired());
@@ -243,9 +268,23 @@ impl Trees {
             None => Vec::new(),
         };
         let mut journal = match known {
-            Some(journal) => journal,
+            Some(mut journal) => {
+                if p.task.is_some()
+                    && journal["unknown"] == false
+                    && journal["result"].get("life").is_none()
+                    && let Some(life) = journal["life"].as_u64()
+                {
+                    journal["result"]["life"] = life.into();
+                }
+                journal
+            }
             None => {
                 let life = p.life_left();
+                let ended_life = if p.task.is_some() && !life.unknown {
+                    ask.life.map_or(life.life, |req| req.max(life.life))
+                } else {
+                    life.life
+                };
                 let old;
                 let files;
                 (saved, files, old) = self.saved_before(p)?;
@@ -255,14 +294,40 @@ impl Trees {
                     let copies = &journal["result"]["kept"];
                     (ours && copies.is_object()).then(|| copies.clone())
                 });
+                let earlier_id = [&path, &p.mark()].into_iter().find_map(|path| {
+                    let journal: Value = serde_json::from_str(&read_record(path).ok()?).ok()?;
+                    let ours = journal["result"]["key"] == p.key && journal["superseded"] != true;
+                    let id = journal["result"]["id"].as_str()?;
+                    (ours && crate::retire::removal_id(id)).then(|| id.to_owned())
+                });
                 keep_unread(&path, &p.retired())?;
-                let mut journal = json!({"result":{"key":p.key,"dir":p.root,"branch":life.branch,
-                        "local_branch":null,"freed_bytes":0,"trees":[],"salvage":null,
-                        "deregistered":false,"marked":p.task.is_some()},
-                    "old":old,"files":files,"life":life.life,"unknown":life.unknown,"opened":life.opened});
+                let mut result = json!({"key":p.key,"dir":p.root,"branch":life.branch,
+                    "local_branch":null,"freed_bytes":0,"trees":[],"salvage":null,
+                    "deregistered":false,"marked":p.task.is_some()});
+                if p.task.is_some() && !life.unknown {
+                    result["life"] = ended_life.into();
+                }
+                if let Some(id) = ask.id {
+                    result["id"] = id.into();
+                } else if let Some(id) = &earlier_id {
+                    result["id"] = id.as_str().into();
+                }
+                let mut journal = json!({"result":result,
+                    "old":old,"files":files,"life":ended_life,"unknown":life.unknown,"opened":life.opened});
+                if let Some(prev) = earlier_id
+                    && ask.id.is_some_and(|id| id != prev.as_str())
+                {
+                    journal["ids"] = json!([prev]);
+                }
                 if let Some(copies) = copies {
                     // Of the files beside the checkouts (`evidence.rs`).
                     journal["result"]["kept"] = copies;
+                }
+                if p.task.is_none() {
+                    let earlier = self.earlier_main(p)?;
+                    if !earlier.is_empty() {
+                        journal["earlier"] = json!(earlier);
+                    }
                 }
                 journal
             }
@@ -283,12 +348,13 @@ impl Trees {
         self.pin(&clone, &p.root, &p.retired(), &p.kept_trees(self)?)?;
         publish(&path, &journal)?;
         let kept = kept.keep();
-        self.finish_place(p).inspect_err(|_| {
+        let done = self.finish_place(p).inspect_err(|_| {
             // Only where it is still empty.
             if std::fs::remove_dir(&kept).is_ok() {
                 let _ = std::fs::remove_file(note_path(&kept));
             }
-        })
+        })?;
+        self.attach_id(p, done, ask.id)
     }
 
     /// What a removal whose journal is not whole still says of work that it saved, and of the
