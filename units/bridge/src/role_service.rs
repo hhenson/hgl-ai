@@ -444,7 +444,10 @@ mod tests {
         assert_eq!(end["outcome"], "failed");
         assert_eq!(end["ending"], ending);
         assert_eq!(end["error"], why);
-        for bad in [json!({"kind":"refused"}), json!({"kind":"refused","why":""})] {
+        for bad in [
+            json!({"kind":"refused"}),
+            json!({"kind":"refused","why":""}),
+        ] {
             result["failure"]["ending"] = bad;
             assert!(job.outcome(&bus, &result).is_err());
         }

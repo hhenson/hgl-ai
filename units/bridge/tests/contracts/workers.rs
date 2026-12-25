@@ -5250,7 +5250,9 @@ async fn a_workers_v2_end_and_round_end_done_are_not_published_again_as_v3() {
         hub.doc_create(DOC, doc).await.unwrap();
         if let Some(v) = prior {
             for (event_id, body) in [("evt-end", &end), ("evt-done", &done)] {
-                let draft = Draft::new("evt.bridge.turn", body.clone()).v(v).id(event_id);
+                let draft = Draft::new("evt.bridge.turn", body.clone())
+                    .v(v)
+                    .id(event_id);
                 hub.publish(draft).await.unwrap();
             }
         }

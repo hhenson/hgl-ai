@@ -3141,7 +3141,9 @@ async fn an_end_decided_or_published_as_v2_is_not_published_again_as_v3_after_a_
         let doc = json!({"seat":seat,"serving":PLAYED_HOST,"turns":[row]});
         bridge.doc_create(SEAT, doc).await.unwrap();
         if let Some(v) = prior {
-            let draft = Draft::new("evt.bridge.turn", end.clone()).v(v).id("evt-end");
+            let draft = Draft::new("evt.bridge.turn", end.clone())
+                .v(v)
+                .id("evt-end");
             bridge.publish(draft).await.unwrap();
         }
         let mut running = h.start().await;
