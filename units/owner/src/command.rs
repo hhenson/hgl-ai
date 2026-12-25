@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use crate::{
     event::check_handle,
+    links,
     model::{ThreadKind, check_id, day_title},
     old, schema,
     since::{MAX_NEXT_BYTES, Start},
@@ -270,6 +271,12 @@ fn relay(verb: &str, args: &[&str]) -> Result<Cmd> {
     let known = [&["--user", "--handle", "--id"], own].concat();
     let flags = Flags::read(args, &known)?;
     let text = flags.body()?;
+    // The lines that the operator writes for the owner to read. The owner's own words go as they are.
+    for flag in ["--title", "--line"] {
+        if let Some(line) = flags.get(flag) {
+            links::check(line).map_err(|why| usage(format!("{flag}: {why}")))?;
+        }
+    }
     let mut body = json!({ "relayed": true, "user": flags.get("--user").unwrap_or("owner") });
     let mut set = |field: &str, v: Option<&str>| {
         if let Some(v) = v {
@@ -545,8 +552,9 @@ fn record(args: &[&str], left_out: bool) -> Result<Cmd> {
     }))
 }
 
-/// `list` and `show`.
-pub async fn read(hub: &dyn Hub, cmd: &Cmd) -> Result<Done> {
+/// `list` and `show`. The text of `show` has a link for each `repo#n` where the address `forge` is
+/// known; its value, and the columns of `list`, stay as the record has them.
+pub async fn read(hub: &dyn Hub, cmd: &Cmd, forge: Option<&str>) -> Result<Done> {
     match cmd {
         Cmd::List { open, kind, search } => {
             let (all, bad) = store::list(hub).await?;
@@ -573,7 +581,7 @@ pub async fn read(hub: &dyn Hub, cmd: &Cmd) -> Result<Done> {
             Err(WithValue::new(why, value).text(text).into())
         }
         Cmd::Show(id) => match store::show_full(hub, id).await? {
-            Some(t) => Ok(Done::new(serde_json::to_value(&t)?, t.render())),
+            Some(t) => Ok(Done::new(serde_json::to_value(&t)?, t.render_linked(forge))),
             None => Err(WithValue::new(anyhow!("no thread {id}"), Value::Null).into()),
         },
         _ => Err(anyhow!("not a read")),

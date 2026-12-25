@@ -26,6 +26,8 @@ mod inputs;
 use inputs::CONTRACTS;
 #[path = "support/import.rs"]
 mod import;
+#[path = "support/links.rs"]
+mod links;
 #[path = "support/release.rs"]
 mod release;
 #[path = "support/rules.rs"]
@@ -332,7 +334,7 @@ impl Fleet {
 
     async fn show(&self, args: &[&str]) -> anyhow::Result<hgl_ai_kit::command::Done> {
         let cmd = command::parse(args).unwrap();
-        command::read(&self.bus.connect("operator"), &cmd).await
+        command::read(&self.bus.connect("operator"), &cmd, None).await
     }
 }
 
@@ -1122,10 +1124,10 @@ async fn every_word_is_kept() {
     let hub = RelayHub::of(&relay.env(), Arc::new(fleet.clock.clone()));
     let hub = hub.unwrap().unwrap();
     let list = command::parse(&["list"]).unwrap();
-    let list = command::read(&hub, &list).await.unwrap();
+    let list = command::read(&hub, &list, None).await.unwrap();
     assert!(list.text.starts_with(Q), "{}", list.text);
     let show = command::parse(&["show", Q]).unwrap();
-    let shown = command::read(&hub, &show).await.unwrap();
+    let shown = command::read(&hub, &show, None).await.unwrap();
     assert_eq!(shown.value, t);
     assert!(
         shown.text.contains("11 older messages are left out"),
