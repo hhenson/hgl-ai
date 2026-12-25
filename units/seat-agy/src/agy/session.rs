@@ -316,11 +316,18 @@ impl Drop for Lock {
 /// The lock beside the bindings. `None`: cap keeps this turn from it.
 fn lock_beside(login: &Path, b: &Binding) -> io::Result<Option<Lock>> {
     let file = binding_path(login, login.join("sessions/.locks").join(b.key()))?;
-    let opened = private_dir(file.parent().unwrap()).and_then(|()| open_lock(&file));
-    match opened {
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+    let locks = file.parent().unwrap();
+    match private_dir(locks).and_then(|()| open_lock(&file)) {
+        Err(e) if kept_out(&e, || locks.symlink_metadata().map(drop)) => Ok(None),
         file => Lock::new(file?).map(Some),
     }
+}
+
+/// Whether `e` is cap's refusal. Seatbelt lets mkdir answer that the directory exists,
+/// and refuses only the look at it (hgl-ai#5303).
+fn kept_out(e: &io::Error, look: impl FnOnce() -> io::Result<()>) -> bool {
+    let denied = |e: &io::Error| e.kind() == io::ErrorKind::PermissionDenied;
+    denied(e) || e.kind() == io::ErrorKind::AlreadyExists && look().is_err_and(|e| denied(&e))
 }
 
 /// Give the owner back the permissions a turn took from a directory.
@@ -1177,6 +1184,52 @@ mod tests {
 
     fn forget(login: &Path, b: &Binding) -> io::Result<bool> {
         super::forget(login, b, at(0))
+    }
+
+    #[test]
+    fn only_a_refused_look_makes_an_existing_directory_a_refusal() {
+        let no = || Err(io::ErrorKind::PermissionDenied.into());
+        let exists = io::ErrorKind::AlreadyExists.into();
+        assert!(kept_out(&exists, no));
+        assert!(!kept_out(&exists, || Ok(())));
+        assert!(!kept_out(&io::ErrorKind::NotFound.into(), no));
+        assert!(kept_out(&io::ErrorKind::PermissionDenied.into(), || Ok(())));
+    }
+
+    /// The test starts itself in a profile that hides the locks, as cap's does.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_keeps_a_turn_from_the_lock_beside() {
+        const LOGIN: &str = "SEAT_AGY_TEST_KEPT_OUT";
+        let b = Binding::from_value(&json!({
+            "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 12},
+            "number": 2,
+        }))
+        .unwrap();
+        if let Some(login) = std::env::var_os(LOGIN) {
+            assert!(lock_beside(Path::new(&login), &b).unwrap().is_none());
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let login = tmp.path().canonicalize().unwrap();
+        assert!(lock_beside(&login, &b).unwrap().is_some());
+        let name = std::thread::current().name().unwrap().to_owned();
+        let ran = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-D",
+                &format!("LOCKS={}", login.join("sessions/.locks").display()),
+            ])
+            .args([
+                "-p",
+                "(version 1)(allow default)(deny file* (subpath (param \"LOCKS\")))",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", &name])
+            .env(LOGIN, &login)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
     }
 
     /// The directories of the kept transcripts, by name.
