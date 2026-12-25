@@ -204,6 +204,14 @@ pub(super) async fn answer(
     }
 }
 
+/// The row of the request `id` in the seat's document. Null: it has none now.
+fn renewal(doc: Option<kit::Doc>, id: &str) -> Value {
+    let rows = doc.map(|doc| doc.value["renewed"].clone());
+    let rows = rows.as_ref().and_then(Value::as_array);
+    let row = rows.and_then(|rows| rows.iter().rev().find(|row| row["request"] == id));
+    row.cloned().unwrap_or_default()
+}
+
 impl Order {
     /// Send it as `hub`'s identity, which has to be the operator's.
     pub async fn send(&self, hub: &dyn Hub, tuning: &tuning::InForce) -> Result<Done> {
@@ -217,6 +225,7 @@ impl Order {
         let (id, reply) = answer(hub, draft, tuning).await?;
         let (way, item) = (self.body["way"].as_str().unwrap(), &self.body["item"]);
         let seat = serde_json::from_value::<Seat>(item["seat"].clone());
+        let named = seat.as_ref().ok().cloned();
         let item = match (item["id"].as_str(), seat) {
             (Some(id), _) => id.to_owned(),
             (None, Ok(seat)) => seat.key().map_err(anyhow::Error::msg)?,
@@ -240,7 +249,15 @@ impl Order {
                         text += &format!("  {}\n", line.as_str().unwrap_or_default());
                     }
                     value["set_aside"] = json!(bindings::list(&doc.value, "set_aside"));
-                    value["renewed"] = doc.value["after"]["renewed"].clone();
+                    let mut row = doc.value["after"]["renewed"].clone();
+                    if row.is_null()
+                        && let Some(seat) = named.or_else(|| Seat::from_key(&item).ok())
+                    {
+                        // Too large for the record: the seat's document has it.
+                        let key = seat::document(&seat::key(&seat)?);
+                        row = renewal(hub.doc_get(&key).await.ok().flatten(), &id);
+                    }
+                    value["renewed"] = row;
                     // The lines above have bounds, and this has none.
                     let lost = bindings::list(&value["renewed"], "lost").iter();
                     let lost: Vec<_> = lost.filter_map(Value::as_str).collect();

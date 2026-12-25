@@ -156,6 +156,27 @@ pub(super) async fn serve(
     }
 }
 
+pub(super) fn check_identity(hub: &dyn Hub, host: &str) -> kit::hub::Result<()> {
+    if hub.identity() != format!("bridge.{host}") || !kit::hub::is_seat(host) || host.contains('_')
+    {
+        return Err(kit::HubError::Invalid("wrong host identity".into()));
+    }
+    Ok(())
+}
+
+/// The kit's service of a bridge that starts now.
+pub(super) fn of_kit(hub: Arc<dyn Hub>, boot: &Boot, host: &str) -> Service {
+    let now = hub.clock().now();
+    let service = Service::new("bridge", env!("CARGO_PKG_VERSION"), hub)
+        .boot(boot.at, Some(host))
+        .started(now);
+    // The kit reads no id itself where it is given the boot.
+    match &boot.id {
+        Some(id) => service.boot_id(id),
+        None => service,
+    }
+}
+
 /// The service, and the link that tells when and why its seat loop ended.
 pub(super) async fn start(
     hub: Arc<dyn Hub>,
@@ -167,10 +188,7 @@ pub(super) async fn start(
     mpsc::Sender<oneshot::Sender<()>>,
 )> {
     let host = opts.host.clone();
-    if hub.identity() != format!("bridge.{host}") || !kit::hub::is_seat(&host) || host.contains('_')
-    {
-        return Err(kit::HubError::Invalid("wrong host identity".into()));
-    }
+    check_identity(&*hub, &host)?;
     let (contracts, senders) = match &opts.tree {
         Some(dir) => (
             Contracts::open(std::slice::from_ref(dir)),
@@ -240,16 +258,9 @@ pub(super) async fn start(
         }
     });
     // The service ends with the seat loop, in its error: joining it joins both.
-    let mut service = Service::new("bridge", env!("CARGO_PKG_VERSION"), Arc::new(link.beside()))
+    let running = of_kit(Arc::new(link.beside()), &boot, &host)
         .ways(&ways::WAYS)
         .override_versions(&[1, 2])
-        .boot(boot.at, Some(&host))
-        .started(bus.hub.clock().now());
-    // The kit reads no id itself where it is given the boot.
-    if let Some(id) = &boot.id {
-        service = service.boot_id(id);
-    }
-    let running = service
         .start(Inbox {
             requests,
             task,

@@ -25,13 +25,23 @@ contracts in the program"), so an old and a new bridge on one host each read the
 own. It reads no contracts directory. The key `contracts`, which install still
 writes for an older bridge, is accepted and not read.
 
-One bridge serves from a data directory: it holds `bridge.lock` there, and a
-second one ends at once. The boot that it states is the machine's, so a restart
-of the program is not a new boot, and a stopped drain stays stopped, also where the
-clock was set in between: a boot is known by its id, and by its time only where the
-host or the stored answer has no id.
+One bridge serves from a data directory: it holds `bridge.lock` there. One that
+starts while another has the lock is a standby (`src/standby.rs`, hgl-ai#4952): it
+sends its `up`, tells the service manager that it is ready and answers `health`, whose
+`standby` check says so. It takes no seat, note or bind, writes no report and no drain
+record, and gives any other request back, which comes again after `return_after_s`.
+Once the other has ended, however it ended, the standby takes the lock and starts as
+any bridge does, with an `up` of its own again. A signal ends a standby at once with
+exit 0, also while it answers `health` or takes over, and a start that then fails ends
+it with the error. It does not wait for its last pull, as a kill does not: a request
+that the hub gives to that pull comes again only after the hub's acknowledgement wait.
 
-SIGTERM or SIGINT ends it with exit 0. Running turns are cut short, as by a
+The boot that a bridge states is the machine's, so a restart of the program is not a
+new boot, and a stopped drain stays stopped, also where the clock was set in between:
+a boot is known by its id, and by its time only where the host or the stored answer
+has no id.
+
+SIGTERM or SIGINT ends a bridge with exit 0. Running turns are cut short, as by a
 crash, and the next start recovers them. It ends with an error, for its service
 manager to start it again, when the seat loop or the request service stops or
 the hub cannot be reached (exit 10).
@@ -361,9 +371,10 @@ without its group is one of these.
   does not take is `other_<digest>` there. Where the result still cannot be
   read, or is too large, only the seat, its binding numbers and `renewed` are written.
   - `voided` gets each number that no kept binding has, up to the greatest that the raw
-    document, `evt.coordinator.decision` or `evt.bridge.turn` shows. Each place that the hub
-    does not show after that one's last decision or start can have had one more: a void
-    binding stands above those. It stands for the others too where they do not fit.
+    document, `evt.coordinator.decision` or `evt.bridge.turn` shows. Each event of these kinds
+    that state's timeline of the task has after the last decision or start, and the hub shows
+    no more, counts as one number more. Without the timeline each hidden place counts. Only
+    where no document could hold the list does one void binding stand for it.
   - Without all of `bindings`, `voided`, `ended`, `closing` and `cleared` each kept binding is
     void, and the coordinator binds the worker again. A turn of such a binding gets its end
     too, as no bridge would end it and a bind waits for it.
@@ -371,6 +382,10 @@ without its group is one of these.
     with no end. It gets the end that the hub has, else one that is `failed` by `restart`. What
     else that takes (the asks that its note ended, a closure, the deputy's words) is read from
     the hub too. A writer's then owes its round end on its host, as after a restart.
+  - It gets none where the hub can have had one that it shows no more, since a second would
+    contradict it: where the timeline has the end's id, or, without that id, an
+    `evt.bridge.turn` that is hidden after the start; for a control seat, where its next turn
+    has started. Then `turn` is lost.
   - The request is done once those ends are out; until then it is asked again. The row in
     `renewed` counts as its own only with the raw copy.
   - A control seat's topics are those whose documents are not cleared.

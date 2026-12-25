@@ -116,6 +116,67 @@ fn hidden(gaps: &[(u64, u64)], place: u64) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
+/// What state's timeline of the task says there was, also where the hub shows it no more.
+struct Line {
+    /// The place, the id and the kind of each event on the task.
+    rows: Vec<(u64, String, String)>,
+    /// The last place that it is folded through.
+    through: u64,
+}
+
+impl Line {
+    /// The part `n` of the timeline at `key`, where it is by its contract and of the task.
+    async fn part(bus: &Bus, task: &Value, key: &str, n: u64) -> Result<Option<Value>> {
+        let doc = match n {
+            1 => bus.hub.doc_get(key).await,
+            _ => bus.hub.doc_get(&format!("{key}.{n}")).await,
+        };
+        let doc = match doc {
+            Err(HubError::Invalid(_)) => None,
+            doc => doc?,
+        };
+        let ours = |value: &Value| {
+            bus.check("doc.state.timeline.v1", value).is_ok()
+                && value["repo"] == task["repo"]
+                && value["issue"] == task["issue"]
+                && value["part"].as_u64().unwrap_or(1) == n
+        };
+        Ok(doc.map(|doc| doc.value).filter(ours))
+    }
+
+    /// None: state has none of the task, or not a whole one now.
+    async fn read(bus: &Bus, task: &Value) -> Result<Option<Self>> {
+        let (Some(repo), Some(issue)) = (task["repo"].as_str(), task["issue"].as_u64()) else {
+            return Ok(None);
+        };
+        let repo = key_token(repo).map_err(anyhow::Error::msg)?;
+        let key = format!("doc.state.timeline.{repo}.{issue}");
+        let Some(first) = Self::part(bus, task, &key, 1).await? else {
+            return Ok(None);
+        };
+        let mut parts = vec![first.clone()];
+        for n in 2..=first["parts"].as_u64().unwrap_or(1) {
+            let Some(next) = Self::part(bus, task, &key, n).await? else {
+                return Ok(None);
+            };
+            parts.push(next);
+        }
+        // The first part is written last.
+        if Self::part(bus, task, &key, 1).await?.as_ref() != Some(&first) {
+            return Ok(None);
+        }
+        let rows = parts.iter().flat_map(|part| list(part, "rows"));
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let rows = rows
+            .filter_map(|row| Some((row["place"].as_u64()?, text(&row["id"]), text(&row["kind"]))));
+        let through = first["folded"]["place"].as_u64().unwrap_or(0);
+        Ok(Some(Self {
+            rows: rows.collect(),
+            through,
+        }))
+    }
+}
+
 /// `what` and these parts, on as many lines as they need, but at most `room`. How many
 /// parts are not there.
 fn packed(what: &str, parts: &[String], room: usize) -> (Vec<String>, usize) {
@@ -251,6 +312,8 @@ struct Draw<'a> {
     lost: Vec<String>,
     /// The hub's events on turns and bindings, and the deputy's words, read once.
     feed: Option<feed::Feed>,
+    /// Read with them, for a worker or a topic.
+    line: Option<Line>,
 }
 
 impl<'a> Draw<'a> {
@@ -272,6 +335,7 @@ impl<'a> Draw<'a> {
             base,
             lost: Vec::new(),
             feed: None,
+            line: None,
         })
     }
 
@@ -342,6 +406,7 @@ impl<'a> Draw<'a> {
         if self.feed.is_none() {
             let kinds = [TURN, DECISION, SAID].map(str::to_owned);
             self.feed = Some(feed::read(&*self.bus.hub, &kinds).await?);
+            self.line = Line::read(self.bus, &seat::task(self.seat)).await?;
         }
         Ok(())
     }
@@ -390,6 +455,58 @@ impl<'a> Draw<'a> {
             .find(|msg| msg.body["id"] == *id)
     }
 
+    fn gaps(&self) -> &[(u64, u64)] {
+        self.feed
+            .as_ref()
+            .map_or(&[][..], |feed| feed.gaps.as_slice())
+    }
+
+    /// How many events of these kinds there can have been on the task after `place` that the
+    /// hub shows no more. Without the timeline each hidden place can have had one.
+    fn unseen(&self, place: u64, kinds: &[&str]) -> u64 {
+        let gaps = self.gaps();
+        let Some(line) = &self.line else {
+            return hidden(gaps, place);
+        };
+        let of = |(at, _, kind): &&(u64, String, String)| {
+            *at > place
+                && kinds.contains(&kind.as_str())
+                && gaps
+                    .iter()
+                    .any(|(first, last)| (first..=last).contains(&at))
+        };
+        let known = line.rows.iter().filter(of).count() as u64;
+        known.saturating_add(hidden(gaps, place.max(line.through)))
+    }
+
+    /// The seat's first start after `place`.
+    fn next_start(&self, place: u64) -> Option<u64> {
+        let mut starts = self.stated(&["started"]).map(|msg| msg.place.seq);
+        starts.find(|at| *at > place)
+    }
+
+    /// Whether an end of the turn that `start` began can be among the events that the hub
+    /// shows no more. `end_id`: the end's own id, where the document has it.
+    fn over(&self, start: &Message, end_id: Option<&str>) -> bool {
+        let place = start.place.seq;
+        if let (Some(line), Some(id)) = (&self.line, end_id)
+            && place <= line.through
+        {
+            return line.rows.iter().any(|(_, row, _)| row == id)
+                || hidden(self.gaps(), line.through) > 0;
+        }
+        if self.bound() {
+            return self.unseen(place, &[TURN]) > 0;
+        }
+        // A control seat's turn is of no task, and no timeline has it. Its next turn starts
+        // only once this one's end is out. With no next one a gap says nothing of it.
+        let next = self.next_start(place);
+        next.is_some_and(|next| {
+            let mut gaps = self.gaps().iter();
+            gaps.any(|(first, last)| *last > place && *first < next)
+        })
+    }
+
     /// Whether the new document has the end of the turn `id`.
     fn has_end(&self, id: &Value) -> bool {
         let mut ends = list(&self.next, "turns").iter();
@@ -409,17 +526,12 @@ impl<'a> Draw<'a> {
             let id = &msg.body["id"];
             !self.has_end(id) && self.end_of(id).is_none()
         };
-        // One that nothing names is the document's turn where no other can be open: a worker's
-        // or a topic's document keeps every end. A control seat's does not, so there the end
-        // can be where the hub shows nothing.
-        let ends = self.bound() && !dropped(&self.lost, "turns");
-        let sure = |msg: &&Message| {
-            let gaps = self
-                .feed
-                .as_ref()
-                .map_or(&[][..], |feed| feed.gaps.as_slice());
-            open(msg) && (ends || hidden(gaps, msg.place.seq) == 0)
-        };
+        // The end of one that nothing names can be where the hub shows nothing. An id that
+        // another event has is a damaged one.
+        let mut events = self.feed.iter().flat_map(|feed| &feed.events);
+        let end_id = turn["end_id"].as_str().filter(|id| is_id(id));
+        let end_id = end_id.filter(|id| !events.any(|msg| msg.env.id == *id));
+        let sure = |msg: &&Message| open(msg) && !self.over(msg, end_id);
         let all = || starts.iter().copied();
         all()
             .find(|msg| named(msg) && open(msg))
@@ -510,13 +622,14 @@ impl<'a> Draw<'a> {
             turn["again"] = json!({"note":note,"turn":doc.value["end"]["turn"]});
         }
         // The bridge names the note in each message of the deputy. An ask or a withdrawal has
-        // no note: one that came after the start is of this turn, as one runs at a time.
+        // no note: one that came before the next start is of this turn, as one runs at a time.
+        let until = self.next_start(began).unwrap_or(u64::MAX);
         let events = self.feed.iter().flat_map(|feed| &feed.events);
         let out = events.filter(|m| {
             let own = m.env.from_seat().as_ref() == Some(self.seat)
                 && m.env.sender.strip_prefix("bridge.").is_some_and(is_host);
             m.env.kind == SAID
-                && m.place.seq > began
+                && (began..until).contains(&m.place.seq)
                 && own
                 && m.body.get("note").is_none_or(|of| of == note)
         });
@@ -552,7 +665,8 @@ impl<'a> Draw<'a> {
     }
 
     /// Give `turn` its end: the one that the hub has, else that it failed by a restart.
-    /// False: the document cannot be read with it.
+    /// False: the document cannot be read with it, or the hub had one that it shows no more,
+    /// so that another would contradict it.
     async fn end(&mut self, mut turn: Value) -> Result<bool> {
         if self.has_end(&turn["id"]) {
             return Ok(true);
@@ -563,16 +677,31 @@ impl<'a> Draw<'a> {
             push(&mut next, "turns", row).map(|()| next)
         } else {
             let id = turn["id"].as_str().context("no turn id")?.to_owned();
-            let named = turn["end_id"].as_str().filter(|end| is_id(end));
-            let named = named.map(str::to_owned);
-            let own = format!("end-{:x}", Sha256::digest(&id));
-            let mut end_id = new_id();
-            for free in named.into_iter().chain([own]) {
-                if free != id && !self.taken(&free).await? {
-                    end_id = free;
-                    break;
-                }
+            let named = turn["end_id"].as_str();
+            let mut named = named
+                .filter(|end| is_id(end) && *end != id)
+                .map(str::to_owned);
+            if let Some(end) = &named
+                && self.taken(end).await?
+            {
+                named = None;
             }
+            let mut starts = self.stated(&["started"]);
+            let start = starts.find(|msg| msg.body["id"] == *id);
+            if start.is_some_and(|start| self.over(start, named.as_deref())) {
+                return Ok(false);
+            }
+            let end_id = match named {
+                Some(end) => end,
+                None => {
+                    let own = format!("end-{:x}", Sha256::digest(&id));
+                    if self.taken(&own).await? {
+                        new_id()
+                    } else {
+                        own
+                    }
+                }
+            };
             turn["end_id"] = json!(end_id);
             next["turn"] = turn;
             replies::commit(&seat::document(&self.name), &mut next);
@@ -644,11 +773,12 @@ impl<'a> Draw<'a> {
         self.end(turn).await
     }
 
-    /// The highest binding number that is known to be used, and one that is above each that
-    /// can have been. The events count in every case: a list that was cut short looks whole.
-    async fn used(&mut self) -> Result<(u64, u64)> {
+    /// The highest binding number that was used, or can have been. The events count in every
+    /// case: a list that was cut short looks whole.
+    async fn highest(&mut self) -> Result<u64> {
         self.read_events().await?;
         let feed = self.feed.as_ref().context("no events")?;
+        let mut known = highest(self.raw);
         let (mut top, mut last) = (0, 0);
         for msg in &feed.events {
             let binding = &msg.body["binding"];
@@ -660,44 +790,38 @@ impl<'a> Draw<'a> {
                 let used = self.of_turn(msg).then(|| number(binding));
                 (used, msg.body["phase"] != "started")
             };
+            let Some(used) = used.flatten() else {
+                continue;
+            };
+            known = known.max(used);
             // Numbers rise from one decision or start to the next. An end can be of an
-            // earlier binding, and come late.
-            if let Some(used) = used.flatten()
-                && (used > top || (used == top && !ended))
-            {
+            // earlier binding and come late, so it does not say how far they are.
+            if !ended && used >= top {
                 (top, last) = (used, msg.place.seq);
             }
         }
-        let known = highest(self.raw).max(top);
-        // Each hidden place after that can have had one more.
-        let above = known.saturating_add(hidden(&feed.gaps, last));
-        Ok((known, above.min(u64::MAX - 1)))
+        // Each hidden event after that can have had one more.
+        let above = known.saturating_add(self.unseen(last, &[DECISION, TURN]));
+        Ok(above.min(u64::MAX - 1))
     }
 
-    /// No number up to `known` is given again: `voided` gets each that no binding has. With
-    /// `list` false, or where they are too many, one void binding on `host` stands for them.
-    /// It stands for the numbers up to `above` too, which only can have been used.
-    fn void_unbound(
-        next: &mut Value,
-        (known, above): (u64, u64),
-        host: &str,
-        list_all: bool,
-    ) -> Result<()> {
+    /// No number up to `highest` is given again: `voided` gets each that no binding has.
+    /// Where no document could hold the list, or `list_all` is false as this one cannot, one
+    /// void binding on `host` stands for it.
+    fn void_unbound(next: &mut Value, highest: u64, host: &str, list_all: bool) -> Result<()> {
         let bindings = list(next, "bindings").iter();
         let kept: BTreeSet<_> = bindings.filter_map(|b| b["number"].as_u64()).collect();
         let mut voided = list(next, "voided").to_vec();
         let mut there = kept.clone();
         there.extend(voided.iter().filter_map(Value::as_u64));
-        let missing = known - there.range(..=known).count() as u64;
+        let missing = highest - there.range(..=highest).count() as u64;
         // Each takes two bytes or more.
-        let listed = missing == 0 || (list_all && missing <= MAX_DOC_BYTES as u64 / 2);
-        if listed {
-            let unbound = (1..=known).filter(|n| !there.contains(n));
+        if missing == 0 || (list_all && missing <= MAX_DOC_BYTES as u64 / 2) {
+            let unbound = (1..=highest).filter(|n| !there.contains(n));
             voided.extend(unbound.map(|n| json!(n)));
-        }
-        if (above > known || !listed) && kept.last().is_none_or(|last| *last < above) {
-            voided.retain(|n| *n != above);
-            let row = json!({"number":above,"host":host,"void":true});
+        } else if kept.last().is_none_or(|last| *last < highest) {
+            voided.retain(|n| *n != highest);
+            let row = json!({"number":highest,"host":host,"void":true});
             push(next, "bindings", row)?;
         }
         if !voided.is_empty() || next.get("voided").is_some() {
@@ -762,7 +886,7 @@ impl<'a> Draw<'a> {
             }
         }
         let turn = self.settle_turn(forced).await?;
-        let used = if bound { self.used().await? } else { (0, 0) };
+        let used = if bound { self.highest().await? } else { 0 };
         self.list_topics().await?;
         let whole = turn
             && self.raw.is_object()
@@ -771,13 +895,11 @@ impl<'a> Draw<'a> {
         let renewed = |whole: bool, lost: &[String]| json!({"request":request,"revision":at.0,"turns_whole":whole,"lost":lost});
         let host = self.bus.host()?;
         let fits = |next: &Value| recovery::seat_write_fits(next, at);
-        for list_all in [true, false] {
-            let mut next = self.next.clone();
-            Self::void_unbound(&mut next, used, host, list_all)?;
-            push(&mut next, "renewed", renewed(whole, &self.lost))?;
-            if self.reads(&next) && fits(&next)? {
-                return Ok(next);
-            }
+        let mut next = self.next.clone();
+        Self::void_unbound(&mut next, used, host, true)?;
+        push(&mut next, "renewed", renewed(whole, &self.lost))?;
+        if self.reads(&next) && fits(&next)? {
+            return Ok(next);
         }
         // Too large, or its parts do not read together: this always gets past.
         let raw = self.raw;
@@ -788,25 +910,18 @@ impl<'a> Draw<'a> {
         let mut names: BTreeSet<_> = lost.filter(|part| !part.contains('[')).collect();
         names.extend(fields.map(|(field, _)| part(field)));
         self.lost = names.into_iter().collect();
-        for list_all in [true, false] {
-            let mut least = self.base.clone();
-            Self::void_unbound(&mut least, used, host, list_all)?;
-            let bare = least.clone();
-            push(&mut least, "renewed", renewed(false, &self.lost))?;
-            if fits(&least)? {
-                return Ok(least);
-            }
-            least = bare;
-            if !list_all {
-                // The row without its names, and the header of the write.
-                let row = renewed(false, &[]).to_string().len();
-                let taken = least.to_string().len() + row + 256;
-                let lost = trimmed(&self.lost, MAX_DOC_BYTES.saturating_sub(taken));
-                push(&mut least, "renewed", renewed(false, &lost))?;
-                return Ok(least);
-            }
+        let mut least = self.base.clone();
+        Self::void_unbound(&mut least, used, host, true)?;
+        if !fits(&least)? {
+            least = self.base.clone();
+            Self::void_unbound(&mut least, used, host, false)?;
         }
-        anyhow::bail!("no document fits")
+        // As many names as have room beside the numbers, the row and the header of the write.
+        let row = renewed(false, &[]).to_string().len();
+        let taken = least.to_string().len() + row + 256;
+        let lost = trimmed(&self.lost, MAX_DOC_BYTES.saturating_sub(taken));
+        push(&mut least, "renewed", renewed(false, &lost))?;
+        Ok(least)
     }
 }
 
@@ -1006,6 +1121,20 @@ mod tests {
             hub.publish(draft).await.unwrap().place
         }
 
+        /// State's timeline of the task, folded through the place `through`.
+        async fn timeline(&self, rows: &[(u64, &str)], through: u64) {
+            let row = |(place, kind): &(u64, &str)| {
+                json!({"place":place,"id":format!("row-{place}"),"kind":kind,
+                    "at":"20261219T120000Z","state":"CODING"})
+            };
+            let rows: Vec<_> = rows.iter().map(row).collect();
+            let doc = json!({"repo":"demo","issue":12,"rows":rows,
+                "folded":{"place":through,"id":"last"}});
+            let state = self.p.hub.connect("state");
+            let key = "doc.state.timeline.demo.12";
+            state.doc_create(key, doc).await.unwrap();
+        }
+
         async fn write(&self, raw: &Value) -> Revision {
             let hub = &self.ways.bus.hub;
             hub.doc_create(KEY, raw.clone()).await.unwrap()
@@ -1176,20 +1305,36 @@ mod tests {
         assert_eq!(bindings::next_number(&doc), 3);
     }
 
-    /// The decision for 2 is gone, and the list looks whole. An end of 1 came after it.
+    /// The decision for 2 is gone, and the list looks whole. An end of 1 came after it, which
+    /// does not say how far the numbers are.
     #[tokio::test(start_paused = true)]
     async fn a_hidden_event_can_have_had_a_number() {
-        let r = R::new();
-        r.decide(1).await;
-        let gone = r.decide(2).await;
-        r.state("end-1", ended(T1)).await;
-        r.p.hub.remove(&gone);
-        let doc = r.renews(bad()).await;
-        assert!(doc.get("voided").is_none());
-        let row = json!({"number":2,"host":"one","void":true});
-        assert_eq!(doc["bindings"], json!([bad()["bindings"][0], row]));
-        assert_eq!(bindings::next_number(&doc), 3);
-        assert_eq!(bindings::in_force(&doc).unwrap()["number"], 1);
+        for (both, voided) in [(false, json!([2])), (true, json!([2, 3]))] {
+            let r = R::new();
+            let first = r.decide(1).await;
+            let second = r.decide(2).await;
+            r.state("end-1", ended(T1)).await;
+            r.p.hub.remove(&second);
+            if both {
+                r.p.hub.remove(&first);
+            }
+            let doc = r.renews(bad()).await;
+            assert_eq!(doc["voided"], voided);
+            assert_eq!(doc["bindings"], bad()["bindings"]);
+        }
+    }
+
+    /// The timeline has the task's events, so a gap without one of them hides no number.
+    #[tokio::test(start_paused = true)]
+    async fn a_hidden_event_of_another_task_had_no_number() {
+        for (kind, voided) in [(DECISION, json!([2])), ("evt.forge.pr", Value::Null)] {
+            let r = R::new();
+            r.decide(1).await;
+            let gone = r.decide(2).await;
+            r.timeline(&[(gone.seq, kind)], gone.seq).await;
+            r.p.hub.remove(&gone);
+            assert_eq!(r.renews(bad()).await["voided"], voided);
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1302,20 +1447,54 @@ mod tests {
         assert_eq!(r.ends(T1).len(), 1);
     }
 
-    /// The hub lost an event of somebody else after the start.
+    /// The hub lost an event after the start. The timeline says whether that was of a turn of
+    /// the task, and so can have been the end.
     #[tokio::test(start_paused = true)]
-    async fn a_gap_after_the_only_open_start_does_not_hide_the_turn() {
+    async fn a_gap_hides_the_end_of_a_turn_only_where_there_was_one() {
+        for turn in [json!({}), json!({ "id": T1 })] {
+            for ended in [false, true] {
+                let r = R::new();
+                r.state(T1, began(T1)).await;
+                let gone = r.state("gone-1", began(T2)).await;
+                let last = r.decide(1).await;
+                let row = (gone.seq, TURN);
+                r.timeline(
+                    if ended {
+                        std::slice::from_ref(&row)
+                    } else {
+                        &[]
+                    },
+                    last.seq,
+                )
+                .await;
+                r.p.hub.remove(&gone);
+                let mut raw = bad();
+                raw["asks"] = json!([]);
+                raw["turn"] = turn.clone();
+                raw["turns"] = json!([{"id":"bad"}]);
+                let doc = r.renews(raw).await;
+                assert_eq!(r.ends(T1).len(), usize::from(!ended), "{turn}");
+                let lost = &doc["renewed"][0]["lost"];
+                assert_eq!(*lost, json!(["turns[0]", "turn"]));
+            }
+        }
+    }
+
+    /// The document still has the end's id, and the timeline has no such event.
+    #[tokio::test(start_paused = true)]
+    async fn an_end_id_that_no_event_had_is_of_a_turn_with_no_end() {
         let r = R::new();
         r.state(T1, began(T1)).await;
-        let gone = r.state(T2, began(T2)).await;
-        r.decide(1).await;
+        let gone = r.state("gone-1", began(T2)).await;
+        let last = r.decide(1).await;
+        r.timeline(&[(gone.seq, TURN)], last.seq).await;
         r.p.hub.remove(&gone);
         let mut raw = bad();
-        raw["asks"] = json!([]);
-        raw["turn"] = json!({});
-        let doc = r.renews(raw).await;
-        assert_eq!(r.ends(T1).len(), 1);
-        assert_eq!(doc["renewed"][0]["turns_whole"], true);
+        raw["turn"] = json!({"id":T1,"end_id":"end-1"});
+        r.renews(raw).await;
+        let ends = r.ends(T1);
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0].env.id, "end-1");
     }
 
     /// The note cites a live wait, and is the reply to a build that this did not ask for.
@@ -1363,6 +1542,28 @@ mod tests {
         assert_eq!(ends[0], old);
         assert_eq!(ends[1]["body"]["id"], T2);
         assert_eq!(next["renewed"][0]["turns_whole"], true);
+    }
+
+    /// A gap alone does not end a control seat's turn. Its next start does: that one's end was
+    /// out before, wherever it is now.
+    #[tokio::test(start_paused = true)]
+    async fn a_control_seats_next_start_shows_that_a_hidden_end_was_out() {
+        let desk = Seat::from_key("control.desk").unwrap();
+        for again in [false, true] {
+            let r = R::new();
+            r.state(T1, of_desk(began(T1), &desk, "designer")).await;
+            let gone = r.decide(1).await;
+            if again {
+                r.state(T2, of_desk(began(T2), &desk, "designer")).await;
+            }
+            r.decide(2).await;
+            r.p.hub.remove(&gone);
+            let raw = json!({"seat":desk,"turn":{"id":T1}});
+            let draw = Draw::new(&r.ways.bus, &desk, &raw).unwrap();
+            let next = draw.finish(Revision(5), "r1").await.unwrap();
+            assert_eq!(list(&next, "turns").len(), usize::from(!again));
+            assert_eq!(next["renewed"][0]["turns_whole"], !again);
+        }
     }
 
     /// An ask or a withdrawal of the deputy names no note, and is speech all the same.
@@ -1450,7 +1651,7 @@ mod tests {
 
     /// The names of what was lost are nearly as large as the document was.
     #[tokio::test(start_paused = true)]
-    async fn the_least_document_fits_and_names_every_part() {
+    async fn the_least_document_has_each_number_and_the_names_that_fit() {
         let r = R::new();
         let mut raw = bad();
         raw["bindings"] = json!([{"number":10_000}]);
@@ -1463,8 +1664,10 @@ mod tests {
         raw["pad"] = json!("x".repeat(room));
         let doc = r.renews(raw).await;
         assert!(recovery::seat_write_fits(&doc, Revision(u64::MAX)).unwrap());
-        assert_eq!(bindings::next_number(&doc), 10_001);
-        // Those, `asks`, `bindings` and `pad`.
-        assert_eq!(list(&doc["renewed"][0], "lost").len(), 18_503);
+        assert_eq!(doc["voided"].as_array().unwrap().len(), 10_000);
+        assert_eq!(doc["bindings"], json!([]));
+        let lost = list(&doc["renewed"][0], "lost");
+        assert!(lost.len() > 17_000, "{}", lost.len());
+        assert_eq!(lost.last().unwrap(), "other");
     }
 }
