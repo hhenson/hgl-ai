@@ -1018,10 +1018,15 @@ mod tests {
         let query = |stale: Option<std::time::Duration>, filter: ListFilter<'_>| {
             let mut measured = Vec::new();
             let rows = trees
-                .rows_with_clock(|| now, stale, filter, |dir| {
-                    measured.push(dir.to_path_buf());
-                    (100, None)
-                })
+                .rows_with_clock(
+                    || now,
+                    stale,
+                    filter,
+                    |dir| {
+                        measured.push(dir.to_path_buf());
+                        (100, None)
+                    },
+                )
                 .unwrap();
             (rows, measured)
         };
