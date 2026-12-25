@@ -995,9 +995,8 @@ fn filter_results(
     hosts: Vec<Value>,
     notes: Vec<Value>,
 ) -> (Vec<Value>, Vec<Value>) {
-    let keep = |note: &Value| {
-        seat_of(&note["seat"]).is_some_and(|seat| matches_seat(view, filter, &seat))
-    };
+    let keep =
+        |note: &Value| seat_of(&note["seat"]).is_some_and(|seat| matches_seat(view, filter, &seat));
     let notes: Vec<Value> = notes.into_iter().filter(keep).collect();
     let note_hosts: BTreeSet<String> = notes
         .iter()
