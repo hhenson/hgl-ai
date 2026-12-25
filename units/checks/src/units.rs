@@ -2056,7 +2056,10 @@ fn collect_anchored_vars(env: &ScanEnv<'_>) -> Vec<AnchoredVar> {
                 .iter()
                 .rev()
                 .find(|v| v.name == name && v.start <= stmt_start && stmt_start < v.scope_end)
-                .map_or_else(|| enclosing_block_end(env.code, stmt_start), |v| v.scope_end);
+                .map_or_else(
+                    || enclosing_block_end(env.code, stmt_start),
+                    |v| v.scope_end,
+                );
             (term_pos + 1, outer_end)
         } else {
             (term_pos + 1, enclosing_block_end(env.code, stmt_start))
@@ -2408,8 +2411,7 @@ fn scan_builders(
         }
         if let Some((cmd_var, block_end, term_pos)) = binding_lhs_of(env.code, m.start()) {
             for call_end in builder_var_calls(env.code, &cmd_var, term_pos + 1, block_end) {
-                for (name, a_start, a_end, off) in
-                    method_chain(env.code, env.no_comments, call_end)
+                for (name, a_start, a_end, off) in method_chain(env.code, env.no_comments, call_end)
                 {
                     if name == "current_dir" {
                         handled.push((a_start, a_end));
@@ -2550,7 +2552,9 @@ fn rust_unit_reads(
             continue;
         };
         let args = split_args(&code, open + 1, close);
-        if cap.get(1).is_some_and(|m| m.as_str() == "copy") && let Some(&dst) = args.get(1) {
+        if cap.get(1).is_some_and(|m| m.as_str() == "copy")
+            && let Some(&dst) = args.get(1)
+        {
             handled.push(dst);
         }
         if let Some(&(s, e)) = args.first()
@@ -2558,7 +2562,14 @@ fn rust_unit_reads(
         {
             let win = env.windows_at(whole.start());
             let allow_dir = is_build_rs || ends_with_sep(lit, win);
-            hits.path(whole.start(), &env.unit_dir, lit, allow_dir, !is_build_rs, win);
+            hits.path(
+                whole.start(),
+                &env.unit_dir,
+                lit,
+                allow_dir,
+                !is_build_rs,
+                win,
+            );
         }
     }
     let imported_fs = imported_fs_fns(&code);
@@ -2581,7 +2592,9 @@ fn rust_unit_reads(
                 continue;
             };
             let args = split_args(&code, open + 1, close);
-            if orig == "copy" && let Some(&dst) = args.get(1) {
+            if orig == "copy"
+                && let Some(&dst) = args.get(1)
+            {
                 handled.push(dst);
             }
             if let Some(&(s, e)) = args.first()
@@ -2589,7 +2602,14 @@ fn rust_unit_reads(
             {
                 let win = env.windows_at(ident.start());
                 let allow_dir = is_build_rs || ends_with_sep(lit, win);
-                hits.path(ident.start(), &env.unit_dir, lit, allow_dir, !is_build_rs, win);
+                hits.path(
+                    ident.start(),
+                    &env.unit_dir,
+                    lit,
+                    allow_dir,
+                    !is_build_rs,
+                    win,
+                );
             }
         }
     }
