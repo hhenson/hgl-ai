@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use futures::FutureExt as _;
 use hgl_ai_deploy::{Boot, Deploy, Options, command, serve, upgrade};
 use hgl_ai_kit::{
     UtcClock,
@@ -6,7 +7,6 @@ use hgl_ai_kit::{
     hub::{cred::Credential, nats::NatsHub},
     way::boot_id,
 };
-use futures::FutureExt as _;
 use std::sync::Arc;
 use tokio::signal::unix::{SignalKind, signal};
 
