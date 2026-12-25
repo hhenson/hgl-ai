@@ -299,6 +299,7 @@ impl Lander {
             // A try that fails is final, so none rests on what an earlier one left.
             lane.remotes = Some(self.own_remotes(repo, &s, None).await?);
         }
+        let mut active = s;
         let mut why = String::new();
         let mut tries = 0;
         loop {
@@ -309,8 +310,19 @@ impl Lander {
             }
             tries += 1;
             let (file, _) = permitted(&current, req, ov)?;
-            let tried = match self.plan(&mut lane, &current, &file, &named).await {
-                Ok(plan) => self.push(&current, &lane, &named, plan).await,
+            let target_changed = current.forge != active.forge || current.mirror != active.mirror;
+            if target_changed || current.figures.git_seconds != active.figures.git_seconds {
+                lane.remotes = Some(
+                    self.own_remotes(repo, &current, lane.remotes.take())
+                        .await?,
+                );
+                if target_changed {
+                    lane.visits = None;
+                }
+            }
+            active = current;
+            let tried = match self.plan(&mut lane, &active, &file, &named).await {
+                Ok(plan) => self.push(&active, &lane, &named, plan).await,
                 Err(e) => Err(e),
             };
             match tried {
@@ -325,7 +337,7 @@ impl Lander {
                 Err(e) if e.is::<Unmet>() || e.is::<Stuck>() => return Err(e),
                 Err(e) => why = format!("{e:#}"),
             }
-            if let Some(settled) = self.settled(&current, &lane, &named).await? {
+            if let Some(settled) = self.settled(&active, &lane, &named).await? {
                 keep(held, lane, &settled);
                 return Ok(settled);
             }

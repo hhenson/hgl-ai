@@ -220,6 +220,8 @@ fn digest(value: &Value) -> String {
 /// The most page keys kept directly in one directory (the plan or a directory page).
 /// Even with maximum-length repo and override IDs, 128 keys stay well inside a hub document.
 const DIR_PAGES: usize = 128;
+/// Deepest nested directory tree accepted when reading a plan (`128^8` pages).
+const MAX_DIR_DEPTH: usize = 8;
 
 /// Write this list in documents under `name`, as it can be too long for one. If there are more
 /// than [DIR_PAGES] pages, group their keys into directory pages so the plan itself stays small
@@ -268,14 +270,39 @@ async fn write_pages<T: Serialize>(
 
 async fn read_pages<T: DeserializeOwned>(hub: &dyn Hub, names: &[String]) -> Result<Vec<T>> {
     let mut all = Vec::new();
-    let mut open: Vec<String> = names.iter().rev().cloned().collect();
-    while let Some(name) = open.pop() {
+    let mut open: Vec<(String, usize)> = names.iter().rev().cloned().map(|n| (n, 0)).collect();
+    while let Some((name, depth)) = open.pop() {
+        ensure!(
+            depth <= MAX_DIR_DEPTH,
+            "the plan directory is too deep at {name}"
+        );
         let page = hub.doc_get(&name).await?;
         let page = page.with_context(|| format!("the plan has lost {name}"))?;
-        if let Some(children) = page.value.get("pages") {
-            let children: Vec<String> = serde_json::from_value(children.clone())?;
-            open.extend(children.into_iter().rev());
+        let (stem, want) = name
+            .rsplit_once('-')
+            .with_context(|| format!("invalid plan page name {name}"))?;
+        ensure!(
+            digest(&page.value) == want,
+            "the plan page {name} was changed"
+        );
+        if let Some(base) = stem.strip_suffix("-dir") {
+            let obj = page
+                .value
+                .as_object()
+                .filter(|obj| obj.len() == 1 && obj.contains_key("pages"))
+                .with_context(|| format!("invalid plan directory {name}"))?;
+            let children: Vec<String> = serde_json::from_value(obj["pages"].clone())?;
+            ensure!(!children.is_empty(), "empty plan directory {name}");
+            let prefix = format!("{base}-");
+            for child in &children {
+                ensure!(
+                    child != &name && child.starts_with(&prefix),
+                    "invalid plan directory entry {child} in {name}"
+                );
+            }
+            open.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
         } else {
+            ensure!(page.value.is_array(), "invalid plan page {name}");
             all.extend(serde_json::from_value::<Vec<T>>(page.value)?);
         }
     }
@@ -1637,6 +1664,49 @@ mod tests {
             .map(|w| w.value.to_string().len());
         assert!(dir_sizes.max().is_some_and(|n| n < MAX_DOC_BYTES));
         assert_eq!(read_pages::<String>(&hub, &names).await?, many);
+        // A damaged directory document is rejected rather than silently dropping entries.
+        let damaged = &names[0];
+        let rev = hub.doc_get(damaged).await?.unwrap().revision;
+        hub.doc_update(damaged, json!({"pages": []}), rev).await?;
+        let err = read_pages::<String>(&hub, &names).await.unwrap_err();
+        assert!(err.to_string().contains("was changed"), "{err}");
+        // Even with matching digests, empty or malformed directory shapes and leaf non-arrays fail.
+        for (prefix, value, expected) in [
+            (
+                "doc.lander.renewal.demo.r.bad-dir",
+                json!({"pages": []}),
+                "empty plan directory",
+            ),
+            (
+                "doc.lander.renewal.demo.r.bad-dir",
+                json!({"pages": ["doc.lander.renewal.demo.r.bad-0"], "extra": 1}),
+                "invalid plan directory",
+            ),
+            (
+                "doc.lander.renewal.demo.r.bad-dir",
+                json!({"pages": ["doc.lander.renewal.other.r.bad-0"]}),
+                "invalid plan directory entry",
+            ),
+            (
+                "doc.lander.renewal.demo.r.leaf",
+                json!({"pages": []}),
+                "invalid plan page",
+            ),
+        ] {
+            let key = format!("{prefix}-{}", digest(&value));
+            write_once(&hub, &key, value).await?;
+            let err = read_pages::<String>(&hub, &[key]).await.unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+        // A repository name containing `-dir-` does not confuse leaf and directory keys.
+        let dir_repo = write_pages(
+            &hub,
+            "doc.lander.renewal.my-dir-repo.r.lost",
+            &["only".to_owned()],
+            page_bytes,
+        )
+        .await?;
+        assert_eq!(read_pages::<String>(&hub, &dir_repo).await?, ["only"]);
         assert!(
             write_pages::<LandAsk>(&hub, "doc.x.y", &[], page_bytes)
                 .await?
