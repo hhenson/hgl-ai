@@ -108,9 +108,9 @@ seat's.
 - No time limit of its own ends a turn that hangs: cap ends the model's run, and
   `bridge end turn` the rest. The request goes to the new bridge, which passes it on.
 - From the signal on no turn starts, also in a step that the seat loop is at.
-- A last turn keeps the lock of its tree until its command ends. A free that is under way
-  goes on, and none is tried again: the next bridge has each claim that is left in its
-  first listing of the trees.
+- A last turn keeps the lock of its tree until its command ends. No free is tried again;
+  one already under way may be interrupted when the bridge exits, and the next bridge
+  retries each remaining claim from its recovery and first listing of the trees.
 - An outage of the hub is waited out up to the lease while a turn runs, and not at all
   without one or after the second signal: the exit is 0 all the same.
 - The next bridge reads the logins. The old one tells it of each last turn, and whether it
