@@ -1052,10 +1052,13 @@ impl Bound {
         let owing = bindings::owing(&self.seen, host).last();
         let barred = state.barred(&cfg, &seat::task(&self.seat), now).is_some();
         let mut i = 0;
+        // An `assign` waits for the records of the work: the later ones wait behind it.
+        let mut looks = false;
         while let Some(d) = self.pending.get(i) {
             let msg = d.message.as_ref().unwrap();
             let passes = self.known.delivers(msg);
             if self.owed.holds(msg, now)
+                || (looks && dispatch::assigns(&self.seen, msg))
                 || self.known.stays(msg)
                 || (held && !passes)
                 || (dispatch::waits(&bus.senders, &self.seen, msg) && !self.gives_up(msg))
@@ -1133,7 +1136,11 @@ impl Bound {
                     return self.ack_settled(bus).await;
                 }
                 // The watch gives the write that came between.
-                work::Begun::Not => i += 1,
+                work::Begun::Not => {
+                    looks |= dispatch::assigns(&self.seen, &whole)
+                        && bus.bound.kin.awaits(&whole.env.id, false);
+                    i += 1;
+                }
             }
         }
         Ok(())
@@ -1145,8 +1152,10 @@ impl Bound {
     async fn judge(&mut self, bus: &Bus) {
         let value = &self.seen;
         let (mut ended, mut given_up) = (Vec::new(), Vec::new());
-        let notes = self.pending.iter().filter_map(|d| d.message.as_ref().ok());
-        let assigns: Vec<_> = notes.filter(|m| dispatch::assigns(value, m)).collect();
+        // Whether the work is over is the same for each of them, however many wait. The
+        // admission asks for its own.
+        let mut notes = self.pending.iter().filter_map(|d| d.message.as_ref().ok());
+        let assign = notes.find(|msg| dispatch::assigns(value, msg));
         for ask in list(value, "asks").iter().filter(|a| dispatch::waiting(a)) {
             for msg in self.pending.iter().filter_map(|d| d.message.as_ref().ok()) {
                 let proven = match replies::prove(bus, value, ask, msg).await {
@@ -1164,12 +1173,11 @@ impl Bound {
             if ended.contains(&ask["id"]) {
                 continue;
             }
-            for msg in &assigns {
-                if replies::gives_up(bus, value, ask, msg).await {
-                    ended.push(ask["id"].clone());
-                    given_up.push(ask["id"].clone());
-                    break;
-                }
+            if let Some(msg) = assign
+                && replies::gives_up(bus, value, ask, msg).await
+            {
+                ended.push(ask["id"].clone());
+                given_up.push(ask["id"].clone());
             }
         }
         self.ended = ended;

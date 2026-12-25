@@ -95,14 +95,24 @@ struct Known {
 impl Known {
     /// Whether a look for `note`, or its last one, waits for the follower.
     fn awaits(&self, note: &str, last: bool) -> bool {
-        let of = |need: &Need| need.1 == note && (need.2 || !last);
-        self.of.values().any(|i| i.awaited.keys().any(of))
+        let of = |index: &Index| {
+            let needs = index.awaited.range(needs_of(note)..).map(|(need, _)| need);
+            let mut own = needs.take_while(|need| need.0 == note);
+            own.any(|need| need.2 || !last)
+        };
+        self.of.values().any(of)
     }
 }
 
-/// What a look needs the records for: what they are of, the note that it is for (without
-/// one, again what they are of), and whether it is that note's last look.
+/// What a look needs the records for: the note that it is for (without one, what they are
+/// of), what they are of, and whether it is that note's last look. The note comes first,
+/// so a look passes only its own among those of a long queue.
 type Need = (String, String, bool);
+
+/// Where the needs of `note` begin.
+fn needs_of(note: &str) -> Need {
+    (note.to_owned(), String::new(), false)
+}
 
 /// The records under one prefix, and what is known of their being all.
 #[derive(Default)]
@@ -188,17 +198,17 @@ impl Kin {
         let awaited = std::mem::take(&mut index.awaited).into_iter();
         let (had, later): (BTreeMap<_, _>, _) = awaited.partition(|(_, n)| *n <= asked);
         index.awaited = later;
-        let notes: BTreeSet<String> = had.keys().map(|need| need.1.clone()).collect();
+        let notes: BTreeSet<String> = had.keys().map(|need| need.0.clone()).collect();
         let had = had.into_keys().map(|need| (need, proof));
         index.granted.extend(had);
         let awaited = known.of.values().flat_map(|index| index.awaited.keys());
-        let waits: BTreeSet<String> = awaited.map(|need| need.1.clone()).collect();
+        let waits: BTreeSet<String> = awaited.map(|need| need.0.clone()).collect();
         for index in known.of.values_mut() {
             index.granted.retain(|need, given| {
-                if notes.contains(&need.1) {
+                if notes.contains(&need.0) {
                     *given = proof;
                 }
-                waits.contains(&need.1) || given.holds(now, passes)
+                waits.contains(&need.0) || given.holds(now, passes)
             });
         }
         !notes.is_empty()
@@ -207,8 +217,8 @@ impl Kin {
     /// The admission of `note` is decided: another one needs its own proof.
     fn spent(&self, note: &str) {
         for index in self.known.lock().unwrap().of.values_mut() {
-            index.awaited.retain(|need, _| need.1 != note);
-            index.granted.retain(|need, _| need.1 != note);
+            index.awaited.retain(|need, _| need.0 != note);
+            index.granted.retain(|need, _| need.0 != note);
         }
     }
 
@@ -228,7 +238,7 @@ impl Kin {
             let index = known.of.entry(of.into()).or_default();
             // What the last look was given is newer than what the first one needs.
             let granted = [last, true].iter().any(|last| {
-                let need = (kin.to_owned(), note.clone(), *last);
+                let need = (note.clone(), kin.to_owned(), *last);
                 let given = index.granted.get(&need);
                 given.is_some_and(|given| waits || given.holds(now, passes))
             });
@@ -237,15 +247,15 @@ impl Kin {
                 Some(index.of(kin))
             } else {
                 index.asks += 1;
-                let need = (kin.to_owned(), note.clone(), last);
+                let need = (note.clone(), kin.to_owned(), last);
                 index.awaited.entry(need).or_insert(index.asks);
                 None
             };
             // The note is still looked for, so what its first looks were given serves on.
             for index in known.of.values_mut() {
-                for (need, given) in &mut index.granted {
-                    let first = need.1 == note && !need.2;
-                    if first && (waits || given.holds(now, passes)) {
+                let given = index.granted.range_mut(needs_of(&note)..);
+                for (need, given) in given.take_while(|(need, _)| need.0 == note) {
+                    if !need.2 && (waits || given.holds(now, passes)) {
                         given.pass = passes;
                     }
                 }

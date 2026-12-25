@@ -21,6 +21,8 @@ pub(super) struct Away {
     failed: Arc<watch::Sender<usize>>,
     /// The lists of the build records that were begun, and how many of them may end.
     lists: Arc<watch::Sender<(usize, usize)>>,
+    /// The reads of a build record.
+    reads: Arc<Mutex<usize>>,
 }
 
 impl Away {
@@ -35,7 +37,12 @@ impl Away {
             is_down: Default::default(),
             failed: Arc::new(watch::Sender::new(0)),
             lists: Arc::new(watch::Sender::new((0, usize::MAX))),
+            reads: Default::default(),
         }
+    }
+    /// How often a build record was read since this was last asked.
+    pub(super) fn reads(&self) -> usize {
+        std::mem::take(&mut *self.reads.lock().unwrap())
     }
     /// Each later list of the build records takes until it is let go.
     pub(super) fn lists_slowly(&self) {
@@ -212,6 +219,9 @@ impl Hub for Away {
         self.hub.settled(identity, durable, place).await
     }
     async fn doc_get(&self, name: &str) -> hub::Result<Option<Doc>> {
+        if name.starts_with("doc.builder.build.") {
+            *self.reads.lock().unwrap() += 1;
+        }
         self.call(name, &Value::Null, self.hub.doc_get(name)).await
     }
     async fn doc_get_at(&self, name: &str, revision: Revision) -> hub::Result<Option<Doc>> {
