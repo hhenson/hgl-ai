@@ -7,6 +7,7 @@ use std::{
     sync::Arc,
 };
 
+use hgl_ai_console::settings::Live;
 use hgl_ai_kit::{
     Hub, UtcClock,
     testing::{hub_process::OwnedDir, layout::LaidOut},
@@ -17,6 +18,31 @@ use super::{Daemon, layout, program};
 #[path = "../support/signin.rs"]
 pub mod common;
 use common::*;
+
+/// A [`Harness`] for the real program, which judges each directory from the root on. A
+/// builder's temporary directory lies below its work directory of mode 775, and the program
+/// rightly takes no users from there. So this takes the first place that the program accepts,
+/// and names what was refused.
+pub fn guarded(providers: &Providers, apple_pem: &str, more: &str) -> Harness {
+    let mut refused = Vec::new();
+    for place in [std::env::temp_dir(), "/tmp".into(), "/var/tmp".into()] {
+        let dir = match tempfile::tempdir_in(&place) {
+            Ok(dir) => dir,
+            Err(e) => {
+                refused.push(format!("{}: {e}", place.display()));
+                continue;
+            }
+        };
+        let h = Harness::within(dir, providers, apple_pem, more);
+        let detail = Live::at(h.file.clone()).check().detail;
+        let Some((why, _)) = detail.split_once("; in force") else {
+            return h;
+        };
+        eprintln!("no host file in {}: {why}", place.display());
+        refused.push(format!("{}: {why}", place.display()));
+    }
+    panic!("no place for the host file: {refused:#?}");
+}
 
 pub fn start(h: &Harness) -> (Daemon, String) {
     let mut daemon = Daemon(
@@ -46,7 +72,7 @@ async fn a_restart_keeps_the_sign_in_and_a_sign_out_ends_it() {
     let key = keys.path().join("console.nk");
     fs::write(&key, live.credential("console").render()).unwrap();
     let hub = format!("hub = {{ url = {:?}, credential = {key:?} }}", live.url());
-    let h = Harness::on(&providers, &pem, &hub);
+    let h = guarded(&providers, &pem, &hub);
 
     let (daemon, base) = start(&h);
     let (mut b, mut passkey) = signed_in(&base).await;

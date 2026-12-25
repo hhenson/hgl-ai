@@ -544,7 +544,10 @@ From units: `schema.rs` from state; `build.rs`, `way.rs` and the shape of
 `settings.rs` from the notifier.
 
 Run `sh ci/v3-gate.sh --hub console` on Linux, and with `--integration` for the real program
-on a live hub and the page's own tests, which need `node`.
+on a live hub and the page's own tests, which need `node`. The program takes no users from a
+host file below a directory that others can write, as a builder's work directory is (mode 775).
+So its tests put the file in `TMPDIR`, `/tmp` or `/var/tmp`, the first that the program accepts,
+and name what it refused.
 
 How the page moves, the chat, and the list of threads are tested in a real Chrome, also by hand:
 `node --test tests/smooth.test.mjs tests/talk.test.mjs tests/threads.test.mjs`. With `HGL_AI_TEST_PICTURES=DIR` they
