@@ -287,6 +287,22 @@ a short reference for report paths that would be clipped or redacted.
 No shared text names the tester's root, and a reason names no path of the host.
 Pass the published source unchanged to `hgl-ai test log --step`.
 
+## Commands
+
+`hgl-ai test list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--limit N]`
+lists test runs from `doc.tester.run.*` in ascending run-ID order. `--status` accepts `queued`,
+`paused`, `running`, `pass`, `fail`, `not-run` or `stopped`; `--platform` accepts an operating
+system (`linux`, `macos`, `windows`) or `<os>-<arch>` (`linux-x86_64`, `macos-arm64`,
+`macos-aarch64`); `--limit` takes a positive integer and keeps the last `N` matching runs.
+
+`hgl-ai test speed [UNIT] [--platform PLATFORM]` summarizes measured durations (`count`,
+`median_ms`, `p90_ms`, `max_ms`, `hosts`, and per-step `steps` timings) of passed runs that
+were neither reused nor replaced, grouped by `<repo>/<unit>/<platform>-<arch>`. Only passing
+steps with a recorded `wall_ms` count toward per-step timings; runs or steps without `wall_ms`
+are omitted rather than counted as zero.
+
+Both commands support `--json` and reject malformed or unknown options with exit status 2.
+
 ## In a seat's turn
 
 Each command but `serve`, `recipe` and `health` takes its hub from the kit
