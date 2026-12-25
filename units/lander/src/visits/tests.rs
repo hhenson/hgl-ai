@@ -202,9 +202,11 @@ async fn of_unreadable_visits_the_rows_that_read_stay_and_the_others_are_noted_a
     assert_eq!(visits.note(13, "a", 2).await?, 3);
     assert_eq!(visits.began(13), Some(4));
     // One from after all those were looked at is new.
-    visits.sure(2).await?;
+    visits.sure(None).await?;
     assert_eq!(visits.unsure.unwrap().after, 3);
-    visits.sure(3).await?;
+    visits.sure(Some((evt.created, 2))).await?;
+    assert_eq!(visits.unsure.unwrap().after, 3);
+    visits.sure(Some((evt.created, 3))).await?;
     let mut visits = Visits::load(lander, "demo").await?;
     let place = event(&hub, 14, "pull-request-opened").await?.place.seq;
     visits.note(14, "a", place).await?;
@@ -212,9 +214,9 @@ async fn of_unreadable_visits_the_rows_that_read_stay_and_the_others_are_noted_a
     Ok(())
 }
 
-/// Its places are lower ones, so the old place says nothing.
+/// hgl-ai#5254: across an EVT remake, open pull requests from before can still be silent.
 #[tokio::test(start_paused = true)]
-async fn lost_visits_hold_up_no_new_pull_request_in_an_evt_made_again() -> Result<()> {
+async fn lost_visits_stay_unsure_across_an_evt_remake() -> Result<()> {
     let name = "doc.lander.visits.demo";
     let (hub, _) = MemoryHub::scripted();
     let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
@@ -223,17 +225,62 @@ async fn lost_visits_hold_up_no_new_pull_request_in_an_evt_made_again() -> Resul
     }
     lander.doc_create(name, json!({"seen":1})).await?;
     let mut visits = Visits::load(lander.clone(), "demo").await?;
-    assert_eq!(visits.unsure.unwrap().after, 5);
+    let old = visits.unsure.unwrap();
+    assert_eq!(old.after, 5);
     hub.remake_stream("EVT");
     event(&hub, 12, "pull-request-read").await?;
-    visits.sure(1).await?;
+    let now = visits.evt().await?.created;
+    for whole in [None, Some((now, 1)), Some((old.made, 5))] {
+        visits.sure(whole).await?;
+        assert_eq!(visits.unsure, Some(old));
+    }
     let mut visits = Visits::load(lander, "demo").await?;
-    assert_eq!(visits.unsure.unwrap().after, 1);
+    assert_eq!(visits.unsure, Some(old));
     visits.note(12, "a", 1).await?;
-    visits.sure(1).await?;
-    event(&hub, 13, "pull-request-opened").await?;
-    visits.note(13, "a", 2).await?;
-    assert_eq!((visits.began(12), visits.began(13)), (Some(2), Some(0)));
+    visits.sure(None).await?;
+    visits.sure(Some((now, 1))).await?;
+    assert_eq!(visits.unsure, Some(old));
+    // A pre-existing open pull request that has emitted no event yet is not treated as new.
+    visits.note(50, "a", 0).await?;
+    assert_eq!((visits.began(12), visits.began(50)), (Some(2), Some(2)));
+    Ok(())
+}
+
+/// hgl-ai#5254: a missing range before `unsure.after` can hide an open pull request.
+#[tokio::test(start_paused = true)]
+async fn lost_visits_stay_unsure_while_a_missing_range_holds_earlier_events() -> Result<()> {
+    let name = "doc.lander.visits.demo";
+    let (hub, _) = MemoryHub::scripted();
+    let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+    let mut history = crate::history::History::open(lander.clone()).await?;
+    let mut events = Vec::new();
+    for (pr, kind) in [
+        (12, "pull-request-opened"),
+        (50, "pull-request-opened"),
+        (12, "pull-request-edited"),
+    ] {
+        events.push(event(&hub, pr, kind).await?);
+    }
+    lander.doc_create(name, json!({"seen":1})).await?;
+    let mut visits = Visits::load(lander.clone(), "demo").await?;
+    assert_eq!(visits.unsure.unwrap().after, 3);
+    // EVT 2 (PR #50) is missing from history.
+    history.take(&events[0], 1 << 20).await?;
+    history.take(&events[2], 1 << 20).await?;
+    assert_eq!(history.through(), 3);
+    visits.note(12, "a", 3).await?;
+    visits.sure(history.whole_through()).await?;
+    assert!(visits.unsure.is_some());
+    // When PR #50 is judged without its event in history, it is not treated as first.
+    visits.note(50, "a", 0).await?;
+    assert_eq!(visits.began(50), Some(4));
+    // Once the missing place is delivered, sure clears unsure for later pull requests.
+    history.take(&events[1], 1 << 20).await?;
+    visits.sure(history.whole_through()).await?;
+    assert!(visits.unsure.is_none());
+    let place = event(&hub, 51, "pull-request-opened").await?.place.seq;
+    visits.note(51, "a", place).await?;
+    assert_eq!(visits.began(51), Some(0));
     Ok(())
 }
 
@@ -277,7 +324,7 @@ async fn a_refusal_does_not_hide_that_visits_were_lost() -> Result<()> {
     let mut visits = Visits::load(lander, "demo").await?;
     let evt = visits.evt().await?;
     visits.refuse(12, 1, &evt).await?;
-    visits.sure(1).await?;
+    visits.sure(Some((evt.created, 1))).await?;
     assert!(visits.unsure.is_none());
     visits.note(12, "a", 2).await?;
     assert_eq!(visits.began(12), Some(2));

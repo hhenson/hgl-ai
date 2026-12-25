@@ -127,20 +127,20 @@ impl Visits {
         Some((self.name.as_str(), self.mended.as_deref()?))
     }
 
-    /// Each open pull request that EVT told of up to `through` has its visit now. One that
-    /// comes later is new. In an EVT made again since the place is another: its tail of now.
-    pub async fn sure(&mut self, through: u64) -> Result<()> {
+    /// Each open pull request that EVT told of up to `through` of the EVT made at `made`,
+    /// with no earlier EVT or gap missing, has its visit now. One that comes later is new.
+    pub async fn sure(&mut self, whole: Option<(Time, u64)>) -> Result<()> {
         let Some(at) = self.unsure else {
             return Ok(());
         };
+        let Some((made, through)) = whole else {
+            return Ok(());
+        };
         let evt = self.evt().await?;
-        if at.made != evt.created {
-            self.unsure = Some(Unsure::at(&evt));
-        } else if at.after <= through {
-            self.unsure = None;
-        } else {
+        if at.made != made || evt.created != made || at.after > through {
             return Ok(());
         }
+        self.unsure = None;
         Ok(self.save(self.seen.clone()).await?)
     }
 

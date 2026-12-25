@@ -726,6 +726,22 @@ impl History {
         &self.head.missing
     }
 
+    /// The EVT and the highest place up to which this copy has every place from 1,
+    /// with no earlier EVT lost and no gap.
+    pub fn whole_through(&self) -> Option<(Time, u64)> {
+        self.head.before.is_none().then(|| {
+            let through = self
+                .head
+                .missing
+                .iter()
+                .map(|&(a, _)| a.saturating_sub(1))
+                .min()
+                .unwrap_or(self.head.through)
+                .min(self.head.through);
+            (self.head.made, through)
+        })
+    }
+
     /// What of EVT this copy will never have, unless it is delivered yet.
     pub(crate) fn lost(&self) -> Option<Lost> {
         let head = &self.head;

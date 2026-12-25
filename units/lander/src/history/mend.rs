@@ -82,10 +82,16 @@ async fn earlier(hub: &Arc<dyn Hub>) -> Result<Earlier> {
         found.same.extend(part::<Time>(&value, "same"));
         let made = part(&value, "made");
         if made.is_some() || !name[ENDED.len()..].starts_with(LEFT) {
-            found.before = Some(Before {
+            let before = Before {
                 made: made.unwrap_or(Time::UNIX_EPOCH),
                 through: part(&value, "through").unwrap_or(0),
-            });
+            };
+            if found
+                .before
+                .is_none_or(|old| (before.made, before.through) > (old.made, old.through))
+            {
+                found.before = Some(before);
+            }
         }
         match part::<Vec<String>>(&value, "pages") {
             Some(pages) => found.named.extend(pages),
@@ -451,11 +457,17 @@ pub(super) async fn mend(hub: &Arc<dyn Hub>, why: &anyhow::Error, most: usize) -
     let mut covered = BTreeSet::new();
     let mut whole: Vec<_> = pages
         .iter()
-        .filter(|page| sure && page.whole && page.facts.iter().all(|m| evt.allows(m)))
+        .filter(|page| {
+            sure && page.whole
+                && page
+                    .facts
+                    .iter()
+                    .all(|m| found.get(&m.place.seq) == Some(m))
+        })
         .filter_map(|page| {
-            let places = page.facts.iter().map(|m| m.place.seq);
-            let places: BTreeSet<_> = places.filter(|seq| found.contains_key(seq)).collect();
-            Some((*places.first()?, &page.id, places))
+            let places: BTreeSet<_> = page.facts.iter().map(|m| m.place.seq).collect();
+            let first = *places.first()?;
+            (places.len() == page.facts.len()).then_some((first, &page.id, places))
         })
         .collect();
     whole.sort_unstable();
@@ -510,6 +522,58 @@ mod tests {
         assert_eq!(found.same, [now; 3]);
         let ids: BTreeSet<_> = pages.into_iter().map(|page| page.id).collect();
         assert_eq!(found.named, ids);
+    }
+
+    /// hgl-ai#5254.
+    #[tokio::test]
+    async fn earlier_picks_the_latest_ended_copy_by_made_not_key_order() {
+        let (hub, clock) = MemoryHub::scripted();
+        let own: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+        clock.advance(chrono::Duration::seconds(60));
+        let t1 = own.clock().now();
+        clock.advance(chrono::Duration::seconds(60));
+        let t2 = own.clock().now();
+        keep(
+            own.as_ref(),
+            t1,
+            json!({"made": t1, "through": 100, "pages": []}),
+        )
+        .await
+        .unwrap();
+        keep(
+            own.as_ref(),
+            t2,
+            json!({"made": t2, "through": 500, "pages": []}),
+        )
+        .await
+        .unwrap();
+        let epoch = Before {
+            made: Time::UNIX_EPOCH,
+            through: 0,
+        };
+        leave(own.as_ref(), &[], Some(epoch), t2).await.unwrap();
+        // `before.pages-...` sorts after `before.<timestamp>`.
+        let keys = own.doc_keys(ENDED).await.unwrap();
+        assert!(keys.last().unwrap()[ENDED.len()..].starts_with(LEFT));
+
+        let found = earlier(&own).await.unwrap();
+        assert_eq!(
+            found.before,
+            Some(Before {
+                made: t2,
+                through: 500
+            })
+        );
+
+        clock.advance(chrono::Duration::seconds(60));
+        let t3 = own.clock().now();
+        let newer = Before {
+            made: t3,
+            through: 700,
+        };
+        leave(own.as_ref(), &[], Some(newer), t3).await.unwrap();
+        let found = earlier(&own).await.unwrap();
+        assert_eq!(found.before, Some(newer));
     }
 
     #[test]

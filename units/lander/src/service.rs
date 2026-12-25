@@ -1709,9 +1709,9 @@ impl Lander {
         asks: &[(LandAsk, (usize, usize))],
     ) -> Result<()> {
         let known = self.visits(seen, repo).await?.pulls();
-        let (pulls, through) = {
+        let (pulls, whole) = {
             let mut history = self.history.lock().await;
-            (history.told(repo, &known).await?, history.through())
+            (history.told(repo, &known).await?, history.whole_through())
         };
         let known = self.visits(seen, repo).await?;
         if let Err(e) = known.forget(|pr| pulls.get(&pr) == Some(&None)).await {
@@ -1750,7 +1750,7 @@ impl Lander {
             }
         }
         unseen?;
-        if let Err(e) = self.visits(seen, repo).await?.sure(through).await {
+        if let Err(e) = self.visits(seen, repo).await?.sure(whole).await {
             *seen = None;
             return Err(e);
         }
