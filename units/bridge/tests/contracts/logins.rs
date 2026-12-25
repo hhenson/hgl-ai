@@ -564,9 +564,11 @@ async fn real_admission_keeps_the_admitted_account_across_mid_turn_changes_and_r
     w.h.p
         .hub
         .until(|hub| {
-            messages(hub, "evt.bridge.seat")
-                .iter()
-                .any(|m| m.body["seat"] == control_seat && m.body["state"] == "busy")
+            messages(hub, "evt.bridge.seat").iter().any(|m| {
+                m.body["seat"] == control_seat
+                    && m.body["state"] == "busy"
+                    && m.body["turn"]["id"] == doc["turn"]["id"]
+            })
         })
         .await;
     w.roles.release(3).await;
