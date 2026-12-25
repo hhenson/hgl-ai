@@ -94,7 +94,11 @@ impl Kept {
     }
 
     /// Every task's row, and the pool revision that they are of.
-    pub(super) async fn rows(&self, hub: &dyn Hub) -> Result<Option<(Vec<Arc<Row>>, Revision)>> {
+    pub(super) async fn rows(
+        &self,
+        hub: &dyn Hub,
+        reads: usize,
+    ) -> Result<Option<(Vec<Arc<Row>>, Revision)>> {
         let Some(doc) = hub.doc_get(KEY).await? else {
             return Ok(None);
         };
@@ -104,7 +108,7 @@ impl Kept {
         }
         let journal: Journal = crate::evidence::decode(hub, doc.value).await?;
         let mut archived = Vec::new();
-        for saved in documents(hub, "doc.coordinator.task.").await? {
+        for saved in documents(hub, "doc.coordinator.task.", reads).await? {
             archived.push(crate::evidence::decode::<Archive>(hub, saved).await?.row);
         }
         self.fill(at, journal.row, Some(archived));
@@ -153,6 +157,8 @@ struct Open {
 #[derive(Clone, Default)]
 pub(crate) struct Reading {
     kept: Kept,
+    /// The figures in force when the message came.
+    tuning: crate::Tuning,
     state: Arc<Mutex<Current>>,
 }
 
@@ -191,11 +197,17 @@ pub(crate) struct Text {
 }
 
 impl Reading {
-    pub(super) fn new(kept: &Kept) -> Self {
+    pub(crate) fn new(kept: &Kept, tuning: crate::Tuning) -> Self {
         Self {
             kept: kept.clone(),
+            tuning,
             ..Self::default()
         }
+    }
+
+    /// Documents to ask for at once.
+    pub(super) fn document_reads(&self) -> usize {
+        self.tuning.document_reads
     }
 
     /// The reading in hand, which begins with its first use.
@@ -248,7 +260,7 @@ impl Reading {
 
     /// Every task's row, and the pool revision that they are of.
     pub(super) async fn rows(&self, hub: &dyn Hub) -> Result<Option<(Vec<Arc<Row>>, Revision)>> {
-        let read = self.kept.rows(hub).await?;
+        let read = self.kept.rows(hub, self.document_reads()).await?;
         if let Some((_, at)) = &read {
             self.pool_at(*at);
         }
@@ -258,7 +270,8 @@ impl Reading {
     pub(super) async fn seat_documents(&self, hub: &dyn Hub) -> Result<Arc<Seats>> {
         let once = self.once();
         let read = once.seats.get_or_try_init(|| async {
-            let docs: BTreeMap<_, _> = keyed(hub, "doc.bridge.seat.").await?.into_iter().collect();
+            let docs = keyed(hub, "doc.bridge.seat.", self.document_reads()).await?;
+            let docs: BTreeMap<_, _> = docs.into_iter().collect();
             let mut snapshot = Snapshot::default();
             for (key, doc) in &docs {
                 snapshot.take(key, doc);
@@ -298,9 +311,10 @@ impl Reading {
     /// Every open question to the owner, as its thread.
     pub(super) async fn questions(&self, hub: &dyn Hub) -> Result<Arc<Vec<Value>>> {
         let once = self.once();
-        let read = once
-            .questions
-            .get_or_try_init(|| async { anyhow::Ok(Arc::new(crate::question::all(hub).await?)) });
+        let read = once.questions.get_or_try_init(|| async {
+            let open = crate::question::all(hub, self.document_reads()).await?;
+            anyhow::Ok(Arc::new(open))
+        });
         Ok(read.await?.clone())
     }
 
@@ -319,7 +333,7 @@ impl Reading {
     pub(crate) async fn usage(&self, hub: &dyn Hub) -> Result<Vec<crate::UsageRecord>> {
         let once = self.once();
         let read = once.usage.get_or_try_init(|| async {
-            let docs = documents(hub, "doc.usage.account.").await?;
+            let docs = documents(hub, "doc.usage.account.", self.document_reads()).await?;
             let read = docs.into_iter().map(serde_json::from_value);
             anyhow::Ok(read.collect::<Result<Vec<_>, _>>()?)
         });
@@ -339,7 +353,7 @@ impl Reading {
     ) -> Result<Arc<Vec<(Task, Value)>>> {
         let once = self.once();
         let read = once.tasks.get_or_try_init(|| async {
-            let docs = documents(hub, "doc.state.task.").await?;
+            let docs = documents(hub, "doc.state.task.", self.document_reads()).await?;
             let task = |doc: Value| anyhow::Ok((Task::deserialize(&doc)?, doc));
             let tasks = docs.into_iter().map(task).collect::<Result<Vec<_>>>()?;
             anyhow::Ok(Arc::new(tasks))
@@ -360,7 +374,7 @@ impl Reading {
         let once = self.once();
         let read = once.pulls.get_or_try_init(|| async {
             let mut open = Vec::new();
-            for pr in documents(hub, "doc.state.pr.").await? {
+            for pr in documents(hub, "doc.state.pr.", self.document_reads()).await? {
                 if pr["closed"] == true || pr.get("landed").is_some() {
                     continue;
                 }
@@ -396,7 +410,7 @@ impl Reading {
         let others = tasks.into_iter().filter(|task| task != current);
         let mut rows = futures::stream::iter(others)
             .map(|task| async move { self.row(hub, &task).await })
-            .buffered(AHEAD);
+            .buffered(self.document_reads());
         while let Some(row) = rows.next().await {
             let row = row?;
             let task = row.task.clone();
@@ -522,7 +536,7 @@ mod tests {
             .unwrap();
         let rev = j.save(&own, rev).await.unwrap();
         void(&bridge).await;
-        let beside = Reading::new(&reading.kept);
+        let beside = Reading::new(&reading.kept, crate::Tuning::default());
         let (j, _) = Journal::load(&own, &beside, &task(7), None, 1)
             .await
             .unwrap();
