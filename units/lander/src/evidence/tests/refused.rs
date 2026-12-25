@@ -64,8 +64,23 @@ fn a_refused_end_is_read_as_any_other_failed_end() {
     let mut silent = refused.clone();
     silent[1].body["ending"] = json!({"kind":"refused"});
     assert!(chain(&silent).is_err());
-    refused[1].env.v = 2;
-    assert!(chain(&refused).is_err());
+    let mut old = refused.clone();
+    old[1].env.v = 2;
+    assert!(chain(&old).is_err());
+    // Nor is a v2 copy of it a replay, whichever came first.
+    for (first, second) in [(3, 2), (2, 3)] {
+        let mut events = refused.to_vec();
+        events[1].env.v = first;
+        let mut copy = events[1].clone();
+        copy.place.seq = 4;
+        copy.env.v = second;
+        events.push(copy);
+        assert_eq!(
+            chain(&events).unwrap_err(),
+            "conflicting EVT identity",
+            "{first}"
+        );
+    }
 }
 
 #[test]

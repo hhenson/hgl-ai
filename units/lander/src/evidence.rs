@@ -81,8 +81,11 @@ fn ordered_originals<'a>(
             let mut fixed = m.env.fixed();
             if turn(old) && turn(m) {
                 // A newer bridge can publish a turn again that an older one
-                // published as v2.
-                fixed["v"] = json!(old.env.v);
+                // published as v2. Each has to be valid by its own version:
+                // v2 has no refused end.
+                if stated(old) && stated(m) {
+                    fixed["v"] = json!(old.env.v);
+                }
                 // A takeover bridge can publish the previous bridge's decided
                 // end. Only the publisher can change, never a receipt's sender.
                 if matches!(
@@ -106,6 +109,11 @@ fn ordered_originals<'a>(
 /// `refused` (#4656), which is read as any other failed end.
 pub(crate) fn turn(m: &Message) -> bool {
     bridge(m, "evt.bridge.turn", &[2, 3])
+}
+
+/// Whether a turn's body holds by the schema of its own version.
+fn stated(turn: &Message) -> bool {
+    crate::schema::accepts(&format!("evt.bridge.turn.v{}", turn.env.v), &turn.body)
 }
 
 fn bridge(m: &Message, kind: &str, versions: &[u32]) -> bool {

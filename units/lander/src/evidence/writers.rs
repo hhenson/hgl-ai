@@ -1,5 +1,5 @@
 //! Walk actual writer links, including a failed turn's separately committed round end.
-use super::{Target, family, turn};
+use super::{Target, family, stated, turn};
 use crate::git::full_head;
 use hgl_ai_kit::{Message, hub::Seat};
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,7 +66,7 @@ fn valid_turn(m: &Message, t: &Target<'_>) -> bool {
                 == Some(&s.seat)
         })
         && b["binding"].as_u64().is_some_and(|n| n > 0)
-        && crate::schema::accepts(&format!("evt.bridge.turn.v{}", m.env.v), b)
+        && stated(m)
 }
 
 fn writer(m: &Message, t: &Target<'_>) -> Option<Seat> {
