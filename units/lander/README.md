@@ -584,13 +584,14 @@ Several asks have their gates at once, and landings stay one at a time (#4751, `
   if neither [depends on](#a-gate-on-top-of-those-ahead) the other. So `usage` passes
   `install`, and `rules` and `checks` do not. `repository`, `kit`, `contracts` and
   `release` pass nothing that waits, and nothing passes them.
-- **That holds for each ask ahead that waits**: for its gate, for a place, or with its pass for
-  one ahead of it. So a landing makes no gate ahead void, and nobody is passed over without end.
-  One that may not pass waits, and line 1 names the first pull request that holds it up. A gate
-  that is still to be asked for is asked for before anything lands past it.
-- An ask that lacks other evidence, or whose gate the builder does not take, holds up no other.
-  A gate runs once the builder has its record: a lost reply or a lower `gates_ahead` costs it no
-  place.
+- **That holds for each ask ahead that waits**: for its gate, for a place, for those that its
+  gate is to stand on, or with its pass for one ahead of it. So a landing makes no gate ahead
+  void, and nobody is passed over without end. One that may not pass waits, and line 1 names the
+  first pull request that holds it up. A gate that is still to be asked for is asked for before
+  anything lands past it.
+- An ask that lacks other evidence, or whose gate cannot be planned or is not taken by the
+  builder, holds up no other, wherever it is in the queue. A gate runs once the builder has its
+  record: a lost reply or a lower `gates_ahead` costs it no place.
 - **Which asks:** those that lack only their gate, in queue order. One with its pass takes no
   place.
 

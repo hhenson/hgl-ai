@@ -10,7 +10,7 @@ mod stack;
 /// matter here, so the settings waive it.
 fn units() -> String {
     let row = |unit| format!("[github.gate.demo.units.{unit}]\nverdicts=['linux-x86_64']\n");
-    let rows = ["builder", "checks", "demo", "install", "next"]
+    let rows = ["builder", "checks", "demo", "install", "next", "rules"]
         .map(row)
         .concat();
     format!("tiers.2.review_receipt=false\n{rows}")
@@ -454,6 +454,47 @@ async fn one_that_waits_with_its_pass_is_not_passed_over_either() -> Result<()> 
     finish(&run, "demo", Work::Pass).await?;
     run.until_or_refused(|hub| landings(hub).len() == 3).await?;
     assert_eq!(landings(&run.hub), [34, 35, 36]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// The second has no `tests.toml`, so no gate of it can be planned. The third is an input of
+/// its gate, and independent of the first.
+#[tokio::test]
+async fn one_whose_gate_cannot_be_planned_holds_up_none_behind_a_gate_under_way() -> Result<()> {
+    let files = [
+        "units/demo/src/a",
+        "units/install/src/a",
+        "units/rules/src/a",
+    ];
+    let rules = [
+        (
+            "units/rules/unit.toml",
+            "name='rules'\nplatforms=['linux-x86_64']\n",
+        ),
+        ("units/rules/recipe.toml", TESTS),
+        ("units/rules/tests.toml", TESTS),
+    ];
+    let rig = rig_with(&rules, &[(files[0], "2\n")]).await?;
+    let set = set_up(rig, Work::Slow("demo"), 6).await?;
+    let run = asked_of(set, &files, "").await?;
+    run.until_or_refused(|hub| !landings(hub).is_empty())
+        .await?;
+    assert_eq!(landings(&run.hub), [36]);
+    let waits = told(&run.hub, 35).pop().unwrap();
+    assert_eq!(
+        row(&waits, 5),
+        ("missing", "missing tests.toml in the merge")
+    );
+    for item in [1, 2, 3, 4, 6, 7] {
+        assert_eq!(row(&waits, item).0, "holds", "{}", waits.body);
+    }
+    // The first was under way all the time, and lands by the same gate.
+    finish(&run, "demo", Work::Pass).await?;
+    run.until_or_refused(|hub| landings(hub).len() == 2).await?;
+    assert_eq!(landings(&run.hub), [36, 34]);
+    let first = &run.fleet.rig.staged.main;
+    assert_eq!(gates(&run.hub), [34, 36].map(|pr| (pr, first.clone())));
     run.running.stop().await?;
     Ok(())
 }

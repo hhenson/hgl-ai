@@ -230,6 +230,9 @@ struct Judged {
     gating: bool,
     /// The builder or the tester has work of it now.
     running: bool,
+    /// Its gate stands on asks ahead, or waits for one of them. A gate that cannot be
+    /// planned does neither.
+    on_top: bool,
     change: Option<Changes>,
     /// The staged merge that its gate is to stand on, with the requests under it.
     base: Option<(String, Vec<String>)>,
@@ -324,6 +327,7 @@ impl Judged {
     fn unplanned(&mut self) {
         self.gating = false;
         self.running = false;
+        self.on_top = false;
         self.open.clear();
         self.held = None;
     }
@@ -1923,8 +1927,10 @@ impl Lander {
         // Without a builder that takes it, a gate can stay out for long.
         let taken = !lane.untaken.contains(&ask.request);
         let next = gates && taken;
-        // Behind another that waits, one without a place or a request keeps its order too.
-        let behind = only_gate && taken && lane.stack.has_waiters();
+        // Behind another that waits, one that lacks a place, or waits for those under it, keeps
+        // its order too. One whose gate cannot be planned gives up its turn here as well.
+        let kept = lacks_gate || only_gate && judged.on_top;
+        let behind = kept && taken && lane.stack.has_waiters();
         if lacks_gate && judged.running || next || behind {
             // A landing ends the round before its requests leave, so a new one goes first.
             let unsent = next && !judged.running && !judged.open.is_empty();
@@ -2355,6 +2361,7 @@ impl Lander {
         own: &[AskedOn],
         j: &mut Judged,
     ) -> Result<()> {
+        j.on_top = true;
         let planned = match above {
             Above::On(planned) => planned,
             Above::Waits { why, stands } => {
