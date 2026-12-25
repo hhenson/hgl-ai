@@ -1924,8 +1924,10 @@ fn rust_unit_reads(
     }
 
     // 3c. Direct filesystem calls (with or without `fs::` prefix) and `File::open`.
-    let fs_re = re!("(?:\\bFile::open|\\b(?:fs::)?(?:read|read_to_string|read_dir\
-         |canonicalize|metadata|symlink_metadata|copy))\\s*\\(");
+    let fs_re = re!(
+        "(?:\\bFile::open|\\b(?:fs::)?(?:read|read_to_string|read_dir\
+         |canonicalize|metadata|symlink_metadata|copy))\\s*\\("
+    );
     for m in fs_re.find_iter(&code) {
         if preceded_by_dot(&code, m.start()) {
             continue;
