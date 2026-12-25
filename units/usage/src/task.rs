@@ -275,6 +275,14 @@ fn of_task(seat: &Seat, task: &Task) -> Result<(), String> {
 }
 
 impl TaskUsage {
+    /// The standing binding for `role` and `number`, if one was stated.
+    pub fn binding(&self, role: &str, number: u64) -> Option<&Bound> {
+        self.workers
+            .get(role)
+            .and_then(|bindings| bindings.get(&number))
+            .and_then(|work| work.bound.as_ref())
+    }
+
     /// Whether `change` was new. A binding once stated stays as it was stated.
     pub fn apply(&mut self, change: &Change) -> Result<bool, String> {
         match change {

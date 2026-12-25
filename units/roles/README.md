@@ -33,7 +33,7 @@ acts. A bad table is refused whole, the last good one stays in force, and
 the message of what a wait ended names the value. All are durations but
 `merge_main`, the two numbers of `bundle_*`, which triage's prompt shows,
 `comment_bytes` and `since_bytes`, which a prompt shows where it cuts, `run_poll_ms`,
-`git_busy_tries`, `diagnostic_bytes`, `turn_gib`, `clone_url`, `record_repos` and `record_bytes`.
+`git_busy_tries`, `diagnostic_bytes`, `turn_gib`, `clone_url`, `record_repos`, `record_bytes` and `ask_words`.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -59,6 +59,7 @@ the message of what a wait ended names the value. All are durations but
 | `record_repos` | none | a list of names | the repositories that `hgl-ai record` reads beside the turn's own |
 | `record_bytes` | `24576` | 1024 to 1048576 | the bytes that `hgl-ai record` prints at most of a file |
 | `record_answer` | `60s` | 5 s to 10 min | for the forge to give `hgl-ai record` its file |
+| `ask_words` | `150` | 10 to 2000 | the words that a question to the owner (`hgl-ai ask`) has at most |
 
 A journal beside the checkout records the writer and starting head before
 launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
@@ -310,10 +311,11 @@ Inside a turn of an implementor (#3860), or of an architect, a designer or a
 controller (#3867):
 
 ```
-hgl-ai ask --title T --priority p1|p2|p3 --question Q [--issue R#N]
-           [--context C | --context-file FILE] [--option LABEL:LINE]...
-           [--consequence LABEL:TEXT]... [--suggest LABEL] [--reason TEXT]
-           [--example TEXT | --example-file FILE]
+hgl-ai ask --title T --priority p1|p2|p3 --question Q
+           --option LABEL:LINE --option LABEL:LINE [--option LABEL:LINE]
+           [--option LABEL:LINE] --suggest LABEL [--issue R#N]
+           [--context C | --context-file FILE] [--consequence LABEL:TEXT]...
+           [--reason TEXT] [--example TEXT | --example-file FILE]
 hgl-ai ask reply ID (--body TEXT | --body-file FILE) [--outcome]
            [--link TO[=TEXT]]... [--unknown] [--asks-back] [--thread-only]
 hgl-ai ask withdraw ID [--reason TEXT]
@@ -325,8 +327,11 @@ printed at once. Without `--issue` the question names the task. The answer
 starts a later turn. From a control seat's inbox there is no task to name.
 
 A message that the bridge refuses fails the whole turn, so everything that
-can be known is checked before it is accepted: the title, the labels, and
-that `--suggest` and `--consequence` name an option. `withdraw` takes only an
+can be known is checked before it is accepted: the title, 2 to 4 options,
+their labels, `--suggest` (required) and `--consequence` naming an option, the
+`ask_words` word limit (default 150), and no bare `#N` references in `ask` or
+`ask reply` (qualified `repo#N`, URLs, fenced code blocks and Markdown headings
+are allowed). `withdraw` takes only an
 open question of this worker: one that the handoff's `asked` holds and no
 `note.answer` of this turn answers, or one asked in this turn. `reply` also
 works after the answer, where `--outcome` marks what came of it. `--link` names a
