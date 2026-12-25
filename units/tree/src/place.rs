@@ -155,7 +155,8 @@ impl User {
                 )
             }
         };
-        TreeError::Refused("in-use", format!("{} has {key}: {end}", json!(self)))
+        let holder = json!(self);
+        TreeError::InUse(format!("{holder} has {key}: {end}"), Box::new(holder))
     }
 }
 
