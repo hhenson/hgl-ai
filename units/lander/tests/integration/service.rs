@@ -162,6 +162,9 @@ pub(super) enum Work {
     Late(&'static str),
     /// The first target is as in `Late`, the second as in `Slow`.
     LateAndSlow(&'static str, &'static str),
+    /// First two requests for this unit are late; later retries record and emit a passing
+    /// build event without tests.
+    LateThenBuilt(&'static str),
     /// Passes all but this target. Its build is recorded, no reply about it can be read,
     /// and it has no verdict. `true`: the build passes.
     Lost(&'static str, bool),
@@ -486,6 +489,9 @@ async fn play_gate(
             Work::LateAndLost(unit) if m.body["unit"] == unit && m.body["platform"] != "linux" => {
                 Some("late: received after its until")
             }
+            Work::LateThenBuilt(unit) if m.body["unit"] == unit && nth <= 2 => {
+                Some("late: received after its until")
+            }
             _ => None,
         };
         if let Some(why) = refusal {
@@ -626,7 +632,10 @@ async fn answer_gate(
     let event = Draft::new("evt.builder.built", built.clone()).v(2);
     let event = event.id(format!("built-{id}")).about(about.clone());
     builder.publish(event).await?;
-    let untested = matches!(work, Work::Lost(unit, _) if m.body["unit"] == unit);
+    let untested = matches!(
+        work,
+        Work::Lost(unit, _) | Work::LateThenBuilt(unit) if m.body["unit"] == unit
+    );
     if untested || work == Work::BuildFails {
         return Ok(());
     }

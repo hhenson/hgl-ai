@@ -1820,9 +1820,11 @@ impl Lander {
             let visit_after = tier.after.max(seen.after(ask.pr, made).unwrap_or(0));
             let mut started = false;
             let hub = self.hub.as_ref();
+            let recorded_ids = plan::recorded_for(hub, ask).await?;
+            let known = (originals.as_slice(), &recorded_ids);
             for (unit, platform) in &targets {
                 let pair = (unit.as_str(), platform.as_str());
-                if plan::started_on(hub, &originals, ask, main, pair, visit_after).await? {
+                if plan::started_on(hub, known, ask, main, pair, visit_after).await? {
                     started = true;
                     break;
                 }
@@ -3025,18 +3027,21 @@ impl Lander {
             let until =
                 hgl_ai_kit::clock::whole_second_up(self.now() + seconds(s.figures.ask_seconds));
             let answers = join_all(pairs.into_iter().map(|(asking, fresh_rows)| async move {
-                let each = asking
-                    .requests
-                    .into_iter()
-                    .map(|request| self.send(s, request, until));
+                let each = asking.requests.into_iter().map(|request| async move {
+                    let build = request.body["id"].as_str().map(str::to_owned);
+                    (build, self.send(s, request, until).await)
+                });
                 (asking.ask, asking.held, fresh_rows, join_all(each).await)
             }));
             let mut started_wide = Vec::new();
             let mut started_count = 0usize;
+            let mut uncertain_wide = false;
             for (ask, held, fresh_rows, answers) in answers.await {
+                let fresh = !fresh_rows.is_empty();
                 let mut failed = None;
                 let mut accepted = false;
-                for answer in answers {
+                let mut untaken = false;
+                for (build, answer) in answers {
                     match answer {
                         Ok((id, told)) => {
                             let why = match &told {
@@ -3048,20 +3053,46 @@ impl Lander {
                                 Told::Refused { why, .. } => Some(why.clone()),
                             };
                             if why.is_some() {
+                                untaken = true;
                                 failed = not_taken(why).err();
                             }
                             lane.asked.insert(id, (ask.request.clone(), told));
                         }
-                        Err(e) => failed = Some(e),
+                        Err(e) => {
+                            if fresh {
+                                let recorded = match build.as_deref() {
+                                    Some(id) => plan::recorded(self.hub.as_ref(), id).await,
+                                    None => Ok(false),
+                                };
+                                match recorded {
+                                    Ok(true) => accepted = true,
+                                    Ok(false) => {
+                                        untaken = true;
+                                        uncertain_wide = true;
+                                    }
+                                    Err(check_err) => {
+                                        untaken = true;
+                                        uncertain_wide = true;
+                                        let where_ = format!("{}#{}", ask.repo, ask.pr);
+                                        trouble.get_or_insert(check_err.context(where_));
+                                    }
+                                }
+                            } else {
+                                untaken = true;
+                            }
+                            failed = Some(e);
+                        }
                     }
                 }
-                if accepted && !fresh_rows.is_empty() {
+                if accepted && fresh {
                     started_wide.extend(fresh_rows);
                     started_count += 1;
                 }
                 match failed {
                     Some(e) => {
-                        lane.untaken.insert(ask.request);
+                        if untaken {
+                            lane.untaken.insert(ask.request);
+                        }
                         trouble.get_or_insert(e.context(format!("{}#{}", ask.repo, ask.pr)));
                     }
                     None => {
@@ -3078,6 +3109,9 @@ impl Lander {
                     return Err(e);
                 }
                 wide_begun += started_count;
+            }
+            if uncertain_wide {
+                break;
             }
         }
         match trouble {

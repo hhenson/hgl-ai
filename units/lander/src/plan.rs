@@ -611,47 +611,62 @@ fn build_id_of(ask: &LandAsk, digest: &str) -> String {
     format!("{}-{}", ask.asked_at.format("%Y%m%d-%H%M%S"), &digest[..6])
 }
 
+const MAX_RETRY_CHAIN: usize = 1024;
+
+/// Build IDs recorded on the hub with `ask`'s `asked_at` timestamp prefix.
+pub(crate) async fn recorded_for(hub: &dyn Hub, ask: &LandAsk) -> Result<BTreeSet<String>> {
+    let stem = format!("{BUILD}.");
+    let prefix = format!("{stem}{}-", ask.asked_at.format("%Y%m%d-%H%M%S"));
+    let keys = hub.doc_keys(&prefix).await?;
+    Ok(keys
+        .into_iter()
+        .filter_map(|key| key.strip_prefix(&stem).map(str::to_owned))
+        .collect())
+}
+
 /// Whether the builder already recorded or stated non-replaced work attributable to `ask`'s
-/// own gate request for `(unit, platform)` on `main` in this visit (`visit_after`). Used to
-/// reconcile accepted wide gates before ordering after a crash between acceptance and journal
-/// persistence.
+/// own gate request chain (including retries after late or refused replies) for
+/// `(unit, platform)` on `main` in this visit (`visit_after`). Used to reconcile accepted
+/// wide gates before ordering after a crash between acceptance and journal persistence.
 pub(crate) async fn started_on(
     hub: &dyn Hub,
-    originals: &[&Message],
+    (originals, recorded_ids): (&[&Message], &BTreeSet<String>),
     ask: &LandAsk,
     main: &str,
     (unit, platform): (&str, &str),
     visit_after: u64,
 ) -> Result<bool> {
+    let stamp = format!("{}-", ask.asked_at.format("%Y%m%d-%H%M%S"));
+    let mut events: BTreeMap<&str, &Message> = BTreeMap::new();
+    for m in originals.iter().copied() {
+        if !is_service(&m.env.sender, "builder")
+            || !matches!(m.env.kind.as_str(), "evt.builder.built" | "evt.builder.not_run")
+            || m.body["repo"] != ask.repo
+            || m.body["head"] != ask.head
+            || m.body["unit"] != unit
+            || !current_visit(m, originals, visit_after)
+        {
+            continue;
+        }
+        if let Some(id) = m.body["id"].as_str().filter(|id| id.starts_with(&stamp)) {
+            events.insert(id, m);
+        }
+    }
+    if recorded_ids.is_empty() && events.is_empty() {
+        return Ok(false);
+    }
     let mut after = String::new();
     let mut seen = BTreeSet::new();
-    loop {
+    for _ in 0..MAX_RETRY_CHAIN {
         let digest = request_digest(ask, main, unit, platform, &after, visit_after);
         let id = build_id_of(ask, &digest);
         if !seen.insert(id.clone()) {
             return Ok(false);
         }
-        let of_request = |m: &Message, kind: &str| {
-            is_service(&m.env.sender, "builder")
-                && m.env.kind == kind
-                && m.body["id"] == id
-                && m.body["repo"] == ask.repo
-                && m.body["head"] == ask.head
-                && m.body["unit"] == unit
-                && current_visit(m, originals, visit_after)
-        };
-        if originals
-            .iter()
-            .copied()
-            .any(|m| of_request(m, "evt.builder.not_run"))
-        {
-            return Ok(false);
-        }
-        if let Some(m) = originals
-            .iter()
-            .copied()
-            .find(|m| of_request(m, "evt.builder.built"))
-        {
+        if let Some(m) = events.get(id.as_str()) {
+            if m.env.kind == "evt.builder.not_run" {
+                return Ok(false);
+            }
             if let Ok(recs) = records(hub, BUILD, &id).await
                 && any_replaced(&recs)
             {
@@ -660,7 +675,7 @@ pub(crate) async fn started_on(
             }
             return Ok(m.body["status"] == "pass");
         }
-        if recorded(hub, &id).await? {
+        if recorded_ids.contains(&id) {
             if let Ok(recs) = records(hub, BUILD, &id).await
                 && any_replaced(&recs)
             {
@@ -669,11 +684,12 @@ pub(crate) async fn started_on(
             }
             return Ok(true);
         }
-        return Ok(false);
+        after = id;
     }
+    Ok(false)
 }
 
-async fn recorded(hub: &dyn Hub, build: &str) -> Result<bool> {
+pub(crate) async fn recorded(hub: &dyn Hub, build: &str) -> Result<bool> {
     Ok(hub.doc_get(&format!("{BUILD}.{build}")).await?.is_some())
 }
 
