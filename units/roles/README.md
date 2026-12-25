@@ -716,9 +716,9 @@ text that was refused goes nowhere.
 | an address under `clone_url` of a repository, or in it `commit/ID`, `src/branch/main/PATH` or `src/commit/ID/PATH` | the forge has it. Without `clone_url` it is refused |
 | another address, also of a page of the forge that is none of these, such as a wiki's | it stands in the thread. One with a `.` or `..` part, a backslash or a user name is refused, and so is a path to an issue, a commit or a file in another form |
 
-The links are checked as they go out, with their masks. An address is checked without its `%XX`, and
-the case of its host's name and the usual port make no difference. The path of `clone_url`
-has to be written as it is set. Read is what the run got through
+The links are checked as they go out, with their masks. An address is checked
+without its `%XX`, and the case of its host's name and the usual port make no difference. The path of `clone_url`
+has to be written in the case in which it is set. Read is what the run got through
 its endpoint, once it has the answer, and what the role found of the time since
 the seat's last turn. A list of names is no read. In the thread stand its issue, changes
 and decisions, the links of its messages, and what the text of the others names. The

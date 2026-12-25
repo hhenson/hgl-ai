@@ -18,6 +18,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::LazyLock,
 };
+use url::Url;
 
 /// The documents that are of the one issue or pull request that they name.
 const OF_ISSUE: [&str; 5] = [
@@ -112,45 +113,46 @@ fn decoded(part: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// The host and the path of an address. The cases of a host's name are one, and neither the
-/// port that its scheme has anyway nor a dot at the end makes another host of it.
-fn host(url: &str) -> Option<(String, &str)> {
-    let (scheme, rest) = url.split_once("://")?;
-    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let host = host.rsplit('@').next()?.to_ascii_lowercase();
-    let port = if scheme == "http" { ":80" } else { ":443" };
-    let host = host.strip_suffix(port).unwrap_or(&host);
-    Some((host.trim_end_matches('.').to_owned(), path))
+/// Whether two addresses have one host and, on the web, one port. The port that a scheme has
+/// anyway and a dot at the end of the name make no other host.
+fn one_host(forge: &Url, other: &Url) -> bool {
+    let name = |url: &Url| {
+        let name = url.host_str().unwrap_or_default();
+        name.trim_end_matches('.').to_ascii_lowercase()
+    };
+    let port = |url: &Url| url.port().filter(|port| ![80, 443].contains(port));
+    let web = matches!(forge.scheme(), "http" | "https");
+    name(forge) == name(other) && (!web || port(forge) == port(other))
 }
 
-/// The repository of the forge that the address `to` is in, and what follows it there. None:
-/// it is of another place, or of another page of the forge.
-fn placed<'a>(limits: &Limits, to: &'a str) -> Result<Option<(&'a str, &'a str)>, String> {
-    let (name, path) = host(to).ok_or("it is no address")?;
-    let user = to.split('/').nth(2).is_some_and(|host| host.contains('@'));
-    if name.is_empty() || user {
-        return Err("write it with its host, and without a user".into());
-    }
+/// The repository of the forge that the address `url` is in, and what follows it there, both
+/// of `path`, its decoded path. None: it is of another place, or of another page of the forge.
+fn placed<'a>(
+    limits: &Limits,
+    url: &Url,
+    path: &'a str,
+) -> Result<Option<(&'a str, &'a str)>, String> {
     let forge = limits.forge().and_then(|url| url.split_once("{repo}"));
     let Some((before, after)) = forge else {
         return Ok(None);
     };
-    let Some((forge, before)) = host(before).filter(|(forge, _)| *forge == name) else {
+    let Some(forge) = Url::parse(before).ok().filter(|f| one_host(f, url)) else {
         return Ok(None);
     };
-    if path.starts_with('/') || path.contains("//") {
+    if path.contains("//") {
         return Err("its path cannot be read: a part of it is empty".into());
     }
     if !matches!(after, "" | "/" | ".git" | ".git/") {
         return Ok(None);
     }
-    let Some((start, rest)) = path.split_at_checked(before.len()) else {
+    let start = decoded(forge.path()).ok_or("[roles] clone_url has a path that cannot be read")?;
+    let Some((given, rest)) = path.split_at_checked(start.len()) else {
         return Ok(None);
     };
-    if start != before {
+    if given != start {
         // The forge may take both for one, and only the one that is set can be looked up.
-        return match start.eq_ignore_ascii_case(before) {
-            true => Err(format!("write it with {forge}/{before} as it is here")),
+        return match given.eq_ignore_ascii_case(&start) {
+            true => Err(format!("write it with {before} as it is here")),
             false => Ok(None),
         };
     }
@@ -167,14 +169,20 @@ fn target(limits: &Limits, to: &str) -> Result<Target, String> {
     if !address(to) {
         return Err(format!("it names no record. {FORMS}"));
     }
-    // Everything below is asked of the address as the forge or a browser takes it, so that no
-    // other way to write it gets past.
     let plain = to.split(['?', '#']).next().unwrap_or_default();
     let whole = decoded(plain).ok_or("its path cannot be read")?;
     if whole.contains('\\') || whole.split('/').any(|part| matches!(part, "." | "..")) {
         return Err("its path has a `.`, a `..` or a backslash. Write the address in full".into());
     }
-    let Some((repo, rest)) = placed(limits, &whole)?.filter(|(repo, _)| REPO.is_match(repo)) else {
+    // Everything below is asked of the address as a browser takes it, so that no other way to
+    // write it gets past.
+    let url = Url::parse(to).map_err(|e| format!("it is no address: {e}"))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("write it without a user".into());
+    }
+    let path = decoded(url.path()).ok_or("its path cannot be read")?;
+    let Some((repo, rest)) = placed(limits, &url, &path)?.filter(|(repo, _)| REPO.is_match(repo))
+    else {
         // No read brings a page of another place: only the thread can have it.
         return Ok(Target::Record(to.into()));
     };
@@ -187,7 +195,7 @@ fn target(limits: &Limits, to: &str) -> Result<Target, String> {
         // Such as a page of its wiki: only the thread can have it.
         return Ok(Target::Record(to.into()));
     }
-    if whole.matches('/').count() != plain.matches('/').count() {
+    if path.matches('/').count() != url.path().matches('/').count() {
         return Err("its path has a `/` that is written as `%2F`".into());
     }
     let (commit, file) = match parts[..] {

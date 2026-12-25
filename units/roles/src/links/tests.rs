@@ -102,6 +102,8 @@ fn a_link_is_to_a_record_or_into_a_repository() {
         "https://forge.invalid:443/team",
         "http://forge.invalid:80/team",
         "https://forge.invalid./team",
+        "https://forge.invalid:0443/team",
+        "https:///forge.invalid/team",
         "https://forge.invalid/%74eam",
     ] {
         let link = format!("{start}/demo/src/branch/main/a.md");
@@ -112,12 +114,19 @@ fn a_link_is_to_a_record_or_into_a_repository() {
         "https://forge.invalid/Team",
         "https://forge.invalid//team",
         "https://user@forge.invalid/team",
-        "https:///forge.invalid/team",
     ] {
         let link = format!("{start}/demo/src/branch/main/a.md");
         assert!(to(&link).is_err(), "{link}");
     }
+    for bad in [
+        "https://:8443/page",
+        "https://",
+        "https://other.invalid:port/a",
+    ] {
+        assert!(to(bad).is_err(), "{bad}");
+    }
     for page in [
+        "https://forge.invalid:8443/team/demo/src/branch/main/a.md",
         "https://forge.invalid/team/demo/wiki/a%2Fb",
         "https://forge.invalid/team",
         "https://forge.invalid/other/demo/src/branch/main/a.md",
@@ -369,4 +378,25 @@ async fn a_refusal_that_does_not_fit_says_how_much_is_missing() {
     assert!(why.len() < 1024, "{why}");
     assert!(why.contains("send the message again"), "{why}");
     assert!(why.ends_with("more links are refused."), "{why}");
+}
+
+#[test]
+fn the_forge_s_own_path_is_compared_as_it_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("host.toml");
+    let set = "[roles]\nclone_url = \"https://forge.invalid:3000/team%20one/{repo}.git\"\n";
+    std::fs::write(&file, set).unwrap();
+    let limits = Limits::read(&Env::from([
+        ("HGL_AI_HOST_FILE".into(), file.into()),
+        ("XDG_STATE_HOME".into(), dir.path().into()),
+    ]));
+    for start in ["team%20one", "team one", "%74eam%20one"] {
+        let link = format!("https://forge.invalid:03000/{start}/demo/src/branch/main/a.md");
+        let file = Target::Repository {
+            repo: "demo".into(),
+            commit: None,
+            file: Some("a.md".into()),
+        };
+        assert_eq!(target(&limits, &link), Ok(file), "{link}");
+    }
 }
