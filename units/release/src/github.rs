@@ -10,6 +10,7 @@
 pub mod app;
 pub mod figures;
 pub mod http;
+pub mod intake;
 pub mod proof;
 pub mod sync;
 
@@ -36,7 +37,7 @@ use crate::{
     git::{Git, Remote},
     list::{From, List},
     redact::line,
-    sources::{Answered, Github, Tagged, Unanswered, WorkflowRun, wrong},
+    sources::{Answered, Github, Opened, Tagged, Unanswered, WorkflowRun, wrong},
 };
 
 /// What a token is for. The rights are those that GitHub's documentation names for the
@@ -62,10 +63,12 @@ pub enum Step {
     Tap,
     /// Write to issues.
     Issue,
+    /// Read what the public has open: GitHub gives issues and pull requests in one list.
+    Intake,
 }
 
 impl Step {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Read,
         Self::Sync,
         Self::Branch,
@@ -75,6 +78,7 @@ impl Step {
         Self::Watch,
         Self::Tap,
         Self::Issue,
+        Self::Intake,
     ];
 
     pub fn word(self) -> &'static str {
@@ -88,6 +92,7 @@ impl Step {
             Self::Watch => "watch",
             Self::Tap => "tap",
             Self::Issue => "issue",
+            Self::Intake => "intake",
         }
     }
 
@@ -107,6 +112,7 @@ impl Step {
                 ("pull_requests", "read"),
             ],
             Self::Issue => &[("issues", "write")],
+            Self::Intake => &[("issues", "read"), ("pull_requests", "read")],
         };
         owned(rights)
     }
@@ -146,7 +152,7 @@ fn listed(list: &List, repo: &str, step: Step) -> bool {
     let tap = list.synced(repo).is_some_and(|s| s.from == From::Github);
     match step {
         Step::Read => released || list.synced(repo).is_some(),
-        Step::Sync | Step::Issue => list.to_github(repo),
+        Step::Sync | Step::Issue | Step::Intake => list.to_github(repo),
         Step::Branch | Step::Tag | Step::Page | Step::Start => released,
         Step::Watch => released || tap,
         Step::Tap => tap,
@@ -1069,6 +1075,10 @@ impl Github for Client {
         start.dispatch(&file, branch).await
     }
 
+    async fn opened(&self, repo: &str, from: Time) -> Result<Vec<Opened>> {
+        self.public_items(repo, from).await
+    }
+
     fn check(&self) -> Option<Check> {
         Some(self.health())
     }
@@ -1086,13 +1096,13 @@ mod tests {
             let steps = Step::ALL.into_iter().filter(has);
             steps.map(Step::word).collect::<Vec<_>>().join(" ")
         };
-        let released = "read sync branch tag page start watch issue";
+        let released = "read sync branch tag page start watch issue intake";
         for release in &list.releases {
             assert_eq!(steps(&release.repo), released, "{}", release.repo);
         }
         for sync in &list.sync {
             let its = match sync.from {
-                From::Forge => "read sync issue",
+                From::Forge => "read sync issue intake",
                 From::Github => "read watch tap",
             };
             assert_eq!(steps(&sync.repo), its, "{}", sync.repo);

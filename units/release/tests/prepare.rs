@@ -13,7 +13,7 @@ use hgl_ai_release::{
     command::{self, Cmd},
     list::Scheme,
     prepare::Started,
-    service, status,
+    status,
 };
 use serde_json::{Value, json};
 
@@ -1039,10 +1039,7 @@ async fn the_service_starts_runs_and_takes_them_on() {
     let bench = Bench::new();
     compiler(&bench);
     let _forge = bench.adaptor(None).await;
-    let hub = std::sync::Arc::new(bench.unit());
-    let mut running = service::start(hub, bench.preparer(), bench.syncer(), bench.installed())
-        .await
-        .unwrap();
+    let mut running = bench.start().await;
     let operator = bench.bus.connect("operator");
     let wait = Duration::minutes(5);
     let done = command::prepare(&operator, "hgl-compiler", None, wait).await;
@@ -1120,10 +1117,7 @@ async fn a_tick_that_cannot_be_acted_on_is_named_in_health() {
     hgraph(&bench, 30);
     only_hgraph(&bench, "");
     bench.world.down(Some("no route"));
-    let hub = std::sync::Arc::new(bench.unit());
-    let mut running = service::start(hub, bench.preparer(), bench.syncer(), bench.installed())
-        .await
-        .unwrap();
+    let mut running = bench.start().await;
     let scheduler = bench.bus.connect("scheduler");
     let event = tick_event(&bench, "release-prepare", "tick-a");
     scheduler.publish(event).await.unwrap();

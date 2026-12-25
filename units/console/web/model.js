@@ -1534,9 +1534,11 @@ function scheduleSpec(spec) {
     return { kind: "cron", text: parts.join(" ") };
   }
   if (s.at && typeof s.at === "object") {
-    const ms = typeof s.at.at === "number" ? s.at.at * 1000 : NaN;
-    const stamp = Number.isFinite(ms) ? new Date(ms).toISOString().replace(".000Z", "Z") : "";
-    return { kind: "at", text: stamp ? `at ${stamp}` : "at" };
+    const secs = s.at.at;
+    if (typeof secs !== "number" || !Number.isFinite(secs)) return { kind: "at", text: "at" };
+    const date = new Date(secs * 1000);
+    const stamp = Number.isNaN(date.getTime()) ? `${secs}s` : date.toISOString().replace(".000Z", "Z");
+    return { kind: "at", text: `at ${stamp}` };
   }
   if (s.window && typeof s.window === "object") {
     const spans = (Array.isArray(s.window.spans) ? s.window.spans : []).map((sp) => {

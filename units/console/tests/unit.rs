@@ -155,26 +155,44 @@ async fn the_page_has_schedules_screen_rules_and_limits_masked() {
     let fleet = example("rules/doc.rules.v2.examples/ok/fleet.json");
     let mut screen = example("rules/doc.rules.v2.examples/ok/screen-rule-in-act.json");
     let path = ["/", "ho", "me", "/alice/key.pem"].concat();
-    let does = format!("Uses ghp_abcdefghijklmnop and {path} now");
+    let ghp_val = ["gh", "p_", "abcdefghijklmnop"].concat();
+    let sched_secret = ["token", "=", "hunter22"].concat();
+    let sched_secret_2 = ["token", "=", "s3cr3t99"].concat();
+    let rule_secret = ["gh", "p_", "0123456789ab"].concat();
+    let repo_secret = ["sk-", "ant-", "0123456789ab"].concat();
+    let does = format!("Uses {ghp_val} and {path} now");
     screen["screen_rules"]["r1"]["does"] = json!(does);
+    let mut secret_rule = screen["screen_rules"]["r1"].clone();
+    secret_rule["id"] = json!(rule_secret);
+    secret_rule["does"] = json!("routes review");
+    screen["screen_rules"][&rule_secret] = secret_rule;
+    let mut schedules = fleet["schedules"].clone();
+    for secret in [&sched_secret, &sched_secret_2] {
+        let mut entry = fleet["schedules"]["watch"].clone();
+        entry["name"] = json!(secret);
+        schedules[secret] = entry;
+    }
+    let mut open_prs = serde_json::Map::new();
+    open_prs.insert("demo".into(), json!(4));
+    open_prs.insert(repo_secret.clone(), json!(2));
     let doc = json!({
         "repos": ["demo"],
         "queue_priority": ["demo"],
         "start_labels": { "demo": ["unit:console"] },
         "freezes": {
             "demo": {
-                "reason": format!("check token=hunter22 in {path}"),
+                "reason": format!("check {sched_secret} in {path}"),
                 "by": "owner",
                 "at": "20261218T090000Z",
             },
         },
         "tasks_in_hand": 6,
-        "schedules": fleet["schedules"],
+        "schedules": schedules,
         "screen_rules": screen["screen_rules"],
         "stall_limits": { "turn_timeout": "2h", "min_free_gb": 200 },
         "triage": { "repos": ["demo"], "new_issues": 5, "schedule": "watch" },
         "fleet": {
-            "open_prs": { "demo": 4 },
+            "open_prs": open_prs,
             "nightly_repos": ["demo"],
             "feature_intake": true,
             "idle_intake_minutes": 30,
@@ -188,22 +206,48 @@ async fn the_page_has_schedules_screen_rules_and_limits_masked() {
     let mut reader = page.reader();
     page.beside(async {
         let update = reader.until(|u| u["docs"].get(RULES).is_some()).await;
+        let wire = update.to_string();
+        for secret in [
+            sched_secret.as_str(),
+            sched_secret_2.as_str(),
+            rule_secret.as_str(),
+            repo_secret.as_str(),
+            ghp_val.as_str(),
+            path.as_str(),
+            "hunter22",
+            "s3cr3t99",
+            "0123456789ab",
+            "abcdefghijklmnop",
+        ] {
+            assert!(!wire.contains(secret), "feed leaked {secret}: {wire}");
+        }
         let shown = &update["docs"][RULES];
         assert_eq!(shown["repos"], json!(["demo"]));
         assert_eq!(shown["tasks_in_hand"], json!(6));
         assert_eq!(shown["start_labels"], json!({ "demo": ["unit:console"] }));
         assert_eq!(shown["triage"]["new_issues"], json!(5));
         assert_eq!(shown["stall_limits"]["min_free_gb"], json!(200));
-        assert_eq!(shown["schedules"], fleet["schedules"]);
+        let scheds = &shown["schedules"];
+        assert_eq!(scheds["watch"], fleet["schedules"]["watch"]);
+        assert_eq!(scheds["nightly"], fleet["schedules"]["nightly"]);
+        assert_eq!(scheds["[redacted]"]["name"], json!("[redacted]"));
+        assert_eq!(scheds["[redacted]#2"]["name"], json!("[redacted]"));
+        assert_eq!(scheds.as_object().unwrap().len(), 4);
+        let rules_map = &shown["screen_rules"];
         assert_eq!(
-            shown["screen_rules"]["r1"]["does"],
+            rules_map["r1"]["does"],
             json!("Uses [redacted] and [redacted] now")
         );
+        assert_eq!(rules_map["[redacted]"]["id"], json!("[redacted]"));
+        assert_eq!(rules_map.as_object().unwrap().len(), 2);
         assert_eq!(
             shown["freezes"]["demo"]["reason"],
             json!("check [redacted] in [redacted]")
         );
-        assert_eq!(shown["fleet"]["open_prs"], json!({ "demo": 4 }));
+        assert_eq!(
+            shown["fleet"]["open_prs"],
+            json!({ "demo": 4, "[redacted]": 2 })
+        );
         assert!(shown["fleet"].get("owner_only").is_none());
     })
     .await;

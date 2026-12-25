@@ -1187,6 +1187,26 @@ test("rules extracts populated schedules in all forms", () => {
   ]);
 });
 
+test("rules formats out-of-range one-shot schedules as raw seconds without throwing", () => {
+  const all = {
+    "doc.rules.rules": {
+      schedules: {
+        boundary: { name: "boundary", spec: { schedule: { at: { at: 8640000000000 } }, not_after: 60, grace: 0 }, by: "owner", at: "20261206T120000Z" },
+        far_future: { name: "far_future", spec: { schedule: { at: { at: 8640000000001 } }, not_after: 60, grace: 0 }, by: "owner", at: "20261206T120000Z" },
+        far_past: { name: "far_past", spec: { schedule: { at: { at: -8640000000001 } }, not_after: 60, grace: 0 }, by: "owner", at: "20261206T120000Z" },
+        missing: { name: "missing", spec: { schedule: { at: {} }, not_after: 60, grace: 0 }, by: "owner", at: "20261206T120000Z" },
+      },
+    },
+  };
+  const { schedules } = model.rules(all, NOW);
+  assert.deepEqual(schedules.map((s) => [s.name, s.kind, s.schedule]), [
+    ["boundary", "at", "at +275760-09-13T00:00:00Z"],
+    ["far_future", "at", "at 8640000000001s"],
+    ["far_past", "at", "at -8640000000001s"],
+    ["missing", "at", "at"],
+  ]);
+});
+
 test("rules extracts screen rules across active, shadow, expired and retired states", () => {
   const base = {
     kinds: ["ready"],

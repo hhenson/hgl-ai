@@ -268,7 +268,34 @@ pub(crate) fn leave_out(v: &mut Value, names: &[&str]) {
 
 pub(crate) fn mask(v: &mut Value) {
     match v {
-        Value::Object(m) => m.values_mut().for_each(mask),
+        Value::Object(m) => {
+            if m.keys().any(|k| redact(k) != k.as_str()) {
+                let old = std::mem::take(m);
+                let mut masked_keys = Vec::new();
+                for (k, mut v) in old {
+                    mask(&mut v);
+                    let masked = redact(&k);
+                    if masked == k {
+                        m.insert(k, v);
+                    } else {
+                        masked_keys.push((masked, v));
+                    }
+                }
+                for (masked, v) in masked_keys {
+                    let key = if !m.contains_key(&masked) {
+                        masked
+                    } else {
+                        (2usize..)
+                            .map(|n| format!("{masked}#{n}"))
+                            .find(|candidate| !m.contains_key(candidate))
+                            .expect("unbounded range")
+                    };
+                    m.insert(key, v);
+                }
+            } else {
+                m.values_mut().for_each(mask);
+            }
+        }
         Value::Array(a) => a.iter_mut().for_each(mask),
         Value::String(s) => *s = redact(s),
         _ => {}
