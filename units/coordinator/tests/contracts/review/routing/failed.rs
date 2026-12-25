@@ -388,6 +388,9 @@ fn in_use(m: &mut Message) {
     not_prepared(m);
     m.body["outcome"] = json!("busy");
     m.body["error"] = json!("in-use");
+    m.body["can_write"] = json!(false);
+    m.body["family"] = Value::Null;
+    m.body.as_object_mut().unwrap().remove("model");
 }
 
 /// The implementor's turn on its newest note ended `busy`.
@@ -425,6 +428,8 @@ async fn a_busy_turn_is_tried_again_after_a_wait_and_the_last_one_is_told() {
         }
         rerun::after(&p, &ctx, 1, true).await;
         assert_eq!((notes(&p).len(), told(&p).len()), (n + 1, 0));
+        let wake = decisions(&p, "again").pop().unwrap();
+        assert!(reason(&wake).contains("turn"), "{}", reason(&wake));
         let step = decisions(&p, "assign").pop().unwrap();
         assert_eq!(step.body["rule"], "failed-turn-again");
         assert_eq!(step.body["trigger"], end.place.seq);
@@ -528,5 +533,70 @@ async fn the_tries_of_a_busy_turn_are_those_of_work_that_was_not_run() {
         let end = busy(&p, "busy-1");
         assert_eq!(d.handle(&ctx, &end).await, Handled::Done);
         assert_eq!((notes(&p).len(), told(&p).len()), (0, escalated));
+    }
+}
+
+/// It ran and said that it is blocked, and then another git held up its commit.
+#[tokio::test]
+async fn a_busy_turn_that_ran_and_spoke_is_not_repeated() {
+    let (p, _, ctx) = coding().await;
+    play(&ctx, &blocked(&p, "blocked-1", worker())).await;
+    let end = turn(&p, "ended", "busy-1", |m| {
+        m.body["outcome"] = json!("busy");
+        m.body["error"] = json!("no commit: a git is running in the checkout");
+        m.body["forge_has"] = json!(false);
+        m.body["owed_host"] = json!("host-a");
+        m.body.as_object_mut().unwrap().remove("end_head");
+    });
+    for _ in 0..2 {
+        play(&ctx, &end).await;
+        p.clock.advance(chrono::Duration::days(1));
+    }
+    assert_eq!((notes(&p).len(), told(&p).len()), (0, 1));
+    assert_eq!(told(&p)[0].body["rule"], "worker-blocked");
+    let mut parks = decisions(&p, "park");
+    parks.retain(|m| m.body["rule"] == "not-run");
+    assert!(parks.is_empty());
+}
+
+#[tokio::test]
+async fn a_busy_turns_try_that_the_rules_take_back_is_told_and_not_sent() {
+    for review in [false, true] {
+        let (p, ctx, end, step) = if review {
+            let (p, _, ctx, ask) = under_review().await;
+            let end = reviewer_turn(&p, "ended", "busy-1", &ask, in_use);
+            let step = format!("review --pr 40 --head {HEAD}");
+            (p, ctx, end, step)
+        } else {
+            let (p, _, ctx) = coding().await;
+            let end = busy(&p, "busy-1");
+            (p, ctx, end, "demo#12 assign --reason TEXT".to_owned())
+        };
+        let before = (notes(&p).len(), asks(&p).len());
+        rerun::allow(&p, 1).await;
+        play(&ctx, &end).await;
+        rerun::allow(&p, 0).await;
+        p.clock.advance(chrono::Duration::seconds(59));
+        play(&ctx, &end).await;
+        assert!(told(&p).is_empty(), "{review}");
+        rerun::after(&p, &ctx, 1, true).await;
+        // The controller has it now, also if the rules allow more again.
+        rerun::allow(&p, 3).await;
+        for _ in 0..2 {
+            p.clock.advance(chrono::Duration::seconds(300));
+            play(&ctx, &end).await;
+        }
+        assert_eq!((notes(&p).len(), asks(&p).len()), before, "{review}");
+        let said = told(&p);
+        assert_eq!(said.len(), 1, "{review}");
+        assert_eq!(said[0].body["rule"], "turn-failed");
+        assert_eq!(said[0].body["to"], "controller");
+        for part in ["no try is left", "in-use", step.as_str()] {
+            assert!(
+                reason(&said[0]).contains(part),
+                "{part}: {}",
+                reason(&said[0])
+            );
+        }
     }
 }

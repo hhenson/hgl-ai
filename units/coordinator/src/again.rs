@@ -13,8 +13,9 @@
 //! It is listed apart, with the reason. So is a task whose seat document
 //! cannot be read (#4394).
 //!
-//! So is a worker's build or test run that was not run (#3729). A gate that
-//! was not run waits with the land asks (#3908).
+//! So is a worker's build or test run that was not run (#3729), and a turn that
+//! found its tree in use (#5040). A gate that was not run waits with the land
+//! asks (#3908).
 use crate::Task;
 use anyhow::Result;
 use futures::StreamExt;
@@ -71,7 +72,7 @@ pub(crate) const BIND: List = List {
 pub(crate) const RUN: List = List {
     doc: "doc.coordinator.reruns",
     rule: "run-again",
-    why: "a worker's build or test run that was not run is due again",
+    why: "a worker's build, test run or turn that was not run is due again",
     check: "run-asks",
     unanswered: "no answer from the builder or the tester",
     fix: "check that the builder and the tester run, and their health",

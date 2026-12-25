@@ -696,7 +696,7 @@ async fn a_silent_producer_is_asked_again_under_the_same_id() {
     assert!(told(&p).is_empty());
 }
 
-async fn allow(p: &Player, tries: usize) {
+pub(super) async fn allow(p: &Player, tries: usize) {
     revise(p, "rules", "doc.rules.rules", |r| {
         r["stall_limits"]["not_run_tries"] = json!(tries);
     })

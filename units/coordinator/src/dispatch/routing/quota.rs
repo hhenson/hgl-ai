@@ -294,9 +294,17 @@ impl Handling<'_> {
             *rev = j.save(hub, Some(*rev)).await?;
             return Ok(());
         }
-        if spent.pause.is_some() {
-            // Listed for its time by `run_again`.
-            return Ok(());
+        if let Some(pause) = &spent.pause {
+            if pause.due > hub.clock().now() {
+                // Listed for its time by `run_again`.
+                return Ok(());
+            }
+            if !self.has_try(hub, pause).await? {
+                self.give_up(hub, &mut j.row, pause).await?;
+                j.row.spent = None;
+                *rev = j.save(hub, Some(*rev)).await?;
+                return Ok(());
+            }
         }
         let mut s = j.snapshot(hub).await?;
         let history = s.workers.get(&worker).filter(|h| !h.cleared);

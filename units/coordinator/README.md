@@ -958,6 +958,12 @@ escalation, with the turn's `error` and the same command as the way out. Only a
 clean turn that took in a note sets this count back, and it does not count to
 `failed_turn_tries`. A round end that runs alone has no request: it is told at
 once if no turn of the implementor is to come, and else nothing is said.
+If the number of tries drops during the wait and none is left at its end, the
+controller is told then and nothing is sent.
+
+A turn that ran can end `busy` too: another git held up its commit after the
+worker's own words were out. Its start names a head. It is not run again, since
+those words, such as `blocked`, say what is next.
 
 A turn that a person or the controller ended (`controller-ended`) is settled, as
 one that a bind displaced is (#4254). It is told at once and not run again.

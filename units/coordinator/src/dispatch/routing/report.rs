@@ -119,7 +119,7 @@ fn halt(m: &Message) -> Option<(Worker, Halt)> {
 }
 
 /// What a failed turn says of its failure.
-fn failure(b: &Value) -> Vec<(String, String)> {
+pub(super) fn failure(b: &Value) -> Vec<(String, String)> {
     let ending = &b["ending"];
     [
         ("error", &b["error"]),
@@ -204,7 +204,12 @@ impl Row {
 
     /// What starts the work again that this worker's last turn left. None if
     /// it left nothing: the Ready is in hand, or no review is owed.
-    async fn next_step(&self, hub: &dyn Hub, worker: &Worker, b: &Value) -> Result<Option<String>> {
+    pub(super) async fn next_step(
+        &self,
+        hub: &dyn Hub,
+        worker: &Worker,
+        b: &Value,
+    ) -> Result<Option<String>> {
         if crate::worker::review(&worker.role) {
             // An assign goes to the implementor alone.
             let order = self.owed_review(hub, worker, &b["notes"]).await?;
