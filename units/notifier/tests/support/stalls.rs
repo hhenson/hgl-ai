@@ -427,7 +427,11 @@ async fn not_run_wait_gate_and_seat_keys_match_v2_contract() {
     build1["body"]["since"] = json!("20261218T170500Z");
     fleet.inject_stall(&build1);
     let retried = fleet.attempts.recv().await.unwrap();
-    assert!(retried.title.starts_with("stall: impl-1 waiting on not-run"));
+    assert!(
+        retried
+            .title
+            .starts_with("stall: impl-1 waiting on not-run")
+    );
 }
 
 /// Failed repeat reminder is dropped when the stall resolves so channel recovery (even
@@ -581,7 +585,11 @@ async fn non_state_backed_stall_waits_for_fresh_watcher_report_and_clears_when_q
 
     fleet.inject_stall(&queued);
     let first = fleet.attempts.recv().await.unwrap();
-    assert!(first.title.starts_with("stall: build 20261218-164830-8a0f32"));
+    assert!(
+        first
+            .title
+            .starts_with("stall: build 20261218-164830-8a0f32")
+    );
     assert_eq!(
         handled(&mut up, "stall-queued-20261218-164830-8a0f32").await,
         Handled::Done

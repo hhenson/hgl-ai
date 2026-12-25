@@ -34,19 +34,8 @@ const MAX_IDS: usize = 64;
 const MAX_REMINDERS: usize = 64;
 
 const PRIORITY_FIELDS: [&str; 13] = [
-    "kind",
-    "level",
-    "on",
-    "target",
-    "host",
-    "repo",
-    "seat",
-    "builder",
-    "role",
-    "problem",
-    "state",
-    "priority",
-    "schedule",
+    "kind", "level", "on", "target", "host", "repo", "seat", "builder", "role", "problem", "state",
+    "priority", "schedule",
 ];
 
 /// Current state backing an active stall, checked on `watch` ticks so reminders rely on
@@ -482,8 +471,8 @@ pub async fn check_state(
             }
         }
         StateTarget::SeatHandover { to, .. } => {
-            let bound = v["state"] == "bound"
-                && v["binding"]["number"].as_u64().is_some_and(|n| n >= *to);
+            let bound =
+                v["state"] == "bound" && v["binding"]["number"].as_u64().is_some_and(|n| n >= *to);
             if bound {
                 StateCheck::Resolved
             } else {
