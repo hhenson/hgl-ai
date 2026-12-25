@@ -1,16 +1,20 @@
 # Usage
 
-Three slices of `hgl-ai#2398`: the **account availability** row read by
+Four slices of `hgl-ai#2398`: the **account availability** row read by
 `coordinator/src/rotation.rs` (`#2636`), the **tokens of a task** so far, by worker
-and binding, that state shows in the task's row (`#2979`), and the **turns of a control
-seat** by day, cause and model (`#3991`).
+and binding, that state shows in the task's row (`#2979`), the **turns of a control
+seat** by day, cause and model (`#3991`), and the **per-model and per-host usage
+records** (`doc.usage.model.v1`, `doc.usage.host.v1`, `#5368`).
 
 - Provides: `doc.usage.account.v1` (`doc.usage.account.<runtime>.<account>`),
   `override.usage.v1` (way `rewrite`, plus the kit's `skip` and `unskip`),
-  `evt.usage.cost.v1`, `doc.usage.seat.v1` (`doc.usage.seat.control.<name>`).
+  `evt.usage.cost.v1`, `doc.usage.seat.v1` (`doc.usage.seat.control.<name>`),
+  `doc.usage.model.v1` (`doc.usage.model.<account>.<model>`),
+  `doc.usage.host.v1` (`doc.usage.host.<host>`).
 - Consumes: `up.v1`, `override-record.v1`, `evt.bridge.account.v1`, `evt.roles.run.v2`,
-  `evt.bridge.seat.v1`, `evt.bridge.turn.v2` and `.v3` (and its own `evt.usage.override`
-  via `override-record.v1`).
+  `evt.bridge.seat.v1`, `evt.bridge.turn.v2` and `.v3`, `evt.roles.receipt.v2`,
+  `evt.roles.escaped.v1`, `evt.forge.issue.v1`, `evt.lander.landed.v1` (and its own
+  `evt.usage.override` via `override-record.v1`).
 - Commands: `hgl-ai usage serve`, `show [--all]`, `label ACCOUNT LABEL`,
   `forget ACCOUNT` (`collect` belongs to the bridge and seat adaptors), and
   `override` (below). `hgl-ai usage` alone prints the usage text and exits 2; the
@@ -135,6 +139,34 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   not list.
 - The first start counts what the hub still has; `doc.usage.turn-history` marks it done.
 
+## Per-model and per-host records
+
+- `doc.usage.model.<account>.<model>` (`doc.usage.model.v1`) and
+  `doc.usage.host.<host>` (`doc.usage.host.v1`) conform to `record.v1` (`cost`,
+  `findings`, `failures`, `by` per-`(role, class)` done task rows, and `folded`
+  place/id), with each key part encoded in `key-token.v1`.
+- Folded from idempotent private documents (`doc.usage.record-task.<repo>.<issue>`,
+  `doc.usage.record-head.<repo>.<head>`, `doc.usage.record-control.<seat>.<YYYYMMDD>`,
+  `doc.usage.record-model.<account>.<model>`, `doc.usage.record-host.<host>`) keyed by
+  event/turn id so duplicates, out-of-order deliveries and restarts produce the exact
+  same sums, and totals outlive evicted timelines.
+- Worker runs use the binding's host, login account and model from `evt.bridge.seat`
+  (`bound`), never the run's fingerprint or model; unknown token readings (`null`) add
+  nothing to `cost`. Pin workers have no account/model and count only in
+  `doc.usage.host.<host>`.
+- `failures` counts failed turns (`evt.bridge.turn` v2/v3 `phase == "failed"`,
+  including `allowance-spent` and `refused`).
+- `findings` counts review findings (`evt.roles.receipt.v2` with `verdict == "findings"`)
+  and traced post-landing defects (`evt.roles.escaped.v1` matched by PR head or merge
+  commit) attributed to the writer binding that produced the head (or the task's latest
+  `impl` binding when no writer turn recorded that head).
+- Done tasks appear in `by` once landed (`evt.lander.landed.v1`) or closed
+  (`evt.forge.issue.v1` `issue-closed`, unless reopened) and classified by a
+  `complexity:{simple,standard,complex}` label (`evt.forge.issue.v1` `issue-labelled`).
+  `done_at` and `time_s` use hub `accepted_at` times.
+- The first start counts what the hub still holds; `doc.usage.record-history` marks it
+  done.
+
 ## Behaviour and limits of account availability
 
 - `evt.bridge.account.v1` readings with `signed_in: false` succeed without
@@ -161,8 +193,7 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   rewrite. `coordinator` reads `doc.usage.account.*`
   directly and does not consult `doc.usage.forgotten.*` until kit delete
   support or a contract mark is added.
-- Deferred to later slices of `#2398`: `doc.usage.model.*`, `doc.usage.host.*`,
-  `doc.usage.cost.*`, `evt.usage.spent`, prices, forecast calculation, and
-  `QuotaRefusal`/review-record folding.
+- Deferred to later slices of `#2398`: `doc.usage.cost.*`, `evt.usage.spent`,
+  prices, forecast calculation, and `QuotaRefusal`/review-record folding.
 
 Run `sh ci/v3-gate.sh --hub usage` on Linux.

@@ -19,7 +19,7 @@ use serde_json::Value;
 mod inputs;
 use inputs::CONTRACTS;
 
-const UNITS: [&str; 4] = ["common", "bridge", "roles", "usage"];
+const UNITS: [&str; 6] = ["common", "bridge", "roles", "forge", "lander", "usage"];
 
 /// The kit's player reads a directory: the contracts of `UNITS` and the unit's manifest in one.
 fn staged() -> OwnedDir {
@@ -113,6 +113,21 @@ fn doc_usage_seat_examples_are_judged_as_marked() {
             count += 1;
         }
         assert!(count > 0);
+    }
+}
+
+/// `record.v1`, `doc.usage.model.v1`, and `doc.usage.host.v1` examples match the built-in schemas.
+#[test]
+fn doc_usage_model_host_and_record_examples_are_judged_as_marked() {
+    for id in ["record.v1", "doc.usage.model.v1", "doc.usage.host.v1"] {
+        for (dir, fits) in [("ok", true), ("bad", false)] {
+            let mut count = 0;
+            for (name, val) in examples(&format!("usage/{id}.examples/{dir}/")) {
+                assert_eq!(schema::accepts(id, &val), fits, "{id} {name}");
+                count += 1;
+            }
+            assert!(count > 0, "{id} {dir}");
+        }
     }
 }
 

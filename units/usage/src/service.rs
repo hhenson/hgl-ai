@@ -3,7 +3,8 @@
 //! `doc.usage.account.<runtime>.<account>`. Counts `evt.roles.run.v2` by the bindings of
 //! `evt.bridge.seat.v1` and states `evt.usage.cost.v1` ([`crate::task`]). Keeps
 //! `doc.usage.seat.control.<name>` from those runs and `evt.bridge.turn`, v2 and v3
-//! ([`crate::seat`]).
+//! ([`crate::seat`]), and folds `doc.usage.model.<account>.<model>` and
+//! `doc.usage.host.<host>` from EVT ([`crate::rollup`]).
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -23,6 +24,7 @@ use crate::fold::{
     parse_override_item,
 };
 use crate::record::{UsageBucket, rewrite_doc_name, usage_doc_name};
+use crate::rollup;
 use crate::schema;
 use crate::seat;
 use crate::store;
@@ -75,7 +77,8 @@ pub async fn start_with(hub: Arc<dyn Hub>, seat_days: NonZeroUsize) -> hub::Resu
     let ready = async {
         svc.settle_all_pending(hub.as_ref()).await?;
         task::count_history(hub.as_ref()).await?;
-        seat::count_history(hub.as_ref(), seat_days).await
+        seat::count_history(hub.as_ref(), seat_days).await?;
+        rollup::count_history(hub.as_ref()).await
     };
     if let Err(err) = ready.await {
         return Err(match err.downcast::<HubError>() {
@@ -90,6 +93,10 @@ pub async fn start_with(hub: Arc<dyn Hub>, seat_days: NonZeroUsize) -> hub::Resu
             task::RUN,
             task::SEAT,
             seat::TURN,
+            rollup::RECEIPT,
+            rollup::ESCAPED,
+            rollup::ISSUE,
+            rollup::LANDED,
         ])
         .ways(&[REWRITE_WAY])
         .start(svc)
@@ -259,6 +266,20 @@ impl UsageService {
             Ok(Ok(())) => Handled::Done,
             Ok(Err(why)) => Handled::Refused(why),
             Err(e) => Handled::Stuck(e.to_string()),
+        }
+    }
+
+    async fn handle_rollup(&self, hub: &dyn Hub, msg: &Message) -> Handled {
+        let event = match rollup::read(msg) {
+            Ok(Some(event)) => event,
+            Ok(None) => return Handled::Done,
+            Err(why) => return Handled::Refused(why),
+        };
+        let _guard = self.write_lock.lock().await;
+        match rollup::count(hub, &event).await {
+            Ok(Ok(())) => Handled::Done,
+            Ok(Err(why)) => Handled::Refused(why),
+            Err(e) => Handled::Stuck(format!("{e:#}")),
         }
     }
 
@@ -670,16 +691,29 @@ impl UsageService {
 #[async_trait]
 impl Unit for UsageService {
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {
+        let hub = ctx.hub.as_ref();
         match msg.env.kind.as_str() {
-            "evt.bridge.account" => self.handle_account(ctx.hub.as_ref(), msg).await,
-            "evt.usage.override" => self.handle_override(ctx.hub.as_ref(), msg).await,
-            task::SEAT => self.handle_task(ctx.hub.as_ref(), msg).await,
-            // A run is of a task or of a control seat, never of both.
-            task::RUN => match self.handle_task(ctx.hub.as_ref(), msg).await {
-                Handled::Done => self.handle_seat(ctx.hub.as_ref(), msg).await,
+            "evt.bridge.account" => self.handle_account(hub, msg).await,
+            "evt.usage.override" => self.handle_override(hub, msg).await,
+            task::SEAT => match self.handle_task(hub, msg).await {
+                Handled::Done => self.handle_rollup(hub, msg).await,
                 other => other,
             },
-            seat::TURN => self.handle_seat(ctx.hub.as_ref(), msg).await,
+            // A run is of a task or of a control seat, never of both.
+            task::RUN => match self.handle_task(hub, msg).await {
+                Handled::Done => match self.handle_seat(hub, msg).await {
+                    Handled::Done => self.handle_rollup(hub, msg).await,
+                    other => other,
+                },
+                other => other,
+            },
+            seat::TURN => match self.handle_seat(hub, msg).await {
+                Handled::Done => self.handle_rollup(hub, msg).await,
+                other => other,
+            },
+            rollup::RECEIPT | rollup::ESCAPED | rollup::ISSUE | rollup::LANDED => {
+                self.handle_rollup(hub, msg).await
+            }
             other => Handled::Refused(format!("{other} is not read by usage")),
         }
     }
