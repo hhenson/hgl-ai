@@ -1567,6 +1567,42 @@ async fn write_settle_clock_starts_at_http_dispatch() {
     assert_eq!(rig.writes().len(), 2);
 }
 
+#[tokio::test(start_paused = true)]
+async fn write_settlement_is_measured_at_absence_read_start() {
+    let mut rig = Rig::new();
+    let figures = WriteFigures {
+        retry_s: 1,
+        settle_s: 31,
+        ..Default::default()
+    };
+    Arc::get_mut(&mut rig.ingress).unwrap().writes =
+        write::Writes::new(figures, crate::http::TIMEOUT_S, None);
+    let stall = super::binding::skip::stall::Stall::over(&mut rig.ingress, "/comments", false);
+    rig.board(|b| b.faults.push_back(Fault::Lost));
+    let mut asked = rig.begin(rig.message("a", "operator", &comment("k1", 12)));
+    assert!(poll(&mut asked).is_none());
+    assert_eq!(rig.writes().len(), 1);
+    // Begin the absence read 1 s before the 31 s settlement deadline, and let it
+    // finish 1 s after the deadline: it must not permit a duplicate send.
+    rig.clock.advance(chrono::Duration::seconds(30));
+    stall.on.store(true, std::sync::atomic::Ordering::SeqCst);
+    tokio::select! {
+        biased;
+        reply = &mut asked => panic!("{reply:?} before the forge answered"),
+        () = stall.reached.notified() => (),
+    }
+    rig.clock.advance(chrono::Duration::seconds(2));
+    stall.on.store(false, std::sync::atomic::Ordering::SeqCst);
+    stall.release.notify_waiters();
+    assert!(poll(&mut asked).is_none());
+    assert_eq!(rig.writes().len(), 1);
+    // The next absence read begins after the deadline and permits the retry.
+    rig.clock.advance(chrono::Duration::seconds(1));
+    let reply = poll(&mut asked).expect("resent after deadline");
+    assert_eq!(reply.state, State::Done);
+    assert_eq!(rig.writes().len(), 2);
+}
+
 /// The service as the program runs it, with the worker that answers.
 async fn served(rig: &Rig) -> (hgl_ai_kit::Running, tokio::task::JoinHandle<()>) {
     let ingress = rig.ingress.clone();

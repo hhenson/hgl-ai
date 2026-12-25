@@ -742,12 +742,15 @@ impl Record {
                 seen.main
             ));
             if to == V3 && !look.v3.is_read() {
-                verdict.unknown.push(format!(
-                    "what v3's lander has stated: the hub's events are read up to {} of {}. Run \
-                     this again, it goes on from there",
-                    look.v3.read.as_ref().map_or(0, |r| r.place),
-                    look.v3.tail.unwrap_or_default()
-                ));
+                verdict.unknown.push(match &look.v3.read {
+                    Some(read) => format!(
+                        "what v3's lander has stated: the hub's events are read up to {} of {}. \
+                         Run this again, it goes on from there",
+                        read.place,
+                        look.v3.tail.unwrap_or_default()
+                    ),
+                    None => "what v3's lander has stated: it is not read. Run this again".into(),
+                });
             } else if to == V3 && look.reconciled == Some(seen.main.as_str()) {
                 verdict.unknown.push(
                     "whether v3's lander has recorded that main: the newest landing that it has \
@@ -865,10 +868,56 @@ pub struct Ask {
     pub hub: String,
     /// The landing rules in force, as root has read them.
     pub policy: Policy,
-    /// From where on what its lander has stated is to be read. None: it is not needed.
-    pub after: Option<Checkpoint>,
-    /// So many seconds may be spent on that. What is read by then is kept.
-    pub read_seconds: u64,
+}
+
+/// What `install window-landed` is asked. It has a call and a time of its own, since what it
+/// has read has to get back also where all else is slow.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskLanded {
+    /// The repository's name, without its owner.
+    pub name: String,
+    pub hub: String,
+    pub after: Checkpoint,
+    /// So long root waits for the whole call.
+    pub within_ms: u64,
+}
+
+/// Its answer.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Landed {
+    pub read: Checkpoint,
+    /// The newest place of the hub's events.
+    pub tail: u64,
+}
+
+/// `install window-landed`, as the v3 user: what v3's lander has stated, as far as the time
+/// lets it be read. `started` is the begin of the whole call.
+pub async fn landed(started: tokio::time::Instant, host: &Host, ask: &AskLanded) -> Result<()> {
+    let s = host.settings()?;
+    ensure!(
+        s.endpoint == ask.hub,
+        "its hub is not the one of this installation"
+    );
+    let hub = doctor::operator(host, &s).await?;
+    let landed = statements(&hub, &ask.name, &ask.after, read_until(started, ask)).await?;
+    let from = match landed.read.made == ask.after.made {
+        true => ask.after.place,
+        false => 0,
+    };
+    ensure!(
+        landed.read.place > from || landed.read.place == landed.tail,
+        "no time was left to read it. Give step_wait more"
+    );
+    let said = serde_json::to_string(&landed)?;
+    report!("{said}");
+    Ok(())
+}
+
+/// The last quarter is for the check of the stream and the way back.
+fn read_until(started: tokio::time::Instant, ask: &AskLanded) -> tokio::time::Instant {
+    started + Duration::from_millis(ask.within_ms / 4 * 3)
 }
 
 /// `install window-lander`, as the v3 user: what v3's lander shows of the repository.
@@ -952,12 +1001,6 @@ async fn shown(host: &Host, ask: &Ask, out: &mut Lander) -> Result<()> {
             Err(e) => Some(format!("its health is not known: {e:#}")),
         };
     }
-    out.tail = Some(hub.events_tail().await?.seq);
-    if let Some(after) = &ask.after {
-        let limit = Duration::from_secs(ask.read_seconds);
-        let (read, tail) = statements(&hub, name, after, limit).await?;
-        (out.read, out.tail) = (Some(read), Some(tail));
-    }
     Ok(())
 }
 
@@ -996,15 +1039,14 @@ fn queue(value: &Value, name: &str) -> Result<usize> {
     Ok(asks.context("its queue cannot be read")?.len())
 }
 
-/// What v3's lander has stated of the repository, from a checkpoint on and as far as `limit`
-/// lets it be read, with the newest place of the hub's events.
+/// What v3's lander has stated of the repository, from a checkpoint on and up to the
+/// deadline, with the newest place of the hub's events.
 async fn statements(
     hub: &dyn Hub,
     name: &str,
     after: &Checkpoint,
-    limit: Duration,
-) -> Result<(Checkpoint, u64)> {
-    let deadline = tokio::time::Instant::now() + limit;
+    deadline: tokio::time::Instant,
+) -> Result<Landed> {
     let made = async || -> Result<String> {
         Ok(format!("{:?}", hub.stream_state("evt.>").await?.created))
     };
@@ -1025,7 +1067,8 @@ async fn statements(
         made().await? == read.made,
         "the hub's events were made again while they were read"
     );
-    Ok((read, tail.seq))
+    let tail = tail.seq;
+    Ok(Landed { read, tail })
 }
 
 /// The same, by one event after the other. What cannot be read could be a newer landing, so

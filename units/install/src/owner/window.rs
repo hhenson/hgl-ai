@@ -6,7 +6,10 @@
 use super::{Plan as Landing, *};
 use crate::{
     access::window::{Change, Request, Seen, Step},
-    window::{Ask, Halt, Holder, Lander, Look, Next, Record, Rules, Sender, Side, Words},
+    window::{
+        Ask, AskLanded, Halt, Holder, Landed, Lander, Look, Next, Record, Rules, Sender, Side,
+        Words,
+    },
 };
 use hgl_ai_kit::{Clock, UtcClock};
 use serde_json::Value;
@@ -417,16 +420,13 @@ impl Owner<'_> {
             // The stacks first: what they do after this shows in the forge's answer, and the
             // write is refused if that has changed by then.
             let v2 = self.v2(&file.v2, repo, (api, &bases), limit)?;
-            let v3 = self.v3(&plan.policy, |policy| {
+            let mut lander = self.v3(&plan.policy, |policy| {
                 let ask = Ask {
                     repository: repo.into(),
                     api_base: api.into(),
                     lander_url: lander_url.into(),
                     hub: hub.url(),
                     policy,
-                    after: record.after(),
-                    // The helper has more to do than this.
-                    read_seconds: (limit.as_secs() / 4).max(1),
                 };
                 self.ask(
                     v3(),
@@ -435,6 +435,27 @@ impl Owner<'_> {
                     limit,
                 )
             });
+            if let Some(after) = record.after() {
+                let ask = AskLanded {
+                    name: name.into(),
+                    hub: hub.url(),
+                    after,
+                    within_ms: limit.as_millis().try_into()?,
+                };
+                let ask = serde_json::to_string(&ask)?;
+                let said = self.ask(v3(), &["window-landed"], ask, limit);
+                let said = said.and_then(|all| -> Result<Landed> {
+                    let last = all.last().context("it says nothing")?;
+                    Ok(serde_json::from_str(last)?)
+                });
+                match said {
+                    Ok(landed) => {
+                        (lander.read, lander.tail) = (Some(landed.read), Some(landed.tail));
+                    }
+                    // Only v3's return goes by it, and that waits without it.
+                    Err(e) => report!("what v3's lander has stated is not read: {e:#}"),
+                }
+            }
             // As the forge's user, in the view of the files that its hooks have.
             let guarded = {
                 let pid = forge.pid.borrow();
@@ -452,7 +473,7 @@ impl Owner<'_> {
                 sender: &sender,
                 forge_since,
                 v2: &v2,
-                v3: &v3,
+                v3: &lander,
                 reconciled,
                 despite: despite.map(|why| (who.as_str(), why)),
             };
@@ -1191,6 +1212,15 @@ mod tests {
         assert!(why.contains("cannot be read"), "{why}");
     }
 
+    fn landed(place: u64, tail: u64, stated: Option<&str>) -> Landed {
+        let read = crate::window::Checkpoint {
+            made: "s".into(),
+            place,
+            stated: stated.map(str::to_owned),
+        };
+        Landed { read, tail }
+    }
+
     #[derive(Clone, Copy, Default, PartialEq)]
     enum Lost {
         #[default]
@@ -1213,6 +1243,9 @@ mod tests {
         lose: Cell<Lost>,
         lander: RefCell<Lander>,
         retired: Cell<u32>,
+        /// What v3's lander has stated, or no answer in time, and from where it was asked.
+        landed: RefCell<Option<Landed>>,
+        asked: RefCell<Vec<u64>>,
         /// The start of the forge's service.
         started: Cell<i64>,
         /// What the check of the receiver finds, as the forge's user.
@@ -1288,6 +1321,18 @@ mod tests {
                 assert_eq!(ask.policy.sha256, digest(&rules));
                 assert_eq!((&ask.repository, ask.api_base.as_str()), (&self.repo, API));
                 serde_json::to_string(&*self.lander.borrow()).unwrap()
+            } else if line.ends_with(" install window-landed") {
+                let Input::Secret(input) = &cmd.input else {
+                    panic!("no request")
+                };
+                let ask: AskLanded = serde_json::from_slice(input).unwrap();
+                let (own, _) = cmd.limits();
+                assert_eq!(own, Some(Duration::from_millis(ask.within_ms)));
+                self.asked.borrow_mut().push(ask.after.place);
+                let Some(landed) = self.landed.borrow().clone() else {
+                    return Ok(Output::expired());
+                };
+                serde_json::to_string(&landed).unwrap()
             } else if line.contains(" doctor --landing-released ") {
                 return Ok(Output::success(GOOD));
             } else {
@@ -1352,6 +1397,8 @@ mod tests {
                 unguarded: Default::default(),
                 despite: Default::default(),
                 retired: Default::default(),
+                landed: RefCell::new(Some(landed(4, 4, None))),
+                asked: Default::default(),
                 started: Default::default(),
                 lander: RefCell::new(Lander {
                     running: true,
@@ -1527,6 +1574,42 @@ mod tests {
         let text = fs::read_to_string(kept()).unwrap();
         let kept: Record = serde_json::from_str(&text).unwrap();
         assert!(kept.doubt && kept.owes && kept.windows.is_empty() && kept.late.is_none());
+    }
+
+    /// Also where a run in between gets no answer in its time.
+    #[test]
+    fn what_a_run_has_read_is_where_the_next_one_goes_on() {
+        let w = Whole::new();
+        let path = w
+            .host
+            .file(&format!("base{STATE}/{}", record_name(&w.repo)));
+        let mut record = Record::new(&w.repo);
+        record.doubt = true;
+        record.windows.push(crate::window::Window {
+            holder: Holder::V3,
+            at: 1,
+            main: C1.into(),
+        });
+        fs::write(&path, serde_json::to_string(&record).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let place = || {
+            let text = fs::read_to_string(&path).unwrap();
+            serde_json::from_str::<Record>(&text).unwrap().read.place
+        };
+        w.follow(true);
+        let v3 = Some(Holder::V3);
+        w.landed.replace(Some(landed(3, 9, None)));
+        let said = w.go(v3, Some(C1)).unwrap_err();
+        assert!(said.contains("read up to 3 of 9"), "{said}");
+        assert_eq!(place(), 3);
+        w.landed.replace(None);
+        let said = w.go(v3, Some(C1)).unwrap_err();
+        assert!(said.contains("took more than"), "{said}");
+        assert!(said.contains("it is not read. Run this again"), "{said}");
+        assert_eq!(place(), 3);
+        w.landed.replace(Some(landed(9, 9, Some(C1))));
+        w.go(v3, Some(C1)).unwrap();
+        assert_eq!((place(), &*w.asked.borrow()), (9, &vec![0, 3, 3]));
     }
 
     #[test]

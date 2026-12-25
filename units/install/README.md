@@ -1339,8 +1339,8 @@ moment at most one can land, and mostly none.
   forge has it no more, and from then on nothing of it is taken. So no further write is made
   until the forge's service has started after that: run the command again, restart the service
   when it says so, and run it once more.
-- **What v3's lander has stated** is read from the hub's events. A run gives that a quarter of
-  `step_wait`, and the record keeps how far it came. On a hub with many events the first time
+- **What v3's lander has stated** is read from the hub's events, in a step of its own that
+  ends at three quarters of `step_wait`. The record keeps how far it came. On a hub with many events the first time
   takes more runs, as each says. A stream that was made again is read from its beginning.
 - **A person** who adds somebody to the two lists in the moment of a write is not held off, and
   that name is gone. Nobody gets a right back that was just taken. Let nobody change the rule

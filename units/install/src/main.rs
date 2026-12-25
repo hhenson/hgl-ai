@@ -436,9 +436,14 @@ async fn install(args: &[&str]) -> Result<()> {
             owner::stop_by_signals();
             return whole(owner.window(file.as_ref(), words));
         }
-        // Its parts: as the v3 user, and two as the forge's.
+        // Its parts: two as the v3 user, and two as the forge's.
         ["install", "window-lander"] => {
             return whole(window::lander(&client::Host::open()?, &request()?).await);
+        }
+        ["install", "window-landed"] => {
+            let started = tokio::time::Instant::now();
+            let host = client::Host::open()?;
+            return whole(window::landed(started, &host, &request()?).await);
         }
         ["install", "window-guard"] => return whole(receiver::guards(&request()?)),
         ["install", "window-forge"] => {

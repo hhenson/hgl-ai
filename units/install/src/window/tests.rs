@@ -661,8 +661,11 @@ async fn only_a_whole_read_says_which_landing_is_the_newest() {
             ..About::default()
         })
     };
-    let limit = Duration::from_secs(9);
-    let from = async |after: &Checkpoint| statements(&hub, "one", after, limit).await.unwrap().0;
+    let from = async |after: &Checkpoint| {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(9);
+        let landed = statements(&hub, "one", after, deadline).await.unwrap();
+        landed.read
+    };
     let read = async || from(&Checkpoint::default()).await;
     assert_eq!(read().await.stated, None);
     hub.publish(landed("one", 'a')).await.unwrap();
@@ -929,7 +932,7 @@ async fn what_was_read_of_another_stream_counts_no_more() {
     let (memory, _) = MemoryHub::scripted();
     let hub = memory.connect("lander");
     let sha = "a".repeat(40);
-    let limit = Duration::from_secs(9);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(9);
     let landed = |repo: &str| {
         let body = json!({
             "merge": {"merge_commit": sha, "resulting_main": sha},
@@ -941,13 +944,13 @@ async fn what_was_read_of_another_stream_counts_no_more() {
         })
     };
     hub.publish(landed("one")).await.unwrap();
-    let (first, _) = statements(&hub, "one", &Checkpoint::default(), limit)
-        .await
-        .unwrap();
+    let none = Checkpoint::default();
+    let first = statements(&hub, "one", &none, deadline).await.unwrap();
+    let first = first.read;
     assert_eq!((first.place, &first.stated), (1, &Some(sha.clone())));
     memory.remake_stream(hgl_ai_kit::hub::EVENTS);
     hub.publish(landed("two")).await.unwrap();
-    let (again, tail) = statements(&hub, "one", &first, limit).await.unwrap();
+    let Landed { read: again, tail } = statements(&hub, "one", &first, deadline).await.unwrap();
     assert_eq!((again.place, again.stated, tail), (1, None, 1));
     assert_ne!(again.made, first.made);
 }
@@ -1056,4 +1059,39 @@ fn a_write_on_another_forge_is_not_ended_by_a_start_of_this_one() {
     w.forge_since = w.now + 1;
     says(&w.judge(V2), "Restart the forge's service");
     assert!(w.record.late.is_some());
+}
+
+/// Root waits for the whole call, so what it reads has to be back before that.
+#[tokio::test(start_paused = true)]
+async fn the_read_ends_with_time_left_for_the_way_back() {
+    for within_ms in [1000, 600_000] {
+        let ask = AskLanded {
+            name: "one".into(),
+            hub: "h".into(),
+            after: Checkpoint::default(),
+            within_ms,
+        };
+        let started = tokio::time::Instant::now();
+        // What comes before the first event is slow, and then the hub stops at the second.
+        tokio::time::advance(Duration::from_millis(within_ms / 2)).await;
+        let mut given = 0;
+        let next = async |at: &Place| -> Result<EventStep> {
+            given += 1;
+            if given > 1 {
+                std::future::pending::<()>().await;
+            }
+            Ok(EventStep::Passed(Place::new(&at.stream, at.seq + 1)))
+        };
+        let tail = Place::new(hgl_ai_kit::hub::EVENTS, 9);
+        let read = recorded(
+            next,
+            "one",
+            Checkpoint::default(),
+            &tail,
+            read_until(started, &ask),
+        );
+        assert_eq!(read.await.unwrap().place, 1);
+        let left = Duration::from_millis(within_ms).checked_sub(started.elapsed());
+        assert!(left.unwrap() >= Duration::from_millis(within_ms / 5));
+    }
 }

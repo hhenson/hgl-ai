@@ -441,46 +441,57 @@ async fn only_a_verified_pull_request_of_an_ended_life_is_the_tasks() {
     }
 }
 
-/// A claim from before the time of the create was saved.
+/// A claim from before dispatch time (or any time) was saved waits from recovery after opening.
 #[tokio::test(start_paused = true)]
 async fn a_lost_create_without_its_time_can_still_arrive_after_the_opening() {
-    let (bus, clock) = MemoryHub::scripted();
-    let state = Arc::new(StdMutex::new(Forge {
-        delay_commit: true,
-        ..Default::default()
-    }));
-    let ingress = start(&bus, &state);
-    let first = ready(&ingress, "first", 12, BRANCH, "host-a");
-    assert!(matches!(apply(&ingress, &first).await, Handled::Stuck(_)));
-    let hub = ingress.hub.clone();
-    let key = format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12)));
-    let mut doc = hub.doc_get(&key).await.unwrap().unwrap();
-    assert!(doc.value.as_object_mut().unwrap().remove("sent").is_some());
-    let marker = doc.value["marker"].clone();
-    hub.doc_update(&key, doc.value, doc.revision).await.unwrap();
-    {
-        let mut f = state.lock().unwrap();
-        f.delay_commit = false;
-        f.in_flight = None;
+    for remove_sent in [true, false] {
+        let (bus, clock) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge {
+            delay_commit: true,
+            ..Default::default()
+        }));
+        let ingress = start(&bus, &state);
+        let first = ready(&ingress, "first", 12, BRANCH, "host-a");
+        assert!(matches!(apply(&ingress, &first).await, Handled::Stuck(_)));
+        let hub = ingress.hub.clone();
+        let key = format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12)));
+        let mut doc = hub.doc_get(&key).await.unwrap().unwrap();
+        let obj = doc.value.as_object_mut().unwrap();
+        assert!(obj.remove("dispatched_at").is_some());
+        if remove_sent {
+            assert!(obj.remove("sent").is_some());
+        } else {
+            assert!(obj.contains_key("sent"));
+        }
+        let marker = doc.value["marker"].clone();
+        hub.doc_update(&key, doc.value, doc.revision).await.unwrap();
+        {
+            let mut f = state.lock().unwrap();
+            f.delay_commit = false;
+            f.in_flight = None;
+        }
+        // Even if the legacy pre-dispatch `sent` window has already elapsed, reopening
+        // must anchor settlement at recovery before allowing a new PR.
+        clock.advance(super::claim::settle());
+        reopen(&bus, "host-b").await;
+        next_pull(&state, LATER);
+        let msg = later(&ingress, "second", LATER, "host-b");
+        for wait in [
+            super::claim::settle() - chrono::Duration::seconds(1),
+            chrono::Duration::seconds(1),
+        ] {
+            let outcome = apply(&ingress, &msg).await;
+            assert!(
+                matches!(&outcome, Handled::Stuck(why) if why.contains("can still appear")),
+                "{remove_sent}: {outcome:?}"
+            );
+            assert_eq!(claim(&ingress).await["marker"], marker, "{remove_sent}");
+            assert_eq!(state.lock().unwrap().posts, 1, "{remove_sent}");
+            clock.advance(wait);
+        }
+        assert_eq!(apply(&ingress, &msg).await, Handled::Done, "{remove_sent}");
+        assert_eq!(state.lock().unwrap().posts, 2, "{remove_sent}");
     }
-    reopen(&bus, "host-b").await;
-    next_pull(&state, LATER);
-    let msg = later(&ingress, "second", LATER, "host-b");
-    for wait in [
-        super::claim::settle() - chrono::Duration::seconds(1),
-        chrono::Duration::seconds(1),
-    ] {
-        let outcome = apply(&ingress, &msg).await;
-        assert!(
-            matches!(&outcome, Handled::Stuck(why) if why.contains("can still appear")),
-            "{outcome:?}"
-        );
-        assert_eq!(claim(&ingress).await["marker"], marker);
-        assert_eq!(state.lock().unwrap().posts, 1);
-        clock.advance(wait);
-    }
-    assert_eq!(apply(&ingress, &msg).await, Handled::Done);
-    assert_eq!(state.lock().unwrap().posts, 2);
 }
 
 #[tokio::test(start_paused = true)]
@@ -859,4 +870,54 @@ async fn an_open_pull_request_goes_on_also_if_the_answer_named_another() {
         assert_eq!((&saved["pr"], &saved["life"]), (&json!(40), &json!(LIFE)));
         assert_eq!(state.lock().unwrap().posts, 1);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reopened_settlement_is_measured_at_absence_read_start() {
+    let (bus, clock) = MemoryHub::scripted();
+    let figures = WriteFigures {
+        settle_s: 31,
+        ..Default::default()
+    };
+    let state = Arc::new(StdMutex::new(Forge {
+        delay_commit: true,
+        ..Default::default()
+    }));
+    let mut ingress = start(&bus, &state);
+    Arc::get_mut(&mut ingress).unwrap().writes =
+        write::Writes::new(figures, crate::http::TIMEOUT_S, None);
+    let first = ready(&ingress, "first", 12, BRANCH, "host-a");
+    assert!(matches!(apply(&ingress, &first).await, Handled::Stuck(_)));
+    {
+        let mut f = state.lock().unwrap();
+        f.delay_commit = false;
+        f.in_flight = None;
+    }
+    reopen(&bus, "host-b").await;
+    next_pull(&state, LATER);
+    let stall = super::skip::stall::Stall::over(&mut ingress, "/pulls?state=all", false);
+    let msg = later(&ingress, "second", LATER, "host-b");
+
+    // Begin the ended-life absence read 1 s before the 31 s deadline, finishing 1 s after.
+    clock.advance(chrono::Duration::seconds(30));
+    stall.on.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut second = Box::pin(apply(&ingress, &msg));
+    tokio::select! {
+        biased;
+        outcome = &mut second => panic!("{outcome:?} before the forge answered"),
+        () = stall.reached.notified() => (),
+    }
+    clock.advance(chrono::Duration::seconds(2));
+    stall.on.store(false, std::sync::atomic::Ordering::SeqCst);
+    stall.release.notify_waiters();
+    let outcome = second.await;
+    assert!(
+        matches!(&outcome, Handled::Stuck(why) if why.contains("can still appear")),
+        "{outcome:?}"
+    );
+    assert_eq!(state.lock().unwrap().posts, 1);
+
+    // A fresh absence read started after the deadline permits the later life's PR.
+    assert_eq!(apply(&ingress, &msg).await, Handled::Done);
+    assert_eq!(state.lock().unwrap().posts, 2);
 }
