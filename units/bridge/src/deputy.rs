@@ -162,26 +162,35 @@ fn stated(accounts: &Value, binding: &Value, now: Time) -> Option<Block> {
     })
 }
 
-fn blocked(state: &RunState, cfg: &SeatConfig, accounts: &Value, now: Time) -> Option<Block> {
+fn blocked(
+    state: &RunState,
+    cfg: &SeatConfig,
+    accounts: &Value,
+    now: Time,
+) -> std::result::Result<Option<String>, Block> {
     // Its note is of no task: a hold on one holds no answer to the owner.
     if let Some(hold) = state.holding(cfg, &Value::Null) {
-        return Some(Block {
+        return Err(Block {
             why: Some(format!("held by hold {} ({})", hold.id, hold.reason)),
             until: hold.until.clone(),
             spent: false,
         });
     }
     if let Some(block) = stated(accounts, &cfg.binding, now) {
-        return Some(block);
+        return Err(block);
     }
-    let (why, spent) = match state.barred(cfg, &Value::Null, now)? {
+    let bar = match state.admit(cfg, &Value::Null, now) {
+        Ok(account) => return Ok(account),
+        Err(bar) => bar,
+    };
+    let (why, spent) = match bar {
         accounts::Bar::Unread => (None, false),
         accounts::Bar::Spent(why) => (Some(why), true),
         accounts::Bar::Not(why) => (Some(why), false),
     };
     let login = cfg.binding["account"].as_str().unwrap_or_default();
     let resets = state.logins.resets(login, &cfg.binding, &state.rules, now);
-    Some(Block {
+    Err(Block {
         why,
         until: resets.filter(|_| spent).map(utc_stamp),
         spent,
@@ -194,6 +203,8 @@ pub(super) struct Offer {
     /// The first free account's binding. Where none is free, the one that the operator's
     /// `deliver` starts a note under.
     pub cfg: Option<SeatConfig>,
+    /// The vendor account fingerprint from the login reading that admitted `cfg`.
+    pub account: Option<String>,
     pub free: bool,
     why: Option<String>,
     until: Option<String>,
@@ -235,14 +246,19 @@ fn offer(look: &Look, cfg: &SeatConfig, row: &str) -> Offer {
                 }
             }
             Ok(cfg) => {
-                let Some(block) = blocked(look.state, &cfg, &look.accounts, look.now) else {
-                    return Offer {
-                        cfg: Some(cfg),
-                        free: true,
-                        ..Default::default()
-                    };
+                let block = match blocked(look.state, &cfg, &look.accounts, look.now) {
+                    Ok(account) => {
+                        return Offer {
+                            cfg: Some(cfg),
+                            account,
+                            free: true,
+                            ..Default::default()
+                        };
+                    }
+                    Err(block) => block,
                 };
                 if found.cfg.is_none() {
+                    found.account = look.state.logins.account(&cfg);
                     found.cfg = Some(cfg);
                 }
                 block
@@ -252,6 +268,7 @@ fn offer(look: &Look, cfg: &SeatConfig, row: &str) -> Offer {
             // The first account that can run it is not known before its reading.
             return Offer {
                 cfg: found.cfg,
+                account: found.account,
                 ..Default::default()
             };
         };

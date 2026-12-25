@@ -27,6 +27,7 @@ mod merge_again;
 mod note_checks;
 mod note_send;
 mod open;
+mod owner_ways;
 mod pin;
 mod prepared;
 mod prompt;

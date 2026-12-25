@@ -242,6 +242,10 @@ pub struct Outbox {
     pub messages: Vec<Value>,
     /// The build to ask for, and what the author says with it.
     pub ready: Option<(Choice, Said)>,
+    /// The threads that a woken deputy found for the subject of its event.
+    pub found: std::collections::BTreeSet<String>,
+    /// Every thread that its searches returned.
+    pub searched: std::collections::BTreeSet<String>,
 }
 
 pub struct TurnHandler<'a> {
@@ -298,7 +302,7 @@ impl TurnHandler<'_> {
         } else {
             crate::said::NO_NOTE
         };
-        ensure!(!j.owners_words(), no_note);
+        ensure!(!j.owners_words() && !j.woken(), no_note);
         if j.triage.is_some() {
             return self.count(d);
         }

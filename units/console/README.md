@@ -57,10 +57,13 @@ a search of the threads, which changes nothing.
   when it is older than a day. One from a time whose messages are not read yet comes with them. The
   card of a way of working shows the line as "How you work" does.
 - **Threads**, `#threads`: every question and conversation, and what happened beside them (below).
-- **Landed**: each day in the reader's zone, by project, with a link to the pull request.
-- **A task's story**, by its link, from `doc.state.timeline.<repo>.<n>`: the rounds, newest
-  first, each step with how long it took, what it waited for before, how it ended and what
-  the reviews found; and where the time went. The lengths are between the hub's own times.
+- **Landed**: each day in the reader's zone, by project, with a link to the pull request and
+  the task's cost or token total where recorded.
+- **A task's story**, by its link, from `doc.state.timeline.<repo>.<n>`: the task's facts
+  including its workers, total cost and tokens, and each worker's cost and tokens where
+  recorded (`doc.state.task.<repo>.<n>`); the rounds, newest first, each step with how long it
+  took, what it waited for before, how it ended and what the reviews found; and where the time
+  went. The lengths are between the hub's own times.
   The raw events are one click further. It is read again when the task's document changes.
   Of the task's thread the page is given the title and, for this, the reviews of the pull
   request; no comment and no issue text.

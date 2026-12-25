@@ -64,6 +64,7 @@ td small, .facts small { display: block; color: var(--ink-2); }
 .facts div { min-width: 8rem; }
 .facts dt { color: var(--ink-2); font-size: .8125rem; }
 .facts dd { margin: 0; }
+.facts dd > div + div { margin-top: .35rem; }
 nav { display: flex; flex-wrap: wrap; gap: 0 1rem; margin-right: auto; }
 nav a { white-space: nowrap; }
 nav a { color: var(--ink-2); text-decoration: none; padding: .15rem 0; border-bottom: 2px solid transparent; }

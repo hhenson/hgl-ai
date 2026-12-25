@@ -23,6 +23,33 @@ const HELPER: [&str; 4] = ["/usr/bin/sudo", "-n", "-H", "-u"];
 const SEAT: &str = "/usr/local/libexec/hgl-v3-seat";
 const MAX_OUTPUT: u64 = 1 << 20;
 
+/// Private field on a seat document's `turn`: the vendor account fingerprint
+/// from the login's `usage` reading that let the model start (hgl-ai#5247).
+pub(super) const TURN_ACCOUNT: &str = "account";
+
+/// Whether `value` is a vendor account fingerprint (`cmd.seat.usage.v1`,
+/// `evt.roles.run.v2`): 12 lowercase hex digits.
+pub(super) fn is_fingerprint(value: &str) -> bool {
+    value.len() == 12
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn login_name(cfg: &SeatConfig) -> Option<&str> {
+    // A role that runs no model has no family and no login.
+    cfg.binding.get("family")?;
+    Some(cfg.binding["account"].as_str().unwrap_or(&cfg.name))
+}
+
+fn fingerprint_of(found: &Value) -> Option<String> {
+    (found["signed_in"] == true && found.get("replaced_by").is_none())
+        .then(|| found["account"].as_str())
+        .flatten()
+        .filter(|s| is_fingerprint(s))
+        .map(str::to_owned)
+}
+
 /// The fields of a usage record that the event carries as they are. The bridge
 /// itself says whose they are.
 const FIGURES: [&str; 12] = [
@@ -262,18 +289,48 @@ impl Shown {
         self.1.notified().await;
     }
 
+    /// Whether a model may start now under the login of a turn's binding, and
+    /// the vendor account fingerprint from that reading when it may (hgl-ai#5247).
+    /// `Ok(None)` is a role that runs no model (no `family`).
+    pub fn admit(
+        &self,
+        cfg: &SeatConfig,
+        task: &Value,
+        state: &RunState,
+        now: Time,
+    ) -> std::result::Result<Option<String>, Bar> {
+        let Some(name) = login_name(cfg) else {
+            return Ok(None);
+        };
+        let seen = self.0.lock().unwrap();
+        match seen.get(name) {
+            Some(seen) => seen
+                .admit(name, &cfg.binding, task, state, now)
+                .map_err(|bar| bar.of(name)),
+            None => Err(Bar::Not("not registered on this host".into()).of(name)),
+        }
+    }
+
     /// Why no model may start now under the login of a turn's binding.
     pub fn bar(&self, cfg: &SeatConfig, task: &Value, state: &RunState, now: Time) -> Option<Bar> {
-        let binding = &cfg.binding;
-        // A role that runs no model has no family and no login.
-        binding.get("family")?;
-        let name = binding["account"].as_str().unwrap_or(&cfg.name);
+        self.admit(cfg, task, state, now).err()
+    }
+
+    /// The vendor account fingerprint from the standing `usage` reading of
+    /// `cfg`'s login, if signed in.
+    pub fn account(&self, cfg: &SeatConfig) -> Option<String> {
+        let name = login_name(cfg)?;
         let seen = self.0.lock().unwrap();
-        let bar = match seen.get(name) {
-            Some(seen) => seen.bar(name, binding, task, state, now),
-            None => Err(Bar::Not("not registered on this host".into())),
-        };
-        bar.err().map(|bar| bar.of(name))
+        let found = seen.get(name)?.found.as_ref()?;
+        fingerprint_of(found)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_reading(&self, name: &str, login: &Login, own: bool, found: Option<Value>) {
+        let mut seen = Seen::new(login, own);
+        seen.found = found;
+        self.0.lock().unwrap().insert(name.to_owned(), seen);
+        self.1.notify_one();
     }
 
     /// When the last of the windows that keep the login of `binding` from its model is
@@ -357,14 +414,14 @@ impl Seen {
     }
 
     /// The login itself, then the account behind it, then what it has left.
-    fn bar(
+    fn admit(
         &self,
         name: &str,
         binding: &Value,
         task: &Value,
         state: &RunState,
         now: Time,
-    ) -> Result<(), Bar> {
+    ) -> std::result::Result<Option<String>, Bar> {
         let not = |why: String| Err(Bar::Not(why));
         let Login { runtime, user, .. } = &self.login;
         if !self.shared.is_empty() {
@@ -434,7 +491,8 @@ impl Seen {
             }
             left.within(guard, task)?;
         }
-        left.any(model)
+        left.any(model)?;
+        Ok(fingerprint_of(found))
     }
 
     fn check(&self, login: &str) -> Check {

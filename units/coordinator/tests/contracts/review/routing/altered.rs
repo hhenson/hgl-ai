@@ -13,7 +13,8 @@ pub(super) struct Altered {
     // The first write of the waits document lands while its watch opens,
     // after the watch found no key and before it began.
     pub race: Mutex<Option<Event>>,
-    // This happens once, before the first such read or after such a list or write.
+    // This happens once, before the first such read, after such a list or write, or
+    // before such a prefix is held, so before its first look.
     pub during: Mutex<Option<(Call, Event)>>,
     // EVT places the stream no longer holds.
     pub expired: std::collections::BTreeSet<u64>,
@@ -114,6 +115,56 @@ pub(crate) fn counted(ctx: &Ctx) -> (Ctx, Arc<Mutex<Vec<String>>>) {
     let mut ctx = ctx.clone();
     ctx.hub = Arc::new(altered);
     (ctx, calls)
+}
+
+/// Do this. Gives how often the held set of each prefix was asked for meanwhile.
+pub(crate) async fn looks<T, const N: usize>(
+    p: &Player,
+    prefixes: [&str; N],
+    work: impl Future<Output = T>,
+) -> (T, [usize; N]) {
+    const MOST: usize = 100;
+    for prefix in prefixes {
+        p.hub.cut(&format!("newest:{prefix}"), MOST);
+    }
+    let done = work.await;
+    let own = p.connect("coordinator");
+    let mut looks = [0; N];
+    for (looks, prefix) in looks.iter_mut().zip(prefixes) {
+        // What the work left of them is used up, and then the cut comes.
+        let held = own.doc_hold(prefix).await.unwrap();
+        for left in 0..=MOST {
+            if held.newest().await.is_err() {
+                *looks = MOST - left;
+                break;
+            }
+        }
+    }
+    (done, looks)
+}
+
+/// Do this, with the event between the first look at the held set of the prefix and
+/// the second.
+pub(super) async fn after_a_look<T>(
+    p: &Player,
+    prefix: &str,
+    event: Event,
+    work: impl Future<Output = T>,
+) -> T {
+    let point = format!("newest:{prefix}");
+    let [first, second] = [p.hub.gate(&point), p.hub.gate(&point)];
+    let between = async {
+        first.reached().await;
+        first.open();
+        second.reached().await;
+        event.await;
+        second.open();
+        std::future::pending::<()>().await
+    };
+    tokio::select! {
+        done = work => done,
+        () = between => unreachable!(),
+    }
 }
 
 /// The same unit once EVT has lost these places.
@@ -303,6 +354,11 @@ impl hgl_ai_kit::Hub for Altered {
     }
     async fn doc_watch_all(&self, prefix: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revisions> {
         self.hub.doc_watch_all(prefix).await
+    }
+    async fn doc_hold(&self, prefix: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Held> {
+        self.call("doc_hold", prefix);
+        self.meet(prefix, &Value::Null).await;
+        self.hub.doc_hold(prefix).await
     }
     async fn doc_keys(&self, prefix: &str) -> hgl_ai_kit::hub::Result<Vec<String>> {
         self.call("doc_keys", prefix);
