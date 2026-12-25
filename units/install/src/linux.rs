@@ -300,19 +300,26 @@ pub fn loaded(p: &Profile) -> Result<String> {
         .into())
 }
 
+fn check_varz(varz: &serde_json::Value, p: &Profile, store: &Path) -> Result<()> {
+    let js = &varz["jetstream"];
+    let config = &js["config"];
+    ensure!(
+        config["max_memory"] == p.memory_bytes()
+            && config["max_storage"] == p.file_bytes()
+            && config["store_dir"] == store.to_str().unwrap()
+            && js["limits"]["default_max_consumers"] == p.stream_consumers,
+        "unexpected live JetStream limits or path"
+    );
+    Ok(())
+}
+
 pub fn health(p: &Profile, paths: &Paths) -> Result<()> {
     ensure!(
         monitor(p, "healthz?js-enabled-only=true")?["status"] == "ok",
         "JetStream health failed"
     );
-    let varz = monitor(p, "varz")?;
-    let config = &varz["jetstream"]["config"];
-    ensure!(
-        config["max_memory"] == p.memory_bytes()
-            && config["max_storage"] == p.file_bytes()
-            && config["store_dir"] == paths.root.join("store/jetstream").to_str().unwrap(),
-        "unexpected live JetStream limits or path"
-    );
+    let store = paths.root.join("store/jetstream");
+    check_varz(&monitor(p, "varz")?, p, &store)?;
     report!("server healthy, storage bounds verified");
     Ok(())
 }
@@ -547,6 +554,52 @@ LISTEN 0 64 127.0.0.1:18003 *:* users:((\"nats-server\",pid=72,fd=5))";
                 }
             }
         }
+    }
+
+    /// hgl-ai#5403, #5418
+    #[test]
+    fn a_stream_consumer_limit_out_of_range_is_refused_with_the_profile() {
+        let text = toml::to_string(&profile()).unwrap();
+        let old = text.replace("stream_consumers = 10000\n", "");
+        assert_ne!(old, text);
+        let mut p: Profile = toml::from_str(&old).unwrap();
+        assert_eq!(p.stream_consumers, 10_000);
+        p.validate().unwrap();
+        for (limit, good) in [(999, false), (1000, true), (100_000, true), (100_001, false)] {
+            p.stream_consumers = limit;
+            match p.validate() {
+                Ok(()) => assert!(good, "{limit}"),
+                Err(e) => {
+                    assert!(!good, "{limit}: {e}");
+                    assert_eq!(e.to_string(), "stream_consumers must be 1000 to 100000");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn health_checks_live_storage_path_and_consumer_limit() {
+        let p = profile();
+        let store = Path::new("/srv/store/jetstream");
+        let ok = serde_json::json!({
+            "jetstream": {
+                "config": {
+                    "max_memory": p.memory_bytes(),
+                    "max_storage": p.file_bytes(),
+                    "store_dir": "/srv/store/jetstream",
+                },
+                "limits": {
+                    "default_max_consumers": p.stream_consumers,
+                },
+            }
+        });
+        check_varz(&ok, &p, store).unwrap();
+        let mut wrong = ok.clone();
+        wrong["jetstream"]["limits"]["default_max_consumers"] = serde_json::json!(9999);
+        assert!(check_varz(&wrong, &p, store).is_err());
+        let mut missing = ok;
+        missing["jetstream"]["limits"] = serde_json::Value::Null;
+        assert!(check_varz(&missing, &p, store).is_err());
     }
 
     #[test]

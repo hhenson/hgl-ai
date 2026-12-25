@@ -511,6 +511,17 @@ pub fn text_generation(home: &Path) -> Result<String> {
 /// own files.
 pub fn profile(home: &Path) -> Result<(String, Profile)> {
     let uid = unsafe { libc::geteuid() };
+    profile_with(home, uid, || {
+        let account = Command::new("id").arg("-un").output()?;
+        Ok(String::from_utf8(account.stdout)?.trim().into())
+    })
+}
+
+fn profile_with(
+    home: &Path,
+    uid: u32,
+    account: impl FnOnce() -> Result<String>,
+) -> Result<(String, Profile)> {
     let managed = Managed::new(home, uid);
     let root = home.join(".local/share/hgl-v3/nats");
     let read = |name: &str| {
@@ -547,10 +558,9 @@ pub fn profile(home: &Path) -> Result<(String, Profile)> {
         Ok(u32::try_from(bytes >> 20)?)
     };
     let monitor: std::net::SocketAddrV4 = monitor.parse()?;
-    let account = Command::new("id").arg("-un").output()?;
     let profile = Profile {
         machine: machine.into(),
-        account: String::from_utf8(account.stdout)?.trim().into(),
+        account: account()?,
         uid,
         home: home.into(),
         host: host.into(),
@@ -1029,6 +1039,7 @@ impl Plan {
                 && self.retiring.is_empty()
                 && self.revoking.is_empty()
                 && self.change.settings.is_empty()
+                && !self.change.any_setting
                 && !self.change.ends
                 && old == Some(hub::keys(&self.conf)),
             "more than rights would change on the hub, and that is a person's step: run install \
@@ -1594,6 +1605,8 @@ async fn carry_out(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn only_a_journal_that_ends_with_the_name_once_says_that_the_file_was_read() {
         for (journal, unread) in [
@@ -1609,6 +1622,101 @@ mod tests {
         ] {
             assert_eq!(super::unread(journal, "a"), unread, "{journal:?}");
         }
+    }
+
+    #[test]
+    fn profile_reads_pre_5403_and_non_default_consumer_limits() -> Result<()> {
+        use hgl_ai_kit::testing::hub_process::OwnedDir;
+        use std::os::unix::fs::DirBuilderExt;
+
+        let dir = OwnedDir::new("profile")?;
+        let home = dir.path().join("service");
+        let root = home.join(".local/share/hgl-v3/nats");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&root)?;
+        let uid = home.metadata()?.uid();
+        let write = |name: &str, text: &str| -> Result<()> {
+            let path = root.join(name);
+            fs::write(&path, text)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            Ok(())
+        };
+        let mut p = Profile {
+            machine: "box".into(),
+            account: "svc".into(),
+            uid,
+            home: home.clone(),
+            host: "one".into(),
+            listen: "10.0.0.7".parse()?,
+            loopback: std::net::Ipv4Addr::LOCALHOST,
+            client: 4322,
+            local: 4323,
+            monitor: 8323,
+            memory_mib: 128,
+            file_mib: 256,
+            stream_consumers: 25_000,
+            reload_seconds: crate::reload_seconds(),
+            reply_age_seconds: None,
+            reload_check_ms: crate::reload_check_ms(),
+            other_hosts: vec![],
+            remove_hosts: vec![],
+            deploy_agents: vec![],
+            remove_deploy_agents: vec![],
+        };
+        let binding = format!(
+            "# hgl-v3 {} {} {} {} {} {} {} {}\n",
+            p.uid,
+            p.machine,
+            p.host,
+            p.home.display(),
+            p.listen,
+            p.client,
+            p.local,
+            p.monitor_addr()
+        );
+        let keys = Keys {
+            admin: Credential::generate("admin")?,
+            users: vec![],
+            apart: vec![],
+        };
+        write("admin.cred", &(binding + &keys.admin.render()))?;
+        let layout = hub::contracts()?;
+        let non_default = keys.render(&layout, &p, &root)?;
+        write("nats.conf", &non_default)?;
+        let (generation, found) = profile_with(&home, uid, || Ok("svc".into()))?;
+        assert_eq!(generation, hub::checked_name(&non_default)?);
+        assert_eq!(found.stream_consumers, 25_000);
+        assert_eq!((found.memory_mib, found.file_mib), (128, 256));
+
+        // A hub of before hgl-ai#5403 has no `jetstream.limits` block and defaults to 10000.
+        let line = "  limits { default_max_consumers: 25000 }\n";
+        let (_, orig_body) = non_default.split_once('\n').unwrap();
+        let body = orig_body.replacen(line, "", 1);
+        assert_ne!(body, orig_body);
+        let pre_name = hub::text_generation(&format!("server_name: x\n{body}"))?;
+        let pre_conf = format!("server_name: {pre_name}\n{body}");
+        write("nats.conf", &pre_conf)?;
+        let (generation, found) = profile_with(&home, uid, || Ok("svc".into()))?;
+        assert_eq!(generation, pre_name);
+        assert_eq!(found.stream_consumers, 10_000);
+        p.stream_consumers = 10_000;
+        assert_eq!(toml::to_string(&found)?, toml::to_string(&p)?);
+
+        // An empty, non-map or non-numeric limits block is refused.
+        for bad in [
+            "  limits {}\n",
+            "  limits: \"x\"\n",
+            "  limits { default_max_consumers: bad }\n",
+        ] {
+            let body = orig_body.replacen(line, bad, 1);
+            let name = hub::text_generation(&format!("server_name: x\n{body}"))?;
+            write("nats.conf", &format!("server_name: {name}\n{body}"))?;
+            let found = profile_with(&home, uid, || Ok("svc".into()));
+            assert!(found.is_err(), "{bad}");
+        }
+        Ok(())
     }
 }
 

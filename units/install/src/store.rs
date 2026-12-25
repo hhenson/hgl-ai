@@ -11,6 +11,7 @@ use serde_json::Value;
 use std::net::SocketAddrV4;
 
 const ROW: &str = "hub store";
+const CONSUMERS_ROW: &str = "hub consumers";
 
 #[derive(Debug, PartialEq)]
 pub struct Store {
@@ -18,9 +19,17 @@ pub struct Store {
     pub limit: u64,
 }
 
-pub fn check(sys: &dyn System, host: &Host, limits: &Limits) -> Check {
-    let store = installed(host).and_then(|(monitor, name)| read(sys, monitor, &name));
-    row(store, limits)
+pub fn checks(sys: &dyn System, host: &Host, limits: &Limits) -> Vec<Check> {
+    let varz = installed(host).and_then(|(monitor, name)| fetch(sys, monitor, &name));
+    let store = varz
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("{e:#}"))
+        .and_then(stated);
+    let consumers = varz
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("{e:#}"))
+        .map(default_max_consumers);
+    vec![row(store, limits), consumers_row(consumers)]
 }
 
 /// The monitor address and the server name of the hub that is installed here.
@@ -52,7 +61,7 @@ fn monitor(conf: &str) -> Result<SocketAddrV4> {
     Ok(at.context("the hub has no monitor port")?.parse()?)
 }
 
-pub fn read(sys: &dyn System, monitor: SocketAddrV4, name: &str) -> Result<Store> {
+fn fetch(sys: &dyn System, monitor: SocketAddrV4, name: &str) -> Result<Value> {
     let url = format!("http://{monitor}/varz");
     let out = sys.run(
         &Cmd::new("/usr/bin/curl")
@@ -60,16 +69,42 @@ pub fn read(sys: &dyn System, monitor: SocketAddrV4, name: &str) -> Result<Store
             .bounded_output(1 << 20),
     )?;
     ensure!(out.ok(), "the hub's monitor port does not answer");
-    stated(&serde_json::from_str(&out.stdout)?, name)
+    let varz: Value = serde_json::from_str(&out.stdout)?;
+    ensure!(varz["server_name"] == name, "another hub answers");
+    Ok(varz)
 }
 
-fn stated(varz: &Value, name: &str) -> Result<Store> {
-    ensure!(varz["server_name"] == name, "another hub answers");
+fn stated(varz: &Value) -> Result<Store> {
     let store = &varz["jetstream"];
     let used = store["stats"]["storage"].as_u64();
     let limit = store["config"]["max_storage"].as_u64().filter(|n| *n > 0);
     let (used, limit) = used.zip(limit).context("the hub does not state it")?;
     Ok(Store { used, limit })
+}
+
+fn default_max_consumers(varz: &Value) -> Option<u64> {
+    varz["jetstream"]["limits"]["default_max_consumers"]
+        .as_u64()
+        .filter(|n| *n > 0)
+}
+
+fn consumers_row(limit: Result<Option<u64>>) -> Check {
+    match limit {
+        Ok(Some(n)) => Check::ok(
+            CONSUMERS_ROW,
+            format!("{n} per stream (stream_consumers of the hub's profile)"),
+        ),
+        Ok(None) => Check::warn(
+            CONSUMERS_ROW,
+            "not set on the running hub (server default applies)",
+            "run install apply to set stream_consumers on the hub",
+        ),
+        Err(e) => Check::warn(
+            CONSUMERS_ROW,
+            format!("the live consumer limit is not known: {e:#}"),
+            "check that the hub runs, then run doctor again",
+        ),
+    }
 }
 
 fn row(store: Result<Store>, limits: &Limits) -> Check {
@@ -175,7 +210,7 @@ mod tests {
         }
         let port = monitor("port: 4322\nhttp: \"127.0.0.1:8323\"\n").unwrap();
         assert!(monitor("port: 4322\n").is_err());
-        let ask = |varz| read(&Port(varz), port, "ours");
+        let ask = |varz| fetch(&Port(varz), port, "ours").and_then(|v| stated(&v));
         let varz = |name: &str, used: Value, limit: Value| {
             Some(json!({"server_name": name, "jetstream": {
                 "config": {"max_storage": limit}, "stats": {"storage": used}}}))
@@ -193,6 +228,34 @@ mod tests {
             Some(json!({"server_name": "ours"})),
         ] {
             let check = row(ask(bad.clone()), &Limits::default());
+            assert_eq!(check.level, Level::Warn, "{bad:?}");
+            assert!(check.detail.contains("not known"), "{}", check.detail);
+        }
+
+        let consumers = |varz| {
+            let found = fetch(&Port(varz), port, "ours").map(|v| default_max_consumers(&v));
+            consumers_row(found)
+        };
+        let with = |name: &str, limit: Value| {
+            Some(json!({"server_name": name, "jetstream": {
+                "limits": {"default_max_consumers": limit}}}))
+        };
+        assert_eq!(
+            consumers(with("ours", json!(10000))).line(),
+            "ok   hub consumers: 10000 per stream (stream_consumers of the hub's profile)"
+        );
+        for unset in [
+            with("ours", json!(0)),
+            with("ours", json!(-1)),
+            with("ours", Value::Null),
+            Some(json!({"server_name": "ours"})),
+        ] {
+            let check = consumers(unset.clone());
+            assert_eq!(check.level, Level::Warn, "{unset:?}");
+            assert!(check.detail.contains("not set"), "{}", check.detail);
+        }
+        for bad in [None, with("theirs", json!(10000))] {
+            let check = consumers(bad.clone());
             assert_eq!(check.level, Level::Warn, "{bad:?}");
             assert!(check.detail.contains("not known"), "{}", check.detail);
         }
