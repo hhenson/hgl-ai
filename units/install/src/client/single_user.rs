@@ -84,6 +84,12 @@ esac
 cd -P .. || exit 0
 exec "$@" >&3 2>&3 3>&-"#;
 
+/// Whether the permissions are these and no others, as [`LOGGED`] has it: also none of the
+/// bits above 0777.
+fn exactly(mode: u32, wanted: u32) -> bool {
+    mode & 0o7777 == wanted
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Job {
     Absent,
@@ -306,10 +312,9 @@ impl Login {
     fn log(&self, app: &str, create: bool) -> Result<()> {
         let root = files::directory(&self.root, false)?;
         let logs = files::child_dir(&root, "logs", false)?;
-        // The shell compares the whole mode, with the bits above 0777.
         for (name, dir) in [("the stack", &root), ("logs", &logs)] {
             ensure!(
-                dir.metadata()?.mode() & 0o7777 == 0o700,
+                exactly(dir.metadata()?.mode(), 0o700),
                 "{name} is not a private directory (0700)"
             );
         }
@@ -328,7 +333,7 @@ impl Login {
             m.is_some_and(|m| m.is_file()
                 && m.uid() == self.uid
                 && m.nlink() == 1
-                && m.mode() & 0o7777 == 0o600),
+                && exactly(m.mode(), 0o600)),
             "logs/{name} is not a private file (0600) with one name"
         );
         Ok(())
@@ -729,7 +734,7 @@ pub(super) fn stopped(sys: &dyn System, host: &Host, app: &str) -> bool {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::mac::home::put;
+    use super::mac::home::{keeps, put};
     use super::*;
     use crate::sys::Output;
     use hgl_ai_kit::{Level, testing::hub_process::OwnedDir};
@@ -1268,16 +1273,26 @@ pub(super) mod tests {
         refused()?;
         fs::hard_link(&own, &log)?;
         refused()?;
-        for mode in [0o644, 0o4600] {
-            put(&log, "", mode)?;
+        put(&log, "", 0o644)?;
+        refused()?;
+        put(&log, "", 0o600)?;
+        if keeps(&log, 0o4600)? {
             refused()?;
+        } else {
+            fs::remove_file(&log)?;
+        }
+        // Where the file system of the test cannot show it.
+        for (mode, wanted) in [(0o104600, 0o600), (0o102600, 0o600), (0o041700, 0o700)] {
+            assert!(!exactly(mode, wanted), "{mode:o}");
+            assert!(exactly(mode & !0o7000, wanted), "{mode:o}");
         }
         assert_eq!(fs::read_to_string(&own)?, "mine");
 
         // Neither is `logs` one that leads elsewhere, or that the job's shell refuses.
         let (logs, kept) = (stack.login.root.join("logs"), stack.login.home.join("kept"));
-        fs::set_permissions(&logs, fs::Permissions::from_mode(0o1700))?;
-        stack.refused(&s, "logs is not a private directory");
+        if keeps(&logs, 0o1700)? {
+            stack.refused(&s, "logs is not a private directory");
+        }
         fs::set_permissions(&logs, fs::Permissions::from_mode(0o700))?;
         fs::rename(&logs, &kept)?;
         std::os::unix::fs::symlink(&kept, &logs)?;

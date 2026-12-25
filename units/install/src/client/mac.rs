@@ -590,6 +590,16 @@ pub(super) mod home {
         Ok(fs::set_permissions(path, fs::Permissions::from_mode(mode))?)
     }
 
+    /// Set a mode with a bit above 0777, and say whether it is there: Seatbelt can drop such
+    /// a bit without an error, or refuse it.
+    pub fn keeps(path: &Path, mode: u32) -> Result<bool> {
+        match fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(false),
+            done => done?,
+        }
+        Ok(path.metadata()?.mode() & 0o7777 == mode)
+    }
+
     impl Home {
         pub fn new(dirs: &str) -> Result<Self> {
             let dir = OwnedDir::new("mac")?;
@@ -1306,9 +1316,13 @@ echo confined
         assert_eq!(fs::read_to_string(&own)?, "mine");
         fs::remove_file(&log)?;
         for mode in [0o644, 0o4600] {
-            put(&log, "", mode)?;
-            run()?;
-            assert_eq!(fs::read_to_string(&log)?, "", "{mode:o}");
+            put(&log, "", 0o600)?;
+            let kept = keeps(&log, mode)?;
+            assert!(kept || mode > 0o777, "{mode:o}");
+            if kept {
+                run()?;
+                assert_eq!(fs::read_to_string(&log)?, "", "{mode:o}");
+            }
             fs::remove_file(&log)?;
         }
 
