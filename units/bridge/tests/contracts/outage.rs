@@ -204,9 +204,14 @@ impl Hub for Away {
 
 impl H {
     async fn start_on(&self, hub: &Away) -> Running {
-        Bridge::start(Arc::new(hub.clone()), self.opts.clone(), self.p.clock.now())
-            .await
-            .unwrap()
+        Bridge::start(
+            Arc::new(hub.clone()),
+            self.opts.clone(),
+            self.p.clock.now(),
+            None,
+        )
+        .await
+        .unwrap()
     }
     /// The hub is back, and the next try finds it.
     fn again(&self, hub: &Away) {
@@ -307,6 +312,7 @@ async fn an_outage_longer_than_the_lease_ends_a_served_bridge() {
         Arc::new(hub.clone()),
         h.opts.clone(),
         h.p.clock.now(),
+        None,
         async { stopped.await.unwrap() },
     ));
     h.state("held", Some(0)).await;
@@ -333,6 +339,7 @@ async fn the_reason_of_an_outage_is_the_seats_own_call() {
         Arc::new(hub.clone()),
         h.opts.clone(),
         h.p.clock.now(),
+        None,
         async { stopped.await.unwrap() },
     ));
     h.state("held", Some(0)).await;
@@ -363,6 +370,7 @@ async fn a_stop_in_an_outage_ends_a_served_bridge() {
         Arc::new(hub.clone()),
         h.opts.clone(),
         h.p.clock.now(),
+        None,
         async { stopped.await.unwrap() },
     ));
     h.state("held", Some(0)).await;

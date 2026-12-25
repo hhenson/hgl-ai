@@ -10,13 +10,10 @@ use std::{
     time::Duration,
 };
 
-use hgl_ai_kit::{Check, settings};
+use hgl_ai_kit::{Check, redact::single_line, settings};
 use toml::{Table, Value};
 
-use crate::{
-    redact::single_line,
-    signin::{Unguarded, guarded, settings::SignIn},
-};
+use crate::signin::{Unguarded, guarded, settings::SignIn};
 
 const FIX: &str = "correct [console] in the host file, no restart is needed";
 /// While others can write the host file. What they wrote is still in it once it is closed, and

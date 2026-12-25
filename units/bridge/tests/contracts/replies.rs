@@ -325,6 +325,67 @@ async fn only_the_proven_reply_of_a_wait_ends_it_once() {
     h.check();
 }
 
+/// Two units are built at one commit, so the summaries differ in the ID alone. A build
+/// whose record is of another unit, or is not there yet, ends no wait, and its note is
+/// kept: once the record proves it, the same note ends the wait. One is a Ready that
+/// failed, which no test record follows.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_build_ends_its_wait_once_its_record_is_of_the_unit_asked_for() {
+    let mut h = H::new(json!([])).await;
+    let a = build_row("ask-a", BUILDS[0], "build");
+    let mut b = build_row("ask-b", BUILDS[1], "release");
+    b["purpose"] = json!("ready");
+    waiting(&h, json!([a, b, held()])).await;
+    let first = builder_wrote(&h.p, &desk(), "ask-a", &a, "pass").await;
+    amend(&h, "builder", &build_doc(BUILDS[0]), |build| {
+        build["unit"] = json!("other")
+    })
+    .await;
+    let mut second = first.clone();
+    second["id"] = json!(BUILDS[1]);
+    second["status"] = json!("fail");
+    second["steps"][0]["status"] = json!("fail");
+    let running = h.start().await;
+    h.state("waiting", None).await;
+    let of_a = reply(&h, "builder", "of-a", "note.build", "ask-a", &first).await;
+    let of_b = reply(&h, "builder", "of-b", "note.build", "ask-b", &second).await;
+    // Both are here, and a beat has looked at them again.
+    h.p.hub
+        .until(|hub| {
+            let events = messages(hub, "evt.bridge.note");
+            ["of-a", "of-b"]
+                .iter()
+                .all(|id| events.iter().any(|e| e.body["note"] == *id))
+        })
+        .await;
+    let seen = h.p.hub.writes().len();
+    h.p.clock.advance(chrono::Duration::seconds(31));
+    h.p.hub.until(|hub| hub.writes().len() > seen).await;
+    assert!(!taken(&h, &of_a) && !taken(&h, &of_b));
+    assert_eq!(
+        ids(&h.record().await),
+        json!(["ask-a", "ask-b", "ask-held"])
+    );
+    assert!(h.roles.runs().is_empty());
+
+    let wrote = builder_wrote(&h.p, &desk(), "ask-b", &b, "fail").await;
+    assert_eq!(wrote, second);
+    h.p.clock.advance(chrono::Duration::seconds(31));
+    h.ack(&of_b).await;
+    assert!(!taken(&h, &of_a));
+    amend(&h, "builder", &build_doc(BUILDS[0]), |build| {
+        build["unit"] = json!("demo")
+    })
+    .await;
+    h.p.clock.advance(chrono::Duration::seconds(31));
+    h.ack(&of_a).await;
+    assert_eq!(ids(&h.record().await), json!(["ask-held"]));
+    assert_eq!(h.roles.runs().len(), 2);
+    running.stop().await.unwrap();
+    h.check();
+}
+
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_delayed_note_of_a_replaced_build_leaves_the_wait_for_its_successor() {
@@ -564,6 +625,218 @@ async fn a_run_of_another_plan_or_scope_leaves_the_wait() {
     assert_eq!(h.roles.runs().len(), 1);
     running.stop().await.unwrap();
     h.check();
+}
+
+/// The bridge has looked at the note `id`, and once more at a beat.
+#[cfg(feature = "integration")]
+async fn looked_at(h: &H, id: &str) {
+    h.p.hub
+        .until(|hub| {
+            let events = messages(hub, "evt.bridge.note");
+            events.iter().any(|e| e.body["note"] == id)
+        })
+        .await;
+    let seen = h.p.hub.writes().len();
+    h.p.clock.advance(chrono::Duration::seconds(31));
+    h.p.hub.until(|hub| hub.writes().len() > seen).await;
+}
+
+/// A record behind the reply contradicts the request, though the reply itself does not:
+/// the wait stays and the note is kept, and ends it once the record is right.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_reply_waits_while_a_record_behind_it_contradicts_the_request() {
+    type Change = fn(&mut Value);
+    let build_failed: Change = |build| {
+        build["status"] = json!("fail");
+        build["steps"][0]["status"] = json!("fail");
+    };
+    let cases: [(&str, bool, &str, Change); 8] = [
+        ("build-failed", true, "builder", build_failed),
+        ("build-not-run", true, "builder", |build| {
+            build["status"] = json!("not-run")
+        }),
+        ("run-builder", true, "tester", |run| {
+            run["builder"] = json!("build-b")
+        }),
+        ("run-no-builder", true, "tester", |run| {
+            run.as_object_mut().unwrap().remove("builder");
+        }),
+        ("build-host", false, "builder", |build| {
+            build["asked"]["request"]["body"]["host"] = json!("build-b")
+        }),
+        ("request-issue", false, "builder", |build| {
+            build["asked"]["request"]["body"]["issue"] = json!(13)
+        }),
+        // Both fields of the builder's record say the same other thing.
+        ("both-units", false, "builder", |build| {
+            build["unit"] = json!("other");
+            build["asked"]["request"]["body"]["unit"] = json!("other");
+        }),
+        ("both-purposes", false, "builder", |build| {
+            build["purpose"] = json!("iterate");
+            build["asked"]["request"]["body"]["purpose"] = json!("iterate");
+        }),
+    ];
+    for (case, tested, unit, spoil) in cases {
+        let mut h = H::new(json!([])).await;
+        let mut row = build_row("ask-a", BUILDS[0], "release");
+        row["purpose"] = json!("ready");
+        row["unit"] = json!("demo");
+        let mut pass = ready_pass(&h)["body"].clone();
+        pass["build"] = json!(BUILDS[0]);
+        let run = format!("doc.tester.run.{}", pass["id"].as_str().unwrap());
+        let (from, kind, body) = if tested {
+            row["head"] = pass["head"].clone();
+            tester_wrote(&h.p, &desk(), "ask-a", &pass).await;
+            ("tester", "note.test", pass)
+        } else {
+            let failed = builder_wrote(&h.p, &desk(), "ask-a", &row, "fail").await;
+            ("builder", "note.build", failed)
+        };
+        amend(&h, "builder", &build_doc(BUILDS[0]), |build| {
+            build["asked"]["request"]["body"]["host"] = json!("build-a")
+        })
+        .await;
+        let doc = if unit == "tester" {
+            run
+        } else {
+            build_doc(BUILDS[0])
+        };
+        let mut good = Value::Null;
+        amend(&h, unit, &doc, |record| {
+            good = record.clone();
+            spoil(record);
+        })
+        .await;
+        waiting(&h, json!([row, held()])).await;
+        let running = h.start().await;
+        h.state("waiting", None).await;
+        let place = reply(&h, from, "answer", kind, "ask-a", &body).await;
+        looked_at(&h, "answer").await;
+        assert!(!taken(&h, &place), "{case}");
+        assert_eq!(
+            ids(&h.record().await),
+            json!(["ask-a", "ask-held"]),
+            "{case}"
+        );
+        assert!(h.roles.runs().is_empty(), "{case}");
+        amend(&h, unit, &doc, |record| *record = good).await;
+        h.p.clock.advance(chrono::Duration::seconds(31));
+        h.ack(&place).await;
+        assert_eq!(ids(&h.record().await), json!(["ask-held"]), "{case}");
+        running.stop().await.unwrap();
+        h.check();
+    }
+}
+
+/// An automatic run that was asked for again names the one that it took over from. The
+/// wait stays while that one is not there, or does not bear it out.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_later_run_ends_the_wait_once_the_one_before_it_is_proven() {
+    const FIRST: &str = "20261217-005800-000004";
+    const OLD: &str = "20261217-005900-000001";
+    const NEW: &str = "20261217-010000-000002";
+    type Change = fn(&mut Value);
+    /// As `fresh` writes the run that it replaces: with the whole of its successor `by`.
+    fn commit(old: &mut Value, by: &str) {
+        old["replaced"] = json!({"by":by,"override":"override-1"});
+        old["replacement"] = json!({"id":by,"build":old["build"],"asked":old["asked"]});
+    }
+    let cases: [(&str, &str, Change, Change); 6] = [
+        (
+            "of another ask",
+            "retry_of",
+            |old| {
+                old["status"] = json!("stopped");
+                old["asked"]["event"]["ask"] = json!("ask-other");
+            },
+            |old| old["asked"]["event"]["ask"] = json!("ask-a"),
+        ),
+        (
+            "still under way",
+            "retry_of",
+            |old| old["status"] = json!("running"),
+            |old| old["status"] = json!("stopped"),
+        ),
+        (
+            "replaced by another",
+            "replaces",
+            |old| {
+                commit(old, NEW);
+                old["replaced"]["by"] = json!("20261217-010000-000003");
+            },
+            |old| old["replaced"]["by"] = json!(NEW),
+        ),
+        (
+            "replaced for another build",
+            "replaces",
+            |old| {
+                commit(old, NEW);
+                old["replacement"]["build"] = json!(BUILDS[1]);
+            },
+            |old| old["replacement"]["build"] = json!(BUILDS[0]),
+        ),
+        // The run whose result was reused is of another ask all along.
+        (
+            "replaced for another ask",
+            "replaces",
+            |old| {
+                old["asked"]["event"]["ask"] = json!("ask-other");
+                commit(old, NEW);
+            },
+            |old| old["replacement"]["asked"]["event"]["ask"] = json!("ask-a"),
+        ),
+        // The one before is itself a `fresh` run, of FIRST and not of NEW.
+        (
+            "a retry of a fresh run",
+            "retry_of",
+            |old| {
+                old["status"] = json!("stopped");
+                old["replaces"] = json!(NEW);
+            },
+            |old| old["replaces"] = json!(FIRST),
+        ),
+    ];
+    for (case, key, wrong, right) in cases {
+        let mut h = H::new(json!([])).await;
+        let mut pass = ready_pass(&h)["body"].clone();
+        pass["build"] = json!(BUILDS[0]);
+        pass["id"] = json!(NEW);
+        let mut row = build_row("ask-a", BUILDS[0], "release");
+        row["purpose"] = json!("ready");
+        row["head"] = pass["head"].clone();
+        waiting(&h, json!([row, held()])).await;
+        tester_wrote(&h.p, &desk(), "ask-a", &pass).await;
+        copy(&h, "tester", NEW, FIRST, |first| commit(first, OLD)).await;
+        let of = |id: &str| format!("doc.tester.run.{id}");
+        amend(&h, "tester", &of(NEW), |run| run[key] = json!(OLD)).await;
+        let running = h.start().await;
+        h.state("waiting", None).await;
+        let place = reply(&h, "tester", "answer", "note.test", "ask-a", &pass).await;
+        looked_at(&h, "answer").await;
+        assert!(!taken(&h, &place), "{case}: no record");
+        copy(&h, "tester", NEW, OLD, |old| {
+            old.as_object_mut().unwrap().remove(key);
+            wrong(old);
+        })
+        .await;
+        looked_at(&h, "answer").await;
+        assert!(!taken(&h, &place), "{case}");
+        assert_eq!(
+            ids(&h.record().await),
+            json!(["ask-a", "ask-held"]),
+            "{case}"
+        );
+        assert!(h.roles.runs().is_empty(), "{case}");
+        amend(&h, "tester", &of(OLD), right).await;
+        h.p.clock.advance(chrono::Duration::seconds(31));
+        h.ack(&place).await;
+        assert_eq!(ids(&h.record().await), json!(["ask-held"]), "{case}");
+        running.stop().await.unwrap();
+        h.check();
+    }
 }
 
 #[cfg(feature = "integration")]

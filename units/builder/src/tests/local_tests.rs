@@ -796,6 +796,25 @@ fn a_local_origin_file_url_decodes_escapes_and_accepts_localhost() {
     assert_eq!(s.status, BuildStatus::Pass, "{:?}", s.reason);
 }
 
+/// hgl-ai#2266: a clone of a directory whose name ends in two line feeds.
+#[test]
+#[cfg(feature = "integration")]
+fn a_local_origin_that_ends_in_line_feeds_keeps_its_identity() {
+    use crate::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let source = root.join("source\n\n");
+    checkout_with_origin(&source, "https://forge.example.test/owner/hgl_core.git");
+    let review = root.join("review");
+    checkout_with_origin(&review, source.to_str().unwrap());
+    let wrong = local_recipe_summary(root, &review, "hgl-ai");
+    assert_eq!(wrong.status, BuildStatus::NotRun, "{:?}", wrong.reason);
+    assert!(wrong.reason.unwrap_or_default().contains("hgl_core"));
+    assert!(wrong.steps.is_empty(), "{:?}", wrong.steps);
+    let right = local_recipe_summary(root, &review, "hgl_core");
+    assert_eq!(right.status, BuildStatus::Pass, "{:?}", right.reason);
+}
+
 /// Git keeps a literal percent and still decodes an immediately following escape.
 #[test]
 #[cfg(feature = "integration")]

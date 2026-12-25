@@ -23,6 +23,7 @@ use hgl_ai_kit::{
     About, Doc, Draft, Hub, HubError, Message, Place, Revision, Seat,
     clock::{parse_stamp, utc_stamp},
     hub::nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES},
+    redact::redact,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, to_value};
@@ -36,7 +37,6 @@ use crate::{
         OPERATOR, OWNER, Priority, Speaker, Thread, ThreadState, Via, check_id, conversation_id,
         derived, parse_issue,
     },
-    redact::redact,
     release::{Cut, RELEASE, Release, YES},
 };
 

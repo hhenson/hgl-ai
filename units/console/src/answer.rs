@@ -14,13 +14,13 @@ use axum::{
 use hgl_ai_kit::{
     HubError,
     hub::{Answer as Heard, Draft, nats::MAX_MESSAGE_BYTES},
+    redact::single_line,
     way::{Reply, State as Became},
 };
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    redact::single_line,
     schema,
     signin::{self, Session},
     web::App,

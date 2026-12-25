@@ -1,0 +1,89 @@
+{
+  "args": ["--request", "turn.json", "--json"],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261220T023000Z-host-a-impl-demo-7-1-5",
+    "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 7},
+    "role": "implementor",
+    "binding": {
+      "runtime": "claude",
+      "family": "claude",
+      "model": "vendor/model-1",
+      "number": 1,
+      "host": "host-a",
+      "account": "worker-a",
+      "session": "vendor/model-1-[impl-demo#7]"
+    },
+    "target": {"kind": "tree", "repo": "demo", "issue": 7},
+    "notes": [
+      {
+        "seq": 120015,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "report-tests",
+            "kind": "note.report",
+            "v": 1,
+            "time": "20261220T022900Z",
+            "sender": "bridge.host-b",
+            "about": {"repo": "demo", "issue": 7, "ask": "ask-tests-drain"},
+            "to_parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 7},
+            "seat_parts": {"kind": "worker", "role": "test", "repo": "demo", "issue": 7},
+            "role": "test-writer",
+            "model": "vendor/model-2",
+            "account": "worker-b"
+          },
+          "body": {
+            "of": "tests",
+            "ask": "ask-tests-drain",
+            "build": "20261220-020100-ab0000",
+            "text": "[claude] Retry tests passed five runs.",
+            "branch": "probe/q7-drain-tests",
+            "head": "c24c9e7d6fadf2473599f00a9adc37b132fc6253"
+          }
+        },
+        "matched": {
+          "id": "ask-tests-drain",
+          "kind": "tests",
+          "ref": "20261220-020100-ab0000",
+          "turn": "20261220T021000Z-host-a-impl-demo-7-1-4"
+        }
+      }
+    ],
+    "handoff": {
+      "revision": 4,
+      "record": {
+        "model": {
+          "turn": "20261220T015000Z-host-a-impl-demo-7-1-2",
+          "done": "Fixed drain.",
+          "next": "Check the debug report."
+        },
+        "role": {
+          "turn": "20261220T021000Z-host-a-impl-demo-7-1-4",
+          "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+          "commits": [],
+          "asked": ["ask-tests-drain"]
+        }
+      }
+    }
+  },
+  "result": {
+    "outcome": "clean",
+    "messages": [],
+    "handoff": {
+      "role": {
+        "turn": "20261220T023000Z-host-a-impl-demo-7-1-5",
+        "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+        "commits": [],
+        "asked": []
+      }
+    },
+    "round_end": {
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+      "branch": "task",
+      "pushed": true,
+      "commits": []
+    },
+    "run": {"session": "vendor/model-1-[impl-demo#7]", "result_ok": true}
+  }
+}

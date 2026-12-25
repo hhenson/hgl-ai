@@ -1,0 +1,38 @@
+{
+  "days": {
+    "20261223": [
+      {
+        "event": "evt.deploy.rolled_back",
+        "stage": "count",
+        "wakes": 2,
+        "events": 3,
+        "notes": 0
+      }
+    ],
+    "20261224": [
+      {
+        "event": "evt.deploy.rolled_back",
+        "stage": "beside",
+        "wakes": 1,
+        "events": 1,
+        "notes": 1
+      },
+      {
+        "event": "evt.roles.question",
+        "when": {
+          "priority": [
+            "p2",
+            "p3"
+          ],
+          "type": [
+            "question"
+          ]
+        },
+        "stage": "instead",
+        "wakes": 4,
+        "events": 6,
+        "notes": 3
+      }
+    ]
+  }
+}

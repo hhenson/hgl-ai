@@ -16,7 +16,8 @@ impl SeatRt {
     /// Whether nothing of the seat runs. The result of a held seat's last turn waits
     /// for no retirement: the next holder ends that turn as cut short.
     pub(super) fn idle(&self) -> bool {
-        self.running.is_none() || (self.held.is_some() && self.done.is_some())
+        (self.running.is_none() || (self.held.is_some() && self.done.is_some()))
+            && !self.desk.forgetting
     }
 
     /// A step of the seat failed. Where its document or a topic's cannot be read, that
@@ -90,6 +91,7 @@ impl SeatRt {
     }
 
     async fn on_beat(&mut self, bus: &Bus, was_held: bool) -> Result<()> {
+        self.desk.rested();
         if self.held.is_none() {
             self.activity.serving(bus.hub.clock().now());
             if was_held {

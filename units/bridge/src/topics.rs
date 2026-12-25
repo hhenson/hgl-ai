@@ -647,7 +647,7 @@ impl SeatRt {
             Ok(life) => life,
             Err(error) if seat::Unread::of(&error).is_none() => return Err(error),
             // Whether to drop the note, or which place its turn takes, is not known.
-            Err(error) if cleared || work::claims(&msg) => {
+            Err(error) if cleared || work::claims(&msg, &self.cfg.role, &topic) => {
                 tracing::warn!("{name} starts no turn: {error:#}");
                 self.known
                     .because(&msg.env.id, format!("{name} starts no turn: {error:#}"));
@@ -794,9 +794,9 @@ impl SeatRt {
             stays.insert(name.into(), Stays { value, kept });
             return Ok(Taken::Waits);
         }
-        // A sign-off waits, unspent, until nobody else has the task's tree. A
-        // closure that ends busy runs again by itself (`closing`).
-        let claims = work::claims(&msg)
+        // A sign-off or a contract read waits, unspent, until nobody else has the
+        // task's tree. A closure that ends busy runs again by itself (`closing`).
+        let claims = work::claims(&msg, &self.cfg.role, &topic)
             .then(|| seat::task_tree(&seat::task(&topic), &opts.host))
             .flatten();
         let mine = [self.cfg.name.as_str(), name];

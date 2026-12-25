@@ -86,13 +86,17 @@ fn bench() -> Bench {
 impl Bench {
     /// Publish `body` as the bridge of host-a at `stamp`, and read it back.
     async fn publish(&self, id: &str, stamp: &str, body: Value) -> Message {
+        self.publish_v(2, id, stamp, body).await
+    }
+
+    async fn publish_v(&self, v: u32, id: &str, stamp: &str, body: Value) -> Message {
         self.clock.set(parse_stamp(stamp).unwrap());
         let kind = match body.get("phase") {
             Some(_) => "evt.bridge.turn",
             None => "evt.roles.run",
         };
         let bridge = self.bus.connect("bridge.host-a");
-        let draft = Draft::new(kind, body).v(2).id(id);
+        let draft = Draft::new(kind, body).v(v).id(id);
         bridge.publish(draft).await.unwrap();
         bridge.fetch(id).await.unwrap().unwrap()
     }
@@ -566,6 +570,92 @@ async fn an_idle_that_cannot_be_is_refused() {
         ("not-clean", not_clean),
     ] {
         let msg = b.publish(name, at, body).await;
+        let handled = b.svc.handle(&b.ctx, &msg).await;
+        assert!(
+            matches!(handled, Handled::Refused(_)),
+            "{name}: {handled:?}"
+        );
+    }
+    assert!(b.held(DEPUTY).await.is_none());
+}
+
+/// The end of a turn that failed after its model started, for the reason `kind`.
+fn failed(id: &str, kind: &str) -> Value {
+    let mut body = end(id, &["wake"]);
+    body["phase"] = json!("failed");
+    body["outcome"] = json!("failed");
+    body["ending"] = json!({"kind": kind, "why": "the provider's message"});
+    body
+}
+
+/// hgl-ai#4964: the same turns as v2 and as v3 come to the same document, whether they
+/// come one by one or are found at the first start.
+#[tokio::test]
+async fn a_v3_turn_is_read_as_its_v2() {
+    let at = "20261223T120200Z";
+    let id = |n| turn_id(23, n);
+    let mut documents = Vec::new();
+    for v in [2, 3] {
+        for at_start in [false, true] {
+            let b = bench();
+            let used = run(Some(&id(1)), json!(100), json!(10));
+            let mut given = vec![b.publish("r1", at, used).await];
+            for (name, body) in [
+                ("e1", end(&id(1), &["said"])),
+                ("e2", failed(&id(2), "crashed")),
+                ("e3", not_started(&id(3))),
+            ] {
+                given.push(b.publish_v(v, name, at, body).await);
+            }
+            if at_start {
+                let running = hgl_ai_usage::start(b.ctx.hub.clone()).await.unwrap();
+                running.stop().await.unwrap();
+            } else {
+                for msg in &given {
+                    assert_eq!(b.svc.handle(&b.ctx, msg).await, Handled::Done);
+                }
+            }
+            documents.push(b.deputy().await);
+        }
+    }
+    assert_eq!(documents[0]["turns"], 3);
+    assert!(documents.iter().all(|held| *held == documents[0]));
+}
+
+/// hgl-ai#4964: a turn that the provider refused is a failed one with its model, as one
+/// that crashed.
+#[tokio::test]
+async fn a_refused_turn_counts_as_any_other_failed_one() {
+    let at = "20261223T120200Z";
+    let id = turn_id(23, 1);
+    let mut documents = Vec::new();
+    for kind in ["crashed", "refused"] {
+        let b = bench();
+        let msg = b.publish_v(3, "e1", at, failed(&id, kind)).await;
+        assert_eq!(b.svc.handle(&b.ctx, &msg).await, Handled::Done);
+        let used = run(Some(&id), json!(100), json!(10));
+        b.give("r1", at, used).await;
+        documents.push(b.deputy().await);
+    }
+    let row = json!({"day": "2026-12-23", "for": "wake", "model": "model-b", "turns": 1,
+        "cost": tokens(100, 10)});
+    assert_eq!(documents[1]["days"], json!([row]));
+    assert_eq!(documents[1]["outcomes"], json!({"failed": 1}));
+    assert_eq!(documents[0], documents[1]);
+}
+
+/// Each version is judged by its own contract, and only a turn has a v3.
+#[tokio::test]
+async fn a_version_that_is_not_read_is_refused() {
+    let b = bench();
+    let at = "20261223T120200Z";
+    let id = turn_id(23, 1);
+    for (v, name, body) in [
+        (2, "refused-in-v2", failed(&id, "refused")),
+        (4, "turn-v4", end(&id, &["said"])),
+        (3, "run-v3", run(Some(&id), json!(100), json!(10))),
+    ] {
+        let msg = b.publish_v(v, name, at, body).await;
         let handled = b.svc.handle(&b.ctx, &msg).await;
         assert!(
             matches!(handled, Handled::Refused(_)),

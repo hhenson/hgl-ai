@@ -962,7 +962,7 @@ impl Rig {
         let now = self.clock.now();
         let key = &body["key"];
         let bound = crate::fact::digest(&("operator", &body["op"], body));
-        let mut record = json!({"key":crate::redact::redact(key.as_str().unwrap()),
+        let mut record = json!({"key":hgl_ai_kit::redact::redact(key.as_str().unwrap()),
             "bound":bound,"sender":"operator","op":body["op"],
             "at":now,"sent":{"at":now,"after":0,"answered":made.is_some()}});
         if let Some(made) = made {

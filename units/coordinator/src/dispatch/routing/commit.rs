@@ -92,7 +92,7 @@ impl Row {
     }
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// Judge the refusal of an implementor's commit. The caller saves the row.
     pub(super) async fn refused_commit(
         &self,

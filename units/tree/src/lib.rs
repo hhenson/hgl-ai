@@ -7,7 +7,6 @@ mod keep;
 mod lock;
 mod model;
 mod place;
-mod redact;
 mod reopen;
 mod retire;
 mod task_tree;
@@ -28,7 +27,7 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use crate::redact::single_line;
+use hgl_ai_kit::redact::single_line;
 
 pub use git::Git;
 
@@ -73,6 +72,9 @@ pub enum TreeError {
     MissingCommit(String),
     #[error("{0}")]
     BranchBlocked(String),
+    /// An earlier removal took the place. With the receipt of that removal, for the operator.
+    #[error("{0}")]
+    Gone(String, Box<serde_json::Value>),
     /// An error of a task's place, and the way past it.
     #[error("{0}")]
     Stalled(Box<TreeError>, String),

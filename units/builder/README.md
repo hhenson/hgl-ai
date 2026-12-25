@@ -95,8 +95,18 @@ and its removal. The proxy stages requested inputs in remote scratch.
 A checkout stays with its build until every remote command that may write
 there is proven gone. The build answers at once, and the builder tries to
 free the checkout again every `waits.kept_retry` and at its next start.
-Not looked for after a normal end: a process that left its command's
-session (#3209).
+After a normal end the builder also ends each process that left its
+command's session, by the record's nonce in its environment. It finds
+none that has started with another environment or whose environment
+cannot be read, and on macOS none at all.
+The commands that take, prepare and free the checkout of a `build shell`
+are recorded under the marker of the builder that owns the remote. The
+interactive session itself is not: nothing ends or waits for what it
+leaves running. The proxy notes these commands, and those of the builder
+except its steps, in `remote-commands` until their end is proven. So the
+builder and the shells end what any of them has lost. A shell needs a
+builder that has started on the remote, and is refused while one is still
+ending the commands of its predecessor.
 A restart applies the same rule to the records of the former builder. It
 stops each cap that still runs and, on Linux, all that it finds of the
 command. A checkout is free again once cap has reported its result
@@ -280,7 +290,9 @@ of the dependency fetch.
   settings and registry credentials do not apply.
 - The fetch of main runs in the shared clone and writes only that. It gets no
   grant of the checkout, but the account's settings for the checkout and its
-  branch apply. A standalone repository is fetched in its checkout.
+  branch apply. A standalone repository is fetched in its checkout. On a remote, a lost
+  fetch ends before the next fetch of the same clone starts, from whatever checkout and
+  also between the builder and a `build shell`.
 - On macOS the dependency fetch of a unit reads the whole checkout, but no `.git` in it,
   as the unit's manifest names packages beside the unit. It also reads the rustup home.
   Where the Cargo on `PATH` is no rustup proxy, it reads that Cargo's distribution
@@ -305,6 +317,11 @@ A build of main may install a missing SDK. So may a gate or Ready build of the u
 `repository`, with the installer pins of the recipe that `recipe activate` installed
 from main. The tag is that of the job's compiler. Without an activated recipe, and for
 any other build, a missing SDK ends the build as not run.
+
+An install writes the path and size of each of its files to `.hgl-ai-files` in the SDK.
+The builder compares them at its start and when a build selects the SDK, not at each
+heartbeat. It no longer offers a damaged SDK: a lane that can install it does so again.
+An SDK without the list is served unchecked.
 
 cap grants no home, and Git stops at an account configuration it cannot read.
 Git that the builder runs gets a private copy of the system's and the
@@ -399,9 +416,21 @@ inputs can take over an unsubmitted claim. Owners record directory
 presence at completion and startup. The destination rechecks local
 directories before admission and verifies versions and files at checkout.
 
-The kit forwards a shared request once. Reads and retries follow saved
-work. For a `no-builder` result, one whose builder was away, or an
-unpinned release missing inputs, retry uses the original request and
+A landed package goes to the builder that has most of the others of its
+commit's list. Of builders with equally many, the one with more built at that
+commit comes first. A build of another commit that still waits or runs counts too,
+once its version is known from its record, a snapshot or the Git source. So the
+packages of consecutive landings meet on one host, which can pack the release.
+
+The kit forwards a shared request once. The builder that it passed an artifact
+request to looks at the packages again. If another builder has more of them by
+now, it refuses the request and names that one: ask again, with `--host HOST` to
+be sure of it. On a tie, or where the request names its builder, it stays.
+Without the recipe of the commit, only a builder with all the SDKs of this one
+counts.
+
+Reads and retries follow saved work. For a `no-builder` result, one whose
+builder was away, or an unpinned release missing inputs, retry uses the original request and
 current inventory. A worker defaults to its own installed builder, a
 tree pins its host and a custom build follows the named artifact. Each
 landed platform has one hub claim. Its revision fences reassignment,
@@ -624,7 +653,12 @@ lost stamp. It does not prove which commit `up` reports.
 
 The build record holds the stamp in `stamp`. At its start a builder replaces
 each of its host's passing `hgl-ai` artifacts without one, as `fresh` does,
-and builds it again, releases last. Deploy refuses a replaced build, also in
+and builds it again, releases last. That holds for the replacements that a
+stopped start had saved too, and a queued release waits until each record has
+been looked at. If another build has taken the ID of a replacement, also of one
+by `fresh`, the builder gives it a new one in both places. A queued release
+waits, without a checkout or a slot, for each pending build that replaces one of
+its inputs on this host, unless another package of that version is there. Deploy refuses a replaced build, also in
 a roll that has already chosen it, and rolls the new one after its tests.
 
 ## Files of the landed commit
@@ -643,6 +677,10 @@ have none, and the builder does not add it to them.
 Rust steps have no compiler cache. The builder ignores a former `sccache`
 setting and passes no `RUSTC_WRAPPER` or `SCCACHE_*` of its own environment to
 a step.
+
+A C++ step can opt into ccache. Each call is keyed on its preprocessed source, so a hit
+still runs the preprocessor. A build never waits for a lock of the store of seeds: while
+another build has it, this one goes on without a seed, or keeps no candidate.
 
 Operator rule (#3101, #3894): on a builder host, or anywhere its steps can
 reach, run no server that starts programs for a client it does not

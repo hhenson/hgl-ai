@@ -180,11 +180,14 @@ impl Trees {
 
     /// The journal says that the work is saved or on the forge, and `why` stops the
     /// deletion: what is left stands aside, and the removal is done.
-    pub(crate) fn leave_rest(&self, p: &Place, journal: Value, why: &TreeError) -> Result<Value> {
+    pub(crate) fn leave_rest(
+        &self,
+        p: &Place,
+        mut journal: Value,
+        why: &TreeError,
+    ) -> Result<Value> {
         tracing::warn!(key = %p.key, "a removed place is not deleted whole: {why}");
-        if p.task.is_some() {
-            publish(&p.mark(), &journal)?;
-        }
+        publish(&p.receipt_path(), &journal)?;
         let (_, left) = self.put_away(&p.retired(), &p.root)?;
         if p.task.is_none() {
             let _ = std::fs::remove_file(p.mark());
@@ -195,6 +198,7 @@ impl Trees {
             receipt["freed_bytes"] = freed.saturating_sub(dir_size(&left)).into();
             receipt["left"] = json!(left);
         }
+        self.keep_receipt(p, &mut journal, &receipt);
         Ok(receipt)
     }
 

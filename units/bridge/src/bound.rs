@@ -168,10 +168,13 @@ pub(super) fn seat_event(name: &str, binding: &Value, rules: &Value, state: &str
 }
 
 pub(super) fn control_role(rules: &Value, name: &str) -> Value {
-    list(rules, "seat")
-        .iter()
-        .find(|row| row["name"] == name)
-        .map_or(json!("designer"), |row| row["role"].clone())
+    let mut rows = list(rules, "seat").iter();
+    match rows.find(|row| row["name"] == name) {
+        Some(row) => row["role"].clone(),
+        // It has a section of its own in place of a row.
+        None if deputy::name_in(rules) == Some(name) => json!(deputy::ROLE),
+        None => json!("designer"),
+    }
 }
 
 async fn state_bound(bus: &Bus, name: &str, binding: &Value, rules: &Value) -> Result<()> {
@@ -1610,7 +1613,7 @@ impl Bridge {
             }
         }
         for (name, seat) in &self.seats {
-            // A sign-off or a close of one of its topics runs there.
+            // A sign-off, a contract read or a close of one of its topics runs there.
             let runs = seat
                 .running
                 .iter()

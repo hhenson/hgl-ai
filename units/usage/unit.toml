@@ -6,6 +6,6 @@ provides = [
 ]
 consumes = [
   "up.v1", "override-record.v1", "evt.bridge.account.v1", "evt.roles.run.v2",
-  "evt.bridge.seat.v1", "evt.bridge.turn.v2",
+  "evt.bridge.seat.v1", "evt.bridge.turn.v2", "evt.bridge.turn.v3",
 ]
 commands = ["usage"]
