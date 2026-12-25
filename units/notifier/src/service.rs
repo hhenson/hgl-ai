@@ -131,12 +131,7 @@ async fn begun(hub: &dyn Hub, tuning: &Tuning) -> hub::Result<Time> {
 
 /// Take back what is not delivered, before any event is read (v2's `restore` and
 /// `restore_disk`), and delete the records of items that are long over.
-async fn restore(
-    hub: &dyn Hub,
-    queue: &Queue,
-    from: Time,
-    settings: &Settings,
-) -> hub::Result<()> {
+async fn restore(hub: &dyn Hub, queue: &Queue, from: Time, settings: &Settings) -> hub::Result<()> {
     let now = hub.clock().now();
     let old = now - Duration::days(settings.tuning.keep_days.into());
     digest::reconcile(hub, from, settings, queue).await?;

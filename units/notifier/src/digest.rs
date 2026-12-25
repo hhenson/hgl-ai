@@ -222,7 +222,11 @@ async fn record_deferred(hub: &dyn Hub, item: &str, through: u64) -> hub::Result
         if cursor.through >= through {
             return false;
         }
-        if cursor.deferred.as_ref().is_some_and(|d| d.through >= through) {
+        if cursor
+            .deferred
+            .as_ref()
+            .is_some_and(|d| d.through >= through)
+        {
             return false;
         }
         cursor.deferred = Some(Deferred {
