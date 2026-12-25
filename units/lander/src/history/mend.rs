@@ -117,20 +117,20 @@ async fn earlier(hub: &Arc<dyn Hub>) -> Result<Earlier> {
     Ok(found)
 }
 
-/// Every page that no earlier copy names, with the rows that can be read. One that says it
-/// is of another EVT than the one made at `now` is left out: a reader that lost wrote it.
+/// Each page that says it is of the EVT made at `now`, and each that does not say its EVT and
+/// that no earlier copy names, with the rows that can be read. One that says it is of
+/// another EVT is left out: a reader that lost wrote it.
 async fn pages(hub: &dyn Hub, not: &BTreeSet<String>, now: Time) -> Result<Vec<Page>> {
     let mut found = Vec::new();
     for name in hub.doc_keys(PAGES).await? {
         let id = &name[PAGES.len()..];
-        if not.contains(id) {
-            continue;
-        }
         let Some(Doc { value, .. }) = hub.doc_get(&name).await? else {
             continue;
         };
         let made = part::<Time>(&value, "made");
-        if made.is_some_and(|made| made != now) {
+        // What a page says of itself goes before `not`: a repair that lost can have named a
+        // page there that the head of the one that won rests on (hgl-ai#5259).
+        if made.map_or(not.contains(id), |made| made != now) {
             continue;
         }
         let rows = value["facts"].as_array();
@@ -270,14 +270,16 @@ async fn write_pages(
     Ok(written)
 }
 
-/// Keep the names of pages that the new copy does not rest on, so that none of them
-/// counts later. `ended`: the copy that they are of, where its EVT is not shown to be
-/// this one, which was made at `now`.
+/// Keep the names of pages that the new copy does not rest on and that do not say their EVT,
+/// so that none of them counts later. One that says it is of this EVT can be of another
+/// instance, whose head is the one that counts. `ended`: the copy that they are of, where
+/// its EVT is not shown to be this one, which was made at `now`.
 async fn leave(hub: &dyn Hub, pages: &[Page], ended: Option<Before>, now: Time) -> Result<()> {
-    if pages.is_empty() && ended.is_none() {
+    let of = pages.iter().filter(|page| !page.of_now);
+    let ids: Vec<_> = of.map(|page| page.id.as_str()).collect();
+    if ids.is_empty() && ended.is_none() {
         return Ok(());
     }
-    let ids: Vec<_> = pages.iter().map(|page| page.id.as_str()).collect();
     let mut parts: Vec<_> = ids.chunks(NAMED).collect();
     if parts.is_empty() {
         parts.push(&[]);
@@ -408,8 +410,11 @@ pub(super) async fn mend(hub: &Arc<dyn Hub>, why: &anyhow::Error, most: usize) -
 
     // It is never read anew: a new time would be a false proof.
     let seats = part::<Seats>(&raw, "seats").filter(|_| own == before);
+    let through = part(&raw, "through").unwrap_or(0);
+    // Ranges that are not in order do not show all that the old head missed.
+    let old_missing = old_missing.filter(|ranges| in_order(ranges, through));
     let old = Head {
-        through: part(&raw, "through").unwrap_or(0),
+        through,
         seats: seats.filter(|_| old_missing.is_some()),
         missing: old_missing.unwrap_or_default(),
         ..Head::new(made.unwrap_or(Time::UNIX_EPOCH))

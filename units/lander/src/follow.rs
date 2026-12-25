@@ -488,6 +488,8 @@ pub(crate) struct Mains {
     /// When the hub made the EVT of the places here.
     made: Option<Time>,
     through: u64,
+    /// How far `recorded` goes.
+    passed: u64,
     recorded: Vec<String>,
     /// The place and the ID of each later event, and its `main`.
     told: Vec<(u64, String, String)>,
@@ -520,12 +522,15 @@ impl Mains {
         let saved = doc.and_then(|doc| serde_json::from_value(doc.value).ok());
         let mut cursor: Cursor = saved.unwrap_or_else(|| Cursor::start(evt.created));
         cursor.in_evt(evt.created);
-        if self.made != Some(evt.created) {
+        // A record made anew starts before the last one, and lacks what that one had. All of it
+        // is read again here (hgl-ai#5259).
+        if self.made != Some(evt.created) || cursor.through < self.passed {
             *self = Self {
                 made: Some(evt.created),
                 ..Self::default()
             };
         }
+        self.passed = cursor.through;
         // The record has each merge that it passed.
         self.told.retain(|(seq, ..)| *seq > cursor.through);
         self.through = self.through.max(cursor.through);
@@ -1050,6 +1055,51 @@ mod tests {
         assert!(!mains.whole() && mains.known().eq([&*first]));
         mains.read(&own, "demo", &mended).await?;
         assert!(mains.whole() && mains.known().eq([&*first, &*last]));
+        Ok(())
+    }
+
+    /// hgl-ai#5259: the lander runs on while [look] reads the merges again from the start.
+    #[tokio::test]
+    async fn a_record_made_anew_hides_no_main_that_was_known() -> Result<()> {
+        for unreadable in [true, false] {
+            let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+            let (first, last) = ("a".repeat(40), "b".repeat(40));
+            tell(&hub, 1, &first).await;
+            for n in 0..STEPS {
+                let other = Draft::new("evt.forge.issue", json!({"number": n}));
+                hub.connect("forge").publish(other).await?;
+            }
+            tell(&hub, 2, &last).await;
+            let (own, mended) = (hub.connect("lander"), Mended::default());
+            let evt = own.stream_state("evt.>").await?;
+            let start = Cursor::start(evt.created);
+            let mut cursor = start.clone();
+            cursor.add(&first);
+            cursor.add(&last);
+            cursor.through = evt.last;
+            let key = By::Owner.key("demo")?;
+            let revision = own.doc_create(&key, json!(cursor)).await?;
+            let mut mains = Mains::default();
+            mains.read(&own, "demo", &mended).await?;
+            let known: BTreeSet<_> = mains.known().collect();
+            assert!(mains.whole() && known == BTreeSet::from([&*first, &*last]));
+
+            let anew = match unreadable {
+                true => json!("gone"),
+                false => json!(start),
+            };
+            let revision = own.doc_update(&key, anew, revision).await?;
+            mains.read(&own, "demo", &mended).await?;
+            assert!(!mains.whole() && mains.known().eq([&*first]));
+            // The record goes on beside it, and is behind it all the time.
+            let mut cursor = start;
+            cursor.add(&first);
+            cursor.through = 1;
+            own.doc_update(&key, json!(cursor), revision).await?;
+            mains.read(&own, "demo", &mended).await?;
+            let known: BTreeSet<_> = mains.known().collect();
+            assert!(mains.whole() && known == BTreeSet::from([&*first, &*last]));
+        }
         Ok(())
     }
 
