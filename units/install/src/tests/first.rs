@@ -311,16 +311,24 @@ async fn doctor_shows_the_running_hubs_store_against_the_figures_in_force() -> R
     use hgl_ai_kit::Level;
     let f = Beside::new().await?;
     // As doctor does: each run opens the host and reads the settings again.
-    let row = || -> Result<hgl_ai_kit::Check> {
+    let rows = || -> Result<Vec<hgl_ai_kit::Check>> {
         let host = Host::open_at(f.p.home.clone(), false)?;
         let limits = host.settings()?.limits;
-        Ok(crate::store::check(&crate::sys::RealSystem, &host, &limits))
+        let sys = &crate::sys::RealSystem;
+        Ok(crate::store::checks(sys, &host, &limits))
     };
+    let row = || -> Result<hgl_ai_kit::Check> { Ok(rows()?.remove(0)) };
     f.stage("[limits]\nadaptor_seconds=600\n", true)?;
-    let first = row()?;
+    let all = rows()?;
+    assert_eq!(all.len(), 2);
+    let first = &all[0];
     assert_eq!(first.level, Level::Ok, "{}", first.line());
     assert!(first.detail.contains("of 0.3 GB used"), "{}", first.detail);
     assert!(first.detail.contains("warns from 60%"), "{}", first.detail);
+    assert_eq!(
+        all[1].line(),
+        "ok   hub consumers: 10000 per stream (stream_consumers of the hub's profile)"
+    );
 
     // 3 MB of the store's 256 MiB, in the stream that filled the live hub.
     let host = Host::open_at(f.p.home.clone(), false)?;
