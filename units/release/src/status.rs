@@ -177,8 +177,13 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
             }
             return out;
         }
+        let retrying = run
+            .steps
+            .iter()
+            .any(|s| matches!(s.state, StepState::Open | StepState::Stopped));
         if run.state == State::Publishing
             && run.step("tag").is_none()
+            && !retrying
             && let Some(recheck) = run.step("recheck").filter(|s| s.state == StepState::Done)
             && out.is_empty()
         {

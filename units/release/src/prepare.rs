@@ -634,6 +634,10 @@ impl Preparer {
                 }
             } else if held.run.state == State::Preparing
                 && !again
+                && held
+                    .run
+                    .step("reviews")
+                    .is_some_and(|s| s.state == StepState::Done)
                 && !match self.reviews_stand(&held.run).await {
                     Ok(stand) => stand,
                     Err(e) if e.is::<HubError>() => return Err(e),
@@ -664,7 +668,13 @@ impl Preparer {
                 self.save(&mut held).await?;
                 continue;
             } else if held.run.state == State::Preparing
-                && let Some(step) = on_github(r).iter().find(|step| !held.run.done(step))
+                && let Some(step) = on_github(r).iter().find(|step| match **step {
+                    SYNC => !held
+                        .run
+                        .step(SYNC)
+                        .is_some_and(|s| s.state == StepState::Done),
+                    _ => !held.run.done(step),
+                })
             {
                 let looked = match *step {
                     SYNC => self.on_github(r, &mut held, figures).await,

@@ -9,7 +9,10 @@
 //! version and commit before publishing `evt.release.question`, and takes a `yes` only from
 //! the owner's page in a session opened by passkey.
 
-use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::{
+    collections::BTreeSet,
+    hash::{DefaultHasher, Hash as _, Hasher as _},
+};
 
 use anyhow::{Context as _, Result, ensure};
 use hgl_ai_kit::{
@@ -22,7 +25,8 @@ use serde_json::{Value, json};
 
 use super::{
     Held, Preparer, on_github,
-    prove::{BLOCKER, BUG, is_p1, remember_blockers},
+    prove::{BLOCKER, BUG, Closer, is_p1, remember_blockers},
+    rehearse::SYNC,
     set_step,
 };
 use crate::{
@@ -36,7 +40,7 @@ use crate::{
     run::{self, Choice, Proof, ProofState, Run, State, StepState},
     schema,
     sources::wrong,
-    waits::{self, AskedQuestion, WithdrawEvent},
+    waits::{self, AskedQuestion, Cause, Ended, How, WithdrawEvent},
 };
 
 pub(super) const QUESTION: &str = "question";
@@ -46,6 +50,7 @@ const QUESTION_CONTRACT: &str = "evt.release.question.v1";
 const UNREAD_BUGS: &str = "The known open P1 bugs could not be read.";
 const UNREAD_BLOCKERS: &str = "The open release-blockers could not be read.";
 const OPEN_BLOCKER_PREFIX: &str = "Open release-blocker: ";
+const UNREVIEWED_PREFIX: &str = "Unreviewed landing: ";
 
 /// What the decision step did.
 pub(super) enum Decided {
@@ -78,10 +83,19 @@ enum Recheck {
     Wrong(String),
 }
 
+/// Steps that `override publish` may set aside (`contracts/release/override.release.v3`).
+fn is_waiverable(name: &str) -> bool {
+    matches!(name, "proof" | "reviews" | "blockers" | "rehearsal")
+}
+
 /// Whether the run was sent here under `override publish` with something missing or waived.
 pub(super) fn is_overridden(run: &Run) -> bool {
     run.override_id.is_some()
-        && (!run.missing.is_empty() || run.steps.iter().any(|s| s.state == StepState::SetAside))
+        && (!run.missing.is_empty()
+            || run
+                .steps
+                .iter()
+                .any(|s| s.state == StepState::SetAside && is_waiverable(&s.name)))
 }
 
 /// Whether the run has a `yes` that counts for its current version and commit.
@@ -570,13 +584,15 @@ impl Preparer {
                 let body = question_body(r, &held.run, &proofs, known_bugs, &missing)?;
                 let w = waits::of(self.hub.as_ref(), &held.run).await?;
                 let current_qid = held.run.question.as_ref().map(|q| q.id.as_str());
-                let sent_body = w
+                // Compare against the saved body even when `sent` is false (publication may have
+                // succeeded before the post-publish `waits` write was cut off).
+                let saved_body = w
                     .waits
                     .question
                     .as_ref()
-                    .filter(|a| Some(a.id.as_str()) == current_qid && a.sent)
+                    .filter(|a| Some(a.id.as_str()) == current_qid)
                     .and_then(|a| a.body.as_ref());
-                let card_changed = sent_body.is_some_and(|prev| prev != &body);
+                let card_changed = saved_body.is_some_and(|prev| prev != &body);
 
                 if has_yes && !card_changed {
                     let changed = apply_rechecked(held, &proofs, &missing, overridden, &at);
@@ -674,9 +690,9 @@ impl Preparer {
         let seen = self.forge.look(repo).await;
         let seen = seen.context("the forge cannot be read")?;
         let main = self.forge.line(repo, &seen.main).await?;
-        if !main.iter().any(|l| l.commit == cut) {
+        let Some(cut_at) = main.iter().position(|l| l.commit == cut) else {
             return Ok(Recheck::Wrong("the cut is not on the forge's main".into()));
-        }
+        };
         let public = self.github.tags(repo).await;
         let public = public.context("GitHub's tags cannot be read")?;
         if let Some(tag_name) = public
@@ -714,6 +730,7 @@ impl Preparer {
 
         let check_step = |name: &str| run.step(name).map(|s| s.state) != Some(StepState::SetAside);
 
+        let mut unreviewed_missing = Vec::new();
         if check_step("reviews") {
             *step = "reviews";
             let revoked = self.rules.now().map_or(Revoked::Unknown, Revoked::Rows);
@@ -740,8 +757,41 @@ impl Preparer {
                 });
             }
             *step = RECHECK;
+        } else {
+            *step = "reviews";
+            let revoked = self.rules.now().map_or(Revoked::Unknown, Revoked::Rows);
+            for change in &run.changes {
+                let Some(landing) = main.iter().find(|l| l.commit == change.commit) else {
+                    *step = RECHECK;
+                    return Ok(Recheck::Wrong(
+                        "a landing is not on the forge's main".into(),
+                    ));
+                };
+                let of = reviews::review(hub, repo, change.pr, landing, &revoked).await?;
+                if of.review == Review::Clean {
+                    continue;
+                }
+                if let (Review::Findings(_, at), Some(issue)) = (&of.review, of.issue)
+                    && reviews::mended(hub, repo, &run.changes, issue, *at).await?
+                {
+                    continue;
+                }
+                let item = match change.pr {
+                    Some(pr) => format!(
+                        "{UNREVIEWED_PREFIX}{repo}#{pr} ({})",
+                        short(&change.commit)
+                    ),
+                    None => format!(
+                        "{UNREVIEWED_PREFIX}{} (no pull request)",
+                        short(&change.commit)
+                    ),
+                };
+                unreviewed_missing.push(item);
+            }
+            *step = RECHECK;
         }
 
+        let mut proof_waiver_missing = Vec::new();
         let proofs = if check_step("proof") {
             let Some(gate) = figures.gate(r) else {
                 return Ok(Recheck::Reopen {
@@ -826,11 +876,45 @@ impl Preparer {
             }
             checked
         } else {
-            run.proofs.clone()
+            match figures.gate(r) {
+                Some(gate) => {
+                    let wanted = proof::wanted(r, gate);
+                    let mut required = Vec::with_capacity(wanted.len());
+                    for mut row in wanted {
+                        let same =
+                            |p: &&Proof| p.platform == row.platform && p.status == row.status;
+                        if let Some(existing) = run.proofs.iter().find(same) {
+                            row = existing.clone();
+                        } else {
+                            row.state = ProofState::NotRun;
+                        }
+                        required.push(row);
+                    }
+                    required
+                }
+                None => {
+                    proof_waiver_missing
+                        .push(format!("`gate.{repo}` of [release.prepare] is not set."));
+                    run.proofs.clone()
+                }
+            }
         };
 
         for gh_step in on_github(r) {
-            if !run.done(gh_step) {
+            if *gh_step == SYNC {
+                let synced = run.step(SYNC).is_some_and(|s| s.state == StepState::Done);
+                let on_main = self
+                    .github
+                    .on_main(repo, cut)
+                    .await
+                    .context("GitHub's main cannot be read")?;
+                if !synced || !on_main {
+                    return Ok(Recheck::Reopen {
+                        step: SYNC,
+                        reason: "the cut is not on GitHub's main".into(),
+                    });
+                }
+            } else if !run.done(gh_step) {
                 return Ok(Recheck::Reopen {
                     step: gh_step,
                     reason: format!("the step {gh_step} is not done"),
@@ -846,12 +930,16 @@ impl Preparer {
                 m.as_str() != UNREAD_BUGS
                     && m.as_str() != UNREAD_BLOCKERS
                     && !m.starts_with(OPEN_BLOCKER_PREFIX)
+                    && !m.starts_with(UNREVIEWED_PREFIX)
             })
             .cloned()
             .collect();
 
         if overridden {
             if !check_step("proof") {
+                for note in proof_waiver_missing {
+                    add_missing(&mut missing, note);
+                }
                 for p in &proofs {
                     if p.state != ProofState::Passed
                         && !missing.iter().any(|m| m.contains(&p.platform))
@@ -871,22 +959,21 @@ impl Preparer {
                     add_missing(&mut missing, "Proofs were set aside by override.".into());
                 }
             }
-            if !check_step("reviews")
-                && !missing.iter().any(|m| m.to_lowercase().contains("review"))
-            {
-                add_missing(&mut missing, "Reviews were set aside by override.".into());
-            }
-            for gh_step in on_github(r) {
-                if !check_step(gh_step)
-                    && !missing.iter().any(|m| m.to_lowercase().contains(gh_step))
-                {
-                    let label = match *gh_step {
-                        "sync" => "Sync was set aside by override.",
-                        "rehearsal" => "Rehearsal was set aside by override.",
-                        _ => "A GitHub step was set aside by override.",
-                    };
-                    add_missing(&mut missing, label.into());
+            if !check_step("reviews") {
+                for item in unreviewed_missing {
+                    add_missing(&mut missing, item);
                 }
+                if !missing.iter().any(|m| m.to_lowercase().contains("review")) {
+                    add_missing(&mut missing, "Reviews were set aside by override.".into());
+                }
+            }
+            if r.rehearsal == Rehearsal::Branch
+                && !check_step("rehearsal")
+                && !missing
+                    .iter()
+                    .any(|m| m.to_lowercase().contains("rehearsal"))
+            {
+                add_missing(&mut missing, "Rehearsal was set aside by override.".into());
             }
         }
 
@@ -910,9 +997,9 @@ impl Preparer {
                 || !open.p1_title.is_empty()
                 || !open.other.is_empty()
             {
-                let mut w = waits::of(hub, run).await?;
-                remember_blockers(&mut w.waits, &open);
-                w.save(hub).await?;
+                let mut history = waits::issues_of(hub, repo).await?;
+                remember_blockers(&mut history.history, &open);
+                history.save(hub).await?;
             }
             if let Some((number, title)) = open.holding.iter().next() {
                 return Ok(Recheck::Reopen {
@@ -925,10 +1012,16 @@ impl Preparer {
             }
             Some(Vec::new())
         } else {
+            let mut open_holding = BTreeSet::new();
+            let mut open_other = BTreeSet::new();
+            let mut history = waits::issues_of(hub, repo).await?;
+            let mut blockers_readable = true;
             match ask::open_issues(hub, repo, BLOCKER, figures.ask_wait).await {
                 Ok(mut issues) => {
                     issues.sort_by_key(|i| i.issue);
                     for i in issues {
+                        history.history.blockers.insert(i.issue);
+                        open_holding.insert(i.issue);
                         add_missing(
                             &mut missing,
                             format!(
@@ -941,29 +1034,119 @@ impl Preparer {
                 }
                 Err(e) => {
                     let Refused(_) = e.downcast()?;
+                    blockers_readable = false;
                     add_missing(&mut missing, UNREAD_BLOCKERS.into());
                 }
             }
-            match ask::open_issues(hub, repo, BUG, figures.ask_wait).await {
+            let mut bugs_readable = true;
+            let known_bugs = match ask::open_issues(hub, repo, BUG, figures.ask_wait).await {
                 Ok(mut issues) => {
                     issues.sort_by_key(|i| i.issue);
-                    let bugs = issues
-                        .into_iter()
-                        .filter(|i| is_p1(&i.title))
-                        .map(|i| Bug {
-                            repo: repo.to_owned(),
-                            issue: i.issue,
-                            title: line(&i.title),
-                        })
-                        .collect();
+                    let mut bugs = Vec::new();
+                    for i in issues {
+                        history.history.bugs.insert(i.issue);
+                        if is_p1(&i.title) {
+                            history.history.p1.insert(i.issue);
+                            open_holding.insert(i.issue);
+                            bugs.push(Bug {
+                                repo: repo.to_owned(),
+                                issue: i.issue,
+                                title: line(&i.title),
+                            });
+                        } else {
+                            history.history.p1.remove(&i.issue);
+                            open_other.insert(i.issue);
+                        }
+                    }
                     Some(bugs)
                 }
                 Err(e) => {
                     let Refused(_) = e.downcast()?;
+                    bugs_readable = false;
                     add_missing(&mut missing, UNREAD_BUGS.into());
                     None
                 }
+            };
+            history.save(hub).await?;
+
+            // Point A of hgl-ai#4524 holds until the tag even under a `blockers` waiver: a
+            // blocker closed by hand after a newer landing moves the cut to present `main`.
+            let after = &main[cut_at + 1..];
+            let newest = main.last().map(|l| l.commit.clone());
+            let mut w = waits::of(hub, run).await?;
+            let both_readable = blockers_readable && bugs_readable;
+            let mut move_cut = false;
+            let mut kept = Vec::with_capacity(w.waits.causes.len());
+            for mut cause in std::mem::take(&mut w.waits.causes) {
+                if cause.step != "blockers" {
+                    kept.push(cause);
+                    continue;
+                }
+                let still_open = cause.issue.is_some_and(|n| open_holding.contains(&n));
+                if still_open {
+                    cause.ended = None;
+                    (cause.open_at, cause.reopened) = (newest.clone(), false);
+                    kept.push(cause);
+                    continue;
+                }
+                if both_readable && cause.ended.is_none() {
+                    let unlabelled = cause.issue.is_some_and(|n| open_other.contains(&n));
+                    let how = if unlabelled {
+                        How::Unlabelled
+                    } else {
+                        How::Gone
+                    };
+                    cause.ended = Some(Ended {
+                        at: utc_stamp(self.now()),
+                        how,
+                    });
+                }
+                if let (Some(ended), Some(issue)) = (&cause.ended, cause.issue) {
+                    match self
+                        .closer(repo, after, issue, ended, &cause, figures)
+                        .await?
+                    {
+                        Closer::At(_) | Closer::Until(_) => {
+                            move_cut = true;
+                            kept.push(cause);
+                        }
+                        Closer::Nothing => {}
+                    }
+                } else {
+                    kept.push(cause);
+                }
             }
+            for num in &open_holding {
+                if !kept
+                    .iter()
+                    .any(|c| c.step == "blockers" && c.issue == Some(*num))
+                {
+                    kept.push(Cause {
+                        key: format!("issue:{num}"),
+                        step: "blockers".into(),
+                        what: format!("issue {repo}#{num} blocks the release"),
+                        stands: None,
+                        issue: Some(*num),
+                        asked: None,
+                        ended: None,
+                        open_at: newest.clone(),
+                        reopened: false,
+                        never: false,
+                    });
+                }
+            }
+            if !kept.is_empty() {
+                w.waits.take_up(cut, &utc_stamp(self.now()));
+            }
+            w.waits.causes = kept;
+            w.save(hub).await?;
+            if move_cut {
+                return Ok(Recheck::Reopen {
+                    step: "blockers",
+                    reason: "a blocker was closed by hand after a newer landing".into(),
+                });
+            }
+            known_bugs
         };
 
         Ok(Recheck::Ready {

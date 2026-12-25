@@ -30,7 +30,7 @@ use crate::{
     revoked::Revoked,
     run::{Proof, ProofState, Run, State, StepState},
     sources::{Landing, wrong},
-    waits::{self, Asked, Cause, Ended, How, Note, Waits},
+    waits::{self, Asked, Cause, Ended, How, IssueHistory, Note, Waits},
 };
 
 pub(super) const STEPS: [&str; 3] = ["proof", "reviews", "blockers"];
@@ -82,14 +82,14 @@ pub(super) struct Open {
     pub(super) p1_title: BTreeSet<u64>,
 }
 
-/// Record issues seen with blocker/bug labels or P1 titles on `waits` so an edit or reopen
-/// followed by a close between looks still leaves a blocker cause.
-pub(super) fn remember_blockers(waits: &mut Waits, open: &Open) {
-    waits.known_blockers.extend(&open.blocker_label);
-    waits.known_bugs.extend(&open.bug_label);
-    waits.known_p1.extend(&open.p1_title);
+/// Record issues seen with blocker/bug labels or P1 titles on persistent per-repo history so an
+/// edit or reopen followed by a close between looks (or across runs) still leaves a blocker cause.
+pub(super) fn remember_blockers(history: &mut IssueHistory, open: &Open) {
+    history.blockers.extend(&open.blocker_label);
+    history.bugs.extend(&open.bug_label);
+    history.p1.extend(&open.p1_title);
     for number in &open.other {
-        waits.known_p1.remove(number);
+        history.p1.remove(number);
     }
 }
 
@@ -195,8 +195,15 @@ impl Preparer {
             None
         } else {
             let found = self.blockers(repo, figures, &mut notes).await?;
-            if let Some(open) = &found {
-                remember_blockers(&mut w.waits, open);
+            if let Some(open) = &found
+                && (!open.blocker_label.is_empty()
+                    || !open.bug_label.is_empty()
+                    || !open.p1_title.is_empty()
+                    || !open.other.is_empty())
+            {
+                let mut history = waits::issues_of(hub, repo).await?;
+                remember_blockers(&mut history.history, open);
+                history.save(hub).await?;
             }
             found
         };
@@ -276,7 +283,8 @@ impl Preparer {
                 continue;
             }
             let blocks = cause.step == "blockers";
-            if blocks && blockers_aside {
+            if blocks && blockers_aside && cause.ended.is_none() {
+                w.waits.causes.push(cause);
                 continue;
             }
             let here = missing.iter().position(|m| m.key == cause.key);
@@ -1072,6 +1080,35 @@ impl Preparer {
             self.wake();
         }
         let _busy = self.busy.lock().await;
+        let kind = body["kind"].as_str().unwrap_or_default();
+        let mut history = waits::issues_of(self.hub.as_ref(), repo).await?;
+        if let Some(num) = number {
+            match kind {
+                "issue-labelled" => {
+                    if labelled(BLOCKER) {
+                        history.history.blockers.insert(num);
+                    } else {
+                        history.history.blockers.remove(&num);
+                    }
+                    if labelled(BUG) {
+                        history.history.bugs.insert(num);
+                    } else {
+                        history.history.bugs.remove(&num);
+                    }
+                }
+                "issue-edited" | "issue-opened" => {
+                    if let Some(t) = title {
+                        if is_p1(t) {
+                            history.history.p1.insert(num);
+                        } else {
+                            history.history.p1.remove(&num);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            history.save(self.hub.as_ref()).await?;
+        }
         let Some(run) = self.run(&r.repo).await? else {
             return Ok(());
         };
@@ -1080,41 +1117,11 @@ impl Preparer {
         }
         let mut w = waits::of(self.hub.as_ref(), &run).await?;
         let mut told = false;
-        let kind = body["kind"].as_str().unwrap_or_default();
-        if let Some(num) = number {
-            match kind {
-                "issue-labelled" => {
-                    if labelled(BLOCKER) {
-                        w.waits.known_blockers.insert(num);
-                    } else {
-                        w.waits.known_blockers.remove(&num);
-                    }
-                    if labelled(BUG) {
-                        w.waits.known_bugs.insert(num);
-                    } else {
-                        w.waits.known_bugs.remove(&num);
-                    }
-                }
-                "issue-edited" | "issue-opened" => {
-                    if let Some(t) = title {
-                        if is_p1(t) {
-                            w.waits.known_p1.insert(num);
-                        } else {
-                            w.waits.known_p1.remove(&num);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        // Any blocker that appears or is reopened before the tag is recorded at once, so that
-        // even if it is closed by hand before the next look, the run moves the cut to present
-        // `main` (hgl-ai#4524, point A).
+        // Any blocker that appears or is reopened before the tag is recorded at once, even under
+        // a `blockers` waiver, so if it is closed by hand after a newer landing, the run moves
+        // the cut to present `main` (hgl-ai#4524, point A).
         if let Some(num) = number
             && let Some(cut) = &run.commit
-            && run
-                .step("blockers")
-                .is_none_or(|s| s.state != StepState::SetAside)
             && !w
                 .waits
                 .causes
@@ -1123,12 +1130,13 @@ impl Preparer {
         {
             let mut is_blocker = match kind {
                 "issue-labelled" => {
-                    labelled(BLOCKER) || (labelled(BUG) && w.waits.known_p1.contains(&num))
+                    labelled(BLOCKER) || (labelled(BUG) && history.history.p1.contains(&num))
                 }
-                "issue-edited" => title.is_some_and(is_p1) && w.waits.known_bugs.contains(&num),
+                "issue-edited" => title.is_some_and(is_p1) && history.history.bugs.contains(&num),
                 "issue-opened" => {
-                    w.waits.known_blockers.contains(&num)
-                        || (w.waits.known_bugs.contains(&num) && w.waits.known_p1.contains(&num))
+                    history.history.blockers.contains(&num)
+                        || (history.history.bugs.contains(&num)
+                            && history.history.p1.contains(&num))
                 }
                 _ => false,
             };
@@ -1140,7 +1148,8 @@ impl Preparer {
                 if figures.serves(repo) {
                     let mut ignored = Vec::new();
                     if let Some(open) = self.blockers(repo, &figures, &mut ignored).await? {
-                        remember_blockers(&mut w.waits, &open);
+                        remember_blockers(&mut history.history, &open);
+                        history.save(self.hub.as_ref()).await?;
                         is_blocker = open.holding.contains_key(&num);
                     }
                 }
