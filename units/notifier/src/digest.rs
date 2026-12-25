@@ -1667,11 +1667,11 @@ mod tests {
             last_seq = bridge.publish(draft).await.unwrap().place.seq;
         }
 
-        // Force ID truncation (`extra_questions > 0`) with a tight byte budget.
+        // Force ID truncation (`extra_questions > 0`) while retaining the first question.
         let mut summary = assemble(&hub, 0, last_seq, clock.now()).await.unwrap();
-        summary.compact(200, 120);
-        assert!(summary.extra_questions > 0, "{summary:?}");
-        assert!(!summary.questions.is_empty(), "{summary:?}");
+        summary.compact(200, 180);
+        assert_eq!(summary.questions.len(), 1, "{summary:?}");
+        assert_eq!(summary.extra_questions, 2, "{summary:?}");
 
         let s = settings();
         let (title, priority, link) = render(&summary, &s);
