@@ -529,9 +529,9 @@ late (#4523): `given` in the place's `work.json` has the ID and a hash of each
 comment that a prompt showed the session. It is written after a run that ended well
 and removed before a new session. Where it has nothing of the session, all the
 comments are shown, and the prompt says so. Over `comment_bytes` the newest that fit
-are kept (#4107). The prompt then says how many are left out, names the
-newest ten of those, and says that no command of the turn reads them. The next
-turn of the session has them again, as far as they fit then.
+are kept (#4107). The prompt then says how many are left out and names the
+newest ten of those. Where the run has a relay, `hgl-ai issues show` reads them
+(#5160). The next turn of the session has them again, as far as they fit then.
 
 Triage's rule on bundles is `skills/triage.md` (#4061), from ROLE-28 of
 `docs/roles.md` at `8d2e0a130`. `relay::commands` gives it to the role triage
