@@ -921,6 +921,160 @@ fn conflict_markers_of_a_configured_size_are_refused() {
     assert!(!is_marker("<<<<<<<< x", 7) && !is_marker("<<<<<<<x", 7) && !is_marker("<<", 3));
 }
 
+/// hgl-ai#4997: the merge's own labels tell its markers, whatever their size.
+#[test]
+fn the_markers_of_a_merge_are_known_by_their_labels_and_the_sizes_it_used() {
+    let (main, base) = ("a1".repeat(20), "b2".repeat(20));
+    let short = &base[..7];
+    for n in [1, 3, 7, 8, 10] {
+        let mut labels = Labels {
+            heads: vec![main.clone()],
+            bases: vec![base.clone()],
+            sizes: Some([n].into()),
+        };
+        let line = |c: &str, label: &str| format!("{} {label}", c.repeat(n));
+        let mark = |c: &str, label: &str| labels.mark(&line(c, label));
+        assert!(mark("<", "HEAD") && mark("<", "HEAD:old name") && mark("<", "HEAD\r"));
+        assert!(mark(">", &main) && mark(">", &format!("{main}:new")));
+        assert!(mark("|", short) && mark("|", &format!("{short}:old")));
+        assert!(mark("|", "merged common ancestors") && mark("|", "empty tree"));
+        assert!(!mark("<", "HEADER") && !mark(">", "HEAD") && !mark(">", &base));
+        assert!(!mark("|", "cell") && !mark("|", &main[..7]) && !mark("|", ""));
+        assert!(!labels.mark("") && !labels.mark("HEAD") && !labels.mark("<<<HEAD"));
+        // Text of another size is a quote, or a shell's redirection.
+        assert!(!labels.mark(&format!("{} {main}", ">".repeat(n + 1))));
+        assert!(!labels.mark(&format!("{} HEAD", "<".repeat(n + 1))));
+        // Where the sizes are not known, the label tells.
+        labels.sizes = None;
+        assert!(labels.mark(&line("<", "HEAD")));
+        labels.sizes = Some(Default::default());
+        assert!(
+            !labels.mark(&line("<", "HEAD")),
+            "a merge without a conflict"
+        );
+    }
+}
+
+/// hgl-ai#4997: a merged file can be more than the memory holds, and a marker of any length.
+#[test]
+fn the_sizes_of_a_merge_are_those_of_its_whole_conflicts() {
+    use std::collections::BTreeSet;
+    let main = "a1".repeat(20);
+    let labels = Labels {
+        heads: vec![main.clone()],
+        bases: vec![],
+        sizes: None,
+    };
+    let sizes = |text: &[u8]| labels.written(text).unwrap();
+    let open = |n: usize| format!("{} HEAD", "<".repeat(n));
+    let end = |n: usize| format!("{} {main}", ">".repeat(n));
+    for n in [1, 7, 4096, 10_000] {
+        // A quote of the merged commit closes nothing, and the last line needs no end.
+        let quoted = format!("> {main}\n{}\r\nx\n{}", open(n), end(n));
+        assert_eq!(sizes(quoted.as_bytes()), BTreeSet::from([n]));
+    }
+    let path = "name ".repeat(1000);
+    let two = [
+        open(7),
+        end(7),
+        format!("{}:{path}", open(8)),
+        format!("{}:{path}", end(8)),
+    ];
+    assert_eq!(sizes(two.join("\n").as_bytes()), BTreeSet::from([7, 8]));
+    for none in [
+        String::new(),
+        format!("{}\n{}\n", open(7), end(8)),
+        format!("{}\nx{}\n", open(7), end(7)),
+        format!("{}\n>x{}\n", open(7), end(7)),
+        format!("{}\n>>>>>>> side\n", open(7)),
+        format!("{}\n>>>>>>>{main}\n", open(7)),
+    ] {
+        assert!(sizes(none.as_bytes()).is_empty(), "{none}");
+    }
+}
+
+/// hgl-ai#4997: the journal has the sizes of the markers, and none for a merge without any.
+#[cfg(feature = "integration")]
+#[test]
+fn a_merge_journals_the_sizes_of_its_markers() {
+    use std::collections::BTreeSet;
+    let sizes = |e: &Env| e.record().merging.unwrap().sizes;
+    let e = env();
+    commit(&e.git, &e.seed, "more.txt", "more\n", "main moved");
+    e.shown(&e.land(&[]));
+    assert_eq!(sizes(&e), Some(Default::default()));
+
+    for (attributes, wanted) in [
+        ("", Some(BTreeSet::from([7]))),
+        (
+            "c.txt conflict-marker-size=10\n",
+            Some(BTreeSet::from([10])),
+        ),
+        // Git takes one side whole and writes no marker.
+        (
+            "c.txt -merge conflict-marker-size=1\n",
+            Some(BTreeSet::new()),
+        ),
+        // The work tree has the markers in another form.
+        (
+            "c.txt filter=signs conflict-marker-size=10\n",
+            Some(BTreeSet::from([10])),
+        ),
+    ] {
+        let e = env();
+        for (name, tr) in [("smudge", "tr '<>' '()'"), ("clean", "tr '()' '<>'")] {
+            let name = format!("filter.signs.{name}");
+            e.git.run(&e.src(), ["config", &name, tr]).unwrap();
+        }
+        commit(&e.git, &e.src(), ".gitattributes", attributes, "attributes");
+        commit(&e.git, &e.src(), "c.txt", "ours\n", "ours");
+        commit(&e.git, &e.seed, "c.txt", "theirs\n", "theirs");
+        e.shown(&e.land(&[]));
+        assert_eq!(sizes(&e), wanted, "{attributes}");
+    }
+}
+
+/// hgl-ai#4997: more than a pipe holds, before the text itself.
+#[cfg(feature = "integration")]
+#[test]
+fn a_merged_file_is_read_beside_all_that_git_says() {
+    let e = env();
+    commit(&e.git, &e.src(), "c.txt", "ours\n", "ours");
+    commit(&e.git, &e.seed, "c.txt", "theirs\n", "theirs");
+    let base = e.land(&[]);
+    e.at("blob", "head -c 300000 /dev/zero | tr '\\0' x >&2\n");
+    e.shown(&base);
+    assert!(e.root.join("at-blob.run").exists());
+    assert_eq!(e.record().merging.unwrap().sizes, Some([7].into()));
+}
+
+#[test]
+fn a_file_that_git_cannot_read_is_an_error_and_not_an_empty_one() {
+    let f = crate::scripted::fixture();
+    let read = || {
+        let blob = args(&["cat-file", "blob", "x"]);
+        f.trees.git.read(&f.dir.join("src"), &blob, |text| {
+            let mut all = String::new();
+            text.read_to_string(&mut all).map(|_| all)
+        })
+    };
+    f.script.expect(&[("cat-file blob x", 0, "text")]);
+    assert_eq!(read().unwrap(), "text");
+    f.script.expect(&[("cat-file blob x", 128, "")]);
+    let why = read().unwrap_err();
+    assert!(
+        matches!(
+            why,
+            TreeError::Git {
+                code: Some(128),
+                ..
+            }
+        ),
+        "{why}"
+    );
+    f.script.done();
+}
+
 /// Review 14993 P2: no hook runs in a step, the fetch of origin's head included.
 #[cfg(feature = "integration")]
 #[test]
