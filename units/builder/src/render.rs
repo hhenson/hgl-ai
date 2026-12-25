@@ -459,14 +459,7 @@ pub fn list(rows: &[Value]) -> String {
         v => crate::redact::single_line(&v.to_string(), 100),
     };
     let head = [
-        "ID",
-        "STATUS",
-        "REPO",
-        "UNIT",
-        "PLATFORM",
-        "HOST",
-        "PURPOSE",
-        "STARTED",
+        "ID", "STATUS", "REPO", "UNIT", "PLATFORM", "HOST", "PURPOSE", "STARTED",
     ];
     let lines: Vec<[String; 8]> = rows
         .iter()
@@ -562,14 +555,7 @@ mod tests {
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 3, "{out}");
         for col in [
-            "ID",
-            "STATUS",
-            "REPO",
-            "UNIT",
-            "PLATFORM",
-            "HOST",
-            "PURPOSE",
-            "STARTED",
+            "ID", "STATUS", "REPO", "UNIT", "PLATFORM", "HOST", "PURPOSE", "STARTED",
         ] {
             assert!(lines[0].contains(col), "{out}");
         }
@@ -577,7 +563,11 @@ mod tests {
         let started_col = lines[0].find("STARTED").unwrap();
         assert_eq!(lines[1].find("gate"), Some(purpose_col), "{out}");
         assert_eq!(lines[2].find("artifact"), Some(purpose_col), "{out}");
-        assert_eq!(lines[1].find("20261221T124201Z"), Some(started_col), "{out}");
+        assert_eq!(
+            lines[1].find("20261221T124201Z"),
+            Some(started_col),
+            "{out}"
+        );
         assert_eq!(&lines[2][started_col..], "-", "{out}");
         assert!(lines[2].contains(r"host-b\nnext"), "{out}");
         assert!(lines[2].contains(" - "), "{out}");

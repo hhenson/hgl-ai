@@ -1393,7 +1393,11 @@ mod tests {
         assert_eq!(lines[2].find("gate"), Some(purpose_col), "{out}");
         assert!(lines[3].starts_with(first), "{out}");
         assert_eq!(lines[3].find("ready"), Some(purpose_col), "{out}");
-        assert_eq!(lines[3].find("20261218T160000Z"), Some(started_col), "{out}");
+        assert_eq!(
+            lines[3].find("20261218T160000Z"),
+            Some(started_col),
+            "{out}"
+        );
 
         let (code, out, err) = run(&["build", "list", "--limit", "3", "--json"]).await;
         assert_eq!((code, err.as_str()), (0, ""));
