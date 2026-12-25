@@ -10,6 +10,7 @@
 use crate::{
     evidence::Target,
     loss::{self, Lost, Turns},
+    queue::NotNow,
     risk::{Issues, short},
     unread,
     visits::{Name, Pull},
@@ -22,6 +23,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use tokio::sync::Mutex;
 
 mod index;
 mod mend;
@@ -372,6 +374,68 @@ pub async fn same_evt(hub: &dyn Hub, saved: Time) -> Result<()> {
     let now = evt_made(hub).await?;
     ensure!(now == saved, Remade { saved, now });
     Ok(())
+}
+
+/// The facts of the copy that name this pull request, then each `evt.forge.pr` after them
+/// up to the EVT tail. The copy can be behind. A [Remade] if EVT is not, or no longer, the one
+/// of the copy, whatever else fails: a caller can go on without evidence that cannot be read.
+pub(crate) async fn pulls_now(
+    hub: &dyn Hub,
+    history: &Mutex<History>,
+    repo: &str,
+    pr: u64,
+) -> Result<Vec<Message>> {
+    let made = history.lock().await.made();
+    let read = pulls_read(hub, history, repo, pr).await;
+    // Asked last: then all that was read is of that EVT.
+    let other = NotNow("the evidence is not known to be of this EVT");
+    same_evt(hub, made).await.context(other)?;
+    read
+}
+
+async fn pulls_read(
+    hub: &dyn Hub,
+    history: &Mutex<History>,
+    repo: &str,
+    pr: u64,
+) -> Result<Vec<Message>> {
+    let (mut facts, through) = {
+        let mut history = history.lock().await;
+        let facts = history.of_pull(repo, pr).await;
+        let facts = facts.context(NotNow("the lander cannot read its evidence"))?;
+        (facts, history.through())
+    };
+    let tail = hub.events_tail().await?;
+    let pulls = ["evt.forge.pr".to_owned()];
+    let mut at = Place::new(hub::EVENTS, through);
+    loop {
+        let step = hub.event_next(&pulls, &at, &tail).await?;
+        let Some(place) = step.place() else { break };
+        at = place.clone();
+        if let EventStep::Event(m) = step {
+            facts.push(*m);
+        }
+    }
+    Ok(facts)
+}
+
+/// The task that Forge names for this pull request, by [pulls_now].
+pub(crate) async fn task_now(
+    hub: &dyn Hub,
+    history: &Mutex<History>,
+    repo: &str,
+    pr: u64,
+) -> Result<Option<u64>> {
+    let pulls = pulls_now(hub, history, repo, pr).await?;
+    let mut pull = Pull::default();
+    for m in &pulls {
+        if let Some((name, new)) = Pull::of(m)
+            && name == (repo.to_owned(), pr)
+        {
+            pull.add(&new);
+        }
+    }
+    Ok(pull.task())
 }
 
 /// [seats] from these states of the bridge's stream and of EVT. `None`: EVT is not, or no
@@ -736,10 +800,7 @@ impl History {
         pulls(self.recent.values().map(|(_, m)| m))
     }
 
-    /// The pull requests of a repository that Forge has told of, each with the
-    /// newest place that told of its head. `None`: it is over. That is said of
-    /// `known` ones and of those told of lately.
-    pub async fn told(&mut self, repo: &str, known: &[u64]) -> Result<BTreeMap<u64, Option<u64>>> {
+    async fn read_pulls(&mut self, repo: &str, known: &[u64]) -> Result<BTreeMap<u64, Pull>> {
         let recent = self.recent_pulls();
         let mut prs: BTreeSet<u64> = known.iter().copied().collect();
         prs.extend(recent.keys().filter(|(r, _)| r == repo).map(|(_, pr)| *pr));
@@ -747,17 +808,56 @@ impl History {
         for (key, _) in self.index.under(self.head.root.as_ref(), &open).await? {
             prs.insert(number(&key, '#')?);
         }
-        let mut told = BTreeMap::new();
+        let mut found = BTreeMap::new();
         for pr in prs {
             let mut pull = self.indexed_pull(repo, pr).await?;
             if let Some(new) = recent.get(&(repo.to_owned(), pr)) {
                 pull.add(new);
             }
+            found.insert(pr, pull);
+        }
+        Ok(found)
+    }
+
+    /// The pull requests of a repository that Forge has told of, each with the
+    /// newest place that told of its head. `None`: it is over. That is said of
+    /// `known` ones and of those told of lately.
+    pub async fn told(&mut self, repo: &str, known: &[u64]) -> Result<BTreeMap<u64, Option<u64>>> {
+        let mut told = BTreeMap::new();
+        for (pr, pull) in self.read_pulls(repo, known).await? {
             if let Some(at) = pull.told() {
                 told.insert(pr, at);
             }
         }
         Ok(told)
+    }
+
+    /// [Self::told], with the EVT and place of each open pull request's first opening
+    /// when it was never closed in this copy and no earlier event preceded it.
+    pub(crate) async fn told_opened(
+        &mut self,
+        repo: &str,
+        known: &[u64],
+    ) -> Result<BTreeMap<u64, Option<(u64, Option<(Time, u64)>)>>> {
+        let made = self.head.made;
+        let mut told = BTreeMap::new();
+        for (pr, pull) in self.read_pulls(repo, known).await? {
+            if let Some(at) = pull.told() {
+                let opened = pull.opened().map(|seq| (made, seq));
+                told.insert(pr, at.map(|seq| (seq, opened)));
+            }
+        }
+        Ok(told)
+    }
+
+    /// The EVT and place where this pull request was opened, if that was its first
+    /// event in this copy and it was never closed here.
+    pub async fn opened_of(&mut self, repo: &str, pr: u64) -> Result<Option<(Time, u64)>> {
+        let mut pull = self.indexed_pull(repo, pr).await?;
+        if let Some(new) = self.recent_pulls().get(&(repo.to_owned(), pr)) {
+            pull.add(new);
+        }
+        Ok(pull.opened().map(|seq| (self.head.made, seq)))
     }
 
     /// The task that Forge last named for this pull request.
