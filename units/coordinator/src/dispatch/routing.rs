@@ -86,7 +86,7 @@ pub(super) struct Routing {
     #[serde(default)]
     // Boxed: a row lies on the stack of each step that loads it.
     pub(super) land: Option<Box<landing::Land>>,
-    // The designer's read of a contract change, with what came of it.
+    // The designer's read of the change, with what came of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read: Option<Box<contract_read::Read>>,
     // The review request whose turn ran out of allowance or failed, until one
@@ -436,8 +436,20 @@ impl Order {
             _ => return None,
         };
         let again = self.again.as_ref().map(ask_again::Again::text);
-        let mut body = json!({"text":format!("[coord] {title} {}#{} at {}. {}{}",
-            t.repo,i.pr,i.head,i.reason,again.unwrap_or_default())});
+        let text = format!(
+            "[coord] {title} {}#{} at {}. {}{}",
+            t.repo,
+            i.pr,
+            i.head,
+            i.reason,
+            again.unwrap_or_default()
+        );
+        let text = if i.action == "escalate" {
+            bound_escalation(text, &self.id)
+        } else {
+            text
+        };
+        let mut body = json!({"text": text});
         if let Some(words) = &i.words
             && let Value::String(text) = &mut body["text"]
         {
@@ -466,6 +478,21 @@ impl Order {
             ..self.about(t)
         })
     }
+}
+
+/// Bound the text of a routing `note.escalate.v1` to the contract limit,
+/// naming the decision that holds the full reason when cut.
+fn bound_escalation(text: String, decision_id: &str) -> String {
+    if text.len() <= unserved::ESCALATION {
+        return text;
+    }
+    let tail = format!("… (cut here; decision {decision_id} has the rest)");
+    let room = unserved::ESCALATION.saturating_sub(tail.len());
+    let mut end = text.len().min(room);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{tail}", &text[..end])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -505,7 +532,7 @@ fn plan_item(
             whole,
         });
     };
-    // The designer reads a contract before the last review is asked for.
+    // The designer reads such a change before the last review is asked for.
     let unread = read.filter(|r| !r.open());
     if let Some(read) = unread
         && misses_last(doc, &judgement.outcome)

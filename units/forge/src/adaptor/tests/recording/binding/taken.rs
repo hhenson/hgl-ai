@@ -458,7 +458,7 @@ async fn a_scope_added_to_the_file_is_used_with_no_restart() {
 }
 
 /// As [`ready`], from this role at this worker seat of task 12.
-fn sent_by(ingress: &Ingress, id: &str, role: &str, seat: &str) -> Message {
+pub(super) fn sent_by(ingress: &Ingress, id: &str, role: &str, seat: &str) -> Message {
     let mut msg = ready(ingress, id, 12, BRANCH, "host-a");
     msg.env.role = Some(role.into());
     msg.env.seat_parts = Some(seat_of(seat).into());
@@ -474,10 +474,11 @@ fn seat_of(role: &str) -> Seat {
 }
 
 /// The bridge binds the task's pin updater, which has no login.
-async fn bind_pin(bus: &MemoryHub) {
+pub(super) async fn bind_pin(bus: &MemoryHub) {
     let seat = seat_of("pin");
     let key = format!("doc.bridge.seat.{}", seat.key().unwrap());
-    let doc = json!({"seat":seat,"bindings":[{"number":1,"host":"host-a"}]});
+    let doc = json!({"seat":seat,"repo":"demo","issue":12,
+        "bindings":[{"number":1,"host":"host-a"}]});
     let bridge = bus.connect("bridge.host-a");
     bridge.doc_create(&key, doc).await.unwrap();
 }
@@ -553,4 +554,21 @@ async fn a_queued_ready_keeps_the_worker_that_sent_it() {
         kept,
         [(json!("pin"), json!("pin")), (json!("impl"), json!("impl"))]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_seat_record_in_v3_format_is_read() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let ingress = start(&bus, &state);
+    let dir = contracts();
+    let file = "bridge/doc.bridge.seat.v3.examples/ok/end-refused.json";
+    let raw = std::fs::read(dir.path().join(file)).unwrap();
+    let mut v3: Value = serde_json::from_slice(&raw).unwrap();
+    v3["seat"]["role"] = json!("impl");
+    record(&bus, |doc| *doc = v3).await;
+    let msg = ready(&ingress, "v3-seat", 12, BRANCH, "host-b");
+    let outcome = ready::handle(&ingress, ingress.hub.as_ref(), &msg).await;
+    assert_eq!(outcome, Handled::Done);
+    assert_eq!(state.lock().unwrap().posts, 1);
 }

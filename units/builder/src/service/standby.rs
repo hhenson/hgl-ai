@@ -1,6 +1,7 @@
-//! A builder that starts beside the one it replaces (hgl-ai#4090). It is up and healthy
-//! at once, and until it has `builder.lock` it is given no work and touches nothing of
-//! the lane. Moved from `units/tester/src/service/standby.rs`.
+//! A builder that starts beside the one it replaces (hgl-ai#4090), or that has
+//! `builder.lock` and is still reading the working copies and state (hgl-ai#5257). It is
+//! up and healthy at once, and until startup finishes it is given no work. Moved from
+//! `units/tester/src/service/standby.rs`.
 use super::Builder;
 use crate::{lock::FileLock, waits::Live};
 use async_trait::async_trait;
@@ -12,72 +13,112 @@ use hgl_ai_kit::{
 use serde_json::Value;
 use std::{
     path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::watch;
 
 const HEALTH: &str = "req.builder.health";
 const NO_WORK: &str = "no build until the other builder ends";
+const STARTING: &str = "reads the working copies";
+const STARTING_WORK: &str = "no build until startup finishes";
 
-/// `hub` for the service of a standby, and what opens it once this builder has started.
-pub(crate) fn hub(hub: Arc<dyn Hub>, waits: Live) -> (Arc<dyn Hub>, watch::Sender<bool>) {
+/// `hub` for the service of a standby or starting builder, and what opens it once this
+/// builder has started. `starting`: this builder already holds `builder.lock`, so the event
+/// consumer can open immediately inside the kit's predecessor scope without pulling.
+pub(crate) fn hub(
+    hub: Arc<dyn Hub>,
+    waits: Live,
+    starting: bool,
+) -> (Arc<dyn Hub>, watch::Sender<bool>) {
     let (open, live) = watch::channel(false);
-    (Arc::new(Standby { hub, live, waits }), open)
+    let standby = Standby {
+        hub,
+        live,
+        waits,
+        starting,
+    };
+    (Arc::new(standby), open)
 }
 
-/// Wait for the lock on `path`. The wait has a thread of its own, which does not hold up
-/// the end of the program, as a blocking task of the runtime would. If nobody waits any
-/// longer, the thread lets the lock go.
+/// Wait for the lock on `path`. If nobody waits any longer, it is let go.
 pub(crate) async fn lock(path: PathBuf) -> std::io::Result<FileLock> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("lock".into())
-        .spawn(move || drop(tx.send(FileLock::lock(&path))))?;
-    rx.await.map_err(std::io::Error::other)?
+    crate::lock::apart(move || FileLock::lock(&path)).await?
 }
 
 /// The unit of a service that can start before its builder, which needs the lane.
 #[derive(Clone, Default)]
-pub(crate) struct Late(Arc<OnceLock<Builder>>);
+pub(crate) struct Late {
+    builder: Arc<OnceLock<Builder>>,
+    /// This builder holds `builder.lock` and is reading the working copies and state.
+    starting: Arc<AtomicBool>,
+}
 
 impl Late {
+    /// `starting`: this builder already holds `builder.lock`; `false` while another holds it.
+    pub(crate) fn new(starting: bool) -> Self {
+        Self {
+            builder: Arc::new(OnceLock::new()),
+            starting: Arc::new(AtomicBool::new(starting)),
+        }
+    }
+
+    /// The other builder has ended and this one holds `builder.lock`.
+    pub(crate) fn starting(&self) {
+        self.starting.store(true, Ordering::Release);
+    }
+
     /// The builder has started. Called once.
     pub(crate) fn begin(&self, builder: Builder) {
-        let _ = self.0.set(builder);
+        let _ = self.builder.set(builder);
+    }
+
+    fn no_work(&self) -> &'static str {
+        if self.starting.load(Ordering::Acquire) {
+            STARTING_WORK
+        } else {
+            NO_WORK
+        }
     }
 }
 
 #[async_trait]
 impl Unit for Late {
     async fn checks(&self, ctx: &Ctx) -> Vec<Check> {
-        match self.0.get() {
-            Some(builder) => builder.checks(ctx).await,
-            None => vec![Check::ok("standby", NO_WORK)],
+        if let Some(builder) = self.builder.get() {
+            return builder.checks(ctx).await;
+        }
+        if self.starting.load(Ordering::Acquire) {
+            vec![Check::ok("starting", STARTING)]
+        } else {
+            vec![Check::ok("standby", NO_WORK)]
         }
     }
     async fn request_host(&self, ctx: &Ctx, m: &Message) -> Result<Option<String>> {
-        match self.0.get() {
+        match self.builder.get() {
             Some(builder) => builder.request_host(ctx, m).await,
             // [`Standby`] lets none through. An error leaves it to the hub.
-            None => Err(HubError::Invalid(NO_WORK.into())),
+            None => Err(HubError::Invalid(self.no_work().into())),
         }
     }
     async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
-        match self.0.get() {
+        match self.builder.get() {
             Some(builder) => builder.request(ctx, m).await,
-            None => Reply::refused(NO_WORK),
+            None => Reply::refused(self.no_work()),
         }
     }
     async fn way(&self, ctx: &Ctx, m: &Message, ov: &Override) -> WayOutcome {
-        match self.0.get() {
+        match self.builder.get() {
             Some(builder) => builder.way(ctx, m, ov).await,
-            None => WayOutcome::Refused(NO_WORK.into()),
+            None => WayOutcome::Refused(self.no_work().into()),
         }
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
-        match self.0.get() {
+        match self.builder.get() {
             Some(builder) => builder.handle(ctx, m).await,
-            None => Handled::Stuck(NO_WORK.into()),
+            None => Handled::Stuck(self.no_work().into()),
         }
     }
 }
@@ -86,6 +127,7 @@ struct Standby {
     hub: Arc<dyn Hub>,
     live: watch::Receiver<bool>,
     waits: Live,
+    starting: bool,
 }
 
 #[async_trait]
@@ -112,10 +154,23 @@ impl Hub for Standby {
         });
         Ok(mine.boxed())
     }
-    /// Opened late, as an open consumer would take events from the other builder.
+    /// Opened late on a standby, as an open consumer would take events from the other
+    /// builder. On an ordinary start (`starting`), open immediately inside the kit's
+    /// `Former::of` scope so predecessor tracking stays active, and hold polling until
+    /// `live` opens (hgl-ai#5257).
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
-        let (hub, mut live) = (self.hub.clone(), self.live.clone());
-        let (durable, filters) = (durable.to_owned(), filters.to_vec());
+        let mut live = self.live.clone();
+        if self.starting {
+            let events = self.hub.consume(durable, filters).await?;
+            let opened = async move {
+                if live.wait_for(|live| *live).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+                events
+            };
+            return Ok(stream::once(opened).flatten().boxed());
+        }
+        let (hub, durable, filters) = (self.hub.clone(), durable.to_owned(), filters.to_vec());
         let opened = async move {
             if live.wait_for(|live| *live).await.is_err() {
                 std::future::pending::<()>().await;
@@ -220,7 +275,7 @@ mod tests {
         let (memory, clock) = MemoryHub::scripted();
         memory.rights(&crate::rights(false));
         memory.unit("bridge", "bridge", true);
-        let (standby, open) = hub(Arc::new(memory.connect("builder")), Live::default());
+        let (standby, open) = hub(Arc::new(memory.connect("builder")), Live::default(), false);
         let mut requests = standby.requests("builder").await.unwrap();
         let bridge = memory.connect("bridge.host-a");
         let until = clock.now() + chrono::Duration::hours(1);
@@ -240,5 +295,166 @@ mod tests {
             ("req.builder.log", 2)
         );
         asked.abort();
+    }
+
+    /// hgl-ai#5257
+    #[tokio::test]
+    async fn late_reports_standby_then_starting_until_the_builder_begins() {
+        let (memory, _) = MemoryHub::scripted();
+        let ctx = Ctx {
+            unit: "builder".into(),
+            hub: Arc::new(memory.connect("builder")),
+        };
+        let standby = Late::new(false);
+        assert_eq!(standby.checks(&ctx).await, [Check::ok("standby", NO_WORK)]);
+        standby.starting();
+        assert_eq!(
+            standby.checks(&ctx).await,
+            [Check::ok("starting", STARTING)]
+        );
+        let starting = Late::new(true);
+        assert_eq!(
+            starting.checks(&ctx).await,
+            [Check::ok("starting", STARTING)]
+        );
+    }
+
+    tokio::task_local! {
+        static IN_OPEN_SCOPE: bool;
+    }
+
+    struct ScopedHub {
+        hub: Arc<dyn Hub>,
+        opened: Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    #[async_trait]
+    impl Hub for ScopedHub {
+        async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
+            let in_scope = IN_OPEN_SCOPE.try_with(|v| *v).unwrap_or(false);
+            self.opened.lock().unwrap().push(in_scope);
+            self.hub.consume(durable, filters).await
+        }
+        fn identity(&self) -> &str {
+            self.hub.identity()
+        }
+        fn host(&self) -> Option<&str> {
+            self.hub.host()
+        }
+        fn clock(&self) -> Arc<dyn Clock> {
+            self.hub.clock()
+        }
+        async fn publish(&self, event: Draft) -> Result<SendReceipt> {
+            self.hub.publish(event).await
+        }
+        async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
+            self.hub.send_note(seat, note).await
+        }
+        async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt> {
+            self.hub.send_note_to(seat, note).await
+        }
+        async fn request(&self, request: Draft, until: Time) -> Result<Answer> {
+            self.hub.request(request, until).await
+        }
+        async fn requests(&self, unit: &str) -> Result<Deliveries> {
+            self.hub.requests(unit).await
+        }
+        async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
+            self.hub.pass(request, host).await
+        }
+        async fn answer(&self, request: &Message, body: Value) -> Result<()> {
+            self.hub.answer(request, body).await
+        }
+        async fn answer_first(&self, request: &Message, body: Value) -> Result<bool> {
+            self.hub.answer_first(request, body).await
+        }
+        async fn fetch(&self, id: &str) -> Result<Option<Message>> {
+            self.hub.fetch(id).await
+        }
+        async fn read_at(&self, place: &Place) -> Result<Option<Message>> {
+            self.hub.read_at(place).await
+        }
+        async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
+            self.hub.settled(identity, durable, place).await
+        }
+        async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
+            self.hub.doc_get(name).await
+        }
+        async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
+            self.hub.doc_get_at(name, revision).await
+        }
+        async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
+            self.hub.doc_create(name, value).await
+        }
+        async fn doc_update(&self, name: &str, v: Value, rev: Revision) -> Result<Revision> {
+            self.hub.doc_update(name, v, rev).await
+        }
+        async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
+            self.hub.doc_delete(name, revision).await
+        }
+        async fn doc_watch(&self, name: &str) -> Result<Revisions> {
+            self.hub.doc_watch(name).await
+        }
+        async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
+            self.hub.doc_watch_all(prefix).await
+        }
+        async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
+            self.hub.doc_keys(prefix).await
+        }
+    }
+
+    /// hgl-ai#5257: ordinary start opens the event consumer inside the kit's `Former::of`
+    /// scope so predecessor tracking works, while still holding deliveries until open.
+    #[tokio::test]
+    async fn an_ordinary_start_opens_the_event_consumer_in_scope_without_pulling() {
+        let (memory, _) = MemoryHub::scripted();
+        memory.rights(&crate::rights(false));
+        let lander = memory.connect("lander");
+        let filters = vec!["evt.lander.landed".to_owned()];
+
+        let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let inner = Arc::new(ScopedHub {
+            hub: Arc::new(memory.connect("builder")),
+            opened: opened.clone(),
+        });
+        let (starting, open) = hub(inner, Live::default(), true);
+        let mut events = IN_OPEN_SCOPE
+            .scope(true, starting.consume("builder", &filters))
+            .await
+            .unwrap();
+        assert_eq!(*opened.lock().unwrap(), [true]);
+
+        lander
+            .publish(Draft::new("evt.lander.landed", json!({})))
+            .await
+            .unwrap();
+        assert!(futures::poll!(events.next()).is_pending());
+        open.send_replace(true);
+        let given = events.next().await.unwrap().unwrap();
+        assert_eq!(given.subject, "evt.lander.landed");
+        given.ack().await.unwrap();
+
+        // Standby leaves the consumer closed while another builder holds the lock.
+        let standby_opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let inner = Arc::new(ScopedHub {
+            hub: Arc::new(memory.connect("builder")),
+            opened: standby_opened.clone(),
+        });
+        let (standby, open_standby) = hub(inner, Live::default(), false);
+        let mut standby_events = IN_OPEN_SCOPE
+            .scope(true, standby.consume("builder", &filters))
+            .await
+            .unwrap();
+        assert!(standby_opened.lock().unwrap().is_empty());
+        lander
+            .publish(Draft::new("evt.lander.landed", json!({})))
+            .await
+            .unwrap();
+        assert!(futures::poll!(standby_events.next()).is_pending());
+        assert!(standby_opened.lock().unwrap().is_empty());
+        open_standby.send_replace(true);
+        let given = standby_events.next().await.unwrap().unwrap();
+        assert_eq!(given.subject, "evt.lander.landed");
+        assert_eq!(*standby_opened.lock().unwrap(), [false]);
     }
 }

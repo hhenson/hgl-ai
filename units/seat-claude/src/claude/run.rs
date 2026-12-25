@@ -20,7 +20,7 @@ use super::session::{self, Tag};
 use super::{Config, SECRET_KEYS, UNATTENDED, auth, renewal};
 use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
 use hgl_ai_kit::adaptor::capture::{Capture, Captured};
-use hgl_ai_kit::adaptor::login::{LoginError, binding_dir, private_dir};
+use hgl_ai_kit::adaptor::login::{LoginError, binding_dir};
 use hgl_ai_kit::adaptor::proc::{self, Ended, Run, TreeId};
 use hgl_ai_kit::adaptor::turn::{Parsed, ended};
 
@@ -142,10 +142,8 @@ pub fn check(cfg: &Config, a: &Args) -> Result<Ready, String> {
         Err(LoginError::Missing(_)) => return Err(format!("no login for the account {account}")),
         Err(e) => return Err(format!("the login of {account}: {e}")),
     };
-    // In a run's sandbox only the binding's own copy can be read.
-    let signed_in = login.join(auth::FILE).exists()
-        && (auth::present(&login) || auth::present(&binding_dir(&login, &binding)));
-    if !signed_in {
+    let file = std::fs::metadata(login.join(auth::FILE)).map(drop);
+    if !signed_in(file, &login, &binding_dir(&login, &binding)) {
         return Err(format!("the login of {account} is not signed in"));
     }
     Ok(Ready {
@@ -158,6 +156,16 @@ pub fn check(cfg: &Config, a: &Args) -> Result<Ready, String> {
         writable: a.writable.clone(),
         capture: a.capture,
     })
+}
+
+/// Whether a run in the binding's directory `dir` has a sign-in, where `file` is what the
+/// system says of the login's. In a run's sandbox only the binding's own copy can be read,
+/// and on macOS the login's cannot even be seen: `where` gave the copy before the run.
+fn signed_in(file: std::io::Result<()>, login: &Path, dir: &Path) -> bool {
+    match file {
+        Ok(()) => auth::present(login) || auth::present(dir),
+        Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied && auth::present(dir),
+    }
 }
 
 /// The binding of `--binding FILE`, as `where` and `forget` take it.
@@ -238,25 +246,16 @@ async fn turn(
     };
     let mut spec = command(&cfg.program, &input, &cfg.env);
     spec.env.push((super::VARIABLE.into(), dir.clone().into()));
+    if let Err(e) = super::keychain::keep_out(&mut spec) {
+        return (false, cannot_start(&e.to_string()));
+    }
     let masker = proc::launch_masker(&spec, SECRET_KEYS);
     let marker = format!("seat-claude-{}", uuid::Uuid::new_v4());
 
     // The tag names the session that this binding continues next. It is written before
     // `started` goes out, so that a run ended from outside (cap) after it still leaves
     // its session named for export, --resume and forget; again at the end if it changed.
-    let earlier = session::read_tag(&dir).and_then(|t| t.runtime_version);
-    let tag_of = |id: &str, version: Option<&String>| Tag {
-        name: r.binding.session_name(&r.model),
-        id: id.to_string(),
-        model: r.model.clone(),
-        runtime_version: version.cloned().or_else(|| earlier.clone()),
-    };
-    let write = |tag: &Tag| {
-        if let Err(e) = session::write_tag(&dir, tag) {
-            tracing::warn!("writing the session's tag: {e}");
-        }
-    };
-    let mut written: Option<Tag> = None;
+    let mut tags = TagState::new(&dir, &r.binding, &r.model);
 
     let mut parser = Parser::new();
     let mut capture = Capture::new(r.capture);
@@ -277,10 +276,9 @@ async fn turn(
             && let Some(id) = parser.session_id()
         {
             started = true;
-            let tag = tag_of(id, parser.version.as_ref());
-            write(&tag);
-            written = Some(tag);
-            out(&json!({"line": "started", "session_id": id}));
+            if tags.record(id, parser.version.as_ref()) {
+                out(&json!({"line": "started", "session_id": id}));
+            }
         }
         let now = parser.limit();
         if now.is_some() && now != limit {
@@ -333,11 +331,9 @@ async fn turn(
     let version = parser.version.clone();
     let mut parsed = parser.finish(ran.ended.success(), &ran.stderr_tail);
     if let Some(id) = &parsed.session_id {
-        let tag = tag_of(id, version.as_ref());
-        if written.as_ref() != Some(&tag) {
-            write(&tag);
-        }
+        tags.record(id, version.as_ref());
     }
+    tags.settle(&mut parsed);
     if let Some(why) = &denied {
         fail(&mut parsed, why);
     }
@@ -472,13 +468,89 @@ fn fail(parsed: &mut Parsed, why: &str) {
     parsed.error = Some(why.chars().take(500).collect());
 }
 
+struct TagState<'a> {
+    dir: &'a Path,
+    name: String,
+    model: &'a str,
+    earlier: Option<String>,
+    written: Option<Tag>,
+    error: Option<std::io::Error>,
+}
+
+impl<'a> TagState<'a> {
+    fn new(dir: &'a Path, binding: &Binding, model: &'a str) -> Self {
+        let earlier = session::read_tag(dir).and_then(|t| t.runtime_version);
+        Self {
+            dir,
+            name: binding.session_name(model),
+            model,
+            earlier,
+            written: None,
+            error: None,
+        }
+    }
+
+    fn record(&mut self, id: &str, version: Option<&String>) -> bool {
+        let tag = Tag {
+            name: self.name.clone(),
+            id: id.to_string(),
+            model: self.model.to_string(),
+            runtime_version: version.cloned().or_else(|| self.earlier.clone()),
+        };
+        if self.written.as_ref() == Some(&tag) {
+            return true;
+        }
+        match session::write_tag(self.dir, &tag) {
+            Ok(()) => {
+                self.written = Some(tag);
+                self.error = None;
+                true
+            }
+            Err(e) => {
+                tracing::warn!("writing the session's tag: {e}");
+                self.error = Some(e);
+                false
+            }
+        }
+    }
+
+    fn settle(self, parsed: &mut Parsed) {
+        if let Some(e) = self.error {
+            // The CLI ran. Preserve its exit status but give roles no session proof.
+            parsed.session_id = None;
+            fail(parsed, &format!("writing the session's tag: {e}"));
+        }
+    }
+}
+
 /// The capture of one run, as v2's `Captured`: `<binding dir>/captures/<uuid>.json`.
 fn write_capture(dir: &Path, c: &Captured) -> std::io::Result<PathBuf> {
-    let captures = dir.join("captures");
-    private_dir(&captures)?;
-    let file = captures.join(format!("{}.json", uuid::Uuid::new_v4()));
-    std::fs::write(&file, serde_json::to_vec(c)?)?;
-    Ok(file)
+    use std::io::Write as _;
+
+    use rustix::fs::{AtFlags, CWD, Mode, OFlags, mkdirat, openat, unlinkat};
+
+    let bytes = serde_json::to_vec(c)?;
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let root = openat(CWD, dir, dir_flags, Mode::empty())?;
+    match mkdirat(&root, "captures", Mode::RWXU) {
+        Ok(()) | Err(Errno::EXIST) => {}
+        Err(e) => return Err(e.into()),
+    }
+    // The CLI could have replaced captures during the run. Pin it without following a link.
+    let parent = openat(&root, "captures", dir_flags, Mode::empty())?;
+    let name = format!("{}.json", uuid::Uuid::new_v4());
+    let fd = openat(
+        &parent,
+        name.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    let mut file = std::fs::File::from(fd);
+    if let Err(e) = file.write_all(&bytes) {
+        let _ = unlinkat(&parent, name.as_str(), AtFlags::empty());
+        return Err(e);
+    }
+    Ok(dir.join("captures").join(name))
 }
 
 #[cfg(test)]
@@ -615,6 +687,23 @@ mod tests {
         assert!(err.contains("not signed in"), "{err}");
     }
 
+    /// cap on macOS hides the login's file from a run, which is no sign-out (hgl-ai#5426).
+    #[test]
+    fn a_login_that_cannot_be_seen_runs_on_the_bindings_copy() {
+        use std::io::{Error, ErrorKind};
+        let d = tempfile::tempdir().unwrap();
+        let (login, dir) = (d.path().join("login"), d.path().join("binding"));
+        std::fs::create_dir(&dir).unwrap();
+        let hidden = || Err(Error::from(ErrorKind::PermissionDenied));
+        assert!(!signed_in(hidden(), &login, &dir));
+        let text = r#"{"claudeAiOauth":{"accessToken":"a-token-for-tests"}}"#;
+        std::fs::write(dir.join(auth::FILE), text).unwrap();
+        assert!(signed_in(hidden(), &login, &dir));
+        assert!(signed_in(Ok(()), &login, &dir));
+        // Signed out by hand: the copy does not count.
+        assert!(!signed_in(Err(ErrorKind::NotFound.into()), &login, &dir));
+    }
+
     /// A refusal is a result line of its own, the contract's `cannot-start`.
     #[tokio::test]
     async fn a_run_that_cannot_start_writes_its_result() {
@@ -676,5 +765,86 @@ mod tests {
             assert!(error.starts_with("a process of the run may still be running"));
             assert!(error.chars().count() <= 500);
         }
+    }
+
+    #[test]
+    fn write_capture_creates_private_files_and_refuses_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let d = tempfile::tempdir().unwrap();
+        let captured = Captured {
+            summary: Some("done".into()),
+            ..Captured::default()
+        };
+        let file = write_capture(d.path(), &captured).unwrap();
+        assert_eq!(file.parent().unwrap(), d.path().join("captures"));
+        let meta = std::fs::symlink_metadata(&file).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let dir_meta = std::fs::symlink_metadata(d.path().join("captures")).unwrap();
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+        let expected = serde_json::to_vec(&captured).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), expected);
+
+        let outside = tempfile::tempdir().unwrap();
+        let binding_with_link = tempfile::tempdir().unwrap();
+        symlink(outside.path(), binding_with_link.path().join("captures")).unwrap();
+        assert!(write_capture(binding_with_link.path(), &captured).is_err());
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+
+        let dir_link = d.path().join("binding-link");
+        symlink(outside.path(), &dir_link).unwrap();
+        assert!(write_capture(&dir_link, &captured).is_err());
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn failed_tag_write_retries_and_fails_run_instead_of_pointing_to_old_session() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let b = Binding::from_value(&json!({
+            "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 12},
+            "number": 1,
+        }))
+        .unwrap();
+        let old = Tag {
+            name: b.session_name("claude-opus-5-5"),
+            id: "old-id".into(),
+            model: "claude-opus-5-5".into(),
+            runtime_version: Some("2.1.0".into()),
+        };
+        session::write_tag(dir, &old).unwrap();
+
+        let huge = "v".repeat(session::MAX_TAG as usize);
+        let mut tags = TagState::new(dir, &b, "claude-opus-5-5");
+        assert!(!tags.record("new-id", Some(&huge)));
+        assert!(tags.written.is_none());
+        assert_eq!(session::read_tag(dir), Some(old.clone()));
+        // A second attempt still runs because the failed write was not recorded as complete.
+        assert!(!tags.record("new-id", Some(&huge)));
+        let mut parsed = Parsed {
+            session_id: Some("new-id".into()),
+            result_ok: Some(true),
+            ..Default::default()
+        };
+        tags.settle(&mut parsed);
+        assert!(!parsed.success(true));
+        assert_eq!(parsed.session_id, None);
+        let error = parsed.error.as_deref().unwrap();
+        assert!(error.starts_with("writing the session's tag:"));
+        assert_eq!(session::read_tag(dir), Some(old));
+
+        // If a retry succeeds with a bounded version, the new session is kept.
+        let mut recovered = TagState::new(dir, &b, "claude-opus-5-5");
+        assert!(!recovered.record("new-id", Some(&huge)));
+        assert!(recovered.record("new-id", Some(&"2.1.1".to_string())));
+        let mut ok = Parsed {
+            session_id: Some("new-id".into()),
+            result_ok: Some(true),
+            ..Default::default()
+        };
+        recovered.settle(&mut ok);
+        assert!(ok.success(true));
+        assert_eq!(ok.session_id.as_deref(), Some("new-id"));
+        assert_eq!(session::read_tag(dir).unwrap().id, "new-id");
     }
 }

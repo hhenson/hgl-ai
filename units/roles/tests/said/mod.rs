@@ -8,7 +8,8 @@ const USAGE: &str = "evt.roles.run";
 const CONVERSATION: &str = "c-39470001";
 /// A question of an earlier turn of the seat.
 const EARLIER: &str = "q-89ab4567";
-const ASK: &str = "hgl-ai ask --title Wording --priority p2 --question 'Keep it?' >asked\n";
+const ASK: &str = "hgl-ai ask --title Wording --priority p2 --question 'Keep it?' \
+    --option 'a:Keep it' --option 'b:Change it' --suggest a >asked\n";
 
 pub fn kinds(r: &Value) -> Vec<&str> {
     let sent = r["messages"].as_array().unwrap().iter();
@@ -212,6 +213,41 @@ fn a_question_beside_a_signoff_goes_out_and_is_no_answer_to_it() {
         "missing sign-off",
         &["hgl-ai land override merge demo#40"],
     );
+}
+
+#[test]
+fn a_session_that_goes_on_is_told_a_changed_line_once() {
+    let f = Fixture::control("designer");
+    let ways = |name: &str| {
+        let path = format!("roles/cmd.roles.turn.v2.examples/ok/{name}.json");
+        contract(&path)["request"]["ways"].take()
+    };
+    let mut req = f.in_topic("designer", answer(EARLIER));
+    f.agent(&format!(
+        "hgl-ai ask reply {EARLIER} --outcome --body 'It is kept.' >sent\n"
+    ));
+    let mut changed = ways("ways-changed");
+    let since = changed.as_object_mut().unwrap().remove("since").unwrap();
+    let mut told = |ways: Value| {
+        req["ways"] = ways;
+        let (r, _) = f.bound(&req, accept);
+        assert_eq!(r["outcome"], "clean", "{r}");
+        req["topic"]["session"] = r["run"]["session"].clone();
+        f.text("prompt")
+    };
+    let first = told(ways("ways-first-in-session"));
+    // Only what is said of the layers comes before them.
+    let at = first.find("The owner's ways of working, at revision 42");
+    assert!(at.is_some() && at < first.find("You are seat"), "{first}");
+    let mut with = changed.clone();
+    with["since"] = since;
+    let second = told(with);
+    for part in ["- link-each: ", "Taken back", "- times-gst: "] {
+        assert!(second.contains(part), "{part}: {second}");
+    }
+    assert!(!second.contains("- plain-words: "), "{second}");
+    let third = told(changed);
+    assert!(!third.contains("ways of working"), "{third}");
 }
 
 #[test]

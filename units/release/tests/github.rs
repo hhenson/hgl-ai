@@ -161,6 +161,7 @@ async fn a_repository_or_step_that_the_list_does_not_give_gets_no_token() {
     for (repo, step) in [
         ("another", Step::Read),
         (TAP, Step::Sync),
+        (TAP, Step::Intake),
         (REPO, Step::Tap),
         ("hgl_spec", Step::Tag),
         ("..", Step::Read),
@@ -733,6 +734,70 @@ async fn the_settings_are_read_again_and_a_bad_one_changes_nothing() {
     assert!(w.client.tags(REPO).await.is_err());
 }
 
+// --- What the public has open --------------------------------------------------------------
+
+/// One entry of GitHub's list, of an account that is this to the repository.
+fn entry(number: u64, day: u32, association: &str) -> Value {
+    json!({
+        "number": number, "title": format!("Title {number}"), "body": "It fails.",
+        "created_at": format!("2026-12-{day:02}T10:00:00Z"),
+        "user": { "login": "some-one", "type": "User" }, "author_association": association,
+    })
+}
+
+#[tokio::test]
+async fn what_the_public_has_open_is_read_whole_and_nothing_else() {
+    let w = World::new();
+    w.public("page_size = 2");
+    let mut pull = entry(18, 9, "FIRST_TIME_CONTRIBUTOR");
+    pull["pull_request"] = json!({ "url": "https://elsewhere.example/18" });
+    pull["html_url"] = json!("https://elsewhere.example/18");
+    let mut bot = entry(17, 8, "NONE");
+    bot["user"]["type"] = json!("Bot");
+    // Its account is gone, and it has no text.
+    let mut gone = entry(13, 5, "NONE");
+    (gone["user"], gone["body"]) = (Value::Null, Value::Null);
+    w.hub.state().opened = vec![
+        pull,
+        bot,
+        entry(16, 7, "OWNER"),
+        entry(15, 7, "MEMBER"),
+        entry(14, 6, "COLLABORATOR"),
+        gone,
+        entry(12, 4, "CONTRIBUTOR"),
+        entry(11, 3, "NONE"),
+        entry(10, 2, "NONE"),
+        entry(9, 1, "NONE"),
+    ];
+    let from: Time = "2026-12-04T10:00:00Z".parse().unwrap();
+    let opened = w.client.opened(REPO, from).await.unwrap();
+    let numbers: Vec<_> = opened.iter().map(|item| item.number).collect();
+    assert_eq!(numbers, [18, 13, 12]);
+    // The address is by the settings, and not by what the answer says.
+    assert!(opened[0].pull);
+    assert_eq!(opened[0].url, format!("{WEB}/{OWNER}/{REPO}/pull/18"));
+    assert_eq!(opened[2].url, format!("{WEB}/{OWNER}/{REPO}/issues/12"));
+    assert_eq!((opened[1].by.as_deref(), &*opened[1].body), (None, ""));
+    assert_eq!(opened[2].by.as_deref(), Some("some-one"));
+    // It reads no page after the one with the first that is too old.
+    assert_eq!(w.calls(), ["GET issues"; 4]);
+    let minted = w.hub.state().minted.clone();
+    assert_eq!(minted, [(REPO.to_owned(), Step::Intake.rights())]);
+}
+
+#[tokio::test]
+async fn a_list_that_is_not_whole_is_an_error() {
+    let w = World::new();
+    w.public("page_size = 1\nmax_pages = 1");
+    w.hub.state().opened = vec![entry(2, 9, "NONE"), entry(1, 8, "NONE")];
+    let e = error(w.client.opened(REPO, Time::UNIX_EPOCH).await);
+    assert!(e.to_string().contains("more than 1 pages"), "{e}");
+    let w = World::new();
+    w.hub.state().opened = vec![json!({ "number": 1 })];
+    let e = error(w.client.opened(REPO, Time::UNIX_EPOCH).await);
+    assert!(e.to_string().contains("cannot be read"), "{e}");
+}
+
 // --- The proof on a scratch repository ----------------------------------------------------
 
 /// Each part of a proof with its end.
@@ -793,6 +858,7 @@ async fn the_proof_uses_every_step_and_cleans_up() {
             "tag alone",
             "tap",
             "issue",
+            "intake",
             "clean"
         ]
     );
@@ -923,8 +989,8 @@ async fn a_right_that_is_missing_fails_its_parts_and_no_others() {
         ("workflows", &["sync"][..]),
         ("actions", &["start"]),
         ("checks", &["tag starts", "tap"]),
-        ("pull_requests", &["tap"]),
-        ("issues", &["issue"]),
+        ("pull_requests", &["tap", "intake"]),
+        ("issues", &["issue", "intake"]),
     ] {
         let w = World::scratch();
         w.hub.state().installed.as_mut().unwrap().remove(right);

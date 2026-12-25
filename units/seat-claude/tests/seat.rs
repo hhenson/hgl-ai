@@ -26,6 +26,8 @@ struct Host {
     root: PathBuf,
     host_file: PathBuf,
     cwd: PathBuf,
+    /// The Seatbelt profile around the program, where a test of macOS sets one.
+    within: Option<String>,
 }
 
 /// What one call of the program gave.
@@ -65,6 +67,7 @@ impl Host {
             root,
             host_file,
             cwd,
+            within: None,
         }
     }
 
@@ -92,7 +95,15 @@ impl Host {
 
     /// Run the program with `args`, `input` on stdin, and wait for its exit.
     fn call(&self, args: &[&str], input: &[u8]) -> Out {
-        let mut child = Command::new(support::binary())
+        let mut program = match &self.within {
+            None => Command::new(support::binary()),
+            Some(profile) => {
+                let mut outer = Command::new("/usr/bin/sandbox-exec");
+                outer.args(["-p", profile]).arg(support::binary());
+                outer
+            }
+        };
+        let mut child = program
             .args(args)
             .arg("--host-file")
             .arg(&self.host_file)
@@ -917,7 +928,7 @@ async fn at_its_limit<T: std::fmt::Debug>(
         }
         s = started => assert_eq!(s.unwrap(), "started\n"),
     }
-    tokio::time::advance(cfg.usage_timeout).await;
+    tokio::time::advance(cfg.usage_timeout()).await;
     tokio::time::resume();
     call.await
 }
@@ -941,6 +952,50 @@ async fn a_check_ends_with_its_cli_and_takes_its_group_with_it() {
     .await;
     let why = version.unwrap_err().why;
     assert_eq!(why, "the CLI's version was not given in time");
+    assert_groups_gone(&h, 1);
+}
+
+/// A sign-in that does not finish within `login_timeout` times out and kills its group.
+#[tokio::test]
+async fn a_timed_out_login_respects_configured_login_timeout() {
+    use hgl_ai_seat_claude::claude::{Config, login};
+    use std::time::Duration;
+    let h = Host::new();
+    h.set("login_timeout = \"45s\"");
+    let _open = held_fifo(&h.root.join("helper"));
+    let mut ctx = hgl_ai_kit::command::Ctx::default();
+    ctx.env.insert("HOME".into(), h.root.clone().into());
+    ctx.env.insert("PATH".into(), "/usr/bin:/bin".into());
+    let cfg = Config::load(&h.host_file, &ctx).unwrap();
+    assert_eq!(cfg.login_timeout(), Duration::from_secs(45));
+    let (shown_tx, shown_rx) = tokio::sync::oneshot::channel();
+    let mut shown_tx = Some(shown_tx);
+    let attempt = login::login(
+        &cfg,
+        "claude-a",
+        "pasted",
+        login::deadline(&cfg),
+        |line| {
+            if line["line"] != "code" {
+                return;
+            }
+            if let Some(tx) = shown_tx.take() {
+                let _ = tx.send(());
+            }
+        },
+        std::future::pending(),
+    );
+    tokio::pin!(attempt);
+    tokio::select! {
+        r = &mut attempt => panic!("ended before showing code: {r:?}"),
+        s = shown_rx => s.unwrap(),
+    }
+    tokio::time::pause();
+    tokio::time::advance(cfg.login_timeout()).await;
+    tokio::time::resume();
+    let failed = attempt.await.unwrap_err();
+    assert_eq!(failed.code, Some("timed-out"));
+    assert_eq!(failed.error, "the sign-in was not done in time");
     assert_groups_gone(&h, 1);
 }
 
@@ -980,25 +1035,150 @@ fn describe_and_health_read_the_cli() {
     assert_eq!(r["runtime"], "claude");
     assert_eq!(r["version"], "2.1.0");
     assert_eq!(r["proven"], json!([]));
-    if cfg!(target_os = "linux") {
-        assert_eq!(
-            r["login_dir"],
-            json!({"available": true, "how": "env", "name": "CLAUDE_CONFIG_DIR"})
-        );
-    } else {
-        assert_eq!(r["login_dir"], json!({"available": false}));
-    }
+    assert_eq!(
+        r["login_dir"],
+        json!({"available": true, "how": "env", "name": "CLAUDE_CONFIG_DIR"})
+    );
     let health = h.call(&["health", "--json"], b"");
     assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
     assert_eq!(health.result()["unit"], "seat-claude");
     // hgl-ai#3765: the time in force is shown, and a bad one stops nothing.
     let shown = "the transcript of an ended task is kept for 14d";
     assert!(health.stdout.contains(shown), "{}", health.stdout);
+    let timeouts = "usage_timeout 120s, login_timeout 900s, cleanup_timeout 5s, drain_timeout 2s";
+    assert!(health.stdout.contains(timeouts), "{}", health.stdout);
     h.set("keep_transcripts = \"soon\"");
     let health = h.call(&["health", "--json"], b"");
     assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
     let shown = format!("{shown}: keep_transcripts is not a duration");
     assert!(health.stdout.contains(&shown), "{}", health.stdout);
+}
+
+#[test]
+fn bad_or_zero_cleanup_and_drain_timeouts_keep_last_good_and_never_stop_turns() {
+    let h = Host::new();
+    h.signed_in("claude-a");
+    let base = std::fs::read_to_string(&h.host_file).unwrap();
+    let set = |extra: &str| {
+        std::fs::write(&h.host_file, format!("{base}{extra}\n")).unwrap();
+    };
+
+    set("cleanup_timeout = \"9s\"\ndrain_timeout = \"4s\"");
+    assert_eq!(h.call(&["describe", "--json"], b"").code, 0);
+    let health = h.call(&["health", "--json"], b"");
+    assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
+    let timeouts = "cleanup_timeout 9s, drain_timeout 4s";
+    assert!(health.stdout.contains(timeouts), "{}", health.stdout);
+
+    set("cleanup_timeout = \"0s\"\ndrain_timeout = \"soon\"");
+    let health = h.call(&["health", "--json"], b"");
+    assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
+    for part in [
+        "cleanup_timeout: must be greater than 0s",
+        "drain_timeout: not a duration",
+        "cleanup_timeout 9s, drain_timeout 4s",
+    ] {
+        assert!(health.stdout.contains(part), "{}: {part}", health.stdout);
+    }
+    assert_eq!(h.run("claude-a", 1, OPUS, None, "do the task").code, 0);
+}
+
+#[test]
+fn bad_or_zero_usage_and_login_timeouts_keep_last_good_and_never_stop_commands() {
+    let h = Host::new();
+    h.signed_in("claude-a");
+    let base = std::fs::read_to_string(&h.host_file).unwrap();
+    let set = |extra: &str| {
+        std::fs::write(&h.host_file, format!("{base}{extra}\n")).unwrap();
+    };
+
+    set("usage_timeout = \"45s\"\nlogin_timeout = \"10m\"");
+    assert_eq!(h.call(&["describe", "--json"], b"").code, 0);
+    let health = h.call(&["health", "--json"], b"");
+    assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
+    let timeouts = "usage_timeout 45s, login_timeout 600s";
+    assert!(health.stdout.contains(timeouts), "{}", health.stdout);
+
+    set("usage_timeout = \"0s\"\nlogin_timeout = \"soon\"");
+    let health = h.call(&["health", "--json"], b"");
+    assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
+    for part in [
+        "usage_timeout: must be greater than 0s",
+        "login_timeout: not a duration",
+        "usage_timeout 45s, login_timeout 600s",
+    ] {
+        assert!(health.stdout.contains(part), "{}: {part}", health.stdout);
+    }
+    assert_eq!(h.call(&["describe", "--json"], b"").code, 0);
+    let usage = h.call(&["usage", "--account", "claude-a", "--json"], b"");
+    assert_eq!(usage.code, 0, "{}{}", usage.stdout, usage.stderr);
+}
+
+/// hgl-ai#5426: the CLI can neither read nor write a user's keychain, and still reaches the
+/// login's directory. A sandbox around the test takes the place of the adaptor's own.
+#[cfg(target_os = "macos")]
+#[test]
+fn no_start_of_the_cli_reaches_a_keychain() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if hgl_ai_seat_claude::claude::keychain::confined() {
+        eprintln!("skipped: already in a sandbox");
+        return;
+    }
+    let h = Host::new();
+    let keychains = h.root.join("Library/Keychains");
+    std::fs::create_dir_all(&keychains).unwrap();
+    std::fs::write(keychains.join("login.keychain-db"), "theirs").unwrap();
+    let cli = h.root.join("claude");
+    let script = r#"#!/bin/sh
+k=$HOME/Library/Keychains
+read=no wrote=no
+cat "$k/login.keychain-db" >/dev/null 2>&1 && read=yes
+(echo ours >"$k/new") 2>/dev/null && wrote=yes
+echo "$read $wrote" >"$HOME/reached"
+echo "2.1.0 (Claude Code)"
+"#;
+    std::fs::write(&cli, script).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    h.set_program(&cli);
+    let out = h.call(&["describe", "--json"], b"");
+    assert_eq!(out.result()["version"], "2.1.0", "{}", out.stdout);
+    let reached = std::fs::read_to_string(h.root.join("reached")).unwrap();
+    assert_eq!(reached, "no no\n");
+    assert!(!keychains.join("new").exists());
+}
+
+/// No profile goes into another: in a sandbox that allows the keychains no CLI starts, and in
+/// one like cap's, which hides the login's own files too, a run has its binding's copy.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_sandbox_around_the_adaptor_must_deny_the_keychains() {
+    if hgl_ai_seat_claude::claude::keychain::confined() {
+        eprintln!("skipped: already in a sandbox");
+        return;
+    }
+    let mut h = Host::new();
+    let login = h.signed_in("claude-a");
+    h.where_("claude-a", 1);
+    h.within = Some("(version 1)(allow default)".into());
+    let why = "allows the user's keychains";
+    let out = h.call(&["describe", "--json"], b"");
+    assert_eq!(out.code, 1, "{}", out.stdout);
+    assert!(out.stdout.contains(why), "{}", out.stdout);
+    let out = h.run("claude-a", 1, OPUS, None, "do the task");
+    assert_eq!(out.result()["ended"]["kind"], "cannot-start");
+    assert!(out.stdout.contains(why), "{}", out.stdout);
+
+    let hidden = |name: &str| format!("(literal \"{}\")", login.join(name).display());
+    h.within = Some(format!(
+        "(version 1)(allow default)\
+         (deny mach-lookup (global-name \"com.apple.securityd.xpc\")\
+           (global-name \"com.apple.secd\"))\
+         (deny file-read* file-write* (regex #\"/Keychains(/|$)\") {} {})",
+        hidden(".credentials.json"),
+        hidden(".renewal.lock"),
+    ));
+    let out = h.run("claude-a", 1, OPUS, None, "do the task");
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
 }
 
 #[test]
@@ -1008,14 +1188,6 @@ fn login_signs_a_login_in_by_its_pasted_code() {
     let file = h.root.join("login-req.json");
     std::fs::write(&file, req.to_string()).unwrap();
     let args = ["login", "--request", file.to_str().unwrap(), "--json"];
-    if !cfg!(target_os = "linux") {
-        let out = h.call(&args, b"good-code\n");
-        assert_eq!(
-            (out.code, &out.result()["code"]),
-            (1, &json!("not-available"))
-        );
-        return;
-    }
     let bad = h.call(&args, b"wrong-code\n");
     assert_eq!(bad.code, 1, "{}{}", bad.stdout, bad.stderr);
     assert_eq!(bad.lines[0]["line"], "code");
@@ -1114,7 +1286,7 @@ fn every_arm_of_the_nine_contracts_that_the_adaptor_reaches_passes_its_schema() 
     std::fs::rename(h.root.join("saved"), login.join(".credentials.json")).unwrap();
     assert_eq!(h.call(&["usage", "--json"], b"").code, 1);
 
-    // login: 1 not-available (device); 1 refused or, off Linux, not-available; 2.
+    // login: 1 not-available (device); 1 refused; 2.
     let device = h.request("login", json!({"account": "claude-b", "by": "device"}));
     assert_eq!(exits(&device), (1, code("not-available")));
     bad("login");

@@ -61,7 +61,8 @@ impl Finding {
 
 /// What one command found, and the fields it adds to its result.
 pub struct Report {
-    label: &'static str,
+    label: String,
+    notes: Vec<String>,
     findings: Vec<Finding>,
     extra: Map<String, Value>,
 }
@@ -69,10 +70,17 @@ pub struct Report {
 impl Report {
     pub fn new(label: &'static str) -> Self {
         Self {
-            label,
+            label: label.to_owned(),
+            notes: Vec::new(),
             findings: Vec::new(),
             extra: Map::new(),
         }
+    }
+
+    /// A line printed before the findings, also where the run passes (such as each layer's
+    /// token count and cap).
+    pub fn note(&mut self, line: impl Into<String>) {
+        self.notes.push(line.into());
     }
 
     pub fn push(&mut self, finding: Finding) {
@@ -90,6 +98,17 @@ impl Report {
 
     pub fn findings(&self) -> &[Finding] {
         &self.findings
+    }
+
+    /// Keep only the findings of `rules`, for the result and the exit; all of them where
+    /// `rules` is empty. The last line then names the rules, so that a pass of some rules
+    /// does not read as a pass of the command.
+    pub fn only(mut self, rules: &[String]) -> Self {
+        if !rules.is_empty() {
+            self.findings.retain(|f| rules.iter().any(|r| r == f.rule));
+            self.label = format!("{} (only {})", self.label, rules.join(", "));
+        }
+        self
     }
 
     /// Exit 0 with the result where nothing was found; else exit 3 (a gate is not met)
@@ -113,19 +132,19 @@ impl Report {
         value.extend(self.extra);
         let value = Value::Object(value);
         let failing = self.findings.iter().filter(|f| !f.advisory).count();
-        let mut lines: Vec<String> = self.findings.iter().map(Finding::line_text).collect();
+        let mut lines = self.notes;
+        lines.extend(self.findings.iter().map(Finding::line_text));
         if failing == 0 {
-            let text = if lines.is_empty() {
-                format!("{}: pass", self.label)
+            if self.findings.is_empty() {
+                lines.push(format!("{}: pass", self.label));
             } else {
                 lines.push(format!(
                     "{}: pass, with {} advisory finding(s)",
                     self.label,
                     self.findings.len()
                 ));
-                lines.join("\n")
-            };
-            return Ok(Done::new(value, text));
+            }
+            return Ok(Done::new(value, lines.join("\n")));
         }
         lines.push(format!("{}: {failing} finding(s)", self.label));
         let n = failing;
@@ -140,6 +159,7 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hgl_ai_kit::command::{EXIT_NOT_READY, exit_code_for};
 
     #[test]
     fn an_advisory_finding_is_reported_and_does_not_fail_the_run() {
@@ -158,5 +178,76 @@ mod tests {
             .expect_err("a finding that is not advisory fails");
         let value = &error.downcast_ref::<WithValue>().unwrap().value;
         assert_eq!(value["rules"], json!(["recipe", "unprovided"]));
+    }
+
+    /// One advisory finding and two that fail.
+    fn mixed() -> Report {
+        let mut report = Report::new("units");
+        report.push(Finding::new("unprovided", "units/a/unit.toml", "x").advisory());
+        report.push(Finding::new("recipe", "units/a/recipe.toml", "y"));
+        report.push(Finding::new("tests", "units/b/tests.toml", "z"));
+        report.set("areas", json!(["units/a"]));
+        report
+    }
+
+    fn only(rules: &[&str]) -> anyhow::Result<Done> {
+        let rules: Vec<String> = rules.iter().map(|r| (*r).to_owned()).collect();
+        mixed().only(&rules).finish()
+    }
+
+    /// The printed JSON and text of a run that a finding fails.
+    fn failed(run: anyhow::Result<Done>) -> (Value, String) {
+        let error = run.expect_err("a finding fails the run");
+        assert_eq!(exit_code_for(&error), EXIT_NOT_READY);
+        let with = error.downcast::<WithValue>().unwrap();
+        (with.value, with.text)
+    }
+
+    #[test]
+    fn only_keeps_the_findings_of_the_named_rules() {
+        let (value, text) = failed(only(&["recipe"]));
+        assert_eq!(
+            value,
+            json!({
+                "findings": [
+                    { "rule": "recipe", "file": "units/a/recipe.toml", "message": "y" }
+                ],
+                "rules": ["recipe"],
+                "files": ["units/a/recipe.toml"],
+                "areas": ["units/a"],
+            })
+        );
+        assert_eq!(
+            text,
+            "units/a/recipe.toml: recipe: y\nunits (only recipe): 1 finding(s)"
+        );
+
+        let (value, _) = failed(only(&["tests", "recipe"]));
+        assert_eq!(value["rules"], json!(["recipe", "tests"]));
+        assert_eq!(value["findings"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn only_counts_the_named_rules_toward_the_exit() {
+        let done = only(&["unprovided"]).expect("an advisory finding does not fail");
+        assert_eq!(done.value["rules"], json!(["unprovided"]));
+        assert_eq!(done.value["findings"][0]["advisory"], json!(true));
+        assert!(
+            done.text
+                .ends_with("units (only unprovided): pass, with 1 advisory finding(s)"),
+            "{}",
+            done.text
+        );
+
+        let done = only(&["lock-lag"]).expect("no finding of the rule");
+        assert_eq!(done.value["findings"], json!([]));
+        assert_eq!(done.value["files"], json!([]));
+        assert_eq!(done.text, "units (only lock-lag): pass");
+    }
+
+    #[test]
+    fn only_with_no_rule_changes_nothing() {
+        assert_eq!(failed(only(&[])), failed(mixed().finish()));
+        assert!(failed(only(&[])).1.ends_with("units: 2 finding(s)"));
     }
 }

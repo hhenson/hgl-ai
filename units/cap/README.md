@@ -9,8 +9,40 @@ The builder keeps the remote helper, fetch and cache layout. There is no hub cli
 ```
 hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit]
     [--soft SIZE] [--soft-time DUR] [--profile NAME] [--writable DIR]...
-    [--readable DIR]... [--sockets DIR] [--terminal] -- CMD...
+    [--readable DIR]... [--sockets DIR] [--terminal]
+    [--dry-run [--json]] -- CMD...
+hgl-ai cap health [--json] [--host-file PATH] [--profile NAME]
 ```
+
+With `--dry-run`, `hgl-ai cap` validates all flags, limits, command lookup, and
+sandbox profile/path combinations (including `--sockets`, `--terminal`,
+`--writable`, `--readable`, prospective scratch overlap, and macOS nested
+Seatbelt/fetch-path preflight checks) using the same rules as a real run,
+resolves the effective cap method, limits (noting when `RLIMIT_AS` applies vs
+serves only as the `rlimit` fallback under `scope`), non-destructive admission
+mode, sandbox plan (reporting both `--terminal` and effective terminal access),
+and lossless command argv/paths without acquiring admission locks or spawning
+any child process, and prints a readable summary on stdout (or a JSON object
+with `--json`, encoding any non-UTF-8 bytes as `{"utf8_lossy": "...", "bytes_hex": "..."}`),
+exiting `0` on a valid plan and non-zero on invalid flags, a missing command, or
+refused sandbox combinations.
+
+`hgl-ai cap health` checks `[cap]` host settings (`--host-file`, falling back to
+`HGL_AI_HOST_FILE` or the default host file), the enforcement method prerequisites
+(Linux executable `systemd-run` and nonblocking user systemd bus probe, reporting
+unconfirmed `scope` or busy bus without a launch probe, or `rlimit`; macOS
+`rlimit`), and platform sandbox readiness (Linux Landlock ABI 6, seccomp kernel
+configuration and NULL `SYS_seccomp` prerequisite probe, and `--sockets` kernel
+`PIDFD_THREAD` vs enclosing context availability; macOS Seatbelt) without spawning
+external commands. When `--profile NAME` is passed, it also derives a `profile`
+check from the collected sandbox probe—reporting whether that profile (such as
+`seat`, `build`, `fetch`, or `source`) can run on the current host and failing
+when required prerequisites are missing (including Landlock ABI 6, seccomp, and
+the metadata seccomp listener for `source` on Linux, warning when `AF_UNIX`
+restrictions leave its metadata socketpair unconfirmed, or failing on an
+already-confined macOS process where nested Seatbelt profiles are refused). With `--json` it prints a
+`health.v1` object on stdout; without it, human-readable check lines. It exits `0`
+when no check fails and `1` otherwise.
 
 `cmd.cap.run.v1` and `cmd.cap.run.v2` use stderr. Each soft threshold emits one JSON warning.
 A run ends with one JSON result including the command status, limit flags
@@ -38,6 +70,52 @@ The CLI uses the binding as its home. Other seat adaptors use the
 `--cwd` and `--binding` add read access only, in either split or `=VALUE`
 form. A sandboxed child gets a private directory for `TMPDIR` and
 `CLAUDE_CODE_TMPDIR`.
+
+In the `reviewer` profile, when `--cwd` (for a `seat-*` adaptor) or `--readable`
+names one or more linked Git worktrees whose regular `.git` files have validated
+two-way registrations under `<work_root>/clones/<repo>/worktrees/<entry>` (with
+each checkout under `<work_root>` and outside `clones/`, bound to the pinned
+checkout directory descriptor with no symlink components in `.git`,
+`commondir`, or reverse `gitdir`), cap grants read-only access only to the
+allowlisted non-credential entries inside each checkout's worktree folder
+(`worktrees/<entry>/{index,shallow,logs,modules,refs}` when present as regular
+files/directories) and its shared store's
+`objects`, `refs`, `info`, `packed-refs`, `HEAD` and `shallow` so `git`
+inspection commands (`git log`, `git diff`, `git show`, `git status`) work.
+The shared `<common>/config` file is never granted on either host: cap reads
+it once (`O_NOFOLLOW`) and synthesizes a credential-free projection containing
+only strictly validated `[core]` and `[extensions]` boolean/enum literals
+(omitting `[remote]`, `[http]`, `[credential]`, `[include]`, comments and
+subsections; failing closed on non-bare repos, invalid setting values or
+unsupported format extensions). A read-only `git` shim (`hgl-ai cap-git`,
+prepended to `PATH` and used when the capped command itself is `git`) scopes
+each checkout's projected `GIT_DIR` and `GIT_WORK_TREE` only to `git` commands
+targeting that checkout, leaving normal Git discovery untouched for other
+directories, standalone repositories and submodules. A `--writable` directory
+that overlaps a registered clone store, worktree metadata or `clones/.locks` is
+refused before exec, even if Git grants fail closed. Never granted: `clones/`,
+`clones/.locks`, `<common>/config`, `worktrees/<entry>` itself or
+non-allowlisted worktree files such as `FETCH_HEAD` and `config.worktree`,
+other worktrees, other clones, credentials or any write. Other profiles do not
+add these grants.
+- On Linux (Landlock), `--cwd` and `--readable` checkouts, allowlisted
+  `worktrees/<entry>/{logs,modules,refs}` subdirectories, `objects`, `refs`,
+  `info` (when present) and the private read-only Git view
+  are granted as read-only directory descriptors, and existing regular
+  `worktrees/<entry>/{index,shallow}` and `<common>/{packed-refs,HEAD,shallow}`
+  files are pinned read-only by file descriptor (`O_NOFOLLOW`) at launch; a
+  metadata file created or atomically replaced afterwards gets a new inode
+  outside the ruleset, while absent files return `ENOENT`.
+- On macOS (Seatbelt), allowlisted `worktrees/<entry>/{logs,modules,refs}`
+  subdirectories (when present), `objects`, `refs`, `info` and the
+  private read-only Git view are granted as read-only canonical subpaths,
+  existing regular `worktrees/<entry>/{index,shallow}` as read-only literal
+  paths, and `<common>/{packed-refs,HEAD,shallow}` as read-only literal paths
+  when regular or absent at launch (never symlinks), so absent optional files
+  return `ENOENT` rather than `EPERM`; `clones/.locks` is also explicitly denied
+  after all grants, and `<common>/config`, `worktrees/<entry>` itself, and
+  non-allowlisted worktree files such as `FETCH_HEAD` stay denied even if
+  replaced concurrently.
 
 `--readable` grants a directory to read and never write, in every profile. A
 readable directory that is or is inside a writable one is refused. A step may
@@ -151,6 +229,21 @@ outbound TCP to SSH and the default egress proxy port (3128). The Seatbelt
 fetch profile also denies `.git`, after every grant, and uses a private writable cache.
 Seatbelt profiles cannot nest. When already confined, cap refuses a new
 profile or writable grant before starting the command.
+
+On macOS cap adds the single-user rules (`profiles/single-user.sb`, for a seat also
+`single-user-seat.sb`) to every profile when `single-user` in its `HOME` is a directory,
+which only the single-user install makes (hgl-ai#5423). It adds none only when that `HOME`
+is there and has no such entry. No `HOME`, one that cannot be read, or a `single-user`
+that is a link or a file is an error, and the command does not start. The rules deny
+`/bin/launchctl`, the account's preferences and all process information. A seat then
+connects on loopback to one port only: that of `HGL_AI_NOTE_ENDPOINT`, its turn's bridge,
+or 443 without it. An endpoint that is not a loopback address is an error.
+
+Cap counts and limits such a run as any other, since it is itself outside the rules. A
+plain cap inside the run cannot read its processes. Its result, time limit and stop work as
+elsewhere, but its memory limit does not act and it reports no peak: the outer limit holds.
+When its command ends it signals what is left of the command's process group. A process
+that left the group stays until the outer cap drains the run.
 
 On macOS, while a sandboxed command runs, a process count that a fork or an exit made
 incomplete is a lower bound: the memory limit applies to what it saw. Two settings in

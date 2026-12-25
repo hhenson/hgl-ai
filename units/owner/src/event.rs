@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ask;
+use crate::links;
 use crate::model::{
     Act, Answer, Choice, Decision, DecisionRef, Fate, Link, Message, OPERATOR, OWNER, Priority,
     QOption, Speaker, Thread, ThreadKind, ThreadState, Via, check_id, clipped, day_title,
@@ -55,6 +56,23 @@ impl Ask {
             return Err(format!("suggested option {s:?} is not one of the options"));
         }
         Ok(())
+    }
+
+    /// Refuse a bare `#n` in the texts of a seat's question, and as its issue. That of a release is not checked: it
+    /// quotes the titles of what landed.
+    pub fn check_references(&self) -> Result<(), String> {
+        let own = [
+            &self.title,
+            &self.context,
+            &self.question,
+            &self.reason,
+            &self.example,
+        ];
+        let options = self.options.iter().flat_map(|o| [&o.line, &o.consequence]);
+        own.into_iter()
+            .chain(&self.issue)
+            .chain(options)
+            .try_for_each(|s| links::check(s))
     }
 }
 
@@ -146,6 +164,9 @@ pub enum Body {
     Act {
         act: Act,
         request: Value,
+        /// When the passkey was touched anew for this button.
+        #[serde(default)]
+        touched_at: Option<String>,
     },
     /// A decision of the owner in one line.
     Decide {
@@ -488,7 +509,7 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
                     ..opened(ThreadKind::Conversation, seat, title, issue)
                 })
             }
-            (Body::Act { act, request }, _) => {
+            (Body::Act { act, request, .. }, _) => {
                 let said = ask::sentence(*act, request);
                 let title: String = said.chars().take(TITLE_MAX).collect();
                 Ok(opened(ThreadKind::Conversation, seat, &title, &None))
@@ -803,6 +824,15 @@ pub fn note_text(
         )),
         _ => None,
     }
+}
+
+/// The text of the note that tells an asker the operator closed its question with no answer
+/// (hgl-ai#4731). It states the operator's reason and no word of the owner.
+pub fn closed_note_text(thread: &str, reason: &str, quote: usize) -> String {
+    format!(
+        "[operator] Question {thread} was closed with no answer: {}\n",
+        clipped(reason.trim(), quote)
+    )
 }
 
 /// The text of the note that passes the owner's message `m` of `t` on to another seat. The
@@ -1148,5 +1178,19 @@ mod tests {
         assert_eq!(j["priority"], "p1");
         j["type"] = "ask".into();
         assert_eq!(serde_json::from_value::<Body>(j).unwrap(), Body::Ask(ask));
+    }
+
+    #[test]
+    fn closed_note_states_only_the_operators_reason() {
+        let text = closed_note_text("q-feedf00d", "  asked again as q-feedf00e.  ", 1024);
+        assert_eq!(
+            text,
+            "[operator] Question q-feedf00d was closed with no answer: asked again as q-feedf00e.\n"
+        );
+        let long = format!("{}END", "r".repeat(2048));
+        let cut = closed_note_text("q-feedf00d", &long, 1024);
+        assert!(cut.starts_with("[operator] Question q-feedf00d was closed with no answer: "));
+        assert!(cut.ends_with('\n'));
+        assert!(!cut.contains("END") && cut.contains(CLIPPED));
     }
 }

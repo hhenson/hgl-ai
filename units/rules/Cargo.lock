@@ -591,6 +591,7 @@ name = "hgl-ai-rules"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-nats",
  "async-trait",
  "chrono",
  "chrono-tz",
