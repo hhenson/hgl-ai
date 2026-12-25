@@ -1,6 +1,8 @@
 //! Two bridges of one host on one data directory, as in a handover (hgl-ai#4953).
+use super::super::standby::Served;
 use super::*;
 use hgl_ai_kit::hub::memory::Gate;
+use tokio::sync::oneshot;
 
 /// Start a second bridge beside the one that runs. The first one's service is kept busy
 /// until the gate opens, so the second one is given each request. Its loop has looked at
@@ -363,4 +365,145 @@ async fn a_void_number_leaves_a_turn_that_starts_at_the_other_bridge() {
     assert_eq!(w.h.doc(DOC).await, doc);
     running.stop().await.unwrap();
     w.check();
+}
+
+/// The first bridge with a worker's turn, which was told to stop, and the second one, which
+/// serves beside it. Each is its stop and its end.
+struct Rolled {
+    first: Served,
+    stop: oneshot::Sender<()>,
+    second: Served,
+    turn: Value,
+    place: Place,
+}
+
+async fn rolled(w: &W) -> Rolled {
+    let hub = || std::sync::Arc::new(w.h.p.hub.connect(&format!("bridge.{PLAYED_HOST}")));
+    let (stop_first, first) = w.h.serve_on(hub());
+    w.h.ups(1).await;
+    let (place, doc) = running_turn(w).await;
+    let (stop, second) = w.h.serve_on(hub());
+    w.h.ups(2).await;
+    stop_first.send(()).unwrap();
+    // The standby takes the lock, and comes up again.
+    w.h.ups(3).await;
+    Rolled {
+        first,
+        stop,
+        second,
+        turn: doc["turn"]["id"].clone(),
+        place,
+    }
+}
+
+/// Step the clock one beat, until the bridge that runs the turn on the note at `place` has
+/// kept that note, and `other` holds too.
+async fn beat_of(w: &W, place: &Place, other: impl Fn(&MemoryHub) -> bool) {
+    let kept = w.h.p.hub.progress_count(place);
+    w.h.p.clock.advance(chrono::Duration::seconds(31));
+    let beaten = |hub: &MemoryHub| hub.progress_count(place) > kept && other(hub);
+    w.h.p.hub.until(beaten).await;
+}
+
+/// The same for both bridges: the new one refreshes the lease of the desk.
+async fn beat_both(w: &W, place: &Place) {
+    let leases = |hub: &MemoryHub| hub.writes().iter().filter(|w| w.name == SEAT).count();
+    let seen = leases(&w.h.p.hub);
+    beat_of(w, place, |hub| leases(hub) > seen).await;
+}
+
+/// The old bridge ends its turn as if nobody had told it to stop. A request about that turn
+/// comes to the new one, which has the other seats meanwhile.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_bridge_told_to_stop_ends_its_turn_beside_the_next_one() {
+    let mut w = W::new().await;
+    w.roles.answer(2, quiet());
+    w.roles.answer(3, quiet());
+    let r = rolled(&w).await;
+    let own = w.h.send("own").await;
+    w.h.ack(&own).await;
+    let next = w.assign("next").await;
+    // Several leases long. The old one keeps its worker, and the note waits.
+    for _ in 0..6 {
+        beat_both(&w, &r.place).await;
+    }
+    assert!(!r.first.is_finished());
+    assert_eq!(notes_of(&w.roles.runs()), ["long", "own"]);
+    assert_eq!(w.h.doc(DOC).await["turn"]["id"], r.turn);
+    w.end_turn(&r.turn).await;
+    w.h.ack(&r.place).await;
+    r.first.await.unwrap().unwrap();
+    let ended = w.turns("ended");
+    let ended = ended.iter().find(|t| t.body["id"] == r.turn).unwrap();
+    assert_eq!(ended.body["outcome"], "clean", "{}", ended.body);
+    w.h.p.clock.advance(chrono::Duration::seconds(31));
+    w.h.ack(&next).await;
+    assert_eq!(notes_of(&w.roles.runs()), ["long", "own", "next"]);
+    assert!(w.turns("failed").is_empty());
+    r.stop.send(()).unwrap();
+    r.second.await.unwrap().unwrap();
+    w.check();
+}
+
+/// The host may restart only once neither bridge has a turn.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_restart_hold_in_a_handover_gets_one_stopped_after_both_are_done() {
+    let mut w = W::new().await;
+    let r = rolled(&w).await;
+    let mut held = worker_rules();
+    held["dispatch_hold"]["holds"] = json!([restart()]);
+    w.h.change(held).await;
+    w.h.p
+        .hub
+        .until(|hub| {
+            let states = messages(hub, "evt.bridge.seat");
+            states.iter().any(|m| m.body["state"] == "held")
+        })
+        .await;
+    for _ in 0..2 {
+        beat_both(&w, &r.place).await;
+    }
+    assert!(w.h.events("evt.bridge.drain").is_empty());
+    w.end_turn(&r.turn).await;
+    w.h.ack(&r.place).await;
+    r.first.await.unwrap().unwrap();
+    w.h.p.clock.advance(chrono::Duration::seconds(31));
+    w.h.p
+        .hub
+        .until(|hub| !messages(hub, "evt.bridge.drain").is_empty())
+        .await;
+    w.beats(1).await;
+    let drains = w.h.events("evt.bridge.drain");
+    assert_eq!(drains.len(), 1);
+    assert_eq!(drains[0].body["outcome"], "stopped");
+    r.stop.send(()).unwrap();
+    r.second.await.unwrap().unwrap();
+    w.check();
+}
+
+/// Another bridge still ends its turns, so this one keeps `bridge.lock` as long as its own
+/// turn runs, and lets go of its idle seats all the same.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_bridge_told_to_stop_beside_a_finishing_one_keeps_its_lock() {
+    let w = W::new().await;
+    let _finishing = finishing(&w.h);
+    let hub = std::sync::Arc::new(w.h.p.hub.connect(&format!("bridge.{PLAYED_HOST}")));
+    let (stop, served) = w.h.serve_on(hub);
+    w.h.ups(1).await;
+    let (place, _) = running_turn(&w).await;
+    stop.send(()).unwrap();
+    for _ in 0..3 {
+        beat_of(&w, &place, |_| true).await;
+    }
+    let free = |file: &str| {
+        let file = std::fs::File::open(w.h.opts.data_dir.join(file)).unwrap();
+        file.try_lock().is_ok()
+    };
+    assert!(!free("bridge.lock"));
+    assert!(!free("seats/worker.impl.demo.12.lock"));
+    assert!(free("seats/desk.lock"));
+    served.abort();
 }

@@ -748,6 +748,9 @@ pub(super) fn run(
         ending: false,
     };
     let program = opts.roles.clone();
+    if let Some(link) = &bus.link {
+        link.runs(true);
+    }
     turns.spawn(async move { (name, role_service::turn(program, job, handler, rx).await) });
     running
 }

@@ -1022,6 +1022,9 @@ impl SeatRt {
         }
         let name = self.cfg.name.clone();
         let program = opts.roles.clone();
+        if let Some(link) = &bus.link {
+            link.runs(true);
+        }
         turns.spawn(async move { (name, role_service::turn(program, job, relay, rx).await) });
         Ok(())
     }

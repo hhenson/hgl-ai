@@ -35,16 +35,17 @@ any bridge does, with an `up` of its own again. A signal ends a standby at once 
 exit 0, also while it answers `health` or takes over, and a start that then fails ends
 it with the error. It does not wait for its last pull, as a kill does not: a request
 that the hub gives to that pull comes again only after the hub's acknowledgement wait.
-The seat loop itself can work beside another one, for the handover of hgl-ai#4089 ("Two
-bridges of one host"). The program does not do so yet.
+A bridge that was told to stop lets the lock go before its last turns have ended
+([The gentle stop](#the-gentle-stop)).
 
 The boot that a bridge states is the machine's, so a restart of the program is not a
 new boot, and a stopped drain stays stopped, also where the clock was set in between:
 a boot is known by its id, and by its time only where the host or the stored answer
 has no id.
 
-SIGTERM or SIGINT ends a bridge with exit 0. Running turns are cut short, as by a
-crash, and the next start recovers them. It ends with an error, for its service
+SIGTERM or SIGINT ends a bridge with exit 0, once its running turns have ended. A second
+signal cuts them short, as a crash does, and the next start recovers them: also exit 0. It
+ends with an error, for its service
 manager to start it again, when the seat loop or the request service stops or
 the hub cannot be reached (exit 10).
 
@@ -82,6 +83,33 @@ seat's.
   from that, but never on a hold of newer rules than it has read. `stopped` is answered
   only while nobody holds `DATA/bridge.finishing`, the lock of a bridge that ends its
   last turns.
+
+## The gentle stop
+
+`src/leaving.rs` (hgl-ai#4089). At the first signal a bridge
+
+1. takes `DATA/bridge.finishing`. Where another process has it, it keeps `bridge.lock`
+   until its end, so that a third bridge stays a standby;
+2. closes every inbox, returns the notes that no turn has, and ends its request service and
+   its reports. A request that is under way has `[kit] stop_for`, and then goes back to the
+   hub for the next bridge;
+3. lets go of each seat with no turn, and then of `bridge.lock`: the standby serves;
+4. keeps the lease and the lock of each seat with a turn. It answers the host's mailbox for
+   these seats alone, follows their documents and serves the commands of their turns. It
+   lets each go once the turn's end is published, and the next bridge takes it at its beat;
+5. ends after the last turn and the last chore.
+
+- No time limit of its own ends a turn that hangs: cap ends the model's run, and
+  `bridge end turn` the rest. The request goes to the new bridge, which passes it on.
+- An outage of the hub is waited out up to the lease while a turn runs, and not at all
+  without one or after the second signal.
+- What is owed when a seat is let go, as a draft that was not confirmed, a clearing or a
+  session to forget, is in its documents, and the next bridge does it.
+- After a crash of either bridge the other one goes on. The new one recovers the seats of an
+  old one that crashed at its next beat; a new one that starts again leaves the old one's
+  alone. A capped run that outlives a crash ends before the next turn of its task (`roles`,
+  `run_lock.rs`).
+- A restart hold gets its `stopped` once both have no turn.
 
 ## The account report
 
@@ -406,10 +434,10 @@ so a reply or a closure passes the notes that wait (#2538).
 - A note that is given again replaces the handle of the one that waits, and the old
   handle returns nothing to the hub.
 - Ordinary notes that wait for one topic are judged by one look at it in each pass.
-- A stop of `Bridge::serve` returns every held delivery, so that the next
+- A stop of `Bridge::serve` returns every delivery that no running turn has, so that the next
   start is given each soon. It comes again after `return_after_s`: the hub
   may hear that the inbox closed after it hears of the return, and a note
-  that came at once could go to the stopping process. A stop does not wait
+  that came at once could go to the stopping process. A stop with no turn does not wait
   for a hub that does not answer. A request that the loop has not answered yet, as a
   bind during the start, is let go first: it is answered by what its document shows.
 - After a bridge that did not return them, they come again when their

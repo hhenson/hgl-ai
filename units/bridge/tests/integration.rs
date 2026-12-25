@@ -61,6 +61,21 @@ if [[ $request =~ '"notes":[{'.*'"id":"gated"' ]] && [ -p "DIR/gated" ]; then
   echo "$turn" > "DIR/gated"
   rm "DIR/gated"
 fi
+# A capped command that outlives its role, as after a kill of the bridge: the next turn of the
+# task ends it first (roles, run_lock.rs). The command is this script itself.
+if [[ $request =~ '"notes":[{'.*'"id":"'(capped|over)-([0-9]+)'"' ]]; then
+  issue=${BASH_REMATCH[2]}
+  if [ -f "DIR/run.$issue" ]; then
+    kill -9 "$(cat "DIR/run.$issue")" && echo "$issue" >> "DIR/left"
+    rm "DIR/run.$issue"
+  fi
+  if [ "${BASH_REMATCH[1]}" = capped ]; then
+    echo $$ > "DIR/run.$issue"
+    echo "$turn" > "DIR/at.$issue"
+    read -r _ < "DIR/go.$issue"
+    rm "DIR/run.$issue"
+  fi
+fi
 # The test says when this one ends.
 if [[ $request =~ '"notes":[{'.*'"id":"'(own-)?'gated"' ]]; then read -r _ < "DIR/go"; fi
 if [ "$session" = '"none"' ]; then
@@ -128,10 +143,19 @@ impl Program {
         )
     }
 
-    fn stop(mut self) -> ExitStatus {
+    fn stop(self) -> ExitStatus {
+        self.term();
+        self.ended()
+    }
+
+    /// Tell it to stop. Its running turns go on.
+    fn term(&self) {
         let pid = i32::try_from(self.0.id()).unwrap();
         // SAFETY: the child is not reaped yet, so the pid is still its own.
         assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    }
+
+    fn ended(mut self) -> ExitStatus {
         self.0.wait().unwrap()
     }
 }
@@ -316,16 +340,50 @@ impl Rig {
     }
 
     async fn note(&self, id: &str, kind: &str) {
+        self.note_on(12, id, kind).await;
+    }
+
+    /// A note to the implementor of demo#`issue`.
+    async fn note_on(&self, issue: u64, id: &str, kind: &str) {
         let about = About {
             repo: Some("demo".into()),
-            issue: Some(12),
+            issue: Some(issue),
             ..Default::default()
         };
         let note = Draft::new(kind, json!({"text":"work"})).id(id).about(about);
         self.coordinator
-            .send_note_to(&worker(), note)
+            .send_note_to(&worker_on(issue), note)
             .await
             .unwrap();
+    }
+
+    /// Bind the implementor of demo#`issue`, which is not [`worker`].
+    async fn bind_on(&self, issue: u64) {
+        let state = self.connect("state").await;
+        let thread = json!({"repo":"demo","issue":issue,"parts":1,"comments":[],
+            "issue_text":{"title":"Fix drain","author":"owner"},
+            "folded":{"place":1,"id":format!("issue-{issue}")}});
+        let name = format!("doc.state.thread.demo.{issue}");
+        state.doc_create(&name, thread).await.unwrap();
+        let bind = json!({"worker":worker_on(issue),"number":1,"account":"login",
+            "model":"model-a","host":HOST,"step":format!("dec-{issue}")});
+        let bound = self.ask(&self.coordinator, "req.bridge.bind", bind).await;
+        assert_eq!(bound["state"], "done", "{bound}");
+    }
+
+    /// Run the note `capped-ISSUE` of the implementor up to its gate, `go.ISSUE`, which
+    /// this gives.
+    async fn capped(&self, issue: u64) -> PathBuf {
+        let (go, at) = (
+            self.pipe(&format!("go.{issue}")),
+            self.pipe(&format!("at.{issue}")),
+        );
+        self.note_on(issue, &format!("capped-{issue}"), "note.assign")
+            .await;
+        tokio::task::spawn_blocking(move || fs::read_to_string(at).unwrap())
+            .await
+            .unwrap();
+        go
     }
 
     /// The host serves the control seat desk too.
@@ -445,7 +503,7 @@ impl Drop for Rig {
         let mut open = fs::OpenOptions::new();
         let open = open.write(true).custom_flags(libc::O_NONBLOCK);
         // The test itself can be at the pipe `gated`, on a thread of its own.
-        for name in ["go", "trees", "gated"] {
+        for name in ["go", "trees", "gated", "go.12", "go.13", "at.12", "at.13"] {
             if let Ok(mut pipe) = open.open(self.dir.path().join(name)) {
                 let _ = pipe.write_all(b"go\n");
             }
@@ -461,10 +519,14 @@ fn user() -> String {
 }
 
 fn worker() -> Seat {
+    worker_on(12)
+}
+
+fn worker_on(issue: u64) -> Seat {
     Seat::Worker {
         role: "impl".into(),
         repo: "demo".into(),
-        issue: 12,
+        issue,
     }
 }
 
@@ -658,6 +720,125 @@ async fn a_standby_that_is_stopped_or_killed_costs_the_first_one_nothing() {
     rig.note("later", "note.assign").await;
     assert_eq!(turns_of(&mut turns, 1).await, ["later"]);
     assert!(first.stop().success());
+}
+
+/// A first program with the turn of the note `gated`, which was told to stop, and the second
+/// one, which serves beside it. The first one's turn ends by the pipe.
+async fn handed_over(rig: &Rig, ups: &mut Deliveries) -> (Program, Program, PathBuf) {
+    let gate = rig.gate();
+    let at_gate = rig.at_gate();
+    let first = Program::start(rig);
+    next(ups, |_| true).await;
+    rig.bind().await;
+    rig.note("gated", "note.assign").await;
+    at_gate.await.unwrap();
+    let second = Program::start(rig);
+    let standby = next(ups, |_| true).await;
+    first.term();
+    // It comes up again once the first one has let its lock go.
+    let serves = next(ups, |_| true).await;
+    assert_eq!(serves.body["pid"], standby.body["pid"]);
+    (first, second, gate)
+}
+
+/// Whether `body` is the end that a restart gives the turn of the note `id`.
+fn cut(body: &Value, id: &str) -> bool {
+    of(body, "failed", id) && body["ending"]["kind"] == "restart"
+}
+
+/// A roll with a running turn (hgl-ai#4089).
+#[tokio::test]
+async fn a_program_told_to_stop_ends_its_turn_beside_the_next_one() {
+    let rig = Rig::new().await;
+    rig.desk().await;
+    let mut ups = rig.events("ups", "evt.bridge.up").await;
+    let mut turns = rig.events("turns", "evt.bridge.turn").await;
+    let (first, second, gate) = handed_over(&rig, &mut ups).await;
+    // The new one runs a turn of another seat, while the old one has its own.
+    rig.desk_note("own-1").await;
+    next(&mut turns, |b| of(b, "ended", "own-1")).await;
+    assert_eq!(rig.turns("gated").await, (1, 0));
+    rig.note("later", "note.assign").await;
+    fs::write(&gate, "go\n").unwrap();
+    let ended = next(&mut turns, |b| of(b, "ended", "gated")).await;
+    assert_eq!(ended.body["outcome"], "clean", "{}", ended.body);
+    assert!(first.ended().success());
+    next(&mut turns, |b| of(b, "ended", "later")).await;
+    assert_eq!(rig.turns("gated").await, (1, 1));
+    assert_eq!((rig.runs("gated"), rig.runs("later")), (1, 1));
+    rig.bind().await;
+    assert!(second.stop().success());
+}
+
+/// The second signal does what a stop did before: exit 0, and the next bridge recovers.
+#[tokio::test]
+async fn a_second_signal_cuts_the_last_turn_short() {
+    let rig = Rig::new().await;
+    let mut ups = rig.events("ups", "evt.bridge.up").await;
+    let mut turns = rig.events("turns", "evt.bridge.turn").await;
+    let (first, second, _gate) = handed_over(&rig, &mut ups).await;
+    assert!(first.stop().success());
+    next(&mut turns, |b| cut(b, "gated")).await;
+    assert_eq!(rig.turns("gated").await, (1, 1));
+    assert_eq!(rig.runs("gated"), 1);
+    assert!(second.stop().success());
+}
+
+/// The old program crashes during the handover, alone or with the new one.
+#[tokio::test]
+async fn a_turn_of_a_program_that_crashes_in_the_handover_is_recovered_once() {
+    for both in [false, true] {
+        let rig = Rig::new().await;
+        let mut ups = rig.events("ups", "evt.bridge.up").await;
+        let mut turns = rig.events("turns", "evt.bridge.turn").await;
+        let (first, second, _gate) = handed_over(&rig, &mut ups).await;
+        drop(first);
+        let last = if both {
+            drop(second);
+            Program::start(&rig)
+        } else {
+            second
+        };
+        next(&mut turns, |b| cut(b, "gated")).await;
+        assert_eq!(rig.turns("gated").await, (1, 1));
+        assert_eq!(rig.runs("gated"), 1);
+        assert!(last.stop().success());
+    }
+}
+
+/// Both programs have a turn with a capped command, and the new one is killed and starts
+/// again. What it left is ended by the next turn of that task, and the old one's turn goes
+/// on. The script plays the run lock of `roles`.
+#[tokio::test]
+async fn a_new_program_that_is_killed_leaves_the_old_ones_command_alone() {
+    let rig = Rig::new().await;
+    let mut ups = rig.events("ups", "evt.bridge.up").await;
+    let mut turns = rig.events("turns", "evt.bridge.turn").await;
+    let first = Program::start(&rig);
+    next(&mut ups, |_| true).await;
+    rig.bind().await;
+    rig.bind_on(13).await;
+    let go = rig.capped(12).await;
+    let second = Program::start(&rig);
+    next(&mut ups, |_| true).await;
+    first.term();
+    next(&mut ups, |_| true).await;
+    rig.capped(13).await;
+    drop(second);
+    let third = Program::start(&rig);
+    next(&mut turns, |b| cut(b, "capped-13")).await;
+    // A closure passes the note that the killed one did not return.
+    rig.note_on(13, "over-13", "note.closed").await;
+    next(&mut turns, |b| of(b, "ended", "over-13")).await;
+    assert_eq!(rig.lines("left"), ["13"]);
+    assert_eq!(rig.turns("capped-12").await, (1, 0));
+    fs::write(&go, "go\n").unwrap();
+    let ended = next(&mut turns, |b| of(b, "ended", "capped-12")).await;
+    assert_eq!(ended.body["outcome"], "clean", "{}", ended.body);
+    assert!(first.ended().success());
+    assert_eq!(rig.runs("capped-12"), 1);
+    assert_eq!(rig.runs("capped-13"), 1);
+    assert!(third.stop().success());
 }
 
 /// The listing walks every tree of the host, and the seat loop does not wait for it.
@@ -1205,7 +1386,7 @@ fn of(body: &Value, phase: &str, id: &str) -> bool {
 #[tokio::test]
 async fn a_displaced_workers_note_gets_no_second_turn() {
     let rig = Rig::new().await;
-    rig.gate();
+    let gate = rig.gate();
     let at_gate = rig.at_gate();
     let mut ups = rig.events("ups", "evt.bridge.up").await;
     let mut turns = rig.events("turns", "evt.bridge.turn").await;
@@ -1236,6 +1417,8 @@ async fn a_displaced_workers_note_gets_no_second_turn() {
     next(&mut turns, |b| b["phase"] == "ended" && b["id"] == turn).await;
     assert_eq!((rig.runs("gated"), rig.runs("next")), (1, 1));
     assert_eq!(rig.turns("gated").await, (1, 1));
+    // This `roles` does not hear that its turn is to end, and a stop waits for it.
+    fs::write(&gate, "go\n").unwrap();
     assert!(first.stop().success());
     assert!(second.stop().success());
 }

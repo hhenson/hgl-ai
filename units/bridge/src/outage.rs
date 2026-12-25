@@ -26,8 +26,12 @@ pub(super) struct Link {
     hub: Arc<dyn Hub>,
     shown: tuning::Shown,
     seats: Arc<watch::Sender<SeatLoop>>,
-    /// Set by a stop: no call is made again from then on.
+    /// Set by a stop: no call is made again from then on, unless a turn runs.
     stopping: Arc<AtomicBool>,
+    /// The seat loop has a turn. A stop lets it end, so its seat outlives an outage.
+    runs: Arc<AtomicBool>,
+    /// Set by the second stop, which waits for no turn.
+    cut: Arc<AtomicBool>,
     /// Why the call that waits now was not answered: of the seat loop, or in
     /// [`Link::beside`] of the service.
     fault: Arc<Mutex<Option<HubError>>>,
@@ -89,6 +93,8 @@ impl Link {
             shown,
             seats: Arc::new(watch::Sender::new(SeatLoop::Starts)),
             stopping: Default::default(),
+            runs: Default::default(),
+            cut: Default::default(),
             fault: Default::default(),
             standby: false,
         }
@@ -115,9 +121,24 @@ impl Link {
         Serving(self.clone())
     }
 
-    /// The loop is to end for a stop, which an outage must not hold up.
+    /// The loop is to end for a stop, which an outage must not hold up where no turn runs.
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::Relaxed);
+    }
+
+    /// The loop is to end now, whatever runs.
+    pub fn cut(&self) {
+        self.cut.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the seat loop has a turn.
+    pub fn runs(&self, turn: bool) {
+        self.runs.store(turn, Ordering::Relaxed);
+    }
+
+    fn gives_up(&self) -> bool {
+        let set = |flag: &AtomicBool| flag.load(Ordering::Relaxed);
+        set(&self.cut) || (set(&self.stopping) && !set(&self.runs))
     }
 
     /// From here on seats are held, and an outage is waited out.
@@ -171,7 +192,7 @@ impl Link {
                 Err(e @ HubError::Unreachable { .. })
                     if matches!(*self.seats.borrow(), SeatLoop::Serves) =>
                 {
-                    if self.stopping.load(Ordering::Relaxed) {
+                    if self.gives_up() {
                         return Err(e);
                     }
                     e
