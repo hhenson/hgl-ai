@@ -736,7 +736,7 @@ mod tests {
         ] {
             let opts = LaunchOptions::with_home(
                 Profile::Reviewer,
-                &[bad.clone()],
+                std::slice::from_ref(&bad),
                 Path::new("/bin/sh"),
                 &[],
                 Some(f.root.clone()),
