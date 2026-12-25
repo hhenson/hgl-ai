@@ -34,6 +34,9 @@ pub(super) struct Completion {
     pub unreachable: bool,
     /// The host ran out of memory in some attempt, whatever the row says.
     pub host_oom: bool,
+    /// Byte ranges in `STEP.log` holding child output (excluding supervisor
+    /// stop/limit diagnostics appended to the log).
+    pub child_ranges: Vec<std::ops::Range<u64>>,
 }
 
 /// One execution of a step: its workspace, and its command there.
@@ -168,6 +171,7 @@ impl Completion {
     fn log_lost(&mut self) {
         self.summary.log = None;
         self.summary.log_bytes = 0;
+        self.child_ranges.clear();
         for t in self.parsed.tests.iter_mut().filter(|t| t.source.is_none()) {
             (t.start, t.end) = (0, 0);
         }
@@ -504,6 +508,11 @@ impl StepContext<'_> {
                         }
                         most = most.max(wrote);
                         let offset = first.summary.log_bytes;
+                        first.child_ranges.extend(
+                            next.child_ranges
+                                .into_iter()
+                                .map(|r| r.start + offset..r.end + offset),
+                        );
                         for test in &mut next.parsed.tests {
                             if test.source.is_none() {
                                 test.start += offset;
@@ -585,12 +594,18 @@ impl StepContext<'_> {
         retrying();
         if cancel.is_cancelled() {
             first.no_retry("the retry was stopped");
+            let stopped = StepRun {
+                stopped: true,
+                ..Default::default()
+            };
+            self.append_retry_stop(step, spec, &stopped, &mut first);
             return first;
         }
         let started = Instant::now();
         if let Err(check) = self.verify_retry(spec, cancel, started) {
             if check.stopped && !check.unreachable {
                 first.retry_stopped(self.build_stop.is_cancelled());
+                self.append_retry_stop(step, spec, &check, &mut first);
             } else {
                 first.verification_failed(*check);
             }
@@ -606,6 +621,11 @@ impl StepContext<'_> {
         });
         if cancel.is_cancelled() {
             first.no_retry("the retry was stopped");
+            let stopped = StepRun {
+                stopped: true,
+                ..Default::default()
+            };
+            self.append_retry_stop(step, spec, &stopped, &mut first);
             return first;
         }
         let mut at = match clean {
@@ -663,6 +683,7 @@ impl StepContext<'_> {
                 result.wall_ms = result.wall_ms.saturating_add(run.wall.as_millis() as u64);
                 first.retry_stopped(self.build_stop.is_cancelled());
             }
+            self.append_retry_stop(step, spec, &run, &mut first);
             return first;
         }
         let saved = format!("{}@first", step.name);
@@ -721,6 +742,30 @@ impl StepContext<'_> {
         done
     }
 
+    fn append_retry_stop(
+        &self,
+        step: &Step,
+        spec: &StepSpec,
+        run: &StepRun,
+        first: &mut Completion,
+    ) {
+        if first.summary.log.is_none() {
+            return;
+        }
+        let log = self.log(step);
+        let cap = crate::cap::CapSpec::new(spec.mem_bytes).with_time(spec.time);
+        match crate::exec::launch::append_stop_reason(&log, run, &cap) {
+            Ok(()) => {
+                if let Ok(meta) = std::fs::metadata(&log) {
+                    first.summary.log_bytes = meta.len();
+                }
+            }
+            Err(e) => {
+                tracing::warn!(step = %step.name, %e, "stop reason not saved to step log");
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finish(
         &self,
@@ -751,6 +796,7 @@ impl StepContext<'_> {
                 parsed: Parsed::default(),
                 unreachable: true,
                 host_oom: false,
+                child_ranges: Vec::new(),
             };
         }
         let host_oom = r.error.as_deref() == Some(crate::build::HOST_OOM);
@@ -817,9 +863,13 @@ impl StepContext<'_> {
             }
         }
         let bytes = read_log(&log);
+        let child_end = r
+            .parsed_bytes
+            .map_or(bytes.len(), |n| bytes.len().min(n as usize));
+        let child_bytes = &bytes[..child_end];
         let mut parsed = parse::parse(
             step.parser,
-            &bytes,
+            child_bytes,
             step.patterns.as_ref(),
             &Reports {
                 files: reports
@@ -855,7 +905,7 @@ impl StepContext<'_> {
         if st.status == StepStatus::Fail
             && *own
             && !r.absent
-            && let Some(why) = exec.no_room(&bytes)
+            && let Some(why) = exec.no_room(child_bytes)
         {
             st.status = StepStatus::NotRun;
             st.reason = Some(why);
@@ -872,6 +922,7 @@ impl StepContext<'_> {
             parsed,
             unreachable: false,
             host_oom,
+            child_ranges: vec![0..child_end as u64],
         }
     }
 }
@@ -929,6 +980,7 @@ fn failed_rotation_preserves_observed_attempt_costs() {
             parsed: Parsed::default(),
             unreachable: false,
             host_oom: false,
+            child_ranges: Vec::new(),
         };
         let done = first.rotation_failed(
             StepSummary::new("suite", StepStatus::Running),

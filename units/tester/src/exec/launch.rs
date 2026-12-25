@@ -139,6 +139,7 @@ type SignalTarget = Arc<std::sync::Mutex<Option<u32>>>;
 struct StepLog {
     file: std::fs::File,
     remaining: u64,
+    written: u64,
     incomplete: bool,
     last_byte: Option<u8>,
 }
@@ -150,6 +151,7 @@ impl io::Write for StepLog {
             if self.file.write_all(&buf[..kept]).is_err() {
                 self.incomplete = true;
             } else {
+                self.written += kept as u64;
                 self.last_byte = Some(buf[kept - 1]);
             }
             self.remaining -= kept as u64;
@@ -173,7 +175,9 @@ impl StepLog {
             _ => "",
         };
         let text = format!("{prefix}{line}\n");
-        if self.file.write_all(text.as_bytes()).is_ok() {
+        if self.file.write_all(text.as_bytes()).is_err() {
+            self.incomplete = true;
+        } else {
             self.last_byte = Some(b'\n');
         }
     }
@@ -529,11 +533,12 @@ impl Launch {
         let mut output = StepLog {
             file,
             remaining: self.log_budget,
+            written: 0,
             incomplete: false,
             last_byte: None,
         };
         let mut r = self.capped(cmd, spec, &mut output, cancel, r);
-        record_stop_reason(&r, &spec, &mut output);
+        record_stop_reason(&mut r, &spec, &mut output);
         r.output_incomplete = output.incomplete;
         r
     }
@@ -1000,10 +1005,36 @@ fn stop_diagnostic(r: &StepRun, spec: &CapSpec) -> Option<String> {
     }
 }
 
-fn record_stop_reason(r: &StepRun, spec: &CapSpec, output: &mut StepLog) {
+fn record_stop_reason(r: &mut StepRun, spec: &CapSpec, output: &mut StepLog) {
     if let Some(line) = stop_diagnostic(r, spec) {
+        r.parsed_bytes = Some(output.written);
         output.append_line(&line);
     }
+}
+
+/// Append the stop or resource-limit diagnostic to an existing step log file
+/// (creating it if absent) without disturbing earlier byte ranges.
+pub(crate) fn append_stop_reason(path: &Path, r: &StepRun, spec: &CapSpec) -> io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let Some(line) = stop_diagnostic(r, spec) else {
+        return Ok(());
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(path)?;
+    let len = file.metadata()?.len();
+    let needs_newline = if len > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0u8; 1];
+        file.read_exact(&mut last)?;
+        last[0] != b'\n'
+    } else {
+        false
+    };
+    let prefix = if needs_newline { "\n" } else { "" };
+    file.write_all(format!("{prefix}{line}\n").as_bytes())
 }
 
 fn cap_output(mut reader: impl io::Read, mut dest: impl io::Write) -> io::Result<CapReply> {
@@ -2000,6 +2031,7 @@ mod tests {
             let mut output = StepLog {
                 file: tempfile::tempfile().unwrap(),
                 remaining: budget,
+                written: 0,
                 incomplete: false,
                 last_byte: None,
             };
@@ -2010,7 +2042,7 @@ mod tests {
             };
             let reply = cap_output(cap_json.as_bytes(), &mut output).unwrap();
             apply_reply(&mut run, status, reply).unwrap();
-            record_stop_reason(&run, &spec, &mut output);
+            record_stop_reason(&mut run, &spec, &mut output);
             run.output_incomplete = output.incomplete;
             output.file.rewind().unwrap();
             let mut text = String::new();
@@ -2032,6 +2064,7 @@ mod tests {
         assert_eq!(run.limit, Some("time"));
         assert!(!run.stopped);
         assert_eq!(run.exit, Some(143));
+        assert_eq!(run.parsed_bytes, Some(21));
         assert_eq!(
             log,
             "test suite::slow ... \n\
@@ -2053,6 +2086,7 @@ mod tests {
         assert_eq!(run.limit, Some("memory"));
         assert!(!run.stopped);
         assert_eq!(run.exit, Some(137));
+        assert_eq!(run.parsed_bytes, Some(20));
         assert_eq!(
             log,
             "running memory test\n\
@@ -2066,6 +2100,7 @@ mod tests {
         assert!(run.stopped);
         assert_eq!(run.limit, None);
         assert_eq!(run.exit, Some(143));
+        assert_eq!(run.parsed_bytes, Some(13));
         assert_eq!(
             log,
             "running test\n\
@@ -2076,20 +2111,22 @@ mod tests {
         let mut output = StepLog {
             file: tempfile::tempfile().unwrap(),
             remaining: PIPED_LOG_BYTES,
+            written: 0,
             incomplete: false,
             last_byte: None,
         };
-        let pre_cancel = StepRun {
+        let mut pre_cancel = StepRun {
             stopped: true,
             ..StepRun::default()
         };
-        record_stop_reason(&pre_cancel, &mem_spec, &mut output);
+        record_stop_reason(&mut pre_cancel, &mem_spec, &mut output);
+        assert_eq!(pre_cancel.parsed_bytes, Some(0));
         output.file.rewind().unwrap();
         let mut text = String::new();
         output.file.read_to_string(&mut text).unwrap();
         assert_eq!(text, "hgl-ai tester: step stopped: cancelled\n");
 
-        // Normal exits append nothing.
+        // Normal exits append nothing and leave parsed_bytes unset.
         for status in [0, 1] {
             let ok_json = format!(
                 "{{\"cap\":\"result\",\"status\":{status},\"command_status\":{status},\
@@ -2097,6 +2134,7 @@ mod tests {
             );
             let (run, log) = run_case(b"done\n", PIPED_LOG_BYTES, mem_spec, status, &ok_json);
             assert_eq!(run.exit, Some(status));
+            assert_eq!(run.parsed_bytes, None);
             assert_eq!(log, "done\n");
         }
 
@@ -2104,9 +2142,40 @@ mod tests {
         let short_spec = CapSpec::new(1 << 30).with_time(Duration::from_secs(10));
         let (run, log) = run_case(b"abcdef", 4, short_spec, 143, time_json);
         assert!(run.output_incomplete);
+        assert_eq!(run.parsed_bytes, Some(4));
         assert_eq!(
             log,
             "abcd\n\
+             hgl-ai tester: step stopped: reached its 10s time limit (exit 143)\n"
+        );
+
+        // A failed diagnostic write propagates through the incomplete flag.
+        let dir = tempfile::tempdir().unwrap();
+        let ro_path = dir.path().join("readonly.log");
+        std::fs::write(&ro_path, b"").unwrap();
+        let mut ro_output = StepLog {
+            file: std::fs::File::open(&ro_path).unwrap(),
+            remaining: PIPED_LOG_BYTES,
+            written: 0,
+            incomplete: false,
+            last_byte: None,
+        };
+        let mut timed_out = StepRun {
+            limit: Some("time"),
+            exit: Some(143),
+            ..StepRun::default()
+        };
+        record_stop_reason(&mut timed_out, &time_spec, &mut ro_output);
+        assert!(ro_output.incomplete);
+        assert_eq!(timed_out.parsed_bytes, Some(0));
+
+        // append_stop_reason adds a leading newline only when the file lacks one.
+        let retained = dir.path().join("retained.log");
+        std::fs::write(&retained, b"error: first").unwrap();
+        append_stop_reason(&retained, &timed_out, &short_spec).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&retained).unwrap(),
+            "error: first\n\
              hgl-ai tester: step stopped: reached its 10s time limit (exit 143)\n"
         );
     }
@@ -2114,7 +2183,7 @@ mod tests {
     #[test]
     fn stop_diagnostic_preserves_output_parser_compatibility() {
         use crate::parse::{Reports, parse};
-        use crate::recipe::ParserKind;
+        use crate::recipe::{ParserKind, Patterns};
         use std::io::{Read, Seek, Write};
 
         let spec = CapSpec::new(2 << 30).with_time(Duration::from_secs(300));
@@ -2136,91 +2205,98 @@ mod tests {
                 ..StepRun::default()
             },
         ];
-        let append = |base: &[u8], run: &StepRun| -> Vec<u8> {
+        let append = |base: &[u8], run: &StepRun| -> (Vec<u8>, usize) {
             let mut output = StepLog {
                 file: tempfile::tempfile().unwrap(),
                 remaining: PIPED_LOG_BYTES,
+                written: 0,
                 incomplete: false,
                 last_byte: None,
             };
             output.write_all(base).unwrap();
-            record_stop_reason(run, &spec, &mut output);
+            let mut run = run.clone();
+            record_stop_reason(&mut run, &spec, &mut output);
             output.file.rewind().unwrap();
             let mut bytes = Vec::new();
             output.file.read_to_end(&mut bytes).unwrap();
-            bytes
+            let parsed_end = run.parsed_bytes.unwrap() as usize;
+            (bytes, parsed_end)
         };
         let empty = Reports { files: vec![] };
 
         for run in &stopped_runs {
-            // Cargo (both with and without a trailing newline).
+            // Cargo (including an open panic section cut off mid-output).
             for base in [
                 &b"test a::passes ... ok\ntest a::fails ... FAILED\n"[..],
                 &b"test a::passes ... ok\ntest a::fails ... FAILED"[..],
+                &b"test a ... FAILED\n---- a stdout ----\n\
+                   thread 'a' panicked at src/lib.rs:3:5:\nboom\n"[..],
             ] {
-                let with_diag = append(base, run);
+                let (with_diag, end) = append(base, run);
+                assert!(with_diag.len() > end);
                 let before = parse(ParserKind::Cargo, base, None, &empty);
-                let after = parse(ParserKind::Cargo, &with_diag, None, &empty);
+                let after = parse(ParserKind::Cargo, &with_diag[..end], None, &empty);
                 assert_eq!(after, before);
                 assert!(after.errors.is_empty() && after.warnings.is_empty());
             }
 
-            // CTest keeps test names, outcomes, and messages without spurious errors.
+            // CTest preserves exact byte ranges as well as names, outcomes, and messages.
             let ctest = b"\
 1/2 Test #1: alpha ....................   Passed    0.01 sec
 2/2 Test #2: beta .....................***Failed    0.02 sec
 ";
-            let with_diag = append(ctest, run);
+            let (with_diag, end) = append(ctest, run);
             let before = parse(ParserKind::Ctest, ctest, None, &empty);
-            let after = parse(ParserKind::Ctest, &with_diag, None, &empty);
-            assert_eq!(after.tests.len(), before.tests.len());
-            for (got, want) in after.tests.iter().zip(&before.tests) {
-                assert_eq!(
-                    (&got.name, got.outcome, &got.message),
-                    (&want.name, want.outcome, &want.message)
-                );
-            }
+            let after = parse(ParserKind::Ctest, &with_diag[..end], None, &empty);
+            assert_eq!(after, before);
             assert!(after.errors.is_empty() && after.warnings.is_empty());
 
             // JUnit and Catch2 (complete inline XML and truncated inline XML).
             for kind in [ParserKind::Junit, ParserKind::Catch2] {
                 let complete = b"<testsuite><testcase name=\"ok\"/>\
                     <testcase name=\"bad\"><failure message=\"boom\"/></testcase></testsuite>\n";
-                let with_diag = append(complete, run);
+                let (with_diag, end) = append(complete, run);
                 let before = parse(kind, complete, None, &empty);
-                let after = parse(kind, &with_diag, None, &empty);
+                let after = parse(kind, &with_diag[..end], None, &empty);
                 assert!(!after.incomplete_xml);
                 assert_eq!(after, before);
 
                 let cut = b"<testsuite><testcase name=\"ok\"/><testcase name=\"cut\"";
-                let with_diag = append(cut, run);
+                let (with_diag, end) = append(cut, run);
                 let before = parse(kind, cut, None, &empty);
-                let after = parse(kind, &with_diag, None, &empty);
+                let after = parse(kind, &with_diag[..end], None, &empty);
                 assert!(after.incomplete_xml);
                 assert_eq!(after, before);
             }
 
-            // HglTest, pytest, Lines, Gcc, Clang, and Msvc emit no spurious diagnostics.
+            // HglTest, open pytest failure sections, and Lines with custom error patterns.
             let hgl = b"passed executable a\nFAILED rejection b\n    detail\n";
-            let with_diag = append(hgl, run);
+            let (with_diag, end) = append(hgl, run);
             assert_eq!(
-                parse(ParserKind::HglTest, &with_diag, None, &empty),
+                parse(ParserKind::HglTest, &with_diag[..end], None, &empty),
                 parse(ParserKind::HglTest, hgl, None, &empty)
             );
-            let pytest = b"=== short test summary info ===\nFAILED a.py::test_x - assert 1 == 2\n";
-            let with_diag = append(pytest, run);
+            let pytest = b"=== FAILURES ===\n___ test_x ___\nassert 1 == 2\n";
+            let (with_diag, end) = append(pytest, run);
             assert_eq!(
-                crate::parse::failed_tests(&with_diag, 1),
+                crate::parse::failed_tests(&with_diag[..end], 1),
                 crate::parse::failed_tests(pytest, 1)
             );
+            let custom = Patterns {
+                error: vec!["time limit|memory cap|cancelled".into()],
+                warning: vec![],
+            };
+            let (with_diag, end) = append(b"", run);
+            let parsed = parse(ParserKind::Lines, &with_diag[..end], Some(&custom), &empty);
+            assert!(parsed.errors.is_empty(), "{parsed:?}");
             for kind in [
                 ParserKind::Lines,
                 ParserKind::Gcc,
                 ParserKind::Clang,
                 ParserKind::Msvc,
             ] {
-                let with_diag = append(b"step output\n", run);
-                let parsed = parse(kind, &with_diag, None, &empty);
+                let (with_diag, end) = append(b"step output\n", run);
+                let parsed = parse(kind, &with_diag[..end], None, &empty);
                 assert!(parsed.errors.is_empty(), "{kind:?}: {parsed:?}");
                 assert!(parsed.warnings.is_empty(), "{kind:?}: {parsed:?}");
             }
