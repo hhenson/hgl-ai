@@ -48,8 +48,8 @@ const WAITS: [&str; 13] = [
     "turn",
 ];
 const USAGE: &str = "status [--repo REPO] [--state STATE] [--for WAIT] [--limit N] | \
-    status REPO#N | status day [YYYY-MM-DD] | status usual [REPO] | state get KEY | \
-    state list KIND [--prefix PREFIX] [--limit N | --count] | \
+    status REPO#N | status day [YYYY-MM-DD] | status usual [REPO] | state health | \
+    state get KEY | state list KIND [--prefix PREFIX] [--limit N | --count] | \
     state override [WAY ITEM --reason REASON [--thread ID] [--id ID]]";
 
 pub async fn rules(hub: &dyn Hub, name: &str) -> Result<Option<Value>> {
