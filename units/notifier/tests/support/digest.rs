@@ -2,7 +2,7 @@
 //! on scripted time with no sleeps.
 
 use super::*;
-use hgl_ai_kit::clock::utc_stamp;
+use hgl_ai_kit::{Clock as _, clock::utc_stamp};
 use hgl_ai_notifier::{digest, schema};
 
 impl Fleet {
