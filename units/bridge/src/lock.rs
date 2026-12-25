@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 pub struct FileLock {
@@ -19,22 +19,35 @@ impl FileLock {
     /// Take the lock without waiting; `Ok(None)` when another holder has it. The holder's
     /// pid is written into the file for diagnostics.
     pub fn try_exclusive(path: &Path) -> std::io::Result<Option<FileLock>> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        if !try_flock(&file)? {
+        let file = open(path)?;
+        if !flock(&file, libc::LOCK_EX | libc::LOCK_NB)? {
             return Ok(None);
         }
-        file.set_len(0)?;
-        file.rewind()?;
-        let _ = writeln!(file, "{}", std::process::id());
-        Ok(Some(FileLock { file }))
+        Self::taken(file).map(Some)
+    }
+
+    /// Wait for the lock. The wait has a thread of its own, which does not hold up the
+    /// end of the program, as a blocking task of the runtime would. If nobody waits any
+    /// longer, the thread lets the lock go.
+    pub async fn wait(path: PathBuf) -> std::io::Result<FileLock> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let take = move || {
+            let file = open(&path)?;
+            while !flock(&file, libc::LOCK_EX)? {}
+            Self::taken(file)
+        };
+        std::thread::Builder::new()
+            .name("lock".into())
+            .spawn(move || drop(tx.send(take())))?;
+        rx.await.map_err(std::io::Error::other)?
+    }
+
+    fn taken(file: File) -> std::io::Result<FileLock> {
+        let mut lock = FileLock { file };
+        lock.file.set_len(0)?;
+        lock.file.rewind()?;
+        let _ = writeln!(lock.file, "{}", std::process::id());
+        Ok(lock)
     }
 
     /// Whether nobody holds the lock at `path`. It makes no file, and leaves the one
@@ -45,7 +58,7 @@ impl FileLock {
             file => file?,
         };
         // The probe's own lock goes as `held` does.
-        let held = try_flock(&file)?.then(|| FileLock { file });
+        let held = flock(&file, libc::LOCK_EX | libc::LOCK_NB)?.then(|| FileLock { file });
         Ok(held.is_some())
     }
 }
@@ -109,22 +122,31 @@ impl SeatLocks {
     }
 }
 
-fn file(data: &Path, name: &str) -> std::path::PathBuf {
+fn file(data: &Path, name: &str) -> PathBuf {
     data.join("seats").join(format!("{name}.lock"))
 }
-#[cfg(unix)]
-fn try_flock(f: &File) -> std::io::Result<bool> {
+fn open(path: &Path) -> std::io::Result<File> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+/// `false`: another holder has it, or a signal cut the wait short.
+fn flock(f: &File, how: libc::c_int) -> std::io::Result<bool> {
     use std::os::fd::AsRawFd;
     // SAFETY: flock(2) on a descriptor this function borrows; no memory is shared.
-    let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if r == 0 {
+    if unsafe { libc::flock(f.as_raw_fd(), how) } == 0 {
         return Ok(true);
     }
     let e = std::io::Error::last_os_error();
-    if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-        Ok(false)
-    } else {
-        Err(e)
+    match e.raw_os_error() {
+        Some(libc::EWOULDBLOCK | libc::EINTR) => Ok(false),
+        _ => Err(e),
     }
 }
 #[cfg(test)]
@@ -149,6 +171,21 @@ mod tests {
         assert_eq!(holder(&p), Some(std::process::id()));
         drop(a);
         assert!(FileLock::try_exclusive(&p).unwrap().is_some());
+    }
+    /// A wait that is given up does not keep the lock that it then gets.
+    #[tokio::test]
+    async fn waited_for_until_the_holder_lets_go() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("bridge.lock");
+        let a = FileLock::try_exclusive(&p).unwrap().expect("free");
+        let mut given_up = Box::pin(FileLock::wait(p.clone()));
+        assert!(futures::poll!(&mut given_up).is_pending());
+        drop(given_up);
+        let mut b = Box::pin(FileLock::wait(p.clone()));
+        assert!(futures::poll!(&mut b).is_pending());
+        drop(a);
+        let _b = b.await.unwrap();
+        assert!(FileLock::try_exclusive(&p).unwrap().is_none());
     }
     #[test]
     fn a_probe_makes_no_file_and_takes_no_lock() {

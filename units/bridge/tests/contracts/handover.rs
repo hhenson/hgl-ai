@@ -340,3 +340,27 @@ async fn a_bind_again_does_not_write_over_a_clearing_that_is_not_stated() {
     running.stop().await.unwrap();
     w.check();
 }
+
+/// The turn is written and its note is not claimed yet: a number made void at the other
+/// bridge fences no note, so the turn starts.
+#[tokio::test(start_paused = true)]
+async fn a_void_number_leaves_a_turn_that_starts_at_the_other_bridge() {
+    let mut w = W::new().await;
+    let (_, mut doc) = running_worker(&w, false).await;
+    doc["turn"]["notes"] = json!(["unclaimed"]);
+    let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+    let at = bridge.doc_get(DOC).await.unwrap().unwrap().revision;
+    bridge.doc_update(DOC, doc.clone(), at).await.unwrap();
+    let _held = has_seat(&w.h, "worker.impl.demo.12");
+    let running = w.start().await;
+    let void = json!({"worker":worker("impl"),"number":2,"host":PLAYED_HOST,"step":"dec-void",
+        "void":true});
+    let reply = w.ask(void).await;
+    assert_eq!(reply["state"], "done", "{reply}");
+    let note = bridge.doc_get("doc.bridge.note.unclaimed").await.unwrap();
+    assert!(note.is_none());
+    doc["voided"] = json!([2]);
+    assert_eq!(w.h.doc(DOC).await, doc);
+    running.stop().await.unwrap();
+    w.check();
+}

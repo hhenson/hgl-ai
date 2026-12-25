@@ -2020,10 +2020,13 @@ impl Bridge {
                 // Whether it would write at all builds no end: that needs the
                 // turn's start, which the cut may have to rebuild.
                 let mut admitted = true;
-                let displaces = matches!(
-                    bindings::bind(old.as_ref(), body, &msg.env.id, host, false, now)?,
-                    bindings::Bind::Write(_)
-                ) && old.as_ref().is_some_and(|v| v.get("turn").is_some());
+                // A void number leaves the turn as it is, for the bridge that runs it.
+                let displaces = !void
+                    && matches!(
+                        bindings::bind(old.as_ref(), body, &msg.env.id, host, false, now)?,
+                        bindings::Bind::Write(_)
+                    )
+                    && old.as_ref().is_some_and(|v| v.get("turn").is_some());
                 if displaces && let Some(value) = &mut old {
                     match work::cut(&self.bus, value, &self.state.rules, ours).await? {
                         Some(work::Cut::Admitted(turn)) => {
