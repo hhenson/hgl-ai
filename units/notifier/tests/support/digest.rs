@@ -1051,7 +1051,7 @@ async fn a_digest_tick_honors_instead_wakes_for_the_deputy() {
         "per_day": 10,
         "minutes": 10,
     }]);
-    let mut fleet = Fleet::waking(rows, 0).await;
+    let mut fleet = Fleet::waking(rows.clone(), 0).await;
     let mut up = fleet.start().await;
 
     fleet

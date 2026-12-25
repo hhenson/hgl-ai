@@ -1661,7 +1661,7 @@ mod tests {
                 ..About::default()
             };
             let draft = Draft::new(QUESTION, body)
-                .id(&format!("ask-{i}"))
+                .id(format!("ask-{i}"))
                 .about(about)
                 .from_seat("seat-a", "implementor");
             last_seq = bridge.publish(draft).await.unwrap().place.seq;
@@ -1690,7 +1690,7 @@ mod tests {
                 "user": "github:owner",
                 "choice": "accept",
             });
-            let draft = Draft::new(ANSWER, body).id(&format!("ans-{i}"));
+            let draft = Draft::new(ANSWER, body).id(format!("ans-{i}"));
             owner.publish(draft).await.unwrap();
         }
 
