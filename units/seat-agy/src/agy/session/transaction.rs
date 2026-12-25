@@ -4,7 +4,7 @@
 //!
 //! A turn can write here and over the session files, so nothing in them may
 //! wedge import or forget (#2801). The caller holds the binding.
-use super::{TAG, conversation, id_ok, local, read, stage, write};
+use super::{DB, PB, TAG, conversation_as, form_of, id_ok, local, read, stage, write};
 use std::{
     fs, io,
     os::unix::fs::{MetadataExt as _, PermissionsExt as _},
@@ -82,10 +82,10 @@ fn restore(path: &Path, backup: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The conversation of a pending record. `None`: import never writes one like
+/// The conversation of a pending record, and the form of its file. `None`: import never writes one like
 /// this, so a turn did, and there is nothing to restore. A read that fails
 /// says neither, and the record stays.
-fn pending(work: &Path) -> io::Result<Option<String>> {
+fn pending(work: &Path) -> io::Result<Option<(String, &'static str)>> {
     for (name, needed) in [
         ("id", true),
         (PENDING, true),
@@ -110,7 +110,14 @@ fn pending(work: &Path) -> io::Result<Option<String>> {
         }
     }
     match read(&work.join("id"), 128) {
-        Ok(id) => Ok(String::from_utf8(id).ok().filter(|id| id_ok(id))),
+        // The bare id is a message file's, as in a record of an earlier version.
+        Ok(name) => Ok(String::from_utf8(name).ok().and_then(|name| {
+            let (id, form) = match name.strip_suffix(".db") {
+                Some(id) => (id, DB),
+                None => (name.as_str(), PB),
+            };
+            id_ok(id).then(|| (id.to_owned(), form))
+        })),
         // No error of the system: its size or links, which import would not
         // have written.
         Err(e) if e.raw_os_error().is_none() => Ok(None),
@@ -126,8 +133,8 @@ pub(super) fn recover(dir: &Path) -> io::Result<()> {
     let work = dir.join(WORK);
     if there(&work)? && work.symlink_metadata()?.is_dir() {
         open_up(&work)?;
-        if let Some(id) = pending(&work)? {
-            restore(&conversation(dir, &id)?, &work.join("data"))?;
+        if let Some((id, form)) = pending(&work)? {
+            restore(&conversation_as(dir, &id, form)?, &work.join("data"))?;
             restore(&dir.join(TAG), &work.join("tag"))?;
             remove(&work.join(PENDING))?;
         }
@@ -143,13 +150,23 @@ pub(super) fn install(
     record: &[u8],
     commit: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    let file = conversation(dir, id)?;
+    let form = form_of(data);
+    // The database would hide a message file that is imported beside it.
+    if form == PB && there(&conversation_as(dir, id, DB)?)? {
+        return Err(io::Error::other("this conversation is a database here"));
+    }
+    let file = conversation_as(dir, id, form)?;
     let tag = dir.join(TAG);
     let staged_data = stage(&file, data)?;
     let staged_tag = stage(&tag, encoded)?;
     let work = dir.join(WORK);
     let tmp = tempfile::tempdir_in(dir)?;
-    write(&tmp.path().join("id"), id.as_bytes())?;
+    let name = if form == DB {
+        format!("{id}.db")
+    } else {
+        id.to_owned()
+    };
+    write(&tmp.path().join("id"), name.as_bytes())?;
     write(&tmp.path().join(PENDING), record)?;
     fs::rename(tmp.path(), &work)?;
     let _ = tmp.keep();

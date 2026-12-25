@@ -666,12 +666,37 @@ fn encode_tag(tag: &Tag) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn conversation(dir: &Path, id: &str) -> io::Result<PathBuf> {
+/// The forms of a conversation's file: agy 1.6 writes a SQLite database, earlier ones a
+/// message (hgl-ai#5313). A database's log has what is not written back yet.
+const DB: &str = "db";
+const PB: &str = "pb";
+const LOG: &str = "db-wal";
+
+/// The file of `id` in the form `form`. Its own name may be anything a turn left there.
+/// No reader follows it.
+fn conversation_as(dir: &Path, id: &str, form: &str) -> io::Result<PathBuf> {
     if !id_ok(id) {
         return Err(io::Error::other("invalid conversation id"));
     }
-    // Its own name may be anything a turn left there. No reader follows it.
-    Ok(local(dir, Path::new(CONVERSATIONS))?.join(format!("{id}.pb")))
+    Ok(local(dir, Path::new(CONVERSATIONS))?.join(format!("{id}.{form}")))
+}
+
+/// The file of `id`: the database if there is one.
+fn conversation(dir: &Path, id: &str) -> io::Result<PathBuf> {
+    let db = conversation_as(dir, id, DB)?;
+    if db.symlink_metadata().is_ok() {
+        return Ok(db);
+    }
+    conversation_as(dir, id, PB)
+}
+
+/// The form that a conversation with these bytes has.
+fn form_of(data: &[u8]) -> &'static str {
+    if data.starts_with(b"SQLite format 3\0") {
+        DB
+    } else {
+        PB
+    }
 }
 
 fn selected(dir: &Path, b: &Binding, session: &str) -> Result<Tag, Refusal> {
@@ -812,6 +837,13 @@ pub struct Exported {
 /// Prefix the opaque vendor file with its id to restore its name on import.
 pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Exported, Refusal> {
     let (dir, tag) = hold_session(login, b, session)?;
+    let log = conversation_as(&dir, &tag.id, LOG).map_err(|e| Refusal::io("session", e))?;
+    if log.symlink_metadata().is_ok_and(|m| m.len() > 0) {
+        return Err(Refusal::new(
+            "no-session",
+            "the conversation is not written back to its file",
+        ));
+    }
     let mut bytes = format!("{}\n", tag.id).into_bytes();
     let content = conversation(&dir, &tag.id)
         .and_then(|p| read(&p, MAX_BUNDLE - bytes.len() as u64))
@@ -1080,7 +1112,8 @@ fn keep(login: &Path, dir: &Held, now: DateTime<Utc>) -> io::Result<()> {
         let Ok(name) = entry.file_name().to_str() else {
             continue;
         };
-        if !name.strip_suffix(".pb").is_some_and(id_ok) {
+        let form = name.split_once('.');
+        if !form.is_some_and(|(id, form)| id_ok(id) && [DB, PB, LOG].contains(&form)) {
             continue;
         }
         let stat = statat(&from, name, AtFlags::SYMLINK_NOFOLLOW)?;
@@ -1391,6 +1424,59 @@ mod tests {
             let file = outside.join(rest).join("C1.pb");
             assert_eq!(fs::read(file).unwrap(), b"data", "{parent}");
         }
+    }
+
+    #[test]
+    fn a_database_is_a_conversation_like_a_message_file() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = worker();
+        let bundle = b"C1\nSQLite format 3\0first";
+        import_as(login, bundle).unwrap();
+        let dir = directory(login, &b).unwrap();
+        let file = dir.join(CONVERSATIONS).join("C1.db");
+        assert_eq!(fs::read(&file).unwrap(), bundle[3..]);
+        // What a turn left in the earlier form does not hide it.
+        fs::write(file.with_extension(PB), "earlier").unwrap();
+        assert_eq!(conversation(&dir, "C1").unwrap(), file);
+        assert_eq!(resume(login, &b, "C1", "model").ok().unwrap().1, "C1");
+        // A message file of the same id is no session beside it, and replaces nothing.
+        assert!(import_as(login, b"C1\nsecond").is_err());
+        assert_eq!(fs::read(&file).unwrap(), bundle[3..]);
+
+        let out = login.join("bundle");
+        export(login, &b, "C1", &out).ok().unwrap();
+        assert_eq!(fs::read(&out).unwrap(), bundle);
+        fs::write(file.with_extension(LOG), "not written back").unwrap();
+        let refused = export(login, &b, "C1", &login.join("later")).err().unwrap();
+        assert!(refused.error.contains("not written back"));
+
+        fs::write(file.with_extension("db-shm"), "shared memory").unwrap();
+        assert!(forget(login, &b).unwrap());
+        let mut kept: Vec<_> = ended(login)[0]
+            .read_dir()
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        kept.sort();
+        assert_eq!(kept, ["C1.db", "C1.db-wal", "C1.pb"]);
+    }
+
+    #[test]
+    fn a_failed_import_restores_the_prior_database() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let data = conversation_as(dir, "C1", DB).unwrap();
+        private_dir(data.parent().unwrap()).unwrap();
+        fs::write(&data, "original").unwrap();
+        let new = b"SQLite format 3\0new";
+        let result = transaction::install(dir, "C1", new, b"new tag", b"", |_| {
+            assert_eq!(fs::read(&data)?, new);
+            Err(io::Error::other("mark installation failed"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(data).unwrap(), b"original");
+        assert!(!dir.join(TAG).exists());
     }
 
     #[test]
