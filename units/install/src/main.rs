@@ -297,20 +297,32 @@ async fn dispatch(args: &[&str], json: bool) -> Result<ExitCode> {
             ["doctor"] => doctor::run(&client::Host::open()?).await?,
             ["doctor", "backup", src, pin, rest @ ..] => {
                 use hgl_ai_kit::{Clock, UtcClock};
-                let limit = match rest {
-                    [] => forge::backup::MAX_AGE_SECS,
-                    ["--max-age-secs", limit] => limit.parse()?,
-                    _ => anyhow::bail!("see help doctor"),
-                };
-                (
-                    vec![forge::backup::doctor_check(
-                        src.as_ref(),
-                        pin,
-                        UtcClock.now().timestamp(),
-                        limit,
-                    )],
-                    false,
-                )
+                let (mut limit, mut scratch) = (forge::backup::MAX_AGE_SECS, None);
+                let mut rest = rest;
+                loop {
+                    rest = match rest {
+                        [] => break,
+                        ["--max-age-secs", secs, more @ ..] => {
+                            limit = secs.parse()?;
+                            more
+                        }
+                        ["--verify-restore", dir, more @ ..] => {
+                            scratch = Some(*dir);
+                            more
+                        }
+                        _ => anyhow::bail!("see help doctor"),
+                    };
+                }
+                let mut checks = vec![forge::backup::doctor_check(
+                    src.as_ref(),
+                    pin,
+                    UtcClock.now().timestamp(),
+                    limit,
+                )];
+                if let Some(dir) = scratch {
+                    checks.push(forge::backup::practise(src.as_ref(), pin, dir.as_ref()));
+                }
+                (checks, false)
             }
             _ => anyhow::bail!("see help doctor"),
         };
@@ -360,6 +372,12 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["install", "restore", src, dst, sha] => {
             return forge::backup::transfer(src.as_ref(), dst.as_ref(), Some(sha));
+        }
+        ["install", "restore", src, dst, sha, "--replace"] => {
+            return forge::backup::replace(src.as_ref(), dst.as_ref(), sha);
+        }
+        ["install", "prune-backups", dir, "--keep", keep] => {
+            return forge::backup::prune(dir.as_ref(), keep.parse()?);
         }
         ["install"] | ["install", "prepare"] => Mode::Prepare,
         ["install", "apply"] => Mode::Apply,
@@ -655,7 +673,7 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["help", "install"] | ["install", "--help"] | ["help", "doctor"] => {
             report!(
-                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall mac-pairs < FILE\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall release FILE (as root)\ninstall pairs FILE (as root)\ninstall pair UNIT [--release COMMIT.BUILD|--back]\ninstall rights < request\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall clear-reads\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
+                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall mac-pairs < FILE\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall release FILE (as root)\ninstall pairs FILE (as root)\ninstall pair UNIT [--release COMMIT.BUILD|--back]\ninstall rights < request\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall clear-reads\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256 [--replace]\ninstall prune-backups DIR --keep COUNT\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--verify-restore DIR] [--json]"
             );
             return Ok(());
         }

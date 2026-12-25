@@ -362,9 +362,14 @@ pub(crate) async fn serve(
     worker.quiesce();
     worker.drained().await;
     worker.share_peaks(h.as_ref()).await;
-    if let Some(ownership) = owning {
+    if let Some(ownership) = owning
+        && !ownership.is_finished()
+    {
         ownership.abort();
+        // Its work must have stopped before another builder gets the lock.
+        let _ = ownership.await;
     }
+    worker.recovery_ended().await;
     if let Some(resources) = resources {
         resources.abort();
     }

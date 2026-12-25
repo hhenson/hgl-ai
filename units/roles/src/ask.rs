@@ -1074,6 +1074,7 @@ impl TurnHandler<'_> {
             "a review cannot ask the owner: its turn never gets the answer. Say it in your \
              verdict"
         );
+        ensure!(!j.debugs(), crate::debug::REPORT_ALONE);
         let Words { thread, mut body } = words;
         if j.deputy() {
             crate::deputy::stamp(j, &mut body);
