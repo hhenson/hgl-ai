@@ -591,7 +591,10 @@ mod tests {
         assert!(hub.doc_get(&odd).await.unwrap().is_some());
 
         let out = signed_out_keys(dir.path());
-        assert!(out.contains(&"user:alice@example.com".to_owned()), "{out:?}");
+        assert!(
+            out.contains(&"user:alice@example.com".to_owned()),
+            "{out:?}"
+        );
         assert!(out.contains(&session_key(&alice_a.id)), "{out:?}");
         assert!(out.contains(&session_key(&alice_b.id)), "{out:?}");
         assert!(!out.contains(&session_key(&bob.id)), "{out:?}");
