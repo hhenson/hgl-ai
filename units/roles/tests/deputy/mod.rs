@@ -4,7 +4,7 @@ use super::lines::rules;
 use super::relay::{Held, Taken, answer, error, read_doc, send};
 use super::said::{kinds, refused};
 use super::*;
-use std::net::TcpListener;
+use std::{io::ErrorKind, net::TcpListener};
 
 /// The bridge gives a turn without a binding's number no `--prepared-v1`.
 const ARGS: [&str; 3] = ["--request", "request", "--json"];
@@ -298,17 +298,25 @@ fn evicted(f: &Fixture) -> (Value, Value, Value) {
     (req, first, spoken(&r))
 }
 
+/// Unit owner's answer to a search for a place, with `newer` messages after these.
+fn page(messages: Value, newer: u64) -> Value {
+    json!({"ok":{"id":"req-1","state":"done",
+        "value":{"thread":THREAD,"messages":messages,"older":0,"newer":newer}}})
+}
+
+/// The deputy's message `said` without its links, as another one.
+fn unmarked(said: &Value) -> Value {
+    let mut other = said.clone();
+    other["id"] = json!("evt-3953-0009");
+    other["links"] = json!([]);
+    other
+}
+
 #[test]
 fn an_answer_that_the_record_has_lost_is_found_among_the_older_messages() {
     let f = Fixture::deputy();
     let (req, first, said) = evicted(&f);
-    let page = |messages: Value, newer: u64| {
-        json!({"ok":{"id":"req-1","state":"done",
-            "value":{"thread":THREAD,"messages":messages,"older":0,"newer":newer}}})
-    };
-    let mut other = said.clone();
-    other["id"] = json!("evt-3953-0009");
-    other["links"] = json!([]);
+    let other = unmarked(&said);
     let pages = |bridge: &TcpListener| {
         after(bridge, FIRST, &page(json!([first, other]), 2));
         after(bridge, "evt-3953-0009", &page(json!([other, said]), 1));
@@ -316,6 +324,78 @@ fn an_answer_that_the_record_has_lost_is_found_among_the_older_messages() {
     let r = f.while_held_with(&req, &ARGS, pages, |_| panic!("a model ran"));
     quiet(&f, &r);
     assert_eq!(f.run.runs().len(), 1);
+}
+
+#[test]
+fn a_message_left_to_its_own_note_takes_no_answered_one_with_it() {
+    let f = Fixture::deputy();
+    let third = "req-3953-0003";
+    let mut last = second();
+    last["id"] = json!(third);
+    let mut short = second();
+    short["body"] =
+        json!("And\n[... shortened in the record; `hgl-ai thread show` reads it whole]");
+    let mut req = request();
+    messages(&mut req).extend([short, last.clone()]);
+    f.agent(REPLY);
+    let r = f.turn(&req);
+    let said = spoken(&r);
+    assert_eq!(said["links"][0], mark(FIRST));
+    assert_eq!(said["links"][1], mark(third));
+
+    // The record has lost the third message's link from that answer.
+    let mut cut = said.clone();
+    cut["links"] = json!([mark(FIRST)]);
+    messages(&mut req).push(cut);
+    req["owner_thread"]["record"]["cut"] = json!(true);
+    let first = |bridge: &TcpListener| {
+        after(bridge, SECOND, &page(json!([second(), last, said]), 0));
+        not_yet(bridge);
+    };
+    let r = f.while_held_with(&of_second(req), &ARGS, first, |held| say(&held));
+    assert_eq!(kinds(&r), [QUESTION, USAGE], "{r}");
+    let links = &r["messages"][0]["body"]["links"];
+    assert_eq!(*links, json!([mark(SECOND), {"to":"demo#12"}]));
+    let prompt = f.text("prompt");
+    assert!(!prompt.contains("in the same reply"), "{prompt}");
+}
+
+#[test]
+fn an_end_while_the_older_messages_are_read_stops_the_turn() {
+    for known in [true, false] {
+        let f = Fixture::deputy();
+        let (req, first, said) = evicted(&f);
+        let bridge = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut role = f
+            .bridged(&req, &bridge, &ARGS)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let taken = Taken::next(&bridge);
+        assert_eq!(taken.1["send"]["body"]["message"], FIRST);
+        let end = json!({"turn":req["turn_id"],"decision":{"action":"end"},"reason":"stuck"});
+        // More than a pipe holds: the write ends once the role has read the end.
+        let lines = format!("{end}\n{}", "\n".repeat(1 << 20));
+        let mut stdin = role.stdin.take().unwrap();
+        stdin.write_all(lines.as_bytes()).unwrap();
+        let last = if known { said } else { unmarked(&said) };
+        taken.answer(&page(json!([first, last]), 2).to_string());
+        let r = f.checked(&req, &ARGS, role.wait_with_output().unwrap());
+        assert_eq!(r["outcome"], "failed", "{r}");
+        assert_eq!(r["failure"]["ending"]["kind"], "controller-ended", "{r}");
+        if known {
+            assert_eq!(r["messages"], json!([]));
+        } else {
+            assert_eq!(kinds(&r), [QUESTION]);
+            assert_eq!(r["messages"][0]["body"]["links"], json!([mark(FIRST)]));
+        }
+        // It asked for nothing more.
+        bridge.set_nonblocking(true).unwrap();
+        assert_eq!(bridge.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert_eq!(f.run.runs().len(), 1);
+    }
 }
 
 #[test]
@@ -331,25 +411,32 @@ fn where_the_older_messages_cannot_be_read_the_run_is_told_so() {
     assert_eq!(kinds(&r), [QUESTION, USAGE], "{r}");
     let prompt = f.text("prompt");
     assert!(
-        prompt.contains("You may have answered this message before"),
+        prompt.contains("You may have answered some of this before"),
         "{prompt}"
     );
 }
 
 #[test]
 fn rules_that_are_not_read_are_said_in_the_prompt() {
-    let f = Fixture::deputy();
-    let first = |bridge: &TcpListener| {
-        let taken = Taken::next(bridge);
-        assert_eq!(taken.1["read"], json!({"doc":"doc.rules"}));
-        taken.answer(r#"{"error":"the hub is away"}"#);
-        since(bridge, &json!({"error":"not served"}));
-    };
-    let r = f.while_held_with(&request(), &ARGS, first, |held| say(&held));
-    assert_eq!(kinds(&r), [QUESTION, USAGE], "{r}");
-    let prompt = f.text("prompt");
-    let part = "not at hand: the rules were not read: the hub is away";
-    assert!(prompt.contains(part), "{prompt}");
+    for (reply, why) in [
+        (
+            r#"{"error":"the hub is away"}"#,
+            "the rules were not read: the hub is away",
+        ),
+        (r#"{"ok":{"missing":true}}"#, "there is no `doc.rules`"),
+    ] {
+        let f = Fixture::deputy();
+        let first = |bridge: &TcpListener| {
+            let taken = Taken::next(bridge);
+            assert_eq!(taken.1["read"], json!({"doc":"doc.rules"}));
+            taken.answer(reply);
+            since(bridge, &json!({"error":"not served"}));
+        };
+        let r = f.while_held_with(&request(), &ARGS, first, |held| say(&held));
+        assert_eq!(kinds(&r), [QUESTION, USAGE], "{r}");
+        let prompt = f.text("prompt");
+        assert!(prompt.contains(&format!("not at hand: {why}")), "{prompt}");
+    }
 }
 
 #[test]

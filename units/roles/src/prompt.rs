@@ -552,7 +552,7 @@ pub fn deputy(j: &Job, read: &Read, limits: &Limits, relay: bool) -> String {
     if let Some(why) = &read.unsure {
         let _ = writeln!(
             s,
-            "You may have answered this message before: what the record leaves out could not be read ({}).",
+            "You may have answered some of this before: what the record leaves out could not be read ({}).",
             single_line(why, 300)
         );
     }

@@ -101,7 +101,7 @@ fn the_deputy_takes_the_owners_words_in_a_new_session_and_writes_nothing() {
 fn a_message_is_answered_only_by_a_run_that_was_given_it() {
     let is = |more: &[Value], id: &str| {
         let j = Job::parse(&with(more)).unwrap();
-        covered(&j, messages(&j), id)
+        covered(&j, id)
     };
     // The time says nothing: the run began, and both answers came, in this second.
     let at = "20261223T160000Z";
@@ -192,6 +192,14 @@ fn a_later_message_that_the_record_shortens_is_left_to_its_own_note() {
     let s = told(&v, None, true);
     assert!(s.contains(&format!("in the same reply: {third}.")), "{s}");
     assert!(s.contains(&format!("Leave them to it: {SECOND}.")), "{s}");
+    // A whole message that the turn read beside the record counts for the marks too.
+    j.whole
+        .set(vec![deputy("20261223T160500Z", &[third])])
+        .unwrap();
+    assert_eq!(waiting(&j), (vec![FIRST], vec![SECOND]));
+    let mut body = json!({});
+    stamp(&j, &mut body);
+    assert!(!body.to_string().contains(third), "{body}");
 }
 
 #[test]
@@ -398,7 +406,7 @@ fn what_could_not_be_read_is_said_in_the_prompt() {
     let s = prompt::deputy(&j, &read, &Limits::default(), true);
     for part in [
         "your role are not at hand: the rules were not read: denied",
-        "answered this message before: what the record leaves out could not be read (not served)",
+        "answered some of this before: what the record leaves out could not be read (not served)",
     ] {
         assert!(s.contains(part), "{part}: {s}");
     }

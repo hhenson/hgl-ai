@@ -710,13 +710,13 @@ answered runs no model, and the turn ends `clean`.
 
 | The record leaves out | Then |
 | --- | --- |
-| the note's message, or the end of the links after it | the turn looks for the answer in the thread's whole messages, by `req.owner.find`. Where that is refused, as until #3960, a model runs, and its prompt says that an answer can be there already |
+| the note's message, or the end of the links after it | the turn looks for the answer in the thread's whole messages, by `req.owner.find`. The answers that it finds to later messages count too. Where that is refused, as until #3960, a model runs, and its prompt says that an answer can be there already |
 | the end of a later message | it is not answered in this turn. Its own note has a turn |
 
 | The run ends without an answer | Then |
 | --- | --- |
 | the model ended by itself | the role says so in the thread, as the answer to the note's message alone, and asks to be asked again. The turn is `clean`, with the reason in `why` |
-| a person ended it | the same. The turn is `failed` |
+| a person ended it | the same, unless the turn has found the answer in the thread by then. The turn is `failed` |
 | it died, or the allowance is spent | nothing is said: the bridge runs the note once more, and states the end after that |
 
 ## Lines for a layer

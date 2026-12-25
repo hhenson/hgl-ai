@@ -160,14 +160,20 @@ pub fn stamp(j: &Job, body: &mut Value) {
 
 /// Whether one of `messages` is the deputy's answer to the owner's `message`. Its link says
 /// so, not its time: a run can be over in the second in which it began.
-fn covered(j: &Job, messages: &[Value], message: &str) -> bool {
+fn answers<'a>(j: &Job, messages: impl IntoIterator<Item = &'a Value>, message: &str) -> bool {
     let mark = mark(crate::said::thread(j).unwrap_or_default(), message);
     messages
-        .iter()
+        .into_iter()
         .filter(|m| m["sender"] == j.seat["name"])
         .filter_map(|m| m["links"].as_array())
         .flatten()
         .any(|l| l["to"] == *mark)
+}
+
+/// Whether the owner's `message` is answered, by the record and by what [`lookup`] read.
+fn covered(j: &Job, message: &str) -> bool {
+    let whole = j.whole.get().into_iter().flatten();
+    answers(j, messages(j).iter().chain(whole), message)
 }
 
 /// The owner's message that the note is of.
@@ -198,7 +204,7 @@ pub fn waiting(j: &Job) -> (Vec<&str>, Vec<&str>) {
         let Some(name) = m["id"].as_str().filter(|m| id(m)) else {
             continue;
         };
-        if m["sender"] == "owner" && m.get("dropped").is_none() && !covered(j, all, name) {
+        if m["sender"] == "owner" && m.get("dropped").is_none() && !covered(j, name) {
             let to = if shortened(m) { &mut cut } else { &mut answers };
             to.push(name);
         }
@@ -207,7 +213,7 @@ pub fn waiting(j: &Job) -> (Vec<&str>, Vec<&str>) {
 }
 
 /// Whether the record can have lost the answer to the message `own`: with the message, or
-/// from the links of a later one.
+/// from the links of a later one. An answer to a message after it is lost no other way.
 fn lossy(j: &Job, own: &str) -> bool {
     let Some(record) = j.owner_thread.as_ref().map(|t| &t.record) else {
         return true;
@@ -219,30 +225,29 @@ fn lossy(j: &Job, own: &str) -> bool {
     }
 }
 
-/// Whether the message `own` is answered, also where only what the record leaves out says
-/// so. An error says why that was not read.
-async fn answered(j: &Job, own: &str, control: &mut Control<'_>) -> Result<bool, String> {
-    if covered(j, messages(j), own) {
-        return Ok(true);
-    }
-    if !lossy(j, own) {
-        return Ok(false);
-    }
+/// Read the thread's whole messages from `own` on, and put the deputy's in `found`. It ends
+/// early where one of them answers `own`, so that no model runs, and where the turn is ended.
+async fn lookup(
+    j: &Job,
+    own: &str,
+    control: &mut Control<'_>,
+    found: &mut Vec<Value>,
+) -> Result<(), String> {
     let thread = crate::said::thread(j).unwrap_or_default();
     let mut from = own.to_owned();
     loop {
         // Unit owner bounds how many messages come after it.
         let place = json!({"thread":thread,"message":from,"before":0});
-        let found = search(&place, control).await?;
-        let page = found["messages"].as_array();
-        let page = page.ok_or("the answer has no messages")?;
-        if covered(j, page, own) {
-            return Ok(true);
+        let page = search(&place, control).await?;
+        let all = page["messages"].as_array();
+        let all = all.ok_or("the answer has no messages")?;
+        let said = all.iter().filter(|m| m["sender"] == j.seat["name"]);
+        found.extend(said.cloned());
+        let more = page["newer"].as_u64().is_some_and(|n| n > 0);
+        if !more || control.ended().is_some() || answers(j, &*found, own) {
+            return Ok(());
         }
-        if found["newer"].as_u64().is_none_or(|n| n == 0) {
-            return Ok(false);
-        }
-        let last = page.last().and_then(|m| m["id"].as_str());
+        let last = all.last().and_then(|m| m["id"].as_str());
         let last = last.filter(|last| *last != from);
         from = last.ok_or("the answer goes no further")?.to_owned();
     }
@@ -301,6 +306,9 @@ async fn layers(env: &Env, j: &Job, control: &mut Control<'_>) -> Result<Vec<bas
         tracing::warn!("the deputy goes without its layers: {e}");
         e.to_string()
     })?;
+    if rules.is_null() {
+        return Err("there is no `doc.rules`".into());
+    }
     Ok(base::load(env, j, &rules, None, control).await)
 }
 
@@ -308,7 +316,7 @@ async fn layers(env: &Env, j: &Job, control: &mut Control<'_>) -> Result<Vec<bas
 pub struct Read {
     pub base: Result<Vec<base::Layer>, String>,
     pub news: Option<News>,
-    /// Why it is not known whether the note's message has an answer already.
+    /// Why it is not known whether what waits has an answer already.
     pub unsure: Option<String>,
 }
 
@@ -348,11 +356,21 @@ pub async fn turn(
     control: &mut Control<'_>,
 ) -> Result<Value> {
     let (bare, idle) = Bare::take(env, j).await?;
-    let answered = match own(j) {
-        Some(own) => answered(j, own, control).await,
-        None => Ok(false),
-    };
-    if answered == Ok(true) {
+    let mut unsure = None;
+    if let Some(own) = own(j).filter(|own| !covered(j, own) && lossy(j, own)) {
+        let mut found = Vec::new();
+        unsure = lookup(j, own, control, &mut found).await.err();
+        // Set once: the prompt and the marks of the answer go by the same messages.
+        let _ = j.whole.set(found);
+    }
+    let answered = own(j).is_some_and(|own| covered(j, own));
+    if let Some(mut result) = stopped(j, control, None) {
+        if !answered {
+            tell(j, &mut result);
+        }
+        return Ok(bare.finish(j, result, None));
+    }
+    if answered {
         let mut result = bare.finish(j, json!({"outcome":"clean","messages":[]}), None);
         result["record"]["summary"] =
             json!("The message is answered in its thread already, so no model ran.");
@@ -361,7 +379,7 @@ pub async fn turn(
     let read = Read {
         base: layers(env, j, control).await,
         news: news(j, control).await,
-        unsure: answered.err(),
+        unsure,
     };
     // The turn has no number of a binding, so there is nothing to prepare.
     if let Some(mut result) = stopped(j, control, None) {

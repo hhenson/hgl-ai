@@ -101,6 +101,9 @@ pub struct Job {
     pub rules: Option<TextRules>,
     /// This and the next two are the deputy's.
     pub owner_thread: Option<crate::deputy::Thread>,
+    /// The deputy's messages, whole, that the turn read beside that record.
+    #[serde(skip)]
+    pub whole: std::cell::OnceCell<Vec<Value>>,
     /// When the seat's last turn started.
     pub since: Option<String>,
     pub ways: Option<crate::deputy::Ways>,
