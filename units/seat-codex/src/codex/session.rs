@@ -30,6 +30,8 @@ use hgl_ai_kit::adaptor::stamp::sha256_hex;
 
 /// The adaptor's tag of the session a binding's directory keeps.
 pub const TAG: &str = "hgl-session.json";
+/// The most of a tag file: matches `read_tag`'s reader limit.
+pub const MAX_TAG: u64 = super::auth::LIMIT;
 /// The most of a bundle read: a session file is text.
 pub const MAX_BUNDLE: u64 = 256 << 20;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,8 +136,19 @@ pub fn read_tag(dir: &Path) -> Option<Tag> {
     (id_ok(&tag.id) && !tag.name.contains(['\r', '\n'])).then_some(tag)
 }
 
+fn encode_tag(tag: &Tag) -> io::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(tag)?;
+    if bytes.len() as u64 > MAX_TAG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "session tag too large",
+        ));
+    }
+    Ok(bytes)
+}
+
 pub fn write_tag(dir: &Path, tag: &Tag) -> io::Result<()> {
-    save(&dir.join(TAG), &serde_json::to_vec(tag)?)
+    save(&dir.join(TAG), &encode_tag(tag)?)
 }
 
 fn forgotten(login: &Path, b: &Binding, session: &str) -> bool {
@@ -398,6 +411,8 @@ pub fn import(
             (tag, text)
         }
     };
+    // Check the serialized tag size before mutating the binding.
+    let encoded = encode_tag(&tag).map_err(|e| Refusal::new("not-accepted", e.to_string()))?;
     let dir = prepare(login, b).map_err(|e| Refusal::io("the binding's directory", e))?;
 
     let mut day = dir.clone();
@@ -423,7 +438,7 @@ pub fn import(
         }
     }
     .map_err(|e| Refusal::io("writing the session", e))?;
-    write_tag(&dir, &tag).map_err(|e| Refusal::io("writing the session's tag", e))?;
+    save(&dir.join(TAG), &encoded).map_err(|e| Refusal::io("writing the session's tag", e))?;
     // A new copy is not a forgotten one.
     let mark = forgotten_mark(login, b);
     if let Ok(text) = std::fs::read_to_string(&mark) {
@@ -1308,5 +1323,92 @@ mod tests {
         assert!(prepare(login, &b).is_err());
         assert!(forget(login, &b, true, at(0)).is_err());
         assert_eq!(other.read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn oversized_imported_tags_are_refused_without_changing_the_binding() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path().join("logins/login");
+        private_dir(&login).unwrap();
+        let login = login.canonicalize().unwrap();
+        let b = binding();
+        let max = MAX_TAG as usize;
+        let huge = "v".repeat(max);
+        let escaped = "\"".repeat(max / 2);
+        let load = |bytes: &[u8], level: Level, version: &str, model: &str| {
+            import(&login, &b, bytes, level, "gpt-5", version, model)
+        };
+
+        // No prior binding: neither level creates the directory.
+        for (level, model) in [(Level::Full, "gpt-5"), (Level::Replay, "gpt-5-mini")] {
+            let err = load(BUNDLE, level, &huge, model).unwrap_err();
+            assert_eq!(err.code, Some("not-accepted"));
+        }
+        assert!(!binding_dir(&login, &b).exists());
+
+        // With an existing binding, oversized full and replay imports leave it intact.
+        let prior_text = bundle("prior");
+        let prior_bytes = prior_text.as_bytes();
+        let prior = load(prior_bytes, Level::Full, "0.172.0", "gpt-5").unwrap();
+        let dir = binding_dir(&login, &b);
+        let tag_bytes = fs::read(dir.join(TAG)).unwrap();
+        let prior_file = find(&dir, "prior").unwrap();
+        let day = prior_file.parent().unwrap().to_path_buf();
+        let out = root.path().join("export");
+
+        let overhead = |id: &str, model: &str| {
+            let tag = Tag {
+                name: b.session_name(model),
+                id: id.into(),
+                model: model.into(),
+                runtime_version: Some(String::new()),
+            };
+            serde_json::to_vec(&tag).unwrap().len()
+        };
+        let full_overhead = overhead("new", "gpt-5");
+        let replay_id = uuid::Uuid::new_v4().to_string();
+        let replay_overhead = overhead(&replay_id, "gpt-5-mini");
+        let full_over = "v".repeat(max - full_overhead + 1);
+        let replay_over = "v".repeat(max - replay_overhead + 1);
+
+        let new_text = bundle("new");
+        let new_bytes = new_text.as_bytes();
+        let alt_text = format!("{prior_text}\n");
+        let alt_bytes = alt_text.as_bytes();
+        let cases: [(Level, &str, &[u8], &str); 5] = [
+            (Level::Full, "gpt-5", new_bytes, &full_over),
+            (Level::Full, "gpt-5", new_bytes, &escaped),
+            (Level::Full, "gpt-5", alt_bytes, &huge),
+            (Level::Replay, "gpt-5-mini", prior_bytes, &replay_over),
+            (Level::Replay, "gpt-5-mini", prior_bytes, &escaped),
+        ];
+        for (level, model, bytes, version) in cases {
+            let err = load(bytes, level, version, model).unwrap_err();
+            assert_eq!(err.code, Some("not-accepted"));
+            assert_eq!(read_tag(&dir), Some(prior.clone()));
+            assert_eq!(fs::read(dir.join(TAG)).unwrap(), tag_bytes);
+            assert_eq!(fs::read_to_string(&prior_file).unwrap(), prior_text);
+            assert!(find(&dir, "new").is_none());
+            assert_eq!(day.read_dir().unwrap().count(), 1);
+            let id = resume(&login, &b, &dir, &prior.name, "gpt-5").unwrap();
+            assert_eq!(id, "prior");
+            let exported = export(&login, &b, &prior.name, &out).unwrap();
+            assert_eq!(exported.tag, prior);
+        }
+
+        // Exact 256 KiB tags succeed and remain readable by read_tag for both levels.
+        let full_exact = "v".repeat(max - full_overhead);
+        let full = load(new_bytes, Level::Full, &full_exact, "gpt-5").unwrap();
+        assert_eq!(fs::metadata(dir.join(TAG)).unwrap().len(), MAX_TAG);
+        assert_eq!(read_tag(&dir), Some(full.clone()));
+        let id = resume(&login, &b, &dir, &full.name, "gpt-5").unwrap();
+        assert_eq!(id, "new");
+
+        let replay_exact = "v".repeat(max - replay_overhead);
+        let replayed = load(new_bytes, Level::Replay, &replay_exact, "gpt-5-mini").unwrap();
+        assert_eq!(fs::metadata(dir.join(TAG)).unwrap().len(), MAX_TAG);
+        assert_eq!(read_tag(&dir), Some(replayed.clone()));
+        let id = resume(&login, &b, &dir, &replayed.name, "gpt-5-mini").unwrap();
+        assert_eq!(id, replayed.id);
     }
 }

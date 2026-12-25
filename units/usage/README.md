@@ -1,18 +1,20 @@
 # Usage
 
-Four slices of `hgl-ai#2398`: the **account availability** row read by
+Five slices of `hgl-ai#2398`: the **account availability** row read by
 `coordinator/src/rotation.rs` (`#2636`), the **tokens of a task** so far, by worker
 and binding, that state shows in the task's row (`#2979`), the **turns of a control
-seat** by day, cause and model (`#3991`), and **quota refusals** (`evt.usage.spent.v1`)
-on allowance-spent turns.
+seat** by day, cause and model (`#3991`), the **cost of a pull request**
+(`#2398`, `#2449`, `#5369`), and **quota refusals** (`evt.usage.spent.v1`) on
+allowance-spent turns.
 
 - Provides: `doc.usage.account.v1` (`doc.usage.account.<runtime>.<account>`),
   `override.usage.v1` (way `rewrite`, plus the kit's `skip` and `unskip`),
   `evt.usage.cost.v1`, `doc.usage.seat.v1` (`doc.usage.seat.control.<name>`),
-  `evt.usage.spent.v1`.
+  `doc.usage.cost.v1` (`doc.usage.cost.<repo>.<pr>`), `evt.usage.spent.v1`.
 - Consumes: `up.v1`, `override-record.v1`, `evt.bridge.account.v1`, `evt.roles.run.v2`,
-  `evt.bridge.seat.v1`, `evt.bridge.turn.v2` and `.v3` (and its own `evt.usage.override`
-  via `override-record.v1`).
+  `evt.bridge.seat.v1`, `evt.bridge.turn.v2` and `.v3`, `evt.roles.receipt.v2`,
+  `evt.roles.escaped.v1`, `evt.lander.landed.v1`, `evt.forge.pr.v1` (and its own
+  `evt.usage.override` via `override-record.v1`).
 - Commands: `hgl-ai usage serve`, `show [--all]`, `label ACCOUNT LABEL`,
   `forget ACCOUNT` (`collect` belongs to the bridge and seat adaptors), and
   `override` (below). `hgl-ai usage` alone prints the usage text and exits 2; the
@@ -140,6 +142,30 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   not list.
 - The first start counts what the hub still has; `doc.usage.turn-history` marks it done.
 
+## The cost of a pull request
+
+- `doc.usage.cost.<repo>.<pr>` (`doc.usage.cost.v1`) records `repo`, `pr`, optional
+  `task`, each finished turn (`evt.bridge.turn` v2/v3 joined with `evt.roles.run.v2` by
+  turn id), `review_rounds` (`evt.roles.receipt.v2`, single or batch), `escaped`
+  (`evt.roles.escaped.v1`, matched by `about.pr` or landed commit `about.head`), `landed`
+  (`evt.lander.landed.v1` merge commit and hub timestamp), and `folded`.
+- Private state keeps the fold idempotent across restarts, redeliveries and out-of-order
+  delivery: `doc.usage.cost-pr.<repo>.<pr>` holds PR-level state,
+  `doc.usage.cost-task.<repo>.<issue>` holds per-task turns, runs and `round-end-done`
+  completions, `doc.usage.cost-head.<repo>.<sha>` indexes branch heads, landed commits
+  and head-only escaped events, and `doc.usage.cost-control.<seat>.<YYYYMMDD>` joins
+  control-seat runs without `env.about` to PR- or task-attributed turns by turn id.
+- Explicit PR and task bindings take precedence over branch-head inferences; head-only
+  escaped defects resolve against landed PRs only (`evt.lander.landed.v1`), preferring
+  merge commits and the latest landing at or before the escape; `round-end-done` joins
+  `from_turn` to its owing turn and ignores stationary debts; turns join their runs by
+  `turn` id with overflow resolved deterministically in EVT order.
+- Any turn side with an unknown token reading stays `null` (partial readings are never
+  reported as an exact total), `account` is taken only from the run's 12-hex fingerprint
+  (never the bridge login), roles absent from `doc.usage.cost.v1` are omitted, and models
+  over 128 characters are cut with a SHA-256 suffix as in `doc.usage.seat.v1`.
+- The first start counts what the hub still has; `doc.usage.cost-history` marks it done.
+
 ## Quota refusals
 
 - When `evt.bridge.turn` (v2 or v3) ends on a spent allowance (`ending.kind` is
@@ -161,7 +187,6 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   publication rather than emitting an invalid event.
 - The event id is `allowance-spent-<24 hex>` (SHA-256 of `<turn_id>\0<ended_at>`),
   checked against the hub before publishing so restarts and replays never emit duplicates.
-
 ## Behaviour and limits of account availability
 
 - `evt.bridge.account.v1` readings with `signed_in: false` succeed without
@@ -189,6 +214,6 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   directly and does not consult `doc.usage.forgotten.*` until kit delete
   support or a contract mark is added.
 - Deferred to later slices of `#2398`: `doc.usage.model.*`, `doc.usage.host.*`,
-  `doc.usage.cost.*`, prices, forecast calculation, and review-record folding.
+  prices, forecast calculation, and review-record folding.
 
 Run `sh ci/v3-gate.sh --hub usage` on Linux.

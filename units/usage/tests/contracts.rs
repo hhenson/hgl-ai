@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 mod inputs;
 use inputs::CONTRACTS;
 
-const UNITS: [&str; 4] = ["common", "bridge", "roles", "usage"];
+const UNITS: [&str; 6] = ["common", "bridge", "forge", "lander", "roles", "usage"];
 
 /// The kit's player reads a directory: the contracts of `UNITS` and the unit's manifest in one.
 fn staged() -> OwnedDir {
@@ -118,6 +118,18 @@ fn doc_usage_seat_examples_are_judged_as_marked() {
 }
 
 #[test]
+fn doc_usage_cost_examples_are_judged_as_marked() {
+    for (dir, fits) in [("ok", true), ("bad", false)] {
+        let mut count = 0;
+        for (name, val) in examples(&format!("usage/doc.usage.cost.v1.examples/{dir}/")) {
+            assert_eq!(schema::accepts("doc.usage.cost.v1", &val), fits, "{name}");
+            count += 1;
+        }
+        assert!(count > 0);
+    }
+}
+
+#[test]
 fn evt_usage_spent_examples_round_trip_and_match_schema() {
     let dir = staged();
     let mut schemas = Schemas::new(&roots(dir.path()));
@@ -198,7 +210,6 @@ async fn published_evt_usage_spent_matches_contract_schema() {
     let body_errors = schemas.validate(&body_schema, &wire["body"]);
     assert!(body_errors.is_empty(), "{body_errors:?}");
 }
-
 /// hgl-ai#2986: what `hgl-ai usage override` sends for each way matches the contract that
 /// names it, with the reason, the thread and the id as typed.
 #[tokio::test]

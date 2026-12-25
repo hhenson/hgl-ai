@@ -12,8 +12,8 @@ use hgl_ai_kit::testing::{
     hub_process::OwnedDir,
     layout::{LaidOut, Layout},
 };
-use hgl_ai_kit::{Draft, Hub, UtcClock};
-use hgl_ai_usage::spent;
+use hgl_ai_kit::{About, Ctx, Draft, Handled, Hub, Unit, UtcClock};
+use hgl_ai_usage::{UsageService, spent};
 use serde_json::{Value, json};
 
 #[path = "support/inputs.rs"]
@@ -372,6 +372,194 @@ async fn live_seat_days_over_a_restart() {
     causes.sort_unstable();
     assert_eq!(causes, ["said", "wake"]);
     assert!(rows.iter().all(|r| r["cost"] == each && r["turns"] == 1));
+}
+
+/// hgl-ai#5369: per-pull-request `doc.usage.cost.<repo>.<pr>` folded across a restart,
+/// covering turns, runs, unknown token readings, review rounds, landing, and escaped defect.
+#[tokio::test]
+async fn live_pr_cost_over_a_restart() {
+    let layout = layout();
+    let live = LaidOut::start(&layout, &["usage", "bridge.host-a", "forge", "lander"]).await;
+    let dir = OwnedDir::new("usage-pr-cost").unwrap();
+    let credential = dir.path().join("key");
+    fs::write(&credential, live.credential("usage").render()).unwrap();
+    let settings = dir.path().join("settings.toml");
+    fs::write(
+        &settings,
+        format!(
+            "[usage.hub]\nurl = {:?}\ncredential = {credential:?}\n",
+            live.url()
+        ),
+    )
+    .unwrap();
+    let serve = || {
+        let mut c = Command::new(program());
+        c.env("HGL_AI_HOST_FILE", &settings).arg("serve");
+        Daemon(c.spawn().unwrap())
+    };
+    let clock = || Arc::new(UtcClock);
+    let usage = live.connect("usage", clock()).await.unwrap();
+    let bridge = live.connect("bridge.host-a", clock()).await.unwrap();
+    let forge = live.connect("forge", clock()).await.unwrap();
+    let lander = live.connect("lander", clock()).await.unwrap();
+    let mut writes = usage.doc_watch("doc.usage.cost.demo.40").await.unwrap();
+
+    let head1 = "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f";
+    let head2 = "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b";
+    let merge_commit = "4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f";
+    let t_impl = "20261219T083000Z-host-a-impl-demo-12-1-1";
+    let t_rev = "20261219T113430Z-host-a-review-final-demo-12-2-2";
+
+    let about = |issue: Option<u64>, pr: Option<u64>, head: Option<&str>| About {
+        repo: Some("demo".into()),
+        issue,
+        pr,
+        head: head.map(str::to_owned),
+        ..About::default()
+    };
+
+    let body = |path: &str| example(path)["body"].clone();
+    let mut impl_turn = body("bridge/evt.bridge.turn.v2.examples/ok/ended.json");
+    impl_turn["id"] = json!(t_impl);
+    let mut impl_run = body("roles/evt.roles.run.v2.examples/ok/v3-binding-1.json");
+    impl_run["turn"] = json!(t_impl);
+    let mut rcpt1 = body("roles/evt.roles.receipt.v2.examples/ok/findings.json");
+    rcpt1["repo"] = json!("demo");
+    rcpt1["pr"] = json!(40);
+    rcpt1["head"] = json!(head1);
+
+    let mut rev_turn = body("bridge/evt.bridge.turn.v2.examples/ok/ended-with-effort.json");
+    rev_turn["id"] = json!(t_rev);
+    rev_turn["host"] = json!("host-a");
+    let mut rcpt2 = rcpt1.clone();
+    rcpt2["head"] = json!(head2);
+    rcpt2["verdict"] = json!("clean");
+    let mut landed = body("lander/evt.lander.landed.v1.examples/ok/by-rules.json");
+    landed["merge"]["merge_commit"] = json!(merge_commit);
+    landed["merge"]["resulting_main"] = json!(merge_commit);
+
+    let daemon = serve();
+    let opened = body("forge/evt.forge.pr.v1.examples/ok/opened.json");
+    let draft = Draft::new("evt.forge.pr", opened)
+        .id("pr-open-40")
+        .about(about(None, Some(40), Some(head1)));
+    forge.publish(draft).await.unwrap();
+    let draft = Draft::new("evt.bridge.turn", impl_turn)
+        .v(2)
+        .id("turn-impl-1")
+        .about(about(Some(12), None, None));
+    let turn_r = bridge.publish(draft).await.unwrap();
+    let draft = Draft::new("evt.roles.run", impl_run)
+        .v(2)
+        .id("run-impl-1")
+        .about(about(Some(12), None, None));
+    let run_r = bridge.publish(draft).await.unwrap();
+    let draft = Draft::new("evt.roles.receipt", rcpt1)
+        .v(2)
+        .id("rcpt-1")
+        .about(about(Some(12), Some(40), Some(head1)));
+    bridge.publish(draft).await.unwrap();
+
+    loop {
+        let doc = writes.next().await.unwrap().unwrap();
+        let turns = doc.value["turns"].as_array();
+        let has_turn = turns.is_some_and(|t| t.len() == 1 && t[0]["input_tokens"] == 120_000);
+        if doc.value["review_rounds"] == 1 && has_turn {
+            break;
+        }
+    }
+    drop(daemon);
+
+    // Publish reviewer turn (no run -> unknown tokens), second receipt, landing, and
+    // head-only escaped defect (by merge commit) while the daemon is down.
+    let draft = Draft::new("evt.bridge.turn", rev_turn)
+        .v(3)
+        .id("turn-rev-1")
+        .about(about(Some(12), None, None));
+    bridge.publish(draft).await.unwrap();
+    let draft = Draft::new("evt.roles.receipt", rcpt2)
+        .v(2)
+        .id("rcpt-2")
+        .about(about(Some(12), Some(40), Some(head2)));
+    bridge.publish(draft).await.unwrap();
+    let draft = Draft::new("evt.lander.landed", landed)
+        .id("land-40")
+        .about(about(Some(12), Some(40), Some(head2)));
+    let land_r = lander.publish(draft).await.unwrap();
+    let draft = Draft::new("evt.roles.escaped", json!({"text": "escaped after land"}))
+        .id("esc-1")
+        .about(about(Some(99), None, Some(merge_commit)));
+    let esc_r = bridge.publish(draft).await.unwrap();
+
+    let restarted = serve();
+    let last = loop {
+        let doc = writes.next().await.unwrap().unwrap();
+        if doc.value["folded"]["id"] == "esc-1" {
+            break doc;
+        }
+    };
+
+    assert_eq!(last.value["repo"], "demo");
+    assert_eq!(last.value["pr"], 40);
+    assert_eq!(last.value["task"], json!({"repo": "demo", "issue": 12}));
+    assert_eq!(last.value["review_rounds"], 2);
+    assert_eq!(last.value["escaped"], 1);
+    assert_eq!(last.value["landed"]["merge_commit"], merge_commit);
+    assert!(last.value["landed"]["at"].as_str().is_some());
+    let turns = last.value["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0]["id"], t_impl);
+    assert_eq!(turns[0]["account"], "5e1f0c2a9b77");
+    assert_eq!(turns[0]["provider"], "claude");
+    assert_eq!(turns[0]["input_tokens"], 120_000);
+    assert_eq!(turns[0]["output_tokens"], 6_400);
+    assert_eq!(turns[1]["id"], t_rev);
+    assert_eq!(turns[1]["input_tokens"], Value::Null);
+    assert_eq!(turns[1]["output_tokens"], Value::Null);
+
+    // Stop the daemon and replay exact original events (original envelope IDs and places)
+    // both directly through `UsageService::handle` and via a fresh daemon history backfill:
+    // `doc.usage.cost.demo.40` must keep the exact same value and revision.
+    drop(restarted);
+    let replay_hub: Arc<dyn Hub> = Arc::new(live.connect("usage", clock()).await.unwrap());
+    let ctx = Ctx {
+        unit: "usage".into(),
+        hub: replay_hub,
+    };
+    let replay_svc = UsageService::default();
+    for receipt in [&turn_r, &run_r, &land_r, &esc_r] {
+        let orig = usage.read_at(&receipt.place).await.unwrap().unwrap();
+        assert_eq!(orig.place, receipt.place);
+        assert_eq!(replay_svc.handle(&ctx, &orig).await, Handled::Done);
+    }
+    let after_direct = usage
+        .doc_get("doc.usage.cost.demo.40")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_direct.value, last.value);
+    assert_eq!(after_direct.revision, last.revision);
+
+    let hist = usage
+        .doc_get("doc.usage.cost-history")
+        .await
+        .unwrap()
+        .unwrap();
+    usage
+        .doc_delete("doc.usage.cost-history", hist.revision)
+        .await
+        .unwrap();
+    let mut replayed = usage.doc_watch("doc.usage.cost-history").await.unwrap();
+    let _replayed = serve();
+    let _ = replayed.next().await.unwrap().unwrap();
+
+    let after = usage
+        .doc_get("doc.usage.cost.demo.40")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.value, last.value);
+    assert_eq!(after.revision, last.revision);
 }
 
 /// hgl-ai#5370: `evt.usage.spent.v1` published on allowance-spent turns, skipping non-spent

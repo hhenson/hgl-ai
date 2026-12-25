@@ -544,6 +544,6 @@ mod tests {
         forge.drop.set(false);
         forge.meddles.set(true);
         let why = step(&forge, &change(&r, seen)).unwrap_err();
-        assert!(why.contains("changed more of the rule"), "{why}");
+        assert!(why.contains("more of the rule of main changed"), "{why}");
     }
 }
