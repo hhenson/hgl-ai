@@ -38,7 +38,10 @@ fn forge(made: Arc<Mutex<Vec<Value>>>, copied: Arc<Notify>) -> Router {
         )
         .route(
             "/api/v1/repos/owner/demo",
-            get(|| async { json!({"private":false,"internal":false}).to_string() }),
+            get(|| async {
+                let owner = json!({"visibility":"public"});
+                json!({"private":false,"internal":false,"owner":owner}).to_string()
+            }),
         )
         .route(
             "/api/v1/repos/owner/demo/labels",

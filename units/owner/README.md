@@ -26,7 +26,10 @@ recorded on it once, and its seat gets the answer as a note. Conversations too.
 3. The thread's record is written by revision, so of two answers one is taken and the other
    refused. Each message has the id of its request, so the same request is recorded once.
 4. `evt.owner.answer` (or `evt.owner.said`) is published under an id made from the request's,
-   its place is the record's `seq`, and the pending document goes.
+   its place is the record's `seq`, and the pending document goes. A run that comes again first
+   looks for the event on the hub, from the place kept in `doc.owner.note.<note>`, since the hub
+   knows an id again for 24 hours only. An event past the 14 days of the events is not found, and
+   goes out again.
 5. The unit reads its own event and sends the note under an id made from the event's. It tries
    again until the hub has it.
 6. `evt.bridge.note` says what became of the note. Its seat and time go on the owner's
@@ -280,6 +283,10 @@ Each state in which the unit refuses, waits or stops, against the card in
 | The count of the cards, `doc.owner.acts` | the health check `acts` | it goes on by itself. Nothing waits for it |
 | A document of this unit that is not JSON at all | the log, or no start | **none yet**: the kit gives neither its bytes nor its revision |
 
+- **`close` ends an open question's wait** by sending the seat that asked one `note.answer` with
+  `closed` true, no `by` and no `evt.owner.answer`, so its bridge ends the wait and starts a turn
+  (hgl-ai#4731). A question of unit release, an open thread of v2, a conversation, or a thread that
+  already had its end sends no note. The same request again sends no second note.
 - **`close` ends the open proposals of its thread,** those on their way too. Whether such an act was
   done is not known: its request is not taken back, and what its event says later is not recorded.
   The same tap or button again is told so. Where the record lost the card of an act, its end is
@@ -452,11 +459,11 @@ events for 14 days only, and `thread show` puts it together again.
 | `doc.owner.decision.<thread>.<decision>` | A decision that the record dropped, and the revision that had it |
 | `doc.owner.change.<thread>.<change>` | A change that the record dropped |
 | `doc.owner.pending.<request>` | An input that is not finished, and what a decision's event says |
-| `doc.owner.note.<note>` | The thread and the message that a note carries, the model chosen, and the proposal that passed it on |
+| `doc.owner.note.<note>` | The thread and the message that a note carries, the model chosen, the proposal that passed it on, and the last event's place before the message's own event. An answer to unit release has one too, though no note |
 | `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, its tap, and the taps after which its card was shown again; what its cards are counted by; its last state once the record has dropped it |
 | `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, and what its events said so far |
 | `doc.owner.gone.<thread>.<proposal>` | The end that a `close` gave to an act whose proposal is gone or cannot be read, so that it is not asked for anew |
-| `doc.owner.closing.<request>` | The record that a `close` writes, and the revision that it writes over |
+| `doc.owner.closing.<request>` | The record that a `close` writes, the revision that it writes over, and the seat waiting on an open question that it closes |
 | `doc.owner.closed-over.<request>` | The thread's record before that `close`, as the hub had it |
 | `doc.owner.unread.<request>.<key>` | `doc.owner.<key>` as it was before that `close` mended it, as it could not be read or was not of its key. It stays |
 | `doc.owner.mended.<request>.<key>` | `doc.owner.<key>` as that `close` left it; none where it is gone then. It stays |
