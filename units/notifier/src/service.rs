@@ -184,7 +184,9 @@ async fn restore(hub: &dyn Hub, queue: &Queue, settings: &Settings) -> hub::Resu
                     // Always verify each reminder against its OWN `StallRef` (target,
                     // `named_ids`, and matching fields) so a newer gate report or a ledger
                     // eviction never mixes two items' work sets or hides urgency changes.
-                    let in_active = ledger.as_ref().is_some_and(|l| l.active.contains_key(&s.key));
+                    let in_active = ledger
+                        .as_ref()
+                        .is_some_and(|l| l.active.contains_key(&s.key));
                     let was_evicted = ledger.as_ref().is_some_and(|l| l.was_evicted(&s.key));
                     match stall::check_target(hub, &s.target, &s.named_ids, s.state_backed, &rules)
                         .await?
@@ -485,12 +487,11 @@ impl Notify {
                     }
                 }
                 Ok(stall::StateCheck::Unknown) => {
-                    let still = match stall::is_still_urgent(hub, entry, &rows, &BTreeMap::new())
-                        .await
-                    {
-                        Ok(still) => still,
-                        Err(e) => return Handled::Stuck(e.to_string()),
-                    };
+                    let still =
+                        match stall::is_still_urgent(hub, entry, &rows, &BTreeMap::new()).await {
+                            Ok(still) => still,
+                            Err(e) => return Handled::Stuck(e.to_string()),
+                        };
                     if !still || !entry.seen_in_cycle {
                         resolved.insert(k.clone());
                     }
