@@ -1,7 +1,10 @@
 //! The local seat lock shared with interactive receivers.
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 pub struct FileLock {
     file: File,
 }
@@ -46,6 +49,81 @@ impl FileLock {
         let _ = writeln!(lock.file, "{}", std::process::id());
         Ok(lock)
     }
+
+    /// Whether nobody holds the lock at `path`. It makes no file, and leaves the one
+    /// that is there as it is.
+    pub fn is_free(path: &Path) -> std::io::Result<bool> {
+        let file = match OpenOptions::new().read(true).write(true).open(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            file => file?,
+        };
+        // The probe's own lock goes as `held` does.
+        let held = flock(&file, libc::LOCK_EX | libc::LOCK_NB)?.then(|| FileLock { file });
+        Ok(held.is_some())
+    }
+}
+
+/// A seat's lock file as this process has it, for all that act for the seat here.
+pub struct SeatLock {
+    _file: FileLock,
+    served: AtomicBool,
+}
+
+/// The hold of the one that serves a control seat, retires it or forgets its sessions.
+pub struct Serving(Arc<SeatLock>);
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        self.0.served.store(false, Ordering::Release);
+    }
+}
+
+/// The seat locks of this process, `DATA/seats/NAME.lock`. Two bridges of one host have
+/// one data directory, and only the one that has a seat's lock acts for the seat
+/// (hgl-ai#4953). A topic goes by the lock of its control seat.
+#[derive(Default)]
+pub struct SeatLocks(Mutex<BTreeMap<String, Weak<SeatLock>>>);
+
+impl SeatLocks {
+    /// The lock `name`, shared with whoever has it in this process. None: another
+    /// process has it.
+    pub fn share(&self, data: &Path, name: &str) -> std::io::Result<Option<Arc<SeatLock>>> {
+        let mut held = self.0.lock().unwrap();
+        if let Some(lock) = held.get(name).and_then(Weak::upgrade) {
+            return Ok(Some(lock));
+        }
+        held.retain(|_, lock| lock.strong_count() > 0);
+        let Some(file) = FileLock::try_exclusive(&file(data, name))? else {
+            return Ok(None);
+        };
+        let lock = Arc::new(SeatLock {
+            _file: file,
+            served: AtomicBool::new(false),
+        });
+        held.insert(name.into(), Arc::downgrade(&lock));
+        Ok(Some(lock))
+    }
+
+    /// The lock of a control seat, for one holder. None: another has it, here or not.
+    pub fn serve(&self, data: &Path, name: &str) -> std::io::Result<Option<Serving>> {
+        let lock = self.share(data, name)?;
+        Ok(lock
+            .filter(|lock| !lock.served.swap(true, Ordering::AcqRel))
+            .map(Serving))
+    }
+
+    /// Whether another process has the lock `name`.
+    pub fn elsewhere(&self, data: &Path, name: &str) -> std::io::Result<bool> {
+        let held = self.0.lock().unwrap();
+        if held.get(name).is_some_and(|lock| lock.strong_count() > 0) {
+            return Ok(false);
+        }
+        Ok(!FileLock::is_free(&file(data, name))?)
+    }
+}
+
+fn file(data: &Path, name: &str) -> PathBuf {
+    data.join("seats").join(format!("{name}.lock"))
 }
 fn open(path: &Path) -> std::io::Result<File> {
     if let Some(dir) = path.parent() {
@@ -108,6 +186,38 @@ mod tests {
         drop(a);
         let _b = b.await.unwrap();
         assert!(FileLock::try_exclusive(&p).unwrap().is_none());
+    }
+    #[test]
+    fn a_probe_makes_no_file_and_takes_no_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("bridge.finishing");
+        assert!(FileLock::is_free(&p).unwrap());
+        assert!(!p.exists());
+        let held = FileLock::try_exclusive(&p).unwrap().expect("free");
+        assert!(!FileLock::is_free(&p).unwrap());
+        assert_eq!(holder(&p), Some(std::process::id()));
+        drop(held);
+        assert!(FileLock::is_free(&p).unwrap());
+        assert!(FileLock::try_exclusive(&p).unwrap().is_some());
+    }
+    #[test]
+    fn a_process_shares_a_seats_lock_and_has_one_that_serves() {
+        let d = tempfile::tempdir().unwrap();
+        // Each registry stands for a process.
+        let (one, two) = (SeatLocks::default(), SeatLocks::default());
+        let serving = one.serve(d.path(), "desk").unwrap().expect("free");
+        assert!(one.serve(d.path(), "desk").unwrap().is_none());
+        let shared = one.share(d.path(), "desk").unwrap().expect("shared");
+        assert!(!one.elsewhere(d.path(), "desk").unwrap());
+        assert!(two.share(d.path(), "desk").unwrap().is_none());
+        assert!(two.elsewhere(d.path(), "desk").unwrap());
+        // What shares it keeps it from the other process, and not from this one.
+        drop(serving);
+        assert!(two.serve(d.path(), "desk").unwrap().is_none());
+        drop(one.serve(d.path(), "desk").unwrap().expect("not served"));
+        drop(shared);
+        assert!(two.serve(d.path(), "desk").unwrap().is_some());
+        assert!(!one.elsewhere(d.path(), "desk").unwrap());
     }
     #[test]
     fn seat_lock_released_despite_a_forked_copy() {

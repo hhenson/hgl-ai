@@ -10,6 +10,8 @@ mod deputy;
 #[cfg(feature = "integration")]
 #[path = "given_up.rs"]
 mod given_up;
+#[path = "handover.rs"]
+mod handover;
 #[path = "idle.rs"]
 mod idle;
 #[cfg(feature = "integration")]

@@ -347,10 +347,9 @@ impl Plan {
             ("guard", &agent),
             ("rules", &rules(facts)),
         ] {
-            writeln!(
-                texts,
-                "    {name}) cat <<'HGL_TEXT'\n{text}HGL_TEXT\n        ;;"
-            )?;
+            // No here-document: the shell of a Mac writes each to a shared temporary directory.
+            ensure!(!text.contains('\''), "{name} has a quote");
+            writeln!(texts, "    {name}) printf %s '{text}'\n        ;;")?;
         }
         Ok(include_str!("mac-pairs.sh")
             .replace("@USER@", user)
@@ -410,9 +409,10 @@ mod tests {
         let sha = digest(b"helper");
         let script = plan("/srv/reviewed/helper", &sha).render(&facts).unwrap();
         assert!(!script.contains("=@") && !script.contains(" @"), "{script}");
+        assert!(!script.contains("<<"), "{script}");
         let text = |name: &str| {
-            let from = format!("    {name}) cat <<'HGL_TEXT'\n");
-            between(&script, &from, "HGL_TEXT\n").to_owned()
+            let from = format!("    {name}) printf %s '");
+            between(&script, &from, "'\n        ;;\n").to_owned()
         };
         let profile = "deploy_user _seat\nbinary /srv/v3/units/bridge/bin/bridge\n\
                        stage /srv/v3/units/bridge/stage\nmanager launchd-pair\nhands_over yes\n";
