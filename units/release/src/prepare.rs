@@ -613,6 +613,7 @@ impl Preparer {
         }
         let mut again = false;
         loop {
+            let figures = &self.figures();
             if held.run.state.over() || held.run.stop.is_some() {
                 return Ok(None);
             }
