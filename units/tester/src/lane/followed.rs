@@ -35,6 +35,8 @@ pub(super) struct Followed {
     file: Option<PathBuf>,
     /// The host's memory.
     ram: u64,
+    /// What of it the start's settings keep for scratch.
+    scratch: u64,
     now: Mutex<InForce>,
     /// Told when the host file changed a step figure.
     changed: watch::Sender<()>,
@@ -44,11 +46,13 @@ impl Followed {
     /// The figures of the start, by the host file alone.
     pub fn new(cfg: &Settings, ram: u64) -> Result<Self, String> {
         cfg.figures.check()?;
+        cfg.check_scratch()?;
+        let scratch = cfg.scratch_memory();
         let set = json!({});
         let now = InForce {
             figures: cfg.figures.clone(),
             resources: cfg.resources.clone(),
-            rules: together(&cfg.resources, &set, ram)?,
+            rules: together(&cfg.resources, &set, ram, scratch)?,
             set,
             refused: None,
         };
@@ -56,6 +60,7 @@ impl Followed {
         Ok(Self {
             file: cfg.host_file.clone(),
             ram,
+            scratch,
             now: Mutex::new(now),
             changed: watch::channel(()).0,
         })
@@ -73,10 +78,11 @@ impl Followed {
             .map_err(|e| e.to_string())
             .and_then(|s| {
                 s.figures.check()?;
+                s.check_scratch()?;
                 // It must be good alone too, as at a start: the rules document may take
                 // back what it sets at any time.
-                together(&s.resources, &json!({}), self.ram)?;
-                let rules = together(&s.resources, &now.set, self.ram)?;
+                together(&s.resources, &json!({}), self.ram, self.scratch)?;
+                let rules = together(&s.resources, &now.set, self.ram, self.scratch)?;
                 Ok((s, rules))
             });
         match read {
@@ -108,7 +114,7 @@ impl Followed {
     pub fn set(&self, set: Value) -> Result<(), String> {
         let mut now = self.read();
         let both = figures::over(&now.resources, &set)?;
-        now.rules = Rules::new(&both, self.ram)?;
+        now.rules = Rules::new(&both, self.ram)?.without(self.scratch)?;
         now.set = set;
         Ok(())
     }
@@ -118,11 +124,13 @@ impl Followed {
     }
 }
 
-/// The step figures of the host file with those of `set` in their place.
-fn together(file: &Builder, set: &Value, ram: u64) -> Result<Rules, String> {
+/// The step figures of the host file with those of `set` in their place, and the pool
+/// without the memory for `scratch`.
+fn together(file: &Builder, set: &Value, ram: u64, scratch: u64) -> Result<Rules, String> {
     figures::over(file, set)
         .and_then(|both| Rules::new(&both, ram))
         .map_err(|e| format!("resources.{e}"))
+        .and_then(|rules| rules.without(scratch))
 }
 
 #[cfg(test)]

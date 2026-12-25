@@ -102,6 +102,7 @@ impl SeatRt {
         }
         self.end(bus).await?;
         self.refresh(bus).await?;
+        self.settle_end(bus).await;
         self.resume_sends(bus).await
     }
 

@@ -137,6 +137,14 @@ pub(super) struct Gather {
     /// Not before this is the stream read again.
     look: Time,
     whole: bool,
+    /// A person's end of the turn that runs, while it is not known whether it is kept.
+    ending: Option<Ending>,
+}
+
+struct Ending {
+    turn: String,
+    by: String,
+    decided: service::Decided,
 }
 
 impl Gather {
@@ -154,14 +162,16 @@ impl Gather {
             met: false,
             look: now,
             whole: false,
+            ending: None,
         }
     }
 
     /// The same for an inbox that was not read for a time.
     pub fn resumed(&mut self, now: Time) {
-        let ticks = self.ticks.take();
+        let (ticks, ending) = (self.ticks.take(), self.ending.take());
         *self = Self {
             ticks,
+            ending,
             ..Self::open(now, self.seen)
         };
     }
@@ -296,6 +306,89 @@ impl SeatRt {
         Ok(d.ack().await?)
     }
 
+    /// The notes of this kind that a cause keeps back which is over: their turn has room now.
+    fn with_room(&self, state: &RunState, value: &Value, now: Time) -> Result<Vec<String>> {
+        let mut found = Vec::new();
+        for d in &self.pending {
+            let Some(msg) = d.message.as_ref().ok().filter(|msg| is(msg)) else {
+                continue;
+            };
+            if self.known.stays(msg) || !self.known.stuck(msg) {
+                continue;
+            }
+            let id = &msg.env.id;
+            let row = deputy::owed(value, id);
+            let beside = row.map(|row| beside(&self.pending, row, id)).transpose()?;
+            let job = job(&self.cfg, value, state, (msg, d.delivered), beside, now)?;
+            if too_large(&job, row.is_some())?.is_none() {
+                found.push(id.clone());
+            }
+        }
+        Ok(found)
+    }
+
+    /// End the turn on workers' lines by a person's decision, which is kept first. The turn
+    /// cannot refuse it any more: what is accepted holds after a restart, and what is refused
+    /// is not kept. While neither is known the turn hears nothing, and a beat asks again.
+    pub(super) async fn keep_end(
+        &mut self,
+        bus: &Bus,
+        decided: service::Decided,
+        by: &str,
+    ) -> Result<Reply> {
+        if let Some(unread) = &self.held {
+            return Ok(Reply::refused(format!(
+                "the end cannot be kept, and a restart would run the turn again: {unread}. \
+                 Repair that, and ask again"
+            )));
+        }
+        let run = self.running.as_mut().context("no running turn")?;
+        self.gather.ending = None;
+        match ended(bus, &self.doc, &run.id, by).await {
+            Kept::Yes => Ok(run.send(decided)),
+            Kept::No(error) => Err(error),
+            Kept::Unknown(error) => {
+                tracing::warn!("whether the end of {} is kept: {error:#}", run.id);
+                self.gather.ending = Some(Ending {
+                    turn: run.id.clone(),
+                    by: by.into(),
+                    decided,
+                });
+                Ok(Reply::refused(
+                    "it is not known yet whether the end is kept, so the turn goes on. It is \
+                     tried again by itself, and the turn ends once it is kept: ask again to \
+                     hear of that",
+                ))
+            }
+        }
+    }
+
+    /// Carry through an end of which it was not known whether it is kept.
+    pub(super) async fn settle_end(&mut self, bus: &Bus) {
+        if self.held.is_some() {
+            return;
+        }
+        let Some(ending) = self.gather.ending.take() else {
+            return;
+        };
+        let runs = self.running.as_mut();
+        let Some(run) = runs.filter(|run| run.id == ending.turn && !run.ending) else {
+            return;
+        };
+        match ended(bus, &self.doc, &ending.turn, &ending.by).await {
+            Kept::Yes => {
+                run.send(ending.decided);
+            }
+            Kept::No(error) => {
+                tracing::warn!("the end of {} is not kept: {error:#}", ending.turn);
+            }
+            Kept::Unknown(error) => {
+                tracing::warn!("whether the end of {} is kept: {error:#}", ending.turn);
+                self.gather.ending = Some(ending);
+            }
+        }
+    }
+
     /// Whether lines from before the tick wait here, also those that something else keeps
     /// back where `stuck`.
     fn has_lines(&self, tick: Time, stuck: bool) -> bool {
@@ -313,15 +406,19 @@ impl SeatRt {
     /// is for, shows that all from before it were read: places with none can be a hole as well
     /// as the end. They are read again at the next beat.
     pub(super) async fn survey(&mut self, bus: &Bus, state: &RunState) -> Result<()> {
+        let now = bus.hub.clock().now();
         let (scheduled, newest) = {
             let doc = self.doc.lock().await;
+            // The rules or the topics can have changed since a note had no room.
+            for id in self.with_room(state, &doc.value, now)? {
+                self.known.forget_why(&id);
+            }
             let due = Due::of(&self.cfg.role, &state.rules, &doc.value);
             (due.scheduled, tick_of(&doc.value))
         };
         let Some(newest) = newest.filter(|_| scheduled) else {
             return Ok(());
         };
-        let now = bus.hub.clock().now();
         let target = self.gather.target;
         let tick = match target.filter(|target| self.has_lines(*target, false)) {
             Some(target) => target,
@@ -837,7 +934,15 @@ pub(super) enum Kept {
 pub(super) async fn ended(bus: &Bus, doc: &Document, turn: &str, by: &str) -> Kept {
     let mut doc = match bus.record(doc).await {
         Ok(doc) => doc,
-        Err(error) => return Kept::No(error),
+        Err(error) => {
+            // An earlier try can still be open, and the hub have made its write.
+            let doc = doc.lock().await;
+            let open = doc.writing.as_ref().map(|write| &write.value["turn"]);
+            return match open.is_some_and(|turn| turn.get(ENDED_BY).is_some()) {
+                true => Kept::Unknown(error),
+                false => Kept::No(error),
+            };
+        }
     };
     let runs = &doc.value["turn"];
     if runs["id"] != turn || !on_lines(runs) || runs.get(ENDED_BY).is_some() {
@@ -1099,6 +1204,179 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(here(&seat), ["one", "two"]);
+    }
+
+    /// The seat with its document on the hub, as the bridge of the host `first` serves it.
+    struct Rig {
+        hub: kit::hub::memory::MemoryHub,
+        clock: kit::ScriptedClock,
+        bus: Bus,
+        seat: SeatRt,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Rig {
+        async fn new(mut value: Value) -> Self {
+            let p = Player::new(&["../../contracts".into()]).unwrap();
+            let bus = Bus {
+                hub: p.connect("bridge.first"),
+                contracts: Arc::new(Mutex::new(p.contracts)),
+                publications: Default::default(),
+                bound: Default::default(),
+                senders: Default::default(),
+                link: None,
+            };
+            let cfg = SeatConfig {
+                name: "architect".into(),
+                role: "architect".into(),
+                binding: json!({"host":"first","account":"login","runtime":"codex",
+                    "family":"gpt","model":"model-a"}),
+                text: String::new(),
+            };
+            value["seat"] = cfg.seat();
+            value["serving"] = json!("first");
+            let name = seat::document("architect");
+            let revision = bus.hub.doc_create(&name, value.clone()).await.unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let seat = SeatRt {
+                unread: Default::default(),
+                ends: Default::default(),
+                held: None,
+                renewed: false,
+                done: None,
+                known: Default::default(),
+                desk: Default::default(),
+                _lock: lock::SeatLocks::default()
+                    .serve(dir.path(), "architect")
+                    .unwrap()
+                    .unwrap(),
+                activity: Activity::default(),
+                doc: Arc::new(tokio::sync::Mutex::new(Record {
+                    name,
+                    revision: Some(revision),
+                    value,
+                    writing: None,
+                })),
+                topics: BTreeMap::new(),
+                inbox: Box::pin(futures::stream::pending()),
+                replays: requests::Replays::new(),
+                owed: Default::default(),
+                gather: Gather::open(p.clock.now(), 0),
+                pending: VecDeque::new(),
+                running: None,
+                retiring: false,
+                cfg,
+            };
+            Self {
+                hub: p.hub,
+                clock: p.clock,
+                bus,
+                seat,
+                _dir: dir,
+            }
+        }
+
+        async fn turn(&self) -> Value {
+            let name = seat::document("architect");
+            let doc = self.bus.hub.doc_get(&name).await.unwrap().unwrap();
+            doc.value["turn"].clone()
+        }
+    }
+
+    /// The hub answers neither the write nor the look at what became of it, and did not make
+    /// it. The turn hears of its end only once that is kept.
+    #[tokio::test(start_paused = true)]
+    async fn an_end_that_may_be_kept_waits_until_it_is() {
+        let id = "20261225T020000Z-first-architect-1";
+        let start = json!({"role":"architect","notes":[{"id":"one","kind":"distil"}]});
+        let mut rig = Rig::new(json!({"turn":{"id":id,"started_at":"20261225T020000Z",
+            "notes":["one"],"end_id":"end","start":start}}))
+        .await;
+        let (decision, mut lines) = mpsc::channel(4);
+        rig.seat.running = Some(RunningTurn {
+            id: id.into(),
+            job: id.into(),
+            delivery: None,
+            more: Vec::new(),
+            topic: None,
+            claims: None,
+            login: Value::Null,
+            decision,
+            warning: Default::default(),
+            ending: false,
+        });
+        let end = json!({"decision":{"action":"end"},"reason":"enough"});
+        let decide = |seat: &SeatRt| {
+            let run = seat.running.as_ref().unwrap();
+            run.decide(&end, "operator").map_err(|reply| reply.state)
+        };
+        let name = seat::document("architect");
+        // Also asked again it is not done, as nothing is kept yet.
+        for _ in 0..2 {
+            let decided = decide(&rig.seat).ok().unwrap();
+            for _ in 0..3 {
+                rig.hub.cut(&name, 0);
+            }
+            let reply = rig.seat.keep_end(&rig.bus, decided, "operator").await;
+            assert_eq!(reply.unwrap().state, kit::State::Refused);
+            assert!(rig.turn().await.get(ENDED_BY).is_none());
+            assert!(lines.try_recv().is_err());
+        }
+        assert!(decide(&rig.seat).is_ok());
+        // What is left of the outage passes with the beats.
+        for _ in 0..6 {
+            rig.seat.settle_end(&rig.bus).await;
+        }
+        let kept = rig.turn().await.get(ENDED_BY).is_some();
+        assert_eq!(lines.try_recv().is_ok(), kept);
+        let done = decide(&rig.seat).err();
+        assert_eq!(done, kept.then_some(kit::State::Done));
+        assert!(kept);
+    }
+
+    /// A note had no room, and has it since the ways are shorter. The ticks come faster than
+    /// an inbox is quiet for a beat.
+    #[tokio::test(start_paused = true)]
+    async fn a_note_that_has_room_again_waits_no_longer_than_another() {
+        let mut rig = Rig::new(json!({})).await;
+        let start = rig.clock.now();
+        let text = |at: Time| at.to_rfc3339_opts(SecondsFormat::Nanos, true);
+        let body = json!({"layer":"core","from":"x".repeat(MAX_REQUEST_BYTES - 8000),
+            "lines":[{"line":"Once.","rests_on":"WRK-1"}]});
+        let large = message(NOTE, "large", 1, &text(start), body);
+        rig.seat
+            .pending
+            .push_back(Delivery::detached(large.clone()));
+        let way = json!({"text":"x".repeat(200),"roles":["architect"]});
+        let ways = (0..60).map(|n| (format!("way-{n}"), way.clone()));
+        let mut state = RunState {
+            rules: scheduled(),
+            ..Default::default()
+        };
+        state.rules["ways"] = json!(ways.collect::<BTreeMap<_, _>>());
+        rig.seat.known.because("large", "no room".into());
+        let other = rig.hub.connect("bridge.second");
+        let mut begun = None;
+        for n in 1..=8 {
+            rig.clock.advance(chrono::Duration::seconds(10));
+            let now = rig.clock.now();
+            let id = format!("tick-{n}");
+            let tick = message(TICK, &id, n, &text(now), json!({}));
+            let tick = Delivery::detached(tick);
+            rig.seat.ticked(&rig.bus, tick).await.unwrap();
+            if n == 3 {
+                state.rules["ways"] = json!({});
+            }
+            rig.seat.survey(&rig.bus, &state).await.unwrap();
+            assert_eq!(rig.seat.known.stuck(&large), n < 3, "{n}");
+            if n >= 3 && begun.is_none() && rig.seat.gather.whole(now) {
+                begun = Some(n);
+            }
+            rig.clock.advance(chrono::Duration::milliseconds(1));
+            let note = Draft::new("note.assign", json!({})).id(format!("other-{n}"));
+            other.send_note("elsewhere", note).await.unwrap();
+        }
+        assert_eq!(begun, Some(6));
     }
 
     /// The hole is longer than what one pass reads of it.

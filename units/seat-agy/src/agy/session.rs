@@ -96,16 +96,10 @@ fn local(root: &Path, relative: &Path) -> io::Result<PathBuf> {
     Ok(p)
 }
 
-// Kit keys start with worker., topic. or control. Keep the readable lowercase names.
-// Put mixed-case keys in a separate namespace with case-stable, bounded names
-// even on a case-insensitive volume. Use the same rule for tombstones.
+// Kit keys are always lowercase (`~<mask>` suffix for mixed-case repositories,
+// #2765), keeping session directories, locks and forgotten marks distinct even
+// on a case-insensitive volume.
 fn binding_path(login: &Path, path: PathBuf) -> io::Result<PathBuf> {
-    let key = path.file_name().unwrap().as_encoded_bytes();
-    let path = if key.iter().any(u8::is_ascii_uppercase) {
-        path.with_file_name(format!("case-{}", sha256_hex(key)))
-    } else {
-        path
-    };
     local(login, path.strip_prefix(login).unwrap())
 }
 
@@ -1811,6 +1805,26 @@ mod tests {
         let before = moved.read_dir().unwrap().count();
         assert!(write_at(&held.lock.0, "taken", b"x").is_err());
         assert_eq!(moved.read_dir().unwrap().count(), before);
+    }
+
+    /// #2816: captures are written privately (0600) and never through a symlink.
+    #[test]
+    fn captures_are_private_and_never_follow_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let held = prepare(login, &worker()).unwrap();
+        let file = held.write_capture(br#"{"summary":"ok"}"#).unwrap();
+        let meta = file.symlink_metadata().unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&file).unwrap(), br#"{"summary":"ok"}"#);
+
+        let outside = tempfile::tempdir().unwrap();
+        let captures = held.join("captures");
+        fs::remove_dir_all(&captures).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &captures).unwrap();
+        assert!(held.write_capture(br#"{"summary":"no"}"#).is_err());
+        assert_eq!(outside.path().read_dir().unwrap().count(), 0);
     }
 
     /// The record can be read and not replaced: what a turn saved meanwhile is

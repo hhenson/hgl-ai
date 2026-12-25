@@ -553,7 +553,8 @@ It names no task, and its turn is the seat's own.
   them, and one that the hub holds no longer leaves the row. They keep the end by the first turn,
   which is stated once. A person's end is in `ended_by` of the turn before it is answered, so a
   restart runs no such turn again. While the seat is held by its document the end is refused, as
-  it could not be kept. A second turn whose request has grown over the limit, with all its notes,
+  it could not be kept. Where the hub leaves open whether it is, the turn goes on, and each beat
+  tries again: the turn hears of its end once that is kept. A second turn whose request has grown over the limit, with all its notes,
   goes without the list of topics. Where the owner's ways alone are too much it waits, and `notes` says so. After a second death, or a write, the notes are over, and the
   end of the turn names them.
 

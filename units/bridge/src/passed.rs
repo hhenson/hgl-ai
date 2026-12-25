@@ -70,6 +70,11 @@ impl Known {
         self.away.contains(&msg.env.id) || self.unread.contains(&msg.env.id)
     }
 
+    /// The cause of [`Self::because`] is over.
+    pub fn forget_why(&mut self, id: &str) {
+        self.why.remove(id);
+    }
+
     /// The same, or its last look here said why not.
     pub fn stuck(&self, msg: &Message) -> bool {
         self.stays(msg) || self.why.contains_key(&msg.env.id)
