@@ -1648,7 +1648,7 @@ mod execution {
             };
             let free = worker.slots.available_permits();
             let held = if late {
-                Some(worker.main_tree.acquire().await.unwrap())
+                Some(worker.slots.try_main().unwrap())
             } else {
                 replace().await;
                 None
@@ -1670,7 +1670,7 @@ mod execution {
                     drop(held);
                 }
                 says(SECOND).await;
-                assert_eq!(worker.main_tree.available_permits(), 1);
+                assert!(worker.slots.try_main().is_some());
                 assert_eq!(worker.slots.available_permits(), free);
                 let mut done = next.clone();
                 done["status"] = "pass".into();
@@ -1771,7 +1771,7 @@ mod execution {
                 let looks = memory.gate(&format!("get:{id}"));
                 looks.reached().await;
                 looks.open();
-                assert_eq!(worker.main_tree.available_permits(), 1);
+                assert!(worker.slots.try_main().is_some());
                 next["status"] = "pass".into();
                 owner::replace(h, &id, next).await.unwrap();
                 id
@@ -1809,6 +1809,8 @@ mod execution {
             old["status"] = "pass".into();
             old["published"] = true.into();
             old["version"] = version.clone().into();
+            // Else `fresh` corrects this record after it has read it, and is refused.
+            old["package_present"] = true.into();
             fs::create_dir_all(worker.lane.cfg.root.join("artifacts").join(FIRST)).unwrap();
             h.doc_create(&key(FIRST), old.clone()).await.unwrap();
             let release = worker.initial(h, THIRD, asked(THIRD, "release"));
@@ -1820,7 +1822,9 @@ mod execution {
                 sent.unwrap();
                 loop {
                     held.reached().await;
-                    if get(h, THIRD).await.unwrap().value["status"] == "running" {
+                    let row = get(h, THIRD).await.unwrap().value;
+                    assert!(pending(&row), "{row}");
+                    if row["status"] == "running" {
                         break;
                     }
                     let next = memory.gate(&wrote);
@@ -1844,9 +1848,12 @@ mod execution {
                 release_waits_for(h, &by).await;
                 submits.open();
             };
-            let fresh = worker.again(site.h.clone(), &ask, &old, "fresh");
-            let (made, ()) = tokio::join!(fresh, meets);
-            assert_eq!(made.unwrap().value.unwrap()["id"], by.as_str());
+            // An error ends the test here: `meets` would wait for the write for ever.
+            let fresh = async {
+                let made = worker.again(site.h.clone(), &ask, &old, "fresh").await;
+                assert_eq!(made.unwrap().value.unwrap()["id"], by.as_str());
+            };
+            tokio::join!(fresh, meets);
             worker.drained().await;
             let new = get(h, &by).await.unwrap().value;
             assert_eq!(new["status"], "pass", "{new}");
