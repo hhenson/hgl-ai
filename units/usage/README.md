@@ -147,13 +147,14 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   place/id), with each key part encoded in `key-token.v1`.
 - Folded from idempotent, revision-fenced private documents
   (`doc.usage.record-task.<repo>.<issue>`, `doc.usage.record-head.<repo>.<head>`,
-  `doc.usage.record-control.<seat>.<YYYYMMDD>`, bounded per-month/bucket shards
-  `doc.usage.record-mshard.*` / `doc.usage.record-hshard.*`, and compact summary indexes
-  `doc.usage.record-model.<account>.<model>` / `doc.usage.record-host.<host>`) so
-  duplicates, out-of-order deliveries, concurrent writers and restarts converge to the
-  exact same totals and outlive evicted timelines. When `by` grows past the KV value
-  budget, the public document keeps the newest completed task rows while preserving exact
-  all-time `cost`, `findings` and `failures`.
+  `doc.usage.record-control.<seat>.<YYYYMMDD>`, fixed-hash leaves
+  `doc.usage.record-mleaf.*` / `doc.usage.record-hleaf.*`, bounded 256-entry branch
+  summaries `doc.usage.record-mbranch.*` / `doc.usage.record-hbranch.*`, and bounded
+  256-entry root summaries `doc.usage.record-model.<account>.<model>` /
+  `doc.usage.record-host.<host>`) so duplicates, out-of-order deliveries, concurrent
+  writers and restarts converge to the exact same totals and outlive evicted timelines.
+  When `by` grows past the KV value budget, the public document keeps the newest
+  completed task rows while preserving exact all-time `cost`, `findings` and `failures`.
 - Worker runs use the binding's host, login account and model from `evt.bridge.seat`
   (`bound`), never the run's fingerprint or model; unknown token readings (`null`) add
   nothing to `cost`. Worker and topic bindings are keyed apart by seat kind. Pin workers

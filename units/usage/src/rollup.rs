@@ -8,14 +8,17 @@
 //! - `doc.usage.record-head.<repo>.<head>`: commit-to-task cross-reference and merge aliases for
 //!   `evt.roles.escaped` and receipts/landings that arrive without `about.issue` or out of order.
 //! - `doc.usage.record-control.<seat>.<YYYYMMDD>`: control-seat turns and runs by day.
-//! - `doc.usage.record-mshard.<account>.<model>.<shard>` and
-//!   `doc.usage.record-hshard.<host>.<shard>`: bounded per-month/bucket contribution shards,
-//!   revision-fenced against delayed publishers across instances.
-//! - `doc.usage.record-model.<account>.<model>` and `doc.usage.record-host.<host>`: compact
-//!   per-shard summary indexes from which bounded public documents are rendered.
+//! - `doc.usage.record-mleaf.<account>.<model>.<bbbb>` and
+//!   `doc.usage.record-hleaf.<host>.<bbbb>`: fixed-hash leaves (65,536 per target) holding
+//!   revision-fenced task and control contributions.
+//! - `doc.usage.record-mbranch.<account>.<model>.<bb>` and
+//!   `doc.usage.record-hbranch.<host>.<bb>`: bounded 256-entry branch summaries (`00`..`ff`).
+//! - `doc.usage.record-model.<account>.<model>` and `doc.usage.record-host.<host>`: bounded
+//!   256-entry root summaries (`00`..`ff`) from which bounded public documents are rendered.
 
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use anyhow::{Context, Result};
 use hgl_ai_kit::clock::{parse_stamp, utc_stamp};
@@ -104,7 +107,7 @@ impl RecordKey {
         }
     }
 
-    fn index_doc_name(&self) -> Result<String> {
+    fn root_doc_name(&self) -> Result<String> {
         match self {
             Self::Model { account, model } => {
                 let acct = key_token(account).map_err(anyhow::Error::msg)?;
@@ -118,16 +121,30 @@ impl RecordKey {
         }
     }
 
-    pub fn shard_doc_name(&self, shard: &str) -> Result<String> {
+    fn branch_doc_name(&self, branch: &str) -> Result<String> {
         match self {
             Self::Model { account, model } => {
                 let acct = key_token(account).map_err(anyhow::Error::msg)?;
                 let mdl = key_token(model).map_err(anyhow::Error::msg)?;
-                Ok(format!("doc.usage.record-mshard.{acct}.{mdl}.{shard}"))
+                Ok(format!("doc.usage.record-mbranch.{acct}.{mdl}.{branch}"))
             }
             Self::Host { host } => {
                 let h = key_token(host).map_err(anyhow::Error::msg)?;
-                Ok(format!("doc.usage.record-hshard.{h}.{shard}"))
+                Ok(format!("doc.usage.record-hbranch.{h}.{branch}"))
+            }
+        }
+    }
+
+    fn leaf_doc_name(&self, leaf: &str) -> Result<String> {
+        match self {
+            Self::Model { account, model } => {
+                let acct = key_token(account).map_err(anyhow::Error::msg)?;
+                let mdl = key_token(model).map_err(anyhow::Error::msg)?;
+                Ok(format!("doc.usage.record-mleaf.{acct}.{mdl}.{leaf}"))
+            }
+            Self::Host { host } => {
+                let h = key_token(host).map_err(anyhow::Error::msg)?;
+                Ok(format!("doc.usage.record-hleaf.{h}.{leaf}"))
             }
         }
     }
@@ -293,26 +310,18 @@ fn day_of(stamp: &str) -> Result<String, String> {
         .ok_or_else(|| "no day in the stamp".into())
 }
 
-fn month_of(stamp: &str) -> String {
-    stamp.get(..6).unwrap_or("000000").to_owned()
+struct LeafLoc {
+    branch: String,
+    sub: String,
+    leaf: String,
 }
 
-fn repo_tag(repo: &str) -> String {
-    let digest = Sha256::digest(repo);
-    format!("{:02x}{:02x}", digest[0], digest[1])
-}
-
-fn task_shard_id(task: &Task, done_at: Option<&str>, open_month: &str) -> String {
-    let tag = repo_tag(&task.repo);
-    let bucket = task.issue / 64;
-    match done_at {
-        Some(done) => format!("d-{}-{tag}-{bucket}", month_of(done)),
-        None => format!("o-{open_month}-{tag}-{bucket}"),
-    }
-}
-
-fn control_shard_id(day: &str) -> String {
-    format!("c-{}", month_of(day))
+fn leaf_loc(namespace: &str, key: &str) -> LeafLoc {
+    let digest = Sha256::digest(format!("{namespace}:{key}"));
+    let branch = format!("{:02x}", digest[0]);
+    let sub = format!("{:02x}", digest[1]);
+    let leaf = format!("{branch}{sub}");
+    LeafLoc { branch, sub, leaf }
 }
 
 fn of_task(seat: &Seat, task: &Task) -> Result<(), String> {
@@ -1005,12 +1014,6 @@ fn read_landed(msg: &Message) -> Result<Option<Event>, String> {
 
 // --- Private state documents ---
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-struct PublishedSlot {
-    key: RecordKey,
-    shard: String,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct RunEntry {
     place: u64,
@@ -1061,6 +1064,8 @@ struct BindingRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     control_role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    control_role_folded: Option<Folded>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     bound: Option<Target>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bound_folded: Option<Folded>,
@@ -1072,9 +1077,10 @@ struct BindingRecord {
     failed_turns: BTreeMap<String, FailedTurn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     first_at: Option<String>,
-    /// `turn_id -> end_head` for writable turns (`start_head != end_head`) and `round-end-done`.
+    /// `turn_id -> (end_head, folded)` for writable turns (`start_head != end_head`) and
+    /// `round-end-done`.
     #[serde(default)]
-    wrote_turns: BTreeMap<String, String>,
+    wrote_turns: BTreeMap<String, (String, Folded)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1138,6 +1144,8 @@ enum SeatSlot {
 struct TaskRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     class: Option<(u64, String, Option<TaskClass>)>,
+    #[serde(default)]
+    ever_classified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     landed: Option<DoneMark>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1160,9 +1168,9 @@ struct TaskRecord {
     receipts: BTreeMap<String, ReceiptEntry>,
     #[serde(default)]
     escaped: BTreeMap<String, EscapedEntry>,
-    /// Every `(target, shard)` slot this task has ever written a contribution to.
+    /// Every target this task has ever published a contribution to.
     #[serde(default)]
-    published: BTreeSet<PublishedSlot>,
+    published: BTreeSet<RecordKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1186,12 +1194,20 @@ struct TaskContribution {
     has_runs: bool,
     #[serde(default)]
     done_rows: Vec<DoneRow>,
+    /// Keeps a zero-row contribution alive after a reopen/unlabel removes a done row so
+    /// target `folded` advances monotonically even when older tasks remain on that target.
+    #[serde(default)]
+    retain_folded: bool,
     folded: Folded,
 }
 
 impl TaskContribution {
     fn is_nonempty(&self) -> bool {
-        self.has_runs || self.findings > 0 || self.failures > 0 || !self.done_rows.is_empty()
+        self.has_runs
+            || self.findings > 0
+            || self.failures > 0
+            || !self.done_rows.is_empty()
+            || self.retain_folded
     }
 }
 
@@ -1202,6 +1218,7 @@ struct RoleAcc {
     cost: FigureSum,
     findings: u64,
     first_at: Option<String>,
+    presence_folded: Folded,
     is_writer: bool,
 }
 
@@ -1213,12 +1230,11 @@ struct TargetAcc {
     has_runs: bool,
     /// Keyed by rendered `record.v1` role name.
     roles: BTreeMap<String, RoleAcc>,
-    first_at: Option<String>,
     folded: Folded,
 }
 
 type SlotFindings = BTreeMap<SeatSlot, (u64, Folded)>;
-type TaskContributions = BTreeMap<RecordKey, (String, TaskContribution)>;
+type TaskContributions = BTreeMap<RecordKey, TaskContribution>;
 
 impl TaskRecord {
     fn slot_mut(&mut self, topic: bool, name: &str, number: u64) -> &mut BindingRecord {
@@ -1235,8 +1251,18 @@ impl TaskRecord {
 
     fn apply_bound(&mut self, bound: &BoundEvent) -> Result<(), String> {
         let rec = self.slot_mut(bound.topic, &bound.role, bound.number);
-        if rec.control_role.is_none() && bound.control_role.is_some() {
-            rec.control_role = bound.control_role.clone();
+        if bound.control_role.is_some() {
+            if rec.control_role.is_none() {
+                rec.control_role = bound.control_role.clone();
+                rec.control_role_folded = Some(bound.folded.clone());
+            } else if rec.control_role == bound.control_role
+                && rec
+                    .control_role_folded
+                    .as_ref()
+                    .is_none_or(|f| bound.folded < *f)
+            {
+                rec.control_role_folded = Some(bound.folded.clone());
+            }
         }
         match &rec.bound {
             Some(held) if *held == bound.target => {
@@ -1303,8 +1329,18 @@ impl TaskRecord {
             }
         }
         let rec = self.slot_mut(turn.topic, &turn.role, turn.binding);
-        if rec.control_role.is_none() && turn.control_role.is_some() {
-            rec.control_role = turn.control_role.clone();
+        if turn.control_role.is_some() {
+            if rec.control_role.is_none() {
+                rec.control_role = turn.control_role.clone();
+                rec.control_role_folded = Some(turn.folded.clone());
+            } else if rec.control_role == turn.control_role
+                && rec
+                    .control_role_folded
+                    .as_ref()
+                    .is_none_or(|f| turn.folded < *f)
+            {
+                rec.control_role_folded = Some(turn.folded.clone());
+            }
         }
         let rank = |place: u64, t: &Target| (has_model(t), place);
         if rec
@@ -1324,9 +1360,16 @@ impl TaskRecord {
             && let Some(eh) = &turn.end_head
             && (turn.round_end_done || turn.start_head.as_deref() != Some(eh.as_str()))
         {
-            rec.wrote_turns
-                .entry(turn.turn_id.clone())
-                .or_insert_with(|| eh.clone());
+            match rec.wrote_turns.entry(turn.turn_id.clone()) {
+                std::collections::btree_map::Entry::Vacant(free) => {
+                    free.insert((eh.clone(), turn.folded.clone()));
+                }
+                std::collections::btree_map::Entry::Occupied(mut held) => {
+                    if turn.folded < held.get().1 {
+                        held.insert((eh.clone(), turn.folded.clone()));
+                    }
+                }
+            }
         }
         if turn.failed {
             let entry = FailedTurn {
@@ -1350,6 +1393,9 @@ impl TaskRecord {
     }
 
     fn apply_class(&mut self, class: Option<TaskClass>, folded: &Folded) {
+        if class.is_some() {
+            self.ever_classified = true;
+        }
         if self.class.as_ref().is_none_or(|held| folded.place > held.0) {
             self.class = Some((folded.place, folded.id.clone(), class));
         }
@@ -1426,44 +1472,55 @@ impl TaskRecord {
         ))
     }
 
-    fn moved_heads<'a>(&'a self, rec: &'a BindingRecord) -> impl Iterator<Item = &'a str> {
-        rec.wrote_turns.iter().filter_map(|(turn_id, end_head)| {
-            let unmoved = self
-                .turn_starts
-                .get(turn_id)
-                .is_some_and(|start| start == end_head);
-            (!unmoved).then_some(end_head.as_str())
-        })
+    fn moved_heads<'a>(
+        &'a self,
+        rec: &'a BindingRecord,
+    ) -> impl Iterator<Item = (&'a str, &'a Folded)> {
+        rec.wrote_turns
+            .iter()
+            .filter_map(|(turn_id, (end_head, folded))| {
+                let unmoved = self
+                    .turn_starts
+                    .get(turn_id)
+                    .is_some_and(|start| start == end_head);
+                (!unmoved).then_some((end_head.as_str(), folded))
+            })
     }
 
-    fn writer_for_head(&self, head: &str) -> Option<SeatSlot> {
-        let mut best: Option<(u64, SeatSlot)> = None;
+    fn writer_for_head(&self, head: &str) -> Option<(SeatSlot, Option<Folded>)> {
+        let mut best: Option<(u64, SeatSlot, Folded)> = None;
         for (role, bindings) in &self.workers {
             for (&number, rec) in bindings {
-                if self.moved_heads(rec).any(|h| h == head) {
+                if let Some((_, wf)) = self.moved_heads(rec).find(|(h, _)| *h == head) {
                     let slot = SeatSlot::Worker(role.clone(), number);
-                    if best.as_ref().is_none_or(|(n, s)| (number, &slot) > (*n, s)) {
-                        best = Some((number, slot));
+                    if best
+                        .as_ref()
+                        .is_none_or(|(n, s, _)| (number, &slot) > (*n, s))
+                    {
+                        best = Some((number, slot, wf.clone()));
                     }
                 }
             }
         }
         for (name, bindings) in &self.topics {
             for (&number, rec) in bindings {
-                if self.moved_heads(rec).any(|h| h == head) {
+                if let Some((_, wf)) = self.moved_heads(rec).find(|(h, _)| *h == head) {
                     let slot = SeatSlot::Topic(name.clone(), number);
-                    if best.as_ref().is_none_or(|(n, s)| (number, &slot) > (*n, s)) {
-                        best = Some((number, slot));
+                    if best
+                        .as_ref()
+                        .is_none_or(|(n, s, _)| (number, &slot) > (*n, s))
+                    {
+                        best = Some((number, slot, wf.clone()));
                     }
                 }
             }
         }
-        if let Some((_, slot)) = best {
-            return Some(slot);
+        if let Some((_, slot, wf)) = best {
+            return Some((slot, Some(wf)));
         }
         let impl_bindings = self.workers.get("impl")?;
         let (&number, _) = impl_bindings.last_key_value()?;
-        Some(SeatSlot::Worker("impl".to_owned(), number))
+        Some((SeatSlot::Worker("impl".to_owned(), number), None))
     }
 
     fn binding_display_role(topic: bool, name: &str, rec: &BindingRecord) -> String {
@@ -1479,21 +1536,27 @@ impl TaskRecord {
         for receipt in self.receipts.values() {
             max_receipt_folded.bump(&receipt.folded());
             if receipt.findings > 0
-                && let Some(writer) = self.writer_for_head(&receipt.head)
+                && let Some((writer, writer_folded)) = self.writer_for_head(&receipt.head)
             {
                 let entry = slot_findings.entry(writer).or_default();
                 entry.0 += receipt.findings;
                 entry.1.bump(&receipt.folded());
+                if let Some(wf) = writer_folded {
+                    entry.1.bump(&wf);
+                }
             }
         }
         for (id, esc) in &self.escaped {
-            if let Some(writer) = self.writer_for_head(&esc.head) {
+            if let Some((writer, writer_folded)) = self.writer_for_head(&esc.head) {
                 let entry = slot_findings.entry(writer).or_default();
                 entry.0 += 1;
                 entry.1.bump(&Folded {
                     place: esc.place,
                     id: id.clone(),
                 });
+                if let Some(wf) = writer_folded {
+                    entry.1.bump(&wf);
+                }
             }
         }
         let total_rounds = self.receipts.len() as u64;
@@ -1513,7 +1576,12 @@ impl TaskRecord {
                     } else {
                         SeatSlot::Worker(name.clone(), number)
                     };
-                    let moved_any = self.moved_heads(rec).next().is_some();
+                    let mut moved_any = false;
+                    let mut moved_folded = Folded::default();
+                    for (_, wf) in self.moved_heads(rec) {
+                        moved_any = true;
+                        moved_folded.bump(wf);
+                    }
                     let is_writer = (!topic && name == "impl") || moved_any;
                     let presence_target = rec
                         .bound
@@ -1543,14 +1611,20 @@ impl TaskRecord {
                         }
                         for key in target.record_keys() {
                             let acc = accs.entry(key).or_default();
-                            if let Some(at) = &rec.first_at {
-                                min_stamp(&mut acc.first_at, at);
-                            }
                             let role_acc = acc.roles.entry(display_role.clone()).or_default();
                             if !topic {
                                 role_acc.raw_worker_role = Some(name.clone());
                             }
                             role_acc.is_writer |= is_writer;
+                            if let Some(pf) = presence_folded {
+                                role_acc.presence_folded.bump(pf);
+                            }
+                            if topic && let Some(cf) = &rec.control_role_folded {
+                                role_acc.presence_folded.bump(cf);
+                            }
+                            if moved_folded.is_set() {
+                                role_acc.presence_folded.bump(&moved_folded);
+                            }
                             if let Some(at) = &rec.first_at {
                                 min_stamp(&mut role_acc.first_at, at);
                             }
@@ -1573,9 +1647,6 @@ impl TaskRecord {
                                     acc.folded.bump(&run_folded);
                                     if let Some(bf) = &rec.bound_folded {
                                         acc.folded.bump(bf);
-                                    }
-                                    if let Some(at) = &rec.first_at {
-                                        min_stamp(&mut acc.first_at, at);
                                     }
                                     let role_acc =
                                         acc.roles.entry(display_role.clone()).or_default();
@@ -1628,9 +1699,6 @@ impl TaskRecord {
                                 if let Some(idf) = id_folded {
                                     acc.folded.bump(idf);
                                 }
-                                if let Some(at) = &rec.first_at {
-                                    min_stamp(&mut acc.first_at, at);
-                                }
                                 let role_acc = acc.roles.entry(display_role.clone()).or_default();
                                 role_acc.is_writer |= is_writer;
                                 role_acc.cost.add_tokens(run.tokens)?;
@@ -1651,9 +1719,6 @@ impl TaskRecord {
                             acc.folded.bump(&ft_folded);
                             if let Some(bf) = &rec.bound_folded {
                                 acc.folded.bump(bf);
-                            }
-                            if let Some(at) = &rec.first_at {
-                                min_stamp(&mut acc.first_at, at);
                             }
                             let role_acc = acc.roles.entry(display_role.clone()).or_default();
                             if !topic {
@@ -1677,9 +1742,6 @@ impl TaskRecord {
                             if let Some(pf) = presence_folded {
                                 acc.folded.bump(pf);
                             }
-                            if let Some(at) = &rec.first_at {
-                                min_stamp(&mut acc.first_at, at);
-                            }
                             let role_acc = acc.roles.entry(display_role.clone()).or_default();
                             if !topic {
                                 role_acc.raw_worker_role = Some(name.clone());
@@ -1698,7 +1760,7 @@ impl TaskRecord {
         let done = self.done_mark();
         let class = self.task_class();
         // Retain reopen / unlabel events so removing a done row advances `folded` instead of
-        // moving backwards.
+        // moving backwards, including for bound-only tasks with no runs.
         let reopen_folded = self
             .closed
             .as_ref()
@@ -1711,14 +1773,34 @@ impl TaskRecord {
                 })
             })
         });
+        let removed_done_folded = if self.ever_classified {
+            if done.is_none() {
+                reopen_folded.cloned()
+            } else {
+                unlabel_folded.clone()
+            }
+        } else {
+            None
+        };
 
         let mut out = BTreeMap::new();
         for (key, mut acc) in accs {
-            if let Some(rf) = reopen_folded {
+            let mut retain_folded = false;
+            if let Some(rf) = &removed_done_folded
+                && acc
+                    .roles
+                    .values()
+                    .any(|r| r.presence_folded.is_set() && r.presence_folded.place < rf.place)
+            {
                 acc.folded.bump(rf);
-            }
-            if let Some(uf) = &unlabel_folded {
-                acc.folded.bump(uf);
+                retain_folded = true;
+            } else {
+                if let Some(rf) = reopen_folded {
+                    acc.folded.bump(rf);
+                }
+                if let Some(uf) = &unlabel_folded {
+                    acc.folded.bump(uf);
+                }
             }
             let mut done_rows = Vec::new();
             if let (Some(done_mark), Some((task_class, class_folded))) = (done, &class) {
@@ -1753,6 +1835,7 @@ impl TaskRecord {
                         rounds,
                         findings: role_acc.findings,
                     });
+                    acc.folded.bump(&role_acc.presence_folded);
                     acc.folded.bump(&done_mark.folded());
                     acc.folded.bump(class_folded);
                     if rounds > 0 {
@@ -1766,17 +1849,11 @@ impl TaskRecord {
                 failures: acc.failures,
                 has_runs: acc.has_runs,
                 done_rows,
+                retain_folded,
                 folded: acc.folded,
             };
             if contrib.is_nonempty() && contrib.folded.is_set() {
-                let open_month = acc
-                    .first_at
-                    .as_deref()
-                    .map(month_of)
-                    .unwrap_or_else(|| "000000".into());
-                let done_at = contrib.done_rows.first().map(|r| r.done_at.as_str());
-                let shard = task_shard_id(task, done_at, &open_month);
-                out.insert(key, (shard, contrib));
+                out.insert(key, contrib);
             }
         }
         Ok(out)
@@ -1864,7 +1941,7 @@ struct ControlRecord {
     #[serde(default)]
     runs: BTreeMap<String, ControlRun>,
     #[serde(default)]
-    published: BTreeSet<PublishedSlot>,
+    published: BTreeSet<RecordKey>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1983,7 +2060,7 @@ impl ControlRecord {
     }
 }
 
-// --- Level-2 sharded target aggregate documents ---
+// --- Fixed-fanout 256x256 target radix tree ---
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ShardEntry<T> {
@@ -1992,9 +2069,9 @@ struct ShardEntry<T> {
     value: Option<T>,
 }
 
-/// `doc.usage.record-mshard.<account>.<model>.<shard>` or `doc.usage.record-hshard.<host>.<shard>`.
+/// `doc.usage.record-mleaf.<account>.<model>.<bbbb>` or `doc.usage.record-hleaf.<host>.<bbbb>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct TargetShard {
+struct TargetLeaf {
     #[serde(default)]
     tasks: BTreeMap<String, ShardEntry<TaskContribution>>,
     #[serde(default)]
@@ -2002,8 +2079,8 @@ struct TargetShard {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct ShardSummary {
-    shard_rev: u64,
+struct TreeSummary {
+    rev: u64,
     cost: FigureSum,
     findings: u64,
     failures: u64,
@@ -2014,11 +2091,22 @@ struct ShardSummary {
     folded: Folded,
 }
 
-impl TargetShard {
-    fn summary(&self, shard_rev: u64) -> Result<ShardSummary, String> {
-        let mut s = ShardSummary {
-            shard_rev,
-            ..ShardSummary::default()
+impl TreeSummary {
+    fn same_figures(&self, other: &Self) -> bool {
+        self.cost == other.cost
+            && self.findings == other.findings
+            && self.failures == other.failures
+            && self.done_count == other.done_count
+            && self.newest_done_at == other.newest_done_at
+            && self.folded == other.folded
+    }
+}
+
+impl TargetLeaf {
+    fn summary(&self, rev: u64) -> Result<TreeSummary, String> {
+        let mut s = TreeSummary {
+            rev,
+            ..TreeSummary::default()
         };
         for entry in self.tasks.values() {
             let Some(c) = &entry.value else {
@@ -2058,29 +2146,75 @@ impl TargetShard {
     }
 }
 
-/// `doc.usage.record-model.<account>.<model>` or `doc.usage.record-host.<host>`.
+/// `doc.usage.record-mbranch.<account>.<model>.<bb>` or `doc.usage.record-hbranch.<host>.<bb>`.
+/// Bounded to at most 256 leaf summaries (`00`..`ff`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct TargetIndex {
+struct TargetBranch {
     #[serde(default)]
-    shards: BTreeMap<String, ShardSummary>,
+    leaves: BTreeMap<String, TreeSummary>,
+}
+
+impl TargetBranch {
+    fn summary(&self, rev: u64) -> Result<TreeSummary, String> {
+        let mut s = TreeSummary {
+            rev,
+            ..TreeSummary::default()
+        };
+        for leaf in self.leaves.values() {
+            s.cost.add_sum(leaf.cost)?;
+            s.findings += leaf.findings;
+            s.failures += leaf.failures;
+            s.done_count += leaf.done_count;
+            if let Some(newest) = &leaf.newest_done_at
+                && s.newest_done_at
+                    .as_deref()
+                    .is_none_or(|prev| newest.as_str() > prev)
+            {
+                s.newest_done_at = Some(newest.clone());
+            }
+            s.folded.bump(&leaf.folded);
+        }
+        Ok(s)
+    }
+}
+
+/// `doc.usage.record-model.<account>.<model>` or `doc.usage.record-host.<host>`.
+/// Bounded to at most 256 branch summaries (`00`..`ff`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct TargetRoot {
+    #[serde(default)]
+    branches: BTreeMap<String, TreeSummary>,
     #[serde(default)]
     folded: Folded,
 }
 
-impl TargetIndex {
-    fn recompute_folded(&mut self, had_doc: bool, trigger: Option<&Folded>) {
+impl TargetRoot {
+    fn apply_branch(&mut self, branch_id: &str, summary: &TreeSummary) -> bool {
+        let stale = self
+            .branches
+            .get(branch_id)
+            .is_some_and(|held| held.rev > summary.rev);
+        if stale || summary.rev == 0 {
+            return false;
+        }
+        let prev = self.branches.insert(branch_id.to_owned(), summary.clone());
+        prev.as_ref().is_none_or(|p| !p.same_figures(summary))
+    }
+
+    fn recompute_folded(&mut self, had_published: bool, trigger: Option<&Folded>) {
         let mut latest = Folded::default();
-        for s in self.shards.values() {
+        for s in self.branches.values() {
             latest.bump(&s.folded);
         }
-        match (latest.is_set(), had_doc) {
-            (true, _) => self.folded = latest,
-            (false, true) => {
-                if let Some(tf) = trigger {
-                    self.folded.bump(tf);
-                }
+        if had_published {
+            self.folded.bump(&latest);
+            if let Some(tf) = trigger {
+                self.folded.bump(tf);
             }
-            (false, false) => self.folded = Folded::default(),
+        } else if latest.is_set() {
+            self.folded = latest;
+        } else {
+            self.folded = Folded::default();
         }
     }
 
@@ -2088,7 +2222,7 @@ impl TargetIndex {
         let mut cost = FigureSum::default();
         let mut findings = 0u64;
         let mut failures = 0u64;
-        for s in self.shards.values() {
+        for s in self.branches.values() {
             cost.add_sum(s.cost)?;
             findings += s.findings;
             failures += s.failures;
@@ -2164,12 +2298,12 @@ fn render_public(
 
 fn render_public_bounded(
     key: &RecordKey,
-    index: &TargetIndex,
+    root: &TargetRoot,
     rows: &[DoneRow],
     max_bytes: usize,
 ) -> Result<Value, String> {
-    let (cost, findings, failures) = index.totals()?;
-    let body = render_public(key, cost, findings, failures, &index.folded, rows)?;
+    let (cost, findings, failures) = root.totals()?;
+    let body = render_public(key, cost, findings, failures, &root.folded, rows)?;
     if json_len(&body) <= max_bytes {
         return Ok(body);
     }
@@ -2187,7 +2321,7 @@ fn render_public_bounded(
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
         let candidate =
-            render_public(key, cost, findings, failures, &index.folded, &newest[..mid])?;
+            render_public(key, cost, findings, failures, &root.folded, &newest[..mid])?;
         if json_len(&candidate) <= max_bytes {
             lo = mid;
         } else {
@@ -2199,7 +2333,7 @@ fn render_public_bounded(
         total = newest.len(),
         "trimming older completed tasks from usage record to stay within KV size limit"
     );
-    render_public(key, cost, findings, failures, &index.folded, &newest[..lo])
+    render_public(key, cost, findings, failures, &root.folded, &newest[..lo])
 }
 
 // --- Hub persistence helpers ---
@@ -2281,48 +2415,53 @@ enum ShardPayload<'a> {
     Control(Option<&'a ControlContribution>),
 }
 
-async fn sync_shard(
+struct LeafSync {
+    leaf_id: String,
+    rev: u64,
+    leaf: TargetLeaf,
+    summary: TreeSummary,
+}
+
+struct BranchSync {
+    branch_id: String,
+    rev: u64,
+    branch: TargetBranch,
+    summary: TreeSummary,
+}
+
+async fn sync_leaf(
     hub: &dyn Hub,
     key: &RecordKey,
-    shard_id: &str,
+    leaf_id: &str,
     source_key: &str,
     source_rev: u64,
     payload: ShardPayload<'_>,
-) -> Result<Result<Option<(TargetShard, ShardSummary)>, String>> {
-    let name = key.shard_doc_name(shard_id)?;
+) -> Result<Result<LeafSync, String>> {
+    let name = key.leaf_doc_name(leaf_id)?;
     loop {
-        let (doc, mut shard) = load::<TargetShard>(hub, &name).await?;
-        let stale = match &payload {
-            ShardPayload::Task(_) => shard
-                .tasks
-                .get(source_key)
-                .is_some_and(|held| held.rev > source_rev),
-            ShardPayload::Control(_) => shard
-                .control
-                .get(source_key)
-                .is_some_and(|held| held.rev > source_rev),
+        let (doc, mut leaf) = load::<TargetLeaf>(hub, &name).await?;
+        let held_rev = match &payload {
+            ShardPayload::Task(_) => leaf.tasks.get(source_key).map(|held| held.rev),
+            ShardPayload::Control(_) => leaf.control.get(source_key).map(|held| held.rev),
         };
-        if stale {
-            let Some(doc) = doc else {
-                return Ok(Ok(None));
-            };
-            let summary = match shard.summary(doc.revision.0) {
+        if held_rev.is_some_and(|rev| rev >= source_rev) {
+            let rev = doc.as_ref().map_or(0, |d| d.revision.0);
+            let summary = match leaf.summary(rev) {
                 Ok(s) => s,
                 Err(why) => return Ok(Err(why)),
             };
-            return Ok(Ok(Some((shard, summary))));
+            return Ok(Ok(LeafSync {
+                leaf_id: leaf_id.to_owned(),
+                rev,
+                leaf,
+                summary,
+            }));
         }
-        let absent_removal = match &payload {
-            ShardPayload::Task(None) => !shard.tasks.contains_key(source_key),
-            ShardPayload::Control(None) => !shard.control.contains_key(source_key),
-            _ => false,
-        };
-        if absent_removal && doc.is_none() {
-            return Ok(Ok(None));
-        }
+        // Always write tombstones (`value: None`) even when `doc.is_none()` so a delayed
+        // publisher with an older `source_rev` cannot create a stale entry later.
         match &payload {
             ShardPayload::Task(val) => {
-                shard.tasks.insert(
+                leaf.tasks.insert(
                     source_key.to_owned(),
                     ShardEntry {
                         rev: source_rev,
@@ -2331,7 +2470,7 @@ async fn sync_shard(
                 );
             }
             ShardPayload::Control(val) => {
-                shard.control.insert(
+                leaf.control.insert(
                     source_key.to_owned(),
                     ShardEntry {
                         rev: source_rev,
@@ -2340,89 +2479,288 @@ async fn sync_shard(
                 );
             }
         }
-        if let Some(shard_rev) = put_rev(hub, &name, doc.as_ref(), json!(shard)).await? {
-            let summary = match shard.summary(shard_rev) {
+        if let Some(rev) = put_rev(hub, &name, doc.as_ref(), json!(leaf)).await? {
+            let summary = match leaf.summary(rev) {
                 Ok(s) => s,
                 Err(why) => return Ok(Err(why)),
             };
-            return Ok(Ok(Some((shard, summary))));
+            return Ok(Ok(LeafSync {
+                leaf_id: leaf_id.to_owned(),
+                rev,
+                leaf,
+                summary,
+            }));
         }
+    }
+}
+
+async fn sync_branch(
+    hub: &dyn Hub,
+    key: &RecordKey,
+    branch_id: &str,
+    leaf_sub: &str,
+    leaf_summary: &TreeSummary,
+) -> Result<Result<BranchSync, String>> {
+    let name = key.branch_doc_name(branch_id)?;
+    loop {
+        let (doc, mut branch) = load::<TargetBranch>(hub, &name).await?;
+        let stale = branch
+            .leaves
+            .get(leaf_sub)
+            .is_some_and(|held| held.rev > leaf_summary.rev);
+        if stale {
+            let rev = doc.as_ref().map_or(0, |d| d.revision.0);
+            let summary = match branch.summary(rev) {
+                Ok(s) => s,
+                Err(why) => return Ok(Err(why)),
+            };
+            return Ok(Ok(BranchSync {
+                branch_id: branch_id.to_owned(),
+                rev,
+                branch,
+                summary,
+            }));
+        }
+        if leaf_summary.rev > 0 {
+            branch.leaves.insert(leaf_sub.to_owned(), leaf_summary.clone());
+        }
+        if let Some(rev) = put_rev(hub, &name, doc.as_ref(), json!(branch)).await? {
+            let summary = match branch.summary(rev) {
+                Ok(s) => s,
+                Err(why) => return Ok(Err(why)),
+            };
+            return Ok(Ok(BranchSync {
+                branch_id: branch_id.to_owned(),
+                rev,
+                branch,
+                summary,
+            }));
+        }
+    }
+}
+
+enum CollectRows {
+    Ready(Vec<DoneRow>),
+    HealBranch {
+        branch_id: String,
+        summary: TreeSummary,
+    },
+    HealLeaf {
+        branch_id: String,
+        leaf_sub: String,
+        summary: TreeSummary,
+    },
+    Retry,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Frontier {
+    Branch {
+        newest: Option<String>,
+        branch_id: String,
+        rev: u64,
+    },
+    Leaf {
+        newest: Option<String>,
+        branch_id: String,
+        leaf_sub: String,
+        rev: u64,
+    },
+}
+
+impl Frontier {
+    fn sort_key(&self) -> (Option<&str>, u8, &str, &str, u64) {
+        match self {
+            Self::Leaf {
+                newest,
+                branch_id,
+                leaf_sub,
+                rev,
+            } => (
+                newest.as_deref(),
+                1,
+                branch_id.as_str(),
+                leaf_sub.as_str(),
+                *rev,
+            ),
+            Self::Branch {
+                newest,
+                branch_id,
+                rev,
+            } => (newest.as_deref(), 0, branch_id.as_str(), "", *rev),
+        }
+    }
+
+    fn newest(&self) -> Option<&str> {
+        match self {
+            Self::Branch { newest, .. } | Self::Leaf { newest, .. } => newest.as_deref(),
+        }
+    }
+}
+
+impl Ord for Frontier {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.sort_key().cmp(&other.sort_key())
+    }
+}
+
+impl PartialOrd for Frontier {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
 async fn collect_done_rows(
     hub: &dyn Hub,
     key: &RecordKey,
-    index: &TargetIndex,
-    own_shards: &BTreeMap<String, (TargetShard, ShardSummary)>,
-) -> Result<Vec<DoneRow>> {
-    let mut order: Vec<(&String, &ShardSummary)> = index
-        .shards
-        .iter()
-        .filter(|(_, s)| s.done_count > 0)
-        .collect();
-    order.sort_by(|a, b| {
-        (Reverse(&a.1.newest_done_at), Reverse(a.0))
-            .cmp(&(Reverse(&b.1.newest_done_at), Reverse(b.0)))
-    });
+    root: &TargetRoot,
+    own_branch: &BranchSync,
+    own_leaf: &LeafSync,
+) -> Result<Result<CollectRows, String>> {
+    let mut heap = BinaryHeap::new();
+    for (branch_id, summary) in &root.branches {
+        if summary.done_count > 0 {
+            heap.push(Frontier::Branch {
+                newest: summary.newest_done_at.clone(),
+                branch_id: branch_id.clone(),
+                rev: summary.rev,
+            });
+        }
+    }
     // Lower bound: a `DoneRow` serializes to >120 bytes; once enough newest rows exceed
-    // `MAX_PUBLIC_BYTES`, older shards whose `newest_done_at` falls behind cannot enter `by`.
+    // `MAX_PUBLIC_BYTES`, older branches/leaves whose `newest_done_at` falls behind cannot enter.
     let enough_rows = MAX_PUBLIC_BYTES / 120;
     let mut rows = Vec::new();
     let mut cutoff: Option<String> = None;
-    for (shard_id, summary) in order {
-        if let (Some(bound), Some(newest)) = (&cutoff, &summary.newest_done_at)
-            && newest < bound
+
+    while let Some(item) = heap.pop() {
+        if let (Some(bound), Some(newest)) = (&cutoff, item.newest())
+            && newest < bound.as_str()
         {
             break;
         }
-        if let Some((shard, _)) = own_shards.get(shard_id) {
-            shard.done_rows(&mut rows);
-        } else {
-            let name = key.shard_doc_name(shard_id)?;
-            let (_, shard) = load::<TargetShard>(hub, &name).await?;
-            shard.done_rows(&mut rows);
-        }
-        if rows.len() >= enough_rows {
-            rows.sort_by(|a, b| Reverse(&a.done_at).cmp(&Reverse(&b.done_at)));
-            cutoff = rows.get(enough_rows - 1).map(|r| r.done_at.clone());
-        }
-    }
-    Ok(rows)
-}
-
-async fn sync_target_index(
-    hub: &dyn Hub,
-    key: &RecordKey,
-    own_shards: &BTreeMap<String, (TargetShard, ShardSummary)>,
-    trigger: Option<&Folded>,
-) -> Result<Result<(), String>> {
-    let index_name = key.index_doc_name()?;
-    let public_name = key.public_doc_name()?;
-    loop {
-        let (idx_doc, mut index) = load::<TargetIndex>(hub, &index_name).await?;
-        let pub_doc = hub.doc_get(&public_name).await?;
-        let mut any_applied = false;
-        for (shard_id, (_, summary)) in own_shards {
-            let stale = index
-                .shards
-                .get(shard_id)
-                .is_some_and(|held| held.shard_rev > summary.shard_rev);
-            if !stale && summary.shard_rev > 0 {
-                index.shards.insert(shard_id.clone(), summary.clone());
-                any_applied = true;
+        match item {
+            Frontier::Branch { branch_id, rev, .. } => {
+                let branch_ref: Cow<'_, TargetBranch> =
+                    if branch_id == own_branch.branch_id && own_branch.rev == rev {
+                        Cow::Borrowed(&own_branch.branch)
+                    } else {
+                        let name = key.branch_doc_name(&branch_id)?;
+                        let (bdoc, branch) = load::<TargetBranch>(hub, &name).await?;
+                        let live_rev = bdoc.as_ref().map_or(0, |d| d.revision.0);
+                        if live_rev > rev {
+                            let fresh = match branch.summary(live_rev) {
+                                Ok(s) => s,
+                                Err(why) => return Ok(Err(why)),
+                            };
+                            return Ok(Ok(CollectRows::HealBranch {
+                                branch_id,
+                                summary: fresh,
+                            }));
+                        }
+                        if live_rev < rev {
+                            return Ok(Ok(CollectRows::Retry));
+                        }
+                        Cow::Owned(branch)
+                    };
+                for (leaf_sub, lsum) in &branch_ref.leaves {
+                    if lsum.done_count > 0 {
+                        heap.push(Frontier::Leaf {
+                            newest: lsum.newest_done_at.clone(),
+                            branch_id: branch_id.clone(),
+                            leaf_sub: leaf_sub.clone(),
+                            rev: lsum.rev,
+                        });
+                    }
+                }
+            }
+            Frontier::Leaf { branch_id, leaf_sub, rev, .. } => {
+                let leaf_id = format!("{branch_id}{leaf_sub}");
+                if leaf_id == own_leaf.leaf_id && own_leaf.rev == rev {
+                    own_leaf.leaf.done_rows(&mut rows);
+                } else {
+                    let name = key.leaf_doc_name(&leaf_id)?;
+                    let (ldoc, leaf) = load::<TargetLeaf>(hub, &name).await?;
+                    let live_rev = ldoc.as_ref().map_or(0, |d| d.revision.0);
+                    if live_rev > rev {
+                        let fresh = match leaf.summary(live_rev) {
+                            Ok(s) => s,
+                            Err(why) => return Ok(Err(why)),
+                        };
+                        return Ok(Ok(CollectRows::HealLeaf {
+                            branch_id,
+                            leaf_sub,
+                            summary: fresh,
+                        }));
+                    }
+                    if live_rev < rev {
+                        return Ok(Ok(CollectRows::Retry));
+                    }
+                    leaf.done_rows(&mut rows);
+                }
+                if rows.len() >= enough_rows {
+                    rows.sort_by(|a, b| Reverse(&a.done_at).cmp(&Reverse(&b.done_at)));
+                    cutoff = rows.get(enough_rows - 1).map(|r| r.done_at.clone());
+                }
             }
         }
-        index.recompute_folded(idx_doc.is_some(), trigger.filter(|_| any_applied));
-        if !index.folded.is_set() {
-            return Ok(Ok(()));
+    }
+    Ok(Ok(CollectRows::Ready(rows)))
+}
+
+async fn sync_root(
+    hub: &dyn Hub,
+    key: &RecordKey,
+    own_branch: &BranchSync,
+    own_leaf: &LeafSync,
+    trigger: Option<&Folded>,
+) -> Result<Result<(), String>> {
+    let root_name = key.root_doc_name()?;
+    let public_name = key.public_doc_name()?;
+    let mut healed_branches: BTreeMap<String, TreeSummary> = BTreeMap::new();
+    loop {
+        let (root_doc, mut root) = load::<TargetRoot>(hub, &root_name).await?;
+        let pub_doc = hub.doc_get(&public_name).await?;
+        let had_published = root.folded.is_set();
+        let own_changed = root.apply_branch(&own_branch.branch_id, &own_branch.summary);
+        for (bid, sum) in &healed_branches {
+            root.apply_branch(bid, sum);
         }
-        let rows = collect_done_rows(hub, key, &index, own_shards).await?;
-        let body = match render_public_bounded(key, &index, &rows, MAX_PUBLIC_BYTES) {
+        root.recompute_folded(had_published, trigger.filter(|_| own_changed));
+        if !root.folded.is_set() {
+            // Persist tombstone-only root so a delayed publisher with a stale branch rev is
+            // fenced without creating an empty public document.
+            if put_rev(hub, &root_name, root_doc.as_ref(), json!(root))
+                .await?
+                .is_some()
+            {
+                return Ok(Ok(()));
+            }
+            continue;
+        }
+        let rows = match collect_done_rows(hub, key, &root, own_branch, own_leaf).await? {
+            Ok(CollectRows::Ready(rows)) => rows,
+            Ok(CollectRows::HealBranch { branch_id, summary }) => {
+                healed_branches.insert(branch_id, summary);
+                continue;
+            }
+            Ok(CollectRows::HealLeaf { branch_id, leaf_sub, summary }) => {
+                match sync_branch(hub, key, &branch_id, &leaf_sub, &summary).await? {
+                    Ok(bs) => {
+                        healed_branches.insert(branch_id, bs.summary);
+                    }
+                    Err(why) => return Ok(Err(why)),
+                }
+                continue;
+            }
+            Ok(CollectRows::Retry) => continue,
+            Err(why) => return Ok(Err(why)),
+        };
+        let body = match render_public_bounded(key, &root, &rows, MAX_PUBLIC_BYTES) {
             Ok(body) => body,
             Err(why) => return Ok(Err(why)),
         };
-        if put_rev(hub, &index_name, idx_doc.as_ref(), json!(index))
+        if put_rev(hub, &root_name, root_doc.as_ref(), json!(root))
             .await?
             .is_some()
             && put_rev(hub, &public_name, pub_doc.as_ref(), body)
@@ -2434,6 +2772,26 @@ async fn sync_target_index(
     }
 }
 
+async fn sync_target(
+    hub: &dyn Hub,
+    key: &RecordKey,
+    loc: &LeafLoc,
+    source_key: &str,
+    source_rev: u64,
+    payload: ShardPayload<'_>,
+    trigger: Option<&Folded>,
+) -> Result<Result<(), String>> {
+    let own_leaf = match sync_leaf(hub, key, &loc.leaf, source_key, source_rev, payload).await? {
+        Ok(ls) => ls,
+        Err(why) => return Ok(Err(why)),
+    };
+    let own_branch = match sync_branch(hub, key, &loc.branch, &loc.sub, &own_leaf.summary).await? {
+        Ok(bs) => bs,
+        Err(why) => return Ok(Err(why)),
+    };
+    sync_root(hub, key, &own_branch, &own_leaf, trigger).await
+}
+
 async fn apply_task_update(
     hub: &dyn Hub,
     task: &Task,
@@ -2441,7 +2799,7 @@ async fn apply_task_update(
     mut mutate: impl FnMut(&mut TaskRecord) -> Result<(), String>,
 ) -> Result<Result<(), String>> {
     let name = task_record_name(task)?;
-    let (source_rev, slots, contribs) = loop {
+    let (source_rev, targets, contribs) = loop {
         let (doc, mut rec) = load::<TaskRecord>(hub, &name).await?;
         if let Err(why) = mutate(&mut rec) {
             return Ok(Err(why));
@@ -2450,48 +2808,29 @@ async fn apply_task_update(
             Ok(c) => c,
             Err(why) => return Ok(Err(why)),
         };
-        let mut slots = rec.published.clone();
-        for (key, (shard, _)) in &contribs {
-            slots.insert(PublishedSlot {
-                key: key.clone(),
-                shard: shard.clone(),
-            });
+        let mut targets = rec.published.clone();
+        for key in contribs.keys() {
+            targets.insert(key.clone());
         }
-        rec.published = slots.clone();
+        rec.published = targets.clone();
         if let Some(rev) = put_rev(hub, &name, doc.as_ref(), json!(rec)).await? {
-            break (rev, slots, contribs);
+            break (rev, targets, contribs);
         }
     };
     let task_key = task_map_key(task);
-    let mut by_key: BTreeMap<RecordKey, BTreeSet<String>> = BTreeMap::new();
-    for slot in slots {
-        by_key.entry(slot.key).or_default().insert(slot.shard);
-    }
-    for (key, shards) in by_key {
-        let mut own_shards = BTreeMap::new();
-        for shard_id in shards {
-            let val = contribs
-                .get(&key)
-                .and_then(|(s, c)| (*s == shard_id).then_some(c));
-            let synced = sync_shard(
-                hub,
-                &key,
-                &shard_id,
-                &task_key,
-                source_rev,
-                ShardPayload::Task(val),
-            )
-            .await?;
-            match synced {
-                Ok(Some(pair)) => {
-                    own_shards.insert(shard_id, pair);
-                }
-                Ok(None) => {}
-                Err(why) => return Ok(Err(why)),
-            }
-        }
-        if !own_shards.is_empty()
-            && let Err(why) = sync_target_index(hub, &key, &own_shards, trigger).await?
+    let loc = leaf_loc("t", &task_key);
+    for key in targets {
+        let val = contribs.get(&key);
+        if let Err(why) = sync_target(
+            hub,
+            &key,
+            &loc,
+            &task_key,
+            source_rev,
+            ShardPayload::Task(val),
+            trigger,
+        )
+        .await?
         {
             return Ok(Err(why));
         }
@@ -2507,54 +2846,36 @@ async fn apply_control_update(
     mut mutate: impl FnMut(&mut ControlRecord),
 ) -> Result<Result<(), String>> {
     let name = control_record_name(seat, day)?;
-    let shard_id = control_shard_id(day);
-    let (source_rev, slots, contribs) = loop {
+    let (source_rev, targets, contribs) = loop {
         let (doc, mut rec) = load::<ControlRecord>(hub, &name).await?;
         mutate(&mut rec);
         let contribs = match rec.contributions() {
             Ok(c) => c,
             Err(why) => return Ok(Err(why)),
         };
-        let mut slots = rec.published.clone();
+        let mut targets = rec.published.clone();
         for key in contribs.keys() {
-            slots.insert(PublishedSlot {
-                key: key.clone(),
-                shard: shard_id.clone(),
-            });
+            targets.insert(key.clone());
         }
-        rec.published = slots.clone();
+        rec.published = targets.clone();
         if let Some(rev) = put_rev(hub, &name, doc.as_ref(), json!(rec)).await? {
-            break (rev, slots, contribs);
+            break (rev, targets, contribs);
         }
     };
     let control_key = format!("{seat}.{day}");
-    let mut by_key: BTreeMap<RecordKey, BTreeSet<String>> = BTreeMap::new();
-    for slot in slots {
-        by_key.entry(slot.key).or_default().insert(slot.shard);
-    }
-    for (key, shards) in by_key {
-        let mut own_shards = BTreeMap::new();
-        for sid in shards {
-            let val = (sid == shard_id).then(|| contribs.get(&key)).flatten();
-            let synced = sync_shard(
-                hub,
-                &key,
-                &sid,
-                &control_key,
-                source_rev,
-                ShardPayload::Control(val),
-            )
-            .await?;
-            match synced {
-                Ok(Some(pair)) => {
-                    own_shards.insert(sid, pair);
-                }
-                Ok(None) => {}
-                Err(why) => return Ok(Err(why)),
-            }
-        }
-        if !own_shards.is_empty()
-            && let Err(why) = sync_target_index(hub, &key, &own_shards, trigger).await?
+    let loc = leaf_loc("c", &control_key);
+    for key in targets {
+        let val = contribs.get(&key);
+        if let Err(why) = sync_target(
+            hub,
+            &key,
+            &loc,
+            &control_key,
+            source_rev,
+            ShardPayload::Control(val),
+            trigger,
+        )
+        .await?
         {
             return Ok(Err(why));
         }
@@ -2854,6 +3175,25 @@ mod tests {
     use super::*;
     use hgl_ai_kit::hub::memory::MemoryHub;
 
+    fn sample_done_row(issue: u64, day: u64) -> DoneRow {
+        DoneRow {
+            role: "impl".into(),
+            class: TaskClass::Standard,
+            task: Task {
+                repo: "demo".into(),
+                issue,
+            },
+            done_at: format!("202612{day:02}T120000Z"),
+            time_s: 120,
+            cost: FigureSum {
+                input_tokens: 1_000,
+                output_tokens: 100,
+            },
+            rounds: 1,
+            findings: 0,
+        }
+    }
+
     /// Public record rendering trims the oldest completed task rows to stay under `max_bytes`
     /// while preserving all-time `cost`, `findings`, and `failures`.
     #[test]
@@ -2865,32 +3205,15 @@ mod tests {
             place: 50,
             id: "land-50".into(),
         };
-        let rows: Vec<DoneRow> = (1..=28)
-            .map(|n| DoneRow {
-                role: "impl".into(),
-                class: TaskClass::Standard,
-                task: Task {
-                    repo: "demo".into(),
-                    issue: n,
-                },
-                done_at: format!("202612{n:02}T120000Z"),
-                time_s: 120,
-                cost: FigureSum {
-                    input_tokens: 1_000,
-                    output_tokens: 100,
-                },
-                rounds: 1,
-                findings: 0,
-            })
-            .collect();
-        let mut index = TargetIndex {
+        let rows: Vec<DoneRow> = (1..=28).map(|n| sample_done_row(n, n)).collect();
+        let mut root = TargetRoot {
             folded: folded.clone(),
-            ..TargetIndex::default()
+            ..TargetRoot::default()
         };
-        index.shards.insert(
-            "d-202612".into(),
-            ShardSummary {
-                shard_rev: 1,
+        root.branches.insert(
+            "00".into(),
+            TreeSummary {
+                rev: 1,
                 cost: FigureSum {
                     input_tokens: 28_000,
                     output_tokens: 2_800,
@@ -2903,11 +3226,11 @@ mod tests {
             },
         );
 
-        let full = render_public_bounded(&key, &index, &rows, MAX_PUBLIC_BYTES).unwrap();
+        let full = render_public_bounded(&key, &root, &rows, MAX_PUBLIC_BYTES).unwrap();
         assert_eq!(full["by"][0]["tasks"].as_array().unwrap().len(), 28);
 
         let limit = 1_200;
-        let trimmed = render_public_bounded(&key, &index, &rows, limit).unwrap();
+        let trimmed = render_public_bounded(&key, &root, &rows, limit).unwrap();
         assert!(json_len(&trimmed) <= limit);
         assert!(schema::accepts("doc.usage.host.v1", &trimmed));
         assert_eq!(
@@ -2918,35 +3241,71 @@ mod tests {
         assert_eq!(trimmed["failures"], 2);
         let kept = trimmed["by"][0]["tasks"].as_array().unwrap();
         assert!(!kept.is_empty() && kept.len() < 28);
-        // The newest task (day 28) is retained while the oldest (day 1) is trimmed.
         assert!(kept.iter().any(|t| t["done_at"] == "20261228T120000Z"));
         assert!(!kept.iter().any(|t| t["done_at"] == "20261201T120000Z"));
     }
 
-    /// A delayed publisher carrying an older `source_rev` or `shard_rev` cannot overwrite
-    /// a newer contribution saved by another instance.
+    /// Finding 1: root and branch maps are bounded to at most 256 slots (`00`..`ff`), and
+    /// same-month control days distribute across leaves instead of piling into one month doc.
     #[tokio::test]
-    async fn stale_source_and_shard_revisions_do_not_overwrite_newer_state() {
+    async fn radix_tree_bounds_fanout_and_shards_control_days() {
         let (bus, _) = MemoryHub::scripted();
         let hub = bus.connect("usage");
         let key = RecordKey::Host {
             host: "host-a".into(),
         };
-        let shard = "o-202612-0000-0";
-        let newer = TaskContribution {
-            cost: FigureSum {
-                input_tokens: 500,
-                output_tokens: 50,
-            },
-            findings: 0,
-            failures: 0,
-            has_runs: true,
-            done_rows: Vec::new(),
-            folded: Folded {
-                place: 20,
-                id: "r2".into(),
-            },
+        let mut control_leaves = BTreeSet::new();
+        for i in 1..=30u64 {
+            let ck = format!("seat-{i}.20261220");
+            let loc = leaf_loc("c", &ck);
+            control_leaves.insert(loc.leaf.clone());
+            let contrib = ControlContribution {
+                cost: FigureSum {
+                    input_tokens: 100,
+                    output_tokens: 10,
+                },
+                failures: 0,
+                has_runs: true,
+                folded: Folded {
+                    place: i,
+                    id: format!("cr-{i}"),
+                },
+            };
+            sync_target(
+                &hub,
+                &key,
+                &loc,
+                &ck,
+                1,
+                ShardPayload::Control(Some(&contrib)),
+                Some(&contrib.folded),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+        assert!(control_leaves.len() > 1, "control days must shard");
+        let (_, root) = load::<TargetRoot>(&hub, &key.root_doc_name().unwrap())
+            .await
+            .unwrap();
+        assert!(root.branches.len() <= 256);
+        let pub_doc = hub.doc_get("doc.usage.host.host-a").await.unwrap().unwrap();
+        assert_eq!(
+            pub_doc.value["cost"],
+            json!({"input_tokens": 3_000, "output_tokens": 300})
+        );
+    }
+
+    /// Finding 9: a removal tombstone written at a newer `source_rev` on an absent leaf fences
+    /// a delayed publisher carrying an older `source_rev` and creates no bogus public record.
+    #[tokio::test]
+    async fn absent_leaf_removal_tombstone_fences_delayed_publisher() {
+        let (bus, _) = MemoryHub::scripted();
+        let hub = bus.connect("usage");
+        let key = RecordKey::Host {
+            host: "host-a".into(),
         };
+        let loc = leaf_loc("t", "demo#12");
         let stale = TaskContribution {
             cost: FigureSum {
                 input_tokens: 100,
@@ -2956,63 +3315,161 @@ mod tests {
             failures: 0,
             has_runs: true,
             done_rows: Vec::new(),
+            retain_folded: false,
             folded: Folded {
                 place: 10,
                 id: "r1".into(),
             },
         };
+        let remove_folded = Folded {
+            place: 20,
+            id: "rm2".into(),
+        };
 
-        // Instance B writes source_rev 2 and publishes shard + index + public doc.
-        let pair_b = sync_shard(
+        // Instance B removes the task at source_rev 2 before A writes source_rev 1.
+        sync_target(
             &hub,
             &key,
-            shard,
+            &loc,
             "demo#12",
             2,
-            ShardPayload::Task(Some(&newer)),
+            ShardPayload::Task(None),
+            Some(&remove_folded),
         )
         .await
         .unwrap()
+        .unwrap();
+        assert!(hub.doc_get("doc.usage.host.host-a").await.unwrap().is_none());
+
+        // Delayed instance A resumes with source_rev 1: fenced by the leaf tombstone.
+        sync_target(
+            &hub,
+            &key,
+            &loc,
+            "demo#12",
+            1,
+            ShardPayload::Task(Some(&stale)),
+            Some(&stale.folded),
+        )
+        .await
         .unwrap()
         .unwrap();
-        let mut map_b = BTreeMap::new();
-        map_b.insert(shard.to_owned(), pair_b);
-        sync_target_index(&hub, &key, &map_b, Some(&newer.folded))
+        assert!(hub.doc_get("doc.usage.host.host-a").await.unwrap().is_none());
+    }
+
+    /// Regression in Finding 9: a delayed publisher holding a stale cached leaf/branch with
+    /// two done rows does not republish a task that another instance already reopened.
+    #[tokio::test]
+    async fn stale_cached_done_leaf_does_not_republish_reopened_task() {
+        let (bus, _) = MemoryHub::scripted();
+        let hub = bus.connect("usage");
+        let key = RecordKey::Host {
+            host: "host-a".into(),
+        };
+        let loc = LeafLoc {
+            branch: "00".into(),
+            sub: "00".into(),
+            leaf: "0000".into(),
+        };
+        let done1 = TaskContribution {
+            cost: FigureSum {
+                input_tokens: 1_000,
+                output_tokens: 100,
+            },
+            findings: 0,
+            failures: 0,
+            has_runs: true,
+            done_rows: vec![sample_done_row(1, 20)],
+            retain_folded: false,
+            folded: Folded {
+                place: 10,
+                id: "close-1".into(),
+            },
+        };
+        let done2 = TaskContribution {
+            cost: FigureSum {
+                input_tokens: 1_000,
+                output_tokens: 100,
+            },
+            findings: 0,
+            failures: 0,
+            has_runs: true,
+            done_rows: vec![sample_done_row(2, 21)],
+            retain_folded: false,
+            folded: Folded {
+                place: 11,
+                id: "close-2".into(),
+            },
+        };
+        let reopened1 = TaskContribution {
+            cost: FigureSum {
+                input_tokens: 1_000,
+                output_tokens: 100,
+            },
+            findings: 0,
+            failures: 0,
+            has_runs: true,
+            done_rows: Vec::new(),
+            retain_folded: true,
+            folded: Folded {
+                place: 20,
+                id: "reopen-1".into(),
+            },
+        };
+
+        // Instance A writes both done tasks to the same leaf and branch, then pauses before root.
+        sync_target(
+            &hub,
+            &key,
+            &loc,
+            "demo#1",
+            1,
+            ShardPayload::Task(Some(&done1)),
+            Some(&done1.folded),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let leaf_a = sync_leaf(
+            &hub,
+            &key,
+            &loc.leaf,
+            "demo#2",
+            1,
+            ShardPayload::Task(Some(&done2)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let branch_a = sync_branch(&hub, &key, &loc.branch, &loc.sub, &leaf_a.summary)
             .await
             .unwrap()
             .unwrap();
 
-        // Delayed instance A attempts to sync its stale source_rev 1 snapshot.
-        let pair_a = sync_shard(
+        // Instance B reopens demo#1 and finishes updating leaf, branch, root, and public doc.
+        sync_target(
             &hub,
             &key,
-            shard,
-            "demo#12",
-            1,
-            ShardPayload::Task(Some(&stale)),
+            &loc,
+            "demo#1",
+            2,
+            ShardPayload::Task(Some(&reopened1)),
+            Some(&reopened1.folded),
         )
         .await
         .unwrap()
-        .unwrap()
         .unwrap();
-        assert_eq!(pair_a.1.cost.input_tokens, 500);
 
-        // Even with a stale pre-computed shard_rev 0 summary, TargetIndex refuses regression.
-        let mut stale_summary = pair_a.1.clone();
-        stale_summary.shard_rev = 0;
-        stale_summary.cost.input_tokens = 100;
-        let mut map_stale = BTreeMap::new();
-        map_stale.insert(shard.to_owned(), (TargetShard::default(), stale_summary));
-        sync_target_index(&hub, &key, &map_stale, Some(&stale.folded))
+        // Delayed instance A resumes sync_root with its stale cached leaf_a / branch_a.
+        sync_root(&hub, &key, &branch_a, &leaf_a, Some(&done2.folded))
             .await
             .unwrap()
             .unwrap();
 
         let pub_doc = hub.doc_get("doc.usage.host.host-a").await.unwrap().unwrap();
-        assert_eq!(
-            pub_doc.value["cost"],
-            json!({"input_tokens": 500, "output_tokens": 50})
-        );
-        assert_eq!(pub_doc.value["folded"]["id"], "r2");
+        assert_eq!(pub_doc.value["folded"]["id"], "reopen-1");
+        let tasks = pub_doc.value["by"][0]["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1, "{tasks:?}");
+        assert_eq!(tasks[0]["task"]["issue"], 2);
     }
 }

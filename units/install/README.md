@@ -20,6 +20,10 @@ the command line.
 1. On Linux use the **same** TOML profile as #2675. Its fields are
    `machine`, `account`, `uid`, `home`, `host`, `listen`, `loopback`,
    `client`, `local`, `monitor`, `memory_mib` and `file_mib`.
+   `stream_consumers` (1000 to 100000, 10000 without the field) is how many
+   consumers one stream may have. The server's own default of 1000 is too few:
+   the bridge keeps one on `NOTE` for each worker, and at the limit v3 stands
+   still (hgl-ai#5403).
    `reply_age_seconds` (600 to 86400) is how long the hub keeps a reply and
    knows a request that is asked again. A new hub gets 7200. Without the field
    a hub that is there keeps its own age, so the commands that apply its own
@@ -1265,6 +1269,7 @@ added:
 | --- | --- |
 | A new right, key, unit with its bucket, or host in `other_hosts` | By a reload |
 | `memory_mib` or `file_mib` larger | By a reload |
+| `stream_consumers`, larger or smaller | By a reload. A consumer that is there stays |
 | `reply_age_seconds` | At once |
 | A right goes | Refused, and named. Only `install rights` knows which versions still use it |
 | The key of a remote deploy agent goes, by `remove_deploy_agents` | By a reload |

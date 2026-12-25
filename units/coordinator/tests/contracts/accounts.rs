@@ -23,7 +23,7 @@ impl Drop for Watching {
 fn start(ctx: &Ctx) -> Watching {
     let hub = ctx.hub.clone();
     Watching(tokio::spawn(async move {
-        match watch_accounts(hub, Live::default()).await {}
+        match watch_accounts(hub, Live::default(), Default::default()).await {}
     }))
 }
 

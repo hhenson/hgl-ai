@@ -1134,3 +1134,102 @@ test("a row kept by its digest is named so", () => {
 test("without a count there is no day", () => {
   assert.deepEqual([model.counts({}), countsOf({}), countsOf({ 20261224: [] })], [[], [], []]);
 });
+
+test("a task and its workers have their formatted cost and token totals where recorded", () => {
+  assert.deepEqual(
+    [model.figure(undefined), model.figure(null), model.figure({})],
+    [null, null, null],
+  );
+  assert.deepEqual(
+    model.figure({ input_tokens: 0, output_tokens: 0, cost: 0, currency: "USD" }, "en-GB"),
+    { says: "0.00 USD", money: "0.00 USD", tokens: "0 tokens in, 0 out" },
+  );
+  assert.deepEqual(
+    model.figure({ input_tokens: 98000, output_tokens: 2400 }, "en-GB"),
+    { says: "98,000 tokens in, 2,400 out", money: "", tokens: "98,000 tokens in, 2,400 out" },
+  );
+
+  const all = docs(
+    task(1, { name: "BUILDING", since: "20261223T100000Z" }, {
+      cost: { input_tokens: 222100, output_tokens: 29200, cost: 5.31, currency: "USD" },
+      workers: [
+        {
+          worker: { role: "impl" }, model: "claude-opus-5-5", account: "claude-b", host: "host-a",
+          cost: { input_tokens: 182000, output_tokens: 24100, cost: 4.82, currency: "USD" },
+        },
+        {
+          worker: { role: "review" }, model: "gpt-6.2-sol", account: "codex-b", host: "host-b",
+          cost: { input_tokens: 40100, output_tokens: 5100 },
+        },
+        { worker: { role: "pin" }, host: "host-a" },
+      ],
+    }),
+    task(2, { name: "CODING", since: "20261223T100000Z" }, {
+      cost: { input_tokens: 98000, output_tokens: 2400 },
+      workers: [
+        {
+          worker: { role: "impl" }, model: "gemini-4-neon", account: "agy-a", host: "host-a",
+          cost: { input_tokens: 98000, output_tokens: 2400 },
+        },
+      ],
+    }),
+    task(3, { name: "CODING", since: "20261223T100000Z" }, { workers: WORKERS }),
+  );
+
+  const priced = model.task(all, "demo.1", STATUS, "en-GB");
+  assert.deepEqual(priced.cost, {
+    says: "5.31 USD",
+    money: "5.31 USD",
+    tokens: "222,100 tokens in, 29,200 out",
+  });
+  assert.deepEqual(priced.workers, [
+    {
+      who: "claude-opus-5-5 @ claude-b", does: "writes", host: "host-a",
+      cost: { says: "4.82 USD", money: "4.82 USD", tokens: "182,000 tokens in, 24,100 out" },
+    },
+    {
+      who: "gpt-6.2-sol @ codex-b", does: "reviews", host: "host-b",
+      cost: { says: "40,100 tokens in, 5,100 out", money: "", tokens: "40,100 tokens in, 5,100 out" },
+    },
+    { who: "updates pins", does: "", host: "host-a", cost: null },
+  ]);
+
+  const tokensOnly = model.task(all, "demo.2", STATUS, "en-GB");
+  assert.deepEqual(tokensOnly.cost, {
+    says: "98,000 tokens in, 2,400 out",
+    money: "",
+    tokens: "98,000 tokens in, 2,400 out",
+  });
+  assert.deepEqual(tokensOnly.workers[0].cost, {
+    says: "98,000 tokens in, 2,400 out",
+    money: "",
+    tokens: "98,000 tokens in, 2,400 out",
+  });
+
+  const unpriced = model.task(all, "demo.3", STATUS, "en-GB");
+  assert.equal(unpriced.cost, null);
+  assert.equal(unpriced.workers[0].cost, null);
+});
+
+test("landed rows carry their formatted cost or token totals where recorded", () => {
+  const done = (issue, since, cost) => task(issue, { name: "DONE", since }, { landed: { place: issue }, ...(cost && { cost }) });
+  const all = docs(
+    done(1, "20261223T112000Z", { input_tokens: 222100, output_tokens: 29200, cost: 5.31, currency: "USD" }),
+    done(2, "20261223T111000Z", { input_tokens: 98000, output_tokens: 2400 }),
+    done(3, "20261223T110000Z"),
+  );
+  const zone = process.env.TZ;
+  process.env.TZ = "UTC";
+  try {
+    const { landed } = model.tasks(all, STATUS, NOW, "en-GB");
+    const [day] = model.days(landed, NOW, "en-US");
+    assert.deepEqual(day.projects[0].rows.map((r) => [r.name, r.cost]), [
+      ["demo#1", { says: "5.31 USD", money: "5.31 USD", tokens: "222,100 tokens in, 29,200 out" }],
+      ["demo#2", { says: "98,000 tokens in, 2,400 out", money: "", tokens: "98,000 tokens in, 2,400 out" }],
+      ["demo#3", null],
+    ]);
+  } finally {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  }
+});

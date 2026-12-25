@@ -136,12 +136,27 @@ export function link(template, repo, n) {
 
 const role = (r) => ROLES[r] ?? (r?.startsWith("review-") ? `reviews (${r.slice(7)})` : r);
 
-/** Each worker of the task as its binding has it: the model, the account, what it does. */
-const workers = (task) =>
+const moneyOf = (n, currency) => `${n.toFixed(2)} ${currency}`;
+const tokensOf = (input, output, locale) =>
+  `${input.toLocaleString(locale)} tokens in, ${output.toLocaleString(locale)} out`;
+
+/** A `figure.v1` cost and token total in words, or `null` where none is recorded. */
+export function figure(c, locale = []) {
+  if (!c || typeof c !== "object") return null;
+  const money = Number.isFinite(c.cost) && c.currency ? moneyOf(c.cost, c.currency) : "";
+  const hasTokens = Number.isFinite(c.input_tokens) || Number.isFinite(c.output_tokens);
+  if (!money && !hasTokens) return null;
+  const tokens = hasTokens ? tokensOf(c.input_tokens ?? 0, c.output_tokens ?? 0, locale) : "";
+  return { says: money || tokens, money, tokens };
+}
+
+/** Each worker of the task as its binding has it: the model, the account, what it does and what it cost. */
+const workers = (task, locale) =>
   (task.workers ?? []).map((w) => ({
     who: w.model ? `${w.model} @ ${w.account}` : role(w.worker.role),
     does: w.model ? role(w.worker.role) : "",
     host: w.host,
+    cost: figure(w.cost, locale),
   }));
 
 /** The queue's order, as `hgl-ai status` has it (units/state/src/command.rs, `prioritise`). */
@@ -222,7 +237,7 @@ function act(state, asked) {
 }
 
 /** `title` is the issue's, from the task's thread. `asked`: a question about it is open. */
-export function row(key, t, status, title = "", asked = false) {
+export function row(key, t, status, title = "", asked = false, locale = []) {
   const name = `${t.repo}#${t.issue}`;
   const { area, says } = sentence(title);
   const state = stateOf(t, asked);
@@ -245,7 +260,8 @@ export function row(key, t, status, title = "", asked = false) {
     person: person(t, asked),
     act: person(t, asked) ? act(state, asked) : "",
     since: t.state?.since ?? null,
-    workers: workers(t),
+    workers: workers(t, locale),
+    cost: figure(t.cost, locale),
     round: t.round || null,
     says: rounds(t),
     priority: t.priority === true,
@@ -257,7 +273,7 @@ export function row(key, t, status, title = "", asked = false) {
  * The tasks: those on their way, the queue in its order, and what landed, the newest
  * first. Of those on their way, first what waits for a person, then the nearest to `main`.
  */
-export function tasks(docs, status, now) {
+export function tasks(docs, status, now, locale = []) {
   const of = { active: [], queue: [], landed: [] };
   let unready = 0;
   const named = new Map();
@@ -266,7 +282,7 @@ export function tasks(docs, status, now) {
     const id = group(t, now, status.landed_hours, asked.has(key));
     if (id === "unready") unready += 1;
     if (!of[id]) continue;
-    named.set(t, row(key, t, status, titled(docs, key), asked.has(key)));
+    named.set(t, row(key, t, status, titled(docs, key), asked.has(key), locale));
     of[id].push(t);
   }
   const [first, place] = [(t) => named.get(t).person, (t) => named.get(t).part ?? -1];
@@ -315,9 +331,9 @@ export function days(rows, now, locale = []) {
   }));
 }
 
-export const task = (docs, key, status) => {
+export const task = (docs, key, status, locale = []) => {
   const t = docs[TASK + key];
-  return t ? row(key, t, status, titled(docs, key), asking(docs).has(key)) : null;
+  return t ? row(key, t, status, titled(docs, key), asking(docs).has(key), locale) : null;
 };
 
 /** The place in the hub of the last event folded into a task: its timeline has it too. */
@@ -570,13 +586,13 @@ function cost(rows, locale) {
   const known = ran.map((r) => r.cost).filter(Boolean);
   const sums = {};
   for (const c of known) if (c.currency) sums[c.currency] = (sums[c.currency] ?? 0) + c.cost;
-  const money = Object.entries(sums).map(([currency, n]) => `${n.toFixed(2)} ${currency}`);
+  const money = Object.entries(sums).map(([currency, n]) => moneyOf(n, currency));
   const part = ran.some((r) => r.unknown || r.cost?.cost === undefined);
-  const sum = (field) => known.reduce((n, c) => n + c[field], 0).toLocaleString(locale);
+  const sum = (field) => known.reduce((n, c) => n + c[field], 0);
   const unread = ran.reduce((n, r) => n + (r.unknown ?? 0), 0);
   return {
     says: money.length ? `${part ? "at least " : ""}${money.join(" and ")}` : ran.length ? "not stated" : "none",
-    tokens: [known.length && `${sum("input_tokens")} tokens in, ${sum("output_tokens")} out`, unread && `${some(unread, "turn")} without a full figure`].filter(Boolean).join(", "),
+    tokens: [known.length && tokensOf(sum("input_tokens"), sum("output_tokens"), locale), unread && `${some(unread, "turn")} without a full figure`].filter(Boolean).join(", "),
   };
 }
 

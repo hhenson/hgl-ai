@@ -107,11 +107,22 @@ fn settings(conf: &Value) -> BTreeMap<String, Value> {
 /// The limits of the store, which a running server lets grow and not shrink.
 const LIMITS: [&str; 2] = ["jetstream.max_memory_store", "jetstream.max_file_store"];
 
+/// The one block of limits that this installer writes. The server reads its number anew at
+/// each consumer that is made, and one that is there stays, so any number is a reload.
+const CONSUMERS: &str = "jetstream.limits";
+
+fn only_consumers(limits: Option<&Value>) -> bool {
+    limits.is_none_or(|l| without(l, &["default_max_consumers"]).is_empty())
+}
+
 fn compare_settings(old: &Value, new: &Value) -> Vec<String> {
     let (old, new) = (settings(old), settings(new));
     let keys: BTreeSet<_> = old.keys().chain(new.keys()).collect();
     let changed = keys.into_iter().filter(|k| old.get(*k) != new.get(*k));
     let named = changed.filter_map(|key| {
+        if key == CONSUMERS && only_consumers(old.get(key)) && only_consumers(new.get(key)) {
+            return None;
+        }
         let size = |of: &BTreeMap<String, Value>| of.get(key)?.as_str()?.parse::<u64>().ok();
         match (LIMITS.contains(&key.as_str()), size(&old), size(&new)) {
             (true, Some(was), Some(is)) if is > was => None,
@@ -398,6 +409,13 @@ mod tests {
         };
         assert!(with(&|p| p.file_mib += 1).only_adds());
         assert!(with(&|p| p.memory_mib += 1).only_adds());
+        assert!(with(&|p| p.stream_consumers += 1).only_adds());
+        assert!(with(&|p| p.stream_consumers -= 1).only_adds());
+        // A hub of before hgl-ai#5403 states no such limit.
+        let line = "  limits { default_max_consumers: 10000 }\n";
+        let earlier = old.replacen(line, "", 1);
+        assert_ne!(earlier, old);
+        assert!(between(&earlier, &old).unwrap().only_adds());
         let named = |change: Change, what: &[&str]| {
             assert_eq!(change.lost, Vec::<String>::new());
             assert_eq!(change.settings, what);
@@ -415,6 +433,11 @@ mod tests {
         );
         let debug = old.replacen("jetstream {", "debug: true\njetstream {", 1);
         named(between(&debug, &old).unwrap(), &["debug changes"]);
+        let other = old.replacen("limits {", "limits { max_ha_assets: 5,", 1);
+        named(
+            between(&other, &old).unwrap(),
+            &["jetstream.limits changes"],
+        );
     }
 
     #[test]

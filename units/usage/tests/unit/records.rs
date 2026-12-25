@@ -1724,3 +1724,147 @@ async fn punctuation_heavy_128_char_models_publish_distinct_records() {
         );
     }
 }
+
+/// Finding 7: a late binding without a run on an already closed, classified task advances
+/// `folded` to the binding, and reopening a bound-only task while an older task remains on the
+/// target advances `folded` to the reopen event instead of reverting to the older task.
+#[tokio::test]
+async fn late_binding_without_run_and_bound_only_reopen_advance_folded() {
+    let b = bench();
+
+    // Part A: classified, closed task receives a late binding with no run.
+    b.give(Send {
+        sender: "forge",
+        kind: "evt.forge.issue",
+        v: 1,
+        id: "lbl-88",
+        stamp: "20261220T100000Z",
+        about: about_repo("demo"),
+        body: issue_labelled(88, &["complexity:simple"]),
+    })
+    .await;
+    b.give(Send {
+        sender: "forge",
+        kind: "evt.forge.issue",
+        v: 1,
+        id: "close-88",
+        stamp: "20261220T100100Z",
+        about: about_repo("demo"),
+        body: issue_closed(88),
+    })
+    .await;
+    let late = Worker {
+        host: "host-a",
+        role: "impl",
+        repo: "demo",
+        issue: 88,
+        binding: 1,
+    };
+    b.give(Send {
+        sender: "bridge.host-a",
+        kind: "evt.bridge.seat",
+        v: 1,
+        id: "b-late-88",
+        stamp: "20261220T100500Z",
+        about: None,
+        body: bound(&late, Some("claude-a"), Some("claude-opus-5-5")),
+    })
+    .await;
+    let model = b
+        .model_doc("doc.usage.model.claude-a.claude-opus-5-5")
+        .await
+        .unwrap();
+    assert_eq!(model["by"][0]["tasks"][0]["task"]["issue"], 88);
+    assert_eq!(model["folded"]["id"], "b-late-88");
+    let host_a = b.host_doc("doc.usage.host.host-a").await.unwrap();
+    assert_eq!(host_a["folded"]["id"], "b-late-88");
+
+    // Part B: bound-only pin task closed then reopened while an older task remains on host-b.
+    let older = Worker {
+        host: "host-b",
+        role: "pin",
+        repo: "demo",
+        issue: 89,
+        binding: 1,
+    };
+    let newer = Worker {
+        host: "host-b",
+        role: "pin",
+        repo: "demo",
+        issue: 90,
+        binding: 1,
+    };
+    for (id, w) in [("b-89", &older), ("b-90", &newer)] {
+        b.give(Send {
+            sender: "bridge.host-b",
+            kind: "evt.bridge.seat",
+            v: 1,
+            id,
+            stamp: "20261220T100000Z",
+            about: None,
+            body: bound(w, None, None),
+        })
+        .await;
+    }
+    b.give(Send {
+        sender: "forge",
+        kind: "evt.forge.issue",
+        v: 1,
+        id: "lbl-89",
+        stamp: "20261220T100100Z",
+        about: about_repo("demo"),
+        body: issue_labelled(89, &["complexity:simple"]),
+    })
+    .await;
+    b.give(Send {
+        sender: "forge",
+        kind: "evt.forge.issue",
+        v: 1,
+        id: "close-89",
+        stamp: "20261220T100200Z",
+        about: about_repo("demo"),
+        body: issue_closed(89),
+    })
+    .await;
+    b.give(Send {
+        sender: "forge",
+        kind: "evt.forge.issue",
+        v: 1,
+        id: "lbl-90",
+        stamp: "20261220T100300Z",
+        about: about_repo("demo"),
+        body: issue_labelled(90, &["complexity:simple"]),
+    })
+    .await;
+    b.give(Send {
+        sender: "forge",
+        kind: "evt.forge.issue",
+        v: 1,
+        id: "close-90",
+        stamp: "20261220T100400Z",
+        about: about_repo("demo"),
+        body: issue_closed(90),
+    })
+    .await;
+    let both = b.host_doc("doc.usage.host.host-b").await.unwrap();
+    assert_eq!(both["by"][0]["tasks"].as_array().unwrap().len(), 2);
+    assert_eq!(both["folded"]["id"], "close-90");
+    let closed_place = both["folded"]["place"].as_u64().unwrap();
+
+    b.give(Send {
+        sender: "forge",
+        kind: "evt.forge.issue",
+        v: 1,
+        id: "reopen-90",
+        stamp: "20261220T100600Z",
+        about: about_repo("demo"),
+        body: issue_opened(90),
+    })
+    .await;
+    let after = b.host_doc("doc.usage.host.host-b").await.unwrap();
+    let tasks = after["by"][0]["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["task"]["issue"], 89);
+    assert_eq!(after["folded"]["id"], "reopen-90");
+    assert!(after["folded"]["place"].as_u64().unwrap() > closed_place);
+}

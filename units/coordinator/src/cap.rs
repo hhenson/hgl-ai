@@ -143,6 +143,17 @@ impl Snapshot {
         }
     }
 
+    /// Take over what the snapshot of one document says of this task.
+    pub(crate) fn join(&mut self, one: &Self, task: &Task) {
+        if let Some(work) = one.tasks.get(task) {
+            let own = self.tasks.entry(task.clone()).or_default();
+            own.writers.extend(work.writers.iter().cloned());
+        }
+        let workers = one.workers.iter().filter(|(w, _)| w.task == *task);
+        self.workers
+            .extend(workers.map(|(w, h)| (w.clone(), h.clone())));
+    }
+
     fn hold(
         &mut self,
         key: &str,

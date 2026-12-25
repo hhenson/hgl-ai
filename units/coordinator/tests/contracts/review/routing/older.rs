@@ -11,10 +11,8 @@ use crate::review::routing::sendbacks::Lost;
 use crate::review::routing::unserved;
 use std::collections::BTreeMap;
 
-/// The questions were just listed.
-fn asked(name: &str, _: &Value) -> bool {
-    name == "doc.owner.thread."
-}
+const QUESTIONS: &str = "doc.owner.thread.";
+
 /// demo#11 found no account, for which the questions and the allowances were read.
 fn refused(name: &str, pool: &Value) -> bool {
     name == "doc.coordinator.pool" && pool["row"]["task"]["issue"] == 11
@@ -229,8 +227,10 @@ async fn work_that_is_due_waits_for_a_question_asked_since_the_task_before() {
             let before = out(&p);
             let p = Arc::new(p);
             let answering = p.answer_requests(&unit).await;
-            let ctx = altered::during(&ctx, asked, owner_asks(&p, since, due.issue()));
-            let done = due.service().handle(&ctx, &wake).await;
+            let asked = owner_asks(&p, since, due.issue());
+            let d = due.service();
+            let work = d.handle(&ctx, &wake);
+            let done = altered::after_a_look(&p, QUESTIONS, asked, work).await;
             assert_eq!(done, Handled::Done, "{due:?}");
             let sent = out(&p).split_off(before.len());
             if since {
@@ -407,8 +407,8 @@ async fn new_places_do_not_vouch_for_the_questions_of_an_older_reading() {
         assert_eq!(out(&p), ["req.bridge.bind"]);
 
         let p = Arc::new(p);
-        let ctx = altered::during(&ctx, asked, owner_asks(&p, since, 12));
-        landing::give(&ctx, &wake).await;
+        let asked = owner_asks(&p, since, 12);
+        altered::after_a_look(&p, QUESTIONS, asked, landing::give(&ctx, &wake)).await;
         // The bind is out, so its note follows.
         assert_eq!(all(&p, "note.assign").len(), 1);
         assert_eq!(asks(&p).len(), usize::from(!since));
@@ -502,9 +502,9 @@ async fn reviewed(p: &Player, ctx: &Ctx, issue: u64, pull: u64) {
     bridge_wrote(p, all(p, "req.bridge.bind").last().unwrap()).await;
 }
 
-/// How often a rules event lists what the tasks are judged by, with this many under
+/// How often a rules event looks at what the tasks are judged by, with this many under
 /// review.
-async fn lists(tasks: u64) -> usize {
+async fn looks(tasks: u64) -> usize {
     let (p, unit, ctx) = setup_unopened(14, true, Some(MAIN), None).await;
     upgrade(&p, 20);
     revise(&p, "rules", "doc.rules.rules", |r| {
@@ -518,19 +518,14 @@ async fn lists(tasks: u64) -> usize {
     assert_eq!(asks(&p).len() as u64, tasks);
     let before = out(&p);
     let rules = offer(&p, "rules-1");
-    let (counting, calls) = altered::counted(&ctx);
-    landing::give(&counting, &rules).await;
+    let ((), [looks]) = altered::looks(&p, [QUESTIONS], landing::give(&ctx, &rules)).await;
     assert_eq!(out(&p), before);
     assert!(answering.findings().is_empty());
-    let calls = calls.lock().unwrap();
-    calls
-        .iter()
-        .filter(|c| *c == "doc_keys doc.owner.thread.")
-        .count()
+    looks
 }
 
 #[tokio::test]
 async fn requests_that_stand_cost_no_reading() {
-    let (few, many) = tokio::join!(lists(20), lists(40));
+    let (few, many) = tokio::join!(looks(20), looks(40));
     assert_eq!((few, many), (1, 1));
 }

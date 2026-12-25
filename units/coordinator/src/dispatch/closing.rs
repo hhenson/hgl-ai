@@ -363,7 +363,7 @@ impl Row {
     }
 
     pub(super) async fn next(&mut self, hub: &dyn Hub, reading: &Reading) -> Result<()> {
-        let mut seats = reading.seats(hub).await?;
+        let mut seats = reading.seats(hub, &[&self.task]).await?;
         // Without its last number the earlier worker could pass for a new one.
         if let Some(why) = seats.unread.remove(&self.task) {
             return Err(Unreadable(why).into());
@@ -482,7 +482,7 @@ impl Journal {
             read: row.routing.untold_read().cloned().map(Box::new),
             word: None,
         };
-        for (key, doc) in &self.reading.seat_documents(hub).await?.docs {
+        for (key, doc) in self.reading.seat_documents(hub).await?.of(&task) {
             if let Some(seat) = in_force(key, doc, &task) {
                 end.add(seat);
             }
