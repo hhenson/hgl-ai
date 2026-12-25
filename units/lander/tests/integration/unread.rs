@@ -19,7 +19,7 @@ pub(super) async fn spoil(fleet: &Fleet, name: &str, value: &Value) -> Result<()
 }
 
 /// The old value is kept whole, and the health check names the document.
-async fn rebuilt(fleet: &Fleet, name: &str, old: &Value) -> Result<()> {
+pub(super) async fn rebuilt(fleet: &Fleet, name: &str, old: &Value) -> Result<()> {
     let own = fleet.hub("lander");
     let of = name.strip_prefix("doc.lander.").unwrap();
     let prefix = format!("doc.lander.unread.{of}.");
@@ -220,8 +220,8 @@ async fn an_unreadable_dispatch_document_is_named_with_its_part_and_revision() -
     Ok(())
 }
 
-/// What was kept of the dropped ask of 34 cannot be read. An ask for another pull request can
-/// be made again, and is taken once that is mended (hgl-ai#5258).
+/// What was kept of the dropped ask of 34 cannot be read. An ask for another pull request is
+/// taken all the same, and the document is rebuilt (hgl-ai#5258).
 #[tokio::test]
 async fn a_document_beside_the_queue_that_cannot_be_read_burns_no_ask() -> Result<()> {
     for of in ["newest", "fence", "spent", "place"] {
@@ -240,27 +240,19 @@ async fn a_document_beside_the_queue_that_cannot_be_read_burns_no_ask() -> Resul
             _ => format!("doc.lander.place.demo.{place}"),
         };
         let own = fleet.hub("lander");
-        let bad = own.doc_create(&name, json!("text")).await?;
-        let ask = |id: &str| {
-            let mut ask = fleet.landing_of(id, 35, &head);
-            ask.about.as_mut().unwrap().issue = Some(13);
-            ask
-        };
-        let reply = fleet.ask("coordinator", ask("land-35")).await?;
-        assert_eq!(reply.state, Said::Refused, "{of}: {reply:?}");
-        assert_eq!(reply.value, Some(json!({"again":true})), "{of}: {reply:?}");
-        let why = reply.reason.unwrap();
-        assert!(why.contains(&name), "{why}");
-        own.doc_delete(&name, bad).await?;
-        let reply = fleet.ask("coordinator", ask("land-again")).await?;
+        own.doc_create(&name, json!("text")).await?;
+        let mut ask = fleet.landing_of("land-35", 35, &head);
+        ask.about.as_mut().unwrap().issue = Some(13);
+        let reply = fleet.ask("coordinator", ask).await?;
         assert_eq!(reply.state, Said::Accepted, "{of}: {reply:?}");
+        rebuilt(&fleet, &name, &json!("text")).await?;
         running.stop().await?;
     }
     Ok(())
 }
 
-/// The document of the ask's own place names no request, or the one that says that the ask was
-/// refused names another.
+/// The document of the ask's own place names no request, and goes. Or the one that says that
+/// the ask was refused names another: the ask can be made again.
 #[tokio::test]
 async fn a_document_that_does_not_name_its_request_burns_no_ask() -> Result<()> {
     for lost in [false, true] {
@@ -274,15 +266,21 @@ async fn a_document_that_does_not_name_its_request_burns_no_ask() -> Result<()> 
             false => (format!("doc.lander.place.demo.{next}"), ""),
         };
         let own = fleet.hub("lander");
-        let bad = own.doc_create(&name, json!({"request":request})).await?;
+        let old = json!({"request":request});
+        let bad = own.doc_create(&name, old.clone()).await?;
         let reply = fleet.ask("coordinator", fleet.landing()).await?;
-        assert_eq!(reply.state, Said::Refused, "{reply:?}");
-        assert_eq!(reply.value, Some(json!({"again":true})), "{reply:?}");
-        assert!(reply.reason.unwrap().contains(&name));
-        own.doc_delete(&name, bad).await?;
-        let again = fleet.landing().id("land-again");
-        let reply = fleet.ask("coordinator", again).await?;
-        assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+        if lost {
+            assert_eq!(reply.state, Said::Refused, "{reply:?}");
+            assert_eq!(reply.value, Some(json!({"again":true})), "{reply:?}");
+            assert!(reply.reason.unwrap().contains(&name));
+            own.doc_delete(&name, bad).await?;
+            let again = fleet.landing().id("land-again");
+            let reply = fleet.ask("coordinator", again).await?;
+            assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+        } else {
+            assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+            rebuilt(&fleet, &name, &old).await?;
+        }
         running.stop().await?;
     }
     Ok(())
