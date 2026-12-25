@@ -249,6 +249,17 @@ fn wrote(head: &str) -> Value {
         "run":{"session":"model-a-[impl-demo#12]","result_ok":true}})
 }
 
+/// The versions of the context layers that a turn's result names.
+fn versions() -> Value {
+    json!({"core":H1,"project":H2,"role":H3})
+}
+
+/// `result`, of a session that has those versions.
+fn layered(mut result: Value) -> Value {
+    result["layers"] = versions();
+    result
+}
+
 /// Roles' record of a writer's run that committed `head` (roles, record).
 fn record(head: &str, pushed: bool) -> Value {
     let mut record = json!({"phase":"ended","id":"TURN_ID","host":PLAYED_HOST,
@@ -894,6 +905,7 @@ async fn a_bind_writes_only_the_next_number_and_a_login_that_fits() {
 #[tokio::test(start_paused = true)]
 async fn a_workers_turns_run_under_its_binding_and_hand_over_by_record() {
     let mut w = W::new().await;
+    w.roles.answer(1, layered(wrote(H1)));
     let running = w.start().await;
     w.bind("impl", 1).await;
     let first = w.assign("first").await;
@@ -919,11 +931,12 @@ async fn a_workers_turns_run_under_its_binding_and_hand_over_by_record() {
         request["thread"]["text"]["comments"][0]["body"],
         "Keep the flag."
     );
-    for key in ["history", "handoff", "owed"] {
+    for key in ["history", "handoff", "owed", "layers"] {
         assert!(request.get(key).is_none(), "{key}");
     }
     let request = &runs[1];
     assert_eq!(request["binding"]["session"], "model-a-[impl-demo#12]");
+    assert_eq!(request["layers"], versions());
     // Beside the saved session the author has the thread, with what was said
     // since, and not the notes that the session has read.
     assert_eq!(request["thread"], runs[0]["thread"]);
@@ -1026,6 +1039,7 @@ async fn a_start_and_a_bind_cannot_both_be_written() {
 #[tokio::test(start_paused = true)]
 async fn a_later_binding_is_proven_by_a_model_result_before_the_first_copy_goes() {
     let mut w = W::new().await;
+    w.roles.answer(1, layered(wrote(H1)));
     let running = w.start().await;
     let (second, theirs) = w.second().await;
     w.bind("impl", 1).await;
@@ -1036,7 +1050,10 @@ async fn a_later_binding_is_proven_by_a_model_result_before_the_first_copy_goes(
     let doc = w.h.doc(DOC).await;
     assert_eq!(doc["bindings"][1]["level"], "task-only");
     assert!(doc["bindings"][1]["level_reason"].is_string());
-    assert!(doc["bindings"][1].get("session").is_none());
+    assert_eq!(doc["bindings"][0]["layers"], versions());
+    for key in ["session", "layers"] {
+        assert!(doc["bindings"][1].get(key).is_none(), "{key}");
+    }
 
     // No result of the model: the binding stays unproven.
     let mut empty = wrote(H2);
@@ -1053,6 +1070,8 @@ async fn a_later_binding_is_proven_by_a_model_result_before_the_first_copy_goes(
     assert_eq!(request["handoff"]["record"]["model"]["done"], "written");
     assert!(request["thread"].is_object());
     assert_eq!(request["binding"]["level"], "task-only");
+    // Its session is new, so it starts from the layers of `main`.
+    assert!(request.get("layers").is_none());
 
     w.assign("proven").await;
     let doc = w.until(DOC, |d| d["bindings"][0]["released"] == true).await;
@@ -2054,7 +2073,7 @@ async fn a_control_seats_topic_has_its_own_session_and_ends_with_its_task() {
         json!({"outcome":"clean","messages":[],
             "run":{"session":session,"result_ok":true}})
     };
-    w.roles.answers(talked("model-a-[desk-demo#12]"));
+    w.roles.answers(layered(talked("model-a-[desk-demo#12]")));
     let running = w.start().await;
     for id in ["open", "again"] {
         let place = w.h.send_task(id).await;
@@ -2074,8 +2093,11 @@ async fn a_control_seats_topic_has_its_own_session_and_ends_with_its_task() {
     assert!(runs[0]["thread"].is_object());
     assert_eq!(runs[1]["topic"]["session"], "model-a-[desk-demo#12]");
     assert!(runs[1].get("thread").is_none());
+    assert!(runs[0].get("layers").is_none());
+    assert_eq!(runs[1]["layers"], versions());
     // A note that names no task has no topic and no binding.
     assert!(runs[2].get("topic").is_none());
+    assert!(runs[2].get("layers").is_none());
     assert!(runs[2]["binding"].get("number").is_none());
 
     let doc = w.h.doc(TOPIC).await;
@@ -2525,6 +2547,8 @@ async fn a_first_review_starts_a_new_session_with_the_thread() {
     }
     let runs = w.roles.runs();
     assert_eq!(runs[1]["binding"]["session"], "model-a-[review-demo#12]");
+    // No result named the versions of its layers.
+    assert!(runs[1].get("layers").is_none());
     // A retry of round one is given the thread and the notes before it, as
     // for a new session, which is what roles then prepares.
     assert!(runs[1]["thread"].is_object());
