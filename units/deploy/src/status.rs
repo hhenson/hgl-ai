@@ -64,6 +64,7 @@ fn flight_info(flight: &Value) -> Option<FlightInfo> {
 }
 
 struct AskInfo {
+    id: String,
     unit: String,
     version: String,
     forced: bool,
@@ -72,7 +73,7 @@ struct AskInfo {
     signed_build: Option<String>,
 }
 
-fn ask_info(roll: &Value) -> Option<AskInfo> {
+fn ask_info(id: &str, roll: &Value) -> Option<AskInfo> {
     let unit = roll["unit"].as_str()?.to_owned();
     let version = roll["version"].as_str().unwrap_or_default().to_owned();
     let forced = !roll["force"].is_null();
@@ -88,6 +89,7 @@ fn ask_info(roll: &Value) -> Option<AskInfo> {
     let signed_host = order["host"].as_str().map(str::to_owned);
     let signed_build = order["build"].as_str().map(str::to_owned);
     Some(AskInfo {
+        id: id.to_owned(),
         unit,
         version,
         forced,
@@ -164,8 +166,22 @@ fn insert_if_absent(map: &mut Map<String, String>, k: &str, v: &str) {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SignedStall {
-    Host(String),
+    Single {
+        ask_id: String,
+        host: String,
+        version: String,
+    },
     Ambiguous(Set<String>),
+}
+
+impl SignedStall {
+    fn sole_host(&self) -> Option<&str> {
+        match self {
+            Self::Single { host, .. } => Some(host.as_str()),
+            Self::Ambiguous(hosts) if hosts.len() == 1 => hosts.iter().next().map(String::as_str),
+            Self::Ambiguous(_) => None,
+        }
+    }
 }
 
 type KnownHosts = Map<String, (String, Map<String, Value>)>;
@@ -189,19 +205,26 @@ fn collect_known_hosts(hosts_val: &Value) -> KnownHosts {
 }
 
 fn resolve_signed_stall(asks: &[AskInfo], unit: &str, ver: &str) -> Option<SignedStall> {
-    let mut hosts = Set::new();
+    let mut matched = Vec::new();
     for ask in asks {
         if let Some(host) = &ask.signed_host
             && ask.unit == unit
             && ask.version == ver
         {
-            hosts.insert(host.clone());
+            matched.push((ask.id.as_str(), host.as_str()));
         }
     }
-    match hosts.len() {
-        0 => None,
-        1 => Some(SignedStall::Host(hosts.into_iter().next().unwrap())),
-        _ => Some(SignedStall::Ambiguous(hosts)),
+    match matched.as_slice() {
+        [] => None,
+        [(ask_id, host)] => Some(SignedStall::Single {
+            ask_id: (*ask_id).to_owned(),
+            host: (*host).to_owned(),
+            version: ver.to_owned(),
+        }),
+        _ => {
+            let hosts = matched.into_iter().map(|(_, h)| h.to_owned()).collect();
+            Some(SignedStall::Ambiguous(hosts))
+        }
     }
 }
 
@@ -294,11 +317,19 @@ pub fn parse_args(args: &[String]) -> Result<StatusFilter, Usage> {
     StatusFilter::parse(&flags)
 }
 
-async fn fetch_raw(h: &dyn Hub) -> Result<Value> {
+async fn fetch_raw(h: &dyn Hub, filter: &StatusFilter) -> Result<Value> {
     let mut hosts = Map::new();
-    for name in h.doc_keys("doc.deploy.host.").await? {
-        let doc = h.doc_get(&name).await?.context("host missing")?;
-        hosts.insert(name, doc.value);
+    if let Some(host) = &filter.host {
+        let key = host_key(host);
+        if let Some(doc) = h.doc_get(&key).await? {
+            hosts.insert(key, doc.value);
+        }
+    } else {
+        for name in h.doc_keys("doc.deploy.host.").await? {
+            if let Some(doc) = h.doc_get(&name).await? {
+                hosts.insert(name, doc.value);
+            }
+        }
     }
     // Not every reader of the status can read the rules.
     let rules_doc = h.doc_get(RULES).await.ok().flatten();
@@ -309,15 +340,14 @@ async fn fetch_raw(h: &dyn Hub) -> Result<Value> {
 }
 
 pub async fn query(h: &dyn Hub, filter: &StatusFilter) -> Result<Value> {
-    let mut value = fetch_raw(h).await?;
+    let mut value = fetch_raw(h, filter).await?;
     apply_filter(&mut value, filter);
     Ok(value)
 }
 
 pub async fn query_done(h: &dyn Hub, filter: &StatusFilter) -> Result<Done> {
-    let mut value = fetch_raw(h).await?;
-    let raw_hosts = collect_known_hosts(&value["hosts"]);
-    let raw_index = SetIndex::from_set(&value["set"], &raw_hosts);
+    let mut value = fetch_raw(h, filter).await?;
+    let raw_index = SetIndex::from_set(&value["set"]);
     apply_filter(&mut value, filter);
     let text = render_with_context(&value, Some(&raw_index));
     Ok(Done::new(value, text))
@@ -341,7 +371,7 @@ struct SetIndex {
 }
 
 impl SetIndex {
-    fn from_set(set: &Value, known_hosts: &KnownHosts) -> Self {
+    fn from_set(set: &Value) -> Self {
         let mut wanted = Map::new();
         let mut release_builds = Map::new();
         let mut id_unit = Map::new();
@@ -405,8 +435,8 @@ impl SetIndex {
 
         let mut asks = Vec::new();
         if let Some(map) = set["asks"].as_object() {
-            for roll in map.values() {
-                let Some(info) = ask_info(roll) else {
+            for (id, roll) in map {
+                let Some(info) = ask_info(id, roll) else {
                     continue;
                 };
                 for (plat, bid) in &info.builds {
@@ -478,35 +508,38 @@ impl SetIndex {
         }
 
         // A release entry was populated for a signed order (`service.rs:602-603, 687-720`)
-        // only when `set.units` holds that single unit and single platform build, the round
-        // did not exit early before line 720 (setting `blocked` without `flight` or `stalled`),
-        // and the target host had a report running the unit (`service.rs:634-638`).
+        // only when `set.units` holds that single unit and single platform build, and either
+        // that signed order is the active flight (`service.rs:870-877`, even if its host report
+        // later disappeared) or the round did not bail early before line 720 (`blocked` set
+        // without `flight` or `stalled`).
         let mut signed_release_hosts = Map::new();
         let blocked = set["blocked"].as_str().is_some_and(|s| !s.is_empty());
         if release_builds.len() == 1
             && let Some((unit, (ver, builds))) = release_builds.iter().next()
             && stalled_orders.get(unit) == Some(ver)
             && builds.len() == 1
-            && !(blocked && flight.is_none() && !stalled.contains_key(unit))
             && let Some(build) = builds.values().next()
         {
-            let mut target_hosts = Set::new();
-            for ask in &asks {
-                if ask.unit != *unit || ask.version != *ver {
-                    continue;
-                }
-                if let Some(sh) = &ask.signed_host
-                    && ask.signed_build.as_deref() == Some(build.as_str())
-                {
-                    let has_unit = |(_, u): &(String, Map<String, Value>)| u.contains_key(unit);
-                    let found = known_hosts.get(sh).is_some_and(has_unit);
-                    if known_hosts.is_empty() || found {
+            let active_signed = flight
+                .as_ref()
+                .filter(|f| f.unit == *unit && f.build == *build);
+            let early_bail = blocked && flight.is_none() && !stalled.contains_key(unit);
+            if let Some(f) = active_signed {
+                signed_release_hosts.insert(unit.clone(), Set::from([f.host.clone()]));
+            } else if !early_bail {
+                let mut target_hosts = Set::new();
+                for ask in &asks {
+                    if ask.unit == *unit
+                        && ask.version == *ver
+                        && ask.signed_build.as_deref() == Some(build.as_str())
+                        && let Some(sh) = &ask.signed_host
+                    {
                         target_hosts.insert(sh.clone());
                     }
                 }
-            }
-            if !target_hosts.is_empty() {
-                signed_release_hosts.insert(unit.clone(), target_hosts);
+                if !target_hosts.is_empty() {
+                    signed_release_hosts.insert(unit.clone(), target_hosts);
+                }
             }
         }
 
@@ -717,7 +750,7 @@ impl SetIndex {
             return false;
         };
         if let Some(signed) = self.stalled_signed.get(unit) {
-            return matches!(signed, SignedStall::Host(h) if h == host);
+            return signed.sole_host() == Some(host);
         }
         if let Some((_, cancel_why)) = self.cancelled.get(unit)
             && cancel_why == why
@@ -874,7 +907,7 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
         return;
     }
     let known_hosts = collect_known_hosts(&value["hosts"]);
-    let index = SetIndex::from_set(&value["set"], &known_hosts);
+    let index = SetIndex::from_set(&value["set"]);
     let restart_hosts = object_keys(&value["restarts"]);
 
     // Original host membership for `--unit`, before `--waiting` drops settled units.
@@ -1000,8 +1033,8 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
         });
     }
     if let Some(asks) = set.get_mut("asks").and_then(Value::as_object_mut) {
-        asks.retain(|_, roll| {
-            let Some(ask) = ask_info(roll) else {
+        asks.retain(|id, roll| {
+            let Some(ask) = ask_info(id, roll) else {
                 return false;
             };
             if !unit_ok(&ask.unit) {
@@ -1110,7 +1143,7 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
         let host_entry = known_hosts.get(want_host);
         let stall_applies = |unit: &str| {
             if let Some(signed) = index.stalled_signed.get(unit) {
-                return matches!(signed, SignedStall::Host(h) if h == want_host);
+                return signed.sole_host() == Some(want_host);
             }
             match host_entry {
                 Some((plat, units)) => match units.get(unit) {
@@ -1126,7 +1159,7 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
         if let Some(orders) = set.get_mut("stalled_orders").and_then(Value::as_object_mut) {
             orders.retain(|unit, _| {
                 if let Some(signed) = index.stalled_signed.get(unit) {
-                    return matches!(signed, SignedStall::Host(h) if h == want_host);
+                    return signed.sole_host() == Some(want_host);
                 }
                 !index.stalled.contains_key(unit) || stall_applies(unit)
             });
@@ -1288,10 +1321,18 @@ fn format_table(headers: &[&str], rows: &[Vec<String>]) -> String {
     out
 }
 
-fn ask_detail(set: &Value, index: &SetIndex, unit: &str, roll: &Value) -> String {
+fn ask_detail(set: &Value, index: &SetIndex, id: &str, unit: &str, roll: &Value) -> String {
     let signed_host = roll["signed"]["order"]["host"].as_str();
     let show_stall = match index.stalled_signed.get(unit) {
-        Some(SignedStall::Host(h)) => signed_host == Some(h.as_str()),
+        Some(SignedStall::Single {
+            ask_id,
+            host,
+            version,
+        }) => {
+            id == ask_id
+                && signed_host == Some(host.as_str())
+                && roll["version"].as_str() == Some(version.as_str())
+        }
         Some(SignedStall::Ambiguous(_)) => false,
         None => signed_host.is_none(),
     };
@@ -1359,7 +1400,7 @@ fn flight_rows(set: &Value, index: &SetIndex) -> Vec<Vec<String>> {
             let host = roll["signed"]["order"]["host"].as_str().unwrap_or("*");
             let unit = roll["unit"].as_str().unwrap_or("-");
             let ver = short_ver(roll["version"].as_str());
-            let detail = ask_detail(set, index, unit, roll);
+            let detail = ask_detail(set, index, id, unit, roll);
             rows.push(row6(kind, id, host, unit, &ver, &detail));
         }
     }
@@ -1388,6 +1429,7 @@ fn unit_rows(value: &Value, index: &SetIndex) -> Vec<Vec<String>> {
     let set = &value["set"];
     let mut rows = Vec::new();
     let mut shown = Set::new();
+    let mut stall_shown = Set::new();
     if let Some(hosts) = value["hosts"].as_object() {
         for (doc_key, host_val) in hosts {
             let host = host_name(doc_key);
@@ -1436,6 +1478,7 @@ fn unit_rows(value: &Value, index: &SetIndex) -> Vec<Vec<String>> {
                 if index.host_has_stall(host, platform, unit, rec)
                     && let Some(why) = index.stalled.get(unit)
                 {
+                    stall_shown.insert(unit.clone());
                     push_unique(&mut reasons, why.clone());
                 }
                 if index.host_has_cancelled(host, platform, unit, rec)
@@ -1470,10 +1513,17 @@ fn unit_rows(value: &Value, index: &SetIndex) -> Vec<Vec<String>> {
                 continue;
             };
             if let Some(SignedStall::Ambiguous(hosts)) = index.stalled_signed.get(unit) {
-                let list: Vec<&str> = hosts.iter().map(String::as_str).collect();
-                let detail = format!("ambiguous ({}): {why}", list.join(", "));
-                rows.push(row6("-", unit, "-", "-", "stalled", &detail));
-                continue;
+                if hosts.len() > 1 {
+                    let list: Vec<&str> = hosts.iter().map(String::as_str).collect();
+                    let detail = format!("ambiguous ({}): {why}", list.join(", "));
+                    rows.push(row6("-", unit, "-", "-", "stalled", &detail));
+                    continue;
+                }
+                if !stall_shown.contains(unit) {
+                    let host = hosts.iter().next().map_or("-", String::as_str);
+                    rows.push(row6(host, unit, "-", "-", "stalled", why));
+                    continue;
+                }
             }
             if shown.contains(unit) {
                 continue;
@@ -1532,12 +1582,16 @@ fn restart_rows(value: &Value) -> Vec<Vec<String>> {
 
 fn render_with_context(value: &Value, raw: Option<&SetIndex>) -> String {
     let set = &value["set"];
-    let known_hosts = collect_known_hosts(&value["hosts"]);
-    let mut index = SetIndex::from_set(set, &known_hosts);
+    let mut index = SetIndex::from_set(set);
     if let Some(raw) = raw {
         for (unit, signed) in &raw.stalled_signed {
-            if matches!(signed, SignedStall::Ambiguous(_)) && index.stalled.contains_key(unit) {
+            if index.stalled.contains_key(unit) {
                 index.stalled_signed.insert(unit.clone(), signed.clone());
+            }
+        }
+        for (unit, hosts) in &raw.signed_release_hosts {
+            if index.release_builds.contains_key(unit) {
+                index.signed_release_hosts.insert(unit.clone(), hosts.clone());
             }
         }
     }
@@ -2991,6 +3045,313 @@ mod tests {
         assert_eq!(keys(&b["set"]["stalled"]), vec!["deploy"]);
         let b_text = render(&b);
         assert!(b_text.contains(cancel_msg), "{b_text}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn targeted_host_query_does_not_list_unrelated_hosts() {
+        let (hub, _) = MemoryHub::scripted();
+        seed_sample(&hub).await;
+        let allow = words(&["doc.deploy.set", "doc.deploy.host.host-a"]);
+        hub.reads("reader", &allow);
+        let reader = hub.connect("reader");
+
+        let a = status(&reader, &["--host", "host-a"]).await;
+        assert_eq!(keys(&a["hosts"]), vec!["doc.deploy.host.host-a"]);
+        assert_eq!(a["set"]["flight"]["signed"]["order"]["host"], "host-a");
+        let refused = hub.refused_reads();
+        assert!(
+            !refused.iter().any(|(_, k)| k.starts_with("doc.deploy.host")),
+            "targeted --host should not enumerate or read other hosts: {refused:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn active_signed_flight_with_missing_host_report_keeps_other_hosts_clean() {
+        let (hub, _) = MemoryHub::scripted();
+        let deploy = hub.connect("deploy");
+        let set = json!({
+            "units": {
+                "builder": {
+                    "version": V_A,
+                    "builds": {"linux-x86_64": B_BLD_2},
+                    "runs": {}
+                }
+            },
+            "wanted": {"builder": V_A},
+            "stalled_orders": {"builder": V_A},
+            "blocked": "missing host: host-a has no report of builder",
+            "flight": {
+                "signed": {
+                    "order": {
+                        "id": "ord-s1",
+                        "unit": "builder",
+                        "host": "host-a",
+                        "version": V_A,
+                        "prior": V_A,
+                        "build": B_BLD_2
+                    },
+                    "signer": "U1",
+                    "signature": "00"
+                },
+                "prior_build": B_BLD_1,
+                "platform": "linux-x86_64",
+                "without": [],
+                "force": null,
+                "request": "s1"
+            },
+            "asks": {
+                "s1": {
+                    "unit": "builder",
+                    "version": V_A,
+                    "prior": V_A,
+                    "signed": {
+                        "order": {
+                            "id": "ord-s1",
+                            "unit": "builder",
+                            "host": "host-a",
+                            "version": V_A,
+                            "prior": V_A,
+                            "build": B_BLD_2
+                        },
+                        "signer": "U1",
+                        "signature": "00"
+                    },
+                    "force": null,
+                    "builds": {},
+                    "since": "20261225T000000Z"
+                }
+            },
+            "ended": {},
+            "ends": {}
+        });
+        put_doc(&deploy, SET, set).await;
+
+        // host-a's report disappeared; only host-b (settled on B_BLD_1) remains.
+        let host_b = json!({
+            "running_version": "0.1.0",
+            "updated_at": "20261225T000000Z",
+            "active": {},
+            "blocked": null,
+            "platform": "linux-x86_64",
+            "units": {"builder": unit_rec_build(V_A, V_0, B_BLD_1, "idle", None)},
+            "restarts": {}
+        });
+        put_doc(&deploy, "doc.deploy.host.host-b", host_b).await;
+
+        let client = hub.connect("operator");
+        let b = status(&client, &["--host", "host-b"]).await;
+        assert!(keys(&b["set"]["units"]).is_empty());
+        let b_text = render(&b);
+        let b_line = find_line(&b_text, "host-b  builder");
+        assert!(b_line.ends_with("idle   -"), "{b_line}");
+
+        let b_w = status(&client, &["--host", "host-b", "--waiting"]).await;
+        assert!(keys(&b_w["hosts"]).is_empty());
+        assert_eq!(render(&b_w), NONE_TEXT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn same_host_signed_stalls_distinguish_versions_and_guard_same_version_builds() {
+        let (hub, _) = MemoryHub::scripted();
+        let deploy = hub.connect("deploy");
+
+        // Part 1: two signed asks on host-a at different versions; only V_A matches stalled_orders.
+        let set_diff_ver = json!({
+            "units": {},
+            "wanted": {},
+            "asks": {
+                "ask-va": {
+                    "unit": "builder",
+                    "version": V_A,
+                    "prior": V_0,
+                    "signed": {
+                        "order": {
+                            "id": "ord-va",
+                            "unit": "builder",
+                            "host": "host-a",
+                            "version": V_A,
+                            "prior": V_0,
+                            "build": B_BLD_1
+                        },
+                        "signer": "U1",
+                        "signature": "00"
+                    },
+                    "force": null,
+                    "builds": {},
+                    "since": "20261225T000000Z"
+                },
+                "ask-vb": {
+                    "unit": "builder",
+                    "version": V_B,
+                    "prior": V_A,
+                    "signed": {
+                        "order": {
+                            "id": "ord-vb",
+                            "unit": "builder",
+                            "host": "host-a",
+                            "version": V_B,
+                            "prior": V_A,
+                            "build": B_BLD_2
+                        },
+                        "signer": "U1",
+                        "signature": "00"
+                    },
+                    "force": null,
+                    "builds": {},
+                    "awaits": "artifact",
+                    "since": "20261225T000100Z"
+                }
+            },
+            "stalled": {"builder": "stall on v_a"},
+            "stalled_orders": {"builder": V_A},
+            "flight": null,
+            "ended": {},
+            "ends": {}
+        });
+        put_doc(&deploy, SET, set_diff_ver).await;
+        let host_a = json!({
+            "running_version": "0.1.0",
+            "updated_at": "20261225T000000Z",
+            "active": {},
+            "blocked": null,
+            "platform": "linux-x86_64",
+            "units": {"builder": unit_rec_build(V_0, V_0, B_OLD, "idle", None)},
+            "restarts": {}
+        });
+        put_doc(&deploy, "doc.deploy.host.host-a", host_a).await;
+
+        let client = hub.connect("operator");
+        let full = status(&client, &[]).await;
+        let text = render(&full);
+        let row_va = find_line(&text, "signed  ask-va");
+        assert!(row_va.contains("stall on v_a"), "{row_va}");
+        let row_vb = find_line(&text, "signed  ask-vb");
+        assert!(row_vb.contains("awaiting artifact"), "{row_vb}");
+        assert!(!row_vb.contains("stall on v_a"), "{row_vb}");
+
+        // Part 2: two signed asks on host-a at the SAME version V_B with different builds.
+        let set_same_ver = json!({
+            "units": {},
+            "wanted": {},
+            "asks": {
+                "ask-b1": {
+                    "unit": "builder",
+                    "version": V_B,
+                    "prior": V_A,
+                    "signed": {
+                        "order": {
+                            "id": "ord-b1",
+                            "unit": "builder",
+                            "host": "host-a",
+                            "version": V_B,
+                            "prior": V_A,
+                            "build": B_BLD_1
+                        },
+                        "signer": "U1",
+                        "signature": "00"
+                    },
+                    "force": null,
+                    "builds": {},
+                    "awaits": "first-build",
+                    "since": "20261225T000000Z"
+                },
+                "ask-b2": {
+                    "unit": "builder",
+                    "version": V_B,
+                    "prior": V_A,
+                    "signed": {
+                        "order": {
+                            "id": "ord-b2",
+                            "unit": "builder",
+                            "host": "host-a",
+                            "version": V_B,
+                            "prior": V_A,
+                            "build": B_BLD_2
+                        },
+                        "signer": "U1",
+                        "signature": "00"
+                    },
+                    "force": null,
+                    "builds": {},
+                    "awaits": "second-build",
+                    "since": "20261225T000100Z"
+                }
+            },
+            "stalled": {"builder": "stall on same ver"},
+            "stalled_orders": {"builder": V_B},
+            "ways": {"builder": format!("hgl-ai build again {B_BLD_2}")},
+            "flight": null,
+            "ended": {},
+            "ends": {}
+        });
+        let doc = get_doc(&deploy, SET).await;
+        update_doc(&deploy, SET, set_same_ver, doc.revision).await;
+
+        // host-a already installed B_BLD_1, so --waiting drops ask-b1 while keeping ask-b2.
+        let ha_doc = get_doc(&deploy, "doc.deploy.host.host-a").await;
+        let ha_settled_b1 = json!({
+            "running_version": "0.1.0",
+            "updated_at": "20261225T000000Z",
+            "active": {},
+            "blocked": null,
+            "platform": "linux-x86_64",
+            "units": {"builder": unit_rec_build(V_B, V_A, B_BLD_1, "idle", None)},
+            "restarts": {}
+        });
+        update_doc(&deploy, "doc.deploy.host.host-a", ha_settled_b1, ha_doc.revision).await;
+        let host_b = json!({
+            "running_version": "0.1.0",
+            "updated_at": "20261225T000000Z",
+            "active": {},
+            "blocked": null,
+            "platform": "linux-x86_64",
+            "units": {"builder": unit_rec_build(V_A, V_0, B_OLD, "idle", None)},
+            "restarts": {}
+        });
+        put_doc(&deploy, "doc.deploy.host.host-b", host_b).await;
+
+        // Neither flight row claims the stall; host-a's unit row owns it, host-b does not.
+        let full = status(&client, &[]).await;
+        let text = render(&full);
+        let r1 = find_line(&text, "signed  ask-b1");
+        assert!(r1.contains("awaiting first-build"), "{r1}");
+        assert!(!r1.contains("stall on same ver"), "{r1}");
+        let r2 = find_line(&text, "signed  ask-b2");
+        assert!(r2.contains("awaiting second-build"), "{r2}");
+        assert!(!r2.contains("stall on same ver"), "{r2}");
+        let ha_row = find_line(&text, "host-a  builder");
+        assert!(ha_row.contains("stall on same ver"), "{ha_row}");
+        let hb_row = find_line(&text, "host-b  builder");
+        assert!(!hb_row.contains("stall on same ver"), "{hb_row}");
+
+        // `--host host-a` retains stall/ways; `--host host-b` drops them.
+        let a_only = status(&client, &["--host", "host-a"]).await;
+        assert_eq!(keys(&a_only["set"]["stalled"]), vec!["builder"]);
+        assert_eq!(keys(&a_only["set"]["stalled_orders"]), vec!["builder"]);
+        assert_eq!(keys(&a_only["set"]["ways"]), vec!["builder"]);
+        let b_only = status(&client, &["--host", "host-b"]).await;
+        assert!(keys(&b_only["set"]["stalled"]).is_empty());
+        assert!(keys(&b_only["set"]["stalled_orders"]).is_empty());
+        assert!(keys(&b_only["set"]["ways"]).is_empty());
+
+        // `--host host-a --waiting` via `query_done` drops settled ask-b1, yet preserves
+        // ambiguity so ask-b2 does not falsely claim the stall in Flights.
+        let f_aw = StatusFilter::parse(&["--host", "host-a", "--waiting"]).unwrap();
+        let done_aw = query_done(&client, &f_aw).await.unwrap();
+        assert_eq!(keys(&done_aw.value["set"]["asks"]), vec!["ask-b2"]);
+        let r2_aw = find_line(&done_aw.text, "signed  ask-b2");
+        assert!(r2_aw.contains("awaiting second-build"), "{r2_aw}");
+        assert!(!r2_aw.contains("stall on same ver"), "{r2_aw}");
+        let ha_aw = find_line(&done_aw.text, "host-a  builder");
+        assert!(ha_aw.contains("stall on same ver"), "{ha_aw}");
+
+        // Without host-a's report, unfiltered Units still surfaces the stall for host-a.
+        let ha_doc = get_doc(&deploy, "doc.deploy.host.host-a").await;
+        del_doc(&deploy, "doc.deploy.host.host-a", ha_doc.revision).await;
+        let unhosted = status(&client, &[]).await;
+        let unhosted_text = render(&unhosted);
+        let stall_row = find_line(&unhosted_text, "host-a  builder");
+        assert!(stall_row.contains("stall on same ver"), "{stall_row}");
     }
 
     #[tokio::test(start_paused = true)]
