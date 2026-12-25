@@ -12,7 +12,7 @@ use hgl_ai_kit::{
 };
 use hgl_ai_release::{
     List,
-    command::{Cmd, parse, plan, prepare, status, sync},
+    command::{Cmd, act, parse, plan, prepare, status, sync},
     figures::Live,
     forge::{self, Fleet},
     git::{Copies, Shelf},
@@ -23,6 +23,7 @@ use hgl_ai_release::{
     service,
     sources::{Absent, Forge},
     sync::Syncer,
+    way,
 };
 
 /// `[release]` of the service's host file, as far as it is fixed from its start.
@@ -62,6 +63,9 @@ impl command::Command for Release {
         if let Cmd::Plan(repo) = &cmd {
             return plan(&List::own()?, repo);
         }
+        if cmd == Cmd::Ways {
+            return Ok(way::list());
+        }
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
@@ -83,7 +87,11 @@ impl command::Command for Release {
                     } => prepare(hub.as_ref(), repo, version.as_deref(), *wait).await,
                     Cmd::Sync { repo, wait } => sync(hub.as_ref(), repo, *wait).await,
                     Cmd::Status { wait } => status(hub.as_ref(), &List::own()?, *wait).await,
-                    Cmd::Serve | Cmd::Plan(_) | Cmd::GithubProof(_) => unreachable!("done above"),
+                    Cmd::Act(asked) => act(hub.as_ref(), asked).await,
+                    Cmd::Override(order) => way::send(hub.as_ref(), order).await,
+                    Cmd::Serve | Cmd::Plan(_) | Cmd::Ways | Cmd::GithubProof(_) => {
+                        unreachable!("done above")
+                    }
                 }
             })
     }

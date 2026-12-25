@@ -17,15 +17,18 @@ mod ask;
 mod busy;
 mod close;
 mod conflict;
+mod deputy;
 mod distil;
 mod ended;
 mod escalate;
+mod layers;
 mod lines;
 mod main_moved;
 mod overridden;
 mod pin;
 mod platform;
 mod prepared;
+mod record;
 mod relay;
 mod review;
 mod said;
@@ -160,7 +163,7 @@ tree)
     else
         exec tree/program "$@"
     fi ;;
-note|ask|roles|issue) exec roles "$@" ;;
+note|ask|roles|issue|record) exec roles "$@" ;;
 cap)
     # Play cap's own failures and kills, including a truncated stream.
     cap/program "$@" </dev/null >cap-record || {
@@ -214,6 +217,8 @@ esac"#
             asking: prepared::Shared::default(),
         };
         f.adaptor("exec run/program \"$@\"");
+        // Never the settings of the user who runs these tests, which name a real forge.
+        f.host_file("[roles]\n");
         f
     }
 

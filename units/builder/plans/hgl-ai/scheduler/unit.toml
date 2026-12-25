@@ -1,0 +1,6 @@
+name = "scheduler"
+job = "Says when each timed job is due, and does none of the work."
+platforms = ["linux-x86_64", "linux-arm64"]
+provides = ["evt.scheduler.tick.v1", "doc.scheduler.heartbeat.v1", "req.scheduler.trigger.v1"]
+consumes = ["doc.rules.v2"]
+commands = ["schedule"]

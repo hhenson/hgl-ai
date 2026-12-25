@@ -5,7 +5,7 @@ architect's turn for one sign-off, or a designer's for one read of a contract
 change, or for a worker's lines for a context layer, or the controller's for one
 escalation, or the triage seat's for one pass over a repository's issues, or the
 turn of any of the first three control seats for the owner's words, or its last
-turn on a task. The bridge supplies the binding, deliveries and task context. It
+turn on a task, or the deputy's, which answers the owner in a thread. The bridge supplies the binding, deliveries and task context. It
 publishes the returned messages and merges the returned parts of the handoff.
 The role has no hub
 connection. Soft warnings go to stdout while the model runs. Decisions come
@@ -29,14 +29,14 @@ The settings are `[roles]` of the host file, read again whenever one
 acts. A bad table is refused whole, the last good one stays in force, and
 the message of what a wait ended names the value. All are durations but
 `merge_main`, the two numbers of `bundle_*`, which triage's prompt shows,
-`comment_bytes`, which a prompt shows where it cuts, `run_poll_ms`,
-`git_busy_tries`, `diagnostic_bytes`, `turn_gib` and `clone_url`.
+`comment_bytes` and `since_bytes`, which a prompt shows where it cuts, `run_poll_ms`,
+`git_busy_tries`, `diagnostic_bytes`, `turn_gib`, `clone_url`, `record_repos` and `record_bytes`.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
 | `run_grace` | `15s` | 11 s to 5 min | between TERM and KILL for a run that outlived its role (cap needs up to 10 s) |
 | `run_kill_wait` | `5s` | 1 s to 60 s | for that run to be gone after KILL |
-| `forge_answer` | `10m` | 10 s to 1 h | for one Git command that waits on the forge |
+| `forge_answer` | `10m` | 10 s to 1 h | for one Git command that waits on the forge, but for those of `hgl-ai record` |
 | `child_grace` | `5s` | 1 s to 60 s | between TERM and KILL for a command that is ended, so that Git removes its lock files |
 | `child_kill_wait` | `5s` | 1 s to 60 s | for that command's process group to be gone after KILL |
 | `bridge_answer` | `60s` | 5 s to 10 min | for the bridge's reply to `prepared` |
@@ -47,11 +47,15 @@ the message of what a wait ended names the value. All are durations but
 | `bundle_least` | `4` | 2 to 50, at most `bundle_most` | the smallest usual size of a bundle, in issues |
 | `bundle_most` | `8` | 2 to 50 | the largest size of a bundle, in issues |
 | `comment_bytes` | `65536` | 1024 to 8388608 | the bytes of a task's comments that one prompt has at most |
+| `since_bytes` | `32768` | 1024 to 1048576 | the bytes that the deputy's prompt has at most of what was done since its last turn |
 | `run_poll_ms` | `50` | 10 to 1000 | the milliseconds between two looks at whether a run that outlived its role is gone |
 | `git_busy_tries` | `200` | 1 to 10000 | how often a Git program that another process has open for writing is started |
 | `diagnostic_bytes` | `300` | 100 to 2048 | the bytes that a message has at most of what Git said of a failure |
 | `turn_gib` | `16` | 2 to 512 | the memory limit of one turn in GiB, with all that it starts; cap counts it whole against `total_gib` of all caps on the host |
-| `clone_url` | none | an address with `{repo}` | where the forge has a repository, to read the context layers from; it holds no credential |
+| `clone_url` | none | an address with `{repo}` | where the forge has a repository, to read the context layers and records from; it holds no credential |
+| `record_repos` | none | a list of names | the repositories that `hgl-ai record` reads beside the turn's own |
+| `record_bytes` | `24576` | 1024 to 1048576 | the bytes that `hgl-ai record` prints at most of a file |
+| `record_answer` | `60s` | 5 s to 10 min | for the forge to give `hgl-ai record` its file |
 
 A journal beside the checkout records the writer and starting head before
 launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
@@ -122,7 +126,7 @@ the bridge's endpoint or token. Without the flag nothing is asked.
 | last turn of a control seat | false | null | `new` or `resume`, or `none` where no model runs |
 
 A `note.distil` names no task, so its turn has no number and no `--prepared-v1`.
-The same holds for the owner's words that name none.
+The same holds for the owner's words that name none, and for each turn of the deputy.
 
 Only an `accepted` that repeats the request lets the turn go on. Then come
 the merge of `main`, the launch and the round end. A close sends its lines
@@ -184,7 +188,14 @@ which cap does not grant. For a conflict that a `note.sendback` names in
 merges exactly it before launch, without a commit. The prompt lists each
 conflicted file and its kind. The round end stages what the model left and
 makes the merge commit. It refuses while a conflict marker is left, also in a
-file that `.gitattributes` keeps out of the diff, under any name. A conflict without markers takes the file as it stands, or its deletion.
+file that `.gitattributes` keeps out of the diff, under any name and with any
+marker size (#4997). A marker is a `<<<`, `|||` or `>>>` line, or a `===` line with
+the merged commit behind it. The role writes that commit there when it merges, as a
+bare `===` line is not told from a heading's (#5056). Where a side's text has the same
+line, Git's is the one between lines of the base and lines of main; where that does
+not tell, each gets the label. A merge with such a conflict in a file over 64 MiB is
+not kept, and the prompt says so. A conflict without markers takes the file as it
+stands, or its deletion.
 Hygiene and size rules skip what comes unchanged from `main`. A merge that
 no model was shown, or that a failed run left untouched, is undone. One
 whose commit is in the journal stays, and the next step finishes that commit.
@@ -301,6 +312,7 @@ hgl-ai ask --title T --priority p1|p2|p3 --question Q [--issue R#N]
            [--consequence LABEL:TEXT]... [--suggest LABEL] [--reason TEXT]
            [--example TEXT | --example-file FILE]
 hgl-ai ask reply ID (--body TEXT | --body-file FILE) [--outcome]
+           [--link TO[=TEXT]]... [--unknown] [--asks-back] [--thread-only]
 hgl-ai ask withdraw ID [--reason TEXT]
 ```
 
@@ -314,7 +326,9 @@ can be known is checked before it is accepted: the title, the labels, and
 that `--suggest` and `--consequence` name an option. `withdraw` takes only an
 open question of this worker: one that the handoff's `asked` holds and no
 `note.answer` of this turn answers, or one asked in this turn. `reply` also
-works after the answer, where `--outcome` marks what came of it. A thread's
+works after the answer, where `--outcome` marks what came of it. `--link` names a
+record that the message rests on, `--unknown` marks an "I don't know", `--asks-back` a
+question back, and `--thread-only` a message for the thread alone (#3961). A thread's
 ID is a question's (`q-`). `reply` also takes a conversation's (`c-`), which only
 the owner begins. Secrets are masked
 in every text before the checks, since a mask can be longer than what it
@@ -360,6 +374,7 @@ back unchanged. The bridge checks the role again.
 | --- | --- | --- |
 | controller | yes | `req.rules.set`, `req.builder.again`, `req.tester.again`, `req.coordinator.again`, `req.builder.log`, `req.tester.log`, `req.forge.find` |
 | triage | yes | `req.builder.log`, `req.tester.log`, `req.forge.find`, and `req.forge.write` with `create_issue`, `post_comment`, `add_label`, `remove_label` or `close_issue` in the repository of its pass |
+| deputy | yes | `req.owner.find`, `req.builder.log`, `req.tester.log`, `req.forge.find` |
 | any other control seat | yes | `req.builder.log`, `req.tester.log`, `req.forge.find` |
 | the architect, for a layer's lines | yes | the same, and `req.forge.write` for a new issue in the layer's repository |
 | a worker | no | `req.builder.log`, `req.tester.log`, `req.forge.find`, `req.forge.write` |
@@ -372,8 +387,8 @@ Anything else is refused here with its reason. Events go out with
 commands of the row. The turns of a control seat so far are an architect's
 sign-off and its turn for a layer's lines, a designer's contract read, a
 controller's escalation, the turn of each of them for the owner's words, the
-last turn of each on a task, and a triage pass. The turn for a layer's lines and
-the triage pass have the relay without the flag. The owner's words that name no
+last turn of each on a task, a triage pass, and the deputy's. The turn for a layer's
+lines, the triage pass and the deputy's turn have the relay without the flag. The owner's words that name no
 task come without the flag too, and have no relay.
 
 Where the bridge gives no line within `relay_answer`:
@@ -416,6 +431,35 @@ The run has the turn in `HGL_AI_TURN_ID` and the repository in
 The implementor's prompt names this, `hgl-ai issues find`, `hgl-ai build log` and
 `hgl-ai test log` where the run has a relay. A reviewer names follow-ups in the
 receipt, and its prompt has none of them.
+
+## Opening a record
+
+Inside a turn of any role that runs a model, also a read-only one (#5150):
+
+```
+hgl-ai record REPO PATH [--find TEXT] [--json]
+```
+
+It prints the file PATH of REPO as its `main` has it, with the commit in the first
+line. `--find` prints only the list items, paragraphs and table rows that hold TEXT,
+each whole, and a heading that holds it with its section. A number in TEXT is a whole
+one: `WRK-1` does not find `WRK-11`.
+
+The role reads it from `clone_url` with its own Git login, as it reads the context
+layers. The bridge has no part in it, so it needs no relay. That login may see private
+repositories: a turn reads its own repository and those of `record_repos`, and any
+other is refused by name. The own one is the task's, or that of the layer whose lines
+the turn is for. The deputy and the owner's words without a task have none: with an
+empty `record_repos` their prompt says that no record can be opened, and why.
+
+Each line is set in and has no control characters, so that no text of the file passes
+for the command's. What is over `record_bytes` is left out, and the last line says how
+much. Of a file over 16 MiB only the start is printed, `--find` is refused, and that
+line says so. `record_answer` holds for the whole read, and `forge_answer` not for its
+Git commands. The end of that time, or of the command, stops the Git command that runs,
+also one that prints the file. Where the forge gives no file in that time, or refuses,
+the command exits 1 with the reason and the turn goes on. The prompt names the command
+and the repositories.
 
 ## Instructions
 
@@ -523,6 +567,7 @@ place once and then says KEY and REPO#N. `anew` stands for this, with KEY as
 | A review gives no receipt | `hgl-ai coordinator override step REPO#N review --pr PR --head HEAD` |
 | A sign-off or a contract read gives no answer | `hgl-ai land override merge REPO#PR HEAD`: no step asks for one again |
 | The diff of a review, a sign-off or a read is over 16 MiB | A smaller change, or `hgl-ai land override merge REPO#PR HEAD`. Asked again, it fails again |
+| `hgl-ai record` is refused, or gets no answer | `record_repos`, `clone_url` or `record_answer` of `[roles]`; the turn goes on without the record |
 | `hgl-ai issue new` is refused, or gets no answer | The worker puts right what the reason names, or sends the same command again |
 | A pin's turn fails, as where the pin moved since its note | None is needed: the coordinator gives the update to an implementor |
 | A triage pass fails | None is needed: the schedule or enough new issues start another. Where the reason is that the host has no clone of the repository, the next worker's turn there for a task of it makes one and frees its tree: `hgl-ai coordinator override step REPO#N assign` for a task whose worker is on that host |
@@ -596,14 +641,17 @@ leaves only after a successful run and a final checkout check.
 ## Contract read
 
 A designer's turn takes one `note.assign.v1` from the coordinator, its request
-for the read of a contract change, in the designer's topic of the task
-(#2692). Its `about` has the step, the pull request and the head, and the
-note's ID is `note-` and the step. Any other note but the owner's words and the
-task's end is refused.
+for the read of a change, in the designer's topic of the task (#2692). Its
+`about` has the step, the pull request and the head, and the note's ID is
+`note-` and the step. Any other note but the owner's words and the task's end is
+refused.
 
-The checkout, the diff, the sandbox and the session are a sign-off's. A change
-that touches no file of `contracts/`, or whose `main` is not on the forge, is
-`prep-failed` before the run. The prompt has `skills/read.md`.
+The checkout, the diff, the sandbox and the session are a sign-off's. Which
+changes are read is the coordinator's to say. One that changes no file when it is
+merged onto `main`, or whose `main` is not on the forge, is `prep-failed` before
+the run. The prompt has `skills/read-contract.md` where the change touches
+`contracts/` and else `skills/read-change.md` (#5143), then `skills/read.md` on
+the answer.
 
 The turn sends one answer:
 
@@ -645,8 +693,8 @@ The turn itself returns the run's usage and what it asked the owner.
 ## The owner's words to a control seat
 
 An architect's, a designer's or a controller's turn takes one `note.answer.v1`
-or `note.said.v1` from the owner (#3867, `src/said.rs`). Any other control seat
-is refused.
+or `note.said.v1` from the owner (#3867, `src/said.rs`). The deputy's is
+[below](#the-deputy). Any other control seat is refused.
 
 | The note | The turn |
 | --- | --- |
@@ -668,6 +716,117 @@ yet. The turn's record, usage and failure name no task and no binding.
 
 From the inbox the session has no earlier message of the conversation. The
 prompt says so, and that the seat can ask back.
+
+## The deputy
+
+The deputy's turn takes one `note.said.v1` from the owner and answers it in its thread
+(#3961, `src/deputy.rs`, `design/v3/9-chat.md`). It has no tree, round end, handoff,
+topic or `prepared`, and runs in an empty private directory under cap's `seat` profile. The
+session is a new one each time, under the number 1, which the bridge has forgotten after
+the turn.
+
+The prompt has, in this order:
+
+| Part | From |
+| --- | --- |
+| the core's layer and the deputy's | the [context layers](#context-layers) |
+| the owner's ways of working | `ways` of the request, where it has them |
+| the standing instructions and the commands | `skills/deputy.md`, `skills/deputy-commands.md` |
+| the thread's record, and how many messages it leaves out | `owner_thread` of the request |
+| what was done since the seat's last turn | `req.owner.find` from `since`, up to `since_bytes` |
+| the note, and the owner's later messages that wait | the note, the record |
+
+Rules, a layer, a record or a list that is not at hand holds up no answer: the prompt says
+so. The bridge refuses `req.owner.find` until #3960, so until then that list is missing, and
+`thread find` and `thread show --at` fail in the run.
+
+**It only answers.** `ask reply` is taken for its own thread alone and without `--outcome`.
+`ask`, `ask withdraw` and `note send` are refused, and so is every write through the relay.
+
+**A message has a link, or says why it has none** (#3962, `src/links.rs`). `ask reply` is
+refused without a `--link`, `--unknown` or `--asks-back`. A link need not be of something
+that was read: the table says what each one shows. Each link is checked before the message is queued.
+The refusal names each bad one, and the run can send the message again in the same turn. A
+text that was refused goes nowhere.
+
+| The link | Passes where |
+| --- | --- |
+| `repo#n`, or its address on the forge | the turn read the issue, a document of `doc.state` or `doc.forge` about it, or a search gave it; or it stands in the thread |
+| a document's name, or the ID of a thread, a build or a test run | the turn read that document, or the log of that build or run, or a search gave it; or it stands in the thread. A build is not read by its test run's record, nor a run by its build's |
+| a whole commit ID | a document that the turn read has it, but for another thread's; or it stands in the thread |
+| an address under `clone_url` of a repository, or in it `commit/ID`, `src/branch/main/PATH` or `src/commit/ID/PATH` | the forge has it. Without `clone_url` it is refused |
+| another address, also of a page of the forge that is none of these, such as a wiki's | it stands in the thread. One with a `.` or `..` part, a backslash or a user name is refused, and so is a path to an issue, a commit or a file in another form |
+
+The links are checked as they go out, with their masks. An address is checked
+without its `%XX`, and the case of its host's name and the usual port make no
+difference. The scheme has to be that of `clone_url`, and the path of `clone_url`
+has to be written in the case in which it is set. Read is what the run got through
+its endpoint, once it has the answer, and what the role found of the time since
+the seat's last turn. A list of names is no read. In the thread stand its issue, changes
+and decisions, the links of its messages, and what the text of the others names. The
+deputy's own text does not count. A document of the day names what landed, and is no read
+of it.
+
+**One answer for all that is new.** The turn answers its note's message and each later one of
+the owner that has no answer. The role puts a link to `doc.owner.thread.THREAD/MESSAGE` for
+each of them before the answer's own links. The thread's record keeps these links, so a
+message is answered where a word of the deputy has its link, whatever host ran and whatever
+the times are. The model cannot give such a link itself. The note of a message that is
+answered runs no model, and the turn ends `clean`.
+
+| The record leaves out | Then |
+| --- | --- |
+| the note's message, or the end of the links after it | the turn looks for the answer in the thread's whole messages, by `req.owner.find`. The answers that it finds to later messages count too. Where that is refused, as until #3960, a model runs, and its prompt says that an answer can be there already |
+| the end of a later message | it is not answered in this turn. Its own note has a turn |
+
+| The run ends without an answer | Then |
+| --- | --- |
+| the model ended by itself | the role says so in the thread, as the answer to the note's message alone, and asks to be asked again. The turn is `clean`, with the reason in `why` |
+| a person ended it | the same, unless the turn has found the answer in the thread by then. The turn is `failed` |
+| it died, or the allowance is spent | nothing is said: the bridge runs the note once more, and states the end after that |
+
+## Context layers
+
+Every new session that runs a model starts with the layers, before all else of its
+prompt (#5108, `src/base.rs`): the core, the project's, the role's.
+
+| Turn | Layers |
+| --- | --- |
+| a worker's; a control seat's on a topic, its closing turn too | the three |
+| a triage pass | the three; the project's is that of the pass's repository |
+| the deputy's, and the owner's words that name no task | the core's and the role's |
+| lines for a layer | the three, then the layer that the lines are for |
+| a pin updater's, a round end alone, a Ready without a run, a worker's end of a task | none |
+
+`context.core` and `context.layers.ROLE` of `doc.rules` place the core's and the role's.
+ROLE is the `role` of the request, such as `implementor`. The project's is `AGENTS.md` in
+the task's repository. The role reads the rules itself, before `prepared`: a worker's run
+may not. `clone_url` of `[roles]` in the host file is the forge's address. The
+layers of one repository come with one fetch; a session that goes on looks at the tip first.
+
+A new session has each layer at its commit in the request's `layers`, else at the tip of
+`main`. The prompt names the blob and not the commit, so that a landing which leaves a layer
+alone changes no byte of it, and the provider's cache serves it. The commits are in the
+result's `layers`.
+
+| A session that goes on | It is told |
+| --- | --- |
+| the text on `main` is that of its version | nothing. Where the commit is the same too, nothing is fetched |
+| the text differs | the change, or the new text where that is shorter or the old one is not to be had |
+| it has no version of a layer, as that could not be read before | the whole text |
+| its version is from another place, or it is not known from which | the whole text |
+| the request has no `layers` at all, as until #5109 | nothing: what it has is not known. The result has no `layers` either |
+
+A layer without a place in the rules is left out. Rules or a layer that cannot be read stop
+no turn: the prompt has the reason, and the result leaves the layer out, so the next turn
+gives it whole, also to a session that has an earlier version. After a run that failed or spent its allowance, a new
+session's `layers` is empty, and one that goes on states none.
+
+The request has the commits alone, and the rules can move a layer without a landing. So
+`layers-DIGEST.json` in the role's state directory has the commit, the repository and the
+path of each layer that a session was given. It goes by host, account, model, seat and
+binding number, since two seats can share a session name, and is removed after 30 days
+without a turn. Where it is lost, the next turn gives each layer whole.
 
 ## Lines for a layer
 
@@ -695,15 +854,9 @@ change to a layer, so that the last turn on that task proposes nothing more. It 
 other write. `note send` and `ask` are refused. The turn changes no file: the
 change is made under the task that it opened.
 
-The prompt starts with the base: the core, the `AGENTS.md` of the project that
-the lines are for or else of the worker that sent them, and the architect's
-layer, then the layer that the lines are for, then the seat's open `topics`.
-Each is read from the forge at its commit in the request's `layers`, else at
-the tip of `main`. The address is `clone_url` of `[roles]` in the host file.
-The result's `layers` has the commits of the base that were read. A layer that
-the rules do not place is left out. One that has a place and cannot be read is
-named in the prompt with the reason, and the run goes on, since the note does
-not come again. No other turn loads the layers yet.
+The prompt starts with the [context layers](#context-layers). The project's is
+that of the project that the lines are for, or else of the worker that sent
+them. Then come the layer that the lines are for and the seat's open `topics`.
 
 ## Triage pass
 
@@ -805,7 +958,7 @@ repositories. A run that finds ten tries spent only searches.
 
 The run may read and look up only, a controller's too: no rule, hold or retry. A
 task opened this way starts with the line `<!-- hgl-ai:layer-change -->`. The
-prompt does not have the layer's text: no session loads the layers yet.
+prompt and the task say whether the session has the layer's current text.
 
 ## Source
 

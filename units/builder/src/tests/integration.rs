@@ -1,6 +1,7 @@
 //! One real local run against played neighbours.
 use crate::{
     lane::Lane,
+    program::executable,
     service::{Builder, Worker},
 };
 use hgl_ai_kit::{
@@ -919,8 +920,7 @@ impl LinkedFixture {
              exec git-upload-pack \"$@\"\n",
             self.root.display()
         );
-        fs::write(&server, script).unwrap();
-        fs::set_permissions(&server, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        executable(&server, &script);
         let key = "remote.origin.uploadpack";
         git(&self.common, &["config", key, server.to_str().unwrap()]);
         // Open for both, so that neither end waits for the other.
@@ -1280,6 +1280,55 @@ async fn tree_is_not_asked_to_change_a_checkout_that_is_not_proven_free() {
     refused(lane.remove_ended_place("host-a=hgl-ai=13"));
 }
 
+/// hgl-ai#3219: the service root is configured through a link, and `build shell` has the
+/// fence of the builder beside it.
+#[tokio::test]
+async fn a_former_command_below_a_linked_root_keeps_no_new_checkout() {
+    use crate::exec::record::{Container, Record, Records};
+    let fixture = LinkedFixture::new().await;
+    let root = &fixture.root;
+    std::os::unix::fs::symlink(root, root.join("link")).unwrap();
+    let mut cfg = fixture.lane.cfg.clone();
+    cfg.root = root.join("link/service");
+    let records = Records::new(cfg.root.join("records"));
+    let leave = |nonce: &str, place: std::path::PathBuf| {
+        let record = Record {
+            nonce: nonce.repeat(32),
+            what: "step".into(),
+            owner: 1,
+            container: Container::Session {
+                sid: Some(std::process::id()),
+                leader: Some(1),
+            },
+            roots: vec![place.display().to_string()],
+            boot: crate::procs::boot_id(),
+            slice: None,
+        };
+        drop(records.create(record).unwrap());
+    };
+    let cancel = crate::exec::Cancel::default();
+    let lane = Lane::new(cfg.clone()).await.unwrap();
+    leave("a", cfg.root.join("cargo/slot"));
+    lane.exec.take_over(&cancel).unwrap();
+    lane.look_new();
+    assert!(lane.exec.unsettled() && !lane.refuses());
+
+    leave("b", root.join("elsewhere"));
+    lane.exec.take_over(&cancel).unwrap();
+    lane.look_new();
+    assert!(lane.refuses());
+    let shell = Lane::for_shell(cfg).await.unwrap();
+    let record = json!({"id":"20261224-163500-4c2a50","repo":"hgl-ai","issue":12,
+        "head":fixture.head,"unit":"demo","purpose":"iterate","asked":{"request":{"body":{}}}});
+    let why = shell.take(&record, &cancel).unwrap_err().to_string();
+    assert!(why.starts_with("the checkout is not free"), "{why}");
+    assert!(!root.join("make.json").exists());
+    lane.exec.set_aside(&"b".repeat(32)).unwrap();
+    // The other record is still kept, so only the next look (`waits.kept_retry`) tells.
+    lane.look_new();
+    assert!(lane.exec.unsettled() && !lane.refuses());
+}
+
 /// The cap of this tree, for the grants that the stub cannot apply. It has a build
 /// directory of its own, kept beside this test program's. Cargo sets `CARGO_PKG_NAME`
 /// and more for a test, and ring's build script depends on them: in the shared
@@ -1441,11 +1490,12 @@ if (echo no > "$(dirname "$HGL_AI_CHECKS")/new") 2>/dev/null; then exit 11; fi
     let build = "20261218-163500-4c2a60";
     let packed = root.join("service/artifacts").join(build).join("pack/bin");
     fs::create_dir_all(&packed).unwrap();
-    fs::copy(
-        real_program("checks", "hgl-ai-checks"),
-        packed.join("hgl-ai-checks"),
-    )
-    .unwrap();
+    // Not copied here, for the reason that `executable` gives.
+    let copied = Command::new("cp")
+        .arg(real_program("checks", "hgl-ai-checks"))
+        .arg(packed.join("hgl-ai-checks"))
+        .status();
+    assert!(copied.unwrap().success());
     let row = json!({"repo":"hgl-ai","unit":"checks","version":version});
     let landed = [fixture.lane.landed_checks(&row, build).unwrap()];
     fixture.use_real_cap();
@@ -1920,7 +1970,6 @@ fn real_cap_lets_a_fetch_run_the_plain_rust_of_the_home() {
         cap::Method,
         exec::local::{FetchChild, Local},
     };
-    use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let home = root.join("home");
@@ -1942,8 +1991,7 @@ fn real_cap_lets_a_fetch_run_the_plain_rust_of_the_home() {
         toolchain.display(),
         home.display()
     );
-    fs::write(&cargo, script).unwrap();
-    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    executable(&cargo, &script);
 
     let local = Local::new(
         root.join("service"),

@@ -260,7 +260,7 @@
           },
           "void": {
             "type": "boolean",
-            "description": "Written over before it was proven: its bridge stopped its handover and had its adaptor forget what it imported."
+            "description": "Written over before it was proven: its bridge stopped its handover and had its adaptor forget what it imported. Also true on the one binding with only `number`, `host` and `void` that a rewrite (`renewed`) wrote for used numbers that `voided` has no room for: it was never bound."
           },
           "released": {
             "type": "boolean",
@@ -314,6 +314,46 @@
               }
             },
             "description": "The versions (commits) of the three base layers that this binding's session has, as its last turn's result named them (cmd.roles.turn `layers`); the bundle of a handover names the same."
+          },
+          "ways": {
+            "type": "object",
+            "properties": {
+              "revision": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The revision of doc.rules that they are from."
+              },
+              "lines": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "description": "The row of `ways` in doc.rules.",
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,99}$"
+                    },
+                    "text": {
+                      "description": "The way of working, as the session was given it.",
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 200,
+                      "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "text"
+                  ]
+                },
+                "description": "Empty: the session was told that the last one was taken back."
+              }
+            },
+            "required": [
+              "revision",
+              "lines"
+            ],
+            "description": "Added (hgl-ai#5065): the owner's ways of working that this binding's session was given last, whole (cmd.roles.turn `ways`). The next turn's `ways.since` is formed from them. Absent: it was given none."
           }
         },
         "required": [
@@ -330,7 +370,7 @@
         "type": "integer",
         "minimum": 1
       },
-      "description": "Added (card): numbers that a bind made void though they were never written (req.bridge.bind `void`); none is written later."
+      "description": "Added (card): numbers that a bind made void though they were never written (req.bridge.bind `void`); none is written later. After a rewrite (`renewed`) it need not have each unused number below the highest: the next number is above all of `bindings` and `voided`."
     },
     "turns": {
       "type": "array",
@@ -451,6 +491,26 @@
       },
       "description": "Added (card): a control seat's open topics, each a seat-parts.v1 of kind topic; roles gives the list to a new session after the base."
     },
+    "gathered": {
+      "type": "object",
+      "properties": {
+        "tick": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "The tick: the id of its evt.scheduler.tick (`env.id`)."
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:([0-5][0-9]|60)(\\.[0-9]{1,9})?Z$",
+          "description": "When the hub took the tick, by the hub's time: RFC 3339 in UTC, with the whole fraction of the second that the hub has. Not the envelope's `time`."
+        }
+      },
+      "required": [
+        "tick",
+        "at"
+      ],
+      "description": "Added (hgl-ai#2451): the newest tick of the schedule `distil` that the seat's bridge has seen. A control seat's only (reader check). The bridge writes it before it acknowledges the tick, and an older tick never replaces a newer one. A note.distil is due when `at` is later than the time at which the hub took the note, both with their fraction and compared as instants, not as text. So of two notes in the second of a tick at 02:00:00.900, the one of 02:00:00.100 is due and the one of 02:00:00.950 waits for the next tick. So what is due rests on no bridge's memory. Absent: no tick was seen yet."
+    },
     "ended": {
       "type": "object",
       "properties": {
@@ -501,7 +561,7 @@
             "items": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9_]{0,63}(\\[[0-9]{1,9}\\])?$",
-              "description": "A part: a top-level field by its name, or one row by its field and its place in the raw document, from 0, as in `turns[2]`. Open list: `turn`, `bindings`, `voided`, `turns`, `asks`, `topics`, `handoff`, `ended`, `cleared`, `closing`, `events`, `serving`, `renewed`; a reader takes any other as \"other\"."
+              "description": "A part: a top-level field by its name, or one row by its field and its place in the raw document, from 0, as in `turns[2]`. Open list: `turn`, `bindings`, `voided`, `turns`, `asks`, `topics`, `gathered`, `handoff`, `ended`, `cleared`, `closing`, `events`, `serving`, `renewed`; a reader takes any other as \"other\"."
             }
           }
         }

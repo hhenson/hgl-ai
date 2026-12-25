@@ -66,6 +66,7 @@ use crate::hub::{
     is_token, matches, reply_kind, returns, stream_and_subject, unit_of,
 };
 use crate::settings::{self, Every};
+use crate::way::is_late;
 
 mod held;
 
@@ -732,8 +733,9 @@ impl NatsHub {
         }))
     }
 
-    /// [`Hub::answer`]; `first` is [`Hub::answer_first`]: whether the reply was stored.
-    async fn answer_where(&self, request: &Message, body: Value, first: bool) -> Result<bool> {
+    /// [`Hub::answer`].
+    async fn answer_to(&self, request: &Message, body: Value) -> Result<()> {
+        let first = is_late(&body);
         let (id, kind) = (&request.env.id, &request.env.kind);
         let subject = request.env.reply.clone();
         let subject =
@@ -763,10 +765,9 @@ impl NatsHub {
         let reply = self.message(draft);
         let mut headers = async_nats::HeaderMap::new();
         headers.insert(REQUEST_HEADER, binding(request).as_str());
-        let sent = self
-            .put_where(&subject, &reply.env.id, &reply, Some(headers), first)
-            .await?;
-        Ok(sent.is_some())
+        self.put_where(&subject, &reply.env.id, &reply, Some(headers), first)
+            .await
+            .map(drop)
     }
 
     /// The store of `bucket`, opened once.
@@ -895,7 +896,9 @@ impl NatsHub {
 
     /// Read the headers of `stream` that came after those in `ids`, through its last one.
     /// The hub does not send a lost one again: the read fails there, and the next goes on
-    /// from it.
+    /// from it. One that ends early, with a message deleted meanwhile or the last ones lost,
+    /// is read on by a new reader, whose count is of what the hub still holds: only that
+    /// tells the two apart.
     async fn read_ids(&self, stream: &str, ids: &mut Ids) -> Result<()> {
         let info = self.conn.stream_info(stream).await?;
         let last = info.state.last_sequence;
@@ -906,10 +909,18 @@ impl NatsHub {
             };
         }
         ids.drop_below(info.state.first_sequence);
-        // No reader where nothing is new: the hub keeps each one a while.
-        if last == ids.through {
-            return Ok(());
+        for _ in 0..=REOPENS {
+            // No reader where nothing is new: the hub keeps each one a while.
+            if last <= ids.through || self.read_ids_on(stream, last, ids).await? {
+                return Ok(());
+            }
         }
+        let why = format!("reading {stream}: no read of it was whole");
+        Err(self.conn.away(why))
+    }
+
+    /// One read of [`Self::read_ids`]: whether it gave all that its reader was to give.
+    async fn read_ids_on(&self, stream: &str, last: u64, ids: &mut Ids) -> Result<bool> {
         let config = pull::Config {
             deliver_policy: match ids.through {
                 0 => DeliverPolicy::All,
@@ -921,10 +932,11 @@ impl NatsHub {
             ..Default::default()
         };
         let reader = self.conn.open(stream, config).await?;
-        if reader.cached_info().num_pending == 0 {
+        let due = reader.cached_info().num_pending;
+        if due == 0 {
             // Those through `last` are deleted.
             ids.through = last;
-            return Ok(());
+            return Ok(true);
         }
         let what = format!("reading {stream}");
         let (mut read, mut lost) = (0, false);
@@ -943,7 +955,7 @@ impl NatsHub {
             true => Err(self
                 .conn
                 .away(format!("{what}: a message after {} was lost", ids.through))),
-            false => Ok(()),
+            false => Ok(read >= due),
         }
     }
 
@@ -1913,11 +1925,7 @@ impl Hub for NatsHub {
     }
 
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        self.answer_where(request, body, false).await.map(drop)
-    }
-
-    async fn answer_first(&self, request: &Message, body: Value) -> Result<bool> {
-        self.answer_where(request, body, true).await
+        self.answer_to(request, body).await
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {

@@ -26,13 +26,13 @@ use crate::clock::{Clock, UtcClock, utc_stamp, whole_second_up};
 use crate::hub::predecessor::Former;
 use crate::hub::returns::Returns;
 use crate::hub::{
-    Answer, Deliveries, Delivery, Doc, Draft, Hub, HubError, Message, Place, Result, Revision,
-    Revisions, Seat, SendReceipt, binding, is_host, is_id, new_id,
+    self, Answer, Deliveries, Delivery, Doc, Draft, Hub, HubError, Message, Place, Result,
+    Revision, Revisions, Seat, SendReceipt, binding, is_host, is_id, new_id,
 };
 use crate::settings;
 use crate::way::{
-    self, Aside, Changed, Check, Claim, NO_REASON, Outcome, Override, Record, Reply, SKIP, Taken,
-    UNSKIP, Up, WayOutcome,
+    self, Aside, Changed, Check, Claim, InParts, LATE, NO_REASON, Outcome, Override, Part, Record,
+    Reply, SKIP, Side, Taken, UNSKIP, Up, WayOutcome, short_refusal, short_way,
 };
 
 mod alive;
@@ -534,28 +534,10 @@ impl Running {
         }
     }
 
-    /// Run until the service ends: a hub error, the hub's streams closing, or SIGTERM. At
-    /// SIGTERM it stops as [`stop`](Self::stop) does, but the running unit of work has only
+    /// Stop as [`stop`](Self::stop) does, but the running unit of work has only
     /// `[kit] stop_for` to finish: then it is ended where it is, and the hub has its message
-    /// back at once (hgl-ai#4869).
-    ///
-    /// A program with a way of its own to stop calls [`stop`](Self::stop) or
-    /// [`stop_unless`](Self::stop_unless). It may call this once the service has ended
-    /// ([`wait`](Self::wait)): the signal then stays as the program has it.
-    pub async fn join(self) -> Result<()> {
-        self.join_or(stopping::asked()).await
-    }
-
-    async fn join_or(mut self, asked: impl Future<Output = ()>) -> Result<()> {
-        // The runner is gone: nothing is left to stop.
-        if self.status.has_changed().is_err() {
-            return self.ended().await;
-        }
-        tokio::select! {
-            biased;
-            ended = self.ended() => return ended,
-            () = asked => {}
-        }
+    /// back at once. For a program that listens for SIGTERM itself (hgl-ai#5062).
+    pub async fn stop_in_time(mut self) -> Result<()> {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -576,6 +558,30 @@ impl Running {
             let _ = cut.send(());
         }
         self.ended().await
+    }
+
+    /// Run until the service ends: a hub error, the hub's streams closing, or SIGTERM. At
+    /// SIGTERM it stops as [`stop_in_time`](Self::stop_in_time) does (hgl-ai#4869).
+    ///
+    /// A program with a way of its own to stop calls [`stop`](Self::stop),
+    /// [`stop_in_time`](Self::stop_in_time) or [`stop_unless`](Self::stop_unless). It may call
+    /// this once the service has ended ([`wait`](Self::wait)): the signal then stays as the
+    /// program has it.
+    pub async fn join(self) -> Result<()> {
+        self.join_or(stopping::asked()).await
+    }
+
+    async fn join_or(mut self, asked: impl Future<Output = ()>) -> Result<()> {
+        // The runner is gone: nothing is left to stop.
+        if self.status.has_changed().is_err() {
+            return self.ended().await;
+        }
+        tokio::select! {
+            biased;
+            ended = self.ended() => return ended,
+            () = asked => {}
+        }
+        self.stop_in_time().await
     }
 
     async fn ended(&mut self) -> Result<()> {
@@ -746,8 +752,6 @@ struct Route {
     passed: bool,
 }
 
-const LATE: &str = "late: received after its until";
-
 /// `doc.<unit>.request-claim.<kind>.<id>`: what was first decided of a request of the
 /// unit's own. The kit's own document.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -758,6 +762,20 @@ struct Intake {
     bound: String,
     /// The record that it was decided for.
     place: Place,
+}
+
+/// `doc.<unit>.override-plan.<id>`: which values of a rewrite are in parts, agreed on by
+/// all attempts before one writes a part. The kit's own document.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Plan {
+    /// The attempt that has it: each one puts another, so that each take is a write.
+    attempt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before: Option<InParts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after: Option<InParts>,
+    /// Every part is written, and none is written again.
+    written: bool,
 }
 
 /// The major version of the kit's own requests and events.
@@ -1138,23 +1156,7 @@ impl<U: Unit> Runner<U> {
         .with_reason();
         let mut answered = true;
         if m.env.reply.is_some() {
-            // A refusal as late is never the last word on a reply that is there: a delivery
-            // held while the request was asked again, and taken in time, must not undo that
-            // answer. Two records, not one given again.
-            // One given again, `repeated`, answers a record already answered: it replaces.
-            let late_refusal = !reply.repeated
-                && reply.state == way::State::Refused
-                && reply.reason.as_deref() == Some(LATE);
-            let sent = match late_refusal {
-                true => self
-                    .ctx
-                    .hub
-                    .answer_first(&m, reply.body(&id))
-                    .await
-                    .map(drop),
-                false => self.ctx.hub.answer(&m, reply.body(&id)).await,
-            };
-            match sent {
+            match self.ctx.hub.answer(&m, reply.body(&id)).await {
                 Ok(()) => {}
                 // One that the hub does not let this unit answer: settled, unanswered.
                 Err(
@@ -1184,10 +1186,6 @@ impl<U: Unit> Runner<U> {
     /// refused as late was never asked of the unit: asked again, which is a later record,
     /// it is decided anew.
     async fn refusal(&self, m: &Message, late: bool) -> Result<Option<String>> {
-        // One with no `until` is never late, so nothing asks for its claim.
-        if m.env.until.is_none() {
-            return Ok(None);
-        }
         let name = format!(
             "doc.{}.request-claim.{}.{}",
             self.ctx.unit, m.env.kind, m.env.id
@@ -1259,6 +1257,10 @@ impl<U: Unit> Runner<U> {
         format!("doc.{}.override.{id}", self.ctx.unit)
     }
 
+    fn plan_name(&self, id: &str) -> String {
+        format!("doc.{}.override-plan.{id}", self.ctx.unit)
+    }
+
     fn claim_name(&self, id: &str) -> String {
         format!("doc.{}.override-claim.{id}", self.ctx.unit)
     }
@@ -1296,11 +1298,6 @@ impl<U: Unit> Runner<U> {
     async fn override_(&mut self, m: &Message, late: bool) -> Result<Option<Reply>> {
         // The envelope's id is checked as it is read: it is a key.
         let claim_name = self.claim_name(&m.env.id);
-        // The kit's own documents; one that it cannot read is refused, and stops nothing.
-        let unread = |e: HubError| match e {
-            HubError::Invalid(why) => Ok(Some(Reply::refused(format!("cannot read {why}")))),
-            e => Err(e),
-        };
         let refused = |why: String| Ok(Some(Reply::refused(why)));
         loop {
             let mut claim: Option<(Claim, Revision)> = match self.read_at(&claim_name).await {
@@ -1323,7 +1320,7 @@ impl<U: Unit> Runner<U> {
             // One id names one override: asked again, it is the one claimed.
             if claim
                 .as_ref()
-                .is_some_and(|(c, _)| c.env != m.env.fixed() || c.body != m.body)
+                .is_some_and(|(c, _)| !same(&c.env, &m.env.fixed()) || !same(&c.body, &m.body))
             {
                 return refused(format!("{} names another override", m.env.id));
             }
@@ -1346,14 +1343,14 @@ impl<U: Unit> Runner<U> {
                     let fresh = Claim {
                         request: m.env.id.clone(),
                         by: m.env.sender.clone(),
-                        way: ov.as_ref().ok().map(|ov| ov.way.clone()),
+                        way: ov.as_ref().ok().map(|ov| short_way(&ov.way)),
                         env: m.env.fixed(),
                         body: m.body.clone(),
                         event: new_id(),
                         refusal: match &ov {
                             _ if late => Some(LATE.to_owned()),
-                            Err(why) => Some(why.clone()),
-                            Ok(_) => None,
+                            Err(why) => Some(short_refusal(why)),
+                            Ok(ov) => ov.over().map(|cut| cut.why()),
                         },
                         acts: false,
                         published: false,
@@ -1377,9 +1374,15 @@ impl<U: Unit> Runner<U> {
                 claim: claim.clone(),
                 revision,
             };
+            // A claim that an earlier kit wrote may be over a bound, and not be refused.
+            let over = ov.over().filter(|_| !claim.acts);
             let way = match (&claim.refusal, ov.way.as_str()) {
                 // Refused before it acted, and spent: recorded as any override is.
                 (Some(why), _) => Way::Out(WayOutcome::Refused(why.clone())),
+                // It has not acted, as its claim says, so it is refused now. Of a unit's own
+                // way the claim does not say it: that one runs, and finds its work if it did
+                // any, so that no record says refused of what was done.
+                (None, SKIP | UNSKIP) if let Some(over) = over => Way::Refuse(over.why()),
                 (None, SKIP) => self.skip(&ov, &m.env.id, &at).await?,
                 (None, UNSKIP) => self.unskip(&ov, &m.env.id, &at).await?,
                 (None, w) if self.ways.iter().any(|own| own == w) => {
@@ -1391,6 +1394,7 @@ impl<U: Unit> Runner<U> {
                     self.ctx.unit
                 ))),
             };
+            let event = claim.event.clone();
             let outcome = match way {
                 Way::Out(outcome) => outcome,
                 Way::Later => return Ok(None),
@@ -1398,7 +1402,7 @@ impl<U: Unit> Runner<U> {
                 // The claim decides it: a run that acted meanwhile has moved it on.
                 Way::Refuse(why) => {
                     let refusing = Claim {
-                        refusal: Some(why.clone()),
+                        refusal: Some(short_refusal(&why)),
                         ..claim
                     };
                     match self.put_at(&claim_name, &refusing, revision).await? {
@@ -1407,13 +1411,22 @@ impl<U: Unit> Runner<U> {
                     }
                 }
             };
-            return self.record(m, ov, outcome).await.map(Some);
+            return self.record(m, ov, outcome, &event).await;
         }
     }
 
-    /// Write the record of an override once, commit it, and answer it.
-    async fn record(&self, m: &Message, ov: Override, outcome: WayOutcome) -> Result<Reply> {
-        let (outcome, refusal, changed) = match outcome {
+    /// Write the record of an override once, commit it, and answer it. A value that it has
+    /// no room for is in parts, written before it. `None`: another attempt has them in hand,
+    /// so it is asked again.
+    async fn record(
+        &self,
+        m: &Message,
+        ov: Override,
+        outcome: WayOutcome,
+        event: &str,
+    ) -> Result<Option<Reply>> {
+        let over = ov.over();
+        let (outcome, refusal, mut changed) = match outcome {
             WayOutcome::Done(changed) => match changed.check() {
                 Ok(()) => (Outcome::Done, None, changed),
                 Err(why) => {
@@ -1426,7 +1439,8 @@ impl<U: Unit> Runner<U> {
             }
             WayOutcome::Refused(why) => (Outcome::Refused, Some(why), Changed::default()),
         };
-        let record = Record {
+        changed.bound();
+        let mut record = Record {
             request: m.env.id.clone(),
             by: m.env.sender.clone(),
             way: ov.way,
@@ -1437,21 +1451,176 @@ impl<U: Unit> Runner<U> {
             refusal,
             changed,
         };
+        if record.outcome == Outcome::Refused {
+            record.bound(over.clone());
+        }
         let name = self.record_name(&m.env.id);
-        let (record, repeated) = match self.ctx.hub.doc_create(&name, to_value(&record)).await {
-            Ok(_) => (record, false),
-            // Another instance recorded it first: answer what it did.
-            Err(HubError::Conflict { .. }) => match self.read(&name).await? {
-                Some(theirs) => (theirs, true),
-                None => (record, false),
-            },
-            Err(e) => return Err(e),
-        };
+        let mut theirs = None;
+        if !self.fits(&record, event) {
+            let plan = match self.read_at(&self.plan_name(&record.request)).await {
+                Ok(plan) => plan,
+                Err(e) => return unread(e),
+            };
+            if !self.keep_in_parts(&mut record, event, plan).await? {
+                theirs = self.read(&name).await?;
+                if theirs.is_none() {
+                    return Ok(None);
+                }
+            }
+        }
+        // Only of a claim that an earlier kit wrote, or of a way that gave other values
+        // when it was run again.
+        if theirs.is_none() && !self.fits(&record, event) {
+            let way = &record.way;
+            let why = format!("{way} did its work, but an event has no room for its record");
+            (record.outcome, record.refusal) = (Outcome::Refused, Some(why));
+            record.changed = Changed::default();
+            record.bound(over);
+        }
+        if theirs.is_none() {
+            match self.ctx.hub.doc_create(&name, to_value(&record)).await {
+                Ok(_) => {}
+                // Another instance recorded it first: answer what it did.
+                Err(HubError::Conflict { .. }) => theirs = self.read(&name).await?,
+                Err(e) => return Err(e),
+            }
+        }
+        let repeated = theirs.is_some();
+        let record = theirs.unwrap_or(record);
         self.commit(&record).await?;
         tracing::info!(unit = %self.ctx.unit, request = %record.request, way = %record.way,
             outcome = ?record.outcome, "override");
         let reply = answer_of(&record);
-        Ok(if repeated { reply.repeated() } else { reply })
+        Ok(Some(if repeated { reply.repeated() } else { reply }))
+    }
+
+    /// `evt.<unit>.override` of `record`, under the id that its claim fixed.
+    fn event(&self, record: &Record, id: &str) -> Draft {
+        let kind = format!("evt.{}.override", self.ctx.unit);
+        Draft::new(kind, to_value(record)).v(V).id(id)
+    }
+
+    /// Whether the event of `record` has room for it, whichever host's instance publishes
+    /// it: by the longest sender that there is, so that all decide alike. The document has
+    /// more ([`hub::nats::MAX_DOC_BYTES`]).
+    fn fits(&self, record: &Record, event: &str) -> bool {
+        let longest = "x".repeat(hub::MAX_SENDER);
+        let clock = self.ctx.hub.clock();
+        let (env, body) = self.event(record, event).stamp(&longest, clock.as_ref());
+        let place = Place::new(hub::EVENTS, 0);
+        Message { env, body, place }.encode().len() <= hub::nats::MAX_MESSAGE_BYTES
+    }
+
+    /// Move the values of `record` that it has no room for into parts, the larger one
+    /// first, under one plan for all attempts. An attempt takes the plan by its revision,
+    /// also from another, and writes a part only while it holds it, over what is there: a
+    /// write that an attempt before it has under way then fails. Once the plan says
+    /// `written`, no attempt writes a part, and each names the plan's. Values that a way
+    /// gives otherwise the second time can so leave a part that no record names, and never
+    /// change one that a record names. A record that has no room even so gets no part.
+    /// `there` is the plan as it was read. `false`: another has the plan, or there is a
+    /// record.
+    async fn keep_in_parts(
+        &self,
+        record: &mut Record,
+        event: &str,
+        there: Option<(Plan, Revision)>,
+    ) -> Result<bool> {
+        // Before this attempt plans parts of its own, which nobody would write.
+        if let Some((plan, _)) = &there
+            && plan.written
+        {
+            for (side, whole) in [(Side::Before, &plan.before), (Side::After, &plan.after)] {
+                if let Some(whole) = whole {
+                    let (inline, in_parts) = record.changed.side(side);
+                    (*inline, *in_parts) = (None, Some(Box::new(whole.clone())));
+                }
+            }
+            return Ok(true);
+        }
+        let (own, parts) = self.plan(record, event);
+        let fits = self.fits(record, event);
+        let name = self.plan_name(&record.request);
+        let at = match there {
+            // Also where nothing fits: the attempt that has it then writes no more.
+            Some((_, at)) => self.put_at(&name, &own, at).await?,
+            None if !fits => return Ok(true),
+            None => match self.ctx.hub.doc_create(&name, to_value(&own)).await {
+                Ok(at) => Some(at),
+                Err(HubError::Conflict { .. }) => None,
+                Err(e) => return Err(e),
+            },
+        };
+        let Some(at) = at else { return Ok(false) };
+        let recorded = self.record_name(&record.request);
+        if self.ctx.hub.doc_get(&recorded).await?.is_some() {
+            return Ok(false);
+        }
+        if !fits {
+            return Ok(true);
+        }
+        for part in &parts {
+            if !self.put_part(&name, at, part).await? {
+                return Ok(false);
+            }
+        }
+        let written = Plan {
+            written: true,
+            ..own
+        };
+        Ok(self.put_at(&name, &written, at).await?.is_some())
+    }
+
+    /// `record` with the values that it has no room for named as parts, and those parts.
+    fn plan(&self, record: &mut Record, event: &str) -> (Plan, Vec<Part>) {
+        let text = |v: &Option<Value>| v.as_ref().map(Value::to_string).unwrap_or_default();
+        let mut sides = [
+            (Side::Before, text(&record.changed.before)),
+            (Side::After, text(&record.changed.after)),
+        ];
+        if sides[1].1.len() > sides[0].1.len() {
+            sides.reverse();
+        }
+        let mut all = Vec::new();
+        for (side, text) in sides.iter().filter(|(_, text)| !text.is_empty()) {
+            let (whole, parts) = Part::split(&record.request, *side, text);
+            all.extend(parts);
+            let (inline, in_parts) = record.changed.side(*side);
+            (*inline, *in_parts) = (None, Some(Box::new(whole)));
+            if self.fits(record, event) {
+                break;
+            }
+        }
+        let plan = Plan {
+            attempt: new_id(),
+            before: record.changed.before_parts.as_deref().cloned(),
+            after: record.changed.after_parts.as_deref().cloned(),
+            written: false,
+        };
+        (plan, all)
+    }
+
+    /// Write `part` under the plan `plan` that this attempt took at `at`. The part is read
+    /// before the plan is, so that one written since by the plan's next holder makes this
+    /// write fail. `false`: another attempt has the plan.
+    async fn put_part(&self, plan: &str, at: Revision, part: &Part) -> Result<bool> {
+        let hub = &self.ctx.hub;
+        let name = Part::name(&self.ctx.unit, &part.request, part.side, part.part);
+        loop {
+            let there = hub.doc_get(&name).await?;
+            if hub.doc_get(plan).await?.is_none_or(|p| p.revision != at) {
+                return Ok(false);
+            }
+            let written = match there {
+                Some(doc) => hub.doc_update(&name, to_value(part), doc.revision).await,
+                None => hub.doc_create(&name, to_value(part)).await,
+            };
+            match written {
+                Ok(_) => return Ok(true),
+                Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// After its record: `evt.<unit>.override` from it, under the id that the claim
@@ -1464,8 +1633,7 @@ impl<U: Unit> Runner<U> {
         while let Some((claim, revision)) = self.read_at::<Claim>(&name).await?
             && !claim.published
         {
-            let draft = Draft::new(format!("evt.{}.override", self.ctx.unit), to_value(record));
-            hub.publish(draft.v(V).id(&claim.event)).await?;
+            hub.publish(self.event(record, &claim.event)).await?;
             let published = Claim {
                 published: true,
                 ..claim
@@ -1811,10 +1979,12 @@ impl<U: Unit> Runner<U> {
         match &handled {
             Handled::Done => taken.given = true,
             Handled::Stuck(why) => {
-                taken.refused = Some(format!("{unit} still cannot get past it: {why}"));
+                let why = format!("{unit} still cannot get past it: {why}");
+                taken.refused = Some(short_refusal(&why));
             }
             Handled::Refused(why) => {
-                taken.refused = Some(format!("{unit} refuses it, so it stays aside: {why}"));
+                let why = format!("{unit} refuses it, so it stays aside: {why}");
+                taken.refused = Some(short_refusal(&why));
             }
         }
         // At the revision of this attempt's last renewal; one that another attempt took
@@ -1942,11 +2112,6 @@ impl Hub for Fence {
         self.hub.answer(request, body).await
     }
 
-    async fn answer_first(&self, request: &Message, body: Value) -> Result<bool> {
-        self.open(&request.env.kind)?;
-        self.hub.answer_first(request, body).await
-    }
-
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
         self.hub.consume(durable, filters).await
     }
@@ -2028,6 +2193,21 @@ impl Hub for Fence {
     }
 }
 
+/// The same JSON text, as a request is bound to: `0.0` and `-0.0` are equal values.
+fn same(a: &Value, b: &Value) -> bool {
+    let text = Value::to_string;
+    a == b && text(a) == text(b)
+}
+
+/// What an override is answered where a document of the kit's own cannot be read: it is
+/// refused, and stops nothing.
+fn unread(e: HubError) -> Result<Option<Reply>> {
+    match e {
+        HubError::Invalid(why) => Ok(Some(Reply::refused(format!("cannot read {why}")))),
+        e => Err(e),
+    }
+}
+
 fn answer_of(record: &Record) -> Reply {
     match record.outcome {
         Outcome::Refused => {
@@ -2043,6 +2223,8 @@ fn to_value<T: serde::Serialize>(v: &T) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use futures::FutureExt as _;
+
     use super::*;
 
     #[tokio::test]
@@ -2082,6 +2264,50 @@ mod tests {
         // A read, so also once the fence is closed.
         fence.close();
         assert_eq!(fence.stream_state("doc.worker.>").await.unwrap().last, 1);
+    }
+
+    /// A request that is refused as late, the refusal held at the hub while it is asked
+    /// again and done, through a wrapper of the hub that passes `answer` on and knows of
+    /// no rule: the hub keeps the later answer (hgl-ai#3236).
+    #[tokio::test]
+    async fn a_late_refusal_through_a_wrapper_leaves_the_later_answer() {
+        struct Does;
+        #[async_trait]
+        impl Unit for Does {
+            async fn request(&self, _: &Ctx, _: &Message) -> Reply {
+                Reply::value("did".into())
+            }
+        }
+        const REPLY: &str = "_INBOX.operator.again";
+        let (hub, clock) = crate::hub::memory::MemoryHub::scripted();
+        let start = async || {
+            let wrapper = Fence {
+                hub: Arc::new(hub.connect("worker")),
+                until: std::sync::Mutex::new(Some(clock.now() + chrono::Duration::days(1))),
+            };
+            let service = Service::new("worker", "v1", Arc::new(wrapper)).boot(clock.now(), None);
+            service.start(Does).await.unwrap()
+        };
+        let ask = || {
+            let until = utc_stamp(clock.now() + chrono::Duration::hours(1));
+            let env = serde_json::json!({ "id": "r1", "kind": "req.worker.work", "v": 1,
+                "sender": "operator", "time": "20261218T000000Z", "until": until,
+                "reply": REPLY });
+            let ask = serde_json::json!({ "env": env, "body": {} });
+            hub.inject("req.worker.work", serde_json::to_vec(&ask).unwrap())
+        };
+        let earlier = ask();
+        clock.advance(chrono::Duration::hours(2));
+        let held = hub.gate(&format!("answer:{REPLY}"));
+        let mut first = start().await;
+        held.reached().await;
+        let later = ask();
+        let mut second = start().await;
+        second.wait(|s| s.settled.contains(&later)).await;
+        held.open();
+        first.wait(|s| s.settled.contains(&earlier)).await;
+        let kept = hub.take_reply(REPLY).unwrap();
+        assert_eq!(Reply::of(&kept.body).unwrap().1, Reply::value("did".into()));
     }
 
     /// v2's `main.rs::version_only_abbreviates_a_stamped_build`.
@@ -2160,13 +2386,13 @@ mod tests {
         s.handled.iter().map(|h| h.0.clone()).collect()
     }
 
-    /// A service asked to stop in the middle of a message, by what stands for SIGTERM. In
-    /// time it finishes the message; else the next process has it with no wait: the clock
-    /// stands still from then on. The message after it is begun in neither case, though it
-    /// is there as the first one ends.
+    /// A service asked to stop in the middle of a message, by what stands for SIGTERM or by
+    /// its program. In time it finishes the message; else the next process has it with no
+    /// wait: the clock stands still from then on. The message after it is begun in neither
+    /// case, though it is there as the first one ends.
     #[tokio::test]
     async fn asked_to_stop_it_finishes_its_message_in_time_or_gives_it_back() {
-        for in_time in [true, false] {
+        for (in_time, signal) in [(true, true), (false, true), (true, false), (false, false)] {
             let bench = Bench::new();
             let slow = Slow::default();
             let running = bench.start(&slow).await;
@@ -2174,7 +2400,11 @@ mod tests {
             let first = bench.publish().await;
             slow.began.notified().await;
             let second = bench.publish().await;
-            let mut stopped = Box::pin(running.join_or(std::future::ready(())));
+            let mut stopped = if signal {
+                running.join_or(std::future::ready(())).boxed()
+            } else {
+                running.stop_in_time().boxed()
+            };
             assert!(futures::poll!(&mut stopped).is_pending());
             // Up to the end of its time nothing cuts it short.
             let most = stopping::DEFAULT as i64;

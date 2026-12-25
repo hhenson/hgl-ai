@@ -282,9 +282,11 @@ impl Forge {
             tokens.push((name, token));
         }
         // A socket's address has room for about 100 bytes and the path of a step's
-        // directory can be longer, so it goes through a descriptor of the directory.
-        let open = std::fs::File::open(root).unwrap();
-        let at_ready = format!("/proc/{}/fd/{}/ready", std::process::id(), open.as_raw_fd());
+        // directory can be longer, so it goes through a descriptor of the directory. The
+        // tester's sandbox takes only a process's own `self/fd`, so the forge inherits
+        // this descriptor: a duplicate stays open across exec.
+        let open = rustix::io::dup(std::fs::File::open(root).unwrap()).unwrap();
+        let at_ready = format!("/proc/self/fd/{}/ready", open.as_raw_fd());
         let ready = UnixDatagram::bind(&at_ready).unwrap();
         let log = std::fs::File::create(root.join("web.log")).unwrap();
         let server = Self::command(root, &["web"])

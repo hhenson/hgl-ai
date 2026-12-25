@@ -34,6 +34,8 @@ mod rules;
 mod search;
 #[path = "support/since.rs"]
 mod since;
+#[path = "support/ways.rs"]
+mod ways;
 
 const Q: &str = "q-0123abcd";
 
@@ -778,6 +780,101 @@ async fn a_note_has_its_place_and_the_model() {
             (&json!(thread), &model),
             "{message}"
         );
+    }
+}
+
+/// A choice that stays is the thread's for each later message that names none, until the next
+/// one that stays.
+#[tokio::test]
+async fn a_model_chosen_later_stays() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    fleet.give_deputy(None, &["quick", "deep", "long"]).await;
+    let stays = |mut body: Value, stays: bool| {
+        body["model_stays"] = json!(stays);
+        body
+    };
+    let c = fleet.said("r-1", chosen(start("A model"), "quick")).await;
+    let say = |text: &str| say(&c, text);
+    let says = async |id: &str, body: Value| {
+        let draft = Draft::new("req.owner.answer", body).v(2).id(id);
+        fleet.ask("console", draft).await
+    };
+    for (id, body, of_thread) in [
+        (
+            "r-2",
+            stays(chosen(say("From now on"), "deep"), true),
+            "deep",
+        ),
+        ("r-3", say("Which?"), "deep"),
+        (
+            "r-4",
+            stays(chosen(say("Only this"), "quick"), false),
+            "deep",
+        ),
+        ("r-5", chosen(say("This too"), "quick"), "deep"),
+        ("r-6", say("And now?"), "deep"),
+        ("r-7", stays(chosen(say("Another"), "long"), true), "long"),
+        ("r-8", say("At last?"), "long"),
+    ] {
+        let reply = says(id, body).await;
+        assert_eq!(reply.state, State::Done, "{id}: {reply:?}");
+        assert_eq!(fleet.thread(&c).await["model"], of_thread, "{id}");
+    }
+    // The same request again sets nothing back.
+    let again = stays(chosen(say("From now on"), "deep"), true);
+    let again = says("r-2", again).await;
+    assert_ne!(again.state, State::Refused);
+    let before = fleet.thread(&c).await;
+    assert_eq!(before["model"], "long");
+
+    let none = says("r-9", stays(say("No model"), true)).await;
+    assert!(refusal(&none).contains("`model_stays`"));
+    let unknown = stays(chosen(say("Not there"), "best"), true);
+    let unknown = says("r-10", unknown).await;
+    assert!(refusal(&unknown).contains("\"best\""));
+    assert_eq!(fleet.thread(&c).await, before);
+
+    let notes = fleet.notes(8).await;
+    for (message, model) in [
+        ("r-1", "quick"),
+        ("r-2", "deep"),
+        ("r-3", "deep"),
+        ("r-4", "quick"),
+        ("r-5", "quick"),
+        ("r-6", "deep"),
+        ("r-7", "long"),
+        ("r-8", "long"),
+    ] {
+        let note = notes.iter().find(|n| n.2["message"] == message).unwrap();
+        assert_eq!(note.2["model"], model, "{message}");
+    }
+}
+
+/// In v1 `model_stays` is a field that nobody knows, whatever is in it.
+#[tokio::test]
+async fn a_model_does_not_stay_by_v1() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    fleet.give_deputy(None, &["quick", "deep"]).await;
+    let c = fleet.said("r-1", chosen(start("A model"), "quick")).await;
+    for (id, model, stays) in [
+        ("r-2", Some("deep"), json!(true)),
+        ("r-3", Some("deep"), json!("thread")),
+        ("r-4", None, json!(true)),
+    ] {
+        let mut body = say(&c, "By v1");
+        if let Some(model) = model {
+            body["model"] = json!(model);
+        }
+        body["model_stays"] = stays;
+        fleet.said(id, body).await;
+        assert_eq!(fleet.thread(&c).await["model"], "quick", "{id}");
+    }
+    let notes = fleet.notes(4).await;
+    for (message, model) in [("r-2", "deep"), ("r-3", "deep"), ("r-4", "quick")] {
+        let note = notes.iter().find(|n| n.2["message"] == message).unwrap();
+        assert_eq!(note.2["model"], model, "{message}");
     }
 }
 

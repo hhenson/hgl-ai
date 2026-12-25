@@ -258,17 +258,35 @@ fn is_unit(s: &str) -> bool {
     hub::is_host(s) && s.starts_with(|c: char| c.is_ascii_lowercase())
 }
 
-/// A role of a `seat` row, or a worker's role in `seat-parts.v1`.
-fn is_role(s: &str) -> bool {
+/// The role of the turns of a worker with the role `s`, where `s` is a worker's role in
+/// `seat-parts.v1`. Each review stage has the reviewer's.
+fn turn_role(s: &str) -> Option<&'static str> {
+    let worker = hub::Seat::Worker {
+        role: s.into(),
+        repo: "any".into(),
+        issue: 1,
+    };
+    worker.check().ok()?;
+    match s {
+        "impl" => Some("implementor"),
+        "debug" => Some("debugger"),
+        "test" => Some("test-writer"),
+        "pin" => Some("pin-updater"),
+        _ => s.starts_with("review").then_some("reviewer"),
+    }
+}
+
+/// A layer goes by the role of a turn, the one name that its reader looks up: a role of a
+/// `seat` row, or the deputy.
+fn layer_role(role: &str) -> Result<()> {
     let seat = &schema::sections()["seat"]["items"]["properties"]["role"]["enum"];
-    rows(seat).any(|role| role == s)
-        || hub::Seat::Worker {
-            role: s.into(),
-            repo: "any".into(),
-            issue: 1,
-        }
-        .check()
-        .is_ok()
+    if role == "deputy" || rows(seat).any(|r| r == role) {
+        return Ok(());
+    }
+    if let Some(turn) = turn_role(role) {
+        anyhow::bail!("context.layers.{role} is a worker's role: use context.layers.{turn}");
+    }
+    anyhow::bail!("undefined role: context.layers.{role}")
 }
 
 /// Whether every field of `v` is one that its reader kept, at every depth.
@@ -293,7 +311,7 @@ fn changed_rows(doc: &Value, old: &Value) -> Result<()> {
         map(new).filter(move |(name, row)| old.get(name.as_str()) != Some(*row))
     }
     for (role, _) in changed(&doc["context"]["layers"], &old["context"]["layers"]) {
-        ensure!(is_role(role), "undefined role: context.layers.{role}");
+        layer_role(role)?;
     }
     for (name, _) in changed(&doc["pins"], &old["pins"]) {
         ensure!(is_unit(name), "a pin needs a unit name: pins.{name}");

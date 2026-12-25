@@ -47,25 +47,29 @@ exec run/program "$@"
     }
 
     /// A repository of the forge that `clone_url` names, with `file` in two commits.
-    fn layer(&self, repo: &str, file: &str, texts: [&str; 2]) -> [String; 2] {
+    pub fn layer(&self, repo: &str, file: &str, texts: [&str; 2]) -> [String; 2] {
         let work = self.root.join("layers").join(repo);
         fs::create_dir_all(work.join(file).parent().unwrap()).unwrap();
         self.git.run(&work, ["init", "-q", "-b", "main"]).unwrap();
-        let commits = texts.map(|text| {
-            fs::write(work.join(file), text).unwrap();
-            self.git.run(&work, ["add", "."]).unwrap();
-            self.git
-                .run(&work, ["commit", "-q", "-m", "layer"])
-                .unwrap();
-            let head = self.git.run(&work, ["rev-parse", "HEAD"]).unwrap();
-            head.trim().to_owned()
-        });
+        let commits = texts.map(|text| self.lands(repo, file, text));
         let url = format!("{}/layers/{{repo}}", self.root.display());
         self.host_file(&format!("[roles]\nclone_url = '{url}'\n"));
         commits
     }
 
-    fn host_file(&self, text: &str) {
+    /// Land `file` with `text` on that repository's `main`.
+    pub fn lands(&self, repo: &str, file: &str, text: &str) -> String {
+        let work = self.root.join("layers").join(repo);
+        fs::write(work.join(file), text).unwrap();
+        self.git.run(&work, ["add", "."]).unwrap();
+        self.git
+            .run(&work, ["commit", "-q", "-m", "layer"])
+            .unwrap();
+        let head = self.git.run(&work, ["rev-parse", "HEAD"]).unwrap();
+        head.trim().to_owned()
+    }
+
+    pub fn host_file(&self, text: &str) {
         let config = self.root.join("config/hgl-ai");
         fs::create_dir_all(&config).unwrap();
         fs::write(config.join("host.toml"), text).unwrap();
@@ -109,7 +113,7 @@ fn distil(name: &str) -> Value {
 }
 
 /// Answer the turn's read of the rules.
-fn rules(bridge: &TcpListener, context: &Value) {
+pub fn rules(bridge: &TcpListener, context: &Value) {
     let taken = Taken::next(bridge);
     assert_eq!(taken.1["read"], json!({"doc":"doc.rules"}));
     let reply = json!({"ok":{"revision":7,"value":{"context":context}}});

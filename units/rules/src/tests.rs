@@ -1748,32 +1748,71 @@ async fn pin_and_freeze_reasons_and_authors_are_bounded_lines() {
     }
 }
 #[tokio::test]
-async fn context_layers_are_for_defined_roles() {
+async fn context_layers_go_by_the_role_of_a_turn() {
     let (_, ctx) = fixture();
     let place = json!({"repo":"hgl-ai","path":"context/role"});
     for role in [
         "controller",
-        "designer",
+        "architect",
+        "triage",
         "implementor",
-        "impl",
-        "review",
-        "pin",
-        "review-final",
+        "reviewer",
+        "debugger",
+        "test-writer",
+        "pin-updater",
+        "screen",
+        "designer",
+        "deputy",
     ] {
         let key = format!("context.layers.{role}");
         ok(&ctx, &set(role, &key, place.clone())).await;
     }
-    for role in [
-        "deputy",
-        "Impl",
-        "review-",
-        "review-Final",
-        "impl-1",
-        "core",
-        "",
-    ] {
+    for role in ["Impl", "review-", "review-Final", "impl-1", "core", ""] {
         refuse(&ctx, &set("bad", "context", json!({"layers":{role:place}}))).await;
     }
+    for (worker, turn) in [
+        ("impl", "implementor"),
+        ("review", "reviewer"),
+        ("review-light", "reviewer"),
+        ("review-final", "reviewer"),
+        ("debug", "debugger"),
+        ("test", "test-writer"),
+        ("pin", "pin-updater"),
+    ] {
+        let key = format!("context.layers.{worker}");
+        for m in [
+            set("bad", &key, place.clone()),
+            set("bad", "context", json!({"layers":{worker:place}})),
+        ] {
+            refuse(&ctx, &m).await;
+            let reason = Rules.request(&ctx, &m).await.reason.unwrap();
+            assert!(reason.contains(&key), "{reason}");
+            let right = format!("use context.layers.{turn}");
+            assert!(reason.contains(&right), "{reason}");
+        }
+    }
+}
+/// Earlier versions took a worker's role.
+#[tokio::test]
+async fn a_stored_layer_of_a_workers_role_can_only_be_removed() {
+    let (_, ctx) = fixture();
+    let place = json!({"repo":"hgl-ai","path":"context/role"});
+    let stored = json!({"context":{"layers":{"impl":place}}});
+    ctx.hub.doc_create(RULES, stored).await.unwrap();
+
+    let kept = ok(&ctx, &set("other", "tasks_in_hand", json!(2))).await;
+    let right = set("right", "context.layers.implementor", place.clone());
+    ok(&ctx, &right).await;
+    assert_eq!(current(&ctx).await["context"]["layers"]["impl"], place);
+    let gone = ok(&ctx, &set("gone", "context.layers.impl", Value::Null)).await;
+    assert_eq!(gone["state"], "changed");
+    let layers = current(&ctx).await["context"]["layers"].clone();
+    assert_eq!(layers, json!({"implementor":place}));
+
+    let back = revert("back", &kept["revision"]);
+    refuse(&ctx, &back).await;
+    let reason = Rules.request(&ctx, &back).await.reason.unwrap();
+    assert!(reason.contains("context.layers.implementor"), "{reason}");
 }
 /// Earlier versions stored such rows.
 #[tokio::test]
@@ -1792,7 +1831,7 @@ async fn stored_rows_that_break_a_later_check_block_nothing_else() {
     let stored = json!({
         "pins":{"Bridge":pin, "deploy":with(&pin, "reason", json!("a".repeat(300)))},
         "freezes":{"demo":with(&freeze, "by", json!("a".repeat(65)))},
-        "context":{"layers":{"deputy":place}},
+        "context":{"layers":{"impl":place}},
         "schedules":{"watch":with(&watch, "extra", json!(1))},
         "dispatch_hold":fleet()["dispatch_hold"],
     });
@@ -1828,7 +1867,7 @@ async fn stored_rows_that_break_a_later_check_block_nothing_else() {
             with(&freeze, "by", json!("b".repeat(65))),
             freeze.clone(),
         ),
-        ("context.layers.deputy", moved, Value::Null),
+        ("context.layers.impl", moved, Value::Null),
         (
             "schedules.watch",
             with(&watch, "extra", json!(2)),

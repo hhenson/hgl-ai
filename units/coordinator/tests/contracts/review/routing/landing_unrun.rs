@@ -44,7 +44,10 @@ async fn woken(p: &Player, ctx: &Ctx, n: usize) {
         found.retain(|m| m.body["rule"] == "land-again");
         found
     };
-    let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+    let watch = tokio::spawn(hgl_ai_coordinator::watch(
+        ctx.hub.clone(),
+        Default::default(),
+    ));
     p.hub.until(|_| all().len() >= n).await;
     watch.abort();
     give(ctx, all().last().unwrap()).await;

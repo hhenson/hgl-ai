@@ -31,13 +31,15 @@ use serde_json::{Value, json, to_value};
 use crate::{
     event::{Ask, Body, Event, Refused, Sender, Signed, fold, note_text, refuse},
     gate,
-    import::mark_id,
+    import::{answer_decision, mark_id},
+    mend,
     model::{
         self, Answer, Change, ChangeKind, Choice, Decision, DecisionRef, Fate, Leave, Left, Limits,
         OPERATOR, OWNER, Priority, Speaker, Thread, ThreadState, Via, check_id, conversation_id,
         derived, parse_issue,
     },
     release::{Cut, RELEASE, Release, YES},
+    way::close,
 };
 
 pub const RULES: &str = "doc.rules.rules";
@@ -51,13 +53,13 @@ pub const THREAD: &str = "doc.owner.thread.";
 /// How a thread was opened ([`Opened`]). This one and the seven below are the unit's own.
 pub const OPENED: &str = "doc.owner.opened.";
 /// `<thread>.<message id>`: a message that the record has shortened or dropped ([`Whole`]).
-const WHOLE: &str = "doc.owner.whole.";
+pub(crate) const WHOLE: &str = "doc.owner.whole.";
 /// An answer that the record has shortened.
-const ANSWERED: &str = "doc.owner.answered.";
+pub(crate) const ANSWERED: &str = "doc.owner.answered.";
 /// `<thread>.<decision>`: a decision that the record has dropped ([`Dropped`]).
-const DECISION: &str = "doc.owner.decision.";
+pub(crate) const DECISION: &str = "doc.owner.decision.";
 /// `<thread>.<change>`: a change that the record has dropped.
-const CHANGE: &str = "doc.owner.change.";
+pub(crate) const CHANGE: &str = "doc.owner.change.";
 const PENDING: &str = "doc.owner.pending.";
 /// `<note>`: whose words a note of the unit carries ([`Carried`]).
 pub(crate) const NOTE: &str = "doc.owner.note.";
@@ -103,19 +105,19 @@ pub struct Opened {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct Whole {
-    message: model::Message,
+pub(crate) struct Whole {
+    pub message: model::Message,
     /// Its number in the thread, once the record has dropped it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    n: Option<u64>,
+    pub n: Option<u64>,
 }
 
 /// A decision as the record had it last.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct Dropped {
-    decision: Decision,
+pub(crate) struct Dropped {
+    pub decision: Decision,
     /// The record's revision that had it: a later one is newer.
-    of: u64,
+    pub of: u64,
 }
 
 /// The owner's words that a note carries: the bridge says what became of it by its id.
@@ -141,8 +143,52 @@ pub(crate) fn encode<T: Serialize>(v: &T) -> Value {
 
 pub(crate) fn decode<T: serde::de::DeserializeOwned>(doc: Doc) -> Result<T> {
     let name = doc.name;
-    serde_json::from_value(doc.value)
-        .map_err(|e| HubError::Invalid(format!("{name} cannot be read: {e}")).into())
+    serde_json::from_value(doc.value).map_err(|e| {
+        let mut why = format!("{name} cannot be read: {e}");
+        if let Some(id) = name.strip_prefix(THREAD) {
+            why = match check_id(id) {
+                Ok(()) => format!("{why} ({} mends it)", close(id)),
+                Err(_) => no_key(id),
+            };
+        } else if let Some(id) = mend::beside(&name) {
+            why = format!("{why} ({} mends it)", close(id));
+        }
+        HubError::Invalid(why).into()
+    })
+}
+
+/// Why the record under the key `id`, which is of no thread, stops the landings. The way out
+/// `close` cannot name such a key.
+pub(crate) fn no_key(id: &str) -> String {
+    format!(
+        "{THREAD}{id} is the key of no thread, so nothing lands, and no command removes it yet: \
+         tell of it on hgl-ai#4779"
+    )
+}
+
+/// What is wrong with the record `doc` as the hub has it, for a reader that goes by the
+/// contract, as the lander does: a null, say, is lost once the record is read.
+fn flaw(doc: &Doc) -> Option<String> {
+    let id = doc.name.strip_prefix(THREAD)?;
+    if check_id(id).is_err() {
+        return Some(no_key(id));
+    }
+    let bad = mend::readable(&doc.value, id).is_none();
+    bad.then(|| {
+        format!(
+            "{} is not the doc.owner.thread.v1 of its key, so nothing lands ({} mends it)",
+            doc.name,
+            close(id)
+        )
+    })
+}
+
+/// The refusal of what v3 cannot do in the thread `id`, which is v2's.
+pub(crate) fn v2s(id: &str) -> Refused {
+    refuse(format!(
+        "{id} is v2's until v2 is retired. Once v2 is gone, {} ends it",
+        close(id)
+    ))
 }
 
 pub(crate) async fn read<T: serde::de::DeserializeOwned>(
@@ -180,7 +226,24 @@ pub(crate) async fn thread_doc(hub: &dyn Hub, id: &str) -> Result<Option<(Thread
         return Ok(None);
     };
     let revision = doc.revision;
-    Ok(Some((decode(doc)?, revision)))
+    Ok(Some((record_of(doc, id)?, revision)))
+}
+
+/// The thread `id` of its record `doc`. The words of another thread that stands there are not its.
+fn record_of(doc: Doc, id: &str) -> Result<Thread> {
+    let t: Thread = decode(doc)?;
+    if t.id != id {
+        let why = match check_id(id) {
+            Ok(()) => format!(
+                "{THREAD}{id} cannot be read: it holds the thread {} ({} mends it)",
+                t.id,
+                close(id)
+            ),
+            Err(_) => no_key(id),
+        };
+        return Err(HubError::Invalid(why).into());
+    }
+    Ok(t)
 }
 
 pub(crate) async fn opened(hub: &dyn Hub, id: &str) -> Result<Option<Opened>> {
@@ -226,6 +289,72 @@ fn with_question(mut t: Thread, opened: Option<&Opened>) -> Thread {
     t
 }
 
+/// The message kept as the document `name`, and its revision. One that is not the message of its
+/// key, or not the same as in `messages`, whose first has the number `older`, is an error: its words
+/// would become those of another.
+async fn whole_at(
+    hub: &dyn Hub,
+    name: &str,
+    messages: &[model::Message],
+    older: u64,
+) -> Result<Option<(Whole, Revision)>> {
+    let Some(doc) = hub.doc_get(name).await? else {
+        return Ok(None);
+    };
+    let revision = doc.revision;
+    let whole: Whole = decode(doc)?;
+    if !mend::is_its_own(name, &whole, messages, older) {
+        return Err(not_its_own(name));
+    }
+    Ok(Some((whole, revision)))
+}
+
+fn not_its_own(name: &str) -> Error {
+    let way = close(mend::beside(name).unwrap_or_default());
+    HubError::Invalid(format!(
+        "{name} holds the words of another ({way} mends it)"
+    ))
+    .into()
+}
+
+/// Before a message of the thread `id` is kept by its own id `key`: move the one with no id that was
+/// kept by that number before, so that both stay. `older` is the number of the record's first
+/// message. What is no such message stays, for [`whole_at`] to refuse.
+async fn make_room(hub: &dyn Hub, id: &str, key: &str, older: u64) -> Result<()> {
+    let name = format!("{WHOLE}{id}.{key}");
+    // Only a number can be such a key.
+    if key.parse::<u64>().is_err() {
+        return Ok(());
+    }
+    while let Some(doc) = hub.doc_get(&name).await? {
+        let whole = serde_json::from_value::<Whole>(doc.value.clone());
+        let moves = |w: &Whole| w.message.id.is_none() && mend::is_its_own(&name, w, &[], older);
+        if !whole.is_ok_and(|whole| moves(&whole)) {
+            break;
+        }
+        // Where a stop came before the delete, one of them has the copy. One that has something else
+        // stays, and the next is tried.
+        let first = format!("{WHOLE}{id}.{}{key}", mend::NUMBERED);
+        let mut to = first.clone();
+        for n in 0u64.. {
+            let there = match create(hub, &to, &doc.value).await? {
+                true => break,
+                false => hub.doc_get(&to).await?,
+            };
+            if there.is_some_and(|there| there.value == doc.value) {
+                break;
+            }
+            to = format!("{first}.{n}");
+        }
+        match hub.doc_delete(&name, doc.revision).await {
+            Ok(()) => break,
+            Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
 /// Keep beside the record what it leaves out, before it is written over `of`.
 pub(crate) async fn keep(hub: &dyn Hub, id: &str, left: &Left, of: Option<Revision>) -> Result<()> {
     for c in &left.changes {
@@ -251,24 +380,34 @@ pub(crate) async fn keep(hub: &dyn Hub, id: &str, left: &Left, of: Option<Revisi
             }
         }
     }
-    let name = |m: &model::Message, n: u64| match &m.id {
-        Some(message) => format!("{WHOLE}{id}.{message}"),
-        None => format!("{WHOLE}{id}.{n}"),
-    };
-    for m in left.cut.iter().filter(|m| m.id.is_some()) {
+    for m in &left.cut {
+        // One with no id is kept once it is dropped.
+        let Some(message) = &m.id else {
+            continue;
+        };
         let whole = Whole {
             message: m.clone(),
             n: None,
         };
         // One that is there is this message, kept before it was shortened.
-        create(hub, &name(m, 0), &whole).await?;
+        let name = format!("{WHOLE}{id}.{message}");
+        make_room(hub, id, message, left.older).await?;
+        if !create(hub, &name, &whole).await? {
+            whole_at(hub, &name, std::slice::from_ref(m), 0).await?;
+        }
     }
     for (n, m) in &left.dropped {
-        let name = name(m, *n);
+        let (name, first) = match &m.id {
+            Some(message) => {
+                make_room(hub, id, message, left.older).await?;
+                (format!("{WHOLE}{id}.{message}"), 0)
+            }
+            None => (format!("{WHOLE}{id}.{}{n}", mend::NUMBERED), *n),
+        };
         loop {
-            let there = hub.doc_get(&name).await?;
-            let revision = there.as_ref().map(|d| d.revision);
-            let there = there.map(decode::<Whole>).transpose()?;
+            let there = whole_at(hub, &name, std::slice::from_ref(m), first).await?;
+            let revision = there.as_ref().map(|(_, r)| *r);
+            let there = there.map(|(whole, _)| whole);
             // The text is whole there, and the rest is newer in the record.
             let mut whole = Whole {
                 message: m.clone(),
@@ -292,11 +431,18 @@ pub(crate) async fn keep(hub: &dyn Hub, id: &str, left: &Left, of: Option<Revisi
             }
         }
     }
+    if let Some(a) = &left.answer {
+        let name = format!("{ANSWERED}{id}");
+        if !create(hub, &name, a).await?
+            && let Some(there) = read::<Answer>(hub, &name).await?
+            && !a.is_of(&there)
+        {
+            return Err(not_its_own(&name));
+        }
+    }
+    // The last, as this is the end of an act: nothing before it can fail any more.
     for p in &left.proposals {
         gate::keep(hub, id, p).await?;
-    }
-    if let Some(a) = &left.answer {
-        create(hub, &format!("{ANSWERED}{id}"), a).await?;
     }
     Ok(())
 }
@@ -335,6 +481,7 @@ async fn has(hub: &dyn Hub, t: &Thread, id: &str) -> Result<bool> {
         return Ok(t.has(id));
     }
     let whole = read::<Whole>(hub, &format!("{WHOLE}{}.{id}", t.id)).await?;
+    let whole = whole.filter(|w| w.message.id.as_deref() == Some(id));
     Ok(whole.and_then(|w| w.n).is_some_and(|n| n < t.older))
 }
 
@@ -371,8 +518,9 @@ async fn base(hub: &dyn Hub, t: Thread, ev: &Event, opened: Option<&Opened>) -> 
     if !matches!(ev.body, Body::Closed { .. }) && is_v2s(hub, &t, opened).await? {
         return Err(refuse(format!(
             "{} is v2's until v2 is retired: answer it there, and what is said there comes in \
-             with the next import",
-            t.id
+             with the next import. Once v2 is gone, {} ends it",
+            t.id,
+            close(&t.id)
         ))
         .into());
     }
@@ -408,14 +556,214 @@ fn may_speak(how: Option<&Opened>, msg: &Message) -> std::result::Result<(), Ref
     )))
 }
 
+/// The record that the operator's close writes over, as the hub has it.
+struct Raw {
+    value: Value,
+    /// It cannot be read, so it was mended.
+    broken: bool,
+    /// Dropped messages that get a new id ([`mend::one_each`]).
+    moved: Vec<(String, Whole)>,
+}
+
+/// The record that `ev` is folded into. For the operator's close one that cannot be read is
+/// mended, and each is given as the hub has it too.
+async fn at_hand(
+    hub: &dyn Hub,
+    ev: &Event,
+    opened: Option<&Opened>,
+) -> Result<Option<(Thread, Revision, Option<Raw>)>> {
+    if !matches!(ev.body, Body::Closed { .. }) {
+        let there = thread_doc(hub, &ev.thread).await?;
+        return Ok(there.map(|(t, revision)| (t, revision, None)));
+    }
+    let Some(doc) = hub.doc_get(&format!("{THREAD}{}", ev.thread)).await? else {
+        return Ok(None);
+    };
+    let (mut t, mut broken) = match mend::readable(&doc.value, &ev.thread) {
+        Some(t) => (t, false),
+        None => (mend::mended(&ev.thread, &doc.value, opened, &ev.at)?, true),
+    };
+    // Two under one id cannot both be kept beside the record, which would stop this close too.
+    let renamed = mend::one_each(hub, &mut t, &ev.id).await?;
+    broken |= renamed.any;
+    let raw = Raw {
+        value: doc.value,
+        broken,
+        moved: renamed.moved,
+    };
+    Ok(Some((t, doc.revision, Some(raw))))
+}
+
+/// `<request>`: what the operator's close `request` writes ([`Closing`]).
+const CLOSING: &str = "doc.owner.closing.";
+/// `<request>`: the thread's record that it writes over, as the hub had it.
+const CLOSED_OVER: &str = "doc.owner.closed-over.";
+/// `<request>`: the kit's own record of an override.
+const OVERRIDE: &str = "doc.owner.override.";
+
+/// How many revisions after its [`Closing`] a close looks for its own write, at most.
+const NEAR: u64 = 32;
+
+/// The rewrite of a close, written down before it is done. So the close can still say what it
+/// changed where the answer to its write was lost, or a stop came before the override's record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Closing {
+    /// The revision that it writes over.
+    of: u64,
+    after: Thread,
+}
+
+/// What the operator's close changed.
+pub struct Closed {
+    /// The records before and after, as the override's record has them: each with what was mended
+    /// beside it, where something was ([`mend::changed`]).
+    pub before: Option<Value>,
+    pub after: Value,
+    /// `None`: later writes have pushed it out of the hub's history, or nearly.
+    pub revision: Option<u64>,
+    /// The thread as it is now.
+    pub now: Thread,
+}
+
+/// Write `value` as the document `name`, whatever is there.
+pub(crate) async fn write_down(hub: &dyn Hub, name: &str, value: &Value) -> Result<()> {
+    loop {
+        let done = match hub.doc_get(name).await? {
+            Some(there) if there.value == *value => return Ok(()),
+            Some(there) => hub.doc_update(name, value.clone(), there.revision).await,
+            None => hub.doc_create(name, value.clone()).await,
+        };
+        if written(done)? {
+            return Ok(());
+        }
+    }
+}
+
+/// The record that the close `request` writes over the revision `of`, which is `before`: the one
+/// that it wrote down first, where it comes again.
+async fn closing(
+    hub: &dyn Hub,
+    request: &str,
+    of: Revision,
+    before: &Value,
+    after: Thread,
+) -> Result<Thread> {
+    let name = format!("{CLOSING}{request}");
+    if let Some(there) = read::<Closing>(hub, &name).await?
+        && there.of == of.0
+    {
+        return Ok(there.after);
+    }
+    write_down(hub, &format!("{CLOSED_OVER}{request}"), before).await?;
+    let closing = Closing { of: of.0, after };
+    write_down(hub, &name, &encode(&closing)).await?;
+    Ok(closing.after)
+}
+
+/// The operator's close `ev`, and what it changed, also where it was done before.
+pub async fn close_thread(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Closed> {
+    // What earlier ones wrote down goes once the kit has their records.
+    for name in hub.doc_keys(CLOSING).await? {
+        let request = name.strip_prefix(CLOSING).unwrap_or_default();
+        let recorded = format!("{OVERRIDE}{request}");
+        if request != ev.id && hub.doc_get(&recorded).await?.is_some() {
+            gate::forget(hub, &format!("{CLOSED_OVER}{request}")).await?;
+            gate::forget(hub, &name).await?;
+        }
+    }
+    let Recorded {
+        before,
+        after: now,
+        revision,
+    } = record(hub, ev, limits).await?;
+    let there = match before {
+        Some(_) => None,
+        None => hub.doc_get(&format!("{CLOSING}{}", ev.id)).await?,
+    };
+    let Some(there) = there else {
+        let (before, after) = mend::changed(hub, &ev.id, before, encode(&now)).await?;
+        return Ok(Closed {
+            before,
+            after,
+            revision: Some(revision.0),
+            now,
+        });
+    };
+    let written_down = there.revision;
+    let closing: Closing = decode(there)?;
+    let after = encode(&closing.after);
+    let over = hub.doc_get(&format!("{CLOSED_OVER}{}", ev.id)).await?;
+    // The first write after the one that the close writes over is its own. That is known only
+    // while the hub still has the older one, as it drops the oldest first.
+    let name = format!("{THREAD}{}", ev.thread);
+    let mut at = None;
+    let of = hub.doc_get_at(&name, Revision(closing.of)).await?;
+    if of.is_some() {
+        // The record is written right after `closing`, and the bucket counts them together. So
+        // what was written in it before does not count here.
+        let last = revision.0.min(written_down.0 + NEAR);
+        for n in written_down.0 + 1..=last {
+            if let Some(doc) = hub.doc_get_at(&name, Revision(n)).await? {
+                at = (doc.value == after).then_some(n);
+                break;
+            }
+        }
+    }
+    let before = over.map(|doc| doc.value);
+    let (before, after) = mend::changed(hub, &ev.id, before, after).await?;
+    Ok(Closed {
+        before,
+        after,
+        revision: at,
+        now,
+    })
+}
+
 /// Fold `ev` into the record of its thread, once.
 pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Recorded> {
     let name = format!("{THREAD}{}", ev.thread);
-    let opened = opened(hub, &ev.thread).await?;
+    let opened = match opened(hub, &ev.thread).await {
+        // The way out does not need it.
+        Err(Error::Hub(HubError::Invalid(why))) if matches!(ev.body, Body::Closed { .. }) => {
+            tracing::warn!(thread = ev.thread, %why, "closed without how it was opened");
+            None
+        }
+        read => read?,
+    };
     let seat = opened.as_ref().map(|o| o.seat.written());
     let seat = seat.as_deref().unwrap_or_default();
     loop {
-        let old = thread_doc(hub, &ev.thread).await?;
+        let mut ev = ev.clone();
+        let mut raw = None;
+        let old = at_hand(hub, &ev, opened.as_ref()).await?;
+        let old = old.map(|(t, revision, there)| {
+            raw = there;
+            (t, revision)
+        });
+        let mut unread = Vec::new();
+        if let Body::Closed { mended, .. } = &mut ev.body {
+            if let Some((t, _)) = &old {
+                unread = mend::unread(hub, t).await?;
+            }
+            // Also what this close mended before it was stopped.
+            let beside = !unread.is_empty() || mend::has_mended(hub, &ev.id).await?;
+            let broken = beside || raw.as_ref().is_some_and(|raw| raw.broken);
+            *mended = match &old {
+                Some((t, _)) if !broken => gate::has_lost(hub, t, &ev.id).await?,
+                _ => broken,
+            };
+        }
+        let ev = &ev;
+        // A close that comes again has written down what it writes. Another message with its id
+        // would make it one that is done.
+        if raw.is_some()
+            && let Some((t, _)) = &old
+            && has(hub, t, &ev.id).await?
+            && hub.doc_get(&format!("{CLOSING}{}", ev.id)).await?.is_none()
+        {
+            let why = "a message of the thread has the id of this request: ask under another";
+            return Err(refuse(why).into());
+        }
         // A thread's own first event is not a message of a question's record.
         let first = matches!(
             ev.body,
@@ -432,7 +780,9 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
             Some((t, revision)) => (Some(t), Some(revision)),
             None => (None, None),
         };
-        let before = base.as_ref().map(encode).unwrap_or(Value::Null);
+        let (before, moved) = raw.map(|raw| (raw.value, raw.moved)).unzip();
+        let before = before.or_else(|| base.as_ref().map(encode));
+        let before = before.unwrap_or(Value::Null);
         let base = match base {
             Some(t) => Some(self::base(hub, t, ev, opened.as_ref()).await?),
             None => None,
@@ -448,7 +798,25 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
         {
             plan(hub, &ev.id, &event, of).await?;
         }
+        // Before `keep`, which reads what is there. The close has a record to end by now.
+        for (name, whole) in moved.iter().flatten() {
+            // It is there where this close comes again.
+            create(hub, name, whole).await?;
+        }
+        if let Some(base) = &base {
+            mend::anew(hub, &ev.id, base, &unread).await?;
+        }
+        // With every card, also one that the record drops now.
+        let all = matches!(ev.body, Body::Closed { .. }).then(|| after.clone());
         keep(hub, &ev.thread, &after.bound(limits), revision).await?;
+        if let (Some(all), Some(of)) = (all, revision) {
+            // Once all else is kept: a close that is refused there has ended no act. The thread is
+            // then shown with what is beside its record.
+            let beside = gate::end_lost(hub, &all, &ev.id).await?;
+            after.cut |= beside;
+            mend::settled(hub, &ev.id).await?;
+            after = closing(hub, &ev.id, of, &before, after).await?;
+        }
         let written = match revision {
             Some(r) => hub.doc_update(&name, encode(&after), r).await,
             None => hub.doc_create(&name, encode(&after)).await,
@@ -472,10 +840,13 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
 /// The message `id` of `t`, whole, also where the record has dropped it.
 pub(crate) async fn message(hub: &dyn Hub, t: &Thread, id: &str) -> Result<Option<model::Message>> {
     let kept = t.messages.iter().find(|m| m.id.as_deref() == Some(id));
+    let name = format!("{WHOLE}{}.{id}", t.id);
     let whole = match t.partial() {
-        true => read::<Whole>(hub, &format!("{WHOLE}{}.{id}", t.id)).await?,
+        true => whole_at(hub, &name, &t.messages, t.older).await?,
         false => None,
     };
+    let whole = whole.map(|(whole, _)| whole);
+    let whole = whole.filter(|whole| whole.message.id.as_deref() == Some(id));
     Ok(match (kept, whole) {
         (Some(m), Some(whole)) => Some(model::Message {
             body: whole.message.body,
@@ -486,6 +857,132 @@ pub(crate) async fn message(hub: &dyn Hub, t: &Thread, id: &str) -> Result<Optio
         (None, Some(whole)) if whole.n.is_some_and(|n| n < t.older) => Some(whole.message),
         (None, _) => None,
     })
+}
+
+/// How many bytes of the message `m` of `t`, by the id that the decision `d` rests on, it can be told
+/// with again. `None` where that cannot be what it was made with, as the record was damaged: it was
+/// said after the decision, its place or the decision's own message is in doubt, or the decision was
+/// first told with another.
+async fn sure(
+    hub: &dyn Hub,
+    t: &Thread,
+    m: &model::Message,
+    d: &Decision,
+) -> Result<Option<usize>> {
+    if m.at > d.at {
+        return Ok(None);
+    }
+    let all = m.body.len();
+    let id = m.id.as_deref().unwrap_or_default();
+    // Of one second, the places tell.
+    let said = places(hub, t, &|other| other == id, &|_| true).await?;
+    let decided = places(hub, t, &|other| d.came_by(other), &|m| d.is_said_in(m)).await?;
+    let request = match (said.as_deref(), decided.as_deref()) {
+        // An import makes it of the answer, and names the message of that time.
+        (Some([_]), Some([])) if d.id == answer_decision(&t.id) => {
+            return Ok((m.at == d.at).then_some(all));
+        }
+        // The deputy's came by no message. Any other has lost its own.
+        (Some([_]), Some([])) => match gate::act_of(hub, &t.id, d).await? {
+            Some(act) => act,
+            None => return Ok(None),
+        },
+        (Some([(said, _)]), Some([(decided, own)])) if said <= decided => own.clone(),
+        _ => return Ok(None),
+    };
+    let told = match hub.fetch(&derived("event", &request)).await {
+        Ok(told) => told.filter(|told| told.env.kind == DECIDED),
+        Err(e @ HubError::Unreachable { .. }) => return Err(e.into()),
+        Err(_) => None,
+    };
+    // The hub drops an event in time. An imported decision has none, nor has an answer's.
+    Ok(told.map_or(Some(all), |told| told_with(&told.body, m)))
+}
+
+/// How many bytes of the words of `m` the event `told` of a decision has; `None` where it was told with
+/// another message, or with other words.
+fn told_with(told: &Value, m: &model::Message) -> Option<usize> {
+    let first = &told["message"];
+    if first["id"] != json!(m.id) || first["at"] != json!(m.at) {
+        return None;
+    }
+    // The words say nothing of whether they were cut: the same event is made of these.
+    let mut again = told.clone();
+    again["message"]["text"] = json!(m.body);
+    let cut = clip(&mut again, m.body.len());
+    let text = first["text"].as_str().unwrap_or_default();
+    let same = again["message"]["text"] == *text;
+    let marker = if cut { model::CLIPPED.len() } else { 0 };
+    same.then(|| text.len().saturating_sub(marker))
+}
+
+/// Cut the text of the message in the event `b` to its first `sure` bytes, and to what the hub's largest
+/// message holds. Whether any was cut.
+fn clip(b: &mut Value, sure: usize) -> bool {
+    // Each byte cut is one byte or more of the encoded text.
+    let over = (b.to_string().len() + 2 * ENVELOPE_ROOM).saturating_sub(MAX_MESSAGE_BYTES);
+    let mut text = b["message"]["text"].as_str().unwrap_or_default().to_owned();
+    let mut max = text.len().saturating_sub(over);
+    if sure < text.len() {
+        max = max.min(sure + model::CLIPPED.len());
+    }
+    let cut = model::shorten_with(&mut text, max, model::CLIPPED);
+    if cut {
+        b["message"]["text"] = json!(text);
+    }
+    cut
+}
+
+/// The numbers in `t` of the messages whose id `is` the one, each with that id: in the record, and
+/// where the record has dropped one. `None` where one is in doubt: it is not `fit` to be that message,
+/// or it is kept beside the record with no number of a dropped one, and is not the whole one of the
+/// record's either.
+pub(crate) async fn places(
+    hub: &dyn Hub,
+    t: &Thread,
+    is: &(dyn Fn(&str) -> bool + Send + Sync),
+    fit: &(dyn Fn(&model::Message) -> bool + Send + Sync),
+) -> Result<Option<Vec<(u64, String)>>> {
+    let mut all = Vec::new();
+    for (n, m) in (t.older..).zip(&t.messages) {
+        if let Some(id) = m.id.as_ref().filter(|id| is(id)) {
+            if !fit(m) {
+                return Ok(None);
+            }
+            all.push((n, id.clone()));
+        }
+    }
+    if t.older == 0 {
+        return Ok(Some(all));
+    }
+    let of = format!("{WHOLE}{}.", t.id);
+    for name in hub.doc_keys(&of).await? {
+        let Some(id) = name.strip_prefix(&of).filter(|id| is(id)) else {
+            continue;
+        };
+        let whole = match hub.doc_get(&name).await {
+            Ok(None) => continue,
+            Ok(Some(doc)) => serde_json::from_value::<Whole>(doc.value).ok(),
+            Err(HubError::Invalid(_)) => None,
+            Err(e) => return Err(e.into()),
+        };
+        let Some(Whole { message, n }) = whole else {
+            return Ok(None);
+        };
+        if message.id.as_deref() != Some(id) || !fit(&message) {
+            return Ok(None);
+        }
+        match n.filter(|n| *n < t.older) {
+            Some(n) => all.push((n, id.to_owned())),
+            None => {
+                let mut there = t.messages.iter().filter(|m| m.id.as_deref() == Some(id));
+                if !there.any(|m| m.is_of(&message)) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    Ok(Some(all))
 }
 
 /// The body of `evt.owner.decided` for `ev`, which makes `after` of `base`; `None` where
@@ -523,25 +1020,22 @@ pub(crate) async fn decided(
     let Some(message) = &d.message else {
         return Ok(Some(b));
     };
-    match self::message(hub, base, message).await? {
-        Some(m) if m.sender == OWNER => {
+    let there = self::message(hub, base, message).await?;
+    let sure = match &there {
+        Some(m) if what != "decided" => sure(hub, base, m, d).await?,
+        there => there.as_ref().map(|m| m.body.len()),
+    };
+    match (there, sure) {
+        (Some(m), Some(sure)) if m.sender == OWNER => {
             b["message"] = json!({ "id": message, "text": m.body, "at": m.at });
             if let Some(handle) = &m.handle {
                 b["message"]["handle"] = json!(handle);
             }
-            // As much of it as the hub's largest message holds. Each byte cut is one byte
-            // or more of the encoded text.
-            let over = (b.to_string().len() + 2 * ENVELOPE_ROOM).saturating_sub(MAX_MESSAGE_BYTES);
-            if over > 0 {
-                let mut text = m.body;
-                let max = text.len().saturating_sub(over);
-                model::shorten_with(&mut text, max, model::CLIPPED);
-                b["message"]["text"] = json!(text);
-            }
+            clip(&mut b, sure);
         }
         _ if what != "decided" => {}
-        Some(_) => return Err(refuse(format!("message {message} is not the owner's")).into()),
-        None => return Err(refuse(format!("no message {message} in {}", after.id)).into()),
+        (Some(_), _) => return Err(refuse(format!("message {message} is not the owner's")).into()),
+        (None, _) => return Err(refuse(format!("no message {message} in {}", after.id)).into()),
     }
     Ok(Some(b))
 }
@@ -852,7 +1346,11 @@ pub async fn conversation_seat(hub: &dyn Hub, wanted: Option<&str>) -> Result<(S
             "conversations address the deputy, the controller, the architect or a designer",
         )
         .into()),
-        None => Err(refuse("the rules have no controller seat").into()),
+        None => Err(refuse(
+            "the rules have no controller seat: the owner or the operator sets one with \
+             `hgl-ai rules set seat JSON --reason TEXT`",
+        )
+        .into()),
     }
 }
 
@@ -887,7 +1385,7 @@ struct Input {
 
 async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
     let bad = |e: serde_json::Error| refuse(e.to_string());
-    let body: Body = serde_json::from_value(msg.body.clone()).map_err(bad)?;
+    let mut body: Body = serde_json::from_value(msg.body.clone()).map_err(bad)?;
     let mut signed: Signed = serde_json::from_value(msg.body.clone()).map_err(bad)?;
     signed.via = match msg.env.sender.as_str() {
         "console" => Some(Via::Page),
@@ -895,7 +1393,12 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
         OPERATOR => Some(Via::Terminal),
         _ => None,
     };
-    // v1 has no such field, so there it is one that nobody knows.
+    // v1 has neither `model_stays` nor `session`, so there each is a field that nobody knows.
+    if msg.env.v > 1
+        && let Body::OwnerMessage { model_stays, .. } = &mut body
+    {
+        *model_stays = msg.body["model_stays"] == true;
+    }
     if msg.env.v > 1
         && let Some(session) = msg.body["session"].as_str()
     {
@@ -953,7 +1456,7 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
             match thread_doc(hub, thread).await? {
                 None => return Err(refuse(format!("no thread {thread}")).into()),
                 Some((t, _)) if is_v2s(hub, &t, opened(hub, thread).await?.as_ref()).await? => {
-                    return Err(refuse(format!("{thread} is v2's until v2 is retired")).into());
+                    return Err(v2s(thread).into());
                 }
                 Some(_) => (thread.to_owned(), None),
             }
@@ -1250,18 +1753,32 @@ pub async fn pending(hub: &dyn Hub) -> Result<Vec<String>> {
     Ok(hub.doc_keys(PENDING).await?)
 }
 
+/// The input that the pending document `name` holds.
+async fn waiting(hub: &dyn Hub, name: &str) -> Result<Option<Message>> {
+    let Some(doc) = hub.doc_get(name).await? else {
+        return Ok(None);
+    };
+    let invalid = |why: String| Error::Hub(HubError::Invalid(format!("{name}: {why}")));
+    let bytes = doc.value["message"].to_string();
+    let place: Place =
+        serde_json::from_value(doc.value["place"].clone()).map_err(|e| invalid(e.to_string()))?;
+    let msg = Message::decode(bytes.as_bytes(), place).map_err(|e| invalid(e.to_string()))?;
+    Ok(Some(msg))
+}
+
 /// Go on with the inputs that a stop or a lost hub left between their steps. One that
-/// cannot go on stays, for the health check to name, and holds up no other.
+/// cannot go on or be read stays, for the health check to name, and holds up no other.
 pub async fn resume(hub: &dyn Hub, limits: &Limits, console: Option<&str>) -> Result<()> {
     for name in pending(hub).await? {
-        let Some(doc) = hub.doc_get(&name).await? else {
-            continue;
+        let msg = match waiting(hub, &name).await {
+            Ok(Some(msg)) => msg,
+            Ok(None) => continue,
+            Err(Error::Hub(HubError::Invalid(why))) => {
+                tracing::error!(%why, "an input cannot be read");
+                continue;
+            }
+            Err(e) => return Err(e),
         };
-        let bytes = doc.value["message"].to_string();
-        let place: Place = serde_json::from_value(doc.value["place"].clone())
-            .map_err(|e| HubError::Invalid(format!("{name}: {e}")))?;
-        let msg = Message::decode(bytes.as_bytes(), place)
-            .map_err(|e| HubError::Invalid(format!("{name}: {e}")))?;
         match finish(hub, &msg, limits, console).await {
             Ok(taken) => tracing::info!(thread = taken.thread, "an unfinished input is recorded"),
             // The thread moved on before it was recorded.
@@ -1595,7 +2112,8 @@ async fn mark(hub: &dyn Hub, of: &Carried, fate: &Fate) -> Result<bool> {
     };
     let revision = doc.revision;
     let mut whole: Whole = decode(doc)?;
-    if !set(&mut whole.message.fate) {
+    let own = whole.message.id.as_deref() == Some(of.message.as_str());
+    if !own || !set(&mut whole.message.fate) {
         return Ok(true);
     }
     written(hub.doc_update(&name, encode(&whole), revision).await)
@@ -1617,15 +2135,29 @@ pub(crate) fn written(done: hgl_ai_kit::hub::Result<Revision>) -> Result<bool> {
 /// that leaves room for the ones that it has answered and not counted off yet.
 const READS: usize = 4;
 
-/// Every thread, newest first. One that cannot be read is named and left out.
+/// Every thread, newest first, and what is wrong with the records of others. One that can be
+/// read and that its contract refuses is in both.
 pub async fn list(hub: &dyn Hub) -> Result<(Vec<Thread>, Vec<String>)> {
     let (mut all, mut bad) = (Vec::new(), Vec::new());
     for names in hub.doc_keys(THREAD).await?.chunks(READS) {
-        let reads = names.iter().map(|name| read::<Thread>(hub, name));
+        let reads = names.iter().map(|name| hub.doc_get(name));
         for read in join_all(reads).await {
-            match read {
-                Ok(Some(t)) => all.push(t),
-                Ok(None) => {}
+            let doc = match read {
+                Ok(Some(doc)) => doc,
+                Ok(None) => continue,
+                Err(HubError::Invalid(why)) => {
+                    bad.push(why);
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let flaw = flaw(&doc);
+            let id = doc.name.strip_prefix(THREAD).unwrap_or_default().to_owned();
+            match record_of(doc, &id) {
+                Ok(t) => {
+                    all.push(t);
+                    bad.extend(flaw);
+                }
                 Err(Error::Hub(HubError::Invalid(why))) => bad.push(why),
                 Err(e) => return Err(e),
             }
@@ -1653,16 +2185,26 @@ pub fn by_urgency(mut v: Vec<Thread>) -> Vec<Thread> {
 /// The whole thread, every message and every word. The bridge of a control seat's turn may
 /// read the record alone: the thread is then as the record has it, still marked as partial.
 pub async fn show_full(hub: &dyn Hub, id: &str) -> Result<Option<Thread>> {
+    Ok(show_checked(hub, id).await?.map(|(t, _)| t))
+}
+
+/// [`show_full`], and what is wrong with the record as the hub has it ([`flaw`]).
+pub(crate) async fn show_checked(
+    hub: &dyn Hub,
+    id: &str,
+) -> Result<Option<(Thread, Option<String>)>> {
     check_id(id).map_err(refuse)?;
-    let Some((t, _)) = thread_doc(hub, id).await? else {
+    let Some(doc) = hub.doc_get(&format!("{THREAD}{id}")).await? else {
         return Ok(None);
     };
+    let flaw = flaw(&doc);
+    let t = record_of(doc, id)?;
     match all_of(hub, t.clone()).await {
-        Ok(whole) => Ok(Some(whole)),
+        Ok(whole) => Ok(Some((whole, flaw))),
         Err(Error::Hub(e @ HubError::Unreachable { .. })) => Err(e.into()),
         Err(why) => {
             tracing::warn!(thread = id, %why, "only the record can be read here");
-            Ok(Some(in_order(t)))
+            Ok(Some((in_order(t), flaw)))
         }
     }
 }
@@ -1693,7 +2235,7 @@ async fn whole(hub: &dyn Hub, t: Thread) -> Result<Thread> {
     let mut t = with_question(t, how.as_ref());
     let mut dropped = Vec::new();
     for name in hub.doc_keys(&format!("{WHOLE}{id}.")).await? {
-        let Some(whole) = read::<Whole>(hub, &name).await? else {
+        let Some((whole, _)) = whole_at(hub, &name, &t.messages, t.older).await? else {
             continue;
         };
         // One with no id is beside the record only once it is dropped.
@@ -1707,17 +2249,26 @@ async fn whole(hub: &dyn Hub, t: Thread) -> Result<Thread> {
                 m.body = whole.message.body;
                 m.links = whole.message.links;
             }
-            (None, Some(n)) if n < t.older => dropped.push((n, whole.message)),
+            (None, Some(n)) if n < t.older => {
+                // One with no id is there twice where a stop came while it was moved.
+                let one = (n, whole.message);
+                if !dropped.contains(&one) {
+                    dropped.push(one);
+                }
+            }
             // Of an event that was refused in the end.
             _ => {}
         }
     }
     // With none in the record it is of a write that did not come to its end.
-    if t.answer.is_some()
-        && let Some(a) = read::<Answer>(hub, &format!("{ANSWERED}{id}")).await?
+    let name = format!("{ANSWERED}{id}");
+    if let Some(a) = &mut t.answer
+        && let Some(whole) = read::<Answer>(hub, &name).await?
     {
-        let fate = t.answer.take().map(|a| a.fate).unwrap_or_default();
-        t.answer = Some(Answer { fate, ..a });
+        if !a.is_of(&whole) {
+            return Err(not_its_own(&name));
+        }
+        (a.text, a.note) = (whole.text, whole.note);
     }
     // The record is newer than what is beside it.
     for name in hub.doc_keys(&format!("{DECISION}{id}.")).await? {
@@ -1760,6 +2311,33 @@ pub fn line(t: &Thread) -> String {
 mod tests {
     use super::*;
     use crate::model::ThreadKind;
+
+    /// A quote that was cut goes on to be told with what was told of it, and with no words after that.
+    #[test]
+    fn a_cut_quote_is_told_with_the_same_words() {
+        let message = |body: String| -> model::Message {
+            let m = json!({ "id": "r-1", "sender": "owner", "at": "20261224T100000Z",
+                "body": body });
+            serde_json::from_value(m).unwrap()
+        };
+        let long = "w".repeat(MAX_MESSAGE_BYTES);
+        let m = message(long.clone());
+        let event = |line: &str| {
+            json!({ "id": "d-1", "line": line,
+                "message": { "id": "r-1", "text": long, "at": "20261224T100000Z" } })
+        };
+        let mut told = event("A line that takes some room.");
+        assert!(clip(&mut told, long.len()));
+        let sure = told_with(&told, &m).unwrap();
+        assert!(sure < long.len());
+        // There is more room now.
+        let mut again = event("x");
+        assert!(clip(&mut again, sure));
+        assert_eq!(again["message"], told["message"]);
+        // Other words at the start, and too few of them.
+        assert!(told_with(&told, &message(format!("x{}", &long[1..]))).is_none());
+        assert!(told_with(&told, &message(long[..sure].to_owned())).is_none());
+    }
 
     #[test]
     fn urgency_order() {

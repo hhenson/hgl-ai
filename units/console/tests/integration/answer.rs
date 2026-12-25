@@ -1,4 +1,4 @@
-//! An answer from the real program over the real hub: the console's own key may send it.
+//! An answer from the unit's program over the real hub: the console's own key may send it.
 
 use std::{fs, sync::Arc};
 
@@ -68,15 +68,35 @@ async fn a_signed_in_owners_answer_reaches_unit_owner_and_its_reply_the_page() {
     let proposal = card["id"].as_str().unwrap();
     let path = format!("/api/threads/{id}/proposals/{proposal}/accept");
     let said = json!({ "seen": { "sentence": card["sentence"], "shows": card["shows"] } });
-    let mut post = std::pin::pin!(b.post_json(&path, &said));
+    {
+        let mut post = std::pin::pin!(b.post_json(&path, &said));
+        let given = tokio::select! {
+            r = &mut post => panic!("nothing was asked: {:?}", r.text().await),
+            given = asked.next() => given.unwrap().unwrap(),
+        };
+        let ask = given.message.as_ref().unwrap();
+        assert_eq!((ask.env.v, &ask.body["type"]), (2, &json!("accept")));
+        let reply = json!({ "id": ask.env.id, "state": "done", "value": { "id": id } });
+        owner.answer(ask, reply).await.unwrap();
+        given.ack().await.unwrap();
+        assert_eq!(post.await.status(), 200);
+    }
+
+    // So does a message, under the id that the page gave it.
+    let said = json!({ "id": format!("say-{:032x}", 7), "text": "What waits?" });
+    let mut post = std::pin::pin!(b.post_json("/api/chat", &said));
     let given = tokio::select! {
         r = &mut post => panic!("nothing was asked: {:?}", r.text().await),
         given = asked.next() => given.unwrap().unwrap(),
     };
     let ask = given.message.as_ref().unwrap();
-    assert_eq!((ask.env.v, &ask.body["type"]), (2, &json!("accept")));
-    let reply = json!({ "id": ask.env.id, "state": "done", "value": { "id": id } });
+    assert_eq!(
+        (json!(ask.env.id), &ask.body["type"]),
+        (said["id"].clone(), &json!("start"))
+    );
+    let reply = json!({ "id": ask.env.id, "state": "done", "value": { "id": "c-0123abcd" } });
     owner.answer(ask, reply).await.unwrap();
     given.ack().await.unwrap();
-    assert_eq!(post.await.status(), 200);
+    let answer: serde_json::Value = post.await.json().await.unwrap();
+    assert_eq!(answer, json!({ "thread": "c-0123abcd" }));
 }

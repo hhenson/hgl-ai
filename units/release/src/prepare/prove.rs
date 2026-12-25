@@ -17,7 +17,7 @@ use hgl_ai_kit::{
 };
 use serde_json::json;
 
-use super::{Held, Preparer, set_step};
+use super::{Held, Preparer, rehearse::REHEARSAL, set_step};
 use crate::{
     ask::{self, Refused},
     cut,
@@ -48,22 +48,22 @@ pub(super) enum Looked {
 }
 
 /// Something that is missing at this look.
-struct Missing {
-    key: String,
-    step: &'static str,
-    what: String,
+pub(super) struct Missing {
+    pub key: String,
+    pub step: &'static str,
+    pub what: String,
     /// One that is there already, so none is filed.
-    issue: Option<u64>,
-    title: String,
+    pub issue: Option<u64>,
+    pub title: String,
     /// What the issue says beside its cause.
-    body: String,
+    pub body: String,
     /// Nothing that an agent does brings it.
-    never: bool,
-    landing: Option<Landed>,
+    pub never: bool,
+    pub landing: Option<Landed>,
 }
 
 /// Of a review: what landed.
-struct Landed {
+pub(super) struct Landed {
     pr: Option<u64>,
     commit: String,
     /// The head that a receipt can name.
@@ -80,7 +80,7 @@ struct Open {
 }
 
 /// What became of an ended issue.
-enum Closer {
+pub(super) enum Closer {
     /// The place on `main` of the landing that counts as its mend.
     At(usize),
     Nothing,
@@ -100,7 +100,7 @@ fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
 }
 
-fn earlier(next: &mut Option<Time>, at: Time) {
+pub(super) fn earlier(next: &mut Option<Time>, at: Time) {
     *next = Some(next.map_or(at, |next| next.min(at)));
 }
 
@@ -225,6 +225,11 @@ impl Preparer {
         // The causes that were known.
         let mut closer = None;
         for mut cause in std::mem::take(&mut w.waits.causes) {
+            if cause.step == REHEARSAL {
+                // Looked into once every check holds again.
+                w.waits.causes.push(cause);
+                continue;
+            }
             let blocks = cause.step == "blockers";
             let here = missing.iter().position(|m| m.key == cause.key);
             let undecided = match blocks {
@@ -707,7 +712,7 @@ impl Preparer {
         Ok(None)
     }
 
-    fn cause(&self, m: &Missing) -> Cause {
+    pub(super) fn cause(&self, m: &Missing) -> Cause {
         Cause {
             key: m.key.clone(),
             step: m.step.into(),
@@ -730,7 +735,7 @@ impl Preparer {
     /// Of a blocker, no landing is known to have mended one that was closed by hand, so the
     /// newest counts, whatever the lander says of it (hgl-ai#4341). So it does where the one
     /// that closed it can have come before it was last open.
-    async fn closer(
+    pub(super) async fn closer(
         &self,
         repo: &str,
         after: &[Landing],
@@ -778,7 +783,7 @@ impl Preparer {
     }
 
     /// File an issue for each cause that has none, at most `max_issues` open at once.
-    async fn file_issues(
+    pub(super) async fn file_issues(
         &self,
         run: &Run,
         w: &mut waits::Held,
@@ -888,15 +893,13 @@ impl Preparer {
 
     /// Take the run back to its version, for a cut at or after the landing that its waits
     /// name.
-    async fn cut_anew(&self, r: &Entry, held: &mut Held) -> Result<()> {
+    pub(super) async fn cut_anew(&self, r: &Entry, held: &mut Held) -> Result<()> {
         if r.how.next() == Next::File && r.cut == Cut::BeforeVersionLanding {
             // The number of the old cut is behind that landing.
             let abandoned = held.run.abandoned.iter().map(|a| a.version.clone());
             let abandoned: Vec<_> = abandoned.collect();
-            let since = held.run.since.as_ref().map(|s| s.tag.as_str());
-            let (forge, github) = (self.forge.as_ref(), self.github.as_ref());
-            let view = cut::view(forge, github, r, since, &abandoned).await?;
-            let on_main = view.held(forge, r).await?;
+            let view = self.view_of(r, &held.run).await?;
+            let on_main = view.held(self.forge.as_ref(), r).await?;
             let scheme = cut::scheme(r)?;
             let free = scheme.after(view.version(), &on_main) && !abandoned.contains(&on_main);
             let used = view.tagged.iter().chain(&abandoned).chain([&on_main]);
@@ -1057,7 +1060,7 @@ pub async fn waits_of(hub: &dyn Hub, run: &Run) -> Result<Waits> {
 }
 
 /// `stop`: the cause that a person has to put right, and what it names.
-fn note(step: &str, reason: String, stop: Option<(&str, &str)>) -> Note {
+pub(super) fn note(step: &str, reason: String, stop: Option<(&str, &str)>) -> Note {
     let step = step.into();
     let stop = stop.map(|(cause, of)| (cause.to_owned(), of.to_owned()));
     Note {

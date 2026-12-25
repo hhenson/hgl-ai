@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use futures::FutureExt as _;
 use hgl_ai_deploy::{Boot, Deploy, Options, command, serve, upgrade};
 use hgl_ai_kit::{
     UtcClock,
@@ -7,6 +8,7 @@ use hgl_ai_kit::{
     way::boot_id,
 };
 use std::sync::Arc;
+use tokio::signal::unix::{SignalKind, signal};
 
 use hgl_ai_kit::command::{self as cli, Command, Ctx, Done};
 
@@ -53,8 +55,28 @@ async fn run(options: Options, args: &[String]) -> Result<serde_json::Value> {
             let deploy = Deploy::new(options, signer)?;
             let live = deploy.live();
             let mut running = deploy.start(hub, boot, boot_id().as_deref()).await?;
+            // From here on the signal no longer ends the process by itself.
+            let mut term = signal(SignalKind::terminate())?;
             let mut watch = upgrade::watch_binary(live);
-            tokio::select! {_=upgrade::fired(&mut watch)=>running.stop().await?,_=running.wait(|_|false)=>running.join().await?,}
+            let asked = tokio::select! {
+                biased;
+                _ = term.recv() => {
+                    running.stop_in_time().await?;
+                    true
+                }
+                _ = upgrade::fired(&mut watch) => {
+                    running.stop().await?;
+                    // The service manager can ask while the last message is finished.
+                    term.recv().now_or_never().is_some()
+                }
+                _ = running.wait(|_| false) => {
+                    running.join().await?;
+                    false
+                }
+            };
+            if asked {
+                return Ok(serde_json::json!({"stopped": true}));
+            }
             std::process::exit(upgrade::EXIT_RESTART);
         }
         ["agent"] => {

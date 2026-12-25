@@ -473,6 +473,11 @@ const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 /** The roles in one order. `all` has the others in it. */
 const whom = (roles) => (roles.includes("all") ? ["all"] : FOR.filter((r) => roles.includes(r)));
 
+/** A line as each card of it shows it: whom it is for, and where and when it was said. */
+const told = (docs, line) => ({
+  text: line.text, roles: line.roles.map(forWhom), thread: line.thread ? { id: line.thread, title: docs[ASKED + line.thread]?.title ?? "" } : null, at: time(line.at),
+});
+
 /**
  * The owner's ways of working, each with its earlier versions, the newest first; and the lines
  * that were taken out, the last one first. `past` has the versions of each line by its id, the
@@ -480,8 +485,7 @@ const whom = (roles) => (roles.includes("all") ? ["all"] : FOR.filter((r) => rol
  */
 export function ways(docs, past = {}) {
   const now = docs[RULES]?.ways ?? {};
-  const said = (line) => ({ line, text: line.text, roles: line.roles.map(forWhom), thread: thread(line.thread), at: time(line.at) });
-  const thread = (id) => (id ? { id, title: docs[ASKED + id]?.title ?? "" } : null);
+  const said = (line) => ({ line, ...told(docs, line) });
   const before = (id, line) => {
     const all = (past[id] ?? []).toReversed();
     return (line && equal(all[0]?.line, line) ? all.slice(1) : all).filter((v) => v.line).map((v) => ({ ...said(v.line), from: time(v.at), same: equal(v.line, line) }));
@@ -577,7 +581,7 @@ function cost(rows, locale) {
 }
 
 /** A part of a document's name, as `key_token` of kit/src/hub/seat.rs writes a seat's. */
-const token = (name) => name.replace(/[^A-Za-z0-9-]/g, (c) => `_${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
+export const token = (name) => name.replace(/[^A-Za-z0-9-]/g, (c) => `_${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
 
 /** The longest that notifier gathers events or has one wait, whatever the rules say
  *  (units/notifier/src/wake.rs). */
@@ -689,6 +693,12 @@ const ACTS = {
 const value = (v) =>
   v === null || v === undefined ? { says: "not set" } : typeof v === "object" ? { says: JSON.stringify(v, null, 2), block: true } : { says: String(v), code: true };
 
+/** A line of the page "How you work" as a value: `line` is what its card there shows. */
+function lineValue(docs, v, none) {
+  if (v === null) return { says: none };
+  return typeof v?.text === "string" && Array.isArray(v.roles) ? { says: v.text, line: told(docs, v) } : value(v);
+}
+
 /** What stands under the sentence of a proposal: what unit owner read itself, and what the
  *  request names. Each has its name and what it `says`. */
 function facts(p, t, docs, status) {
@@ -701,9 +711,12 @@ function facts(p, t, docs, status) {
     if (body.repo && body.number) add(name, `${body.repo}#${body.number}`, { url: link(status.issue_url, body.repo, body.number) });
   };
   if (p.act === "rule" || p.act === "way") {
-    add("Key", shows.key ?? body.key, { code: true });
-    if ("now" in shows || "then" in shows) change(value(shows.now), value(shows.then));
-    else change({ says: "not stated" }, value(body.value));
+    const key = shows.key ?? body.key;
+    const one = p.act === "way" && key?.startsWith("ways.");
+    const has = (v, none) => (one ? lineValue(docs, v, none) : value(v));
+    add("Key", key, { code: true });
+    if ("now" in shows || "then" in shows) change(has(shows.now, "no such line"), has(shows.then, "taken out"));
+    else change({ says: "not stated" }, has(body.value, "taken out"));
   } else if (p.act === "deploy") {
     add("Unit", shows.unit ?? body.unit);
     if ("now" in shows || "then" in shows) change(value(shows.now), value(shows.then));
@@ -764,7 +777,8 @@ const ofPowers = (key) => key === "powers" || Boolean(key?.startsWith("powers.")
 
 /**
  * The proposals of every thread: those that wait for the owner's tap, the oldest first; those
- * on their way; and those that ended within a day, the newest first.
+ * on their way; and those that ended within a day, the newest first. `all` has the older ones
+ * too, in the order in which they came: a thread keeps its cards.
  */
 export function proposals(docs, status, now) {
   const rows = under(docs, ASKED).flatMap(([, t]) => (t.proposals ?? []).map((p) => {
@@ -801,19 +815,21 @@ export function proposals(docs, status, now) {
   // section and a key in it change each other. What was not changed by a proposal is not known
   // here: src/tap.rs looks into the rules themselves.
   const rules = rows.filter((r) => r.rule);
+  const lately = (r) => now - (r.ended ?? r.at) < DAY;
   const place = (r) => (r.state === "doing" ? Infinity : r.state === "done" ? r.ended ?? r.at : -Infinity);
   const touches = (a, b) => a.rule === b.rule || a.rule.startsWith(`${b.rule}.`) || b.rule.startsWith(`${a.rule}.`);
   for (const [i, r] of rules.entries()) {
     const others = rules.filter((o) => o !== r && touches(o, r));
-    r.back = r.state === "done" && r.had && !others.some((o) => place(o) > place(r) || (place(o) === place(r) && rules.indexOf(o) > i));
+    r.back = r.state === "done" && r.had && lately(r) && !others.some((o) => place(o) > place(r) || (place(o) === place(r) && rules.indexOf(o) > i));
     // What became of the change back is on a card of its own.
     if (r.state === "done") r.mark = [r.state, ...others.map((o) => `${o.row} ${o.state}`)].join(", ");
   }
   const old = (a, b) => a.at - b.at || text(a.row, b.row);
   return {
+    all: rows.toSorted(old),
     open: rows.filter((r) => r.state === "waiting").sort(old),
     doing: rows.filter((r) => r.state === "doing").sort(old),
-    over: rows.filter((r) => r.became && now - (r.ended ?? r.at) < DAY).sort((a, b) => (b.ended ?? b.at) - (a.ended ?? a.at) || text(a.row, b.row)),
+    over: rows.filter((r) => r.became && lately(r)).sort((a, b) => (b.ended ?? b.at) - (a.ended ?? a.at) || text(a.row, b.row)),
   };
 }
 

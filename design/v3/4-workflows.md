@@ -1131,7 +1131,7 @@ sequenceDiagram
     Ro->>F: the round end: git push (the task's branch)
     Note over Ro,L: the change is built, reviewed and landed as any change (workflows 2 to 5)
     Bu->>Bu: checks layers: the layer is under its cap, each line names its record
-    Rv->>L: the sign-off or the check that this layer needs
+    Rv->>L: the sign-off or the designer's read that this layer needs
     L->>F: git merge to main, which is the layer's new version
 ```
 
@@ -1155,8 +1155,10 @@ sequenceDiagram
   the task's own number, as for every change. A topic whose task is a change to a layer
   proposes nothing more when it closes. The change is made in the repository that holds
   the layer, and is built, reviewed and landed there. The architect signs off a change to
-  the designer's layer, and the operator checks a change to the architect's. What the
-  lander needs for it is a landing setting, as for every change.
+  the designer's layer. The designer reads a change to the architect's or to the core,
+  as it reads a change to a contract (the owner, 2026-12-25, hgl-ai#2451). What the lander
+  needs for it is a landing setting, as for every change: `signoff_paths` for the first
+  and `read_paths` for the second (to come: hgl-ai#5142 to #5145).
 - **A worker distils through the architect.** A worker's handoff record has a part for
   what it would add to a layer: a pitfall, a convention that it had to find out. When
   the worker is cleared, its role sends those lines to the architect seat as a `distil`
@@ -1167,21 +1169,29 @@ sequenceDiagram
   record that it rests on. Its turn runs in a session of its own, from the base, and the
   bridge has that session forgotten when the turn ends. So a note that comes after the
   task has closed, or from a task that the architect never worked on, opens nothing
-  again and leaves nothing to clear. Whether the notes of many workers are gathered
-  into one for a layer is open (hgl-ai#2451, question 8).
+  again and leaves nothing to clear.
+- **The workers' lines come once a day** (hgl-ai#2451, question 8; to come:
+  hgl-ai#5110 and #5111, until then each note has a turn at once). The bridge keeps the
+  `distil` notes until the next tick of the schedule `distil`, and one turn takes all that
+  wait, 50 at most. The rest go into the turn after it. So a line that several workers sent
+  is seen as such, which is the best sign that it belongs in a layer. The turn opens one
+  task at most for a layer, and where one is open it comments there. A layer that cannot
+  be used is named with the reason, and the others go on. A turn that dies before it
+  opened a task runs once more.
 - **The designer's layer is its own.** The designer is a control role of its own, so the
   rule of one layer for a role gives it one, and the architect another.
-- **A layer has a cap and an owner,** stated at the head of its file. `checks layers`
+- **A layer has a cap and a keeper,** stated at the head of its file. `checks layers`
   refuses a change that takes it past the cap, or that adds a line which names no
-  record. A version that shortens a layer is adopted only after a back-test,
+  record. Lines are taken out, merged or reworded to save room only after a back-test,
   `hgl-ai backtest`, has replayed recorded questions against the short and the full
-  text.
+  text. A line whose record changed, was withdrawn or was wrong goes as in any change.
 - **A new version is read by the next session that starts.** A session that is live is
   given the change with its next turn. The base comes first in every session and
   changes only by version, so the provider's prompt cache serves it again.
 - **A layer is no record.** The decision stays in its issue or its ruling, and the line
   names it. Where a layer and the record disagree, the record decides, and the role
-  that meets the conflict opens an issue against the layer.
+  that meets the conflict reports it ([page 2](2-architecture.md#context-in-layers),
+  point 2).
 - A ruling that changes is followed by a change to the lines that name it, by the same
   road.
 

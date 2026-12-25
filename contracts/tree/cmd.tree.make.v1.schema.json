@@ -217,7 +217,7 @@
             "base": {
               "type": "string",
               "pattern": "^[0-9a-f]{40}$",
-              "description": "The commit of `main` that the gate names, a full hash; never the moving branch."
+              "description": "The commit of `main`, or a staged merge that the lander keeps on the forge, that the gate names, a full hash; never the moving branch."
             }
           },
           "required": [
@@ -318,7 +318,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.tree.make: `hgl-ai tree make --request FILE --json`: take the task's tree for one user (a turn, a build or a test run), making it where there is none; an existing tree is kept, with its build output. A task's tree (v2 Trees::create, crates/tree/src/lib.rs, a library call today), or a repository's main tree on a build host (card). A task's place on a host is named by the task (`hgl-ai#2734`) and by nothing else: not by a seat, an account or the builder; the same name on every host that holds one. In it: the task's one tree, `<host>=<repo>=<issue>` (written `hgl-ai#2734`), and at most one of each of three other trees, `<host>=<repo>=<issue>=<suffix>` (written `hgl-ai#2734-test`, `-debug`, `-gate`); a main tree for builds of `main` is `<host>=<repo>`. Keys are `=`-separated (no host, repository or number holds `=`, and no key holds a `#`). v2's tree_key `<host>.<seat>.<repo>-<issue>[-review]` names a tree v2 made. Level: the task's. Refused (code `in-use`) while another user has it, and (`removed`) for a task whose place was removed. The user holds the tree until `tree free` releases it. `tree make` runs again for the same user without an `in-use` refusal, so the user can retry if the result was lost. Exit 0 needs the request and the result; an error (exit 1, 2, 3, 10) may lack the request, where FILE is missing or bad. Added (hgl-ai#4418): `request.life`; a place whose task was opened again is made again for the new life, on the branch that it had where the request names none. Added (hgl-ai#3087): `request.recover`, the recovery form for an owed round end, and `result.refresh`.",
+  "description": "cmd.tree.make: `hgl-ai tree make --request FILE --json`: take the task's tree for one user (a turn, a build or a test run), making it where there is none; an existing tree is kept, with its build output. A task's tree (v2 Trees::create, crates/tree/src/lib.rs, a library call today), or a repository's main tree on a build host (card). A task's place on a host is named by the task (`hgl-ai#2734`) and by nothing else: not by a seat, an account or the builder; the same name on every host that holds one. In it: the task's one tree, `<host>=<repo>=<issue>` (written `hgl-ai#2734`), and at most one of each of three other trees, `<host>=<repo>=<issue>=<suffix>` (written `hgl-ai#2734-test`, `-debug`, `-gate`); a main tree for builds of `main` is `<host>=<repo>`. Keys are `=`-separated (no host, repository or number holds `=`, and no key holds a `#`). v2's tree_key `<host>.<seat>.<repo>-<issue>[-review]` names a tree v2 made. Level: the task's. Refused (code `in-use`) while another user has it, and (`removed`) for a task whose place was removed. The user holds the tree until `tree free` releases it. `tree make` runs again for the same user without an `in-use` refusal, so the user can retry if the result was lost. Exit 0 needs the request and the result; an error (exit 1, 2, 3, 10) may lack the request, where FILE is missing or bad. Added (hgl-ai#4418): `request.life`; a place whose task was opened again is made again for the new life, on the branch that it had where the request names none. A later life is not refused for work that a removal saved (cmd.tree.remove `salvage`), as `hgl-ai tree reopen` is (`not-on-forge`): a task that was opened again waits for no person. The place is made without that work. The saved files stay where the removal put them, outside the place, and the place's records go on naming them. `result.saved` (added, hgl-ai#4484) names them, so that the caller can tell the new life's worker. Added (hgl-ai#3087): `request.recover`, the recovery form for an owed round end, and `result.refresh`.",
   "oneOf": [
     {
       "properties": {
@@ -539,6 +539,14 @@
               "pattern": "^[0-9a-f]{40}$",
               "description": "A full commit."
             },
+            "saved": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "description": "Added (hgl-ai#4484): what the removals of this place in earlier lives saved and is still there, each as cmd.tree.remove's `salvage` named it, for this host's use only. The tree does not hold that work. Absent: there is none, or tree does not state it."
+            },
             "refresh": {
               "type": "object",
               "properties": {
@@ -647,7 +655,7 @@
             "code": {
               "type": "string",
               "minLength": 1,
-              "description": "A short stable reason: `in-use` (another user has it, named in `error`; with `recover`, one that is not the turn it names), `not-at-head` (a reviewer's tree stands elsewhere on the host where the task is worked), `not-clean`, `removed` (the place was removed at its task's end: tree makes no place for that task again)."
+              "description": "A short stable reason: `in-use` (another user has it, named in `error`; with `recover`, one that is not the turn it names), `not-at-head` (a reviewer's tree stands elsewhere on the host where the task is worked), `not-clean`, `removed` (the place was removed at its task's end: tree makes no place for the life that ended, nor for one before it)."
             },
             "id": {
               "type": "string",

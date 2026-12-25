@@ -2,7 +2,8 @@
 //! (hgl-ai#3528). How a unit lays out its own text stays with the unit.
 
 use regex::Regex;
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -31,17 +32,24 @@ macro_rules! blank {
 
 /// The name of a field with a secret value, up to where the value starts, or the scheme of
 /// a credential without a name. A name may have a prefix, as an environment variable has.
-/// `seed` takes none: a failing test's `random_seed=42` is evidence.
+/// `seed` takes none: a failing test's `random_seed=42` is evidence. The white space after a
+/// scheme is left to [`BLANK`]: the next name can start with a tab that an escape writes.
 static NAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?i)(?:\\[nrt]|\b)(?:(?:Bearer|Basic)[ \t]+",
-        r"|(?:(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|api[_-]?key|(?:access[_-]?)?token",
+        r"(?i)(?:\\[nrt]|\b)(?:",
+        r"(?:(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|api[_-]?key|(?:access[_-]?)?token",
         r"|secret(?:[_-]access[_-]key)?|authorization)|seed)",
         r#"\\*["']?"#,
         blank!(),
-        r"*[:=]{1,2}>?[ \t]*)",
+        r"*[:=]{1,2}>?[ \t]*",
+        r"|(?:Bearer|Basic)\b)",
     ))
     .expect("name pattern")
+});
+
+/// The white space after a scheme without a name, up to where its credential is measured.
+static BLANK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(r"^(?:[ \t]+|\\+t", blank!(), "*)")).expect("blank pattern")
 });
 
 /// Whether a value under this name, as of an environment variable, is masked as a credential.
@@ -125,6 +133,19 @@ enum Step {
     },
     /// The quote `close` closed a fragment that `open` opened.
     Closed { close: usize, open: Quote },
+    /// Text in a shell's quote `open` around the field, of a value that has quotes of its
+    /// own there, as in `sh -c 'TOKEN='\''a b'\'' x'`: whether it is `quoted` in those.
+    Nested { open: usize, quoted: bool },
+}
+
+/// The text in the quotes around a whole field.
+struct Enclosed {
+    /// Its end, before the closing quote.
+    end: usize,
+    /// Whether it has more than one of a shell's fragments.
+    fragments: bool,
+    /// Whether each of its quotes can be read in one way only.
+    sure: bool,
 }
 
 /// The line of a name, with its quotes read once for all names on it. No value goes on after
@@ -133,6 +154,11 @@ enum Step {
 struct Line {
     end: usize,
     quotes: Vec<Token>,
+    /// Where white space, a comma or a semicolon stands.
+    stops: Vec<usize>,
+    /// What the values on the line have read of it, and how much they may.
+    work: Cell<usize>,
+    most: usize,
 }
 
 impl Line {
@@ -142,17 +168,20 @@ impl Line {
             .map_or(from, |n| from + n + 1);
         let mut quotes: Vec<Token> = Vec::new();
         let mut last = [None; 2];
+        let mut stops = Vec::new();
         let mut slashes = 0;
         let mut end = s.len();
-        for (i, mark) in s.bytes().enumerate().skip(start) {
-            read(1);
-            match mark {
-                b'\r' | b'\n' => {
+        for (i, c) in s[start..].char_indices() {
+            let i = start + i;
+            read(c.len_utf8());
+            match c {
+                '\r' | '\n' => {
                     end = i;
                     break;
                 }
-                b'\\' => slashes += 1,
-                b'"' | b'\'' => {
+                '\\' => slashes += 1,
+                '"' | '\'' => {
+                    let mark = if c == '"' { b'"' } else { b'\'' };
                     let (at, this) = (i - slashes, quotes.len());
                     if let Some(last) = last[usize::from(mark == b'"')].replace(this) {
                         quotes[last].next = Some(this);
@@ -169,10 +198,43 @@ impl Line {
                     });
                     slashes = 0;
                 }
-                _ => slashes = 0,
+                _ => {
+                    slashes = 0;
+                    if c.is_whitespace() || ",;".contains(c) {
+                        stops.push(i);
+                    }
+                }
             }
         }
-        Self { end, quotes }
+        Self {
+            end,
+            quotes,
+            stops,
+            work: Cell::new(0),
+            most: 4 * (end - start) + 4096,
+        }
+    }
+
+    /// Counts what the values read of the line.
+    fn read(&self, bytes: usize) {
+        read(bytes);
+        self.work.set(self.work.get() + bytes);
+    }
+
+    /// Whether the values have read the line so often that each further one takes the rest of
+    /// it, unread. Only names in many different quotes before one long value come to that.
+    fn is_spent(&self) -> bool {
+        self.work.get() > self.most
+    }
+
+    /// The first of [`Line::stops`] in a range.
+    fn stop(&self, range: Range<usize>) -> Option<usize> {
+        self.read(1);
+        let next = self.stops.partition_point(|stop| *stop < range.start);
+        self.stops
+            .get(next)
+            .copied()
+            .filter(|stop| *stop < range.end)
     }
 
     /// The quote whose backslashes start at `at`.
@@ -200,7 +262,7 @@ impl Line {
         let level = open.slashes;
         let mut at = self.quotes[after].next;
         while let Some(close) = at {
-            read(1);
+            self.read(1);
             let Token { quote, next, .. } = self.quotes[close];
             if quote.slashes <= level || (quote.slashes - level).is_multiple_of(2 * (level + 1)) {
                 return Some((close, false));
@@ -238,6 +300,32 @@ impl Line {
         let open = self.joined(first)?;
         let last = last.filter(|last| quote.slashes > last.slashes)?;
         (self.quotes[open].quote == last).then(|| opens(open))
+    }
+
+    /// The quote that opens a shell's text in the quotes `outer` again right after `close`
+    /// closed it, for a quote that the text has: `'\''` or `'"'"'`.
+    fn reopened(&self, close: usize, outer: Quote) -> Option<usize> {
+        match self.quoted_quote(self.joined(close)?, Some(outer))? {
+            Step::Opens { open, .. } if self.quotes[open].quote == outer => Some(open),
+            _ => None,
+        }
+    }
+
+    /// The end of the text in the shell's `$'` at `open` if the first quote that closes it is
+    /// an escaped one in `json`.
+    fn json_end(&self, open: usize, json: impl Fn(Quote) -> bool) -> Option<usize> {
+        let close = |after| self.closed(after, self.quotes[open].quote, true);
+        let mut last = close(open)?.0;
+        if !json(self.quotes[last].quote) {
+            return None;
+        }
+        while json(self.quotes[last].quote) {
+            let Some((next, _)) = close(last) else {
+                return Some(self.end);
+            };
+            last = next;
+        }
+        Some(self.quotes[last].at)
     }
 
     /// How the value goes on at the quote `at`, after a fragment in the quote `last` or after
@@ -293,36 +381,92 @@ impl Line {
         }
     }
 
+    /// The quotes at `at`, right after a word, that open a fragment of the word whatever its
+    /// text starts with, as in `hunter" two"`: one that is not `around` the field and is
+    /// closed by another than those, or one of another kind right after an escaped quote.
+    fn suffixes(&self, s: &str, at: usize, around: impl Fn(Quote) -> bool) -> [Option<Step>; 2] {
+        let kind = |quote: usize| self.quotes[quote].quote;
+        let opens = |open: usize| {
+            let quote = kind(open);
+            if around(quote) {
+                return None;
+            }
+            let (close, _) = self.closed(open, quote, self.is_literal(s, open))?;
+            (!around(kind(close))).then_some(Step::Opens {
+                open,
+                after: open,
+                unclosed: Unclosed::Outside,
+            })
+        };
+        let second = self.joined(at);
+        let second = second.filter(|second| kind(*second).slashes < kind(at).slashes);
+        [opens(at), second.and_then(opens)]
+    }
+
+    /// Whether a `Digest` parameter's value follows `text`: `=`, then only horizontal white space.
+    fn separates(&self, text: &str) -> bool {
+        let mut text = text;
+        loop {
+            let before = text.trim_end_matches([' ', '\t']);
+            self.read(text.len() - before.len() + 1);
+            let tab = before.strip_suffix('t').filter(|t| t.ends_with('\\'));
+            match tab {
+                Some(tab) => {
+                    text = tab.trim_end_matches('\\');
+                    self.read(tab.len() - text.len());
+                }
+                None => return before.ends_with('='),
+            }
+        }
+    }
+
     /// Whether the quote is a shell's `$'`, in which a backslash escapes.
     fn is_literal(&self, s: &str, quote: usize) -> bool {
         s[..self.quotes[quote].at].ends_with('$')
     }
 
-    /// The end of the text in the quote `open` around a whole field, before the closing
-    /// quote, and whether it has more than one of a shell's fragments. Text that stays open
+    /// The text in the quote `open` around a whole field. Text that stays open
     /// ends with its line. With `parameters`, a quote after `=` opens a parameter's value.
-    /// `ends` has the end after each step that an earlier text went through.
+    /// `ends` has the end after each step that an earlier text went through, `context` what
+    /// `around` depends on.
     fn enclosed(
         &self,
         s: &str,
         open: usize,
         parameters: bool,
         around: impl Fn(Quote) -> bool,
-        ends: &mut HashMap<Step, usize>,
-    ) -> (usize, bool) {
-        let mut step = Step::Opens {
+        context: Context,
+        ends: &mut Ends,
+    ) -> Enclosed {
+        let first = Step::Opens {
             open,
             after: open,
             unclosed: Unclosed::Line,
         };
-        let mut end = self.end;
+        // Each step, and whether it is after the first fragment.
+        let mut steps = vec![(first, false)];
+        let mut seen = HashSet::new();
+        let mut end = 0;
         let mut passed = Vec::new();
-        let mut fragments = false;
-        loop {
-            if fragments {
-                if let Some(known) = ends.get(&step) {
-                    end = *known;
-                    break;
+        let (mut fragments, mut sure) = (false, true);
+        // Where a quote can be read in two ways, the text has that of both.
+        while let Some((step, fragment)) = steps.pop() {
+            if self.is_spent() {
+                end = self.end;
+                break;
+            }
+            self.read(1);
+            if !seen.insert((step, fragment)) {
+                continue;
+            }
+            if fragment {
+                fragments = true;
+                if let Some((known, read_in)) = ends.get(&step) {
+                    // In other quotes the text can go on for longer.
+                    end = end.max(*known);
+                    if *read_in == context {
+                        continue;
+                    }
                 }
                 passed.push(step);
             }
@@ -334,46 +478,68 @@ impl Line {
                 } => {
                     let literal = self.is_literal(s, open);
                     let quote = self.quotes[open].quote;
-                    let closed = |after| self.closed(after, quote, literal).map(|c| c.0);
-                    let Some(close) = closed(after) else {
-                        if unclosed == Unclosed::Line {
-                            end = self.end;
-                        }
-                        break;
-                    };
-                    let last = &self.quotes[close];
-                    if parameters && separates(&s[self.quotes[after].text()..last.at]) {
-                        let Some(after) = closed(close) else {
-                            end = self.end;
-                            break;
-                        };
-                        step = Step::Opens {
+                    let closed = |after| self.closed(after, quote, literal);
+                    let mut on = |after| {
+                        let step = Step::Opens {
                             open,
                             after,
                             unclosed,
                         };
+                        steps.push((step, fragment));
+                    };
+                    let Some((close, shell)) = closed(after) else {
+                        if unclosed == Unclosed::Line {
+                            end = self.end;
+                        }
                         continue;
+                    };
+                    if shell {
+                        sure = false;
+                        on(close);
                     }
-                    end = last.text() - 1 - quote.slashes.min(last.quote.slashes);
-                    step = Step::Closed { close, open: quote };
+                    let last = &self.quotes[close];
+                    if parameters && self.separates(&s[self.quotes[after].text()..last.at]) {
+                        let mut value = close;
+                        loop {
+                            let Some((after, shell)) = closed(value) else {
+                                end = self.end;
+                                break;
+                            };
+                            on(after);
+                            if !shell {
+                                break;
+                            }
+                            sure = false;
+                            value = after;
+                        }
+                        if !shell {
+                            continue;
+                        }
+                    }
+                    end = end.max(last.text() - 1 - quote.slashes.min(last.quote.slashes));
+                    steps.push((Step::Closed { close, open: quote }, fragment));
                 }
                 Step::Closed { close, open } => {
                     let Some(next) = self.joined(close) else {
-                        break;
+                        continue;
                     };
-                    step = self.next(s, next, Some(open), &around);
+                    let step = self.next(s, next, Some(open), &around);
                     match step {
-                        Step::Closed { close, .. } => end = self.quotes[close].text(),
+                        Step::Closed { close, .. } => end = end.max(self.quotes[close].text()),
                         Step::Opens { unclosed, .. } if unclosed != Unclosed::Apostrophe => {}
-                        _ => break,
+                        _ => continue,
                     }
-                    fragments = true;
+                    steps.push((step, true));
                 }
-                Step::Ends(_) | Step::Word(_) | Step::Stops(_) => break,
+                Step::Ends(_) | Step::Word(_) | Step::Stops(_) | Step::Nested { .. } => {}
             }
         }
-        ends.extend(passed.into_iter().map(|step| (step, end)));
-        (end, fragments)
+        ends.extend(passed.into_iter().map(|step| (step, (end, context))));
+        Enclosed {
+            end,
+            fragments,
+            sure,
+        }
     }
 }
 
@@ -408,14 +574,30 @@ impl Open {
     }
 }
 
+/// What the reading of a value depends on besides its steps. Whether a later quote is around
+/// the field follows from the first two.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Context {
+    /// How many quotes of the line stand before the name.
+    passed: usize,
+    /// The quote right before the name.
+    before: Option<Quote>,
+    /// Whether the name has a `Digest` header, whose quotes are its parameters'.
+    digest: bool,
+}
+
+/// Where a text ends after each step, and the context in which that was read. In another one
+/// the text can go on for longer.
+type Ends = HashMap<Step, (usize, Context)>;
+
 /// What the names on one line share. Each line has its own: to clear a map takes as long as
 /// it once was large.
 #[derive(Default)]
 struct Shared {
-    /// Where a value ends after each step.
-    values: HashMap<Step, usize>,
+    /// Where a value ends after each step, in each of the two [`fields`] readings.
+    values: [Ends; 2],
     /// Where a text in quotes around a field ends after each step.
-    enclosed: HashMap<Step, usize>,
+    enclosed: Ends,
     /// The first quotes of the line, so many of which `open` has passed.
     passed: usize,
     /// The open quotes, as text with escapes and as a shell reads it.
@@ -425,7 +607,8 @@ struct Shared {
 impl Shared {
     fn room(&self) -> usize {
         let places = self.open.iter().map(|open| open.places.capacity());
-        self.values.capacity() + self.enclosed.capacity() + places.sum::<usize>()
+        let values = self.values.iter().map(HashMap::capacity);
+        values.sum::<usize>() + self.enclosed.capacity() + places.sum::<usize>()
     }
 
     /// Pass the quotes of the line up to `to`.
@@ -442,23 +625,6 @@ impl Shared {
     }
 }
 
-/// Whether a `Digest` parameter's value follows `text`: `=`, then only horizontal white space.
-fn separates(text: &str) -> bool {
-    let mut text = text;
-    loop {
-        let before = text.trim_end_matches([' ', '\t']);
-        read(text.len() - before.len() + 1);
-        let tab = before.strip_suffix('t').filter(|t| t.ends_with('\\'));
-        match tab {
-            Some(tab) => {
-                text = tab.trim_end_matches('\\');
-                read(tab.len() - text.len());
-            }
-            None => return before.ends_with('='),
-        }
-    }
-}
-
 /// Whether a quote that ends at `at` ends the value too: what follows is no part of a word.
 fn value_ends(s: &str, at: usize) -> bool {
     let next = s[at..].chars().next();
@@ -468,31 +634,43 @@ fn value_ends(s: &str, at: usize) -> bool {
 /// The byte ranges of the named fields in `s`, each from its name to the end of its value.
 /// A value ends at its closing quote, or at white space, a comma, a semicolon or a closing
 /// bracket outside quotes; a bracket inside a word does not end it, nor does a quote. The
-/// fragments that a shell joins to one word are one value. A quote that stays open ends
-/// with its line. After the scheme `Digest` the value is the rest of the line, or of the
-/// quotes around the header. Each name is found on its own, so no value can take the name
-/// of the field after it (hgl-ai#3506).
+/// fragments that a shell joins to one word are one value. Where a quote stands right before
+/// a name with `=`, as a shell quotes a whole word, the value has all text in it. A quote
+/// that stays open ends with its line. After the scheme `Digest` the value is the rest of
+/// the line, or of the quotes around the header. Each name is found on its own, so no value
+/// can take the name of the field after it (hgl-ai#3506).
 fn fields(s: &str) -> Vec<Range<usize>> {
     // Names can share a run of schemes and a value's end. These keep the search linear in
     // the text: the last two runs, before and in a quote, and whether `Digest` is in them,
-    // the last value, the last stretch without a quote, the end of the last `Digest` value,
-    // and what the names of the line share.
+    // the last value of each reading, the last stretch without a quote, the end of the last
+    // `Digest` value and whether it is sure, and what the names of the line share.
     let mut runs = [(0..0, false), (0..0, false)];
-    let mut value: Option<Range<usize>> = None;
+    let mut values: [Option<(Range<usize>, Context)>; 2] = [None, None];
     let mut plain = 0..0;
     let mut word_end = 0;
     let mut digest_end = 0;
+    let mut digest_sure = true;
     let mut line = Line::default();
     let mut shared = Shared::default();
     let mut found = Vec::new();
     for name in NAME.find_iter(s) {
+        let named = name.as_str().contains([':', '=']);
+        // Where the text starts that a credential without a name must be long enough in.
+        let mut text = name.end();
+        if !named {
+            let Some(blank) = BLANK.find(&s[text..]) else {
+                continue;
+            };
+            read(blank.len());
+            text += blank.len();
+        }
+        let escaped = s[name.end()..text].starts_with('\\');
         if name.start() >= line.end {
             line = Line::new(s, line.end, name.start());
             read(shared.room());
             shared = Shared::default();
         }
         shared.pass(s, &line, name.end());
-        let named = name.as_str().contains([':', '=']);
         let mut after_scheme = |at: usize| {
             if let Some((run, digest)) = runs.iter().find(|(run, _)| run.contains(&at)) {
                 return (run.end, *digest);
@@ -524,29 +702,81 @@ fn fields(s: &str) -> Vec<Range<usize>> {
             values: ends,
             enclosed,
             open,
-            ..
+            passed,
         } = &mut shared;
+        let context = Context {
+            passed: *passed,
+            before: before_quote,
+            digest,
+        };
         // However the line is read. The quote before the name is the one that a text around
         // the field is in.
         let is_open = |quote| open.iter().all(|open| open.places.contains_key(&quote));
         let around = |quote| is_open(quote) && before_quote != Some(quote);
-        if named && digest && name.start() >= digest_end {
-            digest_end = header.map_or(line.end, |open| {
-                line.enclosed(s, open, true, around, &mut HashMap::new()).0
-            });
-            found.push(name.start()..digest_end);
-        } else if let Some(open) = before
-            && let (end, true) = line.enclosed(s, open, false, around, enclosed)
+        // Whether the backslashes write an escaped quote in a JSON string around the field:
+        // inside n other strings, 2 to the power n + 1 of them write one.
+        let json = |quote: Quote| {
+            let level = quote.slashes.trailing_zeros();
+            quote.slashes > 0
+                && level > 0
+                && open[0].places.contains_key(&Quote {
+                    slashes: (1 << (level - 1)) - 1,
+                    mark: b'"',
+                })
+        };
+        let word = first.is_none()
+            && name.as_str().ends_with('=')
+            && before_quote.is_some_and(|quote| open.iter().any(|o| o.places.contains_key(&quote)));
+        // A header inside the text of another one ends with it, if that end is sure.
+        let inside = name.start() < digest_end;
+        let header_text = named && digest && !(inside && digest_sure);
+        if header_text {
+            let text = header
+                .map(|open| line.enclosed(s, open, true, around, context, &mut HashMap::new()));
+            let (end, sure) = text.map_or((line.end, true), |text| (text.end, text.sure));
+            digest_end = digest_end.max(end);
+            digest_sure = sure && !inside || digest_end == line.end;
+            found.push(name.start()..end);
+        }
+        if (inside || !header_text)
+            && let Some(open) = before
+            && let Enclosed { end, fragments, .. } =
+                line.enclosed(s, open, false, around, context, enclosed)
+            && (fragments || word)
         {
             found.push(name.start()..end);
         }
 
-        let known = value.as_ref().filter(|value| value.start == from);
-        let end = if let Some(value) = known {
-            value.end
-        } else {
-            let around = |quote| is_open(quote) || before_quote == Some(quote);
+        if let Some(open) = before
+            && word
+            && line.is_literal(s, open)
+            && line.quotes[open].quote.slashes == 0
+            && let Some(end) = line.json_end(open, json)
+        {
+            found.push(name.start()..end);
+        }
+
+        // The value is read twice, and has the text of both readings. The second one, with a
+        // scheme before an escaped tab, with nested quotes and with JSON's escapes, keeps its
+        // ends apart: they can only add to those of the first.
+        let mut longest = from;
+        for (second, (ends, value)) in [false, true]
+            .into_iter()
+            .zip(ends.iter_mut().zip(&mut values))
+        {
+            if escaped && !second {
+                continue;
+            }
             let mut end = from;
+            if let Some((value, read_in)) = value.as_ref().filter(|(value, _)| value.start == from)
+            {
+                longest = longest.max(value.end);
+                // A name in the same quotes is part of the field that has this value.
+                if (read_in.passed, read_in.digest) == (context.passed, digest) {
+                    continue;
+                }
+            }
+            let around = |quote| is_open(quote) || before_quote == Some(quote);
             let mut passed = Vec::new();
             let mut steps = vec![first.map_or(Step::Word(from), |open| {
                 let empty = |quote: &usize| {
@@ -561,18 +791,34 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                     unclosed: Unclosed::Line,
                 }
             })];
+            if second
+                && let Some(first) = first
+                && line.quotes[first].quote.mark == b'\''
+                && let Some(open) = line.reopened(first, line.quotes[first].quote)
+            {
+                steps.push(Step::Nested { open, quoted: true });
+            }
             // Where a quote can be read in two ways, the value has the text of both. A step
-            // that an earlier name went through adds what that name's value has.
+            // that an earlier name went through adds what that name's value has. It is gone
+            // through again if that name is in other quotes.
             while let Some(step) = steps.pop() {
+                if line.is_spent() {
+                    end = line.end;
+                    break;
+                }
+                line.read(1);
                 if let Step::Ends(at) = step {
                     end = end.max(at);
                     continue;
                 }
-                if let Some(known) = ends.get(&step) {
-                    end = end.max(*known);
-                    continue;
+                let known = ends.get(&step).copied();
+                if let Some((known, read_in)) = known {
+                    end = end.max(known);
+                    if read_in == context {
+                        continue;
+                    }
                 }
-                ends.insert(step, 0);
+                ends.insert(step, (known.map_or(0, |known| known.0), context));
                 passed.push(step);
                 let on = |at| {
                     if value_ends(s, at) {
@@ -594,8 +840,20 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                             Unclosed::Apostrophe => Step::Word(line.quotes[after].text()),
                             Unclosed::Outside => Step::Ends(line.quotes[open].at),
                         };
-                        match line.closed(after, quote, line.is_literal(s, open)) {
+                        let literal = line.is_literal(s, open);
+                        match line.closed(after, quote, literal) {
                             Some((close, shell)) => {
+                                if second
+                                    && literal
+                                    && quote.slashes == 0
+                                    && json(line.quotes[close].quote)
+                                {
+                                    steps.push(Step::Opens {
+                                        open,
+                                        after: close,
+                                        unclosed,
+                                    });
+                                }
                                 steps.push(Step::Closed { close, open: quote });
                                 if shell {
                                     let close = line.closed(close, quote, true);
@@ -615,12 +873,45 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                         }
                         None => steps.push(on(line.quotes[close].text())),
                     },
-                    Step::Stops(quote) => steps.push(line.next(s, quote, None, around)),
+                    Step::Nested { open, quoted } => {
+                        let quote = line.quotes[open].quote;
+                        let text = line.quotes[open].text();
+                        let Some((close, _)) = line.closed(open, quote, false) else {
+                            steps.push(Step::Ends(line.end));
+                            continue;
+                        };
+                        if !quoted && let Some(stop) = line.stop(text..line.quotes[close].at) {
+                            steps.push(Step::Ends(stop));
+                            continue;
+                        }
+                        let Some(open) = line.reopened(close, quote) else {
+                            steps.push(Step::Ends(line.quotes[close].at));
+                            continue;
+                        };
+                        // Outside its own quotes the value can have an escaped quote.
+                        let escaped = !quoted && line.quotes[close].quote.slashes > quote.slashes;
+                        let quoted = !quoted && !escaped;
+                        let at = line.quotes[open].text();
+                        let ends = !quoted && !escaped && value_ends(s, at);
+                        steps.push(if ends && !s[at..].starts_with(['\\', '\'']) {
+                            Step::Ends(at)
+                        } else {
+                            Step::Nested { open, quoted }
+                        });
+                    }
+                    Step::Stops(quote) => {
+                        let next = line.next(s, quote, None, around);
+                        steps.push(next);
+                        if let (Step::Ends(_), false) = (next, digest) {
+                            let more = line.suffixes(s, quote, around);
+                            steps.extend(more.into_iter().flatten());
+                        }
+                    }
                     Step::Word(at) => {
                         if !plain.contains(&at) {
                             let stop = |c: char| c.is_whitespace() || ",;\"'".contains(c);
                             let mut stop = s[at..].find(stop).map_or(s.len(), |n| at + n);
-                            read(stop - at + 1);
+                            line.read(stop - at + 1);
                             if s[stop..].starts_with(['"', '\'']) {
                                 stop = at + s[at..stop].trim_end_matches('\\').len();
                             }
@@ -629,29 +920,36 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                         }
                         let stop = plain.end;
                         let ended = Step::Ends(if word_end > at { word_end } else { stop });
-                        steps.push(match line.quote_at(stop) {
+                        match line.quote_at(stop) {
                             Some(quote)
                                 if line.next(s, quote, None, around) != Step::Ends(stop) =>
                             {
-                                Step::Stops(quote)
+                                steps.push(Step::Stops(quote));
                             }
-                            _ => ended,
-                        });
+                            Some(quote) => {
+                                steps.push(ended);
+                                if !digest {
+                                    let more = line.suffixes(s, quote, around);
+                                    steps.extend(more.into_iter().flatten());
+                                }
+                            }
+                            None => steps.push(ended),
+                        }
                     }
                 }
             }
-            ends.extend(passed.into_iter().map(|step| (step, end)));
+            ends.extend(passed.into_iter().map(|step| (step, (end, context))));
             let pair = |(open, close)| s[from..].starts_with(open) && s[end..].starts_with(close);
             if [('(', ')'), ('[', ']'), ('{', '}')].into_iter().any(pair) {
                 end += 1;
             }
-            value = Some(from..end);
-            end
-        };
+            *value = Some((from..end, context));
+            longest = longest.max(end);
+        }
         // A scheme with no name is a common word: a short word after it stays.
         let least = if named { 1 } else { 12 };
-        if end - name.end() >= least {
-            found.push(name.start()..end);
+        if longest.saturating_sub(text) >= least {
+            found.push(name.start()..longest);
         }
     }
     found
@@ -945,6 +1243,7 @@ mod tests {
             ("token=", ")"),
             ("token=\"", ")"),
             ("token=a'b\"", ")"),
+            ("token=a'b\"", "'a'\"b\""),
             ("token=\\\"x", ")"),
             ("Basic ", "x"),
             ("Bearer Basic\t", "x"),
@@ -961,7 +1260,15 @@ mod tests {
             ("'token=a'\\''", "x"),
             ("token='a'\"'\"'", "x"),
             ("token=a\"'\"", "x"),
+            ("'token=", "x"),
+            ("token='\\''", "x"),
+            ("token='\\''a", "x"),
+            ("token='\"'\"'a ", "x"),
+            ("token='\\''\\'\\''", "x"),
+            ("\"token=$'a\\\\'", "x"),
             ("token=$'\\n", "x"),
+            ("token=a\" b ", "x"),
+            ("token=a\\'\" b ", "x"),
             ("token=", &format!("{slashes}\"")),
             ("token=", &format!("{slashes}\"x")),
             ("token=", &format!("'a'{slashes}''b'")),
@@ -992,6 +1299,7 @@ mod tests {
             ),
             ("value, open", quoted.clone()),
             ("word, open", rising("token=a", "'b ")),
+            ("suffix, open", rising("token=a", "' b ")),
             (
                 "value, quoted quotes",
                 quoted.clone() + "\"" + &"'\"'".repeat(3_000),
@@ -1007,6 +1315,23 @@ mod tests {
         ] {
             is_read_a_fixed_number_of_times(shape, &line);
         }
+
+        // The words after nested quotes have one end.
+        let quote = |n: usize| "\\".repeat(n) + "'";
+        let nested = |n| quote(n) + &quote(n + 1) + &quote(n);
+        let names = (100..200).map(|n| format!("?token={}a{}x", nested(n), nested(n)));
+        let line = names.collect::<String>() + &"x".repeat(50_000) + "'";
+        is_read_a_fixed_number_of_times("nested quotes, one end", &line);
+
+        // Headers in quotes that do not close each other, inside one that can be read in two
+        // ways, before one parameter with a wide gap.
+        let headers = (50..150).map(|n| "\\".repeat(2 * n + 1) + "'Authorization: Digest x ");
+        let line = "'Authorization: Digest \\'\"'\"'a ".to_owned()
+            + &headers.collect::<String>()
+            + "="
+            + &" ".repeat(20_000)
+            + "'b' c' d\" x";
+        is_read_a_fixed_number_of_times("headers, one gap", &line);
 
         // The tables of a long line are not cleared again for each line after it.
         let lines = "token=x ".repeat(4_000) + &"\ntoken=x".repeat(4_000);

@@ -4,7 +4,7 @@
 use super::*;
 use kit::{Check, UtcClock, command, hub::nats::NatsHub};
 use std::{ffi::OsStr, os::unix::fs::PermissionsExt, path::Path};
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
 pub struct Program;
 
@@ -78,26 +78,29 @@ impl command::Command for Program {
         // Kept across restarts of this process: a stopped drain is of a boot.
         let boot = kit::way::boot().context("cannot read when this host last started")?;
         let boot_id = kit::way::boot_id();
-        let _lock = FileLock::try_exclusive(&opts.data_dir.join("bridge.lock"))?
-            .context("another bridge serves from this data directory")?;
+        let boot = service::Boot::new(boot, boot_id);
+        // Dropped after the runtime, which ends the turns that a stop cut short.
+        let mut locks = Locks::default();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
             .block_on(async {
-                let mut term = signal(SignalKind::terminate())?;
-                let mut int = signal(SignalKind::interrupt())?;
-                let stop = async {
+                let term = signal(SignalKind::terminate())?;
+                let int = signal(SignalKind::interrupt())?;
+                let next = |(mut term, mut int): (Signal, Signal)| async move {
                     tokio::select! {
                         _ = term.recv() => {}
                         _ = int.recv() => {}
                     }
+                    Some(((), (term, int)))
                 };
-                tokio::pin!(stop);
+                let signals = futures::stream::unfold((term, int), next);
+                tokio::pin!(signals);
                 let hub = tokio::select! {
                     hub = NatsHub::connect(&url, &credential, Arc::new(UtcClock)) => hub?,
-                    () = &mut stop => return Ok(()),
+                    () = service::asked(&mut signals) => return Ok(()),
                 };
-                Bridge::serve(Arc::new(hub), opts, boot, boot_id, stop).await
+                Bridge::serve_with(&mut locks, Arc::new(hub), opts, boot, signals).await
             })?;
         Ok(command::Done::new(Value::Null, ""))
     }

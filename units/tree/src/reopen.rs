@@ -31,6 +31,14 @@ pub(crate) struct Life {
     pub unknown: bool,
 }
 
+/// The operator's reason as a record has it: on one line, with secrets taken out.
+pub(crate) fn stated_reason(reason: &str) -> Result<String> {
+    if reason.trim().is_empty() || reason.chars().count() > REASON_CHARS {
+        return Err(invalid("a reason has 1 to 4096 characters"));
+    }
+    Ok(single_line(reason, 4 * REASON_CHARS))
+}
+
 fn there(path: &Path) -> bool {
     !matches!(path.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound)
 }
@@ -268,9 +276,7 @@ impl Trees {
 
     fn reopen_place(&self, p: &Place, reason: &str) -> Result<Value> {
         let key = &p.key;
-        if reason.trim().is_empty() || reason.chars().count() > REASON_CHARS {
-            return Err(invalid("a reason has 1 to 4096 characters"));
-        }
+        let reason = stated_reason(reason)?;
         let _held = self.inspect_lock(&p.root)?;
         if !p.removed()? {
             return Err(TreeError::Refused(
@@ -284,7 +290,6 @@ impl Trees {
         }
         self.check_saved(p)?;
         let at = utc_now_stamp();
-        let reason = single_line(reason, 4 * REASON_CHARS);
         let life = p.open(None, json!({"at":at,"reason":reason}))?;
         Ok(json!({"key":key,"opened_at":at,"reason":reason,"branch":life.branch,"life":life.life}))
     }

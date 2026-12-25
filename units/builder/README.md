@@ -67,14 +67,32 @@ the key and never its value.
 | `artifact_copy` | `1m` | 0 s to 10 min | how long the copy of an artifact is tried again after a fault of the host, from its first fault; 0: one try |
 | `artifact_retry` | `5s` | 1 s to 60 s | between two of those tries |
 | `fault_known` | `7d` | 1 h to 90 days | how long a fault of main is known after the last build that met it; one that comes back later is told again |
+| `standby_return` | `2s` | 1 s to 5 min | after how long the hub gives a request again that a standby gave back |
 
 Each piece of an artifact is a reply that the hub would keep for the age of
 its stream. A short answer takes its place once the asker names it as
 `taken` in its next request, else after `reply_kept` (hgl-ai#3940).
 
 `serve` holds `builder.lock` in its `root` until its last build has ended. Another
-`serve` with that `root` ends at once with `already serving` and changes nothing. The
-builds that a handover left queued start under the next `serve` after that (#3229).
+`serve` with that `root` is a standby (#4090): it sends its `up` and answers `health`,
+whose `standby` check says so, and touches nothing of the lane. It gives any other
+request back, for the other builder or for itself later, and takes no event. Once the
+other has ended, however it ended, the standby takes the lock and starts as any `serve`
+does: it ends the commands that were left, and then runs the builds that are still
+queued (#3229). A signal ends a standby at once. A standby reads its waits again as any
+builder does, with the last good ones for a bad table, but shows none on the hub.
+
+The first SIGTERM or SIGINT does what `handover` does, but writes no control record: no
+queued build starts, those that run finish, and then `serve` ends with exit 0. A
+second signal ends the builds that run as not run (`ended`), also after a handover.
+Queued builds stay queued through both. A signal during a start waits for that start. A
+start that fails keeps the lock until the builds that it began have ended.
+The service manager must signal the builder alone and give it that time: with systemd
+`KillMode=mixed` and a long `TimeoutStopSec`. Else systemd also signals each cap, which
+ends its step, and kills what is left after 90 seconds.
+
+From the signal until its last build ends the host starts no other build. So **the
+builder must not roll by itself** until the new one can build meanwhile (#4955).
 
 A start takes over each pending build record of its host by writing its
 owner revision (`owner`) in it. After that a former builder of the host
@@ -118,7 +136,18 @@ builder start (`app-hgl_ai_builder_<records>_<start>.slice`, or inside the slice
 builder itself is in, `HGL_AI_SLICE`) is empty: cap
 puts its scope there, and so does each cap that the command starts. A cap
 that was killed, or on Linux one that ran without a systemd scope, gives no
-proof. Not seen: a process that the user's service manager started for the
+proof. That holds too for a cap that ends without its result, or by any
+signal, while its builder runs (#3219), except where its status says that
+nothing ran (2, 125, 126, 127). Before cap starts, the gate in its place
+notes in the same file that it waits, and then that it opens: one that ended
+while it waited ran nothing. A status 1 is
+kept, as cap also gives it for processes that outlive their KILL. `build shell`
+takes no checkout where a command of the builder may still write.
+While such a command keeps a builder from making a new checkout, its sign of
+life says so at once (`refuses`), and work goes to an equal peer first; a
+release only to one that has all its inputs. An artifact request that was
+passed to such a builder still goes by the packages.
+Not seen: a process that the user's service manager started for the
 command outside that slice. Without proof tree is not asked to make, copy
 or remove a checkout where the command may write, nor to make a new one if
 the command may write outside the listed checkouts. The error names the
@@ -376,9 +405,11 @@ builders take no new work. Work that only a builder in handover could run ends a
 work whose builder is away does (below): its successor is about to start (#3219).
 
 While it takes requests, a builder writes `doc.builder.sign.<host>` every
-`waits.alive_every`, and at once when its waits or its remote executor
-change. Before it stops taking requests it withdraws the sign, so its peers take it
-as away at once. The sign says how long it holds (`waits.alive_for`) and whether the
+`waits.alive_every`, and at once when its waits, its remote executor or
+`refuses` change. Before it stops taking requests it withdraws the sign, so its peers take it
+as away at once. SIGTERM and SIGINT are such a stop: the builder ends after its
+running builds, or at once as a standby ([Running](#running)).
+The sign says how long it holds (`waits.alive_for`) and whether the
 builder can run a build now (`runs`). Its age is by the hub's times alone: a
 reader writes `doc.builder.mark.<its host>` to learn the hub's time. Once
 the sign is too old, or while it does not run builds, the peers take the
@@ -561,11 +592,12 @@ plan is a change of this unit, and is in force once it has landed.
   of the kit, and its test program `contracts`. A `recipe.toml` in either
   directory counts for nothing.
 - A first unit, one that main does not have, needs a plan of its name. It also
-  holds `unit.toml`, and the unit's `scripts/`, `rehearsal/` and `rehearsal.toml`
-  if there are any. The candidate must have each of these files with the same
-  mode and content, and no other of the packed ones. This platform must be in its
-  `platforms`. Once the unit is on main its own recipe applies, and the plan can
-  go. A unit on main whose recipe is missing or broken is no first unit.
+  holds `unit.toml`, each file of the unit that a step names, such as `pack.sh`, and
+  the unit's `scripts/`, `rehearsal/` and `rehearsal.toml` if there are any. The
+  candidate must have each of these files with the same mode and content, and no
+  other of the packed ones. This platform must be in its `platforms`. Once the unit
+  is on main its own recipe applies, and the plan can go. A unit on main whose recipe
+  is missing or broken is no first unit.
 
 A plan leaves out nothing: `left_out`, `[release]`, `on` and `paths` are refused,
 as are links, a file without a step for this platform, and a name of another unit
@@ -577,7 +609,9 @@ The work key has the recipe, as ever, and the tree id of the plan's directory: a
 change to `tests.toml` or a script alone is other work. The key of a Ready pass
 has the main that it was built against.
 
-No plan for a first unit is registered.
+One plan for a first unit is registered: `scheduler` (hgl-ai#5242). Its author copies the
+four files unchanged. The test programs that its `tests.toml` names are the library's
+(`hgl_ai_scheduler`), `contracts` and `integration`.
 
 The rules come from v2 at `9fb8f993` (`crates/build-client/src/recipe.rs`, and the
 prepare steps in `crates/build/src/driver.rs`), where a recipe is read from main
@@ -676,8 +710,12 @@ and builds it again, releases last. That holds for the replacements that a
 stopped start had saved too, and a queued release waits until each record has
 been looked at. If another build has taken the ID of a replacement, also of one
 by `fresh`, the builder gives it a new one in both places. A queued release
-waits, without a checkout or a slot, for each pending build that replaces one of
-its inputs on this host, unless another package of that version is there. Deploy refuses a replaced build, also in
+waits, without a checkout or a slot, for each build that replaces one of its
+inputs on this host and is pending, or saved and not submitted yet, unless
+another package of that version is there. If an input is replaced after the
+release has left the queue and before it has chosen its packages, or while it
+waits for the result of an equal release, it goes back to the queue, provided
+that the new package is there or still to come. Deploy refuses a replaced build, also in
 a roll that has already chosen it, and rolls the new one after its tests.
 
 ## Files of the landed commit
@@ -850,3 +888,6 @@ Linux only, as `usage` has no macOS build. It needs
 that `tests.toml` does not name. The same target builds the kit and the
 contracts of this tree by their plans and runs each suite from its pack, with
 the checkout gone.
+`serve` starts the built program on a `nats-server` from `PATH`, two of it for a roll,
+and stops it by real signals (#4090). It runs on Linux only: its cap double says that
+it used a scope, which macOS does not have.

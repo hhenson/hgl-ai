@@ -113,11 +113,14 @@ fn wakes(p: &Player) -> Vec<Message> {
     said
 }
 /// Let this many seconds pass, and take the wake if one is due.
-async fn after(p: &Player, ctx: &Ctx, seconds: i64, due: bool) {
+pub(super) async fn after(p: &Player, ctx: &Ctx, seconds: i64, due: bool) {
     p.clock.advance(chrono::Duration::seconds(seconds));
     if due {
         let n = wakes(p).len();
-        let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+        let watch = tokio::spawn(hgl_ai_coordinator::watch(
+            ctx.hub.clone(),
+            Default::default(),
+        ));
         p.hub.until(|_| wakes(p).len() > n).await;
         watch.abort();
         play(ctx, wakes(p).last().unwrap()).await;
@@ -696,7 +699,7 @@ async fn a_silent_producer_is_asked_again_under_the_same_id() {
     assert!(told(&p).is_empty());
 }
 
-async fn allow(p: &Player, tries: usize) {
+pub(super) async fn allow(p: &Player, tries: usize) {
     revise(p, "rules", "doc.rules.rules", |r| {
         r["stall_limits"]["not_run_tries"] = json!(tries);
     })

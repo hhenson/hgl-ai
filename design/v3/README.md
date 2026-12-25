@@ -103,7 +103,7 @@ From hgl-ai#2356, 2026-12-18.
 | The operator lands what the rules have cleared and deploys at the owner's word. | The coordinator asks the lander; deploy rolls. The operator relays the owner's words, and asks for a landing at the owner's word through the same gate. It may also override: one named head lands though the rules have not cleared it, on the record. Every unit that can hold work back has such a way out, in one shape. | The owner's priority of 2026-12-18: the operator only interacts. The override and the way out are the owner's words of the same day, for faults and cases that no rule foresaw. |
 | On a spent allowance the controller moves the work. | The coordinator binds the task's worker again on another account, by the rules document, and the bridges hand its state over. What was pushed is kept. The session is carried where the model stays the same and the runtime can carry it. | No model turn for a rule. The owner approved cutting hgl-ai#1028 on 2026-12-18, and decided the rest on 2026-12-19. |
 | A seat stands: a model set by configuration, under a name, which waits for work. A review starts fresh each round, in a fresh worktree. | A worker is bound to one task and cleared with it. The coordinator chooses its account and model for that task, inside the account's limit, and starts a task only inside the fleet's one count of tasks in hand. One reviewer keeps its context for a pull request, and reads the task's one tree in its turn. The control seats still stand. | The owner's decision of 2026-12-19 (hgl-ai#2445): no seat is tied to an account "just in case". |
-| A release is a landing: the version change goes through the gate. | A release publishes a landed commit, once every unit's whole recipe has passed there. No version is bumped by hand. | A unit's version is its commit. |
+| A release is a landing: the version change goes through the gate. | A release publishes a landed commit, once every unit's whole recipe has passed there. | A unit's version is its commit, so a roll has no version change. Only what is published has a number. Where a repository keeps that in a file, its change lands first, as any other. |
 | An owner's decision is not a rule until it is recorded on the forge. | A change to the rules document takes effect at once and is recorded on the forge just after. A record that fails is tried again and reported. | A hold must work in one step, also when the forge is slow or down. |
 | Slack equals the console. What the owner says that is not about design reaches the controller. | Both show the same threads, but what changes something is tapped on the page only. The deputy, a role of its own, answers the owner. | The owner's decision of 2026-12-23 (hgl-ai#3857). Slack has no passkey, so a tap there does not prove who tapped. |
 
@@ -153,8 +153,8 @@ architecture as a whole later that day.
 Agreed by the owner:
 
 1. **"The release is good to land"** is read as the change that is to land: one pull
-   request at one head. Publishing to GitHub is not changed, and still needs the owner's
-   tag.
+   request at one head. Publishing to GitHub is apart from it. What lets a release out is
+   on the card of [release](3-contracts.md#release) (the owner, 2026-12-24, hgl-ai#4341).
 2. **An override sets aside every prerequisite,** the owner's bar, an open question to
    the owner and the check of one change, one unit among them. It is the operator's alone, it names one head, and it changes no
    setting. The root-owned landing settings name the operator as the one that may
@@ -364,8 +364,9 @@ the owner any that should be the owner's.
     changes. Which control roles distil when a topic closes is a row of the rules
     document: the architect and the designer first (hgl-ai#2451, question 7). For the
     others the closing note clears the topic with no model run.
-21. **"With the role"** is read as one file for each role, in a repository. A row of the
-    rules document names the place. No layer's text is in the code of hgl-ai.
+21. **"With the role"** is read as one file for each role, beside the core in the wrapper.
+    A row of the rules document names the place. No layer's text is in hgl-ai, but for its
+    own project's: hgl-ai is a tool for any project, and these texts are about ours.
 22. **The index of open topics is not written in a layer.** Decision 12 puts it in the
     base. A list that changes with every topic would change the layer with no reviewed
     change, and would break the order that the cache needs. So the seat's own document
@@ -374,17 +375,20 @@ the owner any that should be the owner's.
     would add to a layer. Its clearing sends that on as a `distil` note, with no model
     run, and the architect proposes the change or not. No note is sent where the worker
     had no line. The note names the layer and no task, so it opens no topic: its turn
-    has a session of its own, which is forgotten at its end. How the notes are gathered
-    is open (hgl-ai#2451, question 8). A proposal, the architect's here or a seat's at
+    has a session of its own, which is forgotten at its end. The notes of a day go into
+    one turn (hgl-ai#2451, question 8). A proposal, the architect's here or a seat's at
     a topic's close, pushes nothing: it opens a task for the change, and the turn that
     writes the change is a turn of that task, so its writer is on record.
-24. **A layer's cap and owner are stated at the head of its file.** So `checks layers`
+24. **A layer's cap and keeper are stated at the head of its file.** So `checks layers`
     needs the file only, and raising a cap is a reviewed change. It counts tokens in one
-    stated way, which is no vendor's. The first caps are the owner's to set.
-25. **Two things are not drawn.** How the operator's check of a change to the
-    architect's layer reaches the lander: the operator is no seat and states no
-    sign-off. And which unit owns `hgl-ai backtest`: neither `design/` nor v3 has it.
-    Each is an open point on a task that follows.
+    stated way, which is no vendor's: 4 bytes are one, rounded up. The owner set the
+    first caps ([page 2](2-architecture.md#caps-and-keepers)).
+25. **The designer reads a change to the architect's layer** (the owner, 2026-12-25,
+    hgl-ai#2451, in place of the operator's check of decision 12), and one to the core.
+    The operator is no seat and states no sign-off, so its check had no way to the
+    lander. The designer's read of a contract has one, and the landing settings name the
+    further paths for it. The back-test is **roles**', and is built when a layer passes
+    three quarters of its cap. v2 has the command for two other roles.
 26. **The task's text is a document.** A new session needs the issue, its thread and the
     findings, and a note expires. **state** keeps them as `doc.state.thread.<repo>.<n>`,
     and the bridge gives them with the turn request, with the handoff record.
@@ -482,7 +486,7 @@ are the owner's are put on hgl-ai#2449.
   record.
 - The text of the building, testing and debugging skills. v3 only names them, which the
   owner accepted on 2026-12-18. Their text is written with the implementation design.
-- The text of the context layers and their first caps. v3 says where each layer lives and
-  how it changes.
+- The text of the context layers. v3 says where each layer lives, how it changes and how
+  long it may be.
 - The probes of each runtime that a handover at `full` or `replay` rests on. Each is a
   task that follows.

@@ -25,6 +25,8 @@ mod outage;
 #[path = "contracts/replies.rs"]
 mod replies;
 mod scope;
+#[path = "contracts/standby.rs"]
+mod standby;
 #[path = "contracts/triage.rs"]
 mod triage;
 #[path = "contracts/workers.rs"]
@@ -1965,6 +1967,7 @@ async fn a_moved_seat_resumes_the_test_task_while_the_builder_is_silent() {
     answer["env"]["about"]["ask"] = json!("test-y");
     let desk = json!({"kind":"control","name":"desk"});
     answer["body"] = direct_wrote(&h.p, &desk, &test).await;
+    answer["env"]["about"]["head"] = answer["body"]["head"].clone();
     h.p.seat = "desk".into();
     let (_, place) = h.p.give(&answer, false).unwrap();
     h.ack(&place).await;

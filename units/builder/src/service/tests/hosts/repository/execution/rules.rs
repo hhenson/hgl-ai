@@ -2,7 +2,7 @@
 use super::target::{HOME, Home};
 use super::*;
 use crate::driver::known::Main;
-use std::os::unix::fs::PermissionsExt as _;
+use crate::program::executable;
 
 const LIST: &str = "units/next/list.toml";
 const PROGRAM: &str = "units/checks/src/rules.txt";
@@ -35,10 +35,9 @@ if [ -n "$json" ]; then echo "{{\"findings\":[$list]}}"; else echo "$found"; fi
 
 fn install(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    // Not written in place: a program that a fork has open to write cannot be started.
+    // Not written in place: a start meets the old program or the whole new one.
     let new = path.with_extension("new");
-    fs::write(&new, text).unwrap();
-    fs::set_permissions(&new, fs::Permissions::from_mode(0o755)).unwrap();
+    executable(&new, text);
     fs::rename(new, path).unwrap();
 }
 

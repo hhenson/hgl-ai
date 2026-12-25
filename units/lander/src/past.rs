@@ -60,6 +60,8 @@ impl AskedOn {
 fn reads(unit: &str) -> &'static [&'static str] {
     match unit {
         "install" => &["rules", "release", "deploy", "seat-agy"],
+        // Its engine tests have the recipes of the areas and of the builder compiled in.
+        "tester" => &["builder"],
         _ => &[],
     }
 }
@@ -226,6 +228,15 @@ mod tests {
             ("install", "units/deploy/unit.toml", false),
             ("install", "units/seat-agy/unit.toml", false),
             ("install", "units/tree/unit.toml", true),
+            ("tester", "units/builder/tests.toml", false),
+            ("tester", "units/builder/plans/hgl-ai/kit/tests.toml", false),
+            (
+                "tester",
+                "units/builder/plans/hgl-ai/contracts/tests.toml",
+                false,
+            ),
+            ("tester", "units/tree/unit.toml", true),
+            ("builder", "units/tester/tests.toml", true),
             ("tree", "units/README.md", false),
             ("tree", "units", false),
             ("tree", "docs", false),

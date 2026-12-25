@@ -1,0 +1,235 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The arguments after the command's name."
+    },
+    "exit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    }
+  },
+  "required": [
+    "args",
+    "exit"
+  ],
+  "description": "cmd.tree.override (hgl-ai#5041): `hgl-ai tree override WAY KEY --at ID --reason TEXT --json`: tree's ways out that are run on the tree's host (design/v3/3-contracts.md, \"The way out\"). The one way is `release` (rewrite a record): it ends the claim that `user.json` holds on the tree KEY, for a user that ended and did not free it (cmd.tree.free), such as a turn that its bridge lost. The claim may be a turn's, a build's or a test run's, or one that cannot be read. Refused while a process runs in the tree: one whose working directory or an open file is below the tree's directory. A user that is between two of its processes shows none, so the operator first sees that the turn, the build or the run has ended; a build or a run is ended by its own way (`hgl-ai build override end`, `hgl-ai test override end`) where its service answers. `--at` is required and names the claim as the operator read it: the id of the turn, build or run that `tree list` showed, or `unreadable` for a claim that cannot be read. Under the place's lock tree reads the claim again, and ends it only if it is that one: a claim that another user took since then stays, also one that can be read where `--at unreadable` was given. The same holds where the command is run again after a lost answer. Still under that lock tree looks for processes, writes the record and ends the claim. The record is written first and kept in the place: what `result` states. Only the claim goes: the checkout, its edits, the build output and a round end that is owed stay as they are. Tree has no identity on the hub, so this command publishes no `evt.<unit>.override`. No v2 source. Level: the task's.",
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            0
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "way": {
+              "enum": [
+                "release"
+              ],
+              "description": "The way that was taken. A closed list: another way takes the next number."
+            },
+            "key": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(test|debug|gate))?)?$",
+              "description": "KEY, the one tree, as `tree list` prints it: a task's tree, its test, debug or gate tree, or a main tree. A tree that v2 made has no claim."
+            },
+            "released_at": {
+              "type": "string",
+              "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+              "description": "When, UTC."
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The reason as recorded: on one line, with secrets taken out."
+            },
+            "at": {
+              "type": "string",
+              "description": "`--at` as given, which the claim matched. Reader check: with `user`, it is that user's `turn`, `build` or `run`."
+            },
+            "user": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "turn",
+                    "build",
+                    "run"
+                  ]
+                },
+                "seat": {
+                  "$ref": "../bridge/seat-parts.v1.schema.json"
+                },
+                "turn": {
+                  "type": "string",
+                  "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$"
+                },
+                "build": {
+                  "type": "string",
+                  "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+                },
+                "run": {
+                  "type": "string",
+                  "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "oneOf": [
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "turn"
+                    },
+                    "build": {
+                      "type": "null"
+                    },
+                    "run": {
+                      "type": "null"
+                    }
+                  },
+                  "required": [
+                    "seat",
+                    "turn"
+                  ]
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "build"
+                    },
+                    "seat": {
+                      "type": "null"
+                    },
+                    "turn": {
+                      "type": "null"
+                    },
+                    "run": {
+                      "type": "null"
+                    }
+                  },
+                  "required": [
+                    "build"
+                  ]
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "run"
+                    },
+                    "seat": {
+                      "type": "null"
+                    },
+                    "turn": {
+                      "type": "null"
+                    },
+                    "build": {
+                      "type": "null"
+                    }
+                  },
+                  "required": [
+                    "run"
+                  ]
+                }
+              ],
+              "description": "The user whose claim ended, as `user.json` named it: a turn with its seat and id, a build or a test run. Its form is that of cmd.tree.free `user`."
+            },
+            "kept": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A claim that could not be read: where on the host its file now is, whole."
+            }
+          },
+          "required": [
+            "way",
+            "key",
+            "at",
+            "released_at",
+            "reason"
+          ],
+          "oneOf": [
+            {
+              "description": "A claim that could be read.",
+              "required": [
+                "user"
+              ],
+              "properties": {
+                "at": {
+                  "pattern": "^([0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}|[0-9]{8}-[0-9]{6}-[0-9a-f]{6})$"
+                },
+                "kept": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                }
+              }
+            },
+            {
+              "description": "A claim that could not be read.",
+              "required": [
+                "kept"
+              ],
+              "properties": {
+                "at": {
+                  "const": "unreadable"
+                },
+                "user": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                }
+              }
+            }
+          ]
+        }
+      },
+      "required": [
+        "result"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            1,
+            2,
+            3,
+            10
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A short stable reason: `running` (a process runs in the tree: `error` names it), `not-known` (tree could not look for processes, which never counts as none), `not-held` (nobody has the tree, or there is none: `error` names the last release, if there was one), `in-use` (another user than `--at` names has it, or `--at` is `unreadable` and the claim can be read: `error` names that user), `user-unknown` (`--at` names a user and the claim cannot be read), `not-clean` (another command of the place runs: ask again), `bad-request` (such as no `--at`)."
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "description": "What went wrong, for a person and a reader."
+        }
+      },
+      "description": "An error. Exit 2 is a usage error (clap, crates/hgl-ai/src/main.rs): usage on stderr and no `result`."
+    }
+  ]
+}

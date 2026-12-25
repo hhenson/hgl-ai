@@ -34,14 +34,16 @@ pub(crate) use landing::{CLAIMS, claim_doc};
 mod owner;
 #[cfg(test)]
 pub(crate) use owner::replace;
-pub(crate) use owner::waits_doc;
+pub(crate) use owner::{follow_waits, restore_waits, waits_doc};
 mod progress;
 use progress::{Row, cut_short, waits_no_more};
 mod queue;
 mod replies;
 pub(crate) mod resources;
 mod routing;
+pub(crate) use routing::check_identity;
 mod stalls;
+pub(crate) mod standby;
 pub(crate) use stalls::note_written;
 #[cfg(test)]
 mod tests;
@@ -62,6 +64,13 @@ fn pending(r: &Value) -> bool {
     matches!(r["status"].as_str(), Some("running" | "queued"))
 }
 const MISSING_INPUT: &str = "release input unavailable";
+/// No package of `unit` at `version` is here for a release.
+#[derive(Debug, thiserror::Error)]
+#[error("{}", MISSING_INPUT)]
+struct MissingInput {
+    unit: String,
+    version: String,
+}
 
 // It ended before any builder had it: the platform has none, or none is up.
 fn unplaced(r: &Value) -> bool {
@@ -97,6 +106,10 @@ fn work(r: &Value) -> &str {
 #[derive(Debug, thiserror::Error)]
 #[error("build id is already taken")]
 struct IdTaken;
+/// A release that had left the queue is in it again.
+#[derive(Debug, thiserror::Error)]
+#[error("a release input was replaced")]
+struct QueuedAgain;
 /// Whether `old` on `host` is the build that `r` asks for.
 fn same_build(old: &Value, r: &Value, host: &str) -> bool {
     old["host"] == host
@@ -348,7 +361,11 @@ pub struct Worker {
     kept: Arc<owner::Kept>,
     admits: Arc<tokio::sync::watch::Sender<bool>>,
     signs: Arc<tokio::sync::Mutex<alive::Signs>>,
+    /// A stop has come: no queued build starts any more. Requests are still answered.
+    closing: Cancel,
     shutdown: Cancel,
+    /// A second stop: the builds that run end as not run.
+    ending: Cancel,
     /// A successor owns the lane: its records are no longer this worker's to write.
     fenced: Cancel,
     /// The revision of the owner document that this worker wrote, 0 before it did. The
@@ -381,7 +398,9 @@ impl Worker {
             kept: Default::default(),
             admits: Default::default(),
             signs: Default::default(),
+            closing: Cancel::default(),
             shutdown: Cancel::default(),
+            ending: Cancel::default(),
             fenced: Cancel::default(),
             generation: Default::default(),
             own: Default::default(),
@@ -662,6 +681,99 @@ impl Worker {
         Ok(None)
     }
     async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel, asked: u64) -> Result<()> {
+        loop {
+            match self.run_queued(h.clone(), id, cancel, asked).await {
+                Err(error) if error.is::<QueuedAgain>() => {}
+                result => return result,
+            }
+        }
+    }
+    /// The build `d` could not be prepared, for `error`. If `fresh` took the input of a
+    /// release after its last look in the queue, the release is queued again. Gives the
+    /// error that ends this attempt. `claim`: as for [`Self::queue_again`].
+    async fn not_prepared(
+        &self,
+        h: &dyn Hub,
+        d: &mut Doc,
+        waiting: Value,
+        claim: Option<&str>,
+        error: anyhow::Error,
+    ) -> Result<anyhow::Error> {
+        let Some(missing) = error.downcast_ref::<MissingInput>() else {
+            return Ok(error);
+        };
+        // The new build can end at any time. One list of the records shows it either as
+        // still to come or as a package.
+        let rows = records(h).await?;
+        let here = self.package(&rows, &d.value, &missing.unit, &missing.version);
+        if here.is_none() && self.replaced_among(h, &d.value, &rows).await?.is_none() {
+            return Ok(error);
+        }
+        self.queue_again(h, d, waiting, claim).await
+    }
+    /// Whether `fresh` replaced a package that the release `r` has chosen, and it can choose
+    /// another one, now or once a new build ends.
+    async fn repacks(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
+        let Some(packed) = r["packed"].as_array().filter(|_| r["unit"] == "release") else {
+            return Ok(false);
+        };
+        let (os, arch) = (self.lane.exec.platform(), self.lane.arch.as_str());
+        let rows = records(h).await?;
+        let mut replaced = false;
+        for p in packed {
+            let (unit, version) = (field(p, "unit")?, field(p, "version")?);
+            let stands = rows.iter().any(|v| {
+                v["unit"] == unit
+                    && p["build"] == work(v)
+                    && package_available(&rows, v, r, &self.lane.cfg.host, os.as_str(), arch)
+            });
+            if stands {
+                continue;
+            }
+            if self.package(&rows, r, unit, version).is_some() {
+                return Ok(true);
+            }
+            replaced = true;
+        }
+        Ok(replaced && self.replaced_among(h, r, &rows).await?.is_some())
+    }
+    /// Free the checkout of the release `d` and queue it again as `waiting`, its record from
+    /// the claim of its place: its packages are then chosen anew. `claim` is the document of
+    /// the inputs that it leads, which are no longer its own. Gives the error that ends this
+    /// attempt.
+    async fn queue_again(
+        &self,
+        h: &dyn Hub,
+        d: &mut Doc,
+        mut waiting: Value,
+        claim: Option<&str>,
+    ) -> Result<anyhow::Error> {
+        let id = field(&d.value, "id")?;
+        ensure!(
+            self.free_owned(id).await?,
+            "an earlier command may still run in the checkout"
+        );
+        // Before the record: a follower reads the claim again once the record changes.
+        if let Some(name) = claim {
+            while let Some(led) = h.doc_get(name).await?
+                && led.value["id"] == id
+            {
+                match h.doc_delete(name, led.revision).await {
+                    Ok(()) => break,
+                    Err(HubError::Conflict { .. }) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        waiting["status"] = "queued".into();
+        if !d.value["gate_place"].is_null() {
+            waiting["gate_place"] = d.value["gate_place"].clone();
+        }
+        d.value = waiting;
+        self.save(h, d).await?;
+        Ok(QueuedAgain.into())
+    }
+    async fn run_queued(&self, h: Bus, id: &str, cancel: &Cancel, asked: u64) -> Result<()> {
         let Some(mut d) = self.take_queued(h.as_ref(), id, cancel).await? else {
             return Ok(());
         };
@@ -670,6 +782,9 @@ impl Worker {
         let Some((mut main_guard, slot)) = claimed else {
             return Ok(());
         };
+        // Only a build that has begun: a queued one stays for the next builder.
+        let stop = cancel.clone();
+        let _ending = self.ending.hook(move || stop.cancel());
         let r = &mut d.value;
         let b = asked_body(&r["asked"]);
         if b["platform"]
@@ -730,7 +845,13 @@ impl Worker {
         let r = &mut d.value;
         // One choice of the checks program for the whole build.
         let mut landed = self.landed_checks_for(h.as_ref(), r).await?;
-        let mut job = self.prepare(h.as_ref(), r, &landed, cancel).await?;
+        let mut job = match self.prepare(h.as_ref(), r, &landed, cancel).await {
+            Ok(job) => job,
+            Err(error) => {
+                let error = self.not_prepared(h.as_ref(), &mut d, waiting, None, error);
+                return Err(error.await?);
+            }
+        };
         let mut tree_key = job.tree_key.clone();
         if r["unit"] == "release" {
             r["packed"] = job.packed.clone();
@@ -788,7 +909,14 @@ impl Worker {
             .await?;
             match admitted {
                 Admitted::Lead => None,
-                Admitted::Answer(leader, how) => Some((*leader, how)),
+                Admitted::Answer(leader, how) => {
+                    // The leader packed the same builds, and one can be replaced since.
+                    if self.repacks(h.as_ref(), r).await? {
+                        let again = self.queue_again(h.as_ref(), &mut d, waiting, None);
+                        return Err(again.await?);
+                    }
+                    Some((*leader, how))
+                }
                 Admitted::Successor => {
                     // The tree is free. Queue the build as it was claimed.
                     waiting["status"] = "queued".into();
@@ -823,7 +951,20 @@ impl Worker {
                 // The files of a program can have gone in the meantime. Then another one
                 // judges, and the inputs are no longer the same.
                 landed.retain(|program| self.lane.has_checks(program));
-                job = self.prepare(h.as_ref(), r, &landed, cancel).await?;
+                job = match self.prepare(h.as_ref(), r, &landed, cancel).await {
+                    Ok(job) => job,
+                    Err(error) => {
+                        let claim = Some(name.as_str());
+                        let error = self.not_prepared(h.as_ref(), &mut d, waiting, claim, error);
+                        return Err(error.await?);
+                    }
+                };
+                // `fresh` replaced a package, and the new one is here already.
+                if r["unit"] == "release" && r["packed"] != job.packed {
+                    let claim = Some(name.as_str());
+                    let again = self.queue_again(h.as_ref(), &mut d, waiting, claim);
+                    return Err(again.await?);
+                }
                 ensure!(
                     job.identity.key() == name,
                     "build inputs changed while waiting"
@@ -1313,7 +1454,10 @@ async fn admit_while(
                 }
                 attached = Some(d.name.clone());
                 let mut watch = h.doc_watch(&d.name).await?;
-                while pending(&d.value) {
+                // With other inputs than before, as a release that is queued again, it may
+                // lead this work no more: read the claim again.
+                let inputs = d.value["fingerprint"].clone();
+                while pending(&d.value) && d.value["fingerprint"] == inputs {
                     // A running leader ends by itself. A queued one starts only
                     // under the successor, which waits for this build to let go.
                     // One read decides both: a stop after it still wakes the wait.
@@ -1551,6 +1695,22 @@ fn package_available(
 }
 
 impl Worker {
+    /// The newest package of `unit` at `version` that is here for the release `r`.
+    fn package<'a>(
+        &self,
+        rows: &'a [Value],
+        r: &Value,
+        unit: &str,
+        version: &str,
+    ) -> Option<&'a Value> {
+        let (os, arch) = (self.lane.exec.platform(), self.lane.arch.as_str());
+        rows.iter().rev().find(|v| {
+            v["unit"] == unit
+                && v["version"] == version
+                && package_available(rows, v, r, &self.lane.cfg.host, os.as_str(), arch)
+                && self.has_package(work(v))
+        })
+    }
     async fn resolve_packages(&self, h: &dyn Hub, job: &mut Prepared, r: &Value) -> Result<()> {
         let list = self
             .lane
@@ -1564,16 +1724,10 @@ impl Worker {
         let arch = self.lane.arch.as_str();
         for unit in release_units(&list, os, arch)? {
             let version = self.lane.version(&job.ws.src, &crate::unit::dir(unit))?;
-            let found = rows
-                .iter()
-                .rev()
-                .find(|v| {
-                    v["unit"] == unit
-                        && v["version"] == version
-                        && package_available(&rows, v, r, &self.lane.cfg.host, os, arch)
-                        && self.lane.cfg.root.join("artifacts").join(work(v)).is_dir()
-                })
-                .context(MISSING_INPUT)?;
+            let Some(found) = self.package(&rows, r, unit, &version) else {
+                let unit = unit.to_owned();
+                return Err(MissingInput { unit, version }.into());
+            };
             ensure!(
                 self.lane
                     .cfg
@@ -1701,17 +1855,28 @@ impl Worker {
                     "no result to replace; `hgl-ai build again {}` asks for one",
                     field(old, "id")?
                 );
-                if leader.value["replaced"].is_null() {
+                loop {
+                    if !leader.value["replaced"].is_null() {
+                        ensure!(
+                            leader.value["replaced"]["override"] == m.env.id,
+                            "already replaced by {0}; name that build, and see `hgl-ai build status {0}`",
+                            leader.value["replaced"]["by"].as_str().unwrap_or("another")
+                        );
+                        break;
+                    }
                     leader.value["replaced"] = json!({"by":id,"override":m.env.id});
                     leader.value["replacement"] = r.clone();
-                    h.doc_update(&leader.name, leader.value, leader.revision)
-                        .await?;
-                } else {
-                    ensure!(
-                        leader.value["replaced"]["override"] == m.env.id,
-                        "already replaced by {0}; name that build, and see `hgl-ai build status {0}`",
-                        leader.value["replaced"]["by"].as_str().unwrap_or("another")
-                    );
+                    let written = h
+                        .doc_update(&leader.name, leader.value, leader.revision)
+                        .await;
+                    match written {
+                        Ok(_) => break,
+                        // `validate_local` may have corrected `package_present` in this record.
+                        Err(HubError::Conflict { .. }) => {
+                            leader = get(h.as_ref(), work(old)).await?;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
                 }
             }
             "without" => {

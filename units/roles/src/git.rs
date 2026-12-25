@@ -1,6 +1,7 @@
 //! A thin runner over the `git` command line (docs/design.md §1: no git library).
 
 use std::ffi::{OsStr, OsString};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -110,6 +111,58 @@ impl Git {
         if let Some(script) = &self.script {
             return Ok(script.next(&args));
         }
+        self.when_free(|| self.command(cwd, &args, env).output())
+    }
+
+    /// Give what a command prints to `read` as it comes: it can be more than the memory
+    /// holds. An error where the command fails, whatever `read` made of it.
+    pub(crate) fn read_env<T>(
+        &self,
+        cwd: &Path,
+        args: &[OsString],
+        env: &[(&str, &OsStr)],
+        read: impl FnOnce(&mut dyn BufRead) -> std::io::Result<T>,
+    ) -> Result<T> {
+        let io = |e| TreeError::io(&self.program, e);
+        let ended = |status: std::process::ExitStatus, stderr: &[u8]| {
+            if status.success() {
+                return Ok(());
+            }
+            let stderr = String::from_utf8_lossy(stderr);
+            Err(failed(args, status.code(), &stderr))
+        };
+        #[cfg(test)]
+        if let Some(script) = &self.script {
+            let out = script.next(args);
+            let value = read(&mut out.stdout.as_slice()).map_err(io)?;
+            return ended(out.status, &out.stderr).map(|()| value);
+        }
+        let mut child = self.when_free(|| {
+            self.command(cwd, args, env)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        })?;
+        let mut stdout = BufReader::new(child.stdout.take().expect("piped above"));
+        let mut stderr = child.stderr.take().expect("piped above");
+        // Both at once: a command that fills the one waits, and does not end the other.
+        let (value, told) = std::thread::scope(|scope| {
+            let told = scope.spawn(move || {
+                let mut told = vec![];
+                stderr.read_to_end(&mut told).map(|_| told)
+            });
+            let value = read(&mut stdout);
+            // Closed before the wait: a command that still prints ends.
+            drop(stdout);
+            (value, told.join().expect("the reader of stderr"))
+        });
+        let status = child.wait().map_err(io)?;
+        let value = value.map_err(io)?;
+        ended(status, &told.map_err(io)?).map(|()| value)
+    }
+
+    /// Start a command, again where its program was busy.
+    fn when_free<T>(&self, start: impl Fn() -> std::io::Result<T>) -> Result<T> {
         // A program exec'd while it is open for writing fails with ETXTBSY before it
         // runs (hgl-ai#1083: on a busy build host a just-written test `git` wrapper is
         // opened for writing again by another process between its write and its first
@@ -117,7 +170,7 @@ impl Git {
         // busy fails as before. No sleep: the failed spawn and a yield are the pacing.
         let mut tries = 0;
         loop {
-            match self.command(cwd, &args, env).output() {
+            match start() {
                 Ok(out) => return Ok(out),
                 Err(e)
                     if e.kind() == std::io::ErrorKind::ExecutableFileBusy
@@ -150,7 +203,8 @@ impl Git {
 
     /// [`Git::output_env`] for a command that `stop` or its `limit` ends, as one that reaches
     /// the forge, which can accept a connection and never answer. An error where it was
-    /// ended: its outcome is unknown.
+    /// ended: its outcome is unknown. With `most` only that many bytes are read of what it
+    /// prints, and its status says nothing where there are more.
     async fn stoppable_env(
         &self,
         cwd: &Path,
@@ -158,6 +212,7 @@ impl Git {
         env: &[(&str, &OsStr)],
         stop: &Stop,
         limit: Option<&Wait>,
+        most: Option<u64>,
     ) -> Result<std::process::Output> {
         #[cfg(test)]
         if let Some(script) = &self.script {
@@ -167,7 +222,11 @@ impl Git {
         let mut tries = 0;
         loop {
             let mut cmd = self.command(cwd, args, env).into();
-            match crate::child::output(&mut cmd, stop, limit).await {
+            let ran = match most {
+                Some(most) => crate::child::first(&mut cmd, stop, limit, most).await,
+                None => crate::child::output(&mut cmd, stop, limit).await,
+            };
+            match ran {
                 Ok(Ok(out)) => return Ok(out),
                 Ok(Err(why)) => return Err(failed(args, None, &why)),
                 Err(e)
@@ -188,7 +247,7 @@ impl Git {
         S: AsRef<OsStr>,
     {
         let args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
-        let out = self.stoppable_env(cwd, &args, &[], stop, Some(&FORGE_ANSWER));
+        let out = self.stoppable_env(cwd, &args, &[], stop, Some(&FORGE_ANSWER), None);
         let out = Out::from(out.await?);
         if out.ok {
             Ok(out.stdout)
@@ -270,6 +329,8 @@ pub(crate) struct TreeGit {
     pub(crate) git: Git,
     /// Ends a command that waits on the forge.
     pub(crate) stop: Stop,
+    /// The longest that such a command waits. None: its caller ends it with `stop`.
+    pub(crate) answer: Option<&'static Wait>,
 }
 
 type GitInvocation = (Vec<OsString>, Vec<(String, OsString)>);
@@ -335,8 +396,9 @@ impl TreeGit {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_os_str()))
             .collect();
-        let limit = Some(&FORGE_ANSWER);
-        let out = self.git.stoppable_env(cwd, &args, &vars, &self.stop, limit);
+        let out = self
+            .git
+            .stoppable_env(cwd, &args, &vars, &self.stop, self.answer, None);
         Ok(Out::from(out.await?))
     }
 
@@ -346,14 +408,32 @@ impl TreeGit {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        self.stoppable_first(cwd, args, None).await
+    }
+
+    /// [`TreeGit::stoppable_bytes`], but no more than the first `most`.
+    pub(crate) async fn stoppable_first<I, S>(
+        &self,
+        cwd: &Path,
+        args: I,
+        most: Option<u64>,
+    ) -> Result<Vec<u8>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let (args, vars) = self.args_env(cwd, args, &[])?;
         let vars: Vec<_> = vars
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_os_str()))
             .collect();
-        let out = self.git.stoppable_env(cwd, &args, &vars, &self.stop, None);
+        let out = self
+            .git
+            .stoppable_env(cwd, &args, &vars, &self.stop, None, most);
         let out = out.await?;
-        if out.status.success() {
+        // Git fails where nobody reads on.
+        let full = most.is_some_and(|most| out.stdout.len() as u64 >= most);
+        if full || out.status.success() {
             Ok(out.stdout)
         } else {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -426,6 +506,21 @@ impl TreeGit {
             .map(|(k, v)| (k.as_str(), v.as_os_str()))
             .collect();
         self.git.run_env(cwd, args, &vars)
+    }
+
+    /// [`Git::read_env`] in the checkout at `cwd`.
+    pub(crate) fn read<T>(
+        &self,
+        cwd: &Path,
+        args: &[String],
+        read: impl FnOnce(&mut dyn BufRead) -> std::io::Result<T>,
+    ) -> Result<T> {
+        let (args, vars) = self.args_env(cwd, args, &[])?;
+        let vars: Vec<_> = vars
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_os_str()))
+            .collect();
+        self.git.read_env(cwd, &args, &vars, read)
     }
 
     pub(crate) fn run_bytes_env<I, S>(

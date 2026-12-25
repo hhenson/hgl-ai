@@ -10,11 +10,16 @@ mod deputy;
 #[cfg(feature = "integration")]
 #[path = "given_up.rs"]
 mod given_up;
+#[path = "handover.rs"]
+mod handover;
 #[path = "idle.rs"]
 mod idle;
 #[cfg(feature = "integration")]
 #[path = "logins.rs"]
 mod logins;
+#[cfg(feature = "integration")]
+#[path = "owner_ways.rs"]
+mod owner_ways;
 #[path = "settling.rs"]
 mod settling;
 #[cfg(feature = "integration")]
@@ -249,6 +254,17 @@ fn wrote(head: &str) -> Value {
         "run":{"session":"model-a-[impl-demo#12]","result_ok":true}})
 }
 
+/// The versions of the context layers that a turn's result names.
+fn versions() -> Value {
+    json!({"core":H1,"project":H2,"role":H3})
+}
+
+/// `result`, of a session that has those versions.
+fn layered(mut result: Value) -> Value {
+    result["layers"] = versions();
+    result
+}
+
 /// Roles' record of a writer's run that committed `head` (roles, record).
 fn record(head: &str, pushed: bool) -> Value {
     let mut record = json!({"phase":"ended","id":"TURN_ID","host":PLAYED_HOST,
@@ -321,6 +337,13 @@ fn worker(role: &str) -> Seat {
         repo: "demo".into(),
         issue: 12,
     }
+}
+
+/// What the notifier wakes the deputy with (note.wake.v1).
+fn wake() -> Value {
+    json!({"event":{"kind":"evt.deploy.rolled_back","id":"evt-1",
+        "title":"The owner unit was rolled back","link":"https://console.example/deploy"},
+        "stage":"beside"})
 }
 
 fn worker_rules() -> Value {
@@ -894,6 +917,7 @@ async fn a_bind_writes_only_the_next_number_and_a_login_that_fits() {
 #[tokio::test(start_paused = true)]
 async fn a_workers_turns_run_under_its_binding_and_hand_over_by_record() {
     let mut w = W::new().await;
+    w.roles.answer(1, layered(wrote(H1)));
     let running = w.start().await;
     w.bind("impl", 1).await;
     let first = w.assign("first").await;
@@ -919,11 +943,12 @@ async fn a_workers_turns_run_under_its_binding_and_hand_over_by_record() {
         request["thread"]["text"]["comments"][0]["body"],
         "Keep the flag."
     );
-    for key in ["history", "handoff", "owed"] {
+    for key in ["history", "handoff", "owed", "layers"] {
         assert!(request.get(key).is_none(), "{key}");
     }
     let request = &runs[1];
     assert_eq!(request["binding"]["session"], "model-a-[impl-demo#12]");
+    assert_eq!(request["layers"], versions());
     // Beside the saved session the author has the thread, with what was said
     // since, and not the notes that the session has read.
     assert_eq!(request["thread"], runs[0]["thread"]);
@@ -1026,6 +1051,7 @@ async fn a_start_and_a_bind_cannot_both_be_written() {
 #[tokio::test(start_paused = true)]
 async fn a_later_binding_is_proven_by_a_model_result_before_the_first_copy_goes() {
     let mut w = W::new().await;
+    w.roles.answer(1, layered(wrote(H1)));
     let running = w.start().await;
     let (second, theirs) = w.second().await;
     w.bind("impl", 1).await;
@@ -1036,7 +1062,10 @@ async fn a_later_binding_is_proven_by_a_model_result_before_the_first_copy_goes(
     let doc = w.h.doc(DOC).await;
     assert_eq!(doc["bindings"][1]["level"], "task-only");
     assert!(doc["bindings"][1]["level_reason"].is_string());
-    assert!(doc["bindings"][1].get("session").is_none());
+    assert_eq!(doc["bindings"][0]["layers"], versions());
+    for key in ["session", "layers"] {
+        assert!(doc["bindings"][1].get(key).is_none(), "{key}");
+    }
 
     // No result of the model: the binding stays unproven.
     let mut empty = wrote(H2);
@@ -1053,6 +1082,8 @@ async fn a_later_binding_is_proven_by_a_model_result_before_the_first_copy_goes(
     assert_eq!(request["handoff"]["record"]["model"]["done"], "written");
     assert!(request["thread"].is_object());
     assert_eq!(request["binding"]["level"], "task-only");
+    // Its session is new, so it starts from the layers of `main`.
+    assert!(request.get("layers").is_none());
 
     w.assign("proven").await;
     let doc = w.until(DOC, |d| d["bindings"][0]["released"] == true).await;
@@ -1847,6 +1878,7 @@ async fn a_workers_ask_carries_its_parts_and_its_answer_comes_back_to_it() {
         .id("answer")
         .about(kit::About {
             ask: Some(sent.env.id.clone()),
+            head: Some(H1.into()),
             ..demo()
         });
     let place = tester
@@ -2054,7 +2086,7 @@ async fn a_control_seats_topic_has_its_own_session_and_ends_with_its_task() {
         json!({"outcome":"clean","messages":[],
             "run":{"session":session,"result_ok":true}})
     };
-    w.roles.answers(talked("model-a-[desk-demo#12]"));
+    w.roles.answers(layered(talked("model-a-[desk-demo#12]")));
     let running = w.start().await;
     for id in ["open", "again"] {
         let place = w.h.send_task(id).await;
@@ -2074,8 +2106,11 @@ async fn a_control_seats_topic_has_its_own_session_and_ends_with_its_task() {
     assert!(runs[0]["thread"].is_object());
     assert_eq!(runs[1]["topic"]["session"], "model-a-[desk-demo#12]");
     assert!(runs[1].get("thread").is_none());
+    assert!(runs[0].get("layers").is_none());
+    assert_eq!(runs[1]["layers"], versions());
     // A note that names no task has no topic and no binding.
     assert!(runs[2].get("topic").is_none());
+    assert!(runs[2].get("layers").is_none());
     assert!(runs[2]["binding"].get("number").is_none());
 
     let doc = w.h.doc(TOPIC).await;
@@ -2516,15 +2551,20 @@ async fn a_first_review_starts_a_new_session_with_the_thread() {
     let mut w = W::new().await;
     let running = w.start().await;
     w.bind("review", 1).await;
-    w.roles.answers(json!({"outcome":"clean","messages":[],
-        "run":{"session":"model-a-[review-demo#12]","result_ok":true}}));
+    w.roles
+        .answers(layered(json!({"outcome":"clean","messages":[],
+        "run":{"session":"model-a-[review-demo#12]","result_ok":true}})));
     let round = |round: u64| json!({"text":"look","review":{"round":round}});
-    for (id, n) in [("one", 1), ("again", 1)] {
+    for (id, n) in [("one", 1), ("again", 1), ("two", 2)] {
         let place = w.note("review", id, "note.review", round(n)).await;
         w.h.ack(&place).await;
     }
     let runs = w.roles.runs();
     assert_eq!(runs[1]["binding"]["session"], "model-a-[review-demo#12]");
+    // The binding has the versions of the session before. The retry's session is
+    // new and starts from `main`; round two goes on with the session it has.
+    assert!(runs[1].get("layers").is_none());
+    assert_eq!(runs[2]["layers"], versions());
     // A retry of round one is given the thread and the notes before it, as
     // for a new session, which is what roles then prepares.
     assert!(runs[1]["thread"].is_object());
@@ -3328,6 +3368,7 @@ async fn writer_starts_and_ends_pair_as_the_coordinator_reads_them() {
     .unwrap();
     let about = kit::About {
         ask: Some("req-0104-7c1e".into()),
+        head: pass["body"]["head"].as_str().map(Into::into),
         ..demo()
     };
     let to = json!(worker("impl"));
@@ -4003,6 +4044,7 @@ async fn a_passing_release_test_cut_by_a_restart_leaves_no_round_end() {
     .unwrap();
     let about = kit::About {
         ask: Some("req-0104-7c1e".into()),
+        head: pass["body"]["head"].as_str().map(Into::into),
         ..demo()
     };
     let to = json!(worker("impl"));

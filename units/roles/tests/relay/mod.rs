@@ -123,6 +123,8 @@ impl Fixture {
         let accepts = |bridge: &TcpListener| {
             if args == ARGS {
                 assert!(serve(bridge, accept).is_some());
+            } else {
+                super::lines::rules(bridge, &json!({}));
             }
         };
         self.while_held_with(req, args, accepts, test)
@@ -314,7 +316,7 @@ pub fn ended(command: Child, args: &[&str]) -> (i32, Value) {
 }
 
 impl Fixture {
-    fn implementor() -> Self {
+    pub fn implementor() -> Self {
         let f = Self::new();
         f.adaptor("sh before\nexec run/program \"$@\"");
         f
