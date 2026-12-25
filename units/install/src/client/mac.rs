@@ -1920,7 +1920,10 @@ chmod 755 bin/df bin/hdiutil bin/diskutil bin/chmod
         fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
         let (stdout, stderr, calls) = run()?;
         assert_eq!(stdout, "started\n");
-        assert!(stderr.contains("exists and nothing is mounted there"), "{stderr}");
+        assert!(
+            stderr.contains("exists and nothing is mounted there"),
+            "{stderr}"
+        );
         assert!(calls.is_empty(), "{calls:?}");
         assert_eq!(target.metadata()?.mode() & 0o777, 0o755);
 
@@ -1932,7 +1935,10 @@ chmod 755 bin/df bin/hdiutil bin/diskutil bin/chmod
         std::os::unix::fs::symlink(&other, &target)?;
         let (stdout, stderr, calls) = run()?;
         assert_eq!(stdout, "started\n");
-        assert!(stderr.contains("exists and nothing is mounted there"), "{stderr}");
+        assert!(
+            stderr.contains("exists and nothing is mounted there"),
+            "{stderr}"
+        );
         assert!(calls.is_empty(), "{calls:?}");
         fs::remove_file(&target)?;
         fs::remove_file(state.join("mounted"))?;
