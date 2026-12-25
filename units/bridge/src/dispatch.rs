@@ -951,10 +951,11 @@ impl SeatRt {
                 continue;
             };
             if !deputy && gather::is(msg) {
-                let owed = deputy::owed(&own, &msg.env.id).is_some();
+                let row = deputy::owed(&own, &msg.env.id);
+                let beside = row.map(|row| gather::beside(&self.pending, row, &msg.env.id));
                 let (of, now) = ((msg, d.delivered), bus.hub.clock().now());
-                let job = gather::job(&self.cfg, &own, state, of, owed, now)?;
-                if let Some(why) = gather::too_large(&job, owed)? {
+                let job = gather::job(&self.cfg, &own, state, of, beside.transpose()?, now)?;
+                if let Some(why) = gather::too_large(&job, row.is_some())? {
                     self.known.because(&msg.env.id, why);
                     i += 1;
                     continue;
@@ -980,8 +981,10 @@ impl SeatRt {
         let topics = if deputy { &none } else { &before["topics"] };
         let now = bus.hub.clock().now();
         let mut job = if !deputy && gather::is(msg) {
-            let owed = deputy::owed(&before, &msg.env.id).is_some();
-            gather::job(&cfg, &before, state, (msg, d.delivered), owed, now)?
+            let row = deputy::owed(&before, &msg.env.id);
+            let beside = row.map(|row| gather::beside(&self.pending, row, &msg.env.id));
+            let of = (msg, d.delivered);
+            gather::job(&cfg, &before, state, of, beside.transpose()?, now)?
         } else {
             Job::by_rules(&cfg, topics, state, msg, d.delivered, now)
         };

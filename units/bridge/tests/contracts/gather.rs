@@ -78,7 +78,17 @@ impl W {
     async fn ticks(&self, id: &str) {
         let tick = self.tick(id).await;
         self.h.ack(&tick).await;
+        self.passes(id).await;
         self.beats(1).await;
+    }
+
+    /// Another seat gets a note after the tick `id`, which shows that no more are to come from
+    /// before it.
+    async fn passes(&self, id: &str) {
+        self.later(1);
+        let note = Draft::new("note.assign", json!({"text":"other"})).id(format!("after-{id}"));
+        let hub = self.h.p.connect("coordinator");
+        hub.send_note("elsewhere", note).await.unwrap();
     }
 
     async fn fires(&self, id: &str, body: Value) -> Place {
@@ -176,7 +186,7 @@ async fn a_tick_from_before_the_start_counts() {
     let two = w.lines("two").await;
     w.later(1);
     let tick = w.tick("tick").await;
-    w.later(1);
+    w.passes("tick").await;
     let running = w.start().await;
     w.has(&["one", "two"]).await;
     w.h.ack(&tick).await;
@@ -205,6 +215,7 @@ async fn a_stop_between_the_write_of_a_tick_and_its_acknowledgement_loses_nothin
     let gathered = json!({"tick":"tick","at":at.replace("+00:00", "Z")});
     w.amend(PLAYED_HOST, SEAT, |d| d["gathered"] = gathered.clone())
         .await;
+    w.passes("tick").await;
     let running = w.start().await;
     w.beats(3).await;
     w.h.ack(&one).await;
@@ -658,8 +669,10 @@ async fn ticks_that_come_soon_after_another_put_off_no_turn() {
     w.wait_with(&["one"]).await;
     w.later(1);
     for n in 0..4 {
-        let tick = w.tick(&format!("tick-{n}")).await;
+        let id = format!("tick-{n}");
+        let tick = w.tick(&id).await;
         w.h.ack(&tick).await;
+        w.passes(&id).await;
         w.later(10_000);
     }
     w.h.ack(&one).await;
@@ -708,4 +721,24 @@ async fn a_turn_of_a_held_seat_is_not_ended_until_that_can_be_kept() {
     running.stop().await.unwrap();
     // The contract refuses the document that the test wrote.
     w.check_turns();
+}
+
+/// No note comes after the tick, so nothing shows that all from before it are here.
+#[tokio::test(start_paused = true)]
+async fn on_a_silent_hub_the_turn_begins_after_the_whole_wait() {
+    let mut w = W::gathers(gathering()).await;
+    let running = w.start().await;
+    let one = w.lines("one").await;
+    w.wait_with(&["one"]).await;
+    // Longer than that wait before the first tick, which has it all the same.
+    w.beats(10).await;
+    let tick = w.tick("tick").await;
+    w.h.ack(&tick).await;
+    w.beats(8).await;
+    assert!(w.roles.runs().is_empty());
+    w.beats(3).await;
+    w.h.ack(&one).await;
+    assert_eq!(w.roles.runs().len(), 1);
+    running.stop().await.unwrap();
+    w.check();
 }

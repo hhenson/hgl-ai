@@ -24,7 +24,9 @@ pub(super) const ENDED_BY: &str = "ended_by";
 
 /// How many places of the note stream are read at once, and how often in one pass.
 const STRETCH: u64 = 32;
-const STRETCHES: usize = 32;
+const STRETCHES: usize = 256;
+/// How many stretches with no note are read before a pass gives up.
+const EMPTY: usize = 32;
 
 /// Whether the note is a worker's lines. One that names a task goes to its topic.
 pub(super) fn is(msg: &Message) -> bool {
@@ -112,13 +114,17 @@ pub(super) struct Gather {
     /// The ticks of the schedule alone. None until the first note that waits for one: the
     /// hub keeps the reader's place, and gives a new one every tick that it holds.
     ticks: Option<kit::Deliveries>,
-    /// When the inbox last gave a note, and when it is waited for no more.
+    /// When the inbox last gave a note.
     last: Time,
-    until: Time,
+    /// The first tick whose turn has not begun, and when that waits for no more notes.
+    target: Option<Time>,
+    until: Option<Time>,
     /// The place in the note stream up to which every note of the seat was seen.
     seen: u64,
-    /// The stream was read up to the newest tick ([`SeatRt::survey`]).
+    /// A note from after that tick was read, and every one before it ([`SeatRt::survey`]).
     met: bool,
+    /// Not before this is the stream read again.
+    look: Time,
     whole: bool,
 }
 
@@ -130,9 +136,11 @@ impl Gather {
         Self {
             ticks: None,
             last: now,
-            until: now + ACK_WAIT,
+            target: None,
+            until: None,
             seen: through,
             met: false,
+            look: now,
             whole: false,
         }
     }
@@ -146,13 +154,22 @@ impl Gather {
         };
     }
 
-    /// A new tick: a note that the hub took before it can still be on its way here. The time
-    /// that is waited counts from the first tick that no pass has met yet, so ticks that come
-    /// one soon after another put off no turn.
-    fn ticked(&mut self, now: Time) {
+    /// The notes from before `tick` are to go. One of them can still be on its way here, so
+    /// they wait for it from now on, and no longer than an acknowledgement wait.
+    fn begin(&mut self, tick: Time, now: Time) {
+        self.target = Some(tick);
+        self.until = Some(now + ACK_WAIT);
         self.met = false;
-        if self.whole {
-            self.resumed(now);
+        self.look = now;
+        self.whole = false;
+    }
+
+    /// A new tick. While notes of one before it wait for their turn (`waiting`), it changes
+    /// nothing for them: ticks that come one soon after another put off no turn.
+    fn ticked(&mut self, tick: Time, waiting: bool, now: Time) {
+        if self.whole || !waiting || self.target.is_none() {
+            self.last = now;
+            self.begin(tick, now);
         }
     }
 
@@ -162,12 +179,12 @@ impl Gather {
         self.seen = self.seen.max(seq);
     }
 
-    /// Whether the seat has every note from before the newest tick: once the stream was read
-    /// up to it and the inbox was quiet for a beat. At the latest after an acknowledgement
-    /// wait: a later one goes into the next turn.
+    /// Whether the seat has every note from before the tick: once the stream was read past it
+    /// and the inbox was quiet for a beat. At the latest an acknowledgement wait after the
+    /// tick: a note that comes later goes into the next turn.
     pub fn whole(&mut self, now: Time) -> bool {
         let quiet = now >= self.last + tuning::beat();
-        self.whole |= (quiet && self.met) || now >= self.until;
+        self.whole |= (quiet && self.met) || self.until.is_some_and(|until| now >= until);
         self.whole
     }
 
@@ -250,16 +267,26 @@ impl SeatRt {
         let tick = d.message.as_ref().ok().context("no tick")?;
         let mut doc = bus.record(&self.doc).await?;
         if let Some(next) = gathered(&doc.value, tick) {
+            let before = tick_of(&doc.value);
             doc.save(bus, next).await?;
-            self.gather.ticked(bus.hub.clock().now());
+            let waits = |msg: &Message| {
+                let taken = msg.accepted_at();
+                is(msg) && before.is_some_and(|tick| taken.is_none_or(|taken| tick > taken))
+            };
+            let mut notes = self.pending.iter().filter_map(|d| d.message.as_ref().ok());
+            let waiting = notes.any(waits);
+            let at = tick.accepted_at().context("a tick with no time")?;
+            self.gather.ticked(at, waiting, bus.hub.clock().now());
         }
         drop(doc);
         Ok(d.ack().await?)
     }
 
-    /// Take in what the hub has for the seat from before the newest tick and the inbox has not
-    /// given yet, however long that takes. The stream is read by place from the last note that
-    /// the inbox gave, over those of other seats, a part in each pass.
+    /// Take in what the hub has for the seat from before the tick and the inbox has not given
+    /// yet, however long that takes. The stream is read by place from the last note that the
+    /// inbox gave, over those of other seats. Only a note from after the tick, whatever seat it
+    /// is for, shows that all from before it were read: places with none can be a hole as well
+    /// as the end. They are read again at the next beat.
     pub(super) async fn survey(&mut self, bus: &Bus, state: &RunState) -> Result<()> {
         if self.gather.met {
             return Ok(());
@@ -274,11 +301,24 @@ impl SeatRt {
         let Some(tick) = tick.filter(|_| notes.any(goes)) else {
             return Ok(());
         };
+        let now = bus.hub.clock().now();
+        let tick = match self.gather.target {
+            Some(target) => target,
+            // Of a bridge before this one.
+            None => {
+                self.gather.begin(tick, now);
+                tick
+            }
+        };
+        if now < self.gather.look {
+            return Ok(());
+        }
         let read = match unread(bus, self.gather.seen, tick).await {
             Ok(read) => read,
             // The next pass reads on, and the wait has its end without it.
             Err(error) => {
                 tracing::warn!("the notes from before the tick are not all known: {error:#}");
+                self.gather.look = now + tuning::beat();
                 return Ok(());
             }
         };
@@ -291,6 +331,9 @@ impl SeatRt {
         }
         self.gather.seen = self.gather.seen.max(read.through);
         self.gather.met = read.met;
+        if read.empty {
+            self.gather.look = now + tuning::beat();
+        }
         Ok(())
     }
 
@@ -347,8 +390,10 @@ struct Read {
     /// The workers' lines, whatever seat they are for.
     notes: Vec<Message>,
     through: u64,
-    /// Up to the first note from after the tick, or to the end of the stream.
+    /// The next note is from after the tick.
     met: bool,
+    /// No note was found for a long way: a hole, or the end of the stream for now.
+    empty: bool,
 }
 
 /// The notes on the hub from after the place `from` that it took before `tick`.
@@ -357,16 +402,16 @@ async fn unread(bus: &Bus, from: u64, tick: Time) -> Result<Read> {
         notes: Vec::new(),
         through: from,
         met: false,
+        empty: false,
     };
+    let (mut start, mut empty) = (from + 1, 0);
     for _ in 0..STRETCHES {
-        let start = read.through + 1;
         let places = (start..start + STRETCH).map(|seq| {
             let hub = bus.hub.clone();
             async move { hub.read_at(&Place::new(NOTES, seq)).await }
         });
         let found = futures::future::join_all(places).await;
         for msg in found {
-            // A place alone can be empty. A whole stretch of them is the end.
             let Some(msg) = msg? else {
                 continue;
             };
@@ -379,10 +424,12 @@ async fn unread(bus: &Bus, from: u64, tick: Time) -> Result<Read> {
                 read.notes.push(msg);
             }
         }
-        if read.through < start {
-            read.met = true;
-            return Ok(read);
+        empty = if read.through < start { empty + 1 } else { 0 };
+        if empty == EMPTY {
+            read.empty = true;
+            break;
         }
+        start += STRETCH;
     }
     Ok(read)
 }
@@ -436,20 +483,37 @@ fn bytes(value: &Value) -> Result<usize> {
     Ok(serde_json::to_vec(value)?.len())
 }
 
-/// The turn on a worker's lines by the seat's document `value`. One that runs again (`owed`)
-/// had room the first time. Where the topics have grown since, it goes without their list,
-/// which says only what else the seat has.
+/// The bytes of the notes of `row` that go beside `first` into the turn that runs again.
+pub(super) fn beside(pending: &VecDeque<Delivery>, row: &Value, first: &str) -> Result<usize> {
+    let mut notes = ids(row);
+    notes.retain(|id| id != first);
+    let mut sum = 0;
+    for d in pending {
+        if let Ok(msg) = &d.message
+            && notes.contains(&msg.env.id)
+        {
+            // With the comma before it.
+            sum += bytes(&completion::note_row(msg, d.delivered))? + 1;
+        }
+    }
+    Ok(sum)
+}
+
+/// The turn on a worker's lines by the seat's document `value`. One that runs again had room
+/// the first time for all its notes, and `beside` has the bytes of the others. Where the
+/// topics have grown since, it goes without their list, which says only what else the seat
+/// has, so that the notes stay together.
 pub(super) fn job(
     cfg: &SeatConfig,
     value: &Value,
     state: &RunState,
     (msg, delivered): (&Message, u64),
-    owed: bool,
+    beside: Option<usize>,
     now: Time,
 ) -> Result<Job> {
     let mut job = Job::by_rules(cfg, &value["topics"], state, msg, delivered, now);
-    if owed
-        && bytes(&job.request)? > MAX_REQUEST_BYTES
+    if let Some(beside) = beside
+        && bytes(&job.request)? + beside > MAX_REQUEST_BYTES
         && let Some(request) = job.request.as_object_mut()
     {
         request.remove("topics");
@@ -847,7 +911,14 @@ mod tests {
         gather.resumed(after(60));
         assert_eq!(gather.seen, 4);
         assert!(!gather.whole(after(61)));
-        assert!(gather.whole(after(60) + ACK_WAIT));
+        // With no tick nothing is waited for, and no time runs out.
+        assert!(!gather.whole(after(60) + ACK_WAIT));
+        // The first one comes late, and has the whole wait before it.
+        let late = after(359);
+        gather.ticked(late, false, late);
+        assert!(!gather.whole(after(361)));
+        assert!(!gather.whole(late + chrono::Duration::seconds(299)));
+        assert!(gather.whole(late + ACK_WAIT));
     }
 
     /// The rules take a schedule of every ten seconds.
@@ -857,15 +928,16 @@ mod tests {
         let after = |secs: i64| start + chrono::Duration::seconds(secs);
         for (busy, expected) in [(false, 30), (true, 300)] {
             let mut gather = Gather::open(after(-60), 0);
-            gather.met = true;
-            assert!(gather.whole(after(-1)));
             let first = (0..100).map(|n| n * 10).find(|secs| {
-                gather.ticked(after(*secs));
+                let now = after(*secs);
+                gather.ticked(now, *secs > 0, now);
+                assert_eq!(gather.target, Some(start));
                 if busy {
-                    gather.came(after(*secs), 1);
+                    gather.came(now, 1);
                 }
-                gather.met = true;
-                gather.whole(after(*secs))
+                // The stream shows a note from after the first tick.
+                gather.met |= *secs > 0;
+                gather.whole(now)
             });
             assert_eq!(first, Some(expected), "{busy}");
         }
@@ -890,18 +962,16 @@ mod tests {
             hub.send_note(to, note).await.unwrap().place
         };
         let one = send("architect", "one").await;
-        // More than a stretch of notes that are not the seat's.
-        for n in 0..STRETCH + 8 {
-            send("elsewhere", &format!("other-{n}")).await;
+        // Notes that are not the seat's, and a hole of more than a stretch.
+        for n in 0..STRETCH * 3 {
+            let other = send("elsewhere", &format!("other-{n}")).await;
+            if n > 8 {
+                p.hub.remove(&other);
+            }
         }
-        let gone = send("architect", "gone").await;
-        p.hub.remove(&gone);
         let two = send("architect", "two").await;
         p.clock.advance(chrono::Duration::seconds(1));
         let tick = p.clock.now();
-        p.clock.advance(chrono::Duration::seconds(1));
-        send("architect", "late").await;
-
         let cfg = SeatConfig {
             name: "architect".into(),
             role: "architect".into(),
@@ -951,8 +1021,17 @@ mod tests {
             notes.map(|msg| msg.env.id.clone()).collect()
         };
         assert_eq!(here(&seat), ["one", "two"]);
-        assert!(seat.gather.met);
         assert_eq!(seat.gather.seen, two.seq);
+        // The end of the stream looks as another hole does, so more can be behind it.
+        assert!(!seat.gather.met);
+        p.clock.advance(chrono::Duration::seconds(1));
+        send("elsewhere", "later").await;
+        seat.survey(&bus, &state).await.unwrap();
+        assert!(!seat.gather.met, "it is read again at the next beat");
+        p.clock.advance(tuning::beat());
+        seat.survey(&bus, &state).await.unwrap();
+        assert!(seat.gather.met);
+        assert_eq!(here(&seat), ["one", "two"]);
         // Its own delivery is the same note, and no second one.
         let own = bus.hub.fetch("two").await.unwrap().unwrap();
         seat.on_delivery(&bus, Delivery::detached(own))
@@ -979,17 +1058,37 @@ mod tests {
         let topic = json!({"kind":"topic","name":"architect","repo":"demo","issue":12});
         let value = json!({"topics":vec![topic; 100]});
         let mut state = RunState::default();
-        let full = job(&cfg, &value, &state, (&msg, 1), false, now).unwrap();
+        let full = job(&cfg, &value, &state, (&msg, 1), None, now).unwrap();
         let why = too_large(&full, false).unwrap().unwrap();
         assert!(why.contains("only a drop"), "{why}");
-        let second = job(&cfg, &value, &state, (&msg, 1), true, now).unwrap();
+        let second = job(&cfg, &value, &state, (&msg, 1), Some(0), now).unwrap();
         assert!(second.request.get("topics").is_none());
         assert_eq!(too_large(&second, true).unwrap(), None);
+
+        // Two notes that fit together without the topics stay together.
+        let half = "x".repeat(MAX_REQUEST_BYTES / 2 - 2000);
+        let mut pending = VecDeque::new();
+        for (seq, id) in [(1, "a"), (2, "b")] {
+            let mut body = msg.body.clone();
+            body["from"] = json!(half);
+            let half = message(NOTE, id, seq, "2026-12-25T01:00:00Z", body);
+            pending.push_back(Delivery::detached(half));
+        }
+        let first = pending[0].message.as_ref().unwrap();
+        let of = (first, 1);
+        let alone = job(&cfg, &value, &state, of, Some(0), now).unwrap();
+        assert!(alone.request.get("topics").is_some());
+        let row = json!({"notes":["a","b"],"turn":"t"});
+        let other = beside(&pending, &row, "a").unwrap();
+        let both = job(&cfg, &value, &state, of, Some(other), now).unwrap();
+        assert!(both.request.get("topics").is_none());
+        let sum = bytes(&both.request).unwrap() + other;
+        assert!(sum <= MAX_REQUEST_BYTES, "{sum}");
 
         let way = json!({"text":"x".repeat(200),"roles":["architect"]});
         let ways = (0..60).map(|n| (format!("way-{n}"), way.clone()));
         state.rules = json!({"ways":ways.collect::<BTreeMap<_, _>>()});
-        let second = job(&cfg, &value, &state, (&msg, 1), true, now).unwrap();
+        let second = job(&cfg, &value, &state, (&msg, 1), Some(0), now).unwrap();
         let why = too_large(&second, true).unwrap().unwrap();
         assert!(
             why.contains("ways of working") && !why.contains("drop"),

@@ -925,8 +925,13 @@ impl Bridge {
                 continue;
             };
             let of_lines = |d: &Delivery| d.message.as_ref().is_ok_and(gather::is);
-            if run.topic.is_none() && run.takes_end(body) && run.deliveries().any(of_lines) {
-                // Kept first: what is accepted then holds after a restart too.
+            let decided = match run.decide(body, by) {
+                Ok(decided) => decided,
+                Err(reply) => return Ok(reply),
+            };
+            if run.topic.is_none() && decided.ends && run.deliveries().any(of_lines) {
+                // Kept before it is sent, and nothing can refuse it any more: what is accepted
+                // holds after a restart, and what is refused is not kept.
                 if let Some(unread) = &seat.held {
                     return Ok(Reply::refused(format!(
                         "the end cannot be kept, and a restart would run the turn again: \
@@ -935,7 +940,7 @@ impl Bridge {
                 }
                 gather::ended(&self.bus, &seat.doc, &run.id, by).await?;
             }
-            return Ok(run.answer(body, by));
+            return Ok(run.send(decided));
         }
         let mut workers = self.bound.values_mut().filter_map(|b| b.running.as_mut());
         if let Some(run) = workers.find(|run| named(run)) {
@@ -1049,37 +1054,50 @@ pub(super) fn replay_wait(value: &Value, msg: &Message) -> Option<Reply> {
     }
 }
 
-impl RunningTurn {
-    /// Whether [`Self::answer`] would end the turn by this request.
-    fn takes_end(&self, body: &Value) -> bool {
-        let warning = self.warning.lock().unwrap();
-        !self.ending
-            && body["decision"]["action"] == "end"
-            && (body["warning"].as_str()).is_none_or(|id| warning.as_deref() == Some(id))
-    }
+/// A decision that the turn's command gets, whatever comes between.
+struct Decided {
+    place: mpsc::OwnedPermit<Value>,
+    line: Value,
+    ends: bool,
+}
 
-    pub(super) fn answer(&mut self, body: &Value, by: &str) -> Reply {
+impl RunningTurn {
+    /// Judge a decision for the turn, once, and reserve its place on the way to the command.
+    /// The error is the reply where there is nothing to send.
+    fn decide(&self, body: &Value, by: &str) -> std::result::Result<Decided, Reply> {
+        let ends = body["decision"]["action"] == "end";
         if self.ending {
-            return if body["decision"]["action"] == "end" {
+            return Err(if ends {
                 Reply::done()
             } else {
                 Reply::refused("turn is ending")
-            };
+            });
         }
-        let mut warning = self.warning.lock().unwrap();
         let mut line = json!({"v":1,"by":by,"turn":self.job,"decision":body["decision"],"reason":body["reason"]});
         if let Some(id) = body["warning"].as_str() {
-            if warning.as_deref() != Some(id) {
-                return Reply::refused("warning is no longer current");
+            if self.warning.lock().unwrap().as_deref() != Some(id) {
+                return Err(Reply::refused("warning is no longer current"));
             }
             line["warning"] = json!(id);
         }
-        if self.decision.try_send(line).is_err() {
-            return Reply::refused("turn no longer listening");
+        match self.decision.clone().try_reserve_owned() {
+            Ok(place) => Ok(Decided { place, line, ends }),
+            Err(_) => Err(Reply::refused("turn no longer listening")),
         }
-        self.ending = body["decision"]["action"] == "end";
-        *warning = None;
+    }
+
+    fn send(&mut self, decided: Decided) -> Reply {
+        decided.place.send(decided.line);
+        self.ending = decided.ends;
+        *self.warning.lock().unwrap() = None;
         Reply::accepted()
+    }
+
+    pub(super) fn answer(&mut self, body: &Value, by: &str) -> Reply {
+        match self.decide(body, by) {
+            Ok(decided) => self.send(decided),
+            Err(reply) => reply,
+        }
     }
 }
 
@@ -1961,6 +1979,19 @@ mod tests {
         assert_eq!(
             run.answer(&answer, "coordinator").state,
             kit::State::Refused
+        );
+        // An end whose command is gone meanwhile is refused before anything is kept of it. One
+        // that was judged in time is sent, whatever became of the warning since.
+        let end = json!({"decision":{"action":"end"},"reason":"finished"});
+        let (gone, _) = mpsc::channel(1);
+        let live = std::mem::replace(&mut run.decision, gone);
+        let refused = run.decide(&end, "operator").err().unwrap();
+        assert_eq!(refused.state, kit::State::Refused);
+        assert!(!run.ending);
+        run.decision = live;
+        assert!(
+            run.decide(&end, "operator")
+                .is_ok_and(|decided| decided.ends)
         );
         let reply = answers.recv().await.unwrap();
         assert_eq!(reply["turn"], "turn");
