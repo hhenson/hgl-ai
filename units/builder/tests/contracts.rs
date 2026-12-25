@@ -57,6 +57,8 @@ fn reviewed_plans() {
         include_str!("../plans/hgl-ai/contracts/tests.toml"),
         include_str!("../plans/hgl-ai/scheduler/recipe.toml"),
         include_str!("../plans/hgl-ai/scheduler/tests.toml"),
+        include_str!("../plans/hgl-ai/seat-kimi/recipe.toml"),
+        include_str!("../plans/hgl-ai/seat-kimi/tests.toml"),
     ] {
         let plan: serde_json::Value = toml::from_str(text).unwrap();
         let errors = c.check_value("file.builder.recipe.v1", &plan);
@@ -69,14 +71,18 @@ fn reviewed_plans() {
 fn reviewed_manifests() {
     let e = examples::Examples::new();
     let mut c = Contracts::open(&e.roots()).unwrap();
-    let text = include_str!("../plans/hgl-ai/scheduler/unit.toml");
-    let unit: serde_json::Value = toml::from_str(text).unwrap();
-    let errors = c.check_value("file.unit.v1", &unit);
-    assert!(errors.is_empty(), "{errors:?}");
-    for key in ["provides", "consumes"] {
-        for id in unit[key].as_array().unwrap() {
-            let (ok, _) = c.examples(id.as_str().unwrap()).unwrap();
-            assert!(!ok.is_empty(), "{key} {id}");
+    for text in [
+        include_str!("../plans/hgl-ai/scheduler/unit.toml"),
+        include_str!("../plans/hgl-ai/seat-kimi/unit.toml"),
+    ] {
+        let unit: serde_json::Value = toml::from_str(text).unwrap();
+        let errors = c.check_value("file.unit.v1", &unit);
+        assert!(errors.is_empty(), "{errors:?}");
+        for key in ["provides", "consumes"] {
+            for id in unit[key].as_array().unwrap() {
+                let (ok, _) = c.examples(id.as_str().unwrap()).unwrap();
+                assert!(!ok.is_empty(), "{key} {id}");
+            }
         }
     }
 }
