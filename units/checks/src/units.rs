@@ -1585,22 +1585,6 @@ fn preceded_by_dot_or_colon(code: &str, pos: usize) -> bool {
     trimmed.ends_with('.') || trimmed.ends_with("::")
 }
 
-fn preceded_by_keyword(code: &str, pos: usize, kw: &str) -> bool {
-    let trimmed = code[..pos].trim_end();
-    let Some(before) = trimmed.strip_suffix(kw) else {
-        return false;
-    };
-    before
-        .chars()
-        .next_back()
-        .is_none_or(|c| !c.is_alphanumeric() && c != '_')
-}
-
-fn at_statement_start(code: &str, pos: usize) -> bool {
-    let trimmed = code[..pos].trim_end();
-    trimmed.is_empty() || trimmed.ends_with([';', '{', '}'])
-}
-
 struct ScanEnv<'a> {
     code: &'a str,
     no_comments: &'a str,
@@ -1944,52 +1928,6 @@ fn walk_join_chain(
     (pos, Some((val, dir_ok)))
 }
 
-/// Whether `{` at `open_brace` opens an unconditional plain block statement (not `if`,
-/// `else`, `while`, `for`, `match`, or a `match` arm).
-fn is_unconditional_brace(code: &str, open_brace: usize) -> bool {
-    let trimmed = code[..open_brace].trim_end();
-    trimmed.is_empty() || trimmed.ends_with([';', '{', '}'])
-}
-
-/// Outermost and innermost conditional enclosing `{` between `outer_start` and `pos`.
-fn conditional_enclosing_braces(
-    code: &str,
-    outer_start: usize,
-    pos: usize,
-) -> Option<(usize, usize)> {
-    let mut depth = 0usize;
-    let mut outer = None;
-    let mut inner = None;
-    for i in (outer_start..pos).rev() {
-        match code.as_bytes()[i] {
-            b'}' => depth += 1,
-            b'{' if depth == 0 => {
-                if !is_unconditional_brace(code, i) {
-                    if inner.is_none() {
-                        inner = Some(i);
-                    }
-                    outer = Some(i);
-                }
-            }
-            b'{' => depth -= 1,
-            _ => {}
-        }
-    }
-    outer.zip(inner)
-}
-
-/// Block-scoped local binding (`let [mut] name = ...;` or reassignment `name = ...;`)
-/// tracking possible path values (`additive = true` adds a branch value alongside prior
-/// bindings; `additive = false` replaces them).
-struct AnchoredVar {
-    name: String,
-    start: usize,
-    scope_end: usize,
-    is_decl: bool,
-    additive: bool,
-    value: Option<(PathVal, bool)>,
-}
-
 fn enclosing_block_end(code: &str, start: usize) -> usize {
     let mut depth = 0usize;
     for (offset, &byte) in code.as_bytes()[start..].iter().enumerate() {
@@ -2003,109 +1941,197 @@ fn enclosing_block_end(code: &str, start: usize) -> usize {
     code.len()
 }
 
-/// An `if ... { ... } [else if ... { ... }]* [else { ... }]` chain in `code`.
-struct IfChain {
-    arms: Vec<(usize, usize)>,
-    exhaustive: bool,
-    end: usize,
+/// Bounded deduplicated candidate set that records an explicit `overflow` flag whenever
+/// distinct candidates exceed `MAX_PATH_CANDIDATES`, so overflow never silently passes.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CandidateSet<T> {
+    items: BTreeSet<T>,
+    overflow: bool,
 }
 
-fn collect_if_chains(code: &str, no_comments: &str) -> Vec<IfChain> {
-    let if_re = re!(r"\bif\b");
-    let else_re = re!(r"^else\b");
-    let mut chains = Vec::new();
-    for m in if_re.find_iter(code) {
-        if preceded_by_keyword(code, m.start(), "else") {
-            continue;
-        }
-        let Some((b'{', open)) = find_expr_end(code, m.end()) else {
-            continue;
-        };
-        let Some(close) = rust_source::matching_delimiter(code, open, b'{', b'}') else {
-            continue;
-        };
-        let mut arms = vec![(open, close)];
-        let mut cur_end = close;
-        let mut exhaustive = false;
-        loop {
-            let next = rust_source::skip_space(no_comments, cur_end + 1);
-            let Some(em) = else_re.find(&code[next..]) else {
-                break;
-            };
-            let after_else = rust_source::skip_space(no_comments, next + em.end());
-            if let Some(im) = re!(r"^if\b").find(&code[after_else..]) {
-                let Some((b'{', open)) = find_expr_end(code, after_else + im.end()) else {
-                    break;
-                };
-                let Some(close) = rust_source::matching_delimiter(code, open, b'{', b'}') else {
-                    break;
-                };
-                arms.push((open, close));
-                cur_end = close;
-            } else if code.as_bytes().get(after_else) == Some(&b'{') {
-                let Some(close) = rust_source::matching_delimiter(code, after_else, b'{', b'}')
-                else {
-                    break;
-                };
-                arms.push((after_else, close));
-                cur_end = close;
-                exhaustive = true;
-                break;
-            } else {
-                break;
-            }
-        }
-        chains.push(IfChain {
-            arms,
-            exhaustive,
-            end: cur_end,
-        });
-    }
-    chains
-}
-
-/// Deduplicate and bound a candidate list to avoid exponential blowup across branches.
-fn dedup_capped<T: Ord>(items: &mut Vec<T>) {
-    items.sort();
-    items.dedup();
-    items.truncate(MAX_PATH_CANDIDATES);
-}
-
-fn lookup_anchored_vars<'a>(
-    vars: &'a [AnchoredVar],
-    name: &str,
-    at: usize,
-) -> Vec<&'a (PathVal, bool)> {
-    let mut out: Vec<&'a (PathVal, bool)> = Vec::new();
-    for v in vars.iter().rev() {
-        if v.name != name || at < v.start || at >= v.scope_end {
-            continue;
-        }
-        if let Some(val) = &v.value
-            && !out.contains(&val)
-        {
-            out.push(val);
-            if out.len() >= MAX_PATH_CANDIDATES {
-                break;
-            }
-        }
-        if !v.additive {
-            break;
+impl<T> Default for CandidateSet<T> {
+    fn default() -> Self {
+        Self {
+            items: BTreeSet::new(),
+            overflow: false,
         }
     }
-    out
 }
 
-/// Find the `;` or `{` that terminates an expression starting at `pos` (tracking nested
+impl<T: Ord + Clone> CandidateSet<T> {
+    fn singleton(val: T) -> Self {
+        let mut items = BTreeSet::new();
+        items.insert(val);
+        Self {
+            items,
+            overflow: false,
+        }
+    }
+
+    fn insert(&mut self, val: T) {
+        if self.items.contains(&val) {
+            return;
+        }
+        if self.items.len() < MAX_PATH_CANDIDATES {
+            self.items.insert(val);
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        self.overflow |= other.overflow;
+        for item in &other.items {
+            self.insert(item.clone());
+        }
+    }
+}
+
+type PathSet = CandidateSet<Option<(PathVal, bool)>>;
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CmdState {
+    cwd: Option<Vec<String>>,
+    args: CandidateSet<(PathVal, bool)>,
+    dirty: bool,
+}
+
+impl CmdState {
+    fn new(unit_dir: Vec<String>) -> Self {
+        Self {
+            cwd: Some(unit_dir),
+            args: CandidateSet::default(),
+            dirty: false,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum VarVal {
+    Path(PathSet),
+    OpenOptions,
+    Command {
+        decl_off: usize,
+        states: CandidateSet<CmdState>,
+    },
+}
+
+impl VarVal {
+    fn is_uninit(&self) -> bool {
+        matches!(self, Self::Path(set) if set.items.is_empty() && !set.overflow)
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        if self.is_uninit() {
+            *self = other.clone();
+            return;
+        }
+        if other.is_uninit() {
+            return;
+        }
+        match (self, other) {
+            (Self::Path(a), Self::Path(b)) => a.merge_from(b),
+            (Self::Command { states: a, .. }, Self::Command { states: b, .. }) => a.merge_from(b),
+            (Self::OpenOptions, Self::OpenOptions) => {}
+            (slot, _) => *slot = Self::Path(CandidateSet::singleton(None)),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FlowState {
+    scopes: Vec<BTreeMap<String, VarVal>>,
+}
+
+impl FlowState {
+    fn new() -> Self {
+        Self {
+            scopes: vec![BTreeMap::new()],
+        }
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(BTreeMap::new());
+    }
+
+    fn define(&mut self, name: &str, val: VarVal) {
+        if let Some(frame) = self.scopes.last_mut() {
+            frame.insert(name.to_owned(), val);
+        }
+    }
+
+    fn assign(&mut self, name: &str, val: VarVal) {
+        for frame in self.scopes.iter_mut().rev() {
+            if let Some(slot) = frame.get_mut(name) {
+                *slot = val;
+                return;
+            }
+        }
+        if let Some(frame) = self.scopes.first_mut() {
+            frame.insert(name.to_owned(), val);
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<&VarVal> {
+        for frame in self.scopes.iter().rev() {
+            if let Some(val) = frame.get(name) {
+                return Some(val);
+            }
+        }
+        None
+    }
+
+    fn get_mut(&mut self, name: &str) -> Option<&mut VarVal> {
+        for frame in self.scopes.iter_mut().rev() {
+            if let Some(val) = frame.get_mut(name) {
+                return Some(val);
+            }
+        }
+        None
+    }
+
+    fn merge(branches: Vec<Self>) -> Self {
+        let mut iter = branches.into_iter();
+        let Some(mut merged) = iter.next() else {
+            return Self::new();
+        };
+        for branch in iter {
+            for (dst, src) in merged.scopes.iter_mut().zip(branch.scopes.iter()) {
+                for (name, val) in src {
+                    if let Some(existing) = dst.get_mut(name) {
+                        existing.merge_from(val);
+                    } else {
+                        dst.insert(name.clone(), val.clone());
+                    }
+                }
+            }
+        }
+        merged
+    }
+}
+
+fn ident_at(code: &str, pos: usize, end: usize) -> Option<&str> {
+    if pos >= end {
+        return None;
+    }
+    let b = code.as_bytes()[pos];
+    if !b.is_ascii_alphabetic() && b != b'_' {
+        return None;
+    }
+    re!(r"^[A-Za-z_][A-Za-z0-9_]*")
+        .find(&code[pos..end])
+        .map(|m| m.as_str())
+}
+
+/// Find the `;` or `{` that terminates an expression starting at `start` (tracking nested
 /// `()`, `[]`, `{}`). Returns `(terminator_byte, offset)`.
-fn find_expr_end(code: &str, start: usize) -> Option<(u8, usize)> {
+fn find_expr_end(code: &str, start: usize, end: usize) -> Option<(u8, usize)> {
     let bytes = code.as_bytes();
     let (mut paren, mut bracket, mut brace) = (0usize, 0usize, 0usize);
     let mut pos = start;
-    while pos < bytes.len() {
-        let b = bytes[pos];
+    while pos < end {
         let outer = paren == 0 && bracket == 0 && brace == 0;
-        match b {
+        match bytes[pos] {
             b';' if outer => return Some((b';', pos)),
             b'{' if outer => return Some((b'{', pos)),
             b'}' if outer => return None,
@@ -2122,13 +2148,42 @@ fn find_expr_end(code: &str, start: usize) -> Option<(u8, usize)> {
     None
 }
 
-/// Find the `;` that terminates a `let` statement starting at `start` (skipping balanced
-/// `()`, `[]`, and `{}`).
-fn find_stmt_semi(code: &str, start: usize) -> Option<usize> {
+/// Find the `;` or `{` that starts an item body (`fn`, `mod`, `impl`, `trait`, `struct`,
+/// `enum`) starting at `start`, skipping balanced `()`, `[]`, `<>` and `->`.
+fn find_item_body(code: &str, start: usize, end: usize) -> Option<(u8, usize)> {
+    let bytes = code.as_bytes();
+    let (mut paren, mut bracket, mut angle) = (0usize, 0usize, 0usize);
+    let mut pos = start;
+    while pos < end {
+        if bytes.get(pos..pos + 2) == Some(b"->") {
+            pos += 2;
+            continue;
+        }
+        let outer = paren == 0 && bracket == 0 && angle == 0;
+        match bytes[pos] {
+            b';' if outer => return Some((b';', pos)),
+            b'{' if outer => return Some((b'{', pos)),
+            b'}' if outer => return None,
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'<' => angle += 1,
+            b'>' => angle = angle.saturating_sub(1),
+            _ => {}
+        }
+        pos += 1;
+    }
+    None
+}
+
+/// Find the `;` that terminates a `let` or assignment statement starting at `start`
+/// (skipping balanced `()`, `[]`, and `{}`).
+fn find_stmt_semi(code: &str, start: usize, end: usize) -> Option<usize> {
     let bytes = code.as_bytes();
     let (mut paren, mut bracket, mut brace) = (0usize, 0usize, 0usize);
     let mut pos = start;
-    while pos < bytes.len() {
+    while pos < end {
         let outer = paren == 0 && bracket == 0 && brace == 0;
         match bytes[pos] {
             b';' if outer => return Some(pos),
@@ -2146,281 +2201,122 @@ fn find_stmt_semi(code: &str, start: usize) -> Option<usize> {
     None
 }
 
-/// Pending conditional-branch exit assignments for one `(merge_end, var_name)`, keeping
-/// only each arm's final value and tracking which arms assign unconditionally so an
-/// exhaustive `if/else` chain replaces the pre-`if` value only when every arm writes it.
-struct PendingMerge {
-    outer_end: usize,
-    exhaustive_arms: Option<Vec<usize>>,
-    arm_definite: BTreeSet<usize>,
-    arm_finals: BTreeMap<usize, Vec<Option<(PathVal, bool)>>>,
+/// Find the end of a general statement in `code[start..end]`: stops at outer `;` or after
+/// an outer `{ ... }` block that is not continued by an operator/method suffix.
+fn find_stmt_end(code: &str, no_comments: &str, start: usize, end: usize) -> usize {
+    let bytes = code.as_bytes();
+    let (mut paren, mut bracket, mut brace) = (0usize, 0usize, 0usize);
+    let mut pos = start;
+    while pos < end {
+        let outer = paren == 0 && bracket == 0 && brace == 0;
+        match bytes[pos] {
+            b';' if outer => return pos,
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => {
+                if brace == 0 {
+                    return pos;
+                }
+                brace -= 1;
+                if paren == 0 && bracket == 0 && brace == 0 {
+                    let next = rust_source::skip_space(no_comments, pos + 1);
+                    if next >= end {
+                        return pos + 1;
+                    }
+                    let nb = bytes[next];
+                    let continues = matches!(
+                        nb,
+                        b'.' | b'?'
+                            | b','
+                            | b';'
+                            | b'+'
+                            | b'-'
+                            | b'*'
+                            | b'/'
+                            | b'%'
+                            | b'&'
+                            | b'|'
+                            | b'^'
+                            | b'='
+                            | b'!'
+                            | b'<'
+                            | b'>'
+                    ) || matches!(ident_at(code, next, end), Some("else" | "as"));
+                    if !continues {
+                        return pos + 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+        pos += 1;
+    }
+    end
 }
 
-fn flush_pending_merges(
-    limit: usize,
-    pending: &mut BTreeMap<(usize, String), PendingMerge>,
-    vars: &mut Vec<AnchoredVar>,
-) {
-    let ready: Vec<(usize, String)> = pending
-        .keys()
-        .filter(|(end, _)| *end < limit)
-        .cloned()
-        .collect();
-    for key in ready {
-        let Some(merge) = pending.remove(&key) else {
+/// Find top-level `=` (not `==`, `=>`, `!=`, `<=`, `>=`) inside `code[start..end]`
+/// skipping balanced `()`, `[]`, `<>`, `{}` and `->`.
+fn find_assign_eq(code: &str, start: usize, end: usize) -> Option<usize> {
+    let bytes = code.as_bytes();
+    let (mut paren, mut bracket, mut angle, mut brace) = (0usize, 0usize, 0usize, 0usize);
+    let mut pos = start;
+    while pos < end {
+        if bytes.get(pos..pos + 2) == Some(b"->") {
+            pos += 2;
             continue;
-        };
-        let (merge_end, name) = key;
-        let replaces = merge
-            .exhaustive_arms
-            .as_ref()
-            .is_some_and(|arms| arms.iter().all(|a| merge.arm_definite.contains(a)));
-        let mut combined: Vec<Option<(PathVal, bool)>> =
-            merge.arm_finals.into_values().flatten().collect();
-        dedup_capped(&mut combined);
-        let existing: Vec<(PathVal, bool)> = if replaces {
-            Vec::new()
-        } else {
-            lookup_anchored_vars(vars, &name, merge_end + 1)
-                .into_iter()
-                .cloned()
-                .collect()
-        };
-        let mut pushed = false;
-        for value in combined {
-            if !replaces
-                && let Some(v) = &value
-                && existing.contains(v)
-            {
-                continue;
-            }
-            vars.push(AnchoredVar {
-                name: name.clone(),
-                start: merge_end + 1,
-                scope_end: merge.outer_end,
-                is_decl: false,
-                additive: !replaces || pushed,
-                value,
-            });
-            pushed = true;
         }
+        let outer = paren == 0 && bracket == 0 && angle == 0 && brace == 0;
+        match bytes[pos] {
+            b'=' if outer => {
+                let prev = pos.checked_sub(1).and_then(|i| bytes.get(i)).copied();
+                let next = bytes.get(pos + 1).copied();
+                if !matches!(prev, Some(b'!' | b'<' | b'>' | b'='))
+                    && !matches!(next, Some(b'=' | b'>'))
+                {
+                    return Some(pos);
+                }
+            }
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'<' => angle += 1,
+            b'>' => angle = angle.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            _ => {}
+        }
+        pos += 1;
     }
+    None
 }
 
-/// Collect block-scoped `let [mut] <ident> = <expr>` bindings (including `if let` /
-/// `while let` scoped strictly to their branch) and `<ident> = <expr>;` reassignments
-/// (merging conditional branches at branch exit, replacing the prior value when all arms
-/// of an exhaustive `if/else` assign the variable, and deduplicating/bounding candidates).
-fn collect_anchored_vars(env: &ScanEnv<'_>, if_chains: &[IfChain]) -> Vec<AnchoredVar> {
-    let let_re = re!(r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\b");
-    let assign_re = re!(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=");
-    let ident_re = re!(r"^([A-Za-z_][A-Za-z0-9_]*)\b");
-    // `(stmt_start, ident, rhs_start, is_let, is_cond_let)`
-    let mut events: Vec<(usize, &str, usize, bool, bool)> = Vec::new();
-    let bytes = env.code.as_bytes();
-
-    for cap in let_re.captures_iter(env.code) {
-        let (Some(whole), Some(ident)) = (cap.get(0), cap.get(1)) else {
-            continue;
-        };
-        let mut pos = whole.end();
-        let (mut paren, mut bracket, mut angle) = (0usize, 0usize, 0usize);
-        let mut eq = None;
-        while pos < bytes.len() {
-            match bytes[pos] {
-                b'(' => paren += 1,
-                b')' => paren = paren.saturating_sub(1),
-                b'[' => bracket += 1,
-                b']' => bracket = bracket.saturating_sub(1),
-                b'<' => angle += 1,
-                b'>' => angle = angle.saturating_sub(1),
-                b'=' if paren == 0 && bracket == 0 && angle == 0 => {
-                    if bytes.get(pos + 1) != Some(&b'=') {
-                        eq = Some(pos);
-                    }
-                    break;
-                }
-                b';' | b'{' | b'}' if paren == 0 && bracket == 0 => break,
-                _ => {}
-            }
-            pos += 1;
-        }
-        let Some(eq_pos) = eq else {
-            continue;
-        };
-        let cond = preceded_by_keyword(env.code, whole.start(), "if")
-            || preceded_by_keyword(env.code, whole.start(), "while")
-            || env.code[..whole.start()].trim_end().ends_with("&&");
-        let rhs = rust_source::skip_space(env.no_comments, eq_pos + 1);
-        events.push((whole.start(), ident.as_str(), rhs, true, cond));
-    }
-
-    for cap in assign_re.captures_iter(env.code) {
-        let (Some(whole), Some(ident)) = (cap.get(0), cap.get(1)) else {
-            continue;
-        };
-        let eq_pos = whole.end() - 1;
-        if matches!(bytes.get(eq_pos + 1), Some(b'=' | b'>')) {
-            continue;
-        }
-        if !at_statement_start(env.code, ident.start()) {
-            continue;
-        }
-        let rhs = rust_source::skip_space(env.no_comments, eq_pos + 1);
-        events.push((ident.start(), ident.as_str(), rhs, false, false));
-    }
-
-    events.sort_by_key(|e| e.0);
-    let mut pending: BTreeMap<(usize, String), PendingMerge> = BTreeMap::new();
-    let mut vars: Vec<AnchoredVar> = Vec::new();
-
-    for (stmt_start, name, rhs, is_let, cond) in events {
-        flush_pending_merges(stmt_start, &mut pending, &mut vars);
-        let Some((term, term_pos)) = find_expr_end(env.code, rhs) else {
-            continue;
-        };
-        let rhs_pos = strip_ref_prefix(env.code, env.no_comments, rhs, term_pos);
-        let bases: Vec<(usize, PathVal, bool)> =
-            if let Some((after, val, dir_ok)) = parse_path_root(env, rhs_pos) {
-                vec![(after, val, dir_ok)]
-            } else if let Some(ic) = ident_re.captures(&env.code[rhs_pos..term_pos])
-                && let Some(im) = ic.get(1)
-            {
-                lookup_anchored_vars(&vars, im.as_str(), rhs_pos)
-                    .into_iter()
-                    .map(|(val, dir_ok)| (rhs_pos + im.end(), val.clone(), *dir_ok))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-        let mut resolved_vals: Vec<Option<(PathVal, bool)>> = Vec::new();
-        for (after, val, dir_ok) in bases {
-            let (end_pos, resolved) = walk_join_chain(env, after, val, dir_ok);
-            if end_pos <= term_pos && env.code[end_pos..term_pos].trim().is_empty() {
-                resolved_vals.push(resolved);
-            }
-        }
-        if resolved_vals.is_empty() {
-            resolved_vals.push(None);
-        }
-        dedup_capped(&mut resolved_vals);
-
-        if is_let && (cond || term == b'{') {
-            if term != b'{' {
+/// Split `code[start..end]` on top-level `&&` (outside `()`, `[]`, `{}`).
+fn split_and_chain(code: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
+    let bytes = code.as_bytes();
+    let mut out = Vec::new();
+    let mut cur = start;
+    let mut depth = 0usize;
+    let mut pos = start;
+    while pos < end {
+        match bytes[pos] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'&' if depth == 0 && bytes.get(pos + 1) == Some(&b'&') => {
+                out.push((cur, pos));
+                pos += 2;
+                cur = pos;
                 continue;
             }
-            let close = rust_source::matching_delimiter(env.code, term_pos, b'{', b'}');
-            let Some(close) = close else {
-                continue;
-            };
-            for (idx, value) in resolved_vals.into_iter().enumerate() {
-                vars.push(AnchoredVar {
-                    name: name.to_owned(),
-                    start: term_pos + 1,
-                    scope_end: close,
-                    is_decl: true,
-                    additive: idx > 0,
-                    value,
-                });
-            }
-        } else if !is_let {
-            let outer = vars
-                .iter()
-                .rev()
-                .find(|v| {
-                    v.is_decl && v.name == name && v.start <= stmt_start && stmt_start < v.scope_end
-                })
-                .map(|v| (v.start, v.scope_end));
-            let (outer_start, outer_end) = outer.unwrap_or_else(|| {
-                (
-                    enclosing_block_start(env.code, stmt_start),
-                    enclosing_block_end(env.code, stmt_start),
-                )
-            });
-            if let Some((cond_brace, inner_brace)) =
-                conditional_enclosing_braces(env.code, outer_start, stmt_start)
-                && let Some(cond_close) =
-                    rust_source::matching_delimiter(env.code, cond_brace, b'{', b'}')
-                && let Some(inner_close) =
-                    rust_source::matching_delimiter(env.code, inner_brace, b'{', b'}')
-            {
-                for (idx, value) in resolved_vals.iter().cloned().enumerate() {
-                    vars.push(AnchoredVar {
-                        name: name.to_owned(),
-                        start: term_pos + 1,
-                        scope_end: inner_close,
-                        is_decl: false,
-                        additive: idx > 0,
-                        value,
-                    });
-                }
-                if cond_brace != inner_brace {
-                    for value in resolved_vals.iter().cloned() {
-                        vars.push(AnchoredVar {
-                            name: name.to_owned(),
-                            start: inner_close + 1,
-                            scope_end: cond_close,
-                            is_decl: false,
-                            additive: true,
-                            value,
-                        });
-                    }
-                }
-                let chain = if_chains
-                    .iter()
-                    .find(|c| c.arms.iter().any(|&(o, _)| o == cond_brace));
-                let (merge_end, exhaustive_arms) = match chain {
-                    Some(c) if c.exhaustive => {
-                        (c.end, Some(c.arms.iter().map(|&(o, _)| o).collect()))
-                    }
-                    Some(c) => (c.end, None),
-                    None => (cond_close, None),
-                };
-                let slot = pending.entry((merge_end, name.to_owned()));
-                let entry = slot.or_insert_with(|| PendingMerge {
-                    outer_end,
-                    exhaustive_arms,
-                    arm_definite: BTreeSet::new(),
-                    arm_finals: BTreeMap::new(),
-                });
-                if cond_brace == inner_brace {
-                    entry.arm_finals.insert(cond_brace, resolved_vals);
-                    entry.arm_definite.insert(cond_brace);
-                } else {
-                    entry
-                        .arm_finals
-                        .entry(cond_brace)
-                        .or_default()
-                        .extend(resolved_vals);
-                }
-            } else {
-                for (idx, value) in resolved_vals.into_iter().enumerate() {
-                    vars.push(AnchoredVar {
-                        name: name.to_owned(),
-                        start: term_pos + 1,
-                        scope_end: outer_end,
-                        is_decl: false,
-                        additive: idx > 0,
-                        value,
-                    });
-                }
-            }
-        } else {
-            let scope_end = enclosing_block_end(env.code, stmt_start);
-            for (idx, value) in resolved_vals.into_iter().enumerate() {
-                vars.push(AnchoredVar {
-                    name: name.to_owned(),
-                    start: term_pos + 1,
-                    scope_end,
-                    is_decl: true,
-                    additive: idx > 0,
-                    value,
-                });
-            }
+            _ => {}
         }
+        pos += 1;
     }
-    flush_pending_merges(usize::MAX, &mut pending, &mut vars);
-    vars
+    out.push((cur, end));
+    out
 }
 
 /// Walk chained `.method(...)` calls (and `?`) starting at `pos`.
@@ -2457,61 +2353,18 @@ fn method_chain<'a>(
     calls
 }
 
-/// Resolve all possible paths for an expression slice `env.code[start..end]` (stripping
-/// leading `&`/`&mut`) against `rel_base`.
-fn resolve_path_args(
-    env: &ScanEnv<'_>,
-    vars: &[AnchoredVar],
-    rel_base: &[&str],
-    (start, end): (usize, usize),
-) -> Vec<(Vec<String>, bool)> {
-    let pos = strip_ref_prefix(env.code, env.no_comments, start, end);
-    if pos >= end {
-        return Vec::new();
-    }
-    let windows = env.windows_at(pos);
-    if let Some(lit) = single_literal(env.code, env.no_comments, env.literals, pos, end) {
-        return resolve_repo_path(rel_base, lit, windows)
-            .map(|parts| vec![(parts, ends_with_sep(lit, windows))])
-            .unwrap_or_default();
-    }
-    let bases: Vec<(usize, PathVal, bool)> =
-        if let Some((after, val, dir_ok)) = parse_path_root(env, pos) {
-            vec![(after, val, dir_ok)]
-        } else if let Some(ic) = re!(r"^([A-Za-z_][A-Za-z0-9_]*)\b").captures(&env.code[pos..end])
-            && let Some(im) = ic.get(1)
-        {
-            lookup_anchored_vars(vars, im.as_str(), pos)
-                .into_iter()
-                .map(|(val, dir_ok)| (pos + im.end(), val.clone(), *dir_ok))
-                .collect()
-        } else {
-            Vec::new()
-        };
-    let mut out = Vec::new();
-    for (after, val, dir_ok) in bases {
-        let (chain_end, resolved) = walk_join_chain(env, after, val, dir_ok);
-        if chain_end <= end
-            && env.code[chain_end..end].trim().is_empty()
-            && let Some((final_val, final_dir_ok)) = resolved
-            && let Some(parts) = final_val.resolve(rel_base)
-        {
-            out.push((parts, final_dir_ok));
-        }
-    }
-    dedup_capped(&mut out);
-    out
+/// End offset after the last call in `calls` (or `default_pos` when empty).
+fn chain_end_pos(calls: &[(&str, usize, usize, usize)], default_pos: usize) -> usize {
+    calls
+        .last()
+        .map_or(default_pos, |&(_, _, close, _)| close + 1)
 }
 
 /// Whether `env.code[start..end]` is a pure path-constructing expression (literal or path
 /// root/local chained only with path-manipulation methods such as `join`, `with_extension`,
 /// `with_file_name`, `parent`, `to_path_buf`, etc., with literal/empty args) — safe to
 /// exclude as a `fs::copy` destination without hiding nested file reads.
-fn is_pure_path_dest(
-    env: &ScanEnv<'_>,
-    vars: &[AnchoredVar],
-    (start, end): (usize, usize),
-) -> bool {
+fn is_pure_path_dest(env: &ScanEnv<'_>, state: &FlowState, (start, end): (usize, usize)) -> bool {
     let pos = strip_ref_prefix(env.code, env.no_comments, start, end);
     if pos >= end {
         return false;
@@ -2521,11 +2374,10 @@ fn is_pure_path_dest(
     }
     let after = if let Some((a, _, _)) = parse_path_root(env, pos) {
         a
-    } else if let Some(ic) = re!(r"^([A-Za-z_][A-Za-z0-9_]*)\b").captures(&env.code[pos..end])
-        && let Some(im) = ic.get(1)
-        && !lookup_anchored_vars(vars, im.as_str(), pos).is_empty()
+    } else if let Some(ident) = ident_at(env.code, pos, end)
+        && matches!(state.get(ident), Some(VarVal::Path(_)))
     {
-        pos + im.end()
+        pos + ident.len()
     } else {
         return false;
     };
@@ -2575,18 +2427,34 @@ fn in_spans(spans: &[(usize, usize)], pos: usize) -> bool {
     spans.iter().any(|&(s, e)| s <= pos && pos < e)
 }
 
+enum UnitReadHit {
+    Read {
+        line: usize,
+        target: String,
+        raw: String,
+    },
+    Overflow {
+        line: usize,
+        detail: String,
+    },
+}
+
 struct ReadHits<'a> {
     text: &'a str,
     own_unit: &'a str,
     units: &'a BTreeSet<&'a str>,
-    hits: Vec<(usize, String, String)>,
+    hits: Vec<UnitReadHit>,
 }
 
 impl ReadHits<'_> {
     fn parts(&mut self, offset: usize, parts: &[String], raw: &str, dir_ok: bool, known: bool) {
         if let Some(other) = referenced_unit(parts, self.own_unit, self.units, dir_ok, known) {
             let line = line_of(self.text, offset);
-            self.hits.push((line, other.to_owned(), raw.to_owned()));
+            self.hits.push(UnitReadHit::Read {
+                line,
+                target: other.to_owned(),
+                raw: raw.to_owned(),
+            });
         }
     }
 
@@ -2603,427 +2471,1175 @@ impl ReadHits<'_> {
             self.parts(offset, &parts, raw, dir_ok, known);
         }
     }
+
+    fn overflow(&mut self, offset: usize, what: &str) {
+        let line = line_of(self.text, offset);
+        self.hits.push(UnitReadHit::Overflow {
+            line,
+            detail: format!(
+                "{what} exceeded the {MAX_PATH_CANDIDATES}-candidate analysis limit; \
+                 simplify branching so cross-unit reads can be verified"
+            ),
+        });
+    }
 }
 
-/// Find method calls `<var>.<method>(...)` inside `code[start..block_end]` while honoring
-/// nested block shadows (`{ let var = ...; }`), `if let`/`while let` branch shadows (without
-/// skipping the initializer expression before `{`), and conditional reassignments (`if cond
-/// { var = ...; }` skips only the conditional branch), stopping at unconditional `let var`
-/// (after its initializer `;`) or `var = ...` reassignments.
-fn builder_var_calls(code: &str, var: &str, start: usize, block_end: usize) -> Vec<usize> {
-    let bytes = code.as_bytes();
-    let ident_re = re!(r"^[A-Za-z_][A-Za-z0-9_]*");
-    let mut out = Vec::new();
-    let mut brace_stack: Vec<usize> = Vec::new();
-    let mut skip_braces: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut stop_at_semi: Option<(usize, Option<usize>)> = None;
-    let mut pos = start;
-    while pos < block_end {
-        if let Some((semi, inner_open)) = stop_at_semi
-            && pos >= semi
-        {
-            stop_at_semi = None;
-            if let Some(open) = inner_open
-                && let Some(close) = rust_source::matching_delimiter(code, open, b'{', b'}')
+/// Forward lexical-scope and control-flow scanner for unit-anchored path expressions,
+/// `fs::*`/`File::open`, `OpenOptions`, and `Command` builders.
+struct FlowScanner<'a> {
+    env: &'a ScanEnv<'a>,
+    mods: &'a [(usize, usize, String)],
+    imported_fs: &'a [(String, String, usize, usize)],
+    is_build_rs: bool,
+    hits: &'a mut ReadHits<'a>,
+}
+
+impl FlowScanner<'_> {
+    fn unit_vec(&self) -> Vec<String> {
+        self.env.unit_dir.iter().map(|&s| s.to_owned()).collect()
+    }
+
+    fn flush_frame(&mut self, frame: BTreeMap<String, VarVal>) {
+        for val in frame.into_values() {
+            if let VarVal::Command {
+                decl_off,
+                mut states,
+            } = val
             {
-                if let Some(idx) = brace_stack.iter().rposition(|&b| b == open) {
-                    brace_stack.truncate(idx);
+                let has_dirty = states.items.iter().any(|st| st.dirty);
+                if has_dirty || states.overflow {
+                    self.exec_cmd(&mut states, decl_off, true);
                 }
-                pos = close + 1;
+            }
+        }
+    }
+
+    fn pop_scope(&mut self, state: &mut FlowState) {
+        if let Some(frame) = state.scopes.pop() {
+            self.flush_frame(frame);
+        }
+    }
+
+    fn pop_all(&mut self, state: &mut FlowState) {
+        while let Some(frame) = state.scopes.pop() {
+            self.flush_frame(frame);
+        }
+    }
+
+    /// Evaluate a path expression `env.code[start..end]` in `state`.
+    /// Returns `Some((path_set, is_derived))` when the entire slice is a pure path expression;
+    /// `is_derived` is true for path roots (`Path::new`, etc.) and `.join`/`.canonicalize`
+    /// chains, false for plain variable copies (`p`, `p.clone()`).
+    fn eval_path_expr(
+        &self,
+        start: usize,
+        end: usize,
+        state: &FlowState,
+        allow_literal: bool,
+    ) -> Option<(PathSet, bool)> {
+        let pos = strip_ref_prefix(self.env.code, self.env.no_comments, start, end);
+        if pos >= end {
+            return None;
+        }
+        let windows = self.env.windows_at(pos);
+        if allow_literal
+            && let Some(lit) =
+                single_literal(self.env.code, self.env.no_comments, self.env.literals, pos, end)
+        {
+            let val = PathVal::from_relative(lit, windows)
+                .map(|v| (v, ends_with_sep(lit, windows)));
+            return Some((CandidateSet::singleton(val), true));
+        }
+        if let Some((after, val, dir_ok)) = parse_path_root(self.env, pos) {
+            let (chain_end, resolved) = walk_join_chain(self.env, after, val, dir_ok);
+            if chain_end <= end && self.env.code[chain_end..end].trim().is_empty() {
+                return Some((CandidateSet::singleton(resolved), true));
+            }
+            return None;
+        }
+        let ident = ident_at(self.env.code, pos, end)?;
+        let Some(VarVal::Path(var_set)) = state.get(ident) else {
+            return None;
+        };
+        let after = pos + ident.len();
+        let calls = method_chain(self.env.code, self.env.no_comments, after);
+        let derived = calls
+            .iter()
+            .any(|&(name, _, a_end, _)| a_end < end && matches!(name, "join" | "canonicalize"));
+        let dummy = PathVal::Relative(Vec::new());
+        let (dummy_end, _) = walk_join_chain(self.env, after, dummy, false);
+        if dummy_end > end || !self.env.code[dummy_end..end].trim().is_empty() {
+            return None;
+        }
+        let mut out = PathSet {
+            items: BTreeSet::new(),
+            overflow: var_set.overflow,
+        };
+        for item in &var_set.items {
+            match item {
+                Some((val, dir_ok)) => {
+                    let (chain_end, resolved) =
+                        walk_join_chain(self.env, after, val.clone(), *dir_ok);
+                    if chain_end > end || !self.env.code[chain_end..end].trim().is_empty() {
+                        return None;
+                    }
+                    out.insert(resolved);
+                }
+                None => out.insert(None),
+            }
+        }
+        Some((out, derived))
+    }
+
+    fn check_path_set(&mut self, off: usize, base: &[&str], set: &PathSet) {
+        for item in &set.items {
+            if let Some((val, dir_ok)) = item
+                && let Some(parts) = val.resolve(base)
+            {
+                let raw = parts.join("/");
+                self.hits.parts(off, &parts, &raw, self.is_build_rs || *dir_ok, !self.is_build_rs);
+            }
+        }
+        if set.overflow {
+            self.hits.overflow(off, "path expression");
+        }
+    }
+
+    fn check_path_arg(
+        &mut self,
+        off: usize,
+        base: &[&str],
+        (start, end): (usize, usize),
+        state: &mut FlowState,
+    ) {
+        if let Some((set, _)) = self.eval_path_expr(start, end, state, true) {
+            self.check_path_set(off, base, &set);
+        } else {
+            self.scan_expr(start, end, state);
+        }
+    }
+
+    fn eval_cmd_cwd(
+        &mut self,
+        (start, end): (usize, usize),
+        state: &mut FlowState,
+    ) -> CandidateSet<Option<Vec<String>>> {
+        if let Some((set, _)) = self.eval_path_expr(start, end, state, true) {
+            let mut out = CandidateSet {
+                items: BTreeSet::new(),
+                overflow: set.overflow,
+            };
+            for item in &set.items {
+                let resolved = item
+                    .as_ref()
+                    .and_then(|(val, _)| val.resolve(&self.env.unit_dir));
+                out.insert(resolved);
+            }
+            if out.items.is_empty() && !out.overflow {
+                out.insert(None);
+            }
+            out
+        } else {
+            self.scan_expr(start, end, state);
+            CandidateSet::singleton(None)
+        }
+    }
+
+    fn eval_cmd_arg(
+        &mut self,
+        (start, end): (usize, usize),
+        state: &mut FlowState,
+    ) -> CandidateSet<(PathVal, bool)> {
+        if let Some((set, _)) = self.eval_path_expr(start, end, state, true) {
+            let mut out = CandidateSet {
+                items: BTreeSet::new(),
+                overflow: set.overflow,
+            };
+            for item in &set.items {
+                if let Some(pair) = item {
+                    out.insert(pair.clone());
+                }
+            }
+            out
+        } else {
+            self.scan_expr(start, end, state);
+            CandidateSet::default()
+        }
+    }
+
+    fn apply_cmd_cwd(
+        cmd_set: &mut CandidateSet<CmdState>,
+        next_cwds: &CandidateSet<Option<Vec<String>>>,
+    ) {
+        let mut next = CandidateSet {
+            items: BTreeSet::new(),
+            overflow: cmd_set.overflow || next_cwds.overflow,
+        };
+        for st in &cmd_set.items {
+            for cwd in &next_cwds.items {
+                next.insert(CmdState {
+                    cwd: cwd.clone(),
+                    args: st.args.clone(),
+                    dirty: true,
+                });
+            }
+        }
+        *cmd_set = next;
+    }
+
+    fn apply_cmd_arg(
+        cmd_set: &mut CandidateSet<CmdState>,
+        arg_vals: &CandidateSet<(PathVal, bool)>,
+    ) {
+        if arg_vals.items.is_empty() && !arg_vals.overflow {
+            return;
+        }
+        let mut next = CandidateSet {
+            items: BTreeSet::new(),
+            overflow: cmd_set.overflow,
+        };
+        for st in &cmd_set.items {
+            let mut updated = st.clone();
+            updated.args.merge_from(arg_vals);
+            updated.dirty = true;
+            next.insert(updated);
+        }
+        *cmd_set = next;
+    }
+
+    fn exec_cmd(&mut self, cmd_set: &mut CandidateSet<CmdState>, off: usize, only_dirty: bool) {
+        let mut next = CandidateSet {
+            items: BTreeSet::new(),
+            overflow: cmd_set.overflow,
+        };
+        let mut saw_overflow = cmd_set.overflow;
+        for st in &cmd_set.items {
+            if !only_dirty || st.dirty {
+                let cwd_refs: Option<Vec<&str>> = st
+                    .cwd
+                    .as_ref()
+                    .map(|parts| parts.iter().map(String::as_str).collect());
+                for (val, dir_ok) in &st.args.items {
+                    let resolved = match (&cwd_refs, val) {
+                        (Some(base), _) => val.resolve(base),
+                        (None, PathVal::Anchored(parts)) => Some(parts.clone()),
+                        (None, PathVal::Relative(_)) => None,
+                    };
+                    if let Some(parts) = resolved {
+                        let raw = parts.join("/");
+                        self.hits.parts(
+                            off,
+                            &parts,
+                            &raw,
+                            self.is_build_rs || *dir_ok,
+                            !self.is_build_rs,
+                        );
+                    }
+                }
+                saw_overflow |= st.args.overflow;
+            }
+            let mut cleared = st.clone();
+            cleared.dirty = false;
+            next.insert(cleared);
+        }
+        if saw_overflow {
+            self.hits.overflow(off, "Command state");
+        }
+        *cmd_set = next;
+    }
+
+    fn handle_fs_call(
+        &mut self,
+        call_pos: usize,
+        is_copy: bool,
+        open: usize,
+        close: usize,
+        state: &mut FlowState,
+    ) {
+        let args = split_args(self.env.code, open + 1, close);
+        if let Some(&(s, e)) = args.first() {
+            if let Some(lit) =
+                single_literal(self.env.code, self.env.no_comments, self.env.literals, s, e)
+            {
+                let win = self.env.windows_at(call_pos);
+                let allow_dir = self.is_build_rs || ends_with_sep(lit, win);
+                self.hits.path(
+                    call_pos,
+                    &self.env.unit_dir,
+                    lit,
+                    allow_dir,
+                    !self.is_build_rs,
+                    win,
+                );
+            } else {
+                self.check_path_arg(call_pos, &self.env.unit_dir, (s, e), state);
+            }
+        }
+        for (idx, &(s, e)) in args.iter().enumerate().skip(1) {
+            if is_copy && idx == 1 && is_pure_path_dest(self.env, state, (s, e)) {
                 continue;
             }
-            break;
+            self.scan_expr(s, e, state);
         }
-        match bytes[pos] {
-            b'{' => {
-                if let Some(&close) = skip_braces.get(&pos) {
+    }
+
+    fn eval_binding_rhs(&mut self, start: usize, end: usize, state: &mut FlowState) -> VarVal {
+        let pos = rust_source::skip_space(self.env.no_comments, start);
+        if pos >= end {
+            return VarVal::Path(CandidateSet::singleton(None));
+        }
+        let oo_re = re!(r"^(?:(?:(?:::)?std::)?fs::)?OpenOptions::new\s*\(\s*\)");
+        if let Some(m) = oo_re.find(&self.env.code[pos..end]) {
+            let calls = method_chain(self.env.code, self.env.no_comments, pos + m.end());
+            let mut opened = false;
+            let mut chain_end = pos + m.end();
+            for (name, a_start, a_end, off) in calls {
+                if a_end >= end {
+                    break;
+                }
+                chain_end = a_end + 1;
+                if name == "open" {
+                    opened = true;
+                    self.check_path_arg(off, &self.env.unit_dir, (a_start, a_end), state);
+                } else {
+                    self.scan_expr(a_start, a_end, state);
+                }
+            }
+            if !opened
+                && self.env.code[chain_end..end]
+                    .trim_matches(|c: char| c.is_whitespace() || c == '?')
+                    .is_empty()
+            {
+                return VarVal::OpenOptions;
+            }
+            if chain_end < end {
+                self.scan_expr(chain_end, end, state);
+            }
+            return VarVal::Path(CandidateSet::singleton(None));
+        }
+        let cmd_re = re!(r"^(?:(?:(?:::)?std::)?process::)?Command::new\s*\(");
+        if let Some(m) = cmd_re.find(&self.env.code[pos..end]) {
+            let open = pos + m.end() - 1;
+            if let Some(close) = rust_source::matching_delimiter(self.env.code, open, b'(', b')')
+                && close < end
+            {
+                self.scan_expr(open + 1, close, state);
+                let mut cmd_set = CandidateSet::singleton(CmdState::new(self.unit_vec()));
+                let calls = method_chain(self.env.code, self.env.no_comments, close + 1);
+                let mut ran = false;
+                let mut chain_end = close + 1;
+                for (name, a_start, a_end, off) in calls {
+                    if a_end >= end {
+                        break;
+                    }
+                    chain_end = a_end + 1;
+                    if name == "current_dir" {
+                        let cwds = self.eval_cmd_cwd((a_start, a_end), state);
+                        Self::apply_cmd_cwd(&mut cmd_set, &cwds);
+                    } else if name == "arg" {
+                        let args = self.eval_cmd_arg((a_start, a_end), state);
+                        Self::apply_cmd_arg(&mut cmd_set, &args);
+                    } else if matches!(name, "status" | "output" | "spawn") {
+                        self.exec_cmd(&mut cmd_set, off, false);
+                        ran = true;
+                    } else {
+                        self.scan_expr(a_start, a_end, state);
+                    }
+                }
+                if !ran
+                    && self.env.code[chain_end..end]
+                        .trim_matches(|c: char| c.is_whitespace() || c == '?')
+                        .is_empty()
+                {
+                    return VarVal::Command {
+                        decl_off: pos,
+                        states: cmd_set,
+                    };
+                }
+                if !ran && cmd_set.items.iter().any(|st| st.dirty) {
+                    self.exec_cmd(&mut cmd_set, pos, true);
+                }
+                if chain_end < end {
+                    self.scan_expr(chain_end, end, state);
+                }
+                return VarVal::Path(CandidateSet::singleton(None));
+            }
+        }
+        if let Some((path_set, derived)) = self.eval_path_expr(pos, end, state, false) {
+            if derived {
+                self.check_path_set(pos, &self.env.unit_dir, &path_set);
+            }
+            return VarVal::Path(path_set);
+        }
+        self.scan_expr(pos, end, state);
+        VarVal::Path(CandidateSet::singleton(None))
+    }
+
+    fn eval_cond(
+        &mut self,
+        start: usize,
+        end: usize,
+        state: &mut FlowState,
+    ) -> Vec<(String, VarVal)> {
+        let mut bindings = Vec::new();
+        for (seg_s, seg_e) in split_and_chain(self.env.code, start, end) {
+            let p = rust_source::skip_space(self.env.no_comments, seg_s);
+            if p >= seg_e {
+                continue;
+            }
+            if ident_at(self.env.code, p, seg_e) == Some("let") {
+                let mut cur = rust_source::skip_space(self.env.no_comments, p + 3);
+                if ident_at(self.env.code, cur, seg_e) == Some("mut") {
+                    cur = rust_source::skip_space(self.env.no_comments, cur + 3);
+                }
+                if let Some(ident) = ident_at(self.env.code, cur, seg_e) {
+                    let after_ident =
+                        rust_source::skip_space(self.env.no_comments, cur + ident.len());
+                    let simple = self
+                        .env
+                        .code
+                        .as_bytes()
+                        .get(after_ident)
+                        .is_some_and(|&b| b == b'=' || b == b':');
+                    if simple && let Some(eq) = find_assign_eq(self.env.code, after_ident, seg_e) {
+                        let val = self.eval_binding_rhs(eq + 1, seg_e, state);
+                        if ident != "_" {
+                            bindings.push((ident.to_owned(), val));
+                        }
+                        continue;
+                    }
+                }
+                if let Some(eq) = find_assign_eq(self.env.code, p + 3, seg_e) {
+                    self.scan_expr(eq + 1, seg_e, state);
+                }
+                continue;
+            }
+            self.scan_expr(p, seg_e, state);
+        }
+        bindings
+    }
+
+    fn scan_if_chain(&mut self, start: usize, end: usize, state: &mut FlowState) -> usize {
+        let mut fallthrough = state.clone();
+        let mut arm_states = Vec::new();
+        let mut cur = start;
+        loop {
+            let after_if = cur + 2;
+            let Some((b'{', open)) = find_expr_end(self.env.code, after_if, end) else {
+                self.scan_expr(after_if, end, &mut fallthrough);
+                *state = fallthrough;
+                return end;
+            };
+            let Some(close) = rust_source::matching_delimiter(self.env.code, open, b'{', b'}')
+            else {
+                return end;
+            };
+            let close = close.min(end);
+            let bindings = self.eval_cond(after_if, open, &mut fallthrough);
+            let mut arm = fallthrough.clone();
+            arm.push_scope();
+            for (name, val) in bindings {
+                arm.define(&name, val);
+            }
+            self.scan_block(open + 1, close, &mut arm);
+            self.pop_scope(&mut arm);
+            arm_states.push(arm);
+
+            let next = rust_source::skip_space(self.env.no_comments, close + 1);
+            if next < end && ident_at(self.env.code, next, end) == Some("else") {
+                let after_else = rust_source::skip_space(self.env.no_comments, next + 4);
+                if after_else < end && ident_at(self.env.code, after_else, end) == Some("if") {
+                    cur = after_else;
+                    continue;
+                }
+                if after_else < end && self.env.code.as_bytes()[after_else] == b'{' {
+                    let Some(else_close) =
+                        rust_source::matching_delimiter(self.env.code, after_else, b'{', b'}')
+                    else {
+                        *state = FlowState::merge(arm_states);
+                        return end;
+                    };
+                    let else_close = else_close.min(end);
+                    fallthrough.push_scope();
+                    self.scan_block(after_else + 1, else_close, &mut fallthrough);
+                    self.pop_scope(&mut fallthrough);
+                    arm_states.push(fallthrough);
+                    *state = FlowState::merge(arm_states);
+                    return else_close + 1;
+                }
+            }
+            arm_states.insert(0, fallthrough);
+            *state = FlowState::merge(arm_states);
+            return close + 1;
+        }
+    }
+
+    fn scan_match(&mut self, open: usize, close: usize, state: &mut FlowState) {
+        let bytes = self.env.code.as_bytes();
+        let mut arm_states = Vec::new();
+        let mut cur = open + 1;
+        while cur < close {
+            cur = rust_source::skip_space(self.env.no_comments, cur);
+            if cur >= close {
+                break;
+            }
+            if bytes[cur] == b',' {
+                cur += 1;
+                continue;
+            }
+            let mut depth = 0usize;
+            let mut arrow = None;
+            let mut guard_if = None;
+            let mut p = cur;
+            while p < close {
+                match bytes[p] {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                    b'=' if depth == 0 && bytes.get(p + 1) == Some(&b'>') => {
+                        arrow = Some(p);
+                        break;
+                    }
+                    b if depth == 0
+                        && guard_if.is_none()
+                        && b == b'i'
+                        && ident_at(self.env.code, p, close) == Some("if") =>
+                    {
+                        guard_if = Some(p);
+                        p += 2;
+                        continue;
+                    }
+                    _ => {}
+                }
+                p += 1;
+            }
+            let Some(arrow_pos) = arrow else {
+                break;
+            };
+            let mut arm = state.clone();
+            arm.push_scope();
+            if let Some(if_pos) = guard_if {
+                self.scan_expr(if_pos + 2, arrow_pos, &mut arm);
+            }
+            let body_start = rust_source::skip_space(self.env.no_comments, arrow_pos + 2);
+            if body_start >= close {
+                self.pop_scope(&mut arm);
+                arm_states.push(arm);
+                break;
+            }
+            if bytes[body_start] == b'{'
+                && let Some(body_close) =
+                    rust_source::matching_delimiter(self.env.code, body_start, b'{', b'}')
+            {
+                let body_close = body_close.min(close);
+                self.scan_block(body_start + 1, body_close, &mut arm);
+                cur = body_close + 1;
+            } else {
+                let mut d = 0usize;
+                let mut body_end = close;
+                let mut q = body_start;
+                while q < close {
+                    match bytes[q] {
+                        b'(' | b'[' | b'{' => d += 1,
+                        b')' | b']' | b'}' => d = d.saturating_sub(1),
+                        b',' if d == 0 => {
+                            body_end = q;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    q += 1;
+                }
+                self.scan_expr(body_start, body_end, &mut arm);
+                cur = if body_end < close { body_end + 1 } else { close };
+            }
+            self.pop_scope(&mut arm);
+            arm_states.push(arm);
+        }
+        if !arm_states.is_empty() {
+            *state = FlowState::merge(arm_states);
+        }
+    }
+
+    fn scan_loop_like(
+        &mut self,
+        kw: &str,
+        start: usize,
+        end: usize,
+        state: &mut FlowState,
+    ) -> usize {
+        let after_kw = start + kw.len();
+        let Some((b'{', open)) = find_expr_end(self.env.code, after_kw, end) else {
+            return end;
+        };
+        let Some(close) = rust_source::matching_delimiter(self.env.code, open, b'{', b'}') else {
+            return end;
+        };
+        let close = close.min(end);
+        let bindings = if kw == "while" {
+            self.eval_cond(after_kw, open, state)
+        } else if kw == "for" {
+            if let Some(m) = re!(r"\bin\b").find(&self.env.code[after_kw..open]) {
+                self.scan_expr(after_kw + m.end(), open, state);
+            }
+            Vec::new()
+        } else {
+            Vec::new()
+        };
+        let mut body_state = state.clone();
+        body_state.push_scope();
+        for (name, val) in bindings {
+            body_state.define(&name, val);
+        }
+        self.scan_block(open + 1, close, &mut body_state);
+        self.pop_scope(&mut body_state);
+        *state = FlowState::merge(vec![state.clone(), body_state]);
+        close + 1
+    }
+
+    fn scan_block(&mut self, start: usize, end: usize, state: &mut FlowState) {
+        let bytes = self.env.code.as_bytes();
+        let mut pos = start;
+        while pos < end {
+            pos = rust_source::skip_space(self.env.no_comments, pos);
+            if pos >= end {
+                break;
+            }
+            let prev_pos = pos;
+            if bytes[pos] == b';' {
+                pos += 1;
+                continue;
+            }
+            if bytes[pos] == b'#' {
+                let mut cur = pos + 1;
+                if bytes.get(cur) == Some(&b'!') {
+                    cur += 1;
+                }
+                cur = rust_source::skip_space(self.env.no_comments, cur);
+                if cur < end
+                    && bytes[cur] == b'['
+                    && let Some(close) =
+                        rust_source::matching_delimiter(self.env.code, cur, b'[', b']')
+                {
+                    pos = (close + 1).min(end);
+                    continue;
+                }
+                pos += 1;
+                continue;
+            }
+            if bytes[pos] == b'\'' {
+                let mut cur = pos + 1;
+                while cur < end && (bytes[cur].is_ascii_alphanumeric() || bytes[cur] == b'_') {
+                    cur += 1;
+                }
+                cur = rust_source::skip_space(self.env.no_comments, cur);
+                if cur < end && bytes[cur] == b':' {
+                    pos = cur + 1;
+                    continue;
+                }
+            }
+            if bytes[pos] == b'{' {
+                if let Some(close) = rust_source::matching_delimiter(self.env.code, pos, b'{', b'}')
+                {
+                    let close = close.min(end);
+                    state.push_scope();
+                    self.scan_block(pos + 1, close, state);
+                    self.pop_scope(state);
                     pos = close + 1;
                     continue;
                 }
-                brace_stack.push(pos);
                 pos += 1;
+                continue;
             }
-            b'}' => {
-                brace_stack.pop();
-                pos += 1;
-            }
-            b if b.is_ascii_alphabetic() || b == b'_' => {
-                let word = ident_re
-                    .find(&code[pos..block_end])
-                    .map_or("", |m| m.as_str());
-                let word_end = pos + word.len();
-                if word == "let" {
-                    let after_let = rust_source::skip_space(code, word_end);
-                    let name_pos = if let Some(m) = re!(r"^mut\b").find(&code[after_let..block_end])
-                    {
-                        rust_source::skip_space(code, after_let + m.end())
-                    } else {
-                        after_let
-                    };
-                    if let Some(m) = ident_re.find(&code[name_pos..block_end])
-                        && m.as_str() == var
-                    {
-                        let name_end = name_pos + m.end();
-                        let cond_let = preceded_by_keyword(code, pos, "if")
-                            || preceded_by_keyword(code, pos, "while")
-                            || code[..pos].trim_end().ends_with("&&");
-                        if cond_let {
-                            if let Some((b'{', brace)) = find_expr_end(code, name_end)
-                                && let Some(close) =
-                                    rust_source::matching_delimiter(code, brace, b'{', b'}')
-                            {
-                                skip_braces.insert(brace, close);
-                            }
-                            pos = name_end;
-                            continue;
-                        }
-                        if let Some(semi) = find_stmt_semi(code, name_end) {
-                            stop_at_semi = Some((semi, brace_stack.last().copied()));
-                            pos = name_end;
-                            continue;
-                        }
-                        break;
-                    }
-                } else if word == var && !preceded_by_dot_or_colon(code, pos) {
-                    let after = rust_source::skip_space(code, word_end);
-                    if after < block_end {
-                        if bytes[after] == b'='
-                            && !matches!(bytes.get(after + 1), Some(b'=' | b'>'))
-                            && at_statement_start(code, pos)
+            if let Some(word) = ident_at(self.env.code, pos, end) {
+                let after = rust_source::skip_space(self.env.no_comments, pos + word.len());
+                match word {
+                    "pub" => {
+                        if after < end
+                            && bytes[after] == b'('
+                            && let Some(close) =
+                                rust_source::matching_delimiter(self.env.code, after, b'(', b')')
                         {
-                            if let Some(idx) = brace_stack
-                                .iter()
-                                .rposition(|&b| !is_unconditional_brace(code, b))
+                            pos = (close + 1).min(end);
+                        } else {
+                            pos = after;
+                        }
+                        continue;
+                    }
+                    "extern" => {
+                        if ident_at(self.env.code, after, end) == Some("crate") {
+                            let semi = find_stmt_semi(self.env.code, after, end).unwrap_or(end);
+                            pos = (semi + 1).min(end);
+                            continue;
+                        }
+                        if after < end && self.env.no_comments.as_bytes()[after] == b'"' {
+                            let mut cur = after + 1;
+                            while cur < end && self.env.no_comments.as_bytes()[cur] != b'"' {
+                                cur += 1;
+                            }
+                            pos = (cur + 1).min(end);
+                            continue;
+                        }
+                        pos = after;
+                        continue;
+                    }
+                    "async" | "unsafe" | "default" => {
+                        if after < end
+                            && (bytes[after] == b'{'
+                                || matches!(
+                                    ident_at(self.env.code, after, end),
+                                    Some("fn" | "trait" | "impl" | "extern" | "move")
+                                ))
+                        {
+                            pos = after;
+                            continue;
+                        }
+                    }
+                    "const" => {
+                        if after < end
+                            && (bytes[after] == b'{'
+                                || matches!(
+                                    ident_at(self.env.code, after, end),
+                                    Some("fn" | "unsafe" | "extern")
+                                ))
+                        {
+                            pos = after;
+                            continue;
+                        }
+                    }
+                    "fn" | "mod" | "impl" | "trait" => {
+                        if let Some((term, term_pos)) = find_item_body(self.env.code, after, end) {
+                            if term == b'{'
+                                && let Some(close) = rust_source::matching_delimiter(
+                                    self.env.code,
+                                    term_pos,
+                                    b'{',
+                                    b'}',
+                                )
                             {
-                                let cond_open = brace_stack[idx];
-                                brace_stack.truncate(idx);
-                                if let Some(close) =
-                                    rust_source::matching_delimiter(code, cond_open, b'{', b'}')
-                                {
-                                    pos = close + 1;
+                                let close = close.min(end);
+                                let mut fresh = FlowState::new();
+                                self.scan_block(term_pos + 1, close, &mut fresh);
+                                self.pop_all(&mut fresh);
+                                pos = close + 1;
+                                continue;
+                            }
+                            pos = (term_pos + 1).min(end);
+                            continue;
+                        }
+                    }
+                    "struct" | "enum" | "union" => {
+                        if let Some((term, term_pos)) = find_item_body(self.env.code, after, end) {
+                            if term == b'{'
+                                && let Some(close) = rust_source::matching_delimiter(
+                                    self.env.code,
+                                    term_pos,
+                                    b'{',
+                                    b'}',
+                                )
+                            {
+                                pos = (close + 1).min(end);
+                                continue;
+                            }
+                            pos = (term_pos + 1).min(end);
+                            continue;
+                        }
+                    }
+                    "use" | "type" => {
+                        let semi = find_stmt_semi(self.env.code, after, end).unwrap_or(end);
+                        pos = (semi + 1).min(end);
+                        continue;
+                    }
+                    "macro_rules" if after < end && bytes[after] == b'!' => {
+                        let name_pos = rust_source::skip_space(self.env.no_comments, after + 1);
+                        let after_name = ident_at(self.env.code, name_pos, end)
+                            .map_or(name_pos, |n| name_pos + n.len());
+                        let delim = rust_source::skip_space(self.env.no_comments, after_name);
+                        if delim < end && matches!(bytes[delim], b'{' | b'(' | b'[') {
+                            let open_b = bytes[delim];
+                            let close_b = closing_delimiter(open_b);
+                            if let Some(close) = rust_source::matching_delimiter(
+                                self.env.code,
+                                delim,
+                                open_b,
+                                close_b,
+                            ) {
+                                pos = (close + 1).min(end);
+                                continue;
+                            }
+                        }
+                    }
+                    "let" => {
+                        let semi = find_stmt_semi(self.env.code, after, end).unwrap_or(end);
+                        let mut cur = after;
+                        if ident_at(self.env.code, cur, semi) == Some("mut") {
+                            cur = rust_source::skip_space(self.env.no_comments, cur + 3);
+                        }
+                        if let Some(ident) = ident_at(self.env.code, cur, semi) {
+                            let after_ident =
+                                rust_source::skip_space(self.env.no_comments, cur + ident.len());
+                            let simple = after_ident >= semi
+                                || matches!(bytes[after_ident], b';' | b':' | b'=');
+                            if simple {
+                                if let Some(eq) = find_assign_eq(self.env.code, after_ident, semi) {
+                                    if ident == "_" {
+                                        self.scan_expr(eq + 1, semi, state);
+                                    } else {
+                                        let val = self.eval_binding_rhs(eq + 1, semi, state);
+                                        state.define(ident, val);
+                                    }
+                                } else if ident != "_" {
+                                    state.define(ident, VarVal::Path(CandidateSet::default()));
+                                }
+                                pos = (semi + 1).min(end);
+                                continue;
+                            }
+                        }
+                        if let Some(eq) = find_assign_eq(self.env.code, after, semi) {
+                            self.scan_expr(eq + 1, semi, state);
+                        }
+                        pos = (semi + 1).min(end);
+                        continue;
+                    }
+                    "if" => {
+                        pos = self.scan_if_chain(pos, end, state);
+                        continue;
+                    }
+                    "while" | "for" | "loop" => {
+                        pos = self.scan_loop_like(word, pos, end, state);
+                        continue;
+                    }
+                    "match" => {
+                        if let Some((b'{', open)) = find_expr_end(self.env.code, after, end)
+                            && let Some(close) =
+                                rust_source::matching_delimiter(self.env.code, open, b'{', b'}')
+                        {
+                            let close = close.min(end);
+                            self.scan_expr(after, open, state);
+                            self.scan_match(open, close, state);
+                            pos = close + 1;
+                            continue;
+                        }
+                    }
+                    _ => {
+                        if after < end
+                            && bytes[after] == b'='
+                            && !matches!(bytes.get(after + 1), Some(b'=' | b'>'))
+                        {
+                            let stmt_end =
+                                find_stmt_semi(self.env.code, after + 1, end).unwrap_or(end);
+                            let val = self.eval_binding_rhs(after + 1, stmt_end, state);
+                            state.assign(word, val);
+                            pos = (stmt_end + 1).min(end);
+                            continue;
+                        }
+                    }
+                }
+            }
+            let stmt_end = find_stmt_end(self.env.code, self.env.no_comments, pos, end);
+            self.scan_expr(pos, stmt_end, state);
+            pos = if stmt_end < end && bytes[stmt_end] == b';' {
+                stmt_end + 1
+            } else {
+                stmt_end
+            };
+            if pos <= prev_pos {
+                pos = prev_pos + 1;
+            }
+        }
+    }
+
+    fn scan_expr(&mut self, start: usize, end: usize, state: &mut FlowState) {
+        let bytes = self.env.code.as_bytes();
+        let oo_re = re!(r"^(?:(?:std::)?fs::)?OpenOptions::new\s*\(\s*\)");
+        let cmd_re = re!(r"^(?:(?:std::)?process::)?Command::new\s*\(");
+        let qual_fs_re = re!("^(?:(?:std::)?fs::(?:File::open|(read|read_to_string|read_dir\
+             |canonicalize|metadata|symlink_metadata|copy))|File::open)\\s*\\(");
+        let mut pos = start;
+        while pos < end {
+            pos = rust_source::skip_space(self.env.no_comments, pos);
+            if pos >= end {
+                break;
+            }
+            let prev_pos = pos;
+            if bytes[pos] == b'{' {
+                if let Some(close) = rust_source::matching_delimiter(self.env.code, pos, b'{', b'}')
+                {
+                    let close = close.min(end);
+                    let is_closure = self.env.code[start..pos].trim_end().ends_with('|');
+                    if is_closure {
+                        let mut body_state = state.clone();
+                        body_state.push_scope();
+                        self.scan_block(pos + 1, close, &mut body_state);
+                        self.pop_scope(&mut body_state);
+                        *state = FlowState::merge(vec![state.clone(), body_state]);
+                    } else {
+                        state.push_scope();
+                        self.scan_block(pos + 1, close, state);
+                        self.pop_scope(state);
+                    }
+                    pos = close + 1;
+                    continue;
+                }
+                pos += 1;
+                continue;
+            }
+            if !preceded_by_dot(self.env.code, pos) {
+                let slice = &self.env.code[pos..end];
+                if let Some(m) = oo_re.find(slice) {
+                    let calls = method_chain(self.env.code, self.env.no_comments, pos + m.end());
+                    let mut chain_end = pos + m.end();
+                    for (name, a_start, a_end, off) in calls {
+                        if a_end >= end {
+                            break;
+                        }
+                        chain_end = a_end + 1;
+                        if name == "open" {
+                            self.check_path_arg(off, &self.env.unit_dir, (a_start, a_end), state);
+                        } else {
+                            self.scan_expr(a_start, a_end, state);
+                        }
+                    }
+                    pos = chain_end;
+                    continue;
+                }
+                if let Some(m) = cmd_re.find(slice) {
+                    let open = pos + m.end() - 1;
+                    if let Some(close) =
+                        rust_source::matching_delimiter(self.env.code, open, b'(', b')')
+                        && close < end
+                    {
+                        self.scan_expr(open + 1, close, state);
+                        let mut cmd_set = CandidateSet::singleton(CmdState::new(self.unit_vec()));
+                        let calls = method_chain(self.env.code, self.env.no_comments, close + 1);
+                        let mut chain_end = close + 1;
+                        for (name, a_start, a_end, off) in calls {
+                            if a_end >= end {
+                                break;
+                            }
+                            chain_end = a_end + 1;
+                            if name == "current_dir" {
+                                let cwds = self.eval_cmd_cwd((a_start, a_end), state);
+                                Self::apply_cmd_cwd(&mut cmd_set, &cwds);
+                            } else if name == "arg" {
+                                let args = self.eval_cmd_arg((a_start, a_end), state);
+                                Self::apply_cmd_arg(&mut cmd_set, &args);
+                            } else if matches!(name, "status" | "output" | "spawn") {
+                                self.exec_cmd(&mut cmd_set, off, false);
+                            } else {
+                                self.scan_expr(a_start, a_end, state);
+                            }
+                        }
+                        if cmd_set.items.iter().any(|st| st.dirty) || cmd_set.overflow {
+                            self.exec_cmd(&mut cmd_set, pos, true);
+                        }
+                        pos = chain_end;
+                        continue;
+                    }
+                }
+                if let Some(cap) = qual_fs_re.captures(slice)
+                    && let Some(whole) = cap.get(0)
+                {
+                    let open = pos + whole.end() - 1;
+                    if let Some(close) =
+                        rust_source::matching_delimiter(self.env.code, open, b'(', b')')
+                        && close < end
+                    {
+                        let is_copy = cap.get(1).is_some_and(|m| m.as_str() == "copy");
+                        self.handle_fs_call(pos, is_copy, open, close, state);
+                        pos = close + 1;
+                        continue;
+                    }
+                }
+                if let Some((after, val, dir_ok)) = parse_path_root(self.env, pos)
+                    && after <= end
+                {
+                    let (chain_end, resolved) = walk_join_chain(self.env, after, val, dir_ok);
+                    if let Some((final_val, final_dir_ok)) = resolved
+                        && let Some(parts) = final_val.resolve(&self.env.unit_dir)
+                    {
+                        let raw = parts.join("/");
+                        self.hits.parts(
+                            pos,
+                            &parts,
+                            &raw,
+                            self.is_build_rs || final_dir_ok,
+                            !self.is_build_rs,
+                        );
+                    }
+                    pos = chain_end.min(end);
+                    continue;
+                }
+            }
+            if let Some(word) = ident_at(self.env.code, pos, end) {
+                let word_end = pos + word.len();
+                if !preceded_by_dot_or_colon(self.env.code, pos) {
+                    match word {
+                        "if" => {
+                            pos = self.scan_if_chain(pos, end, state);
+                            continue;
+                        }
+                        "while" | "for" | "loop" => {
+                            pos = self.scan_loop_like(word, pos, end, state);
+                            continue;
+                        }
+                        "match" => {
+                            if let Some((b'{', open)) =
+                                find_expr_end(self.env.code, word_end, end)
+                                && let Some(close) = rust_source::matching_delimiter(
+                                    self.env.code,
+                                    open,
+                                    b'{',
+                                    b'}',
+                                )
+                            {
+                                let close = close.min(end);
+                                self.scan_expr(word_end, open, state);
+                                self.scan_match(open, close, state);
+                                pos = close + 1;
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                    let next = rust_source::skip_space(self.env.no_comments, word_end);
+                    if next < end
+                        && bytes[next] == b'('
+                        && !self.imported_fs.is_empty()
+                        && let Some(orig) = lookup_imported_fs(
+                            self.env.code,
+                            self.imported_fs,
+                            self.mods,
+                            word,
+                            pos,
+                        )
+                        && let Some(close) =
+                            rust_source::matching_delimiter(self.env.code, next, b'(', b')')
+                        && close < end
+                    {
+                        self.handle_fs_call(pos, orig == "copy", next, close, state);
+                        pos = close + 1;
+                        continue;
+                    }
+                    if let Some(kind) = state.get(word).cloned() {
+                        match kind {
+                            VarVal::OpenOptions => {
+                                let calls =
+                                    method_chain(self.env.code, self.env.no_comments, word_end);
+                                let mut chain_end = word_end;
+                                for (name, a_start, a_end, off) in calls {
+                                    if a_end >= end {
+                                        break;
+                                    }
+                                    chain_end = a_end + 1;
+                                    if name == "open" {
+                                        self.check_path_arg(
+                                            off,
+                                            &self.env.unit_dir,
+                                            (a_start, a_end),
+                                            state,
+                                        );
+                                    } else {
+                                        self.scan_expr(a_start, a_end, state);
+                                    }
+                                }
+                                pos = chain_end;
+                                continue;
+                            }
+                            VarVal::Command { .. } => {
+                                let calls =
+                                    method_chain(self.env.code, self.env.no_comments, word_end);
+                                let mut chain_end = word_end;
+                                for (name, a_start, a_end, off) in calls {
+                                    if a_end >= end {
+                                        break;
+                                    }
+                                    chain_end = a_end + 1;
+                                    if name == "current_dir" {
+                                        let cwds = self.eval_cmd_cwd((a_start, a_end), state);
+                                        if let Some(VarVal::Command { states, .. }) =
+                                            state.get_mut(word)
+                                        {
+                                            Self::apply_cmd_cwd(states, &cwds);
+                                        }
+                                    } else if name == "arg" {
+                                        let args = self.eval_cmd_arg((a_start, a_end), state);
+                                        if let Some(VarVal::Command { states, .. }) =
+                                            state.get_mut(word)
+                                        {
+                                            Self::apply_cmd_arg(states, &args);
+                                        }
+                                    } else if matches!(name, "status" | "output" | "spawn") {
+                                        if let Some(VarVal::Command { states, .. }) =
+                                            state.get_mut(word)
+                                        {
+                                            let mut copy = states.clone();
+                                            self.exec_cmd(&mut copy, off, false);
+                                            *states = copy;
+                                        }
+                                    } else {
+                                        self.scan_expr(a_start, a_end, state);
+                                    }
+                                }
+                                pos = chain_end;
+                                continue;
+                            }
+                            VarVal::Path(var_set) => {
+                                let calls =
+                                    method_chain(self.env.code, self.env.no_comments, word_end);
+                                let has_join = calls.iter().any(|&(name, _, a_end, _)| {
+                                    a_end < end && matches!(name, "join" | "canonicalize")
+                                });
+                                if has_join {
+                                    let mut chain_end = word_end;
+                                    for item in &var_set.items {
+                                        if let Some((val, dir_ok)) = item {
+                                            let (ce, resolved) = walk_join_chain(
+                                                self.env,
+                                                word_end,
+                                                val.clone(),
+                                                *dir_ok,
+                                            );
+                                            chain_end = chain_end.max(ce.min(end));
+                                            if let Some((final_val, final_dir_ok)) = resolved
+                                                && let Some(parts) =
+                                                    final_val.resolve(&self.env.unit_dir)
+                                            {
+                                                let raw = parts.join("/");
+                                                self.hits.parts(
+                                                    pos,
+                                                    &parts,
+                                                    &raw,
+                                                    self.is_build_rs || final_dir_ok,
+                                                    !self.is_build_rs,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if var_set.overflow {
+                                        self.hits.overflow(pos, "path expression");
+                                    }
+                                    if chain_end == word_end {
+                                        chain_end = chain_end_pos(&calls, word_end).min(end);
+                                    }
+                                    pos = chain_end;
                                     continue;
                                 }
                             }
-                            break;
-                        }
-                        if bytes[after] == b'.' {
-                            out.push(word_end);
                         }
                     }
                 }
                 pos = word_end;
+                continue;
             }
-            _ => pos += 1,
-        }
-    }
-    out
-}
-
-/// If `rhs_start` is the right-hand side of `let [mut] <ident> [: ...] = [path::]<rhs>;`
-/// or statement-start `<ident> = [path::]<rhs>;`, return `(ident, block_end, semi_offset)`.
-fn binding_lhs_of(code: &str, rhs_start: usize) -> Option<(String, usize, usize)> {
-    let mut before = code[..rhs_start].trim_end();
-    if let Some(m) = re!(r"(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)+$").find(before) {
-        before = before[..m.start()].trim_end();
-    }
-    let eq_pos = before.len().checked_sub(1)?;
-    if before.as_bytes()[eq_pos] != b'=' || before[..eq_pos].ends_with('=') {
-        return None;
-    }
-    let stmt_before = &before[..eq_pos];
-    let (term, term_pos) = find_expr_end(code, rhs_start)?;
-    if term != b';' {
-        return None;
-    }
-    let let_re = re!(r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\b");
-    if let Some(cap) = let_re.captures_iter(stmt_before).last()
-        && let (Some(whole), Some(ident)) = (cap.get(0), cap.get(1))
-        && !stmt_before[whole.end()..].contains([';', '{', '}'])
-    {
-        let block_end = enclosing_block_end(code, whole.start());
-        return Some((ident.as_str().to_owned(), block_end, term_pos));
-    }
-    let trimmed = stmt_before.trim_end();
-    let ident_m = re!(r"([A-Za-z_][A-Za-z0-9_]*)$").find(trimmed)?;
-    if !at_statement_start(code, ident_m.start()) {
-        return None;
-    }
-    let name = ident_m.as_str();
-    let block_end = find_decl_block_end(code, name, ident_m.start());
-    Some((name.to_owned(), block_end, term_pos))
-}
-
-/// Enclosing block end of the `let [mut] <name>` declaration visible at `at` (or the
-/// current block end if no outer declaration is found).
-fn find_decl_block_end(code: &str, name: &str, at: usize) -> usize {
-    let let_re = re!(r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\b");
-    let caps: Vec<_> = let_re.captures_iter(&code[..at]).collect();
-    for cap in caps.into_iter().rev() {
-        if let (Some(whole), Some(ident)) = (cap.get(0), cap.get(1))
-            && ident.as_str() == name
-        {
-            let end = enclosing_block_end(code, whole.start());
-            if at < end {
-                return end;
-            }
-        }
-    }
-    enclosing_block_end(code, at)
-}
-
-struct PendingCwdMerge {
-    exhaustive_arms: Option<Vec<usize>>,
-    arm_definite: BTreeSet<usize>,
-    arm_cwds: BTreeMap<usize, Vec<Option<Vec<String>>>>,
-}
-
-fn flush_cwd_merges(
-    limit: usize,
-    cwds: &mut Vec<Option<Vec<String>>>,
-    merges: &mut BTreeMap<usize, PendingCwdMerge>,
-) {
-    let ready: Vec<usize> = merges.keys().copied().filter(|&end| end < limit).collect();
-    for end in ready {
-        let Some(merge) = merges.remove(&end) else {
-            continue;
-        };
-        let replaces = merge
-            .exhaustive_arms
-            .as_ref()
-            .is_some_and(|arms| arms.iter().all(|a| merge.arm_definite.contains(a)));
-        let mut branch_vals: Vec<Option<Vec<String>>> =
-            merge.arm_cwds.into_values().flatten().collect();
-        if replaces {
-            dedup_capped(&mut branch_vals);
-            *cwds = branch_vals;
-        } else {
-            cwds.extend(branch_vals);
-            dedup_capped(cwds);
-        }
-    }
-}
-
-fn check_command_args(
-    env: &ScanEnv<'_>,
-    vars: &[AnchoredVar],
-    is_build_rs: bool,
-    cwds: &[Option<Vec<String>>],
-    args: &[(usize, (usize, usize))],
-    hits: &mut ReadHits<'_>,
-) {
-    for cwd in cwds.iter().flatten() {
-        let cwd_refs: Vec<&str> = cwd.iter().map(String::as_str).collect();
-        for &(off, span) in args {
-            for (parts, dir_ok) in resolve_path_args(env, vars, &cwd_refs, span) {
-                let raw = parts.join("/");
-                hits.parts(off, &parts, &raw, is_build_rs || dir_ok, !is_build_rs);
+            pos += 1;
+            if pos <= prev_pos {
+                pos = prev_pos + 1;
             }
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn scan_command_local(
-    env: &ScanEnv<'_>,
-    vars: &[AnchoredVar],
-    if_chains: &[IfChain],
-    is_build_rs: bool,
-    cmd_var: &str,
-    cmd_start: usize,
-    block_end: usize,
-    cwds: &mut Vec<Option<Vec<String>>>,
-    args: &mut Vec<(usize, (usize, usize))>,
-    dirty: &mut bool,
-    handled: &mut Vec<(usize, usize)>,
-    hits: &mut ReadHits<'_>,
-) {
-    let mut cwd_merges: BTreeMap<usize, PendingCwdMerge> = BTreeMap::new();
-    let mut arm_active: Option<(usize, Vec<Option<Vec<String>>>)> = None;
-    for call_end in builder_var_calls(env.code, cmd_var, cmd_start, block_end) {
-        if let Some((close, _)) = &arm_active
-            && call_end > *close
-        {
-            arm_active = None;
-        }
-        flush_cwd_merges(call_end, cwds, &mut cwd_merges);
-        let calls = method_chain(env.code, env.no_comments, call_end);
-        for (name, a_start, a_end, off) in calls {
-            if name == "current_dir" {
-                handled.push((a_start, a_end));
-                let next = resolve_path_args(env, vars, &env.unit_dir, (a_start, a_end));
-                let next_cwds: Vec<Option<Vec<String>>> = if next.is_empty() {
-                    vec![None]
-                } else {
-                    next.into_iter().map(|(p, _)| Some(p)).collect()
-                };
-                if let Some((cond_brace, inner_brace)) =
-                    conditional_enclosing_braces(env.code, cmd_start, off)
-                    && let Some(cond_close) =
-                        rust_source::matching_delimiter(env.code, cond_brace, b'{', b'}')
-                {
-                    let chain = if_chains
-                        .iter()
-                        .find(|c| c.arms.iter().any(|&(o, _)| o == cond_brace));
-                    let (merge_end, exhaustive_arms) = match chain {
-                        Some(c) if c.exhaustive => {
-                            (c.end, Some(c.arms.iter().map(|&(o, _)| o).collect()))
-                        }
-                        Some(c) => (c.end, None),
-                        None => (cond_close, None),
-                    };
-                    let slot = cwd_merges.entry(merge_end);
-                    let entry = slot.or_insert_with(|| PendingCwdMerge {
-                        exhaustive_arms,
-                        arm_definite: BTreeSet::new(),
-                        arm_cwds: BTreeMap::new(),
-                    });
-                    if cond_brace == inner_brace {
-                        arm_active = Some((cond_close, next_cwds.clone()));
-                        entry.arm_cwds.insert(cond_brace, next_cwds);
-                        entry.arm_definite.insert(cond_brace);
-                    } else {
-                        let mut merged = match &arm_active {
-                            Some((close, active)) if off < *close => active.clone(),
-                            _ => cwds.clone(),
-                        };
-                        merged.extend(next_cwds.iter().cloned());
-                        dedup_capped(&mut merged);
-                        arm_active = Some((cond_close, merged));
-                        entry
-                            .arm_cwds
-                            .entry(cond_brace)
-                            .or_default()
-                            .extend(next_cwds);
-                    }
-                } else {
-                    *cwds = next_cwds;
-                }
-                *dirty = true;
-            } else if name == "arg" {
-                handled.push((a_start, a_end));
-                args.push((off, (a_start, a_end)));
-                *dirty = true;
-            } else if matches!(name, "status" | "output" | "spawn") {
-                let active = match &arm_active {
-                    Some((close, arm_cwds)) if off < *close => arm_cwds.as_slice(),
-                    _ => cwds.as_slice(),
-                };
-                check_command_args(env, vars, is_build_rs, active, args, hits);
-                *dirty = false;
-            }
-        }
-    }
-    flush_cwd_merges(usize::MAX, cwds, &mut cwd_merges);
-}
-
-/// Scan `OpenOptions` and `Command` (both constructor chains and block-scoped locals,
-/// across nested shadows and reassignments), recording any handled argument spans so the
-/// independent path-root scan does not re-evaluate them against the wrong working directory.
-fn scan_builders(
-    env: &ScanEnv<'_>,
-    vars: &[AnchoredVar],
-    if_chains: &[IfChain],
-    is_build_rs: bool,
-    hits: &mut ReadHits<'_>,
-) -> Vec<(usize, usize)> {
-    let mut handled: Vec<(usize, usize)> = Vec::new();
-    let unit_vec: Vec<String> = env.unit_dir.iter().map(|&s| s.to_owned()).collect();
-
-    // 1. `OpenOptions::new()...open(...)` and local `let [mut] opts` / `opts = OpenOptions::new()`
-    let oo_re = re!(r"\bOpenOptions::new\s*\(\s*\)");
-    let mut oo_locals: Vec<(String, usize, usize)> = Vec::new();
-    for m in oo_re.find_iter(env.code) {
-        let mut opened = false;
-        for (name, a_start, a_end, off) in method_chain(env.code, env.no_comments, m.end()) {
-            if name == "open" {
-                opened = true;
-                handled.push((a_start, a_end));
-                let resolved = resolve_path_args(env, vars, &env.unit_dir, (a_start, a_end));
-                for (parts, dir_ok) in resolved {
-                    let raw = parts.join("/");
-                    hits.parts(off, &parts, &raw, is_build_rs || dir_ok, !is_build_rs);
-                }
-            }
-        }
-        if !opened && let Some((ident, block_end, term_pos)) = binding_lhs_of(env.code, m.start()) {
-            oo_locals.push((ident, term_pos + 1, block_end));
-        }
-    }
-    for (var_name, start, block_end) in oo_locals {
-        for call_end in builder_var_calls(env.code, &var_name, start, block_end) {
-            for (name, a_start, a_end, off) in method_chain(env.code, env.no_comments, call_end) {
-                if name == "open" {
-                    handled.push((a_start, a_end));
-                    let resolved = resolve_path_args(env, vars, &env.unit_dir, (a_start, a_end));
-                    for (parts, dir_ok) in resolved {
-                        let raw = parts.join("/");
-                        hits.parts(off, &parts, &raw, is_build_rs || dir_ok, !is_build_rs);
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. `Command::new(...)...` and local `let [mut] cmd` / `cmd = Command::new(...)`
-    //    Args are retained across `.status()`/`.output()`/`.spawn()` calls.
-    let cmd_re = re!(r"\bCommand::new\s*\(");
-    for m in cmd_re.find_iter(env.code) {
-        let open = m.end() - 1;
-        let Some(close) = rust_source::matching_delimiter(env.code, open, b'(', b')') else {
-            continue;
-        };
-        let mut cwds: Vec<Option<Vec<String>>> = vec![Some(unit_vec.clone())];
-        let mut args: Vec<(usize, (usize, usize))> = Vec::new();
-        let mut dirty = false;
-        let mut ran = false;
-        for (name, a_start, a_end, off) in method_chain(env.code, env.no_comments, close + 1) {
-            if name == "current_dir" {
-                handled.push((a_start, a_end));
-                let next = resolve_path_args(env, vars, &env.unit_dir, (a_start, a_end));
-                cwds = if next.is_empty() {
-                    vec![None]
-                } else {
-                    next.into_iter().map(|(p, _)| Some(p)).collect()
-                };
-                dirty = true;
-            } else if name == "arg" {
-                handled.push((a_start, a_end));
-                args.push((off, (a_start, a_end)));
-                dirty = true;
-            } else if matches!(name, "status" | "output" | "spawn") {
-                check_command_args(env, vars, is_build_rs, &cwds, &args, hits);
-                dirty = false;
-                ran = true;
-            }
-        }
-        if ran {
-            continue;
-        }
-        if let Some((cmd_var, block_end, term_pos)) = binding_lhs_of(env.code, m.start()) {
-            scan_command_local(
-                env,
-                vars,
-                if_chains,
-                is_build_rs,
-                &cmd_var,
-                term_pos + 1,
-                block_end,
-                &mut cwds,
-                &mut args,
-                &mut dirty,
-                &mut handled,
-                hits,
-            );
-        }
-        if dirty {
-            check_command_args(env, vars, is_build_rs, &cwds, &args, hits);
-        }
-    }
-
-    handled
-}
-
-/// Cross-unit file references found in one Rust source file: `(line, target_unit, raw_path)`.
+/// Cross-unit file references found in one Rust source file.
 fn rust_unit_reads(
     path: &str,
     own_unit: &str,
@@ -3031,7 +3647,7 @@ fn rust_unit_reads(
     text: &str,
     units: &BTreeSet<&str>,
     windows: bool,
-) -> Vec<(usize, String, String)> {
+) -> Vec<UnitReadHit> {
     let (no_comments, code) = rust_source::strip_comments(text);
     let literals: BTreeMap<_, _> = rust_source::string_literals(text).into_iter().collect();
     let unix_only = if windows {
@@ -3118,132 +3734,17 @@ fn rust_unit_reads(
     }
 
     // 3. Build-time and test-time path expressions anchored at the unit directory.
-    let is_build_rs = rel == "build.rs";
-    let if_chains = collect_if_chains(&code, &no_comments);
-    let vars = collect_anchored_vars(&env, &if_chains);
-    let mut handled = scan_builders(&env, &vars, &if_chains, is_build_rs, &mut hits);
-
-    // 3a. Qualified `fs::*` / `File::open` and scope-resolved imported `fs` calls (input arg 0).
-    //     For `copy(src, dst)`, suppress the destination arg span only when it is a pure
-    //     path expression (not an inner file read computing the destination).
-    let qual_fs_re = re!("(?:\\bFile::open|\\bfs::(read|read_to_string|read_dir\
-         |canonicalize|metadata|symlink_metadata|copy))\\s*\\(");
-    for cap in qual_fs_re.captures_iter(&code) {
-        let Some(whole) = cap.get(0) else {
-            continue;
-        };
-        if preceded_by_dot(&code, whole.start()) {
-            continue;
-        }
-        let open = whole.end() - 1;
-        let Some(close) = rust_source::matching_delimiter(&code, open, b'(', b')') else {
-            continue;
-        };
-        let args = split_args(&code, open + 1, close);
-        if cap.get(1).is_some_and(|m| m.as_str() == "copy")
-            && let Some(&dst) = args.get(1)
-            && is_pure_path_dest(&env, &vars, dst)
-        {
-            handled.push(dst);
-        }
-        if let Some(&(s, e)) = args.first()
-            && let Some(lit) = single_literal(&code, &no_comments, &literals, s, e)
-        {
-            let win = env.windows_at(whole.start());
-            let allow_dir = is_build_rs || ends_with_sep(lit, win);
-            hits.path(
-                whole.start(),
-                &env.unit_dir,
-                lit,
-                allow_dir,
-                !is_build_rs,
-                win,
-            );
-        }
-    }
     let imported_fs = imported_fs_fns(&code);
-    if !imported_fs.is_empty() {
-        let call_re = re!(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(");
-        for cap in call_re.captures_iter(&code) {
-            let (Some(whole), Some(ident)) = (cap.get(0), cap.get(1)) else {
-                continue;
-            };
-            if preceded_by_dot_or_colon(&code, ident.start()) {
-                continue;
-            }
-            let Some(orig) =
-                lookup_imported_fs(&code, &imported_fs, &mods, ident.as_str(), ident.start())
-            else {
-                continue;
-            };
-            let open = whole.end() - 1;
-            let Some(close) = rust_source::matching_delimiter(&code, open, b'(', b')') else {
-                continue;
-            };
-            let args = split_args(&code, open + 1, close);
-            if orig == "copy"
-                && let Some(&dst) = args.get(1)
-                && is_pure_path_dest(&env, &vars, dst)
-            {
-                handled.push(dst);
-            }
-            if let Some(&(s, e)) = args.first()
-                && let Some(lit) = single_literal(&code, &no_comments, &literals, s, e)
-            {
-                let win = env.windows_at(ident.start());
-                let allow_dir = is_build_rs || ends_with_sep(lit, win);
-                hits.path(
-                    ident.start(),
-                    &env.unit_dir,
-                    lit,
-                    allow_dir,
-                    !is_build_rs,
-                    win,
-                );
-            }
-        }
-    }
-
-    // 3b. Path root chains (`Path::new`, `PathBuf::from`, `current_dir()`, manifest env).
-    let root_re = re!(r"\b(?:Path::new|PathBuf::from|current_dir|var|var_os)\s*\(");
-    for m in root_re.find_iter(&code) {
-        if preceded_by_dot(&code, m.start()) || in_spans(&handled, m.start()) {
-            continue;
-        }
-        let Some((after, val, dir_ok)) = parse_path_root(&env, m.start()) else {
-            continue;
-        };
-        let (_, resolved) = walk_join_chain(&env, after, val, dir_ok);
-        if let Some((final_val, final_dir_ok)) = resolved
-            && let Some(final_parts) = final_val.resolve(&env.unit_dir)
-        {
-            let raw = final_parts.join("/");
-            let allow_dir = is_build_rs || final_dir_ok;
-            hits.parts(m.start(), &final_parts, &raw, allow_dir, !is_build_rs);
-        }
-    }
-
-    // 3c. `.join(...)` chains on tracked local variables.
-    let var_join_re = re!(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*join\s*\(");
-    for cap in var_join_re.captures_iter(&code) {
-        let Some(ident) = cap.get(1) else {
-            continue;
-        };
-        if preceded_by_dot_or_colon(&code, ident.start()) || in_spans(&handled, ident.start()) {
-            continue;
-        }
-        let name = ident.as_str();
-        for (val, dir_ok) in lookup_anchored_vars(&vars, name, ident.start()) {
-            let (_, resolved) = walk_join_chain(&env, ident.end(), val.clone(), *dir_ok);
-            if let Some((final_val, final_dir_ok)) = resolved
-                && let Some(final_parts) = final_val.resolve(&env.unit_dir)
-            {
-                let raw = final_parts.join("/");
-                let allow_dir = is_build_rs || final_dir_ok;
-                hits.parts(ident.start(), &final_parts, &raw, allow_dir, !is_build_rs);
-            }
-        }
-    }
+    let mut scanner = FlowScanner {
+        env: &env,
+        mods: &mods,
+        imported_fs: &imported_fs,
+        is_build_rs: rel == "build.rs",
+        hits: &mut hits,
+    };
+    let mut state = FlowState::new();
+    scanner.scan_block(0, code.len(), &mut state);
+    scanner.pop_all(&mut state);
 
     hits.hits
 }
@@ -3598,10 +4099,23 @@ pub fn check(input: &Input) -> Result<Report> {
                 }
             }
         } else {
-            for (line, other, raw) in rust_unit_reads(path, unit, rel, &text, &units, windows) {
-                if !declared(unit, &other) {
-                    let msg = unit_read_message(&other, &raw);
-                    out.push(Finding::new("unit-read", path, msg).at(line));
+            let file_hits = rust_unit_reads(path, unit, rel, &text, &units, windows);
+            let mut reported_lines: BTreeSet<usize> = BTreeSet::new();
+            for hit in &file_hits {
+                if let UnitReadHit::Read { line, target, raw } = hit
+                    && !declared(unit, target)
+                {
+                    let msg = unit_read_message(target, raw);
+                    out.push(Finding::new("unit-read", path, msg).at(*line));
+                    reported_lines.insert(*line);
+                }
+            }
+            for hit in file_hits {
+                if let UnitReadHit::Overflow { line, detail } = hit
+                    && !reported_lines.contains(&line)
+                {
+                    out.push(Finding::new("unit-read", path, detail).at(line));
+                    reported_lines.insert(line);
                 }
             }
         }
@@ -4543,6 +5057,11 @@ mod tests {
             ),
             (
                 "units/tree/build.rs",
+                "fn main(flag: bool) { let p; if flag { p = std::path::PathBuf::from(\"..\"); } else { p = std::path::PathBuf::from(\"src\"); } let _ = std::fs::read(p.join(\"cap/unit.toml\")); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/build.rs",
                 "fn main() { let _ = std::fs::copy(\"input\", std::fs::read_to_string(std::path::Path::new(\"../cap/unit.toml\")).unwrap()); }\n",
                 "`cap`",
             ),
@@ -4646,6 +5165,47 @@ mod tests {
             assert!(found[0].2.contains(want_target), "{found:?}");
         }
 
+        // Candidate-limit overflow never silently passes: whether the sibling path is first
+        // (retained) or added past the 32-candidate cap (for both path locals and `Command`
+        // working directories), a `unit-read` finding is still reported.
+        let mut overflow_first = String::from(
+            "fn main(flag: bool) {\n    let mut p = std::path::PathBuf::from(\"..\");\n",
+        );
+        let mut overflow_last = String::from(
+            "fn main(flag: bool) {\n    let mut p = std::path::PathBuf::from(\"d00\");\n",
+        );
+        let mut cmd_overflow = String::from(
+            "fn t(flag: bool) {\n    let mut c = std::process::Command::new(\"cat\");\n",
+        );
+        for i in 0..32 {
+            overflow_first.push_str(&format!(
+                "    if flag {{ p = std::path::PathBuf::from(\"d{i:02}\"); }}\n"
+            ));
+            overflow_last.push_str(&format!(
+                "    if flag {{ p = std::path::PathBuf::from(\"d{:02}\"); }}\n",
+                i + 1
+            ));
+            cmd_overflow.push_str(&format!("    if flag {{ c.current_dir(\"d{i:02}\"); }}\n"));
+        }
+        overflow_first.push_str("    let _ = std::fs::read(p.join(\"cap/unit.toml\"));\n}\n");
+        overflow_last.push_str("    if flag { p = std::path::PathBuf::from(\"..\"); }\n");
+        overflow_last.push_str("    let _ = std::fs::read(p.join(\"cap/unit.toml\"));\n}\n");
+        cmd_overflow.push_str("    if flag { c.current_dir(\"..\"); }\n");
+        cmd_overflow.push_str("    let _ = c.arg(\"cap/unit.toml\").status();\n}\n");
+        for (file, body, needle) in [
+            ("units/tree/build.rs", overflow_first.as_str(), "`cap`"),
+            ("units/tree/build.rs", overflow_last.as_str(), "limit"),
+            ("units/tree/tests/integration.rs", cmd_overflow.as_str(), "limit"),
+        ] {
+            let mut mem = with_unit_reads(None);
+            set(&mut mem, file, body);
+            let found = findings(mem);
+            assert_eq!(found.len(), 1, "{file}: {found:?}");
+            assert_eq!(found[0].0, "unit-read", "{found:?}");
+            assert_eq!(found[0].1, file, "{found:?}");
+            assert!(found[0].2.contains(needle), "{found:?}");
+        }
+
         // Declaring `tree -> cap` in `units/checks/unit-reads.tsv` permits all of those reads.
         let mut declared = with_unit_reads(Some("# declared\ntree\tcap\tshared test fixture\n"));
         set(
@@ -4727,7 +5287,7 @@ mod tests {
              const WIN_DRV: &str = include_str!(\"C:/units/cap/unit.toml\");\n\
              const WIN_UNC: &str = include_str!(r\"\\\\server\\share\\cap\\unit.toml\");\n\
              const PARTIAL: &str = include_str!(concat!(\"../../ca\", env!(\"X\")));\n\
-             fn isolated(temp: &tempfile::TempDir, other: &mut MyStore, flag: bool) {\n\
+             fn isolated(temp: &tempfile::TempDir, other: &mut MyStore, flag: bool, a: bool, b: bool) {\n\
                  let _ = temp.path().join(\"../cap/unit.toml\");\n\
                  let _ = std::path::Path::new(\"src\").join(\"../cap/unit.toml\");\n\
                  let _ = other.open(\"../cap/unit.toml\");\n\
@@ -4738,6 +5298,14 @@ mod tests {
                  let mut base = std::path::PathBuf::from(\"..\");\n\
                  if flag { base = std::path::PathBuf::from(\"src\"); } else { base = std::path::PathBuf::from(\"tests\"); }\n\
                  let _ = std::fs::read(base.join(\"cap/unit.toml\"));\n\
+                 let mut nested = std::path::PathBuf::from(\"..\");\n\
+                 if a { if b { nested = std::path::PathBuf::from(\"src\"); } else { nested = std::path::PathBuf::from(\"tests\"); } } else { nested = std::path::PathBuf::from(\"data\"); }\n\
+                 let _ = std::fs::read(nested.join(\"cap/unit.toml\"));\n\
+                 let mut c1 = std::process::Command::new(\"cat\");\n\
+                 if flag { c1.current_dir(\"..\"); } else { c1.current_dir(\"src\"); c1.arg(\"cap/unit.toml\"); }\n\
+                 let _ = c1.status();\n\
+                 let mut c2 = std::process::Command::new(\"cat\");\n\
+                 if a { if b { c2.current_dir(\"..\"); } else { let _ = c2.arg(\"cap/unit.toml\").status(); } }\n\
                  let mut two = std::path::PathBuf::from(\"src\");\n\
                  if flag { two = std::path::PathBuf::from(\"..\"); two = std::path::PathBuf::from(\"tests\"); }\n\
                  let _ = std::fs::read(two.join(\"cap/unit.toml\"));\n\
