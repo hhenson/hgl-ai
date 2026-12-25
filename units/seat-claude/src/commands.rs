@@ -222,7 +222,7 @@ impl SeatClaude<'_> {
             (n > 0 && n <= MAX_CODE as usize).then_some(code)
         };
         let signed = runtime(async {
-            let give_up = tokio::time::sleep(login::TIMEOUT);
+            let give_up = login::deadline(cfg);
             login::login(cfg, account, by, give_up, shown, pasted).await
         })?;
         written.into_inner()?;
@@ -428,7 +428,7 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
         claude: &cfg.program,
         env: &cfg.env,
         dir: &login,
-        timeout: cfg.usage_timeout,
+        timeout: cfg.usage_timeout(),
         cleanup: cfg.cleanup(),
     };
     // The bridge calls this at its own interval, which renews an idle account's login too,
@@ -617,8 +617,11 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
     };
     let cleanup = cfg.cleanup();
     let in_force = format!(
-        "usage_timeout {:?}, cleanup_timeout {:?}, drain_timeout {:?}",
-        cfg.usage_timeout, cleanup.gone, cleanup.drain
+        "usage_timeout {:?}, login_timeout {:?}, cleanup_timeout {:?}, drain_timeout {:?}",
+        cfg.usage_timeout(),
+        cfg.login_timeout(),
+        cleanup.gone,
+        cleanup.drain
     );
     let bad: Vec<_> = cfg
         .kept
@@ -2337,8 +2340,8 @@ mod tests {
         assert!(!any_fail(&got), "{got:?}");
         let settings = check_of(&got, "settings");
         assert_eq!(settings.level, HealthLevel::Ok);
-        let expected = "usage_timeout 120s, cleanup_timeout 5s, drain_timeout 2s";
-        assert!(settings.detail.contains(expected), "{}", settings.detail);
+        let want = "usage_timeout 120s, login_timeout 900s, cleanup_timeout 5s, drain_timeout 2s";
+        assert!(settings.detail.contains(want), "{}", settings.detail);
         assert!(!root.exists());
 
         // Valid overrides: `health` reads them without creating `logins`.
@@ -2363,7 +2366,59 @@ mod tests {
         for part in [
             "cleanup_timeout: must be greater than 0s",
             "drain_timeout: not a duration",
-            "In force: usage_timeout 120s, cleanup_timeout 9s, drain_timeout 4s",
+            "In force: usage_timeout 120s, login_timeout 900s, cleanup_timeout 9s, drain_timeout 4s",
+        ] {
+            assert!(
+                settings.detail.contains(part),
+                "{}: {part}",
+                settings.detail
+            );
+        }
+    }
+
+    #[test]
+    fn health_reports_usage_and_login_timeouts_and_warns_on_fallback() {
+        use hgl_ai_kit::way::{Level as HealthLevel, any_fail};
+
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let root = home.join("logins");
+        let host = home.join("host.toml");
+        let ctx = Ctx {
+            env: [("HOME".into(), home.clone().into())].into(),
+            host_file: Some(host.clone()),
+            ..Default::default()
+        };
+        let write = |extra: &str| {
+            let dir = root.display();
+            let text = format!("[seat-claude]\nlogins = \"{dir}\"\n{extra}\n");
+            std::fs::write(&host, text).unwrap();
+        };
+
+        // Valid overrides: `health` reports both without creating `logins`.
+        write("usage_timeout = \"45s\"\nlogin_timeout = \"10m\"");
+        let got = SeatClaude::default().checks(&ctx);
+        assert!(!any_fail(&got), "{got:?}");
+        let settings = check_of(&got, "settings");
+        assert_eq!(settings.level, HealthLevel::Ok);
+        let want = "usage_timeout 45s, login_timeout 600s, cleanup_timeout 5s, drain_timeout 2s";
+        assert!(settings.detail.contains(want), "{}", settings.detail);
+        assert!(!root.exists());
+
+        // Persist the good overrides via a normal command load, then introduce bad/zero values.
+        let loaded = Config::load(&host, &ctx).unwrap();
+        assert_eq!(loaded.usage_timeout(), std::time::Duration::from_secs(45));
+        assert_eq!(loaded.login_timeout(), std::time::Duration::from_secs(600));
+
+        write("usage_timeout = \"0s\"\nlogin_timeout = \"soon\"");
+        let got = SeatClaude::default().checks(&ctx);
+        assert!(!any_fail(&got), "{got:?}");
+        let settings = check_of(&got, "settings");
+        assert_eq!(settings.level, HealthLevel::Warn);
+        for part in [
+            "usage_timeout: must be greater than 0s",
+            "login_timeout: not a duration",
+            "In force: usage_timeout 45s, login_timeout 600s, cleanup_timeout 5s, drain_timeout 2s",
         ] {
             assert!(
                 settings.detail.contains(part),
