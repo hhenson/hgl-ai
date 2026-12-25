@@ -3,8 +3,12 @@ use super::{
     faulty::{Fault, Faulty},
     *,
 };
+use crate::exec::{
+    ArtifactTarget, CargoPaths, Checkout, Collected, Executor, HostError, Out, Prep, Probe,
+    StepRun, StepSpec, Workspace,
+};
 use crate::integration::LinkedFixture;
-use std::fs;
+use std::{fs, path::Path};
 
 const PLACE: &str = "host-a=hgl-ai=12";
 const RETRY: chrono::Duration = chrono::Duration::minutes(7);
@@ -105,6 +109,25 @@ impl Site {
             if !pending(&row) {
                 return row;
             }
+        }
+    }
+
+    /// [`Self::ended`], where each next try to save the result is due at once.
+    async fn ended_after_tries(&mut self, id: &str) -> Value {
+        let retry = crate::waits::Waits::default().result_retry;
+        let retry = chrono::Duration::from_std(retry).unwrap();
+        let none = tokio::sync::mpsc::unbounded_channel().1;
+        let mut armed = std::mem::replace(&mut self.armed, none);
+        let retries = async {
+            while let Some(wait) = armed.recv().await {
+                if wait == retry {
+                    self.clock.advance(retry);
+                }
+            }
+        };
+        tokio::select! {
+            row = self.ended(id) => row,
+            () = retries => unreachable!("the site has the clock"),
         }
     }
 }
@@ -542,20 +565,7 @@ async fn a_pass_outlives_a_hub_that_is_away_as_it_ends() {
     });
     let ask = site.ask(FIRST);
     site.worker.submit(away, ask).await.unwrap();
-    let retry = crate::waits::Waits::default().result_retry;
-    let retry = chrono::Duration::from_std(retry).unwrap();
-    let mut armed = std::mem::replace(&mut site.armed, tokio::sync::mpsc::unbounded_channel().1);
-    let retries = async {
-        while let Some(wait) = armed.recv().await {
-            if wait == retry {
-                site.clock.advance(retry);
-            }
-        }
-    };
-    let row = tokio::select! {
-        row = site.ended(FIRST) => row,
-        () = retries => unreachable!("the site has the clock"),
-    };
+    let row = site.ended_after_tries(FIRST).await;
     assert_eq!(row["status"], "pass", "{row}");
     assert!(*missed.lock().unwrap() >= 3);
     site.worker.drained().await;
@@ -693,7 +703,16 @@ async fn a_retry_counts_only_the_reports_that_it_wrote() {
         )
     };
     let old = report("old", "<failure message=\"first\"/>");
-    let new = report("new", "<failure message=\"second\"/>");
+    let new = report("new", "<failure message=\"again\"/>");
+    // One length, so that only its ctime tells an old file with new bytes. Without a
+    // version to compare, or with another one, there is no report. Apple's `stat` has `-f`.
+    assert_eq!(old.len(), new.len());
+    let in_place = format!(
+        "version() {{ stat -c %i:%s:%y report.xml 2>/dev/null || stat -f %i:%z:%Fm report.xml; }}\n\
+         v=$(version) && [ -n \"$v\" ] || {{ rm report.xml; exit 1; }}\n\
+         touch -r report.xml stamp && printf '%s' '{new}' > report.xml &&\n\
+         touch -r stamp report.xml && [ \"$v\" = \"$(version)\" ] || rm report.xml\nexit 1"
+    );
     // What the retry does, and what the build then reports.
     for (retry, status, passed, failing) in [
         ("exit 1".to_owned(), BuildStatus::Fail, 0, None),
@@ -704,6 +723,8 @@ async fn a_retry_counts_only_the_reports_that_it_wrote() {
             1,
             Some("new"),
         ),
+        // hgl-ai#3217
+        (in_place, BuildStatus::Fail, 1, Some("new")),
     ] {
         let recipe = format!(
             "[[step]]\nname = \"check\"\nparser = \"junit\"\n\
@@ -733,6 +754,156 @@ async fn a_retry_counts_only_the_reports_that_it_wrote() {
         );
         // The step still has its report, which the pack of a passing build needs.
         assert_eq!(step.artifacts, ["artifacts/check/report.xml"], "{retry}");
+    }
+}
+
+/// The lane's own executor, whose host goes away when `lint` runs for the second time.
+struct Dropping(Arc<dyn Executor>, std::sync::atomic::AtomicUsize);
+
+impl Executor for Dropping {
+    fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
+        use std::sync::atomic::Ordering;
+        if step.name == "lint" && self.1.fetch_add(1, Ordering::SeqCst) == 1 {
+            return StepRun {
+                unreachable: true,
+                ..Default::default()
+            };
+        }
+        self.0.run_step(ws, step, log, cancel)
+    }
+    fn kind(&self) -> &'static str {
+        self.0.kind()
+    }
+    fn platform(&self) -> crate::build::Platform {
+        self.0.platform()
+    }
+    fn sdk(&self, name: &str) -> Option<String> {
+        self.0.sdk(name)
+    }
+    fn sdk_names(&self) -> Vec<String> {
+        self.0.sdk_names()
+    }
+    fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
+        self.0.has_tool(tool)
+    }
+    fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError> {
+        self.0.git(cwd, args)
+    }
+    fn index_tree(&self, src: &str, repo: &str) -> Result<Out, HostError> {
+        self.0.index_tree(src, repo)
+    }
+    fn merge_tree(&self, src: &str, repo: &str, start: &str, head: &str) -> Result<Out, HostError> {
+        self.0.merge_tree(src, repo, start, head)
+    }
+    fn fetch_main(&self, src: &str, repo: &str, cancel: &Cancel) -> Result<(), HostError> {
+        self.0.fetch_main(src, repo, cancel)
+    }
+    fn prepare(&self, c: &Checkout) -> Result<Workspace, Prep> {
+        self.0.prepare(c)
+    }
+    fn fetch_dependencies(
+        &self,
+        ws: &Workspace,
+        dir: &str,
+        cargo: Option<&CargoPaths>,
+        sources: &[crate::recipe::Source],
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Result<Vec<(String, String)>, String> {
+        self.0
+            .fetch_dependencies(ws, dir, cargo, sources, log_dir, cancel)
+    }
+    fn prepare_step_dirs(&self, ws: &Workspace, indices: &[usize]) -> Result<String, HostError> {
+        self.0.prepare_step_dirs(ws, indices)
+    }
+    fn collect(
+        &self,
+        ws: &Workspace,
+        cwd: &str,
+        patterns: &[String],
+        env: &[(String, String)],
+        target: ArtifactTarget<'_>,
+        cancel: &Cancel,
+    ) -> Collected {
+        self.0.collect(ws, cwd, patterns, env, target, cancel)
+    }
+    fn cleanup(&self, ws: &Workspace) -> Result<(), HostError> {
+        self.0.cleanup(ws)
+    }
+    fn settle(&self, dir: Option<&str>) -> Result<(), HostError> {
+        self.0.settle(dir)
+    }
+    fn settle_outside(&self, others: &[String]) -> Result<(), HostError> {
+        self.0.settle_outside(others)
+    }
+    fn clean_all(&self, keep: &BTreeSet<String>) -> Result<(), HostError> {
+        self.0.clean_all(keep)
+    }
+    fn cargo_cache_slots(&self) -> Result<Vec<String>, HostError> {
+        self.0.cargo_cache_slots()
+    }
+    fn cargo_cache_path(&self, slot: &str) -> String {
+        self.0.cargo_cache_path(slot)
+    }
+    fn cargo_cache_size(&self, path: &str) -> Result<u64, HostError> {
+        self.0.cargo_cache_size(path)
+    }
+    fn remove_cargo_cache(&self, path: &str) -> Result<(), HostError> {
+        self.0.remove_cargo_cache(path)
+    }
+    fn probe(&self, tools: &[String]) -> Result<Probe, HostError> {
+        self.0.probe(tools)
+    }
+    fn shell(&self, ws: &Workspace, env: &[(String, String)]) -> std::io::Result<i32> {
+        self.0.shell(ws, env)
+    }
+}
+
+/// hgl-ai#3217: the build has no verdict, and its record still says what failed, also where
+/// the hub is away for the last progress and for the first write of the end.
+#[tokio::test(start_paused = true)]
+async fn a_record_keeps_the_failure_whose_retry_lost_the_host() {
+    for away in [false, true] {
+        let mut site = Site::new("[[step]]\nname='lint'\nrun='exit 7'\n").await;
+        let mut lane = Lane::new(site.fixture.lane.cfg.clone()).await.unwrap();
+        lane.exec = Arc::new(Dropping(lane.exec.clone(), Default::default()));
+        site.worker = Worker::new(lane);
+        site.worker.shows.send_replace(Some(1));
+        let missed = Arc::new(Mutex::new(Vec::new()));
+        let (name, lost) = (key(FIRST), missed.clone());
+        let h = Faulty::picked(&site.h, move |call, doc, value| {
+            let steps = value["steps"].as_array();
+            let failed = steps.is_some_and(|steps| {
+                let mut steps = steps.iter();
+                steps.any(|s| s["name"] == "lint" && s["status"] == "fail")
+            });
+            let ends = value["status"] == "not-run";
+            let mut lost = lost.lock().unwrap();
+            // Once each.
+            if away && doc == name && call == "put" && (failed || ends) && !lost.contains(&ends) {
+                lost.push(ends);
+                return Fault::Away;
+            }
+            Fault::No
+        });
+        let ask = site.ask(FIRST);
+        site.worker.submit(h, ask).await.unwrap();
+        let row = site.ended_after_tries(FIRST).await;
+        let expected: &[bool] = if away { &[false, true] } else { &[] };
+        assert_eq!(*missed.lock().unwrap(), expected);
+        assert_eq!(row["status"], "not-run", "{row}");
+        assert_eq!(row["reason"], "executor lost supervision", "{row}");
+        let steps = row["steps"].as_array().unwrap();
+        let lint = steps.iter().find(|s| s["name"] == "lint").unwrap();
+        assert_eq!(
+            (&lint["status"], &lint["exit"]),
+            (&json!("fail"), &json!(7)),
+            "{lint}"
+        );
+        let why = "the retry could not start: the remote dropped";
+        // On macOS the end of the failed step's output comes first.
+        assert!(lint["reason"].as_str().unwrap().ends_with(why), "{lint}");
+        site.worker.drained().await;
     }
 }
 
@@ -1167,9 +1338,8 @@ async fn a_repeat_during_an_adoption_leaves_the_build_to_one_job() {
 #[tokio::test]
 async fn a_cancel_ends_the_fetch_of_main_and_the_wait_for_it() {
     use crate::lock::FileLock;
-    use std::io::Write;
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
-    let (reached, mut release) = site.fixture.hang_fetch();
+    let (reached, release) = site.fixture.hang_fetch();
     site.submit(FIRST).await;
     tokio::task::spawn_blocking(move || fs::read_to_string(reached).unwrap())
         .await
@@ -1181,20 +1351,23 @@ async fn a_cancel_ends_the_fetch_of_main_and_the_wait_for_it() {
 
     // Another build of the repository waits for the first one's fetch.
     let waiting = Cancel::default();
+    let refused = waiting.refusals();
     let second = {
         let lane = site.worker.lane.clone();
         let (record, cancel) = (site.ask(SECOND), waiting.clone());
         tokio::task::spawn_blocking(move || lane.prepare(&record, &[], &cancel))
     };
+    tokio::task::spawn_blocking(move || refused.recv().unwrap())
+        .await
+        .unwrap();
+    // The server still hangs, so only the cancels can end the wait and then the fetch.
     waiting.cancel();
-    site.worker.active.lock().unwrap()[FIRST].cancel();
-    // Only now can a fetch that nobody ended go on, and pass.
-    release.write_all(b"go\n").unwrap();
-
     assert_eq!(second.await.unwrap().err().unwrap().to_string(), "ended");
+    site.worker.active.lock().unwrap()[FIRST].cancel();
     let first = site.ended(FIRST).await;
     assert_eq!(first["status"], "not-run", "{first}");
     assert_eq!(first["reason"], "ended", "{first}");
+    drop(release);
     for lock in &locks {
         assert!(FileLock::try_lock(lock).unwrap().is_some(), "{lock:?}");
     }
@@ -1228,16 +1401,18 @@ async fn a_cancel_ends_the_wait_for_the_lock_of_the_shared_clone() {
     let src = fixture.linked("task", ".tasks/hgl-ai#12", &fixture.head);
     let held = crate::lock::FileLock::lock(&fixture.fetch_locks()[1]).unwrap();
     let cancel = Cancel::default();
+    let refused = cancel.refusals();
     std::thread::scope(|s| {
         let fetch = s.spawn(|| {
             let exec = &fixture.lane.exec;
             exec.fetch_main(src.to_str().unwrap(), "hgl-ai", &cancel)
         });
+        refused.recv().unwrap();
         cancel.cancel();
-        // Only now can a wait that nobody ended go on.
-        drop(held);
+        // The lock is still held, so only the cancel can end the wait.
         assert!(fetch.join().unwrap().is_err());
     });
+    drop(held);
     assert!(!fixture.common.join("fetches").exists());
 }
 

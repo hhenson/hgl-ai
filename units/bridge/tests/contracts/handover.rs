@@ -206,6 +206,8 @@ async fn a_worker_bound_at_the_other_bridge_is_served_here_once_its_lock_is_free
 async fn a_bind_without_the_lock_publishes_nothing_of_the_turn_that_it_ends() {
     let mut w = W::new().await;
     let (turn, mut doc) = running_worker(&w, false).await;
+    // Its host is gone: no bind writes over a turn of the host that it binds to.
+    doc["bindings"][0]["host"] = json!("third");
     // It prepared, so a bridge that has the worker states its start at once.
     doc["turn"]["prepared"] = json!({});
     let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
