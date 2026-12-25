@@ -26,7 +26,7 @@ use std::{
 use chrono::SecondsFormat;
 use futures::{StreamExt, stream::FuturesUnordered};
 use hgl_ai_kit::{
-    About, Answer, Check, Draft, Hub, HubError, Message, Reply, Seat, State, Time,
+    About, Answer, Check, Draft, Hub, HubError, Message, Reply, Revision, Seat, State, Time,
     clock::{parse_stamp, utc_stamp},
     hub::{is_repo, nats::MAX_MESSAGE_BYTES},
 };
@@ -84,7 +84,7 @@ pub(crate) struct Proposed {
     /// The older proposal that it replaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
-    /// The deputy's name then.
+    /// Who asks: the deputy's name then, and `owner` for a button.
     deputy: String,
     /// Its note carried the owner's words.
     asked: bool,
@@ -259,8 +259,13 @@ pub(crate) struct Button {
     pub request: String,
     pub user: Option<String>,
     pub act: Act,
-    /// The request that the button is for.
+    /// The request that the button is for. One that changes a rule names the revision of the
+    /// rules that its page showed, in `if_revision`.
     pub asks: Value,
+    /// The operator relays it.
+    pub relayed: bool,
+    /// When the passkey was touched anew for it.
+    pub touched_at: Option<String>,
 }
 
 /// What came in to be weighed: a proposal of the deputy, or a button.
@@ -269,6 +274,7 @@ struct Came<'a> {
     by: &'a str,
     /// As `evt.roles.proposed` has it.
     body: &'a Value,
+    /// [`Proposed::deputy`].
     deputy: String,
     button: bool,
 }
@@ -1456,8 +1462,8 @@ fn signed(section: &str) -> bool {
     })
 }
 
-/// `value` as it is set at `key`: an entry that says who made it says the deputy. Unit rules
-/// takes this unit's word for it, so it is never the model's.
+/// `value` as it is set at `key`: an entry that says who made it says the deputy, or the owner
+/// for a button. Unit rules takes this unit's word for it, so it is never the model's.
 fn by_deputy(key: &str, value: &Value, deputy: &str) -> Value {
     let mut value = value.clone();
     if key.contains('.')
@@ -1623,15 +1629,22 @@ pub(crate) fn proved(msg: &Message) -> std::result::Result<(), Refused> {
     }
 }
 
-/// Refused where `tap` lets a change of the table of powers through without a touch of the
-/// passkey of its own, not older than the settings say. The operator's word stands for it.
-fn touched(hub: &dyn Hub, s: &Proposed, tap: &Tap, limits: &Limits) -> Result<()> {
+/// Refused where a tap or a button lets a change of the table of powers through without a touch
+/// of the passkey of its own, `touched_at`, not older than the settings say. The operator's word
+/// stands for it, where they relay it.
+fn touched(
+    hub: &dyn Hub,
+    s: &Proposed,
+    relayed: bool,
+    touched_at: Option<&str>,
+    limits: &Limits,
+) -> Result<()> {
     let request = s.proposal.request.as_ref().unwrap_or(&Value::Null);
     let powers = s.proposal.act == Act::Rule && section(key(&request["body"])) == "powers";
-    if !powers || !tap.accept || tap.relayed {
+    if !powers || relayed {
         return Ok(());
     }
-    let age = tap.touched_at.as_deref().and_then(parse_stamp);
+    let age = touched_at.and_then(parse_stamp);
     let age = age.map(|at| (hub.clock().now() - at).num_seconds().abs());
     if age.is_some_and(|age| age <= limits.touch) {
         return Ok(());
@@ -1701,7 +1714,10 @@ pub(crate) async fn may_tap(
                 return Err(store::v2s(thread).into());
             }
             says_shown(&s, tap)?;
-            touched(hub, &s, tap, limits)
+            match tap.accept {
+                true => touched(hub, &s, tap.relayed, tap.touched_at.as_deref(), limits),
+                false => Ok(()),
+            }
         }
         Some(ProposalState::Doing) if !tap.accept && waits(hub, thread, id).await? => Ok(()),
         Some(ProposalState::Doing) => Err(refuse(format!(
@@ -1789,6 +1805,37 @@ fn pressed_id(request: &str) -> String {
     derived("button", request)
 }
 
+/// Refused where the key that `b` changes has another value in `rules`, which are at `revision`,
+/// than at the revision that its page showed. A change of another key since then spoils nothing.
+/// Where the button names no revision it is for the value of now.
+async fn as_seen(hub: &dyn Hub, b: &Button, rules: &Value, revision: u64) -> Result<()> {
+    let body = &b.asks["body"];
+    let Some(given) = body.get("if_revision") else {
+        return Ok(());
+    };
+    let Some(seen) = given.as_u64() else {
+        return Err(refuse("if_revision is not a revision of the rules").into());
+    };
+    if seen == revision {
+        return Ok(());
+    }
+    let key = key(body);
+    let Some(then) = hub.doc_get_at(RULES, Revision(seen)).await? else {
+        let why = format!(
+            "the hub has no revision {seen} of the rules, so what the page showed of {key} is not \
+             known: load the page again"
+        );
+        return Err(refuse(why).into());
+    };
+    if schema::same(&value_of(&then.value, key), &value_of(rules, key)) {
+        return Ok(());
+    }
+    Err(refuse(format!(
+        "{key} was changed since the page showed it, so nothing was set: look at it again"
+    ))
+    .into())
+}
+
 /// The button as a proposal in `t` that has had its tap; refused where it cannot be done.
 async fn pressed(
     hub: &dyn Hub,
@@ -1797,10 +1844,9 @@ async fn pressed(
     limits: &Limits,
     console: Option<&str>,
 ) -> Result<Proposed> {
-    // A button does not say which value its page showed, and a rule goes out on no other.
+    let (rules, revision) = rules(hub).await?;
     if matches!(b.act, Act::Rule | Act::Way) {
-        let why = "a rule is not changed by a plain button yet: ask for it in a chat";
-        return Err(refuse(why).into());
+        as_seen(hub, b, &rules, revision).await?;
     }
     let body = json!({
         "id": pressed_id(&b.request),
@@ -1811,10 +1857,9 @@ async fn pressed(
     let came = Came {
         by: &b.request,
         body: &body,
-        deputy: String::new(),
+        deputy: OWNER.to_owned(),
         button: true,
     };
-    let (rules, _) = rules(hub).await?;
     let mut s = weigh(hub, came, t, &rules, console, limits).await?;
     match s.proposal.state {
         ProposalState::Refused => {
@@ -1839,12 +1884,15 @@ pub(crate) async fn may_press(
     let id = pressed_id(&b.request);
     not_gone(hub, &t.id, &id).await?;
     if hub.doc_get(&proposed_name(&t.id, &id)).await?.is_none() {
-        pressed(hub, t, b, limits, console).await?;
+        let s = pressed(hub, t, b, limits, console).await?;
+        touched(hub, &s, b.relayed, b.touched_at.as_deref(), limits)?;
     }
     Ok(())
 }
 
-/// Do what the button asks, in `thread`, which is there; whether it was taken before.
+/// Do what the button asks, in `thread`, which is there; whether it was taken before. Refused
+/// where its key was changed meanwhile: then its card waits for a tap ([`again`]), and the
+/// button is spent.
 pub(crate) async fn press(
     hub: &dyn Hub,
     thread: &str,
@@ -1867,10 +1915,34 @@ pub(crate) async fn press(
             new(hub, &name, s).await?
         }
     };
-    match begin(hub, thread, &s, Leave::Tap, b.user.clone(), None, limits).await? {
-        Some(why) => Err(refuse(why).into()),
-        None => Ok(repeated),
-    }
+    let spent = |s: &Proposed| s.spent.contains(&b.request);
+    let s = if spent(&s) {
+        s
+    } else {
+        let user = b.user.clone();
+        if let Some(why) = begin(hub, thread, &s, Leave::Tap, user, None, limits).await? {
+            return Err(refuse(why).into());
+        }
+        match read::<Proposed>(hub, &name).await? {
+            Some(now) if spent(&now) => now,
+            _ => return Ok(repeated),
+        }
+    };
+    // A stop can have kept the card from the record.
+    let shows = &s.proposal.shows;
+    step(
+        hub,
+        thread,
+        &id,
+        &Step::Again { shows, back: false },
+        limits,
+    )
+    .await?;
+    Err(refuse(format!(
+        "{} was changed meanwhile, so nothing was set: see the card {id} in {thread}",
+        key(&b.asks["body"])
+    ))
+    .into())
 }
 
 // ---- A question that was passed on ----
@@ -2280,7 +2352,8 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent
     let until = hub.clock().now() + tuning.act_wait();
     let act = asks(hub, thread, &s, &doing, draft, until, limits);
     let tapped = doing.by == Leave::Tap && s.proposal.act == Act::Rule;
-    if !tapped || s.since.free.is_some() {
+    // A button has no card that is counted.
+    if !tapped || s.button || s.since.free.is_some() {
         return act.await;
     }
     // Only the cards are counted by it, so the act waits for no part of it.

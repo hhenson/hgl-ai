@@ -596,6 +596,31 @@ fn carry(
     Ok((digest(&bytes), aside))
 }
 
+/// What an inventory of a store leaves out, and a backup never has: the server's PID
+/// and a directory with no file below it.
+fn verify_nothing_beside(root: &Path, files: &Sums) -> Result<()> {
+    ensure!(
+        !present(&root.join("store/nats.pid"))?,
+        "unexpected snapshot entry store/nats.pid"
+    );
+    let made: BTreeSet<_> = files.keys().flat_map(|f| f.ancestors().skip(1)).collect();
+    let mut left = vec![PathBuf::from("store")];
+    while let Some(dir) = left.pop() {
+        ensure!(
+            made.contains(dir.as_path()),
+            "unexpected snapshot entry {}",
+            dir.display()
+        );
+        for entry in fs::read_dir(root.join(&dir))? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                left.push(dir.join(entry.file_name()));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Remove the backups that `dir` holds under a time as their name, `YYYYMMDDTHHMMSSZ`
 /// in UTC, but for the newest `keep`. Each that counts or goes is first checked against
 /// its own manifest, under its lock. Anything else there stays, and takes no other's
@@ -619,12 +644,9 @@ pub fn prune(dir: &Path, keep: usize) -> Result<()> {
     let check = |path: &Path| -> Result<files::DirectoryLock> {
         let lock = files::DirectoryLock::acquire(files::directory(path, false)?)?;
         let pin = digest(&files::read_at(&lock, MANIFEST, LIMIT)?);
-        verify(&lock, &capture(path)?.0, &pin)?;
-        // The one file that an inventory of a store leaves out.
-        ensure!(
-            !present(&path.join("store/nats.pid"))?,
-            "unexpected snapshot entry"
-        );
+        let dump = capture(path)?.0;
+        verify(&lock, &dump, &pin)?;
+        verify_nothing_beside(path, &dump.files)?;
         Ok(lock)
     };
     let mut kept = 0;
@@ -1037,6 +1059,14 @@ mod fixtures {
         assert_eq!(held(), left);
         put(&day(1).join(MANIFEST), &manifest);
         fs::remove_file(day(2).join("notes"))?;
+        // So does one with something that its manifest cannot name.
+        let notes = private(day(2).join("store/notes/empty"));
+        put(&day(1).join("store/nats.pid"), "1");
+        prune(&all, 1)?;
+        assert_eq!(held(), left);
+        assert!(notes.is_dir());
+        fs::remove_dir_all(day(2).join("store/notes"))?;
+        fs::remove_file(day(1).join("store/nats.pid"))?;
         // One that is being read stays.
         let lock = files::DirectoryLock::acquire(File::open(day(1))?)?;
         prune(&all, 2)?;

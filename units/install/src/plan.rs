@@ -561,6 +561,15 @@ pub fn profile(home: &Path) -> Result<(String, Profile)> {
         monitor: monitor.port(),
         memory_mib: mib("max_memory_store")?,
         file_mib: mib("max_file_store")?,
+        stream_consumers: match conf.get("jetstream").and_then(|j| j.get("limits")) {
+            Some(limits) => limits
+                .get("default_max_consumers")
+                .and_then(crate::conf::Value::as_str)
+                .context("unknown v3 hub limits")?
+                .parse()?,
+            // A hub of before hgl-ai#5403 states none and has the server's own default.
+            None => crate::stream_consumers(),
+        },
         reload_seconds: crate::reload_seconds(),
         reply_age_seconds: None,
         reload_check_ms: crate::reload_check_ms(),
