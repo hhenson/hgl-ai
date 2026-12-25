@@ -627,9 +627,9 @@ and writes no handoff.
   the turn before. A thread that is not there, or is not by its contract, is left out.
 - **A turn that dies** has any outcome but `clean`, unless a person ended it. Where it had
   published nothing, its end leaves a row for the note in `again` of the document, and the
-  note has one more turn, in its place. The note's own end stays the first turn, which is
-  stated once. A person's end is in `ended_by` of the turn before it is answered, so a
-  restart runs no such turn again (as for workers' lines). Otherwise
+  note has one more turn, in its place. The note's own end stays the first turn, and the
+  second turn's start does not state it again. A person's end is in `ended_by` of the turn
+  before it is answered, so a restart runs no such turn again (as for workers' lines). Otherwise
   the row of the end has `died`, an `evt.bridge.note` that is published with it: `ended` by
   that turn, with a `reason`. `spoke` in the turn has the ids of its events that are out or
   still go: each is written with the event's draft, which a restart sends, and taken out if

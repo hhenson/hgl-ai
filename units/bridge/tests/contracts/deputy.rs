@@ -607,6 +607,7 @@ async fn a_turn_that_dies_twice_or_after_it_spoke_is_stated() {
         assert_eq!(stated.len(), 1, "{why}");
         assert_eq!(stated[0]["note"], "first");
         assert!(stated[0]["reason"].as_str().unwrap().contains(why));
+        // The second turn's start states no second note end beside the #3959 `died` notice.
         let mut ended = w.h.events("evt.bridge.note");
         ended.retain(|m| m.body["state"] == "ended" && m.body.get("reason").is_none());
         assert_eq!(ended.len(), 1, "{why}");
