@@ -16,7 +16,7 @@ allowance-spent turns.
   `evt.roles.escaped.v1`, `evt.lander.landed.v1`, `evt.forge.pr.v1` (and its own
   `evt.usage.override` via `override-record.v1`).
 - Commands: `hgl-ai usage serve`, `health [--json]`,
-  `show [--all] [--runtime RUNTIME] [--host HOST]`, `seats [SEAT]`,
+  `show [--all] [--runtime RUNTIME] [--host HOST]`, `seats [SEAT|--runtime RUNTIME]`,
   `task REPO#N`, `pr REPO#PR`, `costs [--repo REPO] [--limit N]`,
   `label ACCOUNT LABEL`, `forget ACCOUNT` (`collect` belongs to
   the bridge and seat adaptors), and `override` (below). `health [--json]`
@@ -26,7 +26,9 @@ allowance-spent turns.
   `seat_days` within `1..=366`), `credential` (`[usage.hub]` credential file
   exists and is readable), and `schemas` (built-in contract schemas compile
   cleanly). Each read command supports `--json`: `show` filters account records by runtime and host, `seats`
-  summarizes `doc.usage.seat.*` (with per-day rows when one seat is named),
+  summarizes `doc.usage.seat.*` (with per-day rows when one seat is named, or
+  filtered by `--runtime` against each seat's `last.runtime`, noting in text
+  how many summaries lacked `last.runtime` and were left out),
   `task` shows per-worker and per-binding totals from `doc.usage.task.*`, `pr`
   summarizes `doc.usage.cost.<repo>.<pr>` (status/landing, review rounds,
   escaped defects, turns, and per-role/model tokens; the document JSON under
