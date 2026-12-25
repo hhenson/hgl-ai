@@ -738,3 +738,50 @@ async fn a_failed_reading_leaves_the_last_one_and_a_wrong_one_does_not() {
     t.reading(0, figures(FIRST, OLD), 2).await;
     assert!(stands(&t));
 }
+
+/// Two last turns under one login end in one second, and the second one spent the
+/// allowance. The next bridge hears of each on its own.
+#[tokio::test(start_paused = true)]
+async fn a_spent_allowance_is_heard_after_an_end_in_the_same_second() {
+    let mut t = T::new();
+    t.follow(&logins(&[("main", "hgl")]), &Value::Null);
+    let at = t.p.clock.now();
+    let name = last_turns(t.bus.host().unwrap());
+    let ran_out = |t: &T| t.accounts.shown.0.lock().unwrap()["main"].ran_out;
+    for spent in [false, true] {
+        tell(&t.bus, &json!("main"), at, spent).await.unwrap();
+        let told = t.bus.hub.doc_get(&name).await.unwrap().unwrap().value;
+        t.accounts.heard(told);
+        assert_eq!(ran_out(&t).is_some(), spent);
+    }
+    // One that comes to be followed later has it too.
+    t.follow(&logins(&[]), &Value::Null);
+    t.follow(&logins(&[("main", "hgl")]), &Value::Null);
+    assert!(ran_out(&t).is_none());
+    t.accounts.take_told();
+    assert!(ran_out(&t).is_some());
+}
+
+/// What is there and is of another shape is written over, and says nothing to a reader.
+#[tokio::test(start_paused = true)]
+async fn last_turns_of_another_shape_stop_neither_bridge() {
+    for wrong in [
+        json!([1]),
+        json!("x"),
+        json!({"main":7}),
+        json!({"main":["x"]}),
+        json!({"main":{"ended_at":[],"ran_out_at":3}}),
+    ] {
+        let mut t = T::new();
+        t.follow(&logins(&[("main", "hgl")]), &Value::Null);
+        let name = last_turns(t.bus.host().unwrap());
+        t.bus.hub.doc_create(&name, wrong.clone()).await.unwrap();
+        t.accounts.heard(wrong);
+        assert!(t.accounts.told.is_empty());
+        let at = t.p.clock.now();
+        tell(&t.bus, &json!("main"), at, true).await.unwrap();
+        let told = t.bus.hub.doc_get(&name).await.unwrap().unwrap().value;
+        let at = utc_stamp(at);
+        assert_eq!(told, json!({"main":{"ended_at":at,"ran_out_at":at}}));
+    }
+}

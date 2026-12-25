@@ -265,13 +265,27 @@ pub(crate) fn check(
     })
 }
 
+/// The reviewer that a review request is for: one that binds names it in its binding.
+fn reviewer(m: &Message) -> Option<Seat> {
+    let b = &m.body;
+    let of = b.get("binding").unwrap_or(b);
+    serde_json::from_value(of["worker"].clone()).ok()
+}
+
 /// Whether the note of this review request went out after the EVT place `read`.
 /// A request's decision is on record before its note goes out. Of a request that
-/// is made again the note is first: it is as late as the one that it repeats.
+/// is made again the note is first: it is as late as the one that it repeats. The
+/// operator's names that one. The controller's (`asked`) names the escalation that
+/// it answers, which is no fact here. It repeats the request that stood, and that
+/// is the last one of its reviewer.
 fn asked_after(originals: &[&Message], t: Target<'_>, step: &str, read: u64) -> bool {
     let of = |id: &str, before: u64| {
         let mut all = originals.iter().filter(|m| m.place.seq < before);
         all.find(|m| m.env.id == id && decided(m, t, "review"))
+    };
+    let last = |seat: Seat, before: u64| {
+        let mut all = originals.iter().filter(|m| m.place.seq < before);
+        all.rfind(|m| decided(m, t, "review") && reviewer(m).as_ref() == Some(&seat))
     };
     let mut found = of(step, u64::MAX);
     while let Some(m) = found {
@@ -282,8 +296,13 @@ fn asked_after(originals: &[&Message], t: Target<'_>, step: &str, read: u64) -> 
             return true;
         }
         // Each step is to an earlier place, so this ends.
-        let repeated = m.body["supersedes"].as_str();
-        found = repeated.and_then(|id| of(id, m.place.seq));
+        found = match m.body.get("asked") {
+            Some(_) => reviewer(m).and_then(|seat| last(seat, m.place.seq)),
+            None => {
+                let repeated = m.body["supersedes"].as_str();
+                repeated.and_then(|id| of(id, m.place.seq))
+            }
+        };
     }
     false
 }
@@ -380,8 +399,8 @@ mod tests {
         event(seq, "evt.coordinator.decision", 2, env, body)
     }
 
-    /// A request for a review. `again`: the one that it repeats, and then its
-    /// note was sent first.
+    /// A request for a review. `again`: the one that it repeats by the operator's
+    /// word, and then its note was sent first.
     fn review(seq: u64, step: &str, again: Option<&str>, head: &str) -> Message {
         let about = json!({"repo":"demo","issue":12,"pr":34,"head":head});
         let env = json!({"id":step,"sender":"coordinator","about":about});
@@ -389,10 +408,9 @@ mod tests {
             "reason":"the last stage","candidates":[],"state":"applied"});
         if let Some(old) = again {
             body["trigger"] = json!(0);
-            body["rule"] = json!("asked");
+            body["rule"] = json!("override");
             body["supersedes"] = json!(old);
-            body["asked"] = json!({"request":"again-1",
-                "seat":{"kind":"control","name":"controller"}});
+            body["override"] = json!({"request":"again-1"});
             body["worker"] = reviewer();
             body["note"] = json!({"stream":"NOTE","seq":20,"id":format!("note-{step}"),
                 "time":"20261219T145900Z"});
@@ -401,6 +419,18 @@ mod tests {
                 "account":"review-a","model":"gemini-4-neon"});
         }
         event(seq, "evt.coordinator.decision", 2, env, body)
+    }
+
+    /// The same by the controller's word. It names the escalation that it answers,
+    /// and no fact tells of that one.
+    fn review_by_controller(seq: u64, step: &str, head: &str) -> Message {
+        let mut m = review(seq, step, Some("halted-12-demo-12"), head);
+        let body = m.body.as_object_mut().unwrap();
+        body.remove("override");
+        body.insert("rule".into(), json!("asked"));
+        let seat = json!({"kind":"control","name":"controller"});
+        body.insert("asked".into(), json!({"request":"again-1","seat":seat}));
+        m
     }
 
     /// The done, the end of its turn, the start of the final review and its
@@ -574,17 +604,43 @@ mod tests {
     #[test]
     fn a_review_asked_for_again_is_as_late_as_the_first_request() {
         let head = "a".repeat(40);
-        for (first, late) in [(Some(12), true), (Some(9), false), (None, false)] {
-            let mut events = read(&head);
-            events[2].place.seq = 14;
-            events[2].body["notes"][0]["id"] = json!("note-review-2");
-            events[3].place.seq = 15;
-            events.push(review(13, "review-2", Some("review-1"), &head));
-            match first {
-                Some(seq) => events[6].place.seq = seq,
-                None => _ = events.remove(6),
+        for again in [
+            review(13, "review-2", Some("review-1"), &head),
+            review_by_controller(13, "review-2", &head),
+        ] {
+            for (first, late) in [(Some(12), true), (Some(9), false), (None, false)] {
+                let mut events = read(&head);
+                events[2].place.seq = 14;
+                events[2].body["notes"][0]["id"] = json!("note-review-2");
+                events[3].place.seq = 15;
+                events.push(again.clone());
+                match first {
+                    Some(seq) => events[6].place.seq = seq,
+                    None => _ = events.remove(6),
+                }
+                let by = &again.body["rule"];
+                assert_eq!(is_late_at(&events, 15), late, "{by} {first:?}");
             }
-            assert_eq!(is_late_at(&events, 15), late, "{first:?}");
+        }
+    }
+
+    /// The operator repeats the request that the controller repeated. A request to
+    /// another reviewer in between is none of theirs.
+    #[test]
+    fn a_review_asked_for_again_and_again_is_as_late_as_the_first_request() {
+        let head = "a".repeat(40);
+        for (first, late) in [(12, true), (9, false)] {
+            let mut events = read(&head);
+            events[2].place.seq = 16;
+            events[2].body["notes"][0]["id"] = json!("note-review-3");
+            events[3].place.seq = 17;
+            events[6].place.seq = first;
+            let mut other = review(13, "review-other", None, &head);
+            other.body["binding"]["worker"]["role"] = json!("review-final");
+            events.push(other);
+            events.push(review_by_controller(14, "review-2", &head));
+            events.push(review(15, "review-3", Some("review-2"), &head));
+            assert_eq!(is_late_at(&events, 17), late, "{first}");
         }
     }
 

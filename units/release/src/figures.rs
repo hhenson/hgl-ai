@@ -42,6 +42,8 @@ struct Table {
     keep_receipts: Option<String>,
     max_findings: Option<usize>,
     stop_wait: Option<String>,
+    watch_every: Option<String>,
+    start_wait: Option<String>,
 }
 
 /// What is in force.
@@ -84,6 +86,10 @@ pub struct Figures {
     /// How long a run may be held by what can go by itself, such as a need that nothing brings
     /// yet or a label that is missing, before the operator is told.
     pub stop_wait: Duration,
+    /// How often a workflow that is under way at GitHub is looked at.
+    pub watch_every: Duration,
+    /// How long GitHub may take to show a workflow that was started, before it is started again.
+    pub start_wait: Duration,
 }
 
 impl Default for Figures {
@@ -108,6 +114,8 @@ impl Default for Figures {
             keep_receipts: Duration::days(30),
             max_findings: 20_000,
             stop_wait: Duration::minutes(15),
+            watch_every: Duration::minutes(1),
+            start_wait: Duration::minutes(10),
         }
     }
 }
@@ -212,6 +220,8 @@ impl Kept for Figures {
             keep_receipts: wait("keep_receipts", table.keep_receipts, d.keep_receipts)?,
             max_findings: count("max_findings", table.max_findings, d.max_findings, 60_000)?,
             stop_wait: wait("stop_wait", table.stop_wait, d.stop_wait)?,
+            watch_every: wait("watch_every", table.watch_every, d.watch_every)?,
+            start_wait: wait("start_wait", table.start_wait, d.start_wait)?,
             every_days: table.every_days,
             timeout: table.timeout,
             fetch_wait: wait("fetch_wait", table.fetch_wait, d.fetch_wait)?,
@@ -245,7 +255,8 @@ impl Kept for Figures {
             "prepares {serves}; every_days: {}; timeout: {}; fetch_wait {}s, ask_wait {}s, \
              retry_every {}s, retry_for {}s, look_every {}s, max_changes {}, max_title {}, \
              max_note_bytes {}, gate: {}; status_by {}, status_wait {}s, landed_wait {}s, \
-             max_issues {}, keep_receipts {}s, max_findings {}, stop_wait {}s",
+             max_issues {}, keep_receipts {}s, max_findings {}, stop_wait {}s, \
+             watch_every {}s, start_wait {}s",
             of(&|r| self.every_days(r).map(|d| d.to_string())),
             of(&|r| self.timeout(r).map(str::to_owned)),
             self.fetch_wait.num_seconds(),
@@ -267,6 +278,8 @@ impl Kept for Figures {
             self.keep_receipts.num_seconds(),
             self.max_findings,
             self.stop_wait.num_seconds(),
+            self.watch_every.num_seconds(),
+            self.start_wait.num_seconds(),
         )
     }
 }
@@ -297,6 +310,12 @@ impl Figures {
             .get(&r.repo)
             .map(String::as_str)
             .or_else(|| r.how.timeout())
+    }
+
+    /// That limit as a time.
+    pub fn limit(&self, r: &Entry) -> Result<Duration> {
+        let limit = self.timeout(r).context("its workflows have no limit")?;
+        wait("timeout", Some(limit.to_owned()), Duration::zero())
     }
 }
 

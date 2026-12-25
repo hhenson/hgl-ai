@@ -511,7 +511,7 @@ impl SeatRt {
         if let Some(d) = &old
             && value.get("serving").is_some()
             && value["serving"] != opts.host
-            && now - d.created < activity::GAP
+            && now - d.created < opts.tuning.seat_lease()
         {
             return Ok(None);
         }
@@ -960,12 +960,17 @@ impl SeatRt {
         if let Some(found) = &found {
             replies::claim(&mut next["turn"], &msg.env.id, old, found);
         }
+        if bus.stopping() {
+            self.pending.insert(i, d);
+            return Ok(());
+        }
         doc.save(bus, next.clone()).await?;
         note["end"] = json!({"kind":"turn","turn":job.id,"at":job.turn["started_at"]});
         ways::settle(&mut note, "done");
-        // A rule or the reply's work changed during admission. Process it in
-        // watch order.
+        // A rule, the login's allowance or the reply's work changed during admission.
+        // Process it in watch order.
         let changed = !current(bus, state.revision).await?
+            || accounts::unheard(bus, &cfg.binding["account"]).await?
             || match &found {
                 Some(found) => {
                     !replies::stands(bus, (&doc.name, &doc.value), None, msg, found).await?
@@ -1015,6 +1020,7 @@ impl SeatRt {
             delivery: Some(d),
             topic: None,
             claims: None,
+            login: cfg.binding["account"].clone(),
             decision,
             warning,
             ending: false,
@@ -1024,6 +1030,9 @@ impl SeatRt {
         }
         let name = self.cfg.name.clone();
         let program = opts.roles.clone();
+        if let Some(link) = &bus.link {
+            link.runs(true);
+        }
         turns.spawn(async move { (name, role_service::turn(program, job, relay, rx).await) });
         Ok(())
     }
@@ -1044,7 +1053,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn stale_retirement_state_cannot_displace_a_legacy_holder() {
         let dir = tempfile::tempdir().unwrap();
-        let opts = Options {
+        let mut opts = Options {
             host: "third".into(),
             roles: "roles".into(),
             data_dir: dir.path().into(),
@@ -1122,6 +1131,11 @@ mod tests {
             .unwrap();
 
         cfg.binding["host"] = json!("third");
+        let taken = SeatRt::take_seat(&opts, &bus, cfg.clone()).await;
+        assert!(taken.unwrap().is_none());
+        // The host's own figure says how long it waits for the lease of another.
+        opts.tuning.seat_lease_s = 180;
+        p.clock.advance(chrono::Duration::seconds(179));
         assert!(SeatRt::take_seat(&opts, &bus, cfg).await.unwrap().is_none());
         let live = bus.hub.doc_get(key).await.unwrap().unwrap();
         assert_eq!(live.revision, refreshed);

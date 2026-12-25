@@ -117,7 +117,10 @@ pub(super) async fn after(p: &Player, ctx: &Ctx, seconds: i64, due: bool) {
     p.clock.advance(chrono::Duration::seconds(seconds));
     if due {
         let n = wakes(p).len();
-        let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+        let watch = tokio::spawn(hgl_ai_coordinator::watch(
+            ctx.hub.clone(),
+            Default::default(),
+        ));
         p.hub.until(|_| wakes(p).len() > n).await;
         watch.abort();
         play(ctx, wakes(p).last().unwrap()).await;

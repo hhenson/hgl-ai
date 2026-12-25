@@ -615,6 +615,34 @@ async fn apply(ingress: &Ingress, msg: &Message) -> Handled {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_copy_of_the_issues_reads_a_new_pull_request_whatever_becomes_of_its_ready() {
+    let heard = || [("demo".to_owned(), 40)];
+    // The branch moves while the pull request is made.
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        opening: NEXT,
+        ..Default::default()
+    }));
+    let service = start(&bus, &state);
+    let msg = ready_note(&service);
+    assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+    assert_eq!(service.find.take_heard(), heard());
+    // The answer is lost, and the next try finds it.
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        lose_reply: true,
+        ..Default::default()
+    }));
+    let service = start(&bus, &state);
+    let msg = ready_note(&service);
+    assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+    assert!(service.find.take_heard().is_empty());
+    // Whether this one binds it or not.
+    let _ = apply(&service, &msg).await;
+    assert_eq!(service.find.take_heard(), heard());
+}
+
+#[tokio::test(start_paused = true)]
 async fn first_ready_recovers_lost_create_after_early_webhook_and_restart() {
     let (bus, _) = MemoryHub::scripted();
     let state = Arc::new(StdMutex::new(Forge {

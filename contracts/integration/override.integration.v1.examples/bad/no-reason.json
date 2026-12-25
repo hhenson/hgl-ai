@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "ov-20261226-b-no-reason",
+    "kind": "req.integration.override",
+    "v": 1,
+    "time": "20261226T011000Z",
+    "sender": "operator",
+    "until": "20261226T011500Z",
+    "reply": "_INBOX.operator.ov-20261226-b-no-reason"
+  },
+  "body": {
+    "way": "end",
+    "item": {
+      "id": "20261226-010002-2b3c4d"
+    }
+  }
+}

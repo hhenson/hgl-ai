@@ -245,6 +245,8 @@ pub struct Outbox {
 }
 
 pub struct TurnHandler<'a> {
+    /// Names the host file with the settings.
+    pub env: &'a crate::Env,
     pub job: &'a Job,
     pub trees: &'a Trees,
     /// Where the journal is.

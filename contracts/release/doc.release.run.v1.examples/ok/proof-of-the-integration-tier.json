@@ -1,0 +1,23 @@
+{
+  "repo": "hgl-ai",
+  "id": "tick-release-prepare-1766500000000000000-g3-14",
+  "state": "preparing",
+  "started_at": "20261226T092000Z",
+  "version": "2026.12.20",
+  "commit": "fedcba9876543210fedcba9876543210fedcba98",
+  "proofs": [
+    {
+      "platform": "linux-x86_64",
+      "state": "passed",
+      "build": "20261226-092112-7f3a20",
+      "run": "20261226-092532-91c020"
+    },
+    {
+      "platform": "linux-x86_64",
+      "state": "failed",
+      "integration": {
+        "run": "20261226-093000-3c4d5e"
+      }
+    }
+  ]
+}

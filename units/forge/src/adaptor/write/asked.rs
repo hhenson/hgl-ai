@@ -230,15 +230,21 @@ impl Asked {
     /// The writes that wait for one another: those on one issue, or on the labels of one
     /// repository. A new issue waits for none but its own key's.
     pub fn lane(&self) -> String {
+        match (self.number(), &self.op) {
+            (Some(number), _) => format!("{}#{number}", self.repo),
+            (None, Op::Rename { .. }) => format!("{} labels", self.repo),
+            (None, _) => format!("{} {}", self.repo, self.document()),
+        }
+    }
+
+    /// The issue that it is on. None: a new one, or the labels of the repository.
+    pub fn number(&self) -> Option<u64> {
         match &self.op {
-            Op::Issue { .. } => format!("{} {}", self.repo, self.document()),
-            Op::Rename { .. } => format!("{} labels", self.repo),
+            Op::Issue { .. } | Op::Rename { .. } => None,
             Op::Comment { number, .. }
             | Op::Label { number, .. }
             | Op::Wait { number, .. }
-            | Op::Close { number, .. } => {
-                format!("{}#{number}", self.repo)
-            }
+            | Op::Close { number, .. } => Some(*number),
         }
     }
 
