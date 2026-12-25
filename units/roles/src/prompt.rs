@@ -8,6 +8,7 @@ use crate::{
     redact::{escape, redact, single_line},
     review::{Delta, Review, Scope},
     target::Ask,
+    test_writer::Open,
     work::{Conflict, Given, HYGIENE, MAX_NAMED},
 };
 use serde_json::{Value, json};
@@ -154,6 +155,46 @@ fn skills(s: &mut String, ready: &Ask, relay: bool, record: &str) {
         include_str!("../skills/ask.md"),
         include_str!("../skills/replies.md")
     );
+}
+
+/// A test writer's turn (hgl-ai#5372): for a new ask, or for the answer to its own test run.
+pub fn tests(j: &Job, open: &Open, limits: &Limits, relay: bool) -> String {
+    let b = &j.binding;
+    let (ask, tested) = (&open.ask, &open.tested);
+    let mut s = format!(
+        "You are seat `{}` (test writer) on host `{}`, running {} with {} model `{}`.\nYou write tests for build {} of {}#{}, unit `{}`, commit {}, and find out what they show. Each test runs {} times. The ask is {}.\nThe checkout is the current directory: the task's test tree, a copy at that commit with your tests so far. Nothing of it reaches the task's branch. Git is not available in this turn.\nThe role commits what you leave and pushes it to the probe branch `{}` at turn end. {HYGIENE} Return a JSON handoff with done, next, open, found and a layer array of {{layer, line, rests_on}}.\n{}",
+        j.serves(),
+        b.host,
+        b.runtime,
+        b.family,
+        b.model,
+        ask.build,
+        j.repo(),
+        j.issue(),
+        tested.unit,
+        tested.head,
+        ask.times,
+        ask.ask,
+        open.branch(j.issue()),
+        include_str!("../skills/test-writer.md")
+    );
+    if let Some(run) = &open.run {
+        let _ = writeln!(
+            s,
+            "The last test run that you asked for is of the custom build {run}. A result of another build is not of these tests."
+        );
+    }
+    if relay {
+        s.push_str(concat!(
+            "Read the log of a build or a test run\n",
+            include_str!("../skills/logs.md"),
+            "Look up and propose issues\n",
+            include_str!("../skills/issues.md")
+        ));
+    }
+    s.push_str(&crate::open::told(j, limits));
+    context(j, limits, &mut s);
+    s
 }
 
 /// A conflicted file of the merge that waits, as the worker is told of it.
