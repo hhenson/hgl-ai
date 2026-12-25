@@ -1916,9 +1916,8 @@ impl Lander {
                 .gates
                 .iter()
                 .any(|row| row.request == *request && !row.pending);
-            let idle = !own_live
-                || lane.untaken.contains(*request)
-                || lane.wide_idle.contains(*request);
+            let idle =
+                !own_live || lane.untaken.contains(*request) || lane.wide_idle.contains(*request);
             let mut counts = !idle;
             for row in lane.gates.iter().filter(|row| row.request == *request) {
                 // What it would be asked for on now: `main` with those under it that are
