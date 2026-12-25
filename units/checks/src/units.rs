@@ -2410,7 +2410,7 @@ fn split_top_op(code: &str, start: usize, end: usize, op: &[u8; 2]) -> Vec<(usiz
 
 /// Walk chained `.method(...)` calls (and `?`) starting at `pos`.
 /// Returns `(method_name, arg_start, arg_end, method_offset)` for each call.
-fn method_chain<'a>(code: &'a str, mut pos: usize) -> Vec<(&'a str, usize, usize, usize)> {
+fn method_chain(code: &str, mut pos: usize) -> Vec<(&str, usize, usize, usize)> {
     let call_re = re!(r"^\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(");
     let mut calls = Vec::new();
     loop {
@@ -2582,6 +2582,8 @@ fn is_cmd_builder_method(name: &str) -> bool {
     )
 }
 
+type PathEval<'a> = (Option<(PathVal, bool)>, bool, Option<&'a str>);
+
 /// Forward lexical-scope and control-flow scanner for unit-anchored path expressions,
 /// `fs::*`/`File::open`, `OpenOptions`, and `Command` builders.
 struct FlowScanner<'a, 'b, 'c> {
@@ -2709,7 +2711,7 @@ impl<'a> FlowScanner<'a, '_, '_> {
         start: usize,
         end: usize,
         allow_literal: bool,
-    ) -> Option<(Option<(PathVal, bool)>, bool, Option<&'a str>)> {
+    ) -> Option<PathEval<'a>> {
         let pos = strip_ref_prefix(self.env.code, self.env.no_comments, start, end);
         if pos >= end {
             return None;
