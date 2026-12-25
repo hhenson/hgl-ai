@@ -1241,7 +1241,7 @@ impl Ways {
     /// that is not an end of its seat and task is left out, and the record says so.
     async fn turns(&self, ov: &Override) -> Result<Option<WayOutcome>> {
         let task = json!({"repo":ov.item.repo,"issue":ov.item.extra["issue"]});
-        let mut found: Vec<(String, String, Value)> = Vec::new();
+        let mut found: Vec<(String, String, Value, Option<About>)> = Vec::new();
         let mut left_out = Vec::new();
         for name in self.bus.hub.doc_keys(seat::SEATS).await? {
             let Some(seat) = seat::parts(seat::name_of(&name))
@@ -1267,8 +1267,10 @@ impl Ways {
                 for (part, done) in [(Some(turn), false), (turn["owed"].get("done"), true)] {
                     let Some(part) = part else { continue };
                     let id = part["id"].as_str().context("no end id")?;
-                    if is_end(&seat, turn, &part["body"], done) {
-                        found.push((at.into(), id.into(), part["body"].clone()));
+                    if is_end(&seat, turn, &part["body"], done)
+                        && let Ok(about) = completion::stored_about(part)
+                    {
+                        found.push((at.into(), id.into(), part["body"].clone(), about));
                     } else {
                         left_out.push(format!("{id} of {name}"));
                     }
@@ -1295,8 +1297,11 @@ impl Ways {
         // Stable: a round end that was paid follows the end that owed it.
         found.sort_by(|a, b| a.0.cmp(&b.0));
         let mut ids = Vec::new();
-        for (_, id, body) in found {
-            let draft = Draft::new("evt.bridge.turn", body).v(3).id(&id);
+        for (_, id, body, about) in found {
+            let mut draft = Draft::new("evt.bridge.turn", body).v(3).id(&id);
+            if let Some(about) = about {
+                draft = draft.about(about);
+            }
             self.bus.hub.publish(draft).await?;
             ids.push(id);
         }

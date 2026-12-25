@@ -113,8 +113,12 @@ const LEAST = "< 1 min";
 /** Its text gives way to a new one with a short transition. */
 const figure = (tag, ...text) => h(tag, { class: "figure" }, ...text);
 
+const workerCost = (c) => (c ? h("small", null, [c.money, c.tokens].filter(Boolean).join(", ")) : null);
+
 const workers = (row) =>
-  row.workers.map((w) => h("div", null, w.who, h("small", null, [w.does, w.host && `on ${w.host}`].filter(Boolean).join(", "))));
+  row.workers.map((w) => h("div", null, w.who,
+    h("small", null, [w.does, w.host && `on ${w.host}`].filter(Boolean).join(", ")),
+    workerCost(w.cost)));
 
 /** Text with what stands in backticks set as code. */
 const prose = (says) => says.split("`").map((t, i, all) => (i % 2 && i < all.length - 1 ? h("code", null, t) : t));
@@ -176,7 +180,9 @@ const landedList = (day, most = Infinity) =>
   // It has columns: a row more in one project can move the others across.
   h("div", { class: "card landed", "data-still": "" }, day.projects.map((p) =>
     h("div", { "data-row": p.repo }, h("h3", null, p.repo, " ", h("small", null, String(p.rows.length))),
-      h("ul", null, p.rows.slice(0, most).map((r) => h("li", { title: `${r.name}, ${clock(r.since)}`, "data-row": r.name }, a(r.pr?.url ?? r.issue, prose(r.title)))),
+      h("ul", null, p.rows.slice(0, most).map((r) => h("li", { title: `${r.name}, ${clock(r.since)}`, "data-row": r.name },
+        a(r.pr?.url ?? r.issue, prose(r.title)),
+        r.cost ? [" ", h("small", { class: "quiet", title: r.cost.money && r.cost.tokens ? r.cost.tokens : null }, r.cost.says)] : null)),
         p.rows.length > most ? h("li", null, h("a", { href: "#landed" }, `${p.rows.length - most} more`)) : null))));
 
 const queued = (r) => [r.area || r.repo, r.priority && "priority", r.waits && r.step.toLowerCase()].filter(Boolean).join(", ");
@@ -480,26 +486,31 @@ const wayFacts = ({ roles, thread, at }) => h("p", { class: "quiet" }, `For ${li
 /** A line, on its own card and on the card of a proposal to change it. */
 const lineView = ({ text, ...facts }) => [h("h3", null, prose(text)), wayFacts(facts)];
 
-/** The earlier versions of a line. Each can be put back with a tap, unless `off`. */
-const versions = (id, all, busy, off = false) => h("ol", { class: "versions" }, all.map((v, i) =>
+const MASKED_WAY = "This line's id is masked on this page, so it cannot be changed here. Give any change to the operator.";
+
+/** The earlier versions of a line. Each can be put back with a tap, unless `off` or `masked`. */
+const versions = (id, all, busy, off = false, masked = false) => h("ol", { class: "versions" }, all.map((v, i) =>
   h("li", null, h("b", null, prose(v.text)), wayFacts(v), v.from === null ? null : h("small", null, `Held from ${clock(v.from)}`),
-    signedIn() && !v.same ? h("div", { class: "answer" }, wayButton(id, "back", "Put it back", { busy, off, line: v.line, of: i })) : null)));
+    signedIn() && !v.same && !masked ? h("div", { class: "answer" }, wayButton(id, "back", "Put it back", { busy, off, line: v.line, of: i })) : null)));
 
 const shownAs = (id, line) => ({ "data-id": id, "data-shown": JSON.stringify(line) });
 
-function wayCard({ id, line, earlier, ...says }) {
+function wayCard({ id, masked, line, earlier, ...says }) {
   const { busy } = tries.get(draftOf(id)) ?? {};
   return h("li", { class: "card ask", "data-row": id, ...shownAs(id, line) },
     lineView(says),
-    wayEnd(id, wayButton(id, "edit", "Correct it", { busy }), " ", wayButton(id, "out", "Take it out", { busy })),
-    earlier.length ? fold(`way ${id}`, some(earlier.length, "earlier version"), versions(id, earlier, busy)) : null);
+    masked
+      ? (signedIn() ? h("p", { class: "quiet" }, MASKED_WAY) : null)
+      : wayEnd(id, wayButton(id, "edit", "Correct it", { busy }), " ", wayButton(id, "out", "Take it out", { busy })),
+    earlier.length ? fold(`way ${id}`, some(earlier.length, "earlier version"), versions(id, earlier, busy, false, masked)) : null);
 }
 
-function goneCard({ id, out, earlier }, full) {
+function goneCard({ id, masked, out, earlier }, full) {
   const { busy } = tries.get(draftOf(id)) ?? {};
   return h("li", { class: "card ask", "data-row": id, ...shownAs(id, null) },
     h("p", null, h("small", null, out === null ? "Taken out" : `Taken out ${clock(out)}`)),
-    versions(id, earlier, busy, full), wayEnd(id));
+    versions(id, earlier, busy, full, masked),
+    masked ? (signedIn() ? h("p", { class: "quiet" }, MASKED_WAY) : null) : wayEnd(id));
 }
 
 function waysView() {
@@ -589,9 +600,9 @@ function countsPart() {
         days.length > DAYS ? fold("deputy counts", some(days.length - DAYS, "older day"), countTable(days.slice(DAYS))) : null]);
 }
 
-/** It has no button. To let an act through at once is a change of `powers`, and the plain act of
- *  `req.owner.answer.v2` has no field for the value that the page showed, so unit owner refuses it
- *  for a rule. A card of the deputy's does the same, with the touch of the passkey (tap.js). */
+/** It has no button yet. Unit owner takes a plain `act` for a `rule` (reading what the page showed
+ *  from `if_revision`, with `touched_at` for `powers`), but this page stays read-only: a card of
+ *  the deputy's changes `powers`, with the touch of the passkey (tap.js). */
 function deputyView() {
   const { status } = state;
   const wrong = status.sources[RULES] || (status.refused.includes(RULES) && "they are not what their contract says");
@@ -613,6 +624,90 @@ function deputyView() {
         h("ul", { class: "card list wakes" }, wakes.map((w) =>
           h("li", { "data-row": w.key }, h("code", null, w.event), w.when ? ` where ${w.when}` : "", h("small", null, w.does))))]),
     countsPart(),
+  ];
+}
+
+// ---- Rules
+
+const stampText = (stamp) => (stamp ? clock(stamp) || stamp : "—");
+
+const scheduleRow = (s) =>
+  h("tr", { "data-row": s.name },
+    cell("", null, h("code", null, s.name)),
+    cell("spec", null, s.schedule ? h("code", null, s.schedule) : h("span", { class: "quiet" }, "not stated")),
+    cell("fresh for", { class: "nowrap" }, s.notAfter || "—"),
+    cell("grace", { class: "nowrap" }, s.grace || "—"),
+    cell("set by", null, s.by || "—", s.at ? h("small", { title: stampText(s.at) }, stampText(s.at)) : null));
+
+const screenRow = (r) => {
+  const thread = r.actThread && /^[qc]-[0-9a-f]{8}$/.test(r.actThread)
+    ? h("small", null, "Thread ", threadLink(r.actThread, null, r.actThread))
+    : r.actThread ? h("small", null, `Thread ${r.actThread}`) : null;
+  return h("tr", { "data-row": r.id },
+    cell("", null, h("code", null, r.id), r.cites ? h("small", null, `Cites ${r.cites}`) : null),
+    cell("state", null, badge(r.mark, r.says), thread,
+      r.shadowReason ? h("small", null, r.shadowReason) : null,
+      r.retiredAt ? h("small", { title: stampText(r.retiredAt) }, `Retired ${stampText(r.retiredAt)}`) : null),
+    cell("applies to", null, r.kinds.join(", ") || "—", r.roles.length ? h("small", null, `from ${r.roles.join(", ")}`) : null),
+    cell("when and does", null,
+      r.when ? h("div", null, prose(r.when)) : null,
+      r.action ? h("small", null, h("b", null, r.action), r.does ? `: ${r.does}` : "") : null,
+      r.reply ? h("small", null, `Reply: ${r.reply}`) : null,
+      r.checks ? h("small", null, `Checks: ${r.checks}`) : null,
+      r.escalate ? h("small", null, `Escalate: ${r.escalate}`) : null),
+    cell("expires", { class: "nowrap", title: r.expires ? stampText(r.expires) : null }, stampText(r.expires)));
+};
+
+const repoRow = (r) => {
+  const flags = [r.nightly && "nightly", r.triage && "triage"].filter(Boolean).join(", ");
+  return h("tr", { "data-row": r.name },
+    cell("", null, h("code", null, r.name)),
+    cell("queue priority", { class: "nowrap" }, r.priority !== null ? `#${r.priority}` : "—"),
+    cell("open PR cap", { class: "nowrap" }, r.openPrs !== null ? String(r.openPrs) : "—"),
+    cell("flags", null, flags || "—"),
+    cell("start labels", null, r.startLabels.length ? r.startLabels.map((l, i) => [i ? ", " : "", h("code", null, l)]) : "—"),
+    cell("freeze", null, r.freeze ? [
+      badge(r.freeze.active ? "warn" : "", r.freeze.active ? "Frozen" : "Freeze ended"),
+      r.freeze.reason ? h("small", null, r.freeze.reason) : null,
+      r.freeze.until ? h("small", { title: stampText(r.freeze.until) }, `until ${stampText(r.freeze.until)}`) : null,
+      r.freeze.by ? h("small", null, `by ${r.freeze.by}`) : null,
+    ] : "—"));
+};
+
+const limitRow = (l) =>
+  h("tr", { "data-row": l.key },
+    cell("", null, l.name),
+    cell("value", { class: "nowrap" }, h("code", null, l.value)),
+    cell("key", null, h("code", { class: "quiet" }, l.key)));
+
+function rulesView() {
+  const { status } = state;
+  const wrong = status.sources[RULES] || (status.refused.includes(RULES) && "they are not what their contract says");
+  const unread = () => h("p", { class: "empty card" }, `The rules cannot be shown: ${wrong}`);
+  const { schedules, screen, repos, limits, counts } = model.rules(state.docs, now());
+  const screenSummary = [
+    counts.active && `${counts.active} active`,
+    counts.shadow && `${counts.shadow} shadow`,
+    counts.expired && `${counts.expired} expired`,
+    counts.retired && `${counts.retired} retired`,
+  ].filter(Boolean).join(", ");
+  return [
+    h("section", { "data-part": "schedules" }, h("h2", null, "Schedules ", h("small", null, schedules.length ? String(schedules.length) : "")),
+      wrong ? unread() : schedules.length
+        ? table(["Schedule", "Spec", "Fresh for", "Grace", "Set by"], schedules.map(scheduleRow), "schedules")
+        : h("p", { class: "empty card" }, "No schedule is configured.")),
+    h("section", { "data-part": "screen" }, h("h2", null, "Screen rules ", h("small", null, screenSummary)),
+      wrong ? unread() : screen.length
+        ? table(["Rule", "State", "Applies to", "When and does", "Expires"], screen.map(screenRow), "screen-rules")
+        : h("p", { class: "empty card" }, "No screen rule is configured.")),
+    h("section", { "data-part": "repos" }, h("h2", null, "Repository limits ", h("small", null, repos.length ? String(repos.length) : "")),
+      wrong ? unread() : repos.length
+        ? table(["Repository", "Queue priority", "Open PR cap", "Flags", "Start labels", "Freeze"], repos.map(repoRow), "repos")
+        : h("p", { class: "empty card" }, "No repository limit is configured.")),
+    h("section", { "data-part": "limits" }, h("h2", null, "Fleet limits ", h("small", null, limits.length ? String(limits.length) : "")),
+      wrong ? unread() : limits.length
+        ? table(["Limit", "Value", "Key"], limits.map(limitRow), "limits")
+        : h("p", { class: "empty card" }, "No fleet limit is configured.")),
   ];
 }
 
@@ -887,6 +982,7 @@ function taskView(key) {
         fact("Step", way(row), h("b", null, row.step), asksFor(row), row.detail ? h("small", null, row.detail) : null),
         fact("Since", clock(row.since)),
         row.workers.length ? fact("Who", workers(row)) : null,
+        row.cost ? fact("Cost", row.cost.says, row.cost.money && row.cost.tokens ? h("small", null, row.cost.tokens) : null) : null,
         row.round ? fact("Rounds of review", String(row.round)) : null,
         row.pr ? fact("Pull request", a(row.pr.url, row.pr.name)) : null),
     ] : h("h2", null, key),
@@ -1410,7 +1506,7 @@ function threadView({ thread: id, message: goal }) {
 
 const VIEWS = {
   "#threads": threadsView,
-  "#questions": questionsView, "#active": activeView, "#queue": queueView, "#landed": landedView, "#health": healthView, "#accounts": accountsView, "#ways": waysView, "#deputy": deputyView,
+  "#questions": questionsView, "#active": activeView, "#queue": queueView, "#landed": landedView, "#health": healthView, "#accounts": accountsView, "#rules": rulesView, "#ways": waysView, "#deputy": deputyView,
 };
 
 /** The view that the address names. */
@@ -1472,7 +1568,7 @@ function draw(own = false, ms = glide()) {
   const warned = above.textContent === wrong.join("");
   const warn = () => { if (!warned) above.replaceChildren(...wrong.map((text) => h("p", null, text))); };
   const page = threads.addressed(location.hash) ? "#threads"
-    : ["#questions", "#threads", "#landed", "#health", "#accounts", "#ways", "#deputy"].includes(location.hash) ? location.hash : "#";
+    : ["#questions", "#threads", "#landed", "#health", "#accounts", "#rules", "#ways", "#deputy"].includes(location.hash) ? location.hash : "#";
   for (const link of document.querySelectorAll("nav a")) {
     if (link.getAttribute("href") === page) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");

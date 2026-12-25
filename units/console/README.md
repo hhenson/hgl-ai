@@ -5,11 +5,11 @@ Everybody who reaches it reads it. For an owner who signed in with a passkey it 
 of the chat, the answer to a question, the tap on a proposal, and a change of a way of working. For any reader it sends
 a search of the threads, which changes nothing.
 
-- Provides nothing of its own; the kit's `health`, and `override` with `skip` and `unskip`.
+- Provides nothing of its own; the kit's `health` with the checks below, and `override` with `skip` and `unskip`.
 - Consumes the documents in `unit.toml`. Of all but tasks and timelines the page is given
   only the fields that it shows (`SOURCES` in `src/feed.rs`).
-- Commands: `hgl-ai console serve`, `health`, `passkeys [remove ID]`,
-  `override skip|unskip MESSAGE --reason ...`.
+- Commands: `hgl-ai console serve`, `health [--json]`, `passkeys [remove ID]`, `sessions [--all]`,
+  `sessions revoke <ID | --user USER | --all>`, `override skip|unskip MESSAGE --reason ...`.
 
 ## The page
 
@@ -57,10 +57,13 @@ a search of the threads, which changes nothing.
   when it is older than a day. One from a time whose messages are not read yet comes with them. The
   card of a way of working shows the line as "How you work" does.
 - **Threads**, `#threads`: every question and conversation, and what happened beside them (below).
-- **Landed**: each day in the reader's zone, by project, with a link to the pull request.
-- **A task's story**, by its link, from `doc.state.timeline.<repo>.<n>`: the rounds, newest
-  first, each step with how long it took, what it waited for before, how it ended and what
-  the reviews found; and where the time went. The lengths are between the hub's own times.
+- **Landed**: each day in the reader's zone, by project, with a link to the pull request and
+  the task's cost or token total where recorded.
+- **A task's story**, by its link, from `doc.state.timeline.<repo>.<n>`: the task's facts
+  including its workers, total cost and tokens, and each worker's cost and tokens where
+  recorded (`doc.state.task.<repo>.<n>`); the rounds, newest first, each step with how long it
+  took, what it waited for before, how it ended and what the reviews found; and where the time
+  went. The lengths are between the hub's own times.
   The raw events are one click further. It is read again when the task's document changes.
   Of the task's thread the page is given the title and, for this, the reviews of the pull
   request; no comment and no issue text.
@@ -79,6 +82,11 @@ a search of the threads, which changes nothing.
   shows none of its figures of then as those of now. Of the hub's machine the last state of
   the hub's store stays, with its time and marked as old: a hub that is full refuses the
   record that would say so. A machine that states no `hub_store` has none shown.
+- **Rules**, `#rules`: read-only tables of the configured `schedules`, `screen_rules`
+  (active, shadow, expired and retired), repository limits (`repos`, `queue_priority`,
+  `fleet.open_prs`, `fleet.nightly_repos`, `triage.repos`, `start_labels`, `freezes`), and
+  fleet/stall limits (`tasks_in_hand`, `fleet` intake/cadence/drains, `triage` settings,
+  `stall_limits`) from `doc.rules.rules`.
 - **How you work**, `#ways`: the owner's ways of working (below).
 - **The deputy**, `#deputy`: what it may do and what it costs (below).
 - **Accounts**, `#accounts`: for each account (including one in `doc.coordinator.accounts`
@@ -258,6 +266,22 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
 
   Without a device that can sign in: `hgl-ai console passkeys`, then `passkeys remove ID`, as
   the console's login or root, with its host file in `HGL_AI_HOST_FILE`.
+- **Sign-ins:** `hgl-ai console sessions` lists those that the hub has, each with its
+  ID, user, `via`, passkey, begin, end and state, and `--all` those too whose time is over.
+  The state is by the time alone. `sessions revoke ID` ends one, `sessions revoke --user USER`
+  ends every sign-in of `USER`, and `sessions revoke --all` ends every sign-in: each is written
+  to `dir` as a sign-out (and a revocation generation cutoff for `--user` or `--all`, covering
+  in-memory sign-ins not yet on the hub while letting later sign-ins proceed even in the same
+  second), so a console that runs refuses its cookie from the next request on, and its document is
+  deleted. The passkey stays and can sign in again: for a lost device remove that. Run both as
+  `passkeys` above; they reach the hub by `[console.hub]`. The ID is the document's hash, which
+  opens nothing. Without a `dir` only the document is deleted, and the answer says so
+  (`signed_out` is false). `--json` gives the same fields (`revoked`, `signed_out` and `sessions`
+  for `--user` and `--all`, where `revoked` and `sessions` count the stored hub documents deleted,
+  while `signed_out: true` means the cutoff in `dir` also rejects matching in-memory sessions not
+  yet written to the hub).
+- **While `passkeys.json` or `signed-out.json` in `dir` cannot be read,** nobody is let in and no
+  session ends. The health check `sign-in` names the file.
 - **v2's passkeys work as they are** under v2's host name, also on another port. Copy v2's
   `passkeys.json` into `dir`, mode 0600, before the first sign-in. Tried with a file that
   v2's own code wrote and a passkey in software; not with the owner's.
@@ -372,11 +396,12 @@ takes one out, each with one tap.
   null to take it out. It goes to unit owner as `req.owner.answer.v2`, type `act`, act `way`,
   with the `req.rules.set` for `ways.<id>`. It holds from each role's next turn.
 - **Nobody's change is lost:** a line that is no longer as it was shown is not sent, but shown
-  again. The request has the revision that was looked at (`if_revision`), so rules refuses it
-  if anything in the rules changed after that. Then the same tap can be tried again.
-- **"Taken" is only unit owner's `done`.** Until it takes a plain act (hgl-ai#3974) it refuses
-  each one, and the page says that the change was not taken. The right to send is the same as
-  for an answer, and is withheld in the same way.
+  again. The request has the revision that was looked at (`if_revision`), so unit owner refuses it
+  if that line changed after that (or the hub no longer has that revision); a change of another
+  key in the rules spoils nothing. Then the same tap can be tried again.
+- **"Taken" is only unit owner's `done`.** Unit owner takes a plain `act` for `way` where
+  `powers.way` lets it (`asked`), and where it refuses, the page says that the change was not
+  taken. The right to send is the same as for an answer, and is withheld in the same way.
 - **Taking a change back** is a change like any other: an earlier version is put back as it
   was. `GET api/ways` has the versions, from `doc.rules.archive.r<N>`, each with the time from
   which it held. No contract describes the archive; units/rules/README.md does. What was read
@@ -398,11 +423,11 @@ takes one out, each with one tap.
   Without `powers` each act is never done, and the counts of the cards stay.
 - **"Enough to let it do this by itself"** stands on a row with unit owner's `offer`, where the act
   still waits for a tap when the deputy does it unasked (`alone`) and its limit of a day is not 0.
-- **No button for it, nor to take it back.** The plain act of `req.owner.answer.v2` has no field for
-  the value that the page showed: `shown` is for `accept` alone. So unit owner refuses each plain act
-  for a rule. Until then the owner asks the deputy, whose card for a key of `powers` takes the new
-  touch ("The owner's tap"). Where the rules have no deputy, or `powers.rule` is never done when
-  asked, no card can come, and the page names the operator's command.
+- **No button for it, nor to take it back.** Unit owner takes a plain `act` for a `rule` (reading
+  what the page showed from `if_revision`, with `touched_at` for `powers`), but this page has no
+  button yet. So the owner asks the deputy, whose card for a key of `powers` takes the new touch
+  ("The owner's tap"). Where the rules have no deputy, or `powers.rule` is never done when asked,
+  no card can come, and the page names the operator's command.
 - **Its turns by day,** in UTC, from `days` of `doc.usage.seat.control.<name>`: for messages (`said`),
   for events (`wake`) and for all else, with what is known of the cost. The name is written as the
   kit writes a seat in a key: `aide_1` is `aide_5f1`. "At least" stands where a turn has no full
@@ -431,9 +456,8 @@ takes one out, each with one tap.
 - **"Take it back"** is on a rule that was set, the last change of its key, within that day. It
   sends `act` with the key's earlier value, never a `revert`. The console looks into the rules
   first: where the key no longer has what the card gave it, nothing is sent and the card says what
-  it has. The request names the revision that was read (`if_revision`), so a change in between, or
-  a second tap, is refused by unit rules. Unit owner refuses `act` until hgl-ai#3974, and the card
-  says so.
+  it has. The request names the revision that was read (`if_revision`), so unit owner refuses a
+  change of that key in between or a second tap (a change of another key spoils nothing).
 - **A card with selected text** changes only as a whole, once the selection is over, so its
   buttons never say more than its text (`data-whole`).
 - **Once:** the buttons are off from the tap until the record goes on or the card shows something
@@ -512,6 +536,22 @@ defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of
 | `keys_again_seconds` | 60 | 1 to 3600 | Between two fetches for a signing key that is not among them |
 | `clock_leeway_seconds` | 60 | 0 to 300 | By how much a provider's clock may differ |
 | `apple_secret_seconds` | 300 | 60 to 3600 | How long a client secret made for Apple is valid |
+
+## Health of a host
+
+`hgl-ai console health` checks what the console needs of its host. Run it as the
+console's login: it judges what that login can read. It asks no hub, changes no file and shows
+nothing of a secret. The service that runs answers `req.console.health` with its own state.
+`--json` gives `health.v1`. It ends with 1 if a check fails, and with 0 if one only warns.
+
+| Check | Warns | Fails |
+| --- | --- | --- |
+| `settings` | A value of `[console]` or below it is not taken, or `port`, which `serve` needs, is not set | The host file cannot be read |
+| `host-file` | | Others can change the file or the way to it, or it cannot be looked at |
+| `credential` | | `[console.hub]` is not complete, or its `credential` is no file that can be read |
+| `sign-in` | `dir` does not exist yet, or there are `users` and no `dir`, or `host-file` fails | `dir` or a file in it is open to group or others, or cannot be read |
+
+Without a host file that can be read, the last two are left out.
 
 ## Source in v2
 

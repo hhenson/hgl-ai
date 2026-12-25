@@ -25,7 +25,7 @@ pub(super) fn override_of(way: &str, item: Value) -> Value {
     json!({"way":way,"item":item,"reason":"it stands still"})
 }
 
-fn at(id: &str, at: impl Into<Value>) -> Value {
+pub(super) fn at(id: &str, at: impl Into<Value>) -> Value {
     json!({"id":id,"at":at.into()})
 }
 

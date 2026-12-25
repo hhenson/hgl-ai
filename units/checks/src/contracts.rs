@@ -1,9 +1,11 @@
 //! The `contracts` command (cmd.checks.contracts.v1): against the base, nothing of a
 //! contract is removed or made stricter inside a major version, and a closed list of values
 //! gains none; an example is never changed; an addition has an example; a major version's
-//! files go only when no `unit.toml` names it. Without a base only the files are judged:
-//! every JSON file under `contracts/` parses, each schema has an `ok` and a `bad` example,
-//! and an open list is written as one, with an `ok` example of an unknown value.
+//! files go only when no `unit.toml` names it; an existing `Level:` declaration is not
+//! dropped and a new task- or worker-state contract names its level. Without a base only
+//! the files are judged: every JSON file under `contracts/` parses, each schema has an `ok`
+//! and a `bad` example, an open list is written as one with an `ok` example of an unknown
+//! value, and any top-level `Level:` declaration is valid.
 //!
 //! Moved from v2 (crates/ci): `ci v3-contracts` (`v3.rs`, `contract_errors`: the files),
 //! the lost/new/kept comparison of `compare_tests::compare` (here over the files of the
@@ -36,7 +38,9 @@ const SCHEMA: &str = ".schema.json";
 
 pub fn run(ctx: &Ctx) -> Result<Done> {
     let options = Options::parse(ctx, true)?;
-    check(&Input::read(ctx, &options, false)?)?.finish()
+    check(&Input::read(ctx, &options, false)?)?
+        .only(&options.rules)
+        .finish()
 }
 
 /// The contract's id and the kind of file, from a path under `contracts/`:
@@ -239,6 +243,9 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
     }
     for (path, schema) in &head_schemas {
         open_lists(&mut report, head, &head_paths, path, schema)?;
+        if let schema::StateLevel::Invalid(reason) = schema::state_level(schema) {
+            report.push(Finding::new("level", *path, reason));
+        }
     }
     let Some(base) = &input.base else {
         report.set("compared", json!(false));
@@ -327,6 +334,24 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
     for (path, value) in head_aliases.iter().flatten() {
         new_schemas.insert(path, value);
     }
+    for path in &added {
+        if !classify(path).is_some_and(|(_, kind)| kind == "schema") {
+            continue;
+        }
+        let Some(schema) = head_schemas.get(*path) else {
+            continue;
+        };
+        if schema::state_level(schema) == schema::StateLevel::Absent
+            && (schema::requires_level(path, schema, &new_schemas)
+                || prior_major_has_level(base.as_ref(), &base_paths, path)?)
+        {
+            report.push(Finding::new(
+                "level",
+                *path,
+                "state contract must declare `Level: the task's.` or `Level: the model's.` in top description",
+            ));
+        }
+    }
     // A caller can start to constrain its target in this change.
     let mut shared = schema::shared_targets(&old_schemas);
     shared.extend(schema::shared_targets(&new_schemas));
@@ -354,6 +379,15 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
             if let (Some(old), Some(new)) = (before.get(path), head_schemas.get(path))
                 && old != new
             {
+                if schema::state_level(old) != schema::StateLevel::Absent
+                    && schema::state_level(new) == schema::StateLevel::Absent
+                {
+                    report.push(Finding::new(
+                        "level",
+                        path,
+                        "Level: declaration was removed; a contract of state keeps its level",
+                    ));
+                }
                 // An unresolved edge could lead to any target in its tree.
                 let shared = unresolved || shared.contains(path);
                 let found = schema::compare_in_context(old, new, shared, callers.as_ref());
@@ -368,6 +402,36 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
         }
     }
     Ok(report)
+}
+
+/// The contract family prefix before `.v<digits>.schema.json`, e.g.
+/// `contracts/usage/evt.usage.cost.v2.schema.json` -> `contracts/usage/evt.usage.cost`.
+fn version_family(path: &str) -> Option<&str> {
+    let id = path.strip_suffix(SCHEMA)?;
+    let (prefix, version) = id.rsplit_once(".v")?;
+    if version.is_empty() || !version.as_bytes().iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(prefix)
+}
+
+/// Whether `base` holds another major version of the same contract that declared `Level:`.
+fn prior_major_has_level(base: &dyn Source, base_paths: &[String], path: &str) -> Result<bool> {
+    let Some(family) = version_family(path) else {
+        return Ok(false);
+    };
+    for other in base_paths {
+        if version_family(other) != Some(family) {
+            continue;
+        }
+        if let Some(text) = base.read(other)?
+            && let Ok(old) = serde_json::from_str::<Value>(&text)
+            && schema::state_level(&old) != schema::StateLevel::Absent
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Each open list of a schema is written as one, and an `ok` example holds a value that
@@ -1303,5 +1367,197 @@ mod tests {
         assert!(rules(added.clone(), Some(base.clone())).is_empty());
         let gone = without(added, &format!("{ID}.examples/ok/one.json"));
         assert_eq!(rules(gone, Some(base)), ["example-changed"]);
+    }
+
+    #[test]
+    fn level_declarations_are_validated_and_preserved_against_base() {
+        let with_desc = |desc: &str| {
+            let mut value: Value = serde_json::from_str(&schema("")).unwrap();
+            value["description"] = json!(desc);
+            contract(&value.to_string())
+        };
+        let task = with_desc("Row. Level: the task's.");
+        let task_note = with_desc("Row. Level: the task's (moves with the task).");
+        let model = with_desc("Row. Level: the model's, for `session`.");
+        let bad = with_desc("Row. Level: unknown.");
+        let repeated = with_desc("Level: the task's. Level: the model's.");
+        let plain = contract(&schema(""));
+
+        assert!(rules(task.clone(), None).is_empty());
+        assert!(rules(task_note.clone(), Some(task.clone())).is_empty());
+        assert!(rules(model.clone(), None).is_empty());
+        assert!(rules(model, Some(task.clone())).is_empty());
+        assert_eq!(
+            found(bad.clone(), None),
+            [("level".into(), format!("{ID}.schema.json"))]
+        );
+        assert_eq!(rules(bad, Some(task.clone())), ["level"]);
+        assert_eq!(rules(repeated, None), ["level"]);
+        assert_eq!(
+            found(plain, Some(task)),
+            [("level".into(), format!("{ID}.schema.json"))]
+        );
+    }
+
+    #[test]
+    fn new_state_contracts_require_a_valid_level_against_base() {
+        let mut base = contract(&schema(""));
+        let add_contract = |mut files: Vec<(String, String)>, id: &str, sch: Value| {
+            files.push((format!("{id}.schema.json"), sch.to_string()));
+            files.push((format!("{id}.examples/ok/one.json"), "{}".into()));
+            files.push((format!("{id}.examples/bad/one.json"), "1".into()));
+            files
+        };
+        base = add_contract(
+            base,
+            "contracts/state/doc.state.task.v3",
+            json!({"type": "object", "description": "Task row. Level: the task's."}),
+        );
+        base = add_contract(
+            base,
+            "contracts/seat/cmd.seat.run.v1",
+            json!({
+                "type": "object",
+                "description": "Run turn. Level: the model's.",
+                "properties": {"result": {"properties": {"session_id": {"type": "string"}}}}
+            }),
+        );
+        base = add_contract(
+            base,
+            "contracts/bridge/seat-parts.v1",
+            json!({"type": "object", "properties": {"name": {"type": "string"}}}),
+        );
+        base = add_contract(
+            base,
+            "contracts/usage/evt.usage.cost.v1",
+            json!({
+                "type": "object",
+                "description": "Cost. Level: the task's.",
+                "properties": {
+                    "workers": {
+                        "items": {
+                            "properties": {
+                                "worker": {"properties": {"kind": {"const": "worker"}}}
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+        let state_cases = [
+            (
+                "contracts/demo/doc.demo.task.v1",
+                json!({"type": "object", "properties": {"id": {"type": "string"}}}),
+                "Level: the task's.",
+            ),
+            (
+                "contracts/state/doc.state.snapshot.v1",
+                json!({"$ref": "./doc.state.task.v3.schema.json"}),
+                "Level: the task's.",
+            ),
+            (
+                "contracts/bridge/doc.bridge.checkpoint.v1",
+                json!({"type": "object", "properties": {"record": {"$ref": "../roles/handoff.v1.schema.json"}}}),
+                "Level: the task's.",
+            ),
+            (
+                "contracts/bridge/doc.bridge.session.v1",
+                json!({"type": "object", "oneOf": [{"properties": {"session": {"type": "string"}}}]}),
+                "Level: the model's.",
+            ),
+            (
+                "contracts/roles/handoff.v1",
+                json!({"type": "object"}),
+                "Level: the task's.",
+            ),
+            (
+                "contracts/roles/file.roles.checkpoint.v1",
+                json!({"$ref": "./handoff.v1.schema.json"}),
+                "Level: the task's.",
+            ),
+            (
+                "contracts/seat/cmd.seat.export.v1",
+                json!({"type": "object", "properties": {"request": {"properties": {"binding": {"type": "integer"}}}}}),
+                "Level: the model's.",
+            ),
+            (
+                "contracts/seat/cmd.seat.resume.v1",
+                json!({"$ref": "./cmd.seat.run.v1.schema.json"}),
+                "Level: the model's.",
+            ),
+            (
+                "contracts/seat/cmd.seat.resume.v2",
+                json!({"$ref": "./cmd.seat.run.v1.schema.json#/properties/result/properties/session_id"}),
+                "Level: the model's.",
+            ),
+            (
+                "contracts/tree/cmd.tree.make.v1",
+                json!({"type": "object"}),
+                "Level: the task's.",
+            ),
+            (
+                "contracts/usage/evt.usage.snapshot.v1",
+                json!({"type": "object", "required": ["cost", "task", "workers"], "properties": {"task": {}}}),
+                "Level: the task's.",
+            ),
+        ];
+        for (id, mut sch, level) in state_cases {
+            let missing = add_contract(base.clone(), id, sch.clone());
+            assert_eq!(
+                found(missing, Some(base.clone())),
+                [("level".into(), format!("{id}.schema.json"))],
+                "{id}"
+            );
+            sch["description"] = json!(format!("{id}. {level}"));
+            let declared = add_contract(base.clone(), id, sch);
+            assert!(rules(declared, Some(base.clone())).is_empty(), "{id}");
+        }
+        // Non-state contracts need no Level: declaration.
+        let empty = json!({"type": "object"});
+        for (id, sch) in [
+            ("contracts/demo/evt.demo.other.v1", empty.clone()),
+            (
+                "contracts/demo/evt.demo.control.v1",
+                json!({"type": "object", "properties": {"control": {"$ref": "../bridge/seat-parts.v1.schema.json#/properties/name"}}}),
+            ),
+            (
+                "contracts/demo/evt.demo.kind.v1",
+                json!({"type": "object", "properties": {"label": {"$ref": "../usage/evt.usage.cost.v1.schema.json#/properties/workers/items/properties/worker/properties/kind"}}}),
+            ),
+            (
+                "contracts/demo/doc.demo.host.v1",
+                json!({"type": "object", "required": ["host"], "properties": {"host": {"type": "string"}}}),
+            ),
+            (
+                "contracts/seat/cmd.seat.ping.v1",
+                json!({"type": "object", "properties": {"exit": {"type": "integer"}}}),
+            ),
+        ] {
+            let added = add_contract(base.clone(), id, sch);
+            assert!(rules(added, Some(base.clone())).is_empty(), "{id}");
+        }
+        // A new major version of a contract that declared Level: in base must keep one.
+        let mut v1: Value = serde_json::from_str(&schema("")).unwrap();
+        v1["description"] = json!("Event. Level: the task's.");
+        let base_with_level = contract(&v1.to_string());
+        let v2_id = "contracts/demo/evt.demo.done.v2";
+        let v2_missing = add_contract(base_with_level.clone(), v2_id, empty);
+        assert_eq!(
+            found(v2_missing, Some(base_with_level.clone())),
+            [("level".into(), format!("{v2_id}.schema.json"))]
+        );
+        let v2_ok = add_contract(
+            base_with_level.clone(),
+            v2_id,
+            json!({"type": "object", "description": "Event v2. Level: the task's."}),
+        );
+        assert!(rules(v2_ok, Some(base_with_level)).is_empty());
+        // An existing state schema that already lacked Level: on base is not failed.
+        let legacy_base = add_contract(
+            base,
+            "contracts/demo/doc.demo.task.v1",
+            json!({"type": "object", "properties": {"id": {"type": "string"}}}),
+        );
+        assert!(rules(legacy_base.clone(), Some(legacy_base)).is_empty());
     }
 }

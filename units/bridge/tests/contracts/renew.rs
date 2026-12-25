@@ -278,7 +278,7 @@ async fn a_seat_whose_turn_runs_here_is_not_renewed() {
     let running = w.start().await;
     w.bind("impl", 1).await;
     w.assign("long").await;
-    let reply = w.roles.replied(1).await;
+    let reply = w.roles.replied(&w.h.p.hub, 1).await;
     assert!(reply["accepted"].is_object(), "{reply}");
     let (_, bad) = spoil(&w, |d| d["asks"] = malformed()).await;
     w.beats(1).await;

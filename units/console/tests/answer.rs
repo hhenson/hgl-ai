@@ -11,7 +11,7 @@ use axum::{
 };
 use futures::StreamExt;
 use hgl_ai_console::{
-    feed::Feed,
+    feed::{self, Feed},
     schema,
     settings::Live,
     signin::{Auth, PAGE_KEY_HEADER, auth::session_key},
@@ -458,7 +458,7 @@ async fn a_change_of_a_line_goes_to_unit_owner_as_a_plain_act() {
     assert_eq!(request["kind"], "req.rules.set");
     let asked = &request["body"];
     assert_eq!(asked["key"], "ways.short");
-    // Only at the revision that was looked at, so nobody else's change is lost.
+    // With the revision that was looked at, so unit owner refuses if the line changed since.
     assert_eq!(asked["if_revision"], json!(at));
     // It is said now.
     let mut value = asked["value"].clone();
@@ -528,7 +528,7 @@ async fn a_line_that_changed_meanwhile_or_is_none_is_not_sent() {
             "{said}: {why}"
         );
     }
-    // The first that unit owner gets is a good one. Until it takes such an act it refuses.
+    // The first that unit owner gets is a good one; a refusal from unit owner is shown to the page.
     let refusal = json!({ "state": "refused", "reason": "not taken here yet" });
     let good = line(way("Mine."));
     let (status, why, _) = desk.asks(owner.post(LINE_PATH, &good), Some(refusal)).await;
@@ -564,6 +564,98 @@ async fn the_page_has_the_earlier_versions_of_each_line_with_their_time() {
     archive(13, json!({ "short": b })).await;
     all["other"] = json!([version(10, &other), version(13, &Value::Null)]);
     assert_eq!(desk.past().await, all);
+}
+
+#[tokio::test]
+async fn a_way_with_a_sensitive_id_keeps_its_history_masked_and_checks_stale_writes() {
+    let secret_a = ["token", "=", "hunter22"].concat();
+    let secret_b = ["token", "=", "s3cr3t99"].concat();
+    let key_a = feed::mask_key(&secret_a);
+    let key_b = feed::mask_key(&secret_b);
+    assert_ne!(key_a, key_b);
+    assert!(key_a.starts_with("[redacted]#"));
+    assert!(key_b.starts_with("[redacted]#"));
+    let (a, b, other) = (way("A."), way("B."), way("Other."));
+    let version = |n: u64, line: &Value| json!({ "at": format!("at-{n}"), "line": line });
+
+    // Regardless of which sensitive id survives revision 12, live and archive emit the same key.
+    for keep_first in [true, false] {
+        let mut desk = Desk::new().await;
+        desk.hub.only("req.owner.answer", &["console"]);
+        let owner = desk.readers[0].clone();
+        let rules = desk.hub.connect("rules");
+        let archive = async |n: u64, ways: Value| {
+            let value =
+                json!({ "document": { "ways": ways }, "event": { "stamp": format!("at-{n}") } });
+            let name = format!("doc.rules.archive.r{n}");
+            rules.doc_create(&name, value).await.unwrap();
+        };
+        let mut r9 = serde_json::Map::new();
+        r9.insert(secret_a.clone(), a.clone());
+        r9.insert(secret_b.clone(), other.clone());
+        archive(9, Value::Object(r9)).await;
+        let (kept_id, kept_key, kept_first, gone_key, gone_first) = if keep_first {
+            (&secret_a, &key_a, &a, &key_b, &other)
+        } else {
+            (&secret_b, &key_b, &other, &key_a, &a)
+        };
+        let mut r12 = serde_json::Map::new();
+        r12.insert(kept_id.clone(), b.clone());
+        archive(12, Value::Object(r12.clone())).await;
+
+        let past = desk.past().await;
+        let live_doc = json!({ "ways": r12.clone() });
+        let live_shown = feed::read("doc.rules.v2", live_doc).unwrap();
+        for wire in [past.to_string(), live_shown.to_string()] {
+            for secret in [secret_a.as_str(), secret_b.as_str(), "hunter22", "s3cr3t99"] {
+                assert!(!wire.contains(secret), "leaked {secret}: {wire}");
+            }
+        }
+        let live_ways = live_shown["ways"].as_object().unwrap();
+        assert_eq!(live_ways.len(), 1);
+        assert_eq!(live_ways.get(kept_key), Some(&b));
+        assert!(!live_ways.contains_key(gone_key));
+        let past_map = past.as_object().unwrap();
+        assert_eq!(past_map.len(), 2);
+        assert_eq!(
+            past_map.get(kept_key),
+            Some(&json!([version(9, kept_first), version(12, &b)]))
+        );
+        assert_eq!(
+            past_map.get(gone_key),
+            Some(&json!([version(9, gone_first), version(12, &Value::Null)]))
+        );
+
+        // Stale-change check uses the original way id, so shown:null is rejected while it exists.
+        desk.rules(Value::Object(r12)).await;
+        let path = format!("/api/ways/{kept_id}");
+        let stale = json!({ "shown": null, "line": way("Mine.") });
+        let (status, why) = desk.told(owner.post(&path, &stale)).await;
+        assert_eq!((status, why.contains("meanwhile")), (409, true), "{why}");
+
+        // Matching the actual masked line still passes the stale-change check.
+        let good = json!({ "shown": b, "line": way("Updated.") });
+        let (status, why, ask) = desk.asks(owner.post(&path, &good), done()).await;
+        assert_eq!((status, why.as_str()), (200, ""));
+        let asked = &ask.body["request"]["body"];
+        assert_eq!(asked["key"], format!("ways.{kept_id}"));
+
+        // Masked ids from live or archived cards are rejected explicitly as masked.
+        let encoded = kept_key
+            .replace('[', "%5B")
+            .replace(']', "%5D")
+            .replace('#', "%23");
+        let masked_path = format!("/api/ways/{encoded}");
+        for p in ["/api/ways/%5Bredacted%5D", masked_path.as_str()] {
+            for said in [
+                json!({ "shown": b, "line": way("Mine.") }),
+                json!({ "shown": b, "line": null }),
+            ] {
+                let (status, why) = desk.told(owner.post(p, &said)).await;
+                assert_eq!((status, why.contains("masked")), (400, true), "{why}");
+            }
+        }
+    }
 }
 
 const TALK: &str = "c-39640001";

@@ -920,15 +920,27 @@ impl Bridge {
             doc.save(&self.bus, next).await?;
             return Ok(Reply::done());
         }
-        let workers = self.bound.values_mut().filter_map(|b| b.running.as_mut());
-        if let Some(run) = self
-            .seats
-            .values_mut()
-            .filter_map(|s| s.running.as_mut())
-            .chain(workers)
-            .find(|r| r.id == body["turn"] || r.job == body["turn"])
-        {
-            return Ok(run.answer(body, &msg.env.sender));
+        let by = msg.env.sender.as_str();
+        let named = |run: &RunningTurn| run.id == body["turn"] || run.job == body["turn"];
+        for seat in self.seats.values_mut() {
+            let Some(run) = seat.running.as_mut().filter(|run| named(run)) else {
+                continue;
+            };
+            let of_lines = |d: &Delivery| d.message.as_ref().is_ok_and(gather::is);
+            let kept =
+                run.topic.is_none() && (deputy::is(&seat.cfg) || run.deliveries().any(of_lines));
+            let decided = match run.decide(body, by) {
+                Ok(decided) => decided,
+                Err(reply) => return Ok(reply),
+            };
+            if !(kept && decided.ends) {
+                return Ok(run.send(decided));
+            }
+            return seat.keep_end(&self.bus.waiting(), decided, by).await;
+        }
+        let mut workers = self.bound.values_mut().filter_map(|b| b.running.as_mut());
+        if let Some(run) = workers.find(|run| named(run)) {
+            return Ok(run.answer(body, by));
         }
         Ok(Reply::value(json!({"running":false})))
     }
@@ -1038,29 +1050,66 @@ pub(super) fn replay_wait(value: &Value, msg: &Message) -> Option<Reply> {
     }
 }
 
+/// A decision that the turn's command gets, whatever comes between.
+pub(super) struct Decided {
+    place: mpsc::OwnedPermit<Value>,
+    line: Value,
+    ends: bool,
+    /// The warning that there was as it was judged.
+    warning: Option<String>,
+}
+
 impl RunningTurn {
-    pub(super) fn answer(&mut self, body: &Value, by: &str) -> Reply {
+    /// Judge a decision for the turn, once, and reserve its place on the way to the command.
+    /// The error is the reply where there is nothing to send.
+    pub(super) fn decide(&self, body: &Value, by: &str) -> std::result::Result<Decided, Reply> {
+        let ends = body["decision"]["action"] == "end";
         if self.ending {
-            return if body["decision"]["action"] == "end" {
+            return Err(if ends {
                 Reply::done()
             } else {
                 Reply::refused("turn is ending")
-            };
+            });
         }
-        let mut warning = self.warning.lock().unwrap();
         let mut line = json!({"v":1,"by":by,"turn":self.job,"decision":body["decision"],"reason":body["reason"]});
+        let warning = self.warning.lock().unwrap().clone();
         if let Some(id) = body["warning"].as_str() {
             if warning.as_deref() != Some(id) {
-                return Reply::refused("warning is no longer current");
+                return Err(Reply::refused("warning is no longer current"));
             }
-            line["warning"] = json!(id);
+            // An end is sent without it: roles leaves out a line of an older warning, and a
+            // new one can come before the line does. The end was judged, and holds.
+            if !ends {
+                line["warning"] = json!(id);
+            }
         }
-        if self.decision.try_send(line).is_err() {
-            return Reply::refused("turn no longer listening");
+        match self.decision.clone().try_reserve_owned() {
+            Ok(place) => Ok(Decided {
+                place,
+                line,
+                ends,
+                warning,
+            }),
+            Err(_) => Err(Reply::refused("turn no longer listening")),
         }
-        self.ending = body["decision"]["action"] == "end";
-        *warning = None;
+    }
+
+    pub(super) fn send(&mut self, decided: Decided) -> Reply {
+        decided.place.send(decided.line);
+        self.ending = decided.ends;
+        let mut warning = self.warning.lock().unwrap();
+        // One that came since has no answer yet.
+        if *warning == decided.warning {
+            *warning = None;
+        }
         Reply::accepted()
+    }
+
+    pub(super) fn answer(&mut self, body: &Value, by: &str) -> Reply {
+        match self.decide(body, by) {
+            Ok(decided) => self.send(decided),
+            Err(reply) => reply,
+        }
     }
 }
 
@@ -1922,6 +1971,7 @@ mod tests {
             job: "turn".into(),
             decision,
             delivery: Some(delivery),
+            more: Vec::new(),
             topic: None,
             claims: None,
             login: Value::Null,
@@ -1942,11 +1992,39 @@ mod tests {
             run.answer(&answer, "coordinator").state,
             kit::State::Refused
         );
+        // An end whose command is gone meanwhile is refused before anything is kept of it. One
+        // that was judged in time is sent, whatever became of the warning since.
+        let end = json!({"decision":{"action":"end"},"reason":"finished"});
+        let (gone, _) = mpsc::channel(1);
+        let live = std::mem::replace(&mut run.decision, gone);
+        let refused = run.decide(&end, "operator").err().unwrap();
+        assert_eq!(refused.state, kit::State::Refused);
+        assert!(!run.ending);
+        run.decision = live;
+        assert!(
+            run.decide(&end, "operator")
+                .is_ok_and(|decided| decided.ends)
+        );
         let reply = answers.recv().await.unwrap();
         assert_eq!(reply["turn"], "turn");
         assert_eq!(reply["decision"]["after_secs"], 30);
-        let end = json!({"decision":{"action":"end"},"reason":"finished"});
-        assert_eq!(run.answer(&end, "operator").state, kit::State::Accepted);
+        // A newer warning comes between the judgement of an answer and its line.
+        let warn = |run: &RunningTurn, id: &str| *run.warning.lock().unwrap() = Some(id.into());
+        warn(&run, "soft-limit-current");
+        let decided = run.decide(&answer, "operator").ok().unwrap();
+        warn(&run, "soft-limit-newer");
+        assert_eq!(run.send(decided).state, kit::State::Accepted);
+        let shown = run.warning.lock().unwrap().clone();
+        assert_eq!(shown.as_deref(), Some("soft-limit-newer"));
+        assert_eq!(
+            answers.recv().await.unwrap()["warning"],
+            "soft-limit-current"
+        );
+        let mut end = end;
+        end["warning"] = json!("soft-limit-newer");
+        let decided = run.decide(&end, "operator").ok().unwrap();
+        warn(&run, "soft-limit-newest");
+        assert_eq!(run.send(decided).state, kit::State::Accepted);
         assert_eq!(run.answer(&end, "operator").state, kit::State::Done);
         assert_eq!(run.answer(&answer, "operator").state, kit::State::Refused);
         let reply = answers.recv().await.unwrap();
