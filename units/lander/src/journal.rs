@@ -72,7 +72,7 @@ pub struct Record {
     /// before this field has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     proofs: Vec<Proved>,
-    /// The designer's read, of a change of the contracts.
+    /// The designer's read, of a change that needs it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read: Option<crate::contract_read::Read>,
     pub review: Judgement,
