@@ -15,6 +15,7 @@ use hgl_ai_release::{
     List, command,
     figures::Live,
     installed::Installed,
+    intake::Intake,
     prepare::Preparer,
     revoked::{self, Rules},
     run::Run,
@@ -74,8 +75,10 @@ async fn the_service() {
         let figures = Arc::new(Live::new(None));
         let synced = Arc::new(Live::new(None));
         let syncer = Syncer::new(hub.clone(), list.clone(), synced, none(), none());
+        let taken = Arc::new(Live::new(None));
+        let intake = Intake::new(hub.clone(), list.clone(), taken, none());
         let preparer = Preparer::new(hub.clone(), list, figures, none(), none(), Rules::new(None));
-        service::start(hub, preparer, syncer, Installed::new(None))
+        service::start(hub, preparer, syncer, intake, Installed::new(None))
     })
     .await
     .assert_clean();
