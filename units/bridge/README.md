@@ -527,8 +527,12 @@ It names no task, and its turn is the seat's own.
   note that waits for a tick. The tick is written before it is acknowledged. So a stop, or a
   tick that came while no bridge or another host had the seat, loses nothing.
 - **One turn takes all that are due,** the oldest first, 50 at most, and fewer where the request
-  would pass the kit's `MAX_REQUEST_BYTES`. After a start it begins once the inbox gave no note
-  for a beat, at the latest after an acknowledgement wait, so that it has them all.
+  would pass the kit's `MAX_REQUEST_BYTES`. After a start and after each new tick it begins once
+  the inbox gave no note for a beat, at the latest after an acknowledgement wait, so that it has
+  them all. One that comes later is due already, and goes into the next turn.
+- **A note that roles would refuse goes alone,** as it refuses the whole request for one: a note
+  that was moved here keeps its first address, and one can have no valid line. One whose request
+  would be over the limit by itself starts no turn. The check `notes` lists it with the reason.
 - **Each note's document names the turn as its end.** Those writes follow the one that starts
   the turn. After a stop between them the next bridge writes the ones that are missing. A note
   that was dropped or moved first is taken out of the turn. `more` in the turn has the notices of
@@ -539,8 +543,11 @@ It names no task, and its turn is the seat's own.
 - **A turn that died** has any outcome but `clean`, unless a person ended it. Before its first
   `req.forge.write` its notes have one more turn, by the row in `again` of the document. Each
   such request is in `spoke` of the turn before it goes out, and is taken out only where no unit
-  answered at all. After a second death, or a write, the notes are over, and the end of the turn
-  names them.
+  answered at all. The notes of the row are fetched from the hub where the inbox has not given
+  them, and one that the hub holds no longer leaves the row. They keep the end by the first turn,
+  which is stated once. A person's end is in `ended_by` of the turn before it is answered, so a
+  restart runs no such turn again. After a second death, or a write, the notes are over, and the
+  end of the turn names them.
 
 ### The owner's ways of working
 

@@ -31,7 +31,7 @@ impl Job {
         turn["start"] = start_event(cfg, &turn, Some(msg));
         turn["notice"] = notice(&cfg.seat(), msg);
         let mut request = json!({"turn_id":id,"seat":cfg.seat(),"role":cfg.role,"binding":cfg.binding,
-            "target":{"kind":"inbox"},"notes":[{"seq":msg.place.seq,"delivery":delivered,"note":msg.to_json()}]});
+            "target":{"kind":"inbox"},"notes":[note_row(msg, delivered)]});
         if !topics.is_null() {
             request["topics"] = topics.clone();
         }
@@ -48,29 +48,32 @@ impl Job {
         }
     }
 
-    /// Add a note to the turn, after those that it has. False: the request, which may have
-    /// `room` more bytes, has no place for it.
-    pub fn add(
-        &mut self,
+    /// The same with the owner's ways of working, as the rules have them now.
+    pub fn by_rules(
         cfg: &SeatConfig,
+        topics: &Value,
+        state: &RunState,
         msg: &Message,
         delivered: u64,
-        room: &mut usize,
-    ) -> Result<bool> {
-        let row = json!({"seq":msg.place.seq,"delivery":delivered,"note":msg.to_json()});
-        // With the comma before it.
-        let bytes = serde_json::to_vec(&row)?.len() + 1;
-        if bytes > *room {
-            return Ok(false);
+        now: Time,
+    ) -> Self {
+        let mut job = Self::new(cfg, topics, state.revision, msg, delivered, now);
+        // No session goes on here: roles starts one for each turn with no topic.
+        let ways = &state.rules["ways"];
+        if let Some(ways) = owner_ways::given(ways, state.revision, &cfg.role, None) {
+            job.request["ways"] = ways;
         }
-        *room -= bytes;
+        job
+    }
+
+    /// Add a note to the turn, after those that it has. `row`: as the request has it.
+    pub fn add(&mut self, cfg: &SeatConfig, msg: &Message, row: Value) {
         let id = json!(msg.env.id);
         push(&mut self.request, "notes", row);
         let start = start_note(&id, Some(msg));
         push(&mut self.turn["start"], "notes", start);
         push(&mut self.turn, "notes", id);
         push(&mut self.turn, "more", notice(&cfg.seat(), msg));
-        Ok(true)
     }
 
     /// Take the notes `gone` out of the turn, which has others.
@@ -210,6 +213,11 @@ fn start_event(cfg: &SeatConfig, turn: &Value, msg: Option<&Message>) -> Value {
     event
 }
 
+/// A note as a turn's request has it.
+pub(super) fn note_row(msg: &Message, delivered: u64) -> Value {
+    json!({"seq":msg.place.seq,"delivery":delivered,"note":msg.to_json()})
+}
+
 fn push(of: &mut Value, key: &str, row: Value) {
     match of.get_mut(key).and_then(Value::as_array_mut) {
         Some(rows) => rows.push(row),
@@ -340,6 +348,9 @@ pub(super) async fn publish_notice(bus: &Bus, turn: &Value) -> Result<()> {
     let Some(end) = ended_notice(turn)? else {
         return Ok(());
     };
+    if gather::ended_before(turn) {
+        return Ok(());
+    }
     let id = turn["id"].as_str().context("missing turn id")?;
     // The reply's ask stays on its note's admission, from the claim on.
     let note = turn["notes"][0].as_str().context("missing note")?;

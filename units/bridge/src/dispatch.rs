@@ -741,6 +741,7 @@ impl SeatRt {
                 turn.remove("spoke");
                 turn.remove("again");
                 turn.remove("more");
+                turn.remove(gather::ENDED_BY);
                 // Private to the bridge, for evt.roles.run (hgl-ai#5247).
                 turn.remove(accounts::TURN_ACCOUNT);
             }
@@ -816,6 +817,9 @@ impl SeatRt {
         }
         if self.close_again(bus, state, opts, turns).await? {
             return Ok(());
+        }
+        if !deputy::is(&self.cfg) {
+            self.reassemble(bus).await?;
         }
         if self.pending.is_empty() {
             return Ok(());
@@ -939,6 +943,15 @@ impl SeatRt {
                 i += 1;
                 continue;
             };
+            if !deputy && gather::is(msg) {
+                let (topics, now) = (&doc.value["topics"], bus.hub.clock().now());
+                let job = Job::by_rules(&self.cfg, topics, state, msg, d.delivered, now);
+                if let Some(why) = gather::too_large(&job)? {
+                    self.known.because(&msg.env.id, why);
+                    i += 1;
+                    continue;
+                }
+            }
             let (at, note) = match old {
                 Some(old) => (Some(old.revision), old.value),
                 None => (
@@ -958,14 +971,9 @@ impl SeatRt {
         let none = Value::Null;
         let topics = if deputy { &none } else { &before["topics"] };
         let now = bus.hub.clock().now();
-        let mut job = Job::new(&cfg, topics, state.revision, msg, d.delivered, now);
+        let mut job = Job::by_rules(&cfg, topics, state, msg, d.delivered, now);
         job.with_account(account.as_deref());
         let thread = deputy::thread_of(msg).map(str::to_owned);
-        // No session goes on here: roles starts one for each turn with no topic.
-        let ways = &state.rules["ways"];
-        if let Some(ways) = owner_ways::given(ways, state.revision, &cfg.role, None) {
-            job.request["ways"] = ways;
-        }
         let mut again = false;
         if deputy {
             deputy::complete(bus, &mut job, msg, &before).await?;
@@ -976,7 +984,8 @@ impl SeatRt {
         if !deputy && gather::is(msg) {
             let row = deputy::owed(&before, &msg.env.id);
             // One that a `deliver` let past the tick or a hold goes alone.
-            if row.is_some() || (due.scheduled() && !kept) {
+            let first = due.scheduled() && !kept && gather::fits(bus, &self.cfg, msg);
+            if row.is_some() || first {
                 let (cfg, known, pending) = (&self.cfg, &self.known, &mut self.pending);
                 more = gather::others(bus, cfg, known, pending, &mut job, &due, row).await?;
             }

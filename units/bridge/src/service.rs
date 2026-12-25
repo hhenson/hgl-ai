@@ -918,15 +918,22 @@ impl Bridge {
             doc.save(&self.bus, next).await?;
             return Ok(Reply::done());
         }
-        let workers = self.bound.values_mut().filter_map(|b| b.running.as_mut());
-        if let Some(run) = self
-            .seats
-            .values_mut()
-            .filter_map(|s| s.running.as_mut())
-            .chain(workers)
-            .find(|r| r.id == body["turn"] || r.job == body["turn"])
-        {
-            return Ok(run.answer(body, &msg.env.sender));
+        let by = msg.env.sender.as_str();
+        let named = |run: &RunningTurn| run.id == body["turn"] || run.job == body["turn"];
+        for seat in self.seats.values_mut() {
+            let Some(run) = seat.running.as_mut().filter(|run| named(run)) else {
+                continue;
+            };
+            let reply = run.answer(body, by);
+            // Also for a repeat, where the write failed the first time.
+            if run.ending && run.topic.is_none() && seat.held.is_none() {
+                gather::ended(&self.bus, &seat.doc, &run.id, by).await?;
+            }
+            return Ok(reply);
+        }
+        let mut workers = self.bound.values_mut().filter_map(|b| b.running.as_mut());
+        if let Some(run) = workers.find(|run| named(run)) {
+            return Ok(run.answer(body, by));
         }
         Ok(Reply::value(json!({"running":false})))
     }

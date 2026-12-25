@@ -19,6 +19,11 @@ fn note_doc(id: &str) -> String {
     format!("doc.bridge.note.{id}")
 }
 
+fn body() -> Value {
+    json!({"layer":"role","role":"reviewer",
+        "lines":[{"line":"Read the changed tests first.","rests_on":"REV-3"}]})
+}
+
 /// The ids of the notes that a run was started with.
 fn taken(run: &Value) -> Vec<String> {
     let rows = run["notes"].as_array().unwrap().iter();
@@ -36,11 +41,13 @@ impl W {
 
     /// What a cleared worker's bridge sends.
     async fn lines(&self, id: &str) -> Place {
-        let body = json!({"layer":"role","role":"reviewer",
-            "lines":[{"line":"Read the changed tests first.","rests_on":"REV-3"}]});
+        self.sends_lines("desk", id, body()).await
+    }
+
+    async fn sends_lines(&self, to: &str, id: &str, body: Value) -> Place {
         let hub = self.h.p.connect("bridge.second");
         let note = Draft::new("note.distil", body).id(id);
-        hub.send_note("desk", note).await.unwrap().place
+        hub.send_note(to, note).await.unwrap().place
     }
 
     /// The bridge has these notes, and its inbox has been quiet since.
@@ -65,6 +72,13 @@ impl W {
         let at = kit::clock::utc_stamp(self.h.p.clock.now());
         let body = json!({"schedule":"distil","seq":1,"due":at,"not_after":at});
         self.fires(id, body).await
+    }
+
+    /// A tick that the bridge has taken, and the beat after which its turn has every note.
+    async fn ticks(&self, id: &str) {
+        let tick = self.tick(id).await;
+        self.h.ack(&tick).await;
+        self.beats(1).await;
     }
 
     async fn fires(&self, id: &str, body: Value) -> Place {
@@ -126,7 +140,10 @@ async fn a_tick_takes_the_notes_from_before_it_by_the_whole_instant() {
     let tick = w.tick("tick-1").await;
     w.later(50);
     let after = w.lines("after").await;
-    for place in [&tick, &first, &before] {
+    w.has(&["after"]).await;
+    w.h.ack(&tick).await;
+    w.beats(1).await;
+    for place in [&first, &before] {
         w.h.ack(place).await;
     }
     assert_eq!(taken(&w.roles.runs()[0]), ["first", "before"]);
@@ -137,13 +154,12 @@ async fn a_tick_takes_the_notes_from_before_it_by_the_whole_instant() {
         "{gathered}"
     );
 
-    w.has(&["after"]).await;
     running.stop().await.unwrap();
     let running = w.start().await;
     w.beats(3).await;
     assert_eq!(w.roles.runs().len(), 1);
     assert!(!w.is_over(&after));
-    w.tick("tick-2").await;
+    w.ticks("tick-2").await;
     w.h.ack(&after).await;
     let runs = w.roles.runs();
     assert_eq!(runs.len(), 2);
@@ -162,7 +178,9 @@ async fn a_tick_from_before_the_start_counts() {
     let tick = w.tick("tick").await;
     w.later(1);
     let running = w.start().await;
-    w.wait_with(&["one", "two"]).await;
+    w.has(&["one", "two"]).await;
+    w.h.ack(&tick).await;
+    w.beats(2).await;
     for place in [&tick, &one, &two] {
         w.h.ack(place).await;
     }
@@ -209,7 +227,7 @@ async fn a_long_queue_goes_in_turns_of_fifty_the_oldest_first() {
     let all: Vec<_> = ids.iter().map(String::as_str).collect();
     w.wait_with(&all).await;
     w.later(1);
-    w.tick("tick").await;
+    w.ticks("tick").await;
     for place in &places {
         w.h.ack(place).await;
     }
@@ -322,7 +340,7 @@ async fn a_turn_that_dies_before_it_wrote_runs_once_more_with_its_notes() {
         let two = w.lines("two").await;
         w.wait_with(&["one", "two"]).await;
         w.later(1);
-        w.tick("tick").await;
+        w.ticks("tick").await;
         w.h.ack(&one).await;
         w.h.ack(&two).await;
         let runs = w.roles.runs();
@@ -335,6 +353,11 @@ async fn a_turn_that_dies_before_it_wrote_runs_once_more_with_its_notes() {
             let end = &w.h.doc(&note_doc(id)).await["end"];
             assert_eq!(end["turn"], runs[0]["turn_id"]);
         }
+        // And is stated to have it once.
+        let mut stated = w.h.events("evt.bridge.note");
+        stated.retain(|m| m.body["state"] == "ended");
+        assert_eq!(stated.len(), 2);
+        assert!(stated.iter().all(|m| m.body["turn"] == runs[0]["turn_id"]));
         let doc = w.h.doc(SEAT).await;
         assert!(doc.get("again").is_none());
         let last = &doc["turns"][0]["body"];
@@ -369,7 +392,7 @@ async fn a_turn_that_dies_after_its_first_write_does_not_run_again() {
     let one = w.lines("one").await;
     w.wait_with(&["one"]).await;
     w.later(1);
-    w.tick("tick").await;
+    w.ticks("tick").await;
     let given = requests.next().await.unwrap().unwrap();
     let asked = given.message.clone().unwrap();
     // It is in the document before it is on the hub.
@@ -395,7 +418,7 @@ async fn a_turn_that_a_person_ended_does_not_run_again() {
     let one = w.lines("one").await;
     w.wait_with(&["one"]).await;
     w.later(1);
-    w.tick("tick").await;
+    w.ticks("tick").await;
     w.h.ack(&one).await;
     assert_eq!(w.roles.runs().len(), 1);
     assert!(w.h.doc(SEAT).await.get("again").is_none());
@@ -418,7 +441,7 @@ async fn a_stop_after_some_of_the_notes_have_their_end_leaves_none_out() {
     }
     first.wait_with(&ids).await;
     first.later(1);
-    first.tick("tick").await;
+    first.ticks("tick").await;
     let doc = first
         .until(SEAT, |d| {
             d["turn"]["notes"].as_array().is_some_and(|n| n.len() == 4)
@@ -466,6 +489,162 @@ async fn a_stop_after_some_of_the_notes_have_their_end_leaves_none_out() {
     assert_eq!(cut[0].body["id"], turn["id"]);
     assert_eq!(cut[0].body["ending"], json!({"kind":"restart"}));
     assert_eq!(cut[0].body["notes"].as_array().unwrap().len(), 3);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// Two notes are on the hub before the tick, and the bridge may hear of that first.
+#[tokio::test(start_paused = true)]
+async fn a_tick_waits_for_the_notes_that_are_on_their_way() {
+    let mut w = W::gathers(gathering()).await;
+    let running = w.start().await;
+    let one = w.lines("one").await;
+    // The inbox has been quiet, and an earlier tick was met.
+    w.wait_with(&["one"]).await;
+    let two = w.lines("two").await;
+    let three = w.lines("three").await;
+    w.later(1);
+    w.ticks("tick").await;
+    for place in [&one, &two, &three] {
+        w.h.ack(place).await;
+    }
+    let runs = w.roles.runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(taken(&runs[0]), ["one", "two", "three"]);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// Roles refuses a whole request for one note that it cannot take.
+#[tokio::test(start_paused = true)]
+async fn a_note_that_roles_would_refuse_goes_alone() {
+    let w = W::gathers(gathering()).await;
+    let running = w.start().await;
+    let mut empty = body();
+    empty["lines"] = json!([]);
+    let mut long = body();
+    long["lines"][0]["line"] = json!("x".repeat(401));
+    let places = [
+        w.sends_lines("desk", "empty", empty).await,
+        w.lines("one").await,
+        w.sends_lines("desk", "long", long).await,
+        w.lines("two").await,
+    ];
+    w.wait_with(&["empty", "one", "long", "two"]).await;
+    w.later(1);
+    w.ticks("tick").await;
+    for place in &places {
+        w.h.ack(place).await;
+    }
+    let turns: Vec<_> = w.roles.runs().iter().map(taken).collect();
+    let expected = [vec!["empty"], vec!["one", "two"], vec!["long"]];
+    assert_eq!(turns, expected);
+    running.stop().await.unwrap();
+    // The contract refuses two of the notes that the test sent.
+    w.check_turns();
+}
+
+/// The note by itself is within the hub's limit, and the request of its turn is not.
+#[tokio::test(start_paused = true)]
+async fn a_note_with_no_room_in_a_request_is_shown_and_holds_back_no_other() {
+    let mut rules = gathering();
+    let ways = (0..60).map(|n| {
+        let way = json!({"text":"x".repeat(200),"roles":["designer"]});
+        (format!("way-{n}"), way)
+    });
+    rules["ways"] = json!(ways.collect::<BTreeMap<_, _>>());
+    let mut w = W::gathers(rules).await;
+    let running = w.start().await;
+    let mut large = body();
+    large["from"] = json!("x".repeat((1 << 20) - 8000));
+    let large = w.sends_lines("desk", "large", large).await;
+    let one = w.lines("one").await;
+    let two = w.lines("two").await;
+    w.wait_with(&["large", "one", "two"]).await;
+    w.later(1);
+    w.ticks("tick").await;
+    w.h.ack(&one).await;
+    w.h.ack(&two).await;
+    w.beats(2).await;
+    let runs = w.roles.runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(taken(&runs[0]), ["one", "two"]);
+    assert!(!w.is_over(&large));
+    let row = w.kept_back().await;
+    assert!(
+        row.contains("only a drop gets past it: large --at"),
+        "{row}"
+    );
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The first turn died, and its bridge went. This inbox gives one of the notes alone: the
+/// other went to another seat, as one that was moved here did. The hub holds the third no
+/// longer.
+#[tokio::test(start_paused = true)]
+async fn a_turn_that_runs_again_has_its_notes_from_the_document() {
+    let mut w = W::gathers(gathering()).await;
+    let one = w.lines("one").await;
+    w.sends_lines("elsewhere", "two", body()).await;
+    let writer = w.h.p.connect(&w.h.p.identity("bridge"));
+    let seat = json!({"kind":"control","name":"desk"});
+    let died = format!("20261217T000000Z-{PLAYED_HOST}-desk-1");
+    let again = json!([{"notes":["one","two","three"],"turn":died}]);
+    let value = json!({"seat":seat,"asks":[],"topics":[],"turns":[],"again":again});
+    writer.doc_create(SEAT, value).await.unwrap();
+    let end = json!({"kind":"turn","turn":died,"at":"20261217T000000Z"});
+    for id in ["one", "two"] {
+        let note = json!({"note":id,"seat":seat,"end":end});
+        writer.doc_create(&note_doc(id), note).await.unwrap();
+    }
+    let running = w.start().await;
+    w.until(SEAT, |d| {
+        d["turns"].as_array().is_some_and(|turns| !turns.is_empty())
+    })
+    .await;
+    w.h.ack(&one).await;
+    let runs = w.roles.runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(taken(&runs[0]), ["one", "two"]);
+    assert!(w.h.doc(SEAT).await.get("again").is_none());
+    assert_eq!(w.h.doc(&note_doc("two")).await["end"], end);
+    // Their end was stated with the first turn.
+    let stated = w.h.events("evt.bridge.note");
+    assert!(stated.iter().all(|m| m.body["state"] != "ended"));
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The bridge stops after a person ended the turn, and before its command did.
+#[tokio::test(start_paused = true)]
+async fn a_restart_runs_no_turn_again_that_a_person_ended() {
+    let mut w = W::gathers(gathering()).await;
+    w.roles.gate(1);
+    let running = w.start().await;
+    let one = w.lines("one").await;
+    w.wait_with(&["one"]).await;
+    w.later(1);
+    w.ticks("tick").await;
+    w.h.p
+        .hub
+        .until(|hub| !messages(hub, "evt.bridge.turn").is_empty())
+        .await;
+    let turn = w.h.doc(SEAT).await["turn"]["id"].clone();
+    w.end_turn(&turn).await;
+    assert_eq!(w.h.doc(SEAT).await["turn"]["ended_by"], "operator");
+    running.stop().await.unwrap();
+    // The command may not have taken its slot before the stop.
+    std::fs::write(w.roles.0.join("run.1"), "{}").unwrap();
+    std::fs::remove_file(w.roles.0.join("gate.1")).unwrap();
+    let running = w.start().await;
+    w.h.ack(&one).await;
+    w.beats(3).await;
+    assert_eq!(w.roles.runs().len(), 1);
+    let failed = w.turns("failed");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].body["ending"], json!({"kind":"restart"}));
+    assert!(w.h.doc(SEAT).await.get("again").is_none());
     running.stop().await.unwrap();
     w.check();
 }

@@ -15,6 +15,9 @@ const NOTE: &str = "note.distil";
 /// The most notes of one turn, as roles takes them (units/roles/src/lines.rs `MAX_NOTES`).
 const MOST: usize = 50;
 
+/// In a turn on workers' lines: who asked for its end.
+pub(super) const ENDED_BY: &str = "ended_by";
+
 /// Whether the note is a worker's lines. One that names a task goes to its topic.
 pub(super) fn is(msg: &Message) -> bool {
     msg.env.kind == NOTE && dispatch::task(msg).is_null()
@@ -88,10 +91,10 @@ impl Due {
         is(msg) && self.scheduled && self.again(msg).is_none() && !ticked()
     }
 
-    /// Whether its turn can take others beside it, so that the inbox is to have given them.
+    /// Whether its turn takes those that are due beside it, so that the inbox is to have
+    /// given them. A turn that runs again has its notes from the document.
     pub fn with_others(&self, msg: &Message) -> bool {
-        let many = |notes: &Vec<String>| notes.len() > 1;
-        is(msg) && self.again(msg).map_or(self.scheduled, many)
+        is(msg) && self.scheduled && self.again(msg).is_none()
     }
 }
 
@@ -119,7 +122,8 @@ impl Gather {
         }
     }
 
-    /// The same for an inbox that was not read for a time.
+    /// The same for an inbox that was not read for a time, and at each new tick: a note that
+    /// the hub took before it can still be on its way here.
     pub fn resumed(&mut self, now: Time) {
         let ticks = self.ticks.take();
         *self = Self {
@@ -219,9 +223,50 @@ impl SeatRt {
         let mut doc = bus.record(&self.doc).await?;
         if let Some(next) = gathered(&doc.value, tick) {
             doc.save(bus, next).await?;
+            self.gather.resumed(bus.hub.clock().now());
         }
         drop(doc);
         Ok(d.ack().await?)
+    }
+
+    /// Have here every note that runs once more, by the rows of the seat's document. The
+    /// inbox may give one late, or not at all where a `moved` note brought it, which is
+    /// settled once the first turn is its end.
+    pub(super) async fn reassemble(&mut self, bus: &Bus) -> Result<()> {
+        let mut doc = bus.record(&self.doc).await?;
+        let of_lines = |row: &&Value| row["notes"].is_array();
+        let mut gone = Vec::new();
+        let rows = list(&doc.value, "again").iter().filter(of_lines);
+        let wanted: Vec<String> = rows.flat_map(ids).collect();
+        for id in wanted {
+            let here = |d: &Delivery| d.message.as_ref().is_ok_and(|msg| msg.env.id == id);
+            if self.pending.iter().any(here) {
+                continue;
+            }
+            match bus.hub.fetch(&id).await?.filter(is) {
+                // Its own delivery takes the place of this one where it still comes.
+                Some(msg) => held::queue(&mut self.pending, Delivery::detached(msg)),
+                None => gone.push(id),
+            }
+        }
+        if gone.is_empty() {
+            return Ok(());
+        }
+        tracing::warn!("the hub holds these notes no longer, so they do not run again: {gone:?}");
+        let mut next = doc.value.clone();
+        let mut rows = list(&next, "again").to_vec();
+        for row in rows.iter_mut().filter(|row| row["notes"].is_array()) {
+            let mut notes = ids(row);
+            notes.retain(|id| !gone.contains(id));
+            row["notes"] = json!(notes);
+        }
+        rows.retain(|row| row["notes"] != json!([]));
+        if !rows.is_empty() {
+            next["again"] = json!(rows);
+        } else if let Some(fields) = next.as_object_mut() {
+            fields.remove("again");
+        }
+        doc.save(bus, next).await
     }
 
     /// How many notes something keeps back. One that waits for its tick is none of them.
@@ -260,6 +305,34 @@ fn ends(note: &mut Value, turn: &Value) {
     ways::settle(note, "done");
 }
 
+/// Whether roles takes the note beside others (units/roles/src/lines.rs, `check`): it refuses
+/// the whole request for one that it does not. Such a note, as one that was moved here from
+/// another seat, has a turn of its own, so that it costs no other one its turns.
+pub(super) fn fits(bus: &Bus, cfg: &SeatConfig, msg: &Message) -> bool {
+    let env = &msg.env;
+    let host = env.sender.strip_prefix("bridge.");
+    is(msg)
+        && env.v == 1
+        && env.to.as_deref() == Some(cfg.name.as_str())
+        && env.to_parts.is_none()
+        && env.about.as_ref().is_none_or(|about| about.issue.is_none())
+        && host.is_some_and(kit::hub::is_host)
+        && bus.check("note.distil.v1", &msg.body).is_ok()
+        // The contract cannot say this one.
+        && !list(&msg.body, "lines").is_empty()
+}
+
+/// Why no turn can take the first note of `job`: roles reads no request over the limit.
+pub(super) fn too_large(job: &Job) -> Result<Option<String>> {
+    let bytes = serde_json::to_vec(&job.request)?.len();
+    Ok((bytes > MAX_REQUEST_BYTES).then(|| {
+        format!(
+            "the request of its turn would have {bytes} bytes, over the {MAX_REQUEST_BYTES} \
+             that a role reads, so only a drop gets past it"
+        )
+    }))
+}
+
 /// Take out of `pending`, the oldest first, the notes that go into the turn of `job` beside
 /// its first one: those that are due, or for a turn that runs again (`row`) those of the
 /// first try. As many as the turn and its request may have.
@@ -273,7 +346,10 @@ pub(super) async fn others(
     row: Option<&Value>,
 ) -> Result<Vec<(Delivery, Claim)>> {
     let same = row.map(ids);
-    let mut room = MAX_REQUEST_BYTES.saturating_sub(serde_json::to_vec(&job.request)?.len());
+    let size = |value: &Value| serde_json::to_vec(value).map(|text| text.len());
+    let mut room = MAX_REQUEST_BYTES.saturating_sub(size(&job.request)?);
+    // What a note may have that is the only one of its request.
+    let alone = room + size(&job.request["notes"][0])?;
     let mut found = Vec::new();
     let mut i = 0;
     while found.len() + 1 < MOST
@@ -283,7 +359,7 @@ pub(super) async fn others(
             let id = &msg.env.id;
             let takes = match &same {
                 Some(same) => same.contains(id),
-                None => is(msg) && !due.waits(msg) && due.again(msg).is_none(),
+                None => !due.waits(msg) && due.again(msg).is_none() && fits(bus, cfg, msg),
             };
             takes && !known.stays(msg) && !list(&job.turn, "notes").iter().any(|n| n == id)
         });
@@ -311,9 +387,19 @@ pub(super) async fn others(
             }
             None => json!({"seat":cfg.seat(),"note":msg.env.id,"seq":msg.place.seq}),
         };
-        if !job.add(cfg, msg, d.delivered, &mut room)? {
+        let row = completion::note_row(msg, d.delivered);
+        let bytes = size(&row)?;
+        if bytes > alone {
+            // It has no turn at all ([`too_large`]), so none of the later ones waits for it.
+            i += 1;
+            continue;
+        }
+        // With the comma before it.
+        if bytes + 1 > room {
             break;
         }
+        room -= bytes + 1;
+        job.add(cfg, msg, row);
         let at = old.map(|old| old.revision);
         let d = pending.remove(i).context("no note")?;
         found.push((d, Claim { key, note, at }));
@@ -473,11 +559,12 @@ pub(super) async fn fence(bus: &Bus, value: &Value) -> Result<bool> {
 }
 
 /// The row of the notes that run once more, where `turn` died by its result `out` before it
-/// asked the forge for anything. One that a person ended did not die, and after a second
-/// death the notes are over: the end of the turn names them.
+/// asked the forge for anything. One that a person ended did not die, whatever its command
+/// made of that, and after a second death the notes are over: the end of the turn names them.
 pub(super) fn died(turn: &Value, out: &TurnOut) -> Option<Value> {
     let ending = out.ending.as_ref().map(|ending| &ending["kind"]);
-    let ended = ending.is_some_and(|kind| kind == "controller-ended");
+    let ended =
+        turn.get(ENDED_BY).is_some() || ending.is_some_and(|kind| kind == "controller-ended");
     if !on_lines(turn) || out.outcome == "clean" || ended {
         return None;
     }
@@ -487,6 +574,25 @@ pub(super) fn died(turn: &Value, out: &TurnOut) -> Option<Value> {
         return None;
     }
     Some(json!({"notes":turn["notes"],"turn":turn["id"]}))
+}
+
+/// Whether the turn runs again on notes that keep the end by the first one. That was stated
+/// with the first turn, and they get no other.
+pub(super) fn ended_before(turn: &Value) -> bool {
+    turn["again"]["notes"].is_array()
+}
+
+/// Keep in the turn on workers' lines that `by` ended it, before that is answered: a restart
+/// that cuts it short then does not take it for one that died.
+pub(super) async fn ended(bus: &Bus, doc: &Document, turn: &str, by: &str) -> Result<()> {
+    let mut doc = bus.record(doc).await?;
+    let runs = &doc.value["turn"];
+    if runs["id"] != turn || !on_lines(runs) || runs.get(ENDED_BY).is_some() {
+        return Ok(());
+    }
+    let mut next = doc.value.clone();
+    next["turn"][ENDED_BY] = json!(by);
+    doc.save(bus, next).await
 }
 
 /// Note in the turn on workers' lines that the request `id` to the forge goes out. It is
@@ -635,6 +741,7 @@ mod tests {
         (clean.outcome, clean.ending) = ("clean".into(), None);
         assert!(died(&turn, &clean).is_none());
         for (key, value) in [
+            (ENDED_BY, json!("operator")),
             ("again", json!({"notes":["a","b"],"turn":"s"})),
             ("spoke", json!(["write"])),
             ("binding", json!(1)),
@@ -671,26 +778,35 @@ mod tests {
         let value = json!({"gathered":{"tick":"t","at":"2026-12-25T02:00:00Z"}});
         let due = Due::of("architect", &scheduled(), &value);
         let part = MAX_REQUEST_BYTES * 2 / 5;
-        for (sizes, taken) in [(vec![10; 60], 50), (vec![part, part, part, 10], 2)] {
+        for (sizes, expected) in [
+            (vec![10; 60], (0..50).collect::<Vec<usize>>()),
+            (vec![part, part, part, 10], vec![0, 1]),
+            // One that has no room in any request is passed over.
+            (vec![10, MAX_REQUEST_BYTES, 10], vec![0, 2]),
+        ] {
+            let taken = expected.len();
             let mut pending = VecDeque::new();
             for (n, size) in sizes.iter().enumerate() {
-                let body = json!({"text":"x".repeat(*size)});
+                let body = json!({"layer":"core","from":"x".repeat(*size),
+                    "lines":[{"line":"Drain once.","rests_on":"WRK-1"}]});
                 let seq = n as u64 + 1;
                 let taken = "2026-12-25T01:00:00Z";
-                let msg = message(NOTE, &format!("n-{n}"), seq, taken, body);
+                let mut msg = message(NOTE, &format!("n-{n}"), seq, taken, body);
+                msg.env.to = Some("architect".into());
                 pending.push_back(Delivery::detached(msg));
             }
             let first = pending.pop_front().unwrap();
             let msg = first.message.as_ref().unwrap();
             let now = bus.hub.clock().now();
             let mut job = Job::new(&cfg, &Value::Null, 1, msg, 1, now);
+            assert_eq!(too_large(&job).unwrap(), None);
             let known = passed::Known::default();
             let more = others(&bus, &cfg, &known, &mut pending, &mut job, &due, None)
                 .await
                 .unwrap();
             assert_eq!(more.len() + 1, taken);
             assert_eq!(pending.len(), sizes.len() - taken);
-            let expected: Vec<_> = (0..taken).map(|n| format!("n-{n}")).collect();
+            let expected: Vec<_> = expected.iter().map(|n| format!("n-{n}")).collect();
             assert_eq!(ids(&job.turn), expected);
             assert_eq!(list(&job.request, "notes").len(), taken);
             assert_eq!(list(&job.turn["start"], "notes").len(), taken);
