@@ -117,6 +117,9 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
                         let [value, next @ ..] = tail else {
                             return Err(usage("--repo needs a value"));
                         };
+                        if value.starts_with("--") {
+                            return Err(usage("--repo needs a value"));
+                        }
                         (*value, next)
                     }
                 };

@@ -126,7 +126,8 @@ fn argument_parsing_accepts_valid_forms_and_rejects_bad_invocations_with_usage()
             repo: Some("alpha.repo_1".into()),
         })
     );
-    // Leading hyphen is valid in kit::hub::is_repo and doc.coordinator.blocked.v1.
+    // Leading hyphen is valid in kit::hub::is_repo and doc.coordinator.blocked.v1;
+    // literal double-dash names are passed inline via --repo=--name.
     for args in [
         &["blocked", "--repo", "-leading"][..],
         &["blocked", "--repo=-leading"],
@@ -140,6 +141,14 @@ fn argument_parsing_accepts_valid_forms_and_rejects_bad_invocations_with_usage()
             "{args:?}"
         );
     }
+    let args = ["blocked", "--repo=--name"];
+    let got = blocked::asked(&ctx(&args)).unwrap();
+    assert_eq!(
+        got,
+        Some(Asked {
+            repo: Some("--name".into()),
+        })
+    );
 
     // Unrelated verbs return None so other handlers run.
     for other in [
@@ -165,6 +174,9 @@ fn argument_parsing_accepts_valid_forms_and_rejects_bad_invocations_with_usage()
 
     for bad in [
         &["blocked", "--repo"][..],
+        &["blocked", "--repo", "--unknown"],
+        &["blocked", "--repo", "--repo"],
+        &["blocked", "--repo", "--repo", "hgl-ai"],
         &["blocked", "--repo", ""],
         &["blocked", "--repo="],
         &["blocked", "--repo", "a/b"],
@@ -426,6 +438,10 @@ async fn leading_hyphen_repo_can_be_listed_and_filtered() {
     let doc = waits_doc("-leading", 3, "-leading#2");
     coord.doc_create(&key, doc).await.unwrap();
 
+    let key = blocked_key("--double", 5);
+    let doc = waits_doc("--double", 5, "--double#1");
+    coord.doc_create(&key, doc).await.unwrap();
+
     let key = blocked_key("other", 4);
     let doc = waits_doc("other", 4, "other#1");
     coord.doc_create(&key, doc).await.unwrap();
@@ -438,6 +454,15 @@ async fn leading_hyphen_repo_can_be_listed_and_filtered() {
     assert_eq!(list.len(), 1);
     assert_eq!(list[0]["task"], json!({ "repo": "-leading", "issue": 3 }));
     assert!(done.text.contains("-leading#3 (rev 1)"), "{}", done.text);
+
+    let filter = blocked::asked(&ctx(&["blocked", "--repo=--double"]))
+        .unwrap()
+        .unwrap();
+    let done = blocked::show(&reader, &filter).await.unwrap();
+    let list = done.value["blocked"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["task"], json!({ "repo": "--double", "issue": 5 }));
+    assert!(done.text.contains("--double#5 (rev 2)"), "{}", done.text);
 }
 
 struct FaultyReadHub {

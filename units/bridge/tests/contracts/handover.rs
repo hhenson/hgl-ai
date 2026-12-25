@@ -39,10 +39,8 @@ async fn running_turn(w: &W) -> (Place, Value) {
     w.roles.hold(1);
     w.roles.pipes_reply(1);
     let place = w.assign("long").await;
-    w.roles.replied(1).await;
-    w.h.p
-        .hub
-        .until(|hub| !messages(hub, "evt.bridge.turn").is_empty())
+    w.roles.replied(&w.h.p.hub, 1).await;
+    w.h.until(|hub| !messages(hub, "evt.bridge.turn").is_empty())
         .await;
     (place, w.h.doc(DOC).await)
 }

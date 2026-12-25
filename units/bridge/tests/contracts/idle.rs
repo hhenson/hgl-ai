@@ -1,7 +1,6 @@
 //! That a worker has nothing open is in its turn's end, with what was refused
 //! (hgl-ai#3641).
 use super::*;
-use futures::StreamExt;
 use hgl_ai_kit::Deliveries;
 
 const WHY: &str = "no builder reads this address";
@@ -14,10 +13,11 @@ async fn builder(w: &W) -> (std::sync::Arc<dyn hgl_ai_kit::Hub>, Deliveries) {
 
 /// The builder refuses the next request. Its id.
 async fn refuse(
+    w: &W,
     (hub, requests): &mut (std::sync::Arc<dyn hgl_ai_kit::Hub>, Deliveries),
     why: &str,
 ) -> String {
-    let asked = requests.next().await.unwrap().unwrap();
+    let asked = w.h.next_delivery(requests).await;
     let m = asked.message.clone().unwrap();
     let reply = json!({"id":m.env.id,"state":"refused","reason":why});
     hub.answer(&m, reply).await.unwrap();
@@ -59,7 +59,7 @@ async fn a_refused_ready_build_leaves_its_worker_idle_with_the_reason() {
     w.bind("impl", 1).await;
     w.roles.answers(with_usage(H1));
     w.assign("work").await;
-    let id = refuse(&mut service, WHY).await;
+    let id = refuse(&w, &mut service, WHY).await;
     let end = ends(&w, DOC, 1).await.remove(0);
     assert_eq!(end["outcome"], "clean");
     assert_eq!(end["idle"], refusal(&id));
@@ -72,7 +72,7 @@ async fn a_refused_ready_build_leaves_its_worker_idle_with_the_reason() {
     assert_eq!(requested(&w), 1);
     // A turn whose build is accepted waits for it.
     w.assign("again").await;
-    let asked = service.1.next().await.unwrap().unwrap();
+    let asked = w.h.next_delivery(&mut service.1).await;
     let m = asked.message.clone().unwrap();
     let reply = json!({"id":m.env.id,"state":"accepted","value":{"id":m.body["id"]}});
     service.0.answer(&m, reply).await.unwrap();
@@ -92,7 +92,7 @@ async fn an_open_ask_or_a_waiting_note_leaves_no_worker_idle() {
         w.bind("impl", 1).await;
         w.roles.answer(1, with_usage(H1));
         w.assign("work").await;
-        let asked = service.1.next().await.unwrap().unwrap();
+        let asked = w.h.next_delivery(&mut service.1).await;
         // The turn still runs: it waits for the builder's reply.
         if note {
             w.assign("next").await;
@@ -205,7 +205,7 @@ async fn a_restart_after_a_refusal_states_one_end_and_asks_for_no_build() {
             w.h.p.hub.cut("evt.bridge.turn", 1);
         }
         w.assign("work").await;
-        let asked = service.1.next().await.unwrap().unwrap();
+        let asked = w.h.next_delivery(&mut service.1).await;
         let m = asked.message.clone().unwrap();
         let resolved = w.h.p.hub.gate(&format!("put:{DOC}"));
         let end = w.h.p.hub.gate(&format!("put:{DOC}"));
