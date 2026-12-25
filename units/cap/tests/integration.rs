@@ -1401,7 +1401,8 @@ printf '%s\n' "$diff_out" | grep -q -- '+second'
 test "$(git -C "$SRC" rev-parse refs/heads/topic)" = "$REV_B"
 test "$(git -C "$SRC" rev-parse refs/bisect/bad)" = "$REV_B"
 test "$(git -C "$SRC" ls-files)" = "file.txt"
-test -z "$(git -C "$SRC" status --porcelain)"
+status_out=$(git -C "$SRC" status --porcelain)
+test -z "$status_out"
 if git -C "$SRC" rev-parse --verify FETCH_HEAD >/dev/null 2>&1; then exit 25; fi
 if git -C "$SESSION" log -1 >/dev/null 2>&1; then exit 10; fi
 test "$(git -C "$STANDALONE" log -1 --format=%H)" = "$STANDALONE_REV"
