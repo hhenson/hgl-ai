@@ -1,0 +1,28 @@
+{
+  "env": {
+    "id": "run-20261227-010001-5e6f70",
+    "kind": "evt.integration.run",
+    "v": 1,
+    "time": "20261227T012500Z",
+    "sender": "integration",
+    "about": {
+      "repo": "hgl-ai"
+    }
+  },
+  "body": {
+    "run": "20261227-010001-5e6f70",
+    "repo": "hgl-ai",
+    "commit": "0123456789abcdef0123456789abcdef01234567",
+    "started_at": "20261227T010001Z",
+    "ended_at": "20261227T012500Z",
+    "asked_by": "tick",
+    "result": "passed",
+    "failed": [],
+    "flaky": [
+      {
+        "target": "builder",
+        "test": "real_cap_stops_a_step"
+      }
+    ]
+  }
+}

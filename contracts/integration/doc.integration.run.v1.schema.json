@@ -1,0 +1,179 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.integration.run.<repo>.<commit>, the repository as key-token.v1: the last run of the integration tier on that commit (hgl-ai#5152, the design on hgl-ai#3932), under way or ended. The fields are those of evt.integration.run; added: `state` and `issues`. A new run of the commit takes the place of the last one, so a reader counts a pass only where `state` is `ended` and `result` is `passed`. No field holds a test's output (hgl-ai#3464): the log stays on the host, and a name that does not match the pattern is left out.",
+  "type": "object",
+  "required": [
+    "run",
+    "state",
+    "repo",
+    "commit",
+    "started_at",
+    "asked_by"
+  ],
+  "properties": {
+    "run": {
+      "description": "The run's id, which the unit gives.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "state": {
+      "description": "`ended`: the result is there.",
+      "type": "string",
+      "enum": [
+        "running",
+        "ended"
+      ]
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+    },
+    "commit": {
+      "description": "The commit of the forge's `main` that it ran on.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "started_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "ended_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "asked_by": {
+      "description": "What started it: `tick`, the scheduler's, or the hub identity that sent the request, such as `release` or `operator`. A request that joined a run changes nothing here.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+    },
+    "result": {
+      "description": "Only `passed` is a pass: every target passed, a flaky test included. `failed`: a target failed twice. `not_run`: it could not run or was stopped, see `reason`; it says nothing of the commit.",
+      "type": "string",
+      "enum": [
+        "passed",
+        "failed",
+        "not_run"
+      ]
+    },
+    "failed": {
+      "description": "What failed, and failed again when its target ran once more. Absent or empty with the result `failed`: no name of this form could be read.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "target"
+        ],
+        "properties": {
+          "target": {
+            "description": "The kit, a unit or a package of `integration/`, by its name.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_:-]+$"
+          },
+          "test": {
+            "description": "The test's name. Absent where none is known, as after a compile error.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_:]+$"
+          }
+        }
+      }
+    },
+    "flaky": {
+      "description": "What failed, and passed when its target ran once more.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "target"
+        ],
+        "properties": {
+          "target": {
+            "description": "The kit, a unit or a package of `integration/`, by its name.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_:-]+$"
+          },
+          "test": {
+            "description": "The test's name. Absent where none is known, as after a compile error.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_:]+$"
+          }
+        }
+      }
+    },
+    "reason": {
+      "description": "not_run: why, such as a missing tool, the time limit, or the operator's reason with `end`. In the unit's or the operator's words, never the run's output.",
+      "type": "string",
+      "minLength": 1
+    },
+    "issues": {
+      "description": "ended: the numbers of the open issues in `repo` that name what failed, or why it did not run. Absent until they are known.",
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 1
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "description": "running: no result yet.",
+      "properties": {
+        "state": {
+          "const": "running"
+        },
+        "ended_at": {
+          "enum": [],
+          "description": "Absent. No value passes an empty enum."
+        },
+        "result": {
+          "enum": [],
+          "description": "Absent. No value passes an empty enum."
+        }
+      }
+    },
+    {
+      "properties": {
+        "state": {
+          "const": "ended"
+        }
+      },
+      "required": [
+        "ended_at",
+        "result"
+      ],
+      "oneOf": [
+        {
+          "description": "passed: nothing in `failed`.",
+          "properties": {
+            "result": {
+              "const": "passed"
+            },
+            "failed": {
+              "type": "array",
+              "items": {
+                "enum": [],
+                "description": "The list is empty. No value passes an empty enum."
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "result": {
+              "const": "failed"
+            }
+          }
+        },
+        {
+          "properties": {
+            "result": {
+              "const": "not_run"
+            }
+          },
+          "required": [
+            "reason"
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -12,7 +12,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Context as _, Result, anyhow, ensure};
@@ -153,6 +156,8 @@ enum End {
 struct Stand {
     due: Option<Due>,
     end: Option<End>,
+    /// The number of the try that ended so.
+    ended: u64,
     /// What each try found, until it is written down.
     news: Vec<News>,
     /// Since something was, not every event of its stops has gone out.
@@ -320,6 +325,17 @@ impl std::fmt::Display for Pinned {
 
 impl std::error::Error for Pinned {}
 
+/// How a sync stands for a run that waits for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Since {
+    /// Nobody asked for one.
+    Unasked,
+    Open,
+    Passed,
+    /// It tells of its own stop.
+    Stopped,
+}
+
 pub struct Syncer {
     hub: Arc<dyn Hub>,
     list: Arc<List>,
@@ -327,7 +343,10 @@ pub struct Syncer {
     forge: Arc<dyn Forge>,
     github: Arc<dyn Github>,
     stands: Mutex<BTreeMap<String, Stand>>,
+    /// Counts the wishes and the tries, in one order.
+    count: AtomicU64,
     wake: Notify,
+    ended: Notify,
 }
 
 impl Syncer {
@@ -345,7 +364,9 @@ impl Syncer {
             forge,
             github,
             stands: Mutex::default(),
+            count: AtomicU64::new(0),
             wake: Notify::new(),
+            ended: Notify::new(),
         }
     }
 
@@ -363,8 +384,9 @@ impl Syncer {
 
     // --- Wanting one --------------------------------------------------------------------
 
-    /// Sync this repository now, with a new limit. An error says why it is not synced here.
-    pub fn ask(&self, repo: &str) -> Result<(), String> {
+    /// Sync this repository now, with a new limit. The number of the wish, for [`Self::since`];
+    /// an error says why it is not synced here.
+    pub fn ask(&self, repo: &str) -> Result<u64, String> {
         if !listed(&self.list, repo) {
             return Err(format!("{repo} is not in the release list"));
         }
@@ -373,8 +395,7 @@ impl Syncer {
                 "the unit does not sync {repo}: `serves` of [release.sync] does not name it"
             ));
         }
-        self.want([repo.to_owned()]);
-        Ok(())
+        Ok(self.want([repo.to_owned()]))
     }
 
     /// Sync every repository that the settings name.
@@ -382,12 +403,22 @@ impl Syncer {
         self.want(self.figures().serves);
     }
 
-    fn want(&self, repos: impl IntoIterator<Item = String>) {
+    fn want(&self, repos: impl IntoIterator<Item = String>) -> u64 {
         let at = self.now();
+        let mut stands = self.stands();
+        let asked = self.number();
         for repo in repos {
-            self.stands().entry(repo).or_default().due = Some(Due { at, failed: None });
+            stands.entry(repo).or_default().due = Some(Due { at, failed: None });
         }
+        drop(stands);
         self.wake.notify_one();
+        asked
+    }
+
+    /// The next number. It is taken with `stands` locked, so a try that takes a wish has a
+    /// higher one than the wish.
+    fn number(&self) -> u64 {
+        self.count.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     // --- Doing it -----------------------------------------------------------------------
@@ -486,11 +517,35 @@ impl Syncer {
         self.figures().serves(repo) && !self.stands().get(repo).is_some_and(passed)
     }
 
+    /// How the sync of `repo` has gone that was asked for with the number `asked`. One that was
+    /// under way at that time may have read the forge before, and says nothing.
+    pub fn since(&self, repo: &str, asked: u64) -> Since {
+        match self.stands().get(repo) {
+            None => Since::Unasked,
+            Some(Stand { due: Some(_), .. }) => Since::Open,
+            Some(Stand { end, ended, .. }) => match end {
+                Some(End::Synced(..)) if *ended > asked => Since::Passed,
+                Some(End::Stopped { .. }) if *ended > asked => Since::Stopped,
+                // It is under way.
+                _ => Since::Open,
+            },
+        }
+    }
+
+    /// Wait until a sync has passed or stopped since the last time.
+    pub async fn ended(&self) {
+        self.ended.notified().await;
+    }
+
     /// Sync a repository, and note how that went.
     async fn try_one(&self, repo: &str, figures: &Figures, tried: &mut BTreeSet<String>) {
         tried.insert(repo.to_owned());
         // A wish that comes from now on is another one.
-        let was = self.stands().entry(repo.to_owned()).or_default().due.take();
+        let (was, number) = {
+            let mut stands = self.stands();
+            let was = stands.entry(repo.to_owned()).or_default().due.take();
+            (was, self.number())
+        };
         let mut now = Try::new();
         let went = match self
             .list
@@ -514,8 +569,9 @@ impl Syncer {
         let error = match went {
             Ok(commit) => {
                 tracing::info!(%repo, %commit, "synced");
-                stand.end = Some(End::Synced(now, commit));
+                (stand.end, stand.ended) = (Some(End::Synced(now, commit)), number);
                 stand.news.push(News { way, stop: None });
+                self.ended.notify_one();
                 return;
             }
             Err(e) => e,
@@ -561,6 +617,8 @@ impl Syncer {
             reason,
             command,
         });
+        stand.ended = number;
+        self.ended.notify_one();
     }
 
     /// GitHub's `main` up to the forge's.

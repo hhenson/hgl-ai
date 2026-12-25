@@ -386,6 +386,10 @@ pub struct Message {
     /// A seat's: the model that said it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The owner's: the row of the deputy's menu that they asked for with it. Read and kept,
+    /// and not set yet: the contract gets the field first (hgl-ai#5034).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_model: Option<String>,
     /// Pasted text was left out of it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub left_out: bool,
@@ -575,7 +579,8 @@ pub struct Thread {
     /// The repositories that the thread is about, sorted ([`Thread::find_projects`]).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub projects: BTreeSet<String>,
-    /// The owner's choice of a model for the thread, a row of the deputy's menu.
+    /// The owner's choice of a model for the thread, a row of the deputy's menu: the start's,
+    /// or that of the newest message whose choice stays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// The day whose words of the terminal this conversation holds.

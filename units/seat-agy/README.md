@@ -29,8 +29,11 @@ confined command agree on the login. Cap already restores the service `HOME` for
 `run` only. Write `home` as cap’s service `HOME` is spelled: the adaptor refuses
 `.`, `..` and repeated or trailing `/`, and cap compares login link targets byte
 for byte, so a symlinked alias grants no token read. The adaptor checks
-ownership, file type and write permissions. Even with a single file, the CLI
-version selects the legacy token before 1.6 and unified from 1.6 onward. Only the
+ownership, file type and write permissions. It then takes the token file that the
+CLI itself reads. Before 1.6 that is `antigravity-oauth-token`. From 1.6 on it is
+`antigravity-oauth-token-unified` while `antigravity-oauth-token-unified-session` is
+beside it, and the plain name without that file, whatever else is there (seen with
+1.6.1 and 1.6.4). A sign-in may leave either layout. Only the
 #2458 migration link from the legacy name to the same directory’s checked unified
 file is allowed. A missing or blank active token leaves the binding signed out
 even if the other file still holds an old token. `where` then unlinks the
@@ -46,11 +49,13 @@ replaces a newer one. `where` copies it into the binding for a confined run.
 letters use `case-` plus the key’s lowercase SHA-256 digest so case-insensitive
 storage separates both homes and forgotten-session records. Only that directory
 becomes HOME for a turn, including its `models` preflight. It links the
-selected native token and its optional unified session file. Cap needs the
-checked file reads in #2730 before confined deployment. A denied read stops
+selected native token, and with the unified one its session file. A confined turn
+reads them through cap, which grants the regular files that these links name
+(#2730). A denied read stops
 the turn. Under Seatbelt the turn validates the prepared links and reads
-only the pinned native token. The optional session file may be gone, large or
-unreadable (#2806). A regular file the CLI writes at a token or
+only the pinned native token. The session file may be large or unreadable
+(#2806). Without it the CLI would read the plain name, so a turn that finds it
+gone asks for `where`. A regular file the CLI writes at a token or
 session name in the binding, as a refresh does, is never a login: `where` and an
 unconfined turn unlink it and relink the native file, and a Seatbelt turn asks
 for `where` (#2794). A directory or other link there is refused. Each name is
@@ -65,7 +70,7 @@ Git configuration and GitHub CLI configuration follow the binding home.
 
 ## The transcript of an ended task
 
-`forget` moves the conversations of the binding (`<id>.pb`) to
+`forget` moves the conversations of the binding (`<id>.db`, earlier `<id>.pb`) to
 `<login>/sessions/.ended/<binding>.<end, UTC>/` and deletes the rest of the
 directory, the login names too (#4655). A person reads them there. No run
 continues them. Links, files with a second name and anything else there go. A
@@ -101,8 +106,10 @@ management and handover. The stand-in keeps one conversation in
 `.gemini/antigravity-cli/conversations/<id>.pb` under the binding. Export
 prefixes the file with its id and a newline. Full import restores the bytes.
 Replay takes only user and assistant text from the stand-in’s message list
-and refuses opaque data. Real CLI layout, refresh and transfer remain for
-#2450. Both `describe` and `accepts` advertise no transfer beyond task-only.
+and refuses opaque data. The real CLI keeps
+`<id>.db`, a SQLite file, from 1.6 on (#5313): both are found, the database first.
+An export is refused while its log `<id>.db-wal` is not empty. Refresh and
+transfer remain for #2450. Both `describe` and `accepts` advertise no transfer beyond task-only.
 
 One command at a time holds a binding: a turn to its end, `where`, `export`,
 `import` and `forget`. Another is refused at once (#2801). It locks

@@ -36,7 +36,7 @@ use crate::{
     git::{Git, Remote},
     list::{From, List},
     redact::line,
-    sources::{Answered, Github, Tagged, wrong},
+    sources::{Answered, Github, Tagged, Unanswered, WorkflowRun, wrong},
 };
 
 /// What a token is for. The rights are those that GitHub's documentation names for the
@@ -843,10 +843,45 @@ impl Session<'_> {
         if there.await?.is_some() {
             return Ok(Put::Was);
         }
-        let path = ["actions", "workflows", file, "dispatches"];
-        let body = json!({ "ref": branch });
-        self.write(Method::POST, &path, &body).await?;
+        self.dispatch(file, branch).await?;
         Ok(Put::Made)
+    }
+
+    async fn dispatch(&self, file: &str, branch: &str) -> Result<()> {
+        ref_parts(&format!("heads/{branch}"))?;
+        let path = ["actions", "workflows", file, "dispatches"];
+        let (url, body) = (self.url(&path, &[])?, json!({ "ref": branch }));
+        // Without a token nothing is sent.
+        self.with_token(|_| ()).await?;
+        let reply = self.send(Method::POST, &url, Some(&body)).await;
+        let reply = reply.context(Unanswered)?;
+        match reply.status {
+            200..300 => Ok(()),
+            _ => Err(self.refused(&reply, &path.join("/"))),
+        }
+    }
+
+    /// The file of the workflow with this name. GitHub knows a new one only some time after it
+    /// came to `main`.
+    async fn file_of(&self, workflow: &str) -> Result<String> {
+        let path = ["actions", "workflows"];
+        let all = self.all(&path, &[], Some("workflows")).await?;
+        let named = |w: &&Value| w["name"] == workflow && w["state"] != "deleted";
+        let file = |w: &Value| {
+            let path = w["path"].as_str()?.strip_prefix(".github/workflows/")?;
+            Some(path.to_owned())
+        };
+        let files: Option<Vec<_>> = all.iter().filter(named).map(file).collect();
+        let files = files.context("GitHub gave a workflow without its file")?;
+        let repo = &self.repo;
+        match &files[..] {
+            [file] => Ok(file.clone()),
+            [] => bail!("GitHub knows no workflow `{workflow}` of {repo}"),
+            _ => bail!(
+                "GitHub knows several workflows `{workflow}` of {repo}: {}",
+                line(&files.join(", "))
+            ),
+        }
     }
 
     /// The checks at a commit, by name, each with its conclusion once it is over.
@@ -998,6 +1033,40 @@ impl Github for Client {
 
     async fn take_main(&self, repo: &str) -> Result<String> {
         self.take(repo).await
+    }
+
+    async fn branch(&self, repo: &str, branch: &str, commit: &str) -> Result<()> {
+        let name = format!("heads/{branch}");
+        let make = self.step(repo, Step::Branch).await?;
+        let held = make.at(&name).await?;
+        make.put(&name, commit, held.as_deref()).await.map(drop)
+    }
+
+    async fn rehearsal(
+        &self,
+        repo: &str,
+        workflow: &str,
+        branch: &str,
+        commit: &str,
+    ) -> Result<Option<WorkflowRun>> {
+        let watch = self.step(repo, Step::Watch).await?;
+        let file = watch.file_of(workflow).await?;
+        let run = watch.run(&file, commit, "workflow_dispatch", branch);
+        Ok(run.await?.map(|run| WorkflowRun {
+            id: run.id,
+            url: line(&run.html_url),
+            over: match run.over() {
+                Ok(false) => None,
+                Ok(true) => Some(Ok(())),
+                Err(why) => Some(Err(why.to_string())),
+            },
+        }))
+    }
+
+    async fn rehearse(&self, repo: &str, workflow: &str, branch: &str) -> Result<()> {
+        let start = self.step(repo, Step::Start).await?;
+        let file = start.file_of(workflow).await?;
+        start.dispatch(&file, branch).await
     }
 
     fn check(&self) -> Option<Check> {

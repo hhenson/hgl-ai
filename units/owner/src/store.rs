@@ -1385,7 +1385,7 @@ struct Input {
 
 async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
     let bad = |e: serde_json::Error| refuse(e.to_string());
-    let body: Body = serde_json::from_value(msg.body.clone()).map_err(bad)?;
+    let mut body: Body = serde_json::from_value(msg.body.clone()).map_err(bad)?;
     let mut signed: Signed = serde_json::from_value(msg.body.clone()).map_err(bad)?;
     signed.via = match msg.env.sender.as_str() {
         "console" => Some(Via::Page),
@@ -1393,7 +1393,12 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
         OPERATOR => Some(Via::Terminal),
         _ => None,
     };
-    // v1 has no such field, so there it is one that nobody knows.
+    // v1 has neither `model_stays` nor `session`, so there each is a field that nobody knows.
+    if msg.env.v > 1
+        && let Body::OwnerMessage { model_stays, .. } = &mut body
+    {
+        *model_stays = msg.body["model_stays"] == true;
+    }
     if msg.env.v > 1
         && let Some(session) = msg.body["session"].as_str()
     {

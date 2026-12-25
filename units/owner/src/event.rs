@@ -108,9 +108,13 @@ pub enum Body {
     },
     OwnerMessage {
         body: String,
-        /// The model for this message alone.
+        /// The model for this message, and with `model_stays` for the thread from now on.
         #[serde(default)]
         model: Option<String>,
+        /// Never read with the rest of a body: v1 has no such field, so the unit takes it from
+        /// v2 alone.
+        #[serde(skip)]
+        model_stays: bool,
     },
     Start {
         /// The seat to talk to, which the unit takes from the rules.
@@ -405,6 +409,7 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
             asks_back: false,
             thread_only: false,
             model: None,
+            asked_model: None,
             left_out: false,
         }
     };
@@ -612,7 +617,11 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
             t.answer = Some(a);
             t.messages.push(message(format!("Answer: {said}")));
         }
-        Body::OwnerMessage { body, .. } => {
+        Body::OwnerMessage {
+            body,
+            model,
+            model_stays,
+        } => {
             // Its seat is the operator's, which no bridge serves: a note would wait for ever.
             if let Some(day) = &t.day {
                 return Err(refuse(format!(
@@ -623,6 +632,14 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
             }
             if body.trim().is_empty() {
                 return Err(refuse("an empty message"));
+            }
+            if *model_stays {
+                if model.is_none() {
+                    return Err(refuse(
+                        "`model_stays` goes with a `model`, and there is none",
+                    ));
+                }
+                t.model.clone_from(model);
             }
             t.messages.push(message(body.clone()));
         }
@@ -1009,6 +1026,7 @@ mod tests {
         let good = Body::OwnerMessage {
             body: "Good.".into(),
             model: None,
+            model_stays: false,
         };
         let more = owner(C, "r-2", good);
         let t = fold(Some(&t), &more, "").unwrap();

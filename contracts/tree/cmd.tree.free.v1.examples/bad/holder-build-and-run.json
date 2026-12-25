@@ -1,0 +1,30 @@
+{
+  "args": [
+    "--request",
+    "free.json",
+    "--json"
+  ],
+  "exit": 1,
+  "request": {
+    "key": "host-a=demo=12",
+    "user": {
+      "kind": "turn",
+      "seat": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "demo",
+        "issue": 12
+      },
+      "turn": "20261219T090000Z-host-a-impl-demo-12-1-1"
+    }
+  },
+  "result": {
+    "error": "build 20261219-085000-4c2a19 has the tree",
+    "code": "in-use",
+    "holder": {
+      "kind": "build",
+      "build": "20261219-085000-4c2a19",
+      "run": "20261219-085100-c0ffee"
+    }
+  }
+}

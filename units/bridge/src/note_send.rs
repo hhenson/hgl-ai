@@ -489,6 +489,19 @@ impl Handler {
         Ok(())
     }
 
+    /// The life of the task that a build is of: a worker's own binding names it, and for
+    /// any other seat the binding of the task's implementor. None: the first.
+    async fn build_life(&self, seat: &kit::hub::Seat, about: &kit::About) -> Result<Option<u64>> {
+        if matches!(seat, kit::hub::Seat::Worker { .. }) {
+            let doc = self.bus.record(&self.doc).await?;
+            return Ok(bindings::task_life(&doc.value));
+        }
+        let repo = about.repo.as_deref().context("missing repository")?;
+        let issue = about.issue.context("missing task")?;
+        let life = topics::implementors_life(&self.bus, repo, issue).await?;
+        Ok(life.map(|(life, _)| life))
+    }
+
     /// The note that started the turn, where one alone did. An interrupted write of the
     /// document is not settled here: the event's own send says which ID it left open.
     async fn started_by(&self) -> Result<Option<Value>> {
@@ -705,11 +718,19 @@ impl Handler {
                     );
                     body["notify"] = json!(self.cfg.name);
                 }
-                Some(if kind == "req.builder.run" {
-                    "build"
+                if kind == "req.builder.run" {
+                    // Without it tree refuses the place of a task that was opened again.
+                    // The bridge alone names it, whatever the seat gave.
+                    let life = self.build_life(&seat, &about).await?;
+                    let fields = body.as_object_mut().context("invalid body")?;
+                    fields.remove("life");
+                    if let Some(life) = life {
+                        fields.insert("life".into(), json!(life));
+                    }
+                    Some("build")
                 } else {
-                    "test"
-                })
+                    Some("test")
+                }
             }
             "evt.roles.question" if body["type"] == "ask" => Some("question"),
             "evt.roles.asked" => {
@@ -1685,6 +1706,97 @@ mod relay_tests {
             assert!(handler.send(ask).now_or_never().is_none(), "{ask}");
             let live = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
             assert_eq!(live.value["asks"].as_array().unwrap().len(), n + 2);
+        }
+    }
+
+    /// The body of the build request that the seat `name` sends for task 12, whose own
+    /// text names a life. `own` and `implementors`: the lives that the two bindings name.
+    async fn build_asked(name: &str, own: Option<u64>, implementors: Option<u64>) -> Value {
+        const TURN: &str = "20261219T120000Z-one-seat-1";
+        let host = kit::testing::player::PLAYED_HOST;
+        let (p, mut handler) = bound_relay().await;
+        handler.cfg.name = name.into();
+        let role = match name.split('.').nth(1) {
+            Some("impl") => "implementor",
+            Some("debug") => "debugger",
+            _ => "designer",
+        };
+        handler.cfg.role = role.into();
+        handler.confirmed.store(true, Ordering::Release);
+        (handler.turn, handler.job) = (TURN.into(), TURN.into());
+        let binding = |life: Option<u64>| {
+            let mut binding = json!({"number":1,"host":host,"step":"s","request":"r"});
+            if let Some(life) = life {
+                binding["life"] = json!(life);
+            }
+            binding
+        };
+        let mut value = json!({"seat":handler.cfg.seat(),
+            "turn":{"id":TURN,"end_id":"t1-end","notes":["one"],"prepared":{},
+                "started_at":"20261219T120000Z"}});
+        if seat::is_bound(name) {
+            value["repo"] = json!("demo");
+            value["issue"] = json!(12);
+            value["bindings"] = json!([binding(own)]);
+            value["turn"]["binding"] = json!(1);
+        } else {
+            value["serving"] = json!(host);
+        }
+        let hub = &handler.bus.hub;
+        let key = seat::document(name);
+        // The debug worker's document is there from the start.
+        let live = hub.doc_get(&key).await.unwrap();
+        let written = match live {
+            Some(live) => hub.doc_update(&key, value.clone(), live.revision).await,
+            None => hub.doc_create(&key, value.clone()).await,
+        };
+        *handler.doc.lock().await = Record {
+            name: key,
+            revision: Some(written.unwrap()),
+            writing: None,
+            value,
+        };
+        let implementor = "worker.impl.demo.12";
+        if name != implementor {
+            let doc = json!({"seat":seat::parts(implementor).unwrap(),"repo":"demo","issue":12,
+                "bindings":[binding(implementors)]});
+            let key = seat::document(implementor);
+            hub.doc_create(&key, doc).await.unwrap();
+        }
+
+        let builder = p.connect(&p.identity("builder"));
+        let mut requests = builder.requests("builder").await.unwrap();
+        let ask = json!({"kind":"req.builder.run","about":{"repo":"demo","issue":12},
+            "body":{"id":"20261219-085000-4c2a19","repo":"demo","issue":12,
+                "head":"1".repeat(40),"purpose":"iterate","unit":"demo","life":7}});
+        let answer = async {
+            let asked = requests.next().await.unwrap().unwrap();
+            let m = asked.message.clone().unwrap();
+            let reply = Reply::refused("not now").body(&m.env.id);
+            builder.answer(&m, reply).await.unwrap();
+            m.body
+        };
+        let send = async { handler.send(&ask).await.unwrap() };
+        let (sent, body) = tokio::join!(send, answer);
+        assert_eq!(sent["state"], "refused", "{name}");
+        body
+    }
+
+    /// Tree makes the removed place of a reopened task again only for its new life.
+    #[tokio::test(start_paused = true)]
+    async fn a_build_request_names_the_life_of_its_task_from_the_binding_alone() {
+        const LIFE: u64 = 118204;
+        // A worker's own binding says it, and for the others the implementor's.
+        for (name, own, implementors) in [
+            ("worker.impl.demo.12", Some(LIFE), None),
+            ("worker.debug.demo.12", Some(LIFE), None),
+            ("topic.desk.demo.12", None, Some(LIFE)),
+            ("desk", None, Some(LIFE)),
+        ] {
+            let body = build_asked(name, own, implementors).await;
+            assert_eq!(body["life"], LIFE, "{name}");
+            let first = build_asked(name, None, None).await;
+            assert!(first.get("life").is_none(), "{name}");
         }
     }
 
@@ -3200,6 +3312,7 @@ mod relay_tests {
                         delivery: Some(Delivery::detached(note)),
                         topic: None,
                         claims: None,
+                        login: Value::Null,
                         decision: mpsc::channel(1).0,
                         warning: handler.warning.clone(),
                         ending: false,

@@ -622,7 +622,10 @@ async fn binds_due(p: &Player, ctx: &Ctx, n: usize) -> Vec<Message> {
         sent.filter(|m| m.body["rule"] == "bind-again")
             .collect::<Vec<_>>()
     };
-    let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+    let watch = tokio::spawn(hgl_ai_coordinator::watch(
+        ctx.hub.clone(),
+        Default::default(),
+    ));
     p.hub.until(|_| due().len() >= n).await;
     watch.abort();
     due()
