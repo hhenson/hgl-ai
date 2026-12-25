@@ -1,7 +1,9 @@
 //! Wide (`kit/` and `contracts/`) landing limits: allowed UTC hours and how many
 //! run at once (hgl-ai#5659), from real Git against played peers.
 use super::ahead::Run;
-use super::matrix::{ask_read, designers, install_checks, read, rig, rig_with, rows};
+use super::matrix::{
+    ask_read, contract_read_for, designers, install_checks, read, rig, rig_with, rows,
+};
 use super::repository::with_text;
 use super::*;
 use hgl_ai_kit::clock::parse_stamp;
@@ -998,6 +1000,10 @@ async fn lost_replies_for_recorded_contracts_gate_keep_order_ahead_of_release() 
         lander,
         running,
     };
+    designers(&run.fleet, &["designer"]).await?;
+    let trigger = run.fleet.hub("lander").events_tail().await?.seq;
+    ask_read(&run.fleet, trigger).await?;
+    read(&run.fleet).await?;
 
     let held_35 = |hub: &MemoryHub| {
         told(hub, 35)
@@ -1049,6 +1055,10 @@ async fn crash_after_retried_contracts_gate_preserves_priority_with_stack_ahead(
     run.fleet.figures(&format!(
         "retry_seconds={RETRY}\nlease_seconds={lease}\ngates_ahead=6\nstack_ahead=3"
     ))?;
+    designers(&run.fleet, &["designer"]).await?;
+    let trigger = run.fleet.hub("lander").events_tail().await?.seq;
+    let head_35 = run.fleet.on("refs/pull/35/head").await?;
+    contract_read_for(&run.fleet, trigger, 35, 13, &head_35).await?;
 
     let point = format!("put:{KEY}");
     let stop_before_save = async {
