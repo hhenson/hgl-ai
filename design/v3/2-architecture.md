@@ -445,8 +445,9 @@ task has less to find out again.
    provider's prompt cache serves them again in every session. A layer changes only by a
    new version.
 2. **A narrower layer adds to a wider one and may not contradict it.** A conflict is not
-   settled in silence. The role that meets one opens an issue against the narrower layer,
-   and until it is mended the record decides.
+   settled in silence. The role that meets one reports it, and until the narrower layer is
+   mended the record decides. A worker reports it in the `layer` lines of its handoff,
+   since it can open an issue in its task's repository only. Any other role opens an issue.
 3. **A topic has its own context.** A new topic starts from the base. A return to a
    topic continues that topic's session. So topics that are worked side by side neither
    mix nor lose state. For a worker the topic is its task. A control seat is given the
@@ -459,8 +460,9 @@ task has less to find out again.
    seat as a `distil` note, and none is sent where the worker had no line. That note names
    a layer and no task, so it opens no topic. The notes of a day go into one turn. Its
    session is its own, starts from the base and is forgotten when the turn ends. The
-   change is reviewed as any change is: the architect signs off the designer's, and the
-   operator checks the architect's. Nothing is appended by a tool ([workflow
+   change is reviewed as any change is. Three layers have one reader more: the architect
+   signs off the designer's, and the designer reads the architect's and the core. Nothing
+   is appended by a tool ([workflow
    13](4-workflows.md#13-a-topic-closes-and-a-layer-grows)).
 5. **A layer is a memory aid, not the record.** Decisions stay in issues and rulings.
    Where a layer and the record disagree, or two topics do, the record decides.
@@ -473,9 +475,9 @@ task has less to find out again.
    There is no special token format: a hosted model reads text only, invented shorthand
    takes more tokens and is understood worse, and a lossy compressor drops the exact
    wording that a rule needs.
-7. **A layer is measured.** Each has its own cap in tokens and its own keeper, the role
-   that looks after it, both stated at the head of its file: about 20,000 to 30,000
-   tokens for a role's layer. **checks** refuses a change that takes a layer past its cap.
+7. **A layer is measured.** Each has its own [cap in tokens and its own
+   keeper](#caps-and-keepers), the role that looks after it, both stated at the head of
+   its file. **checks** refuses a change that takes a layer past its cap.
    Lines go, or are merged or reworded, to save room only after a back-test, `hgl-ai
    backtest`, has replayed recorded questions against the short and the full text. The
    command is **roles**', which alone builds the start of a session. It is built when a
@@ -524,7 +526,7 @@ for each topic. That saves tokens and changes nothing else.
 # Core
 
 - Search the earlier rulings before you ask the owner. [WRK-1]
-- A unit test uses virtual time and starts no process. [WRK-12, hgl-ai#305]
+- A unit test uses virtual time and starts no process. [WRK-11, hgl-ai#305]
 
 ## Glossary
 
@@ -538,6 +540,21 @@ for each topic. That saves tokens and changes nothing else.
 - An item is one fact, 400 characters at most, with its records in brackets at the end.
   A line of the glossary has none, and a term stands there once.
 - The files are public: no host details, no credential, no local path.
+
+#### Caps and keepers
+
+The first caps, in tokens (the owner, 2026-12-25, hgl-ai#2451). A later change of a cap is a
+reviewed change of that layer's file.
+
+| Layer | Cap | Keeper | Who reads a change, beside the review by another family |
+| --- | --- | --- | --- |
+| Core | 6,000 | The architect | The designer |
+| A project's | 8,000 | The architect | Nobody |
+| The architect's | 20,000 | The architect | The designer (the owner, 2026-12-25) |
+| The designer's | 20,000 | The designer | The architect, by a sign-off |
+| Every other role's | 8,000 | The architect | Nobody |
+
+So the architect starts with at most 34,000 tokens and a worker with 22,000.
 
 ### The fleet seen by task
 
