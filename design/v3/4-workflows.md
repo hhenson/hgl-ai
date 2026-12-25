@@ -1131,7 +1131,7 @@ sequenceDiagram
     Ro->>F: the round end: git push (the task's branch)
     Note over Ro,L: the change is built, reviewed and landed as any change (workflows 2 to 5)
     Bu->>Bu: checks layers: the layer is under its cap, each line names its record
-    Rv->>L: the sign-off or the check that this layer needs
+    Rv->>L: the sign-off or the designer's read that this layer needs
     L->>F: git merge to main, which is the layer's new version
 ```
 
@@ -1155,8 +1155,10 @@ sequenceDiagram
   the task's own number, as for every change. A topic whose task is a change to a layer
   proposes nothing more when it closes. The change is made in the repository that holds
   the layer, and is built, reviewed and landed there. The architect signs off a change to
-  the designer's layer, and the operator checks a change to the architect's. What the
-  lander needs for it is a landing setting, as for every change.
+  the designer's layer. The designer reads a change to the architect's or to the core,
+  as it reads a change to a contract (the owner, 2026-12-25, hgl-ai#2451). What the lander
+  needs for it is a landing setting, as for every change: `signoff_paths` for the first
+  and `read_paths` for the second (to come: hgl-ai#5142 to #5145).
 - **A worker distils through the architect.** A worker's handoff record has a part for
   what it would add to a layer: a pitfall, a convention that it had to find out. When
   the worker is cleared, its role sends those lines to the architect seat as a `distil`
@@ -1188,7 +1190,8 @@ sequenceDiagram
   changes only by version, so the provider's prompt cache serves it again.
 - **A layer is no record.** The decision stays in its issue or its ruling, and the line
   names it. Where a layer and the record disagree, the record decides, and the role
-  that meets the conflict opens an issue against the layer.
+  that meets the conflict reports it ([page 2](2-architecture.md#context-in-layers),
+  point 2).
 - A ruling that changes is followed by a change to the lines that name it, by the same
   road.
 

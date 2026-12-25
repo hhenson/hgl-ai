@@ -729,8 +729,32 @@ mod tests {
         RunLock::new(&env, "host-a=demo=12").unwrap()
     }
 
+    /// Whether this process runs `test` alone. If not, a child has now done so.
+    ///
+    /// What another test starts has a copy of each descriptor of this process until its
+    /// exec. So where this process holds a lock, settling it would signal that test's child
+    /// (hgl-ai#5173).
+    fn alone(test: &str) -> bool {
+        const ALONE: &str = "HGL_AI_TEST_ALONE";
+        if std::env::var_os(ALONE).is_some_and(|v| v == test) {
+            return true;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("run_lock::tests::{test}")])
+            .env(ALONE, test)
+            .output()
+            .unwrap();
+        // A name that matches no test passes too.
+        let ran = String::from_utf8_lossy(&out.stdout).contains(" 1 passed;");
+        assert!(out.status.success() && ran, "{test}: {out:?}");
+        false
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_lock_whose_holder_cannot_be_ended_is_in_use() {
+        if !alone("a_lock_whose_holder_cannot_be_ended_is_in_use") {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let runs = lock(&dir);
         // This process is never a member, so its other descriptor stands for a survivor.
@@ -760,6 +784,9 @@ mod tests {
     /// hgl-ai#4880: the holder ends at TERM, and its child neither ends nor has the lock.
     #[tokio::test(start_paused = true)]
     async fn a_child_that_closed_the_lock_is_ended_after_its_holder() {
+        if !alone("a_child_that_closed_the_lock_is_ended_after_its_holder") {
+            return;
+        }
         use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
         let dir = tempfile::tempdir().unwrap();
         let runs = lock(&dir);

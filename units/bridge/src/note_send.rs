@@ -720,11 +720,19 @@ impl Handler {
                     );
                     body["notify"] = json!(self.cfg.name);
                 }
-                Some(if kind == "req.builder.run" {
-                    "build"
+                if kind == "req.builder.run" {
+                    // Without it tree refuses the place of a task that was opened again.
+                    // The bridge alone names it, whatever the seat gave.
+                    let life = self.build_life(&seat, &about).await?;
+                    let fields = body.as_object_mut().context("invalid body")?;
+                    fields.remove("life");
+                    if let Some(life) = life {
+                        fields.insert("life".into(), json!(life));
+                    }
+                    Some("build")
                 } else {
-                    "test"
-                })
+                    Some("test")
+                }
             }
             "evt.roles.question" if body["type"] == "ask" => Some("question"),
             "evt.roles.asked" => {
@@ -745,16 +753,6 @@ impl Handler {
                     && about.issue.is_none_or(|i| own["issue"] == i),
                 "another task"
             );
-        }
-        if kind == "req.builder.run" {
-            // Without it tree refuses the place of a task that was opened again. The
-            // bridge alone names it, whatever the seat gave.
-            let life = self.build_life(&seat, &about).await?;
-            let fields = body.as_object_mut().context("invalid body")?;
-            fields.remove("life");
-            if let Some(life) = life {
-                fields.insert("life".into(), json!(life));
-            }
         }
         self.bus
             .check(&format!("{kind}.v{v}"), &body)

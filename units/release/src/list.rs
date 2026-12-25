@@ -75,6 +75,9 @@ pub struct Proof {
     pub platform: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    /// The proof is a passed run of the unit `integration`. Absent or `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration: Option<bool>,
 }
 
 /// The side that changes first.
@@ -174,7 +177,22 @@ pub fn count(list: &List) -> String {
 impl List {
     /// The list of this version of the unit.
     pub fn own() -> Result<Self> {
-        Self::parse(OWN, &holder()?).context("the release list, units/release/release.toml")
+        Self::parse(OWN, &holder()?)
+            .and_then(Self::served)
+            .context("the release list, units/release/release.toml")
+    }
+
+    /// The list, if this version of the unit serves all of it. Nothing proves a cut by the
+    /// unit `integration` before hgl-ai#5156.
+    pub fn served(self) -> Result<Self> {
+        for r in &self.releases {
+            ensure!(
+                r.proof.iter().all(|p| p.integration.is_none()),
+                "{}: this version does not serve a proof with `integration`",
+                r.repo
+            );
+        }
+        Ok(self)
     }
 
     /// `holder` is the repository that holds the list: an entry without `repo` is of it.
@@ -340,8 +358,22 @@ impl Entry {
                 "a need's key must be a dotted TOML key"
             );
         }
-        let platforms = self.proof.iter().map(|p| p.platform.as_str());
-        unique(platforms, component, "proof platforms")?;
+        for p in &self.proof {
+            ensure!(
+                p.integration != Some(false),
+                "a proof's `integration` is `true` or absent"
+            );
+            ensure!(
+                p.integration.is_none() || p.status.is_none(),
+                "a proof has `integration` or a `status`, not both"
+            );
+        }
+        // A platform may have one of each kind.
+        for integration in [None, Some(true)] {
+            let of_kind = self.proof.iter().filter(|p| p.integration == integration);
+            let platforms = of_kind.map(|p| p.platform.as_str());
+            unique(platforms, component, "proof platforms")?;
+        }
         let mut statuses = self.proof.iter().filter_map(|p| p.status.as_deref());
         ensure!(statuses.all(text), "a proof has no valid commit status");
         unique(

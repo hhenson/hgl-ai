@@ -172,7 +172,95 @@
             "code": {
               "type": "string",
               "minLength": 1,
-              "description": "A short stable reason. With `in-use` (exit 1), `error` names the other user who holds the tree. Even on a retry, `in-use` means the user named in the request does not hold the tree and owes no further free. `bad-request` means the request was invalid."
+              "description": "A short stable reason. With `in-use` (exit 1), another user holds the tree: `holder` names it for a reader, and `error` for a person. Even on a retry, `in-use` means the user named in the request does not hold the tree and owes no further free. `bad-request` means the request was invalid."
+            },
+            "holder": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "turn",
+                    "build",
+                    "run"
+                  ]
+                },
+                "seat": {
+                  "$ref": "../bridge/seat-parts.v1.schema.json"
+                },
+                "turn": {
+                  "type": "string",
+                  "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$"
+                },
+                "build": {
+                  "type": "string",
+                  "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+                },
+                "run": {
+                  "type": "string",
+                  "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "oneOf": [
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "turn"
+                    },
+                    "build": {
+                      "type": "null"
+                    },
+                    "run": {
+                      "type": "null"
+                    }
+                  },
+                  "required": [
+                    "seat",
+                    "turn"
+                  ]
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "build"
+                    },
+                    "seat": {
+                      "type": "null"
+                    },
+                    "turn": {
+                      "type": "null"
+                    },
+                    "run": {
+                      "type": "null"
+                    }
+                  },
+                  "required": [
+                    "build"
+                  ]
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "run"
+                    },
+                    "seat": {
+                      "type": "null"
+                    },
+                    "turn": {
+                      "type": "null"
+                    },
+                    "build": {
+                      "type": "null"
+                    }
+                  },
+                  "required": [
+                    "run"
+                  ]
+                }
+              ],
+              "description": "Added (hgl-ai#5121): with `in-use`, the user that has the tree, in the shape of `request.user`. A reader takes the user from here and never from `error`, whose text is for a person and may be masked. Absent: tree does not state who has it, and a reader does not take that as free."
             },
             "id": {
               "type": "string",
