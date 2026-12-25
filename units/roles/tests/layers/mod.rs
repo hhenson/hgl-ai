@@ -1,0 +1,429 @@
+//! hgl-ai#5108: every session that runs a model starts with the context layers, and one that
+//! goes on is told what changed. The bridge is played, and the forge is a directory.
+use super::lines::rules;
+use super::prepared::{ARGS, accept, serve};
+use super::relay::Taken;
+use super::triage::PLAIN;
+use super::*;
+use std::net::TcpListener;
+
+/// Longer than a change of one of its lines.
+fn long(line: &str) -> String {
+    let more: String = (0..40).map(|n| format!("Core line {n}.\n")).collect();
+    format!("{line}\n{more}")
+}
+
+/// The places of the core and of the layer of `role`, both in one repository.
+fn places(role: &str) -> Value {
+    json!({"core":{"repo":"wrapper","path":"core.md"},
+        "layers":{role:{"repo":"wrapper","path":"role.md"}}})
+}
+
+impl Fixture {
+    /// The three layers on the forge, and the tips of the wrapper and the project.
+    fn layered(&self) -> [String; 2] {
+        self.layer("wrapper", "core.md", ["Core, older.", &long("Core, old.")]);
+        let [_, wrapper] = self.layer("wrapper", "role.md", ["Role, older.", "Role, old."]);
+        let [_, project] = self.layer("demo", "AGENTS.md", ["Project, older.", "Project, old."]);
+        // For triage, which reads the host's clone too.
+        let root = self.root.display();
+        self.host_file(&format!(
+            "[tree]\nwork_root = '{root}'\n[roles]\nclone_url = '{root}/layers/{{repo}}'\n"
+        ));
+        [wrapper, project]
+    }
+
+    /// Run `req`, where `first` answers what the turn asks before its run.
+    fn run_told(
+        &self,
+        req: &Value,
+        args: &[&str],
+        first: impl FnOnce(&TcpListener),
+    ) -> (Value, String) {
+        let r = self.while_held_with(req, args, first, |_| ());
+        assert_eq!(r["outcome"], "clean", "{r}");
+        for name in ["held", "go"] {
+            fs::remove_file(self.root.join(name)).unwrap();
+        }
+        (r, self.text("prompt"))
+    }
+
+    /// The same for a bound turn, with the rules' `context`.
+    fn placed(&self, req: &Value, context: &Value) -> (Value, String) {
+        self.run_told(req, &ARGS, |bridge| {
+            rules(bridge, context);
+            assert!(serve(bridge, accept).is_some());
+        })
+    }
+
+    /// Note each git command from here on.
+    fn watch_git(&self) {
+        let log = self.root.join("gits");
+        fs::write(&log, "").unwrap();
+        script(
+            &self.root.join("bin/git"),
+            &format!(
+                "echo \"$*\" >>'{}'\nPATH=${{PATH#*:}} exec git \"$@\"",
+                log.display()
+            ),
+        );
+    }
+
+    /// How often `verb` asked the forge for `repo` since [`Fixture::watch_git`].
+    fn lookups(&self, verb: &str, repo: &str) -> usize {
+        let at = format!("/layers/{repo} ");
+        let text = self.text("gits");
+        let asked = |l: &&str| l.starts_with(verb) && l.contains(&at);
+        text.lines().filter(asked).count()
+    }
+}
+
+/// The parts of `prompt` in this order, the first at its start.
+fn ordered(prompt: &str, parts: &[&str]) {
+    let at = parts.iter().map(|part| {
+        let at = prompt.find(part);
+        at.unwrap_or_else(|| panic!("{part}: {prompt}"))
+    });
+    let at: Vec<_> = at.collect();
+    assert!(at[0] == 0 && at.is_sorted(), "{at:?} {prompt}");
+}
+
+const HEAD: &str = "Context: the core layer, `core.md` in wrapper, blob ";
+
+/// A new session of `role` has the three layers before all else.
+fn starts(f: &Fixture, role: &str, mut req: Value) {
+    let [wrapper, project] = f.layered();
+    req.as_object_mut().unwrap().remove("layers");
+    let context = places(role);
+    let (r, prompt) = if role == "triage" {
+        f.run_told(&req, &PLAIN, |bridge| rules(bridge, &context))
+    } else {
+        f.placed(&req, &context)
+    };
+    let parts = [
+        HEAD,
+        "Core, old.",
+        "Project, old.",
+        "Role, old.",
+        "You are seat",
+    ];
+    ordered(&prompt, &parts);
+    let all = json!({"core":wrapper,"project":project,"role":wrapper});
+    assert_eq!(r["layers"], all, "{role}");
+    // The commits stay in the result.
+    assert!(
+        !prompt.contains(&wrapper) && !prompt.contains(&project),
+        "{prompt}"
+    );
+}
+
+#[test]
+fn a_worker_s_session_starts_with_the_three_layers() {
+    starts(&Fixture::implementor(), "implementor", assign());
+    let f = Fixture::reviewer();
+    starts(&f, "reviewer", f.review("review", "clean"));
+}
+
+#[test]
+fn a_control_seat_s_session_on_a_topic_starts_with_the_three_layers() {
+    let f = Fixture::architect();
+    starts(&f, "architect", f.signoff());
+    let f = Fixture::designer();
+    starts(&f, "designer", f.read());
+    let f = Fixture::controller();
+    starts(&f, "controller", f.escalation("review-route"));
+}
+
+#[test]
+fn a_triage_pass_starts_with_the_layers_of_its_repository() {
+    let f = Fixture::triage();
+    starts(&f, "triage", f.pass("daily"));
+}
+
+/// Run the closing turn `req`, whose rules place the core's and the architect's layer.
+fn closes(f: &Fixture, req: &Value) -> (Value, String) {
+    f.run_told(req, &ARGS, |bridge| {
+        let context = places("architect");
+        for (doc, value) in [
+            ("doc.rules.rules", json!({ "context": context })),
+            (
+                "doc.state.thread.demo.12",
+                json!({"repo":"demo","issue":12,"issue_text":{"title":"Fix drain","body":"Fix it."}}),
+            ),
+        ] {
+            let taken = Taken::next(bridge);
+            assert_eq!(taken.1["read"]["doc"], doc);
+            taken.answer(&json!({"ok":{"revision":7,"value":value}}).to_string());
+        }
+        assert!(serve(bridge, accept).is_some());
+    })
+}
+
+#[test]
+fn a_closing_turn_has_the_layer_that_it_proposes_a_change_to() {
+    let f = Fixture::distiller(r#"{"lines":[]}"#);
+    let [wrapper, project] = f.layered();
+    let mut req = distil::landed();
+    req.as_object_mut().unwrap().remove("layers");
+    let (r, prompt) = closes(&f, &req);
+    ordered(
+        &prompt,
+        &[
+            HEAD,
+            "Project, old.",
+            "Role, old.",
+            "You are seat",
+            "was given the text of the layer",
+        ],
+    );
+    let all = json!({"core":wrapper,"project":project,"role":wrapper});
+    assert_eq!(r["layers"], all);
+
+    // An earlier copy is not the text as it is now, where the forge is away.
+    req["turn_id"] = json!("20261219T110000Z-host-a-architect-demo-12-1-3");
+    req["notes"][0]["note"]["env"]["id"] = json!("note-landed-again");
+    req["topic"]["session"] = r["run"]["session"].clone();
+    req["layers"] = all;
+    // A saved session has the thread already.
+    req.as_object_mut().unwrap().remove("thread");
+    fs::rename(f.root.join("layers/wrapper"), f.root.join("away")).unwrap();
+    let (r, prompt) = closes(&f, &req);
+    ordered(
+        &prompt,
+        &[
+            "Whether the core layer changed is not known",
+            "Whether the layer of the role architect changed is not known",
+            "You are seat",
+            "does not have the current text of the layer",
+        ],
+    );
+    assert_eq!(r["layers"], json!({ "project": project }));
+}
+
+#[test]
+fn a_landing_that_leaves_the_layers_alone_changes_no_byte_of_them() {
+    let f = Fixture::implementor();
+    f.layered();
+    let mut req = assign();
+    req.as_object_mut().unwrap().remove("layers");
+    let context = places("implementor");
+    let base = |prompt: &str| prompt.split_once("You are seat").unwrap().0.to_owned();
+    f.watch_git();
+    let (first, before) = f.placed(&req, &context);
+    // One look at each repository, though the wrapper has two of the layers.
+    for repo in ["wrapper", "demo"] {
+        assert_eq!(
+            (f.lookups("fetch", repo), f.lookups("ls-remote", repo)),
+            (1, 0)
+        );
+    }
+    for repo in ["wrapper", "demo"] {
+        f.lands(repo, "other", "Not a layer.");
+    }
+    req["turn_id"] = json!("20261219T110000Z-host-a-impl-demo-12-1-2");
+    let (second, after) = f.placed(&req, &context);
+    assert_eq!(base(&before), base(&after));
+    assert!(base(&before).contains("Role, old."));
+    for key in ["core", "project", "role"] {
+        assert_ne!(first["layers"][key], second["layers"][key], "{key}");
+    }
+}
+
+/// The next turn of the session whose last result is `r`.
+fn goes_on(mut req: Value, r: &Value, turn: usize) -> Value {
+    req["turn_id"] = json!(format!(
+        "20261219T1{turn}0000Z-host-a-impl-demo-12-1-{turn}"
+    ));
+    req["binding"]["session"] = json!("continued");
+    req["layers"] = r["layers"].clone();
+    req
+}
+
+/// The first turn of a session, and its result.
+fn begins(f: &Fixture, context: &Value) -> (Value, Value) {
+    let mut req = assign();
+    req.as_object_mut().unwrap().remove("layers");
+    let (r, _) = f.placed(&req, context);
+    (req, r)
+}
+
+#[test]
+fn a_session_that_goes_on_is_told_what_changed_and_nothing_else() {
+    let f = Fixture::implementor();
+    let [wrapper, project] = f.layered();
+    let context = places("implementor");
+    // The role's layer had no place when the session began.
+    let (req, r) = begins(&f, &json!({"core":context["core"]}));
+    assert_eq!(r["layers"], json!({"core":wrapper,"project":project}));
+    f.lands("wrapper", "core.md", &long("Core, new."));
+    let project = f.lands("demo", "other", "Not a layer.");
+    let wrapper = f.lands("wrapper", "other", "Not a layer.");
+    let (r, prompt) = f.placed(&goes_on(req.clone(), &r, 2), &context);
+    ordered(
+        &prompt,
+        &[
+            "Context: the core layer",
+            "-Core, old.\n+Core, new.\n",
+            "Role, old.",
+            "You are seat",
+        ],
+    );
+    assert!(
+        !prompt.contains("Core line 39.") && !prompt.contains("project layer"),
+        "{prompt}"
+    );
+    let now = json!({"core":wrapper,"project":project,"role":wrapper});
+    assert_eq!(r["layers"], now);
+
+    // Nothing landed since, so nothing is fetched and nothing is said.
+    f.watch_git();
+    let (r, prompt) = f.placed(&goes_on(req.clone(), &r, 3), &context);
+    assert!(prompt.starts_with("You are seat"), "{prompt}");
+    assert_eq!(r["layers"], now);
+    for repo in ["wrapper", "demo"] {
+        assert_eq!(
+            (f.lookups("fetch", repo), f.lookups("ls-remote", repo)),
+            (0, 1)
+        );
+    }
+
+    // The new text is shorter than its change.
+    let wrapper = f.lands("wrapper", "role.md", "Role, new.");
+    let (r, prompt) = f.placed(&goes_on(req, &r, 4), &context);
+    ordered(&prompt, &["Context: ", "takes the place of", "Role, new."]);
+    assert!(!prompt.contains("Role, old."), "{prompt}");
+    let now = json!({"core":wrapper,"project":project,"role":wrapper});
+    assert_eq!(r["layers"], now);
+}
+
+#[test]
+fn a_layer_that_could_not_be_read_comes_whole_in_the_next_turn() {
+    let f = Fixture::implementor();
+    let [wrapper, project] = f.layered();
+    let context = places("implementor");
+    let (req, r) = begins(&f, &context);
+    let (demo, away) = (f.root.join("layers/demo"), f.root.join("away"));
+    fs::rename(&demo, &away).unwrap();
+    let (r, prompt) = f.placed(&goes_on(req.clone(), &r, 2), &context);
+    assert!(
+        prompt.starts_with("Whether the project layer changed is not known"),
+        "{prompt}"
+    );
+    assert_eq!(r["layers"], json!({"core":wrapper,"role":wrapper}));
+
+    fs::rename(&away, &demo).unwrap();
+    let (r, prompt) = f.placed(&goes_on(req, &r, 3), &context);
+    ordered(
+        &prompt,
+        &[
+            "Context: the project layer",
+            "Project, old.",
+            "You are seat",
+        ],
+    );
+    assert!(!prompt.contains("Role, old."), "{prompt}");
+    let all = json!({"core":wrapper,"project":project,"role":wrapper});
+    assert_eq!(r["layers"], all);
+}
+
+#[test]
+fn a_layer_that_the_rules_moved_comes_whole_though_nothing_landed() {
+    let f = Fixture::implementor();
+    f.layered();
+    let wrapper = f.lands("wrapper", "moved.md", "Role, moved.");
+    let mut context = places("implementor");
+    let (req, r) = begins(&f, &context);
+    context["layers"]["implementor"]["path"] = json!("moved.md");
+    let (r, prompt) = f.placed(&goes_on(req.clone(), &r, 2), &context);
+    ordered(
+        &prompt,
+        &[
+            "Context: the layer of the role implementor, `moved.md`",
+            "Role, moved.",
+            "You are seat",
+        ],
+    );
+    assert!(!prompt.contains("Core, old."), "{prompt}");
+    assert_eq!(r["layers"]["role"], wrapper);
+    let (r, prompt) = f.placed(&goes_on(req.clone(), &r, 3), &context);
+    assert!(prompt.starts_with("You are seat"), "{prompt}");
+
+    // Where the session had its layers from is lost, so each comes whole.
+    let state = f.root.join("state/hgl-ai/roles");
+    let mut lost = 0;
+    for entry in fs::read_dir(state).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name().to_str().unwrap().starts_with("layers-") {
+            fs::remove_file(entry.path()).unwrap();
+            lost += 1;
+        }
+    }
+    assert_eq!(lost, 1);
+    let (_, prompt) = f.placed(&goes_on(req, &r, 4), &context);
+    ordered(
+        &prompt,
+        &[
+            HEAD,
+            "Core, old.",
+            "Project, old.",
+            "Role, moved.",
+            "You are seat",
+        ],
+    );
+}
+
+#[test]
+fn a_version_that_the_forge_has_no_more_gives_the_whole_text() {
+    let f = Fixture::implementor();
+    f.layered();
+    let (req, r) = begins(&f, &json!({}));
+    fs::remove_dir_all(f.root.join("layers/demo")).unwrap();
+    let texts = ["Project, other.", "Project, new."];
+    let [_, project] = f.layer("demo", "AGENTS.md", texts);
+    let (r, prompt) = f.placed(&goes_on(req, &r, 2), &json!({}));
+    ordered(
+        &prompt,
+        &[
+            "Context: the project layer",
+            "Project, new.",
+            "You are seat",
+        ],
+    );
+    assert_eq!(r["layers"], json!({ "project": project }));
+}
+
+#[test]
+fn a_session_whose_versions_the_request_does_not_give_is_told_nothing() {
+    let f = Fixture::implementor();
+    f.layered();
+    let mut req = assign();
+    req["binding"]["session"] = json!("continued");
+    req.as_object_mut().unwrap().remove("layers");
+    let (r, prompt) = f.run_told(&req, &ARGS, |bridge| {
+        assert!(serve(bridge, accept).is_some());
+    });
+    assert!(prompt.starts_with("You are seat"), "{prompt}");
+    assert!(r.get("layers").is_none(), "{r}");
+}
+
+#[test]
+fn a_worker_whose_rules_cannot_be_read_still_runs() {
+    let f = Fixture::implementor();
+    let [_, project] = f.layered();
+    let mut req = assign();
+    req.as_object_mut().unwrap().remove("layers");
+    let (r, prompt) = f.run_told(&req, &ARGS, |bridge| {
+        Taken::next(bridge).answer(&json!({"error":"denied"}).to_string());
+        assert!(serve(bridge, accept).is_some());
+    });
+    ordered(
+        &prompt,
+        &[
+            "The layers of the core and of your role are not at hand",
+            "denied",
+            "Project, old.",
+            "You are seat",
+        ],
+    );
+    assert_eq!(r["layers"], json!({ "project": project }));
+}

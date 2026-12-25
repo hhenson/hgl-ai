@@ -332,8 +332,9 @@ key (#2777). Nothing here starts it.
 2. As the seat login stage `[program."deploy-agent.<host>"]` with the archived manifests of its
    units. The entry point is the bootstrap's, `bin/deploy` without arguments, and it runs
    `deploy agent`. Stage refuses the agent while `queue-deploy` holds a request, and the
-   bridge while `queue-bridge` does, since launchd would start it. In `[….settings.agent]` `lock` is under this home, and `units` has these two
-   and no other, with `UNITS` the directory `units` beside the home:
+   bridge while `queue-bridge` does, since launchd would start it. In `[….settings.agent]` `lock` is under this home,
+   `reboot` is `UNITS/deploy/hgl-ai-reboot`, and `units` has these two and no other, with `UNITS`
+   the directory `units` beside the home:
 
    | Unit | `helper` | `stage` | `binary` | `service` |
    | --- | --- | --- | --- | --- |
@@ -355,13 +356,25 @@ key (#2777). Nothing here starts it.
    [helper]                            # the reviewed hgl-ai-deploy-mac, readable to this login
    path = "/reviewed/hgl-ai-deploy-mac"
    sha256 = "..."
+
+   [reboot]                            # the same for hgl-ai-reboot-mac
+   path = "/reviewed/hgl-ai-reboot-mac"
+   sha256 = "..."
    ```
 
 4. **Once, by the operator:** review the script and run it as root, without arguments. It is
-   the only protected step. It takes the staged programs and the helper by their SHA-256 and
+   the only protected step. It takes the staged programs and the two helpers by their SHA-256 and
    makes, with the texts that it shows, what units/deploy lists in "The helper of a Mac":
    `UNITS/bridge` and `UNITS/deploy`, the sudo rules of the seat login's UID for exactly the
    helper's command lines (`hgl-v3-mac-units`), the bridge's pair and the agent's guard.
+
+   For a planned restart (units/deploy, "The reboot helper of a Mac") it also puts
+   `hgl-ai-reboot-mac` at `UNITS/deploy/hgl-ai-reboot`, root's and 0755, and adds one line to
+   these rules, with `UID` the number of the seat login:
+
+   ```
+   #UID ALL=(root) NOPASSWD: NOSETENV: UNITS/deploy/hgl-ai-reboot reboot
+   ```
 
 The script disables the bootstrap's jobs `org.hgl-ai.v3.deploy` and `org.hgl-ai.v3.bridge`,
 empties their queues, asks them to stop, waits for their end however long the bridge works, and unloads
@@ -381,8 +394,8 @@ no longer fits these two jobs. There is no automatic way back: root unloads the 
 removes their files in `LaunchDaemons`, the sudo rules and `UNITS`, and enables and loads the
 old jobs.
 
-Not supplied: the `reboot` helper that `[….settings.agent]` names, whose path must be absolute.
-A planned restart fails without it. The proof of an automatic roll is #2636. The script has
+A later stage may name another `reboot`, but sudo then refuses it and a planned restart fails.
+The proof of an automatic roll is #2636. The script has
 run on no Mac yet: its test plays launchd, sudo and root.
 
 From v2 at `75a88c90`:
@@ -1490,7 +1503,8 @@ pair`, which also takes its own two, the last ones, from there. Doctor shows the
 | `unready_seconds` | 3600 | How long a slot that did not get ready may take to end its work. Then `install pair` kills it. |
 
 Two things stay as they were staged: the commands that a unit has in `.local/bin/v3`, and
-the agent's `reboot` helper, which nothing here supplies.
+the agent's `reboot` helper. On a Mac root's step places it, see "The deploy agent of a Mac"; on
+Linux nothing here supplies it.
 
 ## Host changes
 

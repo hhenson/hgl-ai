@@ -75,8 +75,9 @@ pub struct Job {
     pub layer: std::cell::OnceCell<crate::lines::Place>,
     /// The layers that its session starts from.
     #[serde(skip)]
-    pub base: std::cell::OnceCell<Vec<crate::base::Layer>>,
-    /// The versions of the base layers to read. Without one it is `main`'s.
+    pub base: std::cell::OnceCell<crate::base::Base>,
+    /// The versions of the base layers that the session has. A new session reads them at
+    /// these, and without one at `main`'s.
     #[serde(default)]
     pub layers: Value,
     /// A control seat's open topics.
