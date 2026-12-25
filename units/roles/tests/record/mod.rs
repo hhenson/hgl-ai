@@ -59,6 +59,7 @@ fn a_worker_opens_a_rule_of_another_repository_and_nothing_beyond_the_list() {
         ("lines", "demo docs/long.md --lines 150-152"),
         ("lines-eof", "demo docs/long.md --lines 250-260"),
         ("lines-both", "rules docs/work.md --find WRK-11 --lines 1-2"),
+        ("lines-bad", "demo docs/long.md --lines 5-3 --json"),
         ("large-rule", "large large.md --find WRK-11"),
         ("large-start", "large large.md"),
         ("outside", "rules ../demo/docs/long.md"),
@@ -108,8 +109,14 @@ fn a_worker_opens_a_rule_of_another_repository_and_nothing_beyond_the_list() {
 
     let (exit, both) = f.opened("lines-both");
     assert!(
-        exit == "1" && both.contains("--find") && both.contains("--lines"),
+        exit == "2" && both.contains("--find") && both.contains("--lines"),
         "{exit} {both}"
+    );
+
+    let (exit, bad) = f.opened("lines-bad");
+    assert!(
+        exit == "2" && bad.contains("usage:") && !bad.contains('{'),
+        "{exit} {bad}"
     );
 
     let (exit, rule) = f.opened("large-rule");

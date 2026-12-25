@@ -468,9 +468,12 @@ The run has the turn in `HGL_AI_TURN_ID` and the repository in
 | 1 | refused, with the reason whole. It can say that the issue was made without its label |
 | 10 | no answer: the same command again is safe |
 
-The implementor's prompt names this, `hgl-ai issues find`, `hgl-ai build log` and
-`hgl-ai test log` where the run has a relay. A reviewer names follow-ups in the
-receipt, and its prompt has none of them.
+The prompts of an implementor and a test writer name this, `hgl-ai issues find`,
+`hgl-ai issues show`, `hgl-ai build log` and `hgl-ai test log` where the run has a relay,
+and a debugger's names them always. A reviewer names
+follow-ups in the receipt. Of these its prompt has only `hgl-ai issues show`, to read
+an issue that a line names (#5160). It needs a bridge that sends `req.forge.find` as
+version 2 for every role (#5149).
 
 ## Opening a record
 
@@ -484,9 +487,9 @@ It prints the file PATH of REPO as its `main` has it, with the commit in the fir
 line. `--find` prints only the list items, paragraphs and table rows that hold TEXT,
 each whole, and a heading that holds it with its section. A number in TEXT is a whole
 one: `WRK-1` does not find `WRK-11`. `--lines START-END` (#5497) prints the 1-indexed
-inclusive line range (or a single line `N` as `N-N`) with line numbers, and cannot be
-combined with `--find`. When `START` is past the end of the file, it returns an empty
-body and a note with the file's line count.
+inclusive line range (or a single line `N` as `N-N`) with line numbers and escaped line
+text, and cannot be combined with `--find`. When `START` is past the end of the file, it
+returns an empty body and a note with the file's line count.
 
 The role reads it from `clone_url` with its own Git login, as it reads the context
 layers. The bridge has no part in it, so it needs no relay. That login may see private
@@ -530,9 +533,9 @@ late (#4523): `given` in the place's `work.json` has the ID and a hash of each
 comment that a prompt showed the session. It is written after a run that ended well
 and removed before a new session. Where it has nothing of the session, all the
 comments are shown, and the prompt says so. Over `comment_bytes` the newest that fit
-are kept (#4107). The prompt then says how many are left out, names the
-newest ten of those, and says that no command of the turn reads them. The next
-turn of the session has them again, as far as they fit then.
+are kept (#4107). The prompt then says how many are left out and names the
+newest ten of those. Where the run has a relay, `hgl-ai issues show` reads them
+(#5160). The next turn of the session has them again, as far as they fit then.
 
 Triage's rule on bundles is `skills/triage.md` (#4061), from ROLE-28 of
 `docs/roles.md` at `8d2e0a130`. `relay::commands` gives it to the role triage
@@ -832,7 +835,7 @@ The prompt has, in this order:
 | --- | --- |
 | the core's layer and the deputy's | the [context layers](#context-layers) |
 | the owner's ways of working | `ways` of the request, [above](#the-owners-ways-of-working) |
-| the standing instructions, the acts and the commands | `skills/deputy.md`, `skills/deputy-acts.md`, `skills/deputy-commands.md` |
+| the standing instructions, the acts and the commands | `skills/deputy.md`, `skills/deputy-acts.md`, `skills/issue-show.md`, `skills/deputy-commands.md` |
 | the thread's record, and how many messages it leaves out | `owner_thread` of the request |
 | what was done since the seat's last turn | `req.owner.find` from `since`, up to `since_bytes` |
 | the note, and the owner's later messages that wait | the note, the record |

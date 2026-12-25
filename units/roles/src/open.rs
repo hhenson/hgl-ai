@@ -11,13 +11,18 @@ use crate::{
     redact::escape,
 };
 use anyhow::{Context as _, Result, ensure};
-use hgl_ai_kit::command::Done;
+use hgl_ai_kit::command::{Done, Usage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{cmp::Reverse, future::Future, time::Duration};
 
 /// The bytes of a file that are looked at. What is beyond them counts as left out.
 const MOST_READ: u64 = 16 << 20;
+const USAGE: &str = "usage: hgl-ai record REPO PATH [--find TEXT | --lines START-END]";
+
+fn usage_err(why: impl std::fmt::Display) -> anyhow::Error {
+    Usage(format!("{why}; {USAGE}")).into()
+}
 
 /// 1-indexed inclusive line range (`1 <= start <= end`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -39,36 +44,37 @@ pub struct Wanted {
 }
 
 pub async fn send_in_turn(env: &crate::Env, args: &[String]) -> Result<Done> {
+    let wanted = parse(args)?;
     let turn = TurnSend::detect(env, "record")?;
-    let sent = turn.submit("record", &parse(args)?).await?;
+    let sent = turn.submit("record", &wanted).await?;
     let text = printed(&sent);
     Ok(Done::new(sent, text))
 }
 
 fn parse(args: &[String]) -> Result<Wanted> {
-    let usage = "usage: hgl-ai record REPO PATH [--find TEXT | --lines START-END]";
     let [repo, path, rest @ ..] = args else {
-        anyhow::bail!(usage)
+        return Err(Usage(USAGE.into()).into());
     };
-    ensure!(!repo.starts_with('-') && !path.starts_with('-'), usage);
+    if repo.starts_with('-') || path.starts_with('-') {
+        return Err(Usage(USAGE.into()).into());
+    }
     let mut none = std::io::empty();
     let known = ["--find", "--lines"];
-    let flags = Flags::read(rest, &known, &[], &mut none).context(usage)?;
+    let flags = Flags::read(rest, &known, &[], &mut none);
+    let flags = flags.map_err(usage_err)?;
     let find = flags.get("--find");
     let lines = flags
         .get("--lines")
         .as_deref()
         .map(parse_lines)
         .transpose()
-        .context(usage)?;
-    ensure!(
-        find.is_none() || lines.is_none(),
-        "{usage}: --find and --lines cannot be used together"
-    );
-    ensure!(
-        find.as_ref().is_none_or(|text| !text.trim().is_empty()),
-        "--find needs a text"
-    );
+        .map_err(usage_err)?;
+    if find.is_some() && lines.is_some() {
+        return Err(usage_err("--find and --lines cannot be used together"));
+    }
+    if find.as_ref().is_some_and(|text| text.trim().is_empty()) {
+        return Err(usage_err("--find needs a text"));
+    }
     Ok(Wanted {
         repo: repo.clone(),
         path: path.clone(),
@@ -403,17 +409,18 @@ fn render(lines: impl IntoIterator<Item = String>, most: usize) -> (String, usiz
             out.push('\n');
             continue;
         }
-        let mut end = 0;
+        let mut emitted = 0;
         if out.is_empty() {
-            end = most.saturating_sub(1).min(line.len());
+            let mut end = most.saturating_sub(1).min(line.len());
             while !line.is_char_boundary(end) {
                 end -= 1;
             }
             out.push_str(&line[..end]);
             out.push('\n');
+            emitted = end + 1;
         }
         full = true;
-        missing += bytes - end;
+        missing += bytes - emitted;
     }
     (out, missing)
 }
@@ -425,8 +432,9 @@ fn shown(text: &str, most: usize) -> (String, usize) {
     render(lines, most)
 }
 
-/// The 1-indexed inclusive `range` of `text`, each line set in with its line number, in at
-/// most `most` bytes. Returns the rendered text, missing bytes, and total lines in `text`.
+/// The 1-indexed inclusive `range` of `text`, each line set in with its line number and
+/// escaped, in at most `most` bytes. Returns the rendered text, missing bytes, and total
+/// lines in `text`.
 fn shown_lines(text: &str, range: Lines, most: usize) -> (String, usize, usize) {
     let mut total = 0;
     let selected = text.lines().enumerate().filter_map(|(idx, line)| {
@@ -434,7 +442,7 @@ fn shown_lines(text: &str, range: Lines, most: usize) -> (String, usize, usize) 
         total = line_no;
         (range.start..=range.end)
             .contains(&line_no)
-            .then(|| format!("    {line_no}: {}", plain(line)))
+            .then(|| format!("    {line_no}: {}", escape(line)))
     });
     let (out, missing) = render(selected, most);
     (out, missing, total)
@@ -704,7 +712,7 @@ Prose after the table.
             shown("one\ntwo and more\nx\n", 14),
             ("    one\n".into(), 23)
         );
-        assert_eq!(shown("éé", 8), ("    é\n".into(), 3));
+        assert_eq!(shown("éé", 8), ("    é\n".into(), 2));
         assert_eq!(shown("a\u{1b}[2J\u{202e}b\tc", 100).0, "    a [2J b\tc\n");
 
         let sent = |missing: u64| {
@@ -821,7 +829,12 @@ Prose after the table.
             &["demo", "a.md", "--at", "main"],
         ] {
             let err = parsed(bad).unwrap_err();
-            assert!(!err.to_string().is_empty(), "{bad:?}");
+            assert!(err.is::<Usage>(), "{bad:?}: {err}");
+            assert_eq!(
+                hgl_ai_kit::command::exit_code_for(&err),
+                hgl_ai_kit::command::EXIT_USAGE,
+                "{bad:?}"
+            );
         }
         let both = parsed(&["demo", "a.md", "--find", "WRK-11", "--lines", "1-5"]).unwrap_err();
         assert!(
@@ -884,12 +897,13 @@ Prose after the table.
         assert_eq!(sent["total_lines"], 0);
         assert_eq!(sent["note"], empty);
 
-        // Control chars and bidi marks in content are sanitized; path is escaped in header.
+        // Selected lines and header path are escaped via `redact::escape`.
         let mut tricky = wanted("demo", "docs/a\"b.md");
         tricky.lines = Some(Lines { start: 1, end: 1 });
-        let raw = "a\u{1b}[2J\u{202e}b\tc\n".to_owned();
+        let raw = "a\u{1b}[2J\u{202e}b\tc\u{2028}d\"e\n".to_owned();
         let sent = answer(&(raw, 0), "c0", &tricky, 200).unwrap();
-        assert_eq!(sent["text"], "    1: a [2J b\tc\n");
+        let want = "    1: a\\u{1b}[2J\\u{202e}b\\tc\\u{2028}d\\\"e\n";
+        assert_eq!(sent["text"], want);
         let rendered = printed(&sent);
         assert!(rendered.starts_with(r#"docs/a\"b.md (line 1) in demo at c0"#));
     }
@@ -913,7 +927,7 @@ Prose after the table.
         asked.lines = Some(Lines { start: 2, end: 2 });
         let sent = answer(&("skip\néé\n".into(), 0), "c0", &asked, 11).unwrap();
         assert_eq!(sent["text"], "    2: é\n");
-        assert_eq!(sent["missing"], 3);
+        assert_eq!(sent["missing"], 2);
 
         // File over MOST_READ: complete prefix serves cleanly; crossing boundary reports `more`.
         asked.lines = Some(Lines { start: 1, end: 2 });
