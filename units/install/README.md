@@ -336,9 +336,11 @@ Everything is in `.hgl-v3-single-user` in your home, 0700, and that directory is
 `HOME` of every service and CLI. Of your own files only the definitions
 `Library/LaunchAgents/org.hgl-ai.v3.single.<service>.plist` are written.
 
-**It starts nothing yet.** All processes have your UID, so Seatbelt is the only boundary.
-`apply` therefore first asks cap, in each profile that the services use, whether a run is
-kept from the service's key, your home and `launchctl`. No cap passes before #5423.
+**`apply` refuses, and writes and starts nothing, until cap has the single-user rules (#5423).**
+
+All processes have your UID, so Seatbelt is the only boundary. `apply` therefore first asks
+cap, in each profile that the services use, whether a run is kept from the service's key,
+your home and `launchctl`.
 
 Run these in Terminal at the Mac's own screen: `prepare` and `apply` refuse any other
 session. No Mac has run this yet: its tests play launchd, the account records and cap.
