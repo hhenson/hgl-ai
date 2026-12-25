@@ -200,10 +200,31 @@ async fn an_again_that_was_overtaken_is_refused() {
         let run = bench.run("hgraph").await;
         for _ in 0..2 {
             let why = refuses(&bench, &asked("act-1", Act::Again)).await;
-            let says = if next { "is over" } else { "is withdrawn" };
-            assert!(why.contains(says), "{why}");
+            assert!(why.contains("is withdrawn"), "{why}");
         }
         assert_eq!(bench.run("hgraph").await, run);
+    }
+}
+
+/// It was done and answered, and only that could not be written. It stays done also once another
+/// run has taken the place of the one that it was for.
+#[tokio::test]
+async fn a_request_that_was_done_stays_done_after_the_next_run_began() {
+    for act in [Act::Again, Act::Withdraw, Act::Abandon("0.9.42")] {
+        let bench = stopped().await;
+        bench.bus.cut(ACTED, 1);
+        does(&bench, "act-1", act).await;
+        let unit = bench.unit();
+        let came = async || unit.doc_get(ACTED).await.unwrap().unwrap().value["came"].take();
+        assert_eq!(came().await, "open", "{act:?}");
+        if act == Act::Again {
+            does(&bench, "end-1", Act::Withdraw).await;
+        }
+        bench.prepare("hgraph", "ask-2").await;
+        assert_eq!(came().await, "done", "{act:?}");
+        let run = bench.run("hgraph").await;
+        does(&bench, "act-1", act).await;
+        assert_eq!(bench.run("hgraph").await, run, "{act:?}");
     }
 }
 

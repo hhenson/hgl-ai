@@ -44,6 +44,10 @@ pub struct Asked<'a> {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 struct Acted {
     repo: String,
+    act: String,
+    /// The number to abandon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
     /// The run's id and its stop, as its document had them at `revision`.
     run: Value,
     stop: Value,
@@ -61,33 +65,50 @@ enum Came {
 }
 
 impl Acted {
-    fn new(repo: &str, doc: Option<&Doc>, came: Came) -> Self {
+    fn new(asked: &Asked<'_>, doc: Option<&Doc>) -> Self {
         let part = |key: &str| doc.map_or(Value::Null, |doc| doc.value[key].clone());
+        let (act, version) = match asked.act {
+            Act::Again => ("again", None),
+            Act::Withdraw => ("withdraw", None),
+            Act::Abandon(version) => ("abandon", Some(version.to_owned())),
+        };
         Self {
-            repo: repo.to_owned(),
+            repo: asked.repo.to_owned(),
+            act: act.to_owned(),
+            version,
             run: part("id"),
             stop: part("stop"),
             revision: doc.map(|doc| doc.revision),
-            came,
+            came: Came::Open,
+        }
+    }
+
+    /// What it was to do. The kit lets no other request come under its id.
+    fn act(&self) -> Act<'_> {
+        match (self.act.as_str(), &self.version) {
+            ("again", _) => Act::Again,
+            (_, Some(version)) => Act::Abandon(version),
+            _ => Act::Withdraw,
         }
     }
 
     /// Whether the run still waits for what the request is to do. One that has stopped
     /// meanwhile is still the one to end.
-    fn waits(&self, act: Act<'_>, doc: &Doc) -> bool {
+    fn waits(&self, doc: &Doc) -> bool {
         let over = doc.run.as_ref().is_ok_and(|run| run.state.over());
         let same = !self.run.is_null()
             && self.run == doc.value["id"]
-            && (act != Act::Again || self.stop == doc.value["stop"]);
+            && (self.act() != Act::Again || self.stop == doc.value["stop"]);
         !over && (same || self.revision == Some(doc.revision))
     }
 
     /// Whether the run that it was for ended in another way than it asked for.
-    fn missed(&self, act: Act<'_>, doc: &Doc) -> Option<String> {
+    fn missed(&self, doc: &Doc) -> Option<String> {
         let repo = &self.repo;
         let mut numbers = doc.value["abandoned"].as_array().into_iter().flatten();
         let same = self.run == doc.value["id"];
-        match (act, &doc.run) {
+        match (self.act(), &doc.run) {
+            // Before another run came what was done was written down.
             (Act::Again, _) if !same => Some(format!("the run of {repo} that it was for is over")),
             // Its stop was never lifted.
             (Act::Again, Ok(run)) if run.state.over() && self.stop == doc.value["stop"] => {
@@ -106,6 +127,29 @@ impl Acted {
             _ => None,
         }
     }
+}
+
+const ACTED: &str = "doc.release.acted.";
+
+/// Write down what came of each request that was cut off, before another run takes the place of
+/// the one that it was for: only that one's document shows it.
+pub(super) async fn settle(hub: &dyn Hub, repo: &str, doc: &Doc) -> Result<()> {
+    for key in hub.doc_keys(ACTED).await? {
+        let Some(held) = hub.doc_get(&key).await? else {
+            continue;
+        };
+        // One that cannot be read is refused when it comes again.
+        let acted = serde_json::from_value::<Acted>(held.value).ok();
+        let open = |acted: &Acted| acted.repo == repo && acted.came == Came::Open;
+        if let Some(mut acted) = acted.filter(open) {
+            acted.came = match acted.missed(doc) {
+                None => Came::Done,
+                Some(why) => Came::Refused(line(&why)),
+            };
+            hub.doc_update(&key, json!(acted), held.revision).await?;
+        }
+    }
+    Ok(())
 }
 
 fn over(repo: &str, run: &Run) -> String {
@@ -211,7 +255,7 @@ impl Preparer {
         let (hub, repo) = (self.hub.as_ref(), asked.repo);
         let mut record = Record {
             // An id is a part of a key as it is, as in the kit's own claim.
-            key: format!("doc.release.acted.{}", asked.id),
+            key: format!("{ACTED}{}", asked.id),
             revision: None,
         };
         let mut before = None;
@@ -240,16 +284,14 @@ impl Preparer {
         let next = match &doc {
             Err(why) => Err(why.clone()),
             Ok(doc) => match &before {
-                Some(before) if !before.waits(asked.act, doc) => {
-                    before.missed(asked.act, doc).map_or(Ok(None), Err)
-                }
+                Some(before) if !before.waits(doc) => before.missed(doc).map_or(Ok(None), Err),
                 _ => acted_on(asked, doc, &at).map(Some),
             },
         };
         let doc = doc.ok();
         let mut acted = before
             .clone()
-            .unwrap_or_else(|| Acted::new(repo, doc.as_ref(), Came::Open));
+            .unwrap_or_else(|| Acted::new(asked, doc.as_ref()));
         let next = match next {
             Ok(next) => next,
             Err(why) => {

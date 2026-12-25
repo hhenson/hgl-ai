@@ -2168,6 +2168,47 @@ async fn a_copy_of_a_revoked_receipt_does_not_count() {
     assert_eq!(states(&case.look().await)[1], "done");
 }
 
+/// The same where the row was damaged between the two, in whatever part. The old answer counts
+/// no more, and is still known when it comes again, before or after its bridge is revoked.
+#[tokio::test]
+async fn a_copy_of_a_receipt_does_not_count_after_its_row_was_mended() {
+    let answer = |request: u64| answers(receipt(4, 800, "clean"), request);
+    let spoils: [fn(&mut Value); 5] = [
+        |_| {},
+        |row| row["verdicts"][0]["at"] = json!(7),
+        |row| row["verdicts"][0]["head"] = json!(7),
+        |row| row["verdicts"][0]["seq"] = json!("lost"),
+        |row| row["verdicts"][0]["by"] = Value::Null,
+    ];
+    for (n, spoil) in spoils.into_iter().enumerate() {
+        for revoked in [true, false] {
+            let case = unreviewed().await;
+            case.receipt(answer(4000)).await;
+            let place = case.seq.get().to_string();
+            if revoked {
+                case.bench.revoked(&HOST_B.replace("SEQ", &place));
+            }
+            let spoil = |row: &mut Value| {
+                row["closing"] = json!(1);
+                spoil(row);
+            };
+            damage(&case, "doc.release.landing.hgraph.4", spoil).await;
+            // One that comes while the row cannot be read is known later too.
+            case.receipt(answer(4001)).await;
+            end(&case).await;
+            case.bench.clock.advance(Duration::minutes(1));
+            case.bench.prepare("hgraph", "ask-2").await;
+            for request in [4000, 4001] {
+                case.receipt(answer(request)).await;
+                let run = case.look().await;
+                assert_eq!(states(&run)[1], "open", "{n} {revoked} {request}");
+            }
+            case.receipt(answer(4002)).await;
+            assert_eq!(states(&case.look().await)[1], "done", "{n} {revoked}");
+        }
+    }
+}
+
 /// A clean receipt counts only with all that the lander asks of one, so none can come again as
 /// a new one after its bridge was revoked. Findings hold the release all the same.
 #[tokio::test]
@@ -3030,9 +3071,12 @@ async fn a_proven_run_whose_waits_cannot_be_read_is_not_called_ready() {
 async fn a_damaged_row_keeps_the_issue_that_asks_for_the_review() {
     const ROW: &str = "doc.release.landing.hgraph.4";
     const OF: &str = "doc.release.asked.hgraph.800";
-    let spoils: [fn(&mut Value); 5] = [
+    let spoils: [fn(&mut Value); 8] = [
         |row| row["verdicts"] = json!([{ "clean": true }]),
         |row| row["asked"]["commit"] = json!(7),
+        |row| (row["asked"]["commit"], row["closing"]) = (json!(""), json!(1)),
+        |row| (row["asked"]["commit"], row["closing"]) = (json!("1".repeat(40)), json!(1)),
+        |row| (row["asked"]["head"], row["closing"]) = (json!("2".repeat(40)), json!(1)),
         |row| (row["asked"], row["landed"]) = (json!("lost"), json!(1)),
         |row| (row["asked"], row["filing"]) = (Value::Null, json!(1)),
         |row| *row = json!("lost"),
@@ -3054,6 +3098,8 @@ async fn a_damaged_row_keeps_the_issue_that_asks_for_the_review() {
         assert_eq!(row["asked"], whole["asked"], "{n}");
         let of = unit.doc_get(OF).await.unwrap().unwrap();
         assert_eq!(of.value["row"], ROW, "{n}");
+        let keys = unit.doc_keys("doc.release.asked.").await.unwrap();
+        assert_eq!(keys, [OF], "{n}");
         let text = case.status().await;
         assert!(text.contains("Its issue is hgraph#800"), "{n}: {text}");
         // Nothing passed by the damage, and a receipt for that issue does pass it.

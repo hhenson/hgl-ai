@@ -34,6 +34,8 @@ pub use request::{Follow, follow};
 const PREFIX: &str = "doc.release.landing.";
 /// By the number of the issue that asks for a review: the row of its landing.
 const ASKED: &str = "doc.release.asked.";
+/// In a row that cannot be read: the receipts that came for it since.
+const MISSED: &str = "missed";
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 struct Row {
@@ -126,6 +128,9 @@ struct Receipt {
     /// The forge declined to write that, so it is not there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     declined: bool,
+    /// From before its row was mended. It counts for nothing, and only tells a copy of itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    old: bool,
 }
 
 /// The review of a landing: the one that it landed on, or else the newest receipt for its head
@@ -173,7 +178,8 @@ impl Row {
     fn counted(&self, head: &str, revoked: &Revoked) -> Vec<&Receipt> {
         let (mut gone, mut first) = (BTreeSet::new(), BTreeMap::new());
         let mut counted = Vec::new();
-        for receipt in self.verdicts.iter().filter(|r| r.head == head) {
+        // The head of an old one can be lost, and a request is for one head.
+        for receipt in self.verdicts.iter().filter(|r| r.old || r.head == head) {
             let covered = revoked.covers(&receipt.by, receipt.seq);
             if let Some(request) = receipt.checkout {
                 if gone.contains(&(&receipt.by, request)) {
@@ -188,7 +194,7 @@ impl Row {
                     continue;
                 }
             }
-            if !covered {
+            if !covered && !receipt.old {
                 counted.push(receipt);
             }
         }
@@ -426,8 +432,13 @@ pub async fn receipt(hub: &dyn Hub, msg: &Message, most: usize) -> Result<()> {
         at: utc_stamp(env.time),
         words: None,
         declined: false,
+        old: false,
     };
-    change(hub, key(repo, pr)?, |row| {
+    let key = key(repo, pr)?;
+    if missed(hub, &key, &new).await? {
+        return Ok(());
+    }
+    change(hub, key, |row| {
         let at = row.verdicts.partition_point(|old| old.seq < new.seq);
         if row.verdicts.get(at).is_some_and(|old| old.seq == new.seq) {
             return;
@@ -438,6 +449,29 @@ pub async fn receipt(hub: &dyn Hub, msg: &Message, most: usize) -> Result<()> {
         row.verdicts.insert(at, new);
     })
     .await
+}
+
+/// Keep a receipt beside what is in a row that cannot be read, for [`Row::rest`]. The row stays
+/// as unreadable as it is. Whether it is such a row.
+async fn missed(hub: &dyn Hub, key: &str, new: &Receipt) -> Result<bool> {
+    let Some(doc) = hub.doc_get(key).await? else {
+        return Ok(false);
+    };
+    if serde_json::from_value::<Row>(doc.value.clone()).is_ok() {
+        return Ok(false);
+    }
+    let mut raw = match doc.value.is_object() {
+        true => doc.value,
+        false => json!({ "verdicts": 0 }),
+    };
+    let mut all = raw[MISSED].as_array().cloned().unwrap_or_default();
+    if !all.iter().any(|old| old["seq"] == new.seq) {
+        tracing::warn!(%key, seq = new.seq, "its row cannot be read, so the receipt does not count");
+        all.push(json!(new));
+        raw[MISSED] = json!(all);
+        hub.doc_update(key, raw, doc.revision).await?;
+    }
+    Ok(true)
 }
 
 /// The request that a reviewer's own receipt answers, where all holds that the lander asks of
@@ -636,15 +670,22 @@ fn landing_of<'a>(line: &'a [Landing], row: &str) -> Option<&'a Landing> {
 }
 
 impl Row {
-    /// What can be read of a row that as a whole cannot, but for its issue. No receipt is kept,
-    /// nor the request that waits for one: while the row could not be read none was added, so a
-    /// later one with findings can be missing, and an older clean one would pass the landing.
+    /// What can be read of a row that as a whole cannot, but for its issue. No receipt counts any
+    /// more, and no request waits for one: a later one with findings can be lost, and an older
+    /// clean one would pass the landing. Each still tells a copy of itself, which a bridge can
+    /// send again, also after it was revoked.
     fn rest(raw: &Value) -> Self {
         fn part<T: serde::de::DeserializeOwned>(raw: &Value) -> Option<T> {
             serde_json::from_value(raw.clone()).ok()
         }
+        let lists = [&raw["verdicts"], &raw[MISSED]].map(Value::as_array);
+        let lists = lists.into_iter().flatten().flatten();
+        let mut verdicts: Vec<_> = lists.map(Receipt::rest).collect();
+        verdicts.sort_by_key(|receipt| receipt.seq);
+        let landed = part(&raw["landed"]);
         Self {
-            landed: part(&raw["landed"]),
+            landed: landed.filter(|l: &Landed| is_head(&l.commit) && is_head(&l.head)),
+            verdicts,
             filing: part(&raw["filing"]),
             closing: part(&raw["closing"]),
             ..Self::default()
@@ -652,9 +693,30 @@ impl Row {
     }
 }
 
+impl Receipt {
+    /// What tells a copy of a receipt, by what can be read of it: the request, the bridge and
+    /// the place. One whose place is lost is taken for older than any revocation.
+    fn rest(raw: &Value) -> Self {
+        let text = |key: &str| raw[key].as_str().unwrap_or_default().to_owned();
+        Self {
+            seq: raw["seq"].as_u64().unwrap_or_default(),
+            head: text("head"),
+            issue: raw["issue"].as_u64().unwrap_or_default(),
+            clean: raw["clean"].as_bool().unwrap_or(true),
+            by: text("by"),
+            checkout: raw["checkout"].as_u64(),
+            at: text("at"),
+            words: None,
+            declined: false,
+            old: true,
+        }
+    }
+}
+
 /// The issue that asks for the review of a landing whose row cannot be read, by the document
 /// that sends the issue's events to the row. What is left in the row, `raw`, only says which of
-/// several, and its commit and head: a receipt for any other task must not pass the landing.
+/// several: a receipt for any other task must not pass the landing. The commit and the head are
+/// those of the landing on `main`, or else what the row has of them.
 /// `None`: it is not known for sure, and another is filed. Those documents then are as the row.
 async fn issue_of(
     hub: &dyn Hub,
@@ -673,21 +735,29 @@ async fn issue_of(
             own.push((issue, name, doc.revision));
         }
     }
-    let said = serde_json::from_value::<Asked>(raw.clone()).ok();
-    let said = said.filter(|said| own.iter().any(|(issue, ..)| *issue == said.issue));
-    let asked = said.or_else(|| {
-        let [(issue, ..)] = own[..] else { return None };
-        let landed = row.landed.as_ref();
-        let filing = row.filing.as_ref().map(|filing| &filing.commit);
-        let commit = landed.map(|landed| &landed.commit).or(filing);
-        let commit = commit.or(of.map(|landing| &landing.commit))?;
-        let second = of.filter(|landing| landing.commit == *commit);
-        let second = second.and_then(|landing| landing.second.as_ref());
-        Some(Asked {
-            commit: commit.clone(),
+    let issue = match own[..] {
+        [(issue, ..)] => Some(issue),
+        _ => raw["issue"].as_u64(),
+    };
+    let issue = issue.filter(|issue| own.iter().any(|(own, ..)| own == issue));
+    let word = |key: &str| raw[key].as_str().filter(|word| is_head(word));
+    let landed = row.landed.as_ref();
+    let filing = row.filing.as_ref().map(|filing| filing.commit.as_str());
+    let commit = of
+        .map(|landing| landing.commit.as_str())
+        .or(landed.map(|landed| landed.commit.as_str()))
+        .or(filing.filter(|commit| is_head(commit)))
+        .or(word("commit"));
+    let asked = issue.zip(commit).map(|(issue, commit)| {
+        let landed = landed.filter(|landed| landed.commit == commit);
+        let second = of.and_then(|landing| landing.second.as_deref());
+        let own = word("head").filter(|_| raw["commit"] == commit);
+        let head = landed.map(|landed| landed.head.as_str());
+        Asked {
+            commit: commit.to_owned(),
             issue,
-            head: landed.map(|landed| &landed.head).or(second).cloned(),
-        })
+            head: head.or(second).or(own).map(str::to_owned),
+        }
     });
     let kept = asked.as_ref().map(|asked| asked.issue);
     for (_, name, revision) in own.iter().filter(|(issue, ..)| Some(*issue) != kept) {
