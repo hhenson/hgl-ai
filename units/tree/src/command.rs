@@ -800,38 +800,75 @@ fn is_vanished(err: &std::io::Error) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn proc_mount_unrestricted(mountinfo: &str) -> bool {
+    let mut found = None;
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let left_fields: Vec<&str> = left.split_whitespace().collect();
+        let right_fields: Vec<&str> = right.split_whitespace().collect();
+        if left_fields.len() < 6 || right_fields.len() < 3 {
+            continue;
+        }
+        if left_fields[4] == "/proc" && right_fields[0] == "proc" {
+            found = Some((left_fields[5], right_fields[2]));
+        }
+    }
+    let Some((mount_opts, super_opts)) = found else {
+        return false;
+    };
+    for opt in mount_opts.split(',').chain(super_opts.split(',')) {
+        if let Some(val) = opt.strip_prefix("hidepid=")
+            && !matches!(val, "0" | "off")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(any(target_os = "linux", test))]
+type ProcFdRead = std::io::Result<(Vec<PathBuf>, bool)>;
+
+#[cfg(any(target_os = "linux", test))]
 fn scan_proc_lock(
     proc_root: &Path,
     target_id: (u64, u64),
-    in_host_pid_ns: bool,
-    read_fds: impl Fn(&Path) -> std::io::Result<Vec<PathBuf>>,
+    own_pid: u32,
+    full_visibility: bool,
+    read_fds: impl Fn(&Path) -> ProcFdRead,
     stat_fd: impl Fn(&Path) -> std::io::Result<(u64, u64)>,
 ) -> GitLockState {
     let Ok(procs) = std::fs::read_dir(proc_root) else {
         return GitLockState::Unknown;
     };
-    let mut incomplete = !in_host_pid_ns;
+    let mut incomplete = !full_visibility;
+    let mut saw_own = false;
     for entry in procs {
         let Ok(entry) = entry else {
             incomplete = true;
             continue;
         };
         let name = entry.file_name();
-        let is_pid = name
-            .to_str()
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-        if !is_pid {
+        let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
             continue;
+        };
+        if pid == own_pid {
+            saw_own = true;
         }
         let fd_dir = entry.path().join("fd");
-        let fds = match read_fds(&fd_dir) {
-            Ok(fds) => fds,
+        let (fds, partial_err) = match read_fds(&fd_dir) {
+            Ok(res) => res,
             Err(e) if is_vanished(&e) => continue,
             Err(_) => {
                 incomplete = true;
                 continue;
             }
         };
+        if partial_err {
+            incomplete = true;
+        }
         for fd in fds {
             match stat_fd(&fd) {
                 Ok(id) if id == target_id => return GitLockState::Held,
@@ -841,7 +878,7 @@ fn scan_proc_lock(
             }
         }
     }
-    if incomplete {
+    if incomplete || !saw_own {
         GitLockState::Unknown
     } else {
         GitLockState::Stale
@@ -862,23 +899,29 @@ fn probe_git_lock(path: &Path) -> GitLockState {
         const HOST_PIDS: &str = "pid:[4026531836]";
         let ns = std::fs::read_link("/proc/self/ns/pid");
         let in_host_pid_ns = ns.is_ok_and(|n| n.as_os_str() == HOST_PIDS);
+        let mount_ok = std::fs::read_to_string("/proc/self/mountinfo")
+            .is_ok_and(|text| proc_mount_unrestricted(&text));
+        let full_visibility = in_host_pid_ns && mount_ok;
+        let own_pid = std::process::id();
         let id = (meta.dev(), meta.ino());
-        let read_fds = |dir: &Path| -> std::io::Result<Vec<PathBuf>> {
+        let read_fds = |dir: &Path| -> ProcFdRead {
             let mut out = Vec::new();
+            let mut partial_err = false;
             for entry in std::fs::read_dir(dir)? {
                 match entry {
                     Ok(e) => out.push(e.path()),
                     Err(e) if is_vanished(&e) => {}
-                    Err(e) => return Err(e),
+                    Err(_) => partial_err = true,
                 }
             }
-            Ok(out)
+            Ok((out, partial_err))
         };
         let stat_fd = |fd: &Path| -> std::io::Result<(u64, u64)> {
             let m = std::fs::metadata(fd)?;
             Ok((m.dev(), m.ino()))
         };
-        scan_proc_lock(Path::new("/proc"), id, in_host_pid_ns, read_fds, stat_fd)
+        let proc = Path::new("/proc");
+        scan_proc_lock(proc, id, own_pid, full_visibility, read_fds, stat_fd)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -956,10 +999,12 @@ impl LockFindings {
         }
     }
 
-    fn record_unexpected_lock(&mut self, rel: String, is_symlink: bool) {
+    fn record_unexpected_lock(&mut self, rel: String, ty: std::fs::FileType) {
         self.needs_verify = true;
-        let kind = if is_symlink {
+        let kind = if ty.is_symlink() {
             "unexpected symlink"
+        } else if ty.is_dir() {
+            "unexpected directory"
         } else {
             "unexpected file type"
         };
@@ -1054,11 +1099,11 @@ fn scan_git_dir(
             findings.push(rel);
             continue;
         }
-        if !ty.is_dir() && name_str.ends_with(".lock") {
+        if name_str.ends_with(".lock") {
             if ty.is_file() {
                 findings.record_git_lock(&entry.path(), rel, lock_probe);
             } else {
-                findings.record_unexpected_lock(rel, ty.is_symlink());
+                findings.record_unexpected_lock(rel, ty);
             }
             continue;
         }
@@ -1123,7 +1168,7 @@ fn scan_worktrees_dir(
             if ty.is_file() {
                 findings.record_git_lock(&entry.path(), rel, lock_probe);
             } else {
-                findings.record_unexpected_lock(rel, ty.is_symlink());
+                findings.record_unexpected_lock(rel, ty);
             }
         } else if ty.is_dir() {
             let path = entry.path();
@@ -1177,7 +1222,7 @@ fn scan_modules_dir(
             if ty.is_file() {
                 findings.record_git_lock(&entry.path(), rel, lock_probe);
             } else {
-                findings.record_unexpected_lock(rel, ty.is_symlink());
+                findings.record_unexpected_lock(rel, ty);
             }
             continue;
         }
@@ -3781,7 +3826,31 @@ mod tests {
     }
 
     #[test]
-    fn proc_lock_scan_returns_unknown_on_denied_fds_and_held_on_positive_match() {
+    fn proc_lock_scan_handles_visibility_denials_partial_reads_and_matches() {
+        // procfs mountinfo parsing for hidepid visibility.
+        let open_proc = "21 1 0:20 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n";
+        assert!(proc_mount_unrestricted(open_proc));
+        let zero_proc = "21 1 0:20 / /proc rw - proc proc rw,hidepid=0\n";
+        assert!(proc_mount_unrestricted(zero_proc));
+        let off_proc = "21 1 0:20 / /proc rw - proc proc rw,hidepid=off\n";
+        assert!(proc_mount_unrestricted(off_proc));
+        for restricted in [
+            "21 1 0:20 / /proc rw - proc proc rw,hidepid=1\n",
+            "21 1 0:20 / /proc rw - proc proc rw,hidepid=2\n",
+            "21 1 0:20 / /proc rw - proc proc rw,hidepid=invisible\n",
+            "21 1 0:20 / /proc rw - proc proc rw,hidepid=noaccess\n",
+            "21 1 0:20 / /proc rw - proc proc rw,hidepid=ptraceable\n",
+            "21 1 0:20 / /proc rw - proc proc rw,hidepid=4\n",
+            "21 1 0:20 / /other rw - proc proc rw\n",
+            "",
+        ] {
+            assert!(!proc_mount_unrestricted(restricted), "{restricted:?}");
+        }
+        // Stacked /proc mounts: topmost (last) mount wins.
+        let hide = "22 21 0:21 / /proc rw - proc proc rw,hidepid=2\n";
+        let stacked = format!("{open_proc}{hide}");
+        assert!(!proc_mount_unrestricted(&stacked));
+
         let temp = tempfile::tempdir().unwrap();
         let proc = temp.path();
         std::fs::create_dir(proc.join("10")).unwrap();
@@ -3790,21 +3859,27 @@ mod tests {
         let target = (7, 42);
         let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         let gone = || std::io::Error::from(std::io::ErrorKind::NotFound);
+        let empty = |_: &Path| Ok((vec![], false));
 
-        // All readable, no match -> Stale.
-        let state = scan_proc_lock(proc, target, true, |_| Ok(vec![]), |_| Ok((1, 1)));
+        // All readable, own PID listed, no match -> Stale.
+        let state = scan_proc_lock(proc, target, 10, true, empty, |_| Ok((1, 1)));
         assert_eq!(state, GitLockState::Stale);
+
+        // Own PID missing from /proc -> Unknown.
+        let state = scan_proc_lock(proc, target, 99, true, empty, |_| Ok((1, 1)));
+        assert_eq!(state, GitLockState::Unknown);
 
         // Vanished process with all others readable -> Stale.
         let state = scan_proc_lock(
             proc,
             target,
+            10,
             true,
             |d| {
                 if d.parent().unwrap().ends_with("20") {
                     Err(gone())
                 } else {
-                    Ok(vec![])
+                    Ok((vec![], false))
                 }
             },
             |_| Ok((1, 1)),
@@ -3815,14 +3890,42 @@ mod tests {
         let state = scan_proc_lock(
             proc,
             target,
+            10,
             true,
             |d| {
                 if d.parent().unwrap().ends_with("10") {
                     Err(denied())
                 } else {
-                    Ok(vec![])
+                    Ok((vec![], false))
                 }
             },
+            |_| Ok((1, 1)),
+        );
+        assert_eq!(state, GitLockState::Unknown);
+
+        // Partial fd iteration error: earlier matching fd still wins (Held),
+        // while non-matching partial listing returns Unknown.
+        let state = scan_proc_lock(
+            proc,
+            target,
+            10,
+            true,
+            |d| Ok((vec![d.join("5")], true)),
+            |fd| {
+                if fd.ends_with("5") {
+                    Ok(target)
+                } else {
+                    Ok((1, 1))
+                }
+            },
+        );
+        assert_eq!(state, GitLockState::Held);
+        let state = scan_proc_lock(
+            proc,
+            target,
+            10,
+            true,
+            |d| Ok((vec![d.join("5")], true)),
             |_| Ok((1, 1)),
         );
         assert_eq!(state, GitLockState::Unknown);
@@ -3831,8 +3934,9 @@ mod tests {
         let state = scan_proc_lock(
             proc,
             target,
+            10,
             true,
-            |d| Ok(vec![d.join("3")]),
+            |d| Ok((vec![d.join("3")], false)),
             |fd| {
                 if fd.parent().unwrap().parent().unwrap().ends_with("20") {
                     Err(denied())
@@ -3847,15 +3951,16 @@ mod tests {
         let state = scan_proc_lock(
             proc,
             target,
+            10,
             true,
             |d| {
                 let p = d.parent().unwrap();
                 if p.ends_with("10") {
                     Err(denied())
                 } else if p.ends_with("30") {
-                    Ok(vec![d.join("5")])
+                    Ok((vec![d.join("5")], false))
                 } else {
-                    Ok(vec![])
+                    Ok((vec![], false))
                 }
             },
             |fd| {
@@ -3868,31 +3973,35 @@ mod tests {
         );
         assert_eq!(state, GitLockState::Held);
 
-        // Non-host PID namespace returns Unknown on no match, Held on positive match.
-        let state = scan_proc_lock(proc, target, false, |_| Ok(vec![]), |_| Ok((1, 1)));
+        // Restricted visibility (e.g. hidepid=2 or non-host PID namespace):
+        // Unknown on no match, Held on positive match.
+        let state = scan_proc_lock(proc, target, 10, false, empty, |_| Ok((1, 1)));
         assert_eq!(state, GitLockState::Unknown);
         let state = scan_proc_lock(
             proc,
             target,
+            10,
             false,
-            |d| Ok(vec![d.join("5")]),
+            |d| Ok((vec![d.join("5")], false)),
             |_| Ok(target),
         );
         assert_eq!(state, GitLockState::Held);
     }
 
     #[test]
-    fn health_reports_symlink_git_lock_as_unexpected_not_stale() {
+    fn health_reports_symlink_and_directory_git_locks_as_unexpected_not_stale() {
         use std::os::unix::fs::symlink;
 
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let work = root.join("work");
         let clone_dir = work.join("clones/demo");
-        std::fs::create_dir_all(&clone_dir).unwrap();
+        std::fs::create_dir_all(clone_dir.join("refs/heads/main.lock")).unwrap();
+        std::fs::create_dir_all(clone_dir.join("index.lock")).unwrap();
+        std::fs::create_dir_all(clone_dir.join("worktrees/demo.lock")).unwrap();
         let target = root.join("outside-file");
         std::fs::write(&target, "").unwrap();
-        symlink(&target, clone_dir.join("index.lock")).unwrap();
+        symlink(&target, clone_dir.join("HEAD.lock")).unwrap();
         let host = host_file(&root);
 
         let stub = StubHealthTree::ok();
@@ -3902,7 +4011,14 @@ mod tests {
         let locks = &v["checks"][3];
         assert_eq!(locks["level"], "warn", "{v}");
         let detail = locks["detail"].as_str().unwrap();
-        assert!(detail.contains("(unexpected symlink)"), "{detail}");
+        let head_want = "clones/demo/HEAD.lock (unexpected symlink)";
+        let idx_want = "clones/demo/index.lock (unexpected directory)";
+        let ref_want = "clones/demo/refs/heads/main.lock (unexpected directory)";
+        assert!(detail.contains("3 lock/workspace findings:"), "{detail}");
+        assert!(detail.contains(head_want), "{detail}");
+        assert!(detail.contains(idx_want), "{detail}");
+        assert!(detail.contains(ref_want), "{detail}");
+        assert!(!detail.contains("worktrees/demo.lock"), "{detail}");
         assert!(!detail.contains("(stale)"), "{detail}");
         let fix = locks["fix"].as_str().unwrap();
         assert!(fix.contains("verify"), "{fix}");
