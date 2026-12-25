@@ -72,7 +72,10 @@ impl PendingFilter {
                 filter.overdue = true;
             } else if let Some(value) = take_option(arg, "--repo", &mut it)? {
                 ensure!(!flag_repo, "duplicate --repo option");
-                ensure!(!positional_repo, "cannot specify both positional REPO and --repo");
+                ensure!(
+                    !positional_repo,
+                    "cannot specify both positional REPO and --repo"
+                );
                 ensure!(is_pending_repo(value), "invalid repository name");
                 flag_repo = true;
                 filter.repo = Some(value.to_owned());
@@ -325,8 +328,14 @@ mod tests {
     #[test]
     fn pending_rejects_invalid_filters_and_flags() -> Result<()> {
         let cases: &[(&[&str], &str)] = &[
-            (&["demo", "--repo", "demo"], "both positional REPO and --repo"),
-            (&["--repo", "demo", "demo"], "both positional REPO and --repo"),
+            (
+                &["demo", "--repo", "demo"],
+                "both positional REPO and --repo",
+            ),
+            (
+                &["--repo", "demo", "demo"],
+                "both positional REPO and --repo",
+            ),
             (&["demo", "--repo=other"], "both positional REPO and --repo"),
             (&["demo", "other"], "at most one repository name"),
             (&["--repo", "demo", "--repo", "other"], "duplicate --repo"),
@@ -342,7 +351,10 @@ mod tests {
             (&["--limit", "+1"], "positive integer"),
             (&["--limit", "abc"], "positive integer"),
             (&["--limit="], "positive integer"),
-            (&["--limit", "99999999999999999999999999999"], "positive integer"),
+            (
+                &["--limit", "99999999999999999999999999999"],
+                "positive integer",
+            ),
             (&["hgl ai"], "invalid repository name"),
             (&["--repo", "hgl ai"], "invalid repository name"),
             (&["--repo="], "invalid repository name"),
@@ -379,7 +391,10 @@ mod tests {
         assert_eq!(code, 1);
         let value: serde_json::Value = serde_json::from_slice(&out)?;
         assert_eq!(value, json!({"error": "pending takes no request"}));
-        assert_eq!(String::from_utf8(err_out)?, "lander: pending takes no request\n");
+        assert_eq!(
+            String::from_utf8(err_out)?,
+            "lander: pending takes no request\n"
+        );
         // Untrusted option values are not echoed in diagnostics.
         for args in [
             &["--json", "pending", "--repo", "token=example"][..],
@@ -472,7 +487,10 @@ mod tests {
 
         let limited = run_filter(&["--limit", "2"]).await?;
         assert_eq!(ids(&limited), ["alpha#10", "beta#20"]);
-        assert_eq!(ids(&run_filter(&["--limit", "10"]).await?).join(" "), expected);
+        assert_eq!(
+            ids(&run_filter(&["--limit", "10"]).await?).join(" "),
+            expected
+        );
 
         let combined = run_filter(&["--repo", "alpha", "--overdue", "--limit", "1"]).await?;
         let combined_pos = run_filter(&["alpha", "--overdue", "--limit=1"]).await?;
