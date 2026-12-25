@@ -719,3 +719,62 @@ async fn an_override_of_a_change_that_crosses_units_names_each() -> Result<()> {
     running.stop().await?;
     Ok(())
 }
+
+/// hgl-ai#5255: the lander's copy has the task that Forge named first. The one it names now is
+/// on EVT alone, as the copy cannot be saved.
+#[tokio::test]
+async fn an_override_states_the_task_that_forge_names_now() -> Result<()> {
+    let (mut fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    whole_unit(&mut fleet).await?;
+    let facts = fleet.facts().await?;
+    let named = facts.iter().find(|m| m.env.kind == "evt.forge.pr");
+    let mut early = named.unwrap().clone();
+    early.env.id = "early".into();
+    early.env.about.as_mut().unwrap().issue = Some(13);
+    fleet.publish(&[early]).await?;
+    let (lander, mut running) = fleet.start(fleet.site()).await?;
+    running
+        .wait(|s| s.handled.iter().any(|(_, id, _)| id == "early"))
+        .await;
+    for _ in 0..20 {
+        hub.cut(EVIDENCE, 0);
+    }
+    fleet.publish(&facts).await?;
+    let ask = fleet.ask("operator", over(&fleet, "merge-1"));
+    let reply = serving(&lander, ask).await?;
+    assert_eq!(reply.state, Said::Done, "{reply:?}");
+    let events = stated(&hub, LANDED);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].env.about.as_ref().unwrap().issue, Some(12));
+    running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#5255: EVT is made again after the override began. Its task is not known then, and the
+/// next start takes it up.
+#[tokio::test]
+async fn an_override_is_not_pushed_once_evt_was_made_again() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    let (lander, mut running) = fleet.start(fleet.site()).await?;
+    // It takes the lease before it stages the merge.
+    let lease = hub.gate(&format!("create:{KEY}"));
+    let act = async {
+        let ask = fleet.ask("operator", over(&fleet, "merge-1"));
+        let later = async {
+            lease.reached().await;
+            hub.remake_stream("EVT");
+            lease.open();
+            running.wait(|s| s.deferred.len() == 1).await;
+        };
+        tokio::select! {
+            biased;
+            reply = ask => anyhow::bail!("{reply:?}"),
+            () = later => Ok(()),
+        }
+    };
+    serving(&lander, act).await?;
+    assert!(!saved(&hub) && stated(&hub, LANDED).is_empty());
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    running.stop().await?;
+    Ok(())
+}

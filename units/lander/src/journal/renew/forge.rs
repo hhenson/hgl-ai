@@ -52,9 +52,7 @@ impl Remotes {
         let range = format!("{base}..{main}");
         let args = ["rev-list", "--merges", "--parents", &range];
         let merges = self.ws.run_checked(&args, None, None).await?;
-        let parents = format!(" {base} {head}");
-        let merge = merges.lines().find_map(|row| row.strip_suffix(&parents));
-        let merge = merge.map(str::to_owned);
+        let merge = merge_of(&merges, base, head).map(str::to_owned);
         Ok(merge.map(|merge| (attempt, merge)))
     }
 
@@ -101,6 +99,13 @@ impl Remotes {
             .await
             .map(drop)
     }
+}
+
+/// The merge of these two parents and no other, in rows of `rev-list --parents`.
+fn merge_of<'a>(rows: &'a str, base: &str, head: &str) -> Option<&'a str> {
+    let parents = format!(" {base} {head}");
+    let mut merges = rows.lines().filter_map(|row| row.strip_suffix(&parents));
+    merges.find(|merge| full_head(merge))
 }
 
 /// What one event of Forge says of a pull request's head.
@@ -212,6 +217,16 @@ mod tests {
         });
         let all: Vec<_> = all.collect();
         Told::newest(&all).map(str::to_owned)
+    }
+
+    #[test]
+    fn a_merge_of_three_parents_is_not_the_landing() {
+        let [octopus, merge, other, base, head] = ["1", "2", "3", "4", "5"].map(|c| c.repeat(40));
+        let three = format!("{octopus} {other} {base} {head}\n");
+        assert_eq!(merge_of(&three, &base, &head), None);
+        let rows = format!("{three}{merge} {base} {head}\n");
+        assert_eq!(merge_of(&rows, &base, &head), Some(&*merge));
+        assert_eq!(merge_of(&rows, &head, &base), None);
     }
 
     #[test]
