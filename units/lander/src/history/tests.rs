@@ -882,8 +882,8 @@ async fn no_page_of_an_evt_that_is_gone_counts_in_a_head_made_anew() {
     let stray = event(&hub, "evt.forge.pr", 1).await;
     let name = format!("{PAGES}{}", hub::new_id());
     let own = hub.connect("lander");
-    let page = json!({"facts": [row(&stray)]});
-    own.doc_create(&name, page).await.unwrap();
+    let stray_page = json!({"facts": [row(&stray)]});
+    own.doc_create(&name, stray_page).await.unwrap();
     clock.advance(chrono::Duration::seconds(60));
     hub.remake_stream("EVT");
     let mut h = load(&hub).await;
