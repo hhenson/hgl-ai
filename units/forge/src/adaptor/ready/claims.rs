@@ -71,9 +71,8 @@ fn conflict(rows: &BTreeMap<String, Entry>, claim: &Claim) -> Option<Conflict> {
 }
 
 fn taken(branch: &str, issue: u64) -> Stop {
-    let why = format!(
-        "branch {branch} is task #{issue}'s: push this task's work to a branch of its own"
-    );
+    let why =
+        format!("branch {branch} is task #{issue}'s: push this task's work to a branch of its own");
     refuse(Cause::Branch, why)
 }
 

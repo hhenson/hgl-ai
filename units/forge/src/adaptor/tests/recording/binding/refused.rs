@@ -183,7 +183,10 @@ async fn non_ready_and_schema_invalid_messages_publish_no_refusal_event() {
         }
         let hub = ingress.hub.as_ref();
         let outcome = ready::handle(&ingress, hub, &msg).await;
-        assert!(matches!(outcome, Handled::Refused(_)), "{case}: {outcome:?}");
+        assert!(
+            matches!(outcome, Handled::Refused(_)),
+            "{case}: {outcome:?}"
+        );
         assert!(bus.stored().is_empty(), "{case}");
         let keys = hub.doc_keys("doc.forge.refused.").await.unwrap();
         assert!(keys.is_empty(), "{case}");

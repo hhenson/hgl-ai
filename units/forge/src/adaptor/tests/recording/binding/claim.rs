@@ -440,7 +440,10 @@ async fn failed_first_doc_create_does_not_leak_branch_claim() {
                 creating.open();
             };
             let (outcome, ()) = tokio::join!(apply(&service, &first), fail);
-            assert!(matches!(outcome, Handled::Stuck(_)), "{doc_get_ok}: {outcome:?}");
+            assert!(
+                matches!(outcome, Handled::Stuck(_)),
+                "{doc_get_ok}: {outcome:?}"
+            );
         }
         assert!(service.hub.doc_get(&key12).await.unwrap().is_none());
         assert_eq!(state.lock().unwrap().posts, 0);
