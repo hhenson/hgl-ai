@@ -72,6 +72,7 @@ fn hold() -> Value {
 fn preparing(dir: &Path, roles: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let text = r#"#!/usr/bin/env bash
+exec 2>> "${0%/*}/stderr"
 request=$(cat "$3")
 if [ "$5" = --prepared-v1 ]; then
   [[ $request =~ '"turn_id":"'([^'"']*) ]] && turn=${BASH_REMATCH[1]}
@@ -327,7 +328,54 @@ fn demo() -> kit::About {
     }
 }
 
+/// What the end of a turn says where the host could not start its command.
+const NOT_STARTED: &str = "the turn's command did not start";
+
+/// Fail with the reason where a turn's command did not start: what a test waits for
+/// then does not come (hgl-ai#5183).
+fn all_started(hub: &MemoryHub) {
+    let stored = hub.stored().into_iter();
+    for turn in stored.filter(|s| s.subject == "evt.bridge.turn") {
+        let turn = String::from_utf8_lossy(&turn.bytes);
+        assert!(!turn.contains(NOT_STARTED), "{turn}");
+    }
+}
+
+/// Prints, where its test fails, why turns failed and what the stand-ins for `roles`
+/// and the adaptors wrote to stderr.
+struct Reasons {
+    hub: MemoryHub,
+    dir: PathBuf,
+}
+
+impl Drop for Reasons {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let stored = self.hub.stored().into_iter();
+        for turn in stored.filter(|s| s.subject == "evt.bridge.turn") {
+            if let Ok(turn) = turn.decode()
+                && turn.body["phase"] == "failed"
+            {
+                let (id, end) = (&turn.body["id"], &turn.body["ending"]);
+                eprintln!("turn {id} failed: {end} {}", turn.body["error"]);
+            }
+        }
+        for of in ["", "roles", "adaptor", "second/roles"] {
+            let file = self.dir.join(of).join("stderr");
+            if let Ok(said) = std::fs::read(file)
+                && !said.is_empty()
+            {
+                eprintln!("stand-in {of}: {}", String::from_utf8_lossy(&said));
+            }
+        }
+    }
+}
+
 struct H {
+    /// First, so that it goes while the directory is there.
+    _reasons: Reasons,
     _dir: tempfile::TempDir,
     p: Player,
     roles: CommandPlayer,
@@ -366,7 +414,12 @@ impl H {
         roles.answer(CLEAN).unwrap();
         let mut opts = options(dir.path(), preparing(dir.path(), roles.program()));
         opts.tree = Some(single);
+        let reasons = Reasons {
+            hub: p.hub.clone(),
+            dir: dir.path().into(),
+        };
         Self {
+            _reasons: reasons,
             _dir: dir,
             p,
             roles,
@@ -420,7 +473,10 @@ impl H {
     async fn ack(&self, place: &Place) {
         self.p
             .hub
-            .until(|h| h.events(place).contains(&Ev::Ack))
+            .until(|h| {
+                all_started(h);
+                h.events(place).contains(&Ev::Ack)
+            })
             .await;
     }
     async fn check_loop(&mut self, running: &mut Running) {
@@ -439,6 +495,7 @@ impl H {
         self.p
             .hub
             .until(|h| {
+                all_started(h);
                 messages(h, "evt.bridge.seat").last().is_some_and(|m| {
                     m.body["state"] == state && queued.is_none_or(|q| m.body["held"]["queued"] == q)
                 })
@@ -1156,6 +1213,37 @@ async fn a_malformed_failure_ending_crashes_only_its_own_turn() {
     assert_eq!(h.events("evt.bridge.turn")[3].body["outcome"], "clean");
     running.stop().await.unwrap();
     h.check();
+}
+
+/// The host cannot start the command: the end of the turn says why.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_command_that_does_not_start_ends_its_turn_with_the_reason() {
+    let mut h = H::new(json!([])).await;
+    h.opts.roles = h.opts.data_dir.join("absent");
+    let running = h.start().await;
+    let place = h.send("first").await;
+    let acked = |hub: &MemoryHub| hub.events(&place).contains(&Ev::Ack);
+    h.p.hub.until(acked).await;
+    let end = h.events("evt.bridge.turn").pop().unwrap().body;
+    assert_eq!(end["ending"], json!({"kind":"crashed"}));
+    let error = end["error"].as_str().unwrap();
+    assert!(error.starts_with(NOT_STARTED), "{error}");
+    assert!(error.contains("os error 2"), "{error}");
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// A test that waits for such a turn fails with that reason.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "the turn's command did not start")]
+async fn a_wait_for_a_turn_whose_command_does_not_start_fails_with_the_reason() {
+    let mut h = H::new(json!([])).await;
+    h.opts.roles = h.opts.data_dir.join("absent");
+    let _running = h.start().await;
+    let place = h.send("first").await;
+    h.ack(&place).await;
 }
 
 #[cfg(feature = "integration")]

@@ -45,7 +45,31 @@ impl TurnOut {
             said: Default::default(),
         }
     }
+
+    /// The end of a turn that gave no result. Of the errors only that of a command that
+    /// did not start is stated: another can quote what the command said.
+    pub fn crashed(error: &anyhow::Error) -> Self {
+        let mut out = Self::failed("crashed");
+        if let Some(why) = error.downcast_ref::<NotStarted>() {
+            let why: String = why.to_string().chars().take(512).collect();
+            out.diagnostics.insert("error".into(), json!(why));
+        }
+        out
+    }
 }
+
+/// This host could not start the command of a turn: it has no process, descriptor or
+/// room left for it, or the program is not there.
+#[derive(Debug)]
+struct NotStarted(std::io::Error);
+
+impl std::fmt::Display for NotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the turn's command did not start: {}", self.0)
+    }
+}
+
+impl std::error::Error for NotStarted {}
 
 pub(super) async fn turn(
     program: PathBuf,
@@ -53,7 +77,7 @@ pub(super) async fn turn(
     handler: Handler,
     rx: mpsc::Receiver<Value>,
 ) -> Result<TurnOut> {
-    let endpoint = Endpoint::bind().await?;
+    let endpoint = Endpoint::bind().await.map_err(NotStarted)?;
     let (stop, stopped) = watch::channel(false);
     let run = async {
         let result = run_command(program, &job, &endpoint, &handler, rx).await;
@@ -260,8 +284,8 @@ async fn run_command(
     } else {
         &["--json"]
     };
-    let file = tempfile::NamedTempFile::new()?;
-    serde_json::to_writer(file.as_file(), &job.request)?;
+    let file = tempfile::NamedTempFile::new().map_err(NotStarted)?;
+    serde_json::to_writer(file.as_file(), &job.request).map_err(|e| NotStarted(e.into()))?;
     let mut child = Command::new(program)
         .args(["turn", "--request"])
         .arg(file.path())
@@ -272,7 +296,8 @@ async fn run_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
-        .spawn()?;
+        .spawn()
+        .map_err(NotStarted)?;
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap().take(4 * 1024 * 1024 + 1));
     let mut line = Vec::new();

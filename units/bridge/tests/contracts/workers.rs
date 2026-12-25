@@ -49,11 +49,18 @@ const H3: &str = "3333333333333333333333333333333333333333";
 /// the prior link, and that is no checkpoint (review 12329 item 10).
 const SCRIPT: &str = r#"#!/usr/bin/env bash
 cd "DIR" || exit 1
-file=$3
+# A failed test prints it: the bridge drops the stderr of its commands.
+exec 2>> stderr
+IFS= read -r -d '' request < "$3"
 # Each run takes its own slot, created exclusively (O_EXCL) with its input:
-# a directory made at once by two runs can be given to both.
-for ((n = 1; n < 999; n++)); do (set -C; cat "$file" > "run.$n") 2>/dev/null && break; done
-request=$(cat "$file")
+# a directory made at once by two runs can be given to both. Only a slot that is
+# there sends it to the next one.
+set -C
+for ((n = 1; ; n++)); do
+  { printf '%s' "$request" > "run.$n"; } 2>/dev/null && break
+  [ -e "run.$n" ] || { echo "cannot write run.$n" >&2; exit 1; }
+done
+set +C
 # With `claims`, a run claims the tree as roles does, and a second ends busy.
 if [ -f claims ]; then
   mkdir claim 2>/dev/null || { echo '{"outcome":"busy","why":"in-use","messages":[]}'; exit 0; }
@@ -467,7 +474,11 @@ impl W {
         for _ in 0..n {
             let seen = self.h.p.hub.writes().len();
             self.h.p.clock.advance(chrono::Duration::seconds(31));
-            self.h.p.hub.until(|hub| hub.writes().len() > seen).await;
+            let wrote = |hub: &MemoryHub| {
+                all_started(hub);
+                hub.writes().len() > seen
+            };
+            self.h.p.hub.until(wrote).await;
         }
     }
 
@@ -477,6 +488,7 @@ impl W {
             .p
             .hub
             .until(|hub| {
+                all_started(hub);
                 hub.writes()
                     .iter()
                     .rev()
@@ -491,7 +503,11 @@ impl W {
     /// inboxes are separate durables.
     async fn acked_by(&self, place: &Place, hosts: usize) {
         let acks = |hub: &MemoryHub| hub.events(place).iter().filter(|e| **e == Ev::Ack).count();
-        self.h.p.hub.until(|hub| acks(hub) >= hosts).await;
+        let done = |hub: &MemoryHub| {
+            all_started(hub);
+            acks(hub) >= hosts
+        };
+        self.h.p.hub.until(done).await;
         assert_eq!(acks(&self.h.p.hub), hosts);
     }
 
