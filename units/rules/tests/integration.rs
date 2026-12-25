@@ -721,7 +721,7 @@ async fn show_sections_and_diff_revisions() {
     assert_eq!(old_repos.trim(), "no repositories");
     let holds_text = run_text(&["rules", "show", "holds"]);
     assert!(
-        holds_text.contains("every seat on host-a (except controller): check"),
+        holds_text.contains("every seat on host-a (except controller and deputy): check"),
         "{holds_text}"
     );
     assert_eq!(run_text(&["rules", "show", "deputy"]).trim(), "no deputy");

@@ -216,8 +216,8 @@ pub fn deputy_lines(deputy: &Value) -> String {
     lines.join("\n")
 }
 
-/// Format `dispatch_hold` holds, distinguishing restart holds (which include the controller)
-/// from ordinary host/fleet holds (which exempt the controller).
+/// Format `dispatch_hold` holds, distinguishing restart holds (which include the controller and
+/// deputy) from ordinary host/fleet holds (which exempt both).
 pub fn holds_lines(document: &Value) -> Result<String> {
     let hs = edit::holds(document)?;
     if hs.holds.is_empty() {
@@ -236,10 +236,12 @@ fn describe_hold(hold: &Hold) -> String {
     } else {
         let host = hold.host.as_deref().map(redact::escape);
         let scope = match (host.as_deref(), hold.seats.is_empty(), restart) {
-            (None, true, true) => "every seat (restart, including controller)".into(),
-            (Some(h), true, true) => format!("every seat on {h} (restart, including controller)"),
-            (None, true, false) => "every seat (except controller)".into(),
-            (Some(h), true, false) => format!("every seat on {h} (except controller)"),
+            (None, true, true) => "every seat (restart, including controller and deputy)".into(),
+            (Some(h), true, true) => {
+                format!("every seat on {h} (restart, including controller and deputy)")
+            }
+            (None, true, false) => "every seat (except controller and deputy)".into(),
+            (Some(h), true, false) => format!("every seat on {h} (except controller and deputy)"),
             (h, false, _) => {
                 let names: Vec<_> = hold.seats.iter().map(esc_seat).collect();
                 let mut scope = format!("seats {}", names.join(" "));
@@ -290,10 +292,6 @@ pub struct Diff {
     pub changed: Vec<Change>,
 }
 
-fn redacted_path(segments: &[&str]) -> Vec<String> {
-    segments.iter().map(|s| redact::segment(s)).collect()
-}
-
 fn format_key(path: &[String]) -> String {
     path.iter()
         .map(|s| s.replace('\\', r"\\").replace('.', r"\."))
@@ -319,12 +317,19 @@ impl Diff {
             removed: Vec::new(),
             changed: Vec::new(),
         };
-        let mut prefix = Vec::new();
-        diff.collect(&mut prefix, from_doc, to_doc);
+        let mut raw_prefix = Vec::new();
+        let mut shown_prefix = Vec::new();
+        diff.collect(&mut raw_prefix, &mut shown_prefix, from_doc, to_doc);
         diff
     }
 
-    fn collect<'a>(&mut self, prefix: &mut Vec<&'a str>, from: &'a Value, to: &'a Value) {
+    fn collect<'a>(
+        &mut self,
+        raw_prefix: &mut Vec<&'a str>,
+        shown_prefix: &mut Vec<String>,
+        from: &'a Value,
+        to: &'a Value,
+    ) {
         if from == to {
             return;
         }
@@ -334,29 +339,31 @@ impl Diff {
                 .chain(to_map.keys())
                 .map(String::as_str)
                 .collect();
+            let names = redact::distinct_keys(keys.iter().copied());
             for key in keys {
-                prefix.push(key);
+                raw_prefix.push(key);
+                shown_prefix.push(names[key].clone());
                 match (from_map.get(key), to_map.get(key)) {
                     (None, Some(v)) => {
-                        let path = redacted_path(prefix);
+                        let path = shown_prefix.clone();
                         let key = format_key(&path);
-                        let value = redact::field_value(prefix, v);
+                        let value = redact::field_value(raw_prefix, v);
                         self.added.push(Entry { key, path, value });
                     }
                     (Some(v), None) => {
-                        let path = redacted_path(prefix);
+                        let path = shown_prefix.clone();
                         let key = format_key(&path);
-                        let value = redact::field_value(prefix, v);
+                        let value = redact::field_value(raw_prefix, v);
                         self.removed.push(Entry { key, path, value });
                     }
                     (Some(a), Some(b)) if a != b => {
                         if a.is_object() && b.is_object() {
-                            self.collect(prefix, a, b);
+                            self.collect(raw_prefix, shown_prefix, a, b);
                         } else {
-                            let path = redacted_path(prefix);
+                            let path = shown_prefix.clone();
                             let key = format_key(&path);
-                            let from = redact::field_value(prefix, a);
-                            let to = redact::field_value(prefix, b);
+                            let from = redact::field_value(raw_prefix, a);
+                            let to = redact::field_value(raw_prefix, b);
                             self.changed.push(Change {
                                 key,
                                 path,
@@ -367,14 +374,15 @@ impl Diff {
                     }
                     _ => {}
                 }
-                prefix.pop();
+                shown_prefix.pop();
+                raw_prefix.pop();
             }
             return;
         }
-        let path = redacted_path(prefix);
+        let path = shown_prefix.clone();
         let key = format_key(&path);
-        let from = redact::field_value(prefix, from);
-        let to = redact::field_value(prefix, to);
+        let from = redact::field_value(raw_prefix, from);
+        let to = redact::field_value(raw_prefix, to);
         self.changed.push(Change {
             key,
             path,
@@ -554,6 +562,76 @@ mod tests {
     }
 
     #[test]
+    fn diff_disambiguates_colliding_redacted_sibling_keys() {
+        let a = json!({
+            "ways": {
+                "keep": {"text": "keep", "roles": ["all"]}
+            }
+        });
+        let b = json!({
+            "ways": {
+                "keep": {"text": "keep", "roles": ["all"]},
+                "token=alpha": {"text": "same", "roles": ["all"]},
+                "token=beta": {"text": "same", "roles": ["all"]}
+            }
+        });
+        let added = Diff::between(1, &a, 2, &b);
+        assert_eq!(
+            added.added,
+            vec![
+                Entry {
+                    key: "ways.[redacted]".into(),
+                    path: vec!["ways".into(), "[redacted]".into()],
+                    value: json!({"text": "same", "roles": ["all"]}),
+                },
+                Entry {
+                    key: "ways.[redacted]#2".into(),
+                    path: vec!["ways".into(), "[redacted]#2".into()],
+                    value: json!({"text": "same", "roles": ["all"]}),
+                },
+            ]
+        );
+        let rendered = added.render();
+        assert!(rendered.contains("+ ways.[redacted]: "), "{rendered}");
+        assert!(rendered.contains("+ ways.[redacted]#2: "), "{rendered}");
+        assert!(!rendered.contains("alpha"), "{rendered}");
+        assert!(!rendered.contains("beta"), "{rendered}");
+
+        // Multiple nested changes under each sibling keep that sibling's masked name.
+        let c = json!({
+            "ways": {
+                "keep": {"text": "keep", "roles": ["all"]},
+                "token=alpha": {"text": "changed-a", "roles": ["deputy"]},
+                "token=beta": {"text": "changed-b", "roles": ["all"]}
+            }
+        });
+        let edited = Diff::between(2, &b, 3, &c);
+        assert_eq!(
+            edited.changed,
+            vec![
+                Change {
+                    key: "ways.[redacted].roles".into(),
+                    path: vec!["ways".into(), "[redacted]".into(), "roles".into()],
+                    from: json!(["all"]),
+                    to: json!(["deputy"]),
+                },
+                Change {
+                    key: "ways.[redacted].text".into(),
+                    path: vec!["ways".into(), "[redacted]".into(), "text".into()],
+                    from: json!("same"),
+                    to: json!("changed-a"),
+                },
+                Change {
+                    key: "ways.[redacted]#2.text".into(),
+                    path: vec!["ways".into(), "[redacted]#2".into(), "text".into()],
+                    from: json!("same"),
+                    to: json!("changed-b"),
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn diff_preserves_segments_and_escapes_literal_dots() {
         let a = json!({
             "ways": {
@@ -686,9 +764,9 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "#1 every seat on host-a (except controller): maintenance (by op at 20261218T160000Z)",
-                "#2 every seat on host-a (restart, including controller): kernel update (by deploy at 20261218T160500Z)",
-                "#3 every seat (except controller): fleet pause (by op at 20261218T161000Z)",
+                "#1 every seat on host-a (except controller and deputy): maintenance (by op at 20261218T160000Z)",
+                "#2 every seat on host-a (restart, including controller and deputy): kernel update (by deploy at 20261218T160500Z)",
+                "#3 every seat (except controller and deputy): fleet pause (by op at 20261218T161000Z)",
                 "#4 seats impl-1 on host-a: disk (by op at 20261218T161500Z)",
                 "#5 {\"kind\":\"role\",\"role\":\"impl\"}: typed (by op at 20261218T162000Z)",
             ]

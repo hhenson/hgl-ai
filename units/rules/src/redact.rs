@@ -3,6 +3,7 @@
 use hgl_ai_kit::redact::{is_credential, redact};
 use regex::Regex;
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 /// Characters a rendered line shows only escaped: Unicode other (control,
@@ -48,9 +49,37 @@ pub fn escape_unplain(s: &str) -> String {
         .into_owned()
 }
 
-/// Mask sensitive text in a single key segment.
-pub fn segment(s: &str) -> String {
-    redact(s)
+/// Assign a distinct redacted display name for each raw key in order,
+/// preserving unmasked keys and disambiguating masked collisions with `#2`, `#3`, ...
+pub fn distinct_keys<'a>(keys: impl IntoIterator<Item = &'a str>) -> BTreeMap<&'a str, String> {
+    let mut used = BTreeSet::new();
+    let mut out = BTreeMap::new();
+    let mut masked = Vec::new();
+    for key in keys {
+        let base = redact(key);
+        if base == key {
+            used.insert(base.clone());
+            out.insert(key, base);
+        } else {
+            masked.push((key, base));
+        }
+    }
+    for (key, base) in masked {
+        let name = if used.insert(base.clone()) {
+            base
+        } else {
+            let mut n = 2usize;
+            loop {
+                let candidate = format!("{base}#{n}");
+                if used.insert(candidate.clone()) {
+                    break candidate;
+                }
+                n += 1;
+            }
+        };
+        out.insert(key, name);
+    }
+    out
 }
 
 /// Mask sensitive text, escape control characters and bound the rendered bytes.
@@ -75,6 +104,7 @@ pub fn value(v: &Value) -> Value {
         Value::String(s) => Value::String(redact(s)),
         Value::Array(items) => Value::Array(items.iter().map(value).collect()),
         Value::Object(map) => {
+            let names = distinct_keys(map.keys().map(String::as_str));
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
                 let v = if is_credential(k) && !v.is_null() {
@@ -82,20 +112,7 @@ pub fn value(v: &Value) -> Value {
                 } else {
                     value(v)
                 };
-                let base = redact(k);
-                let key = if !out.contains_key(&base) {
-                    base
-                } else {
-                    let mut n = 2usize;
-                    loop {
-                        let candidate = format!("{base}#{n}");
-                        if !out.contains_key(&candidate) {
-                            break candidate;
-                        }
-                        n += 1;
-                    }
-                };
-                out.insert(key, v);
+                out.insert(names[k.as_str()].clone(), v);
             }
             Value::Object(out)
         }
@@ -158,7 +175,14 @@ mod tests {
             field_value(&["ways", "short", "text"], &serde_json::json!("token=abc")),
             serde_json::json!("[redacted]")
         );
-        assert_eq!(segment("github_pat_1234567890abcdef"), "[redacted]");
+        let names = distinct_keys([
+            "AIzaSy1234567890abcdef",
+            "[redacted]",
+            "github_pat_1234567890abcdef",
+        ]);
+        assert_eq!(names["[redacted]"], "[redacted]");
+        assert_eq!(names["AIzaSy1234567890abcdef"], "[redacted]#2");
+        assert_eq!(names["github_pat_1234567890abcdef"], "[redacted]#3");
         assert_eq!(
             escape_unplain("a\x1b[2J\u{9b}b\"c"),
             r#"a\u{1b}[2J\u{9b}b"c"#

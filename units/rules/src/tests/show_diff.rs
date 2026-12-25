@@ -171,8 +171,8 @@ async fn show_each_section_empty_populated_and_at_revision() {
     assert_eq!(
         holds_out.text,
         concat!(
-            "#1 every seat on host-a (except controller): maintenance (by op at 20261218T160000Z)\n",
-            "#2 every seat on host-a (restart, including controller): kernel update (by deploy at 20261218T160500Z)"
+            "#1 every seat on host-a (except controller and deputy): maintenance (by op at 20261218T160000Z)\n",
+            "#2 every seat on host-a (restart, including controller and deputy): kernel update (by deploy at 20261218T160500Z)"
         )
     );
     assert_eq!(
@@ -416,11 +416,17 @@ async fn diff_redacts_sensitive_values_and_keys_in_text_and_json() {
     ok(&ctx, &w3).await;
     let w4 = set(
         "w4",
+        "ways.token=keysecret88",
+        json!({"text": "keep", "roles": ["all"]}),
+    );
+    ok(&ctx, &w4).await;
+    let w5 = set(
+        "w5",
         "ways.token=keysecret99",
         json!({"text": "keep", "roles": ["all"]}),
     );
-    let rev2 = rev(&ok(&ctx, &w4).await);
-    let rev3 = rev(&ok(&ctx, &set("w5", "ways.a", Value::Null)).await);
+    let rev2 = rev(&ok(&ctx, &w5).await);
+    let rev3 = rev(&ok(&ctx, &set("w6", "ways.a", Value::Null)).await);
 
     let r0 = rev0.to_string();
     let r1 = rev1.to_string();
@@ -453,6 +459,7 @@ async fn diff_redacts_sensitive_values_and_keys_in_text_and_json() {
         "oldsecret123",
         "newsecret456",
         "github_pat_",
+        "keysecret88",
         "keysecret99",
         "alice",
     ] {
@@ -484,8 +491,13 @@ async fn diff_redacts_sensitive_values_and_keys_in_text_and_json() {
                 "value": {"text": "[redacted] [redacted]", "roles": ["deputy"]}
             },
             {
-                "key": "ways.[redacted]",
-                "path": ["ways", "[redacted]"],
+                "key": "ways.[redacted]#2",
+                "path": ["ways", "[redacted]#2"],
+                "value": {"text": "keep", "roles": ["all"]}
+            },
+            {
+                "key": "ways.[redacted]#3",
+                "path": ["ways", "[redacted]#3"],
                 "value": {"text": "keep", "roles": ["all"]}
             }
         ])
