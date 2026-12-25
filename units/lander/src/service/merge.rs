@@ -313,7 +313,7 @@ impl Lander {
             };
             match tried {
                 Ok(()) => {}
-                Err(e) if lease_lost(&e) => {
+                Err(e) if lease_lost(&e) || e.is::<Remade>() => {
                     self.note(repo, Some(format!("override {}: {e:#}", req.env.id)));
                     keep(held, lane, &None);
                     return Ok(None);
@@ -404,7 +404,8 @@ impl Lander {
         let units = follow::touched(&remotes.ws, file, repo, (main.as_str(), merge)).await?;
         // Evidence that cannot be read holds up no override. A hub that is away does.
         let task = match self.task_now(repo, pr).await {
-            Err(e) if passes(&e) => return Err(e),
+            // Nor does one of an EVT that is gone: the next start takes it up.
+            Err(e) if passes(&e) || e.is::<Remade>() => return Err(e),
             Err(e) => {
                 tracing::warn!(repo, pr, why = %redact(&format!("{e:#}")), "task not known");
                 None

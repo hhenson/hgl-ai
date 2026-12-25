@@ -156,7 +156,8 @@ of another way, line 8 names none. `drop` stands for
 | EVT was made again | the health check `evidence` | it starts again by itself |
 | `doc.lander.dispatch` cannot be read | the health check `landing`, with the part, the revision and the whole command. Nothing is written, so the revision stays | [`queue-renew`](#a-saved-queue-that-cannot-be-read) |
 | `doc.lander.evidence` or a page that it names, `doc.lander.visits`, `doc.lander.byhand` or `doc.lander.skipped` cannot be read | the health check `documents` | none needed: the lander [rebuilds it](#a-saved-document-that-cannot-be-read) and goes on. What no longer counts is supplied again, or `merge` |
-| `doc.lander.newest`, `spent`, `place`, `fence` or `dropped` cannot be read | the health check `documents`, once the lander has met it | none needed: it is [rebuilt](#a-saved-document-that-cannot-be-read). A repeat of a spent ask or override that needs it before that is refused: send a new one |
+| `doc.lander.newest`, `place` or `fence` cannot be read, or `spent` or `dropped` while the dispatch document still has the same row | the health check `documents`, once the lander has met it | none needed: it is [rebuilt](#a-saved-document-that-cannot-be-read) |
+| `doc.lander.spent` or `dropped` cannot be read, and its row has left the dispatch document | only the refusal of the same ask or override when it is sent again: `invalid spent Land request`, `the lander cannot read its queue` or `invalid saved drop`. No health check names it | it is not rebuilt, and holds up nothing else. See `hgl-ai land pending` for what is still open, and ask for that under a new ID |
 | One of those, a page or `doc.lander.dispatch` too, is not JSON at all | the health check `landing`, or no start | **none yet**: the kit gives neither its bytes nor its revision, and the same error as for a failed read, after which nothing is rebuilt |
 | The landing file cannot be read, does not name the sender, or says `followed` | the refusal | none: it is the owner's alone |
 
@@ -463,9 +464,10 @@ such copy.
 | `doc.lander.visits.<repo>` | rows that read stay. The others are noted anew: older evidence for those pull requests no longer counts, and the visit is not taken for their first |
 | `doc.lander.byhand.<repo>` | from the start of EVT. What is stated is found under its ID |
 | `doc.lander.skipped.<repo>` | rows that read stay. For another one the health check `landing` names `skip-merge` again, once the lander stands at that event |
-| `doc.lander.spent`, `place` and `dropped` | from the dispatch document, when a save moves the same one there |
-| `doc.lander.newest.<repo>.<pr>` | the same. An ask for that pull request that meets it first deletes it: the forge's head still decides what lands |
-| `doc.lander.fence.<repo>.<pr>.<task>.<head>` | the same. An ask of the coordinator that meets it first is refused, and the head counts as dropped at that time |
+| `doc.lander.spent` and `dropped` | from the dispatch document, when a save moves the same row there. Once the row has left, there is nothing to rebuild it from: it stays, and only a repeat under the same ID is refused |
+| `doc.lander.place` | from the dispatch document in the same way. An ask from the same place that meets it first deletes it |
+| `doc.lander.newest.<repo>.<pr>` | from the dispatch document in the same way. An ask for that pull request that meets it first deletes it: the forge's head still decides what lands |
+| `doc.lander.fence.<repo>.<pr>.<task>.<head>` | from the dispatch document in the same way. An ask of the coordinator that meets it first is refused, and the head counts as dropped at that time. A landing, also one that `queue-renew` states, ends it |
 
 The evidence head:
 

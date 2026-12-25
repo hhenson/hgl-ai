@@ -5,7 +5,7 @@
 use super::*;
 use crate::{
     follow,
-    history::{self, History},
+    history::{self, History, Remade},
     queue::Readable,
     redact::redact,
     schema,
@@ -60,6 +60,7 @@ pub(crate) struct Renewal<'a> {
     /// The landing settings.
     pub file: &'a Value,
     pub history: &'a Mutex<History>,
+    pub mended: &'a Arc<Mended>,
     pub figures: &'a Figures,
     pub holder: &'a str,
     /// Asked last before the mark moves, before an event is stated and before the save. Its
@@ -603,7 +604,7 @@ impl Journal {
             sent: Sent::Lost,
             count_first: r.figures.attempts_counted,
             reason_chars: r.figures.attempts_reason_chars,
-            mended: Default::default(),
+            mended: r.mended.clone(),
         };
         let done = journal.rewrite(raw, &held, r, key).await;
         if let Err(e) = journal.release().await {
@@ -636,6 +637,9 @@ impl Journal {
                 let plan = self.while_held(sorter.plan(&raw)).await?;
                 // Git was read between the fence and this, so it was that forge's.
                 self.while_held(r.holds()).await?;
+                // So were the events of one EVT, that of the lander's copy.
+                let made = r.history.lock().await.made();
+                history::same_evt(hub.as_ref(), made).await?;
                 self.lease.refresh().await?;
                 write_once(hub.as_ref(), &key, json!(plan)).await?;
                 plan
@@ -743,12 +747,7 @@ impl Sorter<'_> {
             state_once(hub, event.id(id).about(landed.ask.about())).await?;
         }
         for fence in &plan.ended {
-            let key = fence.key(self.repo)?;
-            match hub.doc_create(&key, json!(fence.over())).await {
-                // It is among those below, or done, or a later drop made it.
-                Ok(_) | Err(HubError::Conflict { .. }) => {}
-                Err(e) => return Err(e.into()),
-            }
+            self.end_fence(fence).await?;
         }
         for (key, revision) in &plan.fences {
             let doc = hub.doc_get(key).await?;
@@ -759,14 +758,18 @@ impl Sorter<'_> {
                 Ok(fence) if fence.ended => continue,
                 Ok(fence) => {
                     let over = json!(fence.over());
-                    hub.doc_update(key, over, *revision).await.map(drop)
+                    let done = hub.doc_update(key, over, *revision).await;
+                    done.map(drop).map_err(Into::into)
                 }
-                Err(_) => hub.doc_delete(key, *revision).await,
+                Err(_) => {
+                    let how = "a landing ended the fence";
+                    unread::mend(hub, self.r.mended, &doc, None, how).await
+                }
             };
             match done {
                 // A later drop made it.
-                Ok(()) | Err(HubError::Conflict { .. }) => {}
-                Err(e) => return Err(e.into()),
+                Err(e) if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) => {}
+                done => done?,
             }
         }
         for ask in read_pages::<LandAsk>(hub, &plan.lost).await? {
@@ -774,6 +777,26 @@ impl Sorter<'_> {
                 .id(refused_id(&ask.request))
                 .about(ask.about());
             state_once(hub, event).await?;
+        }
+        Ok(())
+    }
+
+    /// End a fence that the old document had. A former holder can have written its document
+    /// since the plan, or an earlier drop's can be there: that one ends at this place. Only a
+    /// later drop stays. After a conflict the kit asks again.
+    async fn end_fence(&self, fence: &Fence) -> Result<()> {
+        let hub = self.hub.as_ref();
+        let (key, over) = (fence.key(self.repo)?, json!(fence.over()));
+        let Some(doc) = hub.doc_get(&key).await? else {
+            hub.doc_create(&key, over).await?;
+            return Ok(());
+        };
+        let Ok(known) = Fence::deserialize(&doc.value) else {
+            let how = "a landing ended the fence";
+            return unread::mend(hub, self.r.mended, &doc, Some(over), how).await;
+        };
+        if known.at() < fence.at() || known.at() == fence.at() && !known.ended {
+            hub.doc_update(&key, over, doc.revision).await?;
         }
         Ok(())
     }
@@ -1254,25 +1277,28 @@ impl Sorter<'_> {
             Some(ask) => Some(ask),
             None if named => LandAsk::named(repo, &id, &attempt["ask"]),
             None => {
-                // The copy can be behind, and the event is stated for good.
-                let made = r.history.lock().await.made();
-                history::same_evt(self.hub.as_ref(), made).await?;
-                let task = history::task_now(self.hub.as_ref(), r.history, repo, land.pr);
-                let task = match task.await {
-                    Err(e) if !e.is::<HubError>() => {
-                        let why = redact(&format!("{e:#}"));
-                        tracing::warn!(repo, pr = land.pr, %why, "task not known");
-                        None
-                    }
-                    task => task?,
-                };
-                let saved = attempt["ask"]["issue"].as_u64().filter(|_| same);
-                let issue = task.or(saved);
+                let issue = attempt["ask"]["issue"].as_u64().filter(|_| same);
                 let about = json!({"pr":land.pr,"head":land.head,"issue":issue});
                 LandAsk::named(repo, &id, &about)
             }
         };
-        let ask = ask.context("the mark names no change")?;
+        let mut ask = ask.context("the mark names no change")?;
+        if !stated {
+            // The event is for good. So it has the task that Forge names now, and what was
+            // saved only where that is not known.
+            let task = history::task_now(self.hub.as_ref(), r.history, repo, land.pr);
+            match task.await {
+                Err(e) if !e.is::<HubError>() && !e.is::<Remade>() => {
+                    let why = redact(&format!("{e:#}"));
+                    tracing::warn!(repo, pr = land.pr, %why, "task not known");
+                }
+                task => {
+                    if let Some(task) = task? {
+                        ask.issue = Some(task).filter(|task| *task != land.pr);
+                    }
+                }
+            }
+        }
         // What an override saved, where the attempt that it is in is this one.
         let request = match same {
             true => self.override_of(attempt, &land).await?,

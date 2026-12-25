@@ -888,9 +888,11 @@ impl Lander {
 
     /// The task that Forge names for this pull request, read to the EVT tail.
     async fn task_now(&self, repo: &str, pr: u64) -> Result<Option<u64>> {
-        let same = self.same_evt().await;
-        same.context(NotNow("the evidence is not known to be of this EVT"))?;
-        history::task_now(self.hub.as_ref(), &self.history, repo, pr).await
+        let task = history::task_now(self.hub.as_ref(), &self.history, repo, pr).await;
+        if task.as_ref().is_err_and(|e| e.is::<Remade>()) {
+            self.remade.notify_one();
+        }
+        task
     }
 
     /// Whether the branch has left this head and come back since an EVT place.
@@ -1001,11 +1003,6 @@ impl Lander {
                 };
             }
         };
-        // The copy of the events is of the EVT that is gone, and a plan is made only once.
-        // The next start takes the request up.
-        if self.same_evt().await.is_err_and(|e| e.is::<Remade>()) {
-            return Ok(None);
-        }
         let repo = ov.item.repo.as_deref().context("missing repository")?;
         let Some(At::Revision(at)) = ov.item.at else {
             anyhow::bail!("name the revision of the document");
@@ -1021,6 +1018,15 @@ impl Lander {
             }
             Err(e) => return Err(e),
         };
+        // A plan is made only once, so its events have to be of one EVT. Where that was made
+        // again, the next start takes the request up.
+        if let Err(e) = self.same_evt().await {
+            if began || passes(&e) || e.is::<Remade>() {
+                self.note(repo, Some(format!("override {id}: {e:#}")));
+                return Ok(None);
+            }
+            return Err(e);
+        }
         // The settings can have changed during the waits.
         let allowed = || match permitted(&self.settings.current(), req, ov) {
             Ok(_) => Ok(()),
@@ -1043,6 +1049,7 @@ impl Lander {
                 remotes: &remotes,
                 file: &file,
                 history: &self.history,
+                mended: &self.mended,
                 figures: &s.figures,
                 holder: &self.holder,
                 allowed: &allowed,

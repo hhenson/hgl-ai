@@ -377,16 +377,21 @@ pub(crate) async fn pulls_now(
     Ok(facts)
 }
 
-/// The task that Forge names for this pull request, read to the EVT tail. The caller has
-/// seen that the copy is of this EVT ([same_evt]).
+/// The task that Forge names for this pull request, read to the EVT tail. A [Remade] if the
+/// copy is not of the EVT that was read, also where that was made again meanwhile.
 pub(crate) async fn task_now(
     hub: &dyn Hub,
     history: &Mutex<History>,
     repo: &str,
     pr: u64,
 ) -> Result<Option<u64>> {
+    let made = history.lock().await.made();
+    let other = NotNow("the evidence is not known to be of this EVT");
+    same_evt(hub, made).await.context(other)?;
+    let pulls = pulls_now(hub, history, repo, pr).await?;
+    same_evt(hub, made).await.context(other)?;
     let mut pull = Pull::default();
-    for m in &pulls_now(hub, history, repo, pr).await? {
+    for m in &pulls {
         if let Some((name, new)) = Pull::of(m)
             && name == (repo.to_owned(), pr)
         {

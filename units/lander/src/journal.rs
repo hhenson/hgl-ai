@@ -318,6 +318,11 @@ impl Fence {
         Ok(format!("{under}{}.{}", self.task, self.head))
     }
 
+    /// The places of two EVTs do not compare. The one made later is newer.
+    fn at(&self) -> (Option<Time>, u64) {
+        (self.made, self.after)
+    }
+
     fn over(&self) -> Self {
         Self {
             ended: true,
@@ -911,18 +916,9 @@ impl Journal {
         Ok(None)
     }
 
-    /// Put `new` in the place of a document beside the queue that does not read, or nothing
-    /// (hgl-ai#5255). The old value is kept before that.
+    /// [unread::mend] of a document beside the queue (hgl-ai#5255).
     async fn mend(&self, doc: &Doc, new: Option<Value>, how: &str) -> Result<()> {
-        let hub = self.hub.as_ref();
-        let kept = unread::keep(hub, doc).await?;
-        match new {
-            Some(new) => _ = hub.doc_update(&doc.name, new, doc.revision).await?,
-            None => hub.doc_delete(&doc.name, doc.revision).await?,
-        }
-        let how = format!("it could not be read: {how}. The old value is in {kept}");
-        self.mended.add(&doc.name, &how);
-        Ok(())
+        unread::mend(self.hub.as_ref(), &self.mended, doc, new, how).await
     }
 
     /// [write_once] of what a save moves out of the dispatch document. One that is there and
@@ -993,8 +989,7 @@ impl Journal {
             let how = "written anew from the queue";
             return self.mend(&old, Some(json!(fence)), how).await;
         };
-        // The places of two EVTs do not compare. The one made later is newer.
-        if (known.made, known.after) < (fence.made, fence.after) {
+        if known.at() < fence.at() {
             hub.doc_update(&key, json!(fence), old.revision).await?;
         }
         Ok(())
@@ -1004,19 +999,25 @@ impl Journal {
     /// also one that was still in the dispatch document: a former holder's
     /// [Self::archive_fence] can be on its way, without the lease, and would bring back one
     /// that is not there (hgl-ai#5255).
+    ///
+    /// This holder can be the former one by now, and the next one can have archived a later
+    /// drop. So the lease is confirmed between the reads and the writes: a drop that is later
+    /// than that has moved the revision.
     async fn end_fences(&self, pr: u64) -> Result<()> {
         for fence in self.kept.fences.iter().filter(|f| f.pr == pr) {
             self.archive_fence(fence).await?;
         }
+        let mut docs = Vec::new();
         for key in self.hub.doc_keys(&fences_key(&self.repo, pr)?).await? {
-            let Some(doc) = self.hub.doc_get(&key).await? else {
-                continue;
-            };
+            docs.extend(self.hub.doc_get(&key).await?);
+        }
+        self.confirm().await?;
+        for doc in docs {
             match Fence::deserialize(&doc.value) {
                 Ok(fence) if fence.ended => {}
                 Ok(fence) => {
                     let over = json!(fence.over());
-                    self.hub.doc_update(&key, over, doc.revision).await?;
+                    self.hub.doc_update(&doc.name, over, doc.revision).await?;
                 }
                 Err(_) => self.mend(&doc, None, "a landing ended the fence").await?,
             }
