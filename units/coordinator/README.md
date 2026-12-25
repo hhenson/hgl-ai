@@ -280,8 +280,8 @@ keeps the time by login (`ran_out`). The request then goes out again, once:
 If no account has room, the task is listed as above and the `allowance-reset`
 decision sends the request. The same if the bridge refuses the implementor's
 bind: the refusal is on record as a `park`, and the task stays listed. A full N does not matter: the task has its place. An
-implementor's next turn, or a later note to it, ends the wait. The helpers'
-turns (`debug`, `test`) are not asked again.
+implementor's next turn, unless it is a round end alone, or a later note to it,
+ends the wait. The helpers' turns (`debug`, `test`) are not asked again.
 
 `start_labels` in `doc.rules` lists, by repository, the labels that a task
 starts by (#3612). A task starts by rule only if its issue has a listed label
@@ -938,14 +938,16 @@ worker has (#3645):
 
 After `failed_turn_tries` tries in a row the next failure gives the `turn-failed`
 escalation and no note. A clean turn that took in a note sets the worker's count
-back. A round end alone does not. An implementor's later note or next turn takes
-the place of a request that is not out yet.
+back. A round end alone does not. An implementor's later note, or its next turn
+for a note or an operator's `ready`, takes the place of a request that is not out
+yet. A round end that the bridge runs alone does not: the request goes out once
+that has ended (#5096).
 
 A failed turn is not run again, and is told at once, if it took in no note, if
 its binding is no longer in force, if the implementor's Ready is in hand or
-another turn has followed, if the reviewer owes no receipt, or if the worker is
-a helper (`debug`, `test`) or the pin updater. A spent allowance (`quota`) goes
-its own way and counts as no failure.
+another turn than a round end alone has followed, if the reviewer owes no
+receipt, or if the worker is a helper (`debug`, `test`) or the pin updater. A
+spent allowance (`quota`) goes its own way and counts as no failure.
 
 A turn that the provider refused (`ending.kind` `refused`, `evt.bridge.turn.v3`)
 is a failed turn like any other. The escalation gives the provider's message.
