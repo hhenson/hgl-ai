@@ -109,26 +109,20 @@ fn requires_test(expression: &str) -> bool {
     }
 }
 
-/// Whether some supported target may compile the item under `test` and never without `test`.
-fn compiled_under_test(expr: &str, features: &[&str]) -> bool {
-    TARGETS.iter().any(|&(os, arch)| {
-        eval_cfg(expr, true, features, os, arch) != Some(false)
-            && eval_cfg(expr, false, features, os, arch) == Some(false)
-    })
+/// Whether the target `(os, arch)` may compile the item under `test` and never without `test`.
+fn compiled_under_test(expr: &str, features: &[&str], os: &str, arch: &str) -> bool {
+    eval_cfg(expr, true, features, os, arch) != Some(false)
+        && eval_cfg(expr, false, features, os, arch) == Some(false)
 }
 
-/// Whether `expr` disables the item in default unit tests across all supported targets.
-fn excluded_in_unit_tests(expr: &str, defaults: &[&str]) -> bool {
-    TARGETS
-        .iter()
-        .all(|&(os, arch)| eval_cfg(expr, true, defaults, os, arch) == Some(false))
+/// Whether `expr` disables the item in default unit tests on `(os, arch)`.
+fn excluded_in_unit_tests(expr: &str, defaults: &[&str], os: &str, arch: &str) -> bool {
+    eval_cfg(expr, true, defaults, os, arch) == Some(false)
 }
 
-/// Whether `expr` disables the item in default non-test builds across all supported targets.
-fn excluded_in_production(expr: &str, defaults: &[&str]) -> bool {
-    TARGETS
-        .iter()
-        .all(|&(os, arch)| eval_cfg(expr, false, defaults, os, arch) == Some(false))
+/// Whether `expr` disables the item in default non-test builds on `(os, arch)`.
+fn excluded_in_production(expr: &str, defaults: &[&str], os: &str, arch: &str) -> bool {
+    eval_cfg(expr, false, defaults, os, arch) == Some(false)
 }
 
 /// Whether the item is test code: it needs a test configuration, or some supported target
@@ -166,11 +160,18 @@ fn file_cfg(code: &str, text: &str, keep: impl Fn(&str) -> bool) -> bool {
     false
 }
 
-fn excluded_unit_spans(code: &str, text: &str, defaults: &[&str]) -> Vec<Span> {
-    if file_cfg(code, text, |expr| excluded_in_unit_tests(expr, defaults)) {
+fn excluded_unit_spans(
+    code: &str,
+    text: &str,
+    defaults: &[&str],
+    os: &str,
+    arch: &str,
+) -> Vec<Span> {
+    let excluded = |expr: &str| excluded_in_unit_tests(expr, defaults, os, arch);
+    if file_cfg(code, text, excluded) {
         return vec![(0, code.len())];
     }
-    cfg_spans_in(code, text, |expr| excluded_in_unit_tests(expr, defaults))
+    cfg_spans_in(code, text, excluded)
 }
 
 fn test_fn_spans(code: &str) -> Vec<Span> {
@@ -582,14 +583,17 @@ fn target_config(
     }
 }
 
-fn unit_test_code_for_target(
-    target: &str,
-    files: &BTreeMap<String, String>,
-    manifest: Option<&str>,
-) -> BTreeMap<String, (String, String)> {
-    let cfg = target_config(target, manifest, files);
-    let defaults: Vec<&str> = cfg.default_features.iter().map(String::as_str).collect();
+/// A file's `(test_slice, active_full_file)` view for one supported `(target_os, target_arch)`
+/// target, with byte offsets and lines preserved.
+pub type UnitTestView = (String, String);
 
+fn unit_test_code_for_target_platform(
+    cfg: &TargetConfig,
+    defaults: &[&str],
+    files: &BTreeMap<String, String>,
+    os: &str,
+    arch: &str,
+) -> BTreeMap<String, UnitTestView> {
     let mut production = BTreeSet::new();
     let mut prod_pending: Vec<String> = cfg.prod_roots.iter().cloned().collect();
     while let Some(path) = prod_pending.pop() {
@@ -600,10 +604,10 @@ fn unit_test_code_for_target(
             continue;
         }
         let (text, code) = strip_comments(raw);
-        if file_cfg(&code, &text, |expr| excluded_in_production(expr, &defaults)) {
+        let non_prod_cfg = |expr: &str| excluded_in_production(expr, defaults, os, arch);
+        if file_cfg(&code, &text, non_prod_cfg) {
             continue;
         }
-        let non_prod_cfg = |expr: &str| excluded_in_production(expr, &defaults);
         let mut non_prod = cfg_spans_in(&code, &text, non_prod_cfg);
         non_prod.extend(test_fn_spans(&code));
         let prod_only = mask(&code, &non_prod);
@@ -622,9 +626,11 @@ fn unit_test_code_for_target(
         }
         let raw = &files[path];
         let (text, code) = strip_comments(raw);
-        let excluded = excluded_unit_spans(&code, &text, &defaults);
-        let unit_cfg =
-            |expr: &str| compiled_under_test(expr, &[]) || compiled_under_test(expr, &defaults);
+        let excluded = excluded_unit_spans(&code, &text, defaults, os, arch);
+        let unit_cfg = |expr: &str| {
+            compiled_under_test(expr, &[], os, arch)
+                || compiled_under_test(expr, defaults, os, arch)
+        };
         let selected = if file_cfg(&code, &text, unit_cfg) {
             raw.clone()
         } else {
@@ -650,7 +656,7 @@ fn unit_test_code_for_target(
             continue;
         }
         let (text, code) = strip_comments(raw);
-        let excluded = excluded_unit_spans(&code, &text, &defaults);
+        let excluded = excluded_unit_spans(&code, &text, defaults, os, arch);
         let test = mask(raw, &excluded);
         if !test.trim().is_empty() {
             let is_root = cfg.enabled_tests.contains(&path) || cfg.prod_roots.contains(&path);
@@ -661,13 +667,33 @@ fn unit_test_code_for_target(
     found
 }
 
-/// Each file with unit-tier test code, returning `(test_slice, active_full_file)` with byte
-/// offsets and lines preserved. Inactive `#[cfg(...)]` / `#![cfg(...)]` gates under default
-/// features and `Cargo.toml` `[[test]]` entries gated by `required-features` are excluded.
+fn unit_test_code_for_target(
+    target: &str,
+    files: &BTreeMap<String, String>,
+    manifest: Option<&str>,
+) -> BTreeMap<String, Vec<UnitTestView>> {
+    let cfg = target_config(target, manifest, files);
+    let defaults: Vec<&str> = cfg.default_features.iter().map(String::as_str).collect();
+    let mut found: BTreeMap<String, Vec<UnitTestView>> = BTreeMap::new();
+    for &(os, arch) in TARGETS {
+        for (path, view) in unit_test_code_for_target_platform(&cfg, &defaults, files, os, arch) {
+            let entry = found.entry(path).or_default();
+            if !entry.contains(&view) {
+                entry.push(view);
+            }
+        }
+    }
+    found
+}
+
+/// Each file with unit-tier test code, returning distinct `(test, active_full)` views across
+/// supported `(target_os, target_arch)` targets with byte offsets and lines preserved.
+/// Inactive `#[cfg(...)]` / `#![cfg(...)]` gates under default features and `Cargo.toml`
+/// `[[test]]` entries gated by `required-features` are excluded.
 pub fn unit_test_code(
     files: &BTreeMap<String, String>,
     manifests: &BTreeMap<String, String>,
-) -> BTreeMap<String, (String, String)> {
+) -> BTreeMap<String, Vec<UnitTestView>> {
     let mut by_target: BTreeMap<&str, BTreeMap<String, String>> = BTreeMap::new();
     for (path, text) in files {
         if let Some(target) = rust_target(path) {
