@@ -998,6 +998,212 @@ fn a_readable_directory_is_never_writable_and_can_hold_a_writable_one() {
     }
 }
 
+/// A HOME as the single-user install makes it, with a credential, and the person's own.
+#[cfg(target_os = "macos")]
+fn single_user_home(root: &std::path::Path) -> PathBuf {
+    let home = root.join("stack");
+    for dir in [home.join("single-user"), root.join("person")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for file in [
+        home.join("single-user/credential"),
+        root.join("person/file"),
+    ] {
+        std::fs::write(file, "private").unwrap();
+    }
+    home
+}
+
+// What the single-user install asks of cap before it starts a service (hgl-ai#5423).
+#[cfg(target_os = "macos")]
+#[test]
+fn a_single_user_stack_hides_its_credential_the_person_and_launchctl() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = single_user_home(&root);
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let script = r#"for file do
+    if (cat "$file") >/dev/null 2>&1; then exit 11; fi
+done
+code=0
+/bin/launchctl version >/dev/null 2>&1 || code=$?
+test "$code" = 126 || exit 12
+echo ok > "$WORK/out""#;
+    let script = format!("WORK=$1; shift; {script}");
+    for profile in [
+        "seat",
+        "implementor",
+        "reviewer",
+        "build",
+        "test",
+        "fetch",
+        "source",
+    ] {
+        let (credential, person) = (
+            home.join("single-user/credential"),
+            root.join("person/file"),
+        );
+        let args = [
+            "1G",
+            "--profile",
+            profile,
+            "--writable",
+            work.to_str().unwrap(),
+            "--",
+            "/bin/sh",
+            "-ceu",
+            &script,
+            "sh",
+            work.to_str().unwrap(),
+            credential.to_str().unwrap(),
+            person.to_str().unwrap(),
+        ];
+        let out = cap(&args)
+            .env("HOME", &home)
+            .current_dir(&work)
+            .output()
+            .unwrap();
+        if checked_sandbox_run(&args, &out) {
+            std::fs::remove_file(work.join("out")).unwrap();
+        }
+    }
+}
+
+// A plain cap in the run is under the rules itself and can read no process.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_plain_cap_works_inside_a_single_user_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = single_user_home(&root);
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let bin = binary();
+    // The worker holds the output open, so the substitution ends only once it is gone.
+    // Nobody writes to the fifo: a reader of it ends by a signal alone.
+    let script = r#"mkfifo hold
+"$1" cap 64M -- /bin/sh -c 'exit 0' 2>clean || exit 11
+code=0
+"$1" cap 64M -- /bin/sh -c 'exit 7' 2>failed || code=$?
+test "$code" = 7 || exit 12
+out=$("$1" cap 64M -- /bin/sh -c '/bin/cat hold & echo started' 2>left) || exit 13
+test "$out" = started || exit 14
+code=0
+"$1" cap 64M -- /bin/sh -c 'kill -TERM $PPID; exec /bin/cat hold' 2>stopped || code=$?
+test "$code" = 143 || exit 15"#;
+    let args = [
+        "1G",
+        // Only a guard against a worker that is never stopped.
+        "--time",
+        "120s",
+        "--profile",
+        "implementor",
+        "--writable",
+        work.to_str().unwrap(),
+        "--",
+        "/bin/sh",
+        "-c",
+        script,
+        "sh",
+        bin.to_str().unwrap(),
+    ];
+    let out = cap(&args)
+        .env("HOME", &home)
+        .current_dir(&work)
+        .output()
+        .unwrap();
+    if !checked_sandbox_run(&args, &out) {
+        return;
+    }
+    for (name, status, stopped) in [
+        ("clean", 0, false),
+        ("failed", 7, false),
+        ("left", 0, false),
+        ("stopped", 143, true),
+    ] {
+        let text = std::fs::read_to_string(work.join(name)).unwrap();
+        let result: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(result["cap"], "result", "{name}: {text}");
+        assert_eq!(result["status"], status, "{name}: {text}");
+        assert_eq!(result["stopped"], stopped, "{name}: {text}");
+    }
+}
+
+// The rules deny process information to the run, not to cap, which is outside them.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_memory_limit_holds_under_the_single_user_rules() {
+    if hgl_ai_cap::seatbelt::probe::is_confined().unwrap() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let home = single_user_home(&dir.path().canonicalize().unwrap());
+    let exe = std::env::current_exe().unwrap();
+    // The process over the limit is a child of the command.
+    let args = [
+        "16M",
+        "--no-address-limit",
+        "--profile",
+        "build",
+        "--readable",
+        exe.parent().unwrap().to_str().unwrap(),
+        "--",
+        "/bin/sh",
+        "-c",
+        r#"exec 2>/dev/null; "$1" --exact resident_helper; exit 3"#,
+        "sh",
+        exe.to_str().unwrap(),
+    ];
+    let out = cap(&args)
+        .env("HOME", &home)
+        .env("CAP_RESIDENT_HELPER", "1")
+        .current_dir(exe.parent().unwrap())
+        .output()
+        .unwrap();
+    let record = check(&args, &out);
+    assert_eq!(record["exit"], 137, "{record}");
+    assert_eq!(record["result"]["memory_limit"], true, "{record}");
+}
+
+// A seat reaches its turn's bridge on loopback, and no other service of the person.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_single_user_seat_reaches_only_its_endpoint_on_loopback() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = single_user_home(&root);
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let listen = || std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let (bridge, other) = (listen(), listen());
+    let port = |l: &std::net::TcpListener| l.local_addr().unwrap().port().to_string();
+    let (reached, refused) = (port(&bridge), port(&other));
+    let script = r#"(exec 3<>"/dev/tcp/127.0.0.1/$1") || exit 11
+if (exec 3<>"/dev/tcp/127.0.0.1/$2") 2>/dev/null; then exit 12; fi"#;
+    let args = [
+        "1G",
+        "--profile",
+        "implementor",
+        "--writable",
+        work.to_str().unwrap(),
+        "--",
+        "/bin/bash",
+        "-c",
+        script,
+        "bash",
+        &reached,
+        &refused,
+    ];
+    let out = cap(&args)
+        .env("HOME", &home)
+        .env("HGL_AI_NOTE_ENDPOINT", format!("127.0.0.1:{reached}"))
+        .current_dir(&work)
+        .output()
+        .unwrap();
+    checked_sandbox_run(&args, &out);
+}
+
 // The Rust of a Mac build home (hgl-ai#4540): `$HOME/toolchain` runs under build and
 // test, cannot be changed there, and is refused under fetch and source. A link
 // grants nothing.

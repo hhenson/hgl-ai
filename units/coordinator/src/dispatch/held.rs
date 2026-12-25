@@ -519,9 +519,7 @@ mod tests {
     #[tokio::test]
     async fn open_questions_keep_their_revisions_and_drop_closed_ones() {
         let hub = client("owner");
-        let thread = |id: &str, state: &str| {
-            json!({"id":id,"kind":"question","state":state,"issue":"demo#7"})
-        };
+        let thread = |id: &str, state: &str| json!({"id":id,"kind":"question","state":state,"issue":"demo#7"});
         let key = |id: &str| format!("doc.owner.thread.{id}");
         let rev = hub
             .doc_create(&key("q-0123abcd"), thread("q-0123abcd", "open"))
