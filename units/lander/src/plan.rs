@@ -528,7 +528,10 @@ impl Gate<'_> {
                 .await?;
                 match found {
                     Some((retry_id, retry_req)) => {
-                        ensure!(seen.insert(retry_id.clone()), "gate work replaced in a circle");
+                        ensure!(
+                            seen.insert(retry_id.clone()),
+                            "gate work replaced in a circle"
+                        );
                         id = retry_id;
                         request = retry_req;
                     }
