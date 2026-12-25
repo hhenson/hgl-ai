@@ -1307,14 +1307,264 @@ async fn a_followed_repository_with_a_row_takes_only_a_new_issue_too() {
 #[test]
 fn figures_that_could_make_a_write_twice_are_refused() {
     assert!(WriteFigures::default().valid().is_ok());
-    for (retry_s, settle_s, limit_s) in [(0, 120, 300), (5, 30, 300), (5, 120, 0)] {
+    assert!(HttpFigures::default().valid().is_ok());
+    assert!(HttpFigures { timeout_s: 0 }.valid().is_err());
+    for (retry_s, settle_s, limit_s, skew_s) in [
+        (0, 120, 300, 600),
+        (5, 30, 300, 600),
+        (5, 120, 0, 600),
+        (5, 120, 300, 0),
+    ] {
         let figures = WriteFigures {
             retry_s,
             settle_s,
             limit_s,
+            skew_s,
         };
         assert!(figures.valid().is_err());
     }
+    // settle_s is validated against the configured HTTP transport timeout, not a fixed 60 s floor.
+    let small = WriteFigures {
+        settle_s: 15,
+        ..Default::default()
+    };
+    assert!(small.valid_for(10).is_ok());
+    assert!(small.valid_for(15).is_err());
+    let large = WriteFigures {
+        settle_s: 90,
+        ..Default::default()
+    };
+    assert!(large.valid_for(90).is_err());
+    assert!(large.valid_for(89).is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn write_skew_setting_controls_since_lookback() {
+    let mut rig = Rig::new();
+    let figures = WriteFigures {
+        skew_s: 90,
+        ..Default::default()
+    };
+    Arc::get_mut(&mut rig.ingress).unwrap().writes =
+        write::Writes::new(figures, crate::http::TIMEOUT_S, None);
+    let now = rig.clock.now();
+    let expected = (now - chrono::Duration::seconds(90))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    rig.done("a", "operator", &comment("k1", 12));
+    rig.done("b", "operator", &label("add_label", "k2", "triage"));
+    let reads = rig.board(|b| b.reads.clone());
+    let comment_read = format!("issues/12/comments?since={expected}");
+    let timeline_read = format!("issues/12/timeline?page=0&since={expected}");
+    assert!(reads.iter().any(|r| r.contains(&comment_read)), "{reads:?}");
+    assert!(
+        reads.iter().any(|r| r.contains(&timeline_read)),
+        "{reads:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn write_recovery_retains_bound_skew_and_default_for_existing_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("host.toml");
+    let host = |skew_s: u32| {
+        format!(
+            "[forge]\nurl='http://127.0.0.1:1/x'\nevents=[]\nsecret_file='s'\ntoken_file='t'\n\
+             api_base='https://forge.example'\nowner='o'\nrepositories=[]\nmain_branch='main'\n\
+             review_bot=''\n[forge.hub]\nurl='nats://h'\ncredential='c'\n\
+             [forge.write]\nskew_s = {skew_s}\n"
+        )
+    };
+    std::fs::write(&file, host(600)).unwrap();
+
+    // A write bound under skew_s = 600 keeps its 600 s lookback after reloading skew_s = 90.
+    let mut rig = Rig::new();
+    let default = WriteFigures::default();
+    let timeout = crate::http::TIMEOUT_S;
+    let writes = write::Writes::new(default, timeout, Some(file.clone()));
+    Arc::get_mut(&mut rig.ingress).unwrap().writes = writes;
+    let t0 = rig.clock.now();
+    let expected = (t0 - chrono::Duration::seconds(600))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    rig.board(|b| b.faults.push_back(Fault::Done));
+    let mut asked = rig.begin(rig.message("a", "operator", &comment("k1", 12)));
+    assert!(poll(&mut asked).is_none());
+    std::fs::write(&file, host(90)).unwrap();
+    rig.board(|b| b.reads.clear());
+    assert_eq!(rig.end(asked).state, State::Done);
+    assert_eq!(rig.writes().len(), 1);
+    let reads = rig.board(|b| b.reads.clone());
+    assert!(
+        reads
+            .iter()
+            .any(|r| r.contains(&format!("issues/12/comments?since={expected}"))),
+        "{reads:?}"
+    );
+    // A fresh write after the reload uses the new 90 s lookback.
+    rig.board(|b| b.reads.clear());
+    let fresh_expected = (rig.clock.now() - chrono::Duration::seconds(90))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    rig.done("c", "operator", &comment("k3", 12));
+    let reads = rig.board(|b| b.reads.clone());
+    assert!(
+        reads
+            .iter()
+            .any(|r| r.contains(&format!("issues/12/comments?since={fresh_expected}"))),
+        "{reads:?}"
+    );
+
+    // An existing record from before skew_s was stored retains the 600 s default on recovery.
+    let mut rig = Rig::new();
+    let writes = write::Writes::new(default, timeout, Some(file.clone()));
+    Arc::get_mut(&mut rig.ingress).unwrap().writes = writes;
+    let t0 = rig.clock.now();
+    let expected = (t0 - chrono::Duration::seconds(600))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    std::fs::write(&file, host(600)).unwrap();
+    rig.board(|b| b.faults.push_back(Fault::Done));
+    let mut asked = rig.begin(rig.message("b", "operator", &comment("k2", 12)));
+    assert!(poll(&mut asked).is_none());
+    drop(asked);
+    let name = format!("doc.forge.write.{}", crate::fact::digest(&"k2"));
+    let doc = rig.ingress.hub.doc_get(&name).await.unwrap().unwrap();
+    let mut legacy = doc.value.clone();
+    legacy.as_object_mut().unwrap().remove("skew_s");
+    rig.ingress
+        .hub
+        .doc_update(&name, legacy, doc.revision)
+        .await
+        .unwrap();
+    std::fs::write(&file, host(90)).unwrap();
+    rig.board(|b| b.reads.clear());
+    let reply = rig.ask("b", "operator", &comment("k2", 12));
+    assert_eq!(reply.state, State::Done);
+    assert_eq!(rig.writes().len(), 1);
+    let reads = rig.board(|b| b.reads.clone());
+    assert!(
+        reads
+            .iter()
+            .any(|r| r.contains(&format!("issues/12/comments?since={expected}"))),
+        "{reads:?}"
+    );
+
+    // Bound at 90, raised to 600 before send, then restored to 90: recovery keeps 600.
+    let mut rig = Rig::new();
+    let writes = write::Writes::new(default, timeout, Some(file.clone()));
+    Arc::get_mut(&mut rig.ingress).unwrap().writes = writes;
+    std::fs::write(&file, host(90)).unwrap();
+    let t0 = rig.clock.now();
+    let expected = (t0 - chrono::Duration::seconds(600))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    rig.board(|b| b.faults.push_back(Fault::Lost));
+    let mut hold = rig.begin(rig.message("h", "operator", &comment("hold", 12)));
+    assert!(poll(&mut hold).is_none());
+    let mut asked = rig.begin(rig.message("d", "operator", &comment("k4", 12)));
+    assert!(poll(&mut asked).is_none());
+    std::fs::write(&file, host(600)).unwrap();
+    drop(hold);
+    rig.board(|b| b.faults.push_back(Fault::Done));
+    assert!(poll(&mut asked).is_none());
+    std::fs::write(&file, host(90)).unwrap();
+    rig.board(|b| b.reads.clear());
+    assert_eq!(rig.end(asked).state, State::Done);
+    assert_eq!(rig.writes().len(), 2);
+    let reads = rig.board(|b| b.reads.clone());
+    assert!(
+        reads
+            .iter()
+            .any(|r| r.contains(&format!("issues/12/comments?since={expected}"))),
+        "{reads:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn write_settle_clock_starts_at_http_dispatch() {
+    for point in ["put", "wrote"] {
+        let mut rig = Rig::new();
+        let figures = WriteFigures {
+            retry_s: 1,
+            settle_s: 31,
+            ..Default::default()
+        };
+        Arc::get_mut(&mut rig.ingress).unwrap().writes =
+            write::Writes::new(figures, crate::http::TIMEOUT_S, None);
+        rig.board(|b| b.faults.push_back(Fault::Lost));
+        let doc = format!("doc.forge.write.{}", crate::fact::digest(&"k1"));
+        let saving = rig.bus.gate(&format!("{point}:{doc}"));
+        let msg = rig.message("a", "operator", &comment("k1", 12));
+        let mut asked = rig.begin(msg);
+        assert!(poll(&mut asked).is_none(), "{point}: paused at save gate");
+        saving.reached().await;
+        // Pre-dispatch hub save takes 5 s before the HTTP request goes out.
+        rig.clock.advance(chrono::Duration::seconds(5));
+        saving.open();
+        assert!(
+            poll(&mut asked).is_none(),
+            "{point}: expected retry wait after Lost"
+        );
+        assert_eq!(rig.writes().len(), 1, "{point}");
+        // At t0 + 31 s and t0 + 35 s (30 s after dispatch), the write must not be resent.
+        for step in [26, 4] {
+            rig.clock.advance(chrono::Duration::seconds(step));
+            assert!(poll(&mut asked).is_none(), "{point}");
+            assert_eq!(rig.writes().len(), 1, "{point}");
+        }
+        // At t0 + 36 s (31 s after dispatch), settlement has elapsed and the retry succeeds.
+        rig.clock.advance(chrono::Duration::seconds(1));
+        let reply = poll(&mut asked).expect("resent and completed");
+        assert_eq!(reply.state, State::Done, "{point}");
+        assert_eq!(rig.writes().len(), 2, "{point}");
+    }
+
+    // Restart after a delayed wrote gate before dispatched_at is persisted: recovery anchors
+    // settlement rather than resending at t0 + 31 s inside the 30 s HTTP window.
+    let mut rig = Rig::new();
+    let figures = WriteFigures {
+        retry_s: 1,
+        settle_s: 31,
+        ..Default::default()
+    };
+    Arc::get_mut(&mut rig.ingress).unwrap().writes =
+        write::Writes::new(figures, crate::http::TIMEOUT_S, None);
+    rig.board(|b| b.faults.push_back(Fault::Lost));
+    let doc = format!("doc.forge.write.{}", crate::fact::digest(&"k1"));
+    let saving = rig.bus.gate(&format!("wrote:{doc}"));
+    let mut asked = rig.begin(rig.message("a", "operator", &comment("k1", 12)));
+    assert!(poll(&mut asked).is_none());
+    saving.reached().await;
+    rig.clock.advance(chrono::Duration::seconds(5));
+    let persist = rig.bus.gate(&format!("put:{doc}"));
+    saving.open();
+    assert!(poll(&mut asked).is_none());
+    persist.reached().await;
+    assert_eq!(rig.writes().len(), 1);
+    drop(asked);
+    let stored = rig.ingress.hub.doc_get(&doc).await.unwrap().unwrap();
+    assert!(stored.value["sent"].get("dispatched_at").is_none());
+
+    rig.restart();
+    Arc::get_mut(&mut rig.ingress).unwrap().writes =
+        write::Writes::new(figures, crate::http::TIMEOUT_S, None);
+    // Recover at t0 + 31 s (only 26 s after dispatch at t0 + 5 s): must not resend yet.
+    rig.clock.advance(chrono::Duration::seconds(26));
+    let mut recovered = rig.begin(rig.message("a", "operator", &comment("k1", 12)));
+    assert!(poll(&mut recovered).is_none());
+    assert_eq!(rig.writes().len(), 1);
+    // Still held at t0 + 35 s and t0 + 61 s (30 s after recovery anchor).
+    for step in [4, 26] {
+        rig.clock.advance(chrono::Duration::seconds(step));
+        assert!(poll(&mut recovered).is_none());
+        assert_eq!(rig.writes().len(), 1);
+    }
+    // At t0 + 62 s (31 s after recovery anchor), settlement elapses and retry succeeds.
+    rig.clock.advance(chrono::Duration::seconds(1));
+    let reply = poll(&mut recovered).expect("resent after recovery settle");
+    assert_eq!(reply.state, State::Done);
+    assert_eq!(rig.writes().len(), 2);
 }
 
 /// The service as the program runs it, with the worker that answers.
