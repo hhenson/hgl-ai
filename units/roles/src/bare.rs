@@ -119,6 +119,7 @@ pub async fn run_apart(
     trees.git.under(control.stop.clone());
     let kept = WorkRecord::default();
     let handler = TurnHandler {
+        env,
         job: j,
         trees: &trees,
         dir: cwd,

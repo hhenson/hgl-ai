@@ -55,6 +55,9 @@ pub(in crate::dispatch) struct OneMore {
     /// ended its turn.
     head: Option<String>,
     head_at: u64,
+    /// The implementor's last turn that stated a head, but for a round end
+    /// alone. None in a row from before this was kept.
+    turn: Option<String>,
 }
 
 impl OneMore {
@@ -65,6 +68,13 @@ impl OneMore {
             return;
         }
         let implementor = b["seat"] == json!(task.worker("impl").seat());
+        // The round end of an earlier turn can be stated once a later one has
+        // moved on: its head is not the worker's any more.
+        let earlier = |turn: &String| b["id"] != turn.as_str();
+        if implementor && b["phase"] == "round-end-done" && self.turn.as_ref().is_some_and(earlier)
+        {
+            return;
+        }
         if implementor && self.head_at < m.place.seq {
             // Where the turn before it ended: the head of a turn that was given
             // while that could not be read.
@@ -73,6 +83,12 @@ impl OneMore {
                 let unread = |g: &&mut Given| g.role == "impl" && g.head.is_none();
                 for g in self.given.iter_mut().filter(unread) {
                     g.head = Some(known.to_owned());
+                }
+                // A round end alone goes on with the work of the turn before it.
+                let alone = b["can_write"] != true
+                    && b["notes"].as_array().is_some_and(|notes| notes.is_empty());
+                if !alone {
+                    self.turn = b["id"].as_str().map(str::to_owned);
                 }
             }
         }
@@ -93,15 +109,18 @@ impl OneMore {
                 }
             }
             // A turn that states no `end_head` leaves any head already known in
-            // place; one that was not prepared moves nothing at all.
+            // place, also against its own `start_head`: its round end can have
+            // been stated before it. One that was not prepared moves nothing.
             Some("ended" | "failed" | "round-end-done")
                 if implementor
                     && self.head_at < m.place.seq
                     && !(not_run(b) && b["end_head"].is_null()) =>
             {
                 self.head_at = m.place.seq;
-                if let Some(head) = b["end_head"].as_str().or_else(|| b["start_head"].as_str()) {
+                if let Some(head) = b["end_head"].as_str() {
                     self.head = Some(head.to_owned());
+                } else if self.head.is_none() {
+                    self.head = b["start_head"].as_str().map(str::to_owned);
                 }
             }
             _ => (),

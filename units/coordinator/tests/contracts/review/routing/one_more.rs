@@ -405,6 +405,81 @@ async fn a_turn_ending_without_end_head_keeps_the_known_head() {
     }
 }
 
+/// #5232: a round end is stated apart from its turn's end, so what comes late
+/// does not put an older head in the place of the known one.
+#[tokio::test]
+async fn a_round_end_does_not_bring_an_older_head_back() {
+    for how in ["of an earlier turn", "before the end that ran it"] {
+        let (p, _, ctx) = coding().await;
+        let play = async |m: &Message| {
+            assert_eq!(played(false).handle(&ctx, m).await, Handled::Done);
+        };
+        play(&idle(&p, "stop-1", |_| ())).await;
+        given(&ctx, &again("ask-1", &last(&p))).await;
+        let note = assigns(&p).pop().unwrap();
+        over(&p, &note).await;
+        let began = turn(&p, "started", "turn-2", |m| {
+            m.body.as_object_mut().unwrap().remove("end_head");
+        });
+        play(&began).await;
+        let id = began.body["id"].clone();
+        let done = |head: &str| {
+            turn(&p, "round-end-done", "done-2", |m| {
+                m.body["id"] = id.clone();
+                m.body["end_head"] = json!(head);
+                m.body.as_object_mut().unwrap().remove("start_head");
+            })
+        };
+        if how == "of an earlier turn" {
+            play(&turn(&p, "ended", "turn-2-end", |m| {
+                m.body["id"] = id.clone()
+            }))
+            .await;
+            let began = turn(&p, "started", "turn-3", |m| {
+                m.body.as_object_mut().unwrap().remove("end_head");
+            });
+            play(&began).await;
+            play(&idle(&p, "stop-3", |m| {
+                m.body["id"] = began.body["id"].clone();
+                m.body["notes"] = json!([{"id":note.env.id,"kind":"assign"}]);
+                m.body["end_head"] = json!(NEXT);
+            }))
+            .await;
+            play(&done(HEAD)).await;
+        } else {
+            play(&turn(&p, "ended", "turn-2-end", |m| {
+                m.body["id"] = id.clone();
+                m.body.as_object_mut().unwrap().remove("end_head");
+            }))
+            .await;
+            let alone = |m: &mut Message| {
+                m.body["id"] = json!("20261220T110000Z-host-a-alone");
+                m.body["can_write"] = json!(false);
+                m.body["family"] = Value::Null;
+                m.body["notes"] = json!([]);
+                let b = m.body.as_object_mut().unwrap();
+                b.remove("model");
+                b.remove("end_head");
+            };
+            play(&turn(&p, "started", "alone", alone)).await;
+            play(&done(NEXT)).await;
+            play(&turn(&p, "no-model-round-end-alone", "alone-end", alone)).await;
+            play(&failed(&p, "stop-3", |m| {
+                m.body["ending"] = json!({"kind":"controller-ended","reason":"stuck"});
+                let b = m.body.as_object_mut().unwrap();
+                b.remove("start_head");
+                b.remove("end_head");
+            }))
+            .await;
+        }
+        let said = told(&p);
+        assert_eq!(said.len(), 2, "{how}");
+        assert_eq!(said[1].body["to"], "controller", "{how}");
+        given(&ctx, &again("ask-2", &said[1].env.id)).await;
+        assert_eq!(assigns(&p).len(), 2, "{how}");
+    }
+}
+
 /// #5232: a `Given` recorded while no head was known is filled even when the
 /// next `started` event lacks `start_head`.
 #[tokio::test]
@@ -725,7 +800,7 @@ async fn the_command_asks_by_the_relay_of_the_turn() {
         };
         let asked = one_more::asked(&turn)?.expect("a turn to ask for");
         let hub = command::hub(&turn, || anyhow::bail!("a turn reads no host file")).await?;
-        one_more::send(hub.as_ref(), asked).await
+        one_more::send(hub.as_ref(), asked, &hgl_ai_coordinator::Tuning::default()).await
     };
     let mut requests = ctx.hub.requests("coordinator").await.unwrap();
     let serve = async {

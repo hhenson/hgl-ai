@@ -379,7 +379,7 @@ async fn put_copy(hub: &dyn Hub, journal: &str, repair: &Repair) -> Result<()> {
 }
 
 enum Journal {
-    Known(Repair, Revision),
+    Known(Box<Repair>, Revision),
     Missing,
     Unreadable(Revision),
 }
@@ -399,12 +399,12 @@ async fn read_journal(hub: &dyn Hub, name: &str, key: &str) -> Result<Journal> {
                 .as_ref()
                 .is_none_or(|copy| intact && (copy.pending() || !repair.pending())) =>
         {
-            Journal::Known(repair, at)
+            Journal::Known(Box::new(repair), at)
         }
         (_, Some(copy), old) => {
             tracing::warn!(%name, "a rebuild's journal is written again from its copy");
             let at = put(hub, name, old, &copy).await?;
-            Journal::Known(copy, at)
+            Journal::Known(Box::new(copy), at)
         }
         (_, None, Some(at)) => Journal::Unreadable(at),
         (_, None, None) => Journal::Missing,
@@ -533,8 +533,8 @@ async fn attempt_parts(
     failure: Option<&anyhow::Error>,
 ) -> Result<Repair> {
     let journal = match read_journal(hub, name, key).await? {
-        Journal::Known(repair, _) if !repair.pending() => return Ok(repair),
-        Journal::Known(repair, at) => Some((repair, at)),
+        Journal::Known(repair, _) if !repair.pending() => return Ok(*repair),
+        Journal::Known(repair, at) => Some((*repair, at)),
         Journal::Unreadable(at) => return spend(hub, name, key, at).await,
         Journal::Missing => {
             if let Some(why) = failure {
@@ -723,7 +723,7 @@ async fn attempt(
             if !repair.pending()
                 && decided.as_ref().is_none_or(|decided| repair.is_of(decided)) =>
         {
-            return Ok(repair);
+            return Ok(*repair);
         }
         Journal::Missing if named.is_none() => {
             if let Some(why) = failure {
@@ -746,7 +746,7 @@ async fn attempt(
     // A competing delivery could have finished after our first read.
     // Even preflight refusals must win the same create as repairs.
     let (repair, at) = match read_journal(hub, name, key).await? {
-        Journal::Known(repair, at) => (repair, at),
+        Journal::Known(repair, at) => (*repair, at),
         Journal::Unreadable(at) => return spend(hub, name, key, at).await,
         Journal::Missing => {
             let candidate = Repair::prepare(hub, req, ov, key, &picture)

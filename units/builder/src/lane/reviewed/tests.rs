@@ -169,3 +169,51 @@ fn the_plans_of_the_kit_and_the_contracts_build_and_run_whole_suites() {
         }
     }
 }
+
+/// The plan of a first unit as it is here: each step runs on each of its platforms, and
+/// the unit's files that a step names are in the plan.
+#[test]
+fn the_plan_of_the_scheduler_leaves_out_no_step_and_holds_what_its_steps_name() {
+    let recipe = include_str!("../../../plans/hgl-ai/scheduler/recipe.toml");
+    let tests = include_str!("../../../plans/hgl-ai/scheduler/tests.toml");
+    let manifest = include_str!("../../../plans/hgl-ai/scheduler/unit.toml");
+    assert!(!include_str!("../../../plans/hgl-ai/scheduler/pack.sh").is_empty());
+    let manifest: toml::Value = toml::from_str(manifest).unwrap();
+    assert_eq!(manifest["name"].as_str(), Some("scheduler"));
+    assert!(!manifest["platforms"].as_array().unwrap().is_empty());
+    let plan = files(&["pack.sh", "recipe.toml", "tests.toml", "unit.toml"]);
+    let own = files(&[
+        "Cargo.lock",
+        "Cargo.toml",
+        "README.md",
+        "build.rs",
+        "pack.sh",
+        "recipe.toml",
+        "src/lib.rs",
+        "src/main.rs",
+        "tests.toml",
+        "tests/contracts.rs",
+        "tests/integration.rs",
+        "unit.toml",
+    ]);
+    for text in [recipe, tests] {
+        let file = Recipe::parse(text).unwrap();
+        assert_eq!(
+            (file.repo.as_str(), file.unit.as_deref()),
+            ("hgl-ai", Some("scheduler"))
+        );
+        assert!(file.left_out.is_empty() && file.release.is_none());
+        for step in &file.steps {
+            assert!(step.on.is_none() && step.paths.is_none(), "{}", step.name);
+            assert!(
+                step.platforms.is_none() && step.arch.is_none(),
+                "{}",
+                step.name
+            );
+        }
+        assert_eq!(unreviewed(&file.steps, &own, &plan), None);
+    }
+    let recipe = Recipe::parse(recipe).unwrap();
+    let named = unreviewed(&recipe.steps, &own, &files(&[]));
+    assert_eq!(named, Some(("compile".into(), "pack.sh")));
+}

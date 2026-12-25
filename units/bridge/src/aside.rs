@@ -103,13 +103,19 @@ impl SeatRt {
         self.resume_sends(bus).await
     }
 
-    /// Close the inbox, and give every delivery that the seat has.
-    pub(super) fn give_up(&mut self) -> Vec<Delivery> {
+    /// Close the inbox, and give the deliveries that no turn has.
+    pub(super) fn close(&mut self) -> Vec<Delivery> {
         self.inbox = futures::stream::pending().boxed();
+        self.pending.drain(..).collect()
+    }
+
+    /// The same with those of its turns: every delivery that the seat has.
+    pub(super) fn give_up(&mut self) -> Vec<Delivery> {
+        let mut held = self.close();
         let ends = self.ends.values_mut().map(|(run, _)| run);
         let runs = self.running.iter_mut().chain(ends);
-        let kept = runs.filter_map(|run| run.delivery.take());
-        self.pending.drain(..).chain(kept).collect()
+        held.extend(runs.filter_map(|run| run.delivery.take()));
+        held
     }
 }
 

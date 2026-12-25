@@ -1,6 +1,7 @@
 #!/bin/sh
 # Stand in for ssh to a direct or a master connection. Each command gets a session of
-# its own, which outlives a killed client, as sshd's does.
+# its own, which outlives a killed client, as sshd's does; without `setsid`, a process
+# group of its own.
 control=
 master=
 while [ "$#" -gt 0 ]; do
@@ -61,7 +62,14 @@ case $* in *"__remote-helper session"*) set -- "exec $*" ;; esac
 # A login may set it, and `ls` then quotes each name.
 export QUOTING_STYLE=c
 exec 3<&0
-setsid sh -c "$*" <&3 3<&- &
+if command -v setsid > /dev/null; then
+  setsid sh -c "$*" <&3 3<&- &
+else
+  # macOS has no such program. A process group of its own is enough for the tests that
+  # run there: those that need a session are Linux only (`tests/ssh_commands.rs`).
+  set -m
+  sh -c "$*" <&3 3<&- &
+fi
 wait "$!"
 code=$?
 # A command killed by a signal has no exit code, and ssh reports a lost session.

@@ -397,9 +397,12 @@ pub fn is_id(s: &str) -> bool {
     })
 }
 
+/// The characters of the longest hub identity.
+pub(crate) const MAX_SENDER: usize = 63;
+
 /// A hub identity: `^[a-z0-9][a-z0-9._-]{0,62}$`.
 pub fn is_sender(s: &str) -> bool {
-    token(s, 63, |c, first| {
+    token(s, MAX_SENDER, |c, first| {
         c.is_ascii_lowercase() || c.is_ascii_digit() || (!first && "._-".contains(c))
     })
 }
@@ -1068,14 +1071,14 @@ pub trait Hub: Send + Sync {
     async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt>;
 
     /// Answer a request on its envelope's `reply`, with the kind [`reply_kind`]; `body`
-    /// is `contracts/common/reply.v1`.
+    /// is `contracts/common/reply.v1`. It replaces the reply that the subject holds. Only
+    /// the kit's own refusal as late (`way::is_late`) leaves that one: the hub decides it
+    /// in the one step that stores a reply, so that a wrapper of a hub has nothing to do.
     async fn answer(&self, request: &Message, body: Value) -> Result<()>;
 
-    /// [`Self::answer`] only where the reply subject holds no reply yet, decided at the hub
-    /// in the one step that stores it: a refusal that came late, from a delivery held
-    /// while the request was asked again, must not replace the answer of the later record.
-    /// `false`: a reply is there, and it is kept. A hub with no such step answers as
-    /// [`Self::answer`] does.
+    /// [`Self::answer`], which itself leaves the reply that is there where the body is the
+    /// kit's refusal as late. The kit does not call this: it is here for the wrappers of a
+    /// hub that pass it on. `true` says that the hub took the answer, not that it is stored.
     async fn answer_first(&self, request: &Message, body: Value) -> Result<bool> {
         self.answer(request, body).await.map(|()| true)
     }
