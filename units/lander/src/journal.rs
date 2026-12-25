@@ -1171,15 +1171,6 @@ impl Journal {
         self.save(kept).await
     }
 
-    pub async fn drop_gates(&mut self, requests: &[String]) -> Result<()> {
-        let mut kept = self.kept.clone();
-        kept.gates.retain(|row| !requests.contains(&row.request));
-        if kept.gates == self.kept.gates {
-            return Ok(());
-        }
-        self.save(kept).await
-    }
-
     pub async fn enqueue(&mut self, msg: &Message, intake: Time) -> Result<()> {
         let past = self.past(msg).await?;
         let mut kept = self.kept.clone();

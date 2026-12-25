@@ -431,11 +431,11 @@ async fn partial_untaken_running_wide_gate_blocks_late_ask_and_retries_past_hour
 }
 
 /// With `stack_ahead > 0`, #34 lacks review while #35 is ready; the wide window closes
-/// during `journal.ask_gates` for #35. The post-save filter drops #35's saved gate rows so
-/// once #34 becomes ready, restarting and reopening the window preserves queue order (#34
-/// lands before #35).
+/// during `save_gates` for #35 and the lander stops right there before any request leaves.
+/// Because fresh wide asks are not saved to `gates` until a builder accepts them, supplying
+/// #34's review and restarting at reopening preserves queue order (#34 lands before #35).
 #[tokio::test]
-async fn post_save_wide_filter_preserves_queue_order_with_stack_ahead() -> Result<()> {
+async fn crash_during_save_before_dispatch_preserves_queue_order_with_stack_ahead() -> Result<()> {
     let files = ["kit/src/a.rs", "kit/src/b.rs"];
     let wide = "at_once=1\nhours='01:00-07:00'";
     let late = "evt.forge.review";
@@ -447,30 +447,22 @@ async fn post_save_wide_filter_preserves_queue_order_with_stack_ahead() -> Resul
     ))?;
 
     let point = format!("wrote:{KEY}");
-    let wait_35 = "wait until 20261219T010000Z (wide.hours is 01:00-07:00 UTC)";
-    let close_on_save = async {
+    let stop_in_save = async {
         loop {
             let wrote = run.hub.gate(&point);
             wrote.reached().await;
-            let saved_gates = run
-                .hub
-                .writes()
-                .into_iter()
-                .rfind(|w| w.name == KEY)
-                .is_some_and(|w| w.value["gates"].is_array());
-            if saved_gates {
+            if !told(&run.hub, 35).is_empty() {
                 run.fleet.clock.set(stamp("20261218T070000Z"));
                 wrote.open();
-                break;
+                return Ok::<_, anyhow::Error>(());
             }
             wrote.open();
         }
-        std::future::pending::<Result<()>>().await
     };
     tokio::select! {
         biased;
-        ended = close_on_save => ended?,
-        ended = run.until(|hub| says_line5(hub, 35, wait_35)) => ended?,
+        ended = stop_in_save => ended?,
+        ended = run.until(|hub| !landings(hub).is_empty()) => ended?,
     }
     assert_eq!(gates_of(&run.hub, 35), 0);
     assert_eq!(gates_of(&run.hub, 34), 0);
@@ -485,6 +477,72 @@ async fn post_save_wide_filter_preserves_queue_order_with_stack_ahead() -> Resul
     assert_eq!(landings(&run.hub), [34, 35]);
     assert!(stated(&run.hub, REFUSED).is_empty());
     run.running.stop().await?;
+    Ok(())
+}
+
+/// Two fresh wide asks (#34, #35) and a normal unit (#36) are batched at `at_once=2`;
+/// right after `save_gates` writes #36's gate row, `wide.at_once` drops to 1 or 0. The
+/// final synchronous check drops excess fresh wide asks with no further journal write and
+/// dispatches only what the live limit allows.
+#[tokio::test]
+async fn fresh_wide_batch_trimmed_synchronously_after_save_gates() -> Result<()> {
+    for target in [1u32, 0] {
+        let files = ["kit/src/a.rs", "kit/src/b.rs", "units/demo/src/a"];
+        let wide = "at_once=2\nhours='01:00-07:00'";
+        let at = "20261218T020000Z";
+        let work = match target {
+            1 => Work::Slow("kit"),
+            _ => Work::Pass,
+        };
+        let (run, _) = start_wide(at, work, &files, wide, "").await?;
+        let point = format!("wrote:{KEY}");
+        let lower_on_save = async {
+            loop {
+                let wrote = run.hub.gate(&point);
+                wrote.reached().await;
+                let saved_demo = run
+                    .hub
+                    .writes()
+                    .into_iter()
+                    .rfind(|w| w.name == KEY)
+                    .is_some_and(|w| w.value["gates"].is_array());
+                if saved_demo {
+                    run.fleet.wide(&format!("at_once={target}\nhours='01:00-07:00'"))?;
+                    wrote.open();
+                    break;
+                }
+                wrote.open();
+            }
+            std::future::pending::<Result<()>>().await
+        };
+        if target == 1 {
+            let main = run.fleet.rig.staged.main.clone();
+            let wait = "wait for #34 to land (wide.at_once is 1)";
+            tokio::select! {
+                biased;
+                ended = lower_on_save => ended?,
+                ended = run.until(|hub| kit_building(hub, 34, &main) && says_line5(hub, 35, wait)) => ended?,
+            }
+            assert_eq!(gates_of(&run.hub, 34), 7);
+            assert_eq!(gates_of(&run.hub, 35), 0);
+        } else {
+            let wait = "wide.at_once is 0";
+            tokio::select! {
+                biased;
+                ended = lower_on_save => ended?,
+                ended = run.until(|hub| {
+                    landings(hub) == [36]
+                        && says_line5(hub, 34, wait)
+                        && says_line5(hub, 35, wait)
+                }) => ended?,
+            }
+            assert_eq!(gates_of(&run.hub, 34), 0);
+            assert_eq!(gates_of(&run.hub, 35), 0);
+            assert_eq!(landings(&run.hub), [36]);
+        }
+        assert!(stated(&run.hub, REFUSED).is_empty(), "target={target}");
+        run.running.stop().await?;
+    }
     Ok(())
 }
 

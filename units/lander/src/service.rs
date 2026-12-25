@@ -2808,23 +2808,22 @@ impl Lander {
     }
 
     /// Recheck fresh wide asks against live `[lander.wide]`, the clock and begun wide asks of
-    /// this round before saving or sending. Retries of already-begun wide gates stay.
-    /// Returns the request IDs of any fresh wide asks dropped.
+    /// this round before sending. Retries of already-begun wide gates stay.
     fn filter_fresh_wide(
         &self,
         lane: &mut Lane,
         open: &mut Vec<Asking>,
         wide_begun: usize,
-    ) -> Vec<String> {
+    ) -> bool {
         if !open.iter().any(|asking| asking.fresh_wide) {
-            return Vec::new();
+            return false;
         }
         let wide = self.settings.current().wide;
         let mut room = match wide.allows(self.now()) {
             true => (wide.at_once as usize).saturating_sub(wide_begun),
             false => 0,
         };
-        let mut dropped = Vec::new();
+        let mut dropped = false;
         open.retain(|asking| {
             if !asking.fresh_wide {
                 return true;
@@ -2834,17 +2833,19 @@ impl Lander {
                 return true;
             }
             lane.wide_idle.insert(asking.ask.request.clone());
-            dropped.push(asking.ask.request.clone());
+            dropped = true;
             false
         });
         dropped
     }
 
-    /// Send the gate requests of a round together, once the main of each is saved.
-    /// `true`: look again, as the builder took all of an ask, a fresh wide ask was held back,
-    /// or no entry is left. An unanswered request is sent again under its own id. The builder
-    /// answers what it did. One that it did not take is an error here, and goes again under
-    /// another id after the wait ([plan::Told]).
+    /// Send the gate requests of a round together, once the main of each non-wide or
+    /// already-begun gate is saved. Fresh wide asks are rechecked synchronously right before
+    /// sending (with no journal write in between) and persisted only once a builder accepts
+    /// them. `true`: look again, as the builder took all of an ask, a fresh wide ask was held
+    /// back, or no entry is left. An unanswered request is sent again under its own id. The
+    /// builder answers what it did. One that it did not take is an error here, and goes again
+    /// under another id after the wait ([plan::Told]).
     async fn ask_gates(
         &self,
         lane: &mut Lane,
@@ -2854,34 +2855,54 @@ impl Lander {
         wide_begun: usize,
     ) -> Result<bool> {
         let mut unkept = self.keep_bases(lane, &mut open).await;
-        let dropped = self.filter_fresh_wide(lane, &mut open, wide_begun);
-        let mut dropped = !dropped.is_empty();
+        let mut dropped = self.filter_fresh_wide(lane, &mut open, wide_begun);
         if open.is_empty() {
             return unkept.map_or(Ok(dropped), Err);
         }
-        let (has_open, saved_dropped) = self
-            .save_gates(lane, r, s, &mut open, &mut unkept, wide_begun)
-            .await?;
-        dropped |= saved_dropped;
-        if !has_open {
+        if !self.save_gates(lane, r, s, &mut open, &mut unkept).await? {
             return unkept.map_or(Ok(true), Err);
         }
+        // Final synchronous recheck right before dispatch: fresh wide asks were not saved in
+        // `save_gates`, so dropping any here needs no journal write and cannot be outraced.
+        dropped |= self.filter_fresh_wide(lane, &mut open, wide_begun);
+        if open.is_empty() {
+            return unkept.map_or(Ok(dropped), Err);
+        }
+        let mut batch = Vec::with_capacity(open.len());
+        for asking in open {
+            let fresh_rows = if asking.fresh_wide {
+                let (ask, base) = (&asking.ask, asking.base.as_ref());
+                let mut rows = Vec::with_capacity(asking.requests.len());
+                for request in &asking.requests {
+                    rows.push(plan::asked_on(ask, request, &lane.gates, base)?);
+                }
+                rows
+            } else {
+                Vec::new()
+            };
+            batch.push((asking, fresh_rows));
+        }
         let until = hgl_ai_kit::clock::whole_second_up(self.now() + seconds(s.figures.ask_seconds));
-        let answers = join_all(open.into_iter().map(|asking| async move {
+        let answers = join_all(batch.into_iter().map(|(asking, fresh_rows)| async move {
             let each = asking
                 .requests
                 .into_iter()
                 .map(|request| self.send(s, request, until));
-            (asking.ask, asking.held, join_all(each).await)
+            (asking.ask, asking.held, fresh_rows, join_all(each).await)
         }));
         let (mut sent, mut trouble) = (false, unkept);
-        for (ask, held, answers) in answers.await {
+        let mut started_wide = Vec::new();
+        for (ask, held, fresh_rows, answers) in answers.await {
             let mut failed = None;
+            let mut accepted = false;
             for answer in answers {
                 match answer {
                     Ok((id, told)) => {
                         let why = match &told {
-                            Told::Accepted => None,
+                            Told::Accepted => {
+                                accepted = true;
+                                None
+                            }
                             Told::Late { .. } => Some(plan::LATE.to_owned()),
                             Told::Refused { why, .. } => Some(why.clone()),
                         };
@@ -2892,6 +2913,9 @@ impl Lander {
                     }
                     Err(e) => failed = Some(e),
                 }
+            }
+            if accepted && !fresh_rows.is_empty() {
+                started_wide.extend(fresh_rows);
             }
             match failed {
                 Some(e) => {
@@ -2906,16 +2930,55 @@ impl Lander {
                 }
             }
         }
+        if !started_wide.is_empty()
+            && let Err(e) = self.record_started_wide(lane, r, s, started_wide).await
+        {
+            trouble.get_or_insert(e);
+        }
         match trouble {
             Some(e) if !sent => Err(e),
             _ => Ok(sent || dropped),
         }
     }
 
+    /// Persist `AskedOn` rows for fresh wide asks once a builder has accepted at least one
+    /// request, so `in_order` and restart recovery see them as started work.
+    async fn record_started_wide(
+        &self,
+        lane: &mut Lane,
+        r: &Repo,
+        s: &Settings,
+        gates: Vec<AskedOn>,
+    ) -> Result<()> {
+        let mut slot = r.slot.lock().await;
+        self.journal(&mut slot, &lane.repo, &s.figures).await?;
+        let journal = slot.journal.as_mut().context("no lease")?;
+        let open: BTreeSet<String> = journal
+            .queue()
+            .asks()
+            .iter()
+            .map(|ask| ask.request.clone())
+            .collect();
+        let gates: Vec<_> = gates
+            .into_iter()
+            .filter(|row| open.contains(&row.request))
+            .collect();
+        if gates.is_empty() {
+            return Ok(());
+        }
+        if let Err(e) = journal.ask_gates(gates).await {
+            self.let_go(&lane.repo, &mut slot).await;
+            return Err(e);
+        }
+        lane.gates = journal.gates().to_vec();
+        Ok(())
+    }
+
     /// Save the main of each of these gates, as a restart has to ask by the same one.
     /// Entries that left meanwhile are dropped from `open`. So are requests on a staged base
     /// under a lease that has not moved the fence: an earlier holder could still delete it.
-    /// Returns `(has_open, dropped_wide)`.
+    /// Fresh wide asks are not saved here; they are recorded only once a builder accepts them.
+    /// `false`: none is left.
     async fn save_gates(
         &self,
         lane: &mut Lane,
@@ -2923,8 +2986,7 @@ impl Lander {
         s: &Settings,
         open: &mut Vec<Asking>,
         unkept: &mut Option<anyhow::Error>,
-        wide_begun: usize,
-    ) -> Result<(bool, bool)> {
+    ) -> Result<bool> {
         let mut slot = r.slot.lock().await;
         self.journal(&mut slot, &lane.repo, &s.figures).await?;
         let fenced = slot.held_fence().is_some();
@@ -2942,40 +3004,34 @@ impl Lander {
             }
             open.retain(|asking| !asking.requests.is_empty());
         }
-        let mut dropped = false;
         let saved = async {
             journal.refresh().await?;
             open.retain(|asking| journal.queue().asks().contains(&asking.ask));
-            dropped |= !self.filter_fresh_wide(lane, open, wide_begun).is_empty();
             let mut gates = Vec::new();
             for Asking {
                 ask,
                 requests,
                 base,
+                fresh_wide,
                 ..
             } in open.iter()
             {
+                if *fresh_wide {
+                    continue;
+                }
                 for request in requests {
                     let saved = journal.gates();
                     gates.push(plan::asked_on(ask, request, saved, base.as_ref())?);
                 }
             }
-            journal.ask_gates(gates).await?;
-            // Recheck after the save: if the window closed or `wide.at_once` fell during it,
-            // drop the saved rows so `in_order` preserves queue order (also across restart).
-            let after = self.filter_fresh_wide(lane, open, wide_begun);
-            if !after.is_empty() {
-                dropped = true;
-                journal.drop_gates(&after).await?;
-            }
-            Ok::<_, anyhow::Error>(())
+            journal.ask_gates(gates).await
         };
         if let Err(e) = saved.await {
             self.let_go(&lane.repo, &mut slot).await;
             return Err(e);
         }
         lane.gates = journal.gates().to_vec();
-        Ok((!open.is_empty(), dropped))
+        Ok(!open.is_empty())
     }
 
     async fn send(&self, s: &Settings, request: Draft, until: Time) -> Result<(String, Told)> {
