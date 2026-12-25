@@ -2707,7 +2707,10 @@ mod tests {
         assert!(lines[1].contains("branch_prefix=v3/"), "{out}");
         assert!(lines[2].starts_with("ok   work-root: "), "{out}");
         assert_eq!(lines[3], "ok   git: git version 2.47.1");
-        assert_eq!(lines[4], "ok   locks: no stale locks or temporary directories");
+        assert_eq!(
+            lines[4],
+            "ok   locks: no stale locks or temporary directories"
+        );
 
         // Both `tree health --json` and bare `health --json` match health.v1.
         for args in [&["tree", "health", "--json"][..], &["health", "--json"][..]] {
