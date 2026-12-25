@@ -10,7 +10,12 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use hgl_ai_kit::{Hub, HubError, clock::utc_stamp, hub::Draft, redact::single_line};
+use hgl_ai_kit::{
+    Hub, HubError,
+    clock::utc_stamp,
+    hub::Draft,
+    redact::{redact, single_line},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -40,13 +45,18 @@ const CHANGE: Words = Words {
     again: "If the line stays as it was, try again.",
 };
 
-/// The lines of a rules document as the page has them: checked, and secrets masked.
+/// The lines of a rules document as the page has them: checked, and secrets masked,
+/// keyed by each line's original id for internal comparison and history tracking.
 fn lines(document: &Value) -> BTreeMap<String, Value> {
     let ways = document["ways"].as_object().into_iter().flatten();
     ways.filter_map(|(id, line)| {
         let alone = json!({ "ways": { id: line } });
-        let mut alone = feed::read(CONTRACT, alone).ok()?;
-        Some((id.clone(), alone["ways"][id].take()))
+        if !schema::accepts(CONTRACT, &alone) {
+            return None;
+        }
+        let mut line = line.clone();
+        feed::mask(&mut line);
+        Some((id.clone(), line))
     })
     .collect()
 }
@@ -101,7 +111,9 @@ impl Past {
                 kept.upto = n;
             }
         }
-        Ok(json!(kept.versions))
+        let mut out = json!(kept.versions);
+        feed::mask(&mut out);
+        Ok(out)
     }
 }
 
@@ -166,6 +178,9 @@ pub async fn change(
         Ok(Json(said)) => said,
         Err(e) => return fail(e.status(), NO_CHANGE),
     };
+    if id.contains("[redacted]") {
+        return fail(StatusCode::BAD_REQUEST, MASKED);
+    }
     if let Some(line) = &mut line {
         if line.text.contains("[redacted]") {
             return fail(StatusCode::BAD_REQUEST, MASKED);
@@ -209,7 +224,7 @@ pub async fn change(
     }
     match ask(&app, Draft::new(REQUEST, body).v(2), &CHANGE).await {
         Ok(_) => {
-            tracing::info!(way = id, by = handle, "a way of working is changed");
+            tracing::info!(way = redact(&id), by = handle, "a way of working is changed");
             Json(json!({})).into_response()
         }
         Err(told) => told.into_response(),

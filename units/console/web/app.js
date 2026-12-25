@@ -113,8 +113,12 @@ const LEAST = "< 1 min";
 /** Its text gives way to a new one with a short transition. */
 const figure = (tag, ...text) => h(tag, { class: "figure" }, ...text);
 
+const workerCost = (c) => (c ? h("small", null, [c.money, c.tokens].filter(Boolean).join(", ")) : null);
+
 const workers = (row) =>
-  row.workers.map((w) => h("div", null, w.who, h("small", null, [w.does, w.host && `on ${w.host}`].filter(Boolean).join(", "))));
+  row.workers.map((w) => h("div", null, w.who,
+    h("small", null, [w.does, w.host && `on ${w.host}`].filter(Boolean).join(", ")),
+    workerCost(w.cost)));
 
 /** Text with what stands in backticks set as code. */
 const prose = (says) => says.split("`").map((t, i, all) => (i % 2 && i < all.length - 1 ? h("code", null, t) : t));
@@ -176,7 +180,9 @@ const landedList = (day, most = Infinity) =>
   // It has columns: a row more in one project can move the others across.
   h("div", { class: "card landed", "data-still": "" }, day.projects.map((p) =>
     h("div", { "data-row": p.repo }, h("h3", null, p.repo, " ", h("small", null, String(p.rows.length))),
-      h("ul", null, p.rows.slice(0, most).map((r) => h("li", { title: `${r.name}, ${clock(r.since)}`, "data-row": r.name }, a(r.pr?.url ?? r.issue, prose(r.title)))),
+      h("ul", null, p.rows.slice(0, most).map((r) => h("li", { title: `${r.name}, ${clock(r.since)}`, "data-row": r.name },
+        a(r.pr?.url ?? r.issue, prose(r.title)),
+        r.cost ? [" ", h("small", { class: "quiet", title: r.cost.money && r.cost.tokens ? r.cost.tokens : null }, r.cost.says)] : null)),
         p.rows.length > most ? h("li", null, h("a", { href: "#landed" }, `${p.rows.length - most} more`)) : null))));
 
 const queued = (r) => [r.area || r.repo, r.priority && "priority", r.waits && r.step.toLowerCase()].filter(Boolean).join(", ");
@@ -480,26 +486,31 @@ const wayFacts = ({ roles, thread, at }) => h("p", { class: "quiet" }, `For ${li
 /** A line, on its own card and on the card of a proposal to change it. */
 const lineView = ({ text, ...facts }) => [h("h3", null, prose(text)), wayFacts(facts)];
 
-/** The earlier versions of a line. Each can be put back with a tap, unless `off`. */
-const versions = (id, all, busy, off = false) => h("ol", { class: "versions" }, all.map((v, i) =>
+const MASKED_WAY = "This line's id is masked on this page, so it cannot be changed here. Give any change to the operator.";
+
+/** The earlier versions of a line. Each can be put back with a tap, unless `off` or `masked`. */
+const versions = (id, all, busy, off = false, masked = false) => h("ol", { class: "versions" }, all.map((v, i) =>
   h("li", null, h("b", null, prose(v.text)), wayFacts(v), v.from === null ? null : h("small", null, `Held from ${clock(v.from)}`),
-    signedIn() && !v.same ? h("div", { class: "answer" }, wayButton(id, "back", "Put it back", { busy, off, line: v.line, of: i })) : null)));
+    signedIn() && !v.same && !masked ? h("div", { class: "answer" }, wayButton(id, "back", "Put it back", { busy, off, line: v.line, of: i })) : null)));
 
 const shownAs = (id, line) => ({ "data-id": id, "data-shown": JSON.stringify(line) });
 
-function wayCard({ id, line, earlier, ...says }) {
+function wayCard({ id, masked, line, earlier, ...says }) {
   const { busy } = tries.get(draftOf(id)) ?? {};
   return h("li", { class: "card ask", "data-row": id, ...shownAs(id, line) },
     lineView(says),
-    wayEnd(id, wayButton(id, "edit", "Correct it", { busy }), " ", wayButton(id, "out", "Take it out", { busy })),
-    earlier.length ? fold(`way ${id}`, some(earlier.length, "earlier version"), versions(id, earlier, busy)) : null);
+    masked
+      ? (signedIn() ? h("p", { class: "quiet" }, MASKED_WAY) : null)
+      : wayEnd(id, wayButton(id, "edit", "Correct it", { busy }), " ", wayButton(id, "out", "Take it out", { busy })),
+    earlier.length ? fold(`way ${id}`, some(earlier.length, "earlier version"), versions(id, earlier, busy, false, masked)) : null);
 }
 
-function goneCard({ id, out, earlier }, full) {
+function goneCard({ id, masked, out, earlier }, full) {
   const { busy } = tries.get(draftOf(id)) ?? {};
   return h("li", { class: "card ask", "data-row": id, ...shownAs(id, null) },
     h("p", null, h("small", null, out === null ? "Taken out" : `Taken out ${clock(out)}`)),
-    versions(id, earlier, busy, full), wayEnd(id));
+    versions(id, earlier, busy, full, masked),
+    masked ? (signedIn() ? h("p", { class: "quiet" }, MASKED_WAY) : null) : wayEnd(id));
 }
 
 function waysView() {
@@ -971,6 +982,7 @@ function taskView(key) {
         fact("Step", way(row), h("b", null, row.step), asksFor(row), row.detail ? h("small", null, row.detail) : null),
         fact("Since", clock(row.since)),
         row.workers.length ? fact("Who", workers(row)) : null,
+        row.cost ? fact("Cost", row.cost.says, row.cost.money && row.cost.tokens ? h("small", null, row.cost.tokens) : null) : null,
         row.round ? fact("Rounds of review", String(row.round)) : null,
         row.pr ? fact("Pull request", a(row.pr.url, row.pr.name)) : null),
     ] : h("h2", null, key),

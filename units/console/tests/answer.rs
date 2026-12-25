@@ -566,6 +566,71 @@ async fn the_page_has_the_earlier_versions_of_each_line_with_their_time() {
     assert_eq!(desk.past().await, all);
 }
 
+#[tokio::test]
+async fn a_way_with_a_sensitive_id_keeps_its_history_masked_and_checks_stale_writes() {
+    let mut desk = Desk::new().await;
+    desk.hub.only("req.owner.answer", &["console"]);
+    let owner = desk.readers[0].clone();
+    let rules = desk.hub.connect("rules");
+    let archive = async |n: u64, ways: Value| {
+        let value =
+            json!({ "document": { "ways": ways }, "event": { "stamp": format!("at-{n}") } });
+        let name = format!("doc.rules.archive.r{n}");
+        rules.doc_create(&name, value).await.unwrap();
+    };
+    let secret_a = ["token", "=", "hunter22"].concat();
+    let secret_b = ["token", "=", "s3cr3t99"].concat();
+    let (a, b, other) = (way("A."), way("B."), way("Other."));
+    let mut r9 = serde_json::Map::new();
+    r9.insert(secret_a.clone(), a.clone());
+    r9.insert(secret_b.clone(), other.clone());
+    archive(9, Value::Object(r9)).await;
+    let mut r12 = serde_json::Map::new();
+    r12.insert(secret_a.clone(), b.clone());
+    archive(12, Value::Object(r12)).await;
+
+    let past = desk.past().await;
+    let wire = past.to_string();
+    for secret in [secret_a.as_str(), secret_b.as_str(), "hunter22", "s3cr3t99"] {
+        assert!(!wire.contains(secret), "archive leaked {secret}: {wire}");
+    }
+    let version = |n: u64, line: &Value| json!({ "at": format!("at-{n}"), "line": line });
+    assert_eq!(
+        past,
+        json!({
+            "[redacted]": [version(9, &a), version(12, &b)],
+            "[redacted]#2": [version(9, &other), version(12, &Value::Null)],
+        })
+    );
+
+    // Stale-change check uses the original way id, so shown:null is rejected while the line exists.
+    let mut live = serde_json::Map::new();
+    live.insert(secret_a.clone(), b.clone());
+    desk.rules(Value::Object(live)).await;
+    let path = format!("/api/ways/{secret_a}");
+    let stale = json!({ "shown": null, "line": way("Mine.") });
+    let (status, why) = desk.told(owner.post(&path, &stale)).await;
+    assert_eq!((status, why.contains("meanwhile")), (409, true), "{why}");
+
+    // Matching the actual masked line still passes the stale-change check.
+    let good = json!({ "shown": b, "line": way("Updated.") });
+    let (status, why, ask) = desk.asks(owner.post(&path, &good), done()).await;
+    assert_eq!((status, why.as_str()), (200, ""));
+    let asked = &ask.body["request"]["body"];
+    assert_eq!(asked["key"], format!("ways.{secret_a}"));
+
+    // Masked ids from live or archived cards are rejected explicitly as masked.
+    for masked_path in ["/api/ways/%5Bredacted%5D", "/api/ways/%5Bredacted%5D%232"] {
+        for said in [
+            json!({ "shown": b, "line": way("Mine.") }),
+            json!({ "shown": b, "line": null }),
+        ] {
+            let (status, why) = desk.told(owner.post(masked_path, &said)).await;
+            assert_eq!((status, why.contains("masked")), (400, true), "{why}");
+        }
+    }
+}
+
 const TALK: &str = "c-39640001";
 
 fn tap_path(proposal: &str, what: &str) -> String {

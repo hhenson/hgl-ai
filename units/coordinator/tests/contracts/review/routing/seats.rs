@@ -263,21 +263,23 @@ async fn a_repeated_statement_wakes_a_task_that_waits_for_the_seat() {
     assert!(answering.findings().is_empty());
 }
 
-/// A listing does not wait for one document before it asks for the next.
+/// The first message reads the row of every task, with none waiting for the one before.
 #[tokio::test]
-async fn a_listing_reads_its_documents_side_by_side() {
+async fn the_rows_are_read_side_by_side() {
     // As many as the host file allows, or the default of 64.
     for (tuning, allowed) in [("document_reads = 3", 3..=3), ("", 40..=64)] {
         let file = HostFile::new(&format!("document-reads-{}", allowed.end()));
         file.set(tuning);
         let (p, unit, ctx, m) = setup_route(14, false, false).await;
         let answering = p.answer_requests(&unit).await;
-        let bridge = p.connect("bridge.host-a");
+        let own = p.connect("coordinator");
         for issue in 100..140 {
-            let seat = json!({"kind":"worker","role":"impl","repo":"demo","issue":issue});
-            let doc = json!({"seat":seat,"repo":"demo","issue":issue,"bindings":[]});
-            let key = format!("doc.bridge.seat.worker.impl.demo.{issue}");
-            bridge.doc_create(&key, doc).await.unwrap();
+            let row = json!({"task":{"repo":"demo","issue":issue},
+                "work":{"class":null,"writers":[],"asks":{},"ended":true},
+                "label_id":null,"pending":null,"deferred":null});
+            let doc = json!({"revision":1,"row":row});
+            let key = format!("doc.coordinator.task.demo.{issue}");
+            own.doc_create(&key, doc).await.unwrap();
         }
         let altered = Altered::new(&ctx);
         let gets = altered.gets.clone();
