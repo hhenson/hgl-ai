@@ -103,11 +103,17 @@ fn healthy_config_passes_for_both_health_and_coordinator_health() {
     assert_eq!(out_a, out_b);
     let lines: Vec<&str> = out_a.lines().collect();
     assert_eq!(lines.len(), 5, "{out_a}");
-    assert_eq!(lines[0], format!("coordinator {}", env!("CARGO_PKG_VERSION")));
+    assert_eq!(
+        lines[0],
+        format!("coordinator {}", env!("CARGO_PKG_VERSION"))
+    );
     assert_eq!(lines[1], "ok   settings: bind_seconds 30");
     assert_eq!(lines[2], "ok   credential: readable");
     assert_eq!(lines[3], "ok   landing: demo: served");
-    assert!(lines[4].starts_with("ok   tuning: history_reads 64"), "{out_a}");
+    assert!(
+        lines[4].starts_with("ok   tuning: history_reads 64"),
+        "{out_a}"
+    );
 
     // JSON output matches health.v1 for both forms.
     let (code_a, out_a, err_a) = run(&["health", "--json", "--host-file", host_s]);
@@ -179,7 +185,10 @@ fn invalid_bind_seconds_fails_settings_and_reports_other_checks() {
     let (code, out, err) = run(&["coordinator", "health", "--host-file", host_s]);
     assert_eq!(code, command::EXIT_FAIL);
     assert!(err.contains("a check failed"), "{err}");
-    assert!(out.contains("FAIL settings: bind_seconds must be greater than 0"), "{out}");
+    assert!(
+        out.contains("FAIL settings: bind_seconds must be greater than 0"),
+        "{out}"
+    );
     assert!(out.contains("ok   credential: readable"), "{out}");
 }
 
@@ -325,7 +334,10 @@ fn bad_tuning_warns_and_falls_back_to_defaults() {
         assert!(detail.contains("history_reads is 0"), "{detail}");
         assert!(detail.contains("unknown key bogus"), "{detail}");
         assert!(detail.contains("history_reads 64 (default 64)"), "{detail}");
-        assert!(detail.contains("escalation_bytes 2048 (default 1024)"), "{detail}");
+        assert!(
+            detail.contains("escalation_bytes 2048 (default 1024)"),
+            "{detail}"
+        );
     }
 
     // Non-table tuning warns and falls back to defaults.
