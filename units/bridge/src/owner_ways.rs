@@ -102,7 +102,7 @@ mod tests {
             assert_eq!(line_id(id), id);
         }
         // The request's contract takes the line.
-        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let mut p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
         let (examples, _) = p.contracts.examples("cmd.roles.turn.v2").unwrap();
         let mut turn = examples
             .into_iter()

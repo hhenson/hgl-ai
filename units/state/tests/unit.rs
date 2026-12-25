@@ -8962,3 +8962,28 @@ async fn a_turn_that_the_provider_refused_is_handled_as_any_failed_end() {
     old["env"]["v"] = json!(2);
     refuse(&Projector::default(), &c, old, 1, "refused in v2").await;
 }
+
+#[tokio::test]
+async fn a_not_run_stall_that_names_its_seat_by_parts_is_a_row_of_the_task() {
+    for name in ["not-run-wait-worker-build", "not-run-wait-worker-run"] {
+        let stall = example("evt.watcher.stall.v2", name);
+        let mut parts_only = stall.clone();
+        parts_only["env"].as_object_mut().unwrap().remove("about");
+        parts_only["body"].as_object_mut().unwrap().remove("task");
+        for event in [stall.clone(), parts_only] {
+            let (_, c) = context();
+            apply(&Projector::default(), &c, event, 1).await;
+            let rows = get(&c, "timeline.hgl-ai.12").await["rows"].clone();
+            assert_eq!(rows.as_array().unwrap().len(), 1, "{name}");
+            assert_eq!(rows[0]["kind"], "evt.watcher.stall", "{name}");
+        }
+
+        let (_, c) = context();
+        let mut both = stall.clone();
+        both["body"]["seat"] = json!("impl-1");
+        refuse(&Projector::default(), &c, both, 1, "seat and parts").await;
+        let mut other = stall;
+        other["body"]["parts"]["issue"] = json!(13);
+        refuse(&Projector::default(), &c, other, 1, "parts of another task").await;
+    }
+}
