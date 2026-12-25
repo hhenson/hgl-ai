@@ -1,0 +1,64 @@
+# Slack
+
+The v3 Slack face of the owner channel (`design/v3/3-contracts.md`, **console and slack**).
+Shows the owner's threads (`doc.owner.thread.*`) and the latest status report
+(`doc.notifier.report`) in Slack, and sends the owner's replies, conversation starts,
+closes and answers to unit **owner** via `req.owner.answer` (v2).
+
+- Provides nothing of its own; the kit serves `req.slack.health` and `req.slack.override`
+  (`skip`, `unskip`).
+- Consumes `doc.owner.thread.v1`, `doc.notifier.report.v1`, `doc.rules.v2`,
+  `req.owner.answer.v2`, `req.owner.find.v1` and `find-result.v1`.
+- Keeps its own delivery receipts, thread mappings, native origins, permalinks and
+  startup status under `doc.slack.*`, which no other unit reads.
+- Commands: `hgl-ai slack serve`, `health`, `override skip|unskip MESSAGE --reason ...`.
+
+## Configuration
+
+The unit reads only `[slack]` of the host file (`HGL_AI_HOST_FILE`), with `[slack.hub]`
+holding the hub URL and NKey seed path:
+
+```toml
+[slack]
+team = "T..."
+channel = "C..."
+design_channel = "C..."    # optional; app mentions here address the architect
+status_channel = "C..."    # optional; outbound-only status digests
+user = "U..."
+handle = "Owner"
+api_base = "https://slack.example/api"
+permalink_origins = [".slack.example"]
+console_url = "https://console.example"
+timezone = "UTC"
+secret_dir = "/path/to/secrets"  # optional; defaults to the host file's directory
+
+[slack.hub]
+url = "nats://hub.example"
+credential = "~/example/slack.nk"
+```
+
+`slack-app.token` (`xapp-...`) and `slack-bot.token` (`xoxb-...`) live in `secret_dir` as
+regular mode-0600 files owned by the service user.
+
+## Source in v2
+
+Copied, not linked, from v2 at `main` commit `96f595fd`:
+
+- `crates/slack/src/lib.rs` -> `src/lib.rs` (put behind `doc.owner.thread.*` and `req.owner.answer` v2)
+- `crates/slack/src/interaction.rs` -> `src/interaction.rs`
+- `crates/slack/src/web.rs` -> `src/web.rs`
+- `crates/slack/src/digest.rs` -> `src/digest.rs` (put behind `doc.notifier.report`)
+- `crates/slack/src/retry.rs` -> `src/retry.rs`
+- `crates/hgl-ai/src/cmd/slack.rs` -> `src/program.rs`
+- `crates/config/src/slack.rs` -> `src/settings.rs` (with `OwnerTimeZone` from `crates/config/src/owner.rs`)
+
+Not carried: the pre-check of an answer with `fold` in `publish_action` (unit **owner**
+refuses invalid actions in its reply to `req.owner.answer`).
+
+## Tests
+
+- `cargo test --locked` runs the unit tier (`tests/hgl_ai_slack`) and the contract tests
+  (`tests/contracts`).
+- `cargo test --locked --features integration` adds `tests/integration`, which starts the
+  real `hgl-ai-slack` program on a live JetStream hub with `unit.toml` read rights and a
+  local Slack stand-in.
