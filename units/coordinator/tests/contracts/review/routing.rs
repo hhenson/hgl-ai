@@ -793,7 +793,10 @@ async fn a_review_goes_out_once_usage_has_the_reading_of_the_sign_in() {
         hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
         assert!(resets(&p).is_empty(), "{before}");
 
-        let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+        let watch = tokio::spawn(hgl_ai_coordinator::watch(
+            ctx.hub.clone(),
+            Default::default(),
+        ));
         let new = record(8, now);
         match usage.doc_get(KEY).await.unwrap() {
             Some(d) => usage.doc_update(KEY, new, d.revision).await.unwrap(),

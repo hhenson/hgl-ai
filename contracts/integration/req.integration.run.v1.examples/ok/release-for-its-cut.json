@@ -1,0 +1,15 @@
+{
+  "env": {
+    "id": "ir-20261226-001",
+    "kind": "req.integration.run",
+    "v": 1,
+    "time": "20261226T092955Z",
+    "sender": "release",
+    "until": "20261226T093455Z",
+    "reply": "_INBOX.release.ir-20261226-001"
+  },
+  "body": {
+    "repo": "hgl-ai",
+    "commit": "fedcba9876543210fedcba9876543210fedcba98"
+  }
+}

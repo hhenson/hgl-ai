@@ -17,6 +17,7 @@ mod events;
 mod feed;
 mod held;
 mod host;
+mod leaving;
 mod load;
 mod lock;
 mod note_send;
@@ -44,12 +45,13 @@ pub use accounts::own_user;
 use activity::Activity;
 use anyhow::{Context, Result, ensure};
 use dispatch_hold::{Hold, SeatConfig};
-use futures::{StreamExt, stream::FuturesUnordered};
+use futures::{Stream, StreamExt, stream::FuturesUnordered};
 use hgl_ai_kit::{
     self as kit, Delivery, Doc, Draft, Hub, Message, Reply, Revision, Time, clock::utc_stamp,
     hub::new_id, redact, testing::player::Contracts,
 };
-use lock::{FileLock, SeatLock, Serving};
+use leaving::{Leaving, Stop};
+use lock::{FileLock, Locks, SeatLock, Serving};
 pub use program::Program;
 use replies::Senders;
 use role_service::{Job, TurnOut};
@@ -405,6 +407,8 @@ struct RunningTurn {
     topic: Option<Document>,
     /// The task tree that a topic's turn has to itself, as a worker's has.
     claims: Option<String>,
+    /// The account that it was admitted under. Null where it has none.
+    login: Value,
     decision: mpsc::Sender<Value>,
     warning: Arc<Mutex<Option<String>>>,
     ending: bool,
@@ -444,6 +448,8 @@ struct RunState {
     invalid: bool,
     holds: Vec<Hold>,
     stopped: bool,
+    /// This bridge was told to stop, and only ends its last turns ([`leaving`]).
+    leaving: bool,
     tuning: Tuning,
     /// The asks whose askers know that no report came ([`unreported`]).
     told: std::collections::BTreeSet<String>,
@@ -492,13 +498,13 @@ impl Bridge {
     ) -> kit::hub::Result<kit::Running> {
         Ok(service::start(hub, opts, service::Boot::new(boot, boot_id))
             .await?
-            .0)
+            .running)
     }
 
     /// Take `bridge.lock` of the data directory, as a standby while another bridge has
     /// it. Then serve until `stop`, or until the seat loop or the request service ends,
-    /// which is an error: nothing here starts them again. A stop cuts running
-    /// turns short, as a crash does, and the next start recovers them.
+    /// which is an error: nothing here starts them again. A stop lets go of each seat
+    /// with no turn and of `bridge.lock`, and returns once the running turns have ended.
     pub async fn serve(
         hub: Arc<dyn Hub>,
         opts: Options,
@@ -506,38 +512,59 @@ impl Bridge {
         boot_id: Option<String>,
         stop: impl Future<Output = ()>,
     ) -> Result<()> {
-        let boot = service::Boot::new(boot, boot_id);
-        Self::serve_with(&mut None, hub, opts, boot, stop).await
+        Self::serve_signals(hub, opts, boot, boot_id, futures::stream::once(stop)).await
     }
 
-    /// The same, with the lock left in `lock`: what is cut short here ends only with the
-    /// caller's runtime, and the next bridge must not recover it before.
+    /// The same, with each signal to stop: the second one cuts the running turns short.
+    pub async fn serve_signals(
+        hub: Arc<dyn Hub>,
+        opts: Options,
+        boot: Time,
+        boot_id: Option<String>,
+        signals: impl Stream<Item = ()>,
+    ) -> Result<()> {
+        let boot = service::Boot::new(boot, boot_id);
+        Self::serve_with(&mut Locks::default(), hub, opts, boot, signals).await
+    }
+
+    /// The same, with the locks left in `locks`: what is cut short here ends only with the caller's
+    /// runtime, and the next bridge must not recover it before.
     async fn serve_with(
-        lock: &mut Option<FileLock>,
+        locks: &mut Locks,
         hub: Arc<dyn Hub>,
         opts: Options,
         boot: service::Boot,
-        stop: impl Future<Output = ()>,
+        signals: impl Stream<Item = ()>,
     ) -> Result<()> {
-        tokio::pin!(stop);
-        *lock = standby::lock(&hub, &opts, &boot, &mut stop).await?;
-        if lock.is_none() {
+        tokio::pin!(signals);
+        locks.serving = {
+            let stop = service::asked(&mut signals);
+            tokio::pin!(stop);
+            standby::lock(&hub, &opts, &boot, &mut stop).await?
+        };
+        if locks.serving.is_none() {
             return Ok(());
         }
-        service::serve(hub, opts, boot, stop).await
+        service::serve(locks, hub, opts, boot, signals).await
     }
 
     async fn serve_inbox(
         mut self,
         mut rules: kit::Revisions,
         mut requests: mpsc::Receiver<RunRequest>,
-        mut stops: mpsc::Receiver<oneshot::Sender<()>>,
-    ) -> Result<()> {
+        mut stops: mpsc::Receiver<Stop>,
+    ) -> Result<Option<Leaving>> {
         let clock = self.bus.hub.clock();
         let mut forwarded = self
             .bus
             .hub
             .doc_watch(&routing::mailbox(&self.opts.host))
+            .await?;
+        // What the bridge before this one says of its last turns.
+        let mut last_turns = self
+            .bus
+            .hub
+            .doc_watch(&accounts::last_turns(&self.opts.host))
             .await?;
         // A stop during the start ends it, as a crash does.
         let start = async {
@@ -569,7 +596,18 @@ impl Bridge {
         };
         let mut late = tokio::select! {
             biased;
-            Some(done) = stops.recv() => return self.stopped(&mut requests, done).await,
+            Some(Stop::Leave(done)) = stops.recv() => {
+                self.step_down(&mut requests).await;
+                let _ = done.send(());
+                let beat = clock.now();
+                return Ok(Some(Leaving {
+                    bridge: self,
+                    mailbox: forwarded,
+                    stops,
+                    beat,
+                    expiry: beat + chrono::Duration::seconds(60),
+                }));
+            }
             late = start => late?,
         };
         let mut beat = clock.now() + chrono::Duration::seconds(30);
@@ -583,13 +621,14 @@ impl Bridge {
             // A hanging refresh must release the seat before another host
             // may acquire it. The hub revision still fences a late write.
             let expiry = beat + chrono::Duration::seconds(60);
+            link.runs(self.runs_turn());
             let step = async {
                 tokio::select! {
                     biased;
-                    // A stop: what this bridge holds goes back to the hub.
-                    Some(done) = stops.recv() => {
-                        self.give_back().await;
-                        self.stopped(&mut requests, done).await?;
+                    // A stop: what no turn has here goes back to the hub.
+                    Some(Stop::Leave(done)) = stops.recv() => {
+                        self.step_down(&mut requests).await;
+                        return Ok(Flow::Leave(done));
                     }
                     () = clock.until(beat) => {
                         beat = clock.now() + chrono::Duration::seconds(30);
@@ -612,23 +651,17 @@ impl Bridge {
                         self.recover_retired().await?;
                         self.list_waiting();
                     }
+                    // Before anything that lets a note start.
+                    next = last_turns.next() => {
+                        self.accounts.heard(next.context("last turns closed")??.value);
+                    }
                     next = rules.next() => {
                         self.reload(next.context("rules watch ended")??).await?;
                         self.recover_retired().await?;
                         self.list_waiting();
                     }
                     Some(completed) = self.turns.join_next(), if !self.turns.is_empty() => {
-                        let (name, out) = completed?;
-                        let spent = out.as_ref().is_ok_and(|out| out.outcome == "quota");
-                        self.accounts
-                            .turn_ended(&self.account_of(&name), spent.then(|| clock.now()));
-                        if self.bound.contains_key(&name) {
-                            self.finish_bound(&name, out).await;
-                        } else if let Some(seat) = self.seats.get_mut(&name)
-                            && let Err(error) = seat.finish(&bus, out).await
-                        {
-                            seat.failed(&bus, error).await?;
-                        }
+                        self.turn_over(&bus, completed?).await?;
                     }
                     // A reply that waits for the history of its work can be proven now.
                     () = self.bus.bound.kin.moved() => {}
@@ -647,7 +680,7 @@ impl Bridge {
                     }
                     next = forwarded.next() => self.forwarded(next.context("mailbox closed")??).await?,
                     r = requests.recv() => {
-                        let Some(r) = r else {return Ok(false)};
+                        let Some(r) = r else {return Ok(Flow::Over)};
                         if r.msg.env.kind == "req.bridge.bind" {
                             match self.bind(&r.msg).await {
                                 Ok(reply) => {
@@ -688,39 +721,66 @@ impl Bridge {
                 }
                 self.bus.bound.kin.pass();
                 self.reconcile().await?;
-                Ok::<_, anyhow::Error>(true)
+                Ok::<_, anyhow::Error>(Flow::On)
             };
-            tokio::select! {
+            let flow = tokio::select! {
                 biased;
                 () = clock.until(expiry) => return Err(link.overdue().into()),
-                keep = step => if !keep? {return Ok(())}
+                flow = step => flow?,
+            };
+            match flow {
+                Flow::On => {}
+                Flow::Over => return Ok(None),
+                Flow::Leave(done) => {
+                    drop(late);
+                    let _ = done.send(());
+                    return Ok(Some(Leaving {
+                        bridge: self,
+                        mailbox: forwarded,
+                        stops,
+                        // At once: a turn's end that could not be written is tried again.
+                        beat: clock.now(),
+                        expiry,
+                    }));
+                }
             }
         }
     }
 }
 
+/// What the seat loop does after a step.
+enum Flow {
+    On,
+    /// Nobody asks this loop any more.
+    Over,
+    /// It was told to stop, and has let go of its idle seats.
+    Leave(oneshot::Sender<()>),
+}
+
 impl Bridge {
-    /// Say that the loop has done what a stop asks of it, and wait for the service
-    /// to end its task: an end of the loop itself is the service's failure. The
-    /// service waits for each request that it is at, so none may wait for this loop
-    /// any more: without its reply it is answered by what the hub shows.
-    async fn stopped(
-        &mut self,
-        requests: &mut mpsc::Receiver<RunRequest>,
-        done: oneshot::Sender<()>,
-    ) -> Result<()> {
-        requests.close();
-        while requests.recv().await.is_some() {}
-        self.binds.clear();
-        let _ = done.send(());
-        std::future::pending().await
+    /// Write the end of a turn whose command is over.
+    async fn turn_over(&mut self, bus: &Bus, (name, out): (String, Result<TurnOut>)) -> Result<()> {
+        let spent = out.as_ref().is_ok_and(|out| out.outcome == "quota");
+        let now = self.bus.hub.clock().now();
+        let login = self.login_of_turn(&name);
+        // Before its end is out: the next bridge reads the logins now.
+        if self.state.leaving
+            && let Err(error) = accounts::tell(bus, &login, now, spent).await
+        {
+            tracing::warn!("the next bridge does not hear of a turn's login: {error:#}");
+        }
+        self.accounts.turn_ended(&login, spent.then_some(now));
+        if self.bound.contains_key(&name) {
+            self.finish_bound(&name, out).await;
+        } else if let Some(seat) = self.seats.get_mut(&name)
+            && let Err(error) = seat.finish(bus, out).await
+        {
+            seat.failed(bus, error).await?;
+        }
+        Ok(())
     }
 
-    /// Return every note that is held, so that the next start is given each
-    /// soon, not when its acknowledgement wait ends. The inboxes close first,
-    /// but the hub may hear of that after the return: a note returned to come
-    /// at once could go to this process's own pull and be lost until that wait
-    /// ends.
+    /// Return every note that is held, those of the running turns too.
     async fn give_back(&mut self) {
         let mut held = Vec::new();
         for seat in self.seats.values_mut() {
@@ -729,26 +789,15 @@ impl Bridge {
         for bound in self.bound.values_mut() {
             held.extend(bound.give_up());
         }
-        let after = self.state.tuning.return_after();
-        for d in held {
-            if let Err(error) = d.nak(after).await {
-                tracing::warn!("a held note comes again later: {error}");
-                return;
-            }
-        }
+        leaving::return_notes(held, self.state.tuning.return_after()).await;
     }
 
-    /// The login of the turn that a seat here ran last.
-    fn account_of(&self, name: &str) -> Value {
-        let bound = self
-            .bound
-            .get(name)
-            .and_then(|b| bindings::in_force(&b.seen));
-        let binding = bound.or_else(|| {
-            let seat = self.seats.get(name)?;
-            Some(seat.desk.running.as_ref().unwrap_or(&seat.cfg.binding))
-        });
-        binding.map_or(Value::Null, |b| b["account"].clone())
+    /// The login that the turn of a seat here was admitted under. A bind can have given
+    /// the seat another one since.
+    fn login_of_turn(&self, name: &str) -> Value {
+        let bound = self.bound.get(name).and_then(|b| b.running.as_ref());
+        let run = bound.or_else(|| self.seats.get(name)?.running.as_ref());
+        run.map_or(Value::Null, |run| run.login.clone())
     }
 
     /// A bind whose outcome is unknown is decided again from the document. At

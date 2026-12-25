@@ -454,17 +454,21 @@ up a decision.
 | `review_reason_bytes` | 256 | 16 to 16384 | One reason in the judge's text, such as a refused proof or a path's miss |
 | `policy_id_bytes` | 80 | 16 to 16384 | An id quoted from review rows that are refused |
 | `policy_error_bytes` | 512 | 16 to 16384 | The decoder's error for review rows it cannot read |
-| `sendback_evidence_bytes` | 16384 | 64 to 65536 | One review's evidence, or its limitations, in a send-back's note, and the author's text in a review's |
+| `sendback_evidence_bytes` | 16384 | 64 to 65536 | One review's evidence, or its limitations, in a send-back's note, the author's text in a review's, and one receipt's findings in the review of a landed head |
 | `sendback_note_bytes` | 262144 | 4096 to 1000000 | The whole text of a send-back, as its note encodes it. What is cut stays named by its EVT place |
 | `lander_text_bytes` | 1024 | 64 to 16384 | The text kept from a lander's answer, such as a failed gate's line, a line or a path of the forge's refusal of a Ready, and each text of a worker's report to the controller |
 | `land_ask_seconds` | 30 | 1 to 3600 | Seconds to wait for the lander's reply to one land request |
 | `land_valid_seconds` | 1209600 | 86401 to 31536000 | Seconds for which the lander can take one land request, from each time it is sent. Longer than the day for which the hub takes a repeat for sent already, so that a later try is a new message |
 | `land_retry_seconds` | 300 | 1 to 86400 | Seconds until a land request that waits for the lander is tried again. No other land request goes out while one has had no answer for less than this. A new value counts from the next wait |
-| `not_run_tries` | 3 | 0 to 20 | How often work that was not run is asked for again before the controller is told, where the rules have no `stall_limits.not_run_tries`. The wait is the rules' (see "Work that was not run") |
+| `not_run_tries` | 3 | 0 to 20 | How often work that was not run is asked for again before the controller is told, where the rules have no `stall_limits.not_run_tries`. The wait is the rules' or `not_run_wait_seconds` (see "Work that was not run") |
 | `failed_turn_tries` | 3 | 0 to 20 | How often in a row a worker's failed turn is run again before the controller is told (see "A turn that failed") |
 | `accounts_look_seconds` | 5 | 1 to 3600 | Seconds from one look at the accounts' state to the next, at least (see "The state of each account") |
 | `forge_conflicts` | 0 | 0 to 1 | 1: the forge's word that a head does not merge sends it back by itself. Only with an adaptor that says so after the forge's check alone (see "Send-backs") |
 | `seat_repeat_s` | 300 | 0 to 86400 | Seconds for which a reviewer's stated state stands for each repeat of it, by the events' own times. The next repeat routes the task again; 0 lets each one (see "A seat's state that comes again") |
+| `document_reads` | 64 | 1 to 1024 | Documents asked for at once |
+| `not_run_wait_seconds` | 60 | 1 to 86400 | Seconds before work that was not run is first asked for again, where the rules have no `stall_limits.not_run_wait` (see "Work that was not run") |
+| `override_request_seconds` | 300 | 1 to 86400 | Seconds that `hgl-ai coordinator override` waits for the answer, without `--wait` |
+| `again_request_seconds` | 70 | 1 to 3600 | Seconds that `hgl-ai coordinator again` waits for the answer. In a turn the bridge's deadline counts as well (see below) |
 | `step_tries` | 3 | 1 to 100 | Tries of one step of the operator or the controller while its outcome is not known. Each can wait `bind_seconds` |
 | `step_retry_seconds` | 300 | 1 to 86400 | Seconds until such a step that is still open, or a bind that got no answer, is tried again |
 | `step_reason_bytes` | 4096 | 64 to 65536 | The operator's reason in the worker's note and the decision |
@@ -473,6 +477,16 @@ An escalation can quote the judge's text, so its detail is cut by the two
 `review_*_bytes` keys before `escalation_bytes`. For refused review rows, a
 `policy_*_bytes` key cuts before `review_reason_bytes`. Raise each of them to
 see more.
+
+A command reads the host file of the place where it runs. If there is no
+file, as can be in a turn, or no such table, the defaults apply. It names a bad
+value, or a file that it cannot read, on standard error and uses the default.
+
+In a turn, `again` goes by the relay, and two deadlines count. The bridge gives
+the request 60 seconds on the hub, whatever `again_request_seconds` is, so a
+longer wait gains nothing. The setting ends only the command's own wait. With
+less than 60 the command can end with the outcome unknown and no request ID,
+while the coordinator can still take the request. Keep it above 60 there.
 
 The coordinator reads the file again for each message and health check, so
 a change needs no restart. A waiting review uses a new search limit at its
@@ -913,11 +927,14 @@ It is refused, with the reason, if
 - the landing settings follow the repository. The controller is still told of a
   worker there, and the text names no command.
 
-An implementor's head is where its last turn ended, a reviewer's the one that it
-is asked to review. One that cannot be read counts as the same. If a turn was
-given at such a head, the next event that states where it started fills it in.
-An implementor that had such a turn and says that it is blocked can still move
-its head in that turn, so the escalation is judged and told at the turn's end.
+An implementor's head is the last head stated by its turns (a turn that ends
+with no `end_head` keeps the known head, and a `round-end-done` of an earlier
+turn than the last that could write does not count), a reviewer's the one that
+it is asked to review. One that cannot be read counts as the same. If a turn was
+given at such a head, the next event that states a head (`start_head`, or
+`end_head` where `start_head` is absent) fills it in. An implementor that had
+such a turn and says that it is blocked can still move its head in that turn, so
+the escalation is judged and told at the turn's end.
 
 After such a turn the next escalation of the worker at that head is the owner's:
 it is `applied`, its `to` is null, its reason starts with that, and no note goes
@@ -1017,8 +1034,8 @@ coordinator asks again by itself (#3908, #3729). It is one mechanism for:
 | a worker's own build | `evt.builder.not_run` | `req.builder.again` |
 | a worker's own test run | `evt.tester.not_run` | `req.tester.again` |
 
-The first wait is `stall_limits.not_run_wait` of the rules, or 60 seconds if
-they name none. Each later one is twice as long. The number of tries is
+The first wait is `stall_limits.not_run_wait` of the rules, or
+`not_run_wait_seconds` of the host file if they name none. Each later one is twice as long. The number of tries is
 `stall_limits.not_run_tries` of the rules, or `not_run_tries` of the host file
 if they name none. After the last try
 one `escalate` tells the controller which build or run it was, why it was not
@@ -1409,7 +1426,8 @@ its landing again (#3908), `review` asks its reviewer again (#3722, below), and
 `closed` ends a task whose merge has no record (#4308, below).
 Each sends `override.coordinator.v2` as the operator, the one identity whose
 step is taken. `--id` names the request: the same one twice is one step.
-`--wait` is how long the command waits for the answer (300 seconds).
+`--wait` is how long the command waits for the answer
+(`override_request_seconds` of the host file, 300 by default).
 
 `assign`, `land`, `review` and `closed` are served. Every other step, the way
 `unblock`, and an `assign` with `to`, `carried` or `wrote` are refused as not

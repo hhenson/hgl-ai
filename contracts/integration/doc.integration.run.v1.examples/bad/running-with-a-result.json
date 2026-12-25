@@ -1,0 +1,9 @@
+{
+  "run": "20261226-010002-2b3c4d",
+  "state": "running",
+  "repo": "hgl-ai",
+  "commit": "89abcdef0123456789abcdef0123456789abcdef",
+  "started_at": "20261226T010002Z",
+  "asked_by": "tick",
+  "result": "passed"
+}

@@ -9,7 +9,7 @@ use std::{
 };
 use tokio::{sync::oneshot, task::JoinHandle};
 
-type Served = JoinHandle<anyhow::Result<()>>;
+pub(super) type Served = JoinHandle<anyhow::Result<()>>;
 
 /// A run request that every bridge can answer.
 fn gone() -> Value {
@@ -30,7 +30,7 @@ impl H {
         let (boot, id) = (self.p.clock.now(), Some(BOOT_ID.into()));
         tokio::spawn(Bridge::serve(hub, self.opts.clone(), boot, id, stop))
     }
-    fn serve_on(&self, hub: Arc<dyn Hub>) -> (oneshot::Sender<()>, Served) {
+    pub(super) fn serve_on(&self, hub: Arc<dyn Hub>) -> (oneshot::Sender<()>, Served) {
         let (stop, stopped) = oneshot::channel::<()>();
         let served = self.serve_until(hub, async { stopped.await.unwrap() });
         (stop, served)
@@ -55,7 +55,7 @@ impl H {
         file.try_lock().unwrap();
         file
     }
-    async fn ups(&self, count: usize) {
+    pub(super) async fn ups(&self, count: usize) {
         let up = |hub: &MemoryHub| messages(hub, "evt.bridge.up").len() >= count;
         self.p.hub.until(up).await;
     }
