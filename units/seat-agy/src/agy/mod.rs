@@ -776,7 +776,16 @@ mod tests {
             assert!(resolve(good).is_ok(), "{good:?}");
         }
         for bad in [
-            "", ".", "..", "./agy", "../agy", "bin/agy", "a/b/agy", "agy/", "/", "/bin/../agy",
+            "",
+            ".",
+            "..",
+            "./agy",
+            "../agy",
+            "bin/agy",
+            "a/b/agy",
+            "agy/",
+            "/",
+            "/bin/../agy",
         ] {
             assert!(resolve(bad).is_err(), "{bad:?}");
         }
