@@ -61,7 +61,10 @@ seat's.
   document for the bridge that has the lock. A `ready` override is asked again until that
   bridge has it, or the lock is free.
 - A build or test wait of a control seat, or of a topic, that the other bridge serves is
-  read from its document before a turn starts in the task's tree.
+  read from its document before a turn starts in the task's tree, and again once the turn
+  is written: a wait that came between takes the turn back before its note ends. What of a
+  desk's document cannot be read holds no worker.
+- A bind that starts a worker's next life waits until the clearing of the last is stated.
 - A request about a turn or a wait of such a seat goes to the host's own mailbox,
   `doc.bridge.run.HOST`. Both read it, and the one that has the lock answers.
 - Both write the drain record. The one whose write came second reads it again and decides

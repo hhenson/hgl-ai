@@ -224,6 +224,8 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
   that its cookies name, and another user's if the page key came too. A session whose cookie
   the browser no longer has is not reached by that, nor by a sign-out: it lasts for its
   `session_days`, or until its passkey is removed.
+- **A sign-out ends its own session, on the server,** and leaves the cookie, which opens nothing
+  from then on (hgl-ai#5000). Clearing it could take a newer sign-in's, if the answer comes late.
 - **A route that acts for the user** calls `signin::poster` first. It gives the user, or
   refuses: without the cookie and its page key, or another page's request. One that only reads
   for the user calls `signin::session`. The page sends with `send(path, said)` of `session.js`,

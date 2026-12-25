@@ -961,42 +961,46 @@ impl Ways {
         // Of a worker bound here only the bridge that has its lock writes: where that is
         // another one, the request is asked again, until it or a free lock takes it.
         let mut lock = None;
-        let mut hold = |value: &Value| -> Result<bool> {
-            if lock.is_none() && bindings::host(value) == Some(self.bus.host()?) {
-                let locks = &self.bus.bound.locks;
-                lock = locks.share(&self.data, &seat::lock(&worker)?)?;
-                return Ok(lock.is_some());
-            }
-            Ok(true)
+        let hold = || -> Result<_> {
+            let locks = &self.bus.bound.locks;
+            Ok(locks.share(&self.data, &seat::lock(&worker)?)?)
         };
         let mut read = false;
         loop {
             let mut record = doc.lock().await;
             // No row of a document that cannot be read counts, and none is written there
             // (hgl-ai#4393).
-            if let Err(error) = seat::read(&self.bus, &mut record).await {
-                let unread = error.downcast::<seat::Unread>()?;
-                // The Ready can be out all the same, and the answer is for good. What it
-                // has to be is the request's to say.
-                let asked = json!({"request":request,"head":head,"pr":ov.item.pr});
-                let made = Made::of(&json!({ "seat": worker }), &asked)?;
-                if self.is_out(&made).await? {
-                    return done(made.changed(&task, ov, &Value::Null));
+            let live = self.live(&mut record, lock.is_some()).await;
+            let (value, writes) = match live {
+                Ok(live) => live,
+                Err(error) => {
+                    let unread = error.downcast::<seat::Unread>()?;
+                    // The Ready can be out all the same, and the answer is for good. What it
+                    // has to be is the request's to say.
+                    let asked = json!({"request":request,"head":head,"pr":ov.item.pr});
+                    let made = Made::of(&json!({ "seat": worker }), &asked)?;
+                    if self.is_out(&made).await? {
+                        return done(made.changed(&task, ov, &Value::Null));
+                    }
+                    return refused(format!(
+                        "{unread}: the check `seat-documents` names the way past it. No Ready of \
+                         this request is out"
+                    ));
                 }
-                return refused(format!(
-                    "{unread}: the check `seat-documents` names the way past it. No Ready of \
-                     this request is out"
-                ));
-            }
-            if let Some(own) = row(&record.value, request) {
-                if !(pends(own) && over(&record.value)) {
-                    return self.made(&record.value, own, &task, ov).await;
+            };
+            if let Some(own) = row(&value, request) {
+                if !(pends(own) && over(&value)) {
+                    return self.made(&value, own, &task, ov).await;
                 }
-                if !hold(&record.value)? {
-                    return Ok(None);
+                if !writes {
+                    lock = hold()?;
+                    if lock.is_none() {
+                        return Ok(None);
+                    }
+                    continue;
                 }
                 // Decided for good: the task can be opened again.
-                let mut next = record.value.clone();
+                let mut next = value.clone();
                 refuse_ready(&mut next, OVER);
                 record.save_if_current(&self.bus, next).await?;
                 continue;
@@ -1010,21 +1014,45 @@ impl Ways {
                 read = true;
                 continue;
             }
-            if let Some(why) = not_ready(&record.value, &name, &task) {
+            if let Some(why) = not_ready(&value, &name, &task) {
                 return refused(why);
             }
-            if !hold(&record.value)? {
-                return Ok(None);
+            if !writes {
+                // Read again with the lock: what the look before it saw can be old.
+                lock = hold()?;
+                if lock.is_none() {
+                    return Ok(None);
+                }
+                continue;
             }
-            let mut next = record.value.clone();
+            let mut next = value.clone();
             let mut asked = json!({"request":request,"way":READY,"head":head,
-                "life":bindings::life(&record.value)});
+                "life":bindings::life(&value)});
             if let Some(pr) = ov.item.pr {
                 asked["pr"] = json!(pr);
             }
             push(&mut next, "overrides", asked)?;
             record.save_if_current(&self.bus, next).await?;
         }
+    }
+
+    /// The worker's document as it is, and whether it may be written. Of a worker bound here
+    /// it is only looked at until the worker's lock is `held`: a write of `record` whose
+    /// outcome is not known is settled under the lock alone.
+    async fn live(&self, record: &mut Record, held: bool) -> Result<(Value, bool)> {
+        let here =
+            |value: &Value| Ok::<_, anyhow::Error>(bindings::host(value) == Some(self.bus.host()?));
+        if !held
+            && let Some(live) = record.observe(&self.bus).await?
+            && here(&live.value)?
+        {
+            let name = seat::name_of(&record.name);
+            seat::check(&self.bus, name, Some(live.revision), &live.value)?;
+            return Ok((live.value, false));
+        }
+        seat::read(&self.bus, record).await?;
+        let writes = held || !here(&record.value)?;
+        Ok((record.value.clone(), writes))
     }
 
     /// Whether the Ready is on the hub. Another message under its id is none.
@@ -1775,8 +1803,8 @@ mod tests {
         assert_eq!(told(&job), json!(["ask-1", "ask-2", "ask-3", "ask-4"]));
         // This one lands between the two.
         assert!(m.moves(1).await);
-        let msg = Some(&m.replies[2]);
-        let begun = work::begin(bus, &m.document(), &mut job, msg, rules, None).await;
+        let (msg, free) = (Some(&m.replies[2]), Default::default());
+        let begun = work::begin(bus, &m.document(), &mut job, msg, rules, None, &free).await;
         assert!(matches!(begun.unwrap(), work::Begun::Started));
         assert_eq!(told(&job), json!(["ask-2", "ask-3", "ask-4"]));
         assert_eq!(m.since().await, 0);
@@ -1794,8 +1822,9 @@ mod tests {
         m.bind(|seat| seat["turn"]["round"] = json!(true)).await;
         let rules = m.rules().await;
         let (cfg, doc) = (config(NAME, "implementor"), m.document());
+        let free = Default::default();
         let save = m.hub.gate(&format!("put:{}", seat::document(NAME)));
-        let mut starting = std::pin::pin!(work::first(&m.ways[0].bus, &doc, &cfg, rules));
+        let mut starting = std::pin::pin!(work::first(&m.ways[0].bus, &doc, &cfg, rules, &free));
         tokio::select! {
             () = save.reached() => {}
             _ = &mut starting => panic!("the run alone saves nothing"),
@@ -1826,7 +1855,7 @@ mod tests {
         let key = seat::document("desk");
         let own = m.bridge.doc_get(&key).await.unwrap().unwrap().value;
         let parent = Some((key.as_str(), &own));
-        let (bus, doc) = (&m.ways[5].bus, m.document());
+        let (bus, doc, free) = (&m.ways[5].bus, m.document(), Default::default());
         let start = async |reply: usize| {
             let (value, msg) = (m.seat().await.value, &m.replies[reply]);
             let order = work::Order {
@@ -1840,7 +1869,7 @@ mod tests {
                 rules,
             };
             let mut job = order.job(bus).await.unwrap().unwrap();
-            let begun = work::begin(bus, &doc, &mut job, Some(msg), rules, parent).await;
+            let begun = work::begin(bus, &doc, &mut job, Some(msg), rules, parent, &free).await;
             (begun.unwrap(), told(&job))
         };
         for (n, reply) in [5, 6, 5, 6, 5].into_iter().enumerate() {
@@ -2029,8 +2058,12 @@ mod tests {
     }
 
     async fn asks_ready_in(hub: Arc<dyn Hub>, data: &std::path::Path) -> Option<WayOutcome> {
+        ask_ready(&ways_in(hub, data)).await
+    }
+
+    fn ways_in(hub: Arc<dyn Hub>, data: &std::path::Path) -> Ways {
         let contracts = Contracts::open(&["../../contracts".into()]).unwrap();
-        let ways = Ways {
+        Ways {
             bus: Bus {
                 hub,
                 contracts: Arc::new(Mutex::new(contracts)),
@@ -2042,7 +2075,10 @@ mod tests {
             data: data.into(),
             tree: Box::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
             shown: Default::default(),
-        };
+        }
+    }
+
+    async fn ask_ready(ways: &Ways) -> Option<WayOutcome> {
         let body = json!({"way":READY,"reason":"it stands still",
             "item":{"repo":"demo","issue":12,"head":HEAD}});
         let ov: Override = serde_json::from_value(body.clone()).unwrap();
@@ -2095,10 +2131,22 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let other = lock::SeatLocks::default();
         let held = other.share(data.path(), NAME).unwrap().expect("free");
-        assert!(asks_ready_in(hub.clone(), data.path()).await.is_none());
+        let ways = ways_in(hub.clone(), data.path());
+        // A write of an earlier try, whose outcome is not known, is not settled either.
+        let record = ways.bus.bound.open(NAME);
+        {
+            let mut record = record.lock().await;
+            seat::read(&ways.bus, &mut record).await.unwrap();
+            record.writing = Some(PendingWrite {
+                value: record.value.clone(),
+                fence_pending: false,
+            });
+        }
+        assert!(ask_ready(&ways).await.is_none());
         assert_eq!(hub.doc_get(&key).await.unwrap().unwrap().revision, at);
+        assert!(record.lock().await.writing.is_some());
         drop(held);
-        asks_ready_in(hub.clone(), data.path()).await;
+        ask_ready(&ways).await;
         let live = hub.doc_get(&key).await.unwrap().unwrap().value;
         assert_eq!(live["overrides"][0]["request"], "r1");
         assert!(other.share(data.path(), NAME).unwrap().is_some());

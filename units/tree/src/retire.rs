@@ -275,9 +275,7 @@ impl Trees {
                 }
             }
             let src = tree.dir.join("src");
-            let head = self
-                .head_and_state(&src)
-                .map_err(TreeError::BranchBlocked)?;
+            let head = self.head_and_state(&src)?;
             if tree.suffix.is_none()
                 && let Some(file) = &file
             {
@@ -309,7 +307,8 @@ impl Trees {
                     what.push("commit".to_owned());
                 }
                 let inside = self.submodule_work(&src)?;
-                if let Err(why) = self.checkout_is_clean(&src, &head) {
+                if let Err(e) = self.checkout_is_clean(&src, &head) {
+                    let why = e.why();
                     if !why.starts_with("submodule ") {
                         what.push("edit".into());
                     } else if inside.is_empty() {
@@ -325,9 +324,7 @@ impl Trees {
             self.keep_submodule_work(&src)?;
             // A pristine replay merge needs no bundle. With edits, keep the
             // merge too so the patch has a recoverable base.
-            let edits = self
-                .check_changes(&src, &head, true)
-                .map_err(TreeError::BranchBlocked)?;
+            let edits = self.check_changes(&src, &head, true)?;
             if commits || edits {
                 let refs = file
                     .as_ref()

@@ -21,6 +21,16 @@ serves the repository. Legacy seat directories still list, rebind and remove.
 
 A stable lock serializes changes to the place. `make` and `copy` leave the
 tree's user in `user.json` until a matching `free`. A reviewer needs `at`.
+
+With `recover`, a turn that first does the round end an earlier turn of its seat owes
+takes the tree over that turn's claim, or takes a free one (hgl-ai#3088). Every other
+claim is still `in-use`. Tree does not check that the owed turn's processes have ended.
+Where the kept tree's branch cannot be brought to the pushed one, the turn gets the
+checkout as it is, and `refresh` in the result has the reason and a sample of the files
+in the way. Without `recover` that is the error `not-clean`. A lookup that fails, such as
+of a forge that does not answer, and a verdict on a head that a push replaced are errors
+with `recover` too, and leave the owed claim.
+
 Test and debug copies use a pushed commit or replay a gate with
 `from_build` and `merge`. Roles checks the gate result. Tree verifies both
 commits against Git and requires the replay base to be on the forge's

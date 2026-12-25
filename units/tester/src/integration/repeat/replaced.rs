@@ -1,5 +1,5 @@
 //! A newer gate build of the same pull request (hgl-ai#4606).
-use super::stated::{CHECK, Gate, another, run_of, runs_unit, until};
+use super::stated::{CHECK, Gate, another, run_of, runs_unit, start_gated, until};
 use super::*;
 
 /// A later gate build of `built`, on another `main`, asked for at `time`.
@@ -32,7 +32,7 @@ async fn a_queued_run_ends_without_a_verdict_once_a_newer_build_of_its_gate_pass
     let own = BTreeMap::from([(CHECK.to_owned(), gate.program.clone())]);
     let (built, server) = pack_with(&p, own).await;
     let h = p.connect("tester");
-    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let (w, mut service) = start_gated(&p, &e, dir.path(), &[&gate]).await;
 
     // It has the only place, and is for no pull request.
     let holder = another(&p, &built, "20261219-090503-ab12cd", |b| {
@@ -119,7 +119,7 @@ async fn a_run_that_has_begun_finishes_beside_a_newer_build_of_its_gate() {
     let own = BTreeMap::from([(CHECK.to_owned(), gate.program.clone())]);
     let (built, server) = pack_with(&p, own).await;
     let h = p.connect("tester");
-    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let (w, mut service) = start_gated(&p, &e, dir.path(), &[&gate]).await;
     deliver_build(&mut p, &mut service, &built).await;
     let first = run_of(h.as_ref(), &built["body"]["id"]).await;
     let mut first = h.doc_watch(&first).await.unwrap();

@@ -265,26 +265,37 @@ impl Admission {
             }
             held.push(record);
         }
+        self.free_elsewhere(bus).await.then_some(held)
+    }
+
+    /// Whether no control seat that another bridge of this host may serve waits on the
+    /// tree. Nothing here holds those documents, so a start asks again once its turn is
+    /// written: a wait is either seen then, or written after the turn.
+    pub(super) async fn free_elsewhere(&self, bus: &Bus) -> bool {
         for desk in &self.elsewhere {
             match self.waits_at(bus, desk).await {
                 Ok(false) => {}
-                Ok(true) => return None,
+                Ok(true) => return false,
                 Err(error) => {
                     tracing::warn!("{desk} is not read for an admission: {error:#}");
-                    return None;
+                    return false;
                 }
             }
         }
-        Some(held)
+        true
     }
 
     /// Whether a control seat that is not served by this bridge, or its topic of the task,
-    /// waits on the tree.
+    /// waits on the tree. What of the desk's document cannot be read holds no worker, as
+    /// where the desk is held here (hgl-ai#4393). A hub that does not answer is an error,
+    /// and so is a document of the task's own topic that is no JSON.
     async fn waits_at(&self, bus: &Bus, desk: &str) -> Result<bool> {
         let of =
             |task: &Value| task["repo"] == self.task["repo"] && task["issue"] == self.task["issue"];
-        let Some(doc) = bus.hub.doc_get(&seat::document(desk)).await? else {
-            return Ok(false);
+        let doc = match bus.hub.doc_get(&seat::document(desk)).await {
+            Ok(Some(doc)) => doc,
+            Ok(None) | Err(kit::HubError::Invalid(_)) => return Ok(false),
+            Err(error) => return Err(error.into()),
         };
         // The desk of another host waits on that host's tree.
         let serving = doc.value["serving"].as_str();
@@ -296,14 +307,16 @@ impl Admission {
             return Ok(true);
         }
         for topic in list(&doc.value, "topics") {
-            let topic: Seat = serde_json::from_value(topic.clone())?;
-            if !of(&seat::task(&topic)) {
+            let Ok(topic) = serde_json::from_value::<Seat>(topic.clone()) else {
+                continue;
+            };
+            let Ok(key) = seat::key(&topic) else {
+                continue;
+            };
+            if !matches!(topic, Seat::Topic { .. }) || !of(&seat::task(&topic)) {
                 continue;
             }
-            let topic = bus
-                .hub
-                .doc_get(&seat::document(&seat::key(&topic)?))
-                .await?;
+            let topic = bus.hub.doc_get(&seat::document(&key)).await?;
             if topic.is_some_and(|d| list(&d.value, "asks").iter().any(dispatch::waiting)) {
                 return Ok(true);
             }
@@ -1108,7 +1121,7 @@ impl Bound {
             let Some(_held) = admission.hold(bus).await else {
                 return Ok(());
             };
-            if let Some(job) = work::first(bus, &self.doc, &cfg, rules).await? {
+            if let Some(job) = work::first(bus, &self.doc, &cfg, rules, admission).await? {
                 let (doc, name) = (self.doc.clone(), self.name.clone());
                 self.running = Some(work::run(bus, opts, cfg, doc, job, name, turns));
             }
@@ -1130,7 +1143,7 @@ impl Bound {
                 return Ok(());
             };
             if matches!(
-                work::begin(bus, &self.doc, &mut job, None, rules, None).await?,
+                work::begin(bus, &self.doc, &mut job, None, rules, None, admission).await?,
                 work::Begun::Started
             ) {
                 let (doc, name) = (self.doc.clone(), self.name.clone());
@@ -1161,7 +1174,7 @@ impl Bound {
                 return Ok(());
             };
             if matches!(
-                work::begin(bus, &self.doc, &mut job, None, rules, None).await?,
+                work::begin(bus, &self.doc, &mut job, None, rules, None, admission).await?,
                 work::Begun::Started
             ) {
                 let (doc, name) = (self.doc.clone(), self.name.clone());
@@ -1224,7 +1237,8 @@ impl Bound {
             let Some(held) = admission.hold(bus).await else {
                 return Ok(());
             };
-            let begun = work::begin(bus, &self.doc, &mut job, Some(msg), rules, None).await;
+            let begun =
+                work::begin(bus, &self.doc, &mut job, Some(msg), rules, None, admission).await;
             drop(held);
             let begun = match begun {
                 Ok(begun) => begun,
@@ -1974,15 +1988,7 @@ impl Bridge {
         let locks = &self.bus.bound.locks;
         let lock = locks.share(&self.opts.data_dir, &seat::lock(&worker)?)?;
         let ours = lock.is_some();
-        if body["again"] == true && !ours {
-            let live = readable(&self.bus, &name).await?;
-            ensure!(
-                live.is_none_or(
-                    |d| d.value["cleared"] != true || d.value.get("cleared_by").is_some()
-                ),
-                "the bridge that has {name} is still to state its clearing"
-            );
-        } else if body["again"] == true {
+        if body["again"] == true && ours {
             // What is left of the life before goes first: its clearing is
             // stated, and the notes that came for it here are dropped.
             {
@@ -2000,6 +2006,14 @@ impl Bridge {
             let mut doc = record.lock().await;
             loop {
                 seat::read(&self.bus, &mut doc).await?;
+                // A new life would hide a clearing that is not stated yet: whoever has the
+                // worker states it first. Looked at in the value that the write replaces.
+                ensure!(
+                    body["again"] != true
+                        || doc.value["cleared"] != true
+                        || doc.value.get("cleared_by").is_some(),
+                    "the clearing of {name} is still to be stated"
+                );
                 let mut old = doc.revision.is_some().then(|| doc.value.clone());
                 // A turn that `--over` writes over is settled first: its note
                 // is fenced, and the start of one that ran is published.
@@ -2210,6 +2224,17 @@ mod tests {
             (json!({"serving":"one","topics":topic}), json!([]), true),
             (json!({"serving":"one","asks":other}), wait.clone(), true),
             (json!({"serving":"two","asks":wait}), wait.clone(), true),
+            // An entry that cannot be read hides neither the others nor any other task.
+            (
+                json!({"serving":"one","topics":[{"kind":"none"}]}),
+                wait.clone(),
+                true,
+            ),
+            (
+                json!({"serving":"one","topics":[{"kind":"none"},topic[0]]}),
+                wait.clone(),
+                false,
+            ),
         ] {
             let contracts = std::path::PathBuf::from("../../contracts");
             let p = kit::testing::player::Player::new(&[contracts]).unwrap();

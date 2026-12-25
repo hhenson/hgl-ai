@@ -514,6 +514,7 @@ pub(super) async fn begin(
     rules: u64,
     // The control seat of a topic, for a wait from before its topics.
     parent: Option<(&str, &Value)>,
+    admission: &bound::Admission,
 ) -> Result<Begun> {
     let mut doc = doc.lock().await;
     seat::read(bus, &mut doc).await?;
@@ -595,8 +596,10 @@ pub(super) async fn begin(
     if !doc.save_if_current(bus, next).await? {
         return Ok(Begun::Not);
     }
-    // A rule changed during admission. Process it in watch order.
-    if !dispatch::current(bus, rules).await? {
+    // The other bridge of this host can have written a wait since admission looked. From
+    // here on it writes one after this turn. A rule changed during admission is
+    // processed in watch order.
+    if !admission.free_elsewhere(bus).await || !dispatch::current(bus, rules).await? {
         withdraw(bus, &mut doc, &job.id).await?;
         return Ok(Begun::Not);
     }
@@ -945,6 +948,7 @@ pub(super) async fn first(
     doc: &Document,
     cfg: &SeatConfig,
     rules: u64,
+    admission: &bound::Admission,
 ) -> Result<Option<(String, Job)>> {
     let value = {
         let mut doc = doc.lock().await;
@@ -985,6 +989,25 @@ pub(super) async fn first(
             Ok(Some(next))
         })
         .await?;
+    // As in `begin`: the run is taken back, and the turn owes it still.
+    if written && !admission.free_elsewhere(bus).await {
+        let before = turn.get("first");
+        record
+            .amend(bus, &|value: &Value| {
+                if value["turn"]["id"] != id || value["turn"]["first"]["id"] != job.id {
+                    return Ok(None);
+                }
+                let mut next = value.clone();
+                let turn = next["turn"].as_object_mut().unwrap();
+                match before {
+                    Some(before) => turn.insert("first".into(), before.clone()),
+                    None => turn.remove("first"),
+                };
+                Ok(Some(next))
+            })
+            .await?;
+        return Ok(None);
+    }
     // A wait can have ended since the job was made.
     job.asks(&record.value, &[], None);
     Ok(written.then_some((id, job)))

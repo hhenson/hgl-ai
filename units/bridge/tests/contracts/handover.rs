@@ -256,3 +256,87 @@ async fn a_hold_of_newer_rules_is_not_answered_from_older_ones() {
     running.stop().await.unwrap();
     h.check();
 }
+
+/// Nothing here holds the desk's document, so its bridge can write a wait after the look
+/// at it, and before the turn is written.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_turn_is_taken_back_where_the_other_bridges_desk_waits_on_its_tree_meanwhile() {
+    let mut w = W::new().await;
+    let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+    let desk = json!({"seat":{"kind":"control","name":"desk"},"serving":PLAYED_HOST,"asks":[]});
+    let at = bridge.doc_create(SEAT, desk.clone()).await.unwrap();
+    let _held = has_seat(&w.h, "desk");
+    let mut running = w.start().await;
+    w.bind("impl", 1).await;
+    w.roles.answers(quiet());
+    let start = w.h.p.hub.gate(&format!("put:{DOC}"));
+    let place = w.assign("raced").await;
+    start.reached().await;
+    let mut waits = desk.clone();
+    waits["asks"] = json!([{"id":"req-0104-7c1e","kind":"build",
+        "task":{"repo":"demo","issue":12}}]);
+    let at = bridge.doc_update(SEAT, waits, at).await.unwrap();
+    start.open();
+    w.h.p
+        .hub
+        .until(|hub| {
+            let writes = hub.writes();
+            let mut of = writes.iter().filter(|w| w.name == DOC);
+            of.any(|w| w.value.get("turn").is_some()) && of.any(|w| w.value.get("turn").is_none())
+        })
+        .await;
+    // A beat looks at the desk again, and comes before the request that follows it.
+    w.h.p.clock.advance(chrono::Duration::seconds(31));
+    w.h.check_loop(&mut running).await;
+    assert!(w.h.doc(DOC).await.get("turn").is_none());
+    assert!(w.roles.runs().is_empty());
+    assert!(w.h.events("evt.bridge.turn").is_empty());
+    let note = bridge.doc_get("doc.bridge.note.raced").await.unwrap();
+    assert!(note.is_none_or(|note| note.value.get("end").is_none()));
+    // The wait is over, and the note runs.
+    bridge.doc_update(SEAT, desk, at).await.unwrap();
+    w.h.p.clock.advance(chrono::Duration::seconds(31));
+    w.h.ack(&place).await;
+    assert_eq!(w.roles.runs().len(), 1);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The bridge that has the worker clears it while the other one binds it again: the new
+/// life waits until the clearing is stated.
+#[tokio::test(start_paused = true)]
+async fn a_bind_again_does_not_write_over_a_clearing_that_is_not_stated() {
+    let mut w = W::new().await;
+    let _held = has_seat(&w.h, "worker.impl.demo.12");
+    let mut doc = json!({"seat":worker("impl"),"repo":"demo","issue":12,
+        "bindings":[{"number":1,"host":PLAYED_HOST,"account":"login","model":"model-a",
+            "step":"dec-impl-1","request":"r"}]});
+    let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+    let at = bridge.doc_create(DOC, doc.clone()).await.unwrap();
+    let running = w.start().await;
+    let save = w.h.p.hub.gate(&format!("put:{DOC}"));
+    let coordinator = w.h.p.connect("coordinator");
+    let until = w.h.p.clock.now() + chrono::Duration::seconds(600);
+    let bind = Draft::new("req.bridge.bind", again(here("impl", 2)));
+    let asked = tokio::spawn(async move { coordinator.request(bind, until).await });
+    save.reached().await;
+    doc["cleared"] = json!(true);
+    let at = bridge.doc_update(DOC, doc.clone(), at).await.unwrap();
+    save.open();
+    // The bind is asked again at a beat, and the clearing is still not stated.
+    w.beats(2).await;
+    assert_eq!(w.h.doc(DOC).await, doc);
+    doc["cleared_by"] = json!({"revision":at.0});
+    bridge.doc_update(DOC, doc, at).await.unwrap();
+    w.h.p.clock.advance(chrono::Duration::seconds(31));
+    let Answer::Reply(reply) = asked.await.unwrap().unwrap() else {
+        panic!("no answer")
+    };
+    assert_eq!(reply.body["state"], "done", "{}", reply.body);
+    let doc = w.h.doc(DOC).await;
+    assert_eq!(doc["bindings"][1]["number"], 2);
+    assert!(doc.get("cleared").is_none());
+    running.stop().await.unwrap();
+    w.check();
+}

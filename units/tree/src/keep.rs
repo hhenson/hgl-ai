@@ -63,6 +63,7 @@ impl Place {
             )),
             TreeError::Refused("not-at-head", _)
             | TreeError::BranchBlocked(_)
+            | TreeError::RefreshBlocked { .. }
             | TreeError::Invalid(_)
             | TreeError::Escape(_)
             | TreeError::Io { .. }
