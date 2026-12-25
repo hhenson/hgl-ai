@@ -2974,8 +2974,9 @@ async fn choose(
 ) -> Result<Result<String>> {
     let rows = plan::rows(file, repo);
     if plan::whole(rows) {
-        for commit in commits {
-            match ws.first_unit(commit).await {
+        let trees = ["units/ in main", "units/ in the merge"];
+        for (commit, which) in commits.into_iter().zip(trees) {
+            match ws.first_unit_in(commit, which).await {
                 Ok(Some(unit)) => return Ok(Err(plan::out_of_date(repo, &unit))),
                 Ok(None) => {}
                 Err(e) if e.is::<Unmet>() => return Ok(Err(e)),

@@ -3,6 +3,7 @@
 //! Every operation runs with ambient Git config and hooks disabled so host-level URL
 //! rewrites or user credentials never leak between remotes.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,6 +42,12 @@ pub(crate) const MOST_DIFF: usize = 4 << 20;
 
 /// Largest commit log, path list or commit list of a change that the lander reads.
 pub(crate) const MOST_LIST: usize = MOST_BYTES as usize;
+
+/// Largest `units/` tree inventory that the lander reads.
+pub(crate) const MOST_TREE: usize = 4 << 20;
+
+/// Largest combined batch of files read together in [GitWorkspace::texts].
+const MOST_BATCH: usize = 8 << 20;
 
 /// Safety limit on stdout of any other Git command.
 const MOST_STDOUT: usize = 64 << 20;
@@ -574,16 +581,95 @@ impl GitWorkspace {
     /// The first `units/<unit>/unit.toml` of a commit.
     pub async fn first_unit(&self, commit: &str) -> Result<Option<String>> {
         check_head(commit)?;
-        let args = ["ls-tree", "-r", "-z", "--full-tree", "--name-only"];
-        let args = [&args[..], &[commit, "--", "units/"]].concat();
-        let files = self
-            .run_checked_limited(&args, "the change's path list", MOST_LIST)
-            .await?;
-        let unit = |file: &&str| {
-            let mut parts = file.split('/').skip(2);
-            parts.next() == Some("unit.toml") && parts.next().is_none()
-        };
-        Ok(files.split_terminator('\0').find(unit).map(String::from))
+        let which = format!("units/ in {}", &commit[..12]);
+        self.first_unit_in(commit, &which).await
+    }
+
+    /// [Self::first_unit], naming the tree in any inventory-size refusal.
+    pub(crate) async fn first_unit_in(&self, commit: &str, which: &str) -> Result<Option<String>> {
+        let units = self.unit_manifests(commit, which, &["unit.toml"]).await?;
+        Ok(units
+            .into_iter()
+            .find(|(_, files)| files.contains("unit.toml"))
+            .map(|(unit, _)| format!("units/{unit}/unit.toml")))
+    }
+
+    /// Direct directories under `units/` in `commit`, and which of `manifests` exist as
+    /// non-directory entries in each. `which` names the tree if the inventory exceeds
+    /// [MOST_TREE].
+    pub(crate) async fn unit_manifests(
+        &self,
+        commit: &str,
+        which: &str,
+        manifests: &[&str],
+    ) -> Result<BTreeMap<String, BTreeSet<String>>> {
+        check_head(commit)?;
+        let args = ["ls-tree", "-z", "--full-tree", commit, "--", "units/"];
+        let listing = self.run_checked_limited(&args, which, MOST_TREE).await?;
+        let mut units = BTreeMap::<String, BTreeSet<String>>::new();
+        let mut queries = Vec::new();
+        for (kind, oid, path) in parse_tree_entries(&listing)? {
+            if kind != "tree" {
+                continue;
+            }
+            let Some(unit) = path.strip_prefix("units/") else {
+                continue;
+            };
+            if unit.is_empty() || unit.contains('/') {
+                continue;
+            }
+            units.entry(unit.to_owned()).or_default();
+            if unit.contains('\n') {
+                let args = ["ls-tree", "-z", oid];
+                let entries = self.run_checked_limited(&args, which, MOST_TREE).await?;
+                let found = units.get_mut(unit).expect("inserted");
+                for (kind, _, name) in parse_tree_entries(&entries)? {
+                    if kind != "tree" && manifests.contains(&name) {
+                        found.insert(name.to_owned());
+                    }
+                }
+                continue;
+            }
+            for &manifest in manifests {
+                let spec = format!("{commit}:units/{unit}/{manifest}");
+                queries.push((unit.to_owned(), manifest, spec));
+            }
+        }
+        if queries.is_empty() {
+            return Ok(units);
+        }
+        let asked: String = queries.iter().map(|(_, _, q)| format!("{q}\n")).collect();
+        let mut cmd = self.base_command(None)?;
+        cmd.args(["cat-file", "--batch-check=%(objecttype)"]);
+        let out = self
+            .exec_limited(
+                cmd,
+                Some(asked.as_bytes()),
+                "cat-file",
+                StdoutLimit::Exact(MOST_TREE),
+            )
+            .await
+            .map_err(|e| {
+                if e.is::<TooLarge>() {
+                    too_large(which, MOST_TREE)
+                } else {
+                    e
+                }
+            })?;
+        if !out.status.success() {
+            return Err(invalid("git cat-file failed"));
+        }
+        let types =
+            String::from_utf8(out.stdout).map_err(|_| invalid("git produced non-UTF-8 output"))?;
+        let lines: Vec<_> = types.split_terminator('\n').collect();
+        anyhow::ensure!(lines.len() == queries.len(), "incomplete Git object types");
+        for (line, (unit, manifest, _)) in lines.into_iter().zip(queries) {
+            if matches!(line, "blob" | "commit") {
+                let found = units.get_mut(&unit).expect("inserted");
+                found.insert(manifest.to_owned());
+            }
+        }
+        Ok(units)
     }
 
     /// The text of each `COMMIT:PATH`, in this order. `None`: there is no such file. All
@@ -788,33 +874,64 @@ impl GitWorkspace {
     }
 }
 
+/// Parse `git ls-tree -z` lines into `(kind, object, path)`.
+fn parse_tree_entries(out: &str) -> Result<Vec<(&str, &str, &str)>> {
+    let mut entries = Vec::new();
+    for entry in out.split_terminator('\0') {
+        let (meta, path) = entry
+            .split_once('\t')
+            .ok_or_else(|| invalid("malformed git ls-tree entry"))?;
+        let mut parts = meta.split_whitespace();
+        let (_, Some(kind), Some(oid), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(invalid("malformed git ls-tree entry"));
+        };
+        check_head(oid)?;
+        entries.push((kind, oid, path));
+    }
+    Ok(entries)
+}
+
+#[cfg(test)]
+#[test]
+fn tree_entries_are_parsed_from_nul_delimited_ls_tree() {
+    let oid = "a".repeat(40);
+    let raw = format!("040000 tree {oid}\tunits/lander\0100644 blob {oid}\tunits/README.md\0");
+    let parsed = parse_tree_entries(&raw).unwrap();
+    assert_eq!(
+        parsed,
+        [
+            ("tree", oid.as_str(), "units/lander"),
+            ("blob", oid.as_str(), "units/README.md"),
+        ]
+    );
+    assert!(parse_tree_entries("").unwrap().is_empty());
+    assert!(parse_tree_entries("bad").is_err());
+    assert!(parse_tree_entries("040000 tree short\tunits/x\0").is_err());
+}
+
 /// The answer of `cat-file --batch-check` with a type and a size in each line. What is no
 /// file is held to the same size, as git would give that whole too. Returns the exact byte
-/// length of the matching `cat-file --batch` output.
+/// length of the matching `cat-file --batch` output, bounded by [MOST_BATCH].
 fn check_sizes(out: &str, names: &[String]) -> Result<usize> {
     let lines: Vec<_> = out.split_terminator('\n').collect();
     anyhow::ensure!(lines.len() == names.len(), "incomplete Git object sizes");
     let mut total = 0_usize;
     for (line, name) in lines.into_iter().zip(names) {
-        if line.strip_prefix(name.as_str()) == Some(" missing") {
-            total = total
-                .checked_add(line.len() + 1)
-                .ok_or_else(|| invalid("Git batch too large"))?;
-            continue;
+        let entry = if line.strip_prefix(name.as_str()) == Some(" missing") {
+            line.len() + 1
+        } else {
+            let size = line.split_once(' ').and_then(|(_, n)| n.parse().ok());
+            let size = size.ok_or_else(|| invalid("invalid Git object size"))?;
+            let path = name.split_once(':').map_or(name.as_str(), |(_, path)| path);
+            small_enough(path, size)?;
+            line.len().saturating_add(size as usize + 2)
+        };
+        total = total.saturating_add(entry);
+        if total > MOST_BATCH {
+            return Err(too_large("the batch of files", MOST_BATCH));
         }
-        let size = line.split_once(' ').and_then(|(_, n)| n.parse().ok());
-        let size = size.ok_or_else(|| invalid("invalid Git object size"))?;
-        let path = name.split_once(':').map_or(name.as_str(), |(_, path)| path);
-        small_enough(path, size)?;
-        let entry = line
-            .len()
-            .checked_add(1)
-            .and_then(|n| n.checked_add(size as usize))
-            .and_then(|n| n.checked_add(1))
-            .ok_or_else(|| invalid("Git batch too large"))?;
-        total = total
-            .checked_add(entry)
-            .ok_or_else(|| invalid("Git batch too large"))?;
     }
     Ok(total)
 }
@@ -840,6 +957,14 @@ fn a_file_that_is_too_large_is_refused_by_its_size() {
         let e = check_sizes(bad, &names).unwrap_err();
         assert!(!e.is::<crate::standing::Unmet>(), "{bad:?}");
     }
+
+    // Aggregate batch size past MOST_BATCH fails on line 1 even when each file fits.
+    let many: Vec<_> = (0..9).map(|n| format!("a:units/u{n}/tests.toml")).collect();
+    let batch = format!("blob {MOST_BYTES}\n").repeat(9);
+    let e = check_sizes(&batch, &many).unwrap_err();
+    assert!(e.is::<crate::standing::Unmet>());
+    let why = "the batch of files exceeds 8388608 bytes, and the lander reads 8388608 at most";
+    assert_eq!(e.to_string(), why);
 }
 
 /// The answer of `cat-file --batch` with a type and a size in each header.

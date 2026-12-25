@@ -1671,6 +1671,79 @@ async fn oversize_diff_log_or_path_list_fails_line_one() -> Result<()> {
     Ok(())
 }
 
+/// hgl-ai#5308: a large nested `units/` tree without many top-level units does not
+/// trip the inventory limit when checking for `unit.toml`.
+#[tokio::test]
+async fn large_nested_units_directory_does_not_trip_inventory_limit() -> Result<()> {
+    let ws = GitWorkspace::new().await?;
+    let empty = ws
+        .run_checked(&["hash-object", "-w", "--stdin"], None, Some(b""))
+        .await?;
+    let empty = empty.trim();
+    let mut rows = String::new();
+    let pad = "p".repeat(200);
+    for n in 0..5000_u32 {
+        rows += &format!("100644 blob {empty}\t{pad}-{n:04}\n");
+    }
+    let misc = ws
+        .run_checked(&["mktree"], None, Some(rows.as_bytes()))
+        .await?;
+    let units = ws
+        .run_checked(
+            &["mktree"],
+            None,
+            Some(format!("040000 tree {}\tmisc\n", misc.trim()).as_bytes()),
+        )
+        .await?;
+    let root = ws
+        .run_checked(
+            &["mktree"],
+            None,
+            Some(format!("040000 tree {}\tunits\n", units.trim()).as_bytes()),
+        )
+        .await?;
+    let who = CommitIdentity {
+        name: "test".into(),
+        email: "test@example.invalid".into(),
+    };
+    let commit = ws
+        .commit_tree(root.trim(), &[], "nested", &who, Time::UNIX_EPOCH)
+        .await?;
+    assert_eq!(ws.first_unit(&commit).await?, None);
+
+    // Adding a real unit.toml is still discovered cleanly.
+    let demo = ws
+        .run_checked(
+            &["mktree"],
+            None,
+            Some(format!("100644 blob {empty}\tunit.toml\n").as_bytes()),
+        )
+        .await?;
+    let both = format!(
+        "040000 tree {}\tdemo\n040000 tree {}\tmisc\n",
+        demo.trim(),
+        misc.trim()
+    );
+    let units = ws
+        .run_checked(&["mktree"], None, Some(both.as_bytes()))
+        .await?;
+    let root = ws
+        .run_checked(
+            &["mktree"],
+            None,
+            Some(format!("040000 tree {}\tunits\n", units.trim()).as_bytes()),
+        )
+        .await?;
+    let commit = ws
+        .commit_tree(root.trim(), &[&commit], "unit", &who, Time::UNIX_EPOCH)
+        .await?;
+    assert_eq!(
+        ws.first_unit(&commit).await?.as_deref(),
+        Some("units/demo/unit.toml")
+    );
+    Ok(())
+}
+
 /// The event arrives after the attempt is saved, before the forge accepts.
 async fn during_dispatch(concerns: bool) -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;

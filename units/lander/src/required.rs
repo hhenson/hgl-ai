@@ -413,30 +413,17 @@ impl Source<'_> {
         Ok(())
     }
 
-    async fn tree(&self, commit: &str) -> Result<BTreeMap<String, BTreeSet<String>>> {
-        let args = ["ls-tree", "-r", "-z", "--full-tree", "--name-only"];
-        let args = [&args[..], &[commit, "--", "units/"]].concat();
-        let files = self
-            .ws
-            .run_checked_limited(&args, "the change's path list", MOST_LIST)
-            .await?;
-        let mut units = BTreeMap::<String, BTreeSet<String>>::new();
-        for path in files.split_terminator('\0') {
-            let below = path.strip_prefix("units/").and_then(|p| p.split_once('/'));
-            let Some((unit, file)) = below else { continue };
-            let found = units.entry(unit.into()).or_default();
-            if MANIFESTS.contains(&file) {
-                found.insert(file.into());
-            }
-        }
-        Ok(units)
-    }
-
     /// Every unit of the merge, by its tree and by the owner's rows, with the
     /// platforms of its manifest on main.
     async fn units(&self, rows: &Value) -> Result<Vec<(String, Vec<String>)>> {
-        let there = self.tree(&self.staged.merge).await?;
-        let before = self.tree(&self.staged.main).await?;
+        let there = self
+            .ws
+            .unit_manifests(&self.staged.merge, "units/ in the merge", &MANIFESTS)
+            .await?;
+        let before = self
+            .ws
+            .unit_manifests(&self.staged.main, "units/ in main", &MANIFESTS)
+            .await?;
         if before != there {
             let names: BTreeSet<_> = before.keys().chain(there.keys()).collect();
             let moved = names
