@@ -507,7 +507,7 @@ impl Preparer {
             self.set_idle(repo, None);
             return Ok(());
         };
-        let unnamed = format!("`serves` of [release.prepare] does not name {repo}");
+        let unnamed = status::unnamed(repo);
         let ends = run::way_past(repo, &doc.value);
         match &doc.run {
             Err(e) => {

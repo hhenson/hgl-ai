@@ -26,11 +26,24 @@ const WAYS: [&str; 3] = [BASE, SKIP, UNSKIP];
 const LATER: [&str; 2] = ["publish", "settle"];
 
 const TEXT: &str = "usage: hgl-ai release override <base REPO COMMIT TAG|skip MESSAGE\
-|unskip MESSAGE> --reason REASON [--thread ID] [--id ID] [--wait 5m]";
+|unskip MESSAGE> --reason REASON [--thread ID] [--id ID] [--wait 5m]\n\
+A message whose id begins with -- is written --message=ID.";
 
 /// Whether the body is one that the contract has.
 pub fn accepts(body: &Value) -> bool {
     schema::accepts(&format!("override.release.v{VERSION}"), body)
+}
+
+/// Names a message whatever its id. The kit takes `--json` and its other options out wherever
+/// they stand, and an id can be one of those words.
+const LITERAL: &str = "--message=";
+
+/// The id of a message as `skip` and `unskip` take it, for a command that is shown.
+pub fn typed(id: &str) -> String {
+    match id.starts_with("--") {
+        true => format!("{LITERAL}{id}"),
+        false => id.to_owned(),
+    }
 }
 
 fn usage(why: impl std::fmt::Display) -> anyhow::Error {
@@ -82,6 +95,7 @@ pub fn parse(words: &[&str]) -> Result<Order> {
         }
         (BASE, _) => return Err(usage("base needs a repository, a commit and a tag")),
         (_, [message, options @ ..]) => {
+            let message = message.strip_prefix(LITERAL).unwrap_or(message);
             if !is_id(message) {
                 return Err(usage(format!("{message:?} is not a message id")));
             }

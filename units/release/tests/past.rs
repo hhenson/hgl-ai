@@ -6,7 +6,11 @@ use std::sync::Arc;
 use chrono::Duration;
 use hgl_ai_kit::service::Status;
 use hgl_ai_kit::{
-    Answer, Draft, Hub, Reply, clock::utc_stamp, command::Ctx, hub::HubError, way::Check,
+    Answer, Draft, Hub, Reply,
+    clock::utc_stamp,
+    command::{Ctx, WithValue},
+    hub::HubError,
+    way::Check,
 };
 use hgl_ai_release::{
     command::{self, Cmd},
@@ -87,7 +91,7 @@ async fn shown(bench: &Bench) -> (String, Value) {
     match status::status(&operator, &bench.list, &checks).await {
         Ok(done) => (done.text, done.value),
         Err(e) => {
-            let e = e.downcast_ref::<hgl_ai_kit::command::WithValue>().unwrap();
+            let e = e.downcast_ref::<WithValue>().unwrap();
             (e.text.clone(), e.value.clone())
         }
     }
@@ -583,6 +587,56 @@ async fn an_unreadable_run_that_the_settings_do_not_name_is_told_once() {
     }
 }
 
+/// Both the document and the service's checks say that the run cannot go on: it is one stop, with
+/// what the settings lack and with the command by the document as it is now.
+#[tokio::test]
+async fn an_unreadable_run_that_the_settings_do_not_name_is_one_stop() {
+    let bench = hgraph();
+    bench.prepare("hgraph", "ask-1").await;
+    std::fs::write(bench.file(), "[release.prepare]\nserves = []\n").unwrap();
+    let of = |state: &str| json!({ "state": state, "version": "0.9.42", "id": "ask-1" });
+    spoil(&bench, RUN, of("no state")).await;
+    let unit = bench.preparer();
+    unit.advance_all().await;
+    let checks = Ok(unit.checks());
+    let operator = bench.bus.connect("operator");
+    for (state, ends) in [
+        ("no state", "hgl-ai release withdraw hgraph"),
+        // It has changed since the service looked.
+        ("publishing", "hgl-ai release abandon hgraph 0.9.42"),
+    ] {
+        spoil(&bench, RUN, of(state)).await;
+        let shown = status::status(&operator, &bench.list, &checks).await;
+        let shown = shown.unwrap_err();
+        let shown = shown.downcast_ref::<WithValue>().unwrap();
+        let rows = shown.value["releases"].as_array().unwrap();
+        let row = rows.iter().find(|r| r["repo"] == "hgraph").unwrap();
+        let stops = row["stops"].as_array().unwrap().iter();
+        let stops: Vec<_> = stops.filter(|s| s["step"] == "run").collect();
+        assert_eq!(stops.len(), 1, "{stops:?}");
+        assert_eq!(stops[0]["command"], ends);
+        let reason = stops[0]["reason"].as_str().unwrap();
+        for part in [
+            "cannot be read",
+            "`serves` of [release.prepare] does not name hgraph",
+        ] {
+            assert!(reason.contains(part), "{reason}");
+        }
+        assert_eq!(
+            shown.text.matches("stop at run").count(),
+            1,
+            "{}",
+            shown.text
+        );
+        assert_eq!(
+            shown.text.matches("hgl-ai release ").count(),
+            1,
+            "{}",
+            shown.text
+        );
+    }
+}
+
 /// The hub goes away at each write around that alert: it still goes out once.
 #[tokio::test]
 async fn the_alert_of_a_run_that_is_not_named_goes_out_once_over_a_cut() {
@@ -1049,9 +1103,29 @@ async fn the_commands_take_a_run_past_its_stop() {
 }
 
 /// A message that holds the others is set aside by the command, at the version that the
-/// contract has, and given again once it can be acted on.
+/// contract has, and given again once it can be acted on. An id can be a word that the kit
+/// takes for its own option.
 #[tokio::test]
 async fn a_message_that_holds_the_others_is_set_aside_and_given_again() {
+    for (id, word) in [
+        ("tick-a", "tick-a"),
+        ("--json", "--message=--json"),
+        ("--request", "--message=--request"),
+        ("--host-file", "--message=--host-file"),
+        ("--message", "--message=--message"),
+    ] {
+        is_set_aside_and_given_again(id, word).await;
+    }
+}
+
+/// The words of a whole command, by the kit's reader and then the unit's.
+fn typed(command: &str) -> anyhow::Result<Cmd> {
+    let words = command.strip_prefix("hgl-ai ").unwrap().split(' ');
+    let words: Vec<_> = words.map(str::to_owned).collect();
+    command::parse(&hgl_ai_kit::command::parse(&words, &mut std::io::empty())?)
+}
+
+async fn is_set_aside_and_given_again(id: &str, word: &str) {
     let bench = hgraph();
     std::fs::write(bench.file(), "[release.prepare]\nserves = [\"hgraph\"]\n").unwrap();
     bench.clock.advance(Duration::days(30));
@@ -1061,7 +1135,7 @@ async fn a_message_that_holds_the_others_is_set_aside_and_given_again() {
         .await
         .unwrap();
     let scheduler = bench.bus.connect("scheduler");
-    for (schedule, id) in [("release-prepare", "tick-a"), ("watch", "tick-b")] {
+    for (schedule, id) in [("release-prepare", id), ("watch", "tick-b")] {
         let body = json!({
             "schedule": schedule, "seq": 3, "due": utc_stamp(bench.now()),
             "not_after": utc_stamp(bench.now() + Duration::hours(1)),
@@ -1078,8 +1152,13 @@ async fn a_message_that_holds_the_others_is_set_aside_and_given_again() {
         done.unwrap()
     };
     let shown = show().await;
-    let skip = "hgl-ai release override skip tick-a --reason REASON";
-    assert_eq!(shown.text.matches("tick-a").count(), 2, "{}", shown.text);
+    let skip = format!("hgl-ai release override skip {word} --reason REASON");
+    assert_eq!(
+        shown.text.matches(id).count(),
+        if id == "--message" { 3 } else { 2 },
+        "{}",
+        shown.text
+    );
     assert!(
         shown.text.contains(&format!("    {skip}\n")),
         "{}",
@@ -1088,19 +1167,25 @@ async fn a_message_that_holds_the_others_is_set_aside_and_given_again() {
     let stuck = &shown.value["stuck"];
     assert_eq!(
         (&stuck["message"], &stuck["command"]),
-        (&json!("tick-a"), &json!(skip))
+        (&json!(id), &json!(skip))
     );
     let reason = stuck["reason"].as_str().unwrap();
     assert!(reason.contains("no route"), "{reason}");
     assert!(shown.text.contains(reason), "{}", shown.text);
-    let typed: Vec<_> = skip.split(' ').skip(3).collect();
-    way::parse(&typed).unwrap();
     let order = |way: &str| {
-        let words = [way, "tick-a", "--reason", "It holds the others."];
-        way::parse(&words).unwrap()
+        let command = skip.replacen("skip", way, 1);
+        let Cmd::Override(order) = typed(&command).unwrap() else {
+            panic!("{command}")
+        };
+        assert_eq!(order.body["item"], json!({ "id": id }));
+        order
     };
     let done = way::send(&operator, &order("skip")).await.unwrap();
-    assert!(done.text.starts_with("skip tick-a: done"), "{}", done.text);
+    assert!(
+        done.text.starts_with(&format!("skip {id}: done")),
+        "{}",
+        done.text
+    );
     running
         .wait(|s| s.handled.iter().any(|h| h.1 == "tick-b"))
         .await;
@@ -1108,11 +1193,11 @@ async fn a_message_that_holds_the_others_is_set_aside_and_given_again() {
     bench.world.down(None);
     let done = way::send(&operator, &order("unskip")).await.unwrap();
     assert!(
-        done.text.starts_with("unskip tick-a: done"),
+        done.text.starts_with(&format!("unskip {id}: done")),
         "{}",
         done.text
     );
-    assert_eq!(bench.run("hgraph").await["id"], "tick-a");
+    assert_eq!(bench.run("hgraph").await["id"], id);
 }
 
 #[test]

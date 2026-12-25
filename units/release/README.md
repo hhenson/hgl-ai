@@ -435,7 +435,7 @@ demo: publishing 0.9.42 at 89abcdef0123, since 20261224T050000Z
 | The run cannot be read | `hgl-ai release withdraw REPO`, or `abandon REPO VERSION` |
 | No run could be started | `hgl-ai release prepare REPO`, once the reason is mended |
 | It is not known which landing GitHub's last tag stands for | `hgl-ai release override base REPO COMMIT TAG` |
-| `serves` does not name a repository with an open run | The setting, or `hgl-ai release withdraw REPO`; `abandon REPO VERSION` where its tag may be there |
+| `serves` does not name a repository with an open run | The setting, or `hgl-ai release withdraw REPO`; `abandon REPO VERSION` where its tag may be there. One that cannot be read either is one stop, with both reasons |
 | A setting, a label or the file of the landing rules is missing | None: the reason names it |
 | The sync | `hgl-ai release sync REPO`, of the repository that has to go first |
 
@@ -446,7 +446,8 @@ cannot be read is named, the others are shown, and the command exits 1. With `--
 A message that the service cannot get past holds every later one, of all repositories. It is
 named once, after them, with its id, the reason and
 `hgl-ai release override skip MESSAGE --reason REASON`; with `--json` that is `stuck`, with
-`message`, `reason` and `command`.
+`message`, `reason` and `command`. An id can be one of the options that every command takes,
+such as `--json`, so one that begins with `--` is written `--message=ID`; `unskip` takes that too.
 
 How the sync stands, why no run could be started, and which message is stuck, is asked of the
 service, by `req.release.health`: for `--wait` at most (10s). Where it does not answer, or the caller may not ask it, the runs are shown and the last
