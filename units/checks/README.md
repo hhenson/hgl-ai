@@ -13,7 +13,7 @@ one at a time and a layer near its cap only calls for a back-test.
 | --- | --- |
 | `change` | `one-area`, `unit-name`, `test-sleeps`, `test-time` |
 | `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `level`, `example-changed`, `version-in-use` |
-| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag` |
+| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read` |
 | `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` |
 | `layers` | `layer-head`, `layer-form`, `layer-record`, `layer-line`, `layer-glossary`, `layer-cap`, `layer-near-cap` |
 
@@ -69,6 +69,14 @@ valid (`design/v3/5-build-and-change.md`):
 entries (`version` with `scheme` and `tag`, `trigger` with `kind`), `sync` entries with
 `repo`, valid `platform` and `package` rows, and that every unit carried in
 `[[release.platform]]` exists under `units/`.
+
+`unit-read` (hgl-ai#4751, hgl-ai#5470) scans each unit's `Cargo.toml`, `build.rs`,
+`src/**/*.rs`, and `tests/**/*.rs` for path references reaching into another unit's
+directory (`include_str!`/`include_bytes!`/`include!`, `#[path = ...]`, Cargo path entries,
+and relative `../...` filesystem/path calls; ignoring `contracts/`, `kit/`, and comments),
+and refuses any cross-unit read not declared in `units/checks/unit-reads.tsv`. It also
+refuses rows in `unit-reads.tsv` that are malformed, duplicate, name a nonexistent unit, or
+declare a self-read. Keep `units/lander/src/past.rs` in step when changing `unit-reads.tsv`.
 
 `recipe` also refuses the recipe of a unit with the feature `integration` where, on a platform
 of its `unit.toml` that has an applicable pull-request step, no step of a pull request runs exactly

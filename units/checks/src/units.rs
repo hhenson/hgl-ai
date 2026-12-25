@@ -9,9 +9,10 @@
 //! of the unit.
 //!
 //! Rules: `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`,
-//! `lock-source` and `lock-lag`. v2 has no code for the first three, `release-list` and
-//! the last: they are new and small. `recipe` and `tests` are `crate::recipe`, copied from
-//! v2's `Recipe`; `lock-source` is `crate::locks`, moved from v2's `v3-locks`.
+//! `lock-source`, `lock-lag` and `unit-read`. v2 has no code for the first three,
+//! `release-list`, `lock-lag` and `unit-read`: they are new and small. `recipe` and `tests`
+//! are `crate::recipe`, copied from v2's `Recipe`; `lock-source` is `crate::locks`, moved
+//! from v2's `v3-locks`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,11 +24,14 @@ use crate::{
     locks,
     options::Options,
     recipe::{Arch, LeftWhat, Platform, Recipe, Step, StepTrigger},
+    rust_source::{self, re},
     source::{Input, Source},
 };
 
 /// The release list (`file.release.release.v1`), when present in the tree.
 const RELEASE_LIST: &str = "units/release/release.toml";
+/// The declared cross-unit file reads (`unit-read` rule, hgl-ai#4751, hgl-ai#5470).
+const UNIT_READS: &str = "units/checks/unit-reads.tsv";
 
 pub fn run(ctx: &Ctx) -> Result<Done> {
     let options = Options::parse(ctx, false)?;
@@ -1006,6 +1010,414 @@ fn lints_every_feature(recipe: &Recipe, (os, arch): (Platform, Arch)) -> bool {
     })
 }
 
+/// A file that `unit-read` scans: `(unit, relative_path)` for `Cargo.toml`, `build.rs`,
+/// `src/**/*.rs`, and `tests/**/*.rs` under `units/<unit>/`.
+fn unit_scan_file(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix("units/")?;
+    let (unit, rel) = rest.split_once('/')?;
+    let scanned = rel == "Cargo.toml"
+        || rel == "build.rs"
+        || ((rel.starts_with("src/") || rel.starts_with("tests/")) && rel.ends_with(".rs"));
+    scanned.then_some((unit, rel))
+}
+
+fn line_of(text: &str, offset: usize) -> usize {
+    let before = &text.as_bytes()[..offset];
+    before.iter().filter(|&&b| b == b'\n').count() + 1
+}
+
+/// Resolve a relative path from `base` (segments from the repository root). Returns `None`
+/// for absolute paths, URLs, or paths escaping above the repository root.
+fn resolve_repo_path(base: &[&str], rel: &str) -> Option<Vec<String>> {
+    if rel.is_empty() || rel.starts_with('/') || rel.contains("://") {
+        return None;
+    }
+    let mut parts: Vec<String> = base.iter().map(|&s| s.to_owned()).collect();
+    for seg in rel.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other.to_owned()),
+        }
+    }
+    Some(parts)
+}
+
+/// The other unit that `parts` (a resolved repository path) reaches into, if any.
+/// When `only_known` is true (runtime path calls that may operate on temporary directories),
+/// only directories present in `units` match; for compile-time and manifest paths, any
+/// directory under `units/<other>/` (or `units/<other>` when `dir_ok` is true) matches.
+fn referenced_unit<'a>(
+    parts: &'a [String],
+    own_unit: &str,
+    units: &BTreeSet<&str>,
+    dir_ok: bool,
+    only_known: bool,
+) -> Option<&'a str> {
+    if parts.first().map(String::as_str) != Some("units") {
+        return None;
+    }
+    let other = parts.get(1)?.as_str();
+    if other == own_unit {
+        return None;
+    }
+    if only_known {
+        return units.contains(other).then_some(other);
+    }
+    if units.contains(other) {
+        return Some(other);
+    }
+    ((parts.len() >= 3 || dir_ok) && name_ok(other)).then_some(other)
+}
+
+/// Parse and validate `units/checks/unit-reads.tsv`: `reader\ttarget\treason`.
+fn unit_reads(
+    text: &str,
+    units: &BTreeSet<&str>,
+    out: &mut Report,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut allowed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut push = |line: usize, message: String| {
+        out.push(Finding::new("unit-read", UNIT_READS, message).at(line));
+    };
+    for (i, row) in text.lines().enumerate() {
+        let row = row.trim_end_matches('\r');
+        if row.trim().is_empty() || row.starts_with('#') {
+            continue;
+        }
+        let line = i + 1;
+        let fields: Vec<&str> = row.split('\t').collect();
+        let [reader, target, reason] = fields[..] else {
+            push(line, "expected `<unit>\\t<target>\\t<reason>`".into());
+            continue;
+        };
+        if reader.is_empty() || target.is_empty() || reason.trim().is_empty() {
+            push(line, "empty unit, target or reason".into());
+            continue;
+        }
+        let mut bad = false;
+        if !units.contains(reader) {
+            push(line, format!("unknown unit {reader:?}"));
+            bad = true;
+        }
+        if reader == target {
+            push(
+                line,
+                format!("{reader}: a unit does not declare a read of itself"),
+            );
+            bad = true;
+        } else if !units.contains(target) {
+            push(line, format!("{reader} reads unknown unit {target:?}"));
+            bad = true;
+        }
+        if !bad {
+            let targets = allowed.entry(reader.to_owned()).or_default();
+            if !targets.insert(target.to_owned()) {
+                push(line, format!("{reader} -> {target} is listed twice"));
+            }
+        }
+    }
+    allowed
+}
+
+/// Path values in a unit's `Cargo.toml` that point to files or crates on disk.
+fn cargo_manifest_paths(text: &str) -> Vec<String> {
+    let Ok(doc) = text.parse::<toml::Table>() else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    let collect_deps = |table: &toml::Table, out: &mut Vec<String>| {
+        for dep in table.values() {
+            let Some(dep) = dep.as_table() else {
+                continue;
+            };
+            if let Some(p) = dep.get("path").and_then(toml::Value::as_str) {
+                out.push(p.to_owned());
+            }
+        }
+    };
+    for key in ["dependencies", "dev-dependencies", "build-dependencies", "replace"] {
+        if let Some(table) = doc.get(key).and_then(toml::Value::as_table) {
+            collect_deps(table, &mut paths);
+        }
+    }
+    if let Some(targets) = doc.get("target").and_then(toml::Value::as_table) {
+        for target in targets.values().filter_map(toml::Value::as_table) {
+            for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                if let Some(table) = target.get(key).and_then(toml::Value::as_table) {
+                    collect_deps(table, &mut paths);
+                }
+            }
+        }
+    }
+    if let Some(patches) = doc.get("patch").and_then(toml::Value::as_table) {
+        for patch in patches.values().filter_map(toml::Value::as_table) {
+            collect_deps(patch, &mut paths);
+        }
+    }
+    if let Some(pkg) = doc.get("package").and_then(toml::Value::as_table) {
+        for key in ["build", "readme", "license-file"] {
+            if let Some(p) = pkg.get(key).and_then(toml::Value::as_str) {
+                paths.push(p.to_owned());
+            }
+        }
+    }
+    if let Some(lib) = doc.get("lib").and_then(toml::Value::as_table)
+        && let Some(p) = lib.get("path").and_then(toml::Value::as_str)
+    {
+        paths.push(p.to_owned());
+    }
+    for key in ["bin", "example", "test", "bench"] {
+        if let Some(items) = doc.get(key).and_then(toml::Value::as_array) {
+            for item in items.iter().filter_map(toml::Value::as_table) {
+                if let Some(p) = item.get("path").and_then(toml::Value::as_str) {
+                    paths.push(p.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(ws) = doc.get("workspace").and_then(toml::Value::as_table)
+        && let Some(members) = ws.get("members").and_then(toml::Value::as_array)
+    {
+        for member in members.iter().filter_map(toml::Value::as_str) {
+            paths.push(member.to_owned());
+        }
+    }
+    paths
+}
+
+fn closing_delimiter(open: u8) -> u8 {
+    match open {
+        b'(' => b')',
+        b'[' => b']',
+        b'{' => b'}',
+        other => other,
+    }
+}
+
+/// Split `code[start..end]` on top-level commas (outside nested `()`, `[]`, `{}`).
+fn split_args(code: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
+    let mut parts = Vec::new();
+    let mut cur = start;
+    let mut depth = 0usize;
+    for (offset, &byte) in code.as_bytes()[start..end].iter().enumerate() {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                parts.push((cur, start + offset));
+                cur = start + offset + 1;
+            }
+            _ => {}
+        }
+    }
+    if cur < end {
+        parts.push((cur, end));
+    }
+    parts
+}
+
+/// If `no_comments[start..end]` holds a single string literal and nothing else, return its
+/// unescaped text.
+fn single_literal<'a>(
+    code: &str,
+    no_comments: &str,
+    literals: &'a BTreeMap<usize, String>,
+    start: usize,
+    end: usize,
+) -> Option<&'a str> {
+    let pos = rust_source::skip_space(no_comments, start);
+    if pos >= end {
+        return None;
+    }
+    let lit = literals.get(&pos)?;
+    // In `code`, the literal itself is blanked to spaces, so any remaining non-whitespace
+    // means there are other tokens in this argument expression.
+    code[pos..end].trim().is_empty().then_some(lit.as_str())
+}
+
+fn is_manifest_dir_env(
+    code: &str,
+    no_comments: &str,
+    literals: &BTreeMap<usize, String>,
+    start: usize,
+    end: usize,
+) -> bool {
+    let pos = rust_source::skip_space(no_comments, start);
+    if pos >= end {
+        return false;
+    }
+    let env_re = re!(r"^(?:(?:std|core)\s*::\s*)?(?:option_)?env\s*!\s*[\(\[\{]");
+    let Some(m) = env_re.find(&code[pos..end]) else {
+        return false;
+    };
+    let open = pos + m.end() - 1;
+    let open_byte = code.as_bytes()[open];
+    let close_byte = closing_delimiter(open_byte);
+    let Some(close) = rust_source::matching_delimiter(code, open, open_byte, close_byte) else {
+        return false;
+    };
+    if close >= end || !code[close + 1..end].trim().is_empty() {
+        return false;
+    }
+    let args = split_args(code, open + 1, close);
+    let Some(&(a_start, a_end)) = args.first() else {
+        return false;
+    };
+    single_literal(code, no_comments, literals, a_start, a_end) == Some("CARGO_MANIFEST_DIR")
+}
+
+/// Extract `(from_manifest_dir, path)` from the argument list of `include_str!`,
+/// `include_bytes!`, or `include!`.
+fn include_path_arg(
+    code: &str,
+    no_comments: &str,
+    literals: &BTreeMap<usize, String>,
+    start: usize,
+    end: usize,
+) -> Option<(bool, String)> {
+    let args = split_args(code, start, end);
+    let &(first_start, first_end) = args.first()?;
+    if let Some(lit) = single_literal(code, no_comments, literals, first_start, first_end) {
+        return Some((false, lit.to_owned()));
+    }
+    let pos = rust_source::skip_space(no_comments, first_start);
+    let concat_re = re!(r"^(?:(?:std|core)\s*::\s*)?concat\s*!\s*[\(\[\{]");
+    let m = concat_re.find(&code[pos..first_end])?;
+    let open = pos + m.end() - 1;
+    let open_byte = code.as_bytes()[open];
+    let close_byte = closing_delimiter(open_byte);
+    let close = rust_source::matching_delimiter(code, open, open_byte, close_byte)?;
+    if close >= first_end {
+        return None;
+    }
+    let c_args = split_args(code, open + 1, close);
+    let mut from_manifest = false;
+    let mut joined = String::new();
+    for (idx, &(s, e)) in c_args.iter().enumerate() {
+        if no_comments[s..e].trim().is_empty() {
+            continue;
+        }
+        if idx == 0 && is_manifest_dir_env(code, no_comments, literals, s, e) {
+            from_manifest = true;
+            continue;
+        }
+        if let Some(lit) = single_literal(code, no_comments, literals, s, e) {
+            joined.push_str(lit);
+        } else {
+            break;
+        }
+    }
+    (!joined.is_empty()).then_some((from_manifest, joined))
+}
+
+/// Cross-unit file references found in one Rust source file: `(line, target_unit, raw_path)`.
+fn rust_unit_reads(
+    path: &str,
+    own_unit: &str,
+    rel: &str,
+    text: &str,
+    units: &BTreeSet<&str>,
+) -> Vec<(usize, String, String)> {
+    let (no_comments, code) = rust_source::strip_comments(text);
+    let literals: BTreeMap<_, _> = rust_source::string_literals(text).into_iter().collect();
+    let unit_dir = ["units", own_unit];
+    let file_dir: Vec<&str> = match path.rsplit_once('/') {
+        Some((dir, _)) => dir.split('/').collect(),
+        None => Vec::new(),
+    };
+    let mut hits = Vec::new();
+    let mut record = |offset: usize, base: &[&str], raw: &str, dir_ok: bool, only_known: bool| {
+        if let Some(parts) = resolve_repo_path(base, raw)
+            && let Some(other) = referenced_unit(&parts, own_unit, units, dir_ok, only_known)
+        {
+            hits.push((line_of(text, offset), other.to_owned(), raw.to_owned()));
+        }
+    };
+
+    // 1. `include_str!`, `include_bytes!`, `include!`
+    let include_re = re!(r"\b(?:include_str|include_bytes|include)\s*!\s*[\(\[\{]");
+    for m in include_re.find_iter(&code) {
+        let open = m.end() - 1;
+        let open_b = code.as_bytes()[open];
+        let close_b = closing_delimiter(open_b);
+        let Some(close) = rust_source::matching_delimiter(&code, open, open_b, close_b) else {
+            continue;
+        };
+        let Some((from_manifest, raw)) =
+            include_path_arg(&code, &no_comments, &literals, open + 1, close)
+        else {
+            continue;
+        };
+        if from_manifest {
+            let trimmed = raw.trim_start_matches(['/', '\\']);
+            let dir_ok = trimmed.ends_with('/') || trimmed.ends_with('\\');
+            record(m.start(), &unit_dir, trimmed, dir_ok, false);
+        } else {
+            let dir_ok = raw.ends_with('/') || raw.ends_with('\\');
+            record(m.start(), &file_dir, &raw, dir_ok, false);
+        }
+    }
+
+    // 2. `#[path = "..."]` and `#[cfg_attr(..., path = "...")]`
+    let attr_re = re!(r"#\s*\[");
+    let path_re = re!(r"\bpath\s*=");
+    for m in attr_re.find_iter(&code) {
+        let bracket = m.end() - 1;
+        let Some(close) = rust_source::matching_delimiter(&code, bracket, b'[', b']') else {
+            continue;
+        };
+        for pm in path_re.find_iter(&code[bracket + 1..close]) {
+            let eq_end = bracket + 1 + pm.end();
+            let pos = rust_source::skip_space(&no_comments, eq_end);
+            if pos < close
+                && let Some(lit) = literals.get(&pos)
+            {
+                record(bracket + 1 + pm.start(), &file_dir, lit, false, false);
+            }
+        }
+    }
+
+    // 3. Build-time and test-time filesystem / path calls (`../...` relative to the unit dir).
+    let is_build_rs = rel == "build.rs";
+    let call_re = re!(concat!(
+        r"(?:",
+        r"\bPath::new",
+        r"|\bPathBuf::from",
+        r"|\.\s*join",
+        r"|\bfs::(?:read|read_to_string|read_dir|canonicalize|metadata|symlink_metadata|copy)",
+        r"|\bFile::open",
+        r"|\.\s*open",
+        r"|\.\s*arg",
+        r")\s*\("
+    ));
+    for m in call_re.find_iter(&code) {
+        let open = m.end() - 1;
+        let Some(close) = rust_source::matching_delimiter(&code, open, b'(', b')') else {
+            continue;
+        };
+        for (s, e) in split_args(&code, open + 1, close) {
+            if let Some(lit) = single_literal(&code, &no_comments, &literals, s, e)
+                && lit.starts_with("..")
+            {
+                let dir_ok = is_build_rs || lit.ends_with('/') || lit.ends_with('\\');
+                record(m.start(), &unit_dir, lit, dir_ok, !is_build_rs);
+            }
+        }
+    }
+
+    hits
+}
+
+fn unit_read_message(other: &str, raw: &str) -> String {
+    format!(
+        "reads unit `{other}` ({raw}); declare it in `{UNIT_READS}` \
+         and update `units/lander/src/past.rs`"
+    )
+}
+
 /// A file of a unit that must be there and of the right form.
 fn form(
     out: &mut Report,
@@ -1314,6 +1726,44 @@ pub fn check(input: &Input) -> Result<Report> {
         }
         if let Some(known) = &known {
             out.extend(locks::lagging(&read, known));
+        }
+    }
+    // Cross-unit file reads: every read of another unit must be declared in `unit-reads.tsv`.
+    let allowed_reads = match head.read(UNIT_READS)? {
+        None => BTreeMap::new(),
+        Some(text) => unit_reads(&text, &units, &mut out),
+    };
+    let declared = |reader: &str, target: &str| {
+        let Some(targets) = allowed_reads.get(reader) else {
+            return false;
+        };
+        targets.contains(target)
+    };
+    for path in &paths {
+        let Some((unit, rel)) = unit_scan_file(path) else {
+            continue;
+        };
+        let Some(text) = head.read(path)? else {
+            continue;
+        };
+        if rel == "Cargo.toml" {
+            let unit_dir = ["units", unit];
+            for raw in cargo_manifest_paths(&text) {
+                if let Some(parts) = resolve_repo_path(&unit_dir, &raw)
+                    && let Some(other) = referenced_unit(&parts, unit, &units, true, false)
+                    && !declared(unit, other)
+                {
+                    let msg = unit_read_message(other, &raw);
+                    out.push(Finding::new("unit-read", path, msg));
+                }
+            }
+        } else {
+            for (line, other, raw) in rust_unit_reads(path, unit, rel, &text, &units) {
+                if !declared(unit, &other) {
+                    let msg = unit_read_message(&other, &raw);
+                    out.push(Finding::new("unit-read", path, msg).at(line));
+                }
+            }
         }
     }
     Ok(out)
@@ -2138,5 +2588,196 @@ mod tests {
         let release_recipe = "repo = \"r\"\nunit = \"release\"\n\
              [[step]]\nname = \"fmt\"\nrun = \"cargo fmt\"\n";
         assert_eq!(judged(with_release_unit(release_toml, release_recipe)), []);
+    }
+
+    fn with_unit_reads(tsv: Option<&str>) -> Mem {
+        let mut mem = tree();
+        set(
+            &mut mem,
+            "units/tree/recipe.toml",
+            "repo = \"r\"\nunit = \"tree\"\n\
+             [[step]]\nname = \"build\"\nrun = \"cargo build --locked\"\n",
+        );
+        if let Some(tsv) = tsv {
+            for (path, text) in unit("checks", "", "") {
+                mem.0.insert(path, text);
+            }
+            set(&mut mem, UNIT_READS, tsv);
+        }
+        mem
+    }
+
+    #[test]
+    fn declared_cross_unit_reads_pass_and_undeclared_ones_fail() {
+        // Undeclared `include_str!` reaching another unit (both an existing unit and an
+        // unlisted name) fails with `unit-read`.
+        for (file, body, want_target) in [
+            (
+                "units/tree/src/tests/first.rs",
+                "const X: &str = include_str!(\"../../../cap/unit.toml\");\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/src/tests/first.rs",
+                "const X: &str = include_str!(\"../../../other/unit.toml\");\n",
+                "`other`",
+            ),
+            (
+                "units/tree/src/lib.rs",
+                "const B: &[u8] = include_bytes!(\"../../cap/data.bin\");\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/src/lib.rs",
+                "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../cap/part.rs\"));\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/src/lib.rs",
+                "#[path = \"../../cap/src/part.rs\"]\nmod part;\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/build.rs",
+                "fn main() { let _ = std::path::Path::new(\"../cap/unit.toml\"); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/tests/integration.rs",
+                "fn t() { let _ = std::fs::canonicalize(\"../cap/unit.toml\"); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/tests/integration.rs",
+                "fn t(here: &std::path::Path) { let _ = here.join(\"../cap/helper\"); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/tests/integration.rs",
+                "fn t(mut cmd: std::process::Command) { cmd.arg(\"../cap/Cargo.toml\"); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/Cargo.toml",
+                "[package]\n[dependencies]\ncap = { path = \"../cap\" }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/Cargo.toml",
+                "[package]\n[[test]]\nname = \"x\"\npath = \"../cap/tests/x.rs\"\n",
+                "`cap`",
+            ),
+        ] {
+            let mut mem = with_unit_reads(None);
+            set(&mut mem, file, body);
+            let found = findings(mem);
+            assert_eq!(found.len(), 1, "{file}: {body} -> {found:?}");
+            assert_eq!(found[0].0, "unit-read", "{found:?}");
+            assert_eq!(found[0].1, file, "{found:?}");
+            assert!(found[0].2.contains(want_target), "{found:?}");
+        }
+
+        // Declaring `tree -> cap` in `units/checks/unit-reads.tsv` permits all of those reads.
+        let mut declared = with_unit_reads(Some("# declared\ntree\tcap\tshared test fixture\n"));
+        set(
+            &mut declared,
+            "units/tree/src/tests/first.rs",
+            "const X: &str = include_str!(\"../../../cap/unit.toml\");\n",
+        );
+        set(
+            &mut declared,
+            "units/tree/src/lib.rs",
+            "const B: &[u8] = include_bytes!(\"../../cap/data.bin\");\n\
+             include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../cap/part.rs\"));\n\
+             #[path = \"../../cap/src/part.rs\"]\nmod part;\n",
+        );
+        set(
+            &mut declared,
+            "units/tree/build.rs",
+            "fn main() { let _ = std::path::Path::new(\"../cap/unit.toml\"); }\n",
+        );
+        set(
+            &mut declared,
+            "units/tree/tests/integration.rs",
+            "fn t(here: &std::path::Path, mut cmd: std::process::Command) {\n\
+             let _ = std::fs::canonicalize(\"../cap/unit.toml\");\n\
+             let _ = here.join(\"../cap/helper\");\n\
+             cmd.arg(\"../cap/Cargo.toml\");\n}\n",
+        );
+        set(
+            &mut declared,
+            "units/tree/Cargo.toml",
+            "[package]\n[dependencies]\ncap = { path = \"../cap\" }\n",
+        );
+        assert_eq!(judged(declared), []);
+    }
+
+    #[test]
+    fn contracts_kit_own_unit_and_comments_are_allowed_by_unit_read() {
+        let mut mem = with_unit_reads(None);
+        set(
+            &mut mem,
+            "units/tree/Cargo.toml",
+            "[package]\n[dependencies]\nhgl-ai-kit = { path = \"../../kit\" }\n\
+             [[test]]\nname = \"proc\"\npath = \"../../kit/tests/proc.rs\"\n",
+        );
+        set(
+            &mut mem,
+            "units/tree/build.rs",
+            "fn main() {\n\
+             let _ = std::path::Path::new(\"../../contracts\");\n\
+             let _ = std::path::Path::new(\"../../kit/src\");\n\
+             let _ = std::path::Path::new(\"../tree/unit.toml\");\n\
+             }\n",
+        );
+        set(
+            &mut mem,
+            "units/tree/src/lib.rs",
+            "// include_str!(\"../../cap/unit.toml\")\n\
+             /* include_bytes!(\"../../cap/unit.toml\") */\n\
+             const S: &str = include_str!(\"../../../contracts/tree/evt.tree.changed.v1.schema.json\");\n\
+             const K: &str = include_str!(\"../../../kit/tests/fixtures/redaction.json\");\n\
+             const C: &str = include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../../contracts/common/health.v1.schema.json\"));\n\
+             const OWN: &str = include_str!(\"../unit.toml\");\n\
+             const TEXT: &str = \"include_str!(\\\"../../cap/unit.toml\\\")\";\n\
+             fn tempdir_join(work: &std::path::Path) { let _ = work.join(\"../out/s\"); }\n",
+        );
+        assert_eq!(judged(mem), []);
+    }
+
+    #[test]
+    fn unit_reads_tsv_refuses_unknown_units_self_reads_duplicates_and_bad_rows() {
+        for (tsv, needle) in [
+            ("ghost\tcap\treason\n", "unknown unit \"ghost\""),
+            ("tree\tghost\treason\n", "unknown unit \"ghost\""),
+            ("tree\ttree\treason\n", "read of itself"),
+            ("tree\tcap\tone\ntree\tcap\ttwo\n", "listed twice"),
+            ("tree\tcap\n", "expected"),
+            ("tree\tcap\t   \n", "empty"),
+            ("only-one\n", "expected"),
+        ] {
+            let found = findings(with_unit_reads(Some(tsv)));
+            assert_eq!(found.len(), 1, "{tsv:?} -> {found:?}");
+            assert_eq!(found[0].0, "unit-read", "{found:?}");
+            assert_eq!(found[0].1, UNIT_READS, "{found:?}");
+            assert!(found[0].2.contains(needle), "{tsv:?} -> {found:?}");
+        }
+
+        // The repository's own `unit-reads.tsv` parses with no format, self-read, or
+        // duplicate findings when all of its named units exist.
+        let mut out = Report::new("units");
+        let known: BTreeSet<&str> = [
+            "builder", "cap", "deploy", "install", "release", "rules", "seat-agy", "tester",
+        ]
+        .into_iter()
+        .collect();
+        let allowed = unit_reads(include_str!("../unit-reads.tsv"), &known, &mut out);
+        assert!(out.findings().is_empty(), "{:?}", out.findings());
+        assert!(allowed["install"].contains("rules"));
+        assert!(allowed["install"].contains("release"));
+        assert!(allowed["install"].contains("deploy"));
+        assert!(allowed["install"].contains("seat-agy"));
+        assert!(allowed["tester"].contains("builder"));
+        assert!(allowed["tester"].contains("cap"));
     }
 }

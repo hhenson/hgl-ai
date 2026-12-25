@@ -1,0 +1,9 @@
+# Cross-unit file reads declared for `checks units` (`unit-read` rule, hgl-ai#4751,
+# hgl-ai#5470). One row per pair, separated by tabs: reader unit, target unit, reason.
+# Keep `units/lander/src/past.rs` (`reads`) in step when a row is added or removed.
+install	rules	tests embed `units/rules/unit.toml` (`src/tests/first.rs`)
+install	release	tests embed `units/release/unit.toml` (`src/tests/first.rs`)
+install	deploy	integration tests run `units/deploy/helper` (`tests/integration/pairs.rs`)
+install	seat-agy	integration tests read `units/seat-agy/unit.toml` (`tests/integration.rs`)
+tester	builder	integration tests embed `units/builder` test recipes (`src/integration/repeat/packs.rs`)
+tester	cap	checkout integration test builds `units/cap/Cargo.toml` (`tests/cap.rs`)
