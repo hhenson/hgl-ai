@@ -6060,7 +6060,8 @@ async fn directed_note_checks_control_name_without_legacy_fields() {
     }
     body["seat"] = json!({"kind":"control","name":"designer"});
     body["role"] = json!("designer");
-    body["can_write"] = json!(false);
+    // An assigned control seat works the task itself.
+    body["can_write"] = json!(true);
     directed_note_conflict("assign", start, "controller", "designer").await;
 }
 
@@ -8985,5 +8986,78 @@ async fn a_not_run_stall_that_names_its_seat_by_parts_is_a_row_of_the_task() {
         let mut other = stall;
         other["body"]["parts"]["issue"] = json!(13);
         refuse(&Projector::default(), &c, other, 1, "parts of another task").await;
+    }
+}
+
+/// The coordinator's escalation, its note as the bridge takes it, and the
+/// controller's turn on it (hgl-ai#5125).
+fn escalation(reason: &str) -> [Value; 4] {
+    let mut escalate = park();
+    escalate["body"]["action"] = json!("escalate");
+    escalate["body"]["reason"] = json!(reason);
+    [
+        escalate,
+        example("evt.bridge.note.v1", "taken-escalate-by-topic"),
+        example("evt.bridge.turn.v2", "started-escalate-by-topic"),
+        example("evt.bridge.turn.v2", "ended-escalate-by-topic"),
+    ]
+}
+
+#[tokio::test]
+async fn an_escalated_task_keeps_its_wait_and_reason_in_the_controllers_turn() {
+    let reason = "no family is left to review";
+    let events = escalation(reason);
+    let before = picture_of(&events[..1]).await["doc.state.task.demo.12"].clone();
+    assert_waits(&before, "owner", reason);
+    for n in 2..=events.len() {
+        let shown = picture_of(&events[..n]).await;
+        let task = &shown["doc.state.task.demo.12"];
+        assert_eq!(task["state"], before["state"], "{n} events");
+        assert_eq!(task["waits"], before["waits"], "{n} events");
+    }
+    // The same turn is work on the task where it can write.
+    let [escalate, taken, mut start, _] = events;
+    start["body"]["can_write"] = json!(true);
+    let shown = picture_of(&[escalate, taken, start]).await;
+    let task = &shown["doc.state.task.demo.12"];
+    assert_eq!(task["state"]["name"], "CODING");
+    assert!(task.get("waits").is_none());
+}
+
+#[tokio::test]
+async fn a_wait_for_a_control_seats_turn_stands_until_that_turn_ends() {
+    let [_, taken, start, end] = escalation("");
+    let key = "doc.state.task.demo.12";
+    let before = picture_of(std::slice::from_ref(&taken)).await[key].clone();
+    assert_waits(&before, "turn", "escalate");
+    let during = picture_of(&[taken.clone(), start.clone()]).await[key].clone();
+    assert_eq!(during["state"], before["state"]);
+    assert_eq!(during["waits"], before["waits"]);
+    let after = picture_of(&[taken, start, end]).await[key].clone();
+    assert_eq!(after["state"]["name"], "QUEUED");
+    assert!(after.get("waits").is_none());
+}
+
+#[tokio::test]
+async fn the_line_of_an_escalate_block_or_park_has_its_reason() {
+    for action in ["escalate", "block", "park"] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut short = park();
+        short["body"]["action"] = json!(action);
+        short["body"]["reason"] = json!("no family\nis left");
+        let mut long = short.clone();
+        long["body"]["reason"] = json!("no room ".repeat(60));
+        apply(&p, &c, short, 1).await;
+        apply(&p, &c, long, 2).await;
+        let rows = get(&c, "timeline.demo.12").await["rows"].clone();
+        let first = format!("applied {action}: no family\\nis left");
+        assert_eq!(rows[0]["summary"], first);
+        let cut = rows[1]["summary"].as_str().unwrap();
+        assert!(
+            cut.starts_with(&format!("applied {action}: no room no")),
+            "{cut}"
+        );
+        assert!(cut.len() <= 200 && cut.ends_with('\u{2026}'), "{cut}");
     }
 }
