@@ -293,15 +293,27 @@ fn strip_indent(line: &str) -> Option<&str> {
     (spaces <= 3).then(|| &line[spaces..])
 }
 
-/// Strip leading CommonMark blockquote markers (`>` with up to 3 leading spaces and one
-/// optional space after `>`), returning `(quote_depth, inner_line)`.
-fn strip_quote(mut line: &str) -> (usize, &str) {
-    let mut depth = 0;
-    while let Some(rest) = strip_indent(line).and_then(|s| s.strip_prefix('>')) {
-        depth += 1;
-        line = rest.strip_prefix(' ').unwrap_or(rest);
+/// Strip one CommonMark blockquote marker (`>` with up to 3 leading spaces and one optional
+/// space after `>`).
+fn strip_quote_marker(line: &str) -> Option<&str> {
+    let after = strip_indent(line)?.strip_prefix('>')?;
+    Some(after.strip_prefix(' ').unwrap_or(after))
+}
+
+/// Strip `indent` leading columns (spaces, or a tab advancing up to `indent`).
+fn strip_spaces(line: &str, indent: usize) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut cols = 0;
+    while i < bytes.len() && cols < indent {
+        match bytes[i] {
+            b' ' => cols += 1,
+            b'\t' => cols += 4 - (cols % 4),
+            _ => break,
+        }
+        i += 1;
     }
-    (depth, line)
+    (cols >= indent).then(|| &line[i..])
 }
 
 /// A Markdown code fence marker at the start of a line: its character (`` ` `` or `~`)
@@ -361,21 +373,77 @@ fn is_setext_underline(line: &str) -> bool {
     trimmed[len..].trim_matches([' ', '\t']).is_empty()
 }
 
-/// CommonMark list marker, which cannot be turned into a Setext heading by a later `---`.
-fn is_list_item(line: &str) -> bool {
+/// CommonMark thematic break: up to 3 leading spaces, then at least 3 matching `*`, `-` or
+/// `_` characters with optional spaces or tabs between or after them.
+fn is_thematic_break(line: &str) -> bool {
     let Some(rest) = strip_indent(line) else {
         return false;
     };
     let bytes = rest.as_bytes();
-    if matches!(bytes.first(), Some(b'-' | b'*' | b'+'))
-        && matches!(bytes.get(1), None | Some(b' ' | b'\t'))
-    {
-        return true;
+    let Some(&ch) = bytes.first() else {
+        return false;
+    };
+    if !matches!(ch, b'*' | b'-' | b'_') {
+        return false;
     }
-    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-    (1..=9).contains(&digits)
-        && matches!(bytes.get(digits), Some(b'.' | b')'))
-        && matches!(bytes.get(digits + 1), None | Some(b' ' | b'\t'))
+    let mut count = 0usize;
+    for &b in bytes {
+        if b == ch {
+            count += 1;
+        } else if b != b' ' && b != b'\t' {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+/// If `line` starts a CommonMark list item (and not a thematic break), return
+/// `(content_indent, item_content)`.
+fn strip_list_marker(line: &str) -> Option<(usize, &str)> {
+    if is_thematic_break(line) {
+        return None;
+    }
+    let spaces = line.as_bytes().iter().take_while(|&&b| b == b' ').count();
+    if spaces > 3 {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let after_marker = match bytes.get(spaces) {
+        Some(b'-' | b'*' | b'+') => spaces + 1,
+        Some(b) if b.is_ascii_digit() => {
+            let digits = bytes[spaces..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            if digits > 9 || !matches!(bytes.get(spaces + digits), Some(b'.' | b')')) {
+                return None;
+            }
+            spaces + digits + 1
+        }
+        _ => return None,
+    };
+    let rest = &line[after_marker..];
+    if rest.is_empty() {
+        return Some((after_marker + 1, ""));
+    }
+    if let Some(after_tab) = rest.strip_prefix('\t') {
+        return Some((after_marker + 4 - (after_marker % 4), after_tab));
+    }
+    let gap = rest.as_bytes().iter().take_while(|&&b| b == b' ').count();
+    if gap == 0 {
+        return None;
+    }
+    let used = if gap <= 4 { gap } else { 1 };
+    Some((after_marker + used, &rest[used..]))
+}
+
+fn is_block_starter(line: &str) -> bool {
+    is_setext_underline(line)
+        || is_thematic_break(line)
+        || is_heading(line)
+        || fence_start(line).is_some()
+        || strip_list_marker(line).is_some()
+        || strip_quote_marker(line).is_some()
 }
 
 fn is_repo_byte(b: u8) -> bool {
@@ -398,6 +466,15 @@ fn qualified_repo(bytes: &[u8], hash: usize) -> bool {
         return false;
     }
     start == 0 || bytes[start - 1] != b'#'
+}
+
+/// Whether `bytes[pos]` (an apostrophe inside a single-quoted URL) closes the surrounding
+/// quote rather than sitting inside a path such as `o'neil/#42`.
+fn closes_single_quote(bytes: &[u8], pos: usize) -> bool {
+    let Some(&b) = bytes.get(pos + 1) else {
+        return true;
+    };
+    b.is_ascii_whitespace() || b"#()[]<>,.;:!?\"`".contains(&b)
 }
 
 /// If `line[start..]` begins with `http://` or `https://` (not glued to an ASCII
@@ -423,7 +500,7 @@ fn url_end(line: &str, start: usize) -> Option<usize> {
         let b = bytes[end];
         if b.is_ascii_whitespace()
             || matches!(b, b'<' | b'>' | b'"' | b'`')
-            || (single_quoted && b == b'\'')
+            || (single_quoted && b == b'\'' && closes_single_quote(bytes, end))
         {
             break;
         }
@@ -497,51 +574,100 @@ fn flush_para(para: &mut Vec<&str>, found: &mut Vec<String>) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Container {
+    Quote,
+    List(usize),
+}
+
 fn collect_bare_refs(text: &str, found: &mut Vec<String>) {
+    let mut containers: Vec<Container> = Vec::new();
     let mut fence: Option<(usize, u8, usize)> = None;
     let mut para: Vec<&str> = Vec::new();
-    let mut para_depth = 0usize;
     for line in text.lines() {
         if found.len() > BARE_REF_SHOW {
             return;
         }
-        let (depth, inner) = strip_quote(line);
+        let mut rest = line;
+        let mut matched = 0usize;
+        for &c in &containers {
+            match c {
+                Container::Quote => {
+                    let Some(after) = strip_quote_marker(rest) else {
+                        break;
+                    };
+                    rest = after;
+                }
+                Container::List(indent) => {
+                    if !rest.trim().is_empty() {
+                        let Some(after) = strip_spaces(rest, indent) else {
+                            break;
+                        };
+                        rest = after;
+                    }
+                }
+            }
+            matched += 1;
+        }
         if let Some((fdepth, ch, len)) = fence {
-            if depth >= fdepth {
-                if depth == fdepth && fence_end(inner, ch, len) {
+            if matched >= fdepth {
+                if matched == fdepth && fence_end(rest, ch, len) {
                     fence = None;
+                    containers.truncate(matched);
                 }
                 continue;
             }
             fence = None;
         }
-        if depth != para_depth {
+        if rest.trim().is_empty() {
             flush_para(&mut para, found);
-        }
-        if inner.trim().is_empty() {
-            flush_para(&mut para, found);
+            containers.truncate(matched);
             continue;
         }
-        if !para.is_empty() && is_setext_underline(inner) {
+        if matched < containers.len() {
+            if !para.is_empty() && !is_block_starter(rest) {
+                para.push(rest);
+                continue;
+            }
+            flush_para(&mut para, found);
+            containers.truncate(matched);
+        }
+        if !para.is_empty() && is_setext_underline(rest) {
             para.clear();
             continue;
         }
-        if let Some((ch, len)) = fence_start(inner) {
-            flush_para(&mut para, found);
-            fence = Some((depth, ch, len));
+        loop {
+            if let Some(after) = strip_quote_marker(rest) {
+                flush_para(&mut para, found);
+                containers.push(Container::Quote);
+                rest = after;
+                continue;
+            }
+            if let Some((indent, after)) = strip_list_marker(rest) {
+                flush_para(&mut para, found);
+                containers.push(Container::List(indent));
+                rest = after;
+                continue;
+            }
+            break;
+        }
+        if rest.trim().is_empty() {
             continue;
         }
-        if is_heading(inner) {
+        if let Some((ch, len)) = fence_start(rest) {
+            flush_para(&mut para, found);
+            fence = Some((containers.len(), ch, len));
+            continue;
+        }
+        if is_heading(rest) || is_thematic_break(rest) {
             flush_para(&mut para, found);
             continue;
         }
-        if is_list_item(inner) || (para.is_empty() && strip_indent(inner).is_none()) {
-            flush_para(&mut para, found);
-            scan_line_bare_refs(inner, found);
+        if para.is_empty() && strip_indent(rest).is_none() {
+            scan_line_bare_refs(rest, found);
             continue;
         }
-        para_depth = depth;
-        para.push(inner);
+        para.push(rest);
     }
     flush_para(&mut para, found);
 }
@@ -1208,15 +1334,20 @@ mod tests {
         let why = check_reply(&link_reply).unwrap_err().to_string();
         assert!(why.contains("#88"), "{why}");
 
-        // Ranges after a qualified ref, four-space non-fences, non-Setext breaks, and
-        // single-quoted URLs followed by bare refs are still refused.
+        // Ranges after a qualified ref, four-space non-fences, list continuations and
+        // thematic breaks before Setext underlines, and single-quoted URLs followed by
+        // bare refs are still refused.
         for (text, token) in [
             ("See demo#10-#12.", "#12"),
             ("    ```\nSee #42", "#42"),
             ("See #42\n\n---", "#42"),
             ("- See #42\n---", "#42"),
+            ("- Item\n  See #42\n---", "#42"),
+            ("- Item\nSee #42\n---", "#42"),
+            ("See #42\n***\nPlan\n===", "#42"),
             ("> See #42\n====", "#42"),
             ("See 'https://forge.invalid/page'#42", "#42"),
+            ("See 'https://forge.invalid/o'neil/'#42", "#42"),
             ("> ```rust\n> #51\nSee #62", "#62"),
         ] {
             let reply = json!({"type":"message","text":text});
@@ -1249,11 +1380,17 @@ Second plan for #42
 > Quoted plan for #43
 > ====
 
+- # List heading for #44
+
+- List Setext for #45
+  ===
+
 Qualified: demo#12, demo-#42, demo_#42, team/demo-#9, team/demo_#8, hgl-ai#5351, hgl_spec#7, v3#1.
 Colors and zero: #0, #000, #123abc, #ff00aa.
 URLs: https://forge.invalid/demo/issues/12#42 and http://forge.invalid/page#7
 and [link](https://forge.invalid/demo/issues/12#88) and <https://forge.invalid/a(b)#99>
-and https://[::1]/issues/7#42 and https://forge.invalid/o'neil#42.
+and https://[::1]/issues/7#42 and https://forge.invalid/o'neil/#42
+and 'https://forge.invalid/o'neil/#43'.
 
 ```rust
 // Inside a backtick fence: #51
@@ -1267,6 +1404,10 @@ let x = \"#52\";
 > ```rust
 > // Inside a blockquoted fence: #56
 > ```
+
+- ```rust
+  // Inside a list fence: #57
+  ```
 
 ````markdown
 ```
@@ -1284,7 +1425,7 @@ Still inside a 4-backtick fence: #53
         assert!(reply(context).is_ok());
 
         // A bare ref after a URL on the same line, or after a closed fence, is still caught.
-        let after_url = "https://[::1]/issues/7#42 and https://forge.invalid/o'neil#43 and #99";
+        let after_url = "https://[::1]/issues/7#42 and 'https://forge.invalid/o'neil/#43' and #99";
         let why = reply(after_url).unwrap_err().to_string();
         assert!(
             why.contains("#99") && !why.contains("#42") && !why.contains("#43"),
