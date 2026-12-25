@@ -1076,6 +1076,13 @@ pub trait Hub: Send + Sync {
     /// in the one step that stores a reply, so that a wrapper of a hub has nothing to do.
     async fn answer(&self, request: &Message, body: Value) -> Result<()>;
 
+    /// [`Self::answer`], which itself leaves the reply that is there where the body is the
+    /// kit's refusal as late. The kit does not call this: it is here for the wrappers of a
+    /// hub that pass it on. `true` says that the hub took the answer, not that it is stored.
+    async fn answer_first(&self, request: &Message, body: Value) -> Result<bool> {
+        self.answer(request, body).await.map(|()| true)
+    }
+
     /// Consume the events and notes that match `filters` (`evt.builder.>`, `note.w1`),
     /// from the start of their streams, under the durable name `durable`: what was
     /// acknowledged is not given again to that name.

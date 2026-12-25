@@ -891,6 +891,11 @@ pub async fn answers_first_only_where_none(f: &dyn Fixture) {
             let want = if kept { before } else { next.body(id) };
             assert_eq!(after, want, "{next:?}");
         }
+        // `answer_first` is the same, for a wrapper that passes it on.
+        let before = reply(asker.request(draft(), until).await).body;
+        assert!(unit.answer_first(&m, late().body(id)).await.unwrap());
+        let after = reply(asker.request(draft(), until).await).body;
+        assert_eq!(after, before);
         // Kept until now: a retry joins a request that is not yet acknowledged.
         got.ack().await.unwrap();
     }

@@ -2182,6 +2182,69 @@ async fn an_attempt_overtaken_at_a_part_writes_nothing_more() {
     }
 }
 
+/// Once the parts are written, an attempt whose way gives other values names those, and none
+/// that nobody wrote: its own other side is inline, or has no room.
+#[tokio::test]
+async fn a_written_plan_is_the_only_one_that_a_record_names() {
+    use hgl_ai_kit::way::Side;
+    let ours = long_text(1_000_000);
+    let small = long_text(300_000);
+    for (after, room) in [(long_text(700_000), true), (long_text(900_000), false)] {
+        let mut player = Player::new(&contracts()).unwrap();
+        let hub = player.connect("sample");
+        // The first attempt has `before` in parts, and stops before its record.
+        player.hub.cut("doc.sample.override.o1", 0);
+        let first = Rewrites::new(ours.clone(), json!(1)).start(&player).await;
+        let body = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
+        let request = override_request("o1", "20261218T010000Z", body);
+        player.hub.inject("req.sample.override", request);
+        assert!(first.join().await.is_err());
+        let parts = written(&player, "doc.sample.override-part.");
+        assert_eq!(parts, ["o1.before.1", "o1.before.2"]);
+        // The next would have `after` in parts, by its own values.
+        let unit = Rewrites::new(small.clone(), after.clone());
+        let mut next = unit.start(&player).await;
+        next.wait(|s| s.answered.iter().any(|a| a == "o1")).await;
+        assert_eq!(written(&player, "doc.sample.override-part."), parts);
+        all_fits(&mut player);
+        let [event] = &records(&player)[..] else {
+            panic!("one record")
+        };
+        assert!(event.get("after_parts").is_none());
+        let record: hgl_ai_kit::Record = serde_json::from_value(event.clone()).unwrap();
+        let wants = [(Side::Before, ours.clone()), (Side::After, after)];
+        for (side, want) in wants {
+            let read = record.value(&*hub, "sample", side).await.unwrap();
+            assert!(read == room.then_some(want), "{side:?}");
+        }
+        let reply = reply_of(&player.reply("o1").unwrap().body);
+        let no_room = "loosen did its work, but an event has no room for its record";
+        let refused = Reply::refused(no_room);
+        assert_eq!(reply, if room { Reply::done() } else { refused });
+    }
+}
+
+/// A plan that the kit cannot read refuses its override, and the unit goes on.
+#[tokio::test]
+async fn an_unreadable_plan_is_refused_and_stops_nothing() {
+    let player = Player::new(&contracts()).unwrap();
+    let hub = player.connect("sample");
+    hub.doc_create("doc.sample.override-plan.o1", json!({ "written": 1 }))
+        .await
+        .unwrap();
+    let unit = Rewrites::new(long_text(1_000_000), json!(1));
+    let mut running = unit.start(&player).await;
+    let body = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
+    let reply = override_reply(&player, &mut running, "o1", body.clone()).await;
+    let why = reply.reason.unwrap();
+    assert!(
+        why.contains("cannot read doc.sample.override-plan.o1"),
+        "{why}"
+    );
+    let reply = override_reply(&player, &mut running, "o2", body).await;
+    assert_eq!(reply, Reply::done());
+}
+
 /// Whether a value is inline is decided for the longest sender that there is, so that each
 /// instance of a unit decides alike and can publish the record of another.
 #[tokio::test]
@@ -2268,6 +2331,8 @@ async fn a_pending_claim_over_a_bound_is_refused_or_finished() {
         };
         let refused = reply.state == State::Refused;
         assert_eq!(record.get("cut").is_some(), refused);
+        // No plan and no part, also where the values in parts would not make room.
+        assert_eq!(written(&player, "doc.sample.override-p"), [""; 0]);
         let again = override_reply(&player, &mut running, "o1", body.clone()).await;
         assert_eq!(again, reply.repeated());
     }
