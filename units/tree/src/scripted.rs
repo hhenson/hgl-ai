@@ -111,6 +111,74 @@ fn refresh_blocks_overlapping_edits_and_only_fast_forwards_a_clean_path() {
     }
 }
 
+/// Only Git's refusal of the move itself, with an operation seen in the checkout, blocks the
+/// refresh (hgl-ai#3088).
+#[test]
+fn a_failure_around_the_move_is_no_blocked_refresh() {
+    let begin = [
+        ("rev-parse --verify HEAD", 0, "old"),
+        ("merge-base --is-ancestor new old", 1, ""),
+        ("diff --name-only", 0, "src/a\0"),
+        ("merge-base --is-ancestor old new", 0, ""),
+        ("status --porcelain", 0, ""),
+    ];
+    let open = || {
+        let f = fixture();
+        std::fs::write(f.dir.join("src/.git/MERGE_HEAD"), "").unwrap();
+        f.script.expect(&begin);
+        f
+    };
+    let refresh = |f: &Fixture| {
+        f.trees
+            .refresh_to(&f.dir.join("src"), "topic", "topic", "new")
+    };
+    for read in [true, false] {
+        let f = open();
+        let git_dir = f.dir.join("src/.git");
+        f.script.expect(&[
+            ("merge --ff-only", 128, ""),
+            (
+                "rev-parse --absolute-git-dir",
+                if read { 0 } else { 128 },
+                git_dir.to_str().unwrap(),
+            ),
+        ]);
+        let result = refresh(&f);
+        if read {
+            assert!(matches!(result, Ok(Refresh::Blocked { .. })), "{result:?}");
+        } else {
+            assert!(matches!(result, Err(TreeError::Git { .. })), "{result:?}");
+        }
+        f.script.done();
+    }
+    // A submodule is looked at before the move.
+    let f = open();
+    std::fs::create_dir(f.dir.join("src/.git/modules")).unwrap();
+    let link = format!("160000 {} 0\tsub\0", "a".repeat(40));
+    f.script.expect(&[
+        ("status --porcelain", 0, ""),
+        ("ls-files --stage", 0, &link),
+        ("ls-tree", 128, ""),
+    ]);
+    let result = refresh(&f);
+    assert!(matches!(result, Err(TreeError::Git { .. })), "{result:?}");
+    f.script.done();
+}
+
+#[test]
+fn a_failed_ancestry_check_is_no_divergence() {
+    let f = fixture();
+    f.script.expect(&[
+        ("rev-parse --verify HEAD", 0, "old"),
+        ("merge-base --is-ancestor new old", 128, ""),
+    ]);
+    let result = f
+        .trees
+        .refresh_to(&f.dir.join("src"), "topic", "topic", "new");
+    assert!(matches!(result, Err(TreeError::Git { .. })), "{result:?}");
+    f.script.done();
+}
+
 #[test]
 fn adoption_rechecks_the_remote_and_records_only_a_clean_matching_tip() {
     for (moved, dirty) in [(true, false), (false, true), (false, false)] {

@@ -210,6 +210,23 @@ async fn live_service_and_commands() {
         text.contains("\nhgl_core: only synced\n  sync: not synced: "),
         "{text}"
     );
+
+    // The ways past a stop, with the rights that the hub gives to each side.
+    let again = run(&["release", "again", "hgraph", "--wait", "2m"], &called);
+    assert!(again.status.success(), "{again:?}");
+    let ends = ["release", "abandon", "hgraph", "0.9.42", "--wait", "2m"];
+    let ends = run(&ends, &called);
+    assert!(ends.status.success(), "{ends:?}");
+    let doc = unit.doc_get("doc.release.run.hgraph").await.unwrap();
+    assert_eq!(doc.unwrap().value["state"], "abandoned");
+    let skip = "release override skip no-such-message --reason test --wait 2m";
+    let skip = run(&skip.split(' ').collect::<Vec<_>>(), &called);
+    let refused = String::from_utf8(skip.stderr).unwrap();
+    assert!(
+        refused.contains("skip no-such-message refused"),
+        "{refused}"
+    );
+    assert!(!refused.contains("is not read here"), "{refused}");
 }
 
 /// The unit's copy of a repository, by real Git from a server that wants the token.
