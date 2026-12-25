@@ -896,6 +896,24 @@ fn status_meta(out: &mut String, row: &Value, raw_status: Option<&str>) {
     }
 }
 
+const PLAN_OMIT_REASONS: [&str; 3] = [
+    "left out by the landed recipe",
+    "left out by the override (without)",
+    "iteration build has no comparison base",
+];
+
+/// Whether a `skipped` step row was excluded before execution (and thus omitted from a
+/// running build's `total_steps`), rather than selected and skipped after an earlier failure.
+fn is_plan_omitted(st: &Value) -> bool {
+    if st.get("status").and_then(Value::as_str) != Some("skipped") {
+        return false;
+    }
+    let reason = st.get("reason").and_then(Value::as_str);
+    st.get("trigger_skip").is_some_and(|v| !v.is_null())
+        || st.get("selection").and_then(Value::as_str) == Some("unrelated")
+        || reason.is_some_and(|r| PLAN_OMIT_REASONS.contains(&r))
+}
+
 fn status_steps(out: &mut String, row: &Value, raw_status: Option<&str>) {
     let steps = row
         .get("steps")
@@ -929,11 +947,8 @@ fn status_steps(out: &mut String, row: &Value, raw_status: Option<&str>) {
     }
     let is_active = matches!(raw_status, Some("running" | "queued" | "paused"));
     let pending_remaining = if is_active {
-        let non_skipped = steps
-            .iter()
-            .filter(|st| st.get("status").and_then(Value::as_str) != Some("skipped"))
-            .count();
-        total_steps.map_or(0, |total| total.saturating_sub(non_skipped))
+        let accounted = steps.iter().filter(|st| !is_plan_omitted(st)).count();
+        total_steps.map_or(0, |total| total.saturating_sub(accounted))
     } else {
         0
     };
@@ -1201,12 +1216,15 @@ fn status_extras(out: &mut String, row: &Value) {
     if let Some(plan) = row.get("test_plan").and_then(Value::as_array)
         && !plan.is_empty()
     {
-        let skipped = plan
+        let excluded = plan
             .iter()
-            .filter(|row| row.get("selection").is_some() || row.get("trigger_skip").is_some())
+            .filter(|row| {
+                row.get("selection").is_some_and(|v| !v.is_null())
+                    || row.get("trigger_skip").is_some_and(|v| !v.is_null())
+            })
             .count();
-        let run = plan.len() - skipped;
-        let _ = writeln!(out, "test_plan: {run} run, {skipped} skipped");
+        let selected = plan.len() - excluded;
+        let _ = writeln!(out, "test_plan: {selected} selected, {excluded} excluded");
     }
     if let Some(packed) = row.get("packed").and_then(Value::as_array)
         && !packed.is_empty()
@@ -1490,6 +1508,62 @@ build-4   64G    12.5G  unlimited         0  unlimited  unlimited  r9    ok
         assert!(out.contains("  step-12  pass"), "{out}");
         assert!(out.contains("  compile  running"), "{out}");
         assert!(out.contains("  pack     pending"), "{out}");
+
+        // Selected dependents skipped after a failed prerequisite count toward total_steps,
+        // while plan-omitted skips do not.
+        let running_dep_skip = json!({
+            "v": 1,
+            "id": "20261218-170512-b832fb",
+            "repo": "hgl-ai",
+            "unit": "builder",
+            "purpose": "gate",
+            "platform": "linux",
+            "host": "lab1",
+            "status": "running",
+            "total_steps": 2,
+            "steps": [
+                {"name": "lint", "status": "fail", "exit": 1, "wall_ms": 2000},
+                {
+                    "name": "compile",
+                    "status": "skipped",
+                    "reason": "needs step lint, which did not pass"
+                }
+            ]
+        });
+        let out = super::status(&running_dep_skip);
+        assert!(
+            out.contains("steps:    1 failed, 1 skipped (total 2)\n"),
+            "{out}"
+        );
+        assert!(!out.contains("pending"), "{out}");
+
+        let running_plan_omit = json!({
+            "v": 1,
+            "id": "20261218-170513-b832fc",
+            "repo": "hgl-ai",
+            "unit": "repository",
+            "purpose": "gate",
+            "platform": "linux",
+            "host": "lab1",
+            "status": "running",
+            "total_steps": 2,
+            "steps": [
+                {"name": "docs", "status": "skipped", "selection": "unrelated"},
+                {"name": "compile", "status": "running"}
+            ],
+            "test_plan": [
+                {"name": "unit"},
+                {"name": "docs-links", "selection": "unrelated"},
+                {"name": "nightly", "trigger_skip": "trigger-mismatch"}
+            ]
+        });
+        let out = super::status(&running_plan_omit);
+        assert!(
+            out.contains("steps:    1 running, 1 pending, 1 skipped (total 2)\n"),
+            "{out}"
+        );
+        let plan_line = "test_plan: 1 selected, 2 excluded\n";
+        assert!(out.contains(plan_line), "{out}");
 
         let pass = json!({
             "v": 1,

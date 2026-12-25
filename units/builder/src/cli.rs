@@ -2959,8 +2959,7 @@ mod tests {
             if let Some(way) = want_way {
                 expected["way_out"] = json!(way);
             }
-            let parsed: Value = serde_json::from_str(&raw).unwrap();
-            assert_eq!(parsed, expected, "{id}");
+            assert_eq!(raw, format!("{expected}\n"), "{id}");
         }
     }
 
