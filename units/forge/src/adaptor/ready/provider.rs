@@ -8,7 +8,7 @@ use crate::{
     http::{self, Method, Request},
     sha_at,
 };
-use hgl_ai_kit::hub::is_repo;
+use hgl_ai_kit::{Clock, hub::is_repo};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -393,6 +393,7 @@ impl Ready<'_> {
 
     pub(super) async fn open(
         &self,
+        clock: &dyn Clock,
         intent: &mut Intent,
         base: &str,
         files: &[String],
@@ -414,6 +415,7 @@ impl Ready<'_> {
             .repo
             .url(&format!("{}/pulls", self.api().map_err(NotCreated)?));
         let authorization = self.repo.read_authorization();
+        intent.dispatched_at = Some(clock.now());
         let reply = self
             .repo
             .transport
