@@ -28,6 +28,9 @@ impl Job {
         if !task.is_null() {
             turn["task"] = task;
         }
+        if let Some(about) = turn_about(msg, &turn["task"]) {
+            turn["about"] = json!(about);
+        }
         turn["start"] = start_event(cfg, &turn, Some(msg));
         turn["notice"] = notice(&cfg.seat(), msg);
         let mut request = json!({"turn_id":id,"seat":cfg.seat(),"role":cfg.role,"binding":cfg.binding,
@@ -219,17 +222,55 @@ pub(super) fn dated(turn: &Value) -> bool {
     at.and_then(kit::clock::parse_stamp).is_some()
 }
 
+/// What a turn's `evt.bridge.turn` envelope is about, taken from its admitted
+/// note (`repo`, `issue`, and `pr` when present and consistent with `task`).
+pub(super) fn turn_about(msg: &Message, task: &Value) -> Option<kit::About> {
+    let about = msg.env.about.as_ref()?;
+    let repo = about.repo.as_deref().filter(|r| kit::hub::is_repo(r));
+    let repo = repo.map(str::to_owned);
+    let issue = about.issue.filter(|&n| n > 0);
+    let pr = about.pr.filter(|&n| n > 0);
+    if repo.is_none() && issue.is_none() && pr.is_none() {
+        return None;
+    }
+    if let (Some(tr), Some(ti)) = (task["repo"].as_str(), task["issue"].as_u64())
+        && (repo.as_deref().is_some_and(|r| r != tr) || issue.is_some_and(|i| i != ti))
+    {
+        return None;
+    }
+    Some(kit::About {
+        repo,
+        issue,
+        pr,
+        ..Default::default()
+    })
+}
+
+/// The envelope `about` stored on a turn or turn-end row in `doc.bridge.seat`.
+pub(super) fn stored_about(row: &Value) -> Result<Option<kit::About>> {
+    let Some(value) = row.get("about") else {
+        return Ok(None);
+    };
+    ensure!(value.is_object(), "invalid turn about");
+    let about: kit::About = serde_json::from_value(value.clone())?;
+    ensure!(about.extra.is_empty(), "unexpected field in turn about");
+    about.check().map_err(anyhow::Error::msg)?;
+    Ok((about != kit::About::default()).then_some(about))
+}
+
 /// Whether [`publish_start`] would take the turn, before anything is written.
 pub(super) fn startable(bus: &Bus, turn: &Value) -> bool {
     noticed(bus, turn)
         && own_start(turn).is_ok()
+        && stored_about(turn).is_ok()
         && bus.check("evt.bridge.turn.v3", &turn["start"]).is_ok()
 }
 
 pub(super) async fn publish_start(bus: &Bus, turn: &Value) -> Result<()> {
     let id = own_start(turn)?;
+    let about = stored_about(turn)?;
     publish_notice(bus, turn).await?;
-    bus.publish_once("evt.bridge.turn", 3, id, &turn["start"])
+    bus.publish_about("evt.bridge.turn", 3, id, &turn["start"], about.as_ref())
         .await
 }
 
@@ -265,7 +306,11 @@ pub(super) async fn publish_notice(bus: &Bus, turn: &Value) -> Result<()> {
         (claim["note"] == note && claim["match"]["kind"] != "question").then(|| &claim["match"])
     });
     let ask = found.and_then(|ask| ask["id"].as_str());
-    bus.publish_about("evt.bridge.note", 1, &notice_id(id), &end, ask)
+    let about = ask.map(|ask| kit::About {
+        ask: Some(ask.into()),
+        ..Default::default()
+    });
+    bus.publish_about("evt.bridge.note", 1, &notice_id(id), &end, about.as_ref())
         .await
 }
 
@@ -481,6 +526,9 @@ async fn decide(bus: &Bus, doc: &mut Record, mut next: Value, out: &TurnOut) -> 
     bus.check("evt.bridge.turn.v3", &event)?;
     let mut end =
         json!({"id":turn["end_id"],"body":event,"model_ran":out.model_ran,"published":false});
+    if let Some(about) = turn.get("about") {
+        end["about"] = about.clone();
+    }
     match deputy::died(&next, &turn, out)? {
         Some(deputy::Died::Again(row)) => deputy::owe(&mut next, row),
         Some(deputy::Died::Unsure(row)) => {
@@ -525,15 +573,20 @@ pub(super) fn unstated(end: &Value) -> bool {
 pub(super) fn readable(bus: &Bus, value: &Value) -> bool {
     let turns = list(value, "turns").iter();
     let mut owed = turns.filter(|end| unstated(end));
-    let stated = |body: &Value| own(value, body) && bus.check("evt.bridge.turn.v3", body).is_ok();
+    let stated = |end: &Value| {
+        own(value, &end["body"])
+            && stored_about(end).is_ok()
+            && bus.check("evt.bridge.turn.v3", &end["body"]).is_ok()
+    };
     let told = |end: &Value| {
         let notice = end.get("died");
         notice.is_none_or(|notice| bus.check("evt.bridge.note.v1", notice).is_ok())
     };
-    owed.all(|end| stated(&end["body"]) && told(end))
+    owed.all(|end| stated(end) && told(end))
         && value.get("turn").is_none_or(|turn| {
             list(turn, "notes").len() == 1
                 && dated(turn)
+                && stored_about(turn).is_ok()
                 && match turn.get("start") {
                     Some(start) => own(value, start) && startable(bus, turn),
                     None => missing::noticed(bus, value).is_ok(),
@@ -551,7 +604,8 @@ pub(super) async fn publish_owed(bus: &Bus, doc: &mut Record) -> Result<()> {
         ensure!(own(&doc.value, &end["body"]), "foreign turn");
         // One that the hub confirmed can have left it since, and is not stated twice.
         if end["published"] == false {
-            bus.publish_once("evt.bridge.turn", 3, id, &end["body"])
+            let about = stored_about(end)?;
+            bus.publish_about("evt.bridge.turn", 3, id, &end["body"], about.as_ref())
                 .await?;
         }
         if let Some(notice) = end.get("died") {
@@ -617,5 +671,171 @@ mod tests {
         decide(&bus, &mut doc, value, &out).await.unwrap();
         let kept: Vec<_> = list(&doc.value, "turns").iter().map(|t| &t["id"]).collect();
         assert_eq!(kept, ["end-2", "end-3"]);
+    }
+
+    #[test]
+    fn turn_about_keeps_only_matching_repo_issue_and_pr() {
+        let head = "1111111111111111111111111111111111111111";
+        let note = |about: Option<kit::About>| {
+            let mut draft = Draft::new("note.review", json!({}));
+            if let Some(about) = about {
+                draft = draft.about(about);
+            }
+            let (env, body) = draft.stamp("coordinator", &kit::ScriptedClock::at_epoch());
+            Message {
+                env,
+                body,
+                place: kit::Place::new("notes", 1),
+            }
+        };
+        let task = json!({"repo":"demo","issue":12});
+        let full = note(Some(kit::About {
+            repo: Some("demo".into()),
+            issue: Some(12),
+            pr: Some(40),
+            head: Some(head.into()),
+            ask: Some("ask-1".into()),
+            step: Some("step-1".into()),
+            ..Default::default()
+        }));
+        assert_eq!(
+            turn_about(&full, &task),
+            Some(kit::About {
+                repo: Some("demo".into()),
+                issue: Some(12),
+                pr: Some(40),
+                ..Default::default()
+            })
+        );
+        let direct = note(Some(kit::About {
+            repo: Some("demo".into()),
+            pr: Some(40),
+            ..Default::default()
+        }));
+        assert_eq!(
+            turn_about(&direct, &Value::Null),
+            Some(kit::About {
+                repo: Some("demo".into()),
+                pr: Some(40),
+                ..Default::default()
+            })
+        );
+        // Foreign repo or issue relative to the turn's task is dropped.
+        let other_repo = note(Some(kit::About {
+            repo: Some("other".into()),
+            pr: Some(40),
+            ..Default::default()
+        }));
+        assert_eq!(turn_about(&other_repo, &task), None);
+        let other_issue = note(Some(kit::About {
+            repo: Some("demo".into()),
+            issue: Some(99),
+            pr: Some(40),
+            ..Default::default()
+        }));
+        assert_eq!(turn_about(&other_issue, &task), None);
+        let ask_only = note(Some(kit::About {
+            ask: Some("ask-1".into()),
+            ..Default::default()
+        }));
+        assert_eq!(turn_about(&ask_only, &task), None);
+        assert_eq!(turn_about(&note(None), &task), None);
+
+        // stored_about accepts absent, empty, and valid objects, and rejects malformed ones.
+        assert_eq!(stored_about(&json!({})).unwrap(), None);
+        assert_eq!(stored_about(&json!({"about":{}})).unwrap(), None);
+        let row = json!({"about":{"repo":"demo","issue":12,"pr":40}});
+        assert_eq!(
+            stored_about(&row).unwrap(),
+            Some(kit::About {
+                repo: Some("demo".into()),
+                issue: Some(12),
+                pr: Some(40),
+                ..Default::default()
+            })
+        );
+        for bad in [
+            json!({"about":"bad"}),
+            json!({"about":null}),
+            json!({"about":{"pr":0}}),
+            json!({"about":{"repo":"bad repo"}}),
+            json!({"about":{"repo":"demo","extra_field":1}}),
+        ] {
+            assert!(stored_about(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn control_turn_publishes_and_replays_admitted_note_about() {
+        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let bus = Bus {
+            hub: p.connect("bridge.first"),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let cfg = SeatConfig {
+            name: "desk".into(),
+            role: "architect".into(),
+            binding: json!({"host":"first","family":"claude"}),
+            text: String::new(),
+        };
+        let (env, body) = Draft::new("note.signoff", json!({"text":"Sign off"}))
+            .id("sign-1")
+            .about(kit::About {
+                repo: Some("demo".into()),
+                issue: Some(12),
+                pr: Some(40),
+                head: Some("1111111111111111111111111111111111111111".into()),
+                ..Default::default()
+            })
+            .stamp("coordinator", bus.hub.clock().as_ref());
+        let msg = Message {
+            env,
+            body,
+            place: kit::Place::new("notes", 1),
+        };
+        let job = Job::new(&cfg, &Value::Null, 1, &msg, 1, bus.hub.clock().now());
+        let expected = kit::About {
+            repo: Some("demo".into()),
+            issue: Some(12),
+            pr: Some(40),
+            ..Default::default()
+        };
+        assert_eq!(job.turn["about"], json!(expected));
+
+        // Publish start and verify idempotent replay checks envelope about.
+        job.publish(&bus).await.unwrap();
+        let started = bus.hub.fetch(&job.id).await.unwrap().unwrap();
+        assert_eq!(started.env.about.as_ref(), Some(&expected));
+        job.publish(&bus).await.unwrap();
+        let mut wrong = job.turn.clone();
+        wrong["about"]["pr"] = json!(41);
+        assert!(publish_start(&bus, &wrong).await.is_err());
+
+        // Decide and publish end: carries the same envelope about.
+        let name = seat::document("desk");
+        let value = json!({"seat":cfg.seat(),"serving":"first","turn":job.turn});
+        let revision = bus.hub.doc_create(&name, value.clone()).await.unwrap();
+        let mut doc = Record {
+            name,
+            revision: Some(revision),
+            value: value.clone(),
+            writing: None,
+        };
+        let mut out = TurnOut::failed("restart");
+        (out.outcome, out.ending) = ("clean".into(), None);
+        decide(&bus, &mut doc, value, &out).await.unwrap();
+        let end_id = job.turn["end_id"].as_str().unwrap();
+        let ended = bus.hub.fetch(end_id).await.unwrap().unwrap();
+        assert_eq!(ended.env.about.as_ref(), Some(&expected));
+
+        // Malformed stored about fails readable() before claim/publication.
+        let mut bad = doc.value.clone();
+        bad["turns"][0]["published"] = json!(false);
+        bad["turns"][0]["about"] = json!({"pr":0});
+        assert!(!readable(&bus, &bad));
     }
 }
