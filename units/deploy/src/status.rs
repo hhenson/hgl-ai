@@ -1591,7 +1591,9 @@ fn render_with_context(value: &Value, raw: Option<&SetIndex>) -> String {
         }
         for (unit, hosts) in &raw.signed_release_hosts {
             if index.release_builds.contains_key(unit) {
-                index.signed_release_hosts.insert(unit.clone(), hosts.clone());
+                index
+                    .signed_release_hosts
+                    .insert(unit.clone(), hosts.clone());
             }
         }
     }
@@ -3060,7 +3062,9 @@ mod tests {
         assert_eq!(a["set"]["flight"]["signed"]["order"]["host"], "host-a");
         let refused = hub.refused_reads();
         assert!(
-            !refused.iter().any(|(_, k)| k.starts_with("doc.deploy.host")),
+            !refused
+                .iter()
+                .any(|(_, k)| k.starts_with("doc.deploy.host")),
             "targeted --host should not enumerate or read other hosts: {refused:?}"
         );
     }
@@ -3298,7 +3302,13 @@ mod tests {
             "units": {"builder": unit_rec_build(V_B, V_A, B_BLD_1, "idle", None)},
             "restarts": {}
         });
-        update_doc(&deploy, "doc.deploy.host.host-a", ha_settled_b1, ha_doc.revision).await;
+        update_doc(
+            &deploy,
+            "doc.deploy.host.host-a",
+            ha_settled_b1,
+            ha_doc.revision,
+        )
+        .await;
         let host_b = json!({
             "running_version": "0.1.0",
             "updated_at": "20261225T000000Z",
