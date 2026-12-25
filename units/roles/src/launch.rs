@@ -147,22 +147,26 @@ fn cap(env: &Env, j: &Job, cwd: &Path, session: &Path, binding: &Path) -> Result
     if j.writes() {
         cmd.arg("--writable").arg(cwd);
     }
-    cmd.arg("--writable")
-        .arg(session)
-        .args([
-            "--",
-            &format!("seat-{}", b.runtime),
-            "run",
-            "--account",
-            &b.account,
-            "--serves",
-            &j.serves(),
-            "--binding",
-        ])
-        .arg(binding)
-        .arg("--cwd")
-        .arg(cwd)
-        .args(["--model", &b.model]);
+    cmd.arg("--writable").arg(session);
+    // Agy opens a pseudo-terminal for each command of its agent. Without this the
+    // sandbox on Linux refuses it, and the agent can read but not run anything.
+    if b.runtime == "agy" {
+        cmd.arg("--terminal");
+    }
+    cmd.args([
+        "--",
+        &format!("seat-{}", b.runtime),
+        "run",
+        "--account",
+        &b.account,
+        "--serves",
+        &j.serves(),
+        "--binding",
+    ])
+    .arg(binding)
+    .arg("--cwd")
+    .arg(cwd)
+    .args(["--model", &b.model]);
     if let Some(effort) = &b.effort {
         cmd.args(["--effort", effort]);
     }

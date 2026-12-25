@@ -361,6 +361,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     if let Some((repo, writer)) = ours(ingress, &comment) {
         let posted = post(repo, writer, &comment).await;
         posted.map_err(|why| (comment.name(), why))?;
+        ingress.changed(&comment.repo, comment.pr);
     }
     comment.settled = true;
     comment.text.clear();
