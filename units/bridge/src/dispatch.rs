@@ -568,6 +568,7 @@ impl SeatRt {
             .control_inbox(&format!("control-{}", cfg.name), &cfg.name)
             .await?;
         let owed = held::Owed::open(&inbox, bus.hub.clock().now());
+        let gather = gather::Gather::open(bus.hub.clock().now(), inbox.opened_through);
         let inbox = inbox.deliveries;
         let mut seat = Self {
             cfg,
@@ -582,6 +583,7 @@ impl SeatRt {
             inbox,
             replays: requests::Replays::new(),
             owed,
+            gather,
             pending: VecDeque::new(),
             known: Default::default(),
             desk: Default::default(),
@@ -633,7 +635,11 @@ impl SeatRt {
     }
 
     pub async fn on_delivery(&mut self, bus: &Bus, d: Delivery) -> Result<()> {
+        if d.subject == gather::TICK {
+            return self.ticked(bus, d).await;
+        }
         self.owed.given(&d);
+        self.gather.came(bus.hub.clock().now(), d.place().seq);
         let Ok(msg) = &d.message else {
             return Ok(d.term().await?);
         };
@@ -654,14 +660,19 @@ impl SeatRt {
 
     /// Queue a note for this seat, or settle it by what its document says.
     /// `moved`: the place of the note that brought it from another seat.
-    async fn take_in(&mut self, bus: &Bus, d: Delivery, moved: Option<kit::Place>) -> Result<()> {
+    pub(super) async fn take_in(
+        &mut self,
+        bus: &Bus,
+        d: Delivery,
+        moved: Option<kit::Place>,
+    ) -> Result<()> {
         let msg = d.message.as_ref().ok().context("no message")?;
         let to = ways::addressee(&self.cfg.name, msg)?;
         // Redelivery replaces the handle, even while the command is out.
-        let running = self.running.as_mut().and_then(|r| r.delivery.as_mut());
+        let running = self.running.iter_mut().flat_map(|r| r.deliveries_mut());
         let ends = self.ends.values_mut();
         let ends = ends.filter_map(|(run, _)| run.delivery.as_mut());
-        let held = running.into_iter().chain(&mut self.pending).chain(ends);
+        let held = running.chain(&mut self.pending).chain(ends);
         if let Some(held) = held.into_iter().find(|p| p.place() == d.place()) {
             self.known.again(held, d, moved).await?;
         } else {
@@ -717,6 +728,7 @@ impl SeatRt {
         let mut body = json!({"seat":self.cfg.seat(),"role":self.cfg.role,
             "activity":self.activity.advertise()});
         self.bound().stamp_binding(&mut body);
+        let queued = self.kept_back(state, &record.value);
         if let Some(profile) = self.cfg.binding.get("profile") {
             body["profile"] = profile.clone();
         }
@@ -734,6 +746,9 @@ impl SeatRt {
                 // The deputy's, for what follows its turn.
                 turn.remove("spoke");
                 turn.remove("again");
+                turn.remove("more");
+                turn.remove(gather::ABOUTS);
+                turn.remove(gather::ENDED_BY);
                 // Private to the bridge, for evt.roles.run (hgl-ai#5247).
                 turn.remove(accounts::TURN_ACCOUNT);
             }
@@ -743,10 +758,10 @@ impl SeatRt {
         } else if state.stopped {
             "stopped"
         } else if state.invalid {
-            body["held"] = json!({"reason":passed::UNREAD,"queued":self.pending.len()});
+            body["held"] = json!({"reason":passed::UNREAD,"queued":queued});
             "held"
         } else if deputy::is(&self.cfg) {
-            let (status, held) = self.desk.status(state, &self.cfg, self.pending.len());
+            let (status, held) = self.desk.status(state, &self.cfg, queued);
             if let Some(held) = held {
                 body["held"] = held;
             }
@@ -756,14 +771,12 @@ impl SeatRt {
                 .iter()
                 .find_map(|d| state.holding(&self.cfg, &task(d.message.as_ref().ok()?)))
         }) {
-            body["held"] = json!({"id":h.id,"rules":state.revision,"reason":h.reason,"queued":self.pending.len()});
+            body["held"] =
+                json!({"id":h.id,"rules":state.revision,"reason":h.reason,"queued":queued});
             "held"
-        } else if let Some((status, held)) = state.login_status(
-            &self.cfg,
-            &Value::Null,
-            self.pending.len(),
-            bus.hub.clock().now(),
-        ) {
+        } else if let Some((status, held)) =
+            state.login_status(&self.cfg, &Value::Null, queued, bus.hub.clock().now())
+        {
             if !held.is_null() {
                 body["held"] = held;
             }
@@ -803,11 +816,18 @@ impl SeatRt {
         if deputy && !self.retiring {
             self.choose(bus, state).await?;
         }
+        if !self.retiring {
+            self.follow_ticks(bus, state).await?;
+        }
         if self.retiring || self.running.is_some() || self.desk.forgetting {
             return Ok(());
         }
         if self.close_again(bus, state, opts, turns).await? {
             return Ok(());
+        }
+        if !deputy::is(&self.cfg) {
+            self.reassemble(bus).await?;
+            self.survey(bus, state).await?;
         }
         if self.pending.is_empty() {
             return Ok(());
@@ -816,13 +836,16 @@ impl SeatRt {
         let mut doc = bus.record(&self.doc).await?;
         let seat_journal = journal(bus, &doc.name, &doc.value).await?;
         let mut own = doc.value.clone();
+        let due = gather::Due::of(&self.cfg.role, &state.rules, &own);
+        let due = due.through(self.gather.covers());
+        let whole = self.gather.whole(bus.hub.clock().now());
         // Leave moved notes in place. Scan each delivery at most once so
         // it cannot block another task in the same admission pass.
         let mut i = 0;
         let mut stays = BTreeMap::new();
         // A note of the deputy waits, and those after it with it.
         let mut behind = false;
-        let (key, old, mut note, found, account) = loop {
+        let (key, old, note, found, account, kept) = loop {
             let Some(d) = self.pending.get(i) else {
                 return Ok(());
             };
@@ -834,7 +857,9 @@ impl SeatRt {
             } else if topic.is_some() {
                 (state.holding(&self.cfg, &task(msg)).is_some(), None)
             } else {
-                let held = state.holding(&self.cfg, &task(msg)).is_some();
+                // A `deliver` passes the wait for the tick as it passes a hold.
+                let early = due.waits(msg) || (due.with_others(msg) && !whole);
+                let held = early || state.holding(&self.cfg, &task(msg)).is_some();
                 match state.admit(&self.cfg, &task(msg), bus.hub.clock().now()) {
                     Ok(account) => (held, account),
                     Err(_) => (true, state.logins.account(&self.cfg)),
@@ -913,7 +938,7 @@ impl SeatRt {
                     i += 1;
                     continue;
                 }
-                let again = deputy && deputy::owed(&own, &msg.env.id).is_some();
+                let again = deputy::owed(&own, &msg.env.id).is_some();
                 if old.value.get("end").is_some() && !again {
                     d.ack().await?;
                     self.pending.remove(i);
@@ -927,6 +952,17 @@ impl SeatRt {
                 i += 1;
                 continue;
             };
+            if !deputy && gather::is(msg) {
+                let row = deputy::owed(&own, &msg.env.id);
+                let beside = row.map(|row| gather::beside(&self.pending, row, &msg.env.id));
+                let (of, now) = ((msg, d.delivered), bus.hub.clock().now());
+                let job = gather::job(&self.cfg, &own, state, of, beside.transpose()?, now)?;
+                if let Some(why) = gather::too_large(&job, row.is_some())? {
+                    self.known.because(&msg.env.id, why);
+                    i += 1;
+                    continue;
+                }
+            }
             let (at, note) = match old {
                 Some(old) => (Some(old.revision), old.value),
                 None => (
@@ -934,7 +970,7 @@ impl SeatRt {
                     json!({"seat":self.cfg.seat(),"note":msg.env.id,"seq":msg.place.seq}),
                 ),
             };
-            break (key, at, note, found, admitted);
+            break (key, at, note, found, admitted, kept);
         };
         let d = self.pending.remove(i).unwrap();
         let msg = d.message.as_ref().unwrap();
@@ -946,19 +982,38 @@ impl SeatRt {
         let none = Value::Null;
         let topics = if deputy { &none } else { &before["topics"] };
         let now = bus.hub.clock().now();
-        let mut job = Job::new(&cfg, topics, state.revision, msg, d.delivered, now);
+        let mut job = if !deputy && gather::is(msg) {
+            let row = deputy::owed(&before, &msg.env.id);
+            let beside = row.map(|row| gather::beside(&self.pending, row, &msg.env.id));
+            let of = (msg, d.delivered);
+            gather::job(&cfg, &before, state, of, beside.transpose()?, now)?
+        } else {
+            Job::by_rules(&cfg, topics, state, msg, d.delivered, now)
+        };
         job.with_account(account.as_deref());
         let thread = deputy::thread_of(msg).map(str::to_owned);
-        // No session goes on here: roles starts one for each turn with no topic.
-        let ways = &state.rules["ways"];
-        if let Some(ways) = owner_ways::given(ways, state.revision, &cfg.role, None) {
-            job.request["ways"] = ways;
-        }
         let mut again = false;
         if deputy {
             deputy::complete(bus, &mut job, msg, &before).await?;
             deputy::leaves(&mut next, &cfg.binding);
             again = deputy::pay(&mut next, &msg.env.id);
+        }
+        let mut more = Vec::new();
+        if !deputy && gather::is(msg) {
+            let row = deputy::owed(&before, &msg.env.id);
+            // One that a `deliver` let past the tick or a hold goes alone.
+            let first = due.scheduled() && !kept && gather::fits(bus, &self.cfg, msg);
+            if row.is_some() || first {
+                let (cfg, known, pending) = (&self.cfg, &self.known, &mut self.pending);
+                more = gather::others(bus, cfg, known, pending, &mut job, &due, row).await?;
+            }
+            if let Some(row) = row {
+                job.turn["again"] = row.clone();
+                again = deputy::pay(&mut next, &msg.env.id);
+                if let Some(left) = gather::left(&self.pending, row) {
+                    deputy::owe(&mut next, left);
+                }
+            }
         }
         next["turn"] = job.turn.clone();
         next["turn"]["answers"] = replies::ends(&doc.name, &before, msg, found.as_ref());
@@ -966,12 +1021,10 @@ impl SeatRt {
             replies::claim(&mut next["turn"], &msg.env.id, old, found);
         }
         if bus.stopping() {
-            self.pending.insert(i, d);
+            gather::requeue(&mut self.pending, d, more);
             return Ok(());
         }
         doc.save(bus, next.clone()).await?;
-        note["end"] = json!({"kind":"turn","turn":job.id,"at":job.turn["started_at"]});
-        ways::settle(&mut note, "done");
         // A rule, the login's allowance or the reply's work changed during admission.
         // Process it in watch order.
         let changed = !current(bus, state.revision).await?
@@ -984,23 +1037,32 @@ impl SeatRt {
             };
         if changed {
             doc.save(bus, before).await?;
-            self.pending.insert(i, d);
+            gather::requeue(&mut self.pending, d, more);
             return Ok(());
         }
-        // A note that runs again keeps the end that its first turn wrote.
-        if !again {
-            match bus.put(&key, note, old).await {
-                Err(kit::HubError::Conflict { .. }) => {
-                    doc.save(bus, before).await?;
-                    drop(doc);
-                    return self.take_in(bus, d, None).await;
-                }
-                // An unknown outcome must be resolved by recovery, never by
-                // guessing that the note write failed.
-                other => {
-                    other?;
-                }
+        let first = gather::Claim { key, note, at: old };
+        let (mut ours, mut lost) = (Vec::new(), Vec::new());
+        for (d, claim) in std::iter::once((d, first)).chain(more) {
+            // A note that runs again keeps the end that its first turn wrote.
+            if again || claim.write(bus, &job.turn).await? {
+                ours.push(d);
+            } else {
+                lost.push(d);
             }
+        }
+        if ours.is_empty() {
+            doc.save(bus, before).await?;
+            drop(doc);
+            for d in lost {
+                self.take_in(bus, d, None).await?;
+            }
+            return Ok(());
+        }
+        if !lost.is_empty() {
+            let gone = lost.iter().filter_map(|d| d.message.as_ref().ok());
+            let gone: Vec<_> = gone.map(|msg| msg.env.id.clone()).collect();
+            gather::trim(&mut next["turn"], &gone);
+            job.trim(&gone);
         }
         replies::commit(&doc.name, &mut next);
         if doc.value != next {
@@ -1022,7 +1084,8 @@ impl SeatRt {
         self.running = Some(RunningTurn {
             id: job.id.clone(),
             job: job.id.clone(),
-            delivery: Some(d),
+            delivery: Some(ours.remove(0)),
+            more: ours,
             topic: None,
             claims: None,
             login: cfg.binding["account"].clone(),
@@ -1039,6 +1102,10 @@ impl SeatRt {
             link.runs(true);
         }
         turns.spawn(async move { (name, role_service::turn(program, job, relay, rx).await) });
+        // Dropped or moved as the turn started: their documents say what becomes of them.
+        for d in lost {
+            self.take_in(bus, d, None).await?;
+        }
         Ok(())
     }
 }
