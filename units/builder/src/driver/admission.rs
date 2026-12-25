@@ -490,6 +490,9 @@ pub struct Host {
     ledger: Option<Ledger>,
     #[cfg(test)]
     queued: std::sync::Condvar,
+    /// Notified once the pool knows of a launch.
+    #[cfg(test)]
+    known: std::sync::Condvar,
     #[cfg(feature = "integration")]
     pub(crate) blocked: tokio::sync::Notify,
 }
@@ -774,6 +777,8 @@ impl Host {
             ledger,
             #[cfg(test)]
             queued: Default::default(),
+            #[cfg(test)]
+            known: Default::default(),
             #[cfg(feature = "integration")]
             blocked: Default::default(),
         })
@@ -1113,6 +1118,37 @@ impl Host {
         state.notify();
     }
 
+    /// A pool that reads `held` bytes for each step whose launch it knows, and expects no
+    /// growth.
+    #[cfg(all(test, target_os = "linux", feature = "integration"))]
+    pub(crate) fn reading(total: u64, held: u64) -> Arc<Self> {
+        let mut host = Self::new(total, 8, true);
+        let own = Arc::get_mut(&mut host).unwrap();
+        own.rss = Box::new(move |steps| vec![Some(held); steps.len()]);
+        let rules = own.rules.get_mut().unwrap();
+        (rules.growth_percent, rules.largest_percent) = (0, 0);
+        host
+    }
+
+    /// What the running steps are charged, once the pool knows of the launch `nonce`, if
+    /// one is given. `None`: it was not told of that one.
+    #[cfg(all(test, target_os = "linux", feature = "integration"))]
+    pub(crate) fn charged(&self, nonce: Option<&str>) -> Option<u64> {
+        let state = self.state.lock().unwrap();
+        let (mut state, waited) = self
+            .known
+            // test-sleeps: exception: guards the event wait for a launch that is never told
+            .wait_timeout_while(state, Duration::from_secs(60), |s| {
+                nonce.is_some() && !s.running.values().any(|r| r.slice.as_deref() == nonce)
+            })
+            .unwrap();
+        if waited.timed_out() {
+            return None;
+        }
+        let (_, view, _) = self.free(&mut state, None, monotonic()).unwrap();
+        Some(view.charged)
+    }
+
     #[cfg(test)]
     pub(super) fn wait_for_queued(&self) {
         let (state, _) = self
@@ -1215,7 +1251,8 @@ impl BuildAdmission {
         });
         loop {
             wait.check()?;
-            // The installer has its own client and holds its entire cap until exit.
+            // The installer has its own client. It holds the permit until it ends, and once
+            // it is launched it is charged as a step is.
             let mut state = self.host.state.lock().unwrap();
             let permit = if bytes > self.host.rules().total {
                 if !client.awaits_pool(&mut state, 0, bytes) {
@@ -1774,6 +1811,8 @@ impl SliceRegistration {
         };
         running.slice = slice;
         running.launched = Some(now);
+        #[cfg(test)]
+        host.known.notify_all();
         // This is optional telemetry. Never rewrite the durable byte charge
         // here. A missing or incomplete update gets no peer RSS credit.
         if let Some(ledger) = &host.ledger

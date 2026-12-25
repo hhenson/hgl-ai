@@ -4,6 +4,7 @@
 //! still has: while the submodule stands there without an edit, nobody works in it and it
 //! follows the pin. An object that is only in the tree proves nothing.
 use super::*;
+use crate::clean::{Judged, Unclean};
 use crate::place::{invalid, publish, real_dir};
 use crate::restore::TIPS_PER_COMMAND;
 use serde::{Deserialize, Serialize};
@@ -431,55 +432,58 @@ impl Trees {
     }
 
     /// Why a submodule of `src` is not clean. One that has not followed the pin yet is.
-    pub(crate) fn submodules_clean(&self, src: &Path) -> std::result::Result<(), String> {
-        let text = |e: TreeError| e.to_string();
-        if !self.has_modules(src).map_err(text)? && self.gitlinks(src).map_err(text)?.is_empty() {
+    pub(crate) fn submodules_clean(&self, src: &Path) -> Judged<()> {
+        if !self.has_modules(src)? && self.gitlinks(src)?.is_empty() {
             return Ok(());
         }
-        let stopped = self
-            .home(src)
-            .and_then(|home| filling(&home))
-            .map_err(text)?;
-        for link in self.gitlinks(src).map_err(text)? {
+        let stopped = filling(&self.home(src)?)?;
+        for link in self.gitlinks(src)? {
             if stopped.as_ref().is_some_and(|f| f.path == link.path) {
                 continue;
             }
             self.submodule_clean(src, &link.path, Some(&link.pin))
-                .map_err(|why| format!("submodule {}: {why}", link.path))?;
+                .map_err(|e| e.within(&link.path))?;
         }
         // Staged work outlives the directory of its submodule.
-        for (label, dir) in self.module_dirs(src).map_err(text)? {
-            if self.retained(&dir).map_err(text)? {
-                return Err(format!("submodule {label}: staged changes"));
+        for (label, dir) in self.module_dirs(src)? {
+            if self.retained(&dir)? {
+                return Err(Unclean::Found("staged changes".into()).within(&label));
             }
         }
         Ok(())
     }
 
-    fn submodule_clean(
-        &self,
-        src: &Path,
-        path: &str,
-        pin: Option<&str>,
-    ) -> std::result::Result<(), String> {
-        let text = |e: TreeError| e.to_string();
-        match self.found(src, path).map_err(text)? {
+    fn submodule_clean(&self, src: &Path, path: &str, pin: Option<&str>) -> Judged<()> {
+        match self.found(src, path)? {
             Found::Empty => return Ok(()),
-            Found::Foreign => return Err("holds files that are not its own".into()),
+            Found::Foreign => {
+                return Err(Unclean::Found("holds files that are not its own".into()));
+            }
             Found::Own => {}
         }
         let at = src.join(path);
         let head = self.head_and_state(&at)?;
-        if pin != Some(&head) && self.placed(&at).map_err(text)?.as_deref() != Some(&head) {
-            return Err("stands at another commit".into());
+        if pin != Some(&head) && self.placed(&at)?.as_deref() != Some(&head) {
+            return Err(Unclean::Found("stands at another commit".into()));
         }
         self.checkout_is_clean(&at, &head)
     }
 
     /// A submodule where tree left it, with no edit.
     pub(crate) fn untouched(&self, src: &Path, path: &str) -> bool {
-        self.found(src, path).is_ok_and(|f| f == Found::Own)
-            && self.submodule_clean(src, path, None).is_ok()
+        self.left_alone(src, path).unwrap_or(false)
+    }
+
+    /// [`Trees::untouched`], where a failed read is no answer.
+    pub(crate) fn left_alone(&self, src: &Path, path: &str) -> Judged<bool> {
+        if self.found(src, path)? != Found::Own {
+            return Ok(false);
+        }
+        match self.submodule_clean(src, path, None) {
+            Ok(()) => Ok(true),
+            Err(Unclean::Found(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Whether the submodule's repository `dir` has work that its forge lacks. Every ref

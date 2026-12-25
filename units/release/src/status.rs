@@ -15,10 +15,11 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
+    cut,
     list::{List, Names},
-    prepare::waits_of,
+    prepare::{IDLE, START, waits_of},
     redact::line,
-    run::{self, Doc, Need, ProofState, Run, State, StepState},
+    run::{self, Doc, Need, ProofState, Run, State, Step, StepState},
     sync::CHECK,
     waits::Waits,
 };
@@ -49,6 +50,8 @@ pub enum Alert {
     Need(Need),
     /// The commit of the landing.
     NoReceipt(String),
+    /// A document of the run that cannot be read, which `of` names.
+    Unread(&'static str),
     /// Another cause, and what it names. It may go by itself.
     Other {
         cause: String,
@@ -73,9 +76,22 @@ impl Stall {
     }
 }
 
+/// Of `override publish`, which every version names and this one cannot carry out.
+const ASKS: &str = "The command asks the owner without it, once a version of the unit serves it \
+                    (hgl-ai#4357)";
+
+/// The stop of a run whose document cannot be read.
+pub fn unread_run(repo: &str, value: &Value, why: &anyhow::Error) -> Stall {
+    let reason = format!(
+        "The run cannot be read: {why:#}. The command ends it, and the next `prepare` begins \
+         anew. A number that it says was abandoned and that cannot be read is not kept."
+    );
+    Stall::new("run", reason, Some(run::way_past(repo, value)))
+}
+
 /// Every stop of a run: the one that it recorded, then what it waits for. A run that is
-/// over has none.
-pub fn stalls(run: &Run, waits: &Waits, list: &List) -> Vec<Stall> {
+/// over has none. `waits`: an error is why they cannot be read.
+pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
     if run.state.over() {
         return Vec::new();
     }
@@ -113,12 +129,23 @@ pub fn stalls(run: &Run, waits: &Waits, list: &List) -> Vec<Stall> {
                     list.to_github(repo),
                 ),
             };
+            let own = &run.repo;
+            let ends = format!("hgl-ai release withdraw {own}");
+            let then = list.release(own).and_then(cut::moves);
+            let then = then.unwrap_or_default();
             let stall = if listed {
+                let what = format!(
+                    "{what} If it never will be, land another one in its place{then}: `{ends}` \
+                     then lets the next `prepare` cut there."
+                );
                 let command = format!("hgl-ai release {verb} {repo}");
                 Stall::new("needs", what, Some(command))
             } else {
-                let what = format!("{what} The release list does not send {repo} to GitHub.");
-                Stall::new("needs", what, None)
+                let what = format!(
+                    "{what} The release list does not send {repo} to GitHub. Land another one in \
+                     its place{then}. The command then lets the next `prepare` cut there."
+                );
+                Stall::new("needs", what, Some(ends))
             };
             stall.alert(Some(Alert::Need(need.clone())))
         }));
@@ -126,6 +153,24 @@ pub fn stalls(run: &Run, waits: &Waits, list: &List) -> Vec<Stall> {
     if run.state != State::Preparing {
         return out;
     }
+    let none = Waits::default();
+    let waits = match waits {
+        Ok(waits) => waits,
+        // Nobody knows then what holds the run, also where every step is done.
+        Err(why) => {
+            let ends = format!("hgl-ai release withdraw {}", run.repo);
+            // The run may have stopped at that already.
+            if run.stop.as_ref().and_then(|stop| stop.command.as_ref()) != Some(&ends) {
+                let what = format!(
+                    "What the run waits for is not known: {why:#}. The command ends the run, and \
+                     the next `prepare` begins anew."
+                );
+                let stall = Stall::new("waits", what, Some(ends));
+                out.push(stall.alert(Some(Alert::Unread("waits"))));
+            }
+            &none
+        }
+    };
     let publish = run.commit.as_ref().map(|c| {
         let repo = &run.repo;
         format!("hgl-ai release override publish {repo} {c} --reason REASON")
@@ -146,16 +191,11 @@ pub fn stalls(run: &Run, waits: &Waits, list: &List) -> Vec<Stall> {
                 // One that is open, or whose fresh attempt is, ends by itself.
                 ProofState::Open | ProofState::Passed | ProofState::Replaced => return None,
                 ProofState::Failed => (
-                    format!(
-                        "The proof on {on} failed.{issue} The command asks the owner without it."
-                    ),
+                    format!("The proof on {on} failed.{issue} {ASKS}."),
                     publish.clone(),
                 ),
                 ProofState::NotRun if proof.status.is_some() => (
-                    format!(
-                        "The commit status for {on} is missing.{issue} The command asks the \
-                         owner without it."
-                    ),
+                    format!("The commit status for {on} is missing.{issue} {ASKS}."),
                     publish.clone(),
                 ),
                 ProofState::NotRun => (
@@ -190,10 +230,7 @@ pub fn stalls(run: &Run, waits: &Waits, list: &List) -> Vec<Stall> {
             };
             let stands = cause.stands.as_ref().filter(|s| !s.is_empty());
             let stands = stands.map(|s| format!(" {s}.")).unwrap_or_default();
-            let what = format!(
-                "{}.{issue}{stands} The command asks the owner without it.",
-                cause.what
-            );
+            let what = format!("{}.{issue}{stands} {ASKS}.", cause.what);
             let landing = cause.key.strip_prefix("review:").filter(|_| cause.never);
             let alert = landing.map(|commit| Alert::NoReceipt(commit.into()));
             out.push(Stall::new(step, what, publish.clone()).alert(alert));
@@ -205,7 +242,7 @@ pub fn stalls(run: &Run, waits: &Waits, list: &List) -> Vec<Stall> {
             };
             let what = format!(
                 "{}{more}: no issue yet, since `max_issues` of [release.prepare] are open or \
-                 the forge has not taken it. The command asks the owner without it.",
+                 the forge has not taken it. {ASKS}.",
                 first.what
             );
             out.push(Stall::new(step, what, publish.clone()));
@@ -218,6 +255,21 @@ pub fn stalls(run: &Run, waits: &Waits, list: &List) -> Vec<Stall> {
         let alert = alert.map(|(cause, of)| Alert::Other { cause, of, kept });
         Stall::new(&note.step, &note.reason, None).alert(alert)
     }));
+    let steps = ["version", "needs", "proof", "reviews", "blockers"];
+    let later = |step: &Step| !steps.contains(&step.name.as_str());
+    if out.is_empty() && steps.iter().all(|step| run.done(step)) && !run.steps.iter().any(later) {
+        // Until the unit rehearses and publishes, a run comes no further.
+        let what = "Every check holds, and this version of the unit does not publish yet \
+                    (hgl-ai#4353 to hgl-ai#4356). Release it by the owner's own command \
+                    (hgl-ai#4340). The command then ends the run.";
+        let command = format!("hgl-ai release withdraw {}", run.repo);
+        let alert = Alert::Other {
+            cause: "not_served".into(),
+            of: "rehearsal".into(),
+            kept: false,
+        };
+        out.push(Stall::new("rehearsal", what, Some(command)).alert(Some(alert)));
+    }
     out
 }
 
@@ -344,6 +396,23 @@ fn sync_of(repo: &str, synced: &Synced) -> (String, Value, Option<Stall>) {
     }
 }
 
+/// What the service says of the runs of one repository that their documents do not: that none
+/// could be started, or that the settings do not name it. Of one that is `open` the first is
+/// from before it: another run is not tried beside it.
+fn started(repo: &str, open: bool, synced: &Synced) -> Vec<Stall> {
+    let checks = synced.iter().flatten().filter(|c| c.level != Level::Ok);
+    let of = |check: &Check| {
+        let named = |prefix: &str| check.name.strip_prefix(prefix) == Some(repo);
+        let step = [(START, "start"), (IDLE, "run")];
+        let (prefix, step) = step.into_iter().find(|(prefix, _)| named(prefix))?;
+        if open && prefix == START {
+            return None;
+        }
+        Some(Stall::new(step, &check.detail, check.fix.clone()))
+    };
+    checks.filter_map(of).collect()
+}
+
 /// Every repository of the list, in its order, first those that are released, then any
 /// other that has a run. A run that cannot be read is named with the others shown, and the
 /// command fails.
@@ -370,6 +439,7 @@ pub async fn status(hub: &dyn Hub, list: &List, synced: &Synced) -> Result<Done>
         let released = list.release(&repo).is_some();
         let listed = released || list.synced(&repo).is_some();
         let mut row = json!({ "repo": repo, "listed": listed, "run": Value::Null, "stops": [] });
+        let mut open = false;
         write!(text, "{}: ", line(&repo)).unwrap();
         if !listed {
             text.push_str("(not in the release list) ");
@@ -384,26 +454,36 @@ pub async fn status(hub: &dyn Hub, list: &List, synced: &Synced) -> Result<Done>
             }) => {
                 // The run is shown without them where they cannot be read.
                 let waits = match waits_of(hub, &run).await {
-                    Ok(waits) => waits,
                     Err(e) if e.is::<HubError>() => return Err(e),
                     Err(e) => {
                         writeln!(text, "what it waits for cannot be read: {e:#}").unwrap();
                         unread.push(repo.clone());
-                        Waits::default()
+                        Err(e)
                     }
+                    waits => waits,
                 };
+                open = !run.state.over();
                 let stops = stalls(&run, &waits, list);
                 text.push_str(&describe(&run));
                 text.push_str(&render(&stops));
                 row["run"] = value;
                 row["stops"] = json!(stops);
             }
-            Some(Doc { run: Err(e), .. }) => {
+            Some(Doc {
+                value, run: Err(e), ..
+            }) => {
                 writeln!(text, "the run cannot be read: {e:#}").unwrap();
+                let stops = [unread_run(&repo, &value, &e)];
+                text.push_str(&render(&stops));
+                row["stops"] = json!(stops);
                 row["error"] = json!(format!("{e:#}"));
                 unread.push(repo.clone());
             }
         }
+        let stops = started(&repo, open, synced);
+        text.push_str(&render(&stops));
+        let shown = row["stops"].as_array_mut().expect("an array");
+        shown.extend(stops.iter().map(|stop| json!(stop)));
         if listed {
             let (said, sync, stall) = sync_of(&repo, synced);
             writeln!(text, "  sync: {said}").unwrap();

@@ -398,9 +398,17 @@ taken for final either.
 
 The health check `triage` shows the seat, the figures and each repository's pass. It
 warns if no seat or more than one has the role: then nothing is sent, and what
-was counted is kept. If a pass does not end,
-`hgl-ai bridge override drop NOTE --at REVISION|none --reason TEXT` ends it (Ways out
-in the bridge's README).
+was counted is kept. It also names the note of a pass that is under way. If that pass
+does not end, the way past it depends on its note (Ways out in the bridge's README):
+
+- A turn has taken it: the limits in roles end the turn, or
+  `hgl-ai bridge end turn TURN --reason TEXT`. `drop` is refused, and names the turn.
+- No turn has taken it: `hgl-ai bridge override drop NOTE --at REVISION|none --reason
+  TEXT` gives it up and so ends the pass. `move` is refused, as the note is the
+  coordinator's. If a bridge has taken the note in, `hgl-ai bridge status` lists it with
+  its `--at`, why it waits and what gets past that. It does not list a note that no
+  bridge has taken in yet, as one sent while the seat's bridge was away: start that
+  bridge, or `drop` the note by the ID that `triage` shows, with `--at none`.
 
 ## The state of each account
 

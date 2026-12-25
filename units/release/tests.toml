@@ -51,10 +51,17 @@ needs = ["step:sync"]
 time = "10m"
 
 [[step]]
+name = "past"
+run = "tests/past"
+parser = "cargo"
+needs = ["step:stops"]
+time = "10m"
+
+[[step]]
 name = "contracts"
 run = "tests/contracts"
 parser = "cargo"
-needs = ["step:stops"]
+needs = ["step:past"]
 time = "10m"
 
 [[step]]
