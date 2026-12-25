@@ -693,6 +693,15 @@ impl Decision {
     pub(crate) fn came_by(&self, id: &str) -> bool {
         decision_id(id) == self.id || id == decision_message(&self.id)
     }
+
+    /// Whether `m`, by whose id it came, has the words of such a message: of the decision, or of the
+    /// answer that it is. A correction changes only the line.
+    pub(crate) fn is_said_in(&self, m: &Message) -> bool {
+        let line = m.body.strip_prefix(DECISION_LINE);
+        let line = line.and_then(|rest| rest.strip_prefix(self.id.as_str()));
+        let answer = self.message == m.id && m.body.starts_with("Answer: ");
+        answer || line.is_some_and(|rest| rest.starts_with(": "))
+    }
 }
 
 /// The least bytes that a record can be set to keep of a text or of a message's links.

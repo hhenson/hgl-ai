@@ -860,10 +860,11 @@ pub(crate) async fn message(hub: &dyn Hub, t: &Thread, id: &str) -> Result<Optio
 }
 
 /// Whether the message `m` of `t`, by the id that the decision `d` rests on, cannot be what it was made
-/// with, as the record was damaged: it was said after the decision, or its place or that of the
-/// decision's own message is in doubt.
+/// with, as the record was damaged: it was said after the decision, or its place or the decision's own
+/// message is in doubt.
 async fn unfit(hub: &dyn Hub, t: &Thread, m: &model::Message, d: &Decision) -> Result<bool> {
-    if m.at > d.at {
+    let own = |m: &&model::Message| m.id.as_deref().is_some_and(|id| d.came_by(id));
+    if m.at > d.at || t.messages.iter().filter(own).any(|m| !d.is_said_in(m)) {
         return Ok(true);
     }
     let id = m.id.as_deref().unwrap_or_default();
@@ -879,7 +880,8 @@ async fn unfit(hub: &dyn Hub, t: &Thread, m: &model::Message, d: &Decision) -> R
 }
 
 /// The numbers in `t` of the messages whose id `is` the one: in the record, and where the record has
-/// dropped one. `None` where one that was dropped has no number that can be read.
+/// dropped one. `None` where one is kept beside the record that has no number of a dropped one, and is
+/// not the whole one of the record's either.
 pub(crate) async fn places(
     hub: &dyn Hub,
     t: &Thread,
@@ -891,23 +893,28 @@ pub(crate) async fn places(
     if t.older == 0 {
         return Ok(Some(all));
     }
-    let in_record = !all.is_empty();
     let of = format!("{WHOLE}{}.", t.id);
     for name in hub.doc_keys(&of).await? {
-        if !name.strip_prefix(&of).is_some_and(is) {
+        let Some(id) = name.strip_prefix(&of).filter(|id| is(id)) else {
             continue;
-        }
-        let n = match hub.doc_get(&name).await {
+        };
+        let whole = match hub.doc_get(&name).await {
             Ok(None) => continue,
-            Ok(Some(doc)) => doc.value["n"].as_u64().filter(|n| *n < t.older),
+            Ok(Some(doc)) => serde_json::from_value::<Whole>(doc.value).ok(),
             Err(HubError::Invalid(_)) => None,
             Err(e) => return Err(e.into()),
         };
-        match n {
+        let Some(Whole { message, n }) = whole else {
+            return Ok(None);
+        };
+        match n.filter(|n| *n < t.older) {
             Some(n) => all.push(n),
-            // It is the whole one of the record's.
-            None if in_record => {}
-            None => return Ok(None),
+            None => {
+                let mut there = t.messages.iter().filter(|m| m.id.as_deref() == Some(id));
+                if !there.any(|m| m.is_of(&message)) {
+                    return Ok(None);
+                }
+            }
         }
     }
     Ok(Some(all))
