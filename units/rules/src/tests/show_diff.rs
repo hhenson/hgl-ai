@@ -39,7 +39,7 @@ async fn show_each_section_empty_populated_and_at_revision() {
     }
 
     let ways = json!({
-        "short": {"text": "Short.", "roles": ["deputy", "all"], "thread": "c-1"}
+        "short": {"text": "Short.", "roles": ["deputy", "all"], "thread": "c-1234abcd"}
     });
     ok(&ctx, &set("ways", "ways", ways.clone())).await;
 
@@ -95,7 +95,7 @@ async fn show_each_section_empty_populated_and_at_revision() {
     let latest = rev(&ok(&ctx, &set("hold", "dispatch_hold.1", hold.clone())).await);
 
     let ways_out = cmd(&ctx, &["rules", "show", "ways"]).await.unwrap();
-    assert_eq!(ways_out.text, "short (deputy, all): Short. [c-1]");
+    assert_eq!(ways_out.text, "short (deputy, all): Short. [c-1234abcd]");
     assert_eq!(ways_out.value, json!({"revision":latest,"ways":ways}));
 
     let sched_out = cmd(&ctx, &["rules", "show", "schedules"]).await.unwrap();
@@ -200,7 +200,9 @@ async fn diff_revisions_default_live_identical_and_unknown() {
     let rev1 = ctx.hub.doc_get(RULES).await.unwrap().unwrap().revision.0;
     let rev2 = rev(&ok(&ctx, &set("e1", "tasks_in_hand", json!(4))).await);
     let rev3 = rev(&ok(&ctx, &set("e2", "repos", json!(["hgl-ai", "hgl-compiler"]))).await);
-    let rev4 = rev(&ok(&ctx, &set("e3", "stall_limits.turn_timeout", json!("3h"))).await);
+    let mut limits = current(&ctx).await["stall_limits"].clone();
+    limits["turn_timeout"] = json!("3h");
+    let rev4 = rev(&ok(&ctx, &set("e3", "stall_limits", limits)).await);
     let rev5 = rev(&ok(&ctx, &set("e4", "tasks_in_hand", Value::Null)).await);
 
     let r1 = rev1.to_string();

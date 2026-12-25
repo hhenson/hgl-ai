@@ -700,11 +700,14 @@ async fn show_sections_and_diff_revisions() {
         "--reason",
         "add way",
     ]);
+    let mut updated_limits = initial["document"]["stall_limits"].clone();
+    updated_limits["turn_timeout"] = json!("3h");
+    let updated_limits = updated_limits.to_string();
     run_json(&[
         "rules",
         "set",
-        "stall_limits.turn_timeout",
-        r#""3h""#,
+        "stall_limits",
+        &updated_limits,
         "--reason",
         "longer turn",
     ]);
