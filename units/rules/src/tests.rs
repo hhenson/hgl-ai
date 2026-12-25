@@ -8,6 +8,7 @@ mod lifecycle;
 mod relay;
 mod repos;
 mod review;
+mod show_diff;
 mod tap;
 mod ways;
 

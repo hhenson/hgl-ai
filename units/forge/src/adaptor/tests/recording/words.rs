@@ -1398,6 +1398,65 @@ async fn the_worker_does_not_settle_what_an_unskip_is_writing() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_correction_waits_for_an_unskip_that_is_writing_the_original() {
+    for lost in [false, true] {
+        let (mut rig, mut running, stall) = stalling(false).await;
+        let owner = rig.bus.connect("owner");
+        let first = draft(decisions::DECIDED, "blocked", decision("dec-1"), None);
+        owner.publish(first).await.unwrap();
+        running.wait(|s| s.handled.len() == 1).await;
+        // Without the rules' issue it fails before touching the decision's place.
+        rig.go();
+        rig.idle().await;
+        assert_eq!(ask(&rig.bus, "skip").await, "done");
+        rig.later().await;
+        rig.stop();
+        assert_eq!((rig.all(), rig.owed()), (0, None));
+        // Now the rules put the original on demo#30, and its correction names demo#13 alone.
+        rig.rule(30).await;
+        let given = json!({"what":"corrected","issue":"demo#13"});
+        let given = with(decision("dec-1"), given);
+        let given = draft(decisions::DECIDED, "given", given, None);
+        owner.publish(given).await.unwrap();
+        running.wait(|s| s.handled.len() == 2).await;
+        if lost {
+            rig.forge(|f| f.answers = [None].into());
+        }
+        // The unskip holds the decision's turn while reading demo#30, before any place is saved.
+        stall.on.store(true, Ordering::SeqCst);
+        let mut unskip = Box::pin(ask(&rig.bus, "unskip"));
+        tokio::select! {
+            biased;
+            state = &mut unskip => panic!("{state} before the forge answered"),
+            () = stall.reached.notified() => (),
+        }
+        let place = rig.ingress.hub.doc_get(&place_of("dec-1")).await.unwrap();
+        assert!(place.is_none());
+        // The worker tries the correction meanwhile and waits on the same turn.
+        let mut work = Box::pin(decisions::work(rig.ingress.clone()));
+        assert!(futures::poll!(&mut work).is_pending());
+        assert_eq!(rig.all(), 0);
+        stall.on.store(false, Ordering::SeqCst);
+        stall.release.notify_waiters();
+        let expected = if lost { "refused" } else { "done" };
+        assert_eq!(unskip.await, expected);
+        tokio::select! {
+            biased;
+            () = &mut work => unreachable!(),
+            () = rig.idle() => (),
+        }
+        let texts = rig.at(30);
+        assert_eq!((texts.len(), rig.at(13).len(), rig.owed()), (2, 1, None));
+        has(&texts[0], &["**Decision of the owner `dec-1`**"]);
+        assert!(!texts[0].contains("newest word"), "{}", texts[0]);
+        let moved = "It was recorded on demo#30. It is now about demo#13.";
+        has(&texts[1], &["Correction", "`dec-1`", moved]);
+        has(&rig.at(13)[0], &["Correction", "`dec-1`", moved]);
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_unskip_sees_the_correction_that_the_worker_is_writing() {
     let first = with(decision("dec-1"), json!({"issue":"demo#12"}));
     let moved = json!({"what":"corrected","issue":"demo#13","was_issue":"demo#12"});

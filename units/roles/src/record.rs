@@ -61,7 +61,8 @@ impl Draft {
             if !j.apart() {
                 r["start_head"] = json!(start);
             }
-            r["can_write"] = json!(j.writes());
+            // A probe branch is not the task's.
+            r["can_write"] = json!(j.writes() && !j.test_writer());
             r["family"] = json!(b.family);
             r["account"] = json!(b.account);
             r["runtime"] = json!(b.runtime);
