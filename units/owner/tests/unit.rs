@@ -783,6 +783,71 @@ async fn a_note_has_its_place_and_the_model() {
     }
 }
 
+/// A choice that stays is the thread's for each later message that names none, until the next
+/// one that stays.
+#[tokio::test]
+async fn a_model_chosen_later_stays() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    fleet.give_deputy(None, &["quick", "deep", "long"]).await;
+    let stays = |mut body: Value, stays: bool| {
+        body["model_stays"] = json!(stays);
+        body
+    };
+    let c = fleet.said("r-1", chosen(start("A model"), "quick")).await;
+    let say = |text: &str| say(&c, text);
+    for (id, body, of_thread) in [
+        (
+            "r-2",
+            stays(chosen(say("From now on"), "deep"), true),
+            "deep",
+        ),
+        ("r-3", say("Which?"), "deep"),
+        (
+            "r-4",
+            stays(chosen(say("Only this"), "quick"), false),
+            "deep",
+        ),
+        ("r-5", chosen(say("This too"), "quick"), "deep"),
+        ("r-6", say("And now?"), "deep"),
+        ("r-7", stays(chosen(say("Another"), "long"), true), "long"),
+        ("r-8", say("At last?"), "long"),
+    ] {
+        fleet.said(id, body).await;
+        assert_eq!(fleet.thread(&c).await["model"], of_thread, "{id}");
+    }
+    // The same request again sets nothing back.
+    let again = stays(chosen(say("From now on"), "deep"), true);
+    let again = fleet.owner_says("console", "r-2", again).await;
+    assert_ne!(again.state, State::Refused);
+    let before = fleet.thread(&c).await;
+    assert_eq!(before["model"], "long");
+
+    let none = fleet
+        .owner_says("console", "r-9", stays(say("No model"), true))
+        .await;
+    assert!(refusal(&none).contains("`model_stays`"));
+    let unknown = stays(chosen(say("Not there"), "best"), true);
+    let unknown = fleet.owner_says("console", "r-10", unknown).await;
+    assert!(refusal(&unknown).contains("\"best\""));
+    assert_eq!(fleet.thread(&c).await, before);
+
+    let notes = fleet.notes(8).await;
+    for (message, model) in [
+        ("r-1", "quick"),
+        ("r-2", "deep"),
+        ("r-3", "deep"),
+        ("r-4", "quick"),
+        ("r-5", "quick"),
+        ("r-6", "deep"),
+        ("r-7", "long"),
+        ("r-8", "long"),
+    ] {
+        let note = notes.iter().find(|n| n.2["message"] == message).unwrap();
+        assert_eq!(note.2["model"], model, "{message}");
+    }
+}
+
 /// What the deputy says keeps what it rests on, and the model that said it.
 #[tokio::test]
 async fn the_deputys_messages_keep_their_links() {

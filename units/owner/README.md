@@ -40,8 +40,9 @@ message, request, health check or start. The health check `inputs` names what is
   names (the deputy, the controller, the architect or a designer), else to the deputy, else,
   where the rules have no section `deputy`, to the controller.
 - `note.said` has its `thread` and `message`, and to the deputy the `model`: the one chosen for
-  that message, or else the one that the conversation was started with. One that is not in
-  `deputy.models` is refused. Where the thread's row has gone from the menu since, the note names
+  that message, or else the thread's: the one that the conversation was started with, or that of
+  the newest message with `model_stays`. One that is not in `deputy.models` is refused, and so is
+  `model_stays` with no `model`. Where the thread's row has gone from the menu since, the note names
   none and the menu's default answers.
 - In a thread of the deputy's no other seat is heard (`may_speak`, `src/store.rs`), but for one
   to which a question of it was passed (below). The deputy is known by
@@ -85,6 +86,8 @@ with what is missing first, and a `context` of the question's own comes after th
   replaced twice.
 - **`links`, `unknown`, `asks_back`, `thread_only`,** on a seat's message, as the seat gave them,
   and `model` from the envelope.
+- **`asked_model`,** on a message of the owner, is read and kept, and not set yet: the contract
+  gets the field first (hgl-ai#5034).
 - **`changes`:** each `evt.rules.changed` that names the thread, `by: command`; and what the gate did.
   The event of a rule that the gate set gives no second one: it has the gate's `request`.
 
