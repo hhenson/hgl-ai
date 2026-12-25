@@ -68,6 +68,11 @@
               "value": "tests"
             }
           ]
+        },
+        "tier3_raises": {
+          "sensitive": [],
+          "baseline": [],
+          "origins": []
         }
       },
       "plain": {
@@ -75,6 +80,11 @@
         "tier_paths": {
           "tier_two_floor": [],
           "docs_or_tests": []
+        },
+        "tier3_raises": {
+          "sensitive": [],
+          "baseline": [],
+          "origins": []
         }
       }
     }
