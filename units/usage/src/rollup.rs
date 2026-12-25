@@ -2186,14 +2186,8 @@ fn render_public_bounded(
     let mut hi = newest.len();
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
-        let candidate = render_public(
-            key,
-            cost,
-            findings,
-            failures,
-            &index.folded,
-            &newest[..mid],
-        )?;
+        let candidate =
+            render_public(key, cost, findings, failures, &index.folded, &newest[..mid])?;
         if json_len(&candidate) <= max_bytes {
             lo = mid;
         } else {
