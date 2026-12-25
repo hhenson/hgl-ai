@@ -44,7 +44,7 @@ impl Fixture {
     }
 
     /// The request for the owner's message in a conversation that names no task.
-    fn in_inbox(&self, role: &str) -> Value {
+    pub fn in_inbox(&self, role: &str) -> Value {
         let path = "roles/note.said.v1.examples/ok/in-a-thread-no-model.json";
         let mut req = self.in_topic(role, contract(path));
         for key in ["topic", "topics", "thread"] {
