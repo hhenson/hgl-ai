@@ -24,17 +24,17 @@ impl<'a> Ask<'a> {
             return None;
         };
         let (mut at, mut reason) = (None, None);
-        let pairs = flags.chunks_exact(2);
-        if key.starts_with("--") || !pairs.remainder().is_empty() {
+        let (pairs, rest) = flags.as_chunks::<2>();
+        if key.starts_with("--") || !rest.is_empty() {
             return None;
         }
-        for pair in pairs {
-            let to = match pair[0] {
+        for [flag, value] in pairs {
+            let to = match *flag {
                 "--at" => &mut at,
                 "--reason" => &mut reason,
                 _ => return None,
             };
-            if to.replace(pair[1]).is_some() {
+            if to.replace(*value).is_some() {
                 return None;
             }
         }
