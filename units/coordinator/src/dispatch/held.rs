@@ -196,6 +196,11 @@ impl Seats {
     pub fn keys(&self, task: &Task) -> impl Iterator<Item = &String> {
         self.of.get(task).into_iter().flatten()
     }
+
+    /// The tasks with a worker that is not cleared.
+    pub fn with_worker(&self) -> BTreeSet<Task> {
+        self.live.keys().cloned().collect()
+    }
 }
 
 /// State's tasks.
@@ -299,7 +304,7 @@ impl Pulls {
 
 /// The open questions to the owner.
 #[derive(Clone, Default)]
-pub(super) struct Questions(BTreeMap<String, Arc<Doc>>);
+pub(crate) struct Questions(BTreeMap<String, Arc<Doc>>);
 
 impl Shape for Questions {
     const PREFIX: &'static str = "doc.owner.thread.";
@@ -314,9 +319,19 @@ impl Shape for Questions {
 }
 
 impl Questions {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Each as its thread.
-    pub fn threads(&self) -> Vec<Value> {
-        self.0.values().map(|doc| doc.value.clone()).collect()
+    pub fn threads(&self) -> impl Iterator<Item = &Value> {
+        self.0.values().map(|doc| &doc.value)
+    }
+
+    /// The revision of this open question's document, if it is open.
+    pub fn revision(&self, id: &str) -> Option<Revision> {
+        let key = format!("{}{id}", Self::PREFIX);
+        self.0.get(&key).map(|doc| doc.revision)
     }
 }
 
@@ -392,6 +407,7 @@ mod tests {
         }
         let set = Set::<Seats>::default();
         let (seats, _) = set.newest(&hub).await.unwrap();
+        assert_eq!(seats.with_worker(), BTreeSet::from([task(7)]));
         let s = seats.snapshot(&[]);
         let workers: Vec<_> = s.workers.keys().cloned().collect();
         assert_eq!(workers, ["impl", "review"].map(|r| task(7).worker(r)));
@@ -407,6 +423,7 @@ mod tests {
         write(&hub, &key("impl", 7), seat("impl", 7, true, 7)).await;
         let (seats, _) = set.newest(&hub).await.unwrap();
         assert!(seats.snapshot(&[]).workers.is_empty());
+        assert!(seats.with_worker().is_empty());
         let keys: Vec<_> = seats.keys(&task(7)).cloned().collect();
         assert_eq!(keys, [key("impl", 7), key("pin", 8), key("review", 7)]);
     }
@@ -497,5 +514,34 @@ mod tests {
         write(&hub, key, json!({"repo":"demo","issue":1})).await;
         let (tasks, _) = set.newest(&hub).await.unwrap();
         assert_eq!(tasks.of(&task(1)).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn open_questions_keep_their_revisions_and_drop_closed_ones() {
+        let hub = client("owner");
+        let thread = |id: &str, state: &str| {
+            json!({"id":id,"kind":"question","state":state,"issue":"demo#7"})
+        };
+        let key = |id: &str| format!("doc.owner.thread.{id}");
+        let rev = hub
+            .doc_create(&key("q-0123abcd"), thread("q-0123abcd", "open"))
+            .await
+            .unwrap();
+        hub.doc_create(&key("q-89abcdef"), thread("q-89abcdef", "answered"))
+            .await
+            .unwrap();
+        let set = Set::<Questions>::default();
+        let (questions, _) = set.newest(&hub).await.unwrap();
+        assert!(!questions.is_empty());
+        assert_eq!(questions.revision("q-0123abcd"), Some(rev));
+        assert_eq!(questions.revision("q-89abcdef"), None);
+        assert_eq!(questions.threads().count(), 1);
+
+        hub.doc_update(&key("q-0123abcd"), thread("q-0123abcd", "answered"), rev)
+            .await
+            .unwrap();
+        let (questions, _) = set.newest(&hub).await.unwrap();
+        assert!(questions.is_empty());
+        assert_eq!(questions.revision("q-0123abcd"), None);
     }
 }
