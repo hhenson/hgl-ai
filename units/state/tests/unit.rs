@@ -9867,8 +9867,7 @@ async fn status_hosts_reads_all_or_one_host_summarizes_load_unreadable_and_masks
             "{opts:?}"
         );
         assert_eq!(
-            empty.text,
-            "HOST POWER DRAIN SEATS MEMCAP FREE UPDATED\n0 hosts (0 unreadable)\n",
+            empty.text, "HOST POWER DRAIN SEATS MEMCAP FREE UPDATED\n0 hosts (0 unreadable)\n",
             "{opts:?}"
         );
     }
@@ -10168,10 +10167,7 @@ async fn status_seats_filters_by_host_and_role_handles_unreadable_and_masks_secr
             &["seats", "--host", "host-a", "--role", "reviewer"],
             &["w3"],
         ),
-        (
-            &["seats", "--role", "implementor", "--host", "host-b"],
-            &[],
-        ),
+        (&["seats", "--role", "implementor", "--host", "host-b"], &[]),
         (&["seats", "--host", "missing-host"], &[]),
     ];
     for (opts, wanted) in cases {

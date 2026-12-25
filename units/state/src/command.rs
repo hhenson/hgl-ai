@@ -779,9 +779,7 @@ impl SeatsFilter {
                     if !ROLES.contains(&name.as_str()) {
                         let roles = ROLES.join(", ");
                         let shown = single_line(value, 128);
-                        return Err(Usage(format!(
-                            "\"{shown}\" is no role; the roles: {roles}"
-                        )));
+                        return Err(Usage(format!("\"{shown}\" is no role; the roles: {roles}")));
                     }
                     filter.role = Some(name);
                 }
@@ -856,7 +854,9 @@ fn validate_host(key: &str, value: &Value) -> Result<String, String> {
     }
     if let Some(seats) = obj.get("seats")
         && !seats.is_null()
-        && !seats.as_array().is_some_and(|r| r.iter().all(Value::is_object))
+        && !seats
+            .as_array()
+            .is_some_and(|r| r.iter().all(Value::is_object))
     {
         return Err("invalid seats field".into());
     }
@@ -887,7 +887,11 @@ fn seat_identifier(obj: &serde_json::Map<String, Value>) -> Option<String> {
         }
         (None, Some(parts)) => {
             let p = parts.as_object()?;
-            let has = |k| p.get(k).and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+            let has = |k| {
+                p.get(k)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+            };
             let valid = match p.get("kind").and_then(Value::as_str)? {
                 "worker" => has("role") && Task::read(parts).is_some(),
                 "control" => has("name"),
