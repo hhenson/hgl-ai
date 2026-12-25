@@ -614,7 +614,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let trees = crate::Trees::new(dir.path().to_owned(), crate::Git::default());
         let kept = WorkRecord::default();
+        let env = crate::Env::new();
         let handler = TurnHandler {
+            env: &env,
             job: &j,
             trees: &trees,
             dir: dir.path(),

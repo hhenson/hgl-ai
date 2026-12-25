@@ -248,3 +248,36 @@ fn a_session_that_goes_on_is_told_a_changed_line_once() {
     let third = told(changed);
     assert!(!third.contains("ways of working"), "{third}");
 }
+
+#[test]
+fn a_closed_question_starts_a_turn_that_owes_no_outcome() {
+    let f = Fixture::control("controller");
+    let note = contract("roles/note.answer.v1.examples/ok/closed-without-an-answer.json");
+    let id = note["env"]["about"]["ask"].as_str().unwrap().to_owned();
+    let req = f.in_topic("controller", note);
+    f.agent(&format!(
+        "{}{}",
+        refused(&format!("ask withdraw {id}"), "late"),
+        refused("note send --kind done --body settled", "note"),
+    ));
+    let r = f.turn(&req);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.no_tree(&r);
+    assert_eq!(kinds(&r), [USAGE]);
+    assert!(f.text("late").contains("no open question of this seat"));
+    assert!(f.text("note").contains("sends no note"));
+    let prompt = f.text("prompt");
+    for part in [
+        id.as_str(),
+        "operator's reason",
+        "no decision of the owner",
+        "owe no outcome",
+        "asked again as q-feedf00e",
+    ] {
+        assert!(prompt.contains(part), "{part}: {prompt}");
+    }
+    let outcome = format!("ask reply {id} --outcome");
+    for absent in ["owner's words", outcome.as_str(), "Without that outcome"] {
+        assert!(!prompt.contains(absent), "{absent}: {prompt}");
+    }
+}

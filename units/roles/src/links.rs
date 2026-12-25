@@ -7,7 +7,7 @@ use crate::{
     base, check_head,
     child::Stop,
     job::Job,
-    limits::Limits,
+    limits::{FORGE_ANSWER, Limits},
     redact::{escape, redact, single_line},
     relay::{FIND, THREADS},
 };
@@ -488,9 +488,11 @@ pub async fn check(j: &Job, stop: &Stop, thread: Option<&str>, body: &Value) -> 
                 let at = (repo, commit);
                 if !fetched.contains_key(&at) {
                     let got = match limits.clone_url(&at.0) {
-                        Ok(url) => base::fetch(&url, at.1.as_deref(), stop.clone())
-                            .await
-                            .map_err(|e| e.to_string()),
+                        Ok(url) => {
+                            base::fetch(&url, at.1.as_deref(), stop.clone(), Some(&FORGE_ANSWER))
+                                .await
+                                .map_err(|e| e.to_string())
+                        }
                         Err(why) => Err(why),
                     };
                     fetched.insert(at.clone(), got);

@@ -249,6 +249,8 @@ pub struct Outbox {
 }
 
 pub struct TurnHandler<'a> {
+    /// Names the host file with the settings.
+    pub env: &'a crate::Env,
     pub job: &'a Job,
     pub trees: &'a Trees,
     /// Where the journal is.
@@ -295,7 +297,12 @@ impl TurnHandler<'_> {
             anyhow::bail!(why);
         }
         ensure!(!j.escalated(), crate::escalate::NO_NOTE);
-        ensure!(!j.owners_words() && !j.woken(), crate::said::NO_NOTE);
+        let no_note = if crate::said::closed(j) {
+            crate::said::NO_NOTE_CLOSED
+        } else {
+            crate::said::NO_NOTE
+        };
+        ensure!(!j.owners_words() && !j.woken(), no_note);
         if j.triage.is_some() {
             return self.count(d);
         }

@@ -1,4 +1,5 @@
-//! The designer's read of a contract change, before its last review (#2693).
+//! The designer's read of a contract change, before its last review (#2693), and
+//! of a change to one of the landing settings' `read_paths` (#5144).
 //! A step of its own and no reviewer kind: it binds nobody, takes no place in
 //! N and is no receipt.
 //!
@@ -10,7 +11,17 @@
 use super::*;
 use crate::{events::Said, review_judge::Held};
 
+// The lander finds the request by this rule, whatever the change touches.
 const RULE: &str = "contract-read";
+
+/// What the texts call the change.
+fn subject(c: &Candidate) -> &'static str {
+    if c.area.contracts {
+        "contract"
+    } else {
+        "change"
+    }
+}
 
 /// The request in force and what came of it.
 #[derive(Serialize, Deserialize)]
@@ -86,9 +97,13 @@ pub(super) fn held(gate: Option<&Gate>, facts: &Checked<'_>) -> Held {
 }
 
 /// The designer's topic of the task, if the designer can read this change.
-fn reader(row: &Row, rules: &Rules) -> Result<Seat, String> {
-    let designer = control(rules, "designer")
-        .ok_or("the contract needs the designer's read, and the rules name no single designer")?;
+fn reader(row: &Row, c: &Candidate, rules: &Rules) -> Result<Seat, String> {
+    let designer = control(rules, "designer").ok_or_else(|| {
+        format!(
+            "the {} needs the designer's read, and the rules name no single designer",
+            subject(c)
+        )
+    })?;
     // A topic's turns count as its control seat's.
     if row
         .review
@@ -96,7 +111,14 @@ fn reader(row: &Row, rules: &Rules) -> Result<Seat, String> {
         .contributors()?
         .contains(&designer.key()?)
     {
-        return Err("the designer wrote this contract change and cannot read it alone".into());
+        let what = if c.area.contracts {
+            "contract change"
+        } else {
+            "change"
+        };
+        return Err(format!(
+            "the designer wrote this {what} and cannot read it alone"
+        ));
     }
     let Seat::Control { name } = designer else {
         return Err("the designer is no control seat".into());
@@ -133,7 +155,7 @@ impl Read {
     }
 
     /// True once the read holds, false while the designer has yet to finish.
-    fn judge(&self, landing: &crate::LandingSettings) -> Result<bool, String> {
+    fn judge(&self, landing: &crate::LandingSettings, what: &str) -> Result<bool, String> {
         // A copy of what a revoked bridge said earlier cannot name a request
         // that came after its cutoff.
         let counts = |sender: &str, seq: u64| {
@@ -145,7 +167,7 @@ impl Read {
             && done.is_none_or(|d| d.seq < o.seq)
         {
             return Err(format!(
-                "the designer does not pass this contract: {}",
+                "the designer does not pass this {what}: {}",
                 o.text
             ));
         }
@@ -271,8 +293,8 @@ impl Handling<'_> {
         Ok(())
     }
 
-    /// Ask the designer once for this visit of a contract change, and say how
-    /// that stands. None for any other change. Without a trigger nothing new
+    /// Ask the designer once for this visit of a change that needs the read,
+    /// and say how that stands. None for any other change. Without a trigger nothing new
     /// goes out. It goes on if the task has to be judged again first, by a new
     /// reading.
     pub(super) async fn contract_read(
@@ -284,10 +306,10 @@ impl Handling<'_> {
         (rules, at): (&Rules, Revision),
         trigger: Option<u64>,
     ) -> Result<ControlFlow<Option<Gate>>> {
-        if !c.area.contracts {
+        if !c.area.needs_read() {
             return Ok(ControlFlow::Break(None));
         }
-        let to = match reader(&j.row, rules) {
+        let to = match reader(&j.row, c, rules) {
             Ok(to) => to,
             Err(why) => return Ok(ControlFlow::Break(Some(Gate::Refused(why)))),
         };
@@ -314,7 +336,7 @@ impl Handling<'_> {
                     request(&j.row.task, c, to, (trigger, *rev, at), supersedes)
                 }
             };
-            j.row.routing.read = Some(Read::new(order.clone()));
+            j.row.routing.read = Some(Box::new(Read::new(order.clone())));
             *rev = j.save(hub, Some(*rev)).await?;
             Box::pin(self.deliver(hub, j, &order, rev, at, false)).await?;
             let read = j.row.routing.read.as_mut().context("missing read")?;
@@ -324,7 +346,7 @@ impl Handling<'_> {
         let newest = j.row.proofs.last_request();
         let read = j.row.routing.read.as_mut().context("missing read")?;
         let before = read.through;
-        let gate = match read.judge(&self.landing) {
+        let gate = match read.judge(&self.landing, subject(c)) {
             Ok(true) => Gate::Open(*read.through.get_or_insert(newest)),
             Ok(false) => Gate::Waits,
             Err(why) => Gate::Refused(why),
@@ -347,7 +369,17 @@ fn request(
     supersedes: Option<String>,
 ) -> Order {
     let id = format!("read-{trigger}-{}-{}", pool.0, crate::review::scope(task));
-    let why = "a contract change: the designer reads it before the last review";
+    let (why, title) = if c.area.contracts {
+        (
+            "a contract change: the designer reads it before the last review",
+            "Contract read",
+        )
+    } else {
+        (
+            "a change to one of `read_paths`: the designer reads it before the last review",
+            "Designer's read of the change",
+        )
+    };
     let mut intent = Intent::new(c, "forward", Some(to), why.into());
     intent.rule = Some(RULE.into());
     let mut order = Order {
@@ -362,11 +394,11 @@ fn request(
         again: None,
         by: None,
     };
-    let (repo, issue) = (&task.repo, task.issue);
+    let (repo, issue, what) = (&task.repo, task.issue, subject(c));
     order.intent.text = Some(format!(
-        "[coord] Contract read {repo}#{} at {}, for {repo}#{issue}. Read only: change and push nothing.\n\n\
+        "[coord] {title} {repo}#{} at {}, for {repo}#{issue}. Read only: change and push nothing.\n\n\
          - repo: {repo}\n- issue: {issue}\n- pr: {}\n- head: {}\n- step: {}\n- ask: {}\n\n\
-         If the contract is right, send one `evt.roles.done` in this turn. Its `about` has the repo, \
+         If the {what} is right, send one `evt.roles.done` in this turn. Its `about` has the repo, \
          issue, pr, head, step and ask above; `ask` is the ID of this note. If it is not, or you \
          cannot read it, send `evt.roles.blocked` with the same `about` and the reason. The last \
          review waits for this. No other text or done counts.",
