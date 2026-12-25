@@ -1477,7 +1477,11 @@ fn unix_only_spans(code: &str, no_comments: &str) -> Vec<(usize, usize)> {
             spans.push((start, end));
         }
     }
-    spans.extend(rust_source::cfg_spans_in(code, no_comments, cfg_excludes_windows));
+    spans.extend(rust_source::cfg_spans_in(
+        code,
+        no_comments,
+        cfg_excludes_windows,
+    ));
     spans
 }
 
@@ -2488,8 +2492,7 @@ fn scan_builders(
             if name == "open" {
                 opened = true;
                 handled.push((a_start, a_end));
-                for (parts, dir_ok) in
-                    resolve_path_args(env, vars, &env.unit_dir, (a_start, a_end))
+                for (parts, dir_ok) in resolve_path_args(env, vars, &env.unit_dir, (a_start, a_end))
                 {
                     let raw = parts.join("/");
                     hits.parts(off, &parts, &raw, is_build_rs || dir_ok, !is_build_rs);
