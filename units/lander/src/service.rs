@@ -2992,7 +2992,10 @@ impl Lander {
             let rest = open.split_off(split);
             let mut batch = open;
             open = rest;
-            if !self.save_gates(lane, r, s, &mut batch, &mut trouble).await? {
+            if !self
+                .save_gates(lane, r, s, &mut batch, &mut trouble)
+                .await?
+            {
                 if !any_sent && open.is_empty() {
                     return trouble.map_or(Ok(true), Err);
                 }
