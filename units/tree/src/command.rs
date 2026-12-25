@@ -329,7 +329,7 @@ impl Tree {
     }
 }
 
-const CELL_MAX_BYTES: usize = 256;
+const CELL_MAX_BYTES: usize = 384;
 const PATH_MAX_BYTES: usize = 512;
 
 fn format_bytes(bytes: u64) -> String {
@@ -401,12 +401,15 @@ fn row_user(row: &Value) -> String {
     };
     match user["kind"].as_str() {
         Some("turn") => {
-            if let Ok(actor) = serde_json::from_value::<place::Actor>(user["seat"].clone()) {
-                format!("turn:{}", actor.written())
-            } else if let Some(turn) = user["turn"].as_str().filter(|s| !s.is_empty()) {
-                format!("turn:{turn}")
-            } else {
-                "turn".to_owned()
+            let seat = serde_json::from_value::<place::Actor>(user["seat"].clone())
+                .ok()
+                .map(|actor| actor.written());
+            let turn = user["turn"].as_str().filter(|s| !s.is_empty());
+            match (seat, turn) {
+                (Some(seat), Some(turn)) => format!("turn:{seat}@{turn}"),
+                (Some(seat), None) => format!("turn:{seat}"),
+                (None, Some(turn)) => format!("turn:{turn}"),
+                (None, None) => "turn".to_owned(),
             }
         }
         Some("build") => match user["build"].as_str().filter(|s| !s.is_empty()) {
@@ -1617,13 +1620,17 @@ mod tests {
         assert!(lines[1].contains("host-a=alpha=1"), "{}", lines[1]);
         assert!(lines[1].contains("task"), "{}", lines[1]);
         assert!(lines[1].contains("v3/q1-fix"), "{}", lines[1]);
-        assert!(lines[1].contains("turn:impl-alpha#1"), "{}", lines[1]);
+        assert!(
+            lines[1].contains("turn:impl-alpha#1@20261225T100000Z-impl"),
+            "{}",
+            lines[1]
+        );
         assert!(lines[1].contains("1.5KiB"), "{}", lines[1]);
         assert!(lines[1].contains(&local_path), "{}", lines[1]);
 
         assert!(lines[2].contains("review"), "{}", lines[2]);
         assert!(
-            lines[2].contains("turn:review-final-alpha#2"),
+            lines[2].contains("turn:review-final-alpha#2@20261225T111500Z-review"),
             "{}",
             lines[2]
         );
@@ -1750,7 +1757,11 @@ mod tests {
         );
         assert!(lines[1].contains("host-a.w1.alpha-10"), "{}", lines[1]);
         assert!(lines[2].contains("host-a=alpha=1"), "{}", lines[2]);
-        assert!(lines[2].contains("turn:impl-alpha#1"), "{}", lines[2]);
+        assert!(
+            lines[2].contains("turn:impl-alpha#1@20261225T100000Z-impl"),
+            "{}",
+            lines[2]
+        );
 
         // Empty result without --json prints clear empty-state line.
         let (code, out, err) = invoke(&["--repo", "missing"]);
