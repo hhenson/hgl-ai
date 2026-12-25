@@ -221,8 +221,10 @@ async fn interrupted_reset_preserves_refusal_before_and_after_commit() {
         assert!(futures::poll!(&mut attempt).is_pending());
         let mut claim = hub.doc_get(&key).await.unwrap().unwrap();
         assert_eq!(claim.value["unsent"], false);
-        // Dispatch time is not stamped before HTTP dispatch.
-        assert!(claim.value.get("sent").is_none());
+        // The reset takes the time of the create with it; dispatch time is not stamped yet.
+        let sent = claim.value.as_object_mut().unwrap().remove("sent");
+        assert!(sent.is_some());
+        assert!(claim.value.get("dispatched_at").is_none());
         claim.value["unsent"] = json!(true);
         claim.value["refused"] = json!([msg.env.id]);
         claim.value["reasons"] = json!({(msg.env.id.as_str()): {"cause":"forge","to":"operator",
@@ -565,29 +567,40 @@ async fn a_create_that_arrives_before_it_is_sent_again_is_read_into_the_copy() {
     assert_eq!(service.find.take_heard(), [("demo".to_owned(), 40)]);
 }
 
-/// A claim from before the time was saved waits from the first look at it.
+/// A claim from before dispatch time (or any time) was saved waits from the first look at it.
 #[tokio::test(start_paused = true)]
 async fn a_lost_create_of_an_older_version_is_sent_again_too() {
-    let (bus, clock) = MemoryHub::scripted();
-    let state = Arc::new(StdMutex::new(Forge {
-        delay_commit: true,
-        ..Default::default()
-    }));
-    let service = start(&bus, &state);
-    let msg = ready_note(&service);
-    assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
-    let key = format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12)));
-    let hub = service.hub.clone();
-    let mut doc = hub.doc_get(&key).await.unwrap().unwrap();
-    assert!(doc.value.as_object_mut().unwrap().remove("sent").is_some());
-    hub.doc_update(&key, doc.value, doc.revision).await.unwrap();
-    state.lock().unwrap().delay_commit = false;
-    clock.advance(settle());
-    assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
-    assert_eq!(state.lock().unwrap().posts, 1);
-    clock.advance(settle());
-    assert_eq!(apply(&service, &msg).await, Handled::Done);
-    assert_eq!(state.lock().unwrap().posts, 2);
+    for remove_sent in [true, false] {
+        let (bus, clock) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge {
+            delay_commit: true,
+            ..Default::default()
+        }));
+        let service = start(&bus, &state);
+        let msg = ready_note(&service);
+        assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+        let key = format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12)));
+        let hub = service.hub.clone();
+        let mut doc = hub.doc_get(&key).await.unwrap().unwrap();
+        let obj = doc.value.as_object_mut().unwrap();
+        assert!(obj.remove("dispatched_at").is_some());
+        if remove_sent {
+            assert!(obj.remove("sent").is_some());
+        } else {
+            assert!(obj.contains_key("sent"));
+        }
+        hub.doc_update(&key, doc.value, doc.revision).await.unwrap();
+        state.lock().unwrap().delay_commit = false;
+        clock.advance(settle());
+        assert!(
+            matches!(apply(&service, &msg).await, Handled::Stuck(_)),
+            "{remove_sent}"
+        );
+        assert_eq!(state.lock().unwrap().posts, 1, "{remove_sent}");
+        clock.advance(settle());
+        assert_eq!(apply(&service, &msg).await, Handled::Done, "{remove_sent}");
+        assert_eq!(state.lock().unwrap().posts, 2, "{remove_sent}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -798,7 +811,8 @@ async fn ready_settle_clock_starts_at_http_dispatch() {
         assert_eq!(state.lock().unwrap().posts, 2, "{point}");
     }
 
-    // Restart after a delayed pre-dispatch save before `sent` is persisted:
+    // Restart after a delayed pre-dispatch save before `dispatched_at` is persisted
+    // (same stored shape as an unresolved legacy claim with `sent` but no `dispatched_at`):
     // recovery anchors settlement rather than resending inside the HTTP window.
     let (bus, clock) = MemoryHub::scripted();
     let state = Arc::new(StdMutex::new(Forge {
@@ -827,7 +841,8 @@ async fn ready_settle_clock_starts_at_http_dispatch() {
     assert_eq!(state.lock().unwrap().posts, 1);
     drop(first);
     let stored = service.hub.doc_get(&key).await.unwrap().unwrap();
-    assert!(stored.value.get("sent").is_none());
+    assert!(stored.value.get("sent").is_some());
+    assert!(stored.value.get("dispatched_at").is_none());
 
     {
         let mut f = state.lock().unwrap();

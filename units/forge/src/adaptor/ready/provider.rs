@@ -415,7 +415,7 @@ impl Ready<'_> {
             .repo
             .url(&format!("{}/pulls", self.api().map_err(NotCreated)?));
         let authorization = self.repo.read_authorization();
-        intent.sent = Some(clock.now());
+        intent.dispatched_at = Some(clock.now());
         let reply = self
             .repo
             .transport

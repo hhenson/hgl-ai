@@ -27,6 +27,7 @@ impl Ready<'_> {
             told: None,
             starts: Vec::new(),
             sent: None,
+            dispatched_at: None,
             rejected: None,
             life: 0,
             begun: BTreeMap::new(),
@@ -103,8 +104,9 @@ impl Ready<'_> {
     }
 
     /// Whether a create with no known pull request can still arrive, measured at `read_at`
-    /// (the start of the absence read). A claim without a persisted dispatch time counts
-    /// from recovery.
+    /// (the start of the absence read). A claim without a persisted dispatch time (including
+    /// an unresolved claim written before `dispatched_at` existed, or a stop before the
+    /// dispatch time was persisted) counts from recovery.
     pub(super) async fn settling(
         &self,
         hub: &dyn Hub,
@@ -113,17 +115,17 @@ impl Ready<'_> {
         revision: &mut Revision,
         read_at: Time,
     ) -> Result<bool> {
-        let sent = match intent.sent {
-            Some(sent) => sent,
+        let dispatched_at = match intent.dispatched_at {
+            Some(at) => at,
             None => {
                 let now = hub.clock().now();
-                intent.sent = Some(now);
+                intent.dispatched_at = Some(now);
                 let saved = hub.doc_update(key, json!(intent), *revision).await;
                 *revision = saved.map_err(|_| hub_away())?;
                 now
             }
         };
-        Ok(read_at < sent + chrono::Duration::seconds(self.settle_s.into()))
+        Ok(read_at < dispatched_at + chrono::Duration::seconds(self.settle_s.into()))
     }
 
     /// The one that the create's answer named, if the marker proves it, and whether it is

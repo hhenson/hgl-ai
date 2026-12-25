@@ -441,46 +441,57 @@ async fn only_a_verified_pull_request_of_an_ended_life_is_the_tasks() {
     }
 }
 
-/// A claim from before the time of the create was saved.
+/// A claim from before dispatch time (or any time) was saved waits from recovery after opening.
 #[tokio::test(start_paused = true)]
 async fn a_lost_create_without_its_time_can_still_arrive_after_the_opening() {
-    let (bus, clock) = MemoryHub::scripted();
-    let state = Arc::new(StdMutex::new(Forge {
-        delay_commit: true,
-        ..Default::default()
-    }));
-    let ingress = start(&bus, &state);
-    let first = ready(&ingress, "first", 12, BRANCH, "host-a");
-    assert!(matches!(apply(&ingress, &first).await, Handled::Stuck(_)));
-    let hub = ingress.hub.clone();
-    let key = format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12)));
-    let mut doc = hub.doc_get(&key).await.unwrap().unwrap();
-    assert!(doc.value.as_object_mut().unwrap().remove("sent").is_some());
-    let marker = doc.value["marker"].clone();
-    hub.doc_update(&key, doc.value, doc.revision).await.unwrap();
-    {
-        let mut f = state.lock().unwrap();
-        f.delay_commit = false;
-        f.in_flight = None;
+    for remove_sent in [true, false] {
+        let (bus, clock) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge {
+            delay_commit: true,
+            ..Default::default()
+        }));
+        let ingress = start(&bus, &state);
+        let first = ready(&ingress, "first", 12, BRANCH, "host-a");
+        assert!(matches!(apply(&ingress, &first).await, Handled::Stuck(_)));
+        let hub = ingress.hub.clone();
+        let key = format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12)));
+        let mut doc = hub.doc_get(&key).await.unwrap().unwrap();
+        let obj = doc.value.as_object_mut().unwrap();
+        assert!(obj.remove("dispatched_at").is_some());
+        if remove_sent {
+            assert!(obj.remove("sent").is_some());
+        } else {
+            assert!(obj.contains_key("sent"));
+        }
+        let marker = doc.value["marker"].clone();
+        hub.doc_update(&key, doc.value, doc.revision).await.unwrap();
+        {
+            let mut f = state.lock().unwrap();
+            f.delay_commit = false;
+            f.in_flight = None;
+        }
+        // Even if the legacy pre-dispatch `sent` window has already elapsed, reopening
+        // must anchor settlement at recovery before allowing a new PR.
+        clock.advance(super::claim::settle());
+        reopen(&bus, "host-b").await;
+        next_pull(&state, LATER);
+        let msg = later(&ingress, "second", LATER, "host-b");
+        for wait in [
+            super::claim::settle() - chrono::Duration::seconds(1),
+            chrono::Duration::seconds(1),
+        ] {
+            let outcome = apply(&ingress, &msg).await;
+            assert!(
+                matches!(&outcome, Handled::Stuck(why) if why.contains("can still appear")),
+                "{remove_sent}: {outcome:?}"
+            );
+            assert_eq!(claim(&ingress).await["marker"], marker, "{remove_sent}");
+            assert_eq!(state.lock().unwrap().posts, 1, "{remove_sent}");
+            clock.advance(wait);
+        }
+        assert_eq!(apply(&ingress, &msg).await, Handled::Done, "{remove_sent}");
+        assert_eq!(state.lock().unwrap().posts, 2, "{remove_sent}");
     }
-    reopen(&bus, "host-b").await;
-    next_pull(&state, LATER);
-    let msg = later(&ingress, "second", LATER, "host-b");
-    for wait in [
-        super::claim::settle() - chrono::Duration::seconds(1),
-        chrono::Duration::seconds(1),
-    ] {
-        let outcome = apply(&ingress, &msg).await;
-        assert!(
-            matches!(&outcome, Handled::Stuck(why) if why.contains("can still appear")),
-            "{outcome:?}"
-        );
-        assert_eq!(claim(&ingress).await["marker"], marker);
-        assert_eq!(state.lock().unwrap().posts, 1);
-        clock.advance(wait);
-    }
-    assert_eq!(apply(&ingress, &msg).await, Handled::Done);
-    assert_eq!(state.lock().unwrap().posts, 2);
 }
 
 #[tokio::test(start_paused = true)]
