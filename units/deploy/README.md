@@ -10,8 +10,10 @@ The unit links the kit and has its own Cargo workspace.
 Run `hgl-ai-deploy serve` once and `hgl-ai-deploy agent` per host.
 The kit host file's `[deploy]` section supplies `host`, `repo`, `hub`,
 `credential` and `keys.install` (public NKeys). Only the service needs
-a separate signing credential at `signer`. The contracts are those that the
-program was built with. A `contracts` setting has no effect.
+a separate signing credential at `signer`. At SIGTERM the service finishes the
+message in hand within `[kit] stop_for`, else gives it back, and exits 0.
+The contracts are those that the program was built with. A `contracts` setting
+has no effect.
 
 Both service and agents read a unit's `unit.toml` for installation permissions
 and the release's `release.toml` to check package inputs against

@@ -539,9 +539,10 @@ impl Running {
     /// `[kit] stop_for` to finish: then it is ended where it is, and the hub has its message
     /// back at once (hgl-ai#4869).
     ///
-    /// A program with a way of its own to stop calls [`stop`](Self::stop) or
-    /// [`stop_unless`](Self::stop_unless). It may call this once the service has ended
-    /// ([`wait`](Self::wait)): the signal then stays as the program has it.
+    /// A program with a way of its own to stop calls [`stop`](Self::stop),
+    /// [`stop_in_time`](Self::stop_in_time) or [`stop_unless`](Self::stop_unless). It may
+    /// call this once the service has ended ([`wait`](Self::wait)): the signal then stays as
+    /// the program has it.
     pub async fn join(self) -> Result<()> {
         self.join_or(stopping::asked()).await
     }
@@ -556,6 +557,12 @@ impl Running {
             ended = self.ended() => return ended,
             () = asked => {}
         }
+        self.stop_in_time().await
+    }
+
+    /// Stop as [`join`](Self::join) does at SIGTERM: for a program that listens for the
+    /// signal itself, as one that has another reason to stop too.
+    pub async fn stop_in_time(mut self) -> Result<()> {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
