@@ -18,7 +18,20 @@ pub(crate) const WAYS: &[&str] = &["rebuild"];
 const KINDS: &[&str] = &[
     "host", "seat", "unit", "task", "pr", "timeline", "thread", "usual", "day",
 ];
-const USAGE: &str = "status [REPO#N] | state get KEY | \
+/// The names of a task's state in `doc.state.task.v1`.
+const STATES: [&str; 10] = [
+    "QUEUED",
+    "CODING",
+    "FIXING",
+    "REVIEWING",
+    "DEBUGGING",
+    "BUILDING",
+    "TESTING",
+    "LANDING",
+    "WAITING",
+    "DONE",
+];
+const USAGE: &str = "status [--repo REPO] [--state STATE] | status REPO#N | state get KEY | \
     state list KIND [--prefix PREFIX] | \
     state override [WAY ITEM --reason REASON [--thread ID] [--id ID]]";
 
@@ -408,6 +421,93 @@ async fn send_override(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
     Ok(Done::new(reply, format!("done{again} {id}")))
 }
 
+/// Which tasks `status` lists. Hosts, seats and units are always all shown.
+#[derive(Default)]
+struct Filter {
+    repo: Option<String>,
+    state: Option<String>,
+}
+
+impl Filter {
+    fn read(options: &[&str]) -> Result<Self, Usage> {
+        let mut filter = Self::default();
+        let (options, rest) = options.as_chunks::<2>();
+        if !rest.is_empty() {
+            return Err(Usage(USAGE.into()));
+        }
+        for [option, value] in options {
+            match *option {
+                "--repo" if filter.repo.is_none() => {
+                    // The contract lets a name start with `-`. Here `--` is the next flag.
+                    if value.starts_with("--")
+                        || !schema::field("doc.state.task.v1", "repo", &json!(value))
+                    {
+                        return Err(Usage(format!("{value:?} is no repository name; {USAGE}")));
+                    }
+                    filter.repo = Some((*value).to_owned());
+                }
+                "--state" if filter.state.is_none() => {
+                    let name = value.to_ascii_uppercase();
+                    if !STATES.contains(&name.as_str()) {
+                        let states = STATES.join(", ");
+                        return Err(Usage(format!(
+                            "{value:?} is no state; the states: {states}"
+                        )));
+                    }
+                    filter.state = Some(name);
+                }
+                _ => return Err(Usage(USAGE.into())),
+            }
+        }
+        Ok(filter)
+    }
+
+    fn takes(&self, task: &Value) -> bool {
+        let is = |wanted: &Option<String>, found: &Value| {
+            wanted.as_deref().is_none_or(|w| found.as_str() == Some(w))
+        };
+        is(&self.repo, &task["repo"]) && is(&self.state, &task["state"]["name"])
+    }
+}
+
+/// What usage stated for the task (`figure.v1`). State counts nothing.
+fn cost_text(figure: &Value) -> Option<String> {
+    let tokens = format!(
+        "{} tokens in, {} out",
+        figure["input_tokens"].as_u64()?,
+        figure["output_tokens"].as_u64()?
+    );
+    let Some(cost) = figure["cost"].as_f64() else {
+        return Some(tokens);
+    };
+    let cost = if cost > 0.0 && cost < 0.01 {
+        "<0.01".to_owned()
+    } else {
+        format!("{cost:.2}")
+    };
+    Some(format!("{cost} {}, {tokens}", text(&figure["currency"])))
+}
+
+/// One line on the task from its own document.
+fn summary(task: &Value) -> String {
+    let mut line = format!("{}#{}", text(&task["repo"]), task["issue"]);
+    for field in ["name", "since"] {
+        if let Some(s) = task["state"][field].as_str() {
+            line += &format!(" {s}");
+        }
+    }
+    if let Some(pr) = task["pr"]["number"].as_u64() {
+        line += &format!(" PR #{pr}");
+    }
+    if let Some(place) = task["landed"]["place"].as_u64() {
+        line += &format!(" landed at EVT/{place}");
+    }
+    if let Some(cost) = cost_text(&task["cost"]) {
+        line += &format!(" cost {cost}");
+    }
+    single_line(&line, 512)
+}
+
 pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
@@ -425,7 +525,7 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
         ["state", "override", rest @ ..] | ["override", rest @ ..] => {
             send_override(hub, rest).await
         }
-        ["status", task] => {
+        ["status", task] if !task.starts_with("--") => {
             let (repo, issue) = task.rsplit_once('#').context("expected REPO#N")?;
             let key = format!("timeline.{}.{}", token(repo), issue.parse::<u64>()?);
             let first = read(hub, &key).await?.0.value;
@@ -436,22 +536,10 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
                     .0
                     .value;
                 mask(&mut task);
-                let mut line = format!(
-                    "{}#{} {} {}",
-                    text(&task["repo"]),
-                    task["issue"],
-                    text(&task["state"]["name"]),
-                    text(&task["state"]["since"])
-                );
-                if let Some(pr) = task["pr"]["number"].as_u64() {
-                    line += &format!(" PR #{pr}");
-                }
-                if let Some(place) = task["landed"]["place"].as_u64() {
-                    line += &format!(" landed at EVT/{place}");
-                }
+                let line = summary(&task);
                 return Ok(Done::new(
                     json!({"task":task,"timeline":null,"why":why}),
-                    format!("{}\n{why}\n", single_line(&line, 512)),
+                    format!("{line}\n{why}\n"),
                 ));
             }
             let mut history = rows(&first["rows"]).to_vec();
@@ -460,7 +548,14 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
                     &read(hub, &format!("{key}.{p}")).await?.0.value["rows"],
                 ));
             }
+            // Only the text has the summary: with `--json` the rows stay a list.
             let mut lines = String::new();
+            let own = format!("doc.state.{}", key.replacen("timeline", "task", 1));
+            if let Some(task) = hub.doc_get(&own).await?
+                && task.value["withdrawn"] != true
+            {
+                writeln!(lines, "{}", summary(&task.value))?;
+            }
             for r in &history {
                 writeln!(
                     lines,
@@ -474,8 +569,10 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
             }
             Ok(Done::new(json!(history), lines))
         }
-        ["status"] => {
+        ["status", options @ ..] => {
+            let filter = Filter::read(options)?;
             let mut tasks = all(hub, "task").await?;
+            tasks.retain(|t| filter.takes(t));
             let rules = hub.doc_get("doc.rules.rules").await?;
             let first = rules
                 .as_ref()
@@ -708,6 +805,37 @@ mod tests {
         assert_eq!(current_implementor(&trees), None);
         trees[0]["handoff"]["seq"] = json!(5);
         assert_eq!(current_implementor(&trees), Some("w1"));
+    }
+    #[test]
+    fn the_states_of_the_filter_are_those_of_the_contract() {
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../../contracts/state/doc.state.task.v1.schema.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            schema["properties"]["state"]["properties"]["name"]["enum"],
+            json!(STATES)
+        );
+    }
+    #[test]
+    fn a_task_line_has_the_cost_that_usage_stated() {
+        let mut task = json!({"repo":"demo","issue":7,"pr":{"number":9},
+            "state":{"name":"CODING","since":"20261219T150000Z"}});
+        let line = "demo#7 CODING 20261219T150000Z PR #9";
+        assert_eq!(summary(&task), line);
+        task["cost"] = json!({"input_tokens":1200,"output_tokens":310});
+        assert_eq!(
+            summary(&task),
+            format!("{line} cost 1200 tokens in, 310 out")
+        );
+        for (cost, shown) in [(4.8, "4.80"), (0.004, "<0.01"), (0.0, "0.00")] {
+            task["cost"]["cost"] = json!(cost);
+            task["cost"]["currency"] = json!("USD");
+            assert_eq!(
+                summary(&task),
+                format!("{line} cost {shown} USD, 1200 tokens in, 310 out")
+            );
+        }
     }
     #[test]
     fn the_queue_by_repository_priority() {
