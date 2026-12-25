@@ -23,6 +23,9 @@ const ALL: u32 = (LANDLOCK_ACCESS_FS_TRUNCATE << 1) - 1;
 pub(super) struct Rules {
     fd: OwnedFd,
     scratch: tempfile::TempDir,
+    // Projected read-only Git view (kept alive until the run ends) plus its
+    // `GIT_DIR` and `GIT_WORK_TREE` values.
+    git_view: Option<(tempfile::TempDir, std::path::PathBuf, std::path::PathBuf)>,
     // The granted file the flag named. The child's environment names the same one.
     host_file: Option<std::path::PathBuf>,
     // What the supervisor does for the run while it runs.
@@ -91,9 +94,10 @@ impl Rules {
         } else {
             opts.sockets.clone().map(Served::Sockets)
         };
-        let rules = Self {
+        let mut rules = Self {
             fd,
             scratch,
+            git_view: None,
             host_file,
             served: served.map(Arc::new),
             network: opts.role != Role::Source,
@@ -153,15 +157,29 @@ impl Rules {
             }
         }
         for path in opts.read.iter().chain(&opts.host) {
+            if opts.pinned_cwds.iter().any(|root| root.path == *path) {
+                continue;
+            }
             rules.grant(path, READ)?;
         }
-        for git in &opts.git {
-            for dir in &git.dirs {
+        for root in &opts.pinned_cwds {
+            rules.grant_fd(&root.dir, READ)?;
+        }
+        let grants: Vec<_> = opts.git.iter().filter_map(|g| g.grant.as_ref()).collect();
+        if let [grant] = grants.as_slice() {
+            let view_tmp = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in(std::env::temp_dir().canonicalize()?)?;
+            let view = grant.materialize(view_tmp.path())?;
+            let view_root = Root::open(&view.root)?;
+            rules.grant_fd(&view_root.dir, READ)?;
+            for dir in &grant.dirs {
                 rules.grant_fd(&dir.dir, READ)?;
             }
-            for file in &git.files {
+            for file in &grant.files {
                 rules.grant_fd(file, LANDLOCK_ACCESS_FS_READ_FILE)?;
             }
+            rules.git_view = Some((view_tmp, view.git_dir, view.work_tree));
         }
         if let Some(path) = &opts.credential {
             rules.grant_fd(&open_login_file(path)?, LANDLOCK_ACCESS_FS_READ_FILE)?;
@@ -242,6 +260,10 @@ impl Rules {
                 calls: Arc::default(),
             },
             scratch: self.scratch.path().into(),
+            git_env: self
+                .git_view
+                .as_ref()
+                .map(|(_, git_dir, work_tree)| (git_dir.clone(), work_tree.clone())),
             host_file: self.host_file.clone(),
             served,
             network: self.network,
@@ -266,6 +288,7 @@ pub(crate) struct Step {
     refused: OwnedFd,
     refusal: Refusal,
     scratch: std::path::PathBuf,
+    git_env: Option<(std::path::PathBuf, std::path::PathBuf)>,
     host_file: Option<std::path::PathBuf>,
     // The step's end of the line, the supervisor's, and what it serves.
     served: Option<(OwnedFd, UnixStream, Arc<Served>)>,
@@ -298,6 +321,9 @@ impl Step {
     pub(crate) fn inherit(&self, cmd: &mut Command) {
         cmd.env("TMPDIR", &self.scratch)
             .env("CLAUDE_CODE_TMPDIR", &self.scratch);
+        if let Some((git_dir, work_tree)) = &self.git_env {
+            cmd.env("GIT_DIR", git_dir).env("GIT_WORK_TREE", work_tree);
+        }
         // The seat reads this file; any hgl-ai command it runs must too, not the
         // default the grant leaves denied.
         if let Some(host) = &self.host_file {

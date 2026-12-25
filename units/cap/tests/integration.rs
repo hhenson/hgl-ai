@@ -1387,7 +1387,7 @@ if (echo no > "$COMMON/objects/forbidden") 2>/dev/null; then exit 14; fi
 if (echo no > "$COMMON/refs/forbidden") 2>/dev/null; then exit 15; fi
 if (echo no > "$GITDIR/forbidden") 2>/dev/null; then exit 16; fi
 if (echo no > "$SRC/forbidden") 2>/dev/null; then exit 17; fi
-for file in "$LOCKS/demo.lock" "$WORK/clones/credential" "$COMMON/credential" "$OTHER_GITDIR/HEAD" "$OTHER_CLONE/secret" "$LOGIN/service.key"; do
+for file in "$COMMON/config" "$LOCKS/demo.lock" "$WORK/clones/credential" "$COMMON/credential" "$OTHER_GITDIR/HEAD" "$OTHER_CLONE/secret" "$LOGIN/service.key"; do
     if cat "$file" >/dev/null 2>&1; then exit 18; fi
 done
 for d in "$WORK/clones" "$LOCKS" "$COMMON/worktrees"; do
@@ -1499,46 +1499,112 @@ printf '%s' "$head_log"
         assert!(out.stdout.is_empty(), "{overlap:?}");
     }
 
-    // A shared config carrying credentials or http.extraHeader fails closed:
-    // neither the config nor the Git store is granted.
+    // Even when `<common>/config` holds URL credentials (in a value or subsection)
+    // and `http.extraHeader`, the projected config hides them and `<common>/config`
+    // stays unreadable while `git log -1` and `git diff` still work.
     let saved_config = fs::read_to_string(common.join("config")).unwrap();
-    let probe = r#"set -eu
+    let cred_cfg = format!(
+        "{saved_config}\
+         [remote \"https://user:secret@forge.invalid/demo.git\"]\n\
+         \turl = https://user:secret@forge.invalid/demo.git\n\
+         \tfetch = +refs/heads/*:refs/remotes/origin/*\n\
+         [http]\n\textraHeader = Authorization: Bearer secret\n"
+    );
+    fs::write(common.join("config"), &cred_cfg).unwrap();
+    let cred_probe = r#"set -eu
 export HOME="$SESSION"
 if cat "$COMMON/config" >/dev/null 2>&1; then exit 21; fi
-if git -C "$SRC" log -1 >/dev/null 2>&1; then exit 22; fi
+if git -C "$SRC" config --list | grep -iE 'secret|extraHeader|forge\.invalid' >/dev/null; then exit 22; fi
+test "$(git -C "$SRC" log -1 --format=%H)" = "$REV_B"
+git -C "$SRC" diff "$REV_A" "$REV_B" | grep -q -- '+second'
+echo clean
+"#;
+    let args = [
+        "1G",
+        "--profile",
+        "reviewer",
+        "--writable",
+        session.to_str().unwrap(),
+        "--readable",
+        src.to_str().unwrap(),
+        "--",
+        "sh",
+        "-c",
+        cred_probe,
+    ];
+    let out = cap(&args)
+        .current_dir(&root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("HGL_AI_HOST_FILE")
+        .env_remove("XDG_CONFIG_HOME")
+        .env("SESSION", &session)
+        .env("SRC", &src)
+        .env("COMMON", &common)
+        .env("REV_A", &rev_a)
+        .env("REV_B", &rev_b)
+        .output()
+        .unwrap();
+    if checked_sandbox_run(&args, &out) {
+        assert_eq!(out.stdout, b"clean\n");
+    }
+
+    // When `<common>/config` fails closed (unknown required extension), no Git
+    // grant is given, yet writable overlaps with the registered store stay refused.
+    let bad_ext = "[core]\n\tbare = true\n\trepositoryformatversion = 1\n\
+                   [extensions]\n\tunknownExt = true\n";
+    fs::write(common.join("config"), bad_ext).unwrap();
+    let closed_probe = r#"set -eu
+export HOME="$SESSION"
+if cat "$COMMON/config" >/dev/null 2>&1; then exit 23; fi
+if git -C "$SRC" log -1 >/dev/null 2>&1; then exit 24; fi
 echo closed
 "#;
-    let cred_url = "[remote \"leak\"]\n\turl = https://user:secret@forge.invalid/demo.git\n";
-    let extra_hdr = "[http]\n\textraHeader = Authorization: Bearer secret\n";
-    for extra in [cred_url, extra_hdr] {
-        fs::write(common.join("config"), format!("{saved_config}{extra}")).unwrap();
+    let args = [
+        "1G",
+        "--profile",
+        "reviewer",
+        "--writable",
+        session.to_str().unwrap(),
+        "--readable",
+        src.to_str().unwrap(),
+        "--",
+        "sh",
+        "-c",
+        closed_probe,
+    ];
+    let out = cap(&args)
+        .current_dir(&root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("HGL_AI_HOST_FILE")
+        .env_remove("XDG_CONFIG_HOME")
+        .env("SESSION", &session)
+        .env("SRC", &src)
+        .env("COMMON", &common)
+        .output()
+        .unwrap();
+    if checked_sandbox_run(&args, &out) {
+        assert_eq!(out.stdout, b"closed\n");
+    }
+    for overlap in [common.clone(), common.join("objects"), gitdir.clone()] {
         let args = [
             "1G",
             "--profile",
             "reviewer",
-            "--writable",
-            session.to_str().unwrap(),
             "--readable",
             src.to_str().unwrap(),
+            "--writable",
+            overlap.to_str().unwrap(),
             "--",
-            "sh",
-            "-c",
-            probe,
+            "echo",
+            "ran",
         ];
-        let out = cap(&args)
-            .current_dir(&root)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env_remove("GIT_CONFIG_GLOBAL")
-            .env_remove("HGL_AI_HOST_FILE")
-            .env_remove("XDG_CONFIG_HOME")
-            .env("SESSION", &session)
-            .env("SRC", &src)
-            .env("COMMON", &common)
-            .output()
-            .unwrap();
-        if checked_sandbox_run(&args, &out) {
-            assert_eq!(out.stdout, b"closed\n");
-        }
+        let out = cap(&args).current_dir(&root).output().unwrap();
+        let record = check(&args, &out);
+        assert_eq!(record["exit"], 1, "{overlap:?}: {record}");
+        assert_eq!(record["error"], expected_overlap_error, "{overlap:?}");
+        assert!(out.stdout.is_empty(), "{overlap:?}");
     }
     fs::write(common.join("config"), saved_config).unwrap();
 }

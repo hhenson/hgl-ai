@@ -93,8 +93,10 @@ struct LaunchOptions {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     terminal: bool,
     read: Vec<PathBuf>,
-    // Read-only Git worktree metadata and object/ref store for a reviewer checkout.
-    git: Vec<git::GitRead>,
+    // Pinned `--cwd` directories for a reviewer, granted by descriptor on Linux.
+    pinned_cwds: Vec<Root>,
+    // Registered linked-worktree boundaries and optional read-only Git grants.
+    git: Vec<git::ResolvedGit>,
     credential: Option<PathBuf>,
     agy: Option<agy::Login>,
     host: Option<PathBuf>,
@@ -187,7 +189,7 @@ impl LaunchOptions {
         }
         for git in &self.git {
             for write in self.writable.iter().chain([scratch]) {
-                if git.overlaps(write) {
+                if git.boundary.overlaps(write) {
                     return Err(io::Error::other(
                         "a writable directory overlaps the reviewer Git store",
                     ));
@@ -202,15 +204,6 @@ impl LaunchOptions {
         !matches!(self.role, Role::Fetch | Role::Source)
     }
 
-    fn add_reviewer_git(&mut self, dir: &Root) {
-        if let Some(git) = git::resolve(dir) {
-            let dir = git.worktree_dir();
-            if !self.git.iter().any(|g| g.worktree_dir() == dir) {
-                self.git.push(git);
-            }
-        }
-    }
-
     fn readable(mut self, dirs: &[PathBuf]) -> io::Result<Self> {
         self.readable = dirs
             .iter()
@@ -219,8 +212,8 @@ impl LaunchOptions {
         if self.reviewer {
             for root in &self.readable {
                 if let Some(git) = git::resolve(root) {
-                    let dir = git.worktree_dir();
-                    if !self.git.iter().any(|g| g.worktree_dir() == dir) {
+                    let dir = git.boundary.worktree_dir();
+                    if !self.git.iter().any(|g| g.boundary.worktree_dir() == dir) {
                         self.git.push(git);
                     }
                 }
@@ -307,11 +300,12 @@ impl LaunchOptions {
             })
             .collect::<io::Result<Vec<_>>>()?;
         let mut read = vec![program.canonicalize()?];
-        let mut cwds = Vec::new();
+        let mut pinned_cwds = Vec::new();
         let mut credential = None;
         let mut agy = None;
         let mut host = None;
         let mut host_flag = false;
+        let reviewer = matches!(profile, Profile::Reviewer);
         // The seat adaptor needs its binding document and checkout. A reviewer's
         // checkout can differ from the writable test tree.
         if role == Role::Seat
@@ -355,10 +349,15 @@ impl LaunchOptions {
                 };
                 if let Some(path) = value {
                     let path = Path::new(path).canonicalize()?;
-                    if is_cwd {
-                        cwds.push(path.clone());
+                    if is_cwd
+                        && reviewer
+                        && let Ok(root) = Root::open(&path)
+                    {
+                        read.push(root.path.clone());
+                        pinned_cwds.push(root);
+                    } else {
+                        read.push(path);
                     }
-                    read.push(path);
                 }
             }
             // The adaptor reads an explicit host file instead of the default.
@@ -374,28 +373,32 @@ impl LaunchOptions {
                 host_flag = kit.host_file.is_some();
             }
         }
-        let mut opts = Self {
+        let mut git: Vec<git::ResolvedGit> = Vec::new();
+        if reviewer {
+            for root in &pinned_cwds {
+                if let Some(resolved) = git::resolve(root) {
+                    let dir = resolved.boundary.worktree_dir();
+                    if !git.iter().any(|g| g.boundary.worktree_dir() == dir) {
+                        git.push(resolved);
+                    }
+                }
+            }
+        }
+        Ok(Self {
             role,
-            reviewer: matches!(profile, Profile::Reviewer),
+            reviewer,
             writable,
             readable: Vec::new(),
             sockets: None,
             terminal: false,
             read,
-            git: Vec::new(),
+            pinned_cwds,
+            git,
             credential,
             agy,
             host,
             host_flag,
-        };
-        if opts.reviewer {
-            for cwd in &cwds {
-                if let Ok(root) = Root::open(cwd) {
-                    opts.add_reviewer_git(&root);
-                }
-            }
-        }
-        Ok(opts)
+        })
     }
 }
 
@@ -526,7 +529,13 @@ impl Launch {
             run.toolchain(&home)?;
         }
         for path in &opts.read {
+            if opts.pinned_cwds.iter().any(|root| root.path == *path) {
+                continue;
+            }
             run.grant(path, false)?;
+        }
+        for root in &opts.pinned_cwds {
+            run.grant_readable(&root.path)?;
         }
         if let Some(path) = &opts.credential {
             run.grant_login_file(path);
@@ -551,17 +560,26 @@ impl Launch {
         for root in opts.readable.iter().skip(usize::from(fetch)) {
             run.grant_readable(&root.path)?;
         }
-        for git in &opts.git {
-            for dir in &git.dirs {
+        for resolved in &opts.git {
+            run.deny_resolved_tree(&resolved.boundary.locks)?;
+        }
+        let grants: Vec<_> = opts.git.iter().filter_map(|g| g.grant.as_ref()).collect();
+        if let [grant] = grants.as_slice() {
+            let view_dir = root.join("git");
+            std::fs::create_dir(&view_dir)?;
+            let view = grant.materialize(&view_dir)?;
+            run.grant_readable(&view.root)?;
+            for dir in &grant.dirs {
                 run.grant_readable(&dir.path)?;
             }
-            for dir in &git.absent_dirs {
+            for dir in &grant.absent_dirs {
                 run.grant_readable(dir)?;
             }
-            for file in &git.files {
+            for file in &grant.files {
                 run.grant_resolved_file(file)?;
             }
-            run.deny_resolved_tree(&git.locks)?;
+            run.set_env("GIT_DIR", &view.git_dir);
+            run.set_env("GIT_WORK_TREE", &view.work_tree);
         }
         if fetch {
             for root in &opts.readable {
@@ -603,7 +621,10 @@ fn seatbelt_grants_reviewer_linked_git_read_only_and_denies_locks_and_credential
     ] {
         std::fs::create_dir_all(path).unwrap();
     }
-    std::fs::write(common.join("config"), "[core]\n\tbare = true\n").unwrap();
+    let cfg = "[core]\n\tbare = true\n\
+               [remote \"origin\"]\n\turl = https://user:secret@forge.invalid/demo.git\n\
+               [http]\n\textraHeader = Authorization: Bearer secret\n";
+    std::fs::write(common.join("config"), cfg).unwrap();
     std::fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
     std::fs::write(common.join("credential"), "secret").unwrap();
     std::fs::write(locks.join("demo.lock"), "lock").unwrap();
@@ -627,6 +648,21 @@ fn seatbelt_grants_reviewer_linked_git_read_only_and_denies_locks_and_credential
     .unwrap();
     let launch = Launch::seat(&opts, &program).unwrap();
     let command = launch.command(&program).unwrap();
+    let view_root = launch._control.path().canonicalize().unwrap().join("git");
+    let projected = std::fs::read_to_string(view_root.join("common/config")).unwrap();
+    assert!(projected.contains("bare = true"));
+    assert!(!projected.contains("secret") && !projected.contains("extraHeader"));
+    let git_dir_env = view_root.join("worktree");
+    assert!(
+        command
+            .get_envs()
+            .any(|(k, v)| k == "GIT_DIR" && v == Some(git_dir_env.as_os_str()))
+    );
+    assert!(
+        command
+            .get_envs()
+            .any(|(k, v)| k == "GIT_WORK_TREE" && v == Some(src.as_os_str()))
+    );
     let argv: Vec<_> = command
         .get_args()
         .map(|arg| arg.to_str().unwrap())
@@ -642,6 +678,7 @@ fn seatbelt_grants_reviewer_linked_git_read_only_and_denies_locks_and_credential
             .collect()
     };
     for subpath in [
+        view_root.as_path(),
         gitdir.as_path(),
         common.join("objects").as_path(),
         common.join("refs").as_path(),
@@ -654,7 +691,6 @@ fn seatbelt_grants_reviewer_linked_git_read_only_and_denies_locks_and_credential
         assert!(!profile.contains(&format!(r#"file-write* (subpath (param "{key}"))"#)));
     }
     for literal in [
-        common.join("config"),
         common.join("packed-refs"),
         common.join("HEAD"),
         common.join("shallow"),
@@ -671,9 +707,11 @@ fn seatbelt_grants_reviewer_linked_git_read_only_and_denies_locks_and_credential
     let deny_rule = format!(r#"(deny file-read* file-write* (subpath (param "{deny_key}")))"#);
     let last_allow = profile.rfind("(allow file-read*").unwrap();
     assert!(profile.rfind(&deny_rule).unwrap() > last_allow);
+    // Neither `<common>/config` nor any forbidden sibling/credential has a grant.
     for forbidden in [
         work.join("clones"),
         common.clone(),
+        common.join("config"),
         common.join("worktrees"),
         other_gitdir,
         work.join("clones/other"),

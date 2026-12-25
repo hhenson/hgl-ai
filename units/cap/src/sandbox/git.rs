@@ -3,57 +3,80 @@
 //! A `tree`-managed checkout has a regular `.git` file naming
 //! `<work_root>/clones/<repo>/worktrees/<entry>`. Validate the two-way
 //! registration against the pinned checkout descriptor with no symlink
-//! components, and validate the shared `config` against a credential-free
-//! allowlist before granting read-only access to the checkout's own worktree
-//! folder and the shared store's objects, refs and metadata. Never grant
-//! `clones/`, `clones/.locks`, other worktrees, other clones, credentials, or
-//! any write.
+//! components, and synthesize a credential-free projection of `[core]` and
+//! `[extensions]` from `<common>/config` so `<common>/config` itself is never
+//! granted on either host. Never grant `clones/`, `clones/.locks`,
+//! `<common>/config`, other worktrees, other clones, credentials, or any write.
 use super::Root;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::fs::File;
-use std::io::Read;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 /// Optional read-only metadata files in the shared bare clone that Git probes
 /// during inspection commands (`git log`, `git diff`, `git show`, `git status`).
-/// `config` is handled separately after credential-free validation.
+/// `<common>/config` is never granted; a credential-free projection is served
+/// from cap's read-only view directory instead.
 const OPTIONAL_STORE_FILES: &[&str] = &["packed-refs", "HEAD", "shallow"];
 
-/// Upper bound on `<common>/config` bytes read for validation.
+/// Entries symlinked from the projected worktree view into `<gitdir>`.
+const WORKTREE_LINKS: &[&str] = &[
+    "HEAD",
+    "index",
+    "logs",
+    "modules",
+    "ORIG_HEAD",
+    "FETCH_HEAD",
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "AUTO_MERGE",
+    "shallow",
+    "refs",
+];
+
+/// Entries symlinked from the projected common view into `<common>`.
+const COMMON_LINKS: &[&str] = &["objects", "refs", "info", "packed-refs", "HEAD", "shallow"];
+
+/// Upper bound on `<common>/config` bytes read for projection.
 const CONFIG_MAX: u64 = 64 << 10;
+
+/// Safe `[core]` boolean/enum keys copied into the projected config.
+const PROJECTED_CORE_KEYS: &[&str] = &[
+    "filemode",
+    "ignorecase",
+    "precomposeunicode",
+    "symlinks",
+    "autocrlf",
+    "safecrlf",
+    "eol",
+    "quotepath",
+    "hidedotfiles",
+    "trustctime",
+    "checkstat",
+    "protecthfs",
+    "protectntfs",
+];
 
 #[cfg(target_os = "linux")]
 pub(super) type StoreFile = File;
 #[cfg(target_os = "macos")]
 pub(super) type StoreFile = PathBuf;
 
-pub(super) struct GitRead {
-    /// Pinned shared bare clone (`<work_root>/clones/<repo>`), used for
-    /// writable-overlap rejection (never itself granted as a broad subpath).
+/// Registered worktree store boundary for a reviewer checkout. Retained for
+/// writable-overlap checks even when `grant` fails closed (`None`).
+pub(super) struct GitBoundary {
     common: Root,
-    /// Pinned read-only directories: the checkout's own worktree folder
-    /// (`<common>/worktrees/<entry>`), `<common>/objects`, `<common>/refs`,
-    /// and `<common>/info` when present as a real directory.
-    pub dirs: Vec<Root>,
-    /// Optional store directories absent at launch (`<common>/info`).
-    /// On macOS Seatbelt, probing an absent path outside every allow rule
-    /// returns `EPERM` instead of `ENOENT`, which makes Git fail.
-    #[cfg(target_os = "macos")]
-    pub absent_dirs: Vec<PathBuf>,
-    /// Read-only regular files inside `<common>`: validated `config` plus
-    /// [`OPTIONAL_STORE_FILES`].
-    /// On Linux, opened/pinned file descriptors (`O_NOFOLLOW`).
-    /// On macOS, literal canonical paths (never symlinks).
-    pub files: Vec<StoreFile>,
-    /// `<work_root>/clones/.locks`, refused for writable overlaps on both hosts
-    /// and denied in `final_rules` on macOS as defense in depth.
+    gitdir: Root,
     pub locks: PathBuf,
 }
 
-impl GitRead {
+impl GitBoundary {
     pub(super) fn worktree_dir(&self) -> &Path {
-        &self.dirs[0].path
+        &self.gitdir.path
     }
 
     /// Whether `write` intersects the shared clone store, this worktree's
@@ -62,11 +85,7 @@ impl GitRead {
         if self.common.within(write) || write.within(&self.common) {
             return true;
         }
-        if self
-            .dirs
-            .iter()
-            .any(|dir| dir.within(write) || write.within(dir))
-        {
+        if self.gitdir.within(write) || write.within(&self.gitdir) {
             return true;
         }
         if write.path == self.locks || write.path.starts_with(&self.locks) {
@@ -74,6 +93,72 @@ impl GitRead {
         }
         Root::open(&self.locks).is_ok_and(|locks| locks.within(write) || write.within(&locks))
     }
+}
+
+/// Read-only Git store grants and credential-free config projection for one
+/// validated reviewer checkout.
+pub(super) struct GitGrant {
+    pub src_path: PathBuf,
+    pub common_path: PathBuf,
+    pub projected_config: String,
+    /// Pinned read-only directories: `<common>/worktrees/<entry>`,
+    /// `<common>/objects`, `<common>/refs`, and `<common>/info` (when present).
+    pub dirs: Vec<Root>,
+    /// Optional store directories absent at launch (`<common>/info`, macOS).
+    #[cfg(target_os = "macos")]
+    pub absent_dirs: Vec<PathBuf>,
+    /// Optional read-only store files (`packed-refs`, `HEAD`, `shallow`).
+    pub files: Vec<StoreFile>,
+}
+
+/// A materialized read-only Git view whose `common/config` is cap's synthesized
+/// credential-free file and whose other entries symlink to the granted store.
+pub(super) struct ProjectedView {
+    pub root: PathBuf,
+    pub git_dir: PathBuf,
+    pub work_tree: PathBuf,
+}
+
+impl GitGrant {
+    pub(super) fn worktree_dir(&self) -> &Path {
+        &self.dirs[0].path
+    }
+
+    /// Populate an empty private `dir` (mode 0700) with `common/` and
+    /// `worktree/` subdirectories so `GIT_DIR` + `GIT_WORK_TREE` use the
+    /// projected credential-free config without ever opening `<common>/config`.
+    pub(super) fn materialize(&self, dir: &Path) -> io::Result<ProjectedView> {
+        let common_dir = dir.join("common");
+        let worktree_dir = dir.join("worktree");
+        fs::create_dir(&common_dir)?;
+        fs::create_dir(&worktree_dir)?;
+        write_ro(&common_dir.join("config"), &self.projected_config)?;
+        for name in COMMON_LINKS {
+            symlink(self.common_path.join(name), common_dir.join(name))?;
+        }
+        write_ro(&worktree_dir.join("commondir"), "../common\n")?;
+        let dot_git = format!("{}\n", self.src_path.join(".git").display());
+        write_ro(&worktree_dir.join("gitdir"), &dot_git)?;
+        let gitdir = self.worktree_dir();
+        for name in WORKTREE_LINKS {
+            symlink(gitdir.join(name), worktree_dir.join(name))?;
+        }
+        Ok(ProjectedView {
+            root: dir.to_path_buf(),
+            git_dir: worktree_dir,
+            work_tree: self.src_path.clone(),
+        })
+    }
+}
+
+pub(super) struct ResolvedGit {
+    pub boundary: GitBoundary,
+    pub grant: Option<GitGrant>,
+}
+
+fn write_ro(path: &Path, content: &str) -> io::Result<()> {
+    fs::write(path, content)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o444))
 }
 
 fn open_regular_at(dir: &File, name: &str) -> Option<File> {
@@ -102,51 +187,14 @@ fn valid_pointer_target(target: &str) -> bool {
     !target.is_empty() && !target.ends_with('/') && !target.contains('\0')
 }
 
-fn config_is_safe(file: &File) -> bool {
+fn project_safe_config(file: &File) -> Option<String> {
     let mut text = String::new();
     if file.take(CONFIG_MAX + 1).read_to_string(&mut text).is_err()
         || text.len() > CONFIG_MAX as usize
     {
-        return false;
+        return None;
     }
-    parse_safe_config(&text)
-}
-
-fn parse_safe_config(text: &str) -> bool {
-    if text
-        .bytes()
-        .any(|b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
-    {
-        return false;
-    }
-    let mut section: Option<(String, bool)> = None;
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        // Fail closed on line continuations.
-        if line.ends_with('\\') {
-            return false;
-        }
-        if let Some(rest) = line.strip_prefix('[') {
-            let Some(header) = parse_section_header(rest) else {
-                return false;
-            };
-            section = Some(header);
-            continue;
-        }
-        let Some((sec, has_sub)) = &section else {
-            return false;
-        };
-        let Some((key, value)) = parse_entry(line) else {
-            return false;
-        };
-        if !allowed_entry(sec, *has_sub, &key, value.as_deref()) {
-            return false;
-        }
-    }
-    true
+    project_config_text(&text)
 }
 
 fn parse_section_header(rest: &str) -> Option<(String, bool)> {
@@ -162,6 +210,10 @@ fn parse_section_header(rest: &str) -> Option<(String, bool)> {
     let after_name = &rest[i..];
     let (has_sub, tail) = if let Some(tail) = after_name.strip_prefix(']') {
         (false, tail)
+    } else if let Some(sub) = after_name.strip_prefix('.') {
+        // Legacy `[section.subsection]` syntax.
+        let end = sub.find(']')?;
+        (true, &sub[end + 1..])
     } else {
         let sub = after_name.trim_start_matches([' ', '\t']);
         if sub.len() == after_name.len() {
@@ -172,10 +224,7 @@ fn parse_section_header(rest: &str) -> Option<(String, bool)> {
         let mut end = None;
         while let Some((idx, ch)) = chars.next() {
             if ch == '\\' {
-                let (_, esc) = chars.next()?;
-                if !matches!(esc, '\\' | '"') {
-                    return None;
-                }
+                chars.next()?;
             } else if ch == '"' {
                 end = Some(idx);
                 break;
@@ -245,103 +294,151 @@ fn parse_entry(line: &str) -> Option<(String, Option<String>)> {
     Some((key, Some(val)))
 }
 
-const CORE_KEYS: &[&str] = &[
-    "repositoryformatversion",
-    "filemode",
-    "bare",
-    "logallrefupdates",
-    "ignorecase",
-    "precomposeunicode",
-    "symlinks",
-    "autocrlf",
-    "safecrlf",
-    "eol",
-    "quotepath",
-    "hookspath",
-    "sharedrepository",
-    "hidedotfiles",
-    "trustctime",
-    "checkstat",
-    "fscache",
-    "longpaths",
-    "protecthfs",
-    "protectntfs",
-];
-
-const EXTENSION_KEYS: &[&str] = &[
-    "objectformat",
-    "refstorage",
-    "worktreeconfig",
-    "relativeworktrees",
-    "preciousobjects",
-    "partialclone",
-];
-
-const REMOTE_KEYS: &[&str] = &[
-    "fetch",
-    "mirror",
-    "tagopt",
-    "prune",
-    "prunetags",
-    "promisor",
-    "partialclonefilter",
-];
-
-const BRANCH_KEYS: &[&str] = &[
-    "remote",
-    "merge",
-    "rebase",
-    "autosetupmerge",
-    "autosetuprebase",
-];
-
-const SUBMODULE_KEYS: &[&str] = &[
-    "active",
-    "update",
-    "branch",
-    "ignore",
-    "fetchrecursesubmodules",
-    "shallow",
-];
-
-fn allowed_entry(section: &str, has_sub: bool, key: &str, value: Option<&str>) -> bool {
-    match (section, has_sub) {
-        ("core", false) => CORE_KEYS.contains(&key),
-        ("extensions", false) => EXTENSION_KEYS.contains(&key),
-        ("remote", true) => match key {
-            "url" | "pushurl" => value.is_some_and(is_credential_free_url),
-            _ => REMOTE_KEYS.contains(&key),
-        },
-        ("branch", true) => BRANCH_KEYS.contains(&key),
-        ("submodule", true) => match key {
-            "url" => value.is_some_and(is_credential_free_url),
-            _ => SUBMODULE_KEYS.contains(&key),
-        },
-        _ => false,
-    }
+fn is_short_token(val: &str) -> bool {
+    !val.is_empty()
+        && val.len() <= 16
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-fn is_credential_free_url(url: &str) -> bool {
-    if url.is_empty() || url.contains(['?', '#', '\n', '\r']) {
-        return false;
-    }
-    if let Some((_, after_scheme)) = url.split_once("://") {
-        let authority = after_scheme.split('/').next().unwrap_or("");
-        return !authority.contains('@');
-    }
-    let head = url.split('/').next().unwrap_or("");
-    if head.contains('@') && head.contains(':') {
-        return head.split_once('@').is_some_and(|(user, _)| user == "git");
-    }
-    true
+fn is_bool_token(val: &str) -> bool {
+    val.eq_ignore_ascii_case("true") || val.eq_ignore_ascii_case("false")
 }
 
-/// Resolve read-only Git store grants for the already-pinned checkout `src`
-/// when it has a validated two-way linked worktree registration under
-/// `<work_root>/clones/<repo>/worktrees/<entry>` and a credential-free shared
-/// `config`. Returns `None` for standalone repositories, non-Git directories,
-/// symlinked pointers, replaced checkouts, or unsafe config.
-pub(super) fn resolve(src: &Root) -> Option<GitRead> {
+/// Extract only safe `[core]` and `[extensions]` repository-format entries into
+/// a fresh config string. Every other section (`[remote]`, `[http]`,
+/// `[credential]`, `[url]`, `[include]`, `[branch]`, `[submodule]`, comments,
+/// subsections) is omitted so no URL, header or credential can ever be exposed.
+/// Fails closed if the repo is not bare or uses an unsupported format/extension.
+fn project_config_text(text: &str) -> Option<String> {
+    if text
+        .bytes()
+        .any(|b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
+    {
+        return None;
+    }
+    let mut section: Option<(String, bool)> = None;
+    let mut format_version: u32 = 0;
+    let mut bare: Option<bool> = None;
+    let mut core_entries: BTreeMap<&'static str, String> = BTreeMap::new();
+    let mut ext_entries: BTreeMap<&'static str, String> = BTreeMap::new();
+    let mut unknown_extension = false;
+    let mut continued = false;
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if continued {
+            continued = line.ends_with('\\');
+            continue;
+        }
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            section = Some(parse_section_header(rest)?);
+            continue;
+        }
+        let (sec, has_sub) = section.as_ref()?;
+        let in_format_section = !*has_sub && matches!(sec.as_str(), "core" | "extensions");
+        if line.ends_with('\\') {
+            if in_format_section {
+                return None;
+            }
+            continued = true;
+            continue;
+        }
+        if !in_format_section {
+            continue;
+        }
+        let (key, value) = parse_entry(line)?;
+        if sec == "core" {
+            match key.as_str() {
+                "repositoryformatversion" => {
+                    let val = value.as_deref()?;
+                    format_version = match val {
+                        "0" => 0,
+                        "1" => 1,
+                        _ => return None,
+                    };
+                }
+                "bare" => {
+                    let val = value.as_deref().unwrap_or("true");
+                    if val.eq_ignore_ascii_case("true") {
+                        bare = Some(true);
+                    } else {
+                        return None;
+                    }
+                }
+                other => {
+                    if let Some(&allowed) = PROJECTED_CORE_KEYS.iter().find(|&&k| k == other) {
+                        let val = value.as_deref().unwrap_or("true");
+                        if !is_short_token(val) {
+                            return None;
+                        }
+                        core_entries.insert(allowed, val.to_owned());
+                    }
+                }
+            }
+        } else {
+            match key.as_str() {
+                "objectformat" => {
+                    let val = value.as_deref()?.to_ascii_lowercase();
+                    if !matches!(val.as_str(), "sha1" | "sha256") {
+                        return None;
+                    }
+                    ext_entries.insert("objectFormat", val);
+                }
+                "refstorage" => {
+                    let val = value.as_deref()?.to_ascii_lowercase();
+                    if val != "files" {
+                        return None;
+                    }
+                    ext_entries.insert("refStorage", val);
+                }
+                "preciousobjects" => {
+                    let val = value.as_deref().unwrap_or("true").to_ascii_lowercase();
+                    if !is_bool_token(&val) {
+                        return None;
+                    }
+                    ext_entries.insert("preciousObjects", val);
+                }
+                "worktreeconfig" | "relativeworktrees" => {
+                    let val = value.as_deref().unwrap_or("true");
+                    if !is_bool_token(val) {
+                        return None;
+                    }
+                }
+                _ => unknown_extension = true,
+            }
+        }
+    }
+
+    if bare != Some(true) || (format_version >= 1 && unknown_extension) {
+        return None;
+    }
+    let mut out = format!("[core]\n\trepositoryformatversion = {format_version}\n\tbare = true\n");
+    for (key, val) in core_entries {
+        out.push_str(&format!("\t{key} = {val}\n"));
+    }
+    if !ext_entries.is_empty() {
+        out.push_str("[extensions]\n");
+        for (key, val) in ext_entries {
+            out.push_str(&format!("\t{key} = {val}\n"));
+        }
+    }
+    Some(out)
+}
+
+/// Resolve the registered linked-worktree boundary and optional read-only Git
+/// grants for the already-pinned checkout `src`.
+///
+/// Returns `None` when `src` is not a validated linked worktree under
+/// `<work_root>/clones/<repo>/worktrees/<entry>`. Once the two-way worktree
+/// registration is validated, always returns `Some(ResolvedGit { boundary, .. })`
+/// so writable-overlap checks protect the clone store even when `grant` fails
+/// closed (`None`).
+pub(super) fn resolve(src: &Root) -> Option<ResolvedGit> {
     let text = pointer_at(&src.dir, ".git")?;
     let target = text.strip_prefix("gitdir: ")?;
     if !valid_pointer_target(target) {
@@ -391,8 +488,22 @@ pub(super) fn resolve(src: &Root) -> Option<GitRead> {
     if !back_parent.same(src) || back_parent.path != src.path {
         return None;
     }
+
+    let locks = work_root.path.join("clones/.locks");
+    let grant = build_grant(src, &common, &gitdir);
+    let boundary = GitBoundary {
+        common,
+        gitdir,
+        locks,
+    };
+    Some(ResolvedGit { boundary, grant })
+}
+
+fn build_grant(src: &Root, common: &Root, gitdir: &Root) -> Option<GitGrant> {
     let config_file = open_regular_at(&common.dir, "config")?;
-    if !config_is_safe(&config_file) {
+    let projected_config = project_safe_config(&config_file)?;
+    let gitdir_grant = gitdir.open_no_symlinks(Path::new(".")).ok()?;
+    if !gitdir_grant.same(gitdir) || gitdir_grant.path != gitdir.path {
         return None;
     }
     let objects = common.open_no_symlinks(Path::new("objects")).ok()?;
@@ -400,7 +511,7 @@ pub(super) fn resolve(src: &Root) -> Option<GitRead> {
     if objects.path != common.path.join("objects") || refs.path != common.path.join("refs") {
         return None;
     }
-    let mut dirs = vec![gitdir, objects, refs];
+    let mut dirs = vec![gitdir_grant, objects, refs];
     #[cfg(target_os = "macos")]
     let mut absent_dirs = Vec::new();
     let info_stat = rustix::fs::statat(&common.dir, "info", AtFlags::SYMLINK_NOFOLLOW);
@@ -416,10 +527,6 @@ pub(super) fn resolve(src: &Root) -> Option<GitRead> {
         absent_dirs.push(common.path.join("info"));
     }
     let mut files = Vec::new();
-    #[cfg(target_os = "linux")]
-    files.push(config_file);
-    #[cfg(target_os = "macos")]
-    files.push(common.path.join("config"));
     for name in OPTIONAL_STORE_FILES {
         #[cfg(target_os = "linux")]
         if let Ok(fd) = rustix::fs::openat(
@@ -441,13 +548,14 @@ pub(super) fn resolve(src: &Root) -> Option<GitRead> {
             files.push(common.path.join(name));
         }
     }
-    Some(GitRead {
-        common,
+    Some(GitGrant {
+        src_path: src.path.clone(),
+        common_path: common.path.clone(),
+        projected_config,
         dirs,
         #[cfg(target_os = "macos")]
         absent_dirs,
         files,
-        locks: work_root.path.join("clones/.locks"),
     })
 }
 
@@ -455,8 +563,6 @@ pub(super) fn resolve(src: &Root) -> Option<GitRead> {
 mod tests {
     use super::*;
     use crate::sandbox::{LaunchOptions, Profile};
-    use std::fs;
-    use std::os::unix::fs::symlink;
 
     struct Fixture {
         _tmp: tempfile::TempDir,
@@ -496,13 +602,13 @@ mod tests {
             ] {
                 fs::create_dir_all(dir).unwrap();
             }
-            let safe_config = format!(
-                "[core]\n\tbare = true\n\thooksPath = {}\n\
+            let config = format!(
+                "[core]\n\tbare = true\n\tfilemode = true\n\thooksPath = {}\n\
                  [remote \"origin\"]\n\turl = https://forge.example.invalid/o/demo.git\n\
                  \tfetch = +refs/heads/*:refs/remotes/origin/*\n",
                 common.join("hooks").display()
             );
-            fs::write(common.join("config"), safe_config).unwrap();
+            fs::write(common.join("config"), config).unwrap();
             fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
             fs::write(common.join("packed-refs"), "# pack-refs\n").unwrap();
             fs::write(common.join("credential"), "secret").unwrap();
@@ -546,7 +652,9 @@ mod tests {
     fn validates_two_way_worktree_registration_and_rejects_tampered_pointers() {
         let f = Fixture::new();
         let resolved = resolve(&f.open_src()).unwrap();
-        let dir_paths: Vec<&Path> = resolved.dirs.iter().map(|r| r.path.as_path()).collect();
+        assert_eq!(resolved.boundary.locks, f.work.join("clones/.locks"));
+        let grant = resolved.grant.unwrap();
+        let dir_paths: Vec<&Path> = grant.dirs.iter().map(|r| r.path.as_path()).collect();
         assert_eq!(
             dir_paths,
             [
@@ -556,24 +664,26 @@ mod tests {
                 f.common.join("info").as_path(),
             ]
         );
+        // `<common>/config` is never in `files`; a credential-free projection is synthesized.
+        assert!(grant.projected_config.contains("bare = true"));
+        assert!(!grant.projected_config.contains("forge.example.invalid"));
+        assert!(!grant.projected_config.contains("hooksPath"));
         #[cfg(target_os = "linux")]
-        assert_eq!(resolved.files.len(), 3);
+        assert_eq!(grant.files.len(), 2);
         #[cfg(target_os = "macos")]
         {
             assert_eq!(
-                resolved.files,
+                grant.files,
                 [
-                    f.common.join("config"),
                     f.common.join("packed-refs"),
                     f.common.join("HEAD"),
                     f.common.join("shallow"),
                 ]
             );
-            assert!(resolved.absent_dirs.is_empty());
-            assert_eq!(resolved.locks, f.work.join("clones/.locks"));
+            assert!(grant.absent_dirs.is_empty());
         }
 
-        // Intermediate symlink in `.git` (e.g. `src/alias -> common/worktrees`, `gitdir: alias/src`).
+        // Intermediate symlink in `.git` (`src/alias -> common/worktrees`, `gitdir: alias/src`).
         let dot_git = f.src.join(".git");
         let alias = f.src.join("alias");
         symlink(f.common.join("worktrees"), &alias).unwrap();
@@ -598,11 +708,11 @@ mod tests {
         symlink(&secret, f.common.join("packed-refs")).unwrap();
         fs::remove_dir(f.common.join("info")).unwrap();
         symlink(&f.session, f.common.join("info")).unwrap();
-        let skipped = resolve(&f.open_src()).unwrap();
+        let skipped = resolve(&f.open_src()).unwrap().grant.unwrap();
         let skipped_dirs: Vec<&Path> = skipped.dirs.iter().map(|r| r.path.as_path()).collect();
         assert!(!skipped_dirs.contains(&f.common.join("info").as_path()));
         #[cfg(target_os = "linux")]
-        assert_eq!(skipped.files.len(), 2);
+        assert_eq!(skipped.files.len(), 1);
         #[cfg(target_os = "macos")]
         assert!(!skipped.files.contains(&f.common.join("packed-refs")));
         fs::remove_file(f.common.join("packed-refs")).unwrap();
@@ -626,18 +736,20 @@ mod tests {
         fs::write(&dot_git, format!("gitdir: {}\n", fake_locks.display())).unwrap();
         assert!(resolve(&f.open_src()).is_none());
 
-        // Restore valid pointer, then test tampered commondir, symlink .git, symlink objects.
+        // Restore valid pointer, then test tampered commondir, symlink objects, symlink .git.
         fs::write(&dot_git, format!("gitdir: {}\n", f.gitdir.display())).unwrap();
-        assert!(resolve(&f.open_src()).is_some());
+        assert!(resolve(&f.open_src()).unwrap().grant.is_some());
 
         let other_clone = format!("{}\n", f.work.join("clones/other").display());
         fs::write(f.gitdir.join("commondir"), other_clone).unwrap();
         assert!(resolve(&f.open_src()).is_none());
         fs::write(f.gitdir.join("commondir"), "../..\n").unwrap();
 
+        // Symlinked objects denies grants while preserving the registered boundary.
         fs::remove_dir(f.common.join("objects")).unwrap();
         symlink(&f.session, f.common.join("objects")).unwrap();
-        assert!(resolve(&f.open_src()).is_none());
+        let blocked = resolve(&f.open_src()).unwrap();
+        assert!(blocked.grant.is_none());
         fs::remove_file(f.common.join("objects")).unwrap();
         fs::create_dir(f.common.join("objects")).unwrap();
 
@@ -655,71 +767,79 @@ mod tests {
     }
 
     #[test]
-    fn shared_config_fails_closed_on_credentials_or_unknown_settings() {
+    fn projected_config_strips_all_remotes_headers_and_subsections_and_fails_closed() {
         let f = Fixture::new();
         let config = f.common.join("config");
-        for safe in [
-            "[core]\n\tbare = true\n\trepositoryformatversion = 0\n\
-             [remote \"origin\"]\n\turl = https://forge.example.invalid/o/demo.git\n",
+        for noisy in [
+            "[core]\n\tbare = true\n\tfilemode = true\n\
+             [remote \"origin\"]\n\turl = https://user:secret@forge.invalid/o/demo.git\n",
             "[core]\n\tbare = true\n\
-             [remote \"origin\"]\n\turl = git@forge.example.invalid:o/demo.git\n",
-            "[core]\n\tbare = true\n[remote \"origin\"]\n\turl = /local/seed\n",
+             [remote \"https://user:secret@forge.invalid/demo.git\"]\n\
+             \tfetch = +refs/heads/*:refs/remotes/origin/*\n",
+            "[core]\n\tbare = true\n\
+             [http]\n\textraHeader = Authorization: Bearer secret\n\
+             [credential]\n\thelper = store\n\
+             [include]\n\tpath = /etc/secret\n",
+            "[core]\n\tbare = true\n\trepositoryformatversion = 1\n\
+             [extensions]\n\tobjectFormat = sha256\n\trefStorage = files\n",
         ] {
-            fs::write(&config, safe).unwrap();
-            assert!(resolve(&f.open_src()).is_some(), "{safe}");
+            fs::write(&config, noisy).unwrap();
+            let grant = resolve(&f.open_src()).unwrap().grant.unwrap();
+            assert!(grant.projected_config.contains("bare = true"), "{noisy}");
+            for secret in [
+                "secret",
+                "forge.invalid",
+                "extraHeader",
+                "helper",
+                "include",
+            ] {
+                assert!(
+                    !grant.projected_config.contains(secret),
+                    "leaked {secret} from {noisy}: {}",
+                    grant.projected_config
+                );
+            }
         }
-        for unsafe_cfg in [
-            "[core]\n\tbare = true\n\
-             [remote \"origin\"]\n\turl = https://user:secret@forge.example.invalid/o/demo.git\n",
-            "[core]\n\tbare = true\n\
-             [remote \"origin\"]\n\turl = https://token@forge.example.invalid/o/demo.git\n",
-            "[core]\n\tbare = true\n\
-             [remote \"origin\"]\n\turl = https://forge.example.invalid/o/demo.git?token=x\n",
-            "[core]\n\tbare = true\n\
-             [remote \"origin\"]\n\turl = git:secret@forge.example.invalid:o/demo.git\n",
-            "[core]\n\tbare = true\n\
-             [remote \"origin\"]\n\turl = token@forge.example.invalid:o/demo.git\n",
-            "[core]\n\tbare = true\n\
-             [http]\n\textraHeader = Authorization: Bearer secret\n",
-            "[core]\n\tbare = true\n[credential]\n\thelper = store\n",
-            "[core]\n\tbare = true\n[include]\n\tpath = /etc/passwd\n",
-            "[core]\n\tbare = true\n\tsshCommand = ssh -i secret\n",
-            "[core]\n\tbare = true\n[url \"https://token@forge/\"]\n\tinsteadOf = https://forge/\n",
+        // Non-bare, unsupported format version, unknown extension, or missing/symlinked
+        // config fails closed (grant is None) while keeping the store boundary intact.
+        for bad in [
+            "[core]\n\tbare = false\n",
+            "[core]\n\tbare = true\n\trepositoryformatversion = 2\n",
+            "[core]\n\tbare = true\n\trepositoryformatversion = 1\n\
+             [extensions]\n\trefStorage = reftable\n",
+            "[core]\n\tbare = true\n\trepositoryformatversion = 1\n\
+             [extensions]\n\tunknownExt = true\n",
             "[core]\n\tbare = true\\\n",
         ] {
-            fs::write(&config, unsafe_cfg).unwrap();
-            assert!(resolve(&f.open_src()).is_none(), "{unsafe_cfg}");
+            fs::write(&config, bad).unwrap();
+            let resolved = resolve(&f.open_src()).unwrap();
+            assert!(resolved.grant.is_none(), "{bad}");
         }
-        // Missing or symlinked config also fails closed.
         let secret = f.root.join("secret-config");
         fs::write(&secret, "[core]\n\tbare = true\n").unwrap();
         fs::remove_file(&config).unwrap();
-        assert!(resolve(&f.open_src()).is_none());
+        assert!(resolve(&f.open_src()).unwrap().grant.is_none());
         symlink(&secret, &config).unwrap();
-        assert!(resolve(&f.open_src()).is_none());
+        assert!(resolve(&f.open_src()).unwrap().grant.is_none());
     }
 
     #[test]
     fn replaced_checkout_directory_does_not_bind_to_replacements_store() {
         let f = Fixture::new();
         let pinned = f.open_src();
-        // Swap another registered checkout into `f.src`'s path after pinning.
         let saved = f.work.join("saved-src");
         fs::rename(&f.src, &saved).unwrap();
         fs::rename(&f.other_src, &f.src).unwrap();
         let dot_git = format!("{}\n", f.src.join(".git").display());
         fs::write(f.other_gitdir.join("gitdir"), dot_git).unwrap();
-        // `pinned` still holds the original inode, so the replacement's reverse
-        // gitdir does not match `pinned`.
         assert!(resolve(&pinned).is_none());
-        // Restoring original directory succeeds again.
         fs::rename(&f.src, &f.other_src).unwrap();
         fs::rename(&saved, &f.src).unwrap();
-        assert!(resolve(&pinned).is_some());
+        assert!(resolve(&pinned).unwrap().grant.is_some());
     }
 
     #[test]
-    fn writable_overlap_with_reviewer_git_store_is_rejected() {
+    fn writable_overlap_is_rejected_even_when_git_grants_fail_closed() {
         let f = Fixture::new();
         let scratch = Root::open(&f.session).unwrap();
         let pack = f.common.join("objects/pack");
@@ -735,42 +855,75 @@ mod tests {
             f.common.join("refs"),
             f.gitdir.clone(),
         ];
-        for bad in &store_paths {
-            let opts = LaunchOptions::with_home(
-                Profile::Reviewer,
-                std::slice::from_ref(bad),
-                Path::new("/bin/sh"),
-                &[],
-                Some(f.root.clone()),
-            )
-            .unwrap()
-            .readable(std::slice::from_ref(&f.src))
-            .unwrap();
-            let err = opts.check_readable(&scratch).unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                "a writable directory overlaps the reviewer Git store",
-                "{bad:?}"
-            );
+        // Check both with a valid config and with a config that makes grants fail closed.
+        for fail_closed in [false, true] {
+            if fail_closed {
+                let bad = "[core]\n\tbare = true\n\trepositoryformatversion = 1\n\
+                           [extensions]\n\tunknownExt = true\n";
+                fs::write(f.common.join("config"), bad).unwrap();
+            }
+            for bad in &store_paths {
+                let opts = LaunchOptions::with_home(
+                    Profile::Reviewer,
+                    std::slice::from_ref(bad),
+                    Path::new("/bin/sh"),
+                    &[],
+                    Some(f.root.clone()),
+                )
+                .unwrap()
+                .readable(std::slice::from_ref(&f.src))
+                .unwrap();
+                assert_eq!(opts.git[0].grant.is_none(), fail_closed);
+                let err = opts.check_readable(&scratch).unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    "a writable directory overlaps the reviewer Git store",
+                    "{bad:?}"
+                );
+            }
+            for bad in std::iter::once(&f.work).chain(&store_paths) {
+                let opts = LaunchOptions::with_home(
+                    Profile::Reviewer,
+                    std::slice::from_ref(bad),
+                    &f.program,
+                    &seat_args,
+                    Some(f.root.clone()),
+                )
+                .unwrap();
+                assert_eq!(opts.git[0].grant.is_none(), fail_closed);
+                let err = opts.check_readable(&scratch).unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    "a writable directory overlaps the reviewer Git store",
+                    "{bad:?}"
+                );
+            }
         }
-        // When the checkout comes from `--cwd`, even `work_root` itself is caught
-        // by the Git store overlap check.
-        for bad in std::iter::once(&f.work).chain(&store_paths) {
-            let opts = LaunchOptions::with_home(
-                Profile::Reviewer,
-                std::slice::from_ref(bad),
-                &f.program,
-                &seat_args,
-                Some(f.root.clone()),
-            )
-            .unwrap();
-            let err = opts.check_readable(&scratch).unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                "a writable directory overlaps the reviewer Git store",
-                "{bad:?}"
-            );
-        }
+    }
+
+    #[test]
+    fn cwd_checkout_descriptor_is_retained_and_pinned() {
+        let f = Fixture::new();
+        let cwd = f.src.clone().into_os_string();
+        let args = ["run".into(), "--cwd".into(), cwd];
+        let original = f.open_src();
+        let opts = LaunchOptions::with_home(
+            Profile::Reviewer,
+            std::slice::from_ref(&f.session),
+            &f.program,
+            &args,
+            Some(f.root.clone()),
+        )
+        .unwrap();
+        assert_eq!(opts.pinned_cwds.len(), 1);
+        assert!(opts.pinned_cwds[0].same(&original));
+        // Replacing the directory at `f.src` does not change the pinned descriptor.
+        let saved = f.work.join("saved-src");
+        fs::rename(&f.src, &saved).unwrap();
+        fs::rename(&f.other_src, &f.src).unwrap();
+        let replacement = f.open_src();
+        assert!(opts.pinned_cwds[0].same(&original));
+        assert!(!opts.pinned_cwds[0].same(&replacement));
     }
 
     #[test]
@@ -787,7 +940,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reviewer.git.len(), 1);
-        // Adding the same checkout via --readable deduplicates.
         let both = reviewer.readable(std::slice::from_ref(&f.src)).unwrap();
         assert_eq!(both.git.len(), 1);
 

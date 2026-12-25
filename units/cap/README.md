@@ -43,30 +43,35 @@ In the `reviewer` profile, when `--cwd` (for a `seat-*` adaptor) or `--readable`
 names a linked Git worktree whose regular `.git` file has a validated two-way
 registration under `<work_root>/clones/<repo>/worktrees/<entry>` (with the
 checkout under `<work_root>` and outside `clones/`, bound to the pinned
-checkout directory identity with no symlink components in `.git`, `commondir`,
-or reverse `gitdir`), cap grants read-only access to the checkout's own
-worktree folder (`worktrees/<entry>`) and the shared store's `objects`, `refs`,
-`info`, `config`, `packed-refs`, `HEAD` and `shallow` so `git` inspection
-commands (`git log`, `git diff`, `git show`, `git status`) work. The shared
-`config` is validated against a strict credential-free allowlist before
-granting (any embedded URL credential, `http.*` header, `credential.*`,
-include, line continuation, symlink or unknown directive fails closed and
-grants nothing). A `--writable` directory that overlaps the shared clone, the
-worktree metadata or `clones/.locks` is refused before exec. Never granted:
-`clones/`, `clones/.locks`, other worktrees, other clones, credentials or any
-write. Other profiles do not add these grants.
-- On Linux (Landlock), `worktrees/<entry>`, `objects`, `refs` and `info` (when
-  present) are granted as read-only directory descriptors, and validated
-  `config` plus existing regular `packed-refs`, `HEAD` and `shallow` files are
-  pinned read-only by file descriptor (`O_NOFOLLOW`) at launch; a metadata file
-  created or atomically replaced afterwards gets a new inode outside the
-  ruleset, while absent files return `ENOENT`.
-- On macOS (Seatbelt), `worktrees/<entry>`, `objects`, `refs` and `info` are
-  granted as read-only canonical subpaths, and validated `config` plus
+checkout directory descriptor with no symlink components in `.git`,
+`commondir`, or reverse `gitdir`), cap grants read-only access to the
+checkout's own worktree folder (`worktrees/<entry>`) and the shared store's
+`objects`, `refs`, `info`, `packed-refs`, `HEAD` and `shallow` so `git`
+inspection commands (`git log`, `git diff`, `git show`, `git status`) work.
+The shared `<common>/config` file is never granted on either host: cap reads
+it once (`O_NOFOLLOW`), synthesizes a credential-free projection containing
+only safe `[core]` and `[extensions]` repository-format entries (omitting
+`[remote]`, `[http]`, `[credential]`, `[include]`, comments and subsections;
+failing closed on non-bare repos or unsupported format extensions), and serves
+it from a private read-only view via `GIT_DIR` and `GIT_WORK_TREE` (when one
+linked worktree is present). A `--writable` directory that overlaps the
+registered clone store, worktree metadata or `clones/.locks` is refused before
+exec, even if Git grants fail closed. Never granted: `clones/`,
+`clones/.locks`, `<common>/config`, other worktrees, other clones, credentials
+or any write. Other profiles do not add these grants.
+- On Linux (Landlock), `--cwd` and `--readable` checkouts, `worktrees/<entry>`,
+  `objects`, `refs`, `info` (when present) and the private read-only Git view
+  are granted as read-only directory descriptors, and existing regular
+  `packed-refs`, `HEAD` and `shallow` files are pinned read-only by file
+  descriptor (`O_NOFOLLOW`) at launch; a metadata file created or atomically
+  replaced afterwards gets a new inode outside the ruleset, while absent files
+  return `ENOENT`.
+- On macOS (Seatbelt), `worktrees/<entry>`, `objects`, `refs`, `info` and the
+  private read-only Git view are granted as read-only canonical subpaths, and
   `packed-refs`, `HEAD` and `shallow` as read-only literal paths when regular
   or absent at launch (never symlinks), so absent optional files return
   `ENOENT` rather than `EPERM`; `clones/.locks` is also explicitly denied after
-  all grants.
+  all grants, and `<common>/config` stays denied even if replaced concurrently.
 
 `--readable` grants a directory to read and never write, in every profile. A
 readable directory that is or is inside a writable one is refused. A step may
