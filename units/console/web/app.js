@@ -616,6 +616,90 @@ function deputyView() {
   ];
 }
 
+// ---- Rules
+
+const stampText = (stamp) => (stamp ? clock(stamp) || stamp : "—");
+
+const scheduleRow = (s) =>
+  h("tr", { "data-row": s.name },
+    cell("", null, h("code", null, s.name)),
+    cell("spec", null, s.schedule ? h("code", null, s.schedule) : h("span", { class: "quiet" }, "not stated")),
+    cell("fresh for", { class: "nowrap" }, s.notAfter || "—"),
+    cell("grace", { class: "nowrap" }, s.grace || "—"),
+    cell("set by", null, s.by || "—", s.at ? h("small", { title: stampText(s.at) }, stampText(s.at)) : null));
+
+const screenRow = (r) => {
+  const thread = r.actThread && /^[qc]-[0-9a-f]{8}$/.test(r.actThread)
+    ? h("small", null, "Thread ", threadLink(r.actThread, null, r.actThread))
+    : r.actThread ? h("small", null, `Thread ${r.actThread}`) : null;
+  return h("tr", { "data-row": r.id },
+    cell("", null, h("code", null, r.id), r.cites ? h("small", null, `Cites ${r.cites}`) : null),
+    cell("state", null, badge(r.mark, r.says), thread,
+      r.shadowReason ? h("small", null, r.shadowReason) : null,
+      r.retiredAt ? h("small", { title: stampText(r.retiredAt) }, `Retired ${stampText(r.retiredAt)}`) : null),
+    cell("applies to", null, r.kinds.join(", ") || "—", r.roles.length ? h("small", null, `from ${r.roles.join(", ")}`) : null),
+    cell("when and does", null,
+      r.when ? h("div", null, prose(r.when)) : null,
+      r.action ? h("small", null, h("b", null, r.action), r.does ? `: ${r.does}` : "") : null,
+      r.reply ? h("small", null, `Reply: ${r.reply}`) : null,
+      r.checks ? h("small", null, `Checks: ${r.checks}`) : null,
+      r.escalate ? h("small", null, `Escalate: ${r.escalate}`) : null),
+    cell("expires", { class: "nowrap", title: r.expires ? stampText(r.expires) : null }, stampText(r.expires)));
+};
+
+const repoRow = (r) => {
+  const flags = [r.nightly && "nightly", r.triage && "triage"].filter(Boolean).join(", ");
+  return h("tr", { "data-row": r.name },
+    cell("", null, h("code", null, r.name)),
+    cell("queue priority", { class: "nowrap" }, r.priority !== null ? `#${r.priority}` : "—"),
+    cell("open PR cap", { class: "nowrap" }, r.openPrs !== null ? String(r.openPrs) : "—"),
+    cell("flags", null, flags || "—"),
+    cell("start labels", null, r.startLabels.length ? r.startLabels.map((l, i) => [i ? ", " : "", h("code", null, l)]) : "—"),
+    cell("freeze", null, r.freeze ? [
+      badge(r.freeze.active ? "warn" : "", r.freeze.active ? "Frozen" : "Freeze ended"),
+      r.freeze.reason ? h("small", null, r.freeze.reason) : null,
+      r.freeze.until ? h("small", { title: stampText(r.freeze.until) }, `until ${stampText(r.freeze.until)}`) : null,
+      r.freeze.by ? h("small", null, `by ${r.freeze.by}`) : null,
+    ] : "—"));
+};
+
+const limitRow = (l) =>
+  h("tr", { "data-row": l.key },
+    cell("", null, l.name),
+    cell("value", { class: "nowrap" }, h("code", null, l.value)),
+    cell("key", null, h("code", { class: "quiet" }, l.key)));
+
+function rulesView() {
+  const { status } = state;
+  const wrong = status.sources[RULES] || (status.refused.includes(RULES) && "they are not what their contract says");
+  const unread = () => h("p", { class: "empty card" }, `The rules cannot be shown: ${wrong}`);
+  const { schedules, screen, repos, limits, counts } = model.rules(state.docs, now());
+  const screenSummary = [
+    counts.active && `${counts.active} active`,
+    counts.shadow && `${counts.shadow} shadow`,
+    counts.expired && `${counts.expired} expired`,
+    counts.retired && `${counts.retired} retired`,
+  ].filter(Boolean).join(", ");
+  return [
+    h("section", { "data-part": "schedules" }, h("h2", null, "Schedules ", h("small", null, schedules.length ? String(schedules.length) : "")),
+      wrong ? unread() : schedules.length
+        ? table(["Schedule", "Spec", "Fresh for", "Grace", "Set by"], schedules.map(scheduleRow), "schedules")
+        : h("p", { class: "empty card" }, "No schedule is configured.")),
+    h("section", { "data-part": "screen" }, h("h2", null, "Screen rules ", h("small", null, screenSummary)),
+      wrong ? unread() : screen.length
+        ? table(["Rule", "State", "Applies to", "When and does", "Expires"], screen.map(screenRow), "screen-rules")
+        : h("p", { class: "empty card" }, "No screen rule is configured.")),
+    h("section", { "data-part": "repos" }, h("h2", null, "Repository limits ", h("small", null, repos.length ? String(repos.length) : "")),
+      wrong ? unread() : repos.length
+        ? table(["Repository", "Queue priority", "Open PR cap", "Flags", "Start labels", "Freeze"], repos.map(repoRow), "repos")
+        : h("p", { class: "empty card" }, "No repository limit is configured.")),
+    h("section", { "data-part": "limits" }, h("h2", null, "Fleet limits ", h("small", null, limits.length ? String(limits.length) : "")),
+      wrong ? unread() : limits.length
+        ? table(["Limit", "Value", "Key"], limits.map(limitRow), "limits")
+        : h("p", { class: "empty card" }, "No fleet limit is configured.")),
+  ];
+}
+
 const WORK_MARKS = { good: "✓ ", warn: "▲ ", bad: "✕ " };
 
 const workersLine = (count, limit) =>
@@ -1410,7 +1494,7 @@ function threadView({ thread: id, message: goal }) {
 
 const VIEWS = {
   "#threads": threadsView,
-  "#questions": questionsView, "#active": activeView, "#queue": queueView, "#landed": landedView, "#health": healthView, "#accounts": accountsView, "#ways": waysView, "#deputy": deputyView,
+  "#questions": questionsView, "#active": activeView, "#queue": queueView, "#landed": landedView, "#health": healthView, "#accounts": accountsView, "#rules": rulesView, "#ways": waysView, "#deputy": deputyView,
 };
 
 /** The view that the address names. */
@@ -1472,7 +1556,7 @@ function draw(own = false, ms = glide()) {
   const warned = above.textContent === wrong.join("");
   const warn = () => { if (!warned) above.replaceChildren(...wrong.map((text) => h("p", null, text))); };
   const page = threads.addressed(location.hash) ? "#threads"
-    : ["#questions", "#threads", "#landed", "#health", "#accounts", "#ways", "#deputy"].includes(location.hash) ? location.hash : "#";
+    : ["#questions", "#threads", "#landed", "#health", "#accounts", "#rules", "#ways", "#deputy"].includes(location.hash) ? location.hash : "#";
   for (const link of document.querySelectorAll("nav a")) {
     if (link.getAttribute("href") === page) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");

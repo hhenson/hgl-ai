@@ -91,9 +91,23 @@ async fn the_page_has_the_documents_and_each_change_after_them() {
     page.beside(async {
         reader.until(followed).await;
         let whole = page.reader().until(|u| u["all"] == true).await;
-        // Of the rules the page is given the queue's order, and the ways where there are any.
-        let order = json!({ "queue_priority": all["queue_priority"] });
-        assert_eq!(whole["docs"], json!({ TASK: building(), RULES: order }));
+        // Of the rules the page is given the queue's order, schedules, screen rules,
+        // repository/fleet limits, and the ways where there are any.
+        let shown = json!({
+            "queue_priority": all["queue_priority"],
+            "freezes": all["freezes"],
+            "schedules": all["schedules"],
+            "screen_rules": all["screen_rules"],
+            "stall_limits": all["stall_limits"],
+            "fleet": {
+                "status_post_every": all["fleet"]["status_post_every"],
+                "nightly_repos": all["fleet"]["nightly_repos"],
+                "open_prs": all["fleet"]["open_prs"],
+                "idle_intake_minutes": all["fleet"]["idle_intake_minutes"],
+                "priority_idle_minutes": all["fleet"]["priority_idle_minutes"],
+            },
+        });
+        assert_eq!(whole["docs"], json!({ TASK: building(), RULES: shown }));
         assert_eq!(whole["status"]["landed_hours"], 168);
         assert_eq!(whole["status"]["draw_ms"], 1000);
         assert_eq!(whole["status"]["glide_ms"], 300);
@@ -130,6 +144,67 @@ async fn the_page_has_the_ways_of_working() {
     page.beside(async {
         let update = reader.until(|u| u["docs"].get(RULES).is_some()).await;
         assert_eq!(update["docs"][RULES], json!({ "ways": all["ways"] }));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_page_has_schedules_screen_rules_and_limits_masked() {
+    let page = Page::new();
+    let rules = page.hub.connect("rules");
+    let fleet = example("rules/doc.rules.v2.examples/ok/fleet.json");
+    let mut screen = example("rules/doc.rules.v2.examples/ok/screen-rule-in-act.json");
+    let path = ["/", "ho", "me", "/alice/key.pem"].concat();
+    let does = format!("Uses ghp_abcdefghijklmnop and {path} now");
+    screen["screen_rules"]["r1"]["does"] = json!(does);
+    let doc = json!({
+        "repos": ["demo"],
+        "queue_priority": ["demo"],
+        "start_labels": { "demo": ["unit:console"] },
+        "freezes": {
+            "demo": {
+                "reason": format!("check token=hunter22 in {path}"),
+                "by": "owner",
+                "at": "20261218T090000Z",
+            },
+        },
+        "tasks_in_hand": 6,
+        "schedules": fleet["schedules"],
+        "screen_rules": screen["screen_rules"],
+        "stall_limits": { "turn_timeout": "2h", "min_free_gb": 200 },
+        "triage": { "repos": ["demo"], "new_issues": 5, "schedule": "watch" },
+        "fleet": {
+            "open_prs": { "demo": 4 },
+            "nightly_repos": ["demo"],
+            "feature_intake": true,
+            "idle_intake_minutes": 30,
+            "priority_idle_minutes": 15,
+            "status_post_every": "3h",
+            "builder_drains": { "build-1": "maintenance" },
+            "owner_only": ["not sent to the page"],
+        },
+    });
+    rules.doc_create(RULES, doc).await.unwrap();
+    let mut reader = page.reader();
+    page.beside(async {
+        let update = reader.until(|u| u["docs"].get(RULES).is_some()).await;
+        let shown = &update["docs"][RULES];
+        assert_eq!(shown["repos"], json!(["demo"]));
+        assert_eq!(shown["tasks_in_hand"], json!(6));
+        assert_eq!(shown["start_labels"], json!({ "demo": ["unit:console"] }));
+        assert_eq!(shown["triage"]["new_issues"], json!(5));
+        assert_eq!(shown["stall_limits"]["min_free_gb"], json!(200));
+        assert_eq!(shown["schedules"], fleet["schedules"]);
+        assert_eq!(
+            shown["screen_rules"]["r1"]["does"],
+            json!("Uses [redacted] and [redacted] now")
+        );
+        assert_eq!(
+            shown["freezes"]["demo"]["reason"],
+            json!("check [redacted] in [redacted]")
+        );
+        assert_eq!(shown["fleet"]["open_prs"], json!({ "demo": 4 }));
+        assert!(shown["fleet"].get("owner_only").is_none());
     })
     .await;
 }
