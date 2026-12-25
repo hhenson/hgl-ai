@@ -403,6 +403,23 @@ impl Line {
         [opens(at), second.and_then(opens)]
     }
 
+    /// Whether a `Digest` parameter's value follows `text`: `=`, then only horizontal white space.
+    fn separates(&self, text: &str) -> bool {
+        let mut text = text;
+        loop {
+            let before = text.trim_end_matches([' ', '\t']);
+            self.read(text.len() - before.len() + 1);
+            let tab = before.strip_suffix('t').filter(|t| t.ends_with('\\'));
+            match tab {
+                Some(tab) => {
+                    text = tab.trim_end_matches('\\');
+                    self.read(tab.len() - text.len());
+                }
+                None => return before.ends_with('='),
+            }
+        }
+    }
+
     /// Whether the quote is a shell's `$'`, in which a backslash escapes.
     fn is_literal(&self, s: &str, quote: usize) -> bool {
         s[..self.quotes[quote].at].ends_with('$')
@@ -481,7 +498,7 @@ impl Line {
                         on(close);
                     }
                     let last = &self.quotes[close];
-                    if parameters && separates(&s[self.quotes[after].text()..last.at]) {
+                    if parameters && self.separates(&s[self.quotes[after].text()..last.at]) {
                         let mut value = close;
                         loop {
                             let Some((after, shell)) = closed(value) else {
@@ -604,23 +621,6 @@ impl Shared {
                 open.pass(token.quote, literal, shell);
             }
             self.passed += 1;
-        }
-    }
-}
-
-/// Whether a `Digest` parameter's value follows `text`: `=`, then only horizontal white space.
-fn separates(text: &str) -> bool {
-    let mut text = text;
-    loop {
-        let before = text.trim_end_matches([' ', '\t']);
-        read(text.len() - before.len() + 1);
-        let tab = before.strip_suffix('t').filter(|t| t.ends_with('\\'));
-        match tab {
-            Some(tab) => {
-                text = tab.trim_end_matches('\\');
-                read(tab.len() - text.len());
-            }
-            None => return before.ends_with('='),
         }
     }
 }
@@ -1322,6 +1322,16 @@ mod tests {
         let names = (100..200).map(|n| format!("?token={}a{}x", nested(n), nested(n)));
         let line = names.collect::<String>() + &"x".repeat(50_000) + "'";
         is_read_a_fixed_number_of_times("nested quotes, one end", &line);
+
+        // Headers in quotes that do not close each other, inside one that can be read in two
+        // ways, before one parameter with a wide gap.
+        let headers = (50..150).map(|n| "\\".repeat(2 * n + 1) + "'Authorization: Digest x ");
+        let line = "'Authorization: Digest \\'\"'\"'a ".to_owned()
+            + &headers.collect::<String>()
+            + "="
+            + &" ".repeat(20_000)
+            + "'b' c' d\" x";
+        is_read_a_fixed_number_of_times("headers, one gap", &line);
 
         // The tables of a long line are not cleared again for each line after it.
         let lines = "token=x ".repeat(4_000) + &"\ntoken=x".repeat(4_000);
