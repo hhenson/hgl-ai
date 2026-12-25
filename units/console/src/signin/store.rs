@@ -317,7 +317,7 @@ impl Files {
             signed_out: Mutex::default(),
         };
         files.store()?;
-        files.signed_out()?;
+        drop(files.signed_out()?);
         Ok(files)
     }
 
