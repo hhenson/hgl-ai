@@ -27,7 +27,8 @@ the previous waits.
 The implementor can write the checkout and the session directory from
 the adaptor's `where` under cap.
 An Agy run gets cap's `--terminal`, since Agy opens a pseudo-terminal for
-each command of its agent. It then reaches every terminal of its account
+each command of its agent, and so does a debugger's, for the program that it
+starts. It then reaches every terminal of its account
 (units/cap/README.md), so nobody works by hand in that account's own login.
 The settings are `[roles]` of the host file, read again whenever one
 acts. A bad table is refused whole, the last good one stays in force, and
@@ -687,7 +688,8 @@ the turn needs `--prepared-v1`. `tree copy` then puts the tree at that commit, o
 gate's build at the merge of the two commits that its record names. Without a record,
 or with one of another task or of a build that has not ended, the turn is `prep-failed`.
 
-Cap runs it in the profile `debugger`, with the checkout and the session writable. The
+Cap runs it in the profile `debugger`, with the checkout and the session writable, the
+tree's `build` directory readable, so that it can run what is built, and `--terminal`. The
 author can have a turn in the task's own tree meanwhile: the locks are of the debug tree.
 
 The run may send one `note send --kind report [--ask ID]`. The role adds the asker, the
@@ -695,12 +697,16 @@ ask and the work, and after a run that ended well the `evt.roles.done` with `for
 `ask`. Every other kind and `ask` are refused. Without a report the turn fails, and a
 turn that fails sends neither.
 
-Nothing is committed or pushed, so the result has no `round_end` and no `handoff`, and
+Nothing is committed or pushed, so a turn that gave the tree back has no `round_end` and no `handoff`, and
 `prepared` says `writes: false`. The edits are a trial: before `tree free` the role puts
 the checkout back to its commit and empties each submodule's directory, which `tree copy`
 fills again. A proposed change is a diff in the report. `HOST=REPO=N=debug.json` in the
 role's state directory says what a killed turn left. The next turn, or a round end that is
-owed alone, takes that out first and states it as `owed_end`.
+owed alone, takes that out first and states it as `owed_end`. It first asks `tree copy`
+again for the same user: only where tree gives the copy, or refuses it as `not-clean`, does
+no other user have it. `tree free` counts as done where it answers, or names another holder.
+After any other refusal the record stays. Where the tree is not given back after a run, the
+report still goes out and `round_end` says `pushed: false`, so the bridge has it tried again.
 
 Not here yet: builds and tests of the debugger's own edits, and the probe branch that
 they need (workflow 10).

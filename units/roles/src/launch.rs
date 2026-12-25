@@ -70,6 +70,14 @@ pub struct Refusal {
     why: String,
 }
 
+/// Tree's `in-use`. Without a `holder` tree does not say who has the tree, and that is no
+/// word that nobody has it: another command can hold the place's lock for a moment.
+#[derive(Debug, thiserror::Error)]
+#[error("in-use")]
+pub struct InUse {
+    pub holder: Option<Value>,
+}
+
 /// One command of another unit. It has no limit, and `stop` ends it.
 pub async fn request(
     env: &Env,
@@ -91,7 +99,8 @@ pub async fn request(
     let value: Value = serde_json::from_slice(&out.stdout).context("bad command response")?;
     if !out.status.success() {
         if value["code"] == "in-use" {
-            bail!("in-use");
+            let holder = value.get("holder").filter(|h| h.is_object()).cloned();
+            return Err(InUse { holder }.into());
         }
         let why = value["error"].as_str().unwrap_or("command failed");
         if let Some(code) = value["code"].as_str() {
@@ -128,7 +137,14 @@ pub fn task_dir(value: &Value) -> Result<PathBuf> {
     path(value)
 }
 
-fn cap(env: &Env, j: &Job, cwd: &Path, session: &Path, binding: &Path) -> Result<Command> {
+/// `reads` is a directory beside the checkout that the run may read.
+fn cap(
+    env: &Env,
+    j: &Job,
+    (cwd, reads): (&Path, Option<&Path>),
+    session: &Path,
+    binding: &Path,
+) -> Result<Command> {
     let b = &j.binding;
     // Cap names no control role. Its seat profile is the reviewer's sandbox.
     let profile = if j.control() { "seat" } else { &j.role };
@@ -148,9 +164,13 @@ fn cap(env: &Env, j: &Job, cwd: &Path, session: &Path, binding: &Path) -> Result
         cmd.arg("--writable").arg(cwd);
     }
     cmd.arg("--writable").arg(session);
+    if let Some(dir) = reads {
+        cmd.arg("--readable").arg(dir);
+    }
     // Agy opens a pseudo-terminal for each command of its agent. Without this the
     // sandbox on Linux refuses it, and the agent can read but not run anything.
-    if b.runtime == "agy" {
+    // A debugger opens one for the program that it starts.
+    if b.runtime == "agy" || j.debugs() {
         cmd.arg("--terminal");
     }
     cmd.args([
@@ -531,7 +551,14 @@ pub async fn launch(
             "reviewer session overlaps the task tree"
         );
     }
-    let mut cmd = cap(env, j, cwd, &session, binding.path())?;
+    let output = j.debugs().then(|| crate::debug::output(dir, cwd)).flatten();
+    let mut cmd = cap(
+        env,
+        j,
+        (cwd.as_path(), output.as_deref()),
+        &session,
+        binding.path(),
+    )?;
     let endpoint = Endpoint::bind().await?;
     cmd.env("HGL_AI_SEAT", j.serves())
         .env("HGL_AI_ROLE", &j.role)

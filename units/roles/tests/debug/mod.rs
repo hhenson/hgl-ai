@@ -38,7 +38,7 @@ impl Fixture {
             .unwrap();
         f.change("built");
         let src = f.debug_src();
-        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::create_dir_all(src.parent().unwrap().join("build")).unwrap();
         let (forge, to) = (f.forge.to_str().unwrap(), src.to_str().unwrap());
         f.git.run(&f.root, ["clone", "-q", forge, to]).unwrap();
         f.git
@@ -137,6 +137,13 @@ fn a_debugger_reports_to_the_asker_and_leaves_nothing_else() {
         assert!(args.windows(2).any(|w| w == ["--profile", "debugger"]));
         let src = json!(f.debug_src());
         assert!(args.windows(2).any(|w| w[0] == "--writable" && w[1] == src));
+        // The build output to read and run, and a terminal for the program that is debugged.
+        let build = json!(f.debug_src().with_file_name("build"));
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--readable" && w[1] == build)
+        );
+        assert!(args.contains(&json!("--terminal")), "{args:?}");
 
         let report = find(&r, "note.report").unwrap();
         let asker = &req["notes"][0]["note"]["body"]["asker"];
@@ -193,32 +200,138 @@ fn a_build_of_another_task_starts_no_run() {
     assert!(f.copy.runs().is_empty() && f.cap.runs().is_empty());
 }
 
-#[test]
-fn what_a_killed_turn_left_is_taken_out_by_the_owed_round_end() {
-    let f = Fixture::debugger();
-    let refs = f.git.run(&f.forge, ["show-ref"]).unwrap();
-    let src = f.debug_src();
-    fs::write(src.join("file"), "trial").unwrap();
-    fs::write(src.join("left"), "new").unwrap();
+/// The turn that settles a debt alone.
+fn owed_alone() -> Value {
     let mut req = of_run();
-    let user = json!({"kind":"turn","seat":req["seat"],"turn":req["turn_id"]});
-    let state = f.root.join("state/hgl-ai/roles");
-    fs::create_dir_all(&state).unwrap();
-    let kept = json!({"user":user,"src":src,"git":null,"open":true});
-    fs::write(state.join(format!("{KEY}.json")), kept.to_string()).unwrap();
-
     req["turn_id"] = json!("20261218T181000Z-host-b-debug-demo-12-1-2");
     req.as_object_mut().unwrap().remove("notes");
     req["owed"] = json!({"turn":"evt-1"});
-    for _ in 0..2 {
-        let r = f.turn(&req);
-        assert_eq!(r["outcome"], "clean", "{r}");
-        let end = json!({"turn":"evt-1","head":f.head(),"commits":[],"pushed":true});
-        assert_eq!(r["owed_end"], end);
-        f.as_before(&refs);
+    req
+}
+
+impl Fixture {
+    /// The tree and the role's record as a killed turn leaves them, and its request to tree.
+    fn killed(&self) -> Value {
+        let src = self.debug_src();
+        fs::write(src.join("file"), "trial").unwrap();
+        fs::write(src.join("left"), "new").unwrap();
+        let req = of_run();
+        let user = json!({"kind":"turn","seat":req["seat"],"turn":req["turn_id"]});
+        let ask = json!({"task":{"repo":"demo","issue":12},"purpose":"debug","user":user,
+            "from_build":BUILD,"at":self.head()});
+        let state = self.root.join("state/hgl-ai/roles");
+        fs::create_dir_all(&state).unwrap();
+        let kept = json!({"ask":ask,"src":src,"git":null,"open":true});
+        fs::write(self.kept(), kept.to_string()).unwrap();
+        ask
     }
-    // The second time nothing was left to free.
-    assert_eq!(f.free.runs().len(), 1);
-    assert_eq!(f.free.runs()[0]["request"]["user"], user);
-    assert!(f.cap.runs().is_empty() && f.copy.runs().is_empty());
+
+    fn kept(&self) -> PathBuf {
+        self.root.join(format!("state/hgl-ai/roles/{KEY}.json"))
+    }
+
+    /// Tree's `command` refuses with `answer`.
+    fn refuses(&self, command: &str, answer: &Value) {
+        let file = self.root.join(format!("{command}-answer"));
+        fs::write(file, answer.to_string()).unwrap();
+    }
+
+    fn paid(&self) -> Value {
+        json!({"turn":"evt-1","head":self.head(),"commits":[],"pushed":true})
+    }
+}
+
+#[test]
+fn what_a_killed_turn_left_is_taken_out_by_the_owed_round_end() {
+    // The claim is still the dead turn's, or tree says that the copy has edits.
+    for dirty in [false, true] {
+        let f = Fixture::debugger();
+        let refs = f.git.run(&f.forge, ["show-ref"]).unwrap();
+        let ask = f.killed();
+        if dirty {
+            f.refuses("copy", &json!({"code":"not-clean","error":"file"}));
+        }
+        for _ in 0..2 {
+            let r = f.turn(&owed_alone());
+            assert_eq!(r["outcome"], "clean", "{r}");
+            assert_eq!(r["owed_end"], f.paid());
+            f.as_before(&refs);
+        }
+        // The second time nothing was left to free.
+        assert_eq!(f.free.runs().len(), 1);
+        assert_eq!(f.free.runs()[0]["request"]["user"], ask["user"]);
+        if !dirty {
+            assert_eq!(f.copy.runs().len(), 1);
+            assert_eq!(f.copy.runs()[0]["request"], ask);
+        }
+        assert!(f.cap.runs().is_empty());
+    }
+}
+
+#[test]
+fn a_tree_that_another_user_has_is_left_alone() {
+    let f = Fixture::debugger();
+    f.killed();
+    let trial = || fs::read_to_string(f.debug_src().join("file")).unwrap();
+    // Only the place's lock was held: who has the tree is not known.
+    let busy = json!({"code":"in-use","error":"another command holds the place lock"});
+    f.refuses("copy", &busy);
+    f.refuses("free", &busy);
+    let r = f.turn(&owed_alone());
+    assert_eq!(r["outcome"], "busy", "{r}");
+    assert!(r.get("owed_end").is_none());
+    assert_eq!(
+        (trial().as_str(), &read(f.kept())["open"]),
+        ("trial", &json!(true))
+    );
+    // A refusal that names nobody proves nothing either.
+    f.refuses("free", &json!({"code":"bad-request","error":"invalid key"}));
+    let r = f.turn(&owed_alone());
+    assert_eq!(r["outcome"], "prep-failed", "{r}");
+    assert_eq!(
+        (trial().as_str(), &read(f.kept())["open"]),
+        ("trial", &json!(true))
+    );
+
+    let held = contract("tree/cmd.tree.free.v1.examples/ok/in-use-by-a-build.json");
+    f.refuses("free", &held["result"]);
+    let r = f.turn(&owed_alone());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert_eq!(r["owed_end"], f.paid());
+    assert_eq!(
+        (trial().as_str(), &read(f.kept())["open"]),
+        ("trial", &json!(false))
+    );
+}
+
+#[test]
+fn a_tree_that_is_not_given_back_leaves_the_round_end_owed() {
+    let f = Fixture::debugger();
+    let busy = json!({"code":"in-use","error":"another command holds the place lock"});
+    f.refuses("free", &busy);
+    let r = f.debugs(&of_run());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert!(find(&r, "note.report").is_some() && find(&r, "evt.roles.done").is_some());
+    assert_eq!(
+        r["round_end"],
+        json!({"head":f.head(),"branch":"probe","commits":[],"pushed":false,"refusal":"in-use"})
+    );
+    fs::remove_file(f.root.join("free-answer")).unwrap();
+    let r = f.turn(&owed_alone());
+    assert_eq!(r["owed_end"], f.paid(), "{r}");
+    assert_eq!(read(f.kept())["open"], false);
+}
+
+#[test]
+fn a_debt_with_no_record_is_paid_by_the_next_ask() {
+    let f = Fixture::debugger();
+    let r = f.turn(&owed_alone());
+    assert_eq!(r["outcome"], "prep-failed", "{r}");
+    names(&r, "nothing is known of the debug tree", &["tree reopen"]);
+    let mut req = of_run();
+    req["owed"] = json!({"turn":"evt-1"});
+    let r = f.debugs(&req);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert_eq!(r["owed_end"], f.paid());
+    assert!(r.get("round_end").is_none(), "{r}");
 }

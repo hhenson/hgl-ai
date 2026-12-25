@@ -158,8 +158,8 @@ async fn place(bridge: &Bridge, j: &Job, asked: &Asked) -> Result<Value> {
 /// one left.
 #[derive(Default, Serialize, Deserialize)]
 struct Use {
-    /// The tree's user.
-    user: Value,
+    /// The request to `tree copy`, with the tree's user.
+    ask: Value,
     /// The checkout, once tree has made it, and where its Git directory was then.
     src: Option<PathBuf>,
     git: Option<PathBuf>,
@@ -202,7 +202,46 @@ impl Tree {
         Some(Trees::new(src.clone(), Git::default()))
     }
 
-    /// Take the edits out and give the tree back. No process of a run may be left.
+    /// The pushed commit that the tree was last asked for, if it was.
+    fn head(&self) -> Option<&str> {
+        let ask = &self.now.ask;
+        ask["at"].as_str().or(ask["merge"]["head"].as_str())
+    }
+
+    /// End what a killed turn left, if anything. Its claim can have been released since, and
+    /// another user can have the tree: then its files are theirs.
+    async fn recover(&mut self, env: &Env, control: &mut Control<'_>) -> Result<()> {
+        if !self.now.open {
+            return Ok(());
+        }
+        if self.trees().is_some() {
+            // Tree asks who has the tree before it looks at the files. So where it gives the
+            // copy to the same user once more, or finds edits in it, no other user has it.
+            // One with edits it gives to nobody, so none comes before they are out.
+            let stop = control.stop.clone();
+            let ask = self.now.ask.clone();
+            let copy = launch::request(env, "hgl-ai", &["tree", "copy"], &ask, &stop);
+            if let Err(e) = control.step(copy).await {
+                let code = e.downcast_ref::<launch::Refusal>().map(|r| r.code.as_str());
+                match code {
+                    Some("not-clean") => {}
+                    // Nothing is left of it but, at most, the claim.
+                    Some("removed") => return self.free(env, control).await,
+                    // `tree free` says who has it.
+                    None if e.is::<launch::InUse>() => return self.free(env, control).await,
+                    _ => {
+                        let why = format!("the debug tree of an earlier turn is not cleared: {e}");
+                        let place = self.key.trim_end_matches("=debug");
+                        bail!(way::with(&why, &way::renew(place)));
+                    }
+                }
+            }
+        }
+        self.end(env, control).await
+    }
+
+    /// Take the edits out and give the tree back. Its user is this turn, or [`Tree::recover`]
+    /// has seen that no other has it. No process of a run may be left.
     async fn end(&mut self, env: &Env, control: &mut Control<'_>) -> Result<()> {
         if !self.now.open {
             return Ok(());
@@ -210,17 +249,31 @@ impl Tree {
         if let Some(trees) = self.trees() {
             trees.discard(self.now.git.as_deref())?;
         }
-        let free = json!({"key":self.key,"user":self.now.user});
+        self.free(env, control).await
+    }
+
+    async fn free(&mut self, env: &Env, control: &mut Control<'_>) -> Result<()> {
+        let free = json!({"key":self.key,"user":self.now.ask["user"]});
         let stop = control.stop.clone();
         let asked = launch::request(env, "hgl-ai", &["tree", "free"], &free, &stop);
         if let Err(e) = control.step(asked).await {
-            // Then this user does not have it: nothing is left to free.
-            let refused = e.is::<launch::Refusal>() || e.to_string() == "in-use";
-            ensure!(refused, "tree free failed: {e}");
+            // Only a named holder proves that this user owes no free (cmd.tree.free.v1).
+            let other = e.downcast_ref::<launch::InUse>();
+            if other.is_none_or(|e| e.holder.is_none()) {
+                return Err(e);
+            }
         }
         let now = std::mem::take(&mut self.now);
         self.keep(Use { open: false, ..now })
     }
+}
+
+/// The build output of the debug tree at `root`, where it is a directory beside the
+/// checkout: cap grants no link, and nothing to read inside what the run may write.
+pub fn output(root: &Path, checkout: &Path) -> Option<PathBuf> {
+    let build = root.join("build");
+    let real = build.symlink_metadata().is_ok_and(|m| m.is_dir());
+    (real && !build.starts_with(checkout)).then_some(build)
 }
 
 impl Trees {
@@ -275,43 +328,47 @@ pub async fn turn(
     let runs = RunLock::new(env, &key)?;
     let idle = runs.settle().await?;
     let mut tree = Tree::read(env, key)?;
-    tree.end(env, control).await?;
+    tree.recover(env, control).await?;
 
     let draft = record::Draft::new(j);
     let mut result = json!({"outcome":"clean","messages":[]});
-    if let Some(owed) = &j.owed {
-        // Nothing of a debugger is pushed, so the debt is only what its run left in the
-        // tree. That is gone now, and the forge has the commit at which the tree stands.
-        if let Some(trees) = tree.trees() {
-            result["owed_end"] =
-                json!({"turn":owed.turn,"head":trees.head()?,"commits":[],"pushed":true});
-        } else {
-            ensure!(
-                j.debug.is_some(),
-                way::with(
-                    "nothing is known of the debug tree whose round end is owed",
-                    &way::renew(&j.key())
-                )
-            );
+    // Nothing of a debugger is pushed, so a debt is only what its run left in the tree. That
+    // is gone now, and the forge has the commit that the tree was asked for.
+    let paid = |tree: &Tree, result: &mut Value| {
+        if let (Some(owed), Some(head)) = (&j.owed, tree.head()) {
+            result["owed_end"] = json!({"turn":owed.turn,"head":head,"commits":[],"pushed":true});
         }
-    }
+    };
+    paid(&tree, &mut result);
     let Some(asked) = &j.debug else {
+        ensure!(
+            result["owed_end"].is_object(),
+            way::with(
+                "nothing is known of the debug tree whose round end is owed",
+                &way::renew(&j.key())
+            )
+        );
         result["record"] = draft.finish(j, &result, "", &tree.file, None);
         return Ok(result);
     };
 
     let mut run = Run::default();
     let mut start = String::new();
+    let mut prepared = false;
     let ran = run_in(
         (env, j, asked),
         &mut tree,
-        &mut start,
+        (&mut start, &mut prepared),
         idle,
         out,
         control,
         &mut run,
     )
     .await;
+    // Without a record of the tree the debt is paid once tree gave a clean one.
+    if result.get("owed_end").is_none() && !start.is_empty() {
+        paid(&tree, &mut result);
+    }
     let mut base = None;
     match ran {
         Ok((read, messages)) => {
@@ -349,8 +406,8 @@ pub async fn turn(
     {
         messages.push(record::usage(j, &run));
     }
-    // The report stands whatever becomes of the tree. The next turn tries this again, and
-    // until then tree refuses to remove the place.
+    // The report stands whatever becomes of the tree. The round end is owed then, so the
+    // bridge has a turn try this again: tree does not remove the place until it is done.
     let ended = match runs.settle().await {
         Ok(_idle) => tree.end(env, control).await,
         Err(_) => Err(anyhow::anyhow!("a process of this turn is still running")),
@@ -360,6 +417,11 @@ pub async fn turn(
         if result["outcome"] == "clean" {
             let why = format!("the debug tree is not given back: {e:#}");
             result["why"] = json!(single_line(&why, 512));
+        }
+        // The bridge takes a round end only of a turn that it gave leave.
+        if prepared {
+            result["round_end"] = json!({"head":start,"branch":"probe","commits":[],
+                "pushed":false,"refusal":single_line(&format!("{e:#}"), 512)});
         }
     }
     if let Some(base) = base {
@@ -371,12 +433,12 @@ pub async fn turn(
 }
 
 /// Take the tree, run the model in it, and give what the turn has to say: the report and the
-/// done, or nothing. `start` is the commit of the tree. An error is of the time before the
-/// run, and says that none was started.
+/// done, or nothing. `start` is the commit of the tree, and `prepared` whether the bridge gave
+/// leave to act. An error is of the time before the run, and says that none was started.
 async fn run_in(
     (env, j, asked): (&Env, &Job, &Asked),
     tree: &mut Tree,
-    start: &mut String,
+    (start, prepared): (&mut String, &mut bool),
     idle: Idle,
     out: &mut dyn Write,
     control: &mut Control<'_>,
@@ -397,7 +459,7 @@ async fn run_in(
     }
     // Before tree can have it: a turn that is killed here leaves its claim.
     tree.keep(Use {
-        user,
+        ask: ask.clone(),
         open: true,
         ..Use::default()
     })?;
@@ -450,15 +512,16 @@ async fn run_in(
     let base = base::start(env, j, control).await;
     ensure!(control.ended().is_none(), "ended before the run");
     // The bridge gives a debugger no leave to write: that is for the task's branch.
-    let prepared = prepared::request(
+    let request = prepared::request(
         (&j.turn_id, j.binding.number),
         false,
         Some(start.as_str()),
         session(j),
     );
-    if let Some(why) = control.prepare(&prepared).await.denied() {
+    if let Some(why) = control.prepare(&request).await.denied() {
         bail!(why);
     }
+    *prepared = true;
     ensure!(control.ended().is_none(), "ended before the run");
 
     let kept = WorkRecord::default();
@@ -471,7 +534,7 @@ async fn run_in(
         kept: &kept,
         out: Default::default(),
     };
-    let build = Some(root.join("build")).filter(|dir| dir.is_dir());
+    let build = output(&root, &trees.checkout);
     let prompt = prompt::start(&base)
         + &prompt::debug(j, asked, start, build.as_deref(), &Limits::read(env));
     let launched = launch::launch(env, &handler, &root, prompt, idle, out, control, run);

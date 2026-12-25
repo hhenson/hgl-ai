@@ -150,10 +150,14 @@ tree)
         if [ -f remove-answer ]; then cat remove-answer; exit "$(cat remove-exit)"; fi
         shift 2
         exec remove/program "$@"
+    elif [ "$2" = free ] && [ -f free-answer ]; then
+        # A refusal of the test's choice.
+        cat free-answer; exit 1
     elif [ "$2" = free ]; then
         free/program "$@" >released || { cat released; exit 1; }
         sed 's/=gate"/"/' released
     elif [ "$2" = copy ]; then
+        if [ -f copy-answer ]; then cat copy-answer; exit 1; fi
         exec copy/program "$@"
     elif [ -f make-answer ]; then
         # A refusal that tree's examples do not have.
