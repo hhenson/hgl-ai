@@ -39,8 +39,8 @@ use hgl_ai_kit::{
 pub struct Checks;
 
 const USAGE: &str = concat!(
-    "usage: hgl-ai checks change|contracts|units|literals [--root DIR] [--base REV]\n",
-    "       hgl-ai checks layers [--root DIR] FILE...\n",
+    "usage: hgl-ai checks change|contracts|units|literals [--root DIR] [--base REV] [--rule RULE]...\n",
+    "       hgl-ai checks layers [--root DIR] [--rule RULE]... FILE...\n",
     "       hgl-ai checks health [--json]",
 );
 
