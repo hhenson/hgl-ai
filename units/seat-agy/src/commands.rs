@@ -387,6 +387,13 @@ fn describe(cfg: &Config) -> anyhow::Result<Value> {
     })
 }
 
+fn describe_tempdir(cfg: &Config) -> io::Result<tempfile::TempDir> {
+    if let Some((_, dir)) = cfg.env.iter().find(|(k, v)| k == "TMPDIR" && !v.is_empty()) {
+        return tempfile::tempdir_in(dir);
+    }
+    tempfile::tempdir()
+}
+
 fn describe_with(
     cfg: &Config,
     probe: impl FnOnce(&Config) -> anyhow::Result<Result<String, crate::agy::NoVersion>>,
@@ -394,7 +401,7 @@ fn describe_with(
     // Run with a disposable empty HOME so Seatbelt does not fail on an ungranted
     // `[seat-agy] home` (#2847).
     let empty =
-        tempfile::tempdir().map_err(|e| refuse(None, format!("version probe directory: {e}")))?;
+        describe_tempdir(cfg).map_err(|e| refuse(None, format!("version probe directory: {e}")))?;
     let mut confined = cfg.clone();
     confined.home = empty.path().to_path_buf();
     confined.env.retain(|(key, _)| key != "HOME");
@@ -1032,10 +1039,12 @@ mod tests {
         let unreadable = d.path().join("unreadable");
         std::fs::create_dir(&unreadable).unwrap();
         std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let cfg = cfg(&unreadable);
+        let mut cfg = cfg(&unreadable);
+        cfg.env.push(("TMPDIR".into(), d.path().into()));
         let mut seen_home = None;
         let result = describe_with(&cfg, |confined| {
             assert_ne!(confined.home, cfg.home);
+            assert!(confined.home.starts_with(d.path()));
             assert_eq!(std::fs::read_dir(&confined.home).unwrap().count(), 0);
             let homes: Vec<_> = confined
                 .env

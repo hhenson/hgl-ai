@@ -122,6 +122,7 @@ impl Host {
             .current_dir(&self.root)
             .env_clear()
             .env("HOME", &self.root)
+            .env("TMPDIR", &self.root)
             .env("PATH", "/usr/bin:/bin")
             .env("GEMINI_API_KEY", "wrong")
             .env("HGL_AI_HUB_CREDENTIAL", "forbidden")
