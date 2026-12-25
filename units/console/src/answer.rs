@@ -1,7 +1,8 @@
 //! The owner's answer to a question: `req.owner.answer.v2` to unit owner, which checks and
 //! records it. It has the passkey session, without which that unit takes no yes to a release.
 //! The tap on a proposal ([`crate::tap`]) and the change of a way of working ([`crate::ways`])
-//! go the same way. After v2's `crates/console/src/threads.rs`.
+//! go the same way, and so does a message of the chat ([`crate::chat`]). After v2's
+//! `crates/console/src/threads.rs`.
 
 use std::sync::Arc;
 
@@ -18,7 +19,7 @@ use hgl_ai_kit::{
     way::{Reply, State as Became},
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{
     schema,
@@ -94,7 +95,7 @@ pub async fn answer(
         ..RECORDED
     };
     match ask(&app, Draft::new(REQUEST, body).v(2), &words).await {
-        Ok(()) => {
+        Ok(_) => {
             tracing::info!(thread = id, by = by.handle, "an answer is recorded");
             Json(json!({})).into_response()
         }
@@ -171,8 +172,14 @@ pub(crate) const RECORDED: Words = Words {
     refused: "It was refused",
 };
 
-/// Ask unit owner. `Ok`: it has said `done`.
-pub(crate) async fn ask(app: &App, draft: Draft, words: &Words) -> Result<(), Told> {
+/// Ask unit owner. `Ok`: it has said `done`, with this value.
+pub(crate) async fn ask(app: &App, draft: Draft, words: &Words) -> Result<Value, Told> {
+    let until = app.hub.clock().now() + app.live.now().tuning.answer();
+    told(app.hub.request(draft, until).await, words)
+}
+
+/// What the page is told of what came back from unit owner.
+pub(crate) fn told(heard: Result<Heard, HubError>, words: &Words) -> Result<Value, Told> {
     let Words {
         it,
         again,
@@ -180,8 +187,7 @@ pub(crate) async fn ask(app: &App, draft: Draft, words: &Words) -> Result<(), To
         done,
         refused,
     } = words;
-    let until = app.hub.clock().now() + app.live.now().tuning.answer();
-    let (status, why) = match app.hub.request(draft, until).await {
+    let (status, why) = match heard {
         Ok(Heard::Reply(reply)) => match Reply::of(&reply.body) {
             None => (
                 StatusCode::BAD_GATEWAY,
@@ -191,7 +197,7 @@ pub(crate) async fn ask(app: &App, draft: Draft, words: &Words) -> Result<(), To
                 ),
             ),
             Some((_, reply)) => match reply.state {
-                Became::Done => return Ok(()),
+                Became::Done => return Ok(reply.value.unwrap_or_default()),
                 Became::Accepted => (
                     StatusCode::ACCEPTED,
                     format!(

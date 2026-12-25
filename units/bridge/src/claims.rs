@@ -42,9 +42,10 @@ pub(super) enum Step {
     Freed(Claim, Freed),
 }
 
-/// For health: the trees that are held for longer than one try, and why.
+/// For health: the claims that are held for longer than one try, and why. A tree can have
+/// two, and is named until the last is settled.
 #[derive(Clone, Default)]
-pub(super) struct Shown(Arc<Mutex<BTreeMap<String, String>>>);
+pub(super) struct Shown(Arc<Mutex<Vec<(Claim, String)>>>);
 
 impl Shown {
     pub fn check(&self) -> kit::Check {
@@ -55,10 +56,11 @@ impl Shown {
         }
         let rows = held
             .iter()
-            .map(|(key, why)| format!("nothing starts in {key}: {why}"));
+            .map(|(claim, why)| format!("nothing starts in {}: {why}", claim.key));
+        let rows: std::collections::BTreeSet<_> = rows.collect();
         kit::Check::warn(
             NAME,
-            rows.collect::<Vec<_>>().join("; "),
+            rows.into_iter().collect::<Vec<_>>().join("; "),
             "it is tried again every 30 s; if it stays, look at the processes of that task \
              and at `hgl-ai tree list --local --json` on the host",
         )
@@ -159,14 +161,16 @@ impl Claims {
     }
 
     fn settle(&mut self, claim: Claim, freed: Freed) {
-        let key = claim.key.clone();
+        let key = &claim.key;
         let mut shown = self.shown.0.lock().unwrap();
+        let row = shown.iter().position(|(held, _)| *held == claim);
+        let before = row.map(|at| shown.swap_remove(at).1);
         match freed {
             Freed::Later(why) => {
-                if shown.get(&key) != Some(&why) {
+                if before.as_ref() != Some(&why) {
                     tracing::warn!("the claim of a turn cut short on {key} is kept: {why}");
                 }
-                shown.insert(key, why);
+                shown.push((claim.clone(), why));
                 self.waiting.push(claim);
                 return;
             }
@@ -175,7 +179,6 @@ impl Claims {
             }
             Freed::Yes => {}
         }
-        shown.remove(&key);
         if let Some(at) = self.held.iter().position(|held| *held == claim) {
             self.held.swap_remove(at);
         }
@@ -205,7 +208,7 @@ fn locks() -> Option<PathBuf> {
 /// `dir`: the role's claim lock, and the run's, which every process of a run inherits.
 /// The claim lock comes back held: no role begins there, nor takes this process for a
 /// run, until it is dropped. A lock that is not there was never taken. The error says
-/// what is left.
+/// what is left. The groups that roles recorded of a run it could not end count too.
 fn ended(dir: &Path, key: &str) -> Result<std::result::Result<Option<File>, &'static str>> {
     // Roles names the task's locks alone, also for a test or debug tree.
     let task = key.split('=').take(3).collect::<Vec<_>>().join("=");
@@ -225,8 +228,8 @@ fn ended(dir: &Path, key: &str) -> Result<std::result::Result<Option<File>, &'st
     {
         return Ok(Err("a roles process of the task still runs"));
     }
+    const RUNS: &str = "a run that outlived its role still goes on";
     if let Some(mut run) = open(format!("{task}.run.lock")).context("the lock of a run")? {
-        const RUNS: &str = "a run that outlived its role still goes on";
         if !taken(&run)? {
             return Ok(Err(RUNS));
         }
@@ -237,7 +240,41 @@ fn ended(dir: &Path, key: &str) -> Result<std::result::Result<Option<File>, &'st
             return Ok(Err(RUNS));
         }
     }
+    if recorded(&dir.join(format!("{task}.run.groups")))? {
+        return Ok(Err(RUNS));
+    }
     Ok(Ok(claim))
+}
+
+/// Whether a process group that roles recorded in `file` is still there (roles,
+/// `run_lock.rs`, `Kept`). Roles writes it where the environment cannot be read, for a
+/// child that closed the lock. A group number can be used again: then the tree waits
+/// longer than it must, and never less.
+fn recorded(file: &Path) -> Result<bool> {
+    #[derive(serde::Deserialize)]
+    struct Kept {
+        boot: String,
+        groups: BTreeMap<i32, Vec<Value>>,
+    }
+    let text = match std::fs::read(file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).context("the process groups of a run"),
+    };
+    let kept: Kept = serde_json::from_slice(&text).context("the process groups of a run")?;
+    // The numbers hold for one boot.
+    if kept.boot != kit::way::boot_id().context("no boot id")? {
+        return Ok(false);
+    }
+    for group in kept.groups.into_keys() {
+        ensure!(group > 1, "a record of a run names no process group");
+        // SAFETY: killpg(2) reads and writes no memory, and signal 0 is sent to nobody.
+        let there = unsafe { libc::killpg(group, 0) } == 0;
+        if there || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a live process has `variable` in its environment.
@@ -256,10 +293,25 @@ fn carried(variable: &str) -> Result<bool> {
     Ok(false)
 }
 
-/// No other process's environment can be read here: the lock alone tells.
+/// No other process's environment can be read here: the lock and [`recorded`] tell.
 #[cfg(not(target_os = "linux"))]
 fn carried(_: &str) -> Result<bool> {
     Ok(false)
+}
+
+/// The user that `why`, tree's `in-use` for `key`, names as the one that has the tree: a
+/// valid one, and not `asked` (tree, `User::busy`). Tree quotes the marks in its errors.
+fn other(bus: &Bus, key: &str, why: &str, asked: &Value) -> Option<Value> {
+    let text = why.replace("\\\"", "\"");
+    let mut read = serde_json::Deserializer::from_str(&text).into_iter::<Value>();
+    let owner = read.next()?.ok()?;
+    let rest = &text[read.byte_offset()..];
+    let record = json!({"args":["--request","free.json","--json"],
+        "request":{"key":key,"user":owner},"exit":1,"result":{"error":why,"code":"in-use"}});
+    let named = owner != *asked
+        && rest.starts_with(&format!(" has {key}: "))
+        && bus.check("cmd.tree.free.v1", &record).is_ok();
+    named.then_some(owner)
 }
 
 /// `hgl-ai tree free` for each turn that may have the tree, once they all have ended.
@@ -277,6 +329,7 @@ async fn free(
         Err(left) => return Ok(Freed::Later(left.into())),
     };
     let key = &claim.key;
+    let mut owner = None;
     for user in &claim.users {
         let request = json!({"key":key,"user":user});
         let mut file = tempfile::NamedTempFile::new()?;
@@ -284,6 +337,10 @@ async fn free(
         let path = file.path().to_str().context("no path for the request")?;
         let said = tree.ask(&["free", "--request", path, "--json"]).await;
         let said = said.map_err(|fault| anyhow::anyhow!("tree free {}", fault.why))?;
+        let record = json!({"args":["--request","free.json","--json"],"request":request,
+            "exit":said.exit,"result":said.result});
+        bus.check("cmd.tree.free.v1", &record)
+            .context("tree free gave an invalid answer")?;
         if said.exit != 0 {
             let why = said.result["error"].as_str().unwrap_or_default();
             // Its words can name a path: only the code goes on.
@@ -294,22 +351,27 @@ async fn free(
                     return Ok(Freed::Later("another command of tree is at it".into()));
                 }
                 // Another has the tree, so this turn owes no free (cmd.tree.free.v1).
-                "in-use" => continue,
+                "in-use" => {
+                    let named = other(bus, key, why, user);
+                    owner = Some(named.context("tree free: in-use, and no other user named")?);
+                    continue;
+                }
                 "bad-request" => return Ok(Freed::Refused(format!("tree free: {code}"))),
                 _ => anyhow::bail!("tree free failed: {code}"),
             }
         }
-        let record = json!({"args":["--request","free.json","--json"],"request":request,
-            "exit":0,"result":said.result});
-        bus.check("cmd.tree.free.v1", &record)
-            .context("tree free gave an invalid answer")?;
         ensure!(
             said.result["key"] == key.as_str(),
             "tree free answered for another tree"
         );
         // Freed now, or nobody has it.
-        break;
+        return Ok(Freed::Yes);
     }
+    // One of these turns, asked before it was named.
+    ensure!(
+        owner.is_none_or(|owner| !claim.users.contains(&owner)),
+        "a turn cut short still has the tree"
+    );
     Ok(Freed::Yes)
 }
 
@@ -453,6 +515,34 @@ mod tests {
         role.try_lock().unwrap();
     }
 
+    #[test]
+    fn a_group_that_roles_recorded_keeps_the_claim_while_it_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(format!("{KEY}.run.groups"));
+        let boot = kit::way::boot_id().unwrap();
+        // SAFETY: getpgrp(2) reads and writes no memory.
+        let live = unsafe { libc::getpgrp() }.to_string();
+        // No system gives a process so high a number.
+        let gone = i32::MAX.to_string();
+        let state = |boot: &str, groups: &[&str]| {
+            let known = json!([{"pid":4321,"token":7}]);
+            let groups: BTreeMap<_, _> = groups.iter().map(|g| (*g, &known)).collect();
+            let kept = json!({"boot":boot,"groups":groups});
+            std::fs::write(&file, kept.to_string()).unwrap();
+            ended(dir.path(), KEY).map(|left| left.map(|lock| lock.is_some()))
+        };
+        // Nobody holds a lock: the child closed it.
+        let left = state(&boot, &[&gone, &live]).unwrap();
+        assert!(left.unwrap_err().contains("outlived"));
+        assert_eq!(state(&boot, &[&gone]).unwrap(), Ok(false));
+        assert_eq!(state("another boot", &[&live]).unwrap(), Ok(false));
+        for bad in ["0", "1", "-5", "x"] {
+            assert!(state(&boot, &[bad]).is_err(), "{bad}");
+        }
+        std::fs::write(&file, "{").unwrap();
+        assert!(ended(dir.path(), KEY).is_err(), "cut short");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_process_is_known_by_its_environment() {
@@ -524,6 +614,12 @@ mod tests {
         (1, json!({"code":"in-use","error":why}))
     }
 
+    /// As tree says that `owner` has `key`, with its marks quoted.
+    fn has(owner: &Value, key: &str) -> (i32, Value) {
+        let why = format!("{owner} has {key}: its end frees it");
+        in_use(&kit::redact::single_line(&why, 1024))
+    }
+
     #[tokio::test]
     async fn a_failure_or_a_busy_place_keeps_the_tree_until_it_is_freed() {
         let mut t = T::new(vec![
@@ -550,11 +646,56 @@ mod tests {
 
     #[tokio::test]
     async fn a_tree_of_another_user_is_not_held() {
-        let build = r#"{"kind":"build","build":"20261219-085000-4c2a19"} has host-a=demo=12"#;
-        let mut t = T::new(vec![in_use(build), in_use(build)]);
+        let build = json!({"kind":"build","build":"20261219-085000-4c2a19"});
+        let mut t = T::new(vec![has(&user(CUT), KEY), has(&build, KEY)]);
         t.claims.end(&t.bus, claim(&[ALONE, CUT]));
         t.step().await;
         assert_eq!(t.state(), (2, 0));
+    }
+
+    #[tokio::test]
+    async fn an_in_use_that_names_no_other_user_keeps_the_tree() {
+        let build = json!({"kind":"build","build":"20261219-085000-4c2a19"});
+        let bad = [
+            (1, json!({"code":"in-use"})),
+            in_use(""),
+            in_use("somebody has it"),
+            in_use(r#"{"kind":"build""#),
+            has(&json!({"kind":"build"}), KEY),
+            has(&json!({"kind":"build","build":"x"}), KEY),
+            has(&build, "host-a=demo=123"),
+            has(&user(CUT), KEY),
+            (101, has(&build, KEY).1),
+        ];
+        let tries = bad.len();
+        let mut t = T::new(bad.into_iter().chain([has(&build, KEY)]).collect());
+        t.claims.end(&t.bus, claim(&[CUT]));
+        for tried in 1..=tries {
+            t.step().await;
+            assert_eq!(t.state(), (tried, 1));
+            assert!(t.claims.shown().check().line().starts_with("warn"));
+            t.claims.again(&t.bus);
+        }
+        t.step().await;
+        assert_eq!(t.state(), (tries + 1, 0));
+    }
+
+    #[tokio::test]
+    async fn health_names_a_tree_until_its_last_claim_is_settled() {
+        let failed = (1, json!({"code":"tree","error":"no space"}));
+        let mut t = T::new(vec![failed, freed(true), freed(false)]);
+        // A document names both turns, and the listing the first.
+        t.claims.end(&t.bus, claim(&[ALONE, CUT]));
+        t.step().await;
+        t.claims.end(&t.bus, claim(&[ALONE]));
+        t.step().await;
+        assert_eq!(t.state(), (2, 1));
+        let line = t.claims.shown().check().line();
+        assert!(line.starts_with("warn") && line.contains(KEY), "{line}");
+        t.claims.again(&t.bus);
+        t.step().await;
+        assert_eq!(t.state(), (3, 0));
+        assert!(t.claims.shown().check().line().starts_with("ok"));
     }
 
     #[tokio::test]

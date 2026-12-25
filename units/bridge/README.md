@@ -437,10 +437,11 @@ read, and every write is guarded by its revision.
   turn itself, and those whose round end is owed or that a restart ended. The first good
   listing of the trees names the claims that no document does.
   A run can outlive its role, so a claim is freed only once nobody holds the locks that
-  roles keeps for the task, and on Linux no process has the run's name in its
-  environment. The claim lock of roles is held while tree is asked.
+  roles keeps for the task, no process group that roles recorded of a run is there (macOS),
+  and on Linux no process has the run's name in its environment. The claim lock of roles
+  is held while tree is asked.
   Nothing starts in the tree until then. Each beat tries again, also after a failure of
-  tree, and health (`claims`) names the tree and why. Where another user has the tree the
+  tree, and health (`claims`) names the tree and why. Where tree names another user the
   turn owes no free, and nothing is held for it.
 - `chores.rs`: forgetting a copy and clearing. A failure is tried again at the
   next beat. The adaptor is not run for a binding that no turn ran under.

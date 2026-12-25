@@ -209,6 +209,65 @@ async fn a_worker_is_held_from_the_start_and_takes_its_note_once_it_can_be_read(
     w.check_turns();
 }
 
+/// The first look at the document of a turn cut short fails, so nobody knows yet which
+/// turn has the tree. Nothing starts there, and once it can be read the tree is freed
+/// before the round end runs (hgl-ai#5032).
+#[tokio::test(start_paused = true)]
+async fn a_cut_turns_tree_is_freed_once_its_document_can_be_read() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    w.roles.hold(1);
+    w.assign("cut").await;
+    let doc = w.until(DOC, |d| d.get("turn").is_some()).await;
+    let cut = doc["turn"]["id"].clone();
+    w.h.p
+        .hub
+        .until(|hub| !messages(hub, "evt.bridge.turn").is_empty())
+        .await;
+    running.stop().await.unwrap();
+
+    let hub = writer(&w.h);
+    let good = hub.doc_get(DOC).await.unwrap().unwrap();
+    let mut bad = good.value.clone();
+    bad["asks"] = malformed();
+    let at = hub.doc_update(DOC, bad, good.revision).await.unwrap();
+    let busy = json!({"error":"another command holds the place lock","code":"in-use"});
+    let (tree, mut asks) = frees(vec![(1, busy)]);
+    w.h.opts.played_tree = Some(tree);
+    std::fs::remove_file(w.roles.0.join("hold.1")).unwrap();
+    let before = w.roles.runs().len();
+    for run in [1, 2] {
+        w.roles.answer(run, alone(H1));
+    }
+    let running = w.start().await;
+    w.beats(1).await;
+    assert_held(&held(&w.h).await, "worker.impl.demo.12", at);
+    assert!(asks.borrow().is_empty());
+    assert_eq!(w.roles.runs().len(), before);
+
+    hub.doc_update(DOC, good.value, at).await.unwrap();
+    w.beats(1).await;
+    asks.wait_for(|all| all.len() == 1).await.unwrap();
+    assert_none_held(&held(&w.h).await);
+    // The loop goes on meanwhile, and nothing starts in the tree.
+    w.bind("review", 1).await;
+    assert!(w.h.doc(DOC).await["turn"].get("first").is_none());
+    assert_eq!(w.roles.runs().len(), before);
+    w.beats(1).await;
+    w.until(DOC, |d| d["turns"][0]["owed"]["done"]["published"] == true)
+        .await;
+    let asked = asks.borrow().clone();
+    assert_eq!(asked.len(), 2);
+    assert!(
+        asked.iter().all(|ask| ask["user"]["turn"] == cut),
+        "{asked:?}"
+    );
+    running.stop().await.unwrap();
+    check_but(&mut w.h, DOC, at);
+    w.check_turns();
+}
+
 /// A contract read has a place in the task's tree, which its implementor's document names
 /// (hgl-ai#2691). It waits until that can be read. An assignment that takes no place goes.
 #[tokio::test(start_paused = true)]

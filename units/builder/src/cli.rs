@@ -25,6 +25,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+use tokio::signal::unix::{Signal, SignalKind, signal};
 pub struct Build;
 impl Command for Build {
     fn unit(&self) -> &str {
@@ -205,6 +206,12 @@ pub(crate) async fn administer(
     // First, so that no recovered build starts under the host file's figures alone. To
     // the end of the process, so that a change reaches the steps of a handover too.
     let resources = worker.follow_resources(h.clone()).await;
+    // Before the start, which runs again what a former builder had queued: a stop that is
+    // asked meanwhile is taken after it, and waits for those builds.
+    let mut stop = [
+        signal(SignalKind::terminate())?,
+        signal(SignalKind::interrupt())?,
+    ];
     let mut ownership = worker.start(h.clone()).await?;
     // Deploy takes a new version only from an `up` with the boot that its agent read.
     let boot = way::boot().context("cannot read boot")?;
@@ -224,7 +231,7 @@ pub(crate) async fn administer(
         loop {
             tokio::select! {
                 result = &mut ownership => { result??; break }
-                signal = tokio::signal::ctrl_c() => { signal?; break }
+                () = asked_to_stop(&mut stop) => break,
                 ended = &mut requests => return ended,
                 update = control.next() => {
                     let d = update.context("control stream ended")??;
@@ -258,6 +265,14 @@ pub(crate) async fn administer(
     stopped?;
     served?;
     display(json!({"stopped":true}))
+}
+/// A stop by the service manager (TERM) or by the operator (INT), also one from before this
+/// is awaited.
+async fn asked_to_stop([term, int]: &mut [Signal; 2]) {
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
+    }
 }
 /// Serve requests until a failure that is not the hub's own. The hub, full or away, ends
 /// the kit's service at its first answer. Running builds can take hours, so the service
@@ -892,6 +907,20 @@ mod tests {
     use super::*;
     use hgl_ai_kit::testing::relay::PlayedRelay;
     use std::ffi::OsString;
+
+    /// hgl-ai#3219: `systemctl stop` sends it, and it must not end the builder at once.
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn a_term_is_an_orderly_stop() {
+        for number in [libc::SIGTERM, libc::SIGINT] {
+            let mut stop = [SignalKind::terminate(), SignalKind::interrupt()]
+                .map(|kind| signal(kind).unwrap());
+            // SAFETY: raise has no memory-safety preconditions, and the signal is caught.
+            assert_eq!(unsafe { libc::raise(number) }, 0);
+            // It came before the wait, as during a start.
+            asked_to_stop(&mut stop).await;
+        }
+    }
 
     /// The command with `env`, and with a host file that is not there.
     async fn command(env: BTreeMap<OsString, OsString>, args: &[&str]) -> Result<Done> {

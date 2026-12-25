@@ -858,6 +858,7 @@ Nothing starts a bound worker again after these events, so each gives one
 | `evt.bridge.turn` ended, with `idle`, of `review` or `review-<stage>` | `worker-stalled` | the turn took in the review request that stands now, and no receipt answers it |
 | `evt.bridge.turn` failed, outcome not `quota` (#4135) | `turn-failed` | the turn is not run again (see "A turn that failed") |
 | `evt.bridge.turn` ended, outcome `prep-failed` (#4419) | `turn-failed` | the turn is not run again (see "A turn that failed") |
+| `evt.bridge.turn` ended, outcome `busy` (#5040) | `turn-failed` | no try is left, or there is nothing to repeat (see "A turn that failed") |
 | `evt.roles.blocked` of a worker | `worker-blocked` | always, but for a refused commit of the implementor (see "A commit that was refused") |
 
 A Ready is in hand while it waits for review, signoff or landing. One that was
@@ -875,6 +876,7 @@ words, masked and cut. `evt.roles.blocked` names no turn, so the bridge's
 record of the worker gives it by the time. A control seat's `blocked` is
 ignored, by the seat's parts. A turn whose `idle` breaks its contract is
 refused, and so is one whose `role` the contract does not have (#4161).
+`evt.bridge.turn` is read as v2 and as v3, and `doc.bridge.seat` too.
 
 The deputy, the control seat that answers the owner, works on no task (#3857).
 Its `evt.bridge.turn` and `evt.bridge.seat` are read and change nothing, also
@@ -945,6 +947,9 @@ another turn has followed, if the reviewer owes no receipt, or if the worker is
 a helper (`debug`, `test`) or the pin updater. A spent allowance (`quota`) goes
 its own way and counts as no failure.
 
+A turn that the provider refused (`ending.kind` `refused`, `evt.bridge.turn.v3`)
+is a failed turn like any other. The escalation gives the provider's message.
+
 A turn that ended `prep-failed` did not run: the role could not prepare it, for
 example its checkout (#4419). It is treated as a failed turn, but the second one
 in a row gives the escalation, with the turn's `error`, and no further try. With
@@ -956,6 +961,21 @@ The way out: repair the cause, then start the worker again. The escalation names
 the command: `hgl-ai coordinator override step REPO#N assign --reason TEXT` for
 an implementor, the step `review` for a review that is still owed. A note to the
 worker starts it too.
+
+A turn that ended `busy` did not get the task's tree, since another user has it
+(#5040). Its request goes out again as above, but after a wait. The waits and
+the number of tries are those of "Work that was not run", and `why` shows the
+wait. The next `busy` turn after the last try gives the `turn-failed`
+escalation, with the turn's `error` and the same command as the way out. Only a
+clean turn that took in a note sets this count back, and it does not count to
+`failed_turn_tries`. A round end that runs alone has no request: it is told at
+once if no turn of the implementor is to come, and else nothing is said.
+If the number of tries drops during the wait and none is left at its end, the
+controller is told then and nothing is sent.
+
+A turn that ran can end `busy` too: another git held up its commit after the
+worker's own words were out. Its start names a head. It is not run again, since
+those words, such as `blocked`, say what is next.
 
 A turn that a person or the controller ended (`controller-ended`) is settled, as
 one that a bind displaced is (#4254). It is told at once and not run again.
@@ -1007,7 +1027,7 @@ the controller is told then and nothing is sent. A request that is already out
 is still settled.
 
 `doc.coordinator.asks` (landings) and `doc.coordinator.reruns` (workers) hold
-the time of each next try. A watcher publishes a `land-again` or `run-again`
+the time of each next try, also that of a turn that ended `busy`. A watcher publishes a `land-again` or `run-again`
 decision at that time, which the coordinator consumes to ask. A
 `park` decision says that nothing runs and when it is asked for again, and
 `why` shows it. The health check `not-run` shows the figures in force and the tasks for
