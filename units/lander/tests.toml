@@ -19,4 +19,8 @@ name = "integration"
 run = "tests/integration"
 parser = "cargo"
 needs = ["step:contracts", "tool:git", "tool:nats-server"]
-time = "10m"
+# With the 2 jobs that a busy host gives, 234 of the 297 tests took 10 minutes and 819 s of
+# CPU (hgl-ai#4962). The peak was 107 MiB.
+memory_per_job_mib = 128
+min_jobs = 8
+time = "20m"

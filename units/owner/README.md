@@ -172,7 +172,7 @@ does it as the act's row in `powers` of the rules says. Design: page 9, "What it
   of one that an ask for a newer head replaces there, or of a roll that unit deploy gives up after it
   accepted it. Such a card stays `doing`, and counts as open. The health check `proposals` lists each
   act that was accepted and has no end.
-- **The way out:** `decline` of a landing or a roll that is `doing` ends the wait: the card is
+- **The owner's own end:** `decline` of a landing or a roll that is `doing` ends the wait: the card is
   `declined`. The request is not taken back, and what its event says later is not recorded on the
   card.
 
@@ -246,6 +246,66 @@ since. It follows the days that unit state writes. A plain scan, no search engin
   is passed over. After a restart of the unit a search begins anew, and the refusal says so.
 - **A place** gives the messages around it whole, the nearest first, as many as one answer holds. A
   message with no id in the record gets one made from its thread and its number.
+
+## Ways out
+
+Each state in which the unit refuses, waits or stops, against the card in
+`design/v3/3-contracts.md` (hgl-ai#4779). `close` stands for `hgl-ai thread override close THREAD
+--reason TEXT`, and `skip` for `hgl-ai thread override skip MESSAGE --reason TEXT`.
+
+| What stalls | Where it shows | The way past it |
+| --- | --- | --- |
+| A question that nothing will answer: asked twice, overtaken, its asker gone | `hgl-ai thread list --open`, which names the command | `close` |
+| An open thread of v2, once v2 is gone | the refusal | `close` |
+| An act that is `doing` and has no end, also in a thread that has its own | the health check `proposals`, the refusal of a tap | `close`. For a landing or a roll the owner's `decline` too |
+| An act whose document cannot be read, or whose card the thread's record lost | the health check `proposals` | `close` |
+| A thread's record that cannot be read or that its contract refuses: nothing lands, and its messages are stuck | `hgl-ai thread list`, and the health checks `messages` and, from the unit's next start or write of it until it is mended, `texts` | `close`, which mends it |
+| A record under a key that is of no thread: nothing lands | as above | **none yet**: `override.owner.v1` lets no way name such a key. It needs one that removes a record by its key and revision |
+| A thread with as many open proposals as it can have | the reason of the refused one | decline one, or a new conversation |
+| A proposal that waits for a tap, or whose head or value has moved | its card | the owner's tap, or `decline`; a new proposal |
+| An act that the table of powers does not let through | its reason | `hgl-ai rules set powers.ACT`, by the owner or the operator |
+| An input between its steps | the health check `inputs` | it goes on by itself. Where it cannot, say it again; `close` where its record is why |
+| An input whose document cannot be read | the health check `inputs` | say it again. Nothing waits for the document, which stays |
+| An event that the unit cannot get past | the health check `messages` | `skip`, then `unskip` |
+| A note that no seat took | `hgl-ai thread show`: `not taken by any seat` | say it again. One that still waits is the bridge's: `hgl-ai bridge override` |
+| No seat for a conversation | the health check `controller`, the refusal | `hgl-ai rules set seat`, by the owner or the operator |
+| Words for the thread of a day, or for the question of a release | the refusal | a new conversation |
+| Words of the terminal that are always refused | the health check `terminal` | nothing waits for them: move their file away |
+| A yes to a release, a tap without its passkey | the refusal | none: they are the owner's alone |
+| A tap on a change of `powers` without a new touch of the passkey | the refusal | the owner touches it and taps again. Without a tap: `hgl-ai rules set powers.ACT`, by the owner or the operator |
+| A message, a decision, a change or an answer kept beside a thread's record that cannot be read, or is another one than its key says: a write that has to use it | the refusal, or the health check `messages` or `inputs` | `close`, which mends it, also in a thread that has its end |
+| The count of the cards, `doc.owner.acts` | the health check `acts` | it goes on by itself. Nothing waits for it |
+| A document of this unit that is not JSON at all | the log, or no start | **none yet**: the kit gives neither its bytes nor its revision |
+
+- **`close` ends the open proposals of its thread,** those on their way too. Whether such an act was
+  done is not known: its request is not taken back, and what its event says later is not recorded.
+  The same tap or button again is told so. Where the record lost the card of an act, its end is
+  written first, and `hgl-ai thread show` has it, unless the proposal itself is gone. Where the hub
+  goes away meanwhile, the same close goes on by itself once it is back.
+- **What `close` changes** is written down before it is done (`doc.owner.closing.<request>` and
+  `doc.owner.closed-over.<request>`), so the override's record is exact also after a stop. Both go
+  with a later `close`, once that record is there.
+- **How a thread ended stays.** On one that is answered, withdrawn or closed `close` ends only what is
+  still open in it, or mends its record. With neither it is refused.
+- **To mend** (`src/mend.rs`) is to write the record anew from each part that can be read. The record
+  of the override has the one before. A record that names another thread gives nothing: the question
+  comes from `doc.owner.opened`, and no word of the owner is moved. Where two messages have one id,
+  the owner's keeps it, as decisions go by it, but not one said after a decision that rests on that
+  id: then a seat's keeps it, and the decision is told without its message. Of several it is the
+  answer that its own decision names, then the one that is kept beside the record by it, then one
+  from before the decisions that rest on it, then the first. What the record has dropped counts too,
+  messages and decisions. The other gets an id that nothing else has.
+- **A decision is never told again with words that the owner said after it,** by their time or their
+  place in the thread, or where a place is in doubt, nor with others than its proposal or its
+  first event had: its event then has no message.
+- **To mend what is beside a record** is to keep a message or a decision that can be read whole, and
+  to remove anything else: a part of it could say something else. One that is not of its key, or
+  that is not what the record has or shortened, is removed too, and no other write takes words from
+  it. The thread then has what its record still holds. The document as it was stays as
+  `doc.owner.unread.<request>.<key>`, and as the close left it as
+  `doc.owner.mended.<request>.<key>`. In the override's record `before` and `after` are then
+  `{"record", "beside"}`, with these documents by name, or `{"kept": NAME}` for one that has no
+  room there.
 
 ## The words of the terminal
 
@@ -384,7 +444,7 @@ events for 14 days only, and `thread show` puts it together again.
 | Document | Holds |
 | --- | --- |
 | `doc.owner.opened.<thread>` | The seat by its parts, whether it is the deputy, the task, the version and commit of a release, and the question whole; of a thread of v2 the digest of what came in, and whether it has its end there |
-| `doc.owner.whole.<thread>.<message id>` | A message that the record shortened or dropped |
+| `doc.owner.whole.<thread>.<message id>` | A message that the record shortened or dropped; `n.<number>` for one with no id. One under its number alone, from before, is moved there once a message with that id is kept, to `n.<number>.<n>` where something else has that key |
 | `doc.owner.answered.<thread>` | An answer that the record shortened |
 | `doc.owner.decision.<thread>.<decision>` | A decision that the record dropped, and the revision that had it |
 | `doc.owner.change.<thread>.<change>` | A change that the record dropped |
@@ -392,6 +452,11 @@ events for 14 days only, and `thread show` puts it together again.
 | `doc.owner.note.<note>` | The thread and the message that a note carries, the model chosen, and the proposal that passed it on |
 | `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, its tap, and the taps after which its card was shown again; what its cards are counted by; its last state once the record has dropped it |
 | `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, and what its events said so far |
+| `doc.owner.gone.<thread>.<proposal>` | The end that a `close` gave to an act whose proposal is gone or cannot be read, so that it is not asked for anew |
+| `doc.owner.closing.<request>` | The record that a `close` writes, and the revision that it writes over |
+| `doc.owner.closed-over.<request>` | The thread's record before that `close`, as the hub had it |
+| `doc.owner.unread.<request>.<key>` | `doc.owner.<key>` as it was before that `close` mended it, as it could not be read or was not of its key. It stays |
+| `doc.owner.mended.<request>.<key>` | `doc.owner.<key>` as that `close` left it; none where it is gone then. It stays |
 | `doc.owner.ended.<thread>.<proposal>` | Nothing: its revision is the place of that end among all others |
 | `doc.owner.count.<act>` | What was done at once on the last day that had such an act |
 
@@ -438,7 +503,7 @@ and `show --at` need the bridge to let the role send `req.owner.find` (hgl-ai#39
 
 `since` is described in "What the chat did since".
 
-`override close` closes any open thread, a question too, and states no word of the owner.
+`override close` closes any open thread, a question too, and states no word of the owner ("Ways out").
 `thread health` shows the settings. The service's own checks are in `req.owner.health`.
 
 ## Settings
