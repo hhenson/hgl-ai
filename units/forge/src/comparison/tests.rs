@@ -364,7 +364,12 @@ async fn a_branch_that_merged_main_forty_times_has_a_complete_comparison() {
             }
             if req.url.contains(&format!("/git/trees/{HEAD}")) {
                 let blob = sha('9');
-                let entry = ("units/forge/src/comparison.rs", "100644", "blob", blob.as_str());
+                let entry = (
+                    "units/forge/src/comparison.rs",
+                    "100644",
+                    "blob",
+                    blob.as_str(),
+                );
                 let body = tree(HEAD, 1, 1, &[entry]);
                 return Ok(Reply::new(200, body));
             }
