@@ -562,8 +562,20 @@ fn a_link_to_a_record_that_was_not_read_is_refused_and_named() {
 fn a_link_into_a_repository_needs_only_its_target() {
     let f = Fixture::deputy();
     let [old, new] = f.layer("wrapper", "docs/core.md", ["Old.", "New."]);
-    let forge = f.root.join("layers");
-    let at = |rest: &str| format!("{}/{rest}", forge.display());
+    // A link has the forge's address: a path in a home directory would go out masked. Git
+    // finds the repositories of the test under it.
+    f.host_file("[roles]\nclone_url = 'https://forge.invalid/{repo}.git'\n");
+    let config = f.root.join("gitconfig");
+    let mut text = fs::read_to_string(&config).unwrap();
+    for repo in ["wrapper", "absent"] {
+        let place = f.root.join("layers").join(repo);
+        text += &format!(
+            "[url \"{}\"]\ninsteadOf = https://forge.invalid/{repo}.git\n",
+            place.display()
+        );
+    }
+    fs::write(&config, text).unwrap();
+    let at = |rest: &str| format!("https://forge.invalid/{rest}");
     let r = f.while_held_with(&request(), &ARGS, not_yet, |held| {
         for (rest, why) in [
             (

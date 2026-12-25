@@ -3166,9 +3166,17 @@ impl Executor for Ssh {
         if let Some(tracked) = &mut tracked {
             tracked.answered(status);
         }
-        // Ask at once whether the session dropped, before the remote can come back.
-        let dropped =
-            killing.is_none() && status == Some(SSH_FAILED) && conn.lost_since(generation);
+        // Ask at once whether the session dropped, before the remote can come back. A stop
+        // ends the question: the step is stopped, its command stays tracked, and nothing
+        // is known of the connection.
+        let asked = Until::stop(cancel);
+        let lost =
+            killing.is_none() && status == Some(SSH_FAILED) && conn.lost_until(generation, asked);
+        let stopped_asking = lost && asked.stopped();
+        let dropped = lost && !stopped_asking;
+        if stopped_asking {
+            r.stopped = true;
+        }
         if dropped {
             conn.mark_down("the connection dropped during a step");
             self.kick.notify_one();
@@ -3225,8 +3233,12 @@ impl Executor for Ssh {
             ));
         } else if killing.is_some() {
             r.exit = Some(if r.limit.is_some() { 124 } else { 143 });
-        } else if dropped {
-            r.unreachable = true;
+        } else if lost {
+            if stopped_asking {
+                r.exit = Some(143);
+            } else {
+                r.unreachable = true;
+            }
             let p = pid.load(Ordering::SeqCst);
             if p > 0 {
                 self.orphans().push(Orphan::Pid(p));
