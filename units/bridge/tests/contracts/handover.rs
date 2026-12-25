@@ -269,7 +269,8 @@ async fn a_turn_is_taken_back_where_the_other_bridges_desk_waits_on_its_tree_mea
     let _held = has_seat(&w.h, "desk");
     let mut running = w.start().await;
     w.bind("impl", 1).await;
-    w.roles.answers(quiet());
+    // A writer's turn with no round end would owe one, which runs alone after it.
+    w.roles.answers(wrote(H1));
     let start = w.h.p.hub.gate(&format!("put:{DOC}"));
     let place = w.assign("raced").await;
     start.reached().await;

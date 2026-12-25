@@ -352,7 +352,8 @@ async fn deliver_takes_one_note_past_a_login_that_is_signed_out() {
     let mut w = W::new().await;
     let out = json!({"code":"not_signed_in","error":"not signed in"});
     std::fs::write(w.h.opts.data_dir.join("usage.login"), out.to_string()).unwrap();
-    w.roles.answers(quiet());
+    // A writer's turn with no round end would owe one, which runs alone after it.
+    w.roles.answers(wrote(H1));
     let running = w.start().await;
     w.bind("impl", 1).await;
     let place = w.assign("first").await;
