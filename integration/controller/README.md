@@ -33,7 +33,7 @@ The script runs, in one turn and in cap's sandbox:
 **Not covered:** the reason of the escalation in `hgl-ai status` during the turn, which
 hgl-ai#3676 asks for. State shows a task as `CODING` while a control seat has a turn on
 it, the controller's included, so the row has no reason until the turn ends, and the
-task's own lines never have it.
+task's own lines never have it (hgl-ai#5125).
 
 It waits on events. `CONTROLLER_GUARD` (default 300) is the number of seconds after which
 a hung run is stopped. A failed run prints the services' logs.
