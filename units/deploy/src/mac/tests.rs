@@ -58,6 +58,9 @@ struct Fake {
     load_fails: Cell<bool>,
     /// This launchctl call hangs for as long as it may, and nothing comes of it.
     hangs: RefCell<Option<String>>,
+    /// Each order to shut down, by its command line.
+    shutdowns: RefCell<Vec<String>>,
+    shutdown_fails: Cell<bool>,
 }
 
 impl Fake {
@@ -239,6 +242,13 @@ impl System for Fake {
             ..Default::default()
         })
     }
+    fn order(&self, program: &str, args: &[&str]) -> Result<()> {
+        let line = format!("{program} {}", args.join(" "));
+        self.shutdowns.borrow_mut().push(line);
+        ensure!(!self.shutdown_fails.get(), "shutdown failed");
+        self.reboot();
+        Ok(())
+    }
     fn now(&self) -> Duration {
         self.now.get()
     }
@@ -341,6 +351,8 @@ impl Fixture {
             boots: Cell::default(),
             load_fails: Cell::default(),
             hangs: RefCell::default(),
+            shutdowns: RefCell::default(),
+            shutdown_fails: Cell::default(),
         };
         let f = Self {
             place,
@@ -1248,4 +1260,82 @@ fn a_unit_that_hands_over_has_to_be_a_program_that_can_be_told() {
         "does not run the installed program",
     );
     f.installed(ONE, None);
+}
+
+/// The file of the reboot helper, in the directory of the unit.
+fn reboot_helper(f: &Fixture) -> PathBuf {
+    let path = f.place.base.join("hgl-ai-reboot");
+    fs::write(&path, program("reboot")).unwrap();
+    chmod(&path, 0o755);
+    path
+}
+
+#[test]
+fn the_reboot_helper_takes_its_one_word_and_no_other() {
+    assert!(reboot::asked(&["reboot"]));
+    for args in [
+        &[][..],
+        &[""],
+        &["Reboot"],
+        &["-r"],
+        &["now"],
+        &["halt"],
+        &["status"],
+        &["--supervised", "reboot"],
+        &["reboot", "now"],
+        &["reboot", "reboot"],
+        &["reboot", "/elsewhere"],
+    ] {
+        assert!(!reboot::asked(args), "{args:?}");
+    }
+}
+
+#[test]
+fn a_planned_restart_is_asked_for_once_and_launchd_starts_the_selected_slot() {
+    let f = Fixture::service();
+    let path = reboot_helper(&f);
+    let (boots, before) = (f.sys.boots.get(), f.runs(A, "one"));
+    reboot::run(&f.place, &path, &f.sys).unwrap();
+    assert_eq!(*f.sys.shutdowns.borrow(), ["/sbin/shutdown -r now"]);
+    assert_eq!(f.sys.boots.get(), boots + 1);
+    assert_ne!(f.runs(A, "one"), before);
+}
+
+#[test]
+fn a_failed_shutdown_is_an_error_and_is_not_asked_again() {
+    let f = Fixture::service();
+    let path = reboot_helper(&f);
+    let boots = f.sys.boots.get();
+    f.sys.shutdown_fails.set(true);
+    assert!(reboot::run(&f.place, &path, &f.sys).is_err());
+    assert_eq!(f.sys.shutdowns.borrow().len(), 1);
+    assert_eq!(f.sys.boots.get(), boots);
+}
+
+#[test]
+fn an_unsafe_reboot_helper_restarts_nothing() {
+    let mut f = Fixture::service();
+    let path = reboot_helper(&f);
+    let refused = |f: &Fixture, path: &Path| {
+        let error = reboot::run(&f.place, path, &f.sys).unwrap_err();
+        assert!(format!("{error:#}").contains("unprotected"), "{error:#}");
+    };
+    // The file and a directory above it, for the group and for all.
+    for unsafe_path in [path.clone(), f.place.base.clone()] {
+        let before = mode(&unsafe_path).unwrap();
+        for more in [0o020, 0o002] {
+            chmod(&unsafe_path, before | more);
+            refused(&f, &path);
+        }
+        chmod(&unsafe_path, before);
+    }
+    let link = f.place.base.join("link");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    refused(&f, &link);
+    refused(&f, &f.place.base.join("missing"));
+    f.place.owner += 1;
+    refused(&f, &path);
+    f.place.owner -= 1;
+    assert!(f.sys.shutdowns.borrow().is_empty());
+    reboot::run(&f.place, &path, &f.sys).unwrap();
 }
