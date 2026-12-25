@@ -1,12 +1,13 @@
 //! The context layers that a session starts from (page 2, context in layers), as `main` or
 //! the request's version has them on the forge. Every turn that runs a model loads them. A
 //! session that goes on is told what changed since the versions in its request.
+//! [`crate::open`] fetches a record with the same Git.
 use crate::{
     Env, Git, Result, TreeError, Trees, check_head,
     child::Stop,
     job::{Job, matches},
     launch::Run,
-    limits::Limits,
+    limits::{Limits, Wait},
     lines::Place,
     redact::single_line,
     soft_limit::Control,
@@ -397,11 +398,34 @@ impl Fetched {
         let (git, dir) = (&self.scratch.trees.git, self.scratch.dir.path());
         Ok(git.output(dir, ["cat-file", "-e", &object])?.ok)
     }
+
+    /// The first `most` bytes of the file `path` as text, and how many more it has. The
+    /// `stop` of the fetch ends this too.
+    pub async fn start(&self, path: &str, most: u64) -> Result<(String, u64)> {
+        let blob = format!("{}:{path}", self.commit);
+        let (git, at) = (&self.scratch.trees.git, self.scratch.dir.path());
+        let size = git.stoppable_bytes(at, ["cat-file", "-s", &blob]).await?;
+        let size = String::from_utf8_lossy(&size);
+        let size: u64 = size
+            .trim()
+            .parse()
+            .map_err(|_| TreeError::Invalid(format!("{path} has no size: {size}")))?;
+        let text = git.stoppable_first(at, ["cat-file", "blob", &blob], Some(most));
+        let text = String::from_utf8_lossy(&text.await?).into_owned();
+        Ok((text, size.saturating_sub(most)))
+    }
 }
 
-/// Fetch `version` of the repository at `url`, else the tip of its `main`.
-pub async fn fetch(url: &str, version: Option<&str>, stop: Stop) -> Result<Fetched> {
-    let scratch = Scratch::new(stop)?;
+/// Fetch `version` of the repository at `url`, else the tip of its `main`. Each Git command has
+/// `answer` for the forge. Without it only `stop` ends one.
+pub async fn fetch(
+    url: &str,
+    version: Option<&str>,
+    stop: Stop,
+    answer: Option<&'static Wait>,
+) -> Result<Fetched> {
+    let mut scratch = Scratch::new(stop)?;
+    scratch.trees.git.answer = answer;
     let commit = match version {
         Some(version) => version.to_owned(),
         None => scratch.tip(url).await?,

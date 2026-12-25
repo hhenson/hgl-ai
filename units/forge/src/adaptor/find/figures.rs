@@ -46,7 +46,7 @@ impl Default for Figures {
 }
 
 impl Figures {
-    pub(in crate::adaptor) fn valid(self) -> crate::Result<Self> {
+    pub(crate) fn valid(self) -> crate::Result<Self> {
         let Self {
             dir: _,
             pace_ms,

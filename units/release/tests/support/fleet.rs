@@ -1,5 +1,6 @@
 //! A builder and a tester that keep records and build nothing, and the events of the lander,
 //! the bridges and the forge. Each starts from an example of its contract.
+#![allow(dead_code)]
 
 use std::sync::{
     Arc, Mutex,

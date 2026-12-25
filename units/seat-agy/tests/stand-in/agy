@@ -84,7 +84,7 @@ shift 6
 id=C1
 if test "$1" = --conversation; then
     id=$2
-    test -s "$dir/conversations/$id.pb"
+    test -s "$dir/conversations/$id.db" || test -s "$dir/conversations/$id.pb"
     shift 2
 else
     echo '[{"role":"user","content":"first"},{"role":"assistant","content":"answer","thinking":"private"},{"role":"tool","content":"hidden"}]' > "$dir/conversations/$id.pb"

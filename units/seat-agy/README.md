@@ -70,7 +70,7 @@ Git configuration and GitHub CLI configuration follow the binding home.
 
 ## The transcript of an ended task
 
-`forget` moves the conversations of the binding (`<id>.pb`) to
+`forget` moves the conversations of the binding (`<id>.db`, earlier `<id>.pb`) to
 `<login>/sessions/.ended/<binding>.<end, UTC>/` and deletes the rest of the
 directory, the login names too (#4655). A person reads them there. No run
 continues them. Links, files with a second name and anything else there go. A
@@ -92,6 +92,16 @@ A run starts the MCP servers that its checkout names in `.agents/mcp_config.json
 `.agents/plugins/*/mcp_config.json`. The operator accepted this (hgl-ai#3661): the
 checkouts are our own repositories, and no account app is involved.
 
+## Known limit: a checkout's `AGENTS.md`
+
+A run loads `AGENTS.md`, `GEMINI.md` and `.agents/rules/*.md` from the checkout up to
+the repository root, so a session also gets the project's layer from the CLI beside the
+one `roles` puts in the prompt (hgl-ai#5119). Checked on `agy` 1.6.4: no CLI flag,
+`settings.json` key, environment variable or global `rules.json` entry turns this off,
+`agy inspect` does not exist in 1.6.4, and a custom `--agent` with
+`inheritCustomizations: false` or `inheritScopes: none` replaces the built-in coding
+agent's system prompt and drops its file-edit and shell tools.
+
 ## Source and proof
 
 Copied from v2 at `3ad794f3b9aeb4e8bd601d1fae9444c0cd456b8e` with Agy’s tests
@@ -106,8 +116,10 @@ management and handover. The stand-in keeps one conversation in
 `.gemini/antigravity-cli/conversations/<id>.pb` under the binding. Export
 prefixes the file with its id and a newline. Full import restores the bytes.
 Replay takes only user and assistant text from the stand-in’s message list
-and refuses opaque data. Real CLI layout, refresh and transfer remain for
-#2450. Both `describe` and `accepts` advertise no transfer beyond task-only.
+and refuses opaque data. The real CLI keeps
+`<id>.db`, a SQLite file, from 1.6 on (#5313): both are found, the database first.
+An export is refused while its log `<id>.db-wal` is not empty. Refresh and
+transfer remain for #2450. Both `describe` and `accepts` advertise no transfer beyond task-only.
 
 One command at a time holds a binding: a turn to its end, `where`, `export`,
 `import` and `forget`. Another is refused at once (#2801). It locks

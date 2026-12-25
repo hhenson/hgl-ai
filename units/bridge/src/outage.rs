@@ -25,9 +25,17 @@ enum SeatLoop {
 pub(super) struct Link {
     hub: Arc<dyn Hub>,
     shown: tuning::Shown,
+    /// What the loop knows of the logins, for an admission.
+    logins: accounts::Shown,
     seats: Arc<watch::Sender<SeatLoop>>,
-    /// Set by a stop: no call is made again from then on.
+    /// Set by a stop: no call is made again from then on, unless a turn runs.
     stopping: Arc<AtomicBool>,
+    /// The seat loop has a turn. A stop lets it end, so its seat outlives an outage.
+    runs: Arc<AtomicBool>,
+    /// Set by the second stop, which waits for no turn.
+    cut: Arc<AtomicBool>,
+    /// A call was given up for a stop, of the seat loop or in [`Link::beside`] of the service.
+    gave_up: Arc<AtomicBool>,
     /// Why the call that waits now was not answered: of the seat loop, or in
     /// [`Link::beside`] of the service.
     fault: Arc<Mutex<Option<HubError>>>,
@@ -51,6 +59,13 @@ impl Bus {
             bus.hub = Arc::new(link.clone());
         }
         bus
+    }
+
+    /// Whether this bridge was told to stop. The loop can still be at a step then, and no
+    /// turn starts in what is left of it.
+    pub fn stopping(&self) -> bool {
+        let stops = |link: &Link| link.stopping.load(Ordering::Relaxed);
+        self.link.as_ref().is_some_and(stops)
     }
 
     /// The same bus, whose calls fail where the hub does not answer.
@@ -87,11 +102,19 @@ impl Link {
         Self {
             hub,
             shown,
+            logins: Default::default(),
             seats: Arc::new(watch::Sender::new(SeatLoop::Starts)),
             stopping: Default::default(),
+            runs: Default::default(),
+            cut: Default::default(),
+            gave_up: Default::default(),
             fault: Default::default(),
             standby: false,
         }
+    }
+
+    pub fn logins(&self) -> &accounts::Shown {
+        &self.logins
     }
 
     /// The link of a standby: no seat loop is behind it, so no call waits.
@@ -107,6 +130,7 @@ impl Link {
     pub fn beside(&self) -> Self {
         Self {
             fault: Default::default(),
+            gave_up: Default::default(),
             ..self.clone()
         }
     }
@@ -115,9 +139,30 @@ impl Link {
         Serving(self.clone())
     }
 
-    /// The loop is to end for a stop, which an outage must not hold up.
+    /// The loop is to end for a stop, which an outage must not hold up where no turn runs.
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::Relaxed);
+    }
+
+    /// The loop is to end now, whatever runs.
+    pub fn cut(&self) {
+        self.cut.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the seat loop has a turn.
+    pub fn runs(&self, turn: bool) {
+        self.runs.store(turn, Ordering::Relaxed);
+    }
+
+    /// Whether the seat loop ended by `why` as a stop did not wait for the hub. That is the
+    /// end that was asked for, and no failure.
+    pub fn stopped_by(&self, why: &HubError) -> bool {
+        self.gave_up.load(Ordering::Relaxed) && matches!(why, HubError::Unreachable { .. })
+    }
+
+    fn gives_up(&self) -> bool {
+        let set = |flag: &AtomicBool| flag.load(Ordering::Relaxed);
+        set(&self.cut) || (set(&self.stopping) && !set(&self.runs))
     }
 
     /// From here on seats are held, and an outage is waited out.
@@ -171,7 +216,8 @@ impl Link {
                 Err(e @ HubError::Unreachable { .. })
                     if matches!(*self.seats.borrow(), SeatLoop::Serves) =>
                 {
-                    if self.stopping.load(Ordering::Relaxed) {
+                    if self.gives_up() {
+                        self.gave_up.store(true, Ordering::Relaxed);
                         return Err(e);
                     }
                     e
