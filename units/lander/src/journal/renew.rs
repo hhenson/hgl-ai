@@ -25,12 +25,7 @@ use forge::Told;
 /// The bounds that `override-record.v1` gives for what a way set aside.
 const ENTRIES: usize = 64;
 const ENTRY: usize = 256;
-/// The room of the dropped parts in the whole list of what was set aside, and of one line.
-const LISTED: usize = 256 << 10;
-const LISTED_LINE: usize = 1024;
 const SHORTENED: &str = " (cut: the old document has the part)";
-/// The size at which a page of the plan is full. A document can have more than 1 MiB.
-const PAGE: usize = 256 << 10;
 const TOO_LARGE: &str = "the old document is too large for this record: the lander's private \
                          copy under this request has it whole";
 const LOST: &str = "the lander's saved queue was lost: ask again";
@@ -218,20 +213,30 @@ fn digest(value: &Value) -> String {
 }
 
 /// Write this list in documents under `name`, as it can be too long for one. Their names.
-async fn write_pages<T: Serialize>(hub: &dyn Hub, name: &str, all: &[T]) -> Result<Vec<String>> {
-    let mut pages = vec![Vec::new()];
+async fn write_pages<T: Serialize>(
+    hub: &dyn Hub,
+    name: &str,
+    all: &[T],
+    page_bytes: usize,
+) -> Result<Vec<String>> {
+    let mut pages: Vec<Vec<Value>> = Vec::new();
     let mut size = 0;
     for one in all {
         let one = json!(one);
-        size += one.to_string().len() + 1;
-        if size > PAGE {
-            pages.push(Vec::new());
-            size = one.to_string().len();
+        let len = one.to_string().len();
+        match pages.last_mut() {
+            Some(page) if size + 1 + len <= page_bytes => {
+                page.push(one);
+                size += 1 + len;
+            }
+            _ => {
+                pages.push(vec![one]);
+                size = 2 + len;
+            }
         }
-        pages.last_mut().expect("a page").push(one);
     }
     let mut names = Vec::new();
-    for page in pages.into_iter().filter(|page| !page.is_empty()) {
+    for page in pages {
         let page = Value::Array(page);
         let key = format!("{name}-{}", digest(&page));
         write_once(hub, &key, page).await?;
@@ -382,17 +387,22 @@ fn listed(what: &str, requests: &[&str]) -> Vec<String> {
 }
 
 /// Everything that was set aside. The asks are first, and the parts can be too many.
-fn inventory(first: Vec<String>, parts: Vec<String>) -> Vec<String> {
+fn inventory(
+    first: Vec<String>,
+    parts: Vec<String>,
+    max_bytes: usize,
+    line_chars: usize,
+) -> Vec<String> {
     let cut = |line: &String| -> String {
         let line = redact(line);
-        if line.chars().count() <= LISTED_LINE {
+        if line.chars().count() <= line_chars {
             return line;
         }
-        let kept: String = line.chars().take(LISTED_LINE).collect();
+        let kept: String = line.chars().take(line_chars).collect();
         kept + SHORTENED
     };
     let mut lines: Vec<String> = first.iter().map(cut).collect();
-    let mut room = LISTED;
+    let mut room = max_bytes;
     for (i, part) in parts.iter().enumerate() {
         let part = cut(part);
         if room < part.len() {
@@ -578,6 +588,7 @@ impl Journal {
             sent: Sent::Lost,
             count_first: r.figures.attempts_counted,
             reason_chars: r.figures.attempts_reason_chars,
+            compact_batch: r.figures.dispatch_compact_batch.max(1),
         };
         let done = journal.rewrite(raw, &held, r, key).await;
         if let Err(e) = journal.release().await {
@@ -684,7 +695,13 @@ impl Sorter<'_> {
         if bad_lease.is_some() {
             parts.insert(0, LEASE.into());
         }
-        let mut listed = inventory(first, parts);
+        let figures = self.r.figures;
+        let mut listed = inventory(
+            first,
+            parts,
+            figures.renew_listed_bytes,
+            figures.renew_listed_line_chars,
+        );
         if !self.r.fits(raw, &bounded(&listed)) {
             listed.insert(1, TOO_LARGE.into());
         }
@@ -692,8 +709,20 @@ impl Sorter<'_> {
         let value = kept.value()?;
         let queue = format!("{}.queue-{}", self.copy, digest(&value));
         write_once(hub, &queue, value).await?;
-        let lost = write_pages(hub, &format!("{}.lost", self.copy), &lost).await?;
-        let listed = write_pages(hub, &format!("{}.listed", self.copy), &listed).await?;
+        let lost = write_pages(
+            hub,
+            &format!("{}.lost", self.copy),
+            &lost,
+            figures.page_bytes,
+        )
+        .await?;
+        let listed = write_pages(
+            hub,
+            &format!("{}.listed", self.copy),
+            &listed,
+            figures.page_bytes,
+        )
+        .await?;
         Ok(Plan {
             queue,
             landed: landed.map(|landed| landed.settled),
@@ -1092,7 +1121,11 @@ impl Sorter<'_> {
     /// What the lander's own copy of the events has of a pull request's head, each at its
     /// place: a newer push can have left EVT before an older one that was told late.
     async fn kept_heads(&self, pr: u64) -> Result<BTreeMap<u64, Told>> {
-        let facts = self.r.history.lock().await.of_pull(self.repo, pr).await;
+        let facts = {
+            let mut history = self.r.history.lock().await;
+            history.configure(self.r.figures);
+            history.of_pull(self.repo, pr).await
+        };
         let facts = match facts {
             Err(e) if !e.is::<HubError>() => {
                 let why = redact(&format!("{e:#}"));
@@ -1203,7 +1236,11 @@ impl Sorter<'_> {
             Some(ask) => Some(ask),
             None if named => LandAsk::named(repo, &id, &attempt["ask"]),
             None => {
-                let task = r.history.lock().await.task_of(repo, land.pr).await;
+                let task = {
+                    let mut history = r.history.lock().await;
+                    history.configure(r.figures);
+                    history.task_of(repo, land.pr).await
+                };
                 let task = match task {
                     Err(e) if !e.is::<HubError>() => {
                         let why = redact(&format!("{e:#}"));
@@ -1285,6 +1322,11 @@ mod tests {
 
     #[test]
     fn what_was_set_aside_keeps_to_the_bounds_of_the_record() {
+        let defaults = Figures::default();
+        let (max_bytes, line_chars) = (
+            defaults.renew_listed_bytes,
+            defaults.renew_listed_line_chars,
+        );
         let ids: Vec<String> = (0..9).map(|n| format!("{n}{}", "i".repeat(99))).collect();
         let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
         let lines = listed("lost asks", &ids);
@@ -1292,7 +1334,7 @@ mod tests {
         assert!(lines.iter().all(|line| line.len() <= ENTRY), "{lines:?}");
         assert!(ids.iter().all(|id| lines.iter().any(|l| l.contains(id))));
         let parts = vec!["\u{e9}".repeat(2 * ENTRY); 2 * ENTRIES];
-        let all = inventory(lines.clone(), parts.clone());
+        let all = inventory(lines.clone(), parts.clone(), max_bytes, line_chars);
         assert_eq!(all.len(), 5 + parts.len());
         assert_eq!(all[5..], parts);
         let shown = bounded(&all);
@@ -1306,12 +1348,45 @@ mod tests {
         let one = bounded(&["y".repeat(ENTRY + 1)]);
         assert_eq!(one[0], "y".repeat(ENTRY));
         assert!(one[1].starts_with("0 more lines, and 1 cut here"));
-        let long = inventory(vec!["z".repeat(LISTED_LINE + 1)], Vec::new());
+        let long = inventory(
+            vec!["z".repeat(line_chars + 1)],
+            Vec::new(),
+            max_bytes,
+            line_chars,
+        );
         assert!(long[0].ends_with(SHORTENED));
         assert_eq!(bounded(&lines), lines);
         // However many parts there are, the plan has room for them.
-        let many = inventory(lines, vec!["x".repeat(LISTED_LINE); LISTED / 256]);
-        assert!(many.iter().map(String::len).sum::<usize>() < 2 * LISTED);
+        let many = inventory(
+            lines,
+            vec!["x".repeat(line_chars); max_bytes / 256],
+            max_bytes,
+            line_chars,
+        );
+        assert!(many.iter().map(String::len).sum::<usize>() < 2 * max_bytes);
+        // Custom figures tighten both the per-line cut and the dropped-part byte cap.
+        let tight = inventory(
+            vec!["a".repeat(25)],
+            vec!["b".repeat(12), "c".repeat(12), "d".repeat(12)],
+            24,
+            10,
+        );
+        assert_eq!(tight[0], format!("{}{SHORTENED}", "a".repeat(10)));
+        assert_eq!(tight[1], "3 more parts, which only the old document shows");
+        let fit = inventory(
+            Vec::new(),
+            vec!["b".repeat(8), "c".repeat(8), "d".repeat(8)],
+            16,
+            10,
+        );
+        assert_eq!(
+            fit,
+            [
+                "b".repeat(8),
+                "c".repeat(8),
+                "1 more parts, which only the old document shows".into()
+            ]
+        );
     }
 
     /// To the byte, by the event as the kit sends it.
@@ -1361,16 +1436,29 @@ mod tests {
             LandAsk::named("demo", &format!("{n:0>160}"), &about).unwrap()
         };
         let all: Vec<_> = (1..=5000).map(ask).collect();
-        let names = write_pages(&hub, "doc.lander.renewal.demo.r.lost", &all).await?;
+        let page_bytes = Figures::default().page_bytes;
+        let names = write_pages(&hub, "doc.lander.renewal.demo.r.lost", &all, page_bytes).await?;
         assert!(json!(all).to_string().len() > MAX_DOC_BYTES && names.len() > 4);
         let sizes = memory
             .writes()
             .into_iter()
             .map(|w| w.value.to_string().len());
-        assert!(sizes.max() <= Some(PAGE + 2));
+        assert!(sizes.max() <= Some(page_bytes));
         assert_eq!(read_pages::<LandAsk>(&hub, &names).await?, all);
+        // A smaller configured `page_bytes` produces smaller pages.
+        let small: Vec<_> = (1..=20).map(ask).collect();
+        let before = memory.writes().len();
+        let names = write_pages(&hub, "doc.lander.renewal.demo.r.small", &small, 2048).await?;
+        assert!(names.len() > 1);
+        let sizes = memory
+            .writes()
+            .into_iter()
+            .skip(before)
+            .map(|w| w.value.to_string().len());
+        assert!(sizes.max() <= Some(2048));
+        assert_eq!(read_pages::<LandAsk>(&hub, &names).await?, small);
         assert!(
-            write_pages::<LandAsk>(&hub, "doc.x.y", &[])
+            write_pages::<LandAsk>(&hub, "doc.x.y", &[], page_bytes)
                 .await?
                 .is_empty()
         );

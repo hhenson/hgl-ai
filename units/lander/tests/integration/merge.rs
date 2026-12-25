@@ -719,3 +719,29 @@ async fn an_override_of_a_change_that_crosses_units_names_each() -> Result<()> {
     running.stop().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn override_merge_tries_controls_how_many_attempts_are_made() -> Result<()> {
+    for (tries, lands) in [(1, false), (2, true)] {
+        let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+        fleet.figures(&format!("override_merge_tries={tries}"))?;
+        let hooks = fleet.rig.primary.path().join("hooks");
+        let refused = "hgl-refused {\"nonce\":\"NONCE\",\"reason\":\"main moved\"}\n";
+        std::fs::write(hooks.join("refuse"), refused)?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        let ask = fleet.ask("operator", over(&fleet, "merge-1"));
+        let reply = serving(&lander, ask).await?;
+        if lands {
+            assert_eq!(reply.state, Said::Done, "{reply:?}");
+            assert_eq!(stated(&hub, LANDED).len(), 1);
+            assert_eq!(attempts(&fleet.rig.primary).len(), 2);
+        } else {
+            let why = refusal(reply);
+            assert!(why.contains("main moved"), "{why}");
+            assert!(stated(&hub, LANDED).is_empty());
+            assert_eq!(attempts(&fleet.rig.primary).len(), 1);
+        }
+        running.stop().await?;
+    }
+    Ok(())
+}

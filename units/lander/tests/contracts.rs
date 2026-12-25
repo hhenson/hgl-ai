@@ -1296,6 +1296,62 @@ async fn an_old_dispatch_document_gets_smaller_with_each_write() -> anyhow::Resu
 }
 
 #[tokio::test]
+async fn dispatch_compaction_honors_the_configured_batch_size() -> anyhow::Result<()> {
+    let mut old = Queue::new("hgl-ai")?;
+    let mut drops = Vec::new();
+    let mut fences = Vec::new();
+    for n in 1..=10 {
+        old.apply(&ask(n, &format!("ask-{n}"), n, "a"), intake())?;
+        if n <= 5 {
+            let entry = json!(old.asks()[0]);
+            drops.push(json!({"by": format!("drop-{n}"), "ask": entry}));
+            fences.push(json!({
+                "pr": n,
+                "task": n,
+                "head": format!("{n:040x}"),
+                "after": n
+            }));
+        }
+        old.refuse(&old.asks()[0].clone())?;
+    }
+    let mut value = json!(old);
+    value["attempt"] = Value::Null;
+    value["drops"] = json!(drops);
+    value["fences"] = json!(fences);
+    let (hub, _) = MemoryHub::scripted();
+    let h = std::sync::Arc::new(hub.connect("lander"));
+    let ttl = chrono::Duration::seconds(60);
+    h.doc_create(DISPATCH, value).await?;
+    let mut journal = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+    journal.compact_batch(2);
+    let counts = async || -> anyhow::Result<(usize, usize, usize)> {
+        let doc = h.doc_get(DISPATCH).await?.unwrap().value;
+        let accepted = doc["accepted"].as_object().map_or(0, |m| m.len());
+        let fences = doc["fences"].as_array().map_or(0, Vec::len);
+        let drops = doc["drops"].as_array().map_or(0, Vec::len);
+        Ok((accepted, fences, drops))
+    };
+    journal.enqueue(&ask(11, "ask-11", 11, "a"), intake()).await?;
+    assert_eq!(counts().await?, (10 - 2 + 1, 3, 3));
+    journal.enqueue(&ask(12, "ask-12", 12, "a"), intake()).await?;
+    assert_eq!(counts().await?, (9 - 2 + 1, 1, 1));
+    journal.compact_batch(10);
+    journal.enqueue(&ask(13, "ask-13", 13, "a"), intake()).await?;
+    assert_eq!(counts().await?, (3, 0, 0));
+    let made = h.stream_state("evt.>").await?.created;
+    for n in 1..=5 {
+        assert!(journal.dropped_by(&format!("drop-{n}")).await?.is_some());
+        assert_eq!(
+            journal
+                .dropped_at(n, n, &format!("{n:040x}"), made)
+                .await?,
+            Some(n)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_fences_of_dropped_heads_leave_the_dispatch_document() -> anyhow::Result<()> {
     let (hub, _) = MemoryHub::scripted();
     let h = std::sync::Arc::new(hub.connect("lander"));

@@ -5,10 +5,6 @@ use crate::journal::{Ended, Over};
 use hgl_ai_kit::clock::utc_stamp;
 use tokio::sync::oneshot::{self, error::TryRecvError};
 
-/// How often one override is judged and pushed. `main` can move between the two, as
-/// can the staged ref, and nothing else is worth another try: the operator reads why.
-const TRIES: usize = 3;
-
 /// The workspace of each repository whose override is not settled yet, for the kit's
 /// next repeat.
 type Held = BTreeMap<String, Remotes>;
@@ -304,7 +300,7 @@ impl Lander {
             lane.remotes = Some(self.own_remotes(repo, &s, None).await?);
         }
         let mut why = String::new();
-        for _ in 0..TRIES {
+        for _ in 0..s.figures.override_merge_tries {
             // They can have changed since the last try.
             let (file, _) = permitted(&self.settings.current(), req, ov)?;
             let tried = match self.plan(&mut lane, &s, &file, &named).await {
@@ -403,7 +399,11 @@ impl Lander {
         let merge = staged.merge.as_str();
         let units = follow::touched(&remotes.ws, file, repo, (main.as_str(), merge)).await?;
         // Evidence that cannot be read holds up no override.
-        let task = self.history.lock().await.task_of(repo, pr).await;
+        let task = {
+            let mut history = self.history.lock().await;
+            history.configure(&s.figures);
+            history.task_of(repo, pr).await
+        };
         let task = task.unwrap_or_else(|e| {
             tracing::warn!(repo, pr, why = %redact(&format!("{e:#}")), "task not known");
             None
