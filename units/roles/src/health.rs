@@ -539,9 +539,8 @@ pub(crate) fn check_tools_from(var: impl Fn(&str) -> Option<OsString>) -> Check 
         let cli_shown = cli_path.display();
         let resolved = canonical_or_self(&cli_path);
         let Some(path_root) = resolved.parent().and_then(Path::parent) else {
-            let detail = format!(
-                "hgl-ai on PATH ({cli_shown}) has no install root (missing tree, cap)"
-            );
+            let detail =
+                format!("hgl-ai on PATH ({cli_shown}) has no install root (missing tree, cap)");
             let fix = "install hgl-ai, tree, and cap in an install root on PATH";
             return Check::warn("tools", detail, fix);
         };
