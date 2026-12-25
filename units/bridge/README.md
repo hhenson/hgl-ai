@@ -784,12 +784,16 @@ uncertain outcome leaves the draft for recovery.
 - `version()` says which role may send which kind. `req.coordinator.again` is the
   controller's alone.
 - The deputy has a list of its own, and sends less than the others (see "The deputy").
-- Every role may send `req.forge.find`. A worker's `req.forge.write` is a new issue
-  only (`create_issue`), in its task's repository and with `unit:*` labels alone.
-  The bridge puts a first line in its text that names the role, task and seat
-  (#4455). A control seat's writes go as they are, and the forge unit checks them.
-- The role `triage` sends `req.forge.find` at v2 and `req.forge.write` at v3; every
-  other role sends v1 (#4554). Only v3 has `close_issue`, so only triage closes an issue.
+- Every role may send `req.forge.find`, at v2: it searches by words, lists issues and
+  gives one whole (#5149). It only reads, and what the forge adaptor refuses stays
+  refused, such as a private repository. A forge adaptor from before #4550 does not
+  know v2, so it no longer answers these roles.
+- A worker's `req.forge.write` is a new issue only (`create_issue`), in its task's
+  repository and with `unit:*` labels alone. The bridge puts a first line in its
+  text that names the role, task and seat (#4455). A control seat's writes go as they
+  are, and the forge unit checks them.
+- The role `triage` sends `req.forge.write` at v3; every other role that may send it
+  sends v1 (#4554). Only v3 has `close_issue`, so only triage closes an issue.
 - A refusal gives the bridge's own reason in one line, masked and cut. An error of
   the hub or of a library gives no detail.
 - A request that no unit takes says so, and the turn goes on.
