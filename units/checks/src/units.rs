@@ -2666,10 +2666,8 @@ impl FlowScanner<'_, '_, '_> {
                 items: BTreeSet::new(),
                 overflow: set.overflow,
             };
-            for item in &set.items {
-                if let Some(pair) = item {
-                    out.insert(pair.clone());
-                }
+            for pair in set.items.iter().flatten() {
+                out.insert(pair.clone());
             }
             out
         } else {
@@ -3603,28 +3601,26 @@ impl FlowScanner<'_, '_, '_> {
                                 });
                                 if has_join {
                                     let mut chain_end = word_end;
-                                    for item in &var_set.items {
-                                        if let Some((val, dir_ok)) = item {
-                                            let (ce, resolved) = walk_join_chain(
-                                                self.env,
-                                                word_end,
-                                                val.clone(),
-                                                *dir_ok,
+                                    for (val, dir_ok) in var_set.items.iter().flatten() {
+                                        let (ce, resolved) = walk_join_chain(
+                                            self.env,
+                                            word_end,
+                                            val.clone(),
+                                            *dir_ok,
+                                        );
+                                        chain_end = chain_end.max(ce.min(end));
+                                        if let Some((final_val, final_dir_ok)) = resolved
+                                            && let Some(parts) =
+                                                final_val.resolve(&self.env.unit_dir)
+                                        {
+                                            let raw = parts.join("/");
+                                            self.hits.parts(
+                                                pos,
+                                                &parts,
+                                                &raw,
+                                                self.is_build_rs || final_dir_ok,
+                                                !self.is_build_rs,
                                             );
-                                            chain_end = chain_end.max(ce.min(end));
-                                            if let Some((final_val, final_dir_ok)) = resolved
-                                                && let Some(parts) =
-                                                    final_val.resolve(&self.env.unit_dir)
-                                            {
-                                                let raw = parts.join("/");
-                                                self.hits.parts(
-                                                    pos,
-                                                    &parts,
-                                                    &raw,
-                                                    self.is_build_rs || final_dir_ok,
-                                                    !self.is_build_rs,
-                                                );
-                                            }
                                         }
                                     }
                                     if var_set.overflow {
