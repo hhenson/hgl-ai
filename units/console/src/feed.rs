@@ -230,7 +230,7 @@ impl Source {
             fields => pick(&value, fields),
         };
         leave_out(&mut value, self.without);
-        mask(&mut value);
+        mask_doc(self.contract, &mut value);
         Ok((value != json!({})).then_some(value))
     }
 }
@@ -240,7 +240,7 @@ pub fn read(contract: &str, mut value: Value) -> Result<Value, String> {
     if !schema::accepts(contract, &value) {
         return Err(format!("not {contract}"));
     }
-    mask(&mut value);
+    mask_doc(contract, &mut value);
     Ok(value)
 }
 
@@ -291,6 +291,35 @@ pub fn mask_key(key: &str) -> String {
     mac.update(key.as_bytes());
     let tag = hex::encode(&mac.finalize().into_bytes()[..6]);
     format!("{masked}#{tag}")
+}
+
+fn mask_doc(contract: &str, value: &mut Value) {
+    if contract == "doc.rules.v2" {
+        mask_repo_lists(value);
+    }
+    mask(value);
+}
+
+/// Repository lists in `doc.rules.v2` share identity with repository-keyed maps
+/// (`fleet.open_prs`, `freezes`, `start_labels`), so both use [`mask_key`].
+fn mask_repo_lists(value: &mut Value) {
+    let mask_list = |slot: Option<&mut Value>| {
+        if let Some(Value::Array(items)) = slot {
+            for item in items {
+                if let Value::String(s) = item {
+                    *s = mask_key(s);
+                }
+            }
+        }
+    };
+    mask_list(value.get_mut("repos"));
+    mask_list(value.get_mut("queue_priority"));
+    if let Some(fleet) = value.get_mut("fleet") {
+        mask_list(fleet.get_mut("nightly_repos"));
+    }
+    if let Some(triage) = value.get_mut("triage") {
+        mask_list(triage.get_mut("repos"));
+    }
 }
 
 pub(crate) fn mask(v: &mut Value) {

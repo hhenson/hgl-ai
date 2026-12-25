@@ -172,28 +172,42 @@ async fn the_page_has_schedules_screen_rules_and_limits_masked() {
         entry["name"] = json!(secret);
         schedules[secret] = entry;
     }
+    let mut start_labels = serde_json::Map::new();
+    start_labels.insert("demo".into(), json!(["unit:console"]));
+    start_labels.insert(repo_secret.clone(), json!(["unit:rules"]));
+    let mut freezes = serde_json::Map::new();
+    freezes.insert(
+        "demo".into(),
+        json!({
+            "reason": format!("check {sched_secret} in {path}"),
+            "by": "owner",
+            "at": "20261218T090000Z",
+        }),
+    );
+    freezes.insert(
+        repo_secret.clone(),
+        json!({
+            "reason": "hold",
+            "by": "owner",
+            "at": "20261218T090000Z",
+        }),
+    );
     let mut open_prs = serde_json::Map::new();
     open_prs.insert("demo".into(), json!(4));
     open_prs.insert(repo_secret.clone(), json!(2));
     let doc = json!({
-        "repos": ["demo"],
-        "queue_priority": ["demo"],
-        "start_labels": { "demo": ["unit:console"] },
-        "freezes": {
-            "demo": {
-                "reason": format!("check {sched_secret} in {path}"),
-                "by": "owner",
-                "at": "20261218T090000Z",
-            },
-        },
+        "repos": ["demo", &repo_secret],
+        "queue_priority": ["demo", &repo_secret],
+        "start_labels": start_labels,
+        "freezes": freezes,
         "tasks_in_hand": 6,
         "schedules": schedules,
         "screen_rules": screen["screen_rules"],
         "stall_limits": { "turn_timeout": "2h", "min_free_gb": 200 },
-        "triage": { "repos": ["demo"], "new_issues": 5, "schedule": "watch" },
+        "triage": { "repos": ["demo", &repo_secret], "new_issues": 5, "schedule": "watch" },
         "fleet": {
             "open_prs": open_prs,
-            "nightly_repos": ["demo"],
+            "nightly_repos": ["demo", &repo_secret],
             "feature_intake": true,
             "idle_intake_minutes": 30,
             "priority_idle_minutes": 15,
@@ -222,11 +236,6 @@ async fn the_page_has_schedules_screen_rules_and_limits_masked() {
             assert!(!wire.contains(secret), "feed leaked {secret}: {wire}");
         }
         let shown = &update["docs"][RULES];
-        assert_eq!(shown["repos"], json!(["demo"]));
-        assert_eq!(shown["tasks_in_hand"], json!(6));
-        assert_eq!(shown["start_labels"], json!({ "demo": ["unit:console"] }));
-        assert_eq!(shown["triage"]["new_issues"], json!(5));
-        assert_eq!(shown["stall_limits"]["min_free_gb"], json!(200));
         let sched_a = feed::mask_key(&sched_secret);
         let sched_b = feed::mask_key(&sched_secret_2);
         let rule_key = feed::mask_key(&rule_secret);
@@ -235,6 +244,16 @@ async fn the_page_has_schedules_screen_rules_and_limits_masked() {
         for key in [&sched_a, &sched_b, &rule_key, &repo_key] {
             assert!(key.starts_with("[redacted]#"), "{key}");
         }
+        let expected_repos = json!(["demo", &repo_key]);
+        assert_eq!(shown["repos"], expected_repos);
+        assert_eq!(shown["queue_priority"], expected_repos);
+        assert_eq!(shown["fleet"]["nightly_repos"], expected_repos);
+        assert_eq!(shown["triage"]["repos"], expected_repos);
+        assert_eq!(shown["tasks_in_hand"], json!(6));
+        assert_eq!(shown["start_labels"]["demo"], json!(["unit:console"]));
+        assert_eq!(shown["start_labels"][&repo_key], json!(["unit:rules"]));
+        assert_eq!(shown["triage"]["new_issues"], json!(5));
+        assert_eq!(shown["stall_limits"]["min_free_gb"], json!(200));
         let scheds = &shown["schedules"];
         assert_eq!(scheds["watch"], fleet["schedules"]["watch"]);
         assert_eq!(scheds["nightly"], fleet["schedules"]["nightly"]);
@@ -252,6 +271,7 @@ async fn the_page_has_schedules_screen_rules_and_limits_masked() {
             shown["freezes"]["demo"]["reason"],
             json!("check [redacted] in [redacted]")
         );
+        assert_eq!(shown["freezes"][&repo_key]["reason"], json!("hold"));
         let prs = &shown["fleet"]["open_prs"];
         assert_eq!(prs["demo"], json!(4));
         assert_eq!(prs[&repo_key], json!(2));

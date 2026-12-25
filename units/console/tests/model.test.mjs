@@ -1314,6 +1314,33 @@ test("rules extracts repository and fleet limits cleanly", () => {
   ]);
 });
 
+test("rules joins a masked repository across lists and maps into one row", () => {
+  const maskedRepo = "[redacted]#abcdef012345";
+  const all = {
+    "doc.rules.rules": {
+      repos: ["demo", maskedRepo],
+      queue_priority: [maskedRepo, "demo"],
+      start_labels: { [maskedRepo]: ["unit:rules"] },
+      freezes: {
+        [maskedRepo]: { reason: "hold", by: "owner", at: "20261223T100000Z" },
+      },
+      fleet: {
+        open_prs: { demo: 4, [maskedRepo]: 2 },
+        nightly_repos: [maskedRepo],
+      },
+      triage: { repos: [maskedRepo] },
+    },
+  };
+  const { repos } = model.rules(all, NOW);
+  assert.deepEqual(
+    repos.map((r) => [r.name, r.priority, r.openPrs, r.nightly, r.triage, r.startLabels, r.freeze?.reason ?? null]),
+    [
+      ["demo", 2, 4, false, false, [], null],
+      [maskedRepo, 1, 2, true, true, ["unit:rules"], "hold"],
+    ],
+  );
+});
+
 test("rules handles missing, empty and partial sections without errors", () => {
   const empty = { schedules: [], screen: [], repos: [], limits: [], counts: { active: 0, shadow: 0, expired: 0, retired: 0 } };
   assert.deepEqual(model.rules({}, NOW), empty);
