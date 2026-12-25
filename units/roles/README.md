@@ -185,13 +185,8 @@ merges exactly it before launch, without a commit. The prompt lists each
 conflicted file and its kind. The round end stages what the model left and
 makes the merge commit. It refuses while a conflict marker is left, also in a
 file that `.gitattributes` keeps out of the diff, under any name and with any
-marker size (#4997). A `===` line has no label. One of a size that the merge used,
-in a file changed since the merge, is refused too, with two exceptions. Either a
-side has the same line with the same text next to it, in a file that changed since.
-Or it is exactly as long as the new heading it belongs to; that does not hold in a
-file that had a conflict, nor for a title from one, where a new heading's line needs
-another length. A merge result that cannot be read is an error, and nothing is
-committed. A conflict without markers takes the file as it stands, or its deletion.
+marker size (#4997). A marker is a `<<<`, `|||` or `>>>` line. A `===` line left
+alone is not told from a heading's, and passes (#5056). A conflict without markers takes the file as it stands, or its deletion.
 Hygiene and size rules skip what comes unchanged from `main`. A merge that
 no model was shown, or that a failed run left untouched, is undone. One
 whose commit is in the journal stays, and the next step finishes that commit.

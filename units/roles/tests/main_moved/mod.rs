@@ -217,8 +217,8 @@ fn a_turn_that_takes_main_starts_with_the_conflict_and_settles_it() {
 
 #[test]
 fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
-    // The `-diff` ones have no lines in a patch, and Git merges their text all the same. The last
-    // four are moved with their marks, three of them to a path with another marker size
+    // The `-diff` ones have no lines in a patch, and Git merges their text all the same. The
+    // last five are moved with their marks, four of them to a path with another marker size
     // (hgl-ai#4997).
     let hidden = Some("both -diff\nmoved -diff\n");
     for (attributes, moves, marked) in [
@@ -232,6 +232,11 @@ fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
         ),
         (
             Some("both -diff\nmoved -diff conflict-marker-size=10\n"),
+            "mv both moved;",
+            "moved",
+        ),
+        (
+            Some("both -diff conflict-marker-size=1\nmoved -diff\n"),
             "mv both moved;",
             "moved",
         ),
@@ -272,7 +277,7 @@ fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
         f.pushed(&r);
         let said = |file: &str| fs::read_to_string(f.root.join(file)).unwrap();
         assert_eq!(said("kept"), "fix\n");
-        assert!(said("seen").contains("\nmain\n>>>>>>>"));
+        assert!(said("seen").contains("\nmain\n>"));
         assert!(f.told().contains("- both: both sides changed it"));
         assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
         assert!(f.rev("HEAD^1:moved").is_none());
@@ -283,46 +288,7 @@ fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
     }
 }
 
-/// hgl-ai#4997: the line between the two sides has no label.
-#[test]
-fn a_separator_left_alone_is_refused_at_any_size_and_path() {
-    let hidden = "both -diff conflict-marker-size=10\nmoved -diff\n";
-    let visible = "both conflict-marker-size=10\n";
-    let title = "Title\n==========\n";
-    // `left` gets the separator, without the heading, and a settled line after it.
-    for (attributes, shared, moves, keeps) in [
-        (hidden, "", "rm both; mv left moved", "moved"),
-        (visible, "", "rm both; mv left moved", "moved"),
-        // The old name is used again.
-        (hidden, "", "mv left moved; echo new >both", "moved"),
-        (visible, "", "mv left moved; echo new >both", "moved"),
-        // Both sides have a heading with such a line.
-        (hidden, title, "rm both; mv left moved", "moved"),
-        (visible, title, "rm both; mv left moved", "moved"),
-        (hidden, title, "mv left both", "both"),
-        (hidden, "", "mv left both", "both"),
-        ("", "", "mv left both", "both"),
-    ] {
-        let f = Fixture::new();
-        let text = |side: &str| format!("{shared}{side}\n");
-        f.shared(&[(".gitattributes", attributes), ("both", &text("base"))]);
-        f.commit_files(&[("both", &text("task"))]);
-        f.at(&["push", "-q", "origin", "q12-fix"]);
-        f.land(&[("both", &text("main"))]);
-        let before = f.head();
-        f.model(&format!(
-            "grep '^==*$' both | tail -n 1 >left; echo settled >>left; {moves}; {READY}"
-        ));
-        let r = f.turn(&findings());
-        let refusal = r["round_end"]["refusal"].as_str().unwrap();
-        let why = format!("unresolved conflict: {keeps}:1");
-        assert!(refusal.contains(&why), "{moves}: {refusal}");
-        assert!(find(&r, "req.builder.run").is_none(), "{r}");
-        assert_eq!((f.head(), f.merges()), (before, 0));
-    }
-}
-
-/// hgl-ai#4997: a quote, a redirection and a heading's line are no markers.
+/// hgl-ai#4997: a quote and a redirection are no markers of a size that the merge used.
 #[test]
 fn text_like_a_marker_goes_with_the_merge() {
     for settles in ["echo settled >both", "rm both"] {
@@ -338,23 +304,6 @@ fn text_like_a_marker_goes_with_the_merge() {
         assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
         assert_eq!(f.at(&["show", "HEAD:notes"]), notes);
     }
-}
-
-/// hgl-ai#4997: a heading that both sides have moves with its file.
-#[test]
-fn a_heading_kept_from_a_moved_file_goes_with_the_merge() {
-    let f = Fixture::new();
-    let text = |side: &str| format!("Title\n=======\n{side}\n");
-    f.shared(&[("both", &text("base"))]);
-    f.commit_files(&[("both", &text("task"))]);
-    f.at(&["push", "-q", "origin", "q12-fix"]);
-    let main = f.land(&[("both", &text("main"))]);
-    f.model("rm both; printf 'Title\\n=======\\nsettled\\n' >moved");
-    let r = f.turn(&findings());
-    assert_eq!(r["outcome"], "clean", "{r}");
-    f.pushed(&r);
-    assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
-    assert_eq!(f.at(&["show", "HEAD:moved"]), text("settled"));
 }
 
 #[test]

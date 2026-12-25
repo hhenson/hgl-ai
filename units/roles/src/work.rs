@@ -187,6 +187,9 @@ pub struct Merging {
     /// What settles a `.gitignore` can bare them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ignored: Vec<String>,
+    /// The sizes of the conflict markers that it wrote; none where they are not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sizes: Option<std::collections::BTreeSet<usize>>,
 }
 
 /// A commit and the head it was made on, journaled before the branch moves to it.
@@ -930,11 +933,11 @@ impl Trees {
         };
         let staged = private_index(&git_dir, "staged");
         let excluded = repair.then(|| conflicted.into_iter().collect());
-        let ignored = rec
+        let own = rec
             .merging
             .as_ref()
-            .filter(|m| merge.as_deref() == Some(std::slice::from_ref(&m.base)))
-            .map_or(Default::default(), |m| m.ignored.as_slice());
+            .filter(|m| merge.as_deref() == Some(std::slice::from_ref(&m.base)));
+        let ignored = own.map_or(Default::default(), |m| m.ignored.as_slice());
         let prepared = self.prepare_commit(
             &src,
             &git_dir,
@@ -947,6 +950,7 @@ impl Trees {
             stamp.pins().then_some(pins),
             &rec.behind,
             ignored,
+            own.and_then(|m| m.sizes.as_ref()),
         );
         let journal = match prepared {
             Ok(Ok(Some(j))) => Some(Journal { settles, ..j }),
@@ -1563,6 +1567,7 @@ impl Trees {
         pins: Option<&[Want]>,
         behind: &Behind,
         ignored: &[String],
+        sizes: Option<&std::collections::BTreeSet<usize>>,
     ) -> Result<std::result::Result<Option<Journal>, Refused>> {
         let index_hash = file_hash(&git_dir.join("index"))?;
         let env = [("GIT_INDEX_FILE", staged.as_os_str())];
@@ -1590,7 +1595,7 @@ impl Trees {
             paths.extend(bared);
             // Keep rejected and unresolved paths out of the old snapshot.
             // Use exact path bytes, never the bounded diagnostic labels.
-            let _ = self.check_staged(src, before, merge, rules, &env, &mut paths)?;
+            let _ = self.check_staged(src, before, merge, sizes, rules, &env, &mut paths)?;
             if let [theirs] = merge {
                 paths.extend(self.only_merged(src, before, theirs, &env)?);
             }
@@ -1616,9 +1621,15 @@ impl Trees {
         if !changed && (merge.is_empty() || repair) {
             return Ok(Ok(None));
         }
-        if let Err(r) =
-            self.check_staged(src, before, merge, rules, &env, &mut Default::default())?
-        {
+        if let Err(r) = self.check_staged(
+            src,
+            before,
+            merge,
+            sizes,
+            rules,
+            &env,
+            &mut Default::default(),
+        )? {
             return Ok(Err(r));
         }
         let tree = self.git.run_env(src, args(&["write-tree"]), &env)?;
@@ -1879,9 +1890,15 @@ impl Trees {
         Ok(crate::nul_paths(&out).map(<[u8]>::to_vec).collect())
     }
 
-    /// The markers that the merge of `heads` into `ours` wrote, from the tree of its result
-    /// that Git keeps until the merge ends (`AUTO_MERGE`).
-    fn labels(&self, src: &Path, ours: &str, heads: &[String]) -> Result<Labels> {
+    /// What tells the markers of the merge of `heads` into `ours`, with the `sizes` that it
+    /// used where they are known.
+    fn labels(
+        &self,
+        src: &Path,
+        ours: &str,
+        heads: &[String],
+        sizes: Option<&std::collections::BTreeSet<usize>>,
+    ) -> Result<Labels> {
         let mut bases = vec![];
         for head in heads {
             let out = self
@@ -1897,162 +1914,52 @@ impl Trees {
             }
             bases.extend(out.stdout.lines().map(|l| l.trim().to_string()));
         }
-        let mut labels = Labels {
+        Ok(Labels {
             heads: heads.to_vec(),
             bases,
-            ..Default::default()
-        };
-        if heads.is_empty() {
-            return Ok(labels);
-        }
-        let failed = |args: &str, out: crate::git::Out| TreeError::Git {
-            args: args.into(),
-            code: out.code,
-            stderr: self.diagnostic(&out.stderr),
-        };
-        let kept = ["rev-parse", "--verify", "--quiet", "AUTO_MERGE"];
-        let kept = self.git.output(src, kept)?;
-        let tree = match kept.code {
-            Some(0) => kept.stdout.trim().to_string(),
-            // 1: Git kept none.
-            Some(1) => return Ok(labels),
-            _ => return Err(failed("rev-parse AUTO_MERGE", kept)),
-        };
-        // Git searches the files, which can be more than the memory holds. The line that
-        // closes a conflict has the full merged commit, which no side's own text has.
-        let closing = format!("^>+ ({})", heads.join("|"));
-        let out = self.git.output(
-            src,
-            args(&[
-                "grep",
-                "--text",
-                "--null",
-                "--no-line-number",
-                "--no-column",
-                "--no-color",
-                "--no-textconv",
-                "--no-recurse-submodules",
-                "--extended-regexp",
-                "-e",
-                &closing,
-                &tree,
-                "--",
-            ]),
-        )?;
-        // 1 is no match. Git passes over a file that it cannot read, with an error alone.
-        let unread = |l: &str| l.starts_with("error:") || l.starts_with("fatal:");
-        if !matches!(out.code, Some(0 | 1)) || out.stderr.lines().any(unread) {
-            return Err(failed("grep AUTO_MERGE", out));
-        }
-        let mut sizes = std::collections::BTreeSet::new();
-        // `<tree>:<path>`, a NUL and the line.
-        let mut rest = out.stdout.as_str();
-        while let Some((name, after)) = rest.split_once('\0') {
-            let (line, next) = after.split_once('\n').unwrap_or((after, ""));
-            rest = next;
-            if let (Some((_, path)), Some(size)) = (name.split_once(':'), labels.labeled(line)) {
-                sizes.insert(size);
-                labels.marked.insert(path.to_string());
-            }
-        }
-        labels.sizes = Some(sizes);
-        labels.tree = Some(tree);
-        Ok(labels)
+            sizes: sizes.cloned(),
+        })
     }
 
-    /// Each `===` line in the staged files at `paths` that the merge wrote, or that cannot be
-    /// told from one: of a size that it used, in a file that changed since, and neither a
-    /// side's own nor a new heading's. Such a line has no label, and any file can have got it.
-    fn separators(
+    /// The sizes of the markers that the merge of `base` just wrote in the work tree. None
+    /// where a file has a conflict of its text and no marker that can be read: a binary file,
+    /// or one in an encoding of its own.
+    fn written_sizes(
         &self,
         src: &Path,
-        sides: &[&str],
-        labels: &Labels,
-        paths: &std::collections::BTreeSet<Vec<u8>>,
-        max: u64,
-        env: &[(&str, &OsStr)],
-    ) -> Result<Vec<(Vec<u8>, usize)>> {
-        let Some(tree) = labels.tree.as_deref().filter(|_| !labels.marked.is_empty()) else {
-            return Ok(vec![]);
+        base: &str,
+    ) -> Result<Option<std::collections::BTreeSet<usize>>> {
+        let labels = Labels {
+            heads: vec![base.to_string()],
+            bases: vec![],
+            sizes: None,
         };
-        let mut found = vec![];
-        for path in self.staged_paths(src, tree, &["--diff-filter=AMT"], env)? {
-            // A repository put in the file's place is staged as a commit.
-            if !paths.contains(&path)
-                || std::fs::symlink_metadata(src.join(os_path(&path))).is_ok_and(|m| m.is_dir())
-            {
+        let out = self
+            .git
+            .run_bytes_env(src, args(&["ls-files", "-u", "-z"]), &[])?;
+        // `<mode> <object> <stage>\t<path>`: 2 is this branch, 3 main.
+        let mut paths = BTreeMap::<&[u8], Vec<u8>>::new();
+        for entry in crate::nul_paths(&out) {
+            if let Some(tab) = entry.iter().position(|b| *b == b'\t') {
+                let stages = paths.entry(&entry[tab + 1..]).or_default();
+                stages.extend(entry[..tab].last());
+            }
+        }
+        let mut sizes = std::collections::BTreeSet::new();
+        for (path, stages) in paths {
+            let file = src.join(os_path(path));
+            if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
                 continue;
             }
-            let mut name = std::ffi::OsString::from(":0:");
-            name.push(os_path(&path));
-            let blob = [OsStr::new("cat-file").to_owned(), "blob".into(), name];
-            let text = self.git.run_bytes_env(src, blob, env)?;
-            let text = String::from_utf8_lossy(&text);
-            let lines: Vec<&str> = text.lines().collect();
-            for (i, line) in lines.iter().enumerate() {
-                if rule(line).is_some_and(|n| labels.used(n)) {
-                    let title = heading(&lines, i).map(str::to_string);
-                    found.push((path.clone(), i, Beside::of(&lines, i), title));
-                }
+            let read = std::fs::File::open(&file)
+                .and_then(|f| labels.closing_sizes(std::io::BufReader::new(f)));
+            match read {
+                Ok(found) if !found.is_empty() => sizes.extend(found),
+                Ok(_) if !(stages.contains(&b'2') && stages.contains(&b'3')) => {}
+                _ => return Ok(None),
             }
         }
-        if found.is_empty() {
-            return Ok(vec![]);
-        }
-        // The sides' own such lines, and all text of the files with conflicts. A file over
-        // the limit is not read: nothing in it excuses a line.
-        let mut own = std::collections::HashSet::new();
-        let mut conflicted = std::collections::HashSet::new();
-        let mut all_read = true;
-        let lost = self.staged_paths(src, tree, &["--diff-filter=MDT"], env)?;
-        for rev in std::iter::once(tree).chain(sides.iter().copied()) {
-            let list = args(&["ls-tree", "-r", "-z", "-l", "--full-tree", rev]);
-            let listed = self.git.run_bytes_env(src, list, &[])?;
-            // `<mode> <type> <object> <size>\t<path>`
-            for entry in crate::nul_paths(&listed) {
-                let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
-                    continue;
-                };
-                let path = &entry[tab + 1..];
-                if !lost.contains(path) {
-                    continue;
-                }
-                let meta = String::from_utf8_lossy(&entry[..tab]);
-                let meta: Vec<&str> = meta.split_whitespace().collect();
-                let [_, "blob", oid, size] = meta[..] else {
-                    continue;
-                };
-                let marked = rev == tree && labels.is_marked(path);
-                if !size.parse::<u64>().is_ok_and(|n| n <= max) {
-                    all_read &= !marked;
-                    continue;
-                }
-                let blob = args(&["cat-file", "blob", oid]);
-                let text = self.git.run_bytes_env(src, blob, &[])?;
-                let text = String::from_utf8_lossy(&text);
-                let lines: Vec<&str> = text.lines().collect();
-                let rules = if marked {
-                    conflicted.extend(lines.iter().map(|l| l.trim().to_string()));
-                    labels.own_rules(&lines)
-                } else {
-                    (0..lines.len())
-                        .filter(|i| rule(lines[*i]).is_some())
-                        .collect()
-                };
-                own.extend(rules.into_iter().map(|i| Beside::of(&lines, i)));
-            }
-        }
-        found.retain(|(path, _, beside, title)| {
-            // A file that had a conflict is held to the sides' text alone.
-            let new_heading = title.as_ref().is_some_and(|title| {
-                all_read && !labels.is_marked(path) && !conflicted.contains(title)
-            });
-            !own.contains(beside) && !new_heading
-        });
-        Ok(found
-            .into_iter()
-            .map(|(path, i, ..)| (path, i + 1))
-            .collect())
+        Ok(Some(sizes))
     }
 
     /// Each conflict marker in the staged files at `paths` that neither side of the merge
@@ -2105,11 +2012,14 @@ impl Trees {
 
     /// The staged change against `base`: hygiene files and lines, sizes, conflict markers.
     /// What a merge takes unchanged from its other side is not this branch's to answer for.
+    /// `used` has the sizes of the merge's own markers, where they are known.
+    #[allow(clippy::too_many_arguments)]
     fn check_staged(
         &self,
         src: &Path,
         base: &str,
         merge: &[String],
+        used: Option<&std::collections::BTreeSet<usize>>,
         rules: &Rules,
         env: &[(&str, &OsStr)],
         excluded: &mut std::collections::BTreeSet<Vec<u8>>,
@@ -2168,7 +2078,7 @@ impl Trees {
         }
         // In a merge, conflict markers of each path's own size (`conflict-marker-size`), and
         // those that the merge wrote: a file can be moved with its markers.
-        let labels = self.labels(src, base, merge)?;
+        let labels = self.labels(src, base, merge, used)?;
         let sizes = if merging {
             let mut sections: Vec<usize> = added.iter().map(|(i, _, _)| *i).collect();
             sections.dedup();
@@ -2203,16 +2113,9 @@ impl Trees {
             // Git merges the text of a `-diff` path too, and a worker can move the file: every
             // changed path that a patch hides is read, conflicted or not. One over the size
             // limit is refused already, and can be more than the memory holds.
-            let small = &changed - &oversize;
             shown.append(&mut oversize);
             let hidden: Vec<_> = changed.difference(&shown).cloned().collect();
-            let mut found = self.new_markers(src, base, theirs, &labels, &hidden, env)?;
-            let sides: Vec<&str> = std::iter::once(base)
-                .chain(merge.iter().map(String::as_str))
-                .collect();
-            let max = rules.max_file_bytes;
-            found.extend(self.separators(src, &sides, &labels, &small, max, env)?);
-            for (path, line) in found {
+            for (path, line) in self.new_markers(src, base, theirs, &labels, &hidden, env)? {
                 markers.push(&format!("{}:{line}", String::from_utf8_lossy(&path)));
                 excluded.insert(path);
             }
@@ -2434,6 +2337,7 @@ impl Trees {
             tree: None,
             shown: false,
             ignored: vec![],
+            sizes: None,
         });
         write_work(dir, rec)?;
         let out = self.git.output(
@@ -2471,8 +2375,10 @@ impl Trees {
                 rec.behind = self.still_behind(src, &rec.behind)?;
                 rec.behind.extend(self.left_behind(src)?);
                 let tree = self.work_tree(src, &git_dir, &rec.behind)?;
+                let sizes = self.written_sizes(src, base)?;
                 let merging = rec.merging.as_mut().expect("set above");
                 merging.tree = Some(tree);
+                merging.sizes = sizes;
                 if !conflicts.is_empty() {
                     merging.ignored = ignored;
                 }
@@ -2675,7 +2581,7 @@ impl Trees {
             Some(git_dir) => merge_heads(&git_dir)?.unwrap_or_default(),
             None => vec![],
         };
-        let labels = self.labels(src, "HEAD", &heads)?;
+        let labels = self.labels(src, "HEAD", &heads, None)?;
         Ok(paths
             .into_iter()
             .map(|(path, (stages, pin))| {
@@ -3214,62 +3120,42 @@ fn is_marker(text: &str, size: usize) -> bool {
     })
 }
 
-/// The markers that one merge wrote. A moved file keeps the size of its old path, and Git
+/// What tells the markers of one merge. A moved file keeps the size of its old path, and Git
 /// adds to the size where both sides renamed a file.
-#[derive(Default)]
 struct Labels {
     /// The names behind the markers: the merged commits, and the common bases.
     heads: Vec<String>,
     bases: Vec<String>,
-    /// The tree of the merge's result, and the files in it with a conflict.
-    tree: Option<String>,
-    marked: std::collections::BTreeSet<String>,
-    /// The sizes of the markers in the result; none where Git kept no result.
+    /// The sizes that the merge used. Where they are not known, any counts.
     sizes: Option<std::collections::BTreeSet<usize>>,
 }
 
 impl Labels {
-    /// Whether the merge used markers of `size`. Where that is not known, a line of one or
-    /// two signs is still a quote or a redirection.
-    fn used(&self, size: usize) -> bool {
-        self.sizes
-            .as_ref()
-            .map_or(size > 2, |sizes| sizes.contains(&size))
-    }
-
-    fn is_marked(&self, path: &[u8]) -> bool {
-        self.marked.contains(&*String::from_utf8_lossy(path))
-    }
-
-    /// The `===` lines of a file with conflicts that a side wrote. Between the common base
-    /// and the closing marker one is Git's: where there are more, the text of the sides has
-    /// to tell, and none counts here.
-    fn own_rules(&self, lines: &[&str]) -> Vec<usize> {
-        let (mut own, mut open, mut unsure) = (vec![], None, vec![]);
-        for (i, line) in lines.iter().enumerate() {
-            if let Some(size) = self.labeled(line).filter(|n| self.used(*n)) {
-                match line.as_bytes()[0] {
-                    b'<' => open = Some(size),
-                    b'|' => own.append(&mut unsure),
-                    _ => {
-                        open = None;
-                        unsure.clear();
-                    }
-                }
-            } else if let Some(size) = rule(line) {
-                if open == Some(size) {
-                    unsure.push(i);
-                } else {
-                    own.push(i);
-                }
+    /// The sizes in `text` of the markers that close a conflict. They have the full merged
+    /// commit, which no side's own text has. No more than a part of a line is held at once.
+    fn closing_sizes(
+        &self,
+        mut text: impl std::io::BufRead,
+    ) -> std::io::Result<std::collections::BTreeSet<usize>> {
+        use std::io::{BufRead, Read};
+        let mut sizes = std::collections::BTreeSet::new();
+        let (mut part, mut starts) = (vec![], true);
+        loop {
+            part.clear();
+            if text.by_ref().take(4096).read_until(b'\n', &mut part)? == 0 {
+                return Ok(sizes);
             }
+            if starts && part.starts_with(b">") {
+                sizes.extend(self.labeled(&String::from_utf8_lossy(&part)));
+            }
+            starts = part.ends_with(b"\n");
         }
-        own
     }
 
     /// `<<< HEAD`, `>>> <merged commit>` or `||| <common base>`, in a size that the merge used.
     fn mark(&self, text: &str) -> bool {
-        self.labeled(text).is_some_and(|n| self.used(n))
+        self.labeled(text)
+            .is_some_and(|n| self.sizes.as_ref().is_none_or(|sizes| sizes.contains(&n)))
     }
 
     /// The size of a marker line with a label of this merge, which `:<path>` can follow.
@@ -3289,47 +3175,6 @@ impl Labels {
         };
         known.then_some(text.len() - rest.len())
     }
-}
-
-/// The length of a line of `=` alone.
-fn rule(text: &str) -> Option<usize> {
-    let text = text.trim_end_matches('\r');
-    (!text.is_empty() && text.bytes().all(|b| b == b'=')).then_some(text.len())
-}
-
-/// What tells one `===` line from another: its length, and the text over it, or the text
-/// under it where nothing is over it.
-#[derive(PartialEq, Eq, Hash)]
-struct Beside {
-    size: usize,
-    under: bool,
-    text: String,
-}
-
-impl Beside {
-    fn of(lines: &[&str], i: usize) -> Beside {
-        let over = i.checked_sub(1).map_or("", |i| lines[i].trim());
-        let under = lines.get(i + 1).map_or("", |l| l.trim());
-        Beside {
-            size: rule(lines[i]).unwrap_or(0),
-            under: over.is_empty(),
-            text: if over.is_empty() { under } else { over }.to_string(),
-        }
-    }
-}
-
-/// The heading whose line, exactly as long as its text, is at `i`: under it, or over it with
-/// another one under it.
-fn heading<'a>(lines: &[&'a str], i: usize) -> Option<&'a str> {
-    let size = rule(lines[i])?;
-    let title = |at: usize| {
-        let text: &'a str = lines.get(at).copied()?.trim();
-        (text.chars().count() == size && rule(text).is_none()).then_some(text)
-    };
-    let closed = lines.get(i + 2).is_some_and(|l| rule(l) == Some(size));
-    i.checked_sub(1)
-        .and_then(title)
-        .or_else(|| title(i + 1).filter(|_| closed))
 }
 
 /// The pathspecs of everything but `paths`, for the end of a command; nothing where there
