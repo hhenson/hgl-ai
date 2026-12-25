@@ -556,7 +556,12 @@ impl SetIndex {
         Some(b.as_str())
     }
 
-    fn ask_selected_build(&self, host: &str, platform: &str, ask: &AskInfo) -> Option<&str> {
+    fn ask_selected_build<'a>(
+        &'a self,
+        host: &str,
+        platform: &str,
+        ask: &'a AskInfo,
+    ) -> Option<&'a str> {
         if let Some(sh) = &ask.signed_host {
             if sh != host {
                 return None;
