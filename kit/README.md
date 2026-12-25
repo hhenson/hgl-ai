@@ -192,7 +192,14 @@ gives the files.
 
 The marks are read on connecting. After a change of the layout a unit connects anew.
 `fetch` by a unit that reads no note gives `None` for a note's id. Where the unit writes
-notes it is `Denied` for each id that is not an event's, as the id may be of its own note.
+notes it is `Denied` for each id that is not a stored event's, as the id may be of its own
+note. So a unit that writes notes and asks for an event that may not be out yet, or for a
+note that it sent, needs the read of the notes. If it consumes none, a row gives it:
+`target = { kind = "stream", stream = "NOTE" }`, `access = "r"`.
+
+The hub in memory holds a unit to the same reads once `Player::limit_reads` gives it a
+`unit.toml`, with the rows that `MemoryHub::rights` took. A read row of `stream-info` or
+`canary` gives the hub's right, but no mark: the kit's client still refuses it.
 
 ## The contracts in the program
 

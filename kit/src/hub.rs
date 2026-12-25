@@ -1101,7 +1101,10 @@ pub trait Hub: Send + Sync {
         Err(HubError::Invalid("note inboxes are unsupported".into()))
     }
 
-    /// The event or note with the id `id`.
+    /// The event or note with the id `id`; `None`: there is none. An identity that writes
+    /// notes and reads none is refused where no event has the id, published or not: it may
+    /// be of a note that it sent. A unit that looks up what it may not have sent yet needs
+    /// the read of the notes, by its `unit.toml` or a row of its `hub.toml`.
     async fn fetch(&self, id: &str) -> Result<Option<Message>>;
 
     /// The event or note stored at `place`. A copy published again under an earlier

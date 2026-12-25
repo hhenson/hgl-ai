@@ -199,6 +199,23 @@ async fn the_hub_suite() {
     hub_suite::run(&Nats::start().await).await;
 }
 
+/// The suite's fetches by the reads of each unit, on a layout with units (hgl-ai#5184).
+#[tokio::test]
+async fn a_fetch_goes_by_the_reads_of_a_layout_with_units() {
+    let (hub_tomls, unit_tomls) = hub_suite::units_that_fetch();
+    let texts: Vec<String> = hub_tomls.into_iter().map(|(_, text)| text).collect();
+    let layout = layout(&texts).with_units(&unit_tomls).unwrap();
+    let ids = ["teller", "sender", "asker", "reader"];
+    let hub = LaidOut::start(&layout, &ids).await;
+    let clock = ScriptedClock::at_epoch();
+    let connect = async |id: &str| {
+        let clock: Arc<dyn Clock> = Arc::new(clock.clone());
+        let hub: Arc<dyn Hub> = Arc::new(hub.connect(id, clock).await.unwrap());
+        hub
+    };
+    hub_suite::fetches_by_the_reads_of_its_unit(connect).await;
+}
+
 /// A bounded read leaves no consumer behind and moves none, with the rights that the
 /// layout already gives every unit.
 #[tokio::test]
@@ -1339,7 +1356,7 @@ async fn the_sample_unit_runs_under_its_own_identity() {
     )
     .await;
     let clock = ScriptedClock::at_epoch();
-    let as_ = async |id: &str| -> Arc<dyn Hub> {
+    let as_ = async |id: &str| {
         let c: Arc<dyn Clock> = Arc::new(clock.clone());
         let hub: Arc<dyn Hub> = Arc::new(hub.connect(id, c).await.unwrap());
         hub
@@ -1550,7 +1567,7 @@ impl hgl_ai_kit::Unit for Checked {
 async fn health_names_which_of_two_live_processes_answered() {
     let hub = LaidOut::start(&layout(&[unit("sample", "")]), &["sample", "operator"]).await;
     let clock = ScriptedClock::at_epoch();
-    let as_ = async |id: &str| -> Arc<dyn Hub> {
+    let as_ = async |id: &str| {
         let c: Arc<dyn Clock> = Arc::new(clock.clone());
         let hub: Arc<dyn Hub> = Arc::new(hub.connect(id, c).await.unwrap());
         hub
@@ -1942,7 +1959,7 @@ async fn a_consumer_of_alive_reads_every_units_sign_and_nothing_else() {
     let layout = layout(&units).with_units(&files).unwrap();
     let hub = LaidOut::start(&layout, &["one", "two.host-b", "page"]).await;
     let clock = ScriptedClock::at_epoch();
-    let as_ = async |id: &str| -> Arc<dyn Hub> {
+    let as_ = async |id: &str| {
         let c: Arc<dyn Clock> = Arc::new(clock.clone());
         let hub: Arc<dyn Hub> = Arc::new(hub.connect(id, c).await.unwrap());
         hub

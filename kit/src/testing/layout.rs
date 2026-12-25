@@ -191,6 +191,35 @@ fn addressed(unit: &str, host: Option<&str>) -> impl Iterator<Item = Service> {
 }
 
 impl Target {
+    /// The names that a row with a read of it adds, as filters of `evt.`, `note.` and
+    /// `doc.`, where the hub has `streams`. None for a [`Target::StreamInfo`] and a
+    /// [`Target::Canary`]: no filter says what they give and no more.
+    pub fn read_filters(&self, streams: &[StreamRow]) -> Vec<String> {
+        match self {
+            Target::Keys { bucket, keys } | Target::DirectKeys { bucket, keys } => {
+                let unit = bucket.strip_prefix("doc_");
+                unit.map(|u| format!("doc.{u}.{keys}"))
+                    .into_iter()
+                    .collect()
+            }
+            Target::Stream { stream }
+            | Target::BySequence { stream }
+            | Target::Feed { stream, .. }
+            | Target::ProvisionedFeed { stream, .. } => {
+                let unit = stream.strip_prefix("KV_doc_");
+                let of = streams.iter().filter(|s| s.name == *stream);
+                let docs = unit.map(|u| format!("doc.{u}.>")).into_iter();
+                docs.chain(of.flat_map(|s| s.subjects.iter().cloned()))
+                    .collect()
+            }
+            Target::LastForSubject { subject, .. } => vec![subject.clone()],
+            Target::AccountInfo {}
+            | Target::StreamInfo { .. }
+            | Target::Subjects { .. }
+            | Target::Canary { .. } => Vec::new(),
+        }
+    }
+
     /// The services `access` to this target takes.
     pub fn services(&self, access: Access) -> Vec<Service> {
         let mut out = Vec::new();
@@ -537,26 +566,7 @@ impl Layout {
         let mut out = vec![format!("evt.{account}.>"), format!("doc.{account}.>")];
         out.extend(consumed.get(account).into_iter().flatten().cloned());
         for row in unit.access.iter().filter(|row| row.access.reads()) {
-            match &row.target {
-                Target::Keys { bucket, keys } | Target::DirectKeys { bucket, keys } => {
-                    let unit = bucket.strip_prefix("doc_");
-                    out.extend(unit.map(|u| format!("doc.{u}.{keys}")));
-                }
-                Target::Stream { stream }
-                | Target::BySequence { stream }
-                | Target::Feed { stream, .. }
-                | Target::ProvisionedFeed { stream, .. } => {
-                    let unit = stream.strip_prefix("KV_doc_");
-                    out.extend(unit.map(|u| format!("doc.{u}.>")));
-                    let of = self.streams.iter().filter(|s| s.name == *stream);
-                    out.extend(of.flat_map(|s| s.subjects.iter().cloned()));
-                }
-                Target::LastForSubject { subject, .. } => out.push(subject.clone()),
-                Target::AccountInfo {}
-                | Target::StreamInfo { .. }
-                | Target::Subjects { .. }
-                | Target::Canary { .. } => {}
-            }
+            out.extend(row.target.read_filters(&self.streams));
         }
         out.sort();
         out.dedup();

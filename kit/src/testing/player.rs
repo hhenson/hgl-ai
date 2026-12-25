@@ -850,13 +850,13 @@ impl Player {
         })
     }
 
-    /// Hold the unit to read what its `consumes` names, and what is its own (the hub's
-    /// [`MemoryHub::reads`]); each read beyond that is refused and found.
+    /// Hold the unit to read what its `consumes` names, what the `access` rows of its
+    /// `hub.toml` add, and what is its own (the hub's [`MemoryHub::reads`]); each read beyond that is refused and found.
     pub fn limit_reads(&self, unit: &UnitToml) {
         self.hub.reads(&unit.name, &reads_of(unit));
     }
 
-    /// Each read of the unit that its `consumes` does not name.
+    /// Each read of the unit that neither its `consumes` nor a row names.
     pub fn refused_reads(&self, unit: &UnitToml) -> Vec<String> {
         self.hub
             .refused_reads()
