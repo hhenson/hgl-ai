@@ -1291,7 +1291,10 @@ mod tests {
         let flags = ["--host", "host-a", "--unit", "tester", "--waiting"];
         let hit = status(&client, &flags).await;
         assert_eq!(keys(&hit["hosts"]), vec!["doc.deploy.host.host-a"]);
-        assert_eq!(keys(&hit["hosts"]["doc.deploy.host.host-a"]["units"]), vec!["tester"]);
+        assert_eq!(
+            keys(&hit["hosts"]["doc.deploy.host.host-a"]["units"]),
+            vec!["tester"]
+        );
         assert!(hit["set"]["flight"].is_null());
         assert_eq!(keys(&hit["set"]["asks"]), vec!["ask-1"]);
         assert_eq!(keys(&hit["set"]["waiting"]), vec![B_OLD]);
