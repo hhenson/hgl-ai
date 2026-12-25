@@ -171,6 +171,18 @@ fn clean_detail(s: &str) -> String {
     redact::cut(escaped, DETAIL_MAX_BYTES)
 }
 
+fn parse_hub_url(url: &str) -> Option<ServerAddr> {
+    if url.trim().is_empty() || url.chars().any(char::is_control) {
+        return None;
+    }
+    let addr = url.parse::<ServerAddr>().ok()?;
+    let host = addr.host();
+    if host.is_empty() || host.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(addr)
+}
+
 fn check_settings(ctx: &Ctx) -> (Check, Option<settings::HubSettings>) {
     let path = match ctx.host_file() {
         Ok(path) => path,
@@ -189,12 +201,7 @@ fn check_settings(ctx: &Ctx) -> (Check, Option<settings::HubSettings>) {
             return (Check::fail("settings", detail, fix), None);
         }
     };
-    let addr = if cfg.hub.url.chars().any(char::is_control) {
-        None
-    } else {
-        cfg.hub.url.parse::<ServerAddr>().ok()
-    };
-    let Some(addr) = addr else {
+    let Some(addr) = parse_hub_url(&cfg.hub.url) else {
         let detail = format!("[rules.hub] of {shown_host}: invalid `url`");
         let fix = "set [rules.hub] url in the host file";
         return (Check::fail("settings", detail, fix), None);
