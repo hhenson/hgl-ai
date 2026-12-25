@@ -486,7 +486,7 @@ impl Auth {
             return Ok(false);
         }
         let files = self.files()?;
-        Ok(!files.is_signed_out(key) && files.store()?.has(&s.user, &s.passkey))
+        Ok(!files.is_signed_out(key)? && files.store()?.has(&s.user, &s.passkey))
     }
 
     /// Queue a write to the hub; nothing while the hub is not connected yet.
@@ -1564,6 +1564,46 @@ mod tests {
                 format!("put {key}")
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_revoked_session_is_out_without_a_restart() {
+        use crate::signin::sessions;
+        use hgl_ai_kit::{Hub as _, hub::memory::MemoryHub};
+        let d = tempfile::tempdir().unwrap();
+        let (_, a) = console(d.path());
+        let (mut own, lost) = device(&a);
+        let kept = sign_in(&a, &mut own).unwrap();
+        let ticket = a.enrol_known(&kept).unwrap();
+        let hub = MemoryHub::scripted().0.connect("console");
+        for s in [&lost, &kept] {
+            let doc = serde_json::to_value(s).unwrap();
+            hub.doc_create(&session_key(&s.id), doc).await.unwrap();
+        }
+        let live = Live::fixed(settings(d.path()));
+        let revoke = async |s: &Session| {
+            let ask = sessions::parse(&["revoke", &s.name()]).unwrap();
+            ask.run(&hub, &live).await.unwrap()
+        };
+        let done = revoke(&lost).await;
+        assert_eq!(done.value["signed_out"], true);
+        assert!(!done.value.to_string().contains(&lost.id));
+        assert_eq!(hub.doc_get(&session_key(&lost.id)).await.unwrap(), None);
+        assert_eq!(session(&a, &lost), None);
+        assert!(session(&a, &kept).is_some());
+
+        // A sign-out by the service keeps the command's.
+        let other = sign_in(&a, &mut own).unwrap();
+        a.sign_out(&other).unwrap();
+        let (_, b) = console(d.path());
+        let files = b.files().unwrap();
+        for s in [&lost, &other] {
+            assert!(files.is_signed_out(&session_key(&s.id)).unwrap());
+        }
+        // What the session had asked for ends with it.
+        assert!(a.enrolling(&ticket).is_some());
+        revoke(&kept).await;
+        assert_eq!(a.enrolling(&ticket), None);
     }
 
     #[test]
