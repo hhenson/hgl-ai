@@ -84,6 +84,10 @@ shift 5
 model=$2
 shift 2
 [ "$1" = -c ] && [ "$2" = 'cli_auth_credentials_store="file"' ] || exit 2
+shift 2
+# hgl-ai#5112: the role gives AGENTS.md as the project's layer, so the CLI does not load it.
+[ "$1" = -c ] && [ "$2" = "project_doc_max_bytes=0" ] || exit 2
+shift 2
 while [ "$1" = -c ]; do
   case "$2" in *permissions*|*sandbox*) exit 2 ;; esac
   shift 2
