@@ -36,7 +36,7 @@ async fn a_hub_change_before_the_receivers_read_refuses_both_refs() {
             "event" => event(&forge.hub, &builder(), "evt.builder.built").await,
             _ => write(&forge.path("landing.toml"), "tier = 3\n", 0o600),
         }
-        r.open("before");
+        r.open("before", &push);
         let out = r.wait_output("push wait_with_output", push);
         assert!(!out.status.success(), "{what}");
         r.assert_unmoved(what);
@@ -67,7 +67,7 @@ async fn a_freeze_after_the_receivers_read_follows_the_landing() {
     r.reached("held", &mut push);
     change(&forge.hub, "rules", RULES).await;
     r.assert_unmoved("stored before the commit");
-    r.open("held");
+    r.open("held", &push);
     ok_output(&r, push);
     r.assert_landed(&mark);
     let out = next.output(&mut next.landing(&late));
@@ -120,7 +120,7 @@ async fn an_absent_hub_or_a_late_check_refuses_both_refs() {
                 other = Some(db);
             }
         }
-        r.open("before");
+        r.open("before", &push);
         let done = r.wait_output("push wait_with_output", push);
         if let Some(db) = other {
             assert!(r.wait_output("holds_database wait", db).status.success());
@@ -304,7 +304,7 @@ async fn a_refusal_states_the_attempt_and_the_place_that_the_hub_passed() {
     let mut push = r.spawn("push", &mut r.landing(&r.mark_with(&r.mark, &late)));
     r.reached("before", &mut push);
     event(&forge.hub, &builder(), "evt.builder.built").await;
-    r.open("before");
+    r.open("before", &push);
     let out = r.wait_output("push wait_with_output", push);
     assert!(!out.status.success());
     r.assert_unmoved("late");

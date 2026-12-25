@@ -131,7 +131,7 @@ async fn risk_that_changes_after_the_question_refuses_the_landing() {
                 add(&forge, api, there, label).await;
             }
         }
-        r.open("before");
+        r.open("before", &push);
         assert!(
             !r.wait_output("push wait_with_output", push)
                 .status
@@ -163,7 +163,7 @@ async fn a_label_in_another_repository_waits_for_an_accepted_landing() {
     db.arg(forge.path("forge.db"));
     db.arg("INSERT INTO issue_label (issue_id, label_id) VALUES (1, 1);");
     assert!(text(&r.output(&mut db)).contains("locked"));
-    r.open("held");
+    r.open("held", &push);
     ok_push(r, push);
     r.assert_landed(&mark);
     add(&forge, &api, &there, &label).await;
