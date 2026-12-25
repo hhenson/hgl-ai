@@ -264,10 +264,15 @@ pub(super) async fn settle_parent(
         return Ok(Settled::Later);
     }
     let mut ids = dispatch::closed(&doc.value, msg);
-    if let Some(Some(found)) = replies::admit(bus, (&doc.name, &doc.value), None, msg).await?
-        && let Some(ids) = ids.as_array_mut()
-    {
-        ids.push(found.ask["id"].clone());
+    match replies::admit(bus, (&doc.name, &doc.value), None, msg).await? {
+        Some(Some(found)) => {
+            if let Some(ids) = ids.as_array_mut() {
+                ids.push(found.ask["id"].clone());
+            }
+        }
+        // The reply can still be proven. Its wait would stay for good otherwise.
+        None if bus.bound.kin.awaits(&msg.env.id, false) => return Ok(Settled::Later),
+        _ => {}
     }
     if closing {
         let claimed = claim_close(bus, seat::name_of(&doc.name), msg).await?;
@@ -849,7 +854,7 @@ impl SeatRt {
         drop((held, parent));
         self.settle_claim(bus, &doc).await?;
         match begun {
-            work::Begun::Not => Ok(Taken::Waits),
+            work::Begun::Not | work::Begun::Unproven => Ok(Taken::Waits),
             // The seat's own wait that the note answers is over before the note is.
             work::Begun::Over if !self.answered(bus, &msg).await? => Ok(Taken::Waits),
             work::Begun::Over => self.over(i).await,

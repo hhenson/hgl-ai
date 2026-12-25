@@ -185,7 +185,9 @@ which cap does not grant. For a conflict that a `note.sendback` names in
 merges exactly it before launch, without a commit. The prompt lists each
 conflicted file and its kind. The round end stages what the model left and
 makes the merge commit. It refuses while a conflict marker is left, also in a
-file that `.gitattributes` keeps out of the diff, under any name. A conflict without markers takes the file as it stands, or its deletion.
+file that `.gitattributes` keeps out of the diff, under any name and with any
+marker size (#4997). A marker is a `<<<`, `|||` or `>>>` line. A `===` line left
+alone is not told from a heading's, and passes (#5056). A conflict without markers takes the file as it stands, or its deletion.
 Hygiene and size rules skip what comes unchanged from `main`. A merge that
 no model was shown, or that a failed run left untouched, is undone. One
 whose commit is in the journal stays, and the next step finishes that commit.

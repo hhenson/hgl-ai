@@ -18,6 +18,7 @@ use kit::{
 use sha2::{Digest, Sha256};
 
 mod renew;
+pub(super) use renew::every_part;
 
 pub(super) const DELIVER: &str = "deliver";
 pub(super) const READY: &str = "ready";

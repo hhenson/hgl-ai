@@ -1,6 +1,8 @@
 //! A build or a test run that never gives a result, and the coordinator's
 //! `assign` to the worker that waits for it (hgl-ai#4213), on virtual time.
 use super::*;
+use crate::outage::Away;
+use std::sync::Arc;
 
 const BUILD: &str = "20261217-000000-aaaaaa";
 const RUN: &str = "20261217-020000-000002";
@@ -109,6 +111,133 @@ async fn an_assign_ends_the_wait_for_work_that_was_not_run() {
             w.check();
         }
     }
+}
+
+/// As [`waits`] for a build, with a bridge whose lists and reads the test sees.
+async fn waits_on(w: &W, status: &str) -> (Running, Away) {
+    let (running, _) = waits(w, Of::Build, status).await;
+    running.stop().await.unwrap();
+    let plain = w.h.p.hub.connect(&format!("bridge.{}", w.h.opts.host));
+    let hub = Away::over(Arc::new(plain), false);
+    let (opts, now) = (w.h.opts.clone(), w.h.p.clock.now());
+    let running = Bridge::start(Arc::new(hub.clone()), opts, now, None)
+        .await
+        .unwrap();
+    hub.lists(1).await;
+    w.beats(1).await;
+    (running, hub)
+}
+
+/// The builder writes a record that is of no build.
+async fn write(w: &W, n: usize) {
+    let kind = "doc.builder.resources.v1";
+    let (examples, _) = w.h.p.contracts.examples(kind).unwrap();
+    let other = examples.into_iter().next().unwrap().value;
+    let builder = w.h.p.connect(&w.h.p.identity("builder"));
+    let name = format!("doc.builder.resources.other-{n}");
+    builder.doc_create(&name, other).await.unwrap();
+}
+
+/// The note `id` is in the queue of the worker.
+async fn queued(w: &W, id: &str) {
+    w.h.p
+        .hub
+        .until(|hub| {
+            let events = messages(hub, "evt.bridge.note");
+            events.iter().any(|e| e.body["note"] == id)
+        })
+        .await;
+}
+
+/// The last look of the first assign asks for a list, which ends while the start of its
+/// turn is withdrawn. The records are all known by then, and the second still waits.
+#[tokio::test(start_paused = true)]
+async fn a_later_assign_does_not_go_first_as_the_list_ends_in_a_withdrawal() {
+    let mut w = W::new().await;
+    let (running, hub) = waits_on(&w, "not-run").await;
+    hub.lists_slowly();
+    write(&w, 0).await;
+    let first = w.assign("first").await;
+    w.assign("second").await;
+    hub.lists(1).await;
+    queued(&w, "second").await;
+    write(&w, 1).await;
+    let put = format!("put:{DOC}");
+    let (start, back) = (w.h.p.hub.gate(&put), w.h.p.hub.gate(&put));
+    hub.let_go(1);
+    start.reached().await;
+    start.open();
+    back.reached().await;
+    assert!(w.h.doc(DOC).await.get("turn").is_some());
+    hub.lists(2).await;
+    hub.let_go(2);
+    hub.listed(2).await;
+    back.open();
+    w.h.ack(&first).await;
+    w.until(DOC, |d| d["turns"][0]["published"] == true).await;
+    let mut runs = w.roles.runs();
+    runs.retain(|r| r.get("notes").is_some());
+    assert_eq!(notes_of(&runs)[0], "first");
+    // The turn of the second can be under way.
+    running.stop().await.unwrap();
+    w.h.check();
+}
+
+/// The queue of a worker has no limit. However many assigns wait behind work under way,
+/// a beat reads the records of that work as often as for one.
+#[tokio::test(start_paused = true)]
+async fn many_assigns_behind_running_work_cost_the_reads_of_one() {
+    let mut w = W::new().await;
+    let (running, hub) = waits_on(&w, "running").await;
+    w.assign("assign-0").await;
+    w.beats(2).await;
+    hub.reads();
+    w.beats(4).await;
+    let one = hub.reads();
+    assert!(one > 0);
+    for n in 1..30 {
+        w.assign(&format!("assign-{n}")).await;
+    }
+    queued(&w, "assign-29").await;
+    w.beats(2).await;
+    hub.reads();
+    w.beats(4).await;
+    let many = hub.reads();
+    // A beat can have a pass more or less, but not one for each note.
+    assert!(
+        many <= 3 * one,
+        "{many} reads for 30 assigns, {one} for one"
+    );
+    assert!(w.roles.runs().is_empty());
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The builder writes another record while each list of the builds is read, and a list
+/// takes longer than an unused proof is kept. The judgment of the waits and the admission
+/// share theirs, so one list serves the first look and one the last.
+#[tokio::test(start_paused = true)]
+async fn an_assign_goes_though_each_list_of_the_builds_takes_long() {
+    let mut w = W::new().await;
+    let (running, hub) = waits_on(&w, "not-run").await;
+    hub.lists_slowly();
+    write(&w, 0).await;
+    let place = w.assign("override").await;
+    for n in [1, 2] {
+        hub.lists(n).await;
+        write(&w, n).await;
+        w.beats(2).await;
+        assert!(w.roles.runs().is_empty(), "list {n}");
+        hub.let_go(n);
+    }
+    tokio::select! {
+        biased;
+        () = w.h.ack(&place) => {}
+        () = hub.lists(3) => panic!("the looks ask in turn"),
+    }
+    assigned(&w, &place, "override").await;
+    running.stop().await.unwrap();
+    w.check();
 }
 
 /// The live case: the assign came first, and the last try ended after it.

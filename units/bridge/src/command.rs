@@ -260,15 +260,19 @@ impl Order {
                     value["renewed"] = row;
                     // The lines above have bounds, and this has none.
                     let lost = bindings::list(&value["renewed"], "lost").iter();
-                    let lost: Vec<_> = lost.filter_map(Value::as_str).collect();
+                    let lost = lost.filter_map(Value::as_str).map(str::to_owned);
+                    let mut lost: Vec<_> = lost.collect();
+                    if lost.last().is_some_and(|last| last == "other") {
+                        // Not each name had room there, and then no part but the numbers stayed.
+                        let copy = format!("doc.bridge.before.{id}");
+                        match hub.doc_get(&copy).await {
+                            Ok(Some(old)) => lost = ways::every_part(&old.value),
+                            _ => text += &format!("  the list is not complete: {copy} has it\n"),
+                        }
+                    }
                     if !lost.is_empty() {
                         text += &format!("  dropped parts: {}\n", lost.join(", "));
-                    }
-                    if lost.last() == Some(&"other") {
-                        text += &format!(
-                            "  not each part had room there: doc.bridge.before.{id} has the \
-                             whole old document\n"
-                        );
+                        value["dropped"] = json!(lost);
                     }
                 }
                 _ => text += &format!("  what it dropped could not be read: {record} has it\n"),

@@ -28,6 +28,9 @@ const NAMED: [&str; 13] = [
     "turn", "turns", "bindings", "voided", "ended", "closing", "cleared", "asks", "topics",
     "handoff", "events", "serving", "renewed",
 ];
+/// How old the oldest event is, at least, of a hub that lets events go by their age. It keeps
+/// each for 14 days (kit, README), less a day for a quiet one.
+const KEPT: chrono::TimeDelta = chrono::TimeDelta::days(13);
 /// What stands for the names that have no room.
 const REST: &str = "other";
 
@@ -133,14 +136,22 @@ fn ordered(names: impl Iterator<Item = String>) -> Vec<String> {
     first
 }
 
-/// The last place of the gap that the hub's stream begins with: what is older has aged out.
-fn aged(gaps: &[(u64, u64)]) -> u64 {
-    gaps.iter().fold(
-        0,
-        |aged, (first, last)| {
-            if *first == aged + 1 { *last } else { aged }
-        },
-    )
+/// The last place of what aged out: of the gap that the stream begins with, where the hub
+/// keeps the first event after it about as long as it keeps any. A younger one says that the
+/// gap is a loss, which state may not have seen before it.
+fn aged(feed: &feed::Feed, now: Time) -> u64 {
+    let first = feed.events.first().and_then(Message::accepted_at);
+    if first.is_none_or(|at| now - at < KEPT) {
+        return 0;
+    }
+    let mut aged = 0;
+    for (first, last) in &feed.gaps {
+        if *first != aged + 1 || feed.unread.contains(first) {
+            break;
+        }
+        aged = *last;
+    }
+    aged
 }
 
 /// How many places after `place` the hub does not show. Each can have had one number.
@@ -336,6 +347,13 @@ fn lines(seat: &Seat, lost: &[&str], raw: &Value) -> Vec<String> {
     lines
 }
 
+/// Every part of the raw document, for a reader: what a rewrite lost that names not each.
+pub(in super::super) fn every_part(raw: &Value) -> Vec<String> {
+    let names = ordered(fields(raw));
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    shown(&names, raw)
+}
+
 /// The rewritten document as it is made.
 struct Draw<'a> {
     bus: &'a Bus,
@@ -505,7 +523,8 @@ impl<'a> Draw<'a> {
     /// says which. Each other hidden place can have had one: state may not have seen it.
     fn unseen(&self, place: u64, kinds: &[&str]) -> u64 {
         let gaps = self.gaps();
-        let aged = aged(gaps);
+        let now = self.bus.hub.clock().now();
+        let aged = self.feed.as_ref().map_or(0, |feed| aged(feed, now));
         let mut through = place;
         let mut known = 0;
         if let Some(line) = &self.line {
@@ -520,17 +539,23 @@ impl<'a> Draw<'a> {
             .saturating_add(hidden(gaps, place.max(aged)))
     }
 
-    /// The seat's first start after `place`.
+    /// The seat's first start after `place`. The run alone of an owed round end, which has no
+    /// note, is not one: it can start before the end of the turn that owes it.
     fn next_start(&self, place: u64) -> Option<u64> {
-        let mut starts = self.stated(&["started"]).map(|msg| msg.place.seq);
-        starts.find(|at| *at > place)
+        let mut starts = self.stated(&["started"]).filter(|msg| {
+            !list(&msg.body, "notes").is_empty() || msg.body.get("override").is_some()
+        });
+        let next = starts.find(|msg| msg.place.seq > place);
+        next.map(|msg| msg.place.seq)
     }
 
     /// The first place after the start `began` that shows that its turn was over: the seat's
     /// next start, or a statement that it is at rest or runs another turn. A bridge makes
-    /// neither before the end is out.
+    /// neither before the end is out, but for a turn that owes a round end after a restart:
+    /// its seat can be stated at rest until the run alone of that.
     fn at_rest(&self, began: &Message) -> Option<u64> {
         let place = began.place.seq;
+        let owes = work::round(&began.body);
         let mut events = self.feed.iter().flat_map(|feed| &feed.events);
         let stated = events.find(|msg| {
             let turn = &msg.body["turn"]["id"];
@@ -539,7 +564,7 @@ impl<'a> Draw<'a> {
                 && msg.place.seq > place
                 && msg.env.sender.strip_prefix("bridge.").is_some_and(is_host)
                 && msg.body["seat"] == json!(self.seat)
-                && (AT_REST.contains(&state)
+                && ((AT_REST.contains(&state) && !owes)
                     || (state == "busy" && turn.is_string() && *turn != began.body["id"]))
         });
         let stated = stated.map(|msg| msg.place.seq);
@@ -553,7 +578,7 @@ impl<'a> Draw<'a> {
         let place = start.place.seq;
         let listed = |id: &str| {
             let mut rows = self.line.iter().flat_map(|line| &line.rows);
-            rows.any(|(at, row, _)| *at > place && row == id)
+            rows.any(|(at, row, kind)| *at > place && row == id && kind == TURN)
         };
         let mut gaps = self.gaps().iter();
         end_id.is_some_and(listed)
@@ -1394,23 +1419,27 @@ mod tests {
     }
 
     /// What aged out is in the timeline, if it was on the task. Of any other gap the timeline
-    /// says nothing: state may not have seen the event.
+    /// says nothing, also of a loss at the start of a young stream: state may not have seen
+    /// the event.
     #[tokio::test(start_paused = true)]
     async fn the_timeline_says_which_events_aged_out() {
-        for (aged, kind, voided) in [
-            (true, DECISION, json!([2])),
-            (true, "evt.forge.pr", Value::Null),
-            (false, "evt.forge.pr", json!([2])),
+        for (first, days, kind, voided) in [
+            (true, 14, DECISION, json!([2])),
+            (true, 14, "evt.forge.pr", Value::Null),
+            (true, 1, "evt.forge.pr", json!([2])),
+            (false, 14, "evt.forge.pr", json!([2])),
         ] {
             let r = R::new();
-            if !aged {
+            if !first {
                 r.decide(1).await;
             }
             let gone = r.decide(2).await;
             r.state("end-1", ended(T1)).await;
             r.timeline(&[(gone.seq, kind)], gone.seq).await;
             r.p.hub.remove(&gone);
-            assert_eq!(r.renews(bad()).await["voided"], voided, "{aged} {kind}");
+            r.p.clock.advance(chrono::Duration::days(days));
+            let doc = r.renews(bad()).await;
+            assert_eq!(doc["voided"], voided, "{first} {days} {kind}");
         }
     }
 
@@ -1590,15 +1619,42 @@ mod tests {
         }
     }
 
-    /// The document has the end's id. The timeline has that event, or it has none of it.
+    /// A writer's bridge started again, and states the seat held while the turn still owes its
+    /// round end. That is no word of an end.
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_that_is_held_can_still_owe_its_round_end() {
+        for writes in [false, true] {
+            let r = R::new();
+            let mut start = began(T1);
+            start["can_write"] = json!(writes);
+            r.state(T1, start).await;
+            let gone = r.decide(1).await;
+            let said = json!({"seat":worker(),"host":"one","state":"held"});
+            let said = Draft::new(STATED, said);
+            r.ways.bus.hub.publish(said).await.unwrap();
+            r.p.hub.remove(&gone);
+            let mut raw = bad();
+            raw["turn"] = json!({ "id": T1 });
+            let doc = r.renews(raw).await;
+            assert_eq!(r.ends(T1).len(), usize::from(writes));
+            assert_eq!(doc["turns"][0]["owed"].is_object(), writes);
+        }
+    }
+
+    /// The document has the end's id. The timeline has that event, or it has none of it, or
+    /// another event under the id.
     #[tokio::test(start_paused = true)]
     async fn an_end_that_the_timeline_names_was_out() {
-        for (end_id, ends) in [("end-1", 1), ("row-2", 0)] {
+        for (end_id, kind, ends) in [
+            ("end-1", TURN, 1),
+            ("row-2", TURN, 0),
+            ("row-2", "evt.forge.pr", 1),
+        ] {
             let r = R::new();
             r.state(T1, began(T1)).await;
             let gone = r.state("gone-1", began(T2)).await;
             let last = r.decide(1).await;
-            r.timeline(&[(gone.seq, TURN)], last.seq).await;
+            r.timeline(&[(gone.seq, kind)], last.seq).await;
             r.p.hub.remove(&gone);
             let mut raw = bad();
             raw["turn"] = json!({"id":T1,"end_id":end_id});
@@ -1759,6 +1815,13 @@ mod tests {
         let hub = &r.ways.bus.hub;
         let copy = hub.doc_get("doc.bridge.before.r1").await.unwrap();
         assert_eq!(copy.unwrap().value, raw);
+    }
+
+    #[test]
+    fn every_part_of_an_old_document_has_its_own_name() {
+        let raw = json!({"seat":worker(),"repo":"demo","issue":12,"turns":[],"alpha":1,"Bad":2});
+        let odd = format!("{} (the field \"Bad\")", part("Bad"));
+        assert_eq!(every_part(&raw), ["turns".to_owned(), "alpha".into(), odd]);
     }
 
     /// The names of what was lost are nearly as large as the document was.
