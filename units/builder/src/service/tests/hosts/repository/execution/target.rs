@@ -865,7 +865,10 @@ async fn an_activation_of_a_linux_first_unit_passes_on_mac_and_routes_ready_to_l
     };
     for (purpose, id) in [("ready", SECOND), ("gate", THIRD)] {
         let why = mac_prepare(purpose, id, &head);
-        assert!(why.contains("does not list macos-arm64"), "{purpose}: {why}");
+        assert!(
+            why.contains("does not list macos-arm64"),
+            "{purpose}: {why}"
+        );
     }
 
     // Activate also passes on Mac when the plan's steps name Linux alone, still refuses
@@ -887,7 +890,10 @@ async fn an_activation_of_a_linux_first_unit_passes_on_mac_and_routes_ready_to_l
     assert!(why.to_string().contains("lists no platforms"), "{why}");
     let both = "name='fresh'\nplatforms=['linux-x86_64','macos-arm64']\n";
     home.land(&[(&format!("{PLANS}/fresh/unit.toml"), both)]);
-    let head = home.fresh(&[("recipe.toml", Some(&linux_only)), ("unit.toml", Some(both))]);
+    let head = home.fresh(&[
+        ("recipe.toml", Some(&linux_only)),
+        ("unit.toml", Some(both)),
+    ]);
     let why = mac_prepare("ready", SECOND, &head);
     assert!(why.contains("has no step for macos-arm64"), "{why}");
 }
