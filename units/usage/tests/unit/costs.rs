@@ -391,7 +391,13 @@ async fn per_turn_pr_scoping_and_post_landing_isolation() {
 
     // Turn 1 writes HEAD_1 (belongs to PR 40).
     let body = worker_turn(t40, "implementor", "impl", 12, Some(HEAD_1));
-    let d = event("evt.bridge.turn", 2, "t-40", about("demo", Some(12), None, None), body);
+    let d = event(
+        "evt.bridge.turn",
+        2,
+        "t-40",
+        about("demo", Some(12), None, None),
+        body,
+    );
     events.push(b.give("bridge.host-a", "20261219T090500Z", d).await);
 
     // Turn 2 is explicitly about PR 41 before PR 40 lands -> must NOT appear on PR 40.
@@ -467,10 +473,22 @@ async fn explicit_issue_overrides_shared_branch_sha() {
 
     let mut events = Vec::new();
     let body = worker_turn(t12, "implementor", "impl", 12, Some(HEAD_1));
-    let d = event("evt.bridge.turn", 2, "turn-12", about("demo", Some(12), None, None), body);
+    let d = event(
+        "evt.bridge.turn",
+        2,
+        "turn-12",
+        about("demo", Some(12), None, None),
+        body,
+    );
     events.push(b.give("bridge.host-a", at, d).await);
     let body = worker_turn(t13, "implementor", "impl", 13, Some(HEAD_1));
-    let d = event("evt.bridge.turn", 2, "turn-13", about("demo", Some(13), None, None), body);
+    let d = event(
+        "evt.bridge.turn",
+        2,
+        "turn-13",
+        about("demo", Some(13), None, None),
+        body,
+    );
     events.push(b.give("bridge.host-a", at, d).await);
     let d = event(
         "evt.forge.pr",
