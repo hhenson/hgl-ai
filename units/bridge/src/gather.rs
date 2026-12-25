@@ -396,7 +396,9 @@ struct Read {
     empty: bool,
 }
 
-/// The notes on the hub from after the place `from` that it took before `tick`.
+/// The notes on the hub from after the place `from` that it took before `tick`. The one at
+/// `from` is known, but can be from after the tick itself: then the inbox, which gives new
+/// notes in their order, has given every one from before it.
 async fn unread(bus: &Bus, from: u64, tick: Time) -> Result<Read> {
     let mut read = Read {
         notes: Vec::new(),
@@ -404,13 +406,14 @@ async fn unread(bus: &Bus, from: u64, tick: Time) -> Result<Read> {
         met: false,
         empty: false,
     };
-    let (mut start, mut empty) = (from + 1, 0);
+    let (mut start, mut empty) = (from.max(1), 0);
     for _ in 0..STRETCHES {
         let places = (start..start + STRETCH).map(|seq| {
             let hub = bus.hub.clone();
             async move { hub.read_at(&Place::new(NOTES, seq)).await }
         });
         let found = futures::future::join_all(places).await;
+        empty += 1;
         for msg in found {
             let Some(msg) = msg? else {
                 continue;
@@ -419,12 +422,12 @@ async fn unread(bus: &Bus, from: u64, tick: Time) -> Result<Read> {
                 read.met = true;
                 return Ok(read);
             }
+            empty = 0;
             read.through = msg.place.seq;
-            if is(&msg) {
+            if is(&msg) && msg.place.seq != from {
                 read.notes.push(msg);
             }
         }
-        empty = if read.through < start { empty + 1 } else { 0 };
         if empty == EMPTY {
             read.empty = true;
             break;
@@ -1025,13 +1028,16 @@ mod tests {
         // The end of the stream looks as another hole does, so more can be behind it.
         assert!(!seat.gather.met);
         p.clock.advance(chrono::Duration::seconds(1));
-        send("elsewhere", "later").await;
+        let later = send("elsewhere", "later").await;
         seat.survey(&bus, &state).await.unwrap();
         assert!(!seat.gather.met, "it is read again at the next beat");
         p.clock.advance(tuning::beat());
         seat.survey(&bus, &state).await.unwrap();
         assert!(seat.gather.met);
         assert_eq!(here(&seat), ["one", "two"]);
+        // A note from after the tick is as good where the inbox itself gave it.
+        let read = unread(&bus, later.seq, tick).await.unwrap();
+        assert!(read.met && read.notes.is_empty());
         // Its own delivery is the same note, and no second one.
         let own = bus.hub.fetch("two").await.unwrap().unwrap();
         seat.on_delivery(&bus, Delivery::detached(own))
