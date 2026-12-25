@@ -62,6 +62,31 @@ fn reviewed_plans() {
     }
 }
 
+/// The plan of the first unit `watcher`, with the `unit.toml` that the unit will carry.
+#[test]
+fn the_plan_of_the_watcher() {
+    let e = examples::Examples::new();
+    let mut c = Contracts::open(&e.roots()).unwrap();
+    for (id, text) in [
+        (
+            "file.builder.recipe.v1",
+            include_str!("../plans/hgl-ai/watcher/recipe.toml"),
+        ),
+        (
+            "file.builder.recipe.v1",
+            include_str!("../plans/hgl-ai/watcher/tests.toml"),
+        ),
+        (
+            "file.unit.v1",
+            include_str!("../plans/hgl-ai/watcher/unit.toml"),
+        ),
+    ] {
+        let value: serde_json::Value = toml::from_str(text).unwrap();
+        let errors = c.check_value(id, &value);
+        assert!(errors.is_empty(), "{errors:?}\n{text}");
+    }
+}
+
 #[test]
 fn step_and_release_files() {
     let e = examples::Examples::new();

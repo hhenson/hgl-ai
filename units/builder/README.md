@@ -592,10 +592,10 @@ plan is a change of this unit, and is in force once it has landed.
   of the kit, and its test program `contracts`. A `recipe.toml` in either
   directory counts for nothing.
 - A first unit, one that main does not have, needs a plan of its name. It also
-  holds `unit.toml`, and the unit's `scripts/`, `rehearsal/` and `rehearsal.toml`
-  if there are any. The candidate must have each of these files with the same
-  mode and content, and no other of the packed ones. This platform must be in its
-  `platforms`. Once the unit is on main its own recipe applies, and the plan can
+  holds `unit.toml`, each file that a step names, and the unit's `scripts/`,
+  `rehearsal/` and `rehearsal.toml` if there are any. The candidate must have each
+  of these files with the same mode and content, and no other of the packed ones.
+  This platform must be in its `platforms`. Once the unit is on main its own recipe applies, and the plan can
   go. A unit on main whose recipe is missing or broken is no first unit.
 
 A plan leaves out nothing: `left_out`, `[release]`, `on` and `paths` are refused,
@@ -608,7 +608,12 @@ The work key has the recipe, as ever, and the tree id of the plan's directory: a
 change to `tests.toml` or a script alone is other work. The key of a Ready pass
 has the main that it was built against.
 
-No plan for a first unit is registered.
+Registered for a first unit:
+
+- `watcher` (#2399). Its `pack.sh` is in the plan, as the step `compile` names it. The
+  unit has the test programs `unit`, `contracts` and `integration` beside its library's.
+  Its `unit.toml` lists the documents that a stall comes from, with
+  `doc.scheduler.heartbeat` for `scheduler_stale`.
 
 The rules come from v2 at `9fb8f993` (`crates/build-client/src/recipe.rs`, and the
 prepare steps in `crates/build/src/driver.rs`), where a recipe is read from main
