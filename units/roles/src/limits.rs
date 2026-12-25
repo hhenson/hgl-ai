@@ -254,6 +254,11 @@ impl Limits {
             .ok_or_else(|| self.last_good(format!("[roles] {CLONE_URL} is not set")))
     }
 
+    /// The forge's address, with `{repo}` in the place of a repository.
+    pub fn forge(&self) -> Option<&str> {
+        self.set.get(CLONE_URL).and_then(Value::as_str)
+    }
+
     /// The numbers on bundles in force, for the prompt that has them.
     pub fn counts(&self) -> String {
         self.shown_counts(&BUNDLES)

@@ -187,7 +187,11 @@ fn about(record: &Value, subject: &str) -> bool {
         let mut all = record[*list].as_array().into_iter().flatten();
         all.any(|one| keys.iter().any(|key| has(text(one, key), subject)))
     });
-    listed || has(text(&record["answer"], "text"), subject)
+    let answer = &record["answer"];
+    listed
+        || ["text", "note"]
+            .iter()
+            .any(|key| has(text(answer, key), subject))
 }
 
 /// The threads in the bridge's answer `line` to a woken run's request `send`, whatever words
@@ -239,6 +243,11 @@ pub async fn look(
         Ok(None) => Err("no answer came".into()),
         Err(why) => Err(why),
     };
+    // The bridge's answer for a document that is not there is no error.
+    let read = read.and_then(|record| match record.is_object() {
+        true => Ok(record),
+        false => Err("it is not there".into()),
+    });
     let record = read.map_err(|why| {
         format!("nothing is written in {id}, since its record was not read: {why}. Try again")
     })?;
@@ -289,11 +298,18 @@ pub fn refusal(j: &Job, out: &Outbox, thread: Option<&str>, body: &Value) -> Opt
     let mark = mark(own, "");
     let mut links = body["links"].as_array().into_iter().flatten();
     let marks = links.any(|l| l["to"].as_str().is_some_and(|to| to.starts_with(&mark)));
-    marks.then(|| {
-        format!(
+    if marks {
+        return Some(format!(
             "a link to {mark}MESSAGE says which message is answered, and the turn adds it. Link \
              the thread as doc.owner.thread.{own}"
-        )
+        ));
+    }
+    let linked = body["links"].as_array().is_some_and(|l| !l.is_empty());
+    (!linked && body["unknown"] != true && body["asks_back"] != true).then(|| {
+        "nothing was sent: a message says what it rests on. Send it again with `--link TO=TEXT` \
+         for each record, with `--unknown` where you do not know, or with `--asks-back` where \
+         you ask the owner back"
+            .into()
     })
 }
 
@@ -544,6 +560,7 @@ pub async fn turn(
     control: &mut Control<'_>,
 ) -> Result<Value> {
     let (bare, idle) = Bare::take(env, j).await?;
+    j.reads.begin(j);
     let mut unsure = None;
     if let Some(own) = own(j).filter(|own| !covered(j, own) && lossy(j, own)) {
         let mut found = Vec::new();
@@ -569,6 +586,9 @@ pub async fn turn(
         news: news(j, control).await,
         unsure,
     };
+    if let Some(Ok((rows, _))) = &read.news {
+        j.reads.rows(rows);
+    }
     // The turn has no number of a binding, so there is nothing to prepare.
     if let Some(mut result) = stopped(j, control, None) {
         tell(j, &mut result);

@@ -4,7 +4,10 @@ use super::lines::rules;
 use super::relay::{Held, Taken, answer, error, read_doc, send};
 use super::said::{kinds, refused};
 use super::*;
-use std::{io::ErrorKind, net::TcpListener};
+use std::{
+    io::ErrorKind,
+    net::{TcpListener, TcpStream},
+};
 
 /// The bridge gives a turn without a binding's number no `--prepared-v1`.
 const ARGS: [&str; 3] = ["--request", "request", "--json"];
@@ -16,8 +19,12 @@ const FIRST: &str = "req-3953-0001";
 const REPLY: &str =
     "hgl-ai ask reply c-39470001 --link 'demo#12=The plan' --body 'Nothing broke.' >sent\n";
 
+/// The contract's request, in a thread about demo#12: a message may link that unread.
 fn request() -> Value {
-    contract("roles/cmd.roles.turn.v2.examples/ok/deputy-answers.json")["request"].take()
+    let mut req = contract("roles/cmd.roles.turn.v2.examples/ok/deputy-answers.json");
+    let mut req = req["request"].take();
+    req["owner_thread"]["record"]["issue"] = json!("demo#12");
+    req
 }
 
 fn messages(req: &mut Value) -> &mut Vec<Value> {
@@ -489,8 +496,9 @@ const IN_THREAD: &str = "https://console.example/t/c-39470001";
 fn a_wake_says_what_matters_in_the_thread_of_its_event() {
     let f = Fixture::deputy();
     f.agent(&format!(
-        "{}{}{}{REPLY}{}",
+        "{}{}{}{}hgl-ai ask reply {THREAD} --link '{IN_THREAD}=The event' --body 'Nothing broke.' >sent\n{}",
         refused("ask reply c-39470002 --body elsewhere", "elsewhere"),
+        refused("ask reply c-39470001 --body bare", "bare"),
         refused("ask --title T --priority p2 --question Q", "question"),
         refused("note send --kind done --body done", "note"),
         refused("ask reply c-39470001 --body again", "second"),
@@ -502,10 +510,11 @@ fn a_wake_says_what_matters_in_the_thread_of_its_event() {
     assert_eq!(
         r["messages"][0],
         json!({"kind":QUESTION,"about":{"ask":THREAD},"body":{"type":"message",
-            "text":"Nothing broke.","links":[{"to":"demo#12","text":"The plan"}]}})
+            "text":"Nothing broke.","links":[{"to":IN_THREAD,"text":"The event"}]}})
     );
     for (file, why) in [
         ("elsewhere", "alone"),
+        ("bare", "--link TO=TEXT"),
         ("question", "opens and withdraws no question"),
         ("second", "one message"),
         ("note", "sends no note"),
@@ -521,12 +530,15 @@ fn a_wake_says_what_matters_in_the_thread_of_its_event() {
 #[test]
 fn a_wake_with_nothing_to_say_stays_in_its_thread_or_is_silent() {
     let f = Fixture::deputy();
-    f.agent("hgl-ai ask reply c-39470001 --thread-only --body 'Nothing to do.' >sent\n");
+    f.agent(&format!(
+        "hgl-ai ask reply {THREAD} --thread-only --link {IN_THREAD} --body 'Nothing to do.' >sent\n"
+    ));
     let r = f.turn(&wake(ROLLED_BACK, IN_THREAD));
     assert_eq!(kinds(&r), [QUESTION, USAGE], "{r}");
     assert_eq!(
         r["messages"][0]["body"],
-        json!({"type":"message","text":"Nothing to do.","thread_only":true})
+        json!({"type":"message","text":"Nothing to do.","thread_only":true,
+            "links":[{"to":IN_THREAD}]})
     );
     // No thread is of the subject. Nobody waits for a word, so none is made up.
     f.agent("");
@@ -577,20 +589,20 @@ fn search(held: &Held, words: &str, value: &Value) {
 fn a_wake_writes_only_in_a_thread_that_it_found_for_the_subject() {
     // Unit owner's answers: a thread of something else that has a common word of the title,
     // and one that names the unit.
-    let answer = |title: &str, before: &str, hit: &str, after: &str| {
+    let result = |title: &str, before: &str, hit: &str, after: &str| {
         let mut found = contract("owner/find-result.v1.examples/ok/search.json");
         found["threads"][0]["title"] = json!(title);
         found["threads"][0]["hits"] = json!([{"message":"req-3947-0003",
             "at":"20261223T155800Z","before":before,"hit":hit,"after":after}]);
         found
     };
-    let unrelated = answer(
+    let unrelated = result(
         "The release cadence",
         "Every two weeks is ",
         "the",
         " plan.",
     );
-    let hit = answer("The queue", "Why does the ", "lander", " wait?");
+    let hit = result("The queue", "Why does the ", "lander", " wait?");
     let none = contract("owner/find-result.v1.examples/ok/nothing-found.json");
     let req = wake(ROLLED_BACK, "https://console.example/deploy");
     let f = Fixture::deputy();
@@ -604,7 +616,11 @@ fn a_wake_writes_only_in_a_thread_that_it_found_for_the_subject() {
         assert!(why.contains("found for the subject of the event"), "{why}");
         search(&held, "lander", &hit);
         assert!(unfound(&held, "c-39470002").contains("found for the subject of the event"));
-        say(&held);
+        // The search gave this thread, and nothing has given demo#12.
+        let why = error(linked(&held, json!([{"to":"demo#12"}])));
+        assert!(why.contains("--link demo#12: this turn has not read it"));
+        let sent = answer(linked(&held, json!([{"to":THREAD}])));
+        assert!(sent.contains(THREAD), "{sent}");
         assert!(unfound(&held, THREAD).contains("one message"));
     });
     assert_eq!(r["outcome"], "clean", "{r}");
@@ -621,12 +637,16 @@ fn a_wake_writes_only_in_a_thread_that_it_found_for_the_subject() {
 
 /// Write in the thread as the run would, where the role first reads its record. The reply.
 fn write(held: &Held, record: &Value) -> Value {
-    let body = json!({"type":"message","text":"Done."});
-    let stream = held.ask(json!({"ask":{"thread":THREAD,"body":body}}));
+    write_after(held, &json!({"value":record,"revision":7}))
+}
+
+/// The same, where the bridge answers that read with `ok`.
+fn write_after(held: &Held, ok: &Value) -> Value {
+    let stream = linked(held, json!([{"to":THREAD}]));
     let taken = held.taken();
     let doc = format!("doc.owner.thread.{THREAD}");
     assert_eq!(taken.1["read"], json!({"doc":doc}));
-    taken.answer(&json!({"ok":{"value":record,"revision":7}}).to_string());
+    taken.answer(&json!({"ok":ok}).to_string());
     serde_json::from_str(&answer(stream)).unwrap()
 }
 
@@ -645,6 +665,10 @@ fn a_wake_writes_in_a_question_that_only_its_issue_ties_to_the_task() {
     let f = Fixture::deputy();
     let r = f.while_held_with(&req, &ARGS, not_yet, |held| {
         search(&held, "demo#12", &row);
+        // A record that is not there says nothing of what the thread is about.
+        let gone = write_after(&held, &json!({"missing":true}));
+        let why = gone["error"].as_str().unwrap();
+        assert!(why.contains("its record was not read"), "{why}");
         // One of another task has the same row.
         record["issue"] = json!("demo#123");
         assert!(write(&held, &record)["error"].is_string());
@@ -653,4 +677,135 @@ fn a_wake_writes_in_a_question_that_only_its_issue_ties_to_the_task() {
     });
     assert_eq!(r["outcome"], "clean", "{r}");
     assert_eq!(kinds(&r), [QUESTION, USAGE]);
+}
+
+/// What the endpoint says to a message with these links.
+fn linked(held: &Held, links: Value) -> TcpStream {
+    let body = json!({"type":"message","text":"Nothing broke.","links":links});
+    held.ask(json!({"ask":{"thread":THREAD,"body":body}}))
+}
+
+#[test]
+fn a_message_rests_on_something_or_says_that_it_does_not() {
+    for flag in ["--unknown", "--asks-back"] {
+        let f = Fixture::deputy();
+        f.agent(&format!(
+            "{}hgl-ai ask reply {THREAD} --body Second. {flag} >sent\n",
+            refused("ask reply c-39470001 --body First.", "bare"),
+        ));
+        let r = f.turn(&request());
+        let why = f.text("bare");
+        for part in ["--link TO=TEXT", "--unknown", "--asks-back"] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        assert_eq!(kinds(&r), [QUESTION, USAGE], "{r}");
+        assert_eq!(r["messages"][0]["body"]["text"], "Second.");
+        assert_eq!(r["messages"][0]["body"]["links"], json!([mark(FIRST)]));
+        assert!(!r["messages"].to_string().contains("First."), "{r}");
+    }
+}
+
+#[test]
+fn a_link_to_a_record_that_was_not_read_is_refused_and_named() {
+    let f = Fixture::deputy();
+    let r = f.while_held_with(&request(), &ARGS, not_yet, |held| {
+        let links = json!([{"to":"demo#12"},{"to":"demo#21"},{"to":"#13"}]);
+        let why = error(linked(&held, links));
+        assert!(why.contains("--link demo#21: this turn has not read it"));
+        assert!(why.contains("--link #13: it names no repository"), "{why}");
+        assert!(!why.contains("--link demo#12"), "{why}");
+
+        let find = json!({"send":{"kind":"req.forge.find","body":{"words":"weekly"}}});
+        let issue = json!({"repo":"demo","issue":21,"title":"Weekly","state":"open",
+            "updated_at":"20261223T160000Z"});
+        let found = json!({"issues":[issue],"as_of":"20261223T160000Z"});
+        let reply = json!({"ok":{"id":"req-1","state":"done","value":found}});
+        // A command that is gone before the answer comes has read nothing.
+        let asked = held.ask(find.clone());
+        let taken = held.taken();
+        drop(asked);
+        taken.answer(&reply.to_string());
+        let why = error(linked(&held, json!([{"to":"demo#21"}])));
+        assert!(why.contains("has not read it"), "{why}");
+
+        // The same message passes once a search has given the record.
+        let asked = held.ask(find);
+        held.taken().answer(&reply.to_string());
+        assert!(answer(asked).contains("Weekly"));
+        let sent = answer(linked(&held, json!([{"to":"demo#21"}])));
+        assert!(sent.contains(THREAD), "{sent}");
+    });
+    assert_eq!(kinds(&r), [QUESTION, USAGE], "{r}");
+    let links = &r["messages"][0]["body"]["links"];
+    assert_eq!(*links, json!([mark(FIRST), {"to":"demo#21"}]));
+
+    // The next turn has read nothing yet.
+    f.agent(&refused(
+        "ask reply c-39470001 --link demo#21 --body Unread.",
+        "unread",
+    ));
+    let r = f.turn(&request());
+    assert!(f.text("unread").contains("demo#21"));
+    // The refused text goes nowhere: the role says that no answer came.
+    assert_eq!(r["messages"][0]["body"]["unknown"], true, "{r}");
+    assert!(!r["messages"].to_string().contains("Unread."), "{r}");
+
+    // It stands in the thread by the answer of the first turn.
+    let mut req = request();
+    let mut said = spoken(&json!({"messages":[{"body":{"text":"Yes.","links":links}}]}));
+    said["links"].as_array_mut().unwrap().remove(0);
+    messages(&mut req).push(said);
+    f.agent("hgl-ai ask reply c-39470001 --link demo#21 --body Again. >sent\n");
+    let r = f.turn(&req);
+    assert_eq!(r["messages"][0]["body"]["text"], "Again.", "{r}");
+}
+
+#[test]
+fn a_link_into_a_repository_needs_only_its_target() {
+    let f = Fixture::deputy();
+    let [old, new] = f.layer("wrapper", "docs/core.md", ["Old.", "New."]);
+    // A link has the forge's address: a path in a home directory would go out masked. Git
+    // finds the repositories of the test under it.
+    f.host_file("[roles]\nclone_url = 'https://forge.invalid/{repo}.git'\n");
+    let config = f.root.join("gitconfig");
+    let mut text = fs::read_to_string(&config).unwrap();
+    for repo in ["wrapper", "absent"] {
+        let place = f.root.join("layers").join(repo);
+        text += &format!(
+            "[url \"{}\"]\ninsteadOf = https://forge.invalid/{repo}.git\n",
+            place.display()
+        );
+    }
+    fs::write(&config, text).unwrap();
+    let at = |rest: &str| format!("https://forge.invalid/{rest}");
+    let r = f.while_held_with(&request(), &ARGS, not_yet, |held| {
+        for (rest, why) in [
+            (
+                "wrapper/src/branch/main/docs/none.md".to_owned(),
+                format!("there is no `docs/none.md` at {new}"),
+            ),
+            (
+                format!("wrapper/commit/{}", "0".repeat(40)),
+                "its target was not found".into(),
+            ),
+            (
+                "absent/src/branch/main/docs/core.md".into(),
+                "its target was not found".into(),
+            ),
+        ] {
+            let got = error(linked(&held, json!([{"to":at(&rest)}])));
+            assert!(got.contains(&why), "{rest}: {got}");
+        }
+        let good = json!([
+            {"to":at("wrapper/src/branch/main/docs/core.md")},
+            {"to":at("wrapper/src/branch/main/docs")},
+            {"to":at(&format!("wrapper/src/commit/{old}/docs/core.md"))},
+            {"to":at(&format!("wrapper/commit/{new}"))},
+        ]);
+        let sent = answer(linked(&held, good));
+        assert!(sent.contains(THREAD), "{sent}");
+    });
+    assert_eq!(kinds(&r), [QUESTION, USAGE], "{r}");
+    let links = r["messages"][0]["body"]["links"].as_array().unwrap();
+    assert_eq!(links.len(), 5, "{r}");
 }

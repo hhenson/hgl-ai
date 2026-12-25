@@ -225,11 +225,30 @@ fn a_record_can_have_lost_an_answer_with_its_message_or_with_a_link() {
 #[test]
 fn it_says_a_message_in_its_own_thread_and_states_no_outcome() {
     let j = Job::parse(&request()).unwrap();
-    let message = json!({"type":"message","text":"Nothing broke."});
+    let bare = json!({"type":"message","text":"Nothing broke."});
+    let mut message = bare.clone();
+    message["links"] = json!([{"to":"demo#12"}]);
     assert_eq!(
         refusal(&j, &Outbox::default(), Some(THREAD), &message),
         None
     );
+    // It has a link, or says why it has none.
+    for (field, value, may) in [
+        ("unknown", json!(true), true),
+        ("asks_back", json!(true), true),
+        ("unknown", json!(false), false),
+        ("thread_only", json!(true), false),
+        ("links", json!([]), false),
+    ] {
+        let mut said = bare.clone();
+        said[field] = value;
+        let why = refusal(&j, &Outbox::default(), Some(THREAD), &said);
+        assert_eq!(why.is_none(), may, "{field}: {why:?}");
+    }
+    let why = refusal(&j, &Outbox::default(), Some(THREAD), &bare).unwrap();
+    for part in ["--link TO=TEXT", "--unknown", "--asks-back"] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
     let why = refusal(&j, &Outbox::default(), Some("c-39470002"), &message).unwrap();
     assert!(why.contains("in c-39470001 alone"), "{why}");
     for kind in ["ask", "withdraw"] {
@@ -532,7 +551,8 @@ fn a_wake_is_told_its_event_its_time_and_where_to_write() {
 #[test]
 fn a_wake_writes_in_the_thread_of_its_event_or_in_the_one_that_it_found() {
     let other = "c-39470002";
-    let message = json!({"type":"message","text":"Nothing to do.","thread_only":true});
+    let message = json!({"type":"message","text":"Nothing to do.","thread_only":true,
+        "links":[{"to":"demo#12"}]});
     let j = Job::parse(&wake_in_thread("beside")).unwrap();
     assert_eq!(
         refusal(&j, &Outbox::default(), Some(THREAD), &message),
@@ -568,7 +588,8 @@ fn a_wake_writes_in_the_thread_of_its_event_or_in_the_one_that_it_found() {
 
 #[test]
 fn an_event_gets_one_message_in_a_linked_thread_and_in_a_found_one() {
-    let message = json!({"type":"message","text":"Nothing to do.","thread_only":true});
+    let message = json!({"type":"message","text":"Nothing to do.","thread_only":true,
+        "links":[{"to":"demo#12"}]});
     for v in [wake_in_thread("beside"), wake("beside")] {
         let j = Job::parse(&v).unwrap();
         let mut out = Outbox::default();
@@ -709,6 +730,10 @@ fn a_record_names_the_subject_by_its_issue_or_in_any_of_its_texts() {
         ("messages", json!([{"body":"See demo#12."}])),
         ("decisions", json!([{"line":"demo#12 waits."}])),
         ("answer", json!({"choice":"other","text":"demo#12 first"})),
+        (
+            "answer",
+            json!({"choice":"accept","option":"a","note":"After demo#12."}),
+        ),
     ] {
         let mut record = bare.clone();
         record[key] = value;

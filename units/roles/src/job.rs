@@ -104,6 +104,9 @@ pub struct Job {
     /// The deputy's messages, whole, that the turn read beside that record.
     #[serde(skip)]
     pub whole: std::cell::OnceCell<Vec<Value>>,
+    /// What the deputy's message may link.
+    #[serde(skip)]
+    pub reads: crate::links::Reads,
     /// When the seat's last turn started.
     pub since: Option<String>,
     /// The owner's ways of working that are for the role.
