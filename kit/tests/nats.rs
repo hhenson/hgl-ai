@@ -348,25 +348,21 @@ async fn a_later_fetch_reads_only_what_is_new() {
     assert_eq!(place(&hub, "a").await, Some(copy));
 }
 
-/// What a [`lossy`] line does at the delivery that it loses.
-#[derive(Clone, Copy, Debug)]
-enum Loss {
-    Skip,
-    Cut,
-}
-
 /// A line to the hub at `url` that loses the first delivery with the header line `mark`, and
-/// whether it has: the delivery alone, or the connection with it.
-async fn lossy(url: &str, mark: &str, loss: Loss) -> (String, Arc<AtomicBool>) {
+/// whether it has. `goes`: the message of that stream and sequence is deleted once the hub
+/// has made a reader and counted what it is to give, before the reader is asked for any.
+async fn lossy(url: &str, mark: &str, goes: Option<(Stream, u64)>) -> (String, Arc<AtomicBool>) {
     let to = url.strip_prefix("nats://").unwrap().to_owned();
     let mark = format!("{mark}\r\n").into_bytes();
     let lost = Arc::new(AtomicBool::new(false));
     let seen = lost.clone();
+    let goes = Arc::new(tokio::sync::Mutex::new(goes));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((client, _)) = listener.accept().await {
             let (to, mark, seen) = (to.clone(), mark.clone(), seen.clone());
+            let goes = goes.clone();
             tokio::spawn(async move {
                 let (mut from_client, mut to_client) = client.into_split();
                 let hub = TcpStream::connect(to).await.unwrap();
@@ -386,12 +382,14 @@ async fn lossy(url: &str, mark: &str, loss: Loss) -> (String, Arc<AtomicBool>) {
                             frame.resize(end, 0);
                             from_hub.read_exact(&mut frame[start..]).await?;
                         }
-                        let marked = frame.windows(mark.len()).any(|w| w == mark);
-                        if marked && !seen.swap(true, Ordering::SeqCst) {
-                            match loss {
-                                Loss::Skip => continue,
-                                Loss::Cut => return Ok(()),
-                            }
+                        let has = |text: &[u8]| frame.windows(text.len()).any(|w| w == text);
+                        if has(b"consumer_create_response")
+                            && let Some((stream, seq)) = goes.lock().await.take()
+                        {
+                            assert!(stream.delete_message(seq).await.unwrap());
+                        }
+                        if has(&mark) && !seen.swap(true, Ordering::SeqCst) {
+                            continue;
                         }
                         to_client.write_all(&frame).await?;
                     }
@@ -412,36 +410,61 @@ async fn lossy(url: &str, mark: &str, loss: Loss) -> (String, Arc<AtomicBool>) {
 /// there. The next one reads on from the lost message (hgl-ai#4308).
 #[tokio::test]
 async fn a_fetch_after_a_broken_read_goes_on_from_the_lost_message() {
-    for loss in [Loss::Skip, Loss::Cut] {
-        let f = Nats::start().await;
-        let direct = f.connect("fetch").await;
-        let mut seqs = Vec::new();
-        for id in ["a", "b", "c"] {
-            let event = Draft::new("evt.fetch.x", json!({})).id(id);
-            seqs.push(direct.publish(event).await.unwrap().place.seq);
-        }
-        let (url, lost) = lossy(f.hub.url(), "Nats-Msg-Id: b", loss).await;
-        let clock: Arc<dyn Clock> = Arc::new(f.clock.clone());
-        let key = f.hub.credential("fetch");
-        let hub = NatsHub::connect_with(&url, key, clock).await.unwrap();
-        let broken = hub.fetch("c").await;
-        assert!(lost.load(Ordering::SeqCst), "{loss:?}");
-        assert!(
-            matches!(broken, Err(HubError::Unreachable { .. })),
-            "{loss:?}: {broken:?}"
-        );
-        for (id, seq) in ["b", "c", "a"].into_iter().zip([seqs[1], seqs[2], seqs[0]]) {
-            let found = hub.fetch(id).await.unwrap();
-            assert_eq!(found.map(|m| m.place.seq), Some(seq), "{loss:?}: {id}");
-        }
-        let stream = f.hub.admin().get_stream("EVT").await.unwrap();
-        let start_sequence = seqs[1];
-        assert_eq!(
-            starts(&stream).await.last(),
-            Some(&DeliverPolicy::ByStartSequence { start_sequence }),
-            "{loss:?}"
-        );
+    let f = Nats::start().await;
+    let direct = f.connect("fetch").await;
+    let mut seqs = Vec::new();
+    for id in ["a", "b", "c"] {
+        let event = Draft::new("evt.fetch.x", json!({})).id(id);
+        seqs.push(direct.publish(event).await.unwrap().place.seq);
     }
+    let (url, lost) = lossy(f.hub.url(), "Nats-Msg-Id: b", None).await;
+    let clock: Arc<dyn Clock> = Arc::new(f.clock.clone());
+    let key = f.hub.credential("fetch");
+    let hub = NatsHub::connect_with(&url, key, clock).await.unwrap();
+    let broken = hub.fetch("c").await;
+    assert!(lost.load(Ordering::SeqCst));
+    assert!(
+        matches!(broken, Err(HubError::Unreachable { .. })),
+        "{broken:?}"
+    );
+    for (id, seq) in ["b", "c", "a"].into_iter().zip([seqs[1], seqs[2], seqs[0]]) {
+        let found = hub.fetch(id).await.unwrap();
+        assert_eq!(found.map(|m| m.place.seq), Some(seq), "{id}");
+    }
+    let stream = f.hub.admin().get_stream("EVT").await.unwrap();
+    let start_sequence = seqs[1];
+    assert_eq!(
+        starts(&stream).await.last(),
+        Some(&DeliverPolicy::ByStartSequence { start_sequence })
+    );
+}
+
+/// A read that ends early since a message was deleted meanwhile, and that lost its last one,
+/// does not say that the last one is not there (hgl-ai#4424): nothing after it tells of it.
+#[tokio::test]
+async fn a_fetch_whose_read_ends_early_reads_on() {
+    let f = Nats::start().await;
+    let direct = f.connect("fetch").await;
+    let mut seqs = Vec::new();
+    for id in ["a", "b", "c"] {
+        let event = Draft::new("evt.fetch.x", json!({})).id(id);
+        seqs.push(direct.publish(event).await.unwrap().place.seq);
+    }
+    let stream = f.hub.admin().get_stream("EVT").await.unwrap();
+    let goes = Some((stream.clone(), seqs[0]));
+    let (url, lost) = lossy(f.hub.url(), "Nats-Msg-Id: c", goes).await;
+    let clock: Arc<dyn Clock> = Arc::new(f.clock.clone());
+    let key = f.hub.credential("fetch");
+    let hub = NatsHub::connect_with(&url, key, clock).await.unwrap();
+    let found = hub.fetch("c").await.unwrap();
+    assert!(lost.load(Ordering::SeqCst));
+    assert_eq!(found.map(|m| m.place.seq), Some(seqs[2]));
+    assert_eq!(hub.fetch("a").await.unwrap(), None);
+    // One reader more, from the message that was lost.
+    let start_sequence = seqs[2];
+    let last = DeliverPolicy::ByStartSequence { start_sequence };
+    let all = starts(&stream).await;
+    assert_eq!((all.len(), all.last()), (2, Some(&last)));
 }
 
 /// A held set whose read lost the last delivery, a deletion's marker, does not end there.
@@ -455,7 +478,7 @@ async fn a_held_set_misses_no_lost_deletion() {
         .await
         .unwrap();
     let mark = "KV-Operation: PURGE";
-    let (url, lost) = lossy(f.hub.url(), mark, Loss::Skip).await;
+    let (url, lost) = lossy(f.hub.url(), mark, None).await;
     let clock: Arc<dyn Clock> = Arc::new(f.clock.clone());
     let key = f.hub.credential("shelf");
     let hub = NatsHub::connect_with(&url, key, clock).await.unwrap();

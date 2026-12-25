@@ -110,7 +110,9 @@ impl Binding {
                 }
             }
             Some("control") => {
-                // Empty, or 0 for the issue, counts as absent (seat-parts.v1).
+                // Empty, or 0 for the issue, counts as absent here (ruling on
+                // hgl-ai#4555, point 4). seat-parts.v1 takes neither: a writer leaves
+                // all three out.
                 if seat.get("role").is_some_and(|r| r != "") {
                     return Err("a control seat has no role".into());
                 }
@@ -272,7 +274,7 @@ mod tests {
             c.session_name("example-model-1"),
             "example-model-1-[triage]"
         );
-        // Empty parts and an issue of 0 count as absent, as in seat-parts.v1.
+        // Taken as absent by the ruling on hgl-ai#4555, though not valid seat-parts.v1.
         let empty = binding(
             json!({"kind": "control", "name": "triage", "role": "", "repo": "", "issue": 0}),
             1,
