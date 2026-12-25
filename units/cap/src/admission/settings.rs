@@ -13,8 +13,10 @@ use crate::settings::load;
 #[derive(Deserialize)]
 #[serde(default)]
 struct Admission {
-    /// GiB all running caps of the host may ask for together.
+    /// GiB all running caps of the host may hold together, each counted at
+    /// `count_percent` of its size.
     total_gib: u32,
+    count_percent: u32,
     /// GiB of memory that must be available when a cap starts, beside `start_percent` of
     /// its size.
     reserve_gib: u32,
@@ -34,6 +36,7 @@ impl Default for Admission {
     fn default() -> Self {
         Self {
             total_gib: 400,
+            count_percent: 40,
             reserve_gib: 20,
             start_percent: 25,
             block_for: "300s".into(),
@@ -48,6 +51,9 @@ impl Admission {
     fn in_force(&self) -> Result<Settings, String> {
         if self.total_gib == 0 {
             return Err("cap.total_gib must be at least 1".into());
+        }
+        if !(1..=100).contains(&self.count_percent) {
+            return Err("cap.count_percent must be from 1 to 100".into());
         }
         if self.start_percent > 100 {
             return Err("cap.start_percent must be at most 100".into());
@@ -64,6 +70,7 @@ impl Admission {
         };
         Ok(Settings {
             total: u64::from(self.total_gib) << 30,
+            count_percent: self.count_percent,
             reserve: u64::from(self.reserve_gib) << 30,
             start_percent: self.start_percent,
             block_for: duration("block_for", &self.block_for, true)?,
@@ -117,7 +124,7 @@ mod tests {
         let (default, read) = host_settings(Some(file.clone()));
         let gib = 1 << 30;
         assert_eq!((default.total, default.reserve), (400 * gib, 20 * gib));
-        assert_eq!(default.start_percent, 25);
+        assert_eq!((default.count_percent, default.start_percent), (40, 25));
         assert_eq!(default.block_for, Duration::from_secs(300));
         // No file and no `[cap]` are the defaults, and so is each absent key.
         assert_eq!(read(), Some(default));
@@ -132,11 +139,12 @@ mod tests {
         };
         assert_eq!(read(), Some(total));
         set(
-            "total_gib = 300\nreserve_gib = 0\nstart_percent = 10\nblock_for = \"0\"\n\
+            "total_gib = 300\ncount_percent = 60\nreserve_gib = 0\nstart_percent = 10\nblock_for = \"0\"\n\
              recheck = \"3s\"\nreport_every = \"4m\"\nslice_wait = \"0s\"",
         );
         let all = Settings {
             total: 300 * gib,
+            count_percent: 60,
             reserve: 0,
             start_percent: 10,
             block_for: Duration::ZERO,
@@ -147,6 +155,8 @@ mod tests {
         assert_eq!(read(), Some(all));
         for (bad, key) in [
             ("total_gib = 0", "total_gib"),
+            ("count_percent = 0", "count_percent"),
+            ("count_percent = 101", "count_percent"),
             ("start_percent = 101", "start_percent"),
             ("block_for = \"soon\"", "block_for"),
             ("recheck = \"0s\"", "recheck"),

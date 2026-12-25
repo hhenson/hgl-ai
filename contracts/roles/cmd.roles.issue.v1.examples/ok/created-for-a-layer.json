@@ -1,0 +1,18 @@
+{
+  "args": [
+    "--title",
+    "The reviewer reads the open findings first",
+    "--body",
+    "Three workers sent this line, each with its record: hgl-ai#305.",
+    "--layer",
+    "role:reviewer",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "op": "create_issue",
+    "key": "issue:0123456789abcdef",
+    "number": 21,
+    "created": true
+  }
+}

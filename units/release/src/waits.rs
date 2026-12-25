@@ -33,12 +33,53 @@ pub struct Waits {
     /// the run has gone on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words: Vec<u64>,
+    /// The rehearsal on GitHub, once every check held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rehearsal: Option<Rehearsal>,
+}
+
+/// The rehearsal of one cut on GitHub.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Rehearsal {
+    pub cut: String,
+    /// Its limit counts from here. `None`: from the next look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    pub flows: Vec<Flow>,
+}
+
+/// One workflow of it.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Flow {
+    pub workflow: String,
+    pub state: Stage,
+    /// No run up to this one counts. `None`: it was not looked at yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<u64>,
+    /// When the unit started it, written before it does. `None`: it is to be started, unless a
+    /// run is there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
+    /// The run that counts, with its page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    #[default]
+    Open,
+    Passed,
+    Failed,
 }
 
 /// One thing that is missing, which a change or an answer of the agents mends.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Cause {
-    /// `proof:PLATFORM`, `review:COMMIT` or `issue:NUMBER`.
+    /// `proof:PLATFORM`, `review:COMMIT`, `issue:NUMBER` or `rehearsal:WORKFLOW`.
     pub key: String,
     pub step: String,
     pub what: String,

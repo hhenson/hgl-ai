@@ -1,0 +1,23 @@
+{
+  "args": [
+    "--request",
+    "free.json",
+    "--json"
+  ],
+  "exit": 1,
+  "request": {
+    "key": "host-a=demo=12",
+    "user": {
+      "kind": "run",
+      "run": "20261219-085100-c0ffee"
+    }
+  },
+  "result": {
+    "error": "a turn has the tree",
+    "code": "in-use",
+    "holder": {
+      "kind": "turn",
+      "turn": "20261219T090000Z-host-a-impl-demo-12-1-1"
+    }
+  }
+}

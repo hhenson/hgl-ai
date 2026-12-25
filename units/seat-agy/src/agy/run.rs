@@ -246,7 +246,7 @@ fn verify_login(
     if let Some(name) = pinned {
         auth::check_dirs(&native).map_err(|e| std::io::Error::other(e.to_string()))?;
         if session::prepared_login(&native, dir)? != Some(name)
-            || auth::for_version(version)? != name
+            || auth::for_version(version, name == auth::UNIFIED)? != name
         {
             return Err(std::io::Error::other(
                 "binding login changed, refresh with where",
@@ -480,13 +480,12 @@ mod tests {
         let cfg = config(root);
         let native = root.join(super::super::auth::NATIVE);
         private_dir(&native).unwrap();
-        std::fs::write(native.join("antigravity-oauth-token-unified"), "fixture").unwrap();
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(
-            native.join("antigravity-oauth-token-unified"),
-            std::fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
+        for (name, text) in [(auth::UNIFIED, "fixture"), (auth::SIDECAR, "session")] {
+            std::fs::write(native.join(name), text).unwrap();
+            std::fs::set_permissions(native.join(name), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
         let binding = root.join("binding.json");
         std::fs::write(
             &binding,
@@ -729,9 +728,10 @@ mod tests {
             session::link_login(&cfg.home, &dir, Some(name)).unwrap();
 
             // Make a full native scan fail. Neither the legacy name nor
-            // the unlinked sidecar is part of the single-file grant.
+            // what the session file is belongs to the single-file grant.
             fs::remove_file(native.join(auth::LEGACY)).unwrap();
             fs::create_dir(native.join(auth::LEGACY)).unwrap();
+            fs::remove_file(native.join(auth::SIDECAR)).unwrap();
             fs::create_dir(native.join(auth::SIDECAR)).unwrap();
             assert!(!auth::safe_login(&native));
             let no_probe = async |_: &Config, _: &Path| -> Result<String, String> {
@@ -754,10 +754,11 @@ mod tests {
         }
     }
 
-    /// #2806: only the token is needed. The sidecar can be gone, too large or
-    /// unreadable once where has linked it, but its link must still be ours.
+    /// #2806: only the token is read. The sidecar can be too large or unreadable
+    /// once where has linked it, but its link must still be ours. Without the
+    /// file the CLI would use the plain token, which where has not linked.
     #[tokio::test]
-    async fn an_unusable_optional_sidecar_does_not_stop_a_prepared_turn() {
+    async fn an_unreadable_sidecar_does_not_stop_a_prepared_turn_and_a_missing_one_does() {
         use std::fs;
         use std::os::unix::fs::{PermissionsExt as _, symlink};
         let d = tempfile::tempdir().unwrap();
@@ -782,16 +783,12 @@ mod tests {
         let no_probe = async |_: &Config, _: &Path| -> Result<String, String> {
             panic!("prepared login must not need a native layout probe")
         };
-        for state in ["ungranted", "oversized", "gone"] {
-            match state {
-                "ungranted" => {
-                    fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o000)).unwrap()
-                }
-                "oversized" => {
-                    fs::remove_file(&sidecar).unwrap();
-                    private(&vec![b'x'; 256 * 1024 + 1]);
-                }
-                _ => fs::remove_file(&sidecar).unwrap(),
+        for state in ["ungranted", "oversized"] {
+            if state == "ungranted" {
+                fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o000)).unwrap();
+            } else {
+                fs::remove_file(&sidecar).unwrap();
+                private(&vec![b'x'; 256 * 1024 + 1]);
             }
             let ready = check_with_policy(&cfg, &args, true, no_probe)
                 .await
@@ -799,15 +796,95 @@ mod tests {
             assert_eq!(ready.pinned, Some(auth::UNIFIED), "{state}");
             verify_login(&cfg, &dir, Some("1.6.1"), ready.pinned).expect(state);
         }
-        // Where links none that is not there, and a foreign link is refused.
+        // One that is gone when cap starts gets no grant, and Seatbelt then denies
+        // its metadata. A closed directory does the same here, for the token too.
+        for state in ["denied", "gone", "unlinked"] {
+            match state {
+                "denied" => {
+                    fs::set_permissions(&native, fs::Permissions::from_mode(0o000)).unwrap();
+                    let e = sidecar.symlink_metadata().unwrap_err();
+                    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+                }
+                "gone" => fs::remove_file(&sidecar).unwrap(),
+                _ => fs::remove_file(&link).unwrap(),
+            }
+            let refused = check_with_policy(&cfg, &args, true, no_probe).await.err();
+            let turn = verify_login(&cfg, &dir, Some("1.6.1"), Some(auth::UNIFIED));
+            fs::set_permissions(&native, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(refused.unwrap().contains("refresh with where"), "{state}");
+            assert!(turn.is_err(), "{state}");
+        }
+        // Where never links the unified token without it, and leaves the binding.
+        let token = dir.join(auth::NATIVE).join(auth::UNIFIED);
+        for linked in [true, false] {
+            if !linked {
+                fs::remove_file(&token).unwrap();
+            }
+            let e = session::link_login(&cfg.home, &dir, Some(auth::UNIFIED)).unwrap_err();
+            assert!(e.to_string().contains("session file is gone"), "{e}");
+            assert_eq!(token.is_symlink(), linked);
+            assert!(!link.is_symlink());
+        }
+        // With it both are linked again. A foreign link is refused.
+        private(b"session");
         session::link_login(&cfg.home, &dir, Some(auth::UNIFIED)).unwrap();
-        assert!(!link.is_symlink());
+        assert!(token.is_symlink() && link.is_symlink());
+        assert!(check_with_policy(&cfg, &args, true, no_probe).await.is_ok());
+        fs::remove_file(&link).unwrap();
         symlink(&file, &link).unwrap();
         assert!(
             check_with_policy(&cfg, &args, true, no_probe)
                 .await
                 .is_err()
         );
+    }
+
+    /// The session file comes and goes between where and a turn. An unconfined
+    /// turn takes the file that the CLI reads now. A prepared one keeps to what
+    /// where linked: cap grants that alone, and the binding shows the CLI the same.
+    #[tokio::test]
+    async fn a_session_file_that_appears_after_where_changes_the_layout_with_the_links() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let (cfg, file) = setup(d.path());
+        let args = Args::parse(&full(d.path(), &file)).unwrap();
+        let native = cfg.home.join(auth::NATIVE);
+        let put = |name: &str| {
+            fs::write(native.join(name), "fixture").unwrap();
+            fs::set_permissions(native.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        // Signed in with the plain file alone.
+        fs::remove_file(native.join(auth::UNIFIED)).unwrap();
+        fs::remove_file(native.join(auth::SIDECAR)).unwrap();
+        put(auth::LEGACY);
+        let dir = session::prepare(
+            &cfg.checked("agy-a").unwrap(),
+            &read_binding(&file).unwrap(),
+        )
+        .unwrap()
+        .to_path_buf();
+        let linked = |name: &str| dir.join(auth::NATIVE).join(name).is_symlink();
+        verify_login(&cfg, &dir, Some("1.6.4"), None).unwrap();
+        assert!(linked(auth::LEGACY) && !linked(auth::UNIFIED) && !linked(auth::SIDECAR));
+
+        put(auth::UNIFIED);
+        put(auth::SIDECAR);
+        let no_probe = async |_: &Config, _: &Path| -> Result<String, String> {
+            panic!("prepared login must not need a native layout probe")
+        };
+        let ready = check_with_policy(&cfg, &args, true, no_probe)
+            .await
+            .unwrap();
+        assert_eq!(ready.pinned, Some(auth::LEGACY));
+        verify_login(&cfg, &dir, Some("1.6.4"), ready.pinned).unwrap();
+        assert!(linked(auth::LEGACY) && !linked(auth::SIDECAR));
+
+        verify_login(&cfg, &dir, Some("1.6.4"), None).unwrap();
+        assert!(!linked(auth::LEGACY) && linked(auth::UNIFIED) && linked(auth::SIDECAR));
+        fs::remove_file(native.join(auth::SIDECAR)).unwrap();
+        verify_login(&cfg, &dir, Some("1.6.4"), None).unwrap();
+        assert!(linked(auth::LEGACY) && !linked(auth::UNIFIED) && !linked(auth::SIDECAR));
     }
 
     /// #2794: a turn may write a regular file over a binding link, as a token

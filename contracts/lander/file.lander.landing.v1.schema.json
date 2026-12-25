@@ -70,6 +70,14 @@
                 },
                 "description": "v2's validate_gates: no prefix is empty."
               },
+              "read_paths": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "description": "Added (hgl-ai#5142): path prefixes, compared as signoff_paths are; none is empty. A change that touches one needs the designer's read at its head before its last review, as a change of contracts/ has it in a repository with units. It holds in every repository, also in one whose only row under units is repository. It adds to contracts/ and takes nothing from it. Absent or empty: contracts/ alone. A reader that does not know the key asks for no read and requires none, so the owner writes it only when the coordinator, the lander and roles all serve it."
+              },
               "owner_question_labels": {
                 "type": "array",
                 "items": {

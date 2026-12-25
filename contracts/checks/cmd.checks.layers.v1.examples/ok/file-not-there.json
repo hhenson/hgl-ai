@@ -1,0 +1,21 @@
+{
+  "args": [
+    "layers",
+    "context/core.md"
+  ],
+  "request": {
+    "tree": {
+      "docs/roles.md": "# Roles\n"
+    }
+  },
+  "exit": 3,
+  "result": {
+    "rules": [
+      "layer-head"
+    ],
+    "files": [
+      "context/core.md"
+    ],
+    "layers": []
+  }
+}
