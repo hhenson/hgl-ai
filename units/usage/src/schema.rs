@@ -68,6 +68,16 @@ struct Validator<'a> {
 }
 
 impl Validator<'_> {
+    fn compile_pattern(&mut self, p: &str) -> Result<(), String> {
+        let id = self.id;
+        if !self.patterns.contains_key(p) {
+            let re = Regex::new(p)
+                .map_err(|e| format!("schema {id:?} has invalid regex {p:?}: {e}"))?;
+            self.patterns.insert(p.to_owned(), re);
+        }
+        Ok(())
+    }
+
     fn schema(&mut self, s: &Value, depth: usize) -> Result<(), String> {
         let id = self.id;
         if depth > MAX_DEPTH {
@@ -89,11 +99,7 @@ impl Validator<'_> {
             let Some(p) = p.as_str() else {
                 return Err(format!("schema {id:?} has non-string pattern"));
             };
-            if !self.patterns.contains_key(p) {
-                let re = Regex::new(p)
-                    .map_err(|e| format!("schema {id:?} has invalid regex pattern {p:?}: {e}"))?;
-                self.patterns.insert(p.to_owned(), re);
-            }
+            self.compile_pattern(p)?;
         }
         if let Some(t) = m.get("type")
             && !valid_type(t)
@@ -135,11 +141,8 @@ impl Validator<'_> {
                     return Err(format!("schema {id:?} has non-object {key}"));
                 };
                 for (name, child) in entries {
-                    if *key == "patternProperties" && !self.patterns.contains_key(name) {
-                        let re = Regex::new(name).map_err(|e| {
-                            format!("schema {id:?} has invalid pattern {name:?}: {e}")
-                        })?;
-                        self.patterns.insert(name.clone(), re);
+                    if *key == "patternProperties" {
+                        self.compile_pattern(name)?;
                     }
                     self.schema(child, depth + 1)?;
                 }
@@ -416,9 +419,9 @@ mod tests {
             "[]",
             "{}",
             r#"{"bad":1}"#,
-            r#"{"bad":{"$ref":"#/properties/missing"}}"#,
+            r##"{"bad":{"$ref":"#/properties/missing"}}"##,
             r#"{"bad":{"$ref":"../bridge/missing.v1.schema.json"}}"#,
-            r#"{"bad":{"$ref":"#"}}"#,
+            r##"{"bad":{"$ref":"#"}}"##,
             r#"{"bad":{"$ref":123}}"#,
             r#"{"bad":{"pattern":123}}"#,
             r#"{"bad":{"pattern":"[unclosed"}}"#,

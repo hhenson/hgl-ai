@@ -1346,9 +1346,8 @@ fn usage_health_detects_bad_settings_seat_days_credential_and_usage_errors() {
     {
         let proc_mem = Path::new("/proc/self/mem");
         if std::fs::File::open(proc_mem).is_ok() {
-            let mem_cfg = format!(
-                "[usage.hub]\nurl = \"nats://127.0.0.1:1\"\ncredential = {proc_mem:?}\n"
-            );
+            let mem_cfg =
+                format!("[usage.hub]\nurl = \"nats://127.0.0.1:1\"\ncredential = {proc_mem:?}\n");
             fs::write(&host, mem_cfg).unwrap();
             let (code, out, _) = run_usage_health(&host, &["usage", "health", "--json"], "");
             assert_eq!(code, EXIT_FAIL);
