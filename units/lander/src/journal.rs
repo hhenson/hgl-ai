@@ -1383,19 +1383,19 @@ impl Journal {
             Some(of) if of != made => 0,
             _ => f.after,
         };
+        let key = format!("{}{task}.{head}", fences_key(&self.repo, pr)?);
+        let doc = self.hub.doc_get(&key).await?;
+        let moved = doc.as_ref().and_then(|d| Fence::deserialize(&d.value).ok());
         let fences = self.kept.fences.iter();
         let fences = fences.filter(|f| (f.pr, f.task, &*f.head) == (pr, task, head));
-        // More than one can be saved, where the document was edited.
-        if let Some(fence) = fences.max_by_key(|f| f.at()) {
+        // Where the dispatch document was edited, it can have more than one, and one that is
+        // older than the fence's own document.
+        if let Some(fence) = fences.chain(&moved).max_by_key(|f| f.at()) {
             return Ok((!fence.ended).then(|| after(fence)));
         }
-        let key = format!("{}{task}.{head}", fences_key(&self.repo, pr)?);
-        let Some(doc) = self.hub.doc_get(&key).await? else {
+        let Some(doc) = doc else {
             return Ok(None);
         };
-        if let Ok(fence) = Fence::deserialize(&doc.value) {
-            return Ok((!fence.ended).then(|| after(&fence)));
-        }
         // Where the drop was is not known, so only a push from now on ends it.
         let evt = self.hub.stream_state("evt.>").await?;
         let fence = Fence {

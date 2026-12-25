@@ -29,6 +29,8 @@ mod index;
 mod mend;
 use index::{Changes, Index, Lately, Old, Ref, WIDE};
 
+/// Every document of the lander.
+const OWN: &str = "doc.lander.";
 const HEAD: &str = "doc.lander.evidence";
 const PAGES: &str = "doc.lander.evidence.page.";
 /// The head of a copy whose EVT is gone, by the time when that was made.
@@ -205,6 +207,11 @@ pub(crate) struct Seats {
     /// fact. So nothing that such a place held can be about a change.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     read: bool,
+    /// That stream was there before the first event of this EVT, so its documents have
+    /// every turn that EVT tells of, also those up to `after`. A copy that follows another
+    /// has it always: without it, a lander from before hgl-ai#5259 took the time unproved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    older: bool,
 }
 
 /// The copy that this one follows, of an EVT that is gone.
@@ -263,7 +270,13 @@ impl Head {
     }
 
     fn read(value: Value) -> Result<Self> {
-        serde_json::from_value(value).context("invalid evidence head")
+        let head: Self = serde_json::from_value(value).context("invalid evidence head")?;
+        ensure!(
+            in_order(&head.missing, head.through),
+            "invalid evidence head: its missing places are not in order up to {}",
+            head.through
+        );
+        Ok(head)
     }
 
     /// One that follows another, or was made anew, has what was saved before the loss.
@@ -273,7 +286,7 @@ impl Head {
 
     /// When the bridge's stream was made, if that was saved before every loss.
     fn seats(&self) -> Option<Time> {
-        let seats = self.seats?;
+        let seats = self.seats.filter(|s| s.older || self.before.is_none())?;
         let later = self.missing.iter().all(|(a, _)| *a > seats.after);
         (later || seats.read).then_some(seats.made)
     }
@@ -281,14 +294,18 @@ impl Head {
     /// The first head of a copy of the EVT made at `made`, which follows this
     /// one. No place of this one is in it.
     fn follow(&self, made: Time) -> Self {
-        // What came after `through` is lost too.
-        let read = self.seats.is_some_and(|s| self.through >= s.after);
-        let seats = self.seats().filter(|_| read);
+        // What came after `through` is lost too. So are the facts up to `after`: a turn from
+        // before the bridge's stream was made is then in no document (hgl-ai#5259).
+        let covers = self.seats.is_some_and(|s| {
+            self.through >= s.after && (s.after == 0 || s.older || s.made < self.made)
+        });
+        let seats = self.seats().filter(|_| covers);
         Self {
             seats: seats.map(|made| Seats {
                 made,
                 after: 0,
                 read: false,
+                older: true,
             }),
             before: Some(Before {
                 made: self.made,
@@ -315,6 +332,16 @@ impl Head {
     fn lacks(&self, seq: u64) -> bool {
         seq > self.through || self.missing.iter().any(|(a, b)| (*a..=*b).contains(&seq))
     }
+}
+
+/// Whether these ranges are in order, each after the one before and none past `through`.
+fn in_order(ranges: &[(u64, u64)], through: u64) -> bool {
+    let mut last = 0;
+    ranges.iter().all(|&(a, b)| {
+        let after = last < a && a <= b && b <= through;
+        last = b;
+        after
+    })
 }
 
 /// EVT was deleted and made again since the copy was begun. Its places start
@@ -350,19 +377,22 @@ pub async fn same_evt(hub: &dyn Hub, saved: Time) -> Result<()> {
 }
 
 /// The facts of the copy that name this pull request, then each `evt.forge.pr` after them
-/// up to the EVT tail. The copy can be behind.
+/// up to the EVT tail. The copy can be behind. A [Remade] if the copy is not of the EVT that
+/// was read, also where that was made again meanwhile.
 pub(crate) async fn pulls_now(
     hub: &dyn Hub,
     history: &Mutex<History>,
     repo: &str,
     pr: u64,
 ) -> Result<Vec<Message>> {
-    let (mut facts, through) = {
+    let (mut facts, through, made) = {
         let mut history = history.lock().await;
         let facts = history.of_pull(repo, pr).await;
         let facts = facts.context(NotNow("the lander cannot read its evidence"))?;
-        (facts, history.through())
+        (facts, history.through(), history.made())
     };
+    let other = NotNow("the evidence is not known to be of this EVT");
+    same_evt(hub, made).await.context(other)?;
     let tail = hub.events_tail().await?;
     let pulls = ["evt.forge.pr".to_owned()];
     let mut at = Place::new(hub::EVENTS, through);
@@ -374,22 +404,18 @@ pub(crate) async fn pulls_now(
             facts.push(*m);
         }
     }
+    same_evt(hub, made).await.context(other)?;
     Ok(facts)
 }
 
-/// The task that Forge names for this pull request, read to the EVT tail. A [Remade] if the
-/// copy is not of the EVT that was read, also where that was made again meanwhile.
+/// The task that Forge names for this pull request, by [pulls_now].
 pub(crate) async fn task_now(
     hub: &dyn Hub,
     history: &Mutex<History>,
     repo: &str,
     pr: u64,
 ) -> Result<Option<u64>> {
-    let made = history.lock().await.made();
-    let other = NotNow("the evidence is not known to be of this EVT");
-    same_evt(hub, made).await.context(other)?;
     let pulls = pulls_now(hub, history, repo, pr).await?;
-    same_evt(hub, made).await.context(other)?;
     let mut pull = Pull::default();
     for m in &pulls {
         if let Some((name, new)) = Pull::of(m)
@@ -401,17 +427,39 @@ pub(crate) async fn task_now(
     Ok(pull.task())
 }
 
+/// [seats] from these states of the bridge's stream and of EVT. `None`: EVT is not, or no
+/// longer, the one made at `made`.
+async fn seats_of(
+    hub: &dyn Hub,
+    made: Time,
+    seats: &hub::StreamState,
+    evt: &hub::StreamState,
+) -> Result<Option<Seats>, HubError> {
+    let (all, tail) = (["evt.>".to_owned()], Place::new(hub::EVENTS, evt.last));
+    let start = Place::new(hub::EVENTS, 0);
+    // Where the first event is gone, nothing shows when it came.
+    let first = match hub.event_next(&all, &start, &tail).await? {
+        EventStep::Event(m) => m.accepted_at(),
+        _ => None,
+    };
+    // Asked last: the event is then of the EVT that `evt` tells of.
+    let same = evt.created == made && evt_made(hub).await? == made;
+    Ok(same.then_some(Seats {
+        made: seats.created,
+        after: evt.last,
+        read: false,
+        // Equal times show no order.
+        older: first.is_some_and(|at| at > seats.created),
+    }))
+}
+
 /// `None`: it cannot be read now. Until it is saved, no loss is got past.
 pub(crate) async fn seats(hub: &dyn Hub, made: Time) -> Option<Seats> {
     let read = async {
         let seats = hub.stream_state(loss::SEATS).await?;
         // Read second: what comes after it was published beside that stream.
         let evt = hub.stream_state("evt.>").await?;
-        Ok::<_, HubError>((evt.created == made).then_some(Seats {
-            made: seats.created,
-            after: evt.last,
-            read: false,
-        }))
+        seats_of(hub, made, &seats, &evt).await
     };
     read.await.unwrap_or_else(|e| {
         let why = crate::redact::redact(&e.to_string());
@@ -438,21 +486,29 @@ async fn keep(hub: &dyn Hub, made: Time, head: Value) -> Result<()> {
 
 /// Whether this lander has read EVT before, where its evidence has no head.
 async fn begun(hub: &dyn Hub) -> Result<bool> {
-    if !hub.doc_keys(&format!("{HEAD}.")).await?.is_empty() {
+    // A first start saves the head before anything else, so any other document came later.
+    if !hub.doc_keys(OWN).await?.is_empty() {
         return Ok(true);
     }
     let (all, tail) = (["evt.>".to_owned()], hub.events_tail().await?);
     let mut at = Place::new(hub::EVENTS, 0);
     loop {
         let step = hub.event_next(&all, &at, &tail).await?;
-        let Some(place) = step.place() else {
-            return Ok(false);
+        // The hub also knows of a place that it no longer has that it was acknowledged. The
+        // later ones of a gap can have aged out unread.
+        let (first, last) = match &step {
+            EventStep::Gap { first, last } => (first, Some(last)),
+            step => match step.place() {
+                Some(place) => (place, None),
+                None => return Ok(false),
+            },
         };
-        if !matches!(step, EventStep::Gap { .. }) {
-            // The kit reads the events under the name of the unit.
-            return Ok(hub.settled("lander", "lander", place).await?);
-        }
-        at = place.clone();
+        // The kit reads the events under the name of the unit.
+        let settled = hub.settled("lander", "lander", first).await?;
+        let Some(last) = last.filter(|_| !settled) else {
+            return Ok(settled);
+        };
+        at = last.clone();
     }
 }
 

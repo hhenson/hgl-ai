@@ -274,6 +274,9 @@ impl Fleet {
         let made = lander.stream_state("evt.forge.pr").await?.created;
         let seen =
             |pr| json!({"visit":visit_of(&rig.visit, pr),"after":0,"made":made,"told":u64::MAX});
+        // Its head is there before any other document. The next start adds the time of the seats.
+        let head = json!({"made":made,"through":0,"missing":[],"pages":[],"facts":0});
+        lander.doc_create(EVIDENCE, head).await?;
         lander
             .doc_create(VISITS, json!({"seen":{"34":seen(34),"35":seen(35)}}))
             .await?;
@@ -3014,6 +3017,29 @@ async fn an_ask_takes_back_the_lease_that_its_own_lander_could_not_let_go() -> R
     assert_ne!(after, before);
     // No write let the lease go.
     assert!(writes().skip(known).all(|w| w.value["_lease"].is_object()));
+    running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#5255: a dropped head whose fence cannot be read is met after EVT was made again. The
+/// copy of the old EVT cannot say whether the branch came back since, so nothing is decided.
+#[tokio::test]
+async fn a_lost_fence_is_not_judged_by_the_evidence_of_another_evt() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let ask = async |who: &str, id: &str| fleet.ask(who, fleet.landing().id(id)).await;
+    ask("owner", "owner-1").await?;
+    dropped(&fleet, "owner-1", "drop-1").await?;
+    // Its save moves the fence to its document.
+    assert_eq!(ask("owner", "owner-2").await?.state, Said::Accepted);
+    let head = &fleet.rig.staged.head;
+    let fence = format!("doc.lander.fence.demo.34.12.{head}");
+    unread::spoil(&fleet, &fence, &json!("text")).await?;
+    hub.remake_stream("EVT");
+    let reply = ask("coordinator", "late-1").await?;
+    not_now(&reply, "not known to be of this EVT");
+    assert_eq!(fleet.asks().await?[0]["request"], "owner-2");
     running.stop().await?;
     Ok(())
 }

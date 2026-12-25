@@ -888,18 +888,23 @@ impl Lander {
 
     /// The task that Forge names for this pull request, read to the EVT tail.
     async fn task_now(&self, repo: &str, pr: u64) -> Result<Option<u64>> {
-        let task = history::task_now(self.hub.as_ref(), &self.history, repo, pr).await;
-        if task.as_ref().is_err_and(|e| e.is::<Remade>()) {
+        self.of_evt(history::task_now(self.hub.as_ref(), &self.history, repo, pr).await)
+    }
+
+    /// What was read of EVT. If that was made again, this run ends.
+    fn of_evt<T>(&self, read: Result<T>) -> Result<T> {
+        if read.as_ref().is_err_and(|e| e.is::<Remade>()) {
             self.remade.notify_one();
         }
-        task
+        read
     }
 
     /// Whether the branch has left this head and come back since an EVT place.
     /// The asker can have read further than this lander has.
     async fn came_back(&self, change: (&str, u64, &str), after: u64) -> Result<bool> {
         let (repo, pr, _) = change;
-        let pulls = history::pulls_now(self.hub.as_ref(), &self.history, repo, pr).await?;
+        let pulls = history::pulls_now(self.hub.as_ref(), &self.history, repo, pr).await;
+        let pulls = self.of_evt(pulls)?;
         Ok(visits::came_back(pulls.iter(), change, after))
     }
 
@@ -2029,11 +2034,7 @@ impl Lander {
     /// The copy of the events is of the EVT that the hub has now.
     async fn same_evt(&self) -> Result<()> {
         let made = self.history.lock().await.made();
-        let same = crate::history::same_evt(self.hub.as_ref(), made).await;
-        if same.as_ref().is_err_and(|e| e.is::<Remade>()) {
-            self.remade.notify_one();
-        }
-        same
+        self.of_evt(crate::history::same_evt(self.hub.as_ref(), made).await)
     }
 
     /// The EVT tail bounds what a judgement rests on. In an EVT made again it

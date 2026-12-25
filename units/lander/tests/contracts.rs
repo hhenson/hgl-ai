@@ -1508,25 +1508,34 @@ async fn the_newest_of_doubled_fences_counts() -> anyhow::Result<()> {
     assert!(journal.release().await?);
     let doc = h.doc_get(DISPATCH).await?.unwrap();
     let mut value = doc.value;
-    value["fences"] = json!([
+    let mut rows = vec![
         row(1, 3, false),
         row(1, 7, false),
         row(2, 7, true),
         row(2, 3, false),
         row(3, 5, false),
         row(3, 5, true),
-    ]);
+        row(4, 7, false),
+        row(5, 7, true),
+    ];
+    // One save moves 32 rows, so the older ones of the last two heads stay for the next.
+    rows.extend((100..124).map(|n| row(n, 1, false)));
+    rows.extend([row(4, 3, true), row(5, 3, false)]);
+    value["fences"] = json!(rows);
     h.doc_update(DISPATCH, value, doc.revision).await?;
     let mut journal = Journal::acquire(h.clone(), "hgl-ai", "last", ttl).await?;
-    for archived in [false, true] {
-        for (n, after) in [(1, Some(7)), (2, None), (3, None)] {
+    for (seq, inline) in [(2, 34), (3, 2), (4, 0)] {
+        let saved = h.doc_get(DISPATCH).await?.unwrap().value;
+        let left = saved
+            .get("fences")
+            .map_or(0, |f| f.as_array().unwrap().len());
+        assert_eq!(left, inline);
+        for (n, after) in [(1, Some(7)), (2, None), (3, None), (4, Some(7)), (5, None)] {
             let known = journal.dropped_at(50, 50, &head(n), made).await?;
-            assert_eq!(known, after, "{archived} {n}");
+            assert_eq!(known, after, "{inline} {n}");
         }
-        // It moves them to their documents.
-        journal.enqueue(&ask(2, "ask-2", 52, "a"), intake()).await?;
+        let more = ask(seq, &format!("ask-{seq}"), 50 + seq, "a");
+        journal.enqueue(&more, intake()).await?;
     }
-    let left = h.doc_get(DISPATCH).await?.unwrap().value;
-    assert_eq!(left.get("fences"), None);
     Ok(())
 }
