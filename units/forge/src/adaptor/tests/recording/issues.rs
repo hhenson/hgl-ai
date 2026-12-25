@@ -779,6 +779,36 @@ async fn a_list_does_not_undo_a_change_of_the_same_second() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_list_does_not_bring_back_what_was_deleted_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Leaping(Lock::new("2026-12-18T00:00:00Z".parse().unwrap()));
+    let copy: Arc<std::sync::OnceLock<Arc<find::Texts>>> = Arc::default();
+    let heard = copy.clone();
+    let mut forge = Forge::default();
+    forge.item(1, "Gone", "passkey", "2026-12-17T10:00:00Z");
+    forge.item(2, "Stays", "passkey", "2026-12-17T10:00:00Z");
+    let forge = Lock::new(forge);
+    // It is deleted, and the event of that comes, while the list that shows it is on its way.
+    let script = Arc::new(Scripted::handler(API, move |req| {
+        let mut forge = forge.lock().unwrap();
+        let page = forge.answer(req.url);
+        if req.url.contains("/issues?") && forge.items.remove(&1).is_some() {
+            let now = "2026-12-18T00:00:00Z".parse().unwrap();
+            heard.get().unwrap().hear("alpha", 1, now);
+        }
+        Ok(page)
+    }));
+    let texts = Arc::new(texts(&script, dir.path()));
+    assert!(copy.set(texts.clone()).is_ok());
+    texts.once(&clock).await;
+    let body = json!({"words":"passkey"});
+    let found = answered(&texts, &clock, "operator", body).await;
+    let found = found.value.unwrap();
+    assert_eq!(found["issues"].as_array().unwrap().len(), 1, "{found}");
+    assert_eq!(found["issues"][0]["issue"], 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_renamed_label_has_what_carries_it_read_again() {
     let rig = Rig::new();
     rig.forge().items.get_mut(&12).unwrap()["labels"] = json!([{"name":"Codex"}]);
