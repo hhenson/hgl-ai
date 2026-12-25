@@ -1590,15 +1590,22 @@ async fn question_card_uses_rechecked_proof_urls_and_current_gate_platforms() {
     let case = Case::new(Some("owner")).await;
     case.bench.settings(
         "status_by = [\"windows-check\"]\n\
-         [release.prepare.gate]\nhgraph = [\"linux-x86_64\", \"macos-arm64\"]\n\
+         [release.prepare.gate]\nhgraph = [\"linux-x86_64\", \"linux-arm64\"]\n\
          [release.prepare.approval]\nhgraph = \"owner\"\n",
     );
     case.prepare().await;
     let run = case.all_pass().await;
     assert_eq!(run["state"], "asked");
     let qid1 = run["question"]["id"].as_str().unwrap().to_owned();
+    assert!(
+        case.questions()[0].2["release"]["proofs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["platform"] == "linux-arm64")
+    );
 
-    // Remove `macos-arm64` from the gate and change the `windows` status URL while `asked`.
+    // Remove `linux-arm64` from the gate and change the `windows` status URL while `asked`.
     case.set_approval(Some("owner"));
     let updated_status = json!({
         "context": "windows",
@@ -1636,7 +1643,7 @@ async fn question_card_uses_rechecked_proof_urls_and_current_gate_platforms() {
     assert_eq!(qs[1].1, qid1);
     assert_eq!(qs[1].2["type"], "withdraw");
     let proofs = qs[2].2["release"]["proofs"].as_array().unwrap();
-    assert!(!proofs.iter().any(|p| p["platform"] == "macos-arm64"));
+    assert!(!proofs.iter().any(|p| p["platform"] == "linux-arm64"));
     let win = proofs
         .iter()
         .find(|p| p["platform"] == "windows-x86_64")
@@ -1674,7 +1681,7 @@ async fn status_hides_ready_during_recheck_retry_describes_waivers_and_allows_pr
         .await;
     let (_, retrying) = case.status().await;
     assert!(!retrying.contains("ready to publish"), "{retrying}");
-    assert!(retrying.contains("at step recheck, try 1"), "{retrying}");
+    assert!(retrying.contains("at step recheck, tries: 1"), "{retrying}");
 
     // Withdraw succeeds on pre-tag `publishing` (no `tag` step).
     let asked = Asked {
