@@ -483,7 +483,9 @@ impl Worker {
         self.forget_gone(&beside);
         // Tried again with the kept checkouts. One that cannot be freed must not keep the
         // builder from starting.
-        if let Err(error) = self.lane.reclaim_shells(None) {
+        let lane = self.lane.clone();
+        let shells = tokio::task::spawn_blocking(move || lane.reclaim_shells(None));
+        if let Err(error) = shells.await.unwrap_or_else(|e| Err(e.into())) {
             tracing::warn!(%error, "cannot free the checkout of a shell yet");
         }
         let mut ownership = h.doc_watch(&owner).await?;

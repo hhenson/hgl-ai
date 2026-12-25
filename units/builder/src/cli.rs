@@ -213,6 +213,16 @@ async fn obey(worker: Worker, mut stops: impl Stream<Item = ()> + Unpin) {
         worker.end_running();
     }
 }
+/// Only the successor holding the service lock consumes a handover.
+async fn clear_handover(h: &dyn Hub, key: &str) -> Result<()> {
+    if let Some(d) = h.doc_get(key).await?
+        && d.value["state"] == "handover"
+    {
+        let active = json!({"state":"active"});
+        h.doc_update(key, active, d.revision).await?;
+    }
+    Ok(())
+}
 /// Serve until the first of `stops`, a handover or a failure, and then until the last
 /// build that runs has ended. While another builder has `builder.lock`, this one is a
 /// standby.
@@ -229,27 +239,26 @@ pub(crate) async fn serve(
     std::fs::create_dir_all(&cfg.root)?;
     let path = cfg.root.join("builder.lock");
     let lock = crate::lock::FileLock::try_lock(&path)?;
+    check_identity(h.as_ref(), &cfg)?;
     let (host, waits) = (cfg.host.clone(), cfg.waits.clone());
-    let (hub, open) = if lock.is_some() {
-        (h.clone(), None)
+    // Before the service starts, which can be given a request to return at once.
+    restore_waits(h.as_ref(), &host, &waits).await?;
+    if lock.is_some() {
+        // Before `up` goes out, so a handover ordered after this start is not consumed.
+        clear_handover(h.as_ref(), &key).await?;
     } else {
-        check_identity(h.as_ref(), &cfg)?;
         tracing::info!("standby: another builder has builder.lock");
-        // Before the service starts, which can be given a request to return at once.
-        restore_waits(h.as_ref(), &host, &waits).await?;
-        let (hub, open) = standby::hub(h.clone(), waits.clone());
-        (hub, Some(open))
-    };
-    let unit = standby::Late::default();
+    }
+    let (hub, open) = standby::hub(h.clone(), waits.clone());
+    let unit = standby::Late::new(lock.is_some());
     let start = || {
         Builder::service(hub.clone())
             .boot(boot, Some(&host))
             .start(unit.clone())
     };
-    let mut running = match lock {
-        Some(_) => None,
-        None => Some(start().await?),
-    };
+    // Health is answered during startup too, before the lane reads the working copies
+    // (hgl-ai#5257). Other requests are returned and no event is taken until it finishes.
+    let mut running = Some(start().await?);
     // Nothing of the lane is touched without the lock, not even its connection.
     let clock = h.clock();
     let begun = {
@@ -259,6 +268,8 @@ pub(crate) async fn serve(
                 None => {
                     let lock = standby::lock(path).await?;
                     tracing::info!("the other builder has ended: taking work");
+                    unit.starting();
+                    clear_handover(h.as_ref(), &key).await?;
                     lock
                 }
             };
@@ -274,7 +285,7 @@ pub(crate) async fn serve(
         tokio::select! {
             begun = begin => begun.map(Some),
             () = ended => Ok(None),
-            () = follow_waits(clock.as_ref(), &waits), if open.is_some() => {
+            () = follow_waits(clock.as_ref(), &waits) => {
                 unreachable!("the waits are followed for ever")
             }
             Some(()) = stops.next() => Ok(None),
@@ -299,30 +310,21 @@ pub(crate) async fn serve(
     let (mut resources, mut owning) = (None, None);
     // A start that fails can have builds that run too, so it ends as any other failure.
     let served: Result<()> = async {
-        // Only the successor holding the service lock consumes a handover.
-        if let Some(d) = h.doc_get(&key).await?
-            && d.value["state"] == "handover"
-        {
-            h.doc_update(&key, json!({"state":"active"}), d.revision)
-                .await?;
-        }
         // First, so that no recovered build starts under the host file's figures alone. To
         // the end of the process, so that a change reaches the steps of a handover too.
         resources = Some(worker.follow_resources(h.clone()).await);
-        let ownership = owning.insert(worker.start(h.clone()).await?);
+        let requests = serve_requests(&worker, h.as_ref(), &mut running, start);
+        tokio::pin!(requests);
+        let ownership = tokio::select! {
+            ownership = worker.start(h.clone()) => owning.insert(ownership?),
+            ended = &mut requests => return ended,
+        };
         unit.begin(Builder::new(contracts, worker.clone()));
         if !worker.is_closing() {
-            match &open {
-                Some(open) => {
-                    open.send_replace(true);
-                }
-                None => running = Some(start().await?),
-            }
+            open.send_replace(true);
             worker.admit();
         }
         let mut control = h.doc_watch(&key).await?;
-        let requests = serve_requests(&worker, h.as_ref(), &mut running, start);
-        tokio::pin!(requests);
         loop {
             tokio::select! {
                 // A stop first: with no service yet, `requests` would start one.
@@ -1501,7 +1503,10 @@ mod tests {
                 stored.filter(|s| s.subject == "evt.builder.up").count()
             };
             let used = async {
-                hub.until(|h| ups(h) == 1).await;
+                let sign = "doc.builder.sign.host-a";
+                let mut signs = builder.doc_watch(sign).await.unwrap();
+                signs.next().await.unwrap().unwrap();
+                assert_eq!(ups(&hub), 1);
                 hub.cut("ack:REQ/1", 0);
                 ask().await;
                 let time = async {
@@ -1522,6 +1527,192 @@ mod tests {
             };
             tokio::join!(service, used).0.unwrap();
         }
+    }
+    /// hgl-ai#5257: a tree list that takes 5 minutes on virtual time reports starting
+    /// health at once, takes no work until it ends, and does not fail the start.
+    #[cfg(feature = "integration")]
+    #[tokio::test(start_paused = true)]
+    async fn a_five_minute_tree_list_reports_starting_health_and_takes_work_after() {
+        use hgl_ai_kit::hub::memory::Ev;
+        use std::io::{BufRead as _, Write as _};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (hub, clock) = hub();
+        hub.only("req.builder.health", &["operator"]);
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let [listed_path, release_path] = ["listed", "release"].map(|name| {
+            let path = dir.join(name);
+            let made = std::process::Command::new("mkfifo").arg(&path).status();
+            assert!(made.unwrap().success());
+            path
+        });
+        // Hold both ends open so a child script never blocks on open if the test ends early.
+        let [_hold_listed, mut release] = [&listed_path, &release_path].map(|path| {
+            std::fs::File::options()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap()
+        });
+
+        let tree = dir.join("tree");
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = list ]; then\n\
+               printf 'listed\\n' > '{}'\n\
+               read -r _ < '{}'\n\
+               printf '[]\\n'\n\
+               exit 0\n\
+             fi\n\
+             exit 2\n",
+            listed_path.display(),
+            release_path.display(),
+        );
+        std::fs::write(&tree, script).unwrap();
+        std::fs::set_permissions(&tree, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = host_a(&dir.join("service"));
+        cfg.tree = tree;
+        let builder = Arc::new(hub.connect("builder.host-a"));
+        let sign_doc = "doc.builder.sign.host-a";
+        // Drain so the build accepted after startup stays queued without invoking `tree make`.
+        builder
+            .doc_create("doc.builder.control.host-a", json!({"state":"draining"}))
+            .await
+            .unwrap();
+        let operator = hub.connect("operator");
+        let (stop, stops) = futures::channel::mpsc::unbounded();
+        let mut served = std::pin::pin!(serve(builder.clone(), cfg, stops));
+
+        let listed = tokio::task::spawn_blocking(move || {
+            let mut line = String::new();
+            let mut file = std::io::BufReader::new(std::fs::File::open(listed_path).unwrap());
+            file.read_line(&mut line).unwrap();
+            line
+        });
+        tokio::select! {
+            ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
+            line = listed => assert_eq!(line.unwrap(), "listed\n"),
+        }
+
+        let health = async || {
+            let draft = Draft::new("req.builder.health", json!({})).host("host-a");
+            let until = operator.clock().now() + chrono::Duration::seconds(90);
+            let Answer::Reply(reply) = operator.request(draft, until).await.unwrap() else {
+                panic!("builder gave no health report within 90s");
+            };
+            let (_, reply) = Reply::of(&reply.body).unwrap();
+            assert_eq!(reply.state, State::Done, "{reply:?}");
+            reply.value.unwrap()
+        };
+        let is_starting = |report: &Value| {
+            let checks = report["checks"].as_array().unwrap();
+            assert!(checks.iter().all(|c| c["level"] == "ok"), "{report}");
+            let starting = |c: &Value| {
+                c["name"] == "starting" && c["detail"] == "reads the working copies"
+            };
+            checks.iter().any(starting)
+        };
+
+        // Health is reported before `tree list` ends, and no sign of life is written yet.
+        let report = tokio::select! {
+            ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
+            report = health() => report,
+        };
+        assert!(is_starting(&report), "{report}");
+        assert!(builder.doc_get(sign_doc).await.unwrap().is_none());
+
+        // Work sent while `tree list` runs is returned and not admitted.
+        let build_id = "20261218-163500-4c2a19";
+        let build_doc = format!("doc.builder.build.{build_id}");
+        let until = operator.clock().now() + chrono::Duration::minutes(10);
+        let ask = Draft::new(
+            "req.builder.run",
+            json!({
+                "id": build_id,
+                "repo": "demo",
+                "head": "1".repeat(40),
+                "purpose": "artifact",
+                "unit": "demo",
+                "cold": true,
+                "measurement": false,
+                "platform": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+            }),
+        )
+        .v(2)
+        .host("host-a");
+        let asker = operator.clone();
+        let asked = tokio::spawn(async move { asker.request(ask, until).await });
+        let sent = |h: &hgl_ai_kit::hub::memory::MemoryHub| {
+            let mut stored = h.stored().into_iter();
+            stored.find(|s| s.decode().is_ok_and(|m| m.env.kind == "req.builder.run"))
+        };
+        tokio::select! {
+            ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
+            () = hub.until(|h| sent(h).is_some()) => {}
+        }
+        let place = sent(&hub).unwrap().place;
+        let wait = std::time::Duration::from_secs(2);
+        tokio::select! {
+            ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
+            () = hub.until(|h| h.events(&place).len() == 1) => {}
+        }
+        assert_eq!(hub.events(&place), [Ev::Nak(wait)]);
+        assert!(builder.doc_get(&build_doc).await.unwrap().is_none());
+
+        // Five virtual minutes pass while `tree list` is still running: start does not fail,
+        // health still reports starting, and the build is still returned and not admitted.
+        clock.advance(chrono::Duration::minutes(5));
+        tokio::time::advance(std::time::Duration::from_secs(300)).await;
+        tokio::select! {
+            ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
+            () = hub.until(|h| h.events(&place).len() == 2) => {}
+        }
+        assert_eq!(hub.events(&place), [Ev::Nak(wait), Ev::Nak(wait)]);
+        assert!(builder.doc_get(&build_doc).await.unwrap().is_none());
+        assert!(builder.doc_get(sign_doc).await.unwrap().is_none());
+        let report = tokio::select! {
+            ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
+            report = health() => report,
+        };
+        assert!(is_starting(&report), "{report}");
+
+        // Once `tree list` finishes, health switches to `executor` and the builder takes work.
+        let mut signs = builder.doc_watch(sign_doc).await.unwrap();
+        release.write_all(b"go\n").unwrap();
+        tokio::select! {
+            ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
+            sign = signs.next() => { sign.unwrap().unwrap(); }
+        }
+        let report = tokio::select! {
+            ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
+            report = health() => report,
+        };
+        assert!(!is_starting(&report), "{report}");
+        let checks = report["checks"].as_array().unwrap();
+        let is_executor = |c: &Value| {
+            c["name"] == "executor" && c["level"] == "ok" && c["detail"] == "host-a"
+        };
+        assert!(checks.iter().any(is_executor), "{report}");
+
+        clock.advance(chrono::Duration::seconds(2));
+        let answer = tokio::select! {
+            ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
+            answer = asked => answer.unwrap().unwrap(),
+        };
+        let Answer::Reply(reply) = answer else {
+            panic!("expected reply after startup: {answer:?}");
+        };
+        let (_, reply) = Reply::of(&reply.body).unwrap();
+        assert_eq!(reply.state, State::Accepted, "{reply:?}");
+        assert_eq!(reply.value, Some(json!({"id": build_id})));
+        let doc = builder.doc_get(&build_doc).await.unwrap().unwrap();
+        assert_eq!(doc.value["status"], "queued", "{}", doc.value);
+
+        stop.unbounded_send(()).unwrap();
+        served.await.unwrap();
     }
     #[tokio::test(start_paused = true)]
     async fn only_the_service_user_can_write_local_controls() {

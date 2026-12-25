@@ -1,6 +1,7 @@
-//! A builder that starts beside the one it replaces (hgl-ai#4090). It is up and healthy
-//! at once, and until it has `builder.lock` it is given no work and touches nothing of
-//! the lane. Moved from `units/tester/src/service/standby.rs`.
+//! A builder that starts beside the one it replaces (hgl-ai#4090), or that has
+//! `builder.lock` and is still reading the working copies and state (hgl-ai#5257). It is
+//! up and healthy at once, and until startup finishes it is given no work. Moved from
+//! `units/tester/src/service/standby.rs`.
 use super::Builder;
 use crate::{lock::FileLock, waits::Live};
 use async_trait::async_trait;
@@ -12,14 +13,20 @@ use hgl_ai_kit::{
 use serde_json::Value;
 use std::{
     path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::watch;
 
 const HEALTH: &str = "req.builder.health";
 const NO_WORK: &str = "no build until the other builder ends";
+const STARTING: &str = "reads the working copies";
+const STARTING_WORK: &str = "no build until startup finishes";
 
-/// `hub` for the service of a standby, and what opens it once this builder has started.
+/// `hub` for the service of a standby or starting builder, and what opens it once this
+/// builder has started.
 pub(crate) fn hub(hub: Arc<dyn Hub>, waits: Live) -> (Arc<dyn Hub>, watch::Sender<bool>) {
     let (open, live) = watch::channel(false);
     (Arc::new(Standby { hub, live, waits }), open)
@@ -32,46 +39,75 @@ pub(crate) async fn lock(path: PathBuf) -> std::io::Result<FileLock> {
 
 /// The unit of a service that can start before its builder, which needs the lane.
 #[derive(Clone, Default)]
-pub(crate) struct Late(Arc<OnceLock<Builder>>);
+pub(crate) struct Late {
+    builder: Arc<OnceLock<Builder>>,
+    /// This builder holds `builder.lock` and is reading the working copies and state.
+    starting: Arc<AtomicBool>,
+}
 
 impl Late {
+    /// `starting`: this builder already holds `builder.lock`; `false` while another holds it.
+    pub(crate) fn new(starting: bool) -> Self {
+        Self {
+            builder: Arc::new(OnceLock::new()),
+            starting: Arc::new(AtomicBool::new(starting)),
+        }
+    }
+
+    /// The other builder has ended and this one holds `builder.lock`.
+    pub(crate) fn starting(&self) {
+        self.starting.store(true, Ordering::Release);
+    }
+
     /// The builder has started. Called once.
     pub(crate) fn begin(&self, builder: Builder) {
-        let _ = self.0.set(builder);
+        let _ = self.builder.set(builder);
+    }
+
+    fn no_work(&self) -> &'static str {
+        if self.starting.load(Ordering::Acquire) {
+            STARTING_WORK
+        } else {
+            NO_WORK
+        }
     }
 }
 
 #[async_trait]
 impl Unit for Late {
     async fn checks(&self, ctx: &Ctx) -> Vec<Check> {
-        match self.0.get() {
-            Some(builder) => builder.checks(ctx).await,
-            None => vec![Check::ok("standby", NO_WORK)],
+        if let Some(builder) = self.builder.get() {
+            return builder.checks(ctx).await;
+        }
+        if self.starting.load(Ordering::Acquire) {
+            vec![Check::ok("starting", STARTING)]
+        } else {
+            vec![Check::ok("standby", NO_WORK)]
         }
     }
     async fn request_host(&self, ctx: &Ctx, m: &Message) -> Result<Option<String>> {
-        match self.0.get() {
+        match self.builder.get() {
             Some(builder) => builder.request_host(ctx, m).await,
             // [`Standby`] lets none through. An error leaves it to the hub.
-            None => Err(HubError::Invalid(NO_WORK.into())),
+            None => Err(HubError::Invalid(self.no_work().into())),
         }
     }
     async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
-        match self.0.get() {
+        match self.builder.get() {
             Some(builder) => builder.request(ctx, m).await,
-            None => Reply::refused(NO_WORK),
+            None => Reply::refused(self.no_work()),
         }
     }
     async fn way(&self, ctx: &Ctx, m: &Message, ov: &Override) -> WayOutcome {
-        match self.0.get() {
+        match self.builder.get() {
             Some(builder) => builder.way(ctx, m, ov).await,
-            None => WayOutcome::Refused(NO_WORK.into()),
+            None => WayOutcome::Refused(self.no_work().into()),
         }
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
-        match self.0.get() {
+        match self.builder.get() {
             Some(builder) => builder.handle(ctx, m).await,
-            None => Handled::Stuck(NO_WORK.into()),
+            None => Handled::Stuck(self.no_work().into()),
         }
     }
 }
@@ -234,5 +270,21 @@ mod tests {
             ("req.builder.log", 2)
         );
         asked.abort();
+    }
+
+    /// hgl-ai#5257
+    #[tokio::test]
+    async fn late_reports_standby_then_starting_until_the_builder_begins() {
+        let (memory, _) = MemoryHub::scripted();
+        let ctx = Ctx {
+            unit: "builder".into(),
+            hub: Arc::new(memory.connect("builder")),
+        };
+        let standby = Late::new(false);
+        assert_eq!(standby.checks(&ctx).await, [Check::ok("standby", NO_WORK)]);
+        standby.starting();
+        assert_eq!(standby.checks(&ctx).await, [Check::ok("starting", STARTING)]);
+        let starting = Late::new(true);
+        assert_eq!(starting.checks(&ctx).await, [Check::ok("starting", STARTING)]);
     }
 }
