@@ -184,8 +184,8 @@ pub async fn login(
 }
 
 async fn read_challenge(
-    stdout: tokio::process::ChildStdout,
-    stderr: tokio::process::ChildStderr,
+    stdout: impl tokio::io::AsyncRead + Unpin,
+    stderr: impl tokio::io::AsyncRead + Unpin,
     out: &mut impl FnMut(&Value),
     shown: &mut Option<String>,
 ) -> Result<(), Failed> {
@@ -217,6 +217,9 @@ async fn read_challenge(
     }
     if !end_out || !end_err {
         return Err(failed("refused", "too much sign-in output"));
+    }
+    if shown.is_none() {
+        return Err(failed("refused", "the CLI showed no device challenge"));
     }
     Ok(())
 }
@@ -300,5 +303,20 @@ mod tests {
         assert_eq!(err.code, None, "{err:?}");
         assert!(err.error.contains("separate"), "{err:?}");
         assert!(!native.exists());
+    }
+
+    #[tokio::test]
+    async fn closed_streams_without_a_challenge_fail_immediately() {
+        let (out_w, out_r) = tokio::io::duplex(64);
+        let (err_w, err_r) = tokio::io::duplex(64);
+        drop((out_w, err_w));
+        let mut lines = Vec::new();
+        let mut shown = None;
+        let res = read_challenge(out_r, err_r, &mut |v| lines.push(v.clone()), &mut shown).await;
+        let err = res.unwrap_err();
+        assert_eq!(err.code, Some("refused"));
+        assert_eq!(err.error, "the CLI showed no device challenge");
+        assert!(lines.is_empty());
+        assert!(shown.is_none());
     }
 }

@@ -4,8 +4,8 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Write as _},
-    os::unix::fs::OpenOptionsExt as _,
+    io::{self, Read as _, Write as _},
+    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -129,22 +129,41 @@ impl Drop for Lock {
     }
 }
 
+fn check_dir_meta(meta: &fs::Metadata) -> bool {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0
+}
+
 pub(super) fn open_lock(file: &Path) -> io::Result<fs::File> {
-    fs::OpenOptions::new()
+    let f = fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(file)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(file)?;
+    let meta = f.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+        return Err(io::Error::other("unsafe kept settings lock file"));
+    }
+    Ok(f)
 }
 
 /// The normalized logins root when it is a safe place to read or persist kept settings:
-/// plain absolute, not a symlink itself, and separate from the native Codex directory.
+/// plain absolute, separate from the native Codex directory, and (when present) a real
+/// directory owned by this user with no group or other write bits.
 pub(super) fn safe_root(logins: &Logins) -> Option<PathBuf> {
     let clean: PathBuf = logins.root.components().collect();
-    if !plain_absolute(&clean) || clean.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+    if !plain_absolute(&clean) {
         return None;
+    }
+    match clean.symlink_metadata() {
+        Ok(m) if check_dir_meta(&m) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        _ => return None,
     }
     let dir = canonical_or_missing(&clean).ok()?;
     if let Some(native) = logins.native.as_deref() {
@@ -161,7 +180,13 @@ pub(super) fn safe_root(logins: &Logins) -> Option<PathBuf> {
 pub fn lock(logins: &Logins) -> Option<(PathBuf, Lock)> {
     let dir = safe_root(logins)?;
     let locked = private_dir(&dir)
-        .and_then(|()| open_lock(&dir.join(LOCK)))
+        .and_then(|()| {
+            let meta = dir.symlink_metadata()?;
+            if !check_dir_meta(&meta) {
+                return Err(io::Error::other("unsafe logins root"));
+            }
+            open_lock(&dir.join(LOCK))
+        })
         .and_then(Lock::wait);
     match locked {
         Ok(lock) => Some((dir, lock)),
@@ -175,5 +200,28 @@ pub fn lock(logins: &Logins) -> Option<(PathBuf, Lock)> {
 }
 
 pub fn read(file: &Path) -> io::Result<Good> {
-    Ok(serde_json::from_slice(&super::auth::read(file)?)?)
+    Ok(serde_json::from_slice(&read_checked(file)?)?)
+}
+
+fn read_checked(path: &Path) -> io::Result<Vec<u8>> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)?;
+    let meta = file.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if !meta.is_file()
+        || meta.uid() != uid
+        || meta.mode() & 0o022 != 0
+        || meta.len() > super::auth::LIMIT
+    {
+        return Err(io::Error::other("unsafe kept settings file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(super::auth::LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > super::auth::LIMIT {
+        return Err(io::Error::other("file too long"));
+    }
+    Ok(bytes)
 }

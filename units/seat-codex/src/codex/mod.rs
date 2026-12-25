@@ -480,6 +480,7 @@ mod tests {
     fn settings_resolve_and_refuse_what_they_do_not_know() {
         let d = tempfile::tempdir().unwrap();
         let host = d.path().join("host.toml");
+        let logins = d.path().join("logins");
         let mut ctx = Ctx::default();
         ctx.env.insert("HOME".into(), d.path().into());
         assert_eq!(
@@ -487,13 +488,13 @@ mod tests {
             PathBuf::from("codex"),
             "no host file: the defaults"
         );
-        std::fs::write(
-            &host,
-            "[seat-codex]\nlogins = \"/l\"\nprogram = \"/bin/codex\"\nhost = \"h\"\nusage_timeout = \"30s\"\ncleanup_timeout = \"9s\"\ndrain_timeout = \"4s\"\n",
-        )
-        .unwrap();
+        let text = format!(
+            "[seat-codex]\nlogins = \"{}\"\nprogram = \"/bin/codex\"\nhost = \"h\"\nusage_timeout = \"30s\"\ncleanup_timeout = \"9s\"\ndrain_timeout = \"4s\"\n",
+            logins.display()
+        );
+        std::fs::write(&host, text).unwrap();
         let c = Config::load(&host, &ctx).unwrap();
-        assert_eq!(c.logins.root, PathBuf::from("/l"));
+        assert_eq!(c.logins.root, logins);
         assert_eq!(c.host, "h");
         assert_eq!(c.usage_timeout, Duration::from_secs(30));
         assert_eq!(c.cleanup().gone, Duration::from_secs(9));
@@ -669,5 +670,70 @@ mod tests {
         let loaded = Config::load(&host, &ctx).unwrap();
         assert_eq!(loaded.cleanup().gone, Duration::from_secs(9));
         assert!(!home.join(".codex").exists());
+
+        // Group/other-writable root is neither read nor written.
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let shared = home.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let planted = shared.join(kept::FILE);
+        std::fs::write(
+            &planted,
+            r#"{"cleanup_timeout":{"secs":99,"nanos":0},"drain_timeout":{"secs":88,"nanos":0}}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let bad_cfg = format!(
+            "[seat-codex]\nlogins = \"{}\"\ncleanup_timeout = \"soon\"\ndrain_timeout = \"0s\"\n",
+            shared.display()
+        );
+        std::fs::write(&host, bad_cfg).unwrap();
+        let looked = Config::look(&host, &ctx).unwrap();
+        let loaded = Config::load(&host, &ctx).unwrap();
+        for c in [looked, loaded] {
+            assert_eq!(c.cleanup().gone, Duration::from_secs(5));
+            assert_eq!(c.cleanup().drain, Duration::from_secs(2));
+        }
+        let good_cfg = format!(
+            "[seat-codex]\nlogins = \"{}\"\ncleanup_timeout = \"9s\"\n",
+            shared.display()
+        );
+        std::fs::write(&host, good_cfg).unwrap();
+        let loaded = Config::load(&host, &ctx).unwrap();
+        assert_eq!(loaded.cleanup().gone, Duration::from_secs(9));
+        assert!(!shared.join(".hgl-settings.lock").exists());
+
+        // Foreign-owned root is rejected when running non-root.
+        let top = std::path::Path::new("/");
+        // SAFETY: geteuid has no preconditions.
+        if top.symlink_metadata().unwrap().uid() != unsafe { libc::geteuid() } {
+            let foreign = Logins {
+                root: top.to_path_buf(),
+                native: None,
+            };
+            assert!(kept::safe_root(&foreign).is_none());
+        }
+
+        // A FIFO at the lock path is rejected immediately without blocking.
+        let fifo_root = home.join("fifo-root");
+        hgl_ai_kit::adaptor::login::private_dir(&fifo_root).unwrap();
+        let fifo = fifo_root.join(".hgl-settings.lock");
+        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: the name is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(kept::open_lock(&fifo).is_err());
+        let _keep_open = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
+        assert!(kept::open_lock(&fifo).is_err());
+        let fifo_cfg = format!(
+            "[seat-codex]\nlogins = \"{}\"\ncleanup_timeout = \"9s\"\n",
+            fifo_root.display()
+        );
+        std::fs::write(&host, fifo_cfg).unwrap();
+        let loaded = Config::load(&host, &ctx).unwrap();
+        assert_eq!(loaded.cleanup().gone, Duration::from_secs(9));
     }
 }
