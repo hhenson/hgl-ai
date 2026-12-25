@@ -13,6 +13,7 @@ use hgl_ai_kit::{Check, Hub, HubError, Time};
 use serde_json::to_value;
 
 use crate::{
+    gate_speed::Speed,
     item::{Failed, Item, ItemState, Said},
     notify::{self, Notification, Notifier},
     settings::{Live, Settings},
@@ -186,13 +187,14 @@ pub struct Sender {
     pub(crate) queue: Arc<Queue>,
     pub(crate) channels: Channels,
     pub(crate) waker: Arc<Waker>,
+    pub(crate) speed: Speed,
 }
 
 impl Sender {
-    /// Deliver what waits and send the wakes, for as long as the service runs. Neither
-    /// waits for the other.
+    /// Deliver what waits, send the wakes and report the speed of the gates, for as long as
+    /// the service runs. None waits for another.
     pub async fn run(self) {
-        tokio::join!(self.deliver(), self.waker.run());
+        tokio::join!(self.deliver(), self.waker.run(), self.speed.run());
     }
 
     async fn deliver(&self) {
