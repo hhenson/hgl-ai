@@ -513,9 +513,9 @@ impl FixtureManager {
         self.starts.set(self.starts.get() + 1);
     }
 
-    /// The profile with the port that the running server chose for its monitor.
-    fn monitored(&self) -> Result<Profile> {
-        let mut profile = self.profile.clone();
+    /// `profile` with the port that the running server chose for its monitor.
+    fn monitored_with(&self, profile: &Profile) -> Result<Profile> {
+        let mut profile = profile.clone();
         let logs = fs::read_to_string(self.dir.join("nats-server.stderr"))?;
         let addr = logs
             .lines()
@@ -523,6 +523,11 @@ impl FixtureManager {
             .context("monitor")?;
         profile.monitor = addr.parse::<std::net::SocketAddr>()?.port();
         Ok(profile)
+    }
+
+    /// The profile with the port that the running server chose for its monitor.
+    fn monitored(&self) -> Result<Profile> {
+        self.monitored_with(&self.profile)
     }
 
     /// The running server reads `conf`, with what `launch` changed in its file.
@@ -557,6 +562,9 @@ impl Manager for FixtureManager {
     }
     fn health(&self, paths: &Paths) -> Result<()> {
         crate::linux::health(&self.monitored()?, paths)
+    }
+    fn live_limits_match(&self, p: &Profile, paths: &Paths) -> Result<bool> {
+        crate::linux::live_limits_match(&self.monitored_with(p)?, paths)
     }
     fn inspect(&self, paths: &Paths, installed: bool) -> Result<Option<u32>> {
         if installed {
