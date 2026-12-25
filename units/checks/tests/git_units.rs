@@ -123,6 +123,7 @@ fn platform_and_release_list_checks_in_a_git_checkout() {
     );
     repo.write("units/release/Cargo.toml", "[package]\n");
     repo.write("units/release/Cargo.lock", &lock());
+    repo.write("units/release/pack.sh", "#!/bin/sh\n");
     // A release list with sync and release entries and no `platform` or `package` rows passes.
     repo.write(
         "units/release/release.toml",
@@ -139,12 +140,26 @@ fn platform_and_release_list_checks_in_a_git_checkout() {
     repo.commit();
     assert_output(repo.check("units", &[]), 0, &["units: pass"]);
 
-    // Deleting the compile/pack step when `pack.sh` exists is rejected even with `fmt` left.
-    repo.write("units/tree/pack.sh", "#!/bin/sh\n");
+    // Deleting compile (even without `pack.sh`) while `src/` exists is rejected.
+    repo.write("units/tree/src/lib.rs", "pub fn x() {}\n");
     repo.write(
         "units/tree/recipe.toml",
         "repo = \"demo\"\nunit = \"tree\"\n\
          [[step]]\nname = \"fmt\"\nrun = \"cargo fmt --check\"\n",
+    );
+    repo.commit();
+    assert_output(
+        repo.check("units", &[]),
+        3,
+        &["units/tree/recipe.toml: recipe: no step builds on linux-x86_64"],
+    );
+
+    // Syntax-check-only `sh -n pack.sh` does not count as building.
+    repo.write("units/tree/pack.sh", "#!/bin/sh\n");
+    repo.write(
+        "units/tree/recipe.toml",
+        "repo = \"demo\"\nunit = \"tree\"\n\
+         [[step]]\nname = \"compile\"\nrun = \"sh -n pack.sh\"\n",
     );
     repo.commit();
     assert_output(

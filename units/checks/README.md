@@ -35,22 +35,25 @@ valid (`design/v3/5-build-and-change.md`):
 - Each platform in a unit's `unit.toml` `platforms`, each platform on which
   `units/release/release.toml` carries that unit, and (for `release`) each package's
   `made_on` platform must have a non-omitted pull-request step in the unit's `recipe.toml`
-  for that OS and architecture that reaches a non-no-op command (and, when `pack.sh` is
-  present in the unit, a build or pack command rather than format/lint alone), or be
-  recorded in `left_out` (`what = "platform"`).
+  for that OS and architecture that reaches a non-no-op command (and, when `src/` or
+  `pack.sh` is tracked in the unit, runs `cargo build`/`cargo rustc` or a tracked script
+  under the unit in `cwd = "."` without shell flags such as `-n` or `-c`), or be recorded
+  in `left_out` (`what = "platform"`).
 - When `units/release/release.toml` has `[[release.platform]]` rows, each carried unit's
   `recipe.toml` must cover pull-request, main and release triggers (in one step or split
   across steps) in `cwd = "."` with `target` equal to the release target, not omitted by
   `left_out`, no build-altering `env`, and a `cargo build` (or `cargo rustc`) command
-  (preceded only by plain `cargo` commands) passing `--target` and the exact release
+  (preceded only by plain `cargo` commands, with any leading `set` limited to `-e`/`-u`/`-x`
+  and `-o errexit`/`nounset`/`pipefail`/`xtrace`) passing `--target` and the exact release
   `options` (allowing only output-formatting flags, preserving the order of repeated
   override flags such as `--config`), or record the target (`what = "target"`) or platform
   (`what = "platform"`) in `left_out`.
 - When `units/release/release.toml` has `[[release.package]]` rows,
   `units/release/recipe.toml` must cover pull-request, main and release triggers on
   `made_on` in `cwd = "."` with `package` equal to the package name, not omitted by
-  `left_out`, and a reachable non-format/lint build or pack command, or record the package
-  (`what = "package"`) or `made_on` platform (`what = "platform"`) in `left_out`.
+  `left_out`, and a reachable `cargo build`/`cargo rustc` or tracked unit script command,
+  or record the package (`what = "package"`) or `made_on` platform (`what = "platform"`)
+  in `left_out`.
 
 `release-list` checks `units/release/release.toml` for TOML syntax, required `release`
 entries (`version` with `scheme` and `tag`, `trigger` with `kind`), `sync` entries with
