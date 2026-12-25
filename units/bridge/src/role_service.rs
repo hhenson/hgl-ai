@@ -24,6 +24,19 @@ pub(super) struct Job {
     pub read: Option<kit::About>,
 }
 
+impl Job {
+    /// Keep the vendor account fingerprint from the login reading that let the
+    /// model start with the turn in the seat's document, or explicit `null`
+    /// when no reading stood at start so a later reading cannot fill in for a
+    /// new turn (hgl-ai#5247).
+    pub fn with_account(&mut self, account: Option<&str>) {
+        let value = account
+            .filter(|s| accounts::is_fingerprint(s))
+            .map_or(Value::Null, |s| json!(s));
+        self.turn[accounts::TURN_ACCOUNT] = value;
+    }
+}
+
 pub(super) struct TurnOut {
     pub outcome: String,
     pub ending: Option<Value>,
@@ -62,7 +75,12 @@ pub(super) async fn turn(
     };
     let (result, ()) = tokio::join!(run, endpoint.serve(stopped, &handler));
     let result = result?;
-    let (mut out, sends) = take(&job, &handler, &result).await?;
+    finish_result(&job, &handler, result).await
+}
+
+/// Apply the command's result and deliver its messages through `handler`.
+pub(super) async fn finish_result(job: &Job, handler: &Handler, result: Value) -> Result<TurnOut> {
+    let (mut out, sends) = take(job, handler, &result).await?;
     if !sends {
         return Ok(out);
     }
@@ -85,6 +103,9 @@ pub(super) async fn turn(
             )
         });
         if let Err(error) = handler.send_as(message, stable).await {
+            if error.is::<note_send::NoAccount>() {
+                continue;
+            }
             let mut failed = TurnOut::failed("crashed");
             failed.model_ran = out.model_ran;
             // The round end and the session stand, whatever became of the message.

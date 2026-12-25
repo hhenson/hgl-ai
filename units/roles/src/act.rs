@@ -23,6 +23,8 @@ use std::{io::BufRead, path::Path, sync::LazyLock};
 
 const KIND: &str = "evt.roles.proposed";
 const NOT_DEPUTY: &str = "hgl-ai act: only a turn of the deputy proposes an act";
+const WOKEN: &str =
+    "an event woke this turn, and only a turn for the owner's words proposes an act";
 const ACTS: &str = "task, pass, decision, priority, rule, way, again, end-run, land or deploy";
 /// Characters of a sentence and of a decision's line at most (`evt.roles.proposed.v1`).
 const LINE_MAX: usize = 300;
@@ -578,7 +580,8 @@ fn change(key: &str, value: &mut Value, by: &str, rules: Option<&Value>) -> Resu
 /// The proposal of `act` in the turn `j`. `rules` are for an act that rests on them, or say why
 /// they were not read.
 fn made(j: &Job, act: Act, rules: Result<Value, String>) -> Result<Made> {
-    let own = crate::said::thread(j).unwrap_or_default();
+    ensure!(!j.woken(), WOKEN);
+    let own = crate::said::thread(j).context("this turn names no thread")?;
     ensure!(
         act.thread == own,
         "--thread {}: this turn proposes in {own} alone, whose words it was given",
@@ -731,6 +734,9 @@ impl TurnHandler<'_> {
     ) -> Result<Value, String> {
         if !self.job.deputy() {
             return Err(NOT_DEPUTY.into());
+        }
+        if self.job.woken() {
+            return Err(format!("nothing was proposed: {WOKEN}"));
         }
         let act = |given: &Value| Act::deserialize(given).map_err(|_| "not a turn request");
         let refused = |e: anyhow::Error| format!("nothing was proposed: {e:#}");

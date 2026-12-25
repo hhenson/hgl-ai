@@ -160,6 +160,10 @@ impl Endpoint {
         timeout(EXCHANGE_TIMEOUT, write.write_all(&reply)).await??;
         if let Some((name, value)) = read {
             handler.job.reads.reply(handler.job, &name, &value, &reply);
+            let (found, searched) = crate::deputy::found(handler.job, &value, &reply);
+            let mut out = handler.out.borrow_mut();
+            out.found.extend(found);
+            out.searched.extend(searched);
         }
         Ok(())
     }
@@ -184,7 +188,11 @@ impl Endpoint {
         let (name, value) = operation(request.asked).ok_or(NO_REQUEST)?;
         let sent = match name.as_str() {
             "draft" => handler.send(given::<Draft>(value)?)?,
-            "ask" => handler.ask(given::<Words>(value)?, gone).await?,
+            "ask" => {
+                let words = given::<Words>(value)?;
+                crate::deputy::look(bridge, handler.job, &handler.out, words.thread()).await?;
+                handler.ask(words, gone).await?
+            }
             "act" => handler.act(value, bridge, gone).await?,
             "merge_again" => handler.merge_again(given::<Again>(value)?, gone).await?,
             "record" => handler.record(given::<Wanted>(value)?, gone).await?,

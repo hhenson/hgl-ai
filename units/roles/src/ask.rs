@@ -29,6 +29,12 @@ pub struct Words {
     body: Value,
 }
 
+impl Words {
+    pub fn thread(&self) -> Option<&str> {
+        self.thread.as_deref()
+    }
+}
+
 pub async fn send_in_turn(
     env: &crate::Env,
     args: &[String],
@@ -443,19 +449,30 @@ impl TurnHandler<'_> {
         gone: impl Future<Output = ()>,
     ) -> Result<Value, String> {
         let j = self.job;
-        // First of all: a mask can be longer than what it hides, and the checks are of what
+        crate::links::name_event(j, &mut words.body);
+        // Before the checks: a mask can be longer than what it hides, and they are of what
         // goes out (hgl-ai#3574).
         masked(&mut words.body);
         if j.deputy() {
-            if let Some(why) = crate::deputy::refusal(j, words.thread.as_deref(), &words.body) {
-                return Err(why);
-            }
+            let may = || {
+                let out = self.out.borrow();
+                let why = crate::deputy::refusal(j, &out, words.thread(), &words.body);
+                why.map_or(Ok(()), Err)
+            };
+            may()?;
             tokio::select! {
                 // A check with nothing to fetch is over at once, and must not win from it.
                 biased;
                 () = gone => return Err("the command that asked is gone".into()),
-                checked = crate::links::check(j, &self.trees.git.stop, &words.body) => checked?,
+                checked = crate::links::check(
+                    j,
+                    &self.trees.git.stop,
+                    words.thread(),
+                    &words.body,
+                ) => checked?,
             }
+            // Another message can have been taken while the links were looked up.
+            may()?;
         }
         self.to_owner(words).map_err(|e| e.to_string())
     }

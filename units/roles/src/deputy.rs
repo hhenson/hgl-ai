@@ -1,7 +1,9 @@
 //! The deputy's turn for the owner's words in a thread (hgl-ai#3961; design/v3/9-chat.md,
 //! "The deputy"). No session is kept: each turn starts from the base layers, the thread's
 //! record and what was done since the seat's last turn. It has no tree, no round end and no
-//! handoff. It can only answer in that thread, and propose an act there ([`crate::act`]).
+//! handoff. It can only answer in that thread, and propose an act there ([`crate::act`]). An
+//! event that wakes it has a turn of the same kind (hgl-ai#3986), in which it writes in the
+//! thread of the event's subject.
 use crate::{
     Env, act,
     ask::{self, KIND},
@@ -9,17 +11,22 @@ use crate::{
     base,
     job::{Job, id},
     limits::Limits,
+    note_send::Outbox,
+    prepared::Bridge,
     prompt,
     relay::{self, THREADS},
     soft_limit::Control,
 };
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Result, ensure};
 use hgl_ai_kit::clock::parse_stamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::io::Write;
+use std::{cell::RefCell, io::Write};
 
 pub const ROLE: &str = "deputy";
+
+/// The notifier's note that an event wants the deputy (`wakes` in the rules).
+pub const WAKE: &str = "note.wake";
 
 /// The thread that the note's words are in, as the bridge read it when the turn started.
 #[derive(Deserialize)]
@@ -28,23 +35,41 @@ pub struct Thread {
     pub record: Value,
 }
 
-/// The owner's ways of working that are for the role.
-#[derive(Deserialize)]
-pub struct Ways {
-    pub revision: u64,
-    pub lines: Vec<Way>,
+/// The thread that the turn writes in: that of the owner's words, or the one that the event is
+/// of. `None`: the event's link is of no thread.
+pub fn thread(j: &Job) -> Option<&str> {
+    if !j.woken() {
+        return crate::said::thread(j);
+    }
+    // As the notifier links a thread of the console.
+    let link = j.items()[0].note["body"]["event"]["link"].as_str()?;
+    let (_, id) = link.rsplit_once("/t/")?;
+    ask::names_thread(id).then_some(id)
 }
 
-#[derive(Deserialize)]
-pub struct Way {
-    pub id: String,
-    pub text: String,
+/// Whether `body` is a wake's: an event with its link, at a stage that sends a note.
+fn wakes(body: &Value) -> bool {
+    let text = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+    let event = &body["event"];
+    let until = body.get("until");
+    ["kind", "title", "link"]
+        .iter()
+        .all(|key| text(&event[*key]))
+        && event["id"].as_str().is_some_and(id)
+        && body.get("more").is_none_or(Value::is_u64)
+        && match body["stage"].as_str() {
+            Some("beside") => until.is_none(),
+            Some("instead") => {
+                until.is_some_and(|t| t.as_str().is_some_and(|t| parse_stamp(t).is_some()))
+            }
+            _ => false,
+        }
 }
 
 /// The one note of the turn. [`Job::parse`] has checked the seat and the binding.
 pub fn check(j: &Job) -> Result<()> {
     let [item] = j.items() else {
-        anyhow::bail!("expected one note of the owner")
+        anyhow::bail!("expected one note")
     };
     let (env, body) = (&item.note["env"], &item.note["body"]);
     let addressed = match (env.get("to"), env.get("to_parts")) {
@@ -52,6 +77,15 @@ pub fn check(j: &Job) -> Result<()> {
         (None, Some(parts)) => *parts == j.seat,
         _ => false,
     };
+    let words = || {
+        env["kind"] == "note.said"
+            && env["sender"] == "owner"
+            && body["text"].as_str().is_some_and(|s| !s.trim().is_empty())
+            && body
+                .get("message")
+                .is_none_or(|m| m.as_str().is_some_and(id))
+    };
+    let wake = || env["kind"] == WAKE && env["sender"] == "notifier" && wakes(body);
     ensure!(
         j.create.is_none()
             && j.owed.is_none()
@@ -60,57 +94,210 @@ pub fn check(j: &Job) -> Result<()> {
             && item.delivery > 0
             && item.seq > 0
             && env["id"].as_str().is_some_and(id)
-            && env["kind"] == "note.said"
             && env["v"] == 1
-            && env["sender"] == "owner"
             && addressed
-            && body["text"].as_str().is_some_and(|s| !s.trim().is_empty())
-            && body
-                .get("message")
-                .is_none_or(|m| m.as_str().is_some_and(id)),
-        "the deputy's turn takes one note.said of the owner, in a new session"
+            && (words() || wake()),
+        "the deputy's turn takes one note.said of the owner or one note.wake of the notifier, \
+         in a new session"
     );
-    let thread = crate::said::thread(j).filter(|id| ask::names_thread(id));
-    let thread = thread.context("the owner's words name no thread to answer in")?;
+    let thread = thread(j).filter(|id| ask::names_thread(id));
+    ensure!(
+        thread.is_some() || j.woken(),
+        "the owner's words name no thread to answer in"
+    );
     ensure!(
         j.owner_thread
             .as_ref()
-            .is_none_or(|t| t.record["id"] == thread),
+            .is_none_or(|t| t.record["id"].as_str() == thread),
         "the record is not of the thread that the note names"
     );
     ensure!(
         j.since.as_deref().is_none_or(|s| parse_stamp(s).is_some()),
         "`since` is no time"
     );
-    let line = |w: &Way| {
-        !w.id.is_empty() && !w.text.trim().is_empty() && !w.text.contains(char::is_control)
-    };
-    ensure!(
-        j.ways
-            .as_ref()
-            .is_none_or(|w| w.revision > 0 && w.lines.iter().all(line)),
-        "a way of working is one line with its id"
-    );
     Ok(())
 }
 
-/// Why the deputy may not say `body` in `thread`, if it may not.
-pub fn refusal(j: &Job, thread: Option<&str>, body: &Value) -> Option<String> {
-    let own = crate::said::thread(j).unwrap_or_default();
+/// What the event that woke the turn is of, where its title names that: the unit of a
+/// roll-back, else a task or a repository. The note has no field for it (hgl-ai#5138), so
+/// this reads the beginning that the notifier gives a title (`units/notifier/src/item.rs`),
+/// which stands before every word of a reason. Any other title has no subject.
+pub fn subject(j: &Job) -> Option<String> {
+    let event = &j.items()[0].note["body"]["event"];
+    let title = event["title"].as_str()?;
+    const REPO: &str = "[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}";
+    let form = match event["kind"].as_str()? {
+        "evt.deploy.rolled_back" => {
+            "^([a-z][a-z0-9-]{0,31}) [0-9a-f]{12} rolled back on ".to_owned()
+        }
+        "evt.coordinator.decision" | "evt.builder.fault" | "evt.release.stopped" => {
+            format!("^({REPO}(?:#[0-9]+)?)[ :]")
+        }
+        "evt.receiver.report" => format!("^landing on ({REPO}(?:#[0-9]+)?)[ :]"),
+        kind if kind.ends_with(".override") => {
+            format!("^override [a-z0-9-]+ [a-z0-9-]+ ({REPO}#[0-9]+) ")
+        }
+        _ => return None,
+    };
+    // This stands where the event names no repository. A unit can be called `the`.
+    let on = title.strip_prefix("landing on ").unwrap_or(title);
+    if on.starts_with("the fleet ") || on.starts_with("the fleet:") {
+        return None;
+    }
+    let form = regex::Regex::new(&form).expect("static pattern");
+    Some(form.captures(title)?.get(1)?.as_str().to_owned())
+}
+
+/// Whether `text` has `subject` as a word of its own. Unit owner finds a word inside a longer
+/// one too.
+fn has(text: &str, subject: &str) -> bool {
+    // The mark of a cut is part of its word, which is not whole then.
+    let part = |c: char| c.is_alphanumeric() || "_-.#\u{2026}".contains(c);
+    let mut words = text.split(|c: char| !part(c));
+    words.any(|word| word.trim_matches('.').eq_ignore_ascii_case(subject))
+}
+
+fn text<'a>(of: &'a Value, key: &str) -> &'a str {
+    of[key].as_str().unwrap_or_default()
+}
+
+/// Whether `row`, a thread of a search's answer, names `subject` in its title or in a
+/// sentence that was found.
+fn names(row: &Value, subject: &str) -> bool {
+    let mut hits = row["hits"].as_array().into_iter().flatten();
+    has(text(row, "title"), subject)
+        || hits.any(|hit| {
+            let sentence = ["before", "hit", "after"].map(|key| text(hit, key));
+            has(&sentence.concat(), subject)
+        })
+}
+
+/// Whether a thread's `record` names `subject`: by its issue, or in any text that unit owner
+/// searches. A search's answer has neither the issue nor what was asked.
+fn about(record: &Value, subject: &str) -> bool {
+    let own = ["title", "issue", "context", "question", "reason", "example"];
+    if own.iter().any(|key| has(text(record, key), subject)) {
+        return true;
+    }
+    let lists: [(&str, &[&str]); 3] = [
+        ("options", &["line", "consequence"]),
+        ("messages", &["body"]),
+        ("decisions", &["line"]),
+    ];
+    let listed = lists.iter().any(|(list, keys)| {
+        let mut all = record[*list].as_array().into_iter().flatten();
+        all.any(|one| keys.iter().any(|key| has(text(one, key), subject)))
+    });
+    let answer = &record["answer"];
+    listed
+        || ["text", "note"]
+            .iter()
+            .any(|key| has(text(answer, key), subject))
+}
+
+/// The threads in the bridge's answer `line` to a woken run's request `send`, whatever words
+/// it searched for: those that name the event's subject there, and all of them. The run may
+/// write in one of the first, and in another once [`look`] has read its record.
+pub fn found(j: &Job, send: &Value, line: &[u8]) -> (Vec<String>, Vec<String>) {
+    let (mut named, mut all) = (Vec::new(), Vec::new());
+    if !j.woken() || send["kind"] != THREADS {
+        return (named, all);
+    }
+    let Some(subject) = subject(j) else {
+        return (named, all);
+    };
+    let answer = value(line).unwrap_or_default();
+    for row in answer["threads"].as_array().into_iter().flatten() {
+        let Some(id) = row["id"].as_str().filter(|id| ask::names_thread(id)) else {
+            continue;
+        };
+        if names(row, &subject) {
+            named.push(id.into());
+        }
+        all.push(id.into());
+    }
+    (named, all)
+}
+
+/// Before a woken run writes in `to`: where a search returned that thread and its answer does
+/// not show the event's subject, read the thread's record for it.
+pub async fn look(
+    bridge: Option<&Bridge>,
+    j: &Job,
+    out: &RefCell<Outbox>,
+    to: Option<&str>,
+) -> Result<(), String> {
+    let waits = |id: &&str| {
+        let out = out.borrow();
+        out.searched.contains(*id) && !out.found.contains(*id)
+    };
+    if !j.woken() || thread(j).is_some() {
+        return Ok(());
+    }
+    let (Some(id), Some(subject)) = (to.filter(waits), subject(j)) else {
+        return Ok(());
+    };
+    let bridge = bridge.ok_or("this turn has no bridge")?;
+    let asked = json!({"doc":format!("doc.owner.thread.{id}")});
+    let read = match relay::own(bridge, "read", &asked).await {
+        Ok(Some(line)) => value(&line),
+        Ok(None) => Err("no answer came".into()),
+        Err(why) => Err(why),
+    };
+    // The bridge's answer for a document that is not there is no error.
+    let read = read.and_then(|record| match record.is_object() {
+        true => Ok(record),
+        false => Err("it is not there".into()),
+    });
+    let record = read.map_err(|why| {
+        format!("nothing is written in {id}, since its record was not read: {why}. Try again")
+    })?;
+    if about(&record, &subject) {
+        out.borrow_mut().found.insert(id.into());
+    }
+    Ok(())
+}
+
+/// Why the deputy may not say `body` in `thread`, if it may not. `out`: what the run gave to
+/// send before, and what it found.
+pub fn refusal(j: &Job, out: &Outbox, thread: Option<&str>, body: &Value) -> Option<String> {
+    let given = self::thread(j);
     if body["type"] != "message" {
+        let own = given.unwrap_or("ID");
         return Some(format!(
             "the deputy opens and withdraws no question. Ask back in the thread: `hgl-ai ask \
              reply {own} --asks-back --body-file -`"
         ));
     }
-    if thread != Some(own) {
-        return Some(format!(
-            "this turn answers in {own} alone, whose words it was given"
-        ));
+    if j.woken() && out.messages.iter().any(ask::is_words) {
+        return Some("an event gets one message, and this turn has sent it".into());
     }
+    match given {
+        Some(own) if thread != Some(own) => {
+            return Some(format!("this turn writes in {own} alone"));
+        }
+        None if !thread.is_some_and(|id| out.found.contains(id)) => {
+            return Some(match subject(j) {
+                Some(subject) => format!(
+                    "this turn writes only in a thread that it found for the subject of the \
+                     event, and that names {subject} as a word of its own. Search with `hgl-ai \
+                     thread find {subject}`. If none is found, write nothing"
+                ),
+                None => "this turn has no thread to write in: the title of the event names no \
+                         subject. Write nothing"
+                    .into(),
+            });
+        }
+        _ => {}
+    }
+    let own = thread.unwrap_or_default();
     if body.get("outcome").is_some() {
-        let why = "the deputy changes nothing, so it has no outcome to state. Propose the \
-                   act with `hgl-ai act`, and say so without --outcome";
+        let why = if j.woken() {
+            "the deputy changes nothing, so it has no outcome to state. Say it without --outcome"
+        } else {
+            "the deputy changes nothing, so it has no outcome to state. Propose the \
+             act with `hgl-ai act`, and say so without --outcome"
+        };
         return Some(why.into());
     }
     let mark = mark(own, "");
@@ -147,7 +334,7 @@ fn mark(thread: &str, message: &str) -> String {
 /// Put before the links of `body` one for each of `answered`. A record at its bound keeps
 /// the first links.
 fn link(j: &Job, answered: &[&str], body: &mut Value) {
-    let thread = crate::said::thread(j).unwrap_or_default();
+    let thread = thread(j).unwrap_or_default();
     let mut links: Vec<_> = answered
         .iter()
         .map(|m| json!({"to":mark(thread, m),"text":"the message answered"}))
@@ -183,8 +370,11 @@ fn covered(j: &Job, message: &str) -> bool {
     answers(j, messages(j).iter().chain(whole), message)
 }
 
-/// The owner's message that the note is of.
+/// The owner's message that the note is of. A wake is of none.
 fn own(j: &Job) -> Option<&str> {
+    if j.woken() {
+        return None;
+    }
     j.items()[0].note["body"]["message"].as_str()
 }
 
@@ -331,7 +521,11 @@ const PROPOSED: &str = "My run ended without an answer in words, but it proposed
 
 /// Say in the thread that no answer comes, where nothing else does. A run that died is not
 /// this turn's to state: its note runs once more, and then the bridge says that it is over.
+/// Nobody waits for a word on an event, which goes to the owner by itself.
 fn tell(j: &Job, result: &mut Value) {
+    if j.woken() {
+        return;
+    }
     let thread = crate::said::thread(j).unwrap_or_default();
     let sent = result["messages"].as_array().map_or(&[][..], Vec::as_slice);
     if ask::replied(sent, thread, false) {

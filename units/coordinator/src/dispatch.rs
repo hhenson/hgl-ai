@@ -23,6 +23,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod closing;
+mod held;
 mod landing;
 mod reading;
 mod routing;
@@ -108,7 +109,8 @@ pub struct Dispatch {
     pub landing: crate::LandingSettings,
     pub bind_seconds: u32,
     pub tuning: crate::Live,
-    /// The tasks' rows, for the next message.
+    /// What the next message goes on with: the tasks' rows and the documents of the
+    /// other units.
     pub kept: Kept,
 }
 
@@ -521,7 +523,7 @@ impl Journal {
         let loaded;
         let (mut journal, revision) = match crate::evidence::recover::<Self>(hub, KEY).await? {
             Some((mut journal, revision)) => {
-                loaded = reading.loaded(Some((revision, &journal.row)))?;
+                loaded = reading.loaded(hub, Some((revision, &journal.row))).await?;
                 if journal.row.task != *task {
                     journal.row.archive(hub, revision).await?;
                     journal.row = Row::read(hub, task).await?;
@@ -529,7 +531,7 @@ impl Journal {
                 (journal, Some(revision))
             }
             None => {
-                loaded = reading.loaded(None)?;
+                loaded = reading.loaded(hub, None).await?;
                 let row = Row::read(hub, task).await?;
                 (
                     Self {
@@ -633,7 +635,11 @@ impl Journal {
 
     /// The places taken, whether the owner is asked or not. This only reads.
     async fn bound(&mut self, hub: &dyn Hub) -> Result<Snapshot> {
-        let mut s = self.reading.seats(hub).await?;
+        let reserved = self.reservations.iter().map(|(w, _)| w);
+        let reserved = reserved.chain(self.reserved_asks.iter().map(|r| &r.worker));
+        let named = reserved.map(|w| &w.task).chain([&self.row.task]);
+        let named: Vec<_> = named.collect();
+        let mut s = self.reading.seats(hub, &named).await?;
         self.judged = Some(self.reading.began());
         // Only a bind is settled by the bridge consuming its number. A worker
         // can still show as cleared while its next lifetime's bind is open.
@@ -708,17 +714,11 @@ async fn unread_by(hub: &dyn Hub, m: &Message) -> Result<Option<Unreadable>> {
 }
 
 async fn documents(hub: &dyn Hub, prefix: &str, reads: usize) -> Result<Vec<Value>> {
-    let docs = keyed(hub, prefix, reads).await?;
-    Ok(docs.into_iter().map(|(_, value)| value).collect())
-}
-
-async fn keyed(hub: &dyn Hub, prefix: &str, reads: usize) -> Result<Vec<(String, Value)>> {
     // One after the other, each would cost a round trip to the hub (#4679).
     futures::stream::iter(hub.doc_keys(prefix).await?)
         .map(|name| async move {
             let doc = hub.doc_get(&name).await?;
-            let value = doc.context("document moved during admission")?.value;
-            anyhow::Ok((name, value))
+            anyhow::Ok(doc.context("document moved during admission")?.value)
         })
         .buffered(reads)
         .try_collect()
@@ -803,10 +803,9 @@ async fn reconcile(
 
 /// The places taken now, as a decision counts them. This only reads: the
 /// records are written and tidied by the steps that run beside it.
-pub(crate) async fn places(hub: &dyn Hub, tuning: crate::Tuning) -> Result<Snapshot> {
-    let reading = Reading::new(&Kept::default(), tuning);
+pub(crate) async fn places(hub: &dyn Hub, reading: Reading) -> Result<Snapshot> {
     let Some(doc) = hub.doc_get(KEY).await? else {
-        return reading.seats(hub).await;
+        return reading.seats(hub, &[]).await;
     };
     let mut journal: Journal = crate::evidence::decode(hub, doc.value).await?;
     journal.reading = reading;
@@ -958,7 +957,7 @@ async fn left_to_owner(hub: &dyn Hub, reading: &Reading, m: &Message) -> Result<
     } else {
         return Ok(false);
     };
-    let mut s = reading.seats(hub).await?;
+    let mut s = reading.seats(hub, &[&task]).await?;
     let row = Box::pin(Row::newest(hub, &task)).await?;
     if !row.asks_owner(hub, reading).await?.is_empty() {
         s.asked.insert(task.clone());
@@ -1028,7 +1027,7 @@ impl Handling<'_> {
         let rules = rules(hub).await?;
         let reads = self.tuning.get().history_reads;
         let mut open = Vec::new();
-        for row in rows.iter().filter(|r| !r.work.ended) {
+        for row in &rows {
             let mut review = row.review.clone();
             review.writers.recover(hub, &row.task, None, reads).await?;
             open.push((&row.task, review));
@@ -1137,7 +1136,7 @@ impl Handling<'_> {
     /// The seat documents that cannot be read, for the health check.
     async fn seat_documents(&self, hub: &dyn Hub) -> Check {
         const NAME: &str = "seat-documents";
-        let faults = match self.reading.seats(hub).await {
+        let faults = match self.reading.seats(hub, &[]).await {
             Ok(s) => s.faults,
             Err(e) => vec![format!("they cannot be looked at: {e}")],
         };
@@ -1308,7 +1307,8 @@ impl Handling<'_> {
             // One that the route could not come to is tried again. Its host is
             // not known to be silent any more.
             let row = Box::pin(Row::newest(hub, task)).await?;
-            let unread = self.reading.seats(hub).await?.unread.remove(task);
+            let mut seats = self.reading.seats(hub, &[task]).await?;
+            let unread = seats.unread.remove(task);
             if let Some(why) = unread.filter(|_| !row.work.ended) {
                 // The entry stays as long as the fault does.
                 self.read_later(hub, task, trigger, &Unreadable(why))
@@ -1356,10 +1356,9 @@ impl Handling<'_> {
     /// `task`: the place is one of `tasks_in_hand`. A task that waits for it
     /// can have another word, as where its account is spent too.
     async fn fill_moved(&self, hub: &dyn Hub, trigger: u64, task: bool) -> Result<()> {
-        let Some((mut all, _)) = self.reading.rows(hub).await? else {
+        let Some((all, _)) = self.reading.rows(hub).await? else {
             return Ok(());
         };
-        all.retain(|r| !r.work.ended);
         let reviews = all.iter().any(|r| r.routing.waits_for_room());
         let room = |r: &Row| r.wants_room && (task || r.parked == Some(For::Room));
         // The review of a landed change is not among the reviews above.
@@ -1663,43 +1662,42 @@ impl Handling<'_> {
         // another task, or a wake, is no event of this one.
         let turn = if freed { 0 } else { trigger.saturating_sub(1) };
         let due = row.work.labels_at.max(turn);
-        for (task, doc) in self.reading.slots(hub, s).await?.iter() {
-            if *task == row.task {
-                let folded = &doc["folded"];
-                let place = folded["place"].as_u64().context("missing state place")?;
-                if place < due {
-                    row.await_state(due);
-                    return Ok(None);
-                }
-                queued = Some(
-                    doc["queue"].is_object()
-                        && doc.get("closed_at").is_none()
-                        && doc.get("landed").is_none(),
+        let tasks = self.reading.slots(hub, s).await?;
+        for doc in tasks.of(&row.task) {
+            let doc = &doc.value;
+            let folded = &doc["folded"];
+            let place = folded["place"].as_u64().context("missing state place")?;
+            if place < due {
+                row.await_state(due);
+                return Ok(None);
+            }
+            queued = Some(
+                doc["queue"].is_object()
+                    && doc.get("closed_at").is_none()
+                    && doc.get("landed").is_none(),
+            );
+            if queued == Some(true) {
+                let anchor = (
+                    row.work.labels_at,
+                    row.label_id.as_deref().context("missing label id")?,
                 );
-                if queued == Some(true) {
-                    let anchor = (
-                        row.work.labels_at,
-                        row.label_id.as_deref().context("missing label id")?,
-                    );
-                    let through = (place, folded["id"].as_str().context("missing folded id")?);
-                    // A label read again for a new lifetime is folded, and
-                    // can come after the event that lets the task in.
-                    let known = if freed { row.work.labels_at } else { 0 };
-                    for label in
-                        crate::timeline::labels(hub, &row.task, anchor, through, &row.review)
-                            .await?
-                    {
-                        // A later trigger will handle its own labels. Recover
-                        // any intervening label skipped before this turn.
-                        if label.place > trigger.max(known) {
-                            return Ok(None);
-                        }
-                        row.work.labels_at = label.place;
-                        row.work.risk = Requirement::risk(&label.names);
-                        row.review.issue(&label.id, label.names, true);
-                        row.label_id = Some(label.id);
-                        row.work.class = label.class;
+                let through = (place, folded["id"].as_str().context("missing folded id")?);
+                // A label read again for a new lifetime is folded, and
+                // can come after the event that lets the task in.
+                let known = if freed { row.work.labels_at } else { 0 };
+                for label in
+                    crate::timeline::labels(hub, &row.task, anchor, through, &row.review).await?
+                {
+                    // A later trigger will handle its own labels. Recover
+                    // any intervening label skipped before this turn.
+                    if label.place > trigger.max(known) {
+                        return Ok(None);
                     }
+                    row.work.labels_at = label.place;
+                    row.work.risk = Requirement::risk(&label.names);
+                    row.review.issue(&label.id, label.names, true);
+                    row.label_id = Some(label.id);
+                    row.work.class = label.class;
                 }
             }
         }
@@ -1768,7 +1766,7 @@ impl Handling<'_> {
         // Work in hand goes before a new task.
         let held = again::held(&BIND, hub).await?;
         let served = |r: &Row| !self.landing.followed(&r.task.repo);
-        let resumes = |r: &Row| r.followed && !r.work.ended && served(r);
+        let resumes = |r: &Row| r.followed && served(r);
         let stopped = all.iter().filter(|r| r.stopped() || resumes(r));
         let stopped = stopped.filter(|r| !held.contains(&r.task));
         let stopped: Vec<_> = stopped.map(|r| r.task.clone()).collect();
@@ -1802,11 +1800,11 @@ impl Handling<'_> {
         let mut listed: BTreeSet<_> = listed.map(|r| r.task.clone()).collect();
         // A cut can have come between a refusal and its park.
         let untold = |r: &&std::sync::Arc<Row>| r.unassigned.as_ref().is_some_and(|u| !u.told);
-        let open = rows.iter().filter(|r| !r.work.ended);
-        let owed: Vec<_> = open.filter(untold).map(|r| r.task.clone()).collect();
+        let owed = rows.iter().filter(untold);
+        let owed: Vec<_> = owed.map(|r| r.task.clone()).collect();
         let mut waiting: Vec<_> = rows
             .into_iter()
-            .filter(|r| !r.work.ended && !held.contains(&r.task))
+            .filter(|r| !held.contains(&r.task))
             .filter(|r| match &r.pending {
                 // A cut delivery of this same event left it.
                 Some(step) => step.delivery() == trigger,

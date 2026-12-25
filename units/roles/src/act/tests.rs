@@ -576,6 +576,30 @@ async fn another_role_and_a_command_that_is_gone_propose_nothing() {
 }
 
 #[tokio::test]
+async fn a_wake_proposes_no_act() {
+    let mut wake = request();
+    wake.as_object_mut().unwrap().remove("owner_thread");
+    wake["notes"][0]["note"] = crate::job::contract("roles/note.wake.v1.examples/ok/beside.json");
+    let mut in_thread = wake.clone();
+    in_thread["notes"][0]["note"]["body"]["event"]["link"] =
+        json!(format!("https://console.example/t/{THREAD}"));
+    let mut blank = first(12, None);
+    blank["thread"] = json!("");
+    for v in [wake, in_thread] {
+        let (said, sent) = turn(&v, vec![first(12, None), blank.clone()]).await;
+        for said in said {
+            assert!(said.unwrap_err().contains("an event woke this turn"));
+        }
+        assert!(sent.is_empty());
+        let act = command(&["priority", "--issue", "demo#12"]).unwrap();
+        let e = made(&Job::parse(&v).unwrap(), act, Ok(Value::Null))
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("an event woke this turn"), "{e}");
+    }
+}
+
+#[tokio::test]
 async fn a_text_goes_out_masked_and_a_value_with_a_secret_does_not() {
     let secret = ["token=", "abcdef0123456789"].concat();
     let body = format!("Use {secret}.");
