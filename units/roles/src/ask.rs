@@ -653,41 +653,51 @@ enum Container {
     List(usize),
 }
 
+fn truncate_containers(containers: &mut Vec<Container>, quotes: &mut Vec<usize>, len: usize) {
+    containers.truncate(len);
+    while quotes.last().is_some_and(|&q| q >= len) {
+        quotes.pop();
+    }
+}
+
 fn collect_bare_refs(text: &str, found: &mut Vec<String>) {
     let mut containers: Vec<Container> = Vec::new();
+    let mut quotes: Vec<usize> = Vec::new();
     let mut fence: Option<(usize, u8, usize)> = None;
     let mut para: Vec<&str> = Vec::new();
-    let mut prev_blank = false;
     for line in text.lines() {
         if found.len() > BARE_REF_SHOW {
             return;
         }
-        let blank_line = line.trim().is_empty();
-        if prev_blank && blank_line {
-            continue;
-        }
-        prev_blank = blank_line;
+        let content_end = line.trim_end().len();
         let suffix = thematic_break_suffix(line);
         let mut pos = 0usize;
         let mut col = 0usize;
         let mut matched = 0usize;
-        for &c in &containers {
-            match c {
+        let mut quote_cursor = 0usize;
+        while matched < containers.len() {
+            if pos >= content_end {
+                matched = quotes
+                    .get(quote_cursor)
+                    .copied()
+                    .unwrap_or(containers.len());
+                break;
+            }
+            match containers[matched] {
                 Container::Quote => {
                     let Some((np, nc)) = strip_quote_marker(line, pos, col) else {
                         break;
                     };
                     pos = np;
                     col = nc;
+                    quote_cursor += 1;
                 }
                 Container::List(indent) => {
-                    if !line[pos..].trim().is_empty() {
-                        let Some((np, nc)) = strip_spaces(line, pos, col, indent) else {
-                            break;
-                        };
-                        pos = np;
-                        col = nc;
-                    }
+                    let Some((np, nc)) = strip_spaces(line, pos, col, indent) else {
+                        break;
+                    };
+                    pos = np;
+                    col = nc;
                 }
             }
             matched += 1;
@@ -696,15 +706,15 @@ fn collect_bare_refs(text: &str, found: &mut Vec<String>) {
             if matched >= fdepth {
                 if matched == fdepth && fence_end(&line[pos..], ch, len) {
                     fence = None;
-                    containers.truncate(matched);
+                    truncate_containers(&mut containers, &mut quotes, matched);
                 }
                 continue;
             }
             fence = None;
         }
-        if line[pos..].trim().is_empty() {
+        if pos >= content_end {
             flush_para(&mut para, found);
-            containers.truncate(matched);
+            truncate_containers(&mut containers, &mut quotes, matched);
             continue;
         }
         if matched < containers.len() {
@@ -713,7 +723,7 @@ fn collect_bare_refs(text: &str, found: &mut Vec<String>) {
                 continue;
             }
             flush_para(&mut para, found);
-            containers.truncate(matched);
+            truncate_containers(&mut containers, &mut quotes, matched);
         }
         if !para.is_empty() && is_setext_underline(&line[pos..]) {
             para.clear();
@@ -723,6 +733,7 @@ fn collect_bare_refs(text: &str, found: &mut Vec<String>) {
         loop {
             if let Some((np, nc)) = strip_quote_marker(line, pos, col) {
                 flush_para(&mut para, found);
+                quotes.push(containers.len());
                 containers.push(Container::Quote);
                 pos = np;
                 col = nc;
@@ -741,10 +752,10 @@ fn collect_bare_refs(text: &str, found: &mut Vec<String>) {
             }
             break;
         }
-        let rest = &line[pos..];
-        if rest.trim().is_empty() {
+        if pos >= content_end {
             continue;
         }
+        let rest = &line[pos..];
         if indented_code {
             scan_line_bare_refs(rest, found);
             continue;
@@ -1465,6 +1476,16 @@ mod tests {
         let nested_bad = json!({"type":"message","text":format!("{}See #42", "- ".repeat(50_000))});
         let why = check_reply(&nested_bad).unwrap_err().to_string();
         assert!(why.contains("#42"), "{why}");
+
+        // Quoted blank lines and whitespace-only lines after deep lists skip lists in O(1).
+        let msg = |text: String| json!({"type":"message","text":text});
+        let quoted_blanks = format!("> {}item\n{}", "- ".repeat(50_000), ">\n".repeat(50_000));
+        assert!(check_reply(&msg(quoted_blanks.clone())).is_ok());
+        let bad = msg(format!("{quoted_blanks}> See #42"));
+        let why = check_reply(&bad).unwrap_err().to_string();
+        assert!(why.contains("#42"), "{why}");
+        let spaces_after = format!("{}item\n{}", "- ".repeat(50_000), " ".repeat(50_000));
+        assert!(check_reply(&msg(spaces_after)).is_ok());
     }
 
     #[test]
