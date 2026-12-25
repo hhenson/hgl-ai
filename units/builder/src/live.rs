@@ -5,7 +5,8 @@
 //! one for each build that it runs, named by the build's ID and with the name of the
 //! process's file in it. All are held with `flock`, which goes with the process, so a crash
 //! leaves nothing that looks live. Whoever lets a build go empties its file first: one that
-//! still names its process was left by a process that is gone.
+//! still names its process was left by a process that is gone. The file of such a process
+//! stays until its commands are ended ([`Live::forget`]), also over a crash meanwhile.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -48,6 +49,8 @@ struct Own {
 #[derive(Default)]
 pub(crate) struct Others {
     pub(crate) processes: Vec<String>,
+    /// The processes that are gone and whose commands nobody has ended yet.
+    pub(crate) gone: Vec<String>,
     pub(crate) builds: Vec<Held>,
 }
 
@@ -85,16 +88,20 @@ fn drop_stale(path: &Path, lock: &FileLock) -> io::Result<()> {
     }
 }
 
-/// The file `path` if another process holds it. One that nobody holds is removed.
-fn held(path: &Path) -> io::Result<Option<File>> {
+/// What a look at a file finds.
+enum Found {
+    Nothing,
+    Held(File),
+    /// Nobody held it. This look does now.
+    Stale(FileLock),
+}
+
+fn look(path: &Path) -> io::Result<Found> {
     let mut file = lock::open_existing(path)?;
-    match FileLock::try_file(&mut file)? {
-        Some(stale) => {
-            drop_stale(path, &stale)?;
-            Ok(None)
-        }
-        None => Ok(file),
-    }
+    Ok(match FileLock::try_file(&mut file)? {
+        Some(stale) => Found::Stale(stale),
+        None => file.map_or(Found::Nothing, Found::Held),
+    })
 }
 
 /// The names of the files here. None before the first use.
@@ -115,7 +122,7 @@ pub(crate) fn shared(root: &Path) -> io::Result<bool> {
     let dir = dir(root);
     for name in names(&dir)? {
         let other = pid(&name).is_some_and(|pid| pid != std::process::id());
-        if other && held(&dir.join(name))?.is_some() {
+        if other && matches!(look(&dir.join(name))?, Found::Held(_)) {
             return Ok(true);
         }
     }
@@ -153,6 +160,8 @@ impl Live {
 
     /// Hold the build `id` until [`Live::release`]. `false`: another process has it.
     pub fn take(&self, id: &str) -> io::Result<bool> {
+        // The ID becomes a file name, and `others` sees no other names.
+        crate::build::check_build_id(id).map_err(io::Error::other)?;
         let mut own = self.own();
         if own.builds.contains_key(id) {
             return Ok(true);
@@ -188,7 +197,8 @@ impl Live {
         }
     }
 
-    /// What other processes hold now. What nobody holds is removed.
+    /// What other processes hold now, and which of them are gone. The file of a build that
+    /// nobody holds is removed.
     pub(crate) fn others(&self) -> io::Result<Others> {
         let own = self.own();
         let mut others = Others::default();
@@ -202,17 +212,36 @@ impl Live {
                 continue;
             }
             let path = self.dir.join(&name);
-            let Some(file) = held(&path)? else {
-                continue;
-            };
-            if process {
-                others.processes.push(name);
-            } else {
-                let build = name;
-                others.builds.push(Held { build, path, file });
+            match look(&path)? {
+                Found::Nothing => {}
+                Found::Held(_) if process => others.processes.push(name),
+                Found::Stale(_) if process => others.gone.push(name),
+                Found::Held(file) => {
+                    let build = name;
+                    others.builds.push(Held { build, path, file });
+                }
+                Found::Stale(stale) => drop_stale(&path, &stale)?,
             }
         }
+        // The system has given its pid to another builder, so nothing of it is left, and
+        // the commands with that pid are the other one's.
+        let living: Vec<_> = others.processes.iter().map(|name| pid(name)).collect();
+        others.gone.retain(|name| !living.contains(&pid(name)));
         Ok(others)
+    }
+
+    /// Remove the file of `process`, which is gone and whose commands are ended.
+    pub(crate) fn forget(&self, process: &str) {
+        if pid(process).is_none() {
+            return;
+        }
+        let path = self.dir.join(process);
+        let gone = FileLock::try_lock_existing(&path)
+            .and_then(|stale| stale.map_or(Ok(()), |stale| drop_stale(&path, &stale)));
+        if let Err(error) = gone {
+            // The next start finds it, and nothing more of that process.
+            tracing::warn!(%process, %error, "cannot remove the file of an ended builder");
+        }
     }
 
     /// Wait until the process whose file has the name `process` is gone.
@@ -222,11 +251,7 @@ impl Live {
             return Ok(());
         }
         let path = self.dir.join(process);
-        lock::apart(move || match FileLock::lock_existing(&path)? {
-            Some(lock) => drop_stale(&path, &lock),
-            None => Ok(()),
-        })
-        .await?
+        lock::apart(move || FileLock::lock_existing(&path).map(drop)).await?
     }
 }
 
@@ -266,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_nobody_holds_is_removed_and_any_other_stays() {
+    fn a_build_file_that_nobody_holds_is_removed_and_any_other_stays() {
         let d = tempfile::tempdir().unwrap();
         let place = |name: &str| dir(d.path()).join(name);
         let live = Live::new(d.path());
@@ -275,10 +300,36 @@ mod tests {
             std::fs::write(place(name), "process.1.0").unwrap();
         }
         assert!(!shared(d.path()).unwrap());
-        assert!(!place("process.1.0").exists());
-        let others = live.others().unwrap();
-        assert!(others.processes.is_empty() && others.builds.is_empty());
+        // It is known until its commands are ended, also after a crash meanwhile.
+        for _ in 0..2 {
+            let others = live.others().unwrap();
+            assert!(others.processes.is_empty() && others.builds.is_empty());
+            assert_eq!(others.gone, ["process.1.0"]);
+        }
         assert!(!place(A).exists() && place("notes").exists());
+        // Another builder has the pid by now.
+        let again = FileLock::lock_file(&place("process.1.1")).unwrap();
+        let others = live.others().unwrap();
+        assert_eq!(others.processes, ["process.1.1"]);
+        assert!(others.gone.is_empty());
+        live.forget("process.1.1");
+        assert!(place("process.1.1").exists(), "it is held");
+        drop(again);
+        live.forget("process.1.0");
+        live.forget("notes");
+        assert!(!place("process.1.0").exists() && place("notes").exists());
+    }
+
+    #[test]
+    fn only_the_id_of_a_build_names_a_file() {
+        let d = tempfile::tempdir().unwrap();
+        let live = Live::new(d.path());
+        std::fs::write(d.path().join("other"), "data").unwrap();
+        for id in ["../other", "notes", "process.1.0", ""] {
+            assert!(live.take(id).is_err(), "{id}");
+        }
+        assert_eq!(std::fs::read(d.path().join("other")).unwrap(), b"data");
+        assert!(!dir(d.path()).exists());
     }
 
     /// The end of a process is told from a build that it let go, also by the second of two

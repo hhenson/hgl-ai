@@ -123,6 +123,110 @@ async fn an_end_waits_until_another_process_has_let_the_build_go() {
     }
 }
 
+/// The commands of that process may still write in the roots that all share.
+#[tokio::test]
+async fn no_build_starts_until_the_commands_of_a_killed_process_are_ended() {
+    let (_memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let mut worker = worker(root.path()).await;
+    worker.slots = queue::Places::new(3);
+    let old = Live::new(root.path());
+    assert!(old.take(FIRST).unwrap());
+    save(&h, FIRST, "running").await;
+    let beside = begin(&worker, &h).await;
+    let end = Cancel::default();
+    let task = Some(("demo".to_owned(), 1));
+    let mut waits = Box::pin(worker.slots.both(1, Turn::Asked, task, &end));
+    let check = async {
+        let ending = worker.beside.leaving.lock().await;
+        drop(old);
+        worker.slots.paused().await;
+        assert!(worker.held_beside(FIRST));
+        assert!(waits.as_mut().now_or_never().is_none());
+        drop(ending);
+        waits.await.unwrap()
+    };
+    let _runs = following(&worker, &h, beside, check).await;
+}
+
+/// The thread cannot be stopped, so neither a build nor another builder may start before it
+/// has finished.
+#[tokio::test]
+async fn a_recovery_that_nobody_waits_for_keeps_the_places_closed_until_it_has_finished() {
+    let (_memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let (begun, mut begins) = tokio::sync::mpsc::unbounded_channel();
+    let (go, going) = std::sync::mpsc::channel::<()>();
+    let going = Arc::new(Mutex::new(going));
+    let recovery = Arc::new(worker.recovery().await);
+    let work = move |_: &Lane| {
+        begun.send(()).unwrap();
+        going.lock().unwrap().recv().unwrap();
+        Ok(())
+    };
+    tokio::select! {
+        done = worker.until_done(h.as_ref(), &recovery, work) => panic!("{done:?}"),
+        begun = begins.recv() => begun.unwrap(),
+    }
+    drop(recovery);
+    let end = Cancel::default();
+    let mut waits = Box::pin(worker.slots.both(1, Turn::Asked, None, &end));
+    let mut ended = Box::pin(worker.recovery_ended());
+    assert!(waits.as_mut().now_or_never().is_none());
+    assert!(ended.as_mut().now_or_never().is_none());
+    go.send(()).unwrap();
+    ended.await;
+    assert!(waits.await.is_ok());
+}
+
+/// The owner task can end with an error of the hub, which fences nothing.
+#[tokio::test]
+async fn once_the_others_are_not_followed_no_build_starts_and_no_end_waits() {
+    let (_memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let old = Live::new(root.path());
+    assert!(old.take(FIRST).unwrap());
+    save(&h, FIRST, "running").await;
+    save(&h, SECOND, "queued").await;
+    let beside = begin(&worker, &h).await;
+    let mut end = Box::pin(worker.end(h.as_ref(), FIRST));
+    assert!(end.as_mut().now_or_never().is_none());
+    let mut follows = Box::pin(worker.follow_beside(&h, beside));
+    assert!(follows.as_mut().now_or_never().is_none());
+    drop(follows);
+    let error = end.await.unwrap_err().to_string();
+    assert!(error.contains("this builder stops"), "{error}");
+    // The place is free, and the queued build does not take it, nor hold up the stop.
+    assert_eq!(worker.slots.available_permits(), 1);
+    worker.quiesce();
+    worker.drained().await;
+    let row = get(h.as_ref(), SECOND).await.unwrap().value;
+    assert_eq!(row["status"], "queued", "{row}");
+    let row = get(h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(row["status"], "running", "{row}");
+}
+
+/// A process that was killed just before the start: it is known until the start has ended
+/// its commands.
+#[cfg(feature = "integration")]
+#[tokio::test]
+async fn a_start_forgets_a_killed_process_once_it_has_taken_over() {
+    let (_memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let left = root.path().join("live/process.1.0");
+    std::fs::create_dir_all(left.parent().unwrap()).unwrap();
+    std::fs::write(&left, "").unwrap();
+    let beside = worker.look_beside(h.as_ref()).await.unwrap();
+    assert_eq!(beside.gone(), [1]);
+    assert!(left.exists());
+    let ownership = worker.start(h.clone()).await.unwrap();
+    assert!(!left.exists());
+    ownership.abort();
+}
+
 /// A second roll while the first old builder still finishes: three processes.
 #[tokio::test]
 async fn the_places_of_all_builders_add_up() {
@@ -174,12 +278,12 @@ async fn no_build_starts_while_the_roots_are_replaced() {
     let end = Cancel::default();
     let task = |n: u64| Some(("demo".to_owned(), n));
     let runs = places.both(1, Turn::Asked, task(1), &end).await.unwrap();
-    let mut stopped = Box::pin(places.stopped());
-    assert!(stopped.as_mut().now_or_never().is_none());
+    let stopped = places.pause();
+    assert!(stopped.idle().now_or_never().is_none());
     let mut waits = Box::pin(places.both(2, Turn::Asked, task(2), &end));
     assert!(waits.as_mut().now_or_never().is_none());
     drop(runs);
-    let stopped = stopped.await;
+    stopped.idle().await;
     assert!(waits.as_mut().now_or_never().is_none());
     drop(stopped);
     assert!(waits.await.is_ok());

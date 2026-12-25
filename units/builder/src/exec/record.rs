@@ -150,6 +150,14 @@ impl Records {
 
     /// Hold a new record and write it.
     pub fn create(&self, record: Record) -> io::Result<Held> {
+        self.create_with(record, FileLock::lock)
+    }
+
+    fn create_with(
+        &self,
+        record: Record,
+        lock: impl FnMut(&Path) -> io::Result<FileLock>,
+    ) -> io::Result<Held> {
         if !crate::container::valid_nonce(&record.nonce) {
             return Err(io::Error::other(
                 "a record's nonce is 32 hexadecimal digits",
@@ -158,7 +166,7 @@ impl Records {
         std::fs::create_dir_all(&self.dir)?;
         // A look for dead records can find the file before it is locked, and then removes it
         // (hgl-ai#4955). The nonce is new, so nobody else holds it for long.
-        let lock = FileLock::lock_file(&file(&self.dir, &record.nonce, "lock"))?;
+        let lock = crate::lock::lock_named(&file(&self.dir, &record.nonce, "lock"), lock)?;
         if let Err(e) = publish(&self.dir, &record) {
             let _ = std::fs::remove_file(file(&self.dir, &record.nonce, "part"));
             let _ = std::fs::remove_file(file(&self.dir, &record.nonce, "lock"));
@@ -269,6 +277,15 @@ impl Records {
         owner: u32,
         known: &std::collections::BTreeSet<String>,
     ) -> io::Result<()> {
+        self.let_go_with(owner, known, FileLock::lock_existing)
+    }
+
+    fn let_go_with(
+        &self,
+        owner: u32,
+        known: &std::collections::BTreeSet<String>,
+        mut wait: impl FnMut(&Path) -> io::Result<Option<FileLock>>,
+    ) -> io::Result<()> {
         // Two builders in one process are a test's.
         if owner == std::process::id() {
             return Ok(());
@@ -277,7 +294,7 @@ impl Records {
             let of_owner = |record: Record| record.owner == owner;
             if !known.contains(&nonce) && read(&file(&self.dir, &nonce, "json")).is_ok_and(of_owner)
             {
-                FileLock::lock_existing(&file(&self.dir, &nonce, "lock"))?;
+                wait(&file(&self.dir, &nonce, "lock"))?;
             }
         }
         Ok(())
@@ -645,16 +662,51 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let records = Records::new(dir.path().to_path_buf());
         let lock = file(dir.path(), A, "lock");
-        let look = FileLock::try_lock(&lock).unwrap().unwrap();
-        std::thread::scope(|s| {
-            let made = s.spawn(|| records.create(record(A)).unwrap());
-            remove(dir.path(), A, &look).unwrap();
-            drop(look);
-            let made = made.join().unwrap();
-            assert!(made.lock.is_at(&lock));
-            assert!(records.dead().unwrap().is_empty());
-            assert_eq!(records.live().unwrap(), 1);
+        let mut opened = 0;
+        let made = records.create_with(record(A), |path| {
+            // As `FileLock::lock` does it, with the look between the two steps.
+            let mut open = std::fs::File::options();
+            let new = open.create(true).truncate(false).read(true).write(true);
+            let new = new.open(path)?;
+            opened += 1;
+            if opened == 1 {
+                assert!(records.dead()?.is_empty());
+                assert!(!path.exists(), "the look has removed it");
+            }
+            FileLock::lock_open(new)
         });
+        let made = made.unwrap();
+        assert_eq!(opened, 2);
+        assert!(made.lock.is_at(&lock));
+        assert!(records.dead().unwrap().is_empty());
+        assert_eq!(records.live().unwrap(), 1);
+    }
+
+    /// The system lets the locks of a killed process go one after the other.
+    #[test]
+    fn the_records_of_a_process_that_is_gone_are_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::new(dir.path().to_path_buf());
+        let of = |nonce: &str, owner| Record {
+            owner,
+            ..record(nonce)
+        };
+        let gone = std::process::id() ^ 1;
+        let mut last = Some(records.create(of(A, gone)).unwrap());
+        let _other = records.create(of(B, gone ^ 2)).unwrap();
+        let waited = records.let_go_with(gone, &Default::default(), |path| {
+            assert_eq!(path, file(dir.path(), A, "lock"));
+            assert!(records.dead()?.is_empty(), "a look now would miss it");
+            drop(last.take());
+            FileLock::lock_existing(path)
+        });
+        waited.unwrap();
+        assert!(last.is_none());
+        assert_eq!(records.dead().unwrap().len(), 1);
+        // One that this process holds by now is not waited for.
+        let known = [A.to_owned()].into();
+        let none = |_: &Path| -> io::Result<Option<FileLock>> { panic!("it is known") };
+        records.let_go_with(gone, &known, none).unwrap();
     }
 
     /// hgl-ai#3219: it is there, so it is neither left out nor removed.

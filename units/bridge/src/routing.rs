@@ -8,7 +8,11 @@ pub(super) fn mailbox(host: &str) -> String {
 }
 
 pub(super) fn valid(bus: &Bus, msg: &Message) -> bool {
+    // Unit owner ends a run or a wait at the owner's word (contracts/bridge/hub.toml). It
+    // answers no warning, and lets no run go on.
+    let ends = msg.body["decision"]["action"] == "end" && msg.body.get("warning").is_none();
     let allowed = matches!(msg.env.sender.as_str(), "operator" | "coordinator")
+        || (msg.env.sender == "owner" && ends)
         || (msg.env.sender.starts_with("bridge.")
             && msg.env.role.as_deref() == Some("controller")
             && msg.env.from_seat().is_some());
@@ -195,6 +199,47 @@ pub(super) async fn respond(bus: &Bus, doc: &Doc, answer: Value) -> Result<()> {
 mod tests {
     use super::*;
     use kit::{Clock, testing::player::Player};
+
+    /// The owner's unit ends a run or a wait, and asks for nothing else.
+    #[tokio::test(start_paused = true)]
+    async fn the_owner_ends_a_run_or_a_wait_and_answers_no_warning() {
+        let path = PathBuf::from("../../contracts");
+        let p = Player::new(std::slice::from_ref(&path)).unwrap();
+        let bus = Bus {
+            hub: p.connect("bridge.first"),
+            contracts: Arc::new(Mutex::new(
+                Contracts::open(std::slice::from_ref(&path)).unwrap(),
+            )),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let taken = |sender: &str, body: &Value| {
+            let draft = Draft::new("req.bridge.run", body.clone()).id("ask");
+            let (env, body) = draft.stamp(sender, &p.clock);
+            let place = kit::Place::new("requests", 1);
+            valid(&bus, &Message { env, body, place })
+        };
+        let end = json!({"turn":"turn","decision":{"action":"end"},"reason":"stop"});
+        let wait = json!({"wait":{"seat":{"kind":"control","name":"desk"},
+            "task":{"repo":"demo","issue":12},"ask":"build"},
+            "decision":{"action":"end"},"reason":"stop"});
+        let mut answer = end.clone();
+        answer["warning"] = json!("soft-limit-1");
+        let mut go_on = answer.clone();
+        go_on["decision"] = json!({"action":"go-on","after_secs":60});
+        for (body, owners) in [
+            (&end, true),
+            (&wait, true),
+            (&answer, false),
+            (&go_on, false),
+        ] {
+            assert_eq!(taken("owner", body), owners, "{body}");
+            assert!(taken("operator", body), "{body}");
+            assert!(!taken("console", body), "{body}");
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_turn_is_found_by_its_own_id_and_by_that_of_its_run_alone() {

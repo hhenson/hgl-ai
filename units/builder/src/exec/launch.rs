@@ -139,6 +139,22 @@ struct Recorder {
     settling: std::sync::Mutex<()>,
     /// Changes when a record is kept, or no longer.
     changes: tokio::sync::watch::Sender<()>,
+    stop_slices: StopSlices,
+}
+
+/// Has the user manager stop these slices.
+type StopSlices = Box<dyn Fn(&[String]) + Send + Sync>;
+
+fn stop_slices(names: &[String]) {
+    let stopped = Command::new("systemctl")
+        .args(["--user", "--no-block", "stop"])
+        .args(names)
+        .env("XDG_RUNTIME_DIR", runtime_dir())
+        .stdin(Stdio::null())
+        .output();
+    if !stopped.as_ref().is_ok_and(|out| out.status.success()) {
+        tracing::warn!(?stopped, "cannot drop the slices of former starts");
+    }
 }
 
 /// The profiles that this unit asks cap for. A launch takes only one of these, so the
@@ -214,9 +230,22 @@ impl Launcher {
                 kept: Default::default(),
                 settling: Default::default(),
                 changes: Default::default(),
+                stop_slices: Box::new(stop_slices),
             })),
             ..Launcher::default()
         }
+    }
+
+    /// Look for cgroups in `cgroups`, and have `stop` stop slices. Gives the name of a slice
+    /// of a former start too.
+    #[cfg(test)]
+    pub(crate) fn with_slices(mut self, cgroups: PathBuf, stop: StopSlices) -> (Self, String) {
+        let recorder = self.recorder.as_mut().and_then(Arc::get_mut);
+        let recorder = recorder.expect("a new launcher");
+        recorder.cgroups = Some(cgroups);
+        recorder.stop_slices = stop;
+        let prefix = slice_prefix(recorder.records.dir(), outer_slice().as_deref());
+        (self, format!("{prefix}former.slice"))
     }
 
     /// For a process beside the builder that records in `dir` (`build shell`): it records
@@ -331,7 +360,8 @@ impl Launcher {
     }
 
     /// End the commands that the process `owner` left, which ran beside this one and is gone.
-    /// Gives the roots of those that are not proven gone, as [`Survey::unproven`] has them.
+    /// Gives the roots of all that other processes left and that are not proven gone, as
+    /// [`Survey::unproven`] has them: this look can be the first to find those of another one.
     pub fn end_left(&self, owner: u32) -> io::Result<Vec<Option<Vec<String>>>> {
         let Some(r) = &self.recorder else {
             return Ok(Vec::new());
@@ -339,10 +369,12 @@ impl Launcher {
         let known = r.kept().iter().map(|d| d.nonce().to_owned()).collect();
         r.records.let_go(owner, &known)?;
         self.end_dead(r)?;
+        // One of this process fences its roots itself.
+        let own = std::process::id();
         let kept = r.kept();
         let records = kept.iter().map(|dead| dead.record.as_ref());
         Ok(records
-            .filter(|record| record.is_none_or(|record| record.owner == owner))
+            .filter(|record| record.is_none_or(|r| r.owner == owner || r.owner != own))
             .map(|record| record.map(|record| record.roots.clone()))
             .collect())
     }
@@ -574,17 +606,8 @@ impl Recorder {
         );
         let mut names = names.unwrap_or_default();
         names.retain(|name| name != own);
-        if names.is_empty() {
-            return;
-        }
-        let stopped = Command::new("systemctl")
-            .args(["--user", "--no-block", "stop"])
-            .args(names)
-            .env("XDG_RUNTIME_DIR", runtime_dir())
-            .stdin(Stdio::null())
-            .output();
-        if !stopped.as_ref().is_ok_and(|out| out.status.success()) {
-            tracing::warn!(?stopped, "cannot drop the slices of former starts");
+        if !names.is_empty() {
+            (self.stop_slices)(&names);
         }
     }
 

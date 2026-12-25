@@ -35,8 +35,8 @@ struct Held {
     free: isize,
     /// The places that the builds of this builder have.
     used: usize,
-    /// No build may start: the roots that all share are about to be replaced.
-    stopped: bool,
+    /// By how many it is stopped: no build may start while any does. See [`Places::pause`].
+    stopped: usize,
     /// By how many. A build of another builder can have freed its checkout, and is counted
     /// until it ends.
     trees: BTreeMap<Tree, usize>,
@@ -149,11 +149,20 @@ impl Drop for Hold {
 }
 
 /// No build starts until this is dropped.
-pub(super) struct Stopped<'a>(&'a Places);
+pub(super) struct Stopped(Places);
 
-impl Drop for Stopped<'_> {
+impl Stopped {
+    /// Wait until no build of this builder has a place.
+    pub(super) async fn idle(&self) {
+        let mut changes = self.0.0.subscribe();
+        let idle = changes.wait_for(|held| held.used == 0).await.map(drop);
+        idle.expect("the sender lives in self");
+    }
+}
+
+impl Drop for Stopped {
     fn drop(&mut self) {
-        self.0.0.send_modify(|held| held.stopped = false);
+        self.0.0.send_modify(|held| held.stopped -= 1);
     }
 }
 
@@ -185,7 +194,7 @@ impl Asker<'_> {
         let mut got = None;
         self.places.0.send_if_modified(|held| {
             let own = (self.asked, For::Slot);
-            if held.free <= 0 || held.stopped || held.order().first() != Some(&own) {
+            if held.free <= 0 || held.stopped > 0 || held.order().first() != Some(&own) {
                 return false;
             }
             held.free -= 1;
@@ -233,7 +242,7 @@ impl Places {
         Self(Arc::new(watch::Sender::new(Held {
             free: free.try_into().unwrap_or(isize::MAX),
             used: 0,
-            stopped: false,
+            stopped: 0,
             trees: Default::default(),
             last: 0,
             line: Default::default(),
@@ -266,14 +275,23 @@ impl Places {
         }
     }
 
-    /// Start no build from now on, and wait until none of this builder has a place.
-    pub(super) async fn stopped(&self) -> Stopped<'_> {
-        let stopped = Stopped(self);
-        self.0.send_modify(|held| held.stopped = true);
+    /// Start no build from now on. Those that have a place go on.
+    pub(super) fn pause(&self) -> Stopped {
+        self.close();
+        Stopped(self.clone())
+    }
+
+    /// Start no build any more: what others hold is no longer known.
+    pub(super) fn close(&self) {
+        self.0.send_modify(|held| held.stopped += 1);
+    }
+
+    /// Wait until no build may start.
+    #[cfg(test)]
+    pub(super) async fn paused(&self) {
         let mut changes = self.0.subscribe();
-        let idle = changes.wait_for(|held| held.used == 0).await.map(drop);
-        idle.expect("the sender lives in self");
-        stopped
+        let paused = changes.wait_for(|held| held.stopped > 0).await.map(drop);
+        paused.expect("the sender lives in self");
     }
 
     fn ask(&self, asked: u64, turn: Turn, ask: Ask) -> Asker<'_> {
@@ -494,10 +512,19 @@ impl Worker {
             // All the units of a landing use the same main tree. A build that waits for
             // it takes no place on the host.
             let asker = self.slots.ask(asked, turn, Ask::Build(tree.clone()));
-            let taken = asker.taken(cancel);
-            let (tree, slot) = self
-                .wait_for(h, &mut row, &asker, |what| why(what, ""), taken)
-                .await?;
+            // A stop does not wait for the builds that have the places, which can be another
+            // builder's.
+            let taken = async {
+                tokio::select! {
+                    biased;
+                    taken = asker.taken(cancel) => taken.map(Some),
+                    () = self.closed() => Ok(None),
+                }
+            };
+            let taken = self.wait_for(h, &mut row, &asker, |what| why(what, ""), taken);
+            let Some((tree, slot)) = taken.await? else {
+                return Ok(None);
+            };
             if self.closing.is_cancelled() {
                 return Ok(None);
             }

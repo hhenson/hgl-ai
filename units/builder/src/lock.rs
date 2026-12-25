@@ -191,7 +191,7 @@ pub(crate) async fn apart<T: Send + 'static>(
 
 /// Take the lock on `path` with `lock` until `path` names the locked file: another process
 /// can have locked and removed the file between its creation and the lock.
-fn lock_named(
+pub(crate) fn lock_named(
     path: &Path,
     mut lock: impl FnMut(&Path) -> std::io::Result<FileLock>,
 ) -> std::io::Result<FileLock> {

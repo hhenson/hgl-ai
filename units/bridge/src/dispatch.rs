@@ -943,6 +943,7 @@ impl SeatRt {
         let topics = if deputy { &none } else { &before["topics"] };
         let now = bus.hub.clock().now();
         let mut job = Job::new(&cfg, topics, state.revision, msg, d.delivered, now);
+        let thread = deputy::thread_of(msg).map(str::to_owned);
         // No session goes on here: roles starts one for each turn with no topic.
         let ways = &state.rules["ways"];
         if let Some(ways) = owner_ways::given(ways, state.revision, &cfg.role, None) {
@@ -1000,13 +1001,14 @@ impl SeatRt {
         job.publish(bus).await?;
         let (decision, rx) = mpsc::channel(4);
         let warning = Arc::new(Mutex::new(None));
-        let relay = crate::note_send::Handler::new(
+        let mut relay = crate::note_send::Handler::new(
             bus.direct(),
             cfg.clone(),
             self.doc.clone(),
             (job.id.clone(), job.id.clone()),
             warning.clone(),
         );
+        relay.thread = thread;
         self.running = Some(RunningTurn {
             id: job.id.clone(),
             job: job.id.clone(),

@@ -2839,6 +2839,75 @@ mod tests {
         }
     }
 
+    /// Two builders were killed together: the look for the first one finds the command of
+    /// the second one too, and nobody tells of it later.
+    #[test]
+    fn a_command_of_a_second_builder_that_is_gone_asks_for_new_roots_at_once() {
+        use crate::exec::record::{Container, Record, Records};
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("builder");
+        let local = Local::new(root.clone(), BTreeMap::new(), Git::default())
+            .recorded_with(Method::Scope)
+            .unwrap();
+        assert!(!local.take_over(&Cancel::default()).unwrap().replaced);
+        let place = local.jobs_dir().join("j1");
+        let left = Record {
+            owner: 2,
+            container: Container::Session {
+                sid: Some(std::process::id()),
+                leader: Some(1),
+            },
+            boot: crate::procs::boot_id(),
+            ..record("00112233445566778899aabbccddeeff", &[&place])
+        };
+        drop(Records::new(root.join("records")).create(left).unwrap());
+        assert!(local.end_left(1).unwrap());
+        assert!(local.take_over(&Cancel::default()).unwrap().replaced);
+        // It is still kept, but no build uses those roots any more.
+        assert!(local.unsettled());
+        assert!(!local.end_left(2).unwrap());
+    }
+
+    /// Another builder can be between two commands: its slice is empty then, and it copies a
+    /// fetched archive itself.
+    #[test]
+    fn a_start_beside_another_builder_leaves_its_archives_and_slices() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("builder");
+        let mut local = Local::new(root.clone(), BTreeMap::new(), Git::default())
+            .recorded_with(Method::Scope)
+            .unwrap();
+        let cgroups = fixture.path().join("cgroup");
+        let app = cgroups.join("app.slice");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(cgroups.join("cgroup.controllers"), "").unwrap();
+        let slices = app.clone();
+        let stop = move |names: &[String]| {
+            for name in names {
+                std::fs::remove_dir_all(slices.join(name)).unwrap();
+            }
+        };
+        let (launcher, name) =
+            std::mem::take(&mut local.launcher).with_slices(cgroups, Box::new(stop));
+        local.launcher = launcher;
+        let slice = app.join(name);
+        std::fs::create_dir_all(&slice).unwrap();
+        std::fs::write(slice.join("cgroup.events"), "populated 0\n").unwrap();
+        let archives = root.join("sources.1/archives");
+        std::fs::create_dir_all(&archives).unwrap();
+        let partial = archives.join(format!(".partial-{}-1-0", "0".repeat(64)));
+        std::fs::write(&partial, b"archive").unwrap();
+
+        let process = format!("live/process.{}.0", std::process::id() ^ 1);
+        let other = crate::lock::FileLock::lock_file(&root.join(process)).unwrap();
+        let start = local.take_over(&Cancel::default()).unwrap();
+        assert_eq!((start.live, start.replaced), (0, false));
+        assert!(partial.exists() && slice.exists());
+        drop(other);
+        assert!(!local.take_over(&Cancel::default()).unwrap().replaced);
+        assert!(!partial.exists() && !slice.exists());
+    }
+
     /// hgl-ai#3017
     #[test]
     fn a_kept_root_loses_the_archives_that_a_crash_cut_off() {

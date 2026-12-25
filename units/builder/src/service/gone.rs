@@ -132,6 +132,10 @@ impl Worker {
         // While another process of this host runs it, only that one may end it. If it puts
         // the build back in the queue, the reservation keeps it from starting here.
         while self.held_beside(id) {
+            ensure!(
+                self.follows_beside(),
+                "this builder stops, and another process of its host runs the build: ask again"
+            );
             tokio::select! {
                 changed = finished.changed() => changed?,
                 () = cancelled(&self.fenced) => bail!("successor took over"),

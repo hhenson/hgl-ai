@@ -663,6 +663,34 @@ async fn a_restart_before_the_turn_spoke_runs_it_again() {
     w.check();
 }
 
+/// The second turn is on a note of another thread, and proposes in the first one's.
+#[tokio::test(start_paused = true)]
+async fn a_proposal_goes_out_with_the_note_and_in_the_thread_of_its_turn() {
+    let mut w = chat(chat_rules()).await;
+    let proposal = |id: &str| {
+        json!({"kind":"evt.roles.proposed","about":{"ask":CHAT},
+            "body":{"id":id,"act":"decision","sentence":"Record it.","line":"Daily.",
+                "message":"first"}})
+    };
+    w.roles.sends(1, proposal("one"));
+    w.roles.sends(2, proposal("two"));
+    let running = w.start().await;
+    for (id, thread) in [("first", CHAT), ("second", OTHER)] {
+        let place = w.said(id, thread, None).await;
+        w.h.ack(&place).await;
+    }
+    assert_eq!(notes_of(&w.roles.runs()), ["first", "second"]);
+    let sent = w.h.events("evt.roles.proposed");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].body["id"], "one");
+    assert_eq!(sent[0].body["note"], "first");
+    assert_eq!(sent[0].env.role.as_deref(), Some("deputy"));
+    let about = sent[0].env.about.as_ref().unwrap();
+    assert_eq!(about.ask.as_deref(), Some(CHAT));
+    running.stop().await.unwrap();
+    w.check();
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_restart_after_the_turn_spoke_ends_its_note() {
     let mut w = chat(chat_rules()).await;

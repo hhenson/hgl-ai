@@ -936,6 +936,8 @@ fn the_markers_of_a_merge_are_known_by_their_labels_and_the_sizes_it_used() {
         let mark = |c: &str, label: &str| labels.mark(&line(c, label));
         assert!(mark("<", "HEAD") && mark("<", "HEAD:old name") && mark("<", "HEAD\r"));
         assert!(mark(">", &main) && mark(">", &format!("{main}:new")));
+        assert!(mark("=", &main) && mark("=", &format!("{main}\r")));
+        assert!(!mark("=", "HEAD") && !mark("=", "") && !labels.mark(&"=".repeat(n)));
         assert!(mark("|", short) && mark("|", &format!("{short}:old")));
         assert!(mark("|", "merged common ancestors") && mark("|", "empty tree"));
         assert!(!mark("<", "HEADER") && !mark(">", "HEAD") && !mark(">", &base));
@@ -991,6 +993,189 @@ fn the_sizes_of_a_merge_are_those_of_its_whole_conflicts() {
     ] {
         assert!(sizes(none.as_bytes()).is_empty(), "{none}");
     }
+}
+
+/// hgl-ai#5056: which `===` line is Git's, where a side's text has one of the same length.
+#[test]
+fn the_separator_of_a_conflict_is_labeled_and_a_side_s_own_line_is_not() {
+    let (main, base) = ("a1".repeat(20), "b2".repeat(20));
+    let labels = Labels {
+        heads: vec![main.clone()],
+        bases: vec![base.clone()],
+        sizes: None,
+    };
+    let conflict = |n: usize, [ours, common, theirs]: [&str; 3], separator: &str| {
+        let line = |c: &str| c.repeat(n);
+        format!(
+            "{} HEAD\n{ours}{} {}\n{common}{separator}\n{theirs}{} {main}\n",
+            line("<"),
+            line("|"),
+            &base[..7],
+            line(">"),
+        )
+    };
+    let title = |t: &str| format!("{t}\n=======\n");
+    let (ours, old, new) = (title("Ours"), title("Old"), title("New"));
+    let quote = format!("<<<<<<< HEAD\n{new}");
+    let (ours, old, new, quote) = (&ours[..], &old[..], &new[..], &quote[..]);
+    let many: String = (0..100).map(|n| title(&format!("Title {n}"))).collect();
+    let many = &many[..];
+    for (n, sides) in [
+        (7, ["o\n", "b\n", "t\n"]),
+        (1, ["o\n", "b\n", "t\n"]),
+        (4096, ["o\n", "b\n", "t\n"]),
+        (7, [ours, "", ""]),
+        (7, [ours, old, "t\n"]),
+        (7, [ours, "b\n", new]),
+        (7, [ours, old, new]),
+        (7, ["o\n", "", new]),
+        (7, ["o\n", "b\n", quote]),
+        (7, ["o\n", "b\n", many]),
+    ] {
+        let bare = "=".repeat(n);
+        let label = format!("{bare} {main}");
+        let around = |separator: &str| {
+            let conflict = conflict(n, sides, separator);
+            format!("Top\n{bare}\n{conflict}End\n{bare}\n{conflict}")
+        };
+        let known = Some((sides[1].as_bytes(), sides[2].as_bytes()));
+        let labeled = |text: &str| {
+            let out = labels.separated(text.as_bytes(), &[n].into(), &main, known);
+            out.map(|text| String::from_utf8(text).unwrap())
+        };
+        assert_eq!(labeled(&around(&bare)), Some(around(&label)), "{sides:?}");
+        let crlf = |text: String| text.replace('\n', "\r\n");
+        assert_eq!(labeled(&crlf(around(&bare))), Some(crlf(around(&label))));
+        assert_eq!(labeled(&title("Top")), None);
+    }
+
+    // Where the sides are not known or do not tell, no line that can be Git's is left out.
+    let text = conflict(7, ["o\n", old, new], "=======");
+    for unknown in [None, Some((&b"x\n"[..], &b"y\n"[..]))] {
+        let out = labels.separated(text.as_bytes(), &[7].into(), &main, unknown);
+        let out = String::from_utf8(out.unwrap()).unwrap();
+        assert_eq!(out.matches(&format!("======= {main}\n")).count(), 3);
+    }
+}
+
+/// hgl-ai#5056: repeated lines are not compared again from each place where they begin. In
+/// pairs, this would be 10 billion lines.
+#[test]
+fn the_separator_is_found_in_a_long_text_of_one_line() {
+    let same = |n: usize| vec![&b"x"[..]; n];
+    let separator = &b"======="[..];
+    let mut part = same(100_000);
+    part.extend([&b"Title"[..], separator]);
+    let mut theirs = same(200_000);
+    theirs.extend(&part);
+    let mut common = same(200_000);
+    common.push(b"base");
+    let mut lines = vec![&b"base"[..], separator];
+    lines.extend(&part);
+    assert_eq!(separators_of(&lines, 7, Some(&(common, theirs))), [1]);
+
+    let text =
+        |t: &'static str| -> Vec<&'static [u8]> { t.split(' ').map(str::as_bytes).collect() };
+    for (part, of, wanted) in [
+        ("a b", "a a b", 2),
+        ("a a b", "a a a b", 3),
+        ("a b a b c", "a b a b a b c", 5),
+        ("a b c", "b c a b", 2),
+        ("a b", "b c", 0),
+    ] {
+        assert_eq!(
+            longest_start(&text(part), &text(of)),
+            wanted,
+            "{part}: {of}"
+        );
+    }
+    assert_eq!(
+        (longest_start(&[], &same(1)), longest_start(&same(1), &[])),
+        (0, 0)
+    );
+}
+
+/// hgl-ai#5056: a quoted marker names no path outside a conflict, and none that no command
+/// can take.
+#[test]
+fn the_paths_of_the_sides_are_those_that_a_conflict_names() {
+    let main = "a1".repeat(20);
+    let labels = Labels {
+        heads: vec![main.clone()],
+        bases: vec![],
+        sizes: None,
+    };
+    let paths = |text: &str| {
+        let (common, theirs) = labels.paths(text.as_bytes(), &[7].into());
+        let text = |p: &[u8]| String::from_utf8(p.to_vec()).unwrap();
+        (
+            common.into_iter().map(text).collect::<Vec<_>>(),
+            theirs.map(text),
+        )
+    };
+    let base = "||||||| empty tree";
+    let conflict = |common: &str, theirs: &str| {
+        format!("<<<<<<< HEAD:o\n{base}{common}\n=======\n>>>>>>> {main}{theirs}\n")
+    };
+    let quoted = format!("{base}:../quote\n>>>>>>> {main}:quote\n");
+    let real = conflict(":b: c", ":t");
+    let wanted = (vec!["b: c".to_string()], Some("t".to_string()));
+    assert_eq!(paths(&format!("{quoted}{real}{quoted}")), wanted);
+    for none in [
+        "".to_string(),
+        ":a\0b".into(),
+        format!(":{}", "x".repeat(4097)),
+    ] {
+        assert_eq!(paths(&conflict(&none, &none)), (vec![], None));
+    }
+}
+
+/// hgl-ai#5056: a conflict in the merged text of another one, each with its own size.
+#[test]
+fn a_conflict_in_another_one_leaves_no_separator_without_a_label() {
+    let main = "a1".repeat(20);
+    let labels = Labels {
+        heads: vec![main.clone()],
+        bases: vec![],
+        sizes: None,
+    };
+    let conflict = |n: usize, ours: &str, label: &str| {
+        let line = |c: &str| c.repeat(n);
+        format!(
+            "{} HEAD\n{ours}{} empty tree\n{}{label}\nt\n{} {main}\n",
+            line("<"),
+            line("|"),
+            line("="),
+            line(">"),
+        )
+    };
+    let both = |label: &str| conflict(7, &conflict(8, "o\n", label), label);
+    let out = labels.separated(both("").as_bytes(), &[7, 8].into(), &main, None);
+    let out = String::from_utf8(out.unwrap()).unwrap();
+    assert_eq!(out, both(&format!(" {main}")));
+}
+
+/// hgl-ai#5056: a separator without a label would be committed, so there is no such merge.
+#[cfg(feature = "integration")]
+#[test]
+fn a_merge_with_a_conflict_in_a_file_too_large_to_label_is_not_kept() {
+    let e = env();
+    let text = |side: &str| format!("{}\n1\n2\n3\n{side}\n", "x".repeat(MAX_LABELED as usize));
+    commit(&e.git, &e.src(), "c.txt", &text("ours"), "ours");
+    commit(&e.git, &e.seed, "c.txt", &text("theirs"), "theirs");
+    let base = e.land(&[]);
+    let before = (e.head(), e.status());
+    let merged = e.trees.merge_main(&e.dir, &base, MergeFor::SentBack);
+    let Merged::No(why) = merged.unwrap() else {
+        panic!("the merge was kept");
+    };
+    assert!(
+        why.contains("the conflict in c.txt") && why.contains("too large"),
+        "{why}"
+    );
+    assert_eq!((e.head(), e.status()), before);
+    assert_eq!(e.record().merging, None);
+    assert!(!e.git_dir().join("MERGE_HEAD").exists());
 }
 
 /// hgl-ai#4997: the journal has the sizes of the markers, and none for a merge without any.

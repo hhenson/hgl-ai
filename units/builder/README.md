@@ -97,8 +97,10 @@ is free. A builder that starts and finds such a file held by another process lea
 build alone. It does not end, start or free it, and counts its place and its checkout as
 taken. Once the file is free it does for that build what a start does. If the other process
 is gone without letting the file go, it first ends the commands that were left. On Linux
-both have the same roots: if such a command is not proven gone and may write there, no build
-starts until those that run have ended, and then the builder takes new roots. For now
+both have the same roots, so no build starts until those commands are ended. If one is not
+proven gone and may write there, the builder also waits for its running builds and then takes
+new roots. A builder that loses its hold on the owner document starts no build any more while
+others finish theirs. For now
 `builder.lock` keeps two builders from running builds at once, so this waits for the second
 part of #4955.
 

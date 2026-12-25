@@ -466,13 +466,21 @@ impl Worker {
         let cfg = &self.lane.cfg;
         restore_waits(h.as_ref(), &cfg.host, &cfg.waits).await?;
         let lane = self.lane.clone();
+        let gone = beside.gone();
         tokio::task::spawn_blocking(move || {
-            lane.exec
-                .set_owner(i128::from(epoch), generation)
-                .and_then(|()| lane.exec.take_over(&Cancel::default()))
-                .map_err(|e| anyhow::anyhow!("cannot take over: {e:?}"))
+            let take_over = || {
+                lane.exec.set_owner(i128::from(epoch), generation)?;
+                // A process that has just been killed can still hold the records of its
+                // commands. The takeover would leave those alone.
+                for owner in gone {
+                    lane.exec.end_left(owner)?;
+                }
+                lane.exec.take_over(&Cancel::default())
+            };
+            take_over().map_err(|e| anyhow::anyhow!("cannot take over: {e:?}"))
         })
         .await??;
+        self.forget_gone(&beside);
         // Tried again with the kept checkouts. One that cannot be freed must not keep the
         // builder from starting.
         if let Err(error) = self.lane.reclaim_shells(None) {
