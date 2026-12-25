@@ -8,6 +8,8 @@ use std::collections::BTreeSet;
 mod accounts;
 #[path = "unit/accounts_cli.rs"]
 mod accounts_cli;
+#[path = "unit/blocked_cli.rs"]
+mod blocked_cli;
 #[path = "unit/cause.rs"]
 mod cause;
 #[path = "unit/review_failover.rs"]
