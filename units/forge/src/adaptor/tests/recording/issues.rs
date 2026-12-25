@@ -751,7 +751,10 @@ async fn a_label_that_is_renamed_while_an_issue_is_read_has_it_read_again() {
     texts.once(&clock).await;
     let body = json!({"words":"passkey"});
     let found = answered_in(2, &texts, &clock, "operator", body).await;
-    assert_eq!(found.value.unwrap()["issues"][0]["labels"], json!(["Up next"]));
+    assert_eq!(
+        found.value.unwrap()["issues"][0]["labels"],
+        json!(["Up next"])
+    );
 }
 
 #[tokio::test(start_paused = true)]
