@@ -45,7 +45,7 @@ fn recipe() {
     }
 }
 
-/// The plans that this unit holds for the kit and the contracts (README.md).
+/// The plans that this unit holds (README.md).
 #[test]
 fn reviewed_plans() {
     let e = examples::Examples::new();
@@ -55,10 +55,35 @@ fn reviewed_plans() {
         include_str!("../plans/hgl-ai/kit/tests.toml"),
         include_str!("../plans/hgl-ai/contracts/recipe.toml"),
         include_str!("../plans/hgl-ai/contracts/tests.toml"),
+        include_str!("../plans/hgl-ai/scheduler/recipe.toml"),
+        include_str!("../plans/hgl-ai/scheduler/tests.toml"),
+        include_str!("../plans/hgl-ai/slack/recipe.toml"),
+        include_str!("../plans/hgl-ai/slack/tests.toml"),
     ] {
         let plan: serde_json::Value = toml::from_str(text).unwrap();
         let errors = c.check_value("file.builder.recipe.v1", &plan);
         assert!(errors.is_empty(), "{errors:?}\n{text}");
+    }
+}
+
+/// The `unit.toml` of each first unit's plan names contracts that there are.
+#[test]
+fn reviewed_manifests() {
+    let e = examples::Examples::new();
+    let mut c = Contracts::open(&e.roots()).unwrap();
+    for text in [
+        include_str!("../plans/hgl-ai/scheduler/unit.toml"),
+        include_str!("../plans/hgl-ai/slack/unit.toml"),
+    ] {
+        let unit: serde_json::Value = toml::from_str(text).unwrap();
+        let errors = c.check_value("file.unit.v1", &unit);
+        assert!(errors.is_empty(), "{errors:?}\n{text}");
+        for key in ["provides", "consumes"] {
+            for id in unit[key].as_array().unwrap() {
+                let (ok, _) = c.examples(id.as_str().unwrap()).unwrap();
+                assert!(!ok.is_empty(), "{} {key} {id}", unit["name"]);
+            }
+        }
     }
 }
 

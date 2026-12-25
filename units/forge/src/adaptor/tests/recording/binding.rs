@@ -58,7 +58,7 @@ impl Task {
     /// The path as the first task has it.
     fn path(self, path: &str) -> String {
         let Self { issue, branch, pr } = self;
-        if (issue, pr) == (12, 40) {
+        if (issue, branch, pr) == (12, BRANCH, 40) {
             return path.to_owned();
         }
         for (own, first) in [
@@ -428,6 +428,8 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                         .with_header("x-total-count", f.statuses.len().to_string()),
                 );
             }
+            // Somebody deleted it.
+            "issues/12" if f.issue.is_null() => return Ok(Reply::new(404, "")),
             "issues/12" => f.issue.clone(),
             "issues?state=open&limit=50" => f.open_items.clone(),
             "issues/41" => issue(41),
@@ -612,6 +614,34 @@ fn unlisted(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>) -> Arc<Ingress> {
 
 async fn apply(ingress: &Ingress, msg: &Message) -> Handled {
     ready::attempt(ingress, msg).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_copy_of_the_issues_reads_a_new_pull_request_whatever_becomes_of_its_ready() {
+    let heard = || [("demo".to_owned(), 40)];
+    // The branch moves while the pull request is made.
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        opening: NEXT,
+        ..Default::default()
+    }));
+    let service = start(&bus, &state);
+    let msg = ready_note(&service);
+    assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+    assert_eq!(service.find.take_heard(), heard());
+    // The answer is lost, and the next try finds it.
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        lose_reply: true,
+        ..Default::default()
+    }));
+    let service = start(&bus, &state);
+    let msg = ready_note(&service);
+    assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+    assert!(service.find.take_heard().is_empty());
+    // Whether this one binds it or not.
+    let _ = apply(&service, &msg).await;
+    assert_eq!(service.find.take_heard(), heard());
 }
 
 #[tokio::test(start_paused = true)]

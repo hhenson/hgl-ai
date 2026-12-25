@@ -5,8 +5,6 @@
 use crate::{Rules, Tuning, again};
 use hgl_ai_kit::{Check, Hub, Time, settings::parse_duration};
 
-/// The wait before the first new try, where the rules name none.
-const WAIT: u64 = 60;
 /// No wait grows past a year, so that its end is always a time.
 const LONGEST: u64 = 31_536_000;
 
@@ -25,7 +23,7 @@ impl Limits {
         Self {
             wait: wait
                 .and_then(parse_duration)
-                .map_or(WAIT, |wait| wait.as_secs()),
+                .map_or(tuning.not_run_wait_seconds as u64, |wait| wait.as_secs()),
             tries: stall.not_run_tries.unwrap_or(tuning.not_run_tries),
         }
     }
@@ -102,6 +100,20 @@ mod tests {
         assert_eq!(waits(limits(Some("soon"), 1)), [60]);
         let long = waits(limits(Some("9999999999999d"), 100));
         assert_eq!((long.len(), long[99]), (100, LONGEST as i64));
+    }
+
+    #[test]
+    fn the_wait_of_the_rules_goes_before_the_host_files() {
+        let tuning = Tuning {
+            not_run_wait_seconds: 7,
+            ..Tuning::default()
+        };
+        let wait = |stall| {
+            let rules = serde_json::from_value(json!({"stall_limits":stall})).unwrap();
+            Limits::new(&rules, &tuning).wait
+        };
+        assert_eq!(wait(json!({"not_run_wait":"5m"})), 300);
+        assert_eq!(wait(json!({})), 7);
     }
 
     #[test]

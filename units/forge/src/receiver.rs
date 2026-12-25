@@ -735,9 +735,10 @@ fn tell_state(place: &Place, repo: u64) -> Result<()> {
     let record = record::Record::open(place, repo)?;
     let mut now = std::collections::BTreeMap::new();
     for name in record.names() {
-        let ask = ["for-each-ref", "--format=%(objectname)", name];
-        let oid = output(facts::git_in(&dir).args(ask))?;
-        now.insert(name.clone(), oid.trim().to_owned());
+        let ask = ["for-each-ref", "--format=%(objectname) %(refname)", name];
+        // Git lists the refs below it too, also where it is gone itself.
+        let mut all = listed(&output(facts::git_in(&dir).args(ask))?);
+        now.insert(name.clone(), all.remove(name).unwrap_or_default());
     }
     let runs = record.running(None)?.map(|(push, _)| push);
     println!("{}{}", record.places(&now), record.case(&now, runs));

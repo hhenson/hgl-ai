@@ -20,23 +20,26 @@
 
 use futures::future::join_all;
 use hgl_ai_kit::{
-    About, Doc, Draft, Hub, HubError, Message, Place, Revision, Seat,
+    About, Doc, Draft, EventStep, Hub, HubError, Message, Place, Revision, Seat,
     clock::{parse_stamp, utc_stamp},
-    hub::nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES},
+    hub::{
+        EVENTS,
+        nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES},
+    },
     redact::redact,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, to_value};
 
 use crate::{
-    event::{Ask, Body, Event, Refused, Sender, Signed, fold, note_text, refuse},
+    event::{Ask, Body, Event, Refused, Sender, Signed, closed_note_text, fold, note_text, refuse},
     gate,
     import::{answer_decision, mark_id},
     mend,
     model::{
         self, Answer, Change, ChangeKind, Choice, Decision, DecisionRef, Fate, Leave, Left, Limits,
-        OPERATOR, OWNER, Priority, Speaker, Thread, ThreadState, Via, check_id, conversation_id,
-        derived, parse_issue,
+        OPERATOR, OWNER, Priority, Speaker, Thread, ThreadKind, ThreadState, Via, check_id,
+        conversation_id, derived, parse_issue,
     },
     release::{Cut, RELEASE, Release, YES},
     way::close,
@@ -135,6 +138,10 @@ pub(crate) struct Carried {
     /// owner's message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal: Option<String>,
+    /// The last place among the events before the words' own event was first published: it is
+    /// looked for after it ([`published`]). `None`: written before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<u64>,
 }
 
 pub(crate) fn encode<T: Serialize>(v: &T) -> Value {
@@ -472,6 +479,7 @@ pub struct Recorded {
     pub before: Option<Value>,
     pub after: Thread,
     pub revision: Revision,
+    notify: Option<Notify>,
 }
 
 /// Whether the event or request `id` is in the thread, also where the record has dropped
@@ -604,6 +612,17 @@ const OVERRIDE: &str = "doc.owner.override.";
 /// How many revisions after its [`Closing`] a close looks for its own write, at most.
 const NEAR: u64 = 32;
 
+/// The seat waiting on an open question that an operator's close ends, to send `note.answer`
+/// with `closed` true.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Notify {
+    seat: Seat,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    deputy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    about: Option<About>,
+}
+
 /// The rewrite of a close, written down before it is done. So the close can still say what it
 /// changed where the answer to its write was lost, or a stop came before the override's record.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -611,6 +630,8 @@ struct Closing {
     /// The revision that it writes over.
     of: u64,
     after: Thread,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notify: Option<Notify>,
 }
 
 /// What the operator's close changed.
@@ -639,6 +660,47 @@ pub(crate) async fn write_down(hub: &dyn Hub, name: &str, value: &Value) -> Resu
     }
 }
 
+/// The seat waiting on `base` where `base` is an open question whose answer would send a
+/// `note.answer`.
+async fn waiter(hub: &dyn Hub, base: &Thread, how: &Opened) -> Result<Option<Notify>> {
+    if base.kind != ThreadKind::Question || !base.is_open() || how.release.is_some() {
+        return Ok(None);
+    }
+    if how.import.is_some() && !how.ended {
+        return Ok(None);
+    }
+    if is_v2s(hub, base, Some(how)).await? {
+        return Ok(None);
+    }
+    Ok(Some(Notify {
+        seat: how.seat.clone(),
+        deputy: how.deputy,
+        about: how.about.clone(),
+    }))
+}
+
+/// Tell the seat waiting on an open question that the operator closed it without an answer
+/// (hgl-ai#4731): one `note.answer` with `closed` true, no `by` and no `evt.owner.answer`.
+async fn send_closed_note(
+    hub: &dyn Hub,
+    thread: &str,
+    request: &str,
+    reason: &str,
+    notify: &Notify,
+    limits: &Limits,
+) -> Result<()> {
+    let text = closed_note_text(thread, reason, limits.quote);
+    let body = json!({ "text": text, "closed": true });
+    let mut about = notify.about.clone().unwrap_or_default();
+    about.ask = Some(thread.to_owned());
+    let draft = Draft::new("note.answer", body)
+        .id(derived("close-note", request))
+        .about(about);
+    let seat = seat_for(hub, notify.deputy, &notify.seat).await?;
+    hub.send_note_to(&seat, draft).await?;
+    Ok(())
+}
+
 /// The record that the close `request` writes over the revision `of`, which is `before`: the one
 /// that it wrote down first, where it comes again.
 async fn closing(
@@ -647,20 +709,26 @@ async fn closing(
     of: Revision,
     before: &Value,
     after: Thread,
-) -> Result<Thread> {
+    notify: Option<Notify>,
+) -> Result<(Thread, Option<Notify>)> {
     let name = format!("{CLOSING}{request}");
     if let Some(there) = read::<Closing>(hub, &name).await?
         && there.of == of.0
     {
-        return Ok(there.after);
+        return Ok((there.after, there.notify));
     }
     write_down(hub, &format!("{CLOSED_OVER}{request}"), before).await?;
-    let closing = Closing { of: of.0, after };
+    let closing = Closing {
+        of: of.0,
+        after,
+        notify,
+    };
     write_down(hub, &name, &encode(&closing)).await?;
-    Ok(closing.after)
+    Ok((closing.after, closing.notify))
 }
 
-/// The operator's close `ev`, and what it changed, also where it was done before.
+/// The operator's close `ev`, and what it changed, also where it was done before. For an open
+/// question that a seat waits on, it sends one `note.answer` with `closed` true.
 pub async fn close_thread(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Closed> {
     // What earlier ones wrote down goes once the kit has their records.
     for name in hub.doc_keys(CLOSING).await? {
@@ -675,48 +743,55 @@ pub async fn close_thread(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<
         before,
         after: now,
         revision,
+        mut notify,
     } = record(hub, ev, limits).await?;
     let there = match before {
         Some(_) => None,
         None => hub.doc_get(&format!("{CLOSING}{}", ev.id)).await?,
     };
-    let Some(there) = there else {
+    let closed = if let Some(there) = there {
+        let written_down = there.revision;
+        let closing: Closing = decode(there)?;
+        notify = closing.notify;
+        let after = encode(&closing.after);
+        let over = hub.doc_get(&format!("{CLOSED_OVER}{}", ev.id)).await?;
+        // The first write after the one that the close writes over is its own. That is known only
+        // while the hub still has the older one, as it drops the oldest first.
+        let name = format!("{THREAD}{}", ev.thread);
+        let mut at = None;
+        let of = hub.doc_get_at(&name, Revision(closing.of)).await?;
+        if of.is_some() {
+            // The record is written right after `closing`, and the bucket counts them together. So
+            // what was written in it before does not count here.
+            let last = revision.0.min(written_down.0 + NEAR);
+            for n in written_down.0 + 1..=last {
+                if let Some(doc) = hub.doc_get_at(&name, Revision(n)).await? {
+                    at = (doc.value == after).then_some(n);
+                    break;
+                }
+            }
+        }
+        let before = over.map(|doc| doc.value);
+        let (before, after) = mend::changed(hub, &ev.id, before, after).await?;
+        Closed {
+            before,
+            after,
+            revision: at,
+            now,
+        }
+    } else {
         let (before, after) = mend::changed(hub, &ev.id, before, encode(&now)).await?;
-        return Ok(Closed {
+        Closed {
             before,
             after,
             revision: Some(revision.0),
             now,
-        });
-    };
-    let written_down = there.revision;
-    let closing: Closing = decode(there)?;
-    let after = encode(&closing.after);
-    let over = hub.doc_get(&format!("{CLOSED_OVER}{}", ev.id)).await?;
-    // The first write after the one that the close writes over is its own. That is known only
-    // while the hub still has the older one, as it drops the oldest first.
-    let name = format!("{THREAD}{}", ev.thread);
-    let mut at = None;
-    let of = hub.doc_get_at(&name, Revision(closing.of)).await?;
-    if of.is_some() {
-        // The record is written right after `closing`, and the bucket counts them together. So
-        // what was written in it before does not count here.
-        let last = revision.0.min(written_down.0 + NEAR);
-        for n in written_down.0 + 1..=last {
-            if let Some(doc) = hub.doc_get_at(&name, Revision(n)).await? {
-                at = (doc.value == after).then_some(n);
-                break;
-            }
         }
+    };
+    if let (Some(notify), Body::Closed { reason, .. }) = (notify, &ev.body) {
+        send_closed_note(hub, &ev.thread, &ev.id, reason, &notify, limits).await?;
     }
-    let before = over.map(|doc| doc.value);
-    let (before, after) = mend::changed(hub, &ev.id, before, after).await?;
-    Ok(Closed {
-        before,
-        after,
-        revision: at,
-        now,
-    })
+    Ok(closed)
 }
 
 /// Fold `ev` into the record of its thread, once.
@@ -775,6 +850,7 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
                     before: None,
                     after: t,
                     revision,
+                    notify: None,
                 });
             }
             Some((t, revision)) => (Some(t), Some(revision)),
@@ -788,6 +864,10 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
             None => None,
         };
         let mut after = fold(base.as_ref(), ev, seat)?;
+        let notify = match (&ev.body, &base, &opened) {
+            (Body::Closed { .. }, Some(base), Some(how)) => waiter(hub, base, how).await?,
+            _ => None,
+        };
         // It has no issue that would name its repository.
         if let Some(how) = opened.as_ref().filter(|how| how.release.is_some()) {
             let repo = how.about.as_ref().and_then(|about| about.repo.clone());
@@ -809,14 +889,16 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
         // With every card, also one that the record drops now.
         let all = matches!(ev.body, Body::Closed { .. }).then(|| after.clone());
         keep(hub, &ev.thread, &after.bound(limits), revision).await?;
-        if let (Some(all), Some(of)) = (all, revision) {
+        let (after, notify) = if let (Some(all), Some(of)) = (all, revision) {
             // Once all else is kept: a close that is refused there has ended no act. The thread is
             // then shown with what is beside its record.
             let beside = gate::end_lost(hub, &all, &ev.id).await?;
             after.cut |= beside;
             mend::settled(hub, &ev.id).await?;
-            after = closing(hub, &ev.id, of, &before, after).await?;
-        }
+            closing(hub, &ev.id, of, &before, after, notify).await?
+        } else {
+            (after, notify)
+        };
         let written = match revision {
             Some(r) => hub.doc_update(&name, encode(&after), r).await,
             None => hub.doc_create(&name, encode(&after)).await,
@@ -827,6 +909,7 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
                     before: Some(before),
                     after,
                     revision,
+                    notify,
                 });
             }
             Err(HubError::Conflict { .. }) => {}
@@ -1311,14 +1394,18 @@ pub(crate) fn deputy_name(rules: &Value) -> Option<&str> {
 
 /// The seat that the notes of a thread go to: the one that it was opened with, or the deputy
 /// under the name that it has now.
-async fn seat_now(hub: &dyn Hub, how: &Opened) -> Result<Seat> {
-    if how.deputy
+async fn seat_for(hub: &dyn Hub, deputy: bool, seat: &Seat) -> Result<Seat> {
+    if deputy
         && let Some(rules) = hub.doc_get(RULES).await?
         && let Some(name) = deputy_name(&rules.value)
     {
         return Ok(Seat::Control { name: name.into() });
     }
-    Ok(how.seat.clone())
+    Ok(seat.clone())
+}
+
+async fn seat_now(hub: &dyn Hub, how: &Opened) -> Result<Seat> {
+    seat_for(hub, how.deputy, &how.seat).await
 }
 
 /// The roles of `seat` in the rules that the owner can talk to.
@@ -1385,7 +1472,7 @@ struct Input {
 
 async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
     let bad = |e: serde_json::Error| refuse(e.to_string());
-    let body: Body = serde_json::from_value(msg.body.clone()).map_err(bad)?;
+    let mut body: Body = serde_json::from_value(msg.body.clone()).map_err(bad)?;
     let mut signed: Signed = serde_json::from_value(msg.body.clone()).map_err(bad)?;
     signed.via = match msg.env.sender.as_str() {
         "console" => Some(Via::Page),
@@ -1393,7 +1480,12 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
         OPERATOR => Some(Via::Terminal),
         _ => None,
     };
-    // v1 has no such field, so there it is one that nobody knows.
+    // v1 has neither `model_stays` nor `session`, so there each is a field that nobody knows.
+    if msg.env.v > 1
+        && let Body::OwnerMessage { model_stays, .. } = &mut body
+    {
+        *model_stays = msg.body["model_stays"] == true;
+    }
     if msg.env.v > 1
         && let Some(session) = msg.body["session"].as_str()
     {
@@ -1883,10 +1975,17 @@ async fn steps(
         answer: kind == ANSWER,
         model,
         proposal: None,
+        after: Some(hub.events_tail().await?.seq),
     };
-    let note = derived("note", &event);
-    if how.as_ref().is_none_or(|how| how.release.is_none()) {
-        create(hub, &format!("{NOTE}{note}"), &carried).await?;
+    let name = format!("{NOTE}{}", derived("note", &event));
+    // It was there: an earlier run may have published the event, longer ago than the hub
+    // knows an id again.
+    if !create(hub, &name, &carried).await? {
+        let after = read::<Carried>(hub, &name).await?.and_then(|c| c.after);
+        if let Some(seq) = published(hub, kind, &event, after.unwrap_or_default()).await? {
+            placed(hub, &taken.thread, seq).await?;
+            return Ok(taken);
+        }
     }
     let mut draft = Draft::new(kind, body).id(event);
     if let Some(about) = how.and_then(|o| o.about) {
@@ -1895,6 +1994,26 @@ async fn steps(
     let sent = hub.publish(draft).await?;
     placed(hub, &taken.thread, sent.place.seq).await?;
     Ok(taken)
+}
+
+/// The place of the event `id` of `kind` among those after the place `after`. `None`: the hub
+/// holds none, so it was not published, or is past the age of the events.
+async fn published(hub: &dyn Hub, kind: &str, id: &str, after: u64) -> Result<Option<u64>> {
+    let through = hub.events_tail().await?;
+    let filters = [kind.to_owned()];
+    let mut at = Place::new(EVENTS, after);
+    loop {
+        let step = hub.event_next(&filters, &at, &through).await?;
+        if let EventStep::Event(m) = &step
+            && m.env.id == id
+        {
+            return Ok(Some(m.place.seq));
+        }
+        match step.place() {
+            Some(place) => at = place.clone(),
+            None => return Ok(None),
+        }
+    }
 }
 
 /// The record's `seq`: its place in the events' stream once the owner's event has one.
@@ -2312,7 +2431,6 @@ pub fn line(t: &Thread) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::ThreadKind;
 
     /// A quote that was cut goes on to be told with what was told of it, and with no words after that.
     #[test]

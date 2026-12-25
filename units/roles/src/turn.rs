@@ -1006,6 +1006,7 @@ async fn run_held(
         return Ok(ck.held_back(j, result, draft, &start, &why, control));
     }
     let handler = TurnHandler {
+        env,
         job: j,
         trees: &ck.trees,
         dir: &ck.dir,
@@ -1321,6 +1322,7 @@ async fn review_turn(
         return Ok(ck.held_back(j, result, draft, &review.head, &why, control));
     }
     let handler = TurnHandler {
+        env,
         job: j,
         trees: &ck.trees,
         dir: &ck.dir,

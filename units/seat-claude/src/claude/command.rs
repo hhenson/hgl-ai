@@ -27,7 +27,10 @@ pub const DENIED_TOOLS: [&str; 3] = ["RemoteTrigger", "ListAgents", "Workflow"];
 /// show it (hgl-ai#3728). The CLI (2.1.354) takes a call's `isolation` before the file's.
 /// The hook and the deny rule refuse a call that asks for the cloud itself; the rule also
 /// sees a call that a checkout's own hook has rewritten.
-const SETTINGS: &str = r#"{"crossSessionInbound":"refuse","disableAllHooks":false,"permissions":{"deny":["Agent(isolation:remote)"]},"hooks":{"PreToolUse":[{"matcher":"SendMessage","hooks":[{"type":"command","command":"grep -E '\"to\":\"(main|a([A-Za-z0-9_-]+-)?[0-9a-f]{16})\"' >/dev/null || { echo 'SendMessage reaches only the subagents of this run, by agentId and not by name.' >&2; exit 2; }"}]},{"matcher":"Agent","hooks":[{"type":"command","command":"call=$(cat); printf '%s' \"$call\" | grep -E '\"isolation\" *: *\"remote\"' >/dev/null; [ $? = 1 ] && printf '%s' \"$call\" | grep -E '\"subagent_type\":\"(general-purpose|Explore)\"|\"isolation\":\"worktree\"' >/dev/null || { echo 'A run starts no remote agent. Name subagent_type general-purpose or Explore; any other type needs isolation worktree.' >&2; exit 2; }"}]}]}}"#;
+/// `pluginConfigs["cc-plugin-agents-md@builtin"].options.instructionFiles` is
+/// `managed-only` (2.1.354) so the CLI loads no project or user instruction files
+/// (`AGENTS.md` or `CLAUDE.md`) by itself: roles gives the project's layer (hgl-ai#5118).
+const SETTINGS: &str = r#"{"crossSessionInbound":"refuse","disableAllHooks":false,"pluginConfigs":{"cc-plugin-agents-md@builtin":{"options":{"instructionFiles":"managed-only"}}},"permissions":{"deny":["Agent(isolation:remote)"]},"hooks":{"PreToolUse":[{"matcher":"SendMessage","hooks":[{"type":"command","command":"grep -E '\"to\":\"(main|a([A-Za-z0-9_-]+-)?[0-9a-f]{16})\"' >/dev/null || { echo 'SendMessage reaches only the subagents of this run, by agentId and not by name.' >&2; exit 2; }"}]},{"matcher":"Agent","hooks":[{"type":"command","command":"call=$(cat); printf '%s' \"$call\" | grep -E '\"isolation\" *: *\"remote\"' >/dev/null; [ $? = 1 ] && printf '%s' \"$call\" | grep -E '\"subagent_type\":\"(general-purpose|Explore)\"|\"isolation\":\"worktree\"' >/dev/null || { echo 'A run starts no remote agent. Name subagent_type general-purpose or Explore; any other type needs isolation worktree.' >&2; exit 2; }"}]}]}}"#;
 
 /// The agents that a run may start in its own tree (`--agents`). The CLI takes these
 /// before a checkout's agent files of the same names (2.1.354), so no file can send one to
@@ -198,6 +201,17 @@ mod tests {
         assert!(fresh.contains(&AGENTS.to_string()));
         // The prompt is never an argument.
         assert!(!fresh.iter().any(|a| a.contains("PROMPT")));
+    }
+
+    /// hgl-ai#5118: roles gives the project's layer, so the CLI loads no project
+    /// instructions (`AGENTS.md` or `CLAUDE.md`) by itself.
+    #[test]
+    fn settings_disable_project_instructions() {
+        let settings: serde_json::Value = serde_json::from_str(SETTINGS).unwrap();
+        assert_eq!(
+            settings["pluginConfigs"]["cc-plugin-agents-md@builtin"]["options"]["instructionFiles"],
+            "managed-only"
+        );
     }
 
     /// hgl-ai#3728: a type that the hook lets through and `--agents` does not define would

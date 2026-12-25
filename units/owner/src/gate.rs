@@ -1205,6 +1205,7 @@ async fn tell(hub: &dyn Hub, thread: &str, id: &str, doing: &Doing, limits: &Lim
                 answer: false,
                 model: None,
                 proposal: Some(id.to_owned()),
+                after: None,
             };
             create(hub, &format!("{NOTE}{}", doing.id), &carried).await?;
             let mut draft = Draft::new("note.said", note.body.clone()).id(&doing.id);
@@ -1797,9 +1798,15 @@ fn pressed_id(request: &str) -> String {
 /// Where the button names no revision it is for the value of now.
 async fn as_seen(hub: &dyn Hub, b: &Button, rules: &Value, revision: u64) -> Result<()> {
     let body = &b.asks["body"];
-    let Some(seen) = body["if_revision"].as_u64().filter(|n| *n != revision) else {
+    let Some(given) = body.get("if_revision") else {
         return Ok(());
     };
+    let Some(seen) = given.as_u64() else {
+        return Err(refuse("if_revision is not a revision of the rules").into());
+    };
+    if seen == revision {
+        return Ok(());
+    }
     let key = key(body);
     let Some(then) = hub.doc_get_at(RULES, Revision(seen)).await? else {
         let why = format!(

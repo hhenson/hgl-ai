@@ -443,6 +443,32 @@ async fn a_button_changes_a_way() {
     }
 }
 
+/// Replacing or clearing the whole `ways` section names the act accordingly in its card and title.
+#[tokio::test]
+async fn a_button_replaces_or_clears_all_ways() {
+    let mut gate = Gate::ruled("tap").await;
+    gate.rules();
+    let all = json!({ "short": { "text": "Be brief", "roles": ["all"] } });
+    let replaced = format!("Set ways to {all}");
+    let page = json!({ "session": "ses-1", "user": "github:owner-login" });
+    for (id, value, sentence) in [
+        ("b-1", all, replaced),
+        ("b-2", Value::Null, "Take ways out of the rules".into()),
+    ] {
+        let act = seen_at(set("", "ways", value.clone()), gate.revision().await);
+        let done = gate.presses("console", id, act, page.clone()).await;
+        assert_eq!(done.state, State::Done, "{id}: {done:?}");
+        gate.thread = done.value.unwrap()["id"].as_str().unwrap().to_owned();
+        let p = gate.becomes(&button_id(id), "done").await;
+        assert_eq!(p["sentence"], sentence.as_str());
+        assert_eq!(
+            gate.fleet.thread(&gate.thread).await["title"],
+            sentence.as_str()
+        );
+        assert_eq!(gate.value("ways").await, value);
+    }
+}
+
 /// "Take it back" on the card of a rule, in its own thread. The same button does nothing twice.
 #[tokio::test]
 async fn a_button_takes_a_rule_back() {
@@ -512,6 +538,43 @@ async fn a_button_of_an_old_page_changes_nothing() {
     }
     assert_eq!(gate.threads().await, before);
     assert!(gate.sets().is_empty());
+}
+
+/// A present `if_revision` that is not a revision is refused, while omitting it still applies.
+#[tokio::test]
+async fn a_button_with_a_bad_if_revision_is_refused() {
+    let mut gate = Gate::ruled("tap").await;
+    gate.rules();
+    gate.changes("tasks_in_hand", json!(7)).await;
+    let before = gate.threads().await;
+    let page = json!({ "session": "ses-1" });
+    for (id, key, value, bad) in [
+        ("b-1", "tasks_in_hand", json!(8), json!("5")),
+        ("b-2", "tasks_in_hand", json!(8), Value::Null),
+        ("b-3", "tasks_in_hand", json!(8), json!(-1)),
+        ("b-4", "tasks_in_hand", json!(8), json!(1.5)),
+        ("b-5", "tasks_in_hand", json!(8), json!(true)),
+        ("b-6", "ways.short", Value::Null, json!("5")),
+    ] {
+        let mut act = set("", key, value);
+        act["request"]["body"]["if_revision"] = bad;
+        let refused = gate.presses("console", id, act, page.clone()).await;
+        assert!(
+            refusal(&refused).contains("if_revision"),
+            "{id}: {refused:?}"
+        );
+    }
+    assert_eq!(gate.threads().await, before);
+    assert!(gate.sets().is_empty());
+    assert_eq!(gate.value("tasks_in_hand").await, 7);
+
+    // Without `if_revision` (as in `ok/act-rule.json`), the button is for the value of now.
+    let act = set("", "tasks_in_hand", json!(8));
+    let done = gate.presses("console", "b-7", act, page).await;
+    assert_eq!(done.state, State::Done, "{done:?}");
+    gate.thread = done.value.unwrap()["id"].as_str().unwrap().to_owned();
+    gate.becomes(&button_id("b-7"), "done").await;
+    assert_eq!(gate.value("tasks_in_hand").await, 8);
 }
 
 /// The key changes between the checks of a button and its request: its card waits with the value
