@@ -1645,6 +1645,15 @@ mod tests {
         .unwrap()
     }
 
+    fn day_list(done: &Done) -> Vec<&str> {
+        done.value["days"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["day"].as_str().unwrap())
+            .collect()
+    }
+
     #[tokio::test]
     async fn wakes_show_filters_counted_days_and_open_groups() {
         let (bus, _clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
@@ -1663,14 +1672,6 @@ mod tests {
         let record = to_value(sample_record()).unwrap();
         hub.doc_create(RECORD, record).await.unwrap();
 
-        let day_list = |done: &Done| -> Vec<&str> {
-            done.value["days"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|d| d["day"].as_str().unwrap())
-                .collect()
-        };
         let row_count = |done: &Done, i: usize| -> usize {
             done.value["days"][i]["rows"].as_array().unwrap().len()
         };
