@@ -78,6 +78,7 @@ pub async fn start_with(hub: Arc<dyn Hub>, seat_days: NonZeroUsize) -> hub::Resu
     let svc = UsageService::with_seat_days(seat_days);
     let ready = async {
         svc.settle_all_pending(hub.as_ref()).await?;
+        cost::settle_pending(hub.as_ref()).await?;
         task::count_history(hub.as_ref()).await?;
         seat::count_history(hub.as_ref(), seat_days).await?;
         cost::count_history(hub.as_ref()).await

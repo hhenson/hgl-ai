@@ -39,6 +39,8 @@ pub const PR: &str = "evt.forge.pr";
 /// Present once the events from before the first start with this fold are counted.
 const HISTORY: &str = "doc.usage.cost-history";
 
+const PR_STATE_PREFIX: &str = "doc.usage.cost-pr.";
+
 /// Roles admitted by `doc.usage.cost.v1`'s `turns[].role` enum.
 const COST_ROLES: [&str; 10] = [
     "controller",
@@ -536,6 +538,10 @@ struct TaskCostState {
     /// PRs linked by retained `evt.roles.run` events: event id -> pr.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     run_explicit_prs: BTreeMap<String, u64>,
+    /// PRs ever linked by a run of this task (retained or displaced), kept so retries after
+    /// a failed corrective delete still reconcile them without entering `active_prs()`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    past_run_prs: BTreeSet<u64>,
     /// Branch-head inferred PRs in `repo` linked to this task.
     #[serde(default)]
     inferred_prs: BTreeSet<u64>,
@@ -569,6 +575,18 @@ impl TaskCostState {
         self.explicit_prs.contains(&pr)
             || self.run_explicit_prs.values().any(|&p| p == pr)
             || (self.inferred_prs.contains(&pr) && !self.revoked_inferred_prs.contains(&pr))
+    }
+
+    fn publish_prs(&self) -> BTreeSet<u64> {
+        let mut out = self.active_prs();
+        out.extend(self.past_run_prs.iter().copied());
+        out
+    }
+
+    fn publish_siblings(&self, exclude_pr: u64) -> BTreeSet<u64> {
+        let mut out = self.publish_prs();
+        out.remove(&exclude_pr);
+        out
     }
 }
 
@@ -1488,13 +1506,9 @@ async fn link_task_pr(
                 entry.insert(sha.clone());
             }
         }
-        // Always return all sibling PRs so a retry after a failed sibling publish still
-        // republishes every affected sibling (no-op when already up to date).
-        let siblings: BTreeSet<u64> = state
-            .active_prs()
-            .into_iter()
-            .filter(|&p| p != pr)
-            .collect();
+        // Always return all sibling PRs (including displaced run PRs) so a retry after a
+        // failed sibling publish or corrective delete still reconciles every affected PR.
+        let siblings = state.publish_siblings(pr);
         if put(hub, &name, doc.as_ref(), json!(state)).await? {
             return Ok(siblings);
         }
@@ -1519,11 +1533,7 @@ async fn sync_task_pr_heads(
                 entry.insert(sha.clone());
             }
         }
-        let siblings: BTreeSet<u64> = state
-            .active_prs()
-            .into_iter()
-            .filter(|&p| p != pr)
-            .collect();
+        let siblings = state.publish_siblings(pr);
         if put(hub, &name, doc.as_ref(), json!(state)).await? {
             return Ok(siblings);
         }
@@ -1550,11 +1560,7 @@ async fn unlink_inferred_task_pr(
         if !state.has_active_pr(pr) {
             state.pr_heads.remove(&pr);
         }
-        let remaining: BTreeSet<u64> = state
-            .active_prs()
-            .into_iter()
-            .filter(|&p| p != pr)
-            .collect();
+        let remaining = state.publish_siblings(pr);
         if put(hub, &name, doc.as_ref(), json!(state)).await? {
             return Ok(remaining);
         }
@@ -1973,7 +1979,7 @@ async fn reconcile_task_turn_run_links(
                 }
             }
         }
-        let mut all_prs = state.active_prs();
+        let mut all_prs = state.publish_prs();
         for (_, run_pr) in &displaced_links {
             all_prs.insert(*run_pr);
         }
@@ -2135,7 +2141,7 @@ where
             Ok(heads) => heads,
             Err(why) => return Ok(Err(why)),
         };
-        let prs = state.active_prs();
+        let prs = state.publish_prs();
         if put(hub, &tkey, doc.as_ref(), json!(state)).await? {
             break (prs, writer_heads);
         }
@@ -2296,6 +2302,7 @@ pub async fn count(hub: &dyn Hub, change: &Change) -> Result<Result<(), String>>
                     let Some(run_pr) = info.pr else {
                         continue;
                     };
+                    state.past_run_prs.insert(run_pr);
                     if retained.contains_key(eid) {
                         state.run_explicit_prs.insert(eid.clone(), run_pr);
                     } else {
@@ -2313,6 +2320,9 @@ pub async fn count(hub: &dyn Hub, change: &Change) -> Result<Result<(), String>>
                 }
             };
             if !accepted {
+                if run.pr.is_some() {
+                    let _ = reconcile_task_turn_run_links(hub, task, turn).await?;
+                }
                 return Ok(Err("the tokens are too many to count".into()));
             }
             reconcile_task_turn_run_links(hub, task, turn).await
@@ -2475,6 +2485,28 @@ pub async fn count(hub: &dyn Hub, change: &Change) -> Result<Result<(), String>>
             sync_head_escapes(hub, repo, mc).await
         }
     }
+}
+
+/// Settle any empty `doc.usage.cost-pr.*` projections whose public `doc.usage.cost.*`
+/// document may have been left behind by a failed corrective delete or crash across
+/// deletion. Always runs on start regardless of [`HISTORY`].
+pub async fn settle_pending(hub: &dyn Hub) -> Result<()> {
+    for key in hub.doc_keys(PR_STATE_PREFIX).await? {
+        let Some(doc) = hub.doc_get(&key).await? else {
+            continue;
+        };
+        let Ok(state) = serde_json::from_value::<PrState>(doc.value) else {
+            tracing::warn!(key, "skipping an unreadable cost-pr state during settle");
+            continue;
+        };
+        if !state.repo.is_empty()
+            && state.own_folded().place == 0
+            && state.active_tasks().is_empty()
+        {
+            let _ = publish_pr(hub, &state.repo, state.pr).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Once: count the events that the hub still has from before usage folded `doc.usage.cost`,

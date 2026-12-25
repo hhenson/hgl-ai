@@ -1510,6 +1510,86 @@ async fn stale_sibling_create_after_displaced_run_deletion_is_reconciled() {
     assert_eq!(p40["turns"][0]["output_tokens"], 0);
 }
 
+/// If a delayed sibling publisher's stale create succeeds but its corrective delete fails
+/// with `Stuck`, both redelivering the sibling event on a fresh service and running startup
+/// `cost::settle_pending` (with `doc.usage.cost-history` already present) clear PR 41.
+#[tokio::test]
+async fn failed_corrective_delete_recovers_on_redelivery_and_restart() {
+    let at = "20261219T120000Z";
+    let t_id = "20261219T083000Z-host-a-impl-demo-12-1-1";
+    let opened = example("forge/evt.forge.pr.v1.examples/ok/opened.json");
+    let task12 = || about("demo", Some(12), None, None);
+    let task12_pr41 = || about("demo", Some(12), Some(41), None);
+
+    for recover_by_restart in [false, true] {
+        let b = bench();
+        let a40 = about("demo", Some(12), Some(40), Some(HEAD_1));
+        let d_open40 = event("evt.forge.pr", 1, "open-40", a40, opened.clone());
+        let m_open40 = b.give("forge", at, d_open40).await;
+        let m_open40_retry = m_open40.clone();
+
+        let body = worker_turn(t_id, "implementor", "impl", 12, None);
+        let d = event("evt.bridge.turn", 2, "ovf3-turn", task12(), body);
+        b.give("bridge.host-a", at, d).await;
+
+        let b1 = worker_run(t_id, "impl", 12, json!(u64::MAX), json!(0));
+        let d1 = event("evt.roles.run", 2, "ovf3-r1", task12(), b1);
+        let m1 = b.publish("bridge.host-a", at, d1).await;
+        let b2 = worker_run(t_id, "impl", 12, json!(1), json!(u64::MAX));
+        let d2 = event("evt.roles.run", 2, "ovf3-r2", task12_pr41(), b2);
+        let m2 = b.publish("bridge.host-a", at, d2).await;
+
+        let g_r2 = b.bus.gate("create:doc.usage.cost.demo.41");
+        let g_replay = b.bus.gate("create:doc.usage.cost.demo.41");
+
+        let ctx_r2 = b.ctx.clone();
+        let slow_r2 = tokio::spawn(async move {
+            let svc = UsageService::default();
+            svc.handle(&ctx_r2, &m2).await
+        });
+        g_r2.reached().await;
+
+        let ctx_replay = b.ctx.clone();
+        let slow_replay = tokio::spawn(async move {
+            let svc = UsageService::default();
+            svc.handle(&ctx_replay, &m_open40).await
+        });
+        g_replay.reached().await;
+
+        g_r2.open();
+        assert_eq!(slow_r2.await.unwrap(), Handled::Done);
+        assert!(b.cost("demo", 41).await.is_some());
+
+        let svc3 = UsageService::default();
+        assert!(matches!(
+            svc3.handle(&b.ctx, &m1).await,
+            Handled::Refused(_)
+        ));
+        assert!(b.cost("demo", 41).await.is_none());
+
+        // Permit the stale create (after=1) and fail the corrective delete.
+        b.bus.cut("doc.usage.cost.demo.41", 1);
+        g_replay.open();
+        let res = slow_replay.await.unwrap();
+        assert!(matches!(res, Handled::Stuck(_)));
+        assert!(b.cost("demo", 41).await.is_some());
+
+        if recover_by_restart {
+            let hub = &b.ctx.hub;
+            let h = json!({"through": 10});
+            hub.doc_create("doc.usage.cost-history", h).await.unwrap();
+            cost::settle_pending(hub.as_ref()).await.unwrap();
+        } else {
+            let fresh = UsageService::default();
+            assert_eq!(fresh.handle(&b.ctx, &m_open40_retry).await, Handled::Done);
+        }
+        assert!(b.cost("demo", 41).await.is_none(), "{recover_by_restart}");
+        let p40 = b.cost("demo", 40).await.unwrap();
+        assert_eq!(p40["turns"][0]["input_tokens"], u64::MAX);
+        assert_eq!(p40["turns"][0]["output_tokens"], 0);
+    }
+}
+
 /// A stale inferred revocation from a paused writer must not remove a concurrently added
 /// explicit PR link or its heads from the task's active PR set.
 #[tokio::test]
