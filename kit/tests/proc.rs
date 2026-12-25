@@ -390,8 +390,11 @@ mod ready {
         // tester's sandbox takes only a process's own `self/fd`, so the service inherits this
         // descriptor: a duplicate stays open across exec.
         let open = std::fs::File::open(dir.path()).unwrap();
-        // SAFETY: `dup` takes a descriptor that `open` holds, and `OwnedFd` closes the new one.
-        let open = unsafe { OwnedFd::from_raw_fd(libc::dup(open.as_raw_fd())) };
+        // SAFETY: `dup` takes a descriptor that `open` holds.
+        let fd = unsafe { libc::dup(open.as_raw_fd()) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: `fd` is open and nothing else owns it.
+        let open = unsafe { OwnedFd::from_raw_fd(fd) };
         let name = format!("/proc/self/fd/{}/notify", open.as_raw_fd());
         let manager = tokio::net::UnixDatagram::bind(&name).unwrap();
         let mut service = tokio::process::Command::new(std::env::current_exe().unwrap())
