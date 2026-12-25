@@ -37,6 +37,8 @@ pub struct Figures {
     pub settle_s: u32,
     /// A request that names no `until` is given up after this.
     pub limit_s: u32,
+    /// Clock-skew lookback subtracted from `?since=` timestamps when reading back a write.
+    pub skew_s: u32,
 }
 
 impl Default for Figures {
@@ -45,18 +47,25 @@ impl Default for Figures {
             retry_s: 5,
             settle_s: 120,
             limit_s: 300,
+            skew_s: 600,
         }
     }
 }
 
 impl Figures {
-    pub(crate) fn valid(self) -> crate::Result<Self> {
-        if self.retry_s == 0 || self.limit_s == 0 {
+    #[cfg(test)]
+    pub(super) fn valid(self) -> crate::Result<Self> {
+        self.valid_for(crate::http::TIMEOUT_S)
+    }
+
+    pub(crate) fn valid_for(self, transport_timeout_s: u32) -> crate::Result<Self> {
+        if self.retry_s == 0 || self.limit_s == 0 || self.skew_s == 0 {
             return Err(crate::invalid("a figure of [forge.write] is 0"));
         }
-        // The transport itself waits 30 seconds for an answer.
-        if self.settle_s < 60 {
-            return Err(crate::invalid("settle_s of [forge.write] is less than 60"));
+        if self.settle_s <= transport_timeout_s {
+            return Err(crate::invalid(format!(
+                "settle_s of [forge.write] is not above the HTTP timeout ({transport_timeout_s} s)"
+            )));
         }
         Ok(self)
     }
@@ -79,6 +88,9 @@ struct Record {
     op: String,
     /// When the key was bound: no write under it is older.
     at: Time,
+    /// Lookback window in force when bound. None: from before #5278 (default 600 s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skew_s: Option<u32>,
     /// None: nothing is on the forge by this document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sent: Option<Sent>,
@@ -101,6 +113,9 @@ impl Record {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Sent {
     at: Time,
+    /// Confirmed time of HTTP dispatch, or recovery time when dispatch was uncertain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dispatched_at: Option<Time>,
     /// The request that it was sent for. None: the document is from before #5280.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request: Option<String>,
@@ -150,9 +165,9 @@ pub(super) struct Writes {
 }
 
 impl Writes {
-    pub fn new(figures: Figures, file: Option<PathBuf>) -> Self {
+    pub fn new(figures: Figures, timeout_s: u32, file: Option<PathBuf>) -> Self {
         Self {
-            figures: Source::new(figures, file, |cfg| cfg.write.valid()),
+            figures: Source::new(figures, file, move |cfg| cfg.write.valid_for(timeout_s)),
             lanes: Mutex::default(),
             troubles: Mutex::default(),
         }
@@ -193,8 +208,8 @@ impl Writes {
     pub fn check(&self) -> Check {
         let (now, wrong) = self.figures.now();
         let figures = format!(
-            "retry_s {}, settle_s {}, limit_s {}",
-            now.retry_s, now.settle_s, now.limit_s
+            "retry_s {}, settle_s {}, limit_s {}, skew_s {}",
+            now.retry_s, now.settle_s, now.limit_s, now.skew_s
         );
         let troubles = self.troubles.lock().unwrap();
         match (troubles.values().next(), wrong) {
@@ -246,10 +261,10 @@ async fn take(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<Waiting
     asked.allowed()?;
     served(ingress, &asked)?;
     let now = hub.clock().now();
-    let limit = ingress.writes.figures.now().0.limit_s;
-    let limit = now + chrono::Duration::seconds(limit.into());
+    let figures = ingress.writes.figures.now().0;
+    let limit = now + chrono::Duration::seconds(figures.limit_s.into());
     let end = msg.env.until.unwrap_or(limit);
-    bind(hub, &asked, now < end).await?;
+    bind(hub, &asked, now < end, figures.skew_s).await?;
     let turn = ingress.writes.turn(asked.lane());
     Ok(Waiting { asked, turn, end })
 }
@@ -277,7 +292,7 @@ fn served(ingress: &Ingress, asked: &Asked) -> Result<(), String> {
     Ok(())
 }
 
-async fn bind(hub: &dyn Hub, asked: &Asked, in_time: bool) -> Result<(), String> {
+async fn bind(hub: &dyn Hub, asked: &Asked, in_time: bool, skew_s: u32) -> Result<(), String> {
     const OTHER: &str =
         "the key names another write, or another sender's: a new write takes a new key";
     let name = asked.document();
@@ -296,6 +311,7 @@ async fn bind(hub: &dyn Hub, asked: &Asked, in_time: bool) -> Result<(), String>
                     sender: asked.sender.clone(),
                     op: asked.op_name().to_owned(),
                     at: hub.clock().now(),
+                    skew_s: Some(skew_s),
                     sent: None,
                     commented: false,
                     settled: None,
@@ -330,8 +346,9 @@ impl Waiting {
                 ));
             }
         };
+        let mut dispatched = None;
         let reply = loop {
-            let why = match attempt(ingress, hub, &asked, end).await {
+            let why = match attempt(ingress, hub, &asked, end, &mut dispatched).await {
                 Ok(reply) => break reply,
                 Err(Stop::Refused(why)) => break Reply::refused(redact(&why)),
                 Err(Stop::Again(why)) => redact(&why),
@@ -402,6 +419,7 @@ async fn attempt(
     hub: &dyn Hub,
     asked: &Asked,
     end: Time,
+    dispatched: &mut Option<Time>,
 ) -> Result<Reply, Stop> {
     let refused = |why: &str| Stop::Refused(why.into());
     let again = |why: &str| Stop::Again(why.into());
@@ -422,11 +440,14 @@ async fn attempt(
     served(ingress, asked).map_err(Stop::Refused)?;
     let repo = ingress.repos.values().find(|r| r.repo == asked.repo);
     let repo = repo.ok_or_else(|| refused("not a repository of this adaptor"))?;
+    let bound_skew = saved.record.skew_s.unwrap_or(Figures::default().skew_s);
+    let skew_s = bound_skew.max(ingress.writes.figures.now().0.skew_s);
     let mut target = Target {
         repo,
         asked,
         writer: 0,
         begun: hub.clock().now(),
+        skew: chrono::Duration::seconds(skew_s.into()),
         hub,
     };
     if let Some(settled) = &saved.record.settled {
@@ -467,17 +488,38 @@ async fn attempt(
                 copy(ingress, asked, None);
                 saved.record.commented = true;
                 saved.record.sent = None;
+                *dispatched = None;
                 saved.save().await?;
                 continue;
             }
             Look::Absent(plan) => plan,
         };
-        if let Some(sent) = &saved.record.sent {
-            if sent.answered {
+        let sent = saved
+            .record
+            .sent
+            .as_ref()
+            .map(|s| (s.answered, s.dispatched_at));
+        if let Some((answered, dispatched_at)) = sent {
+            if answered {
                 return Err(again("the forge took the write and does not show it"));
             }
             let settle = ingress.writes.figures.now().0.settle_s;
-            if clock.now() < sent.at + chrono::Duration::seconds(settle.into()) {
+            let since = match dispatched_at.or(*dispatched) {
+                Some(at) => at,
+                None => {
+                    // Dispatch time was never persisted (e.g. a stop during a delayed hub save
+                    // or HTTP call, or a failed timestamp save): anchor settlement at recovery
+                    // so a second send cannot race inside an in-flight HTTP window.
+                    let now = clock.now();
+                    *dispatched = Some(now);
+                    if let Some(sent) = &mut saved.record.sent {
+                        sent.dispatched_at = Some(now);
+                    }
+                    let _ = saved.save().await;
+                    now
+                }
+            };
+            if clock.now() < since + chrono::Duration::seconds(settle.into()) {
                 return Err(again(
                     "the forge gave no answer to the write and does not show it",
                 ));
@@ -488,9 +530,18 @@ async fn attempt(
                 "the time of the request is over, and the forge does not show the write",
             ));
         }
+        let effective_skew = saved
+            .record
+            .skew_s
+            .unwrap_or(Figures::default().skew_s)
+            .max(ingress.writes.figures.now().0.skew_s);
+        saved.record.skew_s = Some(effective_skew);
+        target.skew = chrono::Duration::seconds(effective_skew.into());
         let earlier = saved.record.sent.take();
+        *dispatched = None;
         saved.record.sent = Some(Sent {
             at: clock.now(),
+            dispatched_at: None,
             request: Some(asked.request.clone()),
             after: plan.after,
             label: plan.label,
@@ -498,22 +549,34 @@ async fn attempt(
             made: None,
         });
         saved.save().await?;
+        let sent_at = clock.now();
         let answer = match target.send(&plan).await {
             Ok(Sending::Made(answer)) => answer,
             Ok(Sending::Declined) => {
                 return saved.settle(asked, json!({"outcome":"declined"})).await;
             }
-            Ok(Sending::Lost) => return Err(again("the forge gave no answer to the write")),
+            Ok(Sending::Lost) => {
+                *dispatched = Some(sent_at);
+                if let Some(sent) = &mut saved.record.sent {
+                    sent.dispatched_at = Some(sent_at);
+                    let _ = saved.save().await;
+                }
+                return Err(again("the forge gave no answer to the write"));
+            }
             Err(stop) => {
                 // An earlier one can still be found. It is old enough to hold back no try.
                 // Where this is not saved, the next try only waits longer.
-                saved.record.sent = earlier;
+                saved.record.sent = earlier.map(|mut sent| {
+                    sent.dispatched_at.get_or_insert(sent.at);
+                    sent
+                });
                 let _ = saved.save().await;
                 return Err(stop);
             }
         };
         let made = target.made(&plan, &answer);
         if let Some(sent) = &mut saved.record.sent {
+            sent.dispatched_at = Some(sent_at);
             sent.answered = true;
             sent.made = made;
         }
