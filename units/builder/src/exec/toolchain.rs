@@ -1432,6 +1432,7 @@ mod tests {
 #[cfg(all(test, feature = "integration"))]
 mod live {
     use super::*;
+    use crate::program::executable;
     use std::ffi::OsString;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -1465,8 +1466,7 @@ exit 1
                 fs::create_dir_all(dir.path().join(d)).unwrap();
             }
             let rustup = bin.join("rustup");
-            fs::write(&rustup, RUSTUP).unwrap();
-            fs::set_permissions(&rustup, fs::Permissions::from_mode(0o755)).unwrap();
+            executable(&rustup, RUSTUP);
             // rustup-init's proxy: a link to rustup.
             std::os::unix::fs::symlink("rustup", bin.join("cargo")).unwrap();
             Builder {
@@ -1594,7 +1594,7 @@ exit 1
         let bin = d.join("home/toolchain/bin");
         fs::create_dir_all(&bin).unwrap();
         let program = |name: &str, text: &str, mode| {
-            fs::write(bin.join(name), text).unwrap();
+            executable(&bin.join(name), text);
             fs::set_permissions(bin.join(name), fs::Permissions::from_mode(mode)).unwrap();
         };
         // It says where it ran: not in the checkout, whose files are untrusted.

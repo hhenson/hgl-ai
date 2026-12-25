@@ -164,8 +164,9 @@ refuse() {
     grep -F -- "$words" out || fail "not refused with: $words"
 }
 # A program that says when it starts. The helper takes no script for a unit that hands over
-# (hgl-ai#4647), so each is a real bash with its name behind it. Without a script to run, bash
-# still reads the file in BASH_ENV, which the user manager gives to its services: `played`.
+# (hgl-ai#4647), so each is a real bash with its name behind it. It first reads the file
+# in BASH_ENV, which the user manager gives to its services: `played`. That one ends or execs, so
+# bash never looks for the script that the agent's argument, `agent`, would name.
 image() {
     cat "$(readlink -f /usr/bin/bash)" > "given/$1"
     printf '\n%s\n' "$1" >> "given/$1"
