@@ -23,6 +23,7 @@ use crate::{
     run::{self, Doc, Need, ProofState, Run, State, Step, StepState},
     sync::CHECK,
     waits::Waits,
+    way::typed,
 };
 
 /// What keeps a run from going on.
@@ -88,6 +89,11 @@ pub fn unread_run(repo: &str, value: &Value, why: &anyhow::Error) -> Stall {
          anew. A number that it says was abandoned and that cannot be read is not kept."
     );
     Stall::new("run", reason, Some(run::way_past(repo, value)))
+}
+
+/// That the settings do not name the repository.
+pub fn unnamed(repo: &str) -> String {
+    format!("`serves` of [release.prepare] does not name {repo}")
 }
 
 /// Every stop of a run: the one that it recorded, then what it waits for. A run that is
@@ -439,6 +445,12 @@ fn started(repo: &str, open: bool, synced: &Synced) -> Vec<Stall> {
     checks.filter_map(of).collect()
 }
 
+/// Whether the service says that the settings do not name a repository with a run.
+fn is_idle(repo: &str, synced: &Synced) -> bool {
+    let mut checks = synced.iter().flatten();
+    checks.any(|c| c.level != Level::Ok && c.name.strip_prefix(IDLE) == Some(repo))
+}
+
 /// A message that the service cannot get past, which holds every later one.
 #[derive(Debug, Serialize)]
 struct Stuck {
@@ -459,7 +471,7 @@ fn stuck(synced: &Synced) -> Option<Stuck> {
         Some((id, why)) => (Some(id.to_owned()), why),
         None => (None, check.detail.as_str()),
     };
-    let id = message.as_deref().unwrap_or("MESSAGE");
+    let id = message.as_deref().map_or("MESSAGE".into(), typed);
     Some(Stuck {
         command: format!("hgl-ai release override {SKIP} {id} --reason REASON"),
         reason: line(reason),
@@ -493,7 +505,7 @@ pub async fn status(hub: &dyn Hub, list: &List, synced: &Synced) -> Result<Done>
         let released = list.release(&repo).is_some();
         let listed = released || list.synced(&repo).is_some();
         let mut row = json!({ "repo": repo, "listed": listed, "run": Value::Null, "stops": [] });
-        let mut open = false;
+        let (mut open, mut unread_idle) = (false, false);
         write!(text, "{}: ", line(&repo)).unwrap();
         if !listed {
             text.push_str("(not in the release list) ");
@@ -527,14 +539,23 @@ pub async fn status(hub: &dyn Hub, list: &List, synced: &Synced) -> Result<Done>
                 value, run: Err(e), ..
             }) => {
                 writeln!(text, "the run cannot be read: {e:#}").unwrap();
-                let stops = [unread_run(&repo, &value, &e)];
+                let mut stall = unread_run(&repo, &value, &e);
+                // One stop, by the document as it is now.
+                unread_idle = is_idle(&repo, synced);
+                if unread_idle {
+                    write!(stall.reason, " {} either.", unnamed(&repo)).unwrap();
+                }
+                let stops = [stall];
                 text.push_str(&render(&stops));
                 row["stops"] = json!(stops);
                 row["error"] = json!(format!("{e:#}"));
                 unread.push(repo.clone());
             }
         }
-        let stops = started(&repo, open, synced);
+        let mut stops = started(&repo, open, synced);
+        if unread_idle {
+            stops.retain(|stop| stop.step != "run");
+        }
         text.push_str(&render(&stops));
         let shown = row["stops"].as_array_mut().expect("an array");
         shown.extend(stops.iter().map(|stop| json!(stop)));

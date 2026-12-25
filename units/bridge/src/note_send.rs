@@ -33,6 +33,8 @@ pub(super) struct Handler {
     pub confirmed: AtomicBool,
     /// What the answer is about, where the turn was given a contract read.
     pub read: Option<kit::About>,
+    /// The thread of the note that started the turn, where that names one.
+    pub thread: Option<String>,
     /// Its answer went out, or may have.
     answered: AtomicBool,
     warning: Arc<Mutex<Option<String>>>,
@@ -79,13 +81,13 @@ pub(super) fn version(role: &str, kind: &str) -> Option<u32> {
         role,
         "implementor" | "reviewer" | "debugger" | "test-writer" | "pin-updater"
     );
-    // It writes in a thread and reads. What it wants done goes through unit owner's gate.
+    // It writes in a thread, proposes and reads. What it wants done goes through unit owner's gate.
     // The list is its own: a kind added below for the other roles is not opened for it.
     if role == deputy::ROLE {
         return match kind {
             "evt.roles.run" => Some(2),
-            "evt.roles.question" | "req.owner.find" | "req.forge.find" | "req.builder.log"
-            | "req.tester.log" => Some(1),
+            "evt.roles.question" | "evt.roles.proposed" | "req.owner.find" | "req.forge.find"
+            | "req.builder.log" | "req.tester.log" => Some(1),
             _ => None,
         };
     }
@@ -221,6 +223,7 @@ impl Handler {
             job,
             confirmed: Default::default(),
             read: None,
+            thread: None,
             answered: AtomicBool::new(false),
             warning,
             said: Default::default(),
@@ -617,6 +620,22 @@ impl Handler {
                 body["note"] = note;
             }
         }
+        if kind == "evt.roles.proposed" {
+            ensure!(body.is_object(), "invalid proposal");
+            ensure!(
+                body.get("note").is_none(),
+                "only the bridge names the note that started the turn"
+            );
+            // By the note unit owner decides whether the owner asked, so the thread is its own.
+            let own = self.thread.as_deref();
+            let own = own.context("the note of this turn is in no thread")?;
+            ensure!(
+                about.ask.as_deref() == Some(own),
+                "a proposal goes to the thread of this turn's note: {own}"
+            );
+            let note = self.started_by().await?;
+            body["note"] = note.context("no one note started this turn")?;
+        }
         if kind == "evt.roles.run" {
             // Roles names the binding of a worker's or a topic's usage.
             let number = &self.cfg.binding["number"];
@@ -746,7 +765,7 @@ impl Handler {
         } else {
             None
         };
-        if matches!(kind, "evt.roles.question" | "evt.roles.asked") {
+        if events::journaled(kind) {
             let event = events::Event {
                 id,
                 kind: kind.into(),
@@ -1092,6 +1111,7 @@ mod relay_tests {
         assert_eq!(
             sends(deputy::ROLE),
             [
+                ("evt.roles.proposed", 1),
                 ("evt.roles.question", 1),
                 ("evt.roles.run", 2),
                 ("req.builder.log", 1),
@@ -2428,6 +2448,136 @@ mod relay_tests {
             let asked = p.hub.stored()[0].decode().unwrap();
             assert!(asked.body.get("note").is_none(), "{role}");
         }
+    }
+
+    /// What `hgl-ai act` gives the bridge: each act of the contract, with no note.
+    fn proposals(p: &Player) -> Vec<Value> {
+        let (examples, _) = p.contracts.examples("evt.roles.proposed.v1").unwrap();
+        let bare = |e: &kit::testing::player::Example| {
+            let mut body = e.value["body"].clone();
+            body.as_object_mut().unwrap().remove("note");
+            json!({"kind":"evt.roles.proposed","about":{"ask":"c-1234abcd"},"body":body})
+        };
+        examples.iter().map(bare).collect()
+    }
+
+    /// Each act goes out once, with the note of the turn, by the contract.
+    #[tokio::test(start_paused = true)]
+    async fn a_proposal_names_the_note_of_its_turn_and_goes_out_once() {
+        let (mut p, mut handler) = relay(deputy::ROLE);
+        handler.thread = Some("c-1234abcd".into());
+        let proposals = proposals(&p);
+        assert!(!proposals.is_empty());
+        for (n, message) in proposals.iter().enumerate() {
+            let sent = handler.send(message).await.unwrap();
+            assert_eq!(handler.send(message).await.unwrap(), sent);
+            let stored = p.hub.stored();
+            assert_eq!(stored.len(), n + 1);
+            let event = stored[n].decode().unwrap();
+            assert_eq!(sent["id"], json!(event.env.id));
+            assert_eq!(event.env.role.as_deref(), Some(deputy::ROLE));
+            assert_eq!(event.env.about.unwrap().ask.as_deref(), Some("c-1234abcd"));
+            let mut body = message["body"].clone();
+            body["note"] = json!("one");
+            assert_eq!(event.body, body);
+        }
+        assert!(handler.said().spoke);
+        let doc = handler.doc.lock().await.value.clone();
+        assert!(bindings::list(&doc, "asks").is_empty());
+        assert!(bindings::list(&doc, "events").is_empty());
+        let spoke = bindings::list(&doc["turn"], "spoke");
+        assert_eq!(spoke.len(), proposals.len());
+        let errors = p.check_published(&UnitToml::load(Path::new("unit.toml")).unwrap());
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// The contract leaves other fields open: one that a question has is no ask here.
+    #[tokio::test(start_paused = true)]
+    async fn a_proposal_with_the_type_of_an_ask_keeps_the_receipts_of_its_thread() {
+        let (p, mut handler) = relay(deputy::ROLE);
+        handler.thread = Some("c-1234abcd".into());
+        let mut proposals = proposals(&p);
+        proposals.truncate(2);
+        proposals[1]["body"]["type"] = json!("ask");
+        let mut sent = Vec::new();
+        for message in &proposals {
+            sent.push(handler.send(message).await.unwrap());
+        }
+        for (message, first) in proposals.iter().zip(&sent) {
+            assert_eq!(handler.send(message).await.unwrap(), *first);
+        }
+        assert_eq!(p.hub.stored().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_proposal_with_a_note_or_for_another_thread_is_refused() {
+        let (p, mut handler) = relay(deputy::ROLE);
+        let message = proposals(&p).remove(0);
+        // The turn's note is in no thread.
+        assert!(handler.send(&message).await.is_err());
+        handler.thread = Some("c-1234abcd".into());
+        // Also the right one.
+        for note in ["one", "another"] {
+            let mut claims = message.clone();
+            claims["body"]["note"] = json!(note);
+            let refused = handler.send(&claims).await.unwrap_err();
+            let why = "only the bridge names the note that started the turn";
+            assert_eq!(refused.to_string(), why, "{note}");
+        }
+        let mut foreign = message.clone();
+        for about in [
+            json!({"ask":"c-1234abce"}),
+            json!({"ask":"q-1234abcd"}),
+            json!({}),
+        ] {
+            foreign["about"] = about;
+            let refused = handler.send(&foreign).await.unwrap_err();
+            let why = "a proposal goes to the thread of this turn's note: c-1234abcd";
+            assert_eq!(refused.to_string(), why, "{foreign}");
+        }
+        // Two notes: which one asked is not known.
+        handler.doc.lock().await.value["turn"]["notes"] = json!(["one", "two"]);
+        assert!(handler.send(&message).await.is_err());
+        assert!(p.hub.stored().is_empty());
+        assert!(!handler.said().spoke);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_role_but_the_deputy_proposes() {
+        for role in [
+            "implementor",
+            "reviewer",
+            "debugger",
+            "test-writer",
+            "pin-updater",
+            "controller",
+            "architect",
+            "designer",
+            "triage",
+        ] {
+            let (p, mut handler) = relay(role);
+            handler.thread = Some("c-1234abcd".into());
+            let refused = handler.send(&proposals(&p).remove(0)).await.unwrap_err();
+            let why = refused.to_string();
+            assert!(why.ends_with("may not send evt.roles.proposed"), "{why}");
+            assert!(p.hub.stored().is_empty(), "{role}");
+        }
+    }
+
+    /// The hub's acknowledgement is lost: the same proposal again has the first one's id.
+    #[tokio::test(start_paused = true)]
+    async fn an_uncertain_proposal_is_sent_again_under_its_id() {
+        let (p, mut handler) = relay(deputy::ROLE);
+        handler.thread = Some("c-1234abcd".into());
+        let message = proposals(&p).remove(0);
+        p.hub.cut("evt.roles.proposed", 0);
+        let error = handler.send(&message).await.unwrap_err();
+        assert!(error.is::<requests::Unknown>(), "{error:#}");
+        let id = handler.doc.lock().await.value["events"][0]["id"].clone();
+        assert_eq!(handler.send(&message).await.unwrap()["id"], id);
+        assert_eq!(p.hub.stored().len(), 1);
+        assert_eq!(json!(p.hub.stored()[0].decode().unwrap().env.id), id);
+        assert!(handler.doc.lock().await.value.get("events").is_none());
     }
 
     /// A stop came between the draft of the only message and its publication. What follows

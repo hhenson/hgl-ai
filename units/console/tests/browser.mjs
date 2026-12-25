@@ -127,6 +127,11 @@ export function start(program) {
   // A file and no pipe: a process that outlives the browser would keep a pipe open.
   const words = join(profile, "stderr");
   const stderr = openSync(words, "w");
+  // Chrome binds a socket below its TMPDIR, whose path has room for 107 bytes, and a builder's
+  // is longer. So it gets its profile by this process's descriptor, a short path that its own
+  // processes can follow too. What it leaves there goes with the profile.
+  const held = process.platform === "linux" ? openSync(profile, constants.O_RDONLY | constants.O_DIRECTORY) : null;
+  const env = held === null ? process.env : { ...process.env, TMPDIR: `/proc/${process.pid}/fd/${held}` };
   const child = spawn(program, [
     "--headless=new", "--remote-debugging-pipe", `--user-data-dir=${profile}`, "--no-first-run",
     // It opens the test's own page alone, and a builder's container has no right to a sandbox.
@@ -134,7 +139,7 @@ export function start(program) {
     // It looks for a proxy for half a minute where the host names none.
     "--no-proxy-server", "--disable-background-networking", "--disable-component-update", "--disable-sync",
     "--disable-dev-shm-usage", "--disable-extensions", "--hide-scrollbars", "about:blank",
-  ], { stdio: ["ignore", "ignore", stderr, "pipe", "pipe"] });
+  ], { stdio: ["ignore", "ignore", stderr, "pipe", "pipe"], env });
   closeSync(stderr);
   const [to, from] = [child.stdio[3], child.stdio[4]];
   const [asked, heard] = [new Map(), new Set()];
@@ -191,6 +196,7 @@ export function start(program) {
       // A process that outlives it may hold the other ends.
       to.destroy();
       from.destroy();
+      if (held !== null) closeSync(held);
       // One that was killed may leave processes that still write there for a moment.
       rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
       if (stuck) throw stuck;

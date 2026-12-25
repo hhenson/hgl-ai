@@ -10,7 +10,7 @@ const SESSION: &str = "sessions/topic.architect.demo.12.1";
 const PROPOSAL: &str = r#"{"title":"Drain waits","lines":[{"line":"A drain waits for the last turn.","rests_on":"demo#12"}]}"#;
 
 impl Fixture {
-    fn distiller(says: &str) -> Self {
+    pub fn distiller(says: &str) -> Self {
         let f = Self::controller();
         let adaptor = f.root.join("bin/seat-claude");
         let text = fs::read_to_string(&adaptor).unwrap();
@@ -91,7 +91,7 @@ fn closing_note() -> String {
     id.unwrap().into()
 }
 
-fn landed() -> Value {
+pub fn landed() -> Value {
     let mut req = assign();
     req.as_object_mut().unwrap().remove("create");
     req["turn_id"] = json!("20261219T100000Z-host-a-architect-demo-12-1-2");

@@ -167,6 +167,14 @@ pub(super) fn config(
     })
 }
 
+/// The versions of the context layers that the session of the binding in force has. None
+/// where the turn starts a new session: roles then reads `main` (page 2, context in layers).
+fn layers(value: &Value) -> Option<&Value> {
+    let bound = bindings::in_force(value)?;
+    bound.get("session")?;
+    bound.get("layers")
+}
+
 /// What a turn is started from: a note, or a round end that is owed.
 pub(super) struct Order<'a> {
     pub cfg: &'a SeatConfig,
@@ -365,6 +373,9 @@ impl Order<'_> {
         // Without it tree refuses the place of a task that was opened again.
         if let Some(life) = bindings::task_life(value) {
             request["life"] = json!(life);
+        }
+        if let Some(layers) = layers(value).filter(|_| !self.first_review()) {
+            request["layers"] = layers.clone();
         }
         let mut turn = json!({"id":id,"started_at":at,"notes":[],"end_id":new_id(),"task":task,
             "binding":cfg.binding["number"]});
@@ -1836,6 +1847,33 @@ mod tests {
         let host = bound(json!({"number":1,"host":"one"}));
         let pin = config("worker.pin.demo.12", &host, &rules(), None).unwrap();
         assert!(pin.binding.get("family").is_none());
+    }
+
+    #[test]
+    fn only_a_session_that_goes_on_has_the_versions_of_its_layers() {
+        let versions = json!({"core":H1,"project":H2,"role":H3});
+        let mut value = bound(json!({"number":1,"host":"one","account":"login",
+            "model":"model-a","level":"task-only","proven":true}));
+        assert_eq!(layers(&value), None);
+        // Versions with no session are of no session that goes on.
+        value["bindings"][0]["layers"] = versions.clone();
+        assert_eq!(layers(&value), None);
+        value["bindings"][0]["session"] = json!("model-a-[impl-demo#12]");
+        assert_eq!(layers(&value), Some(&versions));
+
+        let next = json!({"number":2,"host":"one","account":"other","model":"model-a"});
+        // At `task-only` it has neither, whatever the binding before it had.
+        let mut fresh = value.clone();
+        bindings::append(&mut fresh, next).unwrap();
+        assert_eq!(fresh["bindings"][1]["level"], "task-only");
+        assert_eq!(layers(&fresh), None);
+
+        // A session of a binding from before the versions were kept.
+        value["bindings"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("layers");
+        assert_eq!(layers(&value), None);
     }
 
     #[test]

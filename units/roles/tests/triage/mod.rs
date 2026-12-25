@@ -1,11 +1,12 @@
 //! hgl-ai#4555: a triage pass over one repository's issues, with the bridge played. Its
 //! turn has no topic, so the bridge gives no `--prepared-v1`.
 use super::ended::HOLD;
+use super::prepared::{Wake, serve};
 use super::relay::{answer, error};
 use super::*;
-use std::net::TcpListener;
+use std::{net::TcpListener, thread};
 
-const PLAIN: [&str; 3] = ["--request", "request", "--json"];
+pub const PLAIN: [&str; 3] = ["--request", "request", "--json"];
 const COUNT: &str = "1 bundle, 4 members, 2 closed, 3 left alone.\n";
 
 /// The played adaptor. Its run is the seat's: it reads its directory and gives its count.
@@ -39,7 +40,7 @@ exec run/program "$@"
 
 impl Fixture {
     /// The host's clone is older than the forge's `main`.
-    fn triage() -> Self {
+    pub fn triage() -> Self {
         let f = Self::new();
         script(
             &f.root.join("bin/seat-claude"),
@@ -67,7 +68,7 @@ impl Fixture {
     }
 
     /// The request as the bridge writes it for the contract's example `name`.
-    fn pass(&self, name: &str) -> Value {
+    pub fn pass(&self, name: &str) -> Value {
         let mut req = assign();
         let all = req.as_object_mut().unwrap();
         for key in ["create", "thread"] {
@@ -85,9 +86,22 @@ impl Fixture {
     }
 
     fn passed(&self, req: &Value) -> Value {
+        let turn = |mut role: Command| {
+            let output = role.output().unwrap();
+            self.checked(req, &PLAIN, output)
+        };
+        self.with_rules(req, turn)
+    }
+
+    /// Run the role of `req` by `turn`, with a bridge that has the rules and nothing else.
+    fn with_rules(&self, req: &Value, turn: impl FnOnce(Command) -> Value) -> Value {
         let bridge = TcpListener::bind("127.0.0.1:0").unwrap();
-        let output = self.bridged(req, &bridge, &PLAIN).output().unwrap();
-        self.checked(req, &PLAIN, output)
+        let address = bridge.local_addr().unwrap();
+        thread::scope(|s| {
+            s.spawn(|| serve(&bridge, |p| panic!("a pass prepares nothing: {p}")));
+            let _wake = Wake(address);
+            turn(self.bridged(req, &bridge, &PLAIN))
+        })
     }
 
     fn kept(&self, name: &str) -> String {
@@ -349,8 +363,7 @@ fn an_end_while_the_session_is_forgotten_gives_no_count() {
     }
     // From the run on, so that the wait is that of the `forget` after it.
     fs::write(f.root.join("before"), "echo forget >hold-on\n").unwrap();
-    let bridge = TcpListener::bind("127.0.0.1:0").unwrap();
-    let r = f.end_command(&req, f.bridged(&req, &bridge, &PLAIN));
+    let r = f.with_rules(&req, |role| f.end_command(&req, role));
     f.no_task(&r, &["evt.roles.run"]);
     assert_eq!(f.run.runs().len(), 1);
 

@@ -157,7 +157,7 @@ fn markers_left_in_a_file_hold_the_merge_until_a_later_turn_settles_them() {
     for part in [
         "<<<<<<< ",
         "\ntask\n||||||| ",
-        "\nbase\n=======\nmain\n>>>>>>> ",
+        &format!("\nbase\n======= {main}\nmain\n>>>>>>> "),
     ] {
         assert!(seen.contains(part), "{seen}");
     }
@@ -190,7 +190,7 @@ fn a_spoiled_merge_is_offered_afresh_as_a_file_or_whole() {
         for part in [
             "<<<<<<< ",
             "\ntask\n||||||| ",
-            "\nbase\n=======\nmain\n>>>>>>> ",
+            &format!("\nbase\n======= {main}\nmain\n>>>>>>> "),
         ] {
             assert!(text.contains(part), "{file}: {part}: {text}");
         }

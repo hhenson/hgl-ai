@@ -288,7 +288,16 @@ impl Harness {
 
     /// `more` is put into `[console]` of the host file.
     pub fn on(providers: &Providers, apple_pem: &str, more: &str) -> Harness {
-        let dir = tempfile::tempdir().unwrap();
+        Self::within(tempfile::tempdir().unwrap(), providers, apple_pem, more)
+    }
+
+    /// [`Self::on`], with its files in `dir`.
+    pub fn within(
+        dir: tempfile::TempDir,
+        providers: &Providers,
+        apple_pem: &str,
+        more: &str,
+    ) -> Harness {
         let at = |name: &str| dir.path().join(name).display().to_string();
         write_secret(&dir.path().join("github.secret"), "gh-secret\n");
         write_secret(&dir.path().join("apple.p8"), apple_pem);
