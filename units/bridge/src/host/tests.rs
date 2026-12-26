@@ -43,6 +43,25 @@ struct T {
     first: oneshot::Receiver<Vec<Value>>,
 }
 
+fn scripted_room(
+    bus: &Bus,
+    dir: &Path,
+    tuning: &tuning::Shown,
+    first: oneshot::Sender<Vec<Value>>,
+) -> (Room, Arc<Play>, mpsc::UnboundedReceiver<Answer>) {
+    let file = dir.join("host.toml");
+    std::fs::write(&file, "[tree]\nwork_root = '/work'\n").unwrap();
+    let (asks, asked) = mpsc::unbounded_channel();
+    let play = Arc::new(Play {
+        asks,
+        free: Mutex::new(Some(41_999_999_999)),
+        stuck: Default::default(),
+    });
+    let host = bus.host().unwrap();
+    let room = Room::of(bus, host, Some(file), tuning, play.clone(), first);
+    (room, play, asked)
+}
+
 impl T {
     fn new() -> Self {
         let paths = [PathBuf::from("../../contracts")];
@@ -56,18 +75,9 @@ impl T {
             link: None,
         };
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("host.toml");
-        std::fs::write(&file, "[tree]\nwork_root = '/work'\n").unwrap();
-        let (asks, asked) = mpsc::unbounded_channel();
-        let free = Mutex::new(Some(41_999_999_999));
-        let play = Arc::new(Play {
-            asks,
-            free,
-            stuck: Default::default(),
-        });
         let tuning = tuning::Shown::default();
         let (first, listed) = oneshot::channel();
-        let room = Room::of(&bus, PLAYED_HOST, Some(file), &tuning, play.clone(), first);
+        let (room, play, asked) = scripted_room(&bus, dir.path(), &tuning, first);
         Self {
             p,
             dir,
@@ -120,6 +130,30 @@ async fn settle() {
     for _ in 0..50 {
         tokio::task::yield_now().await;
     }
+}
+
+/// Answer the initial listing and one requested by a takeover, without
+/// advancing the host's periodic clock. Keep the reporter alive until done.
+pub(crate) async fn with_reporter(bus: &Bus, done: impl Future<Output = ()>) {
+    let dir = tempfile::tempdir().unwrap();
+    let tuning = tuning::Shown::default();
+    let (first, _) = oneshot::channel();
+    let (_room, _, mut asked) = scripted_room(bus, dir.path(), &tuning, first);
+    let listings = async {
+        for _ in 0..2 {
+            let answer = asked.recv().await.unwrap();
+            let _ = answer.send(Ok(Said {
+                exit: 0,
+                result: json!([]),
+            }));
+        }
+    };
+    // test-sleeps: exception: guard a missing report notification on paused Tokio time.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(listings, done);
+    })
+    .await
+    .expect("takeover did not trigger a fresh report");
 }
 
 /// A row as `tree list` has it, with what the event leaves out.

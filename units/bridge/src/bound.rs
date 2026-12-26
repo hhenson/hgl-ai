@@ -23,6 +23,9 @@ pub(super) struct Documents {
     pub locks: lock::SeatLocks,
     /// What the builder's and the tester's records are of, for the replies to asks.
     pub kin: replies::Kin,
+    /// A takeover can need a fresh event before the next periodic host report.
+    pub report_now: tokio::sync::Notify,
+    pub reported: tokio::sync::Notify,
 }
 
 impl Documents {
@@ -1704,17 +1707,16 @@ pub(super) async fn late(
 }
 
 /// A Ready in flight can only take the place immediately after its saved
-/// tail. Until that place is taken, leave the bind for retry_binds. Any
-/// event suffices, including this host's periodic report. A new reservation
-/// after this check loses or invalidates the seat comparison below.
+/// tail. On an idle stream ask this host's reporter to take that place and
+/// wake retry_binds. The listing runs outside the seat loop as usual. A new
+/// reservation after this check loses or invalidates the comparison below.
 pub(super) async fn save_binding(bus: &Bus, doc: &mut Record, next: Value) -> Result<bool> {
     if next.get("turn").is_none()
         && let Some(tail) = doc.value["turn"]["ready_tail"].as_u64()
+        && bus.hub.events_tail().await?.seq <= tail
     {
-        ensure!(
-            bus.hub.events_tail().await?.seq > tail,
-            "waiting for EVT to pass the Ready reservation at {tail}"
-        );
+        bus.bound.report_now.notify_one();
+        anyhow::bail!("waiting for EVT to pass the Ready reservation at {tail}");
     }
     doc.save_if_current(bus, next).await
 }
