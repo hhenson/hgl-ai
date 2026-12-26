@@ -19,6 +19,7 @@ impl<'a> Row<'a> {
 /// The build has left the queue, or ended there.
 pub(super) fn waits_no_more(r: &mut Value) {
     let r = r.as_object_mut().unwrap();
+    r.remove("admission");
     r.remove("queue_position");
     r.remove("reason");
 }
@@ -27,6 +28,7 @@ pub(super) fn waits_no_more(r: &mut Value) {
 /// the count was of a plan that it did not finish.
 pub(super) fn cut_short(r: &mut Value) {
     waits_no_more(r);
+    deadline::clear(r);
     r.as_object_mut().unwrap().remove("total_steps");
     let steps = r.get_mut("steps").and_then(Value::as_array_mut);
     for step in steps.into_iter().flatten() {
@@ -36,7 +38,26 @@ pub(super) fn cut_short(r: &mut Value) {
     }
 }
 
+/// A hub write stalled on the driver thread cannot hold the checkout past expiry.
+fn report<T>(runtime: &tokio::runtime::Handle, write: impl Future<Output = T>) -> Result<T> {
+    let stop = crate::exec::build_stop().stop;
+    runtime.block_on(async {
+        tokio::select! {
+            biased;
+            () = cancelled(&stop) => bail!("build stopped"),
+            result = write => Ok(result),
+        }
+    })
+}
+
 impl Worker {
+    pub(super) async fn phase(&self, h: &dyn Hub, doc: &mut Doc, phase: &str) -> Result<()> {
+        let id = field(&doc.value, "id")?.to_owned();
+        let mut row = Row::of(doc);
+        self.state(h, &mut row, |r| deadline::progress(h, r, phase))
+            .await;
+        self.settle_done(h, &id, &mut row).await
+    }
     /// After a write that failed, read what the hub has. A successor's record is not ours.
     pub(super) async fn settle(&self, h: &dyn Hub, row: &mut Row<'_>) -> Result<()> {
         if row.unsure {
@@ -97,29 +118,31 @@ impl Worker {
     ) -> Result<Summary> {
         let r = &d.value;
         let lane = self.lane.clone();
-        let usual = usual_ms(h.as_ref(), r).await?;
+        let usual = median(&records(h.as_ref()).await?, r, true);
+        deadline::usual(usual);
+        let writing = self.writing(r)?;
         let id = field(r, "id")?.to_owned();
         let runtime = tokio::runtime::Handle::current();
         let task = task_issue(r)
             .filter(|&issue| issue > 0)
             .map(|issue| json!({"repo":r["repo"],"issue":issue}));
         let about = change(r);
-        lane.remember_log(&id, &job.opts.log_dir)?;
         let (worker, mut doc) = (self.clone(), d.clone());
         let run = move || -> Result<(Summary, Doc)> {
+            lane.remember_log(&id, &job.opts.log_dir)?;
             let mut row = Row::of(&mut doc);
             let expect = |r: &mut Value| {
                 if let Some(ms) = usual {
                     r["usual_ms"] = ms.into();
                 }
             };
-            runtime.block_on(worker.state(h.as_ref(), &mut row, expect));
+            report(&runtime, worker.state(h.as_ref(), &mut row, expect))?;
             let total = job.recipe.steps.len()
                 + usize::from(!job.recipe.steps.iter().any(|s| s.name == "pack"));
             let mut running = BTreeSet::new();
             let mut last_done = None;
             let mut seq = 0;
-            let mut progress = |s: &Summary| {
+            let mut progress = |s: &Summary, packing: bool| {
                 let done = s
                     .steps
                     .iter()
@@ -142,14 +165,37 @@ impl Worker {
                 }
                 running = now;
                 last_done = Some(done);
-                if !changes.is_empty() && !s.steps.is_empty() {
+                if packing
+                    || (!changes.is_empty() && !s.steps.is_empty())
+                    || s.admission.is_some()
+                    || row.doc.value.get("admission").is_some()
+                {
                     let shown = crate::summary::portable(s);
-                    runtime.block_on(worker.state(h.as_ref(), &mut row, |r| {
+                    let changed = !changes.is_empty();
+                    let stated = worker.state(h.as_ref(), &mut row, |r| {
+                        if changed || packing {
+                            let phase = if packing || running.contains("pack") {
+                                "pack"
+                            } else {
+                                "steps"
+                            };
+                            deadline::progress(h.as_ref(), r, phase);
+                        }
+                        if let Some(wait) = &shown.admission {
+                            r["admission"] = json!(wait);
+                        } else {
+                            r.as_object_mut().unwrap().remove("admission");
+                        }
                         r["steps"] = json!(shown.steps);
-                        r["total_steps"] = json!(shown.total_steps);
+                        if let Some(total) = shown.total_steps {
+                            r["total_steps"] = json!(total);
+                        }
                         // Its own write may have failed.
                         expect(r);
-                    }));
+                    });
+                    if report(&runtime, stated).is_err() {
+                        return;
+                    }
                 }
                 for step in changes {
                     let mut fields = vec![json!({"name":"steps","value":done,"total":total})];
@@ -169,23 +215,22 @@ impl Worker {
                     let p = p.about(about.clone());
                     seq += 1;
                     // Nothing acts on progress. A lost owner is stopped by its fence.
-                    if let Err(e) = runtime.block_on(h.publish(p)) {
+                    if let Ok(Err(e)) = report(&runtime, h.publish(p)) {
                         tracing::warn!(%id,%e,"could not publish progress");
                     }
                 }
             };
-            let summary = lane.execute_job(&job, &cancel, &mut progress)?;
-            runtime.block_on(worker.settle_done(h.as_ref(), &id, &mut row))?;
+            let summary = lane.execute_with_progress(&job, &cancel, &mut progress)?;
+            report(&runtime, worker.settle_done(h.as_ref(), &id, &mut row))??;
             Ok((summary, doc))
         };
-        let (summary, doc) = tokio::task::spawn_blocking(run).await??;
+        let (summary, doc) = self.blocking(writing, run).await??;
         *d = doc;
         Ok(summary)
     }
 }
-/// The median time of the passes of this unit here, with the same recipe.
-async fn usual_ms(h: &dyn Hub, r: &Value) -> Result<Option<u64>> {
-    let rows = records(h).await?;
+/// Median pass of this unit here, restricted to this recipe once it is known.
+pub(super) fn median(rows: &[Value], r: &Value, exact: bool) -> Option<u64> {
     let mut times: Vec<_> = rows
         .iter()
         .filter(|v| {
@@ -194,7 +239,7 @@ async fn usual_ms(h: &dyn Hub, r: &Value) -> Result<Option<u64>> {
                 && v["host"] == r["host"]
                 && v["platform"] == r["platform"]
                 && v["arch"] == r["arch"]
-                && v["recipe_rev"] == r["recipe_rev"]
+                && (!exact || v["recipe_rev"] == r["recipe_rev"])
                 && v["status"] == "pass"
                 && v["reused"].is_null()
                 && v["replaced"].is_null()
@@ -203,5 +248,5 @@ async fn usual_ms(h: &dyn Hub, r: &Value) -> Result<Option<u64>> {
         .filter_map(|v| v["wall_ms"].as_u64())
         .collect();
     times.sort_unstable();
-    Ok(times.get(times.len() / 2).copied())
+    times.get(times.len() / 2).copied()
 }

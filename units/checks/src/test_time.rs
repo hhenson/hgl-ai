@@ -8,6 +8,8 @@
 //! `required-features` are not enabled by default) is excluded. An approved exception is
 //! marked `// test-time: exception: <why>` on its line or above it.
 
+pub mod paused;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
@@ -218,57 +220,65 @@ impl Imports {
     /// Resolves a Rust path (e.g. `Instant`, `wall::Instant`, `Cmd`) in the lexical scope
     /// enclosing `offset`.
     fn resolve(&self, offset: usize, raw_path: &str) -> String {
+        self.resolve_with_locals(offset, raw_path, |_, _| None::<()>)
+            .0
+    }
+
+    /// Check declarations in each scope reached by an import, before following
+    /// a glob into its parent. Return the local item with the resolved path.
+    fn resolve_with_locals<T>(
+        &self,
+        offset: usize,
+        raw_path: &str,
+        local: impl Fn(Option<usize>, &str) -> Option<T>,
+    ) -> (String, Option<T>) {
         let trimmed = raw_path.trim();
         let cleaned = clean_path(trimmed);
         if trimmed.starts_with("::") || cleaned.is_empty() {
-            return cleaned;
+            return (cleaned, None);
         }
         let scopes = self.enclosing_scopes(offset);
-        self.resolve_in(&scopes, 0, &cleaned, 0)
+        self.resolve_in(&scopes, 0, &cleaned, 0, &local)
     }
 
-    fn resolve_in(
+    fn resolve_in<T>(
         &self,
         scopes: &[Option<usize>],
-        start: usize,
-        path: &str,
+        mut start: usize,
+        mut path: &str,
         depth: usize,
-    ) -> String {
+        local: &impl Fn(Option<usize>, &str) -> Option<T>,
+    ) -> (String, Option<T>) {
         if depth >= 8 {
-            return path.to_owned();
+            return (path.to_owned(), None);
+        }
+        // A parent qualifier changes scope without consuming another alias hop.
+        while let Some(rest) = path.strip_prefix("super::") {
+            start = self.parent_mod_scope(scopes, start);
+            path = rest;
         }
         let (first, rest) = match path.split_once("::") {
             Some((first, rest)) => (first, Some(rest)),
             None => (path, None),
         };
-        if matches!(first, "std" | "tokio" | "core" | "crate") {
-            return path.to_owned();
-        }
-        if first == "super" {
-            let Some(rest) = rest else {
-                return path.to_owned();
-            };
-            let parent = self.parent_mod_scope(scopes, start);
-            return self.resolve_in(scopes, parent, rest, depth + 1);
+        if matches!(first, "std" | "tokio" | "core" | "crate" | "super") {
+            return (path.to_owned(), None);
         }
         let mut tokio_time_glob = false;
         let mut std_time_glob = false;
         for (i, &scope) in scopes.iter().enumerate().skip(start) {
+            if let Some(item) = local(scope, path) {
+                return (path.to_owned(), Some(item));
+            }
             if let Some(items) = self.by_scope.get(&scope) {
                 let bound = items.iter().rev().find(|(_, local)| local == first);
                 if let Some((canonical, _)) = bound {
-                    let resolved = if let Some(after_super) = canonical.strip_prefix("super::") {
-                        let parent = self.parent_mod_scope(scopes, i);
-                        self.resolve_in(scopes, parent, after_super, depth + 1)
-                    } else if canonical.split("::").next() != Some(first) {
-                        self.resolve_in(scopes, i, canonical, depth + 1)
-                    } else {
-                        canonical.clone()
-                    };
-                    return match rest {
-                        Some(tail) => join_path(&resolved, tail),
-                        None => resolved,
-                    };
+                    let expanded =
+                        rest.map_or_else(|| canonical.clone(), |tail| join_path(canonical, tail));
+                    if canonical.split("::").next() == Some(first) {
+                        return (expanded, None);
+                    }
+                    return self.resolve_in(scopes, i, &expanded, depth + 1, local);
                 }
                 for (canonical, local) in items {
                     if local == "*" {
@@ -289,13 +299,13 @@ impl Imports {
         }
         if first == "Instant" && rest.is_none() {
             if tokio_time_glob && !std_time_glob {
-                return "tokio::time::Instant".to_owned();
+                return ("tokio::time::Instant".to_owned(), None);
             }
             if std_time_glob {
-                return "std::time::Instant".to_owned();
+                return ("std::time::Instant".to_owned(), None);
             }
         }
-        path.to_owned()
+        (path.to_owned(), None)
     }
 
     fn parent_mod_scope(&self, scopes: &[Option<usize>], from: usize) -> usize {
@@ -441,12 +451,10 @@ fn extract_receiver(code: &str, expr_end: usize) -> Option<Receiver<'_>> {
             }
             return None;
         }
-        if is_ident_continue(bytes[end - 1]) {
-            let mut name_start = end;
-            while name_start > 0 && is_ident_continue(bytes[name_start - 1]) {
-                name_start -= 1;
-            }
-            let name = &code[name_start..end];
+        // Use the same Unicode word boundaries as the local binding scanner.
+        if let Some(ident) = re!(r"\w+$").find(&code[..end]) {
+            let name_start = ident.start();
+            let name = ident.as_str();
             let before_name = code[..name_start].trim_end();
             if name == "await"
                 && let Some(before_dot) = before_name.strip_suffix('.')
@@ -904,6 +912,29 @@ fn is_hub_options_type(resolved: &str) -> bool {
     resolved.rsplit("::").next() == Some("HubOptions")
 }
 
+/// Keep receiver and import offsets relative to the file even for a single test body.
+fn hub_starts<'a>(
+    code: &'a str,
+    imports: &'a Imports,
+    range: std::ops::Range<usize>,
+) -> impl Iterator<Item = usize> + 'a {
+    let base = range.start;
+    re!(r"(?:::|\.)\s*(?:start|try_start)\s*\(")
+        .find_iter(&code[range])
+        .filter_map(move |call| {
+            let at = base + call.start();
+            if call.as_str().starts_with("::") {
+                let (start, ty) = extract_path_before(code, at)?;
+                return is_real_hub_type(&imports.resolve(start, ty)).then_some(start);
+            }
+            let is_hub = match extract_receiver(code, at)? {
+                Receiver::Type(pos, ty) => is_hub_options_type(&imports.resolve(pos, ty)),
+                Receiver::Var(pos, var) => is_hub_options_var(code, pos, var, imports, 0),
+            };
+            is_hub.then_some(at)
+        })
+}
+
 /// The lines that a line-comment exception leaves out: its own, where code stands beside it,
 /// else the next line that holds code. Block comments and string literals never match.
 fn excepted(raw: &str) -> BTreeSet<usize> {
@@ -925,6 +956,75 @@ type Sites = BTreeMap<String, [Vec<usize>; KINDS.len()]>;
 type Tree = BTreeMap<String, String>;
 
 fn sites(files: &Tree, manifests: &Tree) -> Sites {
+    scan(files, manifests, false)
+}
+
+// Trace a request builder back through method calls and local bindings.
+// A channel's send or a map's get alone says nothing about the network.
+fn http_request(code: &str, mut end: usize, imports: &Imports) -> bool {
+    loop {
+        match extract_receiver(code, end) {
+            Some(Receiver::Type(pos, ty)) => {
+                return matches!(
+                    imports.resolve(pos, ty).as_str(),
+                    "reqwest::Client" | "reqwest::blocking::Client" | "ureq::Agent"
+                );
+            }
+            Some(Receiver::Var(pos, name)) => {
+                let Some(semi) = binding_let_pos(code, pos, name, imports)
+                    .and_then(|start| statement_semi(code, start))
+                    .filter(|&semi| semi < pos)
+                else {
+                    return false;
+                };
+                end = semi;
+            }
+            None => return false,
+        }
+    }
+}
+
+fn http_sites(code: &str, imports: &Imports, offsets: &mut BTreeSet<usize>) {
+    let mut names = BTreeSet::from(["get"]);
+    for (path, name) in imports.by_scope.values().flatten() {
+        if path.ends_with("::get") {
+            names.insert(name);
+        }
+    }
+    for call in re!(r"\b([a-zA-Z_]\w*)\s*\(").captures_iter(code) {
+        if names.contains(&call[1])
+            && let Some((start, path)) = extract_path_before(code, call.get(0).unwrap().end() - 1)
+            && !code[..start].trim_end().ends_with('.')
+            && matches!(
+                imports.resolve(start, path).as_str(),
+                "reqwest::get" | "reqwest::blocking::get" | "ureq::get"
+            )
+        {
+            offsets.insert(start);
+        }
+    }
+    for m in re!(r"\.\s*(?:send|execute|call)\s*\(").find_iter(code) {
+        if http_request(code, m.start(), imports) {
+            offsets.insert(m.start());
+        }
+    }
+}
+
+/// Absolute boundary of the change tier. The test-time ratchet's local
+/// exceptions apply only to the ratchet, never to this check.
+pub(crate) fn integration_sites(files: &Tree, manifests: &Tree) -> BTreeMap<String, Vec<usize>> {
+    scan(files, manifests, true)
+        .into_iter()
+        .filter_map(|(path, [_, mut process, servers])| {
+            process.extend(servers);
+            process.sort_unstable();
+            process.dedup();
+            (!process.is_empty()).then_some((path, process))
+        })
+        .collect()
+}
+
+fn scan(files: &Tree, manifests: &Tree, boundary: bool) -> Sites {
     let mut found = Sites::new();
     for (path, views) in unit_test_code(files, manifests) {
         let raw = &files[&path];
@@ -937,6 +1037,36 @@ fn sites(files: &Tree, manifests: &Tree) -> Sites {
             let (_, code) = strip_comments(&test);
             let imports = Imports::parse(&full_code);
 
+            if boundary {
+                for m in
+                    re!(r"::\s*(bind|connect|serve|connect_with_options)\s*\(").find_iter(&code)
+                {
+                    if let Some((start, path)) = extract_path_before(&code, m.start()) {
+                        let path = imports.resolve(start, path);
+                        let ty = path.rsplit("::").next().unwrap_or_default();
+                        if matches!(
+                            ty,
+                            "TcpListener"
+                                | "TcpStream"
+                                | "UnixListener"
+                                | "UnixStream"
+                                | "PlayedRelay"
+                                | "NatsHub"
+                                | "async_nats"
+                                | "axum"
+                                | "Endpoint"
+                        ) {
+                            hub_offsets.insert(start);
+                        }
+                    }
+                }
+                if full_code.contains("reqwest") || full_code.contains("ureq") {
+                    http_sites(&code, &imports, &mut hub_offsets);
+                }
+                for m in re!(r"\b(?:nats_server|axum\s*::\s*serve)\s*\(").find_iter(&code) {
+                    hub_offsets.insert(m.start());
+                }
+            }
             for m in re!(r"::\s*now\s*\(").find_iter(&code) {
                 if let Some((start, raw_path)) = extract_path_before(&code, m.start())
                     && is_wall_clock(&imports.resolve(start, raw_path))
@@ -953,25 +1083,7 @@ fn sites(files: &Tree, manifests: &Tree) -> Sites {
                 }
             }
 
-            for m in re!(r"::\s*(?:start|try_start)\s*\(").find_iter(&code) {
-                if let Some((start, raw_path)) = extract_path_before(&code, m.start())
-                    && is_real_hub_type(&imports.resolve(start, raw_path))
-                {
-                    hub_offsets.insert(start);
-                }
-            }
-            for m in re!(r"\.\s*(?:start|try_start)\s*\(").find_iter(&code) {
-                let is_hub = match extract_receiver(&code, m.start()) {
-                    Some(Receiver::Type(pos, ty)) => is_hub_options_type(&imports.resolve(pos, ty)),
-                    Some(Receiver::Var(pos, var)) => {
-                        is_hub_options_var(&code, pos, var, &imports, 0)
-                    }
-                    None => false,
-                };
-                if is_hub {
-                    hub_offsets.insert(m.start());
-                }
-            }
+            hub_offsets.extend(hub_starts(&code, &imports, 0..code.len()));
         }
 
         let lines = |offsets: BTreeSet<usize>| -> Vec<usize> {
@@ -982,7 +1094,11 @@ fn sites(files: &Tree, manifests: &Tree) -> Sites {
             lines(process_offsets),
             lines(hub_offsets),
         ];
-        let excepted = excepted(raw);
+        let excepted = if boundary {
+            BTreeSet::new()
+        } else {
+            excepted(raw)
+        };
         for lines in &mut at {
             lines.retain(|line| !excepted.contains(line));
             lines.sort_unstable();

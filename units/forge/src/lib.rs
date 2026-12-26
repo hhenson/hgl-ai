@@ -1,4 +1,3 @@
-//! Forge adaptor. Only the adaptor holds the API token.
 use hgl_ai_kit::hub::is_repo;
 use http::{Reply, Request, Transport};
 use serde_json::Value;
@@ -398,3 +397,5 @@ fn provider(script: Arc<http::scripted::Scripted>) -> ForgejoForge {
         token: "fixture-token".into(),
     }
 }
+
+include!("../../../ci/v3-unit.rs");

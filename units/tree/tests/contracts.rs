@@ -172,21 +172,9 @@ fn free_in_use_matches_the_contract() {
 fn release_tests_run_each_tier_with_its_tools() {
     let recipe: serde_json::Value = toml::from_str(include_str!("../tests.toml")).unwrap();
     // Cargo's target names, which the pack keeps. Stable libtest takes no --format=json.
-    // The two filters of the library select every case once, but for those that need
-    // rootless Podman: they run from a checkout alone (hgl-ai#3921).
     let expected = [
-        ("unit", "tests/hgl_ai_tree --skip integration::", &[][..]),
+        ("unit", "tests/hgl_ai_tree", &[][..]),
         ("contracts", "tests/contracts", &["step:unit"]),
-        (
-            "integration-library",
-            "tests/hgl_ai_tree integration:: --skip integration::podman::",
-            &["tool:git", "step:contracts"],
-        ),
-        (
-            "integration",
-            "tests/integration",
-            &["tool:git", "step:contracts"],
-        ),
     ];
     let steps = recipe["step"].as_array().unwrap();
     assert_eq!(steps.len(), expected.len());

@@ -1987,6 +1987,21 @@ impl ShellExecutor {
         self.dialect
     }
 
+    /// Recipe limits refer to the execution host, even on a proxy lane.
+    pub(crate) fn processors(&self) -> Result<usize, HostError> {
+        let script = match self.dialect {
+            Dialect::Posix => "nproc",
+            Dialect::PowerShell => "[Environment]::ProcessorCount",
+        };
+        let out = self.exec(script, SHORT)?;
+        out.stdout
+            .trim()
+            .parse()
+            .ok()
+            .filter(|&n| out.ok && n > 0)
+            .ok_or_else(|| HostError::Failed("cannot read remote processor count".into()))
+    }
+
     /// Run `script` on the remote (read-only or unrecorded).
     fn exec(&self, script: &str, timeout: Duration) -> Result<Out, HostError> {
         let cmdline = self.dialect.command(script).map_err(HostError::Failed)?;
@@ -2062,7 +2077,14 @@ impl ShellExecutor {
         script: &str,
         timeout: Duration,
     ) -> Result<Out, HostError> {
-        self.exec_until(what, roots, None, script, timeout, &Cancel::default())
+        self.exec_until(
+            what,
+            roots,
+            None,
+            script,
+            timeout,
+            &super::build_stop().stop,
+        )
     }
 
     /// [`Self::exec_recorded`], which a cancel ends. The remote command may still run then:
@@ -2447,7 +2469,21 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         }
     }
 
+    fn transfer_stopped(&self) -> impl Fn() -> bool + '_ {
+        let stop = super::build_stop().stop;
+        move || self.expired.load(Ordering::SeqCst) || stop.is_cancelled()
+    }
+
     fn copy_file(&self, conn: &Conn, local: &Path, remote: &str) -> Result<(), HostError> {
+        let stopped = self.transfer_stopped();
+        if stopped() {
+            return Err(HostError::Failed("ended".into()));
+        }
+        // Closing scp doesn't prove the remote SFTP writer has exited.
+        // Give it a private, never reused path outside every checkout.
+        // Only a successful transfer may start the recorded installation.
+        let nonce = super::launch::new_nonce().map_err(|e| HostError::Failed(e.to_string()))?;
+        let stage = format!("{}/upload-{nonce}", self.work_dir);
         let generation = conn.generation();
         let mut cmd = Command::new(conn.program.with_file_name("scp"));
         cmd.arg("-s")
@@ -2457,14 +2493,31 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             .arg(&conn.program)
             .arg("--")
             .arg(local)
-            .arg(format!("{}:{remote}", conn.alias()));
+            .arg(format!("{}:{stage}", conn.alias()));
         let Captured { status, err, .. } =
-            run_with_timeout(cmd, None, GIT_TIMEOUT, 64 << 10, false, || {
-                self.expired.load(Ordering::SeqCst)
-            })
-            .map_err(|e| HostError::Failed(format!("transferring artifact: {e}")))?;
+            run_with_timeout(cmd, None, GIT_TIMEOUT, 64 << 10, false, &stopped)
+                .map_err(|e| HostError::Failed(format!("transferring artifact: {e}")))?;
+        // An expired build must not block on a fresh connection probe.
+        if stopped() {
+            return Err(HostError::Failed("ended".into()));
+        }
         if status == Some(0) {
-            return Ok(());
+            let (from, to) = (self.dialect.quote(&stage), self.dialect.quote(remote));
+            let install = match self.dialect {
+                Dialect::Posix => format!("mv -f -- {from} {to}"),
+                Dialect::PowerShell => format!(
+                    "Move-Item -LiteralPath {from} -Destination {to} -Force -ErrorAction Stop"
+                ),
+            };
+            let out = self.exec_recorded("upload", &[remote.into()], &install, GIT_TIMEOUT)?;
+            return if out.ok {
+                Ok(())
+            } else {
+                Err(HostError::Failed(format!(
+                    "installing artifact: {}",
+                    failure(&out)
+                )))
+            };
         }
         let why = match status {
             Some(code) => {
@@ -4152,35 +4205,7 @@ mod tests {
         }
     }
 
-    /// hgl-ai#1532: a direct connection has no master of this process. A check must not
-    /// read that as a drop: it left a healthy remote down every heartbeat, and a job
-    /// preparation landing in the gap was refused as unreachable.
-    #[test]
-    #[cfg(feature = "integration")]
-    fn a_direct_connection_stays_reachable_across_checks() {
-        let tmp = tempfile::Builder::new().prefix("hbd").tempdir().unwrap();
-        let state = tmp.path().join("remote");
-        std::fs::create_dir_all(&state).unwrap();
-        let fake = Path::new("tests/support/fake-ssh").canonicalize().unwrap();
-        let conn = Conn::direct(
-            "r1",
-            state.to_str().unwrap(),
-            fake,
-            tmp.path(),
-            Dialect::Posix,
-        )
-        .unwrap();
-        assert!(conn.check(), "the remote answers");
-        let generation = conn.generation();
-        for _ in 0..5 {
-            assert!(conn.check(), "the remote answers again");
-            assert!(
-                conn.is_reachable(),
-                "a check marked a healthy connection down"
-            );
-            assert_eq!(conn.generation(), generation, "a check counted a drop");
-        }
-    }
+    crate::integration_items!("src_exec_ssh_tests.rs");
 
     #[test]
     fn powershell_stdin_connects_fresh_using_the_selected_lan_endpoint() {
@@ -4368,6 +4393,28 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_transfer_ends_without_launching_another_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = Conn::direct("r", "host", "ssh".into(), tmp.path(), Dialect::Posix).unwrap();
+        let ssh = Ssh::new(
+            Platform::Linux,
+            Dialect::Posix,
+            "/work",
+            BTreeMap::new(),
+            conn.clone(),
+        );
+        let build = crate::exec::BuildStop::default();
+        crate::exec::BUILD_STOP.sync_scope(build.clone(), || {
+            let stopped = ssh.transfer_stopped();
+            assert!(!stopped());
+            build.stop.cancel();
+            assert!(stopped());
+            assert!(matches!(ssh.copy_file(&conn, tmp.path(), "dest"), Err(HostError::Failed(s)) if s == "ended"));
+            assert!(matches!(ssh.upload_tree(tmp.path(), "dest"), Err(HostError::Failed(s)) if s == "ended"));
+        });
+    }
+
+    #[test]
     fn recorded_ssh_binds_owner() {
         let tmp = tempfile::tempdir().unwrap();
         let conn = Conn::direct("r", "host", "ssh".into(), tmp.path(), Dialect::Posix).unwrap();
@@ -4451,126 +4498,6 @@ mod tests {
         });
         assert!(waited, "{out:?}");
         assert_stopped_with_its_fence_pending(&ssh, out);
-    }
-
-    /// The commands that `hangs` names say so in the pipe `started`, and do not end.
-    #[cfg(feature = "integration")]
-    fn hanging(state: &Path, hangs: &str) -> Ssh {
-        std::fs::write(state.join(hangs), "").unwrap();
-        crate::integration::mkfifo(&state.join("never"));
-        let program = Path::new("tests/support/session-ssh");
-        windows(program.canonicalize().unwrap(), state)
-    }
-
-    #[cfg(feature = "integration")]
-    #[test]
-    fn a_stop_ends_a_windows_fence_that_does_not_answer() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ssh = hanging(tmp.path(), "powershell-hangs");
-        let cancel = Cancel::default();
-        let (started, out) = crate::integration::during(
-            &tmp.path().join("started"),
-            || ssh.exec_until("git", &[], None, "exit 0", GIT_TIMEOUT, &cancel),
-            |_| cancel.cancel(),
-        );
-        assert!(started.starts_with("powershell-hangs "), "{started}");
-        assert_stopped_with_its_fence_pending(&ssh, out);
-    }
-
-    /// The step's time runs out in a command of its setup: that is no word on the remote.
-    #[cfg(feature = "integration")]
-    #[test]
-    fn the_end_of_a_steps_time_ends_a_setup_command_and_names_the_time() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ssh = hanging(tmp.path(), "powershell-hangs");
-        let generation = ssh.conn().generation();
-        let run_out = AtomicBool::new(false);
-        let until = Until {
-            run_out: Some(&run_out),
-            ..Until::default()
-        };
-        let (started, out) = crate::integration::during(
-            &tmp.path().join("started"),
-            || ssh.exec_raw("powershell", None, GIT_TIMEOUT, None, until),
-            |_| run_out.store(true, Ordering::SeqCst),
-        );
-        assert!(started.starts_with("powershell-hangs "), "{started}");
-        let run = not_set_up(out.unwrap_err(), until);
-        assert!(run.limit == Some("time") && !run.unreachable, "{run:?}");
-        assert_eq!(ssh.conn().generation(), generation);
-    }
-
-    /// The setup is done in time, and the time runs out before the launch.
-    #[cfg(feature = "integration")]
-    #[test]
-    fn a_step_whose_time_runs_out_before_its_launch_does_not_start() {
-        let (cancel, run_out) = (Cancel::default(), AtomicBool::new(false));
-        let hour = Duration::from_secs(3600);
-        let until = Until {
-            deadline: Instant::now().checked_add(hour),
-            run_out: Some(&run_out),
-            ..Until::stop(&cancel)
-        };
-        let launch = || launch_in_time(&cancel, until, 2 * hour, |time| Ok((time, || ())));
-        // In time, the command gets what is left, and not the step's whole time.
-        let (time, _hook) = launch().unwrap();
-        assert!(time <= hour, "{time:?}");
-        until.check().unwrap();
-        run_out.store(true, Ordering::SeqCst);
-        let run = launch().err().expect("it started");
-        assert!(run.limit == Some("time") && !run.stopped, "{run:?}");
-        assert!(run.launched.is_none() && run.exit.is_none() && run.error.is_none());
-        cancel.cancel();
-        let run = launch().err().expect("it started");
-        assert!(run.stopped && run.limit.is_none(), "{run:?}");
-    }
-
-    /// ssh failed, and the question whether the remote still answers hangs.
-    #[cfg(feature = "integration")]
-    #[test]
-    fn a_stop_ends_the_question_whether_the_remote_answers() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ssh = hanging(tmp.path(), "answer-hangs");
-        let generation = ssh.conn().generation();
-        let cancel = Cancel::default();
-        let until = Until::stop(&cancel);
-        let (started, out) = crate::integration::during(
-            &tmp.path().join("started"),
-            || ssh.exec_raw("exit 255", None, GIT_TIMEOUT, None, until),
-            |_| cancel.cancel(),
-        );
-        assert!(started.starts_with("answer-hangs "), "{started}");
-        assert!(
-            matches!(&out, Err(HostError::Failed(why)) if why == "stopped"),
-            "{out:?}"
-        );
-        assert_eq!(ssh.conn().generation(), generation);
-    }
-
-    #[cfg(feature = "integration")]
-    #[test]
-    fn a_stop_ends_the_wait_for_output_that_a_descendant_holds_open() {
-        let tmp = tempfile::tempdir().unwrap();
-        for name in ["gone", "never"] {
-            crate::integration::mkfifo(&tmp.path().join(name));
-        }
-        // The program alone writes to `gone`, so `cat` ends when it does.
-        let script = "sh -c 'cat gone; echo $$ > started; read -r _ < never' & exec 3> gone";
-        let mut program = Command::new("sh");
-        program.args(["-c", script]).current_dir(tmp.path());
-        let stop = AtomicBool::new(false);
-        let (holder, status) = crate::integration::during(
-            &tmp.path().join("started"),
-            || {
-                let ended = || stop.load(Ordering::SeqCst);
-                let run = run_with_timeout(program, None, GIT_TIMEOUT, 4096, false, ended);
-                run.unwrap().status
-            },
-            |_| stop.store(true, Ordering::SeqCst),
-        );
-        let killed = Command::new("kill").args(["-KILL", &holder]).status();
-        assert!(killed.unwrap().success(), "{holder}");
-        assert_eq!(status, None);
     }
 
     /// BUILD-19: every mutating remote operation (`mkdirs`, `remove`, `git`) runs through

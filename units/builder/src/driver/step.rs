@@ -239,9 +239,6 @@ impl StepContext<'_> {
             env.retain(|(key, _)| key != "HGL_AI_HGRAPH_TAG");
             env.push(("HGL_AI_HGRAPH_TAG".into(), tag.clone()));
         }
-        if self.opts.admission.is_none() {
-            super::capacity::unpooled(step, exec.kind() == "local", &mut env);
-        }
         let mut script = step
             .run_for(exec.platform())
             .expect("planned steps run here")

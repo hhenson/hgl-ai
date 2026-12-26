@@ -1,0 +1,5 @@
+{
+  "name": "test",
+  "run": "cargo test --locked",
+  "jobs": 0
+}

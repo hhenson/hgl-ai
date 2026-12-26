@@ -1,0 +1,51 @@
+{
+  "v": 2,
+  "receiver": "454349e422f05297191ead13e21d3db5",
+  "nonce": "train-1",
+  "land": {
+    "by": "rules",
+    "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "tip": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "tree": "ffffffffffffffffffffffffffffffffffffffff",
+    "members": [
+      {
+        "pr": 12,
+        "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "visit": "1111111111111111111111111111111111111111111111111111111111111111",
+        "merge": "cccccccccccccccccccccccccccccccccccccccc",
+        "issues": [7],
+        "facts": "2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      {
+        "pr": 14,
+        "head": "dddddddddddddddddddddddddddddddddddddddd",
+        "merge": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "issues": [],
+        "facts": "4444444444444444444444444444444444444444444444444444444444444444"
+      }
+    ],
+    "evidence": {
+      "settings": "5555555555555555555555555555555555555555555555555555555555555555",
+      "hub": [
+        { "stream": "EVT", "subject": "evt.roles.ready", "after": 4100, "created": "2026-12-20T04:15:30.123456789Z" },
+        { "stream": "EVT", "subject": "evt.roles.receipt", "after": 4100, "created": "2026-12-20T04:15:30.123456789Z" },
+        { "stream": "EVT", "subject": "evt.roles.signoff", "after": 4100, "created": "2026-12-20T04:15:30.123456789Z" },
+        { "stream": "EVT", "subject": "evt.bridge.turn", "after": 4100, "created": "2026-12-20T04:15:30.123456789Z" },
+        { "stream": "EVT", "subject": "evt.forge.comment", "after": 4100, "created": "2026-12-20T04:15:30.123456789Z" },
+        { "stream": "EVT", "subject": "evt.forge.issue", "after": 4100, "created": "2026-12-20T04:15:30.123456789Z" },
+        { "stream": "EVT", "subject": "evt.forge.pr", "after": 4100, "created": "2026-12-20T04:15:30.123456789Z" },
+        { "stream": "EVT", "subject": "evt.forge.review", "after": 4100, "created": "2026-12-20T04:15:30.123456789Z" },
+        { "stream": "EVT", "subject": "evt.builder.built", "after": 4100, "created": "2026-12-20T04:15:30.123456789Z" },
+        { "stream": "EVT", "subject": "evt.builder.not_run", "after": 4100, "created": "2026-12-20T04:15:30.123456789Z" },
+        { "stream": "EVT", "subject": "evt.tester.verdict", "after": 4100, "created": "2026-12-20T04:15:30.123456789Z" },
+        { "stream": "EVT", "subject": "evt.tester.not_run", "after": 4100, "created": "2026-12-20T04:15:30.123456789Z" },
+        { "stream": "KV_doc_rules", "subject": "$KV.doc_rules.rules", "after": 31, "created": "2026-12-20T04:15:30.123456789Z" },
+        { "stream": "KV_doc_forge", "subject": "$KV.doc_forge.risk.demo.12", "after": 95, "created": "2026-12-20T04:15:30.123456789Z" },
+        { "stream": "KV_doc_forge", "subject": "$KV.doc_forge.risk.demo.14", "after": 96, "created": "2026-12-20T04:15:30.123456789Z" },
+        { "stream": "KV_doc_builder", "subject": "$KV.doc_builder.build.20261222-120000-ab0001", "after": 870, "created": "2026-12-20T04:15:30.123456789Z" },
+        { "stream": "KV_doc_tester", "subject": "$KV.doc_tester.run.>", "after": 512, "created": "2026-12-20T04:15:30.123456789Z" },
+        { "stream": "KV_doc_owner", "subject": "$KV.doc_owner.thread.>", "after": 44, "created": "2026-12-20T04:15:30.123456789Z" }
+      ]
+    }
+  }
+}

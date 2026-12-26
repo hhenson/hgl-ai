@@ -76,6 +76,7 @@ pub fn answer(mut own: Summary, leader: &Summary, how: ReuseKind, now: DateTime<
         own.base_sha = leader.base_sha.clone();
     }
     own.slot = leader.slot;
+    own.slot_reason.clone_from(&leader.slot_reason);
     own.log_dir = leader.log_dir.clone();
     own.steps = leader.steps.clone();
     own.total_steps = leader.total_steps;

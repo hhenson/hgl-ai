@@ -8,12 +8,14 @@ pub(crate) mod pins;
 mod placement;
 mod releases;
 mod reviewed;
+#[cfg(test)]
+pub(crate) mod scripted;
 mod site;
 mod whole;
 use crate::{
     Recipe,
     admit::{Identity, LaneFacts},
-    build::{BuildStatus, Platform, Summary},
+    build::{BuildStatus, Platform, SlotUse, Summary},
     driver::{self, Meta, Options},
     exec::{
         Cancel, CargoPaths, Executor, Workspace,
@@ -44,6 +46,9 @@ const READY_POLICY: &str = "ready.v4";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) script: Option<Arc<scripted::Script>>,
     pub host: String,
     #[serde(default)]
     pub peers: BTreeMap<String, Peer>,
@@ -139,6 +144,9 @@ pub struct Lane {
     /// See [`Lane::free_at`].
     releases: releases::Releases,
     admission: Option<Arc<driver::admission::Host>>,
+    // Set only after the execution site has answered its startup probes.
+    pub(crate) site_processors: Option<usize>,
+    pub(crate) serial_jobs: std::sync::RwLock<driver::figures::Rules>,
     /// At the last look a former command kept this host from making a new checkout.
     refuses: tokio::sync::watch::Sender<bool>,
     /// Held during a look, so that an older one does not have the last word.
@@ -288,6 +296,46 @@ impl Lane {
     pub async fn for_shell(cfg: Settings) -> Result<Self> {
         Self::open(cfg, true).await
     }
+    fn local(
+        cfg: &Settings,
+        shell: bool,
+        admission: &mut Option<Arc<driver::admission::Host>>,
+    ) -> Result<Arc<dyn Executor>> {
+        #[cfg(test)]
+        if let Some(script) = &cfg.script {
+            if cfg.resources.concurrency > 0 {
+                *admission = Some(driver::admission::Host::scripted(
+                    &cfg.resources,
+                    &cfg.root.join("ledger"),
+                )?);
+            }
+            return Ok(script.clone());
+        }
+        let local = Local::new(cfg.root.clone(), cfg.sdk.clone(), Default::default())
+            .cxx_cache_gib(8)
+            .with_waits(cfg.waits.clone())
+            .on_host(&cfg.host)
+            .rust_default(cfg.rust_default.clone())
+            .programs([cfg.checks.clone()])
+            .require_seatbelt(cfg!(target_os = "macos"));
+        let local = if shell {
+            local.beside_service()
+        } else {
+            local.recorded()?
+        };
+        if cfg.resources.concurrency > 0 {
+            let pool = driver::admission::Host::native(
+                cfg!(target_os = "macos"),
+                #[cfg(target_os = "macos")]
+                crate::exec::record::Records::new(cfg.root.join("records")),
+                &cfg.resources,
+                &cfg.root.join("ledger"),
+            )?;
+            tracing::info!(host = %cfg.host, "steps: {}", pool.mode());
+            *admission = Some(pool);
+        }
+        Ok(Arc::new(local))
+    }
     async fn open(cfg: Settings, shell: bool) -> Result<Self> {
         let mut ssh = None;
         let mut connection = None;
@@ -378,37 +426,16 @@ impl Lane {
             ssh = Some(lane.clone());
             lane
         } else {
-            let local = Local::new(cfg.root.clone(), cfg.sdk.clone(), Default::default())
-                .cxx_cache_gib(8)
-                .with_waits(cfg.waits.clone())
-                .on_host(&cfg.host)
-                .rust_default(cfg.rust_default.clone())
-                .programs([cfg.checks.clone()])
-                .require_seatbelt(cfg!(target_os = "macos"));
-            let local = if shell {
-                local.beside_service()
-            } else {
-                local.recorded()?
-            };
-            if cfg.resources.concurrency > 0 {
-                let pool = driver::admission::Host::native(
-                    cfg!(target_os = "macos"),
-                    #[cfg(target_os = "macos")]
-                    crate::exec::record::Records::new(cfg.root.join("records")),
-                    &cfg.resources,
-                    &cfg.root.join("ledger"),
-                )?;
-                tracing::info!(host = %cfg.host, "steps: {}", pool.mode());
-                admission = Some(pool);
-            }
-            Arc::new(local)
+            Self::local(&cfg, shell, &mut admission)?
         };
-        let lane = Self {
+        let mut lane = Self {
             workspaces: Default::default(),
             taking: Default::default(),
             releases: Default::default(),
             ssh,
             connection: std::sync::Mutex::new(connection),
+            site_processors: None,
+            serial_jobs: std::sync::RwLock::new(driver::figures::Rules::unpooled(&cfg.resources)),
             cfg,
             exec,
             arch,
@@ -780,6 +807,15 @@ impl Lane {
     }
 
     pub fn take(&self, record: &Value, cancel: &Cancel) -> Result<(Workspace, String)> {
+        let (ws, key, _, _) = self.take_slot(record, cancel)?;
+        Ok((ws, key))
+    }
+
+    fn take_slot(
+        &self,
+        record: &Value,
+        cancel: &Cancel,
+    ) -> Result<(Workspace, String, SlotUse, Option<String>)> {
         let id = field(record, "id")?;
         let repo = field(record, "repo")?;
         let head = field(record, "head").context("a pushed head is required")?;
@@ -889,11 +925,7 @@ impl Lane {
         let cold = request::asked_body(&record["asked"])["cold"] == true
             || request::asked_body(&record["asked"])["measurement"] == true
             || record["replaces"].is_string();
-        let build = if cold {
-            format!("{dir}/build/{id}")
-        } else {
-            format!("{dir}/build")
-        };
+        let (build, slot, slot_reason) = self.select_build_slot(&dir, id, cold)?;
         let tmp = format!("{dir}/tmp/{id}");
         self.prepare_tree(&build, &tmp)?;
         let ws = Workspace {
@@ -909,7 +941,7 @@ impl Lane {
             .lock()
             .unwrap()
             .insert(id.into(), ws.clone());
-        Ok((ws, expected))
+        Ok((ws, expected, slot, slot_reason))
     }
 
     pub(crate) fn version(&self, src: &str, dir: &str) -> Result<String> {
@@ -987,6 +1019,26 @@ impl Lane {
         ]))
     }
 
+    pub(crate) fn processors(&self) -> Result<usize> {
+        self.site_processors
+            .context("execution site processor count unavailable")
+    }
+
+    fn check_jobs(&self, recipe: &Recipe) -> Result<()> {
+        if let Some(host) = &self.admission {
+            host.check_jobs(recipe, self.exec.platform())
+        } else {
+            let processors = self.processors()?;
+            self.serial_jobs.read().unwrap().check_recipe(
+                recipe,
+                self.exec.platform(),
+                &self.arch,
+                processors,
+            )
+        }
+        .map_err(anyhow::Error::msg)
+    }
+
     fn read_recipe(&self, ws: &Workspace, unit: &str, rev: &str) -> Result<Recipe> {
         let text = self.git(
             &ws.src,
@@ -1019,14 +1071,10 @@ impl Lane {
         // An older builder accepted what a request is refused for now.
         request::check_tests(b)
             .map_err(|e| InvalidSteps(crate::recipe::RecipeError::Invalid(e.to_string())))?;
-        let (mut ws, tree_key) = self.take(record, cancel)?;
-        let cold = b["measurement"] == true || b["cold"] == true || record["replaces"].is_string();
+        let (mut ws, tree_key, slot, slot_reason) = self.take_slot(record, cancel)?;
         let mut meta = Meta {
-            slot: Some(if cold {
-                crate::build::SlotUse::Cold
-            } else {
-                crate::build::SlotUse::Warm
-            }),
+            slot: Some(slot),
+            slot_reason,
             builder_job: true,
             id: id.into(),
             repo: repo.into(),
@@ -1057,7 +1105,7 @@ impl Lane {
         } else if matches!(purpose, "artifact" | "release") {
             head.to_owned()
         } else {
-            fetched_main
+            fetched_main.clone()
         };
         let main = main.as_str();
         let proof = matches!(purpose, "gate" | "ready");
@@ -1095,6 +1143,7 @@ impl Lane {
             ),
         };
         ensure!(candidate.repo == repo, "wrong candidate recipe repository");
+        self.check_jobs(&candidate)?;
         // A proof reads the change's, so that none lands which no artifact could be built by.
         if stamped(repo, purpose) || proof && repo == crate::unit::HOME {
             self.keeps_stamp(&ws.src, unit, &candidate)?;
@@ -1125,6 +1174,9 @@ impl Lane {
             recipe
         };
         ensure!(recipe.repo == repo, "wrong recipe repository");
+        if !matches!(purpose, "iterate" | "custom") {
+            self.check_jobs(&recipe)?;
+        }
         let recipe_rev = digest(&serde_json::to_vec(&recipe)?);
         meta.recipe_rev = Some(recipe_rev);
         if let Some(rev) = b["recipe_rev"].as_u64() {
@@ -1133,6 +1185,13 @@ impl Lane {
         if proof {
             self.pins_landed(&ws, &pins, cancel)?;
         }
+        let eligible = matches!(purpose, "artifact" | "release" | "gate" | "ready");
+        let current_recipe = eligible
+            && pins.is_empty()
+            && (main == fetched_main || {
+                let latest = self.landed_recipe(&ws.src, repo, unit, &fetched_main, false);
+                latest.is_ok_and(|active| active == recipe)
+            });
         let platform = self.exec.platform();
         let decisions: Vec<_> = recipe
             .left_out
@@ -1225,7 +1284,8 @@ impl Lane {
         if let Some(commit) = &stamp {
             env.push((driver::STAMP_ENV.into(), commit.clone()));
         }
-        if cold {
+        // An explicitly isolated run also bypasses shared build caches.
+        if slot == SlotUse::Cold && meta.slot_reason.is_none() {
             env.push(("HGL_AI_BUILD_COLD".into(), "1".into()));
         }
         if custom {
@@ -1263,6 +1323,21 @@ impl Lane {
             without.is_none_or(|n| n == "pack" || recipe.steps.iter().any(|s| s.name == n)),
             "unknown omitted step"
         );
+        if self.admission.is_none() {
+            let processors = self.processors()?;
+            self.serial_jobs
+                .read()
+                .unwrap()
+                .set_jobs(&mut recipe, platform, &self.arch, processors)
+                .map_err(anyhow::Error::msg)?;
+        }
+        let cxx_active = cxx_active(
+            purpose,
+            !pins.is_empty(),
+            current_recipe,
+            without,
+            only.as_deref(),
+        );
         let opts = Options {
             left_out,
             without: without.map(str::to_owned),
@@ -1272,7 +1347,7 @@ impl Lane {
             main: known,
             cxx_origin: self.cfg.git_urls.get(repo).map(|url| driver::CxxOrigin {
                 url: url.clone(),
-                active: matches!(purpose, "artifact" | "release"),
+                active: cxx_active,
             }),
             env,
             cargo: self.cargo_home(&ws)?,
@@ -1357,6 +1432,16 @@ impl Lane {
         cancel: &Cancel,
         progress: &mut dyn FnMut(&Summary),
     ) -> Result<Summary> {
+        self.execute_with_progress(job, cancel, &mut |s, _| progress(s))
+    }
+
+    /// The builder packs even when a recipe step already used the name `pack`.
+    pub(crate) fn execute_with_progress(
+        &self,
+        job: &Prepared,
+        cancel: &Cancel,
+        progress: &mut dyn FnMut(&Summary, bool),
+    ) -> Result<Summary> {
         let mut start = driver::start(
             &job.meta,
             self.exec.as_ref(),
@@ -1366,7 +1451,7 @@ impl Lane {
         let synthetic = !job.recipe.steps.iter().any(|s| s.name == "pack");
         let total = (job.recipe.steps.len() + usize::from(synthetic)) as u32;
         start.total_steps = None;
-        progress(&start);
+        progress(&start, false);
         // The packing below is a step that runs, also where the plan left out the
         // recipe's own `pack`.
         let without = job.opts.without.as_deref() == Some("pack");
@@ -1380,21 +1465,21 @@ impl Lane {
             total_steps: s.total_steps.map(|n| n + packs),
             ..s.clone()
         };
-        let driven = driver::drive(
+        let (driven, cxx_candidate) = driver::drive_for_pack(
             self.exec.as_ref(),
             &job.ws,
             &job.recipe,
             &job.meta,
             &job.opts,
             cancel,
-            &mut |s| progress(&counted(s)),
+            &mut |s| progress(&counted(s), false),
         );
         let mut summary = driven.summary;
         let runs = counted(&summary).total_steps;
         if driven.unreachable {
             let last = counted(&summary);
             // For the readers of its logs. The record can miss this one: the error has it too.
-            progress(&last);
+            progress(&last, false);
             return Err(Unsupervised(Box::new(last)).into());
         }
         summary.total_steps = Some(total);
@@ -1422,7 +1507,7 @@ impl Lane {
                 .into(),
             );
             summary.steps.push(row);
-            progress(&running(&summary));
+            progress(&running(&summary), false);
         } else if summary.status == BuildStatus::Pass
             && !without
             && !summary
@@ -1431,14 +1516,14 @@ impl Lane {
                 .any(|s| s.name == "pack" && s.status == crate::build::StepStatus::Skipped)
         {
             let adds = !summary.steps.iter().any(|s| s.name == "pack");
+            let mut start = running(&summary);
             if adds {
-                let mut start = running(&summary);
                 start.steps.push(crate::build::StepSummary::new(
                     "pack",
                     crate::build::StepStatus::Running,
                 ));
-                progress(&start);
             }
+            progress(&start, true);
             if let Err(error) = crate::pack::pack(self, job, &mut summary, cancel) {
                 // Its own files and copies are the builder's, not the change's.
                 let host = error.is::<crate::exec::HostFault>() || error.is::<std::io::Error>();
@@ -1459,8 +1544,11 @@ impl Lane {
                 summary.total_steps = Some(summary.steps.len() as u32);
             }
             if adds {
-                progress(&running(&summary));
+                progress(&running(&summary), false);
             }
+        }
+        if let Some(candidate) = cxx_candidate {
+            candidate.finish(&job.ws, summary.status, cancel);
         }
         self.save_met(job)?;
         crate::store::write_builder_final(&job.opts.log_dir, &summary, 0)?;
@@ -1543,7 +1631,21 @@ impl Lane {
             self.install(&dir, &object, text.as_bytes())?;
             text
         };
-        let r = Recipe::parse(&text).map_err(crate::recipe::RecipeError::told)?;
+        self.placement_recipe(src, repo, unit, rev, refresh, &text)
+    }
+
+    /// Install metadata for every routing peer. Only the execution host
+    /// checks the processor count when it prepares the selected recipe.
+    fn placement_recipe(
+        &self,
+        src: &str,
+        repo: &str,
+        unit: &str,
+        rev: &str,
+        refresh: bool,
+        text: &str,
+    ) -> Result<Recipe> {
+        let r = Recipe::parse(text).map_err(crate::recipe::RecipeError::told)?;
         ensure!(r.unit.as_deref() == Some(unit), "recipe names another unit");
         // Its approvals to leave a step out count for the repository that it names.
         ensure!(r.repo == repo, "recipe names another repository");
@@ -1558,5 +1660,47 @@ impl Lane {
             self.install(&self.cfg.installed_recipes(repo), unit, text.as_bytes())?;
         }
         Ok(r)
+    }
+}
+
+/// Whether a build runs the unmodified active recipe of current `main` and may
+/// contribute a C++ cache candidate (hgl-ai#5707). Proofs (`gate`, `ready`) and
+/// main builds (`artifact`, `release`) run main's landed recipe; `iterate` and
+/// `custom` run the checkout's own recipe. Moved `[[git]]` pins, a recipe that
+/// differs from fetched `origin/main`, omitted steps (`without`), or explicit
+/// step subsets (`only`) disqualify publication.
+pub(crate) fn cxx_active(
+    purpose: &str,
+    pins_moved: bool,
+    current_recipe: bool,
+    without: Option<&str>,
+    only: Option<&[String]>,
+) -> bool {
+    matches!(purpose, "artifact" | "release" | "gate" | "ready")
+        && !pins_moved
+        && current_recipe
+        && without.is_none()
+        && only.is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cxx_active;
+
+    #[test]
+    fn only_unmodified_active_recipe_builds_can_publish_cxx_candidates() {
+        let omitted = Some("runtime-plain");
+        let one = [String::from("runtime-plain")];
+        let subset = Some(&one[..]);
+        for p in ["artifact", "release", "gate", "ready"] {
+            assert!(cxx_active(p, false, true, None, None), "{p}");
+            assert!(!cxx_active(p, true, true, None, None), "{p}");
+            assert!(!cxx_active(p, false, false, None, None), "{p}");
+            assert!(!cxx_active(p, false, true, omitted, None), "{p}");
+            assert!(!cxx_active(p, false, true, None, subset), "{p}");
+        }
+        for p in ["iterate", "custom"] {
+            assert!(!cxx_active(p, false, true, None, None), "{p}");
+        }
     }
 }

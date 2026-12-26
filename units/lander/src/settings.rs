@@ -83,6 +83,8 @@ pub struct Figures {
     pub ask_seconds: u32,
     /// How many asks have a gate under way at once. 1: only the first in line.
     pub gates_ahead: u32,
+    /// How many changes a gate of a repository-only project may cover. 0: no new gate.
+    pub batch: u32,
     /// How many changes a gate may stand on that are to land first. 0: each gate is on
     /// `main` alone.
     pub stack_ahead: u32,
@@ -157,6 +159,7 @@ impl Default for Figures {
             recheck_seconds: 60,
             ask_seconds: 30,
             gates_ahead: 6,
+            batch: 1,
             stack_ahead: 0,
             risk_seconds: 60,
             git_seconds: 60,
@@ -327,7 +330,8 @@ impl Figures {
     fn line(&self) -> String {
         format!(
             "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
-             recheck_seconds {}, ask_seconds {}, gates_ahead {}, stack_ahead {}, risk_seconds {}, \
+             recheck_seconds {}, ask_seconds {}, gates_ahead {}, batch {}, stack_ahead {}, \
+             risk_seconds {}, \
              git_seconds {}, override_wait_seconds {}, override_judge_seconds {}, \
              override_late_seconds {}, override_merge_tries {}, page_bytes {}, \
              evidence_head_pages {}, evidence_page_cache {}, evidence_index_rows {}, \
@@ -344,6 +348,7 @@ impl Figures {
             self.recheck_seconds,
             self.ask_seconds,
             self.gates_ahead,
+            self.batch,
             self.stack_ahead,
             self.risk_seconds,
             self.git_seconds,
@@ -472,7 +477,24 @@ impl Wide {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[serde(default)]
+pub struct Gate {
+    pub stop_on_failure: bool,
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        Self {
+            stop_on_failure: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Settings {
+    #[serde(default)]
+    pub gate: Gate,
     pub hub: HubSettings,
     /// The root-owned landing settings, `file.lander.landing.v1` as TOML.
     pub landing: PathBuf,
@@ -566,9 +588,10 @@ impl Live {
         let settings = self.current();
         let labels = settings.hold_labels.join(", ");
         let line = format!(
-            "{}, {}, hold_labels [{labels}]",
+            "{}, {}, gate.stop_on_failure {}, hold_labels [{labels}]",
             settings.figures.line(),
-            settings.wide.line()
+            settings.wide.line(),
+            settings.gate.stop_on_failure
         );
         (line, self.state.lock().expect("settings").1.clone())
     }
@@ -589,10 +612,23 @@ mod tests {
         write("")?;
         let live = Live::open(file.path())?;
         assert_eq!(live.current().figures, Figures::default());
+        assert!(live.current().gate.stop_on_failure);
+        write("[lander.gate]\nstop_on_failure=false\n")?;
+        assert!(!live.current().gate.stop_on_failure);
+        write("[lander.gate]\nstop_on_failure='false'\n")?;
+        let (line, error) = live.shown();
+        assert!(line.contains("gate.stop_on_failure false") && error.is_some());
+        write("")?;
+        assert!(live.current().gate.stop_on_failure);
         write("[lander.figures]\nretry_seconds=7\n")?;
         assert_eq!(live.current().figures.retry_seconds, 7);
+        assert_eq!(live.current().figures.batch, 1);
         assert_eq!(live.current().figures.stack_ahead, 0);
         assert!(live.shown().1.is_none());
+        write("[lander.figures]\nretry_seconds=7\nbatch=0\n")?;
+        assert_eq!(live.current().figures.batch, 0);
+        let (line, error) = live.shown();
+        assert!(line.contains("batch 0") && error.is_none());
         for bad in [
             "retry_seconds=0",
             "retry_seconds='x'",
@@ -600,6 +636,7 @@ mod tests {
             "page_bytes=0",
             "risk_seconds=0",
             "gates_ahead=0",
+            "batch=-1",
             "stack_ahead=-1",
             "page_bytes=100000000",
             "lease_refreshes=1",

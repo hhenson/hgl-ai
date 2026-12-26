@@ -150,7 +150,7 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
         s.status.as_str().to_uppercase(),
         ms(s.wall_ms)
     );
-    body(&mut o, s, width, shown);
+    body(&mut o, s, None, width, shown);
     o
 }
 
@@ -192,12 +192,18 @@ fn status_at(row: &Value, s: &Summary, width: usize, shown: usize) -> String {
     if let Some(by) = text(&row["replaced"]["by"]) {
         let _ = writeln!(o, "  replaced by test run {by}");
     }
-    body(&mut o, s, width, shown);
+    body(
+        &mut o,
+        s,
+        row["steps"].as_array().map(Vec::as_slice),
+        width,
+        shown,
+    );
     o
 }
 
 /// All that follows the first line.
-fn body(o: &mut String, s: &Summary, width: usize, shown: usize) {
+fn body(o: &mut String, s: &Summary, rows: Option<&[Value]>, width: usize, shown: usize) {
     if let Some(rev) = s.recipe_rev {
         let _ = write!(o, "  imported recipe r{rev}");
         if let Some(sha) = &s.checkout_sha {
@@ -246,6 +252,12 @@ fn body(o: &mut String, s: &Summary, width: usize, shown: usize) {
     if let Some(r) = &s.reason {
         let _ = writeln!(o, "  {}", cut(r, width));
     }
+    for (name, jobs) in &s.held_jobs {
+        let _ = writeln!(o, "  {} holds {jobs} jobs", cut(name, 100));
+    }
+    for (name, jobs) in &s.waiting_jobs {
+        let _ = writeln!(o, "  waiting: step {} asks for {jobs} jobs", cut(name, 60));
+    }
     if !s.steps.is_empty() {
         let (passed, failed, skipped) = step_counts(s);
         let _ = write!(
@@ -267,12 +279,18 @@ fn body(o: &mut String, s: &Summary, width: usize, shown: usize) {
         .max()
         .unwrap_or(4)
         .max(4);
-    for st in &s.steps {
+    for (index, st) in s.steps.iter().enumerate() {
         let mut line = format!(
             "  {:<wname$} {:<8} {:>7}",
             st.name,
             st.status.as_str(),
-            if st.wall_ms > 0 || st.status == StepStatus::Pass || st.status == StepStatus::Fail {
+            if st.wall_ms > 0
+                || (matches!(st.status, StepStatus::Pass | StepStatus::Fail)
+                    && rows.is_none_or(|rows| {
+                        rows.get(index)
+                            .is_some_and(|row| row["wall_ms"].is_number())
+                    }))
+            {
                 ms(st.wall_ms)
             } else {
                 "-".into()
@@ -342,6 +360,8 @@ fn body(o: &mut String, s: &Summary, width: usize, shown: usize) {
                 let _ = write!(line, " exit {exit}");
             }
             let _ = write!(line, " in {})", ms(first.wall_ms));
+        } else if st.flaky {
+            line.push_str(" flaky");
         }
         if let Some(skip) = st.trigger_skip {
             let _ = write!(line, " ({})", skip.reason());
@@ -548,15 +568,17 @@ pub fn flakes(groups: &Groups) -> String {
 }
 
 /// The columns of `test resources` that are figures, by their settings' names.
-const FIGURES: [(&str, &str); 8] = [
+const FIGURES: [(&str, &str); 10] = [
     ("POOL GIB", "step_pool_gib"),
     ("RESERVE GIB", "step_reserve_gib"),
     ("BACKFILL S", "step_backfill_seconds"),
-    ("MIN JOBS", "step_min_jobs"),
+    ("JOBS SET", "step_jobs"),
     ("PEAK RUNS", "step_peak_runs"),
     ("MARGIN %", "step_peak_margin_percent"),
     ("MARGIN MIB", "step_peak_margin_mib"),
     ("UNMEASURED GIB", "step_unmeasured_gib"),
+    ("AFTER FAILURE", "after_failure"),
+    ("SHORT MIN", "after_failure_minutes"),
 ];
 
 /// The text of `test resources`, from the rows that the testers wrote.
@@ -576,6 +598,10 @@ pub fn resources(rows: &[Value]) -> String {
         line.extend(FIGURES.map(|(_, name)| cell(&good["figures"][name])));
         line.push(cell(&good["since"]));
         lines.push(line);
+        let jobs = &good["figures"]["jobs_by_step"];
+        if jobs.is_object() {
+            let _ = write!(notes, "\n{host}: jobs_by_step {jobs}");
+        }
         let refused = &row["refused"];
         if !refused.is_null() {
             let (revision, error) = (cell(&refused["rules_revision"]), cell(&refused["error"]));
@@ -690,10 +716,13 @@ mod status_text {
         let t = text(
             json!({"status": "running", "wall_ms": 61_000, "steps": [
                 {"name": "unit", "status": "pass", "wall_ms": 8000},
-                {"name": "contract", "status": "running"}]}),
+                {"name": "contract", "status": "running", "jobs": 8}], "waiting_jobs": {"suite": 12}, "held_jobs": {"peer/compile": 8}}),
             None,
         );
         assert!(t.starts_with(&format!("{HEAD}RUNNING in 61s\n")), "{t}");
+        assert!(t.contains("peer/compile holds 8 jobs"), "{t}");
+        assert!(t.contains("waiting: step suite asks for 12 jobs"), "{t}");
+        assert!(t.contains("jobs 8"), "{t}");
         let steps = "  steps: 1 passed, 0 failed, 0 skipped, 1 running\n";
         assert!(t.contains(steps), "{t}");
     }

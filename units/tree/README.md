@@ -265,14 +265,8 @@ short goes on to the same directory.
 Run `sh ci/v3-gate.sh tree` from the repository root. The integration
 feature exercises the binary with isolated local Git repositories.
 
-`tests.toml` runs `tests/hgl_ai_tree`, `tests/contracts` and `tests/integration`
-from an extracted pack, with `bin/tree` beside `tests/`. The test programs embed
-the contracts (`build.rs`), `unit.toml` and the Git wrapper, so they need no
-checkout or compiler. Library cases that start a process belong in a module named
-`integration`, and those that need podman in `integration::podman`: the steps
-select them by these names.
-
-`tests.toml` leaves out `integration::podman`. Rootless Podman cannot start in
+`tests.toml` runs `tests/hgl_ai_tree` and `tests/contracts` from the normal pack.
+`integration.toml` builds the command tests and Git and Podman cases. Rootless Podman cannot start in
 the profile that the tester gives each step (hgl-ai#3921). These cases run from
 a checkout on Linux, by `sh ci/v3-gate.sh --integration tree`, or for one head
 by `hgl-ai build run --platform linux --steps v3-integration --head SHA`. A pull

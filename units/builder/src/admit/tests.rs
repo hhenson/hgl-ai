@@ -84,6 +84,7 @@ pub(crate) fn summary(id: &str, host: &str, status: BuildStatus, ended: DateTime
         issue: Some(7),
         builder_job: true,
         slot: None,
+        slot_reason: None,
         worktree: false,
         reused: None,
         reoffered_from: None,

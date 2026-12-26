@@ -20,7 +20,7 @@ const RELEASE: u32 = 7;
 const UNIT: u32 = 8;
 // v2 reports 9 too, without the fields of `UNIT`: its 9 does not imply 8.
 const MIN_JOBS: u32 = 9;
-pub const RECIPE_SCHEMA: u32 = MIN_JOBS;
+pub const RECIPE_SCHEMA: u32 = 10;
 
 fn schema(builder: &BuilderRecord) -> u32 {
     let Some(version) = parse_version(&builder.running_version) else {
@@ -87,6 +87,7 @@ fn first_reader(path: &str) -> Option<u32> {
         "unit" | "left_out" | "step.arch" | "step.package" | "step.target" => UNIT,
         s if s.starts_with("left_out.") => UNIT,
         "step.min_jobs" => MIN_JOBS,
+        "step.jobs" => RECIPE_SCHEMA,
         _ => return None,
     })
 }

@@ -88,6 +88,56 @@ pub(crate) fn fixture() -> Fixture {
 }
 
 #[test]
+fn merge_check_fetches_both_tips_and_only_asks_about_non_ancestors() {
+    let f = fixture();
+    let head = "a".repeat(40);
+    let base = "b".repeat(40);
+    let refs = format!("{head}\trefs/heads/topic\n{base}\trefs/heads/next/release\n");
+    let list = "ls-remote --heads origin refs/heads/topic refs/heads/next/release";
+    let fetch = format!("fetch --quiet --no-write-fetch-head --no-tags origin {head} {base}");
+    let check = format!("merge-base --is-ancestor {head} {base}");
+    let merged = |fallback: fn() -> Result<bool>| {
+        f.trees
+            .branch_merged("demo", "next/release", "topic", fallback)
+    };
+    f.script.expect(&[(list, 0, "")]);
+    assert!(!merged(|| panic!("absent branch")).unwrap());
+    for (code, answer) in [(0, Some(true)), (1, Some(false)), (128, None)] {
+        f.script
+            .expect(&[(list, 0, &refs), (&fetch, 0, ""), (&check, code, "")]);
+        assert_eq!(merged(|| Ok(false)).ok(), answer);
+    }
+    f.script
+        .expect(&[(list, 0, &refs), (&fetch, 0, ""), (&check, 1, "")]);
+    assert!(merged(|| Ok(true)).unwrap());
+    f.script.expect(&[(list, 0, &refs), (&fetch, 128, "")]);
+    let error = merged(|| panic!("fetch failed")).unwrap_err().to_string();
+    assert!(error.contains("fetch") && error.contains("128"));
+    f.script.done();
+}
+
+#[test]
+fn remote_failures_report_only_the_cause_and_exit_status() {
+    for (message, cause) in [
+        (
+            "fatal: unable to access repo: The requested URL returned error: 503",
+            "HTTP 503",
+        ),
+        ("fatal: Failed to connect to remote", "failed to connect"),
+        ("fatal: operation timed out", "timed out"),
+    ] {
+        let err = TreeError::Git {
+            args: "private".into(),
+            code: Some(128),
+            stderr: format!("{message}\nprivate"),
+        }
+        .remote("fetch")
+        .to_string();
+        assert!(err.contains(cause) && !err.contains("private"), "{err}");
+    }
+}
+
+#[test]
 fn refresh_blocks_overlapping_edits_and_only_fast_forwards_a_clean_path() {
     for (dirty, blocked) in [("?? src/a/file\0", true), ("!! target/cache\0", false)] {
         let f = fixture();

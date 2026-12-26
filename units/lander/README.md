@@ -48,13 +48,10 @@ One loop for each repository of the landing settings, beside the kit's service:
 4. **Gate.** The asks that lack only their gate, and whose gate can be
    planned, get a `req.builder.run` for each target on each platform
    ([below](#what-is-proved)), in queue order, up to `figures.gates_ahead` asks at once
-   ([below](#gates-ahead)). Where no fresh wide gate is in the round, the requests leave
-   together once each gate's `main` is saved. Where a fresh wide gate is in the round,
-   the asks leave in segments ending after each run of fresh wide asks: non-wide and
-   already-begun gates in a segment are saved first, the segment's requests leave
-   together, and any accepted or recorded fresh wide gates are saved before the next
-   segment is saved or sent (and reconciled from recorded builds of that request after a
-   stop). The
+   ([below](#gates-ahead)). Requests leave together in segments ending after each run of
+   fresh wide or repository-only gates. For those the lander rechecks live admission just
+   before sending. Other gates in the segment have their `main` saved first. Accepted fresh
+   gates are saved before the next segment and recovered from recorded builds after a stop. The
    request ID follows from the ask, head, visit to that head, `main`, unit,
    platform and any replaced build, so a restart repeats the request instead
    of adding one. Work is replaced when its own record or that of the work it
@@ -66,6 +63,13 @@ One loop for each repository of the landing settings, beside the kit's service:
    Builds, verdicts and replies count from `builder` and `tester`, or from
    `builder.<host>` and `tester.<host>`. The host of a passing build or verdict has to
    be the one that it states (#3839).
+
+   By default a failure stops the rest of that gate across all targets.
+   A new head confirmed by the receiver stops older gate and Ready work
+   even with `gate.stop_on_failure = false`. The lander saves the first
+   reason in `doc.lander.cancel.<build>` before sending `req.builder.cancel`
+   and `req.tester.cancel` to the hosts with pending work. A late pass
+   cannot start tests. Manual retries and committed results stand.
 5. **Land.** Have the forge read the risk again (below), check the evidence,
    save the attempt, check again, push `main`
    and the mark together, publish `evt.lander.landed`, clear the entry, delete
@@ -949,6 +953,7 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `forge`, `mirror` | | URL with `{repo}`, refused with a password or an HTTP user in it; `credential`: a 0600 file with the Authorization value |
 | `checks` | | absolute path of the installed `hgl-ai-checks`. Without it `kit` and `contracts` have no gate |
 | `hold_labels` | `["hold", "freeze"]` | labels that keep a pull request from landing, in every repository. An empty list is a bad value |
+| `gate.stop_on_failure` | true | end sibling builds and tests when a gate build or test fails. Set to false for all results |
 | `wide.at_once` | 1 | how many `kit/` and `contracts/` landings may have a gate or land [at once](#wide-landings). With 0 new ones wait |
 | `wide.hours` | `"00:00-24:00"` | UTC hours `HH:MM-HH:MM` (may wrap midnight) when new `kit/` and `contracts/` gates [may begin](#wide-landings) |
 | `figures.lease_seconds` | 120 | repository lease. A change takes a new lease at the next look |
@@ -956,8 +961,9 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `figures.lease_retries` | 1 | new leases tried for one ask after a lost one |
 | `figures.recheck_seconds` | 60 | longest wait before another look, within the share above |
 | `figures.retry_seconds` | 30 | wait after an error |
-| `figures.ask_seconds` | 30 | wait for the builder's reply |
+| `figures.ask_seconds` | 30 | wait for a gate request or cancellation reply |
 | `figures.gates_ahead` | 6 | how many asks have a gate under way [at once](#gates-ahead), at least 1. With 1 only the first in line, and those that no builder took before. The builder's own limits say what runs |
+| `figures.batch` | 1 | set to 0 to hold new gates in repositories whose only unit is `repository`. Asks wait and line 5 names the setting. Gates under way can finish |
 | `figures.stack_ahead` | 0 | on how many changes ahead of it a gate [may stand](#a-gate-on-top-of-those-ahead). With 0 on none |
 | `figures.risk_seconds` | 60 | wait for the forge to read the risk again, never past the lease |
 | `figures.git_seconds` | 60 | limit of one Git command |

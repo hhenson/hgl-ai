@@ -120,6 +120,8 @@ pub struct TurnRun<'a> {
     pub err_log: Option<File>,
     /// Filled while the turn runs.
     pub live: &'a LiveCapture,
+    /// Agent stdout events, independent of whether turn capture is enabled.
+    pub activity: Option<&'a watch::Sender<tokio::time::Instant>>,
 }
 
 pub struct TurnOutput {
@@ -195,6 +197,11 @@ impl<'a> Turn<'a> {
             io.marker,
             Some(io.slot),
             |line| {
+                if let Some(activity) = io.activity
+                    && !line.trim().is_empty()
+                {
+                    activity.send_replace(tokio::time::Instant::now());
+                }
                 parser.line(line);
                 capture.line(line);
                 capture.share(io.live);
