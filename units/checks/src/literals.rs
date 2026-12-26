@@ -323,8 +323,10 @@ impl Finder<'_> {
             pos = matched.end();
             let literal = value.as_str();
             let host;
-            let literal = if matches!(rule, Rule::Domain | Rule::DomainSuffix)
-                && literal.contains(['[', '\\'])
+            let literal = if matches!(
+                rule,
+                Rule::Url | Rule::Domain | Rule::DomainSuffix | Rule::SshAuthority
+            ) && literal.contains(['[', '\\'])
             {
                 host = normalize_dots(literal);
                 host.as_str()
@@ -436,7 +438,7 @@ impl Rule {
         use Rule::*;
         match self {
             Url => (
-                re!(r###"(?i)\b(?:https?|wss?|ssh|git|nats)://([^\s/<>\"'`\\]+)"###),
+                re!(r###"(?i)\b(?:https?|wss?|ssh|git|nats)://((?:[^\s/<>\"'`\\]|\\\.)+)"###),
                 "authority",
                 "",
                 "",
@@ -460,7 +462,7 @@ impl Rule {
             ),
             UrlOwner => (
                 re!(
-                    r###"(?i)\b(?:https?|ssh|git)://[^\s/<>\"'`\\]+/([a-z0-9][a-z0-9_-]{0,100})/[^\s<>\"'`]+"###
+                    r###"(?i)\b(?:https?|ssh|git)://(?:[^\s/<>\"'`\\]|\\\.)+/([a-z0-9][a-z0-9_-]{0,100})/[^\s<>\"'`]+"###
                 ),
                 "owner",
                 "",
@@ -513,7 +515,9 @@ impl Rule {
                 false,
             ),
             SshAuthority => (
-                re!(r###"(?i)\b(?:git|ssh)@([a-z0-9][a-z0-9.-]*(?::[1-9][0-9]{0,4})?)"###),
+                re!(
+                    r###"(?i)\b(?:git|ssh)@([a-z0-9](?:[a-z0-9.-]|\\\.|\[\.\])*(?::[1-9][0-9]{0,4})?)"###
+                ),
                 "authority",
                 "",
                 "",
@@ -947,6 +951,22 @@ const URL: &str = "nats://\
             let result = found(&[(path, source)]);
             assert_eq!(result, [format!("{path}:1 host runtime.corp.net")]);
         }
+    }
+
+    #[test]
+    fn rust_urls_with_escaped_dots_still_report_authorities() {
+        let path = "units/demo/src/lib.rs";
+        for source in [
+            r#"const URL: &str = r"nats://broker[.]internal";"#,
+            r#"const URL: &str = r"nats://broker\.internal";"#,
+            r#"const URL: &str = "nats://broker\\.internal";"#,
+            r#"const URL: &str = "nats://broker.internal";"#,
+        ] {
+            let result = found(&[(path, source)]);
+            assert_eq!(result, [format!("{path}:1 authority broker.internal")]);
+        }
+        let synthetic = r#"const URL: &str = r"nats://broker[.]example[.]net";"#;
+        assert!(found(&[(path, synthetic)]).is_empty());
     }
 
     #[test]
