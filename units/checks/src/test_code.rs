@@ -17,7 +17,376 @@ use crate::rust_source::{
     rust_construct_end, skip_space, split_predicates, strip_comments,
 };
 
-pub(crate) mod imports;
+pub(crate) mod imports {
+    use crate::rust_source::re;
+    use std::{collections::BTreeMap, rc::Rc};
+    pub(crate) fn is_ident_continue(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'_'
+    }
+
+    /// Rust keywords that cannot start a path segment before `::` (unlike `crate`, `super`,
+    /// `self`, and `Self`), so a `::` after them begins an absolute path.
+    const NON_PATH_KEYWORDS: &[&str] = &[
+        "as", "async", "await", "box", "break", "const", "continue", "dyn", "else", "enum",
+        "extern", "false", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match", "mod",
+        "move", "mut", "pub", "ref", "return", "static", "struct", "trait", "true", "type",
+        "unsafe", "use", "where", "while", "yield",
+    ];
+
+    /// Extracts the Rust path immediately preceding `sep_start` (the `::` before a call).
+    pub(crate) fn extract_path_before(code: &str, sep_start: usize) -> Option<(usize, &str)> {
+        let bytes = code.as_bytes();
+        let end = code[..sep_start].trim_end().len();
+        if end == 0 || !is_ident_continue(bytes[end - 1]) {
+            return None;
+        }
+        let mut start = end;
+        while start > 0 && is_ident_continue(bytes[start - 1]) {
+            start -= 1;
+        }
+        loop {
+            let before = code[..start].trim_end();
+            let Some(before_sep) = before.strip_suffix("::") else {
+                break;
+            };
+            let prev = before_sep.trim_end();
+            if prev.is_empty() || !is_ident_continue(prev.as_bytes()[prev.len() - 1]) {
+                start = before_sep.len();
+                break;
+            }
+            let mut seg_start = prev.len();
+            while seg_start > 0 && is_ident_continue(bytes[seg_start - 1]) {
+                seg_start -= 1;
+            }
+            if NON_PATH_KEYWORDS.contains(&&code[seg_start..prev.len()]) {
+                start = before_sep.len();
+                break;
+            }
+            start = seg_start;
+        }
+        Some((start, &code[start..end]))
+    }
+
+    fn split_top_level(text: &str, sep: u8) -> Vec<&str> {
+        let mut parts = Vec::new();
+        let mut start = 0;
+        let mut depth = 0usize;
+        for (i, byte) in text.bytes().enumerate() {
+            match byte {
+                b'{' | b'(' | b'[' => depth += 1,
+                b'}' | b')' | b']' => depth = depth.saturating_sub(1),
+                b if b == sep && depth == 0 => {
+                    parts.push(&text[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        if !text[start..].trim().is_empty() {
+            parts.push(&text[start..]);
+        }
+        parts
+    }
+
+    fn clean_path(raw: &str) -> String {
+        raw.split("::")
+            .map(str::trim)
+            .filter(|seg| !seg.is_empty())
+            .collect::<Vec<_>>()
+            .join("::")
+    }
+
+    fn join_path(prefix: &str, tail: &str) -> String {
+        let tail = clean_path(tail);
+        if prefix.is_empty() {
+            tail
+        } else if tail.is_empty() {
+            prefix.to_owned()
+        } else {
+            format!("{prefix}::{tail}")
+        }
+    }
+
+    /// Expands a Rust `use` tree (after `use` and before `;`) into `(canonical_path, local_name)`.
+    fn expand_use_tree(prefix: &str, tree: &str, out: &mut Vec<(String, String)>) {
+        let tree = tree.trim();
+        if tree.is_empty() {
+            return;
+        }
+        if let Some(inner) = tree.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            for part in split_top_level(inner, b',') {
+                expand_use_tree(prefix, part, out);
+            }
+            return;
+        }
+        if let Some(brace) = tree.find('{')
+            && let Some(close) = tree.rfind('}')
+            && close > brace
+        {
+            let head = tree[..brace].trim().trim_end_matches("::").trim();
+            let next_prefix = join_path(prefix, head);
+            for part in split_top_level(&tree[brace + 1..close], b',') {
+                expand_use_tree(&next_prefix, part, out);
+            }
+            return;
+        }
+        let (raw_path, alias) = if let Some(m) = re!(r"\s+as\s+").find(tree) {
+            (tree[..m.start()].trim(), Some(tree[m.end()..].trim()))
+        } else {
+            (tree, None)
+        };
+        if alias == Some("_") {
+            return;
+        }
+        let cleaned = clean_path(raw_path);
+        if cleaned == "self" {
+            if !prefix.is_empty() {
+                let local = alias.unwrap_or_else(|| prefix.rsplit("::").next().unwrap_or(prefix));
+                out.push((prefix.to_owned(), local.to_owned()));
+            }
+            return;
+        }
+        if cleaned == "*" {
+            if !prefix.is_empty() {
+                out.push((format!("{prefix}::*"), "*".to_owned()));
+            }
+            return;
+        }
+        let full = join_path(prefix, &cleaned);
+        if let Some(local) = alias {
+            out.push((full, local.to_owned()));
+        } else if let Some(last) = full.rsplit("::").next() {
+            out.push((full.clone(), last.to_owned()));
+        }
+    }
+
+    pub(crate) struct Block {
+        pub(crate) open: usize,
+        close: usize,
+        lexical_parent: Option<usize>,
+        pub(crate) is_mod: bool,
+    }
+
+    /// Scoped imports and local items in comment- and literal-blanked source.
+    pub(crate) struct Imports {
+        pub(crate) blocks: Vec<Block>,
+        bindings: BTreeMap<Option<usize>, Vec<(String, String)>>,
+        modules: BTreeMap<Option<usize>, BTreeMap<String, usize>>,
+        pub(crate) parent: Option<(Rc<Self>, usize)>,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Scope<'a> {
+        imports: &'a Imports,
+        block: Option<usize>,
+    }
+
+    impl<'a> Scope<'a> {
+        fn is_module(self) -> bool {
+            self.block
+                .is_none_or(|index| self.imports.blocks[index].is_mod)
+        }
+
+        fn enclosing(self) -> Option<Self> {
+            if let Some(index) = self.block {
+                return Some(Self {
+                    block: self.imports.blocks[index].lexical_parent,
+                    ..self
+                });
+            }
+            let (imports, declaration) = self.imports.parent.as_ref()?;
+            Some(Self {
+                imports,
+                block: imports.immediate_scope(*declaration),
+            })
+        }
+
+        fn module(self) -> Self {
+            std::iter::successors(Some(self), |scope| scope.enclosing())
+                .find(|scope| scope.is_module())
+                .unwrap()
+        }
+
+        fn parent_module(self) -> Option<Self> {
+            self.module().enclosing().map(Self::module)
+        }
+
+        /// `None` means no binding was found. An explicit binding to an unknown
+        /// external or local item still wins over a glob.
+        fn resolve(self, path: &str, depth: usize) -> Option<String> {
+            if depth >= 16 {
+                return None;
+            }
+            let (first, rest) = path
+                .split_once("::")
+                .map_or((path, None), |(first, rest)| (first, Some(rest)));
+            let depth = depth + 1;
+            match first {
+                "std" | "tokio" | "core" | "local" => return Some(path.to_owned()),
+                "self" => return self.module().resolve(rest?, depth),
+                "super" => return self.parent_module()?.resolve(rest?, depth),
+                "crate" => {
+                    let root =
+                        std::iter::successors(Some(self.module()), |scope| scope.parent_module())
+                            .last()?;
+                    return root.resolve(rest?, depth);
+                }
+                _ => {}
+            }
+
+            for scope in std::iter::successors(Some(self), |scope| scope.enclosing()) {
+                let items = scope
+                    .imports
+                    .bindings
+                    .get(&scope.block)
+                    .map_or(&[][..], Vec::as_slice);
+                if let Some((bound, _)) = items.iter().rev().find(|(_, local)| local == first) {
+                    let path = rest.map_or_else(|| bound.clone(), |tail| join_path(bound, tail));
+                    let resolved = (bound != first)
+                        .then(|| scope.resolve(&path, depth))
+                        .flatten();
+                    return Some(resolved.unwrap_or(path));
+                }
+                if let Some(&block) = scope
+                    .imports
+                    .modules
+                    .get(&scope.block)
+                    .and_then(|mods| mods.get(first))
+                {
+                    let module = Self {
+                        block: Some(block),
+                        ..scope
+                    };
+                    return module.resolve(rest?, depth);
+                }
+                if items.iter().any(|(bound, _)| bound == "super::*")
+                    && let Some(parent) = scope.parent_module()
+                    && let Some(resolved) = parent.resolve(path, depth)
+                {
+                    return Some(resolved);
+                }
+                if path == "Instant" {
+                    for glob in ["std::time", "tokio::time"] {
+                        if items
+                            .iter()
+                            .any(|(bound, _)| bound.strip_suffix("::*") == Some(glob))
+                        {
+                            return Some(join_path(glob, path));
+                        }
+                    }
+                }
+                if scope.is_module() {
+                    break;
+                }
+            }
+            None
+        }
+    }
+
+    impl Imports {
+        pub(crate) fn parse(full_code: &str) -> Self {
+            let mut imports = Self {
+                blocks: Vec::new(),
+                bindings: BTreeMap::new(),
+                modules: BTreeMap::new(),
+                parent: None,
+            };
+            let mut current = None;
+            let mut module_braces = re!(r"\bmod\s+([A-Za-z_]\w*)\s*\{")
+                .captures_iter(full_code)
+                .map(|m| (m.get(0).unwrap().end() - 1, m.get(1).unwrap().as_str()))
+                .peekable();
+            for (offset, byte) in full_code.bytes().enumerate() {
+                match byte {
+                    b'{' => {
+                        let module = module_braces.next_if(|(open, _)| *open == offset);
+                        let index = imports.blocks.len();
+                        imports.blocks.push(Block {
+                            open: offset,
+                            close: offset,
+                            lexical_parent: current,
+                            is_mod: module.is_some(),
+                        });
+                        if let Some((_, name)) = module {
+                            imports
+                                .modules
+                                .entry(current)
+                                .or_default()
+                                .insert(name.to_owned(), index);
+                        }
+                        current = Some(index);
+                    }
+                    b'}' => {
+                        if let Some(index) = current {
+                            let block = &mut imports.blocks[index];
+                            block.close = offset;
+                            current = block.lexical_parent;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for cap in re!(r"\buse\b\s*([A-Za-z_{:][^;]*);").captures_iter(full_code) {
+                let whole = cap.get(0).unwrap();
+                let before = full_code[..whole.start()].trim_end();
+                if before.ends_with(['.', ':', '#']) {
+                    continue;
+                }
+                let scope = imports.immediate_scope(whole.start());
+                expand_use_tree("", &cap[1], imports.bindings.entry(scope).or_default());
+            }
+            for cap in
+                re!(r"\b(?:type|struct|enum|union|fn)\s+([A-Za-z_]\w*)\b").captures_iter(full_code)
+            {
+                let item = cap.get(0).unwrap();
+                let name = &cap[1];
+                let path = item
+                    .as_str()
+                    .starts_with("type")
+                    .then(|| {
+                        re!(r"^\s*=\s*((?:::)?[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*)\s*;")
+                            .captures(&full_code[item.end()..])
+                            .map(|alias| clean_path(&alias[1]))
+                    })
+                    .flatten();
+                let scope = imports.immediate_scope(item.start());
+                imports.bindings.entry(scope).or_default().push((
+                    path.unwrap_or_else(|| format!("local::{name}")),
+                    name.to_owned(),
+                ));
+            }
+            imports
+        }
+
+        pub(crate) fn enclosing_scopes(
+            &self,
+            offset: usize,
+        ) -> impl Iterator<Item = Option<usize>> + '_ {
+            std::iter::successors(Some(self.immediate_scope(offset)), |scope| {
+                scope.map(|index| self.blocks[index].lexical_parent)
+            })
+        }
+
+        pub(crate) fn immediate_scope(&self, offset: usize) -> Option<usize> {
+            self.blocks
+                .iter()
+                .rposition(|block| block.open < offset && offset < block.close)
+        }
+
+        /// Resolve a path in the lexical scope enclosing `offset`.
+        pub(crate) fn resolve(&self, offset: usize, raw_path: &str) -> String {
+            let cleaned = clean_path(raw_path);
+            if raw_path.trim_start().starts_with("::") || cleaned.is_empty() {
+                return cleaned;
+            }
+            let scope = Scope {
+                imports: self,
+                block: self.immediate_scope(offset),
+            };
+            scope.resolve(&cleaned, 0).unwrap_or(cleaned)
+        }
+    }
+}
 
 /// Supported `(target_os, target_arch)` pairs for v3 units (all `unix`).
 const TARGETS: &[(&str, &str)] = &[
@@ -31,13 +400,19 @@ const FEATURES: [&str; 3] = ["integration", "integration-tests", "test-util"];
 /// 3-valued evaluation of a `cfg(...)` predicate on `(test, features, os, arch)`:
 /// `Some(true)` = enabled, `Some(false)` = disabled, `None` = depends on an unmodeled
 /// condition (such as `debug_assertions`).
-fn eval_cfg(expr: &str, test: bool, features: &[&str], os: &str, arch: &str) -> Option<bool> {
+fn eval_cfg_with(
+    expr: &str,
+    test: bool,
+    feature_enabled: &impl Fn(&str) -> Option<bool>,
+    os: &str,
+    arch: &str,
+) -> Option<bool> {
     let expr = expr.trim();
     if expr == "test" {
         return Some(test);
     }
     if let Some(feature) = re!(r#"^feature\s*=\s*"([^"]*)"$"#).captures(expr) {
-        return Some(features.contains(&&feature[1]));
+        return feature_enabled(&feature[1]);
     }
     if expr == "unix" {
         return Some(true);
@@ -60,12 +435,12 @@ fn eval_cfg(expr: &str, test: bool, features: &[&str], os: &str, arch: &str) -> 
     match &call[1] {
         "not" => parts
             .first()
-            .and_then(|part| eval_cfg(part, test, features, os, arch))
+            .and_then(|part| eval_cfg_with(part, test, feature_enabled, os, arch))
             .map(|value| !value),
         "all" => {
             let mut unknown = false;
             for part in parts {
-                match eval_cfg(part, test, features, os, arch) {
+                match eval_cfg_with(part, test, feature_enabled, os, arch) {
                     Some(false) => return Some(false),
                     None => unknown = true,
                     Some(true) => {}
@@ -76,7 +451,7 @@ fn eval_cfg(expr: &str, test: bool, features: &[&str], os: &str, arch: &str) -> 
         _ => {
             let mut unknown = false;
             for part in parts {
-                match eval_cfg(part, test, features, os, arch) {
+                match eval_cfg_with(part, test, feature_enabled, os, arch) {
                     Some(true) => return Some(true),
                     None => unknown = true,
                     Some(false) => {}
@@ -85,6 +460,16 @@ fn eval_cfg(expr: &str, test: bool, features: &[&str], os: &str, arch: &str) -> 
             (!unknown).then_some(false)
         }
     }
+}
+
+fn eval_cfg(expr: &str, test: bool, features: &[&str], os: &str, arch: &str) -> Option<bool> {
+    eval_cfg_with(
+        expr,
+        test,
+        &|feature| Some(features.contains(&feature)),
+        os,
+        arch,
+    )
 }
 
 /// Whether the predicate needs `test` or a test feature, whatever its other
@@ -165,10 +550,31 @@ fn excluded_unit_spans(
     arch: &str,
 ) -> Vec<Span> {
     let excluded = |expr: &str| excluded_in_unit_tests(expr, defaults, os, arch);
-    if file_cfg(code, text, excluded) {
+    excluded_cfg_spans(code, text, excluded)
+}
+
+fn cfg_item_spans(code: &str, text: &str, keep: impl Fn(&str) -> bool) -> Vec<Span> {
+    let mut spans = cfg_spans_in(code, text, &keep);
+    if !re!(r"#\s*!\s*\[\s*cfg\b").is_match(code) {
+        return spans;
+    }
+    for decl in inline_declarations(code) {
+        let item = decl.get(0).unwrap();
+        let body = item.end();
+        if let Some(end) = matching_delimiter(code, body - 1, b'{', b'}')
+            && file_cfg(&code[body..end], &text[body..end], &keep)
+        {
+            spans.push((item.start(), end + 1));
+        }
+    }
+    spans
+}
+
+fn excluded_cfg_spans(code: &str, text: &str, excluded: impl Fn(&str) -> bool) -> Vec<Span> {
+    if file_cfg(code, text, &excluded) {
         return vec![(0, code.len())];
     }
-    cfg_spans_in(code, text, excluded)
+    cfg_item_spans(code, text, excluded)
 }
 
 fn test_fn_spans(code: &str) -> Vec<Span> {
@@ -184,7 +590,7 @@ fn test_fn_spans(code: &str) -> Vec<Span> {
 
 /// Items of a production file that only tests compile.
 fn test_spans(code: &str, text: &str) -> Vec<Span> {
-    let mut spans = cfg_spans_in(code, text, test_gated);
+    let mut spans = cfg_item_spans(code, text, test_gated);
     spans.extend(test_fn_spans(code));
     spans
 }
@@ -192,6 +598,70 @@ fn test_spans(code: &str, text: &str) -> Vec<Span> {
 /// A target's `tests/` and `benches/`, and the kit's shared test support.
 fn test_directory(path: &str) -> bool {
     re!(r"^(?:units/[^/]+|kit)/(?:tests|benches)/|^kit/src/testing(?:/|\.rs$)").is_match(path)
+}
+
+/// Active source and test code under the configurations relevant to a file's
+/// wait imports. Feature-gated support can also compile as a library.
+pub(crate) fn sleep_cfg_views(
+    path: &str,
+    test: &str,
+    text: &str,
+    code: &str,
+) -> Vec<(String, String)> {
+    if !re!(r"#\s*!?\s*\[\s*cfg\b").is_match(code) {
+        return vec![(test.to_owned(), code.to_owned())];
+    }
+    let targets = if code.contains("target_os") || code.contains("target_arch") {
+        TARGETS
+    } else {
+        &TARGETS[..1]
+    };
+    let features: Vec<_> = FEATURES
+        .into_iter()
+        .filter(|feature| text.contains(feature))
+        .collect();
+    let mut views = Vec::new();
+    for &(os, arch) in targets {
+        for enabled in 0..(1 << features.len()) {
+            let feature_enabled = |name: &str| {
+                FEATURES.contains(&name).then(|| {
+                    features
+                        .iter()
+                        .position(|feature| *feature == name)
+                        .is_some_and(|bit| enabled & (1 << bit) != 0)
+                })
+            };
+            for is_test in [true, false] {
+                let eval = |expr: &str| eval_cfg_with(expr, is_test, &feature_enabled, os, arch);
+                let excluded = excluded_cfg_spans(code, text, |expr| eval(expr) == Some(false));
+                let selected = if is_test {
+                    mask(test, &excluded)
+                } else if enabled != 0 && !test_directory(path) {
+                    let support = |expr: &str| {
+                        eval(expr) == Some(true)
+                            && eval_cfg(expr, false, &[], os, arch) == Some(false)
+                    };
+                    if file_cfg(code, text, support) {
+                        mask(test, &excluded)
+                    } else {
+                        mask(
+                            &retain_spans(test, cfg_item_spans(code, text, support)),
+                            &excluded,
+                        )
+                    }
+                } else {
+                    continue;
+                };
+                if !selected.trim().is_empty() {
+                    let view = (selected, mask(code, &excluded));
+                    if !views.contains(&view) {
+                        views.push(view);
+                    }
+                }
+            }
+        }
+    }
+    views
 }
 
 fn parent(path: &str) -> &str {
@@ -282,14 +752,16 @@ fn preceding_path_attr<'a>(text: &'a str, code: &str, offset: usize) -> Option<&
     None
 }
 
-fn inline_modules(raw_text: &str, raw_code: &str) -> Vec<(usize, usize, String)> {
+fn inline_declarations(code: &str) -> impl Iterator<Item = Captures<'_>> {
     re!(r"\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*\{")
-        .captures_iter(raw_code)
+        .captures_iter(code)
+        .filter(|m| !code[..m.get(0).unwrap().start()].ends_with('#'))
+}
+
+fn inline_modules(raw_text: &str, raw_code: &str) -> Vec<(usize, usize, String)> {
+    inline_declarations(raw_code)
         .filter_map(|m| {
             let attr = m.get(0)?;
-            if raw_code[..attr.start()].ends_with('#') {
-                return None;
-            }
             let opening = attr.end() - 1;
             let closing = matching_delimiter(raw_code, opening, b'{', b'}')?;
             let path = preceding_path_attr(raw_text, raw_code, attr.start());
@@ -646,7 +1118,7 @@ fn unit_test_code_for_target_platform(
         let test = if whole {
             active_full.clone()
         } else {
-            let mut spans = cfg_spans_in(&code, &text, unit_cfg);
+            let mut spans = cfg_item_spans(&code, &text, unit_cfg);
             spans.extend(test_fn_spans(&code));
             mask(&retain_spans(raw, spans), &excluded)
         };

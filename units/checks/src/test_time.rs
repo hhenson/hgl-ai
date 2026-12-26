@@ -21,7 +21,11 @@ use crate::{
     finding::Finding,
     rust_source::{line_comments, re, strip_comments},
     source::Source,
-    test_code::{UnitTestView, imports::Imports, rust_target, unit_test_code},
+    test_code::{
+        UnitTestView,
+        imports::{Imports, extract_path_before, is_ident_continue},
+        rust_target, unit_test_code,
+    },
 };
 
 const RULE: &str = "test-time";
@@ -32,53 +36,6 @@ fn line_of(text: &str, offset: usize) -> usize {
         .iter()
         .filter(|&&c| c == b'\n')
         .count()
-}
-
-fn is_ident_continue(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-/// Rust keywords that cannot start a path segment before `::` (unlike `crate`, `super`,
-/// `self`, and `Self`), so a `::` after them begins an absolute path.
-const NON_PATH_KEYWORDS: &[&str] = &[
-    "as", "async", "await", "box", "break", "const", "continue", "dyn", "else", "enum", "extern",
-    "false", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut",
-    "pub", "ref", "return", "static", "struct", "trait", "true", "type", "unsafe", "use", "where",
-    "while", "yield",
-];
-
-/// Extracts the Rust path immediately preceding `sep_start` (the `::` before a call).
-fn extract_path_before(code: &str, sep_start: usize) -> Option<(usize, &str)> {
-    let bytes = code.as_bytes();
-    let end = code[..sep_start].trim_end().len();
-    if end == 0 || !is_ident_continue(bytes[end - 1]) {
-        return None;
-    }
-    let mut start = end;
-    while start > 0 && is_ident_continue(bytes[start - 1]) {
-        start -= 1;
-    }
-    loop {
-        let before = code[..start].trim_end();
-        let Some(before_sep) = before.strip_suffix("::") else {
-            break;
-        };
-        let prev = before_sep.trim_end();
-        if prev.is_empty() || !is_ident_continue(prev.as_bytes()[prev.len() - 1]) {
-            start = before_sep.len();
-            break;
-        }
-        let mut seg_start = prev.len();
-        while seg_start > 0 && is_ident_continue(bytes[seg_start - 1]) {
-            seg_start -= 1;
-        }
-        if NON_PATH_KEYWORDS.contains(&&code[seg_start..prev.len()]) {
-            start = before_sep.len();
-            break;
-        }
-        start = seg_start;
-    }
-    Some((start, &code[start..end]))
 }
 
 fn backward_matching(bytes: &[u8], close: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
@@ -904,16 +861,20 @@ mod tests {
         let child = "units/demo/src/outer/timing.rs";
         let before = "#[test]\nfn check() {}\n";
         let after = "#[test]\nfn check() {\n    std::time::Instant::now();\n}\n";
-        let production = "#[cfg(not(test))]\nmod outer { mod timing; }\n";
         let shared = "mod outer { mod timing; }\n";
 
-        assert_eq!(
-            judged(
-                &[(lib, production), (child, before)],
-                &[(lib, production), (child, after)]
-            ),
-            []
-        );
+        for production in [
+            "#[cfg(not(test))]\nmod outer { mod timing; }\n",
+            "mod outer { #![cfg(not(test))] mod timing; }\n",
+        ] {
+            assert_eq!(
+                judged(
+                    &[(lib, production), (child, before)],
+                    &[(lib, production), (child, after)]
+                ),
+                []
+            );
+        }
         let found = judged(
             &[(lib, shared), (child, before)],
             &[(lib, shared), (child, after)],
@@ -981,6 +942,56 @@ mod other {
             ]),
             ["clock units/demo/src/shared.rs 1"]
         );
+    }
+
+    #[test]
+    fn function_local_parent_globs_resolve_imports_in_another_file() {
+        let lib = "units/demo/src/lib.rs";
+        let child = "units/demo/src/tests/timing.rs";
+        let before = "#[test]\nfn check() { use super::*; }\n";
+        let after = "#[test]\nfn check() {\n    use super::*;\n    Wall::now();\n}\n";
+        for (clock, count) in [("std", 1), ("tokio", 0)] {
+            let parent = format!(
+                "#[cfg(test)] mod tests {{ use {clock}::time::Instant as Wall; mod timing; }}"
+            );
+            let found = judged(
+                &[(lib, &parent), (child, before)],
+                &[(lib, &parent), (child, after)],
+            );
+            assert_eq!(found.len(), count, "{clock}: {found:?}");
+            if let [finding] = found.as_slice() {
+                assert_eq!((finding.0.as_str(), finding.1), (child, 4));
+                assert!(
+                    finding
+                        .2
+                        .starts_with("clock: 1 in this file, 0 at the base")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn local_type_alias_shadows_a_parent_glob() {
+        let parent = (
+            "units/demo/src/lib.rs",
+            "#[cfg(test)] mod tests { use tokio::time::Instant; mod timing; }",
+        );
+        let child = "units/demo/src/tests/timing.rs";
+        for (local, count) in [("", 0), ("type Instant = std::time::Instant;\n", 1)] {
+            let before = format!("use super::*;\n{local}#[test]\nfn check() {{}}\n");
+            let after =
+                format!("use super::*;\n{local}#[test]\nfn check() {{\n    Instant::now();\n}}\n");
+            let found = judged(&[parent, (child, &before)], &[parent, (child, &after)]);
+            assert_eq!(found.len(), count, "{found:?}");
+            if let [finding] = found.as_slice() {
+                assert_eq!((finding.0.as_str(), finding.1), (child, 5));
+                assert!(
+                    finding
+                        .2
+                        .starts_with("clock: 1 in this file, 0 at the base")
+                );
+            }
+        }
     }
 
     #[test]
