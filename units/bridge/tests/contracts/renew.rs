@@ -191,6 +191,7 @@ async fn a_control_seat_lists_its_open_topics_again() {
 /// The lease of another host's bridge, which cannot be asked whether it still serves.
 #[tokio::test(start_paused = true)]
 async fn a_control_seat_of_another_host_is_renewed_only_after_its_lease() {
+    let _tree = scope::shared(&contracts(), false);
     for (age, over) in [(0, false), (121, true)] {
         let mut h = H::new(json!([])).await;
         let hub = writer(&h);

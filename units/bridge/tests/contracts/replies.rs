@@ -646,6 +646,7 @@ async fn looked_at(h: &H, id: &str) {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_reply_waits_while_a_record_behind_it_contradicts_the_request() {
+    let _tree = scope::shared(&contracts(), false);
     type Change = fn(&mut Value);
     let build_failed: Change = |build| {
         build["status"] = json!("fail");
@@ -735,6 +736,7 @@ async fn a_reply_waits_while_a_record_behind_it_contradicts_the_request() {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_later_run_ends_the_wait_once_the_one_before_it_is_proven() {
+    let _tree = scope::shared(&contracts(), false);
     const FIRST: &str = "20261217-005800-000004";
     const OLD: &str = "20261217-005900-000001";
     const NEW: &str = "20261217-010000-000002";
@@ -891,6 +893,7 @@ pub(super) async fn made_a_gate_build(h: &H, build: &str) {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_seats_own_test_of_a_gate_build_ends_its_wait() {
+    let _tree = scope::shared(&contracts(), false);
     let parts = json!({"kind":"topic","name":"desk","repo":"demo","issue":12});
     for (to, named, status) in [desk(), parts].iter().flat_map(|to| {
         [None, Some("gate")]
@@ -1002,6 +1005,7 @@ async fn about_the_task(h: &H, to: &Value, id: &str) -> Place {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_reply_reaches_a_control_seat_past_the_notes_that_wait() {
+    let _tree = scope::shared(&contracts(), false);
     let parts = json!({"kind":"topic","name":"desk","repo":"demo","issue":12});
     for to in [desk(), parts] {
         let case = to["kind"].clone();
@@ -1347,14 +1351,16 @@ async fn an_older_wait_and_a_topics_wait_of_one_task_hold_neither_reply() {
     both_waits_of_one_task(true).await;
 }
 
-/// The contracts as they are once the builder and the tester run on each host,
-/// under `dir`.
-fn cut_over(dir: &Path) -> PathBuf {
-    scope::scoped(&contracts(), dir.join("cutover"), true)
+/// `h`, with the contracts as they are once the builder and the tester run on each host.
+fn cut_over(h: &mut H) {
+    let tree = scope::shared(&contracts(), true);
+    h.opts.tree = Some(tree.path());
+    h.trees.push(tree);
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_reply_admitted_from_a_bare_sender_ends_its_wait_after_the_cutover() {
+    let _trees = [false, true].map(|per_host| scope::shared(&contracts(), per_host));
     for case in ["build", "release", "direct"] {
         let mut h = H::new(json!([])).await;
         let run = "20261217-020000-000001";
@@ -1404,7 +1410,7 @@ async fn a_reply_admitted_from_a_bare_sender_ends_its_wait_after_the_cutover() {
         running.stop().await.unwrap();
         gate.open();
         assert_eq!(ids(&h.record().await), json!(["ask-a", "ask-held"]));
-        h.opts.tree = Some(cut_over(h._dir.path()));
+        cut_over(&mut h);
         let running = h.start().await;
         h.ack(&place).await;
         h.p.hub
@@ -1425,9 +1431,10 @@ async fn a_reply_admitted_from_a_bare_sender_ends_its_wait_after_the_cutover() {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_per_host_reply_is_taken_from_the_host_of_its_work() {
+    let _trees = [false, true].map(|per_host| scope::shared(&contracts(), per_host));
     for case in ["build", "release", "direct"] {
         let mut h = H::new(json!([])).await;
-        h.opts.tree = Some(cut_over(h._dir.path()));
+        cut_over(&mut h);
         for unit in ["builder", "tester"] {
             h.p.hub.unit(unit, unit, true);
         }
@@ -1545,6 +1552,7 @@ async fn admitted_with_a_stop(stop: Option<(&str, &str, usize)>) -> [usize; 2] {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_reply_ends_its_wait_once_wherever_the_bridge_stops() {
+    let _tree = scope::shared(&contracts(), false);
     let [seat, topic] = admitted_with_a_stop(None).await;
     assert!(seat > 1 && topic > 1, "{seat} {topic}");
     for (name, updates) in [(SEAT, seat), (TOPIC, topic)] {
@@ -1561,6 +1569,7 @@ async fn a_reply_ends_its_wait_once_wherever_the_bridge_stops() {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_closed_without_an_answer_note_ends_a_question_wait_and_starts_a_turn() {
+    let _tree = scope::shared(&contracts(), false);
     let parts = json!({"kind":"topic","name":"desk","repo":"demo","issue":12});
     for to in [desk(), parts] {
         let case = to["kind"].clone();
