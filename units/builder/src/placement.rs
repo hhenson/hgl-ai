@@ -31,6 +31,8 @@ pub struct BuilderRecord {
     pub state: String,
     pub reachable: bool,
     pub busy: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load: Option<f64>,
     pub slots: u32,
     pub image_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -68,6 +70,11 @@ impl Power {
     }
 }
 impl BuilderRecord {
+    // Nonnegative loads have the same order as their bit patterns.
+    pub(super) fn load_key(&self) -> u64 {
+        self.load.map_or(u64::MAX, f64::to_bits)
+    }
+
     pub fn ready(&self) -> bool {
         self.power.awake()
             && self.state == "active"
@@ -76,9 +83,7 @@ impl BuilderRecord {
             && self.busy < self.slots
     }
 }
-/// The builder of `platform` to send to: `label` if given, else a ready one, the one that
-/// holds the build slot of `change` first (hgl-ai#1065), then the least busy, else a
-/// reachable one, else any active one. A draining lane queues work as a last resort.
+/// A named builder, or a ready builder by load. Cache affinity breaks ties.
 pub fn choose(
     builders: &[BuilderRecord],
     platform: Platform,
@@ -99,8 +104,9 @@ pub fn choose(
         (
             b.state == "draining",
             !b.ready(),
-            !change.is_some_and(|slot| b.change_slots.contains(slot)),
             !b.reachable,
+            b.load_key(),
+            !change.is_some_and(|slot| b.change_slots.contains(slot)),
             u64::from(b.busy) * 1000 / u64::from(b.slots.max(1)),
             b.label.clone(),
         )
@@ -158,9 +164,8 @@ pub fn serves(b: &BuilderRecord, needs: &BTreeSet<String>) -> Option<bool> {
 }
 
 /// [`choose`] among the builders that can serve `needs` (hgl-ai#1690): those advertising
-/// every key first, then those advertising the hard keys, then those that report no keys.
-/// Without a `label`, one advertising the hard keys that can start now comes before one
-/// with every key that cannot (hgl-ai#1928).
+/// the hard keys and ready now by load, with soft keys breaking ties. In the queue,
+/// prefer every key, then the hard keys, then those that report no keys.
 /// `Err` refuses the job, naming the missing hard keys, when every builder [`choose`] could
 /// take advertises lacking one.
 pub fn choose_serving(
@@ -180,15 +185,17 @@ pub fn choose_serving(
         &|b| b.sdks.is_none(),
     ];
     if label.is_none() {
-        for tier in &tiers[..2] {
-            let c: Vec<_> = builders
-                .iter()
-                .filter(|b| b.ready() && tier(b))
-                .cloned()
-                .collect();
-            if let Some(b) = choose(&c, platform, None, change) {
-                return Ok(Some(b));
+        let mut ready: Vec<_> = builders
+            .iter()
+            .filter(|b| b.platform == platform && b.ready() && tiers[1](b))
+            .cloned()
+            .collect();
+        if let Some(load) = ready.iter().map(BuilderRecord::load_key).min() {
+            ready.retain(|b| b.load_key() == load);
+            if ready.iter().any(tiers[0]) {
+                ready.retain(tiers[0]);
             }
+            return Ok(choose(&ready, platform, None, change));
         }
     }
     let mut draining = None;
@@ -271,6 +278,25 @@ impl Power {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn free_slots_come_before_load_and_load_before_a_warm_checkout() {
+        let mut rows = [builder("warm", 0, None), builder("cool", 1, None)];
+        let change = ChangeSlot::of("demo", 1, "");
+        rows[0].change_slots.push(change.clone());
+        rows[0].load = Some(999.0);
+        rows[1].load = Some(12.5);
+        let pick = |rows: &[BuilderRecord]| {
+            choose(rows, Platform::Macos, None, Some(&change))
+                .unwrap()
+                .label
+        };
+        assert_eq!(pick(&rows), "cool");
+        rows[1].busy = rows[1].slots;
+        assert_eq!(pick(&rows), "warm");
+        rows[0].load = None;
+        assert_eq!(pick(&rows), "warm");
+    }
+
     #[test]
     fn a_provisioner_can_take_a_cold_job() {
         let mut b = builder("cold", 0, Some(&[]));
@@ -425,9 +451,13 @@ mod tests {
             choose_serving(bs, Platform::Macos, None, None, &soft).map(|b| b.map(|b| b.label))
         };
         assert_eq!(
-            pick(&[worker_a.clone(), worker_b]),
+            pick(&[worker_a.clone(), worker_b.clone()]),
             Ok(Some("worker_b".into()))
         );
+        let mut measured = [worker_a.clone(), worker_b];
+        measured[0].load = Some(0.5);
+        measured[1].load = Some(2.0);
+        assert_eq!(pick(&measured), Ok(Some("worker_a".into())));
         assert_eq!(pick(&[worker_a]), Ok(Some("worker_a".into())));
     }
 
