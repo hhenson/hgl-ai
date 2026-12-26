@@ -269,6 +269,57 @@ fn check_one_of_with_link(write_caller: impl FnOnce(&Fixture, &str)) {
     check_one_of(write_caller, |_| {});
 }
 
+#[test]
+fn a_kept_caller_still_needs_its_unlisted_payload_schema() {
+    use hgl_ai_kit::testing::schema::Schemas;
+    use serde_json::json;
+
+    let repo = Fixture::new();
+    repo.init();
+    let caller = "contracts/demo/caller.v1.schema.json";
+    repo.write("units/demo/unit.toml", r#"consumes = ["caller.v1"]"#);
+    repo.write(
+        caller,
+        r#"{"type":"object","required":["payload"],"properties":{"payload":{"$ref":"payload.v1.schema.json"}}}"#,
+    );
+    let value = json!({"payload": "one"});
+    repo.write(
+        "contracts/demo/caller.v1.examples/ok/one.json",
+        &value.to_string(),
+    );
+    repo.write("contracts/demo/caller.v1.examples/bad/one.json", "{}");
+    for name in ["payload", "unused"] {
+        let id = format!("contracts/demo/{name}.v1");
+        repo.write(&format!("{id}.schema.json"), r#"{"type":"string"}"#);
+        repo.write(&format!("{id}.examples/ok/one.json"), r#""one""#);
+        repo.write(&format!("{id}.examples/bad/one.json"), "1");
+    }
+    repo.commit();
+    repo.git(&["checkout", "-q", "-b", "change"]);
+    let validate = || {
+        Schemas::new(&[repo.root().join("contracts")]).validate(&repo.root().join(caller), &value)
+    };
+    repo.git(&["rm", "-rq", "contracts/demo/unused.v1.*"]);
+    assert!(validate().is_empty());
+    run(&repo, 0, &["contracts: pass"]);
+
+    repo.git(&["rm", "-rq", "contracts/demo/payload.v1.*"]);
+    let errors = validate();
+    assert!(
+        errors.iter().any(|e| e.contains("payload.v1.schema.json")),
+        "{errors:?}"
+    );
+    run(
+        &repo,
+        3,
+        &[
+            caller,
+            "version-in-use",
+            "contracts/demo/payload.v1.schema.json",
+        ],
+    );
+}
+
 /// `redirect` is a part of the change, before the target grows.
 #[cfg(unix)]
 fn check_one_of(write_caller: impl FnOnce(&Fixture, &str), redirect: impl FnOnce(&Fixture)) {

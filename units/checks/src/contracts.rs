@@ -1,11 +1,11 @@
 //! The `contracts` command (cmd.checks.contracts.v1): against the base, nothing of a
 //! contract is removed or made stricter inside a major version, and a closed list of values
 //! gains none; an example is never changed; an addition has an example; a major version's
-//! files go only when no `unit.toml` names it; an existing `Level:` declaration is not
-//! dropped and a new task- or worker-state contract names its level. Without a base only
-//! the files are judged: every JSON file under `contracts/` parses, each schema has an `ok`
-//! and a `bad` example, an open list is written as one with an `ok` example of an unknown
-//! value, and any top-level `Level:` declaration is valid.
+//! files go only when no `unit.toml` or surviving reference needs them. An existing
+//! `Level:` declaration stays and a new task- or worker-state contract names its level.
+//! Without a base the check judges only the files. Every JSON file under `contracts/`
+//! parses, each schema has an `ok` and a `bad` example, an open list is written as one
+//! with an `ok` example of an unknown value, and any top-level `Level:` declaration is valid.
 //!
 //! Moved from v2 (crates/ci): `ci v3-contracts` (`v3.rs`, `contract_errors`: the files),
 //! the lost/new/kept comparison of `compare_tests::compare` (here over the files of the
@@ -102,36 +102,59 @@ fn has_links(entries: &str) -> bool {
     nul_fields(entries).any(|entry| entry.starts_with("120000 "))
 }
 
-/// The files of any suffix that `schemas` lead to and do not hold, or `None` where the
-/// paths of the tree do not suffice to follow each reference.
+/// Resolved files still supply evidence of state when an incomplete walk rules out
+/// the oneOf exception. Keep each missing edge so a deletion names its caller.
+#[derive(Default)]
+struct Aliases {
+    files: Vec<(String, Value)>,
+    missing: BTreeSet<(String, String)>,
+    unresolved: bool,
+}
+
+/// Follow references through files of any suffix. With links, only inspect direct
+/// references from the known schemas, as paths alone cannot resolve aliases.
 fn aliases(
     tree: &dyn Source,
     paths: &BTreeSet<&str>,
     schemas: &BTreeMap<&str, &Value>,
-) -> Result<Option<Vec<(String, Value)>>> {
+    has_links: bool,
+) -> Result<Aliases> {
+    let mut found = Aliases {
+        unresolved: has_links,
+        ..Aliases::default()
+    };
+    let mut targets = Vec::new();
+    let mut follow = |caller: &str, schema: &Value, pending: &mut Vec<String>| {
+        schema::referenced_files(caller, schema, &mut targets);
+        for path in targets.drain(..) {
+            if !paths.contains(path.as_str()) {
+                found.missing.insert((caller.to_owned(), path));
+            } else if !has_links && !schemas.contains_key(path.as_str()) {
+                pending.push(path);
+            }
+        }
+    };
     let mut pending = Vec::new();
     for (path, schema) in schemas {
-        schema::referenced_files(path, schema, &mut pending);
+        follow(path, schema, &mut pending);
     }
-    let mut found = Vec::new();
     let mut seen = BTreeSet::new();
     while let Some(path) = pending.pop() {
-        if !paths.contains(path.as_str()) {
-            return Ok(None);
-        }
-        if schemas.contains_key(path.as_str()) || !seen.insert(path.clone()) {
+        if !seen.insert(path.clone()) {
             continue;
         }
         let Some(value) = tree
             .read(&path)?
             .and_then(|text| serde_json::from_str(&text).ok())
         else {
-            return Ok(None);
+            found.unresolved = true;
+            continue;
         };
-        schema::referenced_files(&path, &value, &mut pending);
-        found.push((path, value));
+        follow(&path, &value, &mut pending);
+        found.files.push((path, value));
     }
-    Ok(Some(found))
+    found.unresolved |= !found.missing.is_empty();
+    Ok(found)
 }
 
 /// What is in the first list and not in the second, what is in the second and not in the
@@ -313,25 +336,31 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
         .map(|(&path, schema)| (path, schema))
         .collect();
     // Follow references through files of any suffix, in each tree by its own paths.
-    let base_aliases = if base_has_links(input)? {
-        None
-    } else {
-        aliases(base.as_ref(), &was, &old_schemas)?
-    };
+    let base_aliases = aliases(base.as_ref(), &was, &old_schemas, base_has_links(input)?)?;
     let mut new_schemas: BTreeMap<&str, &Value> = head_schemas
         .iter()
         .map(|(&path, schema)| (path, schema))
         .collect();
-    let head_aliases = if head_has_links(input, &head_paths)? {
-        None
-    } else {
-        aliases(head, &present, &new_schemas)?
-    };
-    let unresolved = base_aliases.is_none() || head_aliases.is_none();
-    for (path, value) in base_aliases.iter().flatten() {
+    let head_aliases = aliases(
+        head,
+        &present,
+        &new_schemas,
+        head_has_links(input, &head_paths)?,
+    )?;
+    for (caller, target) in &head_aliases.missing {
+        if was.contains(target.as_str()) {
+            report.push(Finding::new(
+                "version-in-use",
+                caller,
+                format!("$ref still names removed file {target}"),
+            ));
+        }
+    }
+    let unresolved = base_aliases.unresolved || head_aliases.unresolved;
+    for (path, value) in &base_aliases.files {
         old_schemas.insert(path, value);
     }
-    for (path, value) in head_aliases.iter().flatten() {
+    for (path, value) in &head_aliases.files {
         new_schemas.insert(path, value);
     }
     for path in &added {
@@ -359,7 +388,7 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
         let old = Tree::new(&old_schemas);
         let mut new = Tree::new(&new_schemas);
         // No comparison reads an alias, so one can lead its callers elsewhere.
-        for (path, was) in base_aliases.iter().flatten() {
+        for (path, was) in &base_aliases.files {
             if let Some(now) = new_schemas.get(path.as_str()) {
                 shared.extend(new.redirect(was, now));
             }
@@ -1134,13 +1163,14 @@ mod tests {
                 "contracts/demo/target.v1.examples/ok/two.json".into(),
                 r#"{"b":"y"}"#.into(),
             ));
-            for tree in [
-                head.clone(),
-                with(head.clone(), &alias, "{}"),
-                without(head.clone(), &alias),
-            ] {
+            for tree in [head.clone(), with(head.clone(), &alias, "{}")] {
                 assert_eq!(rules(tree, Some(base.clone())), ["stricter"], "{name}");
             }
+            assert_eq!(
+                rules(without(head.clone(), &alias), Some(base.clone())),
+                ["stricter", "version-in-use"],
+                "{name}"
+            );
             // A readable head cannot fill a gap in the base reference chain.
             for incomplete in [
                 without(base.clone(), &alias),
@@ -1399,15 +1429,51 @@ mod tests {
         );
     }
 
+    fn add_contract(
+        mut files: Vec<(String, String)>,
+        id: &str,
+        sch: Value,
+    ) -> Vec<(String, String)> {
+        files.push((format!("{id}.schema.json"), sch.to_string()));
+        files.push((format!("{id}.examples/ok/one.json"), "{}".into()));
+        files.push((format!("{id}.examples/bad/one.json"), "1".into()));
+        files
+    }
+
+    #[test]
+    fn a_missing_file_does_not_hide_state_behind_an_alias() {
+        let base = add_contract(
+            vec![],
+            "contracts/demo/evt.demo.unrelated.v1",
+            json!({"type": "object", "properties": {"extra": {"$ref": "other"}}}),
+        );
+        let base = add_contract(
+            base,
+            "contracts/state/doc.state.task.v3",
+            json!({"type": "object", "description": "Task row. Level: the task's."}),
+        );
+        let base = with(
+            base,
+            "contracts/demo/state-alias",
+            r#"{"$ref":"../state/doc.state.task.v3.schema.json"}"#,
+        );
+        let id = "contracts/demo/evt.demo.snapshot.v1";
+        for base in [with(base.clone(), "contracts/demo/other", "{}"), base] {
+            let mut event = json!({"$ref": "state-alias"});
+            let missing = add_contract(base.clone(), id, event.clone());
+            assert_eq!(
+                found(missing, Some(base.clone())),
+                [("level".into(), format!("{id}.schema.json"))]
+            );
+            event["description"] = json!("Snapshot. Level: the task's.");
+            let declared = add_contract(base.clone(), id, event);
+            assert!(rules(declared, Some(base)).is_empty());
+        }
+    }
+
     #[test]
     fn new_state_contracts_require_a_valid_level_against_base() {
         let mut base = contract(&schema(""));
-        let add_contract = |mut files: Vec<(String, String)>, id: &str, sch: Value| {
-            files.push((format!("{id}.schema.json"), sch.to_string()));
-            files.push((format!("{id}.examples/ok/one.json"), "{}".into()));
-            files.push((format!("{id}.examples/bad/one.json"), "1".into()));
-            files
-        };
         base = add_contract(
             base,
             "contracts/state/doc.state.task.v3",
