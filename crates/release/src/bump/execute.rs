@@ -1,7 +1,8 @@
 //! One owner-authorised release per repository. The hub checkpoints intent before
 //! publishing refs, and retries reconcile refs, PRs and status events by identity.
 use chrono::Utc;
-use hgl_ai_bus::Bus;
+use hgl_ai_bus::{BuildEntry, Bus};
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
@@ -21,6 +22,7 @@ use crate::{
     guard::Guard,
     invalid,
     release::{self, LockAcquire, ReleaseLock},
+    release_back::store::git_digest,
 };
 
 /// Reads delegated landing progress and `landed.log` from the hub for [`execute`].
@@ -123,31 +125,77 @@ impl std::fmt::Display for Report {
 #[derive(Clone, Serialize, Deserialize)]
 struct Supersession {
     public_target: Option<TargetIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    push_destination: Option<String>,
     name: String,
     version: String,
     tag: String,
 }
 
 impl Supersession {
+    // Keep the exact clone pin for replay. Only the supersession check
+    // compares effective Git destinations, independently of the API path.
+    fn push_url(repo: &ResolvedRepo) -> Option<Url> {
+        let url = forge::github::git::resolved_git_url(repo).ok()?;
+        let url = url.trim_end_matches('/');
+        Url::parse(url.strip_suffix(".git").unwrap_or(url)).ok()
+    }
+
+    fn same_push(&self, pin: &TargetIdentity, current: &Url) -> bool {
+        if let Some(saved) = &self.push_destination {
+            return *saved == git_digest(current.as_str());
+        }
+        // Earlier pins contain only the raw clone digest. Recover the bound
+        // origin from the provider, then check the exact case of the Git path
+        // against that digest even if the web prefix had different casing.
+        let repo = ResolvedRepo::new(
+            &pin.repo,
+            pin.provider,
+            &pin.owner,
+            &pin.web_base,
+            &pin.api_base,
+            "",
+        );
+        if pin.git_digest.is_empty() || pin.git_digest == git_digest("") {
+            return Self::push_url(&repo).as_ref() == Some(current);
+        }
+        let Ok(default) = forge::github::git::resolved_git_url(&repo) else {
+            return false;
+        };
+        let Some(origin) = exec::https_origin_of(&default) else {
+            return false;
+        };
+        Url::parse(origin).is_ok_and(|old| old.origin() == current.origin())
+            && ["", ".git", "/", ".git/"].iter().any(|suffix| {
+                git_digest(&format!("{origin}{}{suffix}", current.path())) == pin.git_digest
+            })
+    }
+
     fn same_api(a: &str, b: &str) -> bool {
         // URL origins include the effective port. Enterprise installations
         // can also occupy separate paths on the same host.
-        match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
+        match (Url::parse(a), Url::parse(b)) {
             (Ok(a), Ok(b)) => a.origin() == b.origin() && a.path() == b.path(),
             _ => a == b,
         }
     }
 
-    fn excludes(&self, target: &TargetIdentity, plan: &Plan<'_>) -> bool {
+    fn excludes(&self, target: &TargetIdentity, push: Option<&Url>, plan: &Plan<'_>) -> bool {
+        if self.tag != plan.tag && (self.name != plan.release || self.version != plan.next) {
+            return false;
+        }
         // A profile rename changes neither the API repository nor the Git ref.
         // A legacy record without a public pin is scoped to this journal.
         self.public_target.as_ref().is_none_or(|prior| {
-            (!prior.git_digest.is_empty() && prior.git_digest == target.git_digest)
+            (!prior.git_digest.is_empty()
+                && prior.git_digest == target.git_digest
+                && prior.git_digest != git_digest(""))
+                || push.is_some_and(|current| self.same_push(prior, current))
                 || (prior.provider == target.provider
                     && Self::same_api(&prior.api_base, &target.api_base)
                     && prior.owner.eq_ignore_ascii_case(&target.owner)
                     && prior.repo.eq_ignore_ascii_case(&target.repo))
-        }) && (self.tag == plan.tag || (self.name == plan.release && self.version == plan.next))
+        })
     }
 }
 
@@ -162,6 +210,8 @@ pub(super) struct Record {
     target: Option<TargetIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     public_target: Option<TargetIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    push_destination: Option<String>,
     pub(super) revision: u64,
     created: String,
     pub(super) merge_targets: Vec<String>,
@@ -267,6 +317,7 @@ pub(super) struct Checkpoint {
     supersessions: Vec<Supersession>,
     working: TargetIdentity,
     public: Option<TargetIdentity>,
+    push_url: Option<Url>,
 }
 
 impl Checkpoint {
@@ -281,6 +332,7 @@ impl Checkpoint {
             supersessions: Vec::new(),
             working: TargetIdentity::of(working),
             public: public.map(TargetIdentity::of),
+            push_url: Supersession::push_url(public.unwrap_or(working)),
         };
         let Some(bytes) = bytes else {
             return Ok(checkpoint);
@@ -298,6 +350,7 @@ impl Checkpoint {
         if record.superseded() {
             checkpoint.supersessions.push(Supersession {
                 public_target: record.public_target.clone(),
+                push_destination: record.push_destination.clone(),
                 name: record.name.clone(),
                 version: record.next.clone(),
                 tag: record.tag.clone(),
@@ -315,29 +368,42 @@ impl Checkpoint {
         Ok(checkpoint)
     }
 
-    pub(super) async fn intent_at_main(
+    pub(super) async fn intent_at_main<G: Gh>(
         &mut self,
         latest: &str,
-        repo: &str,
-        name: &str,
-        config: &release::Config,
-        forge: &impl Forge,
+        opts: &Execution<'_>,
+        forge: &Adapter<'_, G>,
+        active: impl AsyncFnOnce() -> Result<Option<BuildEntry>>,
         save: impl AsyncFnOnce(&Record) -> Result<()>,
     ) -> Result<&mut Option<Record>> {
         if let Some(r) = &mut self.saved
             && !r.done
         {
-            let stale = r.base != latest
-                && r.pr.is_none()
+            let repo = opts.repo;
+            let name = opts.name.unwrap_or(repo);
+            let unlanded = r.pr.is_none()
                 && r.landed.is_none()
                 && !r.tag_intent
                 && !r.tagged
                 && r.report.is_none();
+            let stale = unlanded && r.base != latest;
             let removed =
-                stale && self.public.is_some() && config.select(repo, Some(&r.name)).is_err();
-            // A saved head can precede branch publication or a lost PR reply.
-            // Retire durably before selection of the removed name can fail.
-            if removed && let Some(head) = &r.head {
+                stale && self.public.is_some() && opts.config.select(repo, Some(&r.name)).is_err();
+            // Restoring the exact file can give it a new import revision. Before
+            // staging, rebind only that revision under the original bump CAS.
+            if unlanded
+                && r.head.is_none()
+                && self.public.is_some()
+                && r.base == latest
+                && r.name == name
+                && r.revision != opts.revision
+            {
+                verify_import(forge, repo, latest, opts.revision, active().await?).await?;
+                r.revision = opts.revision;
+                save(r).await?;
+            } else if removed && let Some(head) = &r.head {
+                // A saved head can precede branch publication or a lost PR reply.
+                // Retire durably before selection of the removed name can fail.
                 hgl_ai_proto::check_head(head)?;
                 hgl_ai_proto::check_head(&r.base)?;
                 let pulls = forge
@@ -374,7 +440,7 @@ impl Checkpoint {
         if self
             .supersessions
             .iter()
-            .any(|prior| prior.excludes(target, &plan))
+            .any(|prior| prior.excludes(target, self.push_url.as_ref(), &plan))
         {
             return Err(invalid(format!(
                 "version or tag for {} was superseded",
@@ -389,6 +455,7 @@ impl Checkpoint {
             tag: plan.tag,
             target: Some(self.working),
             public_target: self.public,
+            push_destination: self.push_url.map(|url| git_digest(url.as_str())),
             revision: plan.config_revision,
             created,
             merge_targets: plan.merge_targets.into_iter().map(str::to_owned).collect(),
@@ -405,6 +472,28 @@ impl Checkpoint {
             extra: serde_json::Map::new(),
         })
     }
+}
+
+async fn verify_import<G: Gh>(
+    forge: &Adapter<'_, G>,
+    repo: &str,
+    base: &str,
+    revision: u64,
+    active: Option<BuildEntry>,
+) -> Result<()> {
+    let active = active.ok_or_else(|| invalid("release configuration missing"))?;
+    if active.revision != revision
+        || active.value
+            != forge
+                .version_file(repo, base, "release.toml")
+                .await?
+                .as_bytes()
+    {
+        return Err(invalid(
+            "active release configuration differs from release.toml at current main",
+        ));
+    }
+    Ok(())
 }
 
 struct Journal<'a> {
@@ -647,11 +736,10 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
         .landing_main_head(repo)
         .await
         .map_err(crate::redacted_gh_error("could not read main"))?;
+    let active = async || Ok(bus.build_get(&release::config_key(repo)).await?);
     let saved = checkpoint
-        .intent_at_main(&latest, repo, name, opts.config, forge, async |record| {
-            guard
-                .check("retiring a stale bump without a pull request")
-                .await?;
+        .intent_at_main(&latest, &opts, forge, &active, async |record| {
+            guard.check("updating the unlanded bump intent").await?;
             journal.save(record).await
         })
         .await?;
@@ -817,21 +905,7 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
             plan,
             Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         )?;
-        let active = bus
-            .build_get(&release::config_key(repo))
-            .await?
-            .ok_or_else(|| invalid("release configuration missing"))?;
-        if active.revision != r.revision
-            || active.value
-                != forge
-                    .version_file(repo, &r.base, "release.toml")
-                    .await?
-                    .as_bytes()
-        {
-            return Err(invalid(
-                "active release configuration differs from release.toml at current main",
-            ));
-        }
+        verify_import(forge, repo, &r.base, r.revision, active().await?).await?;
         if fork {
             forge.check_release_blockers(repo).await?;
         }

@@ -20,6 +20,28 @@ fn named(name: &str, prefix: &str) -> String {
         + "\nworkflows=['Ship']\n"
 }
 
+fn execution<'a>(config: &'a Config, name: &'a str, revision: u64) -> Execution<'a> {
+    Execution {
+        repo: "tool",
+        name: Some(name),
+        config,
+        revision,
+        today: NaiveDate::from_ymd_opt(2026, 1, 2).unwrap(),
+        part: Some(Part::Patch),
+        merge: None,
+        merge_tap: false,
+        interval: std::time::Duration::ZERO,
+    }
+}
+
+fn imported(text: &str, revision: u64) -> hgl_ai_bus::BuildEntry {
+    hgl_ai_bus::BuildEntry {
+        revision,
+        value: text.as_bytes().to_vec(),
+        created: 0,
+    }
+}
+
 impl Script {
     async fn new(superseded: bool) -> Self {
         let script = Self {
@@ -40,7 +62,7 @@ impl Script {
             "target": TargetIdentity::of(&script.working), "public_target": TargetIdentity::of(&script.public),
             "revision": 1, "created": "2026-01-01T00:00:00Z", "merge_targets": [],
             "head": null, "pr": null, "landed": null, "tag_intent": false, "tagged": false,
-            "done": superseded, "superseded": superseded
+            "report": null, "status_after": null, "done": superseded, "superseded": superseded
         })).unwrap();
         script.store.save_version("tool", &prior, 0).await.unwrap();
         script
@@ -91,11 +113,17 @@ impl Script {
         let config = Config::parse("tool", text).unwrap();
         let forge = forge::for_repo(&self.pulls, &s, "tool")?;
         checkpoint
-            .intent_at_main(base, "tool", name, &config, &forge, async |record| {
-                let retired = serde_json::from_value(json!(record)).unwrap();
-                rev = self.store.save_version("tool", &retired, rev).await?;
-                Ok(())
-            })
+            .intent_at_main(
+                base,
+                &execution(&config, name, 42),
+                &forge,
+                async || Ok(Some(imported(text, 42))),
+                async |record| {
+                    let retired = serde_json::from_value(json!(record)).unwrap();
+                    rev = self.store.save_version("tool", &retired, rev).await?;
+                    Ok(())
+                },
+            )
             .await?;
         let entry = config.select("tool", Some(name))?;
         let req = PlanOpts {
@@ -148,39 +176,108 @@ async fn unpinned_legacy_supersession_still_excludes_the_version() {
 }
 
 #[tokio::test]
+async fn a_restored_import_resumes_the_original_headless_intent() {
+    let core = named("core", "core");
+    let changed = core.replace("Ship", "Other");
+    let s = settings();
+    let gh = FakeGh::default().on(&format!("contents/release.toml?ref={MAIN}"), &file(&core));
+    let forge = forge::for_repo(&gh, &s, "tool").unwrap();
+    for (revision, text, active, race) in [
+        (2, &changed, 2, false),
+        (3, &core, 4, false),
+        (3, &core, 3, true),
+        (3, &core, 3, false),
+    ] {
+        let script = Script::new(false).await;
+        let (mut original, rev) = script.read().await;
+        let (mut checkpoint, expected) = script.checkpoint().await.unwrap();
+        if race {
+            original.rest.insert("head".into(), json!("c".repeat(40)));
+            script
+                .store
+                .save_version("tool", &original, rev)
+                .await
+                .unwrap();
+        }
+        let config = Config::parse("tool", text).unwrap();
+        let result = checkpoint
+            .intent_at_main(
+                MAIN,
+                &execution(&config, "core", revision),
+                &forge,
+                async || Ok(Some(imported(text, active))),
+                async |record| {
+                    let next = serde_json::from_value(json!(record)).unwrap();
+                    script.store.save_version("tool", &next, expected).await?;
+                    Ok(())
+                },
+            )
+            .await;
+        if race {
+            assert!(matches!(
+                result,
+                Err(crate::Error::Bus(hgl_ai_bus::BusError::Conflict { .. }))
+            ));
+            assert_eq!(script.read().await.0, original);
+        } else if revision == 2 || active != revision {
+            let err = result.err().unwrap();
+            assert!(
+                err.to_string().contains("differs from release.toml"),
+                "{err}"
+            );
+            assert_eq!(script.read().await, (original, rev));
+        } else {
+            let intent = result.unwrap().as_ref().unwrap();
+            assert_eq!(intent.revision, revision);
+            let (resumed, written) = script.read().await;
+            original.rest.insert("revision".into(), json!(revision));
+            assert_eq!(resumed, original);
+            assert!(written > rev);
+        }
+    }
+}
+
+#[tokio::test]
 async fn enterprise_default_port_preserves_the_public_tag_namespace() {
-    let enterprise = |port: &str, prefix: &str| {
+    let enterprise = |port: &str, prefix: &str, api_prefix: &str| {
         let web = format!("https://forge.example.test{port}{prefix}");
         let target = ResolvedRepo::new(
             "tool",
             ForgeProvider::Github,
             "team",
             &web,
-            format!("{web}/api/v3"),
+            format!("https://forge.example.test{port}{api_prefix}/api/v3"),
             format!("{web}/team/tool.git"),
         );
         resolved_git_url(&target).unwrap();
         target
     };
     let core = named("core", "core");
-    for (port, prefix, excluded) in [
-        (":443", "/group", true),
-        (":443", "/Group", false),
-        (":8443", "/group", false),
-        (":443", "/other", false),
+    let mut saved_target = enterprise("", "/group", "/group");
+    saved_target.web_base = "https://forge.example.test/Group".into();
+    resolved_git_url(&saved_target).unwrap();
+    let original = enterprise("", "/group", "/group");
+    for (saved, port, prefix, api_prefix, excluded) in [
+        (&original, ":443", "/group", "/group", true),
+        (&original, ":443", "/group", "/Group", true),
+        (&original, ":443", "/Group", "/group", true),
+        (&original, ":443", "/Group", "/Group", false),
+        (&original, ":8443", "/group", "/group", false),
+        (&original, ":443", "/other", "/other", false),
+        (&saved_target, ":443", "/group", "/Group", true),
+        (&saved_target, ":443", "/Group", "/Group", false),
     ] {
         let mut script = Script::new(true).await;
         let (mut prior, rev) = script.read().await;
-        prior.rest.insert(
-            "public_target".into(),
-            json!(TargetIdentity::of(&enterprise("", "/group"))),
-        );
+        prior
+            .rest
+            .insert("public_target".into(), json!(TargetIdentity::of(saved)));
         script
             .store
             .save_version("tool", &prior, rev)
             .await
             .unwrap();
-        script.public = enterprise(port, prefix);
+        script.public = enterprise(port, prefix, api_prefix);
         let result = script
             .start(MAIN, "core", &core, "1.2.3", Part::Patch)
             .await;
@@ -191,6 +288,34 @@ async fn enterprise_default_port_preserves_the_public_tag_namespace() {
             assert_eq!(result.unwrap().tag, "core-v1.2.4");
         }
     }
+
+    // A new journal pins the actual push path even when the web prefix
+    // differs in case. Carry that pin through a replacement and restart.
+    let mut script = Script::new(true).await;
+    script.public = saved_target;
+    script
+        .start(MAIN, "core", &core, "1.2.3", Part::Patch)
+        .await
+        .unwrap();
+    let (mut saved, rev) = script.read().await;
+    saved.done = true;
+    saved.superseded = true;
+    saved.landed = Some(NEW_MAIN.into());
+    script
+        .store
+        .save_version("tool", &saved, rev)
+        .await
+        .unwrap();
+    script.public = enterprise(":443", "/group", "/Group");
+    script
+        .start(NEW_MAIN, "core", &core, "1.2.4", Part::Patch)
+        .await
+        .unwrap();
+    let err = script
+        .start(MAIN, "core", &core, "1.2.3", Part::Patch)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("superseded"), "{err}");
 }
 
 async fn check_retired_publication(script: &Script, renamed: &str, retired: &VersionRecord) {
@@ -334,10 +459,9 @@ async fn staged_retirement_cannot_overwrite_an_intervening_pr() {
     let result = checkpoint
         .intent_at_main(
             NEW_MAIN,
-            "tool",
-            "renamed",
-            &config,
+            &execution(&config, "renamed", 42),
             &forge,
+            async || panic!("retiring a staged head must not rebind its import"),
             async |record| {
                 script
                     .store
