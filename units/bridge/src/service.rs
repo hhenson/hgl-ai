@@ -274,11 +274,21 @@ pub(super) struct Started {
 
 pub(super) async fn start(
     hub: Arc<dyn Hub>,
-    opts: Options,
+    mut opts: Options,
     boot: Boot,
 ) -> kit::hub::Result<Started> {
     let host = opts.host.clone();
     check_identity(&*hub, &host)?;
+    let base_logins = opts
+        .file
+        .as_deref()
+        .and_then(|file| Options::load_host(file).ok().map(|h| h.logins))
+        .unwrap_or_else(|| opts.logins.clone());
+    let loaded = logins::load(&opts.data_dir);
+    let empty = BTreeMap::new();
+    let no_stamps = BTreeMap::new();
+    let (merged, stamps) = loaded.apply(&base_logins, &empty, &no_stamps, &base_logins);
+    opts.logins = merged;
     let (contracts, senders) = match &opts.tree {
         Some(dir) => (
             Contracts::open(std::slice::from_ref(dir)),
@@ -288,7 +298,10 @@ pub(super) async fn start(
     };
     let contracts = contracts.map_err(kit::HubError::Invalid)?;
     let shown = tuning::Shown::default();
-    shown.set(opts.tuning, None);
+    if !loaded.errors.is_empty() {
+        tracing::warn!("login files: {}", loaded.errors.join("; "));
+    }
+    shown.set(opts.tuning, logins::format_errors(&loaded.errors));
     let link = outage::Link::new(hub.clone(), shown.clone());
     let bus = Bus {
         hub: hub.clone(),
@@ -317,6 +330,8 @@ pub(super) async fn start(
     let held = claims.shown();
     // Before the rules are read: they may name only a login that is reported.
     let mut reports = accounts::Accounts::of(link.logins().clone());
+    reports.set_base_logins(base_logins);
+    reports.set_stamps(stamps);
     reports.set(&bus, &opts, &opts.tuning, &Value::Null);
     let accounts = reports.shown();
     state.logins = accounts.clone();

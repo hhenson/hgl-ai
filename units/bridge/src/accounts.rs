@@ -627,9 +627,12 @@ impl Left<'_> {
 
 struct Following {
     login: Login,
+    stamp: Option<logins::Stamp>,
     pace: watch::Sender<Pace>,
     /// Counts the turns that ended under it.
     turns: watch::Sender<u64>,
+    /// Counts per-login file renewals (rewrites), which wake an immediate reading.
+    renewed: watch::Sender<u64>,
     task: AbortHandle,
 }
 
@@ -643,6 +646,11 @@ impl Drop for Following {
 #[derive(Default)]
 pub(super) struct Accounts {
     logins: BTreeMap<String, Following>,
+    /// Logins from `[bridge.logins]` of the host file (or test Options), before
+    /// `<data_dir>/logins/*.toml` files are overlaid.
+    base_logins: BTreeMap<String, Login>,
+    /// Stamps from the last read of `<data_dir>/logins/*.toml`.
+    stamps: BTreeMap<String, logins::Stamp>,
     shown: Shown,
     /// What a bridge that leaves told last ([`tell`]).
     last: Value,
@@ -710,8 +718,25 @@ impl Accounts {
         }
     }
 
-    /// Follow the logins of the host file as it is now. Read at each beat, so
-    /// a login that install adds needs no restart, and no row of the rules.
+    pub fn set_base_logins(&mut self, logins: BTreeMap<String, Login>) {
+        self.base_logins = logins;
+    }
+
+    pub fn base_logins(&self) -> &BTreeMap<String, Login> {
+        &self.base_logins
+    }
+
+    pub fn set_stamps(&mut self, stamps: BTreeMap<String, logins::Stamp>) {
+        self.stamps = stamps;
+    }
+
+    pub fn stamps(&self) -> &BTreeMap<String, logins::Stamp> {
+        &self.stamps
+    }
+
+    /// Follow the logins of the host file and `<data_dir>/logins/*.toml` as they
+    /// are now. Read at each beat, so a login that install adds, renews or removes
+    /// needs no restart, and no row of the rules.
     pub fn set(&mut self, bus: &Bus, opts: &Options, tuning: &Tuning, rules: &Value) {
         let own = own_user();
         self.follow(bus, &opts.logins, tuning, rules, |login| {
@@ -741,18 +766,24 @@ impl Accounts {
         seen.retain(|name, _| self.logins.contains_key(name));
         for (name, login) in logins {
             let pace = Pace::of(name, logins, tuning, rules);
-            if let Some(following) = self.logins.get(name) {
+            let stamp = self.stamps.get(name).cloned();
+            if let Some(following) = self.logins.get_mut(name) {
                 following.pace.send_if_modified(|was| {
                     let changed = *was != pace;
                     *was = pace;
                     changed
                 });
+                if following.stamp != stamp {
+                    following.stamp = stamp;
+                    following.renewed.send_modify(|n| *n = n.wrapping_add(1));
+                }
                 continue;
             }
             let own = own.as_deref() == Some(login.user.as_str());
             seen.insert(name.clone(), Seen::new(login, own));
             let (pace, paced) = watch::channel(pace);
             let (turns, turned) = watch::channel(0);
+            let (renewed, on_renew) = watch::channel(0);
             let reader = Reader {
                 bus: bus.clone(),
                 name: name.clone(),
@@ -760,11 +791,13 @@ impl Accounts {
                 adaptor: adaptor(login),
                 shown: self.shown.clone(),
             };
-            let task = tokio::spawn(reader.run(paced, turned)).abort_handle();
+            let task = tokio::spawn(reader.run(paced, turned, on_renew)).abort_handle();
             let following = Following {
                 login: login.clone(),
+                stamp,
                 pace,
                 turns,
+                renewed,
                 task,
             };
             self.logins.insert(name.clone(), following);
@@ -825,11 +858,17 @@ struct Reader {
 }
 
 impl Reader {
-    async fn run(self, mut pace: watch::Receiver<Pace>, mut turns: watch::Receiver<u64>) {
+    async fn run(
+        self,
+        mut pace: watch::Receiver<Pace>,
+        mut turns: watch::Receiver<u64>,
+        mut renewed: watch::Receiver<u64>,
+    ) {
         let clock = self.bus.hub.clock();
         loop {
-            // A turn that ends from here on asks for a later reading.
+            // A turn that ends or a renewal from here on asks for a later reading.
             turns.borrow_and_update();
+            renewed.borrow_and_update();
             let now = pace.borrow_and_update().clone();
             match self.read(&now, clock.as_ref()).await {
                 Ok(Read::Report(body, text)) => {
@@ -852,11 +891,23 @@ impl Reader {
                 let soon = waits || next.beside != now.beside;
                 tokio::select! {
                     biased;
+                    changed = renewed.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        break;
+                    }
                     turned = turns.changed(), if !soon => {
                         if turned.is_err() {
                             return;
                         }
-                        clock.until(ended + next.least).await;
+                        tokio::select! {
+                            biased;
+                            changed = renewed.changed() => if changed.is_err() {
+                                return;
+                            },
+                            () = clock.until(ended + next.least) => {}
+                        }
                         break;
                     }
                     () = clock.until(ended + if soon { next.least } else { next.every }) => break,

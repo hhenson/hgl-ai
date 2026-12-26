@@ -95,9 +95,9 @@ impl command::Command for Program {
     fn checks(&self, ctx: &command::Ctx) -> Vec<Check> {
         let read = ctx
             .host_file()
-            .and_then(|file| Ok(Options::load_from(&file)?));
-        let opts = match read {
-            Ok(opts) => opts,
+            .and_then(|file| Ok(Options::load_from_with_warnings(&file)?));
+        let (opts, login_warnings) = match read {
+            Ok(both) => both,
             Err(error) => {
                 return vec![Check::fail(
                     "settings",
@@ -106,10 +106,21 @@ impl command::Command for Program {
                 )];
             }
         };
-        let mut checks = vec![Check::ok(
-            "settings",
-            format!("host {}, {}", opts.host, opts.tuning),
-        )];
+        let settings_check = if login_warnings.is_empty() {
+            Check::ok("settings", format!("host {}, {}", opts.host, opts.tuning))
+        } else {
+            Check::warn(
+                "settings",
+                format!(
+                    "host {}, {}; {}",
+                    opts.host,
+                    opts.tuning,
+                    login_warnings.join("; ")
+                ),
+                "correct the login files in data_dir/logins",
+            )
+        };
+        let mut checks = vec![settings_check];
         checks.push(match credential(&opts) {
             Ok(_) => Check::ok("credential", "readable"),
             Err(error) => Check::fail(
@@ -356,6 +367,42 @@ mod tests {
             assert_eq!(lines.len(), 1, "{lines:?}");
             assert!(lines[0].starts_with("FAIL settings"), "{lines:?}");
         }
+    }
+
+    #[test]
+    fn health_reads_per_login_files_and_warns_without_leaking_secrets() {
+        const MARKER: &str = "secret-health-4d2c";
+        let dir = tempfile::tempdir().unwrap();
+        let hub = format!(
+            "[bridge.hub]\nurl = 'nats://127.0.0.1:1'\ncredential = '{}/key'\n",
+            dir.path().display()
+        );
+        std::fs::write(dir.path().join("key"), "").unwrap();
+        executable(&dir.path().join("roles"));
+        let own = accounts::own_user().unwrap();
+        let logins_dir = dir.path().join("data/logins");
+        std::fs::create_dir_all(&logins_dir).unwrap();
+        std::fs::write(
+            logins_dir.join("added.toml"),
+            format!("[login]\nuser = '{own}'\nruntime = 'none-such'\nlogin_dir = true\n"),
+        )
+        .unwrap();
+        let lines = health(dir.path(), &hub);
+        assert!(lines[0].starts_with("ok   settings"), "{lines:?}");
+        assert!(
+            lines[3].starts_with("warn") && lines[3].contains("missing seat-none-such;"),
+            "{lines:?}"
+        );
+
+        std::fs::write(
+            logins_dir.join("broken.toml"),
+            format!("[login]\nuser = '{MARKER}\n"),
+        )
+        .unwrap();
+        let lines = health(dir.path(), &hub);
+        assert!(lines[0].starts_with("warn settings"), "{lines:?}");
+        assert!(lines[0].contains("login broken"), "{lines:?}");
+        assert!(!lines[0].contains(MARKER), "{lines:?}");
     }
 
     #[test]

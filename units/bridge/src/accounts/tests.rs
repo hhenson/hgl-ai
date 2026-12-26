@@ -785,3 +785,44 @@ async fn last_turns_of_another_shape_stop_neither_bridge() {
         assert_eq!(told, json!({"main":{"ended_at":at,"ran_out_at":at}}));
     }
 }
+
+/// Replacing a login's file (a renewal) wakes a fresh reading at once, even
+/// while the reader is waiting out `usage_every_s` or `usage_min_s`.
+#[tokio::test(start_paused = true)]
+async fn renewing_a_login_file_triggers_an_immediate_reading() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("logins");
+    std::fs::create_dir_all(&dir).unwrap();
+    let put = |text: &str| {
+        let stage = dir.join(".tmp-main");
+        std::fs::write(&stage, text).unwrap();
+        std::fs::rename(&stage, dir.join("main.toml")).unwrap();
+    };
+    let text = "[login]\nruntime = 'claude'\nuser = 'hgl'\nlogin_dir = true\n";
+    put(text);
+
+    let mut t = T::new();
+    let first = logins::load(tmp.path());
+    let empty = BTreeMap::new();
+    let (merged, stamps) = first.apply(&empty, &empty, &BTreeMap::new(), &empty);
+    t.accounts.set_stamps(stamps.clone());
+    t.follow(&merged, &Value::Null);
+    t.reading(0, figures(FIRST, OLD), 1).await;
+
+    // A reload with the same stamp wakes nothing.
+    t.accounts.set_stamps(stamps.clone());
+    t.follow(&merged, &Value::Null);
+    t.quiet().await;
+
+    // Atomic replace (renewal) with identical fields produces a new stamp and wakes at once.
+    put(text);
+    let renewed = logins::load(tmp.path());
+    let (merged2, stamps2) = renewed.apply(&BTreeMap::new(), &merged, &stamps, &merged);
+    assert_ne!(stamps2, stamps);
+    t.accounts.set_stamps(stamps2);
+    t.follow(&merged2, &Value::Null);
+    t.asks_now().await;
+    t.reading(0, figures("8b4d0f2c3e55", OLD), 2).await;
+    let events = t.reported(2).await;
+    assert_eq!(events[1].body["account"], "8b4d0f2c3e55");
+}

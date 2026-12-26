@@ -274,27 +274,41 @@ impl Shown {
 }
 
 impl Bridge {
-    /// Take the figures and the logins of the host file as it is now.
+    /// Take the figures and the logins of the host file and `<data_dir>/logins`
+    /// as they are now.
     pub(super) fn retune(&mut self) {
-        let Some(file) = &self.opts.file else {
-            return;
-        };
-        let wrong = match Options::load_from(file) {
-            Ok(opts) => {
-                if opts.tuning != self.state.tuning {
-                    tracing::info!("the settings in force are now: {}", opts.tuning);
+        let mut issues = Vec::new();
+        if let Some(file) = &self.opts.file {
+            match Options::load_host(file) {
+                Ok(opts) => {
+                    if opts.tuning != self.state.tuning {
+                        tracing::info!("the settings in force are now: {}", opts.tuning);
+                    }
+                    self.state.tuning = opts.tuning;
+                    self.opts.tuning = opts.tuning;
+                    self.accounts.set_base_logins(opts.logins);
                 }
-                self.state.tuning = opts.tuning;
-                self.opts.tuning = opts.tuning;
-                self.opts.logins = opts.logins;
-                None
+                Err(error) => {
+                    tracing::warn!("the settings stay as they were: {error}");
+                    issues.push(error.to_string());
+                }
             }
-            Err(error) => {
-                tracing::warn!("the settings stay as they were: {error}");
-                Some(error.to_string())
-            }
-        };
-        self.shown.set(self.state.tuning, wrong);
+        }
+        let loaded = logins::load(&self.opts.data_dir);
+        let (merged, stamps) = loaded.apply(
+            self.accounts.base_logins(),
+            &self.opts.logins,
+            self.accounts.stamps(),
+            &self.opts.logins,
+        );
+        self.opts.logins = merged;
+        self.accounts.set_stamps(stamps);
+        if !loaded.errors.is_empty() {
+            let joined = loaded.errors.join("; ");
+            tracing::warn!("login files: {joined}");
+            issues.push(joined);
+        }
+        self.shown.set(self.state.tuning, logins::format_errors(&issues));
     }
 }
 
