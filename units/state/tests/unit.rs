@@ -8420,6 +8420,84 @@ fn refused_at(cause: &str, trigger: u64) -> Value {
     event
 }
 
+fn bind_refused(trigger: u64) -> Value {
+    let mut event = refused_at("room", trigger);
+    let body = &mut event["body"];
+    body.as_object_mut().unwrap().remove("for");
+    body["state"] = json!("not-acted");
+    body["rule"] = json!("queue-bind-refused");
+    body["reason"] = json!("bind refused: tree in use");
+    event
+}
+
+async fn assert_status_word(c: &Ctx, word: &str) {
+    for opts in [&[][..], &["demo#12"]] {
+        let shown = status(c, opts).await.unwrap();
+        let line = shown
+            .text
+            .lines()
+            .find(|l| l.starts_with("demo#12 "))
+            .unwrap();
+        assert!(line.split_whitespace().any(|s| s == word), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_bind_ends_admission_before_the_next_pause() {
+    let (_, c) = context();
+    let p = Projector::saving_every(1);
+    apply(&p, &c, labelled(&["ready"]), 1).await;
+    apply(&p, &c, refused_at("paused", 1), 2).await;
+    assert_status_word(&c, "paused").await;
+    for seq in [3, 4] {
+        apply(&p, &c, bind_refused(seq - 1), seq).await;
+        assert_status_word(&c, "QUEUED").await;
+        let task = get(&c, "task.demo.12").await;
+        assert!(task.get("waits").is_none());
+        assert_eq!(task["state"]["place"], 3);
+    }
+    let restarted = Projector::saving_every(1);
+    // A late copy of the original pause cannot restore it.
+    apply(&restarted, &c, refused_at("paused", 1), 5).await;
+    assert_status_word(&c, "QUEUED").await;
+    let since = "20261226T070000Z";
+    let pause = taken_at(refused_at("paused", 5), 6, since);
+    assert_eq!(restarted.handle(&c, &pause).await, Handled::Done);
+    let timeline = get(&c, "timeline.demo.12").await;
+    let row = timeline["rows"].as_array().unwrap().last().unwrap();
+    assert_eq!(row["place"], 6);
+    assert_eq!(
+        row["change"],
+        json!({"from":"QUEUED","to":"WAITING","for":"hold"})
+    );
+    assert_eq!(row["paused"], true);
+    apply(&Projector::default(), &c, bind_refused(3), 7).await;
+    assert_status_word(&c, "paused").await;
+    let task = get(&c, "task.demo.12").await;
+    assert_eq!(task["state"]["place"], 6);
+    assert_eq!(task["state"]["since"], since);
+}
+
+#[tokio::test]
+async fn only_an_automatic_offer_can_retire_an_admission_wait() {
+    let (_, c) = context();
+    let p = Projector::saving_every(1);
+    apply(&p, &c, labelled(&["ready"]), 1).await;
+    apply(&p, &c, refused_at("room", 1), 2).await;
+    // An operator's step or a repeated request can fail beside this wait.
+    let mut other = bind_refused(2);
+    other["body"]["rule"] = json!("queue-assign");
+    apply(&p, &c, other, 3).await;
+    assert_status_word(&c, "room").await;
+    let mut question = park_for("owner");
+    question["env"]["about"]["ask"] = json!("q-1234abcd");
+    apply(&p, &c, question, 4).await;
+    apply(&Projector::default(), &c, bind_refused(3), 5).await;
+    let task = get(&c, "task.demo.12").await;
+    assert_waits(&task, "owner", "dependency");
+    assert_eq!(task["state"]["place"], 4);
+}
+
 #[tokio::test]
 async fn admission_requires_a_trigger_from_this_time_in_the_queue() {
     let (_, c) = context();
@@ -8493,15 +8571,7 @@ async fn status_and_timeline_distinguish_pause_hold_room_and_owner() {
         );
         assert_eq!(row.get("paused"), task["state"].get("paused"));
         assert_eq!(row["change"]["for"], on);
-        for opts in [&[][..], &["demo#12"]] {
-            let shown = status(&c, opts).await.unwrap();
-            let line = shown
-                .text
-                .lines()
-                .find(|l| l.starts_with("demo#12 "))
-                .unwrap();
-            assert!(line.split_whitespace().any(|s| s == cause), "{line}");
-        }
+        assert_status_word(&c, cause).await;
     }
 }
 

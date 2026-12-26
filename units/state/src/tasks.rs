@@ -649,6 +649,21 @@ impl Work {
         if b["rule"] == NOT_RUN {
             self.explain_not_run(b);
         }
+        // An automatic offer got past admission, but the bridge refused
+        // the bind. Its trigger predates any retry that reported the result.
+        // Retire only the queue wait and fence delayed parks across restart.
+        if current
+            && b["rule"] == "queue-bind-refused"
+            && b["state"] == "not-acted"
+            && b["action"] == "park"
+            && self.row["queue"].is_object()
+            && let Some(trigger) = b["trigger"].as_u64()
+            && trigger >= self.admit_from
+        {
+            self.admit_from = trigger.saturating_add(1);
+            self.waiting
+                .retain(|key, _| !matches!(key, Wait::Admission { .. }));
+        }
         if b["state"] != "applied" {
             return;
         }
