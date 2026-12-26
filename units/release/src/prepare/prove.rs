@@ -17,7 +17,7 @@ use hgl_ai_kit::{
 };
 use serde_json::json;
 
-use super::{Held, Preparer, rehearse::REHEARSAL, set_step};
+use super::{Held, Preparer, question::withdraw_in_doc, rehearse::REHEARSAL, set_step};
 use crate::{
     ask::{self, Refused},
     cut,
@@ -30,14 +30,14 @@ use crate::{
     revoked::Revoked,
     run::{Proof, ProofState, Run, State, StepState},
     sources::{Landing, wrong},
-    waits::{self, Asked, Cause, Ended, How, Note, Waits},
+    waits::{self, Asked, Cause, Ended, How, IssueHistory, Note, Waits},
 };
 
 pub(super) const STEPS: [&str; 3] = ["proof", "reviews", "blockers"];
 
 /// The issues that hold a release: those with this label, and the P1 bugs.
-const BLOCKER: &str = "release-blocker";
-const BUG: &str = "bug";
+pub(super) const BLOCKER: &str = "release-blocker";
+pub(super) const BUG: &str = "bug";
 
 /// How far a look came.
 pub(super) enum Looked {
@@ -72,11 +72,25 @@ pub(super) struct Landed {
 
 /// The open issues with a label that can make a blocker.
 #[derive(Default)]
-struct Open {
+pub(super) struct Open {
     /// The blockers, with their titles.
-    holding: BTreeMap<u64, String>,
+    pub(super) holding: BTreeMap<u64, String>,
     /// The others, such as a bug that is no P1.
-    other: BTreeSet<u64>,
+    pub(super) other: BTreeSet<u64>,
+    pub(super) blocker_label: BTreeSet<u64>,
+    pub(super) bug_label: BTreeSet<u64>,
+    pub(super) p1_title: BTreeSet<u64>,
+}
+
+/// Record issues seen with blocker/bug labels or P1 titles on persistent per-repo history so an
+/// edit or reopen followed by a close between looks (or across runs) still leaves a blocker cause.
+pub(super) fn remember_blockers(history: &mut IssueHistory, open: &Open) {
+    history.blockers.extend(&open.blocker_label);
+    history.bugs.extend(&open.bug_label);
+    history.p1.extend(&open.p1_title);
+    for number in &open.other {
+        history.p1.remove(number);
+    }
 }
 
 /// What became of an ended issue.
@@ -89,7 +103,7 @@ pub(super) enum Closer {
 }
 
 /// `P1 …` or `[P1] …`.
-fn is_p1(title: &str) -> bool {
+pub(super) fn is_p1(title: &str) -> bool {
     let title = title.trim_start();
     let word = title.strip_prefix("P1");
     title.starts_with("[P1]")
@@ -118,54 +132,87 @@ impl Preparer {
         let cut = cut.ok_or_else(|| wrong("the run has no cut"))?;
         let mut w = waits::of(hub, &held.run).await?;
         w.waits.take_up(&cut, &utc_stamp(self.now()));
+        let aside = |name: &str| {
+            held.run
+                .step(name)
+                .is_some_and(|s| s.state == StepState::SetAside)
+        };
+        let (proof_aside, reviews_aside, blockers_aside) =
+            (aside("proof"), aside("reviews"), aside("blockers"));
         let mut notes = Vec::new();
         *step = "proof";
-        let wanted = figures.gate(r).map(|gate| proof::wanted(r, gate));
-        let by_status = |rows: &Vec<Proof>| rows.iter().any(|p| p.status.is_some());
-        let unset = match &wanted {
-            None => Some((
-                format!("gate.{repo}"),
-                format!(
-                    "`gate.{repo}` of [release.prepare] does not say on which platforms {repo} \
-                     is proven. Nothing is asked for until it does."
-                ),
-            )),
-            Some(rows) if by_status(rows) && figures.status_by.is_empty() => Some((
-                "status_by".into(),
-                "`status_by` of [release.prepare] does not say whose commit statuses count. \
-                 Nothing is asked for until it does."
-                    .into(),
-            )),
-            Some(_) => None,
+        let mut proofs = if proof_aside {
+            held.run.proofs.clone()
+        } else {
+            let wanted = figures.gate(r).map(|gate| proof::wanted(r, gate));
+            let by_status = |rows: &Vec<Proof>| rows.iter().any(|p| p.status.is_some());
+            let unset = match &wanted {
+                None => Some((
+                    format!("gate.{repo}"),
+                    format!(
+                        "`gate.{repo}` of [release.prepare] does not say on which platforms {repo} \
+                         is proven. Nothing is asked for until it does."
+                    ),
+                )),
+                Some(rows) if by_status(rows) && figures.status_by.is_empty() => Some((
+                    "status_by".into(),
+                    "`status_by` of [release.prepare] does not say whose commit statuses count. \
+                     Nothing is asked for until it does."
+                        .into(),
+                )),
+                Some(_) => None,
+            };
+            if let Some((key, reason)) = unset {
+                // This look goes no further. What one before found stays until another comes there.
+                let gate = format!("gate.{repo}");
+                w.waits.notes.retain(|n| {
+                    let stop = n.stop.as_ref();
+                    stop.is_some_and(|(cause, of)| cause != "setting" || *of != gate && *of != key)
+                });
+                for note in &mut w.waits.notes {
+                    note.kept = true;
+                }
+                w.waits
+                    .notes
+                    .insert(0, note("proof", reason, Some(("setting", &key))));
+                w.save(hub).await?;
+                self.steps(held, [false; 3]).await?;
+                return Ok(Looked::Waits(None));
+            }
+            let mut proofs = wanted.unwrap_or_default();
+            for row in &mut proofs {
+                let same = |p: &&Proof| p.platform == row.platform && p.status == row.status;
+                if let Some(known) = held.run.proofs.iter().find(same) {
+                    *row = known.clone();
+                }
+            }
+            proofs
         };
-        if let Some((key, reason)) = unset {
-            // This look goes no further. What one before found stays until another comes there.
-            let gate = format!("gate.{repo}");
-            w.waits.notes.retain(|n| {
-                let stop = n.stop.as_ref();
-                stop.is_some_and(|(cause, of)| cause != "setting" || *of != gate && *of != key)
-            });
-            for note in &mut w.waits.notes {
-                note.kept = true;
-            }
-            w.waits
-                .notes
-                .insert(0, note("proof", reason, Some(("setting", &key))));
-            w.save(hub).await?;
-            self.steps(held, [false; 3]).await?;
-            return Ok(Looked::Waits(None));
-        }
-        let mut proofs = wanted.unwrap_or_default();
-        for row in &mut proofs {
-            let same = |p: &&Proof| p.platform == row.platform && p.status == row.status;
-            if let Some(known) = held.run.proofs.iter().find(same) {
-                *row = known.clone();
-            }
-        }
 
         // Before `main` is read: the change that mended one that is gone here is there then.
         *step = "blockers";
-        let blockers = self.blockers(repo, figures, &mut notes).await?;
+        let blockers = if blockers_aside {
+            // Verify persistent issue history is readable even under a `blockers` waiver.
+            let _ = waits::issues_of(hub, repo).await?;
+            None
+        } else {
+            let mut history = waits::issues_of(hub, repo).await?;
+            let found = self.blockers(repo, figures, &mut notes).await?;
+            if let Some(open) = &found {
+                for number in open.other.iter().chain(open.holding.keys()) {
+                    w.waits.unverified_blockers.remove(number);
+                }
+                if !open.blocker_label.is_empty()
+                    || !open.bug_label.is_empty()
+                    || !open.p1_title.is_empty()
+                    || !open.other.is_empty()
+                {
+                    remember_blockers(&mut history.history, open);
+                    history.save(hub).await?;
+                }
+            }
+            found
+        };
         *step = "proof";
         let forge = self.forge.as_ref();
         let seen = forge.look(repo).await;
@@ -187,26 +234,37 @@ impl Preparer {
             Ok(rows) => Revoked::Rows(rows),
             Err(_) => Revoked::Unknown,
         };
-        let unreviewed = self.unreviewed(
-            &held.run,
-            &w.waits,
-            &main,
-            (figures, &revoked),
-            (&mut notes, &mut next),
-        );
-        let (mut missing, reviewed) = unreviewed.await?;
+        let (mut missing, reviewed) = if reviews_aside {
+            (Vec::new(), true)
+        } else {
+            self.unreviewed(
+                &held.run,
+                &w.waits,
+                &main,
+                (figures, &revoked),
+                (&mut notes, &mut next),
+            )
+            .await?
+        };
         *step = "proof";
         // The rows that are neither there nor missing yet.
         let mut open = Vec::new();
-        self.judge(
-            &held.run,
-            &w.waits,
-            &mut proofs,
-            blockers.as_ref().map(|open| &open.holding),
-            figures,
-            &mut (&mut missing, &mut open, &mut notes, &mut next),
-        )
-        .await?;
+        let empty = BTreeMap::new();
+        if !proof_aside {
+            let holding = match blockers_aside {
+                true => Some(&empty),
+                false => blockers.as_ref().map(|open| &open.holding),
+            };
+            self.judge(
+                &held.run,
+                &w.waits,
+                &mut proofs,
+                holding,
+                figures,
+                &mut (&mut missing, &mut open, &mut notes, &mut next),
+            )
+            .await?;
+        }
         for (number, title) in blockers.iter().flat_map(|open| &open.holding) {
             missing.push(Missing {
                 key: format!("issue:{number}"),
@@ -231,6 +289,10 @@ impl Preparer {
                 continue;
             }
             let blocks = cause.step == "blockers";
+            if blocks && blockers_aside && cause.ended.is_none() {
+                w.waits.causes.push(cause);
+                continue;
+            }
             let here = missing.iter().position(|m| m.key == cause.key);
             let undecided = match blocks {
                 true => blockers.is_none(),
@@ -355,9 +417,11 @@ impl Preparer {
 
         // Each build is asked for by an id that is written first. So is that of one whose
         // issue was closed, before its cause goes: or else it would be a new cause.
-        for row in &mut proofs {
-            if row.status.is_none() && row.build.is_none() {
-                self.anew(repo, &cut, row);
+        if !proof_aside {
+            for row in &mut proofs {
+                if row.status.is_none() && row.build.is_none() {
+                    self.anew(repo, &cut, row);
+                }
             }
         }
         if held.run.proofs != proofs {
@@ -367,10 +431,12 @@ impl Preparer {
         w.save(hub).await?;
         *step = "proof";
         let mut asked = Ok(());
-        for row in proofs.iter().filter(|p| p.status.is_none()) {
-            if !proof::is_asked(hub, row).await? {
-                let ask = proof::ask_build(hub, repo, &cut, row, figures.ask_wait).await;
-                asked = asked.and(ask);
+        if !proof_aside {
+            for row in proofs.iter().filter(|p| p.status.is_none()) {
+                if !proof::is_asked(hub, row).await? {
+                    let ask = proof::ask_build(hub, repo, &cut, row, figures.ask_wait).await;
+                    asked = asked.and(ask);
+                }
             }
         }
         self.file_issues(&held.run, &mut w, &missing, figures, step)
@@ -390,9 +456,9 @@ impl Preparer {
 
         let none = |step: &str| !w.waits.causes.iter().any(|c| c.step == step);
         let done = [
-            proofs.iter().all(|p| p.state == ProofState::Passed),
-            reviewed,
-            blockers.is_some() && none("blockers"),
+            proof_aside || proofs.iter().all(|p| p.state == ProofState::Passed),
+            reviews_aside || reviewed,
+            blockers_aside || (blockers.is_some() && none("blockers")),
         ];
         self.steps(held, done).await?;
         Ok(match done {
@@ -403,7 +469,7 @@ impl Preparer {
 
     /// The open issues that hold the release. `None`: that cannot be known, and a note says
     /// why. It is never read as "none".
-    async fn blockers(
+    pub(super) async fn blockers(
         &self,
         repo: &str,
         figures: &Figures,
@@ -416,10 +482,17 @@ impl Preparer {
                 Ok(issues) => {
                     let Some(found) = &mut found else { continue };
                     for i in issues {
-                        if label == BLOCKER || is_p1(&i.title) {
+                        if label == BLOCKER {
+                            found.blocker_label.insert(i.issue);
                             found.holding.insert(i.issue, i.title);
                         } else {
-                            found.other.insert(i.issue);
+                            found.bug_label.insert(i.issue);
+                            if is_p1(&i.title) {
+                                found.p1_title.insert(i.issue);
+                                found.holding.insert(i.issue, i.title);
+                            } else {
+                                found.other.insert(i.issue);
+                            }
                         }
                     }
                 }
@@ -435,7 +508,7 @@ impl Preparer {
                 }
             }
         }
-        if let Some(Open { holding, other }) = &mut found {
+        if let Some(Open { holding, other, .. }) = &mut found {
             other.retain(|number| !holding.contains_key(number));
         }
         Ok(found)
@@ -909,14 +982,21 @@ impl Preparer {
             };
             held.value["version"] = json!(version);
         }
+        let at = utc_stamp(self.now());
+        withdraw_in_doc(&mut held.value, &at, "a new cut is being prepared");
+        held.value["state"] = json!("preparing");
         let run = held.value.as_object_mut().context("the run is no object")?;
-        for of_the_cut in ["commit", "note", "needs", "proofs", "issue", "steps"] {
+        for of_the_cut in [
+            "commit", "note", "needs", "proofs", "issue", "steps", "answer", "approval", "missing",
+            "override",
+        ] {
             run.remove(of_the_cut);
         }
-        let open = json!({ "state": "open", "at": utc_stamp(self.now()) });
+        let open = json!({ "state": "open", "at": at });
         set_step(&mut held.value, "version", open);
         tracing::info!(repo = %r.repo, "a landing may mend what was missing: a new cut");
-        self.save(held).await
+        self.save(held).await?;
+        self.flush_withdraw(&held.run).await
     }
 
     /// Write the state of the three steps.
@@ -928,6 +1008,9 @@ impl Preparer {
                 false => StepState::Open,
             };
             let old = held.run.step(name);
+            if old.is_some_and(|s| s.state == StepState::SetAside) {
+                continue;
+            }
             if old.is_none_or(|s| s.state != state || s.tries.is_some()) {
                 let word = if done { "done" } else { "open" };
                 let step = json!({ "state": word, "at": utc_stamp(self.now()) });
@@ -1003,17 +1086,159 @@ impl Preparer {
             self.wake();
         }
         let _busy = self.busy.lock().await;
+        let kind = body["kind"].as_str().unwrap_or_default();
+        let mut history = waits::issues_of(self.hub.as_ref(), repo).await?;
+        if let Some(num) = number {
+            match kind {
+                "issue-labelled" => {
+                    if labelled(BLOCKER) {
+                        history.history.blockers.insert(num);
+                    } else {
+                        history.history.blockers.remove(&num);
+                    }
+                    if labelled(BUG) {
+                        history.history.bugs.insert(num);
+                    } else {
+                        history.history.bugs.remove(&num);
+                    }
+                }
+                "issue-edited" | "issue-opened" => {
+                    if let Some(t) = title {
+                        if is_p1(t) {
+                            history.history.p1.insert(num);
+                        } else {
+                            history.history.p1.remove(&num);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            history.save(self.hub.as_ref()).await?;
+        }
         let Some(run) = self.run(&r.repo).await? else {
             return Ok(());
         };
-        if run.state != State::Preparing {
+        if run.state.over() || run.done("tag") {
             return Ok(());
         }
         let mut w = waits::of(self.hub.as_ref(), &run).await?;
         let mut told = false;
+        // Any blocker that appears or is reopened before the tag is recorded at once, even under
+        // a `blockers` waiver, so if it is closed by hand after a newer landing, the run moves
+        // the cut to present `main` (hgl-ai#4524, point A). Where a potential blocker event
+        // cannot be ruled out (for example a bare `issue-opened` for a previously unseen issue
+        // already closed on the forge, or a live lookup timeout), keep it in
+        // `unverified_blockers` so a subsequent `issue-closed` still holds safely.
+        if let Some(num) = number
+            && let Some(cut) = &run.commit
+        {
+            if kind == "issue-closed"
+                && w.waits.unverified_blockers.remove(&num)
+                && !w
+                    .waits
+                    .causes
+                    .iter()
+                    .any(|c| c.step == "blockers" && c.issue == Some(num))
+            {
+                w.waits.take_up(cut, &utc_stamp(self.now()));
+                w.waits.causes.push(Cause {
+                    key: format!("issue:{num}"),
+                    step: "blockers".into(),
+                    what: format!("issue {repo}#{num} may have blocked the release"),
+                    stands: None,
+                    issue: Some(num),
+                    asked: None,
+                    ended: Some(self.ended(How::Closed)),
+                    open_at: None,
+                    reopened: true,
+                    never: false,
+                });
+                told = true;
+            }
+            let has_blocker_cause = w
+                .waits
+                .causes
+                .iter()
+                .any(|c| c.step == "blockers" && c.issue == Some(num));
+            if !has_blocker_cause {
+                let mut is_blocker = match kind {
+                    "issue-labelled" => {
+                        labelled(BLOCKER) || (labelled(BUG) && history.history.p1.contains(&num))
+                    }
+                    "issue-edited" => {
+                        title.is_some_and(is_p1) && history.history.bugs.contains(&num)
+                    }
+                    "issue-opened" => {
+                        history.history.blockers.contains(&num)
+                            || (history.history.bugs.contains(&num)
+                                && history.history.p1.contains(&num))
+                    }
+                    _ => false,
+                };
+                let maybe_blocker = kind == "issue-opened"
+                    || (kind == "issue-edited" && title.is_some_and(is_p1))
+                    || (kind == "issue-labelled" && labelled(BUG));
+                if !is_blocker && maybe_blocker {
+                    let figures = self.figures();
+                    let looked = if figures.serves(repo) {
+                        let mut ignored = Vec::new();
+                        match self.blockers(repo, &figures, &mut ignored).await {
+                            Ok(open) => open,
+                            Err(e) if e.is::<HubError>() => return Err(e),
+                            Err(e) => {
+                                tracing::warn!(
+                                    %repo,
+                                    issue = num,
+                                    why = %line(&format!("{e:#}")),
+                                    "blocker lookup failed; preserving unresolved issue"
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    match looked {
+                        Some(open) => {
+                            remember_blockers(&mut history.history, &open);
+                            history.save(self.hub.as_ref()).await?;
+                            if open.holding.contains_key(&num) {
+                                is_blocker = true;
+                            } else if open.other.contains(&num) {
+                                w.waits.unverified_blockers.remove(&num);
+                            } else {
+                                w.waits.take_up(cut, &utc_stamp(self.now()));
+                                w.waits.unverified_blockers.insert(num);
+                            }
+                        }
+                        None => {
+                            w.waits.take_up(cut, &utc_stamp(self.now()));
+                            w.waits.unverified_blockers.insert(num);
+                        }
+                    }
+                }
+                if is_blocker {
+                    w.waits.unverified_blockers.remove(&num);
+                    w.waits.take_up(cut, &utc_stamp(self.now()));
+                    w.waits.causes.push(Cause {
+                        key: format!("issue:{num}"),
+                        step: "blockers".into(),
+                        what: format!("issue {repo}#{num} blocks the release"),
+                        stands: None,
+                        issue: Some(num),
+                        asked: None,
+                        ended: None,
+                        open_at: None,
+                        reopened: true,
+                        never: false,
+                    });
+                    told = true;
+                }
+            }
+        }
         let its = |c: &&mut Cause| c.issue.is_some() && c.issue == number;
         for cause in w.waits.causes.iter_mut().filter(its) {
-            match body["kind"].as_str().unwrap_or_default() {
+            match kind {
                 "issue-closed" => match &mut cause.ended {
                     // It was opened again since.
                     Some(ended) if ended.how == How::Settled => *ended = self.ended(How::Closed),
@@ -1054,7 +1279,8 @@ impl Preparer {
 /// What a run waits for, as `status` shows it.
 pub async fn waits_of(hub: &dyn Hub, run: &Run) -> Result<Waits> {
     match run.state {
-        State::Preparing => Ok(waits::of(hub, run).await?.waits),
+        State::Preparing | State::Asked => Ok(waits::of(hub, run).await?.waits),
+        State::Publishing if !run.done("tag") => Ok(waits::of(hub, run).await?.waits),
         _ => Ok(Waits::default()),
     }
 }
