@@ -1450,6 +1450,29 @@ fn gone(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
+/// Reclaim retired slot outputs after the build, while the checkout is still held.
+/// Try each retirement independently so an unopenable one cannot strand newer output.
+fn clean_retired_builds(dir: &Path) -> std::io::Result<()> {
+    let tmp = dir.join("tmp");
+    let scratch = match crate::cache::at::open_pinned(&tmp) {
+        Ok(scratch) => scratch,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in rustix::fs::Dir::read_from(&scratch)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .to_bytes()
+            .starts_with(super::RETIRED_BUILD_PREFIX.as_bytes())
+            && let Err(error) = crate::cache::remove_at_detailed(&scratch, name)
+        {
+            tracing::warn!(?name, %error, "could not reclaim retired build output");
+        }
+    }
+    Ok(())
+}
+
 /// Largest bundle a worktree job may name.
 const MAX_BUNDLE_BYTES: u64 = 4 << 30;
 
@@ -2123,6 +2146,14 @@ cargo fetch --offline --locked --target "$host""#;
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(build, _)| *build != ws.build);
+        if ws.slot
+            && ws.clone.is_none()
+            && self.generation().is_some()
+            && let Some(dir) = ws.job.as_deref().map(Path::new)
+            && let Err(error) = clean_retired_builds(dir)
+        {
+            tracing::warn!(%error, "could not scan for retired build output");
+        }
         remove_job(self, ws)
     }
 

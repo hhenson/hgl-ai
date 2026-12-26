@@ -39,7 +39,7 @@ fn warm_build(dir: &Path, roots: &crate::exec::BuildRoots) -> Result<(SlotUse, O
                 "invalid checkout scratch directory"
             );
             let stale = tempfile::Builder::new()
-                .prefix("stale-build-")
+                .prefix(crate::exec::RETIRED_BUILD_PREFIX)
                 .tempdir_in(tmp)?;
             fs::rename(&build, stale.path().join("build")).context("retiring the build slot")?;
             let _ = stale.keep();
@@ -384,10 +384,21 @@ mod tests {
         fs::create_dir_all(dir.join("build")).unwrap();
         fs::write(&output, "legacy").unwrap();
         let first = serial_lane(&builder).await;
-        let (_, slot, reason) = first.select_build_slot(checkout, "id", false).unwrap();
+        let (build, slot, reason) = first.select_build_slot(checkout, "id", false).unwrap();
         assert_eq!(slot, SlotUse::Cold);
         assert!(reason.unwrap().contains("no recorded roots generation"));
         assert!(!output.exists());
+        let ws = Workspace {
+            src: format!("{checkout}/src"),
+            build,
+            tmp: format!("{checkout}/tmp/id"),
+            job: Some(checkout.into()),
+            clone: None,
+            base_sha: None,
+            slot: true,
+        };
+        first.exec.cleanup(&ws).unwrap();
+        assert_eq!(fs::read_dir(dir.join("tmp")).unwrap().count(), 0);
         // Selection alone does not mark the build directory as used.
         assert_eq!(
             first.select_build_slot(checkout, "id", false).unwrap().1,

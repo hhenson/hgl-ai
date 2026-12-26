@@ -24,6 +24,8 @@ use std::time::Duration;
 
 use crate::build::Platform;
 
+pub(crate) const RETIRED_BUILD_PREFIX: &str = "stale-build-";
+
 /// Identity of the replaceable roots a recorded executor gives to its recipe steps.
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BuildRoots {
@@ -32,7 +34,7 @@ pub struct BuildRoots {
 }
 
 impl BuildRoots {
-    const RECORD: &str = "build-generation";
+    const RECORD: &str = "tmp/build-generation";
 
     pub(crate) fn read(dir: &Path) -> std::io::Result<Option<Self>> {
         let record = dir.join(Self::RECORD);
@@ -53,7 +55,7 @@ impl BuildRoots {
     }
 
     pub(crate) fn record(&self, dir: &Path) -> std::io::Result<()> {
-        let mut stamp = tempfile::NamedTempFile::new_in(dir)?;
+        let mut stamp = tempfile::NamedTempFile::new_in(dir.join("tmp"))?;
         serde_json::to_writer(&mut stamp, self).map_err(std::io::Error::other)?;
         stamp.persist(dir.join(Self::RECORD)).map_err(|e| e.error)?;
         Ok(())
