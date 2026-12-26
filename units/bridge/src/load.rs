@@ -456,7 +456,7 @@ impl Keeper {
         let (read, hub_store, seen) = tokio::join!(
             self.machine(),
             self.hub_store(tuning),
-            volumes.sample(&self.named, &self.machine, &*clock, wait)
+            volumes.sample(&self.named, &self.machine, &clock, wait)
         );
         self.volumes = volumes;
         self.shown.volumes(&self.named, seen.missing);
@@ -514,7 +514,11 @@ impl Keeper {
         let varz = self.port.varz(set.monitor, tuning.hub_store_answer_bytes);
         let varz = tokio::select! {
             biased;
-            varz = varz => varz?,
+            varz = varz => {
+                // The port future can first yield its reply after the deadline.
+                anyhow::ensure!(clock.now() < until, "no answer in {wait} s");
+                varz?
+            },
             () = clock.until(until) => anyhow::bail!("no answer in {wait} s"),
         };
         set.stated(&varz).map(Some)

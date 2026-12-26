@@ -1,7 +1,7 @@
 //! The volumes that the host file names (hgl-ai#4118). Each is read on a thread
 //! of its own: one that does not answer holds up no other, nor a stop, and is not
 //! asked again before it has answered.
-use super::{Figures, figure, moved, system::*};
+use super::{Figures, Time, figure, moved, system::*};
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Clock, settings};
 use serde::Deserialize;
@@ -71,7 +71,7 @@ pub fn shown(all: &[Named]) -> String {
     all.iter().map(one).collect::<Vec<_>>().join(", ")
 }
 
-type Answer = oneshot::Receiver<Option<Volume>>;
+type Answer = oneshot::Receiver<(Time, Option<Volume>)>;
 
 #[derive(Default)]
 struct One {
@@ -98,29 +98,37 @@ impl Volumes {
         &mut self,
         all: &[Named],
         machine: &Arc<dyn Machine>,
-        clock: &dyn Clock,
+        clock: &Arc<dyn Clock>,
         wait_s: u32,
     ) -> Seen {
         self.0.retain(|named, _| all.contains(named));
+        let until = clock.now() + chrono::Duration::seconds(wait_s.into());
         let mut new = Vec::new();
         for named in all {
             let one = self.0.entry(named.clone()).or_default();
             let away = one.asked.as_mut().map(Answer::try_recv);
             // An answer that came after its time is of then, not of now.
             if !matches!(away, Some(Err(TryRecvError::Empty))) {
-                one.asked = Some(ask(machine.clone(), named.path.clone()));
+                one.asked = Some(ask(machine.clone(), named.path.clone(), clock.clone()));
                 new.push(named);
             }
         }
-        let until = clock.now() + chrono::Duration::seconds(wait_s.into());
         let mut seen = Seen::default();
         let mut ids = Vec::new();
         for named in all {
             let one = self.0.get_mut(named).expect("it was put there above");
+            // A timely answer can be queued while we wait for an earlier volume.
             let answer = match &mut one.asked {
                 Some(asked) if new.contains(&named) => tokio::select! {
                     biased;
-                    answer = asked => Some(answer.ok().flatten()),
+                    answer = asked => {
+                        one.asked = None;
+                        match answer {
+                            Ok((at, volume)) if at < until => Some(volume),
+                            Ok(_) => None,
+                            Err(_) => Some(None),
+                        }
+                    },
                     () = clock.until(until) => None,
                 },
                 _ => None,
@@ -134,11 +142,9 @@ impl Volumes {
             match answer {
                 None => missing(&format!("gave no answer in {wait_s} s")),
                 Some(None) => {
-                    one.asked = None;
                     missing("is not there or cannot be read");
                 }
                 Some(Some(is)) => {
-                    one.asked = None;
                     // Of two paths on one volume, the first.
                     if !ids.contains(&is.id) {
                         ids.push(is.id.clone());
@@ -153,10 +159,13 @@ impl Volumes {
     }
 }
 
-fn ask(machine: Arc<dyn Machine>, path: PathBuf) -> Answer {
+fn ask(machine: Arc<dyn Machine>, path: PathBuf, clock: Arc<dyn Clock>) -> Answer {
     let (answer, asked) = oneshot::channel();
     // Not on the runtime's threads: it ends only once each of those has.
-    let look = move || drop(answer.send(machine.volume(&path)));
+    let look = move || {
+        let volume = machine.volume(&path);
+        drop(answer.send((clock.now(), volume)));
+    };
     if let Err(error) = std::thread::Builder::new()
         .name("volume".into())
         .spawn(look)
