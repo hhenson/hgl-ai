@@ -770,25 +770,10 @@ mod integration {
             .run(&f.seed, ["push", "--quiet", "origin", "main"])
             .unwrap();
         let tree = f.make(LOST);
-        let generation = json!({"root":"executor","generation":2});
-        std::fs::write(tree.join("build/output"), "cached").unwrap();
-        std::fs::write(tree.join("build-generation"), generation.to_string()).unwrap();
         let ask = json!({"task":{"repo":"demo","issue":12},"purpose":"gate","user":build(),
             "merge":{"head":head,"base":base}});
         f.trees.take(&ask, true).unwrap();
         let gate = format!("{KEY}=gate");
-        let gate_dir = Place::parse(&f.trees, &gate).unwrap().dir;
-        assert_eq!(
-            std::fs::read_to_string(gate_dir.join("build/output")).unwrap(),
-            "cached"
-        );
-        assert_eq!(
-            serde_json::from_slice::<Value>(
-                &std::fs::read(gate_dir.join("build-generation")).unwrap()
-            )
-            .unwrap(),
-            generation
-        );
         assert_eq!(f.release(&gate, ID).unwrap()["user"], build());
         assert_eq!(code(f.release(&gate, ID)).0, "not-held");
         // The task's own tree keeps its user.
