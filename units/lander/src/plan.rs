@@ -1533,7 +1533,7 @@ mod tests {
             past: None,
             recorded: Some(&recorded),
         };
-        let e = gate.state(&lander, "linux-x86_64").await.unwrap_err();
+        let e = gate.state(&lander, "linux-x86_64").await.err().unwrap();
         assert!(e.to_string().contains("cannot verify legacy"), "{e}");
         let pair = ("contracts", "linux-x86_64");
         let known = (&[][..], &recorded);
