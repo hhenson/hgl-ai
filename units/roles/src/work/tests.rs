@@ -4285,7 +4285,8 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
         if stop_after_give_back {
             // Simulate stopping after `give_back` unlinked `undo` and before `write_work`.
             let restoring = e.record().merging.unwrap().restoring;
-            let aside = Aside::new(&e.src(), &e.dir, restoring).unwrap();
+            let src = e.src();
+            let aside = Aside::new(&src, &e.dir, restoring).unwrap();
             let touched = BTreeSet::from([b"both.txt".to_vec()]);
             aside.give_back(&touched, &mut BTreeSet::new()).unwrap();
             assert!(!e.dir.join(aside::HELD).exists());
