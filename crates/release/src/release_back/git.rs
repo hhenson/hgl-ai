@@ -52,14 +52,23 @@ pub struct MergeCommitInfo {
 
 /// Isolated bare Git workspace used to fetch fork/public histories and build commit `R`.
 pub struct ReleaseWorkspace {
+    #[cfg(not(test))]
     inner: GitWorkspace,
+    #[cfg(test)]
+    inner: trailer_tests::Workspace,
 }
+
+#[cfg(test)]
+mod trailer_tests;
 
 impl ReleaseWorkspace {
     /// Create and initialize a fresh bare repository inside `$TMPDIR`.
     pub async fn new() -> Result<Self> {
         Ok(Self {
+            #[cfg(not(test))]
             inner: GitWorkspace::new().await?,
+            #[cfg(test)]
+            inner: trailer_tests::Workspace::Real(GitWorkspace::new().await?),
         })
     }
 
@@ -278,25 +287,30 @@ impl ReleaseWorkspace {
         .await
     }
 
-    /// Extract all `Fork-Commit` trailer values from `commit` using Git's trailer parser.
+    /// Extract all `Fork-Commit` values, including empty ones so callers can
+    /// distinguish a missing trailer from a malformed or duplicate trailer.
     pub async fn fork_commit_trailers(&self, commit: &str) -> Result<Vec<String>> {
         let out = self
             .run_checked(
                 &[
                     "log",
                     "-1",
-                    "--format=%(trailers:key=Fork-Commit,valueonly,unfold)",
+                    "--format=%(trailers:key=Fork-Commit,unfold)",
                     commit,
                 ],
                 None,
                 None,
             )
             .await?;
+        // Keep the key until after discarding Git's blank log terminator.
         Ok(out
             .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(String::from)
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                line.split_once(':')
+                    .map_or("", |(_, value)| value.trim())
+                    .to_owned()
+            })
             .collect())
     }
 
