@@ -700,11 +700,18 @@ impl Picture {
         // NOTE has one stream across all tasks. An ID can be admitted
         // before its place is known, so check both identities independently.
         let mut places = BTreeSet::new();
+        let mut retry_origin = None;
         for note in &mut notes {
-            // Only the matching seat and turn can complete inbox evidence.
-            // An unrelated end must not borrow the original admissions.
-            if let Some((key, evidence)) = self.inbox.get(text(&note["id"])) {
-                if task.is_some() || *key != turn_key(e) {
+            let id = text(&note["id"]);
+            let delivery = self.deliveries.get(id);
+            // A retry can take part of one saved row. Every note must come
+            // from that first turn, even when other notes are still waiting.
+            let origin = delivery.and_then(|d| d.retry_origin(e));
+            if *retry_origin.get_or_insert(origin) != origin {
+                return None;
+            }
+            if let Some((key, evidence)) = self.inbox.get(id) {
+                if task.is_some() || (*key != turn_key(e) && origin.is_none()) {
                     return None;
                 }
                 evidence.complete(note)?;
@@ -718,7 +725,6 @@ impl Picture {
                 return None;
             }
             let kind = text(&note["kind"]);
-            let delivery = self.deliveries.get(id);
             let decision = e.kind == "evt.coordinator.decision";
             if decision && let Some(delivery) = delivery {
                 delivery.check_decision(e, kind)?;
@@ -779,7 +785,7 @@ impl Picture {
             if e.kind == "evt.bridge.turn"
                 && let Some(delivery) = self.deliveries.get_mut(id)
             {
-                delivery.turn = Some(text(&e.b["id"]).into());
+                delivery.observe_turn(e);
             }
             if (kind.is_empty() || directed(kind))
                 && let Some(recipient) = Recipient::read(e, note)
