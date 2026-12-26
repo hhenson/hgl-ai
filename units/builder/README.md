@@ -218,7 +218,7 @@ the times in milliseconds and the positive job count.
 | `step_idle_min_percent` | 50 | Percentage that must be free for a job estimate equal to the whole pool to start alone. |
 | `step_backfill_seconds` | 120 | Backfill window for legacy requests. |
 | `step_small_mib` | 1024 | Size limit for passing an earlier step that waits for memory. |
-| `step_small_total_mib` | 4096 | Combined limit for that. A step that has no room beside it once its wait is protected is not passed at all. |
+| `step_small_total_mib` | 4096 | Combined limit for that. After twice `step_backfill_seconds` nothing passes the waiting step. |
 | `step_growth_percent` | 25 | Linux: the pool and `MemAvailable` each hold back this share of the growth still expected of all running steps. |
 | `step_growth_largest_percent` | 100 | The least held back, as a share of the largest growth of one step. |
 | `step_peak_margin_percent` | 10 | Added to a step's highest recent peak to give what it reserves, in percent of the peak. |
