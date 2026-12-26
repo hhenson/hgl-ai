@@ -3004,7 +3004,7 @@ impl Trees {
         }
         let dirty_paths: Vec<&[u8]> = touched
             .iter()
-            .filter(|p| m.dirty.contains(&path_key(p)))
+            .filter(|p| !edited.contains(*p) && m.dirty.contains(&path_key(p)))
             .map(Vec::as_slice)
             .collect();
         if !dirty_paths.is_empty() {
@@ -3013,15 +3013,26 @@ impl Trees {
             } else {
                 None
             };
-            let merged_prints = self.regular_tree_prints(src, git_dir, &merged, &dirty_paths)?;
+            let merged_prints = if m.labeled.is_none() || m.tree.is_none() {
+                Some(self.regular_tree_prints(src, git_dir, &merged, &dirty_paths)?)
+            } else {
+                None
+            };
+            let labeled_prints = if let Some(labeled) = &m.labeled {
+                Some(self.regular_tree_prints(src, git_dir, labeled, &dirty_paths)?)
+            } else {
+                None
+            };
             for p in dirty_paths {
                 let current = aside.prints.get(&path_key(p)).cloned();
-                let at_head = head_prints
-                    .as_ref()
-                    .and_then(|map| map.get(p))
-                    .is_some_and(|want| *want == current);
-                let at_merged = merged_prints.get(p).is_some_and(|want| *want == current);
-                if !at_head && !at_merged {
+                let matches = |prints: &Option<BTreeMap<Vec<u8>, Option<String>>>| {
+                    prints
+                        .as_ref()
+                        .and_then(|map| map.get(p))
+                        .is_some_and(|want| *want == current)
+                };
+                let trees = [&head_prints, &merged_prints, &labeled_prints];
+                if !trees.into_iter().any(matches) {
                     edited.insert(p.to_vec());
                 }
             }
@@ -3145,7 +3156,8 @@ impl Trees {
     }
 
     /// Compute rendered worktree [`Prints`] (raw bytes and exact executable mask) of `paths`
-    /// from `tree`, returning `None` for any path absent from `tree`.
+    /// from `tree`, returning `None` for any path absent from `tree` and omitting non-regular
+    /// entries.
     fn regular_tree_prints(
         &self,
         src: &Path,
@@ -3153,73 +3165,55 @@ impl Trees {
         tree: &str,
         paths: &[&[u8]],
     ) -> Result<BTreeMap<Vec<u8>, Option<String>>> {
-        use rustix::fs::{FileType, Mode, OFlags, fstat, open, openat};
         let mut out: BTreeMap<Vec<u8>, Option<String>> =
             paths.iter().map(|p| (p.to_vec(), None)).collect();
         let mut present = Vec::new();
         for chunk in paths.chunks(200) {
-            let mut list = os_args(&["--literal-pathspecs", "ls-tree", "-z", tree, "--"]);
+            let mut list = os_args(&["--literal-pathspecs", "ls-tree", "-r", "-z", tree, "--"]);
             list.extend(chunk.iter().map(|p| os_path(p).into_os_string()));
             let listed = self.git.run_bytes_env(src, list, &[])?;
             for entry in crate::nul_paths(&listed) {
                 let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
                     continue;
                 };
+                let path = &entry[tab + 1..];
+                for dir in parents(path) {
+                    out.remove(dir);
+                }
+                if !out.contains_key(path) {
+                    continue;
+                }
                 let meta = String::from_utf8_lossy(&entry[..tab]);
                 let meta: Vec<&str> = meta.split(' ').collect();
-                let [mode, "blob", _] = meta[..] else {
-                    continue;
-                };
-                let path = &entry[tab + 1..];
-                if matches!(mode, "100644" | "100755") {
-                    present.push(path.to_vec());
+                if let [mode, "blob", oid] = meta[..]
+                    && matches!(mode, "100644" | "100755")
+                {
+                    present.push((path.to_vec(), mode == "100755", oid.to_string()));
                 } else {
-                    out.insert(path.to_vec(), Some("non-regular".into()));
+                    out.remove(path);
                 }
             }
         }
         if present.is_empty() {
             return Ok(out);
         }
-        let stage = LabelStage::new(git_dir)?;
-        let index = private_index(git_dir, "check");
-        let env = [("GIT_INDEX_FILE", index.as_os_str())];
-        let checked_out = (|| -> Result<()> {
-            let read = args(&["read-tree", tree]);
-            self.git.run_env(src, read, &env)?;
-            let mut prefix = std::ffi::OsString::from("--prefix=");
-            prefix.push(&stage.expected);
-            prefix.push("/");
-            for chunk in present.chunks(200) {
-                let mut checkout = os_args(&["--literal-pathspecs", "checkout-index"]);
-                checkout.push(prefix.clone());
-                checkout.push("--".into());
-                checkout.extend(chunk.iter().map(|p| os_path(p).into_os_string()));
-                self.git.run_env(src, checkout, &env)?;
-            }
-            Ok(())
-        })();
-        let _ = std::fs::remove_file(&index);
-        checked_out?;
-
-        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let root_fd = open(&stage.expected, dir_flags, Mode::empty())
-            .map_err(|e| TreeError::io(&stage.expected, e.into()))?;
-        let file_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        for path in present {
-            let full = stage.expected.join(os_path(&path));
-            let Some((parent, name)) = open_parent(&root_fd, &stage.expected, &path)? else {
-                continue;
-            };
-            let fd = openat(&parent, name.as_os_str(), file_flags, Mode::empty())
-                .map_err(|e| TreeError::io(&full, e.into()))?;
-            let st = fstat(&fd).map_err(|e| TreeError::io(&full, e.into()))?;
-            if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile {
-                let mut file = std::fs::File::from(fd);
-                let print = aside::stream_print_file(&mut file, st.st_mode)
-                    .map_err(|e| TreeError::io(&full, e))?;
-                out.insert(path, Some(print));
-            }
+        let exec_mode = if present.iter().any(|(_, exec, _)| *exec) {
+            default_exec_mode(git_dir)?
+        } else {
+            0
+        };
+        for (path, is_exec, oid) in present {
+            let mut path_arg = std::ffi::OsString::from("--path=");
+            path_arg.push(os_path(&path));
+            let cmd = [
+                std::ffi::OsString::from("cat-file"),
+                std::ffi::OsString::from("--filters"),
+                path_arg,
+                std::ffi::OsString::from(oid),
+            ];
+            let mode = if is_exec { exec_mode } else { 0 };
+            let print = self.git.read(src, &cmd, |r| aside::stream_print_reader(r, mode))?;
+            out.insert(path, Some(print));
         }
         Ok(out)
     }
@@ -4017,12 +4011,26 @@ fn read_chunk(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize
     Ok(filled)
 }
 
+/// The executable mode bits produced by creating a `0o777` file under the current `umask`.
+fn default_exec_mode(git_dir: &Path) -> Result<rustix::fs::RawMode> {
+    use rustix::fs::{Mode, OFlags, fstat, open};
+    let probe = private_index(git_dir, "mode");
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
+    let flags = flags | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = open(&probe, flags, Mode::from_raw_mode(0o777))
+        .map_err(|e| TreeError::io(&probe, e.into()))?;
+    let st = fstat(&fd).map_err(|e| TreeError::io(&probe, e.into()));
+    drop(fd);
+    let _ = std::fs::remove_file(&probe);
+    Ok(st?.st_mode)
+}
+
 /// Stream-hash an open regular file in the same `Prints` format as [`Aside`].
 fn stream_print(file: &mut std::fs::File, st: &rustix::fs::Stat, path: &Path) -> Result<String> {
     use std::io::Seek as _;
     file.seek(std::io::SeekFrom::Start(0))
         .map_err(|e| TreeError::io(path, e))?;
-    aside::stream_print_file(file, st.st_mode).map_err(|e| TreeError::io(path, e))
+    aside::stream_print_reader(file, st.st_mode).map_err(|e| TreeError::io(path, e))
 }
 
 /// Compare two open regular files in fixed chunks, including executable mode bits.

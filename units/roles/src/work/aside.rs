@@ -49,15 +49,15 @@ fn sub_dir(at: impl AsFd, name: impl rustix::path::Arg) -> rustix::io::Result<Ow
     openat(at, name, dir_flags(), Mode::empty())
 }
 
-/// Stream-hash an open regular file with its exact executable mask (`st_mode & 0o111`).
-pub(super) fn stream_print_file(
-    file: &mut std::fs::File,
+/// Stream-hash regular file bytes with their exact executable mask (`st_mode & 0o111`).
+pub(super) fn stream_print_reader(
+    reader: &mut (impl Read + ?Sized),
     mode: RawMode,
 ) -> std::io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 8192];
     loop {
-        match file.read(&mut buf) {
+        match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => hasher.update(&buf[..n]),
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -90,7 +90,7 @@ fn print_of(at: impl AsFd, name: &OsStr) -> std::io::Result<Option<String>> {
         FileType::RegularFile => {
             let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
             let mut file = std::fs::File::from(openat(&at, name, flags, Mode::empty())?);
-            stream_print_file(&mut file, stat.st_mode)?
+            stream_print_reader(&mut file, stat.st_mode)?
         }
         _ => "other".into(),
     }))
