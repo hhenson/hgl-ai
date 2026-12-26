@@ -10483,3 +10483,26 @@ async fn status_hosts_and_seats_validate_arguments_before_querying_the_hub() {
         assert!(!err.is_empty(), "{cli:?}");
     }
 }
+
+#[path = "support/identity.rs"]
+mod identity;
+
+// msg assigns a distinct envelope ID to each place. Compare every prefix
+// with a restart from the previous save and a fold of the entire index.
+async fn replay_steps(events: &[Value]) -> Vec<BTreeMap<String, Value>> {
+    let (_, live) = context();
+    let (_, saved) = context();
+    let (_, full) = context();
+    let p = Projector::default();
+    let mut snapshots = Vec::new();
+    for (event, seq) in events.iter().zip(1..) {
+        apply(&p, &live, event.clone(), seq).await;
+        apply(&Projector::saving_every(1), &saved, event.clone(), seq).await;
+        apply(&Projector::default(), &full, event.clone(), seq).await;
+        let snapshot = picture(&live).await;
+        assert_eq!(picture(&saved).await, snapshot, "restart at {seq}");
+        assert_eq!(picture(&full).await, snapshot, "replay at {seq}");
+        snapshots.push(snapshot);
+    }
+    snapshots
+}
