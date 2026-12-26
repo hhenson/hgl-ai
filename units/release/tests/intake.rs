@@ -3,8 +3,18 @@
 //! forge and GitHub; the read of GitHub's list is tested in `github.rs`. Time is the scripted
 //! clock's.
 use chrono::{Duration, SecondsFormat};
-use hgl_ai_kit::{Draft, Hub, Time, clock::utc_stamp, way::Level};
-use hgl_ai_release::{command, intake::Intake, sources::Opened, status};
+use hgl_ai_kit::{
+    Draft, Hub, Time,
+    clock::utc_stamp,
+    command::{Done, WithValue},
+    way::Level,
+};
+use hgl_ai_release::{
+    command,
+    intake::{self, Intake},
+    sources::Opened,
+    status,
+};
 use serde_json::{Value, json};
 
 #[path = "support/inputs.rs"]
@@ -295,4 +305,98 @@ async fn the_service_takes_in_at_its_start_on_the_tick_and_when_it_is_asked() {
     command::sync(&operator, REPO, wait).await.unwrap();
     bench.issues.until(3).await;
     assert!(command::sync(&operator, "hgl_core", wait).await.is_err());
+}
+
+// --- `hgl-ai release intake` ---------------------------------------------------------------
+
+async fn show(bench: &Bench, only: Option<&str>) -> anyhow::Result<Done> {
+    intake::show(&bench.bus.connect("operator"), &bench.list, only).await
+}
+
+#[tokio::test]
+async fn what_was_filed_and_what_is_pending_is_shown() {
+    let bench = bench(vec![opened(7, "It fails", "The text.")], "");
+    let none = show(&bench, None).await.unwrap();
+    assert_eq!(none.text, "nothing was taken in from GitHub yet\n");
+    assert_eq!(none.value, json!({ "intake": [] }));
+    let none = show(&bench, Some(REPO)).await.unwrap();
+    assert_eq!(none.text, "hgraph: 0 filed, 0 pending\n");
+
+    let forge = bench.adaptor(None).await;
+    all(&bench.intake()).await;
+    forge.stop().await.unwrap();
+    let _forge = bench.adaptor(Some("the forge is closed")).await;
+    let both = vec![opened(7, "It fails", ""), opened(9, "It is slow", "Why?")];
+    bench.world.opened(REPO, both);
+    all(&bench.intake()).await;
+    let other = json!({ "pending": {}, "taken": { "2": 31 } });
+    let unit = bench.unit();
+    unit.doc_create("doc.release.intake.old_2erepo_5f1", other)
+        .await
+        .unwrap();
+
+    let since = utc_stamp(bench.now());
+    let one = show(&bench, Some(REPO)).await.unwrap();
+    let text = format!(
+        "hgraph: 1 filed, 1 pending\n  9 pending since {since}: GitHub issue 9: It is slow\n  \
+         7 filed as hgraph#800\n"
+    );
+    assert_eq!(one.text, text);
+    let row = json!({
+        "repo": REPO,
+        "pending": [{ "number": 9, "title": "GitHub issue 9: It is slow", "since": since }],
+        "filed": [{ "number": 7, "issue": 800 }],
+    });
+    assert_eq!(one.value, json!({ "intake": [row] }));
+
+    // All of them, also one that the list does not name any more.
+    let every = show(&bench, None).await.unwrap();
+    let rows = every.value["intake"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.contains(&row));
+    let old = "old.repo_1: 1 filed, 0 pending\n  2 filed as old.repo_1#31\n";
+    assert!(every.text.contains(&text) && every.text.contains(old));
+    assert_eq!(show(&bench, Some("old.repo_1")).await.unwrap().text, old);
+}
+
+#[tokio::test]
+async fn a_repository_that_nothing_comes_in_for_is_refused() {
+    let bench = bench(Vec::new(), "");
+    for repo in ["elsewhere", "homebrew-hgraph"] {
+        let error = show(&bench, Some(repo)).await.unwrap_err().to_string();
+        assert!(error.contains("does not send"), "{error}");
+        assert!(error.contains(repo), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn a_book_that_cannot_be_read_hides_no_other() {
+    let bench = bench(Vec::new(), "");
+    let unit = bench.unit();
+    for (key, value) in [
+        ("hgraph", json!({ "taken": "a secret" })),
+        ("hgl-ai", json!({ "pending": {}, "taken": { "2": 31 } })),
+        ("a_zz", json!({})),
+    ] {
+        let name = format!("doc.release.intake.{key}");
+        unit.doc_create(&name, value).await.unwrap();
+    }
+    let error = show(&bench, None).await.unwrap_err();
+    let said = error.to_string();
+    assert!(said.contains("cannot be read") && said.contains("hgraph"));
+    let shown = error.downcast_ref::<WithValue>().unwrap();
+    assert!(
+        shown.text.contains("2 filed as hgl-ai#31"),
+        "{}",
+        shown.text
+    );
+    assert!(shown.text.contains("a_zz: not the key"), "{}", shown.text);
+    assert!(!shown.text.contains("a secret"), "{}", shown.text);
+    let rows = shown.value["intake"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let bad = rows.iter().find(|row| row["repo"] == REPO).unwrap();
+    assert!(bad["error"].is_string());
+    // One that can be read is shown alone.
+    assert!(show(&bench, Some("hgl-ai")).await.is_ok());
+    assert!(show(&bench, Some(REPO)).await.is_err());
 }

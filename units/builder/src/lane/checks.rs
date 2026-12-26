@@ -143,13 +143,32 @@ impl Lane {
         })
     }
 
-    /// The commit of main that the change starts from.
-    pub(super) fn branched_at(&self, ws: &Workspace, main: &str) -> Result<String> {
+    /// The commit of `main` that the change starts from, or `None` when `HEAD` has no
+    /// common ancestor with `main`. Any Git or executor error is propagated so a failed
+    /// `merge-base` cannot silently disable a strict base guard (hgl-ai#5687).
+    pub(super) fn merge_base(&self, ws: &Workspace, main: &str) -> Result<Option<String>> {
         if let Some(base) = &ws.base_sha {
-            return Ok(base.clone());
+            return Ok(Some(base.clone()));
         }
         let args = ["--no-replace-objects", "merge-base", "HEAD", main];
-        self.git(&ws.src, &args)
+        let out = self
+            .exec
+            .git(&ws.src, &args)
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        if out.ok {
+            let sha = out.stdout.trim();
+            crate::check_head(sha).context("merge-base returned an invalid commit")?;
+            return Ok(Some(sha.to_owned()));
+        }
+        if out.code == Some(1) && out.stdout.trim().is_empty() && out.stderr.trim().is_empty() {
+            return Ok(None);
+        }
+        anyhow::bail!("cannot verify checkout (merge-base)")
+    }
+
+    /// The commit of main that the change starts from.
+    pub(super) fn branched_at(&self, ws: &Workspace, main: &str) -> Result<String> {
+        self.merge_base(ws, main)?
             .context("the head has no commit in common with main")
     }
 
@@ -162,7 +181,7 @@ impl Lane {
         tree: &str,
         judge: Judge,
     ) -> Result<Option<Main>> {
-        let Ok(commit) = self.branched_at(ws, main) else {
+        let Some(commit) = self.merge_base(ws, main)? else {
             return Ok(None);
         };
         let change = self.change(&ws.src, &commit, tree)?;

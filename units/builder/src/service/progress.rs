@@ -19,6 +19,7 @@ impl<'a> Row<'a> {
 /// The build has left the queue, or ended there.
 pub(super) fn waits_no_more(r: &mut Value) {
     let r = r.as_object_mut().unwrap();
+    r.remove("admission");
     r.remove("queue_position");
     r.remove("reason");
 }
@@ -142,11 +143,21 @@ impl Worker {
                 }
                 running = now;
                 last_done = Some(done);
-                if !changes.is_empty() && !s.steps.is_empty() {
+                if (!changes.is_empty() && !s.steps.is_empty())
+                    || s.admission.is_some()
+                    || row.doc.value.get("admission").is_some()
+                {
                     let shown = crate::summary::portable(s);
                     runtime.block_on(worker.state(h.as_ref(), &mut row, |r| {
+                        if let Some(wait) = &shown.admission {
+                            r["admission"] = json!(wait);
+                        } else {
+                            r.as_object_mut().unwrap().remove("admission");
+                        }
                         r["steps"] = json!(shown.steps);
-                        r["total_steps"] = json!(shown.total_steps);
+                        if let Some(total) = shown.total_steps {
+                            r["total_steps"] = json!(total);
+                        }
                         // Its own write may have failed.
                         expect(r);
                     }));

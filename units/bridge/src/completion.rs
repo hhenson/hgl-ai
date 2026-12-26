@@ -48,6 +48,7 @@ impl Job {
             delivered: false,
             ready: false,
             read: None,
+            tree: None,
         }
     }
 
@@ -113,7 +114,7 @@ fn taken_id(seat: &str, note: &str) -> String {
     format!("take-{digest:x}")
 }
 
-fn notice_id(turn: &str) -> String {
+pub(super) fn notice_id(turn: &str) -> String {
     let id = format!("note-{turn}");
     if kit::hub::is_id(&id) {
         id
@@ -636,7 +637,15 @@ pub(super) fn displaced(turn: &Value, now: Time) -> Result<Value> {
     Ok(work::row(turn, body, false))
 }
 
-async fn decide(bus: &Bus, doc: &mut Record, mut next: Value, out: &TurnOut) -> Result<()> {
+async fn decide(bus: &Bus, doc: &mut Record, next: Value, out: &TurnOut) -> Result<()> {
+    let next = decided(bus, next, out)?;
+    doc.save(bus, next).await?;
+    publish_owed(bus, doc).await
+}
+
+/// A control seat's document with the end of its turn, and with what follows where a turn
+/// of the deputy died.
+pub(super) fn decided(bus: &Bus, mut next: Value, out: &TurnOut) -> Result<Value> {
     let turn = next
         .as_object_mut()
         .unwrap()
@@ -677,8 +686,7 @@ async fn decide(bus: &Bus, doc: &mut Record, mut next: Value, out: &TurnOut) -> 
         t["published"] != true || t["untold"] == true || open.contains(&t["body"]["id"])
     });
     turns.push(end);
-    doc.save(bus, next).await?;
-    publish_owed(bus, doc).await
+    Ok(next)
 }
 
 /// Whether `body`, a start or an end, is of a control seat's own turn.

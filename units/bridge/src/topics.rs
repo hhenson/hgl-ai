@@ -863,6 +863,7 @@ impl SeatRt {
         let Some(held) = admission.hold(bus).await else {
             return Ok(Taken::Waits);
         };
+        job.tree = held.tree.clone();
         let asked = Some((parent.name.as_str(), &parent.value));
         let rules = state.revision;
         let begun = work::begin(bus, &doc, &mut job, Some(&msg), rules, asked, &admission).await?;

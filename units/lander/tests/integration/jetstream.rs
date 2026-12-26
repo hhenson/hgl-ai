@@ -70,6 +70,45 @@ pub(super) async fn start_as(per_host: bool) -> Result<LaidOut> {
     .await)
 }
 
+#[tokio::test]
+async fn lander_can_interrupt_both_owners_of_an_automatic_build() -> Result<()> {
+    use hgl_ai_kit::{Answer, Reply};
+    let live = start_as(true).await?;
+    let clock = Arc::new(ScriptedClock::at_epoch());
+    let h = live.connect("lander", clock.clone()).await?;
+    let build = "20261226-082000-abc001";
+    let name = format!("doc.lander.cancel.{build}");
+    let reason = "ended: the gate failed on macos-arm64";
+    let marker = json!({"id":build, "reason":reason});
+    h.doc_create(&name, marker.clone()).await?;
+    for (unit, host) in HOSTS {
+        let owner = live.connect(&identity(unit, true), clock.clone()).await?;
+        let mut requests = owner.requests(unit).await?;
+        let id = if unit == "builder" {
+            build
+        } else {
+            "20261226-082000-abc002"
+        };
+        let kind = format!("req.{unit}.cancel");
+        let body = json!({"id":id,"reason":reason});
+        let ask = Draft::new(&kind, body.clone()).host(host);
+        let receive = async {
+            let delivery = requests.next().await.unwrap()?;
+            let m = delivery.message.as_ref().unwrap();
+            assert_eq!(m.env.kind, kind);
+            assert_eq!(m.env.sender, "lander");
+            assert_eq!(m.env.host.as_deref(), Some(host));
+            assert_eq!(m.body, body);
+            assert_eq!(owner.doc_get(&name).await?.unwrap().value, marker);
+            owner.answer(m, Reply::accepted().body(&m.env.id)).await?;
+            delivery.ack().await
+        };
+        let (answer, _) = tokio::try_join!(h.request(ask, clock.now() + TTL), receive)?;
+        assert!(matches!(answer, Answer::Reply(_)));
+    }
+    Ok(())
+}
+
 pub(super) fn draft(m: &Message) -> Draft {
     let mut event = Draft::new(&m.env.kind, m.body.clone())
         .id(&m.env.id)

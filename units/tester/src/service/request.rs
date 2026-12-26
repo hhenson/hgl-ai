@@ -72,6 +72,9 @@ fn check_reader(m: &Message, run: &Value) -> Result<()> {
 
 impl Worker {
     pub(super) async fn request(&self, h: &dyn Hub, m: &Message) -> Result<Reply> {
+        if m.env.kind == "req.tester.cancel" {
+            return self.cancel_work(h, m).await;
+        }
         if m.env.kind == "req.tester.log" {
             return before_deadline(
                 h,
@@ -144,6 +147,12 @@ impl Worker {
                     past(&old)
                 );
                 let mut r = plan::repeat(h, &self.lane.cfg.host, &next_id(m, "again"), &old);
+                if m.env.sender == "coordinator" {
+                    if let Some(reason) = cancel::reason(h, &old).await? {
+                        bail!(reason);
+                    }
+                    r["automatic_retry"] = true.into();
+                }
                 r["retry_of"] = old["id"].clone();
                 r["retry_request"] = m.env.id.clone().into();
                 r

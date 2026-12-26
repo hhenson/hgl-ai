@@ -30,6 +30,7 @@ struct Inbox {
     load: load::Load,
     room: host::Room,
     waiting: passed::Waiting,
+    claims: claims::Shown,
     ways: ways::Ways,
     /// What the start did to a drain record that could not be read.
     rebuilt: Option<String>,
@@ -56,6 +57,7 @@ impl Unit for Inbox {
             self.load.check(),
             self.room.check(),
             self.waiting.check(),
+            self.claims.check(),
             self.waiting
                 .check_seats(self.bus.host().unwrap_or_default()),
         ];
@@ -272,11 +274,21 @@ pub(super) struct Started {
 
 pub(super) async fn start(
     hub: Arc<dyn Hub>,
-    opts: Options,
+    mut opts: Options,
     boot: Boot,
 ) -> kit::hub::Result<Started> {
     let host = opts.host.clone();
     check_identity(&*hub, &host)?;
+    let base_logins = opts
+        .file
+        .as_deref()
+        .and_then(|file| Options::load_host(file).ok().map(|h| h.logins))
+        .unwrap_or_else(|| opts.logins.clone());
+    let loaded = logins::load(&opts.data_dir);
+    let empty = BTreeMap::new();
+    let no_stamps = BTreeMap::new();
+    let (merged, stamps) = loaded.apply(&base_logins, &empty, &no_stamps, &empty);
+    opts.logins = merged;
     let (contracts, senders) = match &opts.tree {
         Some(dir) => (
             Contracts::open(std::slice::from_ref(dir)),
@@ -286,7 +298,10 @@ pub(super) async fn start(
     };
     let contracts = contracts.map_err(kit::HubError::Invalid)?;
     let shown = tuning::Shown::default();
-    shown.set(opts.tuning, None);
+    if !loaded.errors.is_empty() {
+        tracing::warn!("login files: {}", loaded.errors.join("; "));
+    }
+    shown.set(opts.tuning, logins::format_errors(&loaded.errors));
     let link = outage::Link::new(hub.clone(), shown.clone());
     let bus = Bus {
         hub: hub.clone(),
@@ -306,12 +321,18 @@ pub(super) async fn start(
         ..Default::default()
     };
     let programs = program::Programs::of(&opts);
-    let ways = ways::Ways::new(&bus, &opts, &shown);
     let waiting = passed::Waiting::default();
+    let ways = ways::Ways::new(&bus, &opts, &shown, &waiting);
     let load = load::Load::start(&bus, &host, opts.file.clone(), &shown);
-    let room = host::Room::start(&bus, &host, opts.file.clone(), &shown);
+    let (first, listed) = oneshot::channel();
+    let room = host::Room::start(&bus, &host, opts.file.clone(), &shown, first);
+    let claims = claims::Claims::new(&opts, &shown, listed);
+    let held = claims.shown();
     // Before the rules are read: they may name only a login that is reported.
     let mut reports = accounts::Accounts::of(link.logins().clone());
+    reports.set_base_logins(base_logins);
+    reports.set_stamps(stamps);
+    reports.set_programs(programs.clone());
     reports.set(&bus, &opts, &opts.tuning, &Value::Null);
     let accounts = reports.shown();
     state.logins = accounts.clone();
@@ -330,6 +351,7 @@ pub(super) async fn start(
         shown: shown.clone(),
         waiting: waiting.clone(),
         accounts: reports,
+        claims,
     };
     let rebuilt = bridge.drain.rebuilt.clone();
     let replay_bus = bus.clone();
@@ -365,6 +387,7 @@ pub(super) async fn start(
     // The service ends with the seat loop, in its error: joining it joins both.
     let running = of_kit(Arc::new(link.beside()), &boot, &host)
         .ways(&ways::WAYS)
+        .override_versions(&[1, 2])
         .start(Inbox {
             requests,
             task: task.clone(),
@@ -375,6 +398,7 @@ pub(super) async fn start(
             load,
             room,
             waiting,
+            claims: held,
             ways,
             rebuilt,
         })
@@ -706,7 +730,9 @@ impl Bridge {
     }
 
     pub(super) async fn reconcile(&mut self) -> Result<()> {
+        let _pass = self.waiting.pass().await;
         let bus = self.bus.waiting();
+        self.free_left();
         self.remember_holds().await?;
         let current = !self.state.invalid && dispatch::current(&bus, self.state.revision).await?;
         if !bus.stopping() {
@@ -1280,6 +1306,7 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
+            claims: Default::default(),
             drain: Drain::load(&bus, PLAYED_HOST, &Boot::new(bus.hub.clock().now(), None))
                 .await
                 .unwrap(),
@@ -1389,6 +1416,7 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
+            claims: Default::default(),
             drain: Drain::load(&bus, PLAYED_HOST, &Boot::new(bus.hub.clock().now(), None))
                 .await
                 .unwrap(),
@@ -1584,6 +1612,7 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
+            claims: Default::default(),
             drain: Drain::load(&bus, host, &Boot::new(bus.hub.clock().now(), None))
                 .await
                 .unwrap(),
@@ -1841,6 +1870,7 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
+            claims: Default::default(),
             drain: Drain::load(&bus, PLAYED_HOST, &Boot::new(bus.hub.clock().now(), None))
                 .await
                 .unwrap(),

@@ -585,25 +585,9 @@ fn a_recipe_is_not_run_in_another_repositorys_checkout() {
 #[cfg(feature = "integration")]
 fn a_local_origin_clone_runs_its_repositorys_recipe() {
     use crate::build::BuildStatus;
-    use crate::driver::{self, Meta, Options};
-    use crate::exec::{Cancel, Workspace};
     let tmp = tempfile::tempdir().unwrap();
     let source = tmp.path().join("source-cache");
-    std::fs::create_dir_all(&source).unwrap();
-    git(&source, &["init", "--quiet", "-b", "main"]);
-    git(
-        &source,
-        &["commit", "--quiet", "--allow-empty", "-m", "seed"],
-    );
-    git(
-        &source,
-        &[
-            "remote",
-            "add",
-            "origin",
-            "https://forge.example.test/owner/hgl-ai.git",
-        ],
-    );
+    checkout_with_origin(&source, "https://forge.example.test/owner/hgl-ai.git");
     let review = tmp.path().join("pr2212-d211810-r22");
     git(
         tmp.path(),
@@ -614,44 +598,9 @@ fn a_local_origin_clone_runs_its_repositorys_recipe() {
             review.to_str().unwrap(),
         ],
     );
-    let ex = Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default());
-    let ws = Workspace {
-        src: review.display().to_string(),
-        build: tmp.path().join("build").display().to_string(),
-        tmp: tmp.path().display().to_string(),
-        job: None,
-        clone: None,
-        base_sha: None,
-        slot: false,
-    };
-    let recipe = crate::Recipe::parse(
-        "repo = \"hgl-ai\"\n[[step]]\nname = \"it\"\nrun = \"true\"\nmemcap_gb = 1\n",
-    )
-    .unwrap();
-    let meta = Meta {
-        repo: "hgl-ai".into(),
-        ..Meta::default()
-    };
-    let opts = Options {
-        log_dir: tmp.path().join("logs"),
-        ..Options::default()
-    };
-    let d = driver::drive(
-        &ex,
-        &ws,
-        &recipe,
-        &meta,
-        &opts,
-        &Cancel::default(),
-        &mut |_| {},
-    );
-    assert_eq!(
-        d.summary.status,
-        BuildStatus::Pass,
-        "{:?}",
-        d.summary.reason
-    );
-    assert_eq!(d.summary.steps.len(), 1, "{:?}", d.summary.steps);
+    let s = local_recipe_summary(tmp.path(), &review, "hgl-ai");
+    assert_eq!(s.status, BuildStatus::Pass, "{:?}", s.reason);
+    assert_eq!(s.steps.len(), 1, "{:?}", s.steps);
 }
 
 /// hgl-ai#2219: resolving through a local origin still refuses a genuine
@@ -661,25 +610,9 @@ fn a_local_origin_clone_runs_its_repositorys_recipe() {
 #[cfg(feature = "integration")]
 fn a_local_origin_clone_of_another_repository_is_not_run() {
     use crate::build::BuildStatus;
-    use crate::driver::{self, Meta, Options};
-    use crate::exec::{Cancel, Workspace};
     let tmp = tempfile::tempdir().unwrap();
     let source = tmp.path().join("hgl-ai");
-    std::fs::create_dir_all(&source).unwrap();
-    git(&source, &["init", "--quiet", "-b", "main"]);
-    git(
-        &source,
-        &["commit", "--quiet", "--allow-empty", "-m", "seed"],
-    );
-    git(
-        &source,
-        &[
-            "remote",
-            "add",
-            "origin",
-            "https://forge.example.test/owner/hgl_core.git",
-        ],
-    );
+    checkout_with_origin(&source, "https://forge.example.test/owner/hgl_core.git");
     let review = tmp.path().join("pr2212-d211810-r22");
     git(
         tmp.path(),
@@ -690,38 +623,7 @@ fn a_local_origin_clone_of_another_repository_is_not_run() {
             review.to_str().unwrap(),
         ],
     );
-    let ex = Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default());
-    let ws = Workspace {
-        src: review.display().to_string(),
-        build: tmp.path().join("build").display().to_string(),
-        tmp: tmp.path().display().to_string(),
-        job: None,
-        clone: None,
-        base_sha: None,
-        slot: false,
-    };
-    let recipe = crate::Recipe::parse(
-        "repo = \"hgl-ai\"\n[[step]]\nname = \"it\"\nrun = \"true\"\nmemcap_gb = 1\n",
-    )
-    .unwrap();
-    let meta = Meta {
-        repo: "hgl-ai".into(),
-        ..Meta::default()
-    };
-    let opts = Options {
-        log_dir: tmp.path().join("logs"),
-        ..Options::default()
-    };
-    let d = driver::drive(
-        &ex,
-        &ws,
-        &recipe,
-        &meta,
-        &opts,
-        &Cancel::default(),
-        &mut |_| {},
-    );
-    let s = d.summary;
+    let s = local_recipe_summary(tmp.path(), &review, "hgl-ai");
     assert_eq!(
         s.status,
         BuildStatus::NotRun,
@@ -1031,8 +933,6 @@ fn a_local_origin_backslash_in_bare_name_is_not_a_separator() {
 #[cfg(feature = "integration")]
 fn a_plain_directory_inside_another_repository_runs_its_recipe() {
     use crate::build::BuildStatus;
-    use crate::driver::{self, Meta, Options};
-    use crate::exec::{Cancel, Workspace};
     let tmp = tempfile::tempdir().unwrap();
     let outer = tmp.path().join("outer");
     let src = outer.join("target/tmp/src");
@@ -1047,44 +947,9 @@ fn a_plain_directory_inside_another_repository_runs_its_recipe() {
             "https://forge.example.test/owner/hgl_core.git",
         ],
     );
-    let ex = Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default());
-    let ws = Workspace {
-        src: src.display().to_string(),
-        build: tmp.path().join("build").display().to_string(),
-        tmp: tmp.path().display().to_string(),
-        job: None,
-        clone: None,
-        base_sha: None,
-        slot: false,
-    };
-    let recipe = crate::Recipe::parse(
-        "repo = \"demo\"\n[[step]]\nname = \"it\"\nrun = \"true\"\nmemcap_gb = 1\n",
-    )
-    .unwrap();
-    let meta = Meta {
-        repo: "demo".into(),
-        ..Meta::default()
-    };
-    let opts = Options {
-        log_dir: tmp.path().join("logs"),
-        ..Options::default()
-    };
-    let d = driver::drive(
-        &ex,
-        &ws,
-        &recipe,
-        &meta,
-        &opts,
-        &Cancel::default(),
-        &mut |_| {},
-    );
-    assert_eq!(
-        d.summary.status,
-        BuildStatus::Pass,
-        "{:?}",
-        d.summary.reason
-    );
-    assert_eq!(d.summary.steps.len(), 1, "{:?}", d.summary.steps);
+    let s = local_recipe_summary(tmp.path(), &src, "demo");
+    assert_eq!(s.status, BuildStatus::Pass, "{:?}", s.reason);
+    assert_eq!(s.steps.len(), 1, "{:?}", s.steps);
 }
 
 /// hgl-ai#636: the recipe of [`a_step_reads_the_sources_it_needs_from_the_fetch`].

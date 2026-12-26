@@ -142,19 +142,9 @@ impl StepContext<'_> {
         // takes its base from the trigger. Reserve the variable so a missing
         // base cannot inherit one from the builder, the caller or the recipe.
         if step.requires_base() {
-            let base = match (&self.ws.base_sha, &self.opts.trigger) {
-                (Some(sha), _) => Some(sha),
-                (None, super::Trigger::PullRequest { base, .. }) if !self.builder_job => {
-                    base.as_ref()
-                }
-                _ => None,
-            };
             // A nonempty sentinel survives Windows PowerShell's environment handling.
-            let sha = base.filter(|s| crate::check_head(s).is_ok());
-            paths.push((
-                "HGL_AI_BASE_SHA".into(),
-                sha.cloned().unwrap_or_else(|| "none".into()),
-            ));
+            let sha = super::comparison_base(self.ws, self.opts, self.builder_job);
+            paths.push(("HGL_AI_BASE_SHA".into(), sha.unwrap_or("none").into()));
         }
         if exec.platform() == crate::build::Platform::Windows {
             paths.extend([
@@ -248,9 +238,6 @@ impl StepContext<'_> {
         if let Some((tag, _)) = &self.selected_sdk {
             env.retain(|(key, _)| key != "HGL_AI_HGRAPH_TAG");
             env.push(("HGL_AI_HGRAPH_TAG".into(), tag.clone()));
-        }
-        if self.opts.admission.is_none() {
-            super::capacity::unpooled(step, exec.kind() == "local", &mut env);
         }
         let mut script = step
             .run_for(exec.platform())

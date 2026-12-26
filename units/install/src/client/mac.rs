@@ -951,7 +951,9 @@ pub(super) mod home {
     impl Home {
         pub fn new(dirs: &str) -> Result<Self> {
             let dir = OwnedDir::new("mac")?;
-            let path = dir.path().canonicalize()?.join("role");
+            let parent = dir.path().canonicalize()?;
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))?;
+            let path = parent.join("role");
             files::directory(&path, true)?;
             for name in dirs.split(' ') {
                 files::directory(&path.join(name), true)?;
@@ -1012,6 +1014,15 @@ mod tests {
         fs::remove_file(queue.join("ready"))?;
         std::os::unix::fs::symlink("/dev/null", queue.join("ready"))?;
         assert!(build.open().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn home_fixture_parent_is_private_for_managed_checks() -> Result<()> {
+        let home = Home::new(SINGLE_DIRS)?;
+        let parent = home.path.parent().context("parent")?;
+        assert_eq!(parent.metadata()?.mode() & 0o777, 0o700);
+        Managed::new(parent, parent.metadata()?.uid()).dir(parent)?;
         Ok(())
     }
 
