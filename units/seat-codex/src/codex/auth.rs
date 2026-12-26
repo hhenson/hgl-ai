@@ -213,14 +213,7 @@ pub(crate) fn sync_refreshed(login: &Path) -> io::Result<()> {
         .filter(|p| p.force && !p.scan_all)
         .map(|p| p.bindings.clone())
         .unwrap_or_default();
-    let report = sync_bindings(
-        login_fd,
-        login,
-        &bytes,
-        None,
-        !forced_all,
-        &forced_bindings,
-    );
+    let report = sync_bindings(login_fd, login, &bytes, None, !forced_all, &forced_bindings);
     if report.failures == 0 {
         clear_pending_at(login_fd);
         Ok(())
@@ -613,7 +606,10 @@ impl SyncReport {
 
     fn summary(&self) -> String {
         let first = self.first_error.as_deref().unwrap_or("unknown error");
-        format!("{} binding update(s) failed (first: {first})", self.failures)
+        format!(
+            "{} binding update(s) failed (first: {first})",
+            self.failures
+        )
     }
 }
 
@@ -688,10 +684,7 @@ fn sync_bindings(
         };
         let preserve = preserve_newer && !forced_bindings.iter().any(|b| b == &name);
         if let Err(e) = update_binding_at(dir.as_fd(), login, bytes, preserve) {
-            report.record(
-                Some(&name),
-                format!("updating binding credentials: {e}"),
-            );
+            report.record(Some(&name), format!("updating binding credentials: {e}"));
         }
     }
     report
