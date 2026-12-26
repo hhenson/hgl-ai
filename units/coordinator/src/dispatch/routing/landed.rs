@@ -1020,7 +1020,7 @@ impl Handling<'_> {
                     let want = Intent::refused(&plan.change, &plan.rules, why, bytes);
                     let new = j.row.routing.await_usage(at, plan.spent);
                     let old = j.row.routing.review.as_ref();
-                    let old = old.filter(|o| o.matches(&want, plan.revision));
+                    let old = old.filter(|o| o.matches(&want, Some(plan.revision)));
                     let done = match old.map(|o| o.sent) {
                         // It is on record.
                         Some(true) => {
