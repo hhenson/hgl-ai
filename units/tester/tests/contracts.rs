@@ -182,6 +182,8 @@ async fn build_documents() {
                     let mut contracts = contracts.lock().unwrap();
                     let contract = if name.starts_with("doc.rules.") {
                         "doc.rules.v2"
+                    } else if name.starts_with("doc.bridge.load.") {
+                        "doc.bridge.load.v1"
                     } else {
                         "doc.lander.cancel.v1"
                     };

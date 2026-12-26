@@ -18,8 +18,6 @@ pub use admission::{BuildAdmission, SliceRegistration};
 mod capacity;
 pub(crate) mod figures;
 pub mod known;
-#[cfg(target_os = "macos")]
-mod mac_cpu;
 pub(crate) mod peaks;
 #[cfg(test)]
 mod reserve;
@@ -80,6 +78,8 @@ pub struct CxxOrigin {
 pub struct Options {
     pub cxx_origin: Option<CxxOrigin>,
     pub sdk_authority: SdkAuthority,
+    /// The site's step ceiling when the lane runs without a memory pool.
+    pub serial_sdk_jobs: Option<usize>,
     /// Resource policy supplied by a native builder lane.
     pub admission: Option<BuildAdmission>,
     /// The builds whose measured peaks count for the steps of this one ([`peaks::scope`]).
@@ -802,13 +802,13 @@ fn drive_inner<const WIDTH: usize>(
     let mut recipe = recipe;
     let checked = match &opts.admission {
         Some(policy) => policy.host.check_jobs(recipe, exec.platform()),
-        None if exec.kind() == "local" => {
+        None if exec.kind() == "local" && opts.serial_sdk_jobs.is_none() => {
             serial = recipe.clone();
             let result = figures::Rules::of(0).set_jobs(
                 &mut serial,
                 exec.platform(),
                 std::env::consts::ARCH,
-                std::thread::available_parallelism().map_or(1, usize::from),
+                std::thread::available_parallelism().map_or(usize::MAX, usize::from),
             );
             recipe = &serial;
             result

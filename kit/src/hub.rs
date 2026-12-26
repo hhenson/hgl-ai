@@ -26,6 +26,8 @@ use sha2::Digest;
 use crate::clock::{Clock, Time, compact};
 
 pub mod cred;
+mod load;
+pub use load::one_minute_load;
 mod held;
 pub mod memory;
 pub mod nats;

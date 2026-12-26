@@ -2,8 +2,9 @@
 //! when it does. From v2 `crates/proto/src/timer/schedule.rs` (`next_every`, `Cron`), as far as
 //! a time for a person needs it.
 use super::*;
-use chrono::{Datelike, NaiveDate, NaiveTime, TimeZone};
+use chrono::{Datelike, NaiveDate, NaiveTime, Offset, TimeZone, Timelike};
 use chrono_tz::Tz;
+use std::collections::BTreeSet;
 
 /// Eight years, in which every date that there is comes once.
 const SEARCH_DAYS: usize = 8 * 366;
@@ -29,41 +30,71 @@ pub(super) fn next(rules: &Value, name: &str, now: Time) -> Option<Time> {
     next_cron(cron["expr"].as_str()?, cron["tz"].as_str()?, now)
 }
 
+/// Each minute holds the union of the weekdays on which it is active.
+/// Walking UTC in order also visits the repeated minutes of a rollback.
 fn next_window(window: &Value, now: Time) -> Option<Time> {
     let zone: Tz = window["tz"].as_str()?.parse().ok()?;
-    let spans = window["spans"].as_array()?;
-    if spans.is_empty() {
+    let except: BTreeSet<NaiveDate> = match window.get("except") {
+        Some(dates) => serde_json::from_value(dates.clone()).ok()?,
+        None => BTreeSet::new(),
+    };
+    let mut week = [0u8; 1440];
+    for span in window["spans"].as_array()? {
+        let days = u8::try_from(span["days"].as_u64()?).ok()? & 127;
+        let start = usize::try_from(span["start"].as_u64()?).ok()?;
+        let end = usize::try_from(span["end"].as_u64()?).ok()?;
+        if days == 0 || start >= end || end > week.len() {
+            return None;
+        }
+        for mask in &mut week[start..end] {
+            *mask |= days;
+        }
+    }
+    if week == [0; 1440] || (except.is_empty() && week == [127; 1440]) {
         return None;
     }
-    let mut date = now.with_timezone(&zone).date_naive();
-    for _ in 0..SEARCH_DAYS {
-        if !bindings::list(window, "except").contains(&json!(date.to_string())) {
-            let mut next = None;
-            for span in spans {
-                if !has(
-                    span["days"].as_u64()?,
-                    date.weekday().num_days_from_monday(),
-                ) {
-                    continue;
+
+    const PROBE_MINUTES: usize = 30;
+    let offset_at = |at: Time| zone.offset_from_utc_datetime(&at.naive_utc()).fix();
+    let mut at = Time::from_timestamp(now.timestamp(), 0)?;
+    let limit = at.checked_add_signed(chrono::Duration::days(SEARCH_DAYS as i64))?;
+    let mut initial = None;
+    while at < limit {
+        let offset = offset_at(at);
+        let local = at.naive_utc().checked_add_offset(offset)?;
+        let day = if except.contains(&local.date()) {
+            0
+        } else {
+            1u8 << local.weekday().num_days_from_monday()
+        };
+        let second = local.num_seconds_from_midnight() as usize;
+        let minute = second / 60;
+        let active = week[minute] & day != 0;
+        if *initial.get_or_insert(active) != active {
+            return Some(at);
+        }
+
+        // Stop at midnight, a change of level, or the scheduler's half-hour
+        // offset probe, whichever comes first. A clock jump can itself open
+        // or close the window, even when no span edge exists at that time.
+        let edge = (minute + 1..week.len())
+            .take(PROBE_MINUTES)
+            .find(|&m| (week[m] & day != 0) != active)
+            .unwrap_or(week.len());
+        let step = (edge * 60 - second).min(PROBE_MINUTES * 60);
+        let mut next = at.checked_add_signed(chrono::Duration::seconds(step as i64))?;
+        if offset_at(next) != offset {
+            let mut before = at;
+            while (next - before).num_seconds() > 1 {
+                let mid = before + chrono::Duration::seconds((next - before).num_seconds() / 2);
+                if offset_at(mid) == offset {
+                    before = mid;
+                } else {
+                    next = mid;
                 }
-                for key in ["start", "end"] {
-                    let minute = span[key].as_i64()?;
-                    let local = date
-                        .and_hms_opt(0, 0, 0)?
-                        .checked_add_signed(chrono::Duration::try_minutes(minute)?)?;
-                    if let Some(at) = zone.from_local_datetime(&local).earliest()
-                        && at.to_utc() > now
-                        && next.is_none_or(|old| at.to_utc() < old)
-                    {
-                        next = Some(at.to_utc());
-                    }
-                }
-            }
-            if next.is_some() {
-                return next;
             }
         }
-        date = date.succ_opt()?;
+        at = next;
     }
     None
 }
@@ -141,6 +172,74 @@ fn next_cron(expr: &str, zone: &str, now: Time) -> Option<Time> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn due(window: &Value, at: &str) -> Option<String> {
+        let rules = json!({"schedules":{"distil":{"spec":{"schedule":{"window":window}}}}});
+        next(&rules, "distil", kit::clock::parse_stamp(at).unwrap()).map(utc_stamp)
+    }
+
+    #[test]
+    fn window_ticks_only_when_the_union_changes() {
+        let daily = |start: u16, end: u16| json!({"days":127,"start":start,"end":end});
+        let overnight = json!({"tz":"UTC","spans":[daily(1320,1440),daily(0,360)]});
+        let overlap = json!({"tz":"UTC","spans":[daily(60,180),daily(120,240)]});
+        let weekend = json!({"tz":"UTC","spans":[{"days":96,"start":0,"end":1440}]});
+        for (window, now, expected) in [
+            (overnight, "20261226T230000Z", "20261227T060000Z"),
+            (overlap, "20261226T013000Z", "20261226T040000Z"),
+            (weekend, "20261226T120000Z", "20261228T000000Z"),
+        ] {
+            assert_eq!(due(&window, now).as_deref(), Some(expected), "{window}");
+        }
+        let mut always = json!({"tz":"UTC","spans":[daily(0,1440)]});
+        assert_eq!(due(&always, "20260101T120000Z"), None);
+        always["except"] = json!(["2026-1-2"]);
+        for (now, expected) in [
+            ("20260101T120000Z", "20260102T000000Z"),
+            ("20260102T000000Z", "20260103T000000Z"),
+        ] {
+            assert_eq!(due(&always, now).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn window_ticks_follow_skipped_and_repeated_local_minutes() {
+        let london = json!({"tz":"Europe/London","spans":[{"days":127,"start":90,"end":150}]});
+        for (now, expected) in [
+            // The clock skips the opening and lands inside the window.
+            ("20260329T004500Z", "20260329T010000Z"),
+            ("20260329T010000Z", "20260329T013000Z"),
+            // The rollback closes the first occurrence before it opens again.
+            ("20261025T001500Z", "20261025T003000Z"),
+            ("20261025T003000Z", "20261025T010000Z"),
+            ("20261025T010000Z", "20261025T013000Z"),
+            ("20261025T013000Z", "20261025T023000Z"),
+        ] {
+            assert_eq!(due(&london, now).as_deref(), Some(expected), "{now}");
+        }
+        let skipped = json!({"tz":"Europe/London","spans":[{"days":127,"start":70,"end":80}]});
+        assert_eq!(
+            due(&skipped, "20260329T005959Z").as_deref(),
+            Some("20260330T001000Z")
+        );
+    }
+
+    #[test]
+    fn one_invalid_span_invalidates_the_window() {
+        for (days, start, end) in [
+            (0, 0, 60),
+            (128, 0, 60),
+            (257, 0, 60),
+            (1, -1, 60),
+            (1, 60, 60),
+            (1, 61, 60),
+            (1, 0, 1441),
+        ] {
+            let window = json!({"tz":"UTC","spans":[{"days":127,"start":60,"end":120},
+                {"days":days,"start":start,"end":end}]});
+            assert_eq!(due(&window, "20261226T000000Z"), None, "{window}");
+        }
+    }
 
     #[test]
     fn the_next_time_of_each_form_that_has_one() {

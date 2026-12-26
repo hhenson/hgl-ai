@@ -1868,6 +1868,22 @@ mod tests {
         }
         assert!(!text_of(&done, "asked").contains("next tick"));
 
+        // Two adjoining spans keep the window open all week. There is no
+        // tick to announce at their join or at the next local midnight.
+        let live = hub.doc_get(RULES).await.unwrap().unwrap();
+        let mut rules = live.value;
+        rules["schedules"]["distil"]["spec"]["schedule"] = json!({"window":{
+            "tz":"UTC","spans":[{"days":127,"start":0,"end":720},
+                                {"days":127,"start":720,"end":1440}]}});
+        hub.doc_update(RULES, rules, live.revision).await.unwrap();
+        let done = rig.look().await;
+        let waiting = text_of(&done, "lines");
+        assert!(
+            waiting.contains("next tick of the schedule distil"),
+            "{waiting}"
+        );
+        assert!(!waiting.contains("due at"), "{waiting}");
+
         let name = "doc.bridge.seat.control.desk";
         let live = rig.bridge.doc_get(name).await.unwrap().unwrap();
         let mut value = live.value;
