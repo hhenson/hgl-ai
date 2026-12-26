@@ -5,7 +5,7 @@
 //! `doc.state.unit.*` holds set aside, writes one `doc.notifier.item.<tick id>`, and advances
 //! [`RECORD`] only once a channel has taken that item.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use hgl_ai_kit::{
     Check, EventStep, Hub, HubError, Message, Place, Revision, Time,
@@ -51,9 +51,6 @@ const LINK_BYTES: usize = 1000;
 /// Cap on the serialized `Summary` kept inside a digest `doc.notifier.item.<tick id>`,
 /// leaving ample headroom below the hub's 1 MiB document limit (`kit/src/hub/nats.rs`).
 const SUMMARY_BYTES: usize = 512 * 1024;
-/// Cap on the serialized `pruned` ID set kept alongside a compacted `Summary`
-/// (`SUMMARY_BYTES + PRUNED_BYTES = 768 KiB`, still safely under the 1 MiB hub limit).
-const PRUNED_BYTES: usize = 256 * 1024;
 
 const SCAN_FILTERS: [&str; 4] = [QUESTION, ANSWER, LANDED, OVERRIDES];
 
@@ -101,10 +98,18 @@ pub struct DigestItem {
     pub after: u64,
     pub through: u64,
     pub summary: Summary,
-    /// Resolved question IDs already accounted for while `summary.extra_questions > 0`, so
-    /// repeated `prepare_send` passes across a partial `EVT` gap never subtract them twice.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub pruned: BTreeSet<String>,
+    /// Last retained question's `EVT` seq when `summary.compact` omitted overflow questions
+    /// (or `after` if all were omitted); every omitted question has `seq > omitted_after`.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub omitted_after: u64,
+    /// Fixed count of non-urgent `p2` question candidates in `(omitted_after, through]` at
+    /// assembly time (including any already resolved after `through`). Constant O(1) size.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub omitted_candidates: usize,
+    /// Count of previously-absorbed omitted questions (`seq > omitted_after`) later pruned from
+    /// `summary.questions` after their asks had already expired from `EVT`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub omitted_expired_pruned: usize,
 }
 
 /// One open `p2` question in the digest (v2's `crates/owner/src/digest.rs::Question`).
@@ -115,6 +120,8 @@ pub struct Question {
     pub seat: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub seq: u64,
 }
 
 /// Overrides in the window, counted by unit and way.
@@ -231,10 +238,6 @@ fn json_bytes(summary: &Summary) -> usize {
     serde_json::to_vec(summary)
         .map(|v| v.len())
         .unwrap_or(usize::MAX)
-}
-
-fn pruned_bytes(pruned: &BTreeSet<String>) -> usize {
-    pruned.iter().map(|id| id.len() + 3).sum::<usize>() + 2
 }
 
 /// Outcome of refreshing a pending digest item right before a send attempt.
@@ -669,25 +672,16 @@ pub(crate) async fn prepare_tick(
         if stale {
             return Ok(TickPlan::Done { has_item: false });
         }
-        let (mut summary, mut pruned) =
-            assemble_window(hub, cursor.through, msg.place.seq, from).await?;
-        if summary.is_empty() {
+        let chars = settings.tuning.title_chars as usize;
+        let (after, through) = (cursor.through, msg.place.seq);
+        let meta = assemble_item(hub, after, through, from, chars, SUMMARY_BYTES).await?;
+        if meta.summary.is_empty() {
             if advance_empty(hub, cursor.through, msg.place.seq).await? {
                 return Ok(TickPlan::Done { has_item: false });
             }
             continue;
         }
-        let chars = settings.tuning.title_chars as usize;
-        summary.compact(chars, SUMMARY_BYTES);
-        if summary.extra_questions == 0 {
-            pruned.clear();
-        }
-        return Ok(TickPlan::Create(DigestItem {
-            after: cursor.through,
-            through: msg.place.seq,
-            summary,
-            pruned,
-        }));
+        return Ok(TickPlan::Create(meta));
     }
 }
 
@@ -721,8 +715,9 @@ async fn materialize(
         .read_at(&Place::new(EVENTS, through_seq))
         .await?
         .filter(|m| m.env.id == tick_id);
-    let (mut summary, mut pruned) = assemble_window(hub, after_seq, through_seq, from).await?;
-    if summary.is_empty() {
+    let chars = settings.tuning.title_chars as usize;
+    let meta = assemble_item(hub, after_seq, through_seq, from, chars, SUMMARY_BYTES).await?;
+    if meta.summary.is_empty() {
         if let (Some(rules), Some(msg)) = (rules.as_ref(), tick_msg.as_ref()) {
             waker.take(rules, msg, false, false).await?;
         }
@@ -732,17 +727,6 @@ async fn materialize(
         waker.finish_hold(tick_id);
         return Ok(false);
     }
-    let chars = settings.tuning.title_chars as usize;
-    summary.compact(chars, SUMMARY_BYTES);
-    if summary.extra_questions == 0 {
-        pruned.clear();
-    }
-    let meta = DigestItem {
-        after: after_seq,
-        through: through_seq,
-        summary,
-        pruned,
-    };
     let waits = match (rules.as_ref(), tick_msg.as_ref()) {
         (Some(r), Some(m)) => wake::may_wait(r, m),
         _ => false,
@@ -831,60 +815,71 @@ pub(crate) async fn prepare_send(
         return Ok(DigestSend::Send);
     }
     let mut updated = meta.summary.clone();
-    let mut pruned = meta.pruned.clone();
-    let retained_before: Vec<String> = updated.questions.iter().map(|q| q.id.clone()).collect();
+    let mut expired_pruned = meta.omitted_expired_pruned;
+    let absorbed_before: Vec<String> = updated
+        .questions
+        .iter()
+        .filter(|q| meta.omitted_candidates > 0 && q.seq > meta.omitted_after)
+        .map(|q| q.id.clone())
+        .collect();
+    let prev_remaining_omitted = absorbed_before.len() + updated.extra_questions;
     prune_questions(hub, &mut updated.questions, meta.through).await?;
     let still_open: HashSet<&str> = updated.questions.iter().map(|q| q.id.as_str()).collect();
-    for id in retained_before {
-        if !still_open.contains(id.as_str()) {
-            pruned.insert(id);
-        }
-    }
+    let pruned_absorbed: Vec<String> = absorbed_before
+        .into_iter()
+        .filter(|id| !still_open.contains(id.as_str()))
+        .collect();
+    let newly_pruned_absorbed = pruned_absorbed.len();
+
     if updated.extra_questions > 0 {
-        // IDs were truncated to stay under `SUMMARY_BYTES`: re-scan the window when complete
-        // so answered omitted questions are not counted; across an `EVT` gap preserve the
-        // durable stored questions and record resolved IDs in `pruned` so repeated passes
-        // never subtract the same resolved question twice.
-        let scan = assemble_questions(hub, meta.after, meta.through, from).await?;
-        if !scan.gapped {
-            updated.questions = scan.open;
-            updated.extra_questions = 0;
-            pruned.clear();
-        } else {
+        if meta.omitted_candidates > 0 {
+            // Scan only the omitted tail `(omitted_after, through]`: every retained question
+            // has `seq <= omitted_after`, so expiring retained asks causes no gap here and
+            // resolved omitted counts never need an unbounded ID set.
+            let scan = assemble_questions(hub, meta.omitted_after, meta.through, from).await?;
+            for id in &pruned_absorbed {
+                if !scan.resolved.contains(id) {
+                    expired_pruned += 1;
+                }
+            }
             let ids = updated.questions.iter().map(|q| q.id.clone());
             let mut have: HashSet<String> = ids.collect();
-            let mut accounted = 0;
             for q in scan.open {
-                if !pruned.contains(&q.id) && have.insert(q.id.clone()) {
+                if have.insert(q.id.clone()) {
                     updated.questions.push(q);
-                    accounted += 1;
                 }
             }
-            let mut bytes = pruned_bytes(&pruned);
-            for id in scan.resolved {
-                if !have.contains(&id)
-                    && !pruned.contains(&id)
-                    && bytes + id.len() + 3 <= PRUNED_BYTES
-                {
-                    bytes += id.len() + 3;
-                    pruned.insert(id);
-                    accounted += 1;
-                }
+            let open_omitted = updated
+                .questions
+                .iter()
+                .filter(|q| q.seq > meta.omitted_after)
+                .count();
+            if !scan.gapped {
+                updated.extra_questions = 0;
+            } else {
+                let accounted = open_omitted + scan.resolved.len() + expired_pruned;
+                let scan_expired = meta.omitted_candidates.saturating_sub(accounted);
+                let prev_bound = prev_remaining_omitted
+                    .saturating_sub(newly_pruned_absorbed)
+                    .saturating_sub(open_omitted);
+                updated.extra_questions = scan_expired.min(prev_bound);
             }
-            updated.extra_questions = updated.extra_questions.saturating_sub(accounted);
+        } else {
+            let scan = assemble_questions(hub, meta.after, meta.through, from).await?;
+            if !scan.gapped {
+                updated.questions = scan.open;
+                updated.extra_questions = 0;
+            }
         }
         let chars = settings.tuning.title_chars as usize;
         updated.compact(chars, SUMMARY_BYTES);
-    }
-    if updated.extra_questions == 0 {
-        pruned.clear();
     }
     if updated.is_empty() {
         return Ok(DigestSend::Drop);
     }
     let (title, priority, link) = render(&updated, settings);
     let changed = updated != meta.summary
-        || pruned != meta.pruned
+        || expired_pruned != meta.omitted_expired_pruned
         || item.title != title
         || item.priority != priority
         || item.link != link;
@@ -896,7 +891,7 @@ pub(crate) async fn prepare_send(
     item.link = link;
     if let Some(meta) = item.digest.as_mut() {
         meta.summary = updated;
-        meta.pruned = pruned;
+        meta.omitted_expired_pruned = expired_pruned;
     }
     Ok(DigestSend::Updated)
 }
@@ -1055,14 +1050,19 @@ async fn assemble_questions(
     let mut questions = Vec::new();
     let mut candidates = HashSet::new();
     for id in scan.p2_order {
-        let Some((event_id, seat, title)) = scan.p2_map.remove(&id) else {
+        let Some((event_id, seat, title, seq)) = scan.p2_map.remove(&id) else {
             continue;
         };
         if has_item(hub, &event_id).await? {
             continue;
         }
         candidates.insert(id.clone());
-        questions.push(Question { id, seat, title });
+        questions.push(Question {
+            id,
+            seat,
+            title,
+            seq,
+        });
     }
     prune_questions(hub, &mut questions, through_seq).await?;
     for q in &questions {
@@ -1076,26 +1076,16 @@ async fn assemble_questions(
 }
 
 /// Scan `EVT` by place from `(after_seq, through_seq]`, skip events that already had their
-/// own immediate `doc.notifier.item.<id>` when handled, and read set-aside items from
-/// `doc.state.unit.*`.
-#[cfg(test)]
-pub(crate) async fn assemble(
+/// own immediate `doc.notifier.item.<id>` when handled, read set-aside items from
+/// `doc.state.unit.*`, and compact into a bounded [`DigestItem`].
+async fn assemble_item(
     hub: &dyn Hub,
     after_seq: u64,
     through_seq: u64,
     from: Time,
-) -> hub::Result<Summary> {
-    assemble_window(hub, after_seq, through_seq, from)
-        .await
-        .map(|(summary, _)| summary)
-}
-
-async fn assemble_window(
-    hub: &dyn Hub,
-    after_seq: u64,
-    through_seq: u64,
-    from: Time,
-) -> hub::Result<(Summary, BTreeSet<String>)> {
+    title_chars: usize,
+    max_bytes: usize,
+) -> hub::Result<DigestItem> {
     let filters: Vec<String> = SCAN_FILTERS.iter().map(|s| (*s).to_owned()).collect();
     let mut at = Place::new(EVENTS, after_seq);
     let through = Place::new(EVENTS, through_seq);
@@ -1120,27 +1110,23 @@ async fn assemble_window(
     // delivered urgently already has `doc.notifier.item.<id>` on the hub, regardless of
     // later rule changes.
     let mut questions = Vec::new();
-    let mut candidates = Vec::new();
+    let mut candidate_seqs = Vec::new();
     for id in scan.p2_order {
-        let Some((event_id, seat, title)) = scan.p2_map.remove(&id) else {
+        let Some((event_id, seat, title, seq)) = scan.p2_map.remove(&id) else {
             continue;
         };
         if has_item(hub, &event_id).await? {
             continue;
         }
-        candidates.push(id.clone());
-        questions.push(Question { id, seat, title });
+        candidate_seqs.push(seq);
+        questions.push(Question {
+            id,
+            seat,
+            title,
+            seq,
+        });
     }
     prune_questions(hub, &mut questions, through_seq).await?;
-    let still_open: HashSet<&str> = questions.iter().map(|q| q.id.as_str()).collect();
-    let mut pruned = BTreeSet::new();
-    let mut bytes = pruned_bytes(&pruned);
-    for id in candidates {
-        if !still_open.contains(id.as_str()) && bytes + id.len() + 3 <= PRUNED_BYTES {
-            bytes += id.len() + 3;
-            pruned.insert(id);
-        }
-    }
 
     let mut landings = Vec::new();
     for (event_id, line) in scan.landings {
@@ -1170,16 +1156,31 @@ async fn assemble_window(
         })
         .collect();
     let aside = read_asides(hub).await?;
-    Ok((
-        Summary {
-            questions,
-            landings,
-            overrides,
-            aside,
-            ..Summary::default()
-        },
-        pruned,
-    ))
+    let mut summary = Summary {
+        questions,
+        landings,
+        overrides,
+        aside,
+        ..Summary::default()
+    };
+    if !summary.is_empty() {
+        summary.compact(title_chars, max_bytes);
+    }
+    let (omitted_after, omitted_candidates) = if summary.extra_questions > 0 {
+        let split = summary.questions.last().map_or(after_seq, |q| q.seq);
+        let count = candidate_seqs.iter().filter(|&&seq| seq > split).count();
+        (split, count)
+    } else {
+        (0, 0)
+    };
+    Ok(DigestItem {
+        after: after_seq,
+        through: through_seq,
+        summary,
+        omitted_after,
+        omitted_candidates,
+        omitted_expired_pruned: 0,
+    })
 }
 
 async fn has_item(hub: &dyn Hub, event_id: &str) -> hub::Result<bool> {
@@ -1190,7 +1191,7 @@ async fn has_item(hub: &dyn Hub, event_id: &str) -> hub::Result<bool> {
 struct Scan {
     seen: HashSet<String>,
     p2_order: Vec<String>,
-    p2_map: BTreeMap<String, (String, String, String)>,
+    p2_map: BTreeMap<String, (String, String, String, u64)>,
     landings: Vec<(String, String)>,
     overrides: Vec<(String, String, String, bool)>,
 }
@@ -1215,8 +1216,10 @@ impl Scan {
                         {
                             let title = m.body["title"].as_str().unwrap_or_default().to_owned();
                             self.p2_order.push(asked.ask.clone());
-                            self.p2_map
-                                .insert(asked.ask, (m.env.id.clone(), asked.seat, title));
+                            self.p2_map.insert(
+                                asked.ask,
+                                (m.env.id.clone(), asked.seat, title, m.place.seq),
+                            );
                         }
                     }
                     Some("withdraw") => {
@@ -1224,7 +1227,7 @@ impl Scan {
                             && self
                                 .p2_map
                                 .get(&by.ask)
-                                .is_some_and(|(_, seat, _)| seat == &by.seat)
+                                .is_some_and(|(_, seat, ..)| seat == &by.seat)
                         {
                             self.p2_map.remove(&by.ask);
                         }
@@ -1595,6 +1598,7 @@ mod tests {
                 id: "q-00000002".into(),
                 seat: "seat-a".into(),
                 title: "Pick a token=SECRET".into(),
+                seq: 0,
             }],
             ..Summary::default()
         };
@@ -1612,6 +1616,7 @@ mod tests {
                     id: format!("q-{n:08x}"),
                     seat: "seat-a".into(),
                     title: format!("Question {n}"),
+                    seq: n as u64,
                 })
                 .collect(),
             landings: vec!["hgl-ai#365 (contracts)".into()],
@@ -1662,6 +1667,7 @@ mod tests {
                     id: format!("q-{n:08x}"),
                     seat: "seat-a".into(),
                     title: long.clone(),
+                    seq: (n + 1) as u64,
                 })
                 .collect(),
             landings: vec![long.clone(); 20],
@@ -1704,6 +1710,7 @@ mod tests {
                     id: format!("q-{n:08x}"),
                     seat: "seat-a".into(),
                     title: long.clone(),
+                    seq: (n + 1) as u64,
                 })
                 .collect(),
             landings: (0..25).map(|n| format!("demo#{n}")).collect(),
@@ -1720,6 +1727,11 @@ mod tests {
         assert_eq!(priority, Priority::High);
         assert!(title.starts_with("Digest: 1500 p2 questions, 25 landed\n"));
         assert!(title.len() + link.len() <= release::MOST_BYTES);
+    }
+
+    async fn compact_item(hub: &dyn Hub, through: u64, now: Time) -> DigestItem {
+        let item = assemble_item(hub, 0, through, now, 200, 180).await;
+        item.unwrap()
     }
 
     #[tokio::test]
@@ -1754,19 +1766,12 @@ mod tests {
         }
 
         // Force ID truncation (`extra_questions > 0`) while retaining the first question.
-        let mut summary = assemble(&hub, 0, last_seq, clock.now()).await.unwrap();
-        summary.compact(200, 180);
-        assert_eq!(summary.questions.len(), 1, "{summary:?}");
-        assert_eq!(summary.extra_questions, 2, "{summary:?}");
+        let meta = compact_item(&hub, last_seq, clock.now()).await;
+        assert_eq!(meta.summary.questions.len(), 1, "{meta:?}");
+        assert_eq!(meta.summary.extra_questions, 2, "{meta:?}");
 
         let s = settings();
-        let (title, priority, link) = render(&summary, &s);
-        let meta = DigestItem {
-            after: 0,
-            through: last_seq,
-            summary,
-            pruned: BTreeSet::new(),
-        };
+        let (title, priority, link) = render(&meta.summary, &s);
         let mut item = Item::digest_at("tick-1", meta, title, priority, link, clock.now());
 
         // Answer every omitted question while keeping the retained first question open.
@@ -1786,7 +1791,6 @@ mod tests {
         assert!(matches!(res, DigestSend::Updated));
         let meta = item.digest.as_ref().unwrap();
         assert_eq!(meta.summary.extra_questions, 0);
-        assert!(meta.pruned.is_empty());
         assert_eq!(meta.summary.questions.len(), 1);
         assert_eq!(item.title, "p2 question: Question 1");
         assert_eq!(item.link, "https://console.example/#thread/q-00000001");
@@ -1826,19 +1830,12 @@ mod tests {
         }
         let last_seq = places.last().unwrap().seq;
 
-        let mut summary = assemble(&hub, 0, last_seq, clock.now()).await.unwrap();
-        summary.compact(200, 180);
-        assert_eq!(summary.questions.len(), 1);
-        assert_eq!(summary.extra_questions, 2);
+        let meta = compact_item(&hub, last_seq, clock.now()).await;
+        assert_eq!(meta.summary.questions.len(), 1);
+        assert_eq!(meta.summary.extra_questions, 2);
 
         let s = settings();
-        let (title, priority, link) = render(&summary, &s);
-        let meta = DigestItem {
-            after: 0,
-            through: last_seq,
-            summary,
-            pruned: BTreeSet::new(),
-        };
+        let (title, priority, link) = render(&meta.summary, &s);
         let mut item = Item::digest_at("tick-1", meta, title, priority, link, clock.now());
 
         // Expire every ask event in the window while the retained question is still open.
@@ -1905,19 +1902,12 @@ mod tests {
         }
         let last_seq = places.last().unwrap().seq;
 
-        let mut summary = assemble(&hub, 0, last_seq, clock.now()).await.unwrap();
-        summary.compact(200, 180);
-        assert_eq!(summary.questions.len(), 1);
-        assert_eq!(summary.extra_questions, 2);
+        let meta = compact_item(&hub, last_seq, clock.now()).await;
+        assert_eq!(meta.summary.questions.len(), 1);
+        assert_eq!(meta.summary.extra_questions, 2);
 
         let s = settings();
-        let (title, priority, link) = render(&summary, &s);
-        let meta = DigestItem {
-            after: 0,
-            through: last_seq,
-            summary,
-            pruned: BTreeSet::new(),
-        };
+        let (title, priority, link) = render(&meta.summary, &s);
         let mut item = Item::digest_at("tick-1", meta, title, priority, link, clock.now());
         let mut item_all = item.clone();
 
@@ -1939,7 +1929,6 @@ mod tests {
         assert!(matches!(res, DigestSend::Updated));
         let meta = item.digest.as_ref().unwrap();
         assert_eq!(meta.summary.extra_questions, 0);
-        assert!(meta.pruned.is_empty());
         assert_eq!(meta.summary.questions.len(), 1);
         assert_eq!(item.title, "p2 question: Question 1");
         assert_eq!(item.link, "https://console.example/#thread/q-00000001");
@@ -1992,17 +1981,10 @@ mod tests {
             places.push(bridge.publish(draft).await.unwrap().place);
         }
         let last_seq = places.last().unwrap().seq;
-        let mut summary = assemble(&hub, 0, last_seq, clock.now()).await.unwrap();
-        summary.compact(200, 180);
-        assert_eq!(summary.questions.len(), 1);
-        assert_eq!(summary.extra_questions, 2);
-        let (title, priority, link) = render(&summary, &s);
-        let meta = DigestItem {
-            after: 0,
-            through: last_seq,
-            summary,
-            pruned: BTreeSet::new(),
-        };
+        let meta = compact_item(&hub, last_seq, clock.now()).await;
+        assert_eq!(meta.summary.questions.len(), 1);
+        assert_eq!(meta.summary.extra_questions, 2);
+        let (title, priority, link) = render(&meta.summary, &s);
         let mut item = Item::digest_at("tick-2", meta, title, priority, link, clock.now());
 
         // Expire omitted q-00000012 (still open); answer retained q-00000011 and omitted 13.
@@ -2031,12 +2013,135 @@ mod tests {
         assert!(meta.summary.questions.is_empty());
         assert_eq!(meta.summary.extra_questions, 1);
 
-        // Expiring q-00000011 too still leaves q-00000013 accounted for and extra_questions at 1.
+        // Expiring q-00000011 and q-00000013 too keeps extra_questions monotonically at 1.
         bus.remove(&places[0]);
+        let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
+        assert!(matches!(res, DigestSend::Send));
+        bus.remove(&places[2]);
         let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
         assert!(matches!(res, DigestSend::Send));
         let meta = item.digest.as_ref().unwrap();
         assert!(meta.summary.questions.is_empty());
         assert_eq!(meta.summary.extra_questions, 1);
+    }
+
+    #[tokio::test]
+    async fn prepare_send_handles_large_compacted_window_with_partial_gap_without_saturation() {
+        use hgl_ai_kit::{About, Clock as _, Draft, hub::memory::MemoryHub};
+        use serde_json::json;
+
+        let (bus, clock) = MemoryHub::scripted();
+        bus.unit("bridge", "bridge", true);
+        bus.grant("bridge", "evt.roles.>");
+        let bridge = bus.connect("bridge.host-a");
+        let owner = bus.connect("owner");
+        let hub = bus.connect("notifier");
+
+        let total = 300usize;
+        let mut places = Vec::with_capacity(total);
+        for i in 1..=total {
+            let id = format!("q-{i:08x}");
+            let body = json!({
+                "type": "ask",
+                "title": format!("Question {i}"),
+                "priority": "p2",
+                "question": "Which?",
+            });
+            let about = About {
+                ask: Some(id),
+                ..About::default()
+            };
+            let draft = Draft::new(QUESTION, body)
+                .id(format!("ask-{i}"))
+                .about(about)
+                .from_seat("seat-a", "implementor");
+            places.push(bridge.publish(draft).await.unwrap().place);
+        }
+        let last_seq = places.last().unwrap().seq;
+        let meta = compact_item(&hub, last_seq, clock.now()).await;
+        assert_eq!(meta.summary.questions.len(), 1);
+        assert_eq!(meta.summary.extra_questions, total - 1);
+        assert_eq!(meta.omitted_after, places[0].seq);
+        assert_eq!(meta.omitted_candidates, total - 1);
+
+        let s = settings();
+        let (title, priority, link) = render(&meta.summary, &s);
+        let mut item = Item::digest_at("tick-one", meta, title, priority, link, clock.now());
+
+        // Expire the retained ask and one omitted ask (`places[1]`, kept open); answer the rest.
+        bus.remove(&places[0]);
+        bus.remove(&places[1]);
+        for i in 1..=total {
+            if i == 2 {
+                continue;
+            }
+            let body = json!({
+                "id": format!("q-{i:08x}"),
+                "type": "answer",
+                "user": "github:owner",
+                "choice": "accept",
+            });
+            let draft = Draft::new(ANSWER, body).id(format!("ans-{i}"));
+            owner.publish(draft).await.unwrap();
+        }
+
+        let now = clock.now();
+        let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
+        assert!(matches!(res, DigestSend::Updated));
+        let meta = item.digest.as_ref().unwrap();
+        assert!(meta.summary.questions.is_empty());
+        assert_eq!(meta.summary.extra_questions, 1);
+        // Accounting is O(1) metadata independent of how many questions were resolved.
+        let encoded = serde_json::to_vec(meta).unwrap();
+        assert!(encoded.len() < 256, "constant metadata: {}", encoded.len());
+
+        // Second pass with identical state stays stable and does not double-subtract.
+        let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
+        assert!(matches!(res, DigestSend::Send));
+        assert_eq!(item.digest.as_ref().unwrap().summary.extra_questions, 1);
+
+        // When only retained asks expire and all 300 questions are answered, the digest drops.
+        let (bus, clock) = MemoryHub::scripted();
+        bus.unit("bridge", "bridge", true);
+        bus.grant("bridge", "evt.roles.>");
+        let bridge = bus.connect("bridge.host-a");
+        let owner = bus.connect("owner");
+        let hub = bus.connect("notifier");
+        let mut places = Vec::with_capacity(total);
+        for i in 1..=total {
+            let body = json!({
+                "type": "ask",
+                "title": format!("Question {i}"),
+                "priority": "p2",
+                "question": "Which?",
+            });
+            let about = About {
+                ask: Some(format!("q-{i:08x}")),
+                ..About::default()
+            };
+            let draft = Draft::new(QUESTION, body)
+                .id(format!("ask-{i}"))
+                .about(about)
+                .from_seat("seat-a", "implementor");
+            places.push(bridge.publish(draft).await.unwrap().place);
+        }
+        let last_seq = places.last().unwrap().seq;
+        let meta = compact_item(&hub, last_seq, clock.now()).await;
+        let (title, priority, link) = render(&meta.summary, &s);
+        let mut item = Item::digest_at("tick-all", meta, title, priority, link, clock.now());
+        bus.remove(&places[0]);
+        for i in 1..=total {
+            let body = json!({
+                "id": format!("q-{i:08x}"),
+                "type": "answer",
+                "user": "github:owner",
+                "choice": "accept",
+            });
+            let draft = Draft::new(ANSWER, body).id(format!("ans-{i}"));
+            owner.publish(draft).await.unwrap();
+        }
+        let now = clock.now();
+        let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
+        assert!(matches!(res, DigestSend::Drop));
     }
 }

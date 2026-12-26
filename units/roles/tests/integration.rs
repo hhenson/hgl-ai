@@ -186,7 +186,8 @@ cap)
         exit "$code"
     }
     if [ -f not-started ]; then
-        sed 's/"status":0/"status":1/;s/"command_status":0/"command_status":1/;s/"started":true/"started":false/' cap-record >&2
+        # The file can hold more edits of the result.
+        sed -e 's/"status":0/"status":1/;s/"command_status":0/"command_status":1/;s/"started":true/"started":false/' -f not-started cap-record >&2
         exit 1
     fi
     while [ "$1" != -- ]; do shift; done
