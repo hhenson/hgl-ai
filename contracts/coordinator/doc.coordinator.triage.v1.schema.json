@@ -20,7 +20,7 @@
         "to": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-          "description": "The control seat that the note is for."
+          "description": "The control seat that the note is for. Require `to` on every unfinished pass (reader check). Resend to that seat even if the rules change. An ended pass may omit it and is never resent."
         },
         "cause": {
           "type": "string",

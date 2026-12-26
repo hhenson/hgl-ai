@@ -1,0 +1,16 @@
+{
+  "env": {
+    "id": "renew-control",
+    "kind": "req.bridge.override",
+    "v": 3,
+    "time": "20261224T120000Z",
+    "sender": "operator",
+    "until": "20261224T120500Z",
+    "reply": "_INBOX.operator.renew-control"
+  },
+  "body": {
+    "way": "seat-renew",
+    "item": { "id": "control.desk_5fa", "at": 5, "host": "host-a" },
+    "reason": "The control seat document cannot be read."
+  }
+}

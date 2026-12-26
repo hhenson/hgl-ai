@@ -8,7 +8,7 @@
   ],
   "properties": {
     "event": {
-      "description": "The event that woke it: the first, where several were gathered.",
+      "description": "The first event gathered. Require `title` and `link` each to contain a non-whitespace character and no CR or LF (reader check).",
       "type": "object",
       "required": [
         "kind",
@@ -40,7 +40,7 @@
       }
     },
     "more": {
-      "description": "How many other events of the same subject were gathered into this wake. Absent: none.",
+      "description": "How many other events of the same subject were gathered into this wake. Require a positive count (reader check). Omit for none.",
       "type": "integer",
       "minimum": 0
     },
