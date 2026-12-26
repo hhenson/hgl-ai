@@ -12,6 +12,7 @@ use chrono::{DateTime, Utc};
 use hgl_ai_config::CommitIdentity;
 use serde::{Deserialize, Serialize};
 
+use super::port::BoxFuture;
 use super::store::LeaseIdentity;
 pub use crate::forge::git::{GitAuth, GitEndpoint};
 use crate::forge::git::{GitWorkspace, parse_ls_remote_head};
@@ -264,12 +265,15 @@ impl ReleaseWorkspace {
     /// returning `Ok(None)` when `.gitmodules` does not exist, `Ok(Some(map))` mapping
     /// `submodule_path -> url`, or an error when `.gitmodules` is malformed (FORGE-8).
     pub async fn read_gitmodules(&self, commit: &str) -> Result<Option<BTreeMap<String, String>>> {
-        read_gitmodules(commit, async |args| {
-            let out = self.run_raw(args, None, None).await?;
-            out.status
-                .success()
-                .then_some(out.stdout)
-                .ok_or_else(|| invalid(format!("git {} failed", args[0])))
+        let mut workspace = self;
+        read_gitmodules(commit, &mut workspace, |workspace, args| {
+            Box::pin(async move {
+                let out = workspace.run_raw(args, None, None).await?;
+                out.status
+                    .success()
+                    .then_some(out.stdout)
+                    .ok_or_else(|| invalid(format!("git {} failed", args[0])))
+            })
         })
         .await
     }
@@ -828,10 +832,12 @@ mod pin_metadata_tests {
         steps: &[(&[&str], GitReply<'_>)],
     ) -> Result<Option<BTreeMap<String, String>>> {
         let mut steps = steps.iter();
-        let result = read_gitmodules("app-tip", async |args| {
-            let (expected, reply) = steps.next().expect("unexpected Git command");
-            assert_eq!(args, *expected);
-            reply.map(<[u8]>::to_vec).map_err(invalid)
+        let result = read_gitmodules("app-tip", &mut steps, |steps, args| {
+            Box::pin(async move {
+                let (expected, reply) = steps.next().expect("unexpected Git command");
+                assert_eq!(args, *expected);
+                reply.map(<[u8]>::to_vec).map_err(invalid)
+            })
         })
         .await;
         assert!(steps.next().is_none(), "script has unused Git commands");
@@ -915,14 +921,18 @@ mod pin_metadata_tests {
     }
 }
 
-async fn read_gitmodules(
+async fn read_gitmodules<Context>(
     commit: &str,
-    mut git: impl AsyncFnMut(&[&str]) -> Result<Vec<u8>>,
+    ctx: &mut Context,
+    git: impl for<'a> Fn(&'a mut Context, &'a [&'a str]) -> BoxFuture<'a, Result<Vec<u8>>>,
 ) -> Result<Option<BTreeMap<String, String>>> {
     // A tree lookup can prove absence even when a listed blob cannot be read.
-    let entry = git(&["ls-tree", "--name-only", "-z", commit, "--", ".gitmodules"])
-        .await
-        .map_err(|_| invalid("FORGE-8: incomplete pin inventory — could not list .gitmodules"))?;
+    let entry = git(
+        ctx,
+        &["ls-tree", "--name-only", "-z", commit, "--", ".gitmodules"],
+    )
+    .await
+    .map_err(|_| invalid("FORGE-8: incomplete pin inventory — could not list .gitmodules"))?;
     match entry.as_slice() {
         b"" => return Ok(None),
         b".gitmodules\0" => {}
@@ -936,7 +946,7 @@ async fn read_gitmodules(
     let spec = format!("{commit}:.gitmodules");
     let size_error =
         || invalid("FORGE-8: incomplete pin inventory — could not read .gitmodules size");
-    let size = git(&["cat-file", "-s", &spec])
+    let size = git(ctx, &["cat-file", "-s", &spec])
         .await
         .map_err(|_| size_error())?;
     let size = std::str::from_utf8(&size)
@@ -946,7 +956,7 @@ async fn read_gitmodules(
     if size > MAX_GITMODULES_BYTES {
         return Err(invalid("FORGE-8: .gitmodules exceeds size limit"));
     }
-    let config = git(&["config", "--blob", &spec, "--null", "--list"])
+    let config = git(ctx, &["config", "--blob", &spec, "--null", "--list"])
         .await
         .map_err(|_| {
             invalid("FORGE-8: incomplete pin inventory — unreadable or malformed .gitmodules")
