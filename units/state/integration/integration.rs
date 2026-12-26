@@ -16,9 +16,9 @@ use std::{
     sync::Arc,
 };
 
-#[path = "support/inputs.rs"]
+#[path = "../tests/support/inputs.rs"]
 mod inputs;
-#[path = "support/staged.rs"]
+#[path = "../tests/support/staged.rs"]
 mod staged;
 
 fn layout() -> Layout {
@@ -142,6 +142,7 @@ async fn a_backlog_round_writes_the_queue_and_survives_a_restart() {
     assert_eq!(repos, ["zed", "gamma", "alpha", "beta", "hgl-ai"]);
 }
 
+#[path = "../tests/support/mod.rs"]
 mod support;
 
 #[tokio::test]
