@@ -35,10 +35,16 @@ fn passes_the_example_and_prints_each_layer_with_tokens_and_cap() {
         &[&summary, "layers: pass"],
     );
 
+    for args in [&["context/core.md"][..], &["context/core.md", "--json"]] {
+        let single = repo.assert_both_forms(COMMAND, args, 0, &[]);
+        let repeated: Vec<_> = args.iter().copied().chain(["context/core.md"]).collect();
+        assert_eq!(repo.assert_both_forms(COMMAND, &repeated, 0, &[]), single);
+    }
     let (stdout, _) = repo.assert_both_forms(COMMAND, &["context/core.md", "--json"], 0, &[]);
     let result: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(result["checked"], 1);
     assert_eq!(result["rules"], serde_json::json!([]));
+    assert_eq!(result["layers"].as_array().unwrap().len(), 1);
     assert_eq!(result["layers"][0]["file"], "context/core.md");
     assert_eq!(result["layers"][0]["layer"], "core");
     assert_eq!(result["layers"][0]["tokens"], tokens);
@@ -305,4 +311,11 @@ fn rule_reports_and_counts_only_the_named_rules() {
         2,
         &["--rule needs"],
     );
+    let (stdout, _) = repo.assert_both_forms(
+        COMMAND,
+        &["context/core.md", "--rule", "--rule=layer-record", "--json"],
+        2,
+        &["--rule needs"],
+    );
+    assert!(stdout.is_empty());
 }

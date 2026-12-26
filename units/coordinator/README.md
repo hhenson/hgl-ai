@@ -42,8 +42,11 @@ State reads the same events and can be behind. A task whose document is not
 there yet, or not yet folded through its label, waits in
 `doc.coordinator.waits`, and its label is done: no other task stops (#3559).
 The watcher follows the document and publishes a `task-caught-up` decision
-once state has folded that far. The coordinator then picks the worker. The
-health check `task-documents` names the tasks that wait, and does not fail.
+once state has folded that far. The coordinator then picks the worker. If an
+open operator bind stood in the way, its refusal records that another wake
+is due. The coordinator publishes it after saving the refusal and before
+clearing the step timer. The health check `task-documents` names the tasks
+that wait, and does not fail.
 
 A task takes a place of `tasks_in_hand` while its implementor is bound or about
 to be bound, with a turn running or not, until the task ends or the worker is
@@ -256,8 +259,9 @@ does not show. Both are as before.
 An allowance comes back with no event of a task (#2994). A task that is refused
 while N and its repository have room is listed in `doc.coordinator.allowances`
 with each account and model of the mix that usage holds back. The watcher
-follows `doc.usage.account.*`, and the times at which a spent window resets or a
-reservation ends. When a listed account can be used again it publishes one
+follows `doc.usage.account.*` and checks again when a spent window resets, a
+reservation ends or its clock catches up to a reading's collection time.
+When a listed account can be used again it publishes one
 `allowance-reset` decision. The coordinator then routes the waiting reviews and
 offers the room. A task that is refused again is listed anew, so nothing repeats
 until the next reset. While N is full nothing is listed, since the end that makes
@@ -279,16 +283,18 @@ A turn can end on a spent allowance (`evt.bridge.turn` `ended`, outcome `quota`)
 before a reading shows it, and the bridge ends its note with it (#4135). From
 then on its account counts as spent, for every task, until a reading collected
 after the turn's end: the bridge holds the login back by the same rule. The list
-keeps the time by login (`ran_out`). The request then goes out again, once:
+keeps the time by the turn's host and login (`ran_out_by_host`). Older entries
+without a host (`ran_out`) still apply to every host with that login. The
+request then goes out again, once:
 
 - a review that stands and has no receipt is planned anew. The next account that
   the mix offers and the review rule allows gets it under a new binding. The
   answer to a dispute waits for its own account;
 - an implementor with no Ready in hand gets the coordinator's last note to it
-  again, with the rule `allowance-spent`. If its own account has room by a later
-  reading, it keeps its binding and so its session. Else another account is
-  bound. The bridge refuses another host while a push is owed on the first, so
-  the picker waits for `round-end-done` there.
+  again, with the rule `allowance-spent`. If a later reading gives its account
+  room on the same host, it keeps its binding and so its session. A login that
+  moved needs a new binding. The bridge refuses another host while a push is
+  owed on the first, so the picker waits for `round-end-done` there.
 
 If no account has room, the task is listed as above and the `allowance-reset`
 decision sends the request. The same if the bridge refuses the implementor's
@@ -1550,7 +1556,8 @@ the note waits until the hold ends, also for a worker that is bound already.
 An `assign` is refused, with what stands in the way, while a turn of the worker
 runs, while its last note is not over (`doc.bridge.note.*` has no end), and
 once the task is over. A bind that the bridge refuses refuses the step too, and
-the task waits on as before.
+the task waits on as before. The row keeps the refused request and reason so
+that recovering its wake gives the same answer without another bind.
 
 The step is saved in the task's row before anything goes out, and its IDs come
 from the request. A restart finishes it once. Its decision has the rule
