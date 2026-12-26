@@ -991,6 +991,13 @@ impl Lane {
                 .unwrap()
                 .push(json!({"plan":1,"full":full}));
         }
+        // Older checks passes did not run compile with the trusted proof input.
+        if driver::checks_unit(b["repo"].as_str().unwrap_or_default(), b["unit"].as_str()) {
+            input
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"checks_proof":1}));
+        }
         Some(hex::encode(Sha256::digest(input.to_string())))
     }
 
@@ -1240,6 +1247,11 @@ impl Lane {
         // A marked step's result follows its exact comparison inputs, never
         // the tree alone. The driver decides the skip from the same options.
         let planning = compare::planning(b, purpose)?;
+        if let Some(base) = driver::checks_proof_base(&recipe, &ws, &planning, meta.builder_job)
+            .map_err(anyhow::Error::msg)?
+        {
+            inputs["checks_proof_base"] = base.into();
+        }
         if let Some(c) = compare::comparison(&recipe, &ws, id) {
             inputs["compare"] = c;
         }
