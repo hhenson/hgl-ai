@@ -93,6 +93,11 @@ struct ReferencePaths<'a> {
     checkout: Option<&'a Path>,
 }
 
+struct ReferenceTarget {
+    path: String,
+    traversable: bool,
+}
+
 impl ReferencePaths<'_> {
     fn is_link(&self, path: &str) -> bool {
         self.links.contains(path)
@@ -119,9 +124,12 @@ impl ReferencePaths<'_> {
 
     /// Reject links before normalization. A canceled component must have been
     /// a directory, even when its name does not occur in the normalized path.
-    fn target(&self, caller: &str, file: &str) -> Option<String> {
+    fn target(&self, caller: &str, file: &str) -> Option<ReferenceTarget> {
         if file.is_empty() {
-            return Some(caller.to_owned());
+            return Some(ReferenceTarget {
+                path: caller.to_owned(),
+                traversable: true,
+            });
         }
         if file.starts_with('/')
             || matches!(file.rsplit('/').next()?, "" | "." | "..")
@@ -131,13 +139,12 @@ impl ReferencePaths<'_> {
         }
         let (parent, _) = caller.rsplit_once('/')?;
         let mut parts: Vec<_> = parent.split('/').collect();
+        let mut traversable = true;
         for part in file.split('/') {
             match part {
                 "" | "." => {}
                 ".." => {
-                    if !self.is_directory(&parts.join("/")) {
-                        return None;
-                    }
+                    traversable &= self.is_directory(&parts.join("/"));
                     parts.pop()?;
                 }
                 _ => {
@@ -148,8 +155,9 @@ impl ReferencePaths<'_> {
                 }
             }
         }
-        let target = parts.join("/");
-        target.starts_with(DIR).then_some(target)
+        let path = parts.join("/");
+        path.starts_with(DIR)
+            .then_some(ReferenceTarget { path, traversable })
     }
 }
 
@@ -157,6 +165,8 @@ impl ReferencePaths<'_> {
 struct Aliases {
     files: Vec<(String, Value)>,
     missing: BTreeSet<(String, String)>,
+    resolved: BTreeMap<(String, String), String>,
+    blocked: BTreeSet<(String, String)>,
     incomplete: bool,
 }
 
@@ -185,15 +195,21 @@ fn aliases(
     }
     let mut seen = BTreeSet::new();
     while let Some((caller, file)) = pending.pop() {
-        let Some(path) = references.target(&caller, &file) else {
+        let Some(ReferenceTarget { path, traversable }) = references.target(&caller, &file) else {
             result.incomplete = true;
             continue;
         };
+        if !traversable {
+            result.incomplete = true;
+            result.blocked.insert((caller, file));
+            continue;
+        }
         if !paths.contains(path.as_str()) {
             result.incomplete = true;
             result.missing.insert((caller, path));
             continue;
         }
+        result.resolved.insert((caller, file), path.clone());
         if schemas.contains_key(path.as_str()) || !seen.insert(path.clone()) {
             continue;
         }
@@ -427,15 +443,27 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
     for (path, value) in &head_aliases.files {
         new_schemas.insert(path, value);
     }
-    // A removed schema can break a caller whose file did not change.
-    for (caller, target) in &head_aliases.missing {
-        if was.contains(target.as_str()) {
-            report.push(Finding::new(
-                "version-in-use",
-                caller,
-                format!("references removed file {target}"),
-            ));
+    // A removed schema can break a caller whose file did not change. When a
+    // canceled directory is also gone, use the same reference's base target.
+    let mut missing: BTreeSet<_> = head_aliases
+        .missing
+        .iter()
+        .filter(|(_, target)| was.contains(target.as_str()))
+        .map(|(caller, target)| (caller, target))
+        .collect();
+    for reference in &head_aliases.blocked {
+        if let Some(target) = base_aliases.resolved.get(reference)
+            && !present.contains(target.as_str())
+        {
+            missing.insert((&reference.0, target));
         }
+    }
+    for (caller, target) in missing {
+        report.push(Finding::new(
+            "version-in-use",
+            caller,
+            format!("references removed file {target}"),
+        ));
     }
     for path in &added {
         if !classify(path).is_some_and(|(_, kind)| kind == "schema") {
@@ -449,7 +477,10 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
         }
         let carries_state = !head_refs.contains_link(path)
             && schema::requires_level_with(path, schema, &new_schemas, &|caller, file| {
-                head_refs.target(caller, file)
+                head_refs
+                    .target(caller, file)
+                    .filter(|target| target.traversable)
+                    .map(|target| target.path)
             });
         if carries_state || prior_major_has_level(base.as_ref(), &base_paths, path)? {
             report.push(Finding::new(

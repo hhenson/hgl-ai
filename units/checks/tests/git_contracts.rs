@@ -350,6 +350,10 @@ fn an_already_broken_reference_does_not_prevent_removing_an_unused_file() {
         assert!(!validate().is_empty());
         if intermediate_is_directory {
             run(&repo, 3, &[caller, "version-in-use", payload]);
+            repo.git(&["rm", "-q", "contracts/demo/sub/keep"]);
+            assert!(!repo.root().join("contracts/demo/sub").exists());
+            assert!(!validate().is_empty());
+            run(&repo, 3, &[caller, "version-in-use", payload]);
         } else {
             run(&repo, 0, &["contracts: pass"]);
         }
