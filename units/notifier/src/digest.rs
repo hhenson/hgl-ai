@@ -931,10 +931,9 @@ async fn create_item(
             let doc = hub.doc_get(&item_name).await?;
             doc.and_then(|d| serde_json::from_value::<Item>(d.value).ok())
         }
-        Err(e) => {
-            delete_overflow(hub, tick_id, &oid, parts).await;
-            return Err(e);
-        }
+        // Uncertain outcome (e.g. write timeout): `doc_create` may have committed with `oid`,
+        // so keep its shards until settlement or startup `restore` reconciles references.
+        Err(e) => return Err(e),
     };
     match stored {
         Some(item) if item.state == ItemState::Unsent => {
@@ -1002,27 +1001,33 @@ async fn prepare_send_bounded(
     };
     let chars = settings.tuning.title_chars as usize;
 
-    if meta.overflow_parts > 0 && !meta.overflow_id.is_empty() {
-        let loaded = read_overflow(hub, &item.id, &meta.overflow_id, meta.overflow_parts).await?;
-        if let Some(extra) = loaded {
-            let mut all = updated.questions.clone();
-            all.extend(extra);
-            let before = all.len();
-            prune_questions(hub, &mut all, meta.through).await?;
-            if all.len() < before {
-                updated.questions = all;
-                updated.extra_questions = 0;
-                let omitted = updated.compact_overflow(chars, max_bytes);
-                let (oid, parts) = write_overflow(hub, &item.id, &omitted, part_bytes).await?;
-                swap.old = Some((meta.overflow_id.clone(), meta.overflow_parts));
-                if parts > 0 {
-                    swap.new = Some((oid.clone(), parts));
-                }
-                new_overflow_id = oid;
-                new_overflow_parts = parts;
-            }
+    if meta.overflow_parts > 0 {
+        let loaded = if meta.overflow_id.is_empty() {
+            None
         } else {
-            prune_questions(hub, &mut updated.questions, meta.through).await?;
+            read_overflow(hub, &item.id, &meta.overflow_id, meta.overflow_parts).await?
+        };
+        let Some(extra) = loaded else {
+            return Err(HubError::Invalid(format!(
+                "digest {} is missing overflow shard {}",
+                item.id, meta.overflow_id
+            )));
+        };
+        let mut all = updated.questions.clone();
+        all.extend(extra);
+        let before = all.len();
+        prune_questions(hub, &mut all, meta.through).await?;
+        if all.len() < before {
+            updated.questions = all;
+            updated.extra_questions = 0;
+            let omitted = updated.compact_overflow(chars, max_bytes);
+            let (oid, parts) = write_overflow(hub, &item.id, &omitted, part_bytes).await?;
+            swap.old = Some((meta.overflow_id.clone(), meta.overflow_parts));
+            if parts > 0 {
+                swap.new = Some((oid.clone(), parts));
+            }
+            new_overflow_id = oid;
+            new_overflow_parts = parts;
         }
     } else {
         prune_questions(hub, &mut updated.questions, meta.through).await?;
@@ -1078,6 +1083,27 @@ pub(crate) async fn prune_pending(
     queue: &Queue,
     waker: &Waker,
 ) -> hub::Result<()> {
+    prune_pending_bounded(
+        hub,
+        from,
+        settings,
+        queue,
+        waker,
+        SUMMARY_BYTES,
+        OVERFLOW_PART_BYTES,
+    )
+    .await
+}
+
+async fn prune_pending_bounded(
+    hub: &dyn Hub,
+    from: Time,
+    settings: &Settings,
+    queue: &Queue,
+    waker: &Waker,
+    max_bytes: usize,
+    part_bytes: usize,
+) -> hub::Result<()> {
     loop {
         let (cursor, _) = load(hub).await?;
         let Some(pending) = cursor.pending else {
@@ -1101,7 +1127,7 @@ pub(crate) async fn prune_pending(
         if item.state != ItemState::Unsent {
             return Ok(());
         }
-        match prepare_send(hub, &mut item, from, settings).await? {
+        match prepare_send_bounded(hub, &mut item, from, settings, max_bytes, part_bytes).await? {
             DigestSend::Send => return Ok(()),
             DigestSend::Drop => {
                 let after = item.digest.as_ref().map_or(cursor.through, |d| d.after);
@@ -1132,10 +1158,9 @@ pub(crate) async fn prune_pending(
                     Err(HubError::Conflict { .. }) => {
                         swap.finish(hub, &item.id, false).await;
                     }
-                    Err(e) => {
-                        swap.finish(hub, &item.id, false).await;
-                        return Err(e);
-                    }
+                    // Uncertain outcome (e.g. write timeout): keep new shards until
+                    // settlement or startup `restore` reconciles references.
+                    Err(e) => return Err(e),
                 }
             }
         }
@@ -2502,5 +2527,396 @@ mod tests {
 
         let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
         assert!(matches!(res, DigestSend::Send));
+    }
+
+    struct LostReplyHub {
+        inner: std::sync::Arc<dyn Hub>,
+        drop_create: std::sync::Mutex<Option<String>>,
+        drop_update: std::sync::Mutex<Option<String>>,
+    }
+
+    impl LostReplyHub {
+        fn new(
+            inner: std::sync::Arc<dyn Hub>,
+            drop_create: Option<&str>,
+            drop_update: Option<&str>,
+        ) -> Self {
+            Self {
+                inner,
+                drop_create: std::sync::Mutex::new(drop_create.map(str::to_owned)),
+                drop_update: std::sync::Mutex::new(drop_update.map(str::to_owned)),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Hub for LostReplyHub {
+        fn identity(&self) -> &str {
+            self.inner.identity()
+        }
+
+        fn host(&self) -> Option<&str> {
+            self.inner.host()
+        }
+
+        fn clock(&self) -> std::sync::Arc<dyn hgl_ai_kit::Clock> {
+            self.inner.clock()
+        }
+
+        async fn publish(&self, event: hgl_ai_kit::Draft) -> hub::Result<hgl_ai_kit::SendReceipt> {
+            self.inner.publish(event).await
+        }
+
+        async fn send_note(
+            &self,
+            seat: &str,
+            note: hgl_ai_kit::Draft,
+        ) -> hub::Result<hgl_ai_kit::SendReceipt> {
+            self.inner.send_note(seat, note).await
+        }
+
+        async fn send_note_to(
+            &self,
+            seat: &hgl_ai_kit::Seat,
+            note: hgl_ai_kit::Draft,
+        ) -> hub::Result<hgl_ai_kit::SendReceipt> {
+            self.inner.send_note_to(seat, note).await
+        }
+
+        async fn request(
+            &self,
+            request: hgl_ai_kit::Draft,
+            until: Time,
+        ) -> hub::Result<hgl_ai_kit::Answer> {
+            self.inner.request(request, until).await
+        }
+
+        async fn requests(&self, unit: &str) -> hub::Result<hgl_ai_kit::Deliveries> {
+            self.inner.requests(unit).await
+        }
+
+        async fn pass(
+            &self,
+            request: &Message,
+            host: &str,
+        ) -> hub::Result<hgl_ai_kit::SendReceipt> {
+            self.inner.pass(request, host).await
+        }
+
+        async fn answer(&self, request: &Message, body: Value) -> hub::Result<()> {
+            self.inner.answer(request, body).await
+        }
+
+        async fn consume(
+            &self,
+            durable: &str,
+            filters: &[String],
+        ) -> hub::Result<hgl_ai_kit::Deliveries> {
+            self.inner.consume(durable, filters).await
+        }
+
+        async fn note_inbox(
+            &self,
+            durable: &str,
+            seat: &hgl_ai_kit::Seat,
+        ) -> hub::Result<hgl_ai_kit::NoteInbox> {
+            self.inner.note_inbox(durable, seat).await
+        }
+
+        async fn control_inbox(
+            &self,
+            durable: &str,
+            name: &str,
+        ) -> hub::Result<hgl_ai_kit::NoteInbox> {
+            self.inner.control_inbox(durable, name).await
+        }
+
+        async fn fetch(&self, id: &str) -> hub::Result<Option<Message>> {
+            self.inner.fetch(id).await
+        }
+
+        async fn read_at(&self, place: &Place) -> hub::Result<Option<Message>> {
+            self.inner.read_at(place).await
+        }
+
+        async fn events_tail(&self) -> hub::Result<Place> {
+            self.inner.events_tail().await
+        }
+
+        async fn stream_state(&self, of: &str) -> hub::Result<hgl_ai_kit::StreamState> {
+            self.inner.stream_state(of).await
+        }
+
+        async fn event_next(
+            &self,
+            filters: &[String],
+            after: &Place,
+            through: &Place,
+        ) -> hub::Result<EventStep> {
+            self.inner.event_next(filters, after, through).await
+        }
+
+        async fn settled(&self, identity: &str, durable: &str, place: &Place) -> hub::Result<bool> {
+            self.inner.settled(identity, durable, place).await
+        }
+
+        async fn doc_get(&self, name: &str) -> hub::Result<Option<hgl_ai_kit::Doc>> {
+            self.inner.doc_get(name).await
+        }
+
+        async fn doc_get_at(
+            &self,
+            name: &str,
+            revision: Revision,
+        ) -> hub::Result<Option<hgl_ai_kit::Doc>> {
+            self.inner.doc_get_at(name, revision).await
+        }
+
+        async fn doc_create(&self, name: &str, value: Value) -> hub::Result<Revision> {
+            let rev = self.inner.doc_create(name, value).await?;
+            let mut drop_it = self.drop_create.lock().unwrap();
+            if drop_it.as_deref() == Some(name) {
+                *drop_it = None;
+                return Err(HubError::Unreachable {
+                    url: "test".into(),
+                    reason: "lost create reply".into(),
+                });
+            }
+            Ok(rev)
+        }
+
+        async fn doc_update(
+            &self,
+            name: &str,
+            value: Value,
+            revision: Revision,
+        ) -> hub::Result<Revision> {
+            let rev = self.inner.doc_update(name, value, revision).await?;
+            let mut drop_it = self.drop_update.lock().unwrap();
+            if drop_it.as_deref() == Some(name) {
+                *drop_it = None;
+                return Err(HubError::Unreachable {
+                    url: "test".into(),
+                    reason: "lost update reply".into(),
+                });
+            }
+            Ok(rev)
+        }
+
+        async fn doc_delete(&self, name: &str, revision: Revision) -> hub::Result<()> {
+            self.inner.doc_delete(name, revision).await
+        }
+
+        async fn doc_watch(&self, name: &str) -> hub::Result<hgl_ai_kit::Revisions> {
+            self.inner.doc_watch(name).await
+        }
+
+        async fn doc_watch_all(&self, prefix: &str) -> hub::Result<hgl_ai_kit::Revisions> {
+            self.inner.doc_watch_all(prefix).await
+        }
+
+        async fn doc_hold(&self, prefix: &str) -> hub::Result<hgl_ai_kit::Held> {
+            self.inner.doc_hold(prefix).await
+        }
+
+        async fn doc_keys(&self, prefix: &str) -> hub::Result<Vec<String>> {
+            self.inner.doc_keys(prefix).await
+        }
+    }
+
+    #[tokio::test]
+    async fn overflow_shards_survive_lost_write_replies_and_missing_part_blocks_dispatch() {
+        use std::sync::Arc;
+
+        use hgl_ai_kit::{About, Clock as _, Draft, hub::memory::MemoryHub};
+        use serde_json::json;
+
+        let s = settings();
+
+        // 1. Committed `doc_create` with lost reply: shard stays intact across replay/restart.
+        let (bus, clock) = MemoryHub::scripted();
+        bus.unit("bridge", "bridge", true);
+        bus.grant("bridge", "evt.roles.>");
+        let bridge = bus.connect("bridge.host-a");
+        let owner = bus.connect("owner");
+        let hub: Arc<dyn Hub> = Arc::new(bus.connect("notifier"));
+
+        let mut last_seq = 0;
+        for (i, id) in [(1, "q-00000001"), (2, "q-00000002"), (3, "q-00000003")] {
+            let body = json!({
+                "type": "ask",
+                "title": format!("Question {i}"),
+                "priority": "p2",
+                "question": "Which?",
+            });
+            let about = About {
+                ask: Some(id.into()),
+                ..About::default()
+            };
+            let draft = Draft::new(QUESTION, body)
+                .id(format!("ask-{i}"))
+                .about(about)
+                .from_seat("seat-a", "implementor");
+            last_seq = bridge.publish(draft).await.unwrap().place.seq;
+        }
+        let now = clock.now();
+        let prepared = assemble_item(hub.as_ref(), 0, last_seq, now, 200, 180)
+            .await
+            .unwrap();
+        assert_eq!(prepared.meta.summary.questions.len(), 1);
+        assert_eq!(prepared.meta.summary.extra_questions, 2);
+
+        let lost = LostReplyHub::new(hub.clone(), Some("doc.notifier.item.tick-lost-1"), None);
+        let queue = Queue::default();
+        let err = create_item(&lost, "tick-lost-1", prepared, &s, &queue, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HubError::Unreachable { .. }));
+
+        // Simulate restart: item committed on hub, recover_unsent claims it, prune_overflow
+        // retains its shard, and answering all three drops cleanly with no phantom count.
+        let doc = hub
+            .doc_get("doc.notifier.item.tick-lost-1")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut item: Item = serde_json::from_value(doc.value).unwrap();
+        assert_eq!(item.digest.as_ref().unwrap().overflow_parts, 1);
+        assert!(recover_unsent(hub.as_ref(), &item).await.unwrap());
+        let mut keep = BTreeSet::new();
+        keep.insert(overflow_prefix(&item).unwrap());
+        prune_overflow(hub.as_ref(), &keep).await.unwrap();
+
+        for (i, id) in [(1, "q-00000001"), (2, "q-00000002"), (3, "q-00000003")] {
+            let body = json!({
+                "id": id,
+                "type": "answer",
+                "user": "github:owner",
+                "choice": "accept",
+            });
+            owner
+                .publish(Draft::new(ANSWER, body).id(format!("ans-{i}")))
+                .await
+                .unwrap();
+        }
+        let res = prepare_send(hub.as_ref(), &mut item, now, &s)
+            .await
+            .unwrap();
+        assert!(matches!(res, DigestSend::Drop));
+
+        // 2. Committed replacement `doc_update` with lost reply: new shard stays intact across
+        // restart reconciliation and clears when the remaining questions are answered.
+        let (bus, clock) = MemoryHub::scripted();
+        bus.unit("bridge", "bridge", true);
+        bus.grant("bridge", "evt.roles.>");
+        let bridge = bus.connect("bridge.host-a");
+        let owner = bus.connect("owner");
+        let hub: Arc<dyn Hub> = Arc::new(bus.connect("notifier"));
+
+        let mut last_seq = 0;
+        for (i, id) in [
+            (1, "q-00000011"),
+            (2, "q-00000012"),
+            (3, "q-00000013"),
+            (4, "q-00000014"),
+        ] {
+            let body = json!({
+                "type": "ask",
+                "title": format!("Question {i}"),
+                "priority": "p2",
+                "question": "Which?",
+            });
+            let about = About {
+                ask: Some(id.into()),
+                ..About::default()
+            };
+            let draft = Draft::new(QUESTION, body)
+                .id(format!("ask-{i}"))
+                .about(about)
+                .from_seat("seat-a", "implementor");
+            last_seq = bridge.publish(draft).await.unwrap().place.seq;
+        }
+        let now = clock.now();
+        let prepared = assemble_item(hub.as_ref(), 0, last_seq, now, 200, 180)
+            .await
+            .unwrap();
+        assert_eq!(prepared.meta.summary.questions.len(), 1);
+        assert_eq!(prepared.meta.summary.extra_questions, 3);
+        let queue = Queue::default();
+        assert!(
+            create_item(hub.as_ref(), "tick-lost-2", prepared, &s, &queue, None)
+                .await
+                .unwrap()
+        );
+        let doc = hub
+            .doc_get("doc.notifier.item.tick-lost-2")
+            .await
+            .unwrap()
+            .unwrap();
+        let before_item: Item = serde_json::from_value(doc.value).unwrap();
+        let old_oid = before_item.digest.as_ref().unwrap().overflow_id.clone();
+
+        for (i, id) in [(1, "q-00000011"), (4, "q-00000014")] {
+            let body = json!({
+                "id": id,
+                "type": "answer",
+                "user": "github:owner",
+                "choice": "accept",
+            });
+            owner
+                .publish(Draft::new(ANSWER, body).id(format!("ans-{i}")))
+                .await
+                .unwrap();
+        }
+        let lost = LostReplyHub::new(hub.clone(), None, Some("doc.notifier.item.tick-lost-2"));
+        let waker = Waker {
+            hub: hub.clone(),
+            live: Arc::new(crate::settings::Live::fixed(s.clone())),
+            stir: Arc::default(),
+            hold_lock: tokio::sync::Mutex::new(()),
+            pending: std::sync::Mutex::default(),
+        };
+        let err = prune_pending_bounded(&lost, now, &s, &queue, &waker, 180, OVERFLOW_PART_BYTES)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HubError::Unreachable { .. }));
+
+        // Restart reconciliation drops the superseded shard and preserves the committed one.
+        let doc = hub
+            .doc_get("doc.notifier.item.tick-lost-2")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut item: Item = serde_json::from_value(doc.value).unwrap();
+        let new_oid = item.digest.as_ref().unwrap().overflow_id.clone();
+        assert_ne!(new_oid, old_oid);
+        assert_eq!(item.digest.as_ref().unwrap().overflow_parts, 1);
+        let mut keep = BTreeSet::new();
+        keep.insert(overflow_prefix(&item).unwrap());
+        prune_overflow(hub.as_ref(), &keep).await.unwrap();
+        assert_eq!(hub.doc_keys(OVERFLOW_PREFIX).await.unwrap().len(), 1);
+
+        for (i, id) in [(2, "q-00000012"), (3, "q-00000013")] {
+            let body = json!({
+                "id": id,
+                "type": "answer",
+                "user": "github:owner",
+                "choice": "accept",
+            });
+            owner
+                .publish(Draft::new(ANSWER, body).id(format!("ans-{i}")))
+                .await
+                .unwrap();
+        }
+        let res = prepare_send_bounded(hub.as_ref(), &mut item, now, &s, 180, OVERFLOW_PART_BYTES)
+            .await
+            .unwrap();
+        assert!(matches!(res, DigestSend::Drop));
+
+        // 3. A missing referenced overflow shard refuses dispatch rather than sending unverified.
+        let mut missing_item = before_item;
+        delete_item_overflow(hub.as_ref(), "tick-lost-2").await;
+        let err = prepare_send(hub.as_ref(), &mut missing_item, now, &s).await;
+        assert!(matches!(err, Err(HubError::Invalid(_))));
     }
 }

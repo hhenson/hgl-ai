@@ -373,10 +373,9 @@ impl Sender {
                                     swap.finish(hub, &item.id, false).await;
                                     continue;
                                 }
-                                Err(e) => {
-                                    swap.finish(hub, &item.id, false).await;
-                                    return Err(e);
-                                }
+                                // Uncertain outcome (e.g. write timeout): keep new shards until
+                                // settlement or startup `restore` reconciles references.
+                                Err(e) => return Err(e),
                             }
                         }
                         DigestSend::Drop => {
