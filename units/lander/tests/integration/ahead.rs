@@ -827,6 +827,161 @@ mod train {
     }
 
     #[tokio::test]
+    async fn a_manual_main_move_waits_even_for_the_old_tests_then_regates_once() -> Result<()> {
+        let (run, _) = repository(&["src/a", "src/b"], 2).await?;
+        let (first, _) = run.lander.preview_train_gate("demo").await?;
+        let ws = &run.fleet.rig.primary;
+        let main = with_text(ws, &first[0].main, "manual", "hand\n").await?;
+        ws.run_checked(&["update-ref", MAIN, &main], None, None)
+            .await?;
+        let old = &first[1];
+        // Crash after admission but before recording the replies. The
+        // pre-send record must still keep the original gate in charge.
+        super::super::queue_renew::edit(&run.fleet, |raw| {
+            assert_eq!(raw["train_jobs"].as_object().unwrap().len(), 2);
+            raw.as_object_mut()
+                .unwrap()
+                .remove("train_answers")
+                .unwrap();
+        })
+        .await?;
+        let run = run.restarted().await?;
+        caught_up(&run).await?;
+        let (rebased, pass) = run.lander.preview_train_gate("demo").await?;
+        assert!(!pass);
+        assert_eq!(rebased[0].main, main);
+        assert_ne!(rebased[1].merge, old.merge);
+        assert_eq!(stated(&run.hub, GATE).len(), 2);
+        assert!(
+            row(&told(&run.hub, 34).pop().unwrap(), 5)
+                .1
+                .contains(&old.merge)
+        );
+        assert_eq!(stack::kept(&run).await?, std::slice::from_ref(&old.merge));
+        let builder = run.fleet.hub("builder");
+        let tester = run.fleet.hub("tester");
+        // Both builds have finished. Neither tester has published yet.
+        for m in stated(&run.hub, GATE) {
+            let id = m.body["id"].as_str().unwrap();
+            answer_gate(
+                builder.as_ref(),
+                tester.as_ref(),
+                Work::Lost("repository", true),
+                &m,
+                id,
+                &old.tree,
+            )
+            .await?;
+        }
+        caught_up(&run).await?;
+        assert!(!run.lander.exercise_train("demo").await?);
+        assert_eq!(stated(&run.hub, GATE).len(), 2);
+        assert!(
+            run.fleet
+                .hub("lander")
+                .doc_keys("doc.lander.cancel.")
+                .await?
+                .is_empty()
+        );
+        pass_tip(&run, old).await?;
+        // A coordinator retry continues to belong to this job. An
+        // operator's rerun with the same request does not.
+        let request = &stated(&run.hub, GATE)[0];
+        let automatic = "20261218-010000-000003";
+        let key = format!("doc.builder.build.{automatic}");
+        for (id, retry) in [(automatic, true), ("20261218-010000-000004", false)] {
+            let body = json!({"id":id,"repo":"demo","head":old.merge,"purpose":"gate",
+                "status":"running","automatic_retry":retry,"asked":{"request":request.to_json()}});
+            builder
+                .doc_create(&format!("doc.builder.build.{id}"), body)
+                .await?;
+        }
+        assert!(!run.lander.exercise_train("demo").await?);
+        assert_eq!(stated(&run.hub, GATE).len(), 2);
+        let mut doc = builder.doc_get(&key).await?.unwrap();
+        doc.value["status"] = json!("not-run");
+        builder.doc_update(&key, doc.value, doc.revision).await?;
+        let (again, pass) = run.lander.preview_train_gate("demo").await?;
+        assert!(!pass);
+        assert_eq!(again, rebased);
+        let requests = stated(&run.hub, GATE);
+        assert_eq!(requests.len(), 4);
+        for m in &requests[2..] {
+            assert_eq!(m.body["base"], main);
+            assert_eq!(m.body["head"], rebased[1].merge);
+        }
+        let run = run.restarted().await?;
+        caught_up(&run).await?;
+        pass_tip(&run, &rebased[1]).await?;
+        assert!(run.lander.exercise_train("demo").await?);
+        assert_eq!(run.fleet.on(MAIN).await?, rebased[1].merge);
+        assert_eq!(attempts(&run.fleet.rig.primary).len(), 1);
+        assert_eq!(stated(&run.hub, GATE).len(), 4);
+        assert!(!run.lander.exercise_train("demo").await?);
+        assert!(stack::kept(&run).await?.is_empty());
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn withdrawing_the_routing_pr_waits_for_both_stops_before_restacking() -> Result<()> {
+        let (run, later) = repository(&["src/a", "src/b", "src/c", "src/d"], 3).await?;
+        let (first, _) = run.lander.preview_train_gate("demo").await?;
+        let old = stated(&run.hub, GATE);
+        for ask in later {
+            assert_eq!(
+                run.fleet.ask("coordinator", ask).await?.state,
+                Said::Accepted
+            );
+        }
+        stack::leaves(&run, 36).await?;
+        let run = run.restarted().await?;
+        caught_up(&run).await?;
+        let (survivors, pass) = run.lander.preview_train_gate("demo").await?;
+        assert!(!pass);
+        assert_eq!(&survivors[..2], &first[..2]);
+        assert_eq!(survivors[2].pr, 37);
+        assert_eq!(stated(&run.hub, GATE).len(), 2);
+        let builder = run.fleet.hub("builder");
+        for (i, request) in old.iter().enumerate() {
+            let id = request.body["id"].as_str().unwrap();
+            let stop = builder
+                .doc_get(&format!("doc.lander.cancel.{id}"))
+                .await?
+                .unwrap();
+            assert_eq!(
+                stop.value["reason"],
+                format!("ended: replaced by {}", first[1].merge)
+            );
+            let key = format!("doc.builder.build.{id}");
+            let mut doc = builder.doc_get(&key).await?.unwrap();
+            doc.value["status"] = json!("stopped");
+            builder.doc_update(&key, doc.value, doc.revision).await?;
+            if i == 0 {
+                assert!(!run.lander.exercise_train("demo").await?);
+                assert_eq!(stated(&run.hub, GATE).len(), 2);
+            }
+        }
+        let run = run.restarted().await?;
+        caught_up(&run).await?;
+        assert!(!run.lander.exercise_train("demo").await?);
+        let requests = stated(&run.hub, GATE);
+        assert_eq!(requests.len(), 4);
+        assert!(
+            requests[2..]
+                .iter()
+                .all(|m| m.body["head"] == first[1].merge)
+        );
+        pass_tip(&run, &first[1]).await?;
+        assert!(run.lander.exercise_train("demo").await?);
+        assert_eq!(landings(&run.hub), [34, 35]);
+        assert_eq!(run.fleet.asks().await?[0]["pr"], 37);
+        assert_eq!(attempts(&run.fleet.rig.primary).len(), 1);
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn only_one_ready_member_uses_the_single_landing_contract() -> Result<()> {
         let (run, _) = repository(&["src/a"], 1).await?;
         let (members, _) = run.lander.preview_train_gate("demo").await?;
@@ -1067,7 +1222,7 @@ mod train {
         assert!(!pass);
         assert_eq!(all.len(), 3);
         assert_eq!(&all[..2], first);
-        assert_eq!(gates(&run.hub).len(), 2);
+        assert_eq!(stated(&run.hub, GATE).len(), 2);
         assert!(
             row(&told(&run.hub, 36).pop().unwrap(), 9)
                 .1

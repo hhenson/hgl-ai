@@ -3,7 +3,6 @@
 use super::*;
 use crate::journal::{Admission, MemberCheck, TrainGate, TrainWork};
 use crate::landing::lander_identity;
-use sha2::{Digest, Sha256};
 
 #[derive(Default)]
 pub(super) struct Train {
@@ -13,6 +12,7 @@ pub(super) struct Train {
     dispatch: bool,
     active: usize,
     passed: bool,
+    draining: Option<String>,
 }
 
 impl Train {
@@ -105,7 +105,15 @@ impl Train {
             ("next train", self.active, self.members.len())
         };
         let tip = &self.members[end - 1].merge;
-        if self.active > 0 {
+        if let Some(old) = &self.draining {
+            standing.replace(
+                5,
+                on(
+                    5,
+                    format!("waiting for the earlier gate on {old} to finish"),
+                ),
+            );
+        } else if self.active > 0 {
             let why = if index >= self.active {
                 "waiting for the preceding train to land"
             } else if self.passed {
@@ -169,21 +177,33 @@ impl Lander {
         s: &Settings,
         mut asks: Vec<(LandAsk, (usize, usize))>,
     ) -> Result<()> {
-        let (lease, order, active) = {
+        let (lease, order, active, jobs, answers) = {
             let mut slot = r.slot.lock().await;
             let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
             (
                 journal.lease_token().to_owned(),
                 journal.train().to_vec(),
                 journal.train_gate().cloned(),
+                journal.train_jobs().clone(),
+                journal.train_answers().clone(),
             )
         };
         let mut plan = None;
         let mut candidates = Vec::new();
-        let limit = active.as_ref().map_or(usize::MAX, |a| a.members.len());
+        let pinned = active
+            .iter()
+            .flat_map(|g| g.members.iter())
+            .map(|m| &m.request)
+            .collect::<BTreeSet<_>>();
         // Preserve first admission through restarts. Queue order breaks
         // ties between changes first found ready in this look.
-        let places: BTreeMap<_, _> = order.iter().map(|m| &m.request).zip(0..).collect();
+        let places: BTreeMap<_, _> = active
+            .iter()
+            .flat_map(|g| g.members.iter())
+            .chain(order.iter().filter(|m| !pinned.contains(&m.request)))
+            .map(|m| &m.request)
+            .zip(0..)
+            .collect();
         asks.sort_by_key(|(ask, _)| places.get(&ask.request).copied().unwrap_or(usize::MAX));
         let mut ready = Vec::new();
         let mut statuses = Vec::new();
@@ -197,7 +217,7 @@ impl Lander {
                 let train = lane.train.as_mut().expect("preview");
                 let answered = asked.map_err(anyhow::Error::msg)?;
                 let visit = answered.visit.clone();
-                if train.gate && ready.len() < limit {
+                if train.gate && (active.is_none() || pinned.contains(&ask.request)) {
                     let remote = lane.remotes.as_ref().context("no Git remotes")?;
                     match train.plan(&remote.ws, &judged, ask).await {
                         Ok(next) => {
@@ -241,13 +261,32 @@ impl Lander {
 
         let train = lane.train.as_mut().expect("preview");
         let gate = plan.as_ref().map(|plan| TrainGate {
-            members: ready.iter().take(limit).cloned().collect(),
+            members: ready.iter().take(candidates.len()).cloned().collect(),
             platforms: plan.platforms.clone(),
         });
-        ensure!(
-            active.is_none() || active == gate,
-            "the running train needs settlement"
-        );
+        if let Some(old) = active.as_ref().filter(|old| gate.as_ref() != Some(*old)) {
+            let withdrawn = old.members.iter().any(|m| {
+                !asks.iter().any(|(ask, _)| ask.request == m.request)
+                    || lane.visits.as_ref().is_some_and(|v| {
+                        v.began(m.staged.pr).is_some() && !v.same_visit(m.staged.pr, &m.visit)
+                    })
+            });
+            let replacement = gate
+                .as_ref()
+                .map_or(&old.members[0].staged.main, |g| &g.tip().merge);
+            if withdrawn {
+                self.keep_lease(&lane.repo, r, s).await?;
+            }
+            let stop = withdrawn.then(|| (replacement.as_str(), seconds(s.figures.ask_seconds)));
+            if !self
+                .cancellations
+                .train_ended(self.hub.as_ref(), &lane.repo, old, &jobs, &answers, stop)
+                .await?
+            {
+                train.draining = Some(old.tip().merge.clone());
+                plan = None;
+            }
+        }
         if let Some(gate) = &gate {
             train.active = gate.members.len();
         }
@@ -269,10 +308,17 @@ impl Lander {
                 && queue.len() == asks.len()
                 && asks.iter().all(|(a, (i, _))| queue.get(i - 1) == Some(a))
                 && journal.train() == order
-                && journal.train_gate() == active.as_ref(),
+                && journal.train_gate() == active.as_ref()
+                && journal.train_jobs() == &jobs
+                && journal.train_answers() == &answers,
             "train queue changed"
         );
-        journal.save_train(ready, gate.clone()).await?;
+        let saved = if train.draining.is_some() {
+            active
+        } else {
+            gate.clone()
+        };
+        journal.save_train(ready, saved).await?;
         let answers = journal.train_answers().clone();
         drop(slot);
         if let (Some(plan), Some(gate)) = (plan, gate) {
@@ -368,14 +414,8 @@ impl Lander {
     ) -> Result<Option<TrainWork>> {
         let originals =
             complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
-        let after = active
-            .members
-            .iter()
-            .map(|m| m.after)
-            .max()
-            .context("empty train")?;
-        // The stable request includes *all* visits, merges and platforms.
-        tip.ask.request = format!("train-{:x}", Sha256::digest(serde_json::to_vec(active)?));
+        let after = active.after();
+        tip.ask.request = active.request()?;
         tip.ask.head = tip.staged.merge.clone();
         let change = tip.change.for_train(plan::ask_tag(&tip.ask, after));
         let gate = plan::Gate {
@@ -422,14 +462,12 @@ impl Lander {
             "main moved before train gate"
         );
         let mut slot = r.slot.lock().await;
+        ensure!(slot.held_fence().is_some(), "train ref is not fenced");
         let journal = self.journal(&mut slot, &tip.ask.repo, &s.figures).await?;
         journal.refresh().await?;
-        ensure!(
-            journal.train_gate() == Some(active) && journal.train().starts_with(&active.members),
-            "train changed before its gate"
-        );
-        drop(slot);
         let until = hgl_ai_kit::clock::whole_second_up(self.now() + seconds(s.figures.ask_seconds));
+        journal.sending_train(active, &requests, until).await?;
+        drop(slot);
         let mut replies = plan::Asked::new();
         let mut error = None;
         for answer in join_all(

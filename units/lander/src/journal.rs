@@ -49,6 +49,27 @@ pub(crate) struct TrainGate {
 }
 
 impl TrainGate {
+    pub(crate) fn tip(&self) -> &Staged {
+        &self.members.last().expect("nonempty train gate").staged
+    }
+
+    pub(crate) fn after(&self) -> u64 {
+        self.members
+            .iter()
+            .map(|m| m.after)
+            .max()
+            .expect("nonempty train gate")
+    }
+
+    // The stable request includes *all* visits, merges and platforms.
+    pub(crate) fn request(&self) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        Ok(format!(
+            "train-{:x}",
+            Sha256::digest(serde_json::to_vec(self)?)
+        ))
+    }
+
     fn read(value: &Value) -> Result<Option<Self>> {
         let Some(gate) = part::<Self>(value, "train_gate")? else {
             return Ok(None);
@@ -72,6 +93,17 @@ impl TrainGate {
         Ok(Some(gate))
     }
 }
+
+/// Written before sending a request. Its owner and deadline still matter
+/// if the last PR (which routed the job) is withdrawn or the reply is lost.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TrainJob {
+    pub build: String,
+    pub platform: String,
+    pub until: Time,
+}
+
+pub(crate) type TrainJobs = BTreeMap<String, TrainJob>;
 
 /// The work that proved one target on one platform: its EVT places and the
 /// revision of each record behind them.
@@ -664,6 +696,7 @@ struct Kept {
     /// no standing: every look proves each member again.
     train: Vec<Admission>,
     train_gate: Option<TrainGate>,
+    train_jobs: TrainJobs,
     /// Replies are separate from the membership that determines request IDs.
     train_answers: crate::plan::Asked,
     /// By the request of each `queue-renew` whose answer the kit has not recorded: what
@@ -687,6 +720,7 @@ impl Kept {
             gates: Vec::new(),
             train: Vec::new(),
             train_gate: None,
+            train_jobs: TrainJobs::new(),
             train_answers: BTreeMap::new(),
             renewed: BTreeMap::new(),
             untold: None,
@@ -720,6 +754,7 @@ impl Kept {
         }
         if let Some(gate) = &self.train_gate {
             value["train_gate"] = json!(gate);
+            value["train_jobs"] = json!(self.train_jobs);
             if !self.train_answers.is_empty() {
                 value["train_answers"] = json!(self.train_answers);
             }
@@ -1343,6 +1378,7 @@ impl Journal {
             gates: part(value, "gates")?.unwrap_or_default(),
             train: part(value, "train")?.unwrap_or_default(),
             train_gate: TrainGate::read(value)?,
+            train_jobs: part(value, "train_jobs")?.unwrap_or_default(),
             train_answers: part(value, "train_answers")?.unwrap_or_default(),
             renewed: part(value, "renewed")?.unwrap_or_default(),
             untold,
@@ -1841,6 +1877,43 @@ impl Journal {
         &self.kept.train_answers
     }
 
+    pub(crate) fn train_jobs(&self) -> &TrainJobs {
+        &self.kept.train_jobs
+    }
+
+    pub(crate) async fn sending_train(
+        &mut self,
+        gate: &TrainGate,
+        requests: &[Draft],
+        until: Time,
+    ) -> Result<()> {
+        ensure!(
+            self.train_gate() == Some(gate) && self.train().starts_with(&gate.members),
+            "train changed before its gate"
+        );
+        let mut kept = self.kept.clone();
+        for request in requests {
+            let id = request.id.as_ref().context("missing train request ID")?;
+            let build = request.body["id"]
+                .as_str()
+                .context("missing train build ID")?;
+            let platform = crate::builds::platform(&request.body);
+            ensure!(
+                gate.platforms.contains(&platform),
+                "unexpected train platform"
+            );
+            kept.train_jobs.insert(
+                id.clone(),
+                TrainJob {
+                    build: build.into(),
+                    platform,
+                    until,
+                },
+            );
+        }
+        self.save(kept).await
+    }
+
     pub(crate) async fn save_train_answers(
         &mut self,
         gate: &TrainGate,
@@ -1867,6 +1940,7 @@ impl Journal {
         kept.train = train;
         if kept.train_gate != gate {
             kept.train_answers.clear();
+            kept.train_jobs.clear();
         }
         kept.train_gate = gate;
         self.save(kept).await
@@ -2493,6 +2567,7 @@ impl Journal {
         allowed: &Allowed<'_>,
     ) -> Result<()> {
         ensure!(!self.outstanding(), UNSETTLED);
+        ensure!(self.train_gate().is_none(), "a train still owns the gate");
         self.sent = Sent::No;
         let (receiver, visit) = answered;
         let primary = remote.identity().await?;

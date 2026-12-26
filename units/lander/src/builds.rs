@@ -64,7 +64,7 @@ fn check_tested_build(run: &Value, build: &Value) -> Result<()> {
     repository::plan_agrees(run, build)
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     let b = id.as_bytes();
     b.len() == 22
         && b.iter().enumerate().all(|(i, c)| match i {

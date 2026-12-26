@@ -152,6 +152,8 @@ struct Lane {
     stack: Stack,
     /// Integration-only preview. No live setting selects it.
     train: Option<train::Train>,
+    /// Synthetic gate heads must never be treated as old PR heads.
+    train_tip: Option<String>,
     /// The staged merges that the forge keeps for gates. `None`: not known.
     kept: Option<BTreeSet<String>>,
     /// The landed merge that the second host is still to have on `main`, with the forge's
@@ -187,6 +189,7 @@ impl Lane {
             changes: BTreeMap::new(),
             stack: Stack::default(),
             train: None,
+            train_tip: None,
             kept: None,
             owed: None,
             mirrored: None,
@@ -1504,6 +1507,7 @@ impl Lander {
             let word = |a: &LandAsk| Some((a.request.clone(), queue.word(&a.request)?));
             lane.words = queue.asks().iter().filter_map(word).collect();
             lane.gates = journal.gates().to_vec();
+            lane.train_tip = journal.train_gate().map(|g| g.tip().merge.clone());
             // Each with its place, which one that is over still counts for.
             let of = queue.asks().len();
             let all = queue.asks().iter().cloned().enumerate();
@@ -1544,7 +1548,14 @@ impl Lander {
                     // same, or its evidence would not count afterwards.
                     if waits
                         && let Err(unseen) = self
-                            .see(&mut lane.visits, &lane.repo, remotes, &asks, &s.figures)
+                            .see(
+                                &mut lane.visits,
+                                &lane.repo,
+                                remotes,
+                                &asks,
+                                &s.figures,
+                                lane.train_tip.as_deref(),
+                            )
                             .await
                     {
                         let why = redact(&format!("{unseen:#}"));
@@ -1619,7 +1630,14 @@ impl Lander {
         lane.asked.retain(|_, (request, _)| open(request));
         // As soon as a head is known: evidence counts only from here on.
         let unseen = self
-            .see(&mut lane.visits, &lane.repo, remotes, &asks, &s.figures)
+            .see(
+                &mut lane.visits,
+                &lane.repo,
+                remotes,
+                &asks,
+                &s.figures,
+                lane.train_tip.as_deref(),
+            )
             .await;
         // Before any landing of this round, so that the events keep the order of `main`.
         let (more, unrecorded) = match self.by_hand(&lane.repo, remotes, &file).await {
@@ -1635,9 +1653,12 @@ impl Lander {
                 trouble.is_none() && unrecorded.is_none(),
                 "cannot form a train while settlement or merge recording is incomplete"
             );
+            // Set the deletion fence before a train can reuse a staged ref.
+            self.bases(lane, &r, 1).await?;
             Box::pin(self.form_train(lane, &r, &s, asks)).await?;
             return Ok((more || lane.unread, behind));
         }
+        ensure!(lane.train_tip.is_none(), "a train still owns the gate");
         self.bases(lane, &r, s.figures.stack_ahead).await?;
         self.flush_pending_wide(lane, &r, &s).await?;
         let asks = self.in_order(lane, &r, &s, asks).await?;
@@ -1757,6 +1778,14 @@ impl Lander {
             .map(Journal::gates)
             .unwrap_or_default();
         let over = |base: &&String| {
+            if slot
+                .journal
+                .as_ref()
+                .and_then(Journal::train_gate)
+                .is_some_and(|g| g.tip().merge == **base)
+            {
+                return false;
+            }
             let mut staged = gates.iter().filter(|row| row.is_staged());
             !staged.any(|row| row.main == **base)
         };
@@ -2052,6 +2081,7 @@ impl Lander {
         remotes: &Remotes,
         asks: &[(LandAsk, (usize, usize))],
         figures: &Figures,
+        train_tip: Option<&str>,
     ) -> Result<()> {
         let known = self.visits(seen, repo).await?.pulls();
         let (pulls, through) = {
@@ -2073,7 +2103,9 @@ impl Lander {
                 continue;
             }
             if !known.refused(pr, told, &evt) {
-                let asked = self.asked(seen, repo, remotes, (pr, &[]), told).await;
+                let asked = self
+                    .asked(seen, repo, remotes, (pr, &[]), told, train_tip)
+                    .await;
                 let Err(e) = asked else { continue };
                 // Without a receiver the others need no question.
                 remotes.identity().await?;
@@ -2124,6 +2156,7 @@ impl Lander {
         remotes: &Remotes,
         about: (u64, &[u64]),
         told: u64,
+        train_tip: Option<&str>,
     ) -> Result<(String, Asked)> {
         let answer = remotes.ask(Some(about)).await?;
         let source = answer.source.context("the receiver named no source")?;
@@ -2137,7 +2170,7 @@ impl Lander {
                     self.hub.as_ref(),
                     repo,
                     about.0,
-                    &source.head,
+                    (&source.head, train_tip),
                     &facts,
                     &self.settings.current().figures,
                 )
@@ -2183,7 +2216,14 @@ impl Lander {
         let (issues, own) = risk::issues(self.hub.as_ref(), &ask.repo, &full, ask.pr).await?;
         let named: Vec<_> = own.into_iter().collect();
         let asked = match self
-            .asked(&mut lane.visits, &lane.repo, remotes, (ask.pr, &named), 0)
+            .asked(
+                &mut lane.visits,
+                &lane.repo,
+                remotes,
+                (ask.pr, &named),
+                0,
+                lane.train_tip.as_deref(),
+            )
             .await
         {
             Ok((head, asked)) if head == ask.head => Ok(asked),

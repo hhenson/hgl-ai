@@ -1320,6 +1320,10 @@ impl Sorter<'_> {
             Ok(gate) => kept.train_gate = gate,
             Err(e) => dropped.push(format!("train_gate: {e:#}")),
         }
+        // Do not lose the IDs of work still in flight during a repair.
+        if kept.train_gate.is_some() {
+            kept.train_jobs = part(raw, "train_jobs")?.unwrap_or_default();
+        }
         match part(raw, "train_answers") {
             Ok(Some(replies)) => kept.train_answers = replies,
             Ok(None) => {}

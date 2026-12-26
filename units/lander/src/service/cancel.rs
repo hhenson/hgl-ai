@@ -2,6 +2,7 @@
 //! after a builder wins the race and publishes a pass, even a tester
 //! that has not seen the event yet will find the reason before starting.
 use super::*;
+use crate::journal::{TrainGate, TrainJobs};
 
 #[derive(Default)]
 pub(super) struct Work {
@@ -62,7 +63,182 @@ async fn interrupt(h: &dyn Hub, unit: &str, r: &Value, reason: &str, until: Time
     Ok(())
 }
 
+async fn mark(h: &dyn Hub, id: &str, reason: &str) -> Result<String> {
+    let key = format!("doc.lander.cancel.{id}");
+    let body = json!({"id":id,"reason":reason});
+    ensure!(
+        schema::accepts("doc.lander.cancel.v1", &body),
+        "invalid stop"
+    );
+    let why = match h.doc_create(&key, body).await {
+        Ok(_) => reason.to_owned(),
+        Err(HubError::Conflict { .. }) => {
+            let old = h.doc_get(&key).await?.context("missing stop")?;
+            ensure!(
+                old.value["id"] == id && schema::accepts("doc.lander.cancel.v1", &old.value),
+                "wrong stop"
+            );
+            old.value["reason"].as_str().unwrap().to_owned()
+        }
+        Err(e) => return Err(e.into()),
+    };
+    Ok(why)
+}
+
 impl Work {
+    /// A changed base or policy invalidates a decision, but leaves its
+    /// running gate alone. A withdrawal can stop the exact work it owned.
+    /// In both cases wait for the build *and* its automatic release test.
+    pub(super) async fn train_ended(
+        &self,
+        h: &dyn Hub,
+        repo: &str,
+        gate: &TrainGate,
+        jobs: &TrainJobs,
+        answers: &plan::Asked,
+        withdrawal: Option<(&str, chrono::Duration)>,
+    ) -> Result<bool> {
+        let tip = &gate.tip().merge;
+        let base = &gate.members[0].staged.main;
+        ensure!(
+            answers.keys().all(|id| jobs.contains_key(id)),
+            "missing train request record"
+        );
+        let tag = plan::request_tag(&gate.request()?, gate.after());
+        let prefix = format!("gate-{tag}-");
+        for (id, job) in jobs {
+            ensure!(
+                crate::builds::valid_id(&job.build)
+                    && gate.platforms.contains(&job.platform)
+                    && id.strip_prefix(&prefix).is_some_and(|digest| {
+                        digest.len() == 24 && digest.starts_with(&job.build[16..])
+                    }),
+                "invalid train request record"
+            );
+        }
+        let owns = |b: &Value| {
+            let req = &b["asked"]["request"];
+            let body = &req["body"];
+            let Some(job) = req["env"]["id"].as_str().and_then(|id| jobs.get(id)) else {
+                return false;
+            };
+            req["env"]["sender"] == "lander"
+                && req["env"]["kind"] == "req.builder.run"
+                && body["repo"] == repo
+                && body["head"] == *tip
+                && body["base"] == *base
+                && body["purpose"] == "gate"
+                && body["unit"] == plan::REPOSITORY
+                && body["id"] == job.build
+                && crate::builds::platform(body) == job.platform
+        };
+        let builds = self
+            .builds
+            .get_or_try_init(|| h.doc_hold("doc.builder.build."))
+            .await?
+            .newest()
+            .await?;
+        let mut tests = BTreeSet::new();
+        let mut pending = false;
+        let mut observe = |b: &Value| -> Result<bool> {
+            Ok(match b["status"].as_str() {
+                Some("fail" | "stopped" | "not-run") => false,
+                Some("pass") => {
+                    if b["test"].is_object() {
+                        tests.insert(b["id"].as_str().context("missing build id")?.to_owned());
+                    }
+                    false
+                }
+                _ => true,
+            })
+        };
+        for (id, job) in jobs {
+            let reply = answers.get(id).map(|(_, told)| told);
+            if matches!(reply, Some(Told::Late { .. } | Told::Refused { .. })) {
+                continue;
+            }
+            let key = format!("doc.builder.build.{}", job.build);
+            let Some(doc) = builds.get(&key) else {
+                // A save before the send can outlive the sender. Do not
+                // abandon an accepted request merely because a read failed.
+                if reply.is_some() || h.clock().now() < job.until {
+                    pending = true;
+                } else {
+                    // Fence a late admission after an ambiguous send. A
+                    // builder that recorded work concurrently must finish.
+                    mark(h, &job.build, &format!("ended: replaced by {base}")).await?;
+                    pending |= h.doc_get(&key).await?.is_some();
+                }
+                continue;
+            };
+            let b = &doc.value;
+            ensure!(
+                owns(b) && b["id"] == job.build && b["asked"]["request"]["env"]["id"] == *id,
+                "another request owns train build {}",
+                job.build
+            );
+            pending |= observe(b)?;
+            if let Some((replacement, _)) = withdrawal {
+                mark(h, &job.build, &format!("ended: replaced by {replacement}")).await?;
+            }
+        }
+        // A coordinator retry has a different build ID, but keeps the
+        // original request. Manual reruns and shared producers are separate.
+        for (name, doc) in builds.iter() {
+            let b = &doc.value;
+            if b["automatic_retry"] == true && automatic(b) && owns(b) {
+                ensure!(
+                    name.strip_prefix("doc.builder.build.") == b["id"].as_str(),
+                    "wrong train retry ID"
+                );
+                pending |= observe(b)?;
+            }
+        }
+        if let Some((replacement, wait)) = withdrawal {
+            self.stop(h, &format!("ended: replaced by {replacement}"), owns, wait)
+                .await?;
+        }
+        if tests.is_empty() {
+            return Ok(!pending);
+        }
+        let runs = self
+            .runs
+            .get_or_try_init(|| h.doc_hold("doc.tester.run."))
+            .await?
+            .newest()
+            .await?;
+        let mut finished = BTreeSet::new();
+        for (name, doc) in runs.iter() {
+            let r = &doc.value;
+            let Some(build) = r["build"].as_str().filter(|b| tests.contains(*b)) else {
+                continue;
+            };
+            if r["repo"] != repo
+                || r["head"] != *tip
+                || r["purpose"] != "gate"
+                || r["kind"] != "release"
+                || !r["replaces"].is_null()
+                || r["asked"]["event"]["kind"] != "evt.builder.built"
+                || r["asked"]["event"]["build"] != build
+                || !r["asked"]["request"].is_null()
+                || (!r["retry_of"].is_null() && r["automatic_retry"] != true)
+            {
+                continue;
+            }
+            ensure!(
+                name.strip_prefix("doc.tester.run.") == r["id"].as_str(),
+                "wrong train run ID"
+            );
+            match r["status"].as_str() {
+                Some("pass" | "fail" | "stopped" | "not-run") => {
+                    finished.insert(build.to_owned());
+                }
+                _ => pending = true,
+            }
+        }
+        Ok(!pending && tests == finished)
+    }
+
     // Read each bucket once, then its changes. A gate failure concerns every
     // target, including builds whose replies were lost before a restart.
     async fn stop(
@@ -86,25 +262,7 @@ impl Work {
             }
             let id = b["id"].as_str().context("missing build id")?;
             ensure!(name == &format!("doc.builder.build.{id}"), "wrong build id");
-            let key = format!("doc.lander.cancel.{id}");
-            let body = json!({"id":id,"reason":reason});
-            ensure!(
-                schema::accepts("doc.lander.cancel.v1", &body),
-                "invalid stop"
-            );
-            let why = match h.doc_create(&key, body).await {
-                Ok(_) => reason.to_owned(),
-                Err(HubError::Conflict { .. }) => {
-                    let old = h.doc_get(&key).await?.context("missing stop")?;
-                    ensure!(
-                        old.value["id"] == id
-                            && schema::accepts("doc.lander.cancel.v1", &old.value),
-                        "wrong stop"
-                    );
-                    old.value["reason"].as_str().unwrap().to_owned()
-                }
-                Err(e) => return Err(e.into()),
-            };
+            let why = mark(h, id, reason).await?;
             stopped.insert(id, (b, why));
         }
         if stopped.is_empty() {
@@ -179,7 +337,7 @@ impl Work {
         h: &dyn Hub,
         repo: &str,
         pr: u64,
-        head: &str,
+        (head, train_tip): (&str, Option<&str>),
         facts: &[Message],
         figures: &Figures,
     ) -> Result<()> {
@@ -205,7 +363,9 @@ impl Work {
             b["repo"] == repo
                 && b["head"] != head
                 && match b["purpose"].as_str() {
-                    Some("gate") => about["pr"] == pr,
+                    Some("gate") => {
+                        about["pr"] == pr && !train_tip.is_some_and(|tip| b["head"] == tip)
+                    }
                     Some("ready") => {
                         b["head"].as_str().is_some_and(|s| old.contains(s))
                             && about["pr"].as_u64().map_or_else(
