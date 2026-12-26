@@ -49,6 +49,11 @@ pub(super) async fn read_again(p: &Player, ctx: &Ctx, login: &str) {
 /// As the bridge states it: the turn `ended`, and only a failed one has an
 /// `ending`.
 pub(super) fn on_quota(m: &mut Message, account: &str) {
+    // The reviewer runs on host-b. The example turn is on host-a.
+    if account == "codex-b" {
+        m.env.sender = "bridge.host-b".into();
+        m.body["host"] = json!("host-b");
+    }
     let b = &mut m.body;
     b["phase"] = json!("ended");
     b["outcome"] = json!("quota");

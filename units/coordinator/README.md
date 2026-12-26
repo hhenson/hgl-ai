@@ -279,7 +279,9 @@ A turn can end on a spent allowance (`evt.bridge.turn` `ended`, outcome `quota`)
 before a reading shows it, and the bridge ends its note with it (#4135). From
 then on its account counts as spent, for every task, until a reading collected
 after the turn's end: the bridge holds the login back by the same rule. The list
-keeps the time by login (`ran_out`). The request then goes out again, once:
+keeps the time by the turn's host and login (`ran_out_by_host`). Older entries
+without a host (`ran_out`) still apply to every host with that login. The
+request then goes out again, once:
 
 - a review that stands and has no receipt is planned anew. The next account that
   the mix offers and the review rule allows gets it under a new binding. The
