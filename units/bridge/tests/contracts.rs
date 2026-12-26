@@ -481,6 +481,8 @@ struct H {
     /// First, so that it goes while the directory is there.
     _reasons: Reasons,
     _dir: tempfile::TempDir,
+    /// The trees in use, held until the test ends.
+    trees: Vec<std::sync::Arc<scope::Shared>>,
     p: Player,
     roles: CommandPlayer,
     opts: Options,
@@ -498,7 +500,8 @@ impl H {
     async fn new(holds: Value) -> Self {
         let dir = tempfile::tempdir().unwrap();
         // One identity for each service. The tests of the change to the hosts' cut over.
-        let single = scope::scoped(&contracts(), dir.path().join("single"), false);
+        let shared = scope::shared(&contracts(), false);
+        let single = shared.path();
         let mut p = Player::new(std::slice::from_ref(&single)).unwrap();
         p.limit_reads(&unit());
         p.fixtures = Fixtures::new().doc("doc.rules.v2", "rules", rules(holds));
@@ -525,6 +528,7 @@ impl H {
         Self {
             _reasons: reasons,
             _dir: dir,
+            trees: vec![shared],
             p,
             roles,
             opts,
