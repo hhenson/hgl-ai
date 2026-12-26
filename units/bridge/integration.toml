@@ -1,0 +1,9 @@
+repo = "hgl-ai"
+unit = "bridge"
+
+[pack]
+targets = [
+    "integration",
+    "integration_contracts",
+    "integration_engine",
+]
