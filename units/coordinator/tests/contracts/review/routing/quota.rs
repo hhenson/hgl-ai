@@ -86,7 +86,14 @@ fn review_ran_out(p: &Player, ask: &Message) -> Message {
 /// A change that lands on one clean receipt, under review on codex-b. With
 /// `next`, codex-c has the same model.
 pub(super) async fn reviewing(next: bool) -> (Player, UnitToml, Ctx, Message) {
-    let (p, unit, ctx, _) = setup_route(14, true, false).await;
+    reviewing_on(next, Some(MAIN)).await
+}
+
+pub(super) async fn reviewing_on(
+    next: bool,
+    main: Option<&str>,
+) -> (Player, UnitToml, Ctx, Message) {
+    let (p, unit, ctx, _) = setup_with_main(14, true, false, main).await;
     if next {
         another_reviewer(&p, &ctx).await;
     }

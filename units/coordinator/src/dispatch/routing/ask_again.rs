@@ -266,23 +266,30 @@ impl Handling<'_> {
         if by.seat.is_some() && answers > 0 && row.routing.landed.is_none() {
             let rules = rules(hub).await?;
             let candidate = row.review.current(&row.task, &rules, &self.landing);
-            if let Some(c) = candidate.and_then(|c| c.choice.ok()) {
+            if let Some(mut c) = candidate.and_then(|c| c.choice.ok()) {
+                let visit = row.review.visit();
+                c.writers.extend(row.routing.wrote(visit.as_ref()));
                 let mut snapshot = s.clone();
                 row.restore_review_proofs(&mut snapshot);
-                let main = super::newest_main(hub, &row.task.repo).await?;
-                let main = main.as_ref().map(|(_, head)| head.as_str());
-                let after = row.routing.signoff_after(row.review.visit().as_ref());
-                let checked = row.proofs.check(
-                    &row.task,
-                    &c,
-                    &row.review,
-                    (&rules, &snapshot),
-                    &self.landing,
-                    main,
-                    None,
-                    after,
-                );
-                if checked.is_ok_and(|f| f.clean_for(&notes, &rules, &self.tuning.get())) {
+                let doc = hub.doc_get(&main_key(&row.task.repo)?).await?;
+                let main = doc.as_ref().and_then(|d| d.value["main"].as_str());
+                let checks = ReviewChecks {
+                    row,
+                    candidate: &c,
+                    rules: &rules,
+                    snapshot: &snapshot,
+                    landing: &self.landing,
+                    after: row.routing.signoff_after(visit.as_ref()),
+                    denied: row.routing.denied(visit.as_ref()),
+                };
+                let assumed = checks.assumed_main(main);
+                let base = main.or(assumed.as_deref());
+                let tuning = self.tuning.get();
+                if checks.carries().into_iter().any(|carry| {
+                    checks
+                        .check(base, carry)
+                        .is_ok_and(|f| f.clean_for(&notes, &rules, &tuning))
+                }) {
                     return refused("the reviewer has already answered the request cleanly".into());
                 }
             }

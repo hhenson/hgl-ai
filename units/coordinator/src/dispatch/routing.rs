@@ -692,6 +692,45 @@ pub(super) fn matches_draft(hub: &dyn Hub, m: &Message, draft: &Draft, to: Optio
         && m.body == draft.body
 }
 
+/// Proof inputs shared by ordinary routing and controller repeat admission.
+struct ReviewChecks<'a> {
+    row: &'a Row,
+    candidate: &'a Candidate,
+    rules: &'a Rules,
+    snapshot: &'a Snapshot,
+    landing: &'a crate::LandingSettings,
+    after: u64,
+    denied: u64,
+}
+
+impl<'a> ReviewChecks<'a> {
+    fn check(&self, main: Option<&str>, carry: Option<u64>) -> Result<Checked<'a>, String> {
+        self.row.proofs.check(
+            &self.row.task,
+            self.candidate,
+            &self.row.review,
+            (self.rules, self.snapshot),
+            self.landing,
+            main,
+            carry,
+            self.after,
+        )
+    }
+
+    fn assumed_main(&self, main: Option<&str>) -> Option<String> {
+        // Until a land ask names main, go by the newest review's checkout.
+        // The lander still judges the ask against the real main (#3386).
+        if main.is_some() {
+            return None;
+        }
+        self.check(None, None).ok()?.checkout_main(self.denied)
+    }
+
+    fn carries(&self) -> [Option<u64>; 2] {
+        [None, Some(self.denied)]
+    }
+}
+
 impl Handling<'_> {
     pub(super) async fn save_main(&self, hub: &dyn Hub, m: &Message) -> Result<Option<String>> {
         let repo = m
@@ -1070,32 +1109,18 @@ impl Handling<'_> {
                 signed_out: &signed_out,
                 now,
             };
-            let check = |main, carry| {
-                let (row, landing) = (&j.row, &self.landing);
-                let after = row.routing.signoff_after(visit.as_ref());
-                row.proofs.check(
-                    task,
-                    c,
-                    &row.review,
-                    (&rules, &snapshot),
-                    landing,
-                    main,
-                    carry,
-                    after,
-                )
+            let checks = ReviewChecks {
+                row: &j.row,
+                candidate: c,
+                rules: &rules,
+                snapshot: &snapshot,
+                landing: &self.landing,
+                after: j.row.routing.signoff_after(visit.as_ref()),
+                denied: j.row.routing.denied(visit.as_ref()),
             };
-            let denied = j.row.routing.denied(visit.as_ref());
-            // The lander names `main` only for an ask, and the first ask needs
-            // a review (#3386). Until it does, go by the newest review's own
-            // checkout. The lander judges the ask against the real `main`.
-            let assumed = match main {
-                Some(_) => None,
-                None => check(None, None)
-                    .ok()
-                    .and_then(|facts| facts.checkout_main(denied)),
-            };
+            let assumed = checks.assumed_main(main);
             let base = main.or(assumed.as_deref());
-            let checked = check(base, None);
+            let checked = checks.check(base, None);
             if !j.row.routing.repeated.is_empty() {
                 let found = j.row.disputes(c, checked.as_ref().ok(), (known, newer));
                 let later = std::mem::take(&mut j.row.routing.repeated);
@@ -1206,10 +1231,11 @@ impl Handling<'_> {
                 None
             };
             // Ask the lander before another review of what may still carry.
-            let reviewed = [None, Some(denied)]
+            let reviewed = checks
+                .carries()
                 .into_iter()
                 .filter(|_| sendback.is_none() && dispute.is_none())
-                .filter_map(|carry| check(base, carry).ok())
+                .filter_map(|carry| checks.check(base, carry).ok())
                 .find(|facts| {
                     let held = contract_read::held(read, facts);
                     landing::reviewed(doc.as_ref(), facts, &tuning, &held)

@@ -70,26 +70,28 @@ fn names_all(decision: &Message, by: &str, escalation: &str, note: &Message) {
 async fn the_controller_cannot_repeat_a_review_answered_during_a_question() {
     use crate::question::{answer, ask};
     use crate::review::routing::landing::{asked, give, lands};
-    let (p, unit, ctx, first) = quota::reviewing(false).await;
-    let answering = p.answer_requests(&unit).await;
-    give(&ctx, &reviewer_idle(&p, "stop-1", &first)).await;
-    over(&p, &first).await;
-    let escalation = told(&p).pop().unwrap();
-    ask(&p, "q-0123abcd", Some("demo#12")).await;
-    let mut clean = receipt(&first, 0, NEON, "clean");
-    clean.env.id = "clean-after-question".into();
-    inject(&p, &mut clean);
-    give(&ctx, &clean).await;
-    assert!(asked(&p).is_empty());
-    answer(&p, "q-0123abcd", "closed").await;
-    let request = again("ask-1", &escalation.env.id);
-    for _ in 0..2 {
-        let why = refused(&lands(), &ctx, &request).await;
-        assert!(why.contains("already answered"), "{why}");
+    for main in [Some(MAIN), None] {
+        let (p, unit, ctx, first) = quota::reviewing_on(false, main).await;
+        let answering = p.answer_requests(&unit).await;
+        give(&ctx, &reviewer_idle(&p, "stop-1", &first)).await;
+        over(&p, &first).await;
+        let escalation = told(&p).pop().unwrap();
+        ask(&p, "q-0123abcd", Some("demo#12")).await;
+        let mut clean = receipt(&first, 0, NEON, "clean");
+        clean.env.id = "clean-after-question".into();
+        inject(&p, &mut clean);
+        give(&ctx, &clean).await;
+        assert!(asked(&p).is_empty());
+        answer(&p, "q-0123abcd", "closed").await;
+        let request = again("ask-1", &escalation.env.id);
+        for _ in 0..2 {
+            let why = refused(&lands(), &ctx, &request).await;
+            assert!(why.contains("already answered"), "{why}");
+        }
+        give(&ctx, &changed(900)).await;
+        assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1));
+        assert!(answering.findings().is_empty());
     }
-    give(&ctx, &changed(900)).await;
-    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1));
-    assert!(answering.findings().is_empty());
 }
 
 #[tokio::test]
