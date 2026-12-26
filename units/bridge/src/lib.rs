@@ -693,12 +693,6 @@ impl Bridge {
                         self.recover_retired().await?;
                         self.list_waiting().await;
                     }
-                    // A fresh host report can settle an abandoned Ready reservation.
-                    () = bus.bound.reported.notified() => {
-                        if !self.binds.is_empty() {
-                            self.retry_binds().await;
-                        }
-                    }
                     // Before anything that lets a note start.
                     next = last_turns.next() => {
                         self.accounts.heard(next.context("last turns closed")??.value);

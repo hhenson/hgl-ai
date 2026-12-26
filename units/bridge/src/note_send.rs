@@ -1423,7 +1423,12 @@ mod relay_tests {
         handler.job = handler.turn.clone();
         handler.confirmed.store(true, Ordering::Release);
         let mut turn = bound_job(&handler.cfg, &handler.turn, "20261219T120000Z").turn;
-        turn["start"]["can_write"] = json!(true);
+        // The earlier model turn proved the binding. The release pass is read-only.
+        turn["prepared"] = json!({"writes":false,"session":"none"});
+        turn["start"]["family"] = Value::Null;
+        for field in ["model", "account", "runtime"] {
+            turn["start"].as_object_mut().unwrap().remove(field);
+        }
         turn["start"]["start_head"] = json!("a".repeat(40));
         let mut binding = handler.cfg.binding.clone();
         binding["proven"] = json!(true);
@@ -1499,29 +1504,87 @@ mod relay_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_ready_in_transit_loses_its_place_before_displacement() {
+    async fn a_ready_in_transit_loses_its_place_even_with_a_stalled_volume() {
+        stalled_takeover(false).await;
+        stalled_takeover(true).await;
+    }
+
+    async fn stalled_takeover(by_override: bool) {
+        let (p, handler, mut ready) = ready_relay().await;
+        let key = seat::document(&handler.cfg.name);
+        let hub = &handler.bus.hub;
+        let mut live = hub.doc_get(&key).await.unwrap().unwrap();
+        let turn = &mut live.value["turn"];
+        if by_override {
+            turn["notes"] = json!([]);
+            turn["start"]["notes"] = json!([]);
+            turn["override"] = json!("operator");
+            turn["start"]["override"] = json!("operator");
+            ready.body["override"] = json!("operator");
+        } else {
+            turn["notice"] = json!({"note":"one","kind":"note.test","sender":"tester.one",
+                "seat":handler.cfg.seat(),"task":{"repo":"demo","issue":12},"state":"taken"});
+            turn["matched"]["one"] = json!({"id":"release","kind":"test"});
+        }
+        let saved = hub.doc_update(&key, live.value, live.revision).await;
+        saved.unwrap();
+        publish_turn_start(&handler).await;
+        let bus = successor(&p, &handler);
+        let publish = p.hub.gate("publish:evt.roles.ready");
+        let send = handler.publish(ready, None);
+        tokio::pin!(send);
+        host::tests::with_stalled_volume(&bus, async {
+            tokio::select! {
+                result = &mut send => panic!("missed publication: {result:?}"),
+                () = publish.reached() => {}
+            }
+            bind_over_ready(&bus, &handler).await.unwrap();
+        })
+        .await;
+        let events = p.hub.stored();
+        assert_eq!(events.len(), if by_override { 2 } else { 3 });
+        let original = events[0].decode().unwrap();
+        let repeated = events.last().unwrap().decode().unwrap();
+        assert_eq!(repeated.env.sender, "bridge.second");
+        assert_eq!(repeated.env.kind, original.env.kind);
+        assert_ne!(repeated.env.id, original.env.id);
+        assert_eq!(repeated.env.about, original.env.about);
+        assert_eq!(repeated.body, original.body);
+        if !by_override {
+            assert_eq!(repeated.env.kind, "evt.bridge.note");
+            assert_eq!(repeated.env.about.unwrap().ask.as_deref(), Some("release"));
+        }
+        publish.open();
+        assert!(send.await.is_err());
+        assert!(handler.bus.hub.fetch("ready").await.unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_can_win_the_reserved_place_while_takeover_is_publishing() {
         let (p, handler, ready) = ready_relay().await;
         publish_turn_start(&handler).await;
         let bus = successor(&p, &handler);
         let publish = p.hub.gate("publish:evt.roles.ready");
         let send = handler.publish(ready, None);
         tokio::pin!(send);
-        host::tests::with_reporter(&bus, async {
-            bus.bound.reported.notified().await; // Initial listing, before reservation.
-            tokio::select! {
-                result = &mut send => panic!("missed publication: {result:?}"),
-                () = publish.reached() => {}
-            }
-            let error = bind_over_ready(&bus, &handler).await.unwrap_err();
-            assert!(error.to_string().contains("Ready reservation"));
-            // Only the taking host runs. Its own fresh report wakes retry_binds.
-            bus.bound.reported.notified().await;
-            bind_over_ready(&bus, &handler).await.unwrap();
-        })
-        .await;
+        tokio::select! {
+            result = &mut send => panic!("missed publication: {result:?}"),
+            () = publish.reached() => {}
+        }
+        let repeat = p.hub.gate("publish:evt.bridge.turn");
+        let takeover = bind_over_ready(&bus, &handler);
+        tokio::pin!(takeover);
+        tokio::select! {
+            result = &mut takeover => panic!("missed takeover: {result:?}"),
+            () = repeat.reached() => {}
+        }
         publish.open();
-        assert!(send.await.is_err());
-        assert!(handler.bus.hub.fetch("ready").await.unwrap().is_none());
+        send.await.unwrap();
+        repeat.open();
+        takeover.await.unwrap();
+        let events = p.hub.stored();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].subject, "evt.roles.ready");
     }
 
     #[tokio::test(start_paused = true)]

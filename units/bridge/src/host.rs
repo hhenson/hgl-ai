@@ -174,10 +174,7 @@ impl Reporter {
             match report {
                 Err(why) => self.shown.set(None, Some(why)),
                 Ok(report) => match self.publish(&report).await {
-                    Ok(()) => {
-                        again = false;
-                        self.bus.bound.reported.notify_one();
-                    }
+                    Ok(()) => again = false,
                     Err(error) if outage::away(&error) => {
                         let why = "the hub has not confirmed the event";
                         self.shown.set(None, Some(why.into()));
@@ -202,7 +199,6 @@ impl Reporter {
                 tokio::select! {
                     biased;
                     () = clock.until(ended + wait) => break,
-                    () = self.bus.bound.report_now.notified() => break,
                     changed = tuning.changed() => if changed.is_err() {
                         return;
                     },

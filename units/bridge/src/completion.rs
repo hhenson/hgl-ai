@@ -387,6 +387,20 @@ fn other_notices(turn: &Value) -> Result<Vec<(String, Value)>> {
     ends.collect()
 }
 
+/// The reply's ask stays on its note's admission, from the claim on.
+pub(super) fn notice_about(turn: &Value) -> Result<Option<kit::About>> {
+    let note = turn["notes"][0].as_str().context("missing note")?;
+    let found = turn["matched"].get(note).or_else(|| {
+        let claim = &turn["claim"];
+        (claim["note"] == note && claim["match"]["kind"] != "question").then(|| &claim["match"])
+    });
+    let ask = found.and_then(|ask| ask["id"].as_str());
+    Ok(ask.map(|ask| kit::About {
+        ask: Some(ask.into()),
+        ..Default::default()
+    }))
+}
+
 /// State that each note of the turn is over: this turn has it.
 pub(super) async fn publish_notice(bus: &Bus, turn: &Value) -> Result<()> {
     let Some(end) = ended_notice(turn)? else {
@@ -396,17 +410,7 @@ pub(super) async fn publish_notice(bus: &Bus, turn: &Value) -> Result<()> {
         return Ok(());
     }
     let id = turn["id"].as_str().context("missing turn id")?;
-    // The reply's ask stays on its note's admission, from the claim on.
-    let note = turn["notes"][0].as_str().context("missing note")?;
-    let found = turn["matched"].get(note).or_else(|| {
-        let claim = &turn["claim"];
-        (claim["note"] == note && claim["match"]["kind"] != "question").then(|| &claim["match"])
-    });
-    let ask = found.and_then(|ask| ask["id"].as_str());
-    let about = ask.map(|ask| kit::About {
-        ask: Some(ask.into()),
-        ..Default::default()
-    });
+    let about = notice_about(turn)?;
     bus.publish_about("evt.bridge.note", 1, &notice_id(id), &end, about.as_ref())
         .await?;
     for (id, end) in other_notices(turn)? {

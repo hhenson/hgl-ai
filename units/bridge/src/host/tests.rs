@@ -132,28 +132,23 @@ async fn settle() {
     }
 }
 
-/// Answer the initial listing and one requested by a takeover, without
-/// advancing the host's periodic clock. Keep the reporter alive until done.
-pub(crate) async fn with_reporter(bus: &Bus, done: impl Future<Output = ()>) {
+/// Keep the reporter blocked on its first volume measurement through the bind.
+pub(crate) async fn with_stalled_volume(bus: &Bus, bind: impl Future<Output = ()>) {
     let dir = tempfile::tempdir().unwrap();
     let tuning = tuning::Shown::default();
-    let (first, _) = oneshot::channel();
-    let (_room, _, mut asked) = scripted_room(bus, dir.path(), &tuning, first);
-    let listings = async {
-        for _ in 0..2 {
-            let answer = asked.recv().await.unwrap();
-            let _ = answer.send(Ok(Said {
-                exit: 0,
-                result: json!([]),
-            }));
-        }
-    };
-    // test-sleeps: exception: guard a missing report notification on paused Tokio time.
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        tokio::join!(listings, done);
-    })
-    .await
-    .expect("takeover did not trigger a fresh report");
+    let (first, listed) = oneshot::channel();
+    let (_room, play, mut asked) = scripted_room(bus, dir.path(), &tuning, first);
+    play.stuck.store(true, std::sync::atomic::Ordering::Relaxed);
+    let answer = asked.recv().await.unwrap();
+    let _ = answer.send(Ok(Said {
+        exit: 0,
+        result: json!([]),
+    }));
+    listed.await.unwrap();
+    // test-sleeps: exception: guard a bind that waits on the stalled volume.
+    tokio::time::timeout(std::time::Duration::from_secs(5), bind)
+        .await
+        .expect("takeover waited for the host report");
 }
 
 /// A row as `tree list` has it, with what the event leaves out.
