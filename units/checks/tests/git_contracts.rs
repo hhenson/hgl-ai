@@ -418,9 +418,7 @@ fn a_kept_symlink_does_not_hide_a_removed_payload() {
         let repo = Fixture::new();
         repo.init();
         let payload = format!("contracts/demo/{payload}");
-        repo.write(caller, &json!({"$ref": reference}).to_string());
-        repo.write("contracts/demo/caller.v1.examples/ok/one.json", r#""one""#);
-        repo.write("contracts/demo/caller.v1.examples/bad/one.json", "1");
+        write_reference(&repo, reference);
         repo.write("contracts/demo/sub/dir/keep", "");
         repo.write(middle, r#"{"$ref":"payload"}"#);
         repo.write("contracts/demo/unused", r#"{"type":"string"}"#);
@@ -446,6 +444,91 @@ fn a_kept_symlink_does_not_hide_a_removed_payload() {
     }
 }
 
+/// A caller of the contract file `reference`, with its examples.
+#[cfg(unix)]
+fn write_reference(repo: &Fixture, reference: &str) {
+    let caller = "contracts/demo/caller.v1";
+    repo.write(
+        &format!("{caller}.schema.json"),
+        &serde_json::json!({"$ref": reference}).to_string(),
+    );
+    repo.write(&format!("{caller}.examples/ok/one.json"), r#""one""#);
+    repo.write(&format!("{caller}.examples/bad/one.json"), "1");
+}
+
+/// Git ignores a link that takes the place of the removed file, or of its directory: the
+/// same tracked files give the same finding with it and without it.
+#[cfg(unix)]
+#[test]
+fn an_ignored_symlink_does_not_hide_a_removed_payload() {
+    use std::os::unix::fs::symlink;
+
+    // The caller's reference, the text of `alias`, the payload, the ignored link and its text.
+    for (reference, alias, payload, local, text) in [
+        ("alias", "payload", "payload", "payload", "other"),
+        ("payload", "other", "payload", "payload", "other"),
+        ("alias", "store/payload", "store/payload", "store", "kept"),
+        ("alias/../payload", "sub/dir", "sub/payload", "sub", "kept"),
+    ] {
+        for with_local in [false, true] {
+            let repo = Fixture::new();
+            repo.init();
+            let demo = repo.root().join("contracts/demo");
+            let payload = format!("contracts/demo/{payload}");
+            write_reference(&repo, reference);
+            for file in ["other", "kept/payload", "kept/dir/keep"] {
+                repo.write(&format!("contracts/demo/{file}"), r#"{"type":"string"}"#);
+            }
+            repo.write(&payload, r#"{"type":"string"}"#);
+            if alias == "sub/dir" {
+                repo.write("contracts/demo/sub/dir/keep", "");
+            }
+            symlink(alias, demo.join("alias")).unwrap();
+            repo.commit();
+            repo.git(&["checkout", "-q", "-b", "change"]);
+            run(&repo, 0, &["contracts: pass"]);
+
+            // Of `sub`, the directory goes too.
+            if alias == "sub/dir" {
+                repo.git(&["rm", "-q", "contracts/demo/sub/dir/keep"]);
+            }
+            repo.git(&["rm", "-q", &payload]);
+            if with_local {
+                let ignored = format!("/contracts/demo/{local}\n");
+                std::fs::write(repo.root().join(".git/info/exclude"), ignored).unwrap();
+                symlink(text, demo.join(local)).unwrap();
+            }
+            run(
+                &repo,
+                3,
+                &["caller.v1.schema.json", "version-in-use", &payload],
+            );
+        }
+    }
+}
+
+/// A link's text that is not UTF-8 names no other file, also not the one that it is shown as.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_symlink_text_that_is_not_utf8_is_no_reference_to_a_removed_file() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let repo = Fixture::new();
+    repo.init();
+    let unused = "contracts/demo/bad-\u{fffd}";
+    write_reference(&repo, "alias");
+    repo.write(unused, r#"{"type":"string"}"#);
+    std::os::unix::fs::symlink(
+        OsStr::from_bytes(b"bad-\xff"),
+        repo.root().join("contracts/demo/alias"),
+    )
+    .unwrap();
+    repo.commit();
+    repo.git(&["checkout", "-q", "-b", "change"]);
+    repo.git(&["rm", "-q", unused]);
+    run(&repo, 0, &["contracts: pass"]);
+}
+
 /// A link out of the contracts is not followed, and a cycle of links ends.
 #[cfg(unix)]
 #[test]
@@ -453,12 +536,7 @@ fn a_symlink_that_leads_to_no_contract_file_is_no_reference_to_a_removed_one() {
     for text in ["../../notes", "alias"] {
         let repo = Fixture::new();
         repo.init();
-        repo.write(
-            "contracts/demo/caller.v1.schema.json",
-            r#"{"$ref":"alias"}"#,
-        );
-        repo.write("contracts/demo/caller.v1.examples/ok/one.json", r#""one""#);
-        repo.write("contracts/demo/caller.v1.examples/bad/one.json", "1");
+        write_reference(&repo, "alias");
         repo.write("contracts/demo/notes", r#"{"type":"string"}"#);
         repo.write("notes", r#"{"type":"string"}"#);
         std::os::unix::fs::symlink(text, repo.root().join("contracts/demo/alias")).unwrap();

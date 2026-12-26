@@ -164,7 +164,8 @@ impl ReferencePaths<'_> {
     }
 
     /// Where a reference leads through links, component by component as the file system
-    /// goes, by the link texts of this tree. `None` where it leaves the contracts.
+    /// goes, by the links and directories of this tree alone: a link that is only on the
+    /// disk hides no removed file. `None` where it leaves the contracts.
     fn follow(
         &self,
         tree: &dyn Source,
@@ -192,7 +193,8 @@ impl ReferencePaths<'_> {
                 break;
             };
             if matches!(part.as_str(), "" | "." | "..") {
-                traversable &= parts.is_empty() || self.is_directory(&parts.join("/"));
+                traversable &=
+                    parts.is_empty() || self.directories.contains(parts.join("/").as_str());
                 if part == ".." && parts.pop().is_none() {
                     return Ok(None);
                 }
@@ -203,7 +205,7 @@ impl ReferencePaths<'_> {
                 return Ok(None);
             }
             let path = parts.join("/");
-            if self.is_link(&path) {
+            if self.links.contains(&path) {
                 links += 1;
                 if links > MAX_LINKS {
                     return Ok(None);
@@ -221,7 +223,8 @@ impl ReferencePaths<'_> {
             .then_some(ReferenceTarget { path, traversable }))
     }
 
-    /// `None` where the index has a link and the disk has something else: its text is no path.
+    /// `None` where the index has a link and the disk has something else, whose text is no
+    /// path, and where the text is not UTF-8: read lossily, it could name another file.
     fn link_text(&self, tree: &dyn Source, path: &str) -> Result<Option<String>> {
         if self
             .checkout
@@ -229,7 +232,9 @@ impl ReferencePaths<'_> {
         {
             return Ok(None);
         }
-        tree.read(path)
+        Ok(tree
+            .read_bytes(path)?
+            .and_then(|text| String::from_utf8(text).ok()))
     }
 }
 
