@@ -328,9 +328,8 @@ async fn work_that_the_proxy_of_a_lost_executor_takes_ends_as_away() {
 #[tokio::test]
 async fn a_kept_command_changes_the_sign_at_once() {
     use crate::exec::record::{Container, Record, Records};
-    let memory = MemoryHub::new(Arc::new(hgl_ai_kit::UtcClock));
-    memory.rights(&crate::rights(true));
-    memory.unit("bridge", "bridge", true);
+    // A regular beat cannot publish the change while the hub clock stands still.
+    let (memory, _) = fleet();
     let linux = Site::new(&memory, LINUX).await;
     let mut cfg = linux.worker.lane.cfg.clone();
     let stub = fs::canonicalize("tests/support/tree").unwrap();

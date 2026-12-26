@@ -135,7 +135,10 @@ impl Site {
             let _ = resume.recv();
         }));
         self.submit(FIRST).await;
-        up.await.unwrap();
+        tokio::select! {
+            started = up => started.unwrap(),
+            row = self.ended(FIRST) => panic!("ended before tree make: {row}"),
+        }
         go
     }
 
@@ -147,18 +150,6 @@ impl Site {
             () = waits => self.clock.advance(RETRY),
             () = self.worker.drained() => panic!("the checkout was given up"),
         }
-    }
-
-    fn ask(&self, id: &str) -> Value {
-        let body = json!({"id":id,"repo":"hgl-ai","issue":12,"unit":"demo","head":HEAD,
-            "purpose":"ready"});
-        let asked = json!({"request":{"env":{"id":format!("ask-{id}")},"body":body}});
-        self.worker.initial(self.h.as_ref(), id, asked)
-    }
-
-    async fn submit(&self, id: &str) {
-        let ask = self.ask(id);
-        self.worker.submit(self.h.clone(), ask).await.unwrap();
     }
 
     /// The hub does not take the first write after the build's inputs are known.
@@ -183,16 +174,6 @@ impl Site {
         get(self.h.as_ref(), id).await.unwrap().value
     }
 
-    async fn ended(&self, id: &str) -> Value {
-        let mut updates = self.h.doc_watch(&key(id)).await.unwrap();
-        loop {
-            let row = updates.next().await.unwrap().unwrap().value;
-            if !pending(&row) {
-                return row;
-            }
-        }
-    }
-
     /// [`Self::ended`], where each next try to save the result is due at once.
     async fn ended_after_tries(&mut self, id: &str) -> Value {
         let retry = crate::waits::Waits::default().result_retry;
@@ -210,6 +191,49 @@ impl Site {
             row = self.ended(id) => row,
             () = retries => unreachable!("the site has the clock"),
         }
+    }
+}
+
+/// Exercise the same worker API with either checkout.
+trait Requests {
+    fn parts(&self) -> (&Worker, &Bus, &str);
+
+    fn ask(&self, id: &str) -> Value {
+        let (worker, hub, head) = self.parts();
+        let body = json!({"id":id,"repo":"hgl-ai","issue":12,"unit":"demo","head":head,
+            "purpose":"ready"});
+        let asked = json!({"request":{"env":{"id":format!("ask-{id}")},"body":body}});
+        worker.initial(hub.as_ref(), id, asked)
+    }
+
+    async fn submit(&self, id: &str) {
+        let (worker, hub, _) = self.parts();
+        worker.submit(hub.clone(), self.ask(id)).await.unwrap();
+    }
+
+    async fn ended(&self, id: &str) -> Value {
+        let (_, hub, _) = self.parts();
+        let mut updates = hub.doc_watch(&key(id)).await.unwrap();
+        loop {
+            let row = updates.next().await.unwrap().unwrap().value;
+            if !pending(&row) {
+                return row;
+            }
+        }
+    }
+
+    async fn over(&self, id: &str, body: Value) -> Result<Changed> {
+        let (worker, hub, _) = self.parts();
+        let ov = serde_json::from_value(body.clone()).unwrap();
+        let mut ask = message(&body);
+        ask.env.id = id.into();
+        worker.way(hub.clone(), &ask, &ov).await
+    }
+}
+
+impl Requests for Site {
+    fn parts(&self) -> (&Worker, &Bus, &str) {
+        (&self.worker, &self.h, HEAD)
     }
 }
 
@@ -386,12 +410,30 @@ async fn a_handover_through_serve_keeps_one_root_and_one_ledger() {
     assert_eq!(control.value, handover);
     assert_eq!(site.saved(FIRST).await["status"], "running");
 
+    // One request stays in the queue across the release. Never leave the
+    // blocking task waiting if an assertion unwinds before the retry.
+    struct Stop(Cancel);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+    let stop = Stop(Cancel::default());
+    let wait = crate::exec::ResourceWait::unbounded("handover", &stop.0);
     let pool = site.worker.lane.pool().unwrap();
     let (_, all) = pool.figures();
-    assert!(!pool.can_take(all));
+    let build = pool.build();
+    let mut incoming =
+        tokio::task::spawn_blocking(move || build.provision(all, &wait, &mut |_| ()).map(drop));
+    tokio::select! {
+        ended = &mut outgoing => panic!("{:?}", ended.err()),
+        early = &mut incoming => panic!("not held back by the running step: {early:?}"),
+        () = pool.blocked.notified() => {}
+    }
     go.send(()).unwrap();
     outgoing.await.unwrap();
-    assert!(pool.can_take(all));
+    pool.wake_waiters();
+    incoming.await.unwrap().unwrap();
     assert_eq!(reserved(&site.saved(FIRST).await), 1024 * MIB);
     assert_eq!(site.saved(SECOND).await["status"], "queued");
 
@@ -652,13 +694,12 @@ async fn a_record_follows_its_build_from_the_queue_to_the_end() {
 #[tokio::test(start_paused = true)]
 async fn a_record_states_how_long_such_a_build_usually_takes() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
-    let mut times = Vec::new();
-    for (id, lost) in [(FIRST, false), (SECOND, false), (THIRD, true)] {
-        // The median, the upper one of two.
-        times.sort_unstable();
-        let usual = times
-            .get(times.len() / 2)
-            .map_or(Value::Null, |ms| json!(ms));
+    // After 40 and 90 the upper median must be 90, regardless of host load.
+    for (id, lost, usual, sample) in [
+        (FIRST, false, Value::Null, Some(40)),
+        (SECOND, false, json!(40), Some(90)),
+        (THIRD, true, json!(90), None),
+    ] {
         let mut rows = site.h.doc_watch(&key(id)).await.unwrap();
         // A cold build does the work itself.
         let mut ask = site.ask(id);
@@ -683,8 +724,14 @@ async fn a_record_states_how_long_such_a_build_usually_takes() {
         assert_eq!(last["status"], "pass", "{last}");
         assert!(last["reused"].is_null(), "{last}");
         assert_eq!(early, !usual.is_null() && !lost, "{id}");
-        times.push(last["wall_ms"].as_u64().unwrap());
         site.worker.drained().await;
+        if let Some(ms) = sample {
+            let mut row = site.saved(id).await;
+            row["wall_ms"] = json!(ms);
+            owner::replace(site.h.as_ref(), &key(id), row)
+                .await
+                .unwrap();
+        }
     }
 }
 
@@ -753,7 +800,7 @@ async fn a_pass_outlives_a_hub_that_is_away_as_it_ends() {
 #[tokio::test(start_paused = true)]
 async fn an_end_still_stops_a_step_that_runs() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
-    let (_up, _go) = site.hold_step();
+    let (up, _go) = site.hold_step();
     site.submit(FIRST).await;
     let started = |m: &MemoryHub| {
         m.stored().iter().any(|s| {
@@ -766,13 +813,14 @@ async fn an_end_still_stops_a_step_that_runs() {
         })
     };
     tokio::select! {
-        () = site.memory.until(started) => {},
-        row = site.ended(FIRST) => panic!("no step progress: {row}"),
+        (_, signal) = async { tokio::join!(site.memory.until(started), up) } => signal.unwrap(),
+        row = site.ended(FIRST) => panic!("ended before step start and progress: {row}"),
     }
     let row = site.worker.end(site.h.as_ref(), FIRST).await.unwrap().value;
     assert_eq!(row["status"], "not-run", "{row}");
     assert_eq!(row["not_run_cause"], "ended", "{row}");
     site.worker.drained().await;
+    assert_eq!(site.script.tree.lock().unwrap().events[0], "exited");
 }
 
 /// hgl-ai#4310: an adoption starts the build once `end` has found no job of it.
@@ -1235,13 +1283,6 @@ async fn a_stop_does_not_wait_for_a_command_that_may_never_end() {
     ownership.abort();
 }
 
-async fn over(site: &Site, id: &str, body: Value) -> Result<Changed> {
-    let ov = serde_json::from_value(body.clone()).unwrap();
-    let mut ask = message(&body);
-    ask.env.id = id.into();
-    site.worker.way(site.h.clone(), &ask, &ov).await
-}
-
 /// hgl-ai#4390: from the drain to the build that waited for its end.
 #[tokio::test(start_paused = true)]
 async fn a_build_that_waits_on_a_drained_builder_runs_after_a_resume() {
@@ -1261,7 +1302,7 @@ async fn a_build_that_waits_on_a_drained_builder_runs_after_a_resume() {
     let way = "`hgl-ai build override resume host-a --reason TEXT`";
     assert!(why.contains(way), "{why}");
     let body = json!({"way":"resume","item":{"id":"host-a"},"reason":"its disk is replaced"});
-    let done = over(&site, "o1", body).await.unwrap();
+    let done = site.over("o1", body).await.unwrap();
     assert_eq!(done.before, Some(drained));
     let row = site.ended(FIRST).await;
     assert_eq!(row["status"], "pass", "{row}");

@@ -194,6 +194,11 @@ impl ResourceWait {
         self.tx.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn notified(&self) {
+        self.rx.recv().expect("the wait owns a sender");
+    }
+
     pub fn check(&self) -> Result<(), String> {
         self.remaining().map(drop)
     }

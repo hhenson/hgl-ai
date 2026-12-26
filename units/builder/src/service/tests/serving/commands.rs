@@ -1,9 +1,8 @@
 //! Real Git fetch, process records, and filesystem metadata on a running clock.
-use super::super::*;
+use super::{super::*, PLACE, Requests};
 use crate::integration::LinkedFixture;
 use std::fs;
 
-const PLACE: &str = "host-a=hgl-ai=12";
 struct Site {
     fixture: LinkedFixture,
     h: Bus,
@@ -25,36 +24,12 @@ impl Site {
         worker.shows.send_replace(Some(1));
         Self { fixture, h, worker }
     }
-
-    fn ask(&self, id: &str) -> Value {
-        let head = &self.fixture.head;
-        let body = json!({"id":id,"repo":"hgl-ai","issue":12,"unit":"demo","head":head,
-            "purpose":"ready"});
-        let asked = json!({"request":{"env":{"id":format!("ask-{id}")},"body":body}});
-        self.worker.initial(self.h.as_ref(), id, asked)
-    }
-
-    async fn submit(&self, id: &str) {
-        let ask = self.ask(id);
-        self.worker.submit(self.h.clone(), ask).await.unwrap();
-    }
-
-    async fn ended(&self, id: &str) -> Value {
-        let mut updates = self.h.doc_watch(&key(id)).await.unwrap();
-        loop {
-            let row = updates.next().await.unwrap().unwrap().value;
-            if !pending(&row) {
-                return row;
-            }
-        }
-    }
 }
 
-async fn over(site: &Site, id: &str, body: Value) -> Result<Changed> {
-    let ov = serde_json::from_value(body.clone()).unwrap();
-    let mut ask = message(&body);
-    ask.env.id = id.into();
-    site.worker.way(site.h.clone(), &ask, &ov).await
+impl Requests for Site {
+    fn parts(&self) -> (&Worker, &Bus, &str) {
+        (&self.worker, &self.h, &self.fixture.head)
+    }
 }
 
 /// hgl-ai#4390: from the start that keeps the checkout to a build in it.
@@ -103,20 +78,16 @@ async fn a_checkout_that_a_former_command_keeps_is_built_in_after_a_settle() {
         let item = json!({"id":nonce,"host":host});
         json!({"way":"settle","item":item,"reason":"it is gone"})
     };
-    over(&site, "r1", settle(&first, "host-b"))
-        .await
-        .unwrap_err();
-    let unknown = over(&site, "r2", settle(&"c".repeat(32), "host-a")).await;
+    site.over("r1", settle(&first, "host-b")).await.unwrap_err();
+    let unknown = site.over("r2", settle(&"c".repeat(32), "host-a")).await;
     let unknown = unknown.unwrap_err().to_string();
     assert!(unknown.contains("keeps no record"), "{unknown}");
-    let done = over(&site, "o1", settle(&first, "host-a")).await.unwrap();
+    let done = site.over("o1", settle(&first, "host-a")).await.unwrap();
     assert!(done.set_aside[0].contains(&first), "{done:?}");
     // Given again after a stop, before the kit had its record; and asked by another.
-    let again = over(&site, "o1", settle(&first, "host-a")).await.unwrap();
+    let again = site.over("o1", settle(&first, "host-a")).await.unwrap();
     assert_eq!(again, done);
-    over(&site, "r3", settle(&first, "host-a"))
-        .await
-        .unwrap_err();
+    site.over("r3", settle(&first, "host-a")).await.unwrap_err();
     assert!(lane.exec.keeps(&second).unwrap());
 
     site.submit(SECOND).await;

@@ -755,11 +755,6 @@ impl Host {
         Ok(pool)
     }
 
-    #[cfg(all(test, target_os = "linux"))]
-    pub fn can_take(self: &Arc<Self>, bytes: u64) -> bool {
-        self.build().client(|| {}).take(bytes, false).is_some()
-    }
-
     /// Real admission and shared peak accounting, independent of the test host's load.
     #[cfg(test)]
     pub(crate) fn scripted(
@@ -819,7 +814,7 @@ impl Host {
 
     /// The wake of a release, without one.
     #[cfg(test)]
-    pub(super) fn wake_waiters(&self) {
+    pub(crate) fn wake_waiters(&self) {
         self.state.lock().unwrap().notify();
     }
 
@@ -1121,10 +1116,19 @@ impl Host {
         Ok((free, view, peers.places, running))
     }
 
-    /// Whether a waiting build must look again on its own: another process's release
-    /// wakes no waiter here.
+    /// Whether the pool uses a ledger shared with other builders.
     pub(crate) fn shared(&self) -> bool {
         self.ledger.is_some()
+    }
+
+    /// A peer cannot notify us across processes. With a scripted clock the
+    /// test supplies that event explicitly, even for a shared ledger.
+    pub(super) fn polls_ledger(&self) -> bool {
+        #[cfg(test)]
+        if self.clock.is_some() {
+            return false;
+        }
+        self.shared()
     }
 
     /// Use the existing ledger wake to keep a recent CPU baseline even
@@ -1410,6 +1414,11 @@ impl BuildAdmission {
             }
             if let Some(why) = client.blocked() {
                 refused(why.report("SDK installation"));
+            }
+            #[cfg(test)]
+            if self.host.clock.is_some() {
+                wait.notified();
+                continue;
             }
             wait.again()?;
         }
