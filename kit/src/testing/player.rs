@@ -82,20 +82,10 @@ impl Contracts {
     /// Every `<id>.schema.json` under `roots`. An id is in one place only.
     pub fn open(roots: &[PathBuf]) -> Result<Self, String> {
         let mut found = Vec::new();
-        let mut dirs = roots.to_vec();
-        while let Some(dir) = dirs.pop() {
-            let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            for entry in entries {
-                let path = entry.map_err(|e| e.to_string())?.path();
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_default();
-                if path.is_dir() {
-                    dirs.push(path);
-                } else if let Some(id) = name.strip_suffix(".schema.json") {
-                    found.push((id.to_owned(), path));
-                }
+        for path in files_under(roots)? {
+            let name = path.file_name().and_then(|n| n.to_str());
+            if let Some(id) = name.and_then(|n| n.strip_suffix(".schema.json")) {
+                found.push((id.to_owned(), path));
             }
         }
         Self::of(found, roots, Schemas::new(roots))
@@ -141,19 +131,8 @@ impl Contracts {
     ///
     /// [`Layout::built`]: crate::testing::layout::Layout::built
     pub fn hub_tomls(&self) -> Result<Vec<PathBuf>, String> {
-        let mut found = Vec::new();
-        let mut dirs = self.roots.clone();
-        while let Some(dir) = dirs.pop() {
-            let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            for entry in entries {
-                let path = entry.map_err(|e| e.to_string())?.path();
-                if path.is_dir() {
-                    dirs.push(path);
-                } else if path.file_name().is_some_and(|n| n == "hub.toml") {
-                    found.push(path);
-                }
-            }
-        }
+        let mut found = files_under(&self.roots)?;
+        found.retain(|path| path.file_name().is_some_and(|n| n == "hub.toml"));
         found.sort();
         Ok(found)
     }
@@ -268,6 +247,32 @@ impl Contracts {
     pub fn doc_contract(&self, name: &str) -> Option<String> {
         longest_stem(self.ids(), name)
     }
+}
+
+/// Every file under `roots` but those of a contract's examples: nearly all of a tree's
+/// files are examples, and none of them is a schema or a `hub.toml`. A link counts as what
+/// it leads to.
+fn files_under(roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut found = Vec::new();
+    let mut dirs = roots.to_vec();
+    while let Some(dir) = dirs.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if path.extension().is_some_and(|x| x == "examples") {
+                continue;
+            }
+            // The directory says what an entry is. Only a link needs a look of its own.
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            if kind.is_dir() || (kind.is_symlink() && path.is_dir()) {
+                dirs.push(path);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The kind that a contract's messages carry.

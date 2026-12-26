@@ -9,6 +9,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -43,7 +44,11 @@ const TYPES: &[&str] = &[
 pub struct Schemas {
     /// `None`: the program's own.
     roots: Option<Vec<PathBuf>>,
-    files: HashMap<PathBuf, Value>,
+    /// By canonical path, each of them under `roots`.
+    files: HashMap<PathBuf, Arc<Value>>,
+    /// The canonical path of each name used so far. A check asks for the same few
+    /// again for every message, and on macOS each lookup costs far more than the check.
+    paths: HashMap<PathBuf, PathBuf>,
     patterns: HashMap<String, Result<regex::Regex, String>>,
 }
 
@@ -52,6 +57,7 @@ impl Schemas {
         Self {
             roots: Some(roots.to_vec()),
             files: HashMap::new(),
+            paths: HashMap::new(),
             patterns: HashMap::new(),
         }
     }
@@ -66,24 +72,29 @@ impl Schemas {
     }
 
     /// The one path of a file, however it is named.
-    fn canonical(&self, path: &Path) -> Result<PathBuf, String> {
-        match self.roots {
+    fn canonical(&mut self, path: &Path) -> Result<PathBuf, String> {
+        if let Some(known) = self.paths.get(path) {
+            return Ok(known.clone());
+        }
+        let found = match self.roots {
             Some(_) => std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display())),
             None => built::resolve(path),
-        }
+        }?;
+        self.paths.insert(path.to_owned(), found.clone());
+        Ok(found)
     }
 
-    fn load(&mut self, path: &Path) -> Result<Value, String> {
+    fn load(&mut self, path: &Path) -> Result<Arc<Value>, String> {
         let path = self.canonical(path)?;
+        if let Some(v) = self.files.get(&path) {
+            return Ok(v.clone());
+        }
         let under = self.roots.as_ref().is_none_or(|roots| {
             let mut roots = roots.iter().filter_map(|r| std::fs::canonicalize(r).ok());
             roots.any(|r| path.starts_with(r))
         });
         if !under {
             return Err(format!("{} is not under the contracts", path.display()));
-        }
-        if let Some(v) = self.files.get(&path) {
-            return Ok(v.clone());
         }
         let text = match self.roots {
             Some(_) => std::fs::read_to_string(&path)
@@ -93,6 +104,7 @@ impl Schemas {
         };
         let v: Value =
             serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let v = Arc::new(v);
         self.files.insert(path, v.clone());
         Ok(v)
     }
@@ -210,7 +222,7 @@ impl Schemas {
                 }
                 "$ref" => match v.as_str().map(|r| (r, self.target(file, r))) {
                     Some((r, Ok((target, pointer)))) => {
-                        let whole = self.load(&target).unwrap_or(Value::Null);
+                        let whole = self.load(&target).unwrap_or_default();
                         if schema_at(&whole, &pointer).is_none() {
                             problems.push(format!("{}: $ref {r} names no schema", here()));
                         }
@@ -285,9 +297,9 @@ impl Schemas {
         if let Some(r) = map.get("$ref").and_then(Value::as_str) {
             match self.target(file, r) {
                 Ok((target, pointer)) => {
-                    let whole = self.load(&target).unwrap_or(Value::Null);
+                    let whole = self.load(&target).unwrap_or_default();
                     match schema_at(&whole, &pointer) {
-                        Some(sub) => self.check(&sub.clone(), &target, v, at, errors, depth + 1),
+                        Some(sub) => self.check(sub, &target, v, at, errors, depth + 1),
                         None => errors.push(format!("{}: $ref {r} names no schema", place())),
                     }
                 }
