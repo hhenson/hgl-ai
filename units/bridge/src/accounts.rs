@@ -917,15 +917,33 @@ impl Reader {
             turns.borrow_and_update();
             let generation = *renewed.borrow_and_update();
             let now = pace.borrow_and_update().clone();
-            let current = match self.read(&now, clock.as_ref()).await {
+            let outcome = tokio::select! {
+                biased;
+                changed = renewed.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                outcome = self.read(&now, clock.as_ref()) => outcome,
+            };
+            let current = match outcome {
                 Ok(Read::Report(body, text)) => {
                     let applied = self.shown.change_if(&self.name, generation, |s| {
                         s.shared.clear();
                         s.found = Some(body.clone());
                     });
                     if applied {
-                        self.publish(generation, body, text, &now, clock.as_ref())
-                            .await;
+                        tokio::select! {
+                            biased;
+                            changed = renewed.changed() => {
+                                if changed.is_err() {
+                                    return;
+                                }
+                                continue;
+                            }
+                            () = self.publish(generation, body, text, &now, clock.as_ref()) => {}
+                        }
                     }
                     applied
                 }

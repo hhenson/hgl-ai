@@ -127,13 +127,14 @@ seat's.
 
 ## The account report
 
-`src/accounts.rs` publishes `evt.bridge.account` for each login of
-`[bridge.logins]` and `<data_dir>/logins/<account>.toml` (`src/logins.rs`,
-hgl-ai#5684), from its adaptor's `describe` and `usage --account NAME`. Each
-per-login file holds a `[login]` table (`runtime`, `user`, `login_dir`) or
-`removed = true` (which removes a login that `host.toml` still names), so a
-writer (such as `install login`, hgl-ai#5693) can add, renew or remove a login
-without touching `host.toml` or any other login. Hidden dot-files (atomic
+`src/accounts.rs` publishes `evt.bridge.account` for each login of the
+effective login map — `[bridge.logins]` in `host.toml` overlaid with
+`<data_dir>/logins/<account>.toml` (`src/logins.rs`, hgl-ai#5684) — from its
+adaptor's `describe` and `usage --account NAME`. Each per-login file holds a
+`[login]` table (`runtime`, `user`, `login_dir`) or `removed = true` (which
+removes a login that `host.toml` still names), so logins can be added, renewed
+or removed without touching `host.toml` or any other login (`install login`
+still writes `host.toml` until hgl-ai#5693 lands). Hidden dot-files (atomic
 staging temporaries and lock files) and non-`.toml` files are ignored, symlinks
 and oversized files are refused, and a malformed file warns in `settings` health
 without leaking file text or affecting other logins. If `<data_dir>/logins` is
@@ -147,10 +148,11 @@ a guard of the rules has for it where that is less. A turn that ended under the
 login asks for a reading too. Scheduled and post-turn readings wait at least
 `usage_min_s` after the one before. Replacing a per-login file (renewal) is
 exempt from `usage_min_s`: at the next beat it clears the standing reading for
-new admissions, fences out any older in-flight reading by generation, and wakes
-a fresh reading at once while leaving any running turn's recorded account
-untouched. Each login has a task of its own, so a slow one holds up nothing
-else. Logins added, renewed or removed are picked up at the next beat.
+new admissions, cancels any older in-flight reading or retry sleep and fences
+out superseded results by generation, and starts a fresh reading at once while
+leaving any running turn's recorded account untouched. Each login has a task of
+its own, so a slow one holds up nothing else. Logins added, renewed or removed
+are picked up at the next beat.
 
 - The figures and their times are the adaptor's, whole. `no-login` and
   `not-signed-in` give `signed_in: false` with no figures. No turn can start under such
@@ -176,9 +178,10 @@ allows it (`Shown::bar`). It is asked where a dispatch hold is, for a worker, a
 control seat and a topic, so the note waits and is not used up. A new reading
 wakes the loop. The turn needs:
 
-- a login of `[bridge.logins]` under the binding's account, with the user and
-  runtime that the rules give the account, and not one native login under two
-  names;
+- a login in the effective login map (`[bridge.logins]` overlaid with
+  `<data_dir>/logins/<account>.toml`) under the binding's account, with the user
+  and runtime that the rules give the account, and not one native login under
+  two names;
 - the bridge's own user. `roles` confines a turn under that user only, so a login
   of another user is reported and takes no turn;
 - signed in, as the account (`account`) that each guard of

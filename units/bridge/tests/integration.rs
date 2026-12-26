@@ -98,7 +98,7 @@ elif [[ $request =~ '"notes":[{'.*'"id":"gated-receipt"' ]]; then
   ls -i "${!host_var}" > "DIR/turn-host-ino-after" || exit 1
   cmp -s "DIR/turn-host-ino-before" "DIR/turn-host-ino-after" || exit 1
   cat "${!host_var}" > "DIR/turn-host" || exit 1
-  cat "DIR/logins/login/auth.json" > "DIR/turn-login" || exit 1
+  cat "DIR/logins/login/sessions/worker.review.demo.12.$number/auth.json" > "DIR/turn-login" || exit 1
   echo '{"outcome":"clean","messages":[{"kind":"evt.roles.receipt","about":{"repo":"demo","pr":41,"head":"HEAD_SHA"},"body":{"repo":"demo","batch":1,"tip":"HEAD_SHA","main":"HEAD_SHA","members":[{"pr":41,"head":"HEAD_SHA","verdict":"clean","evidence":"Read whole."}],"reviewer":"seat-r","family":"gpt","model":"model-a"}}],"run":{"session":"saved-session","result_ok":true}}'
 elif [[ $request =~ '"notes":[{'.*'"id":"asks"' ]]; then
   echo '{"outcome":"clean","messages":[{"kind":"req.builder.run","about":{"repo":"demo","issue":12},"body":{"id":"BUILD","repo":"demo","issue":12,"head":"HEAD_SHA","purpose":"iterate","unit":"demo"}}],"run":{"session":"saved-session","result_ok":true}}'
@@ -1682,8 +1682,12 @@ async fn a_turn_goes_on_and_ends_with_its_receipt_while_logins_are_added_and_ren
     );
     put_login("login", &entry);
     let auth_dir = rig.dir.path().join("logins/login");
-    fs::create_dir_all(&auth_dir).unwrap();
-    fs::write(auth_dir.join("auth.json"), r#"{"token":"initial"}"#).unwrap();
+    let binding_dir = auth_dir.join("sessions/worker.review.demo.12.1");
+    fs::create_dir_all(&binding_dir).unwrap();
+    let auth_file = auth_dir.join("auth.json");
+    fs::write(&auth_file, r#"{"token":"initial"}"#).unwrap();
+    std::os::unix::fs::symlink(&auth_file, binding_dir.join("auth.json")).unwrap();
+    let auth_before = fs::metadata(&auth_file).unwrap();
 
     let host_file = rig.dir.path().join("host.toml");
     let host_text = fs::read_to_string(&host_file).unwrap();
@@ -1728,11 +1732,16 @@ async fn a_turn_goes_on_and_ends_with_its_receipt_while_logins_are_added_and_ren
     })
     .await;
 
-    // While the turn is at its gate: add `added` and renew `login`.
+    // While the turn is at its gate: add `added` and atomically replace `login`'s auth.json.
     fs::write(rig.dir.path().join("fingerprint.added"), "112233445566").unwrap();
     put_login("added", &entry);
     let renewed_auth = r#"{"token":"renewed-8b4d0f2c3e55"}"#;
-    fs::write(auth_dir.join("auth.json"), renewed_auth).unwrap();
+    let staged_auth = auth_dir.join(".tmp-auth.json");
+    fs::write(&staged_auth, renewed_auth).unwrap();
+    fs::rename(&staged_auth, &auth_file).unwrap();
+    let auth_after = fs::metadata(&auth_file).unwrap();
+    let auth_id = (auth_after.dev(), auth_after.ino());
+    assert_ne!(auth_id, (auth_before.dev(), auth_before.ino()));
     fs::write(rig.dir.path().join("fingerprint.login"), "8b4d0f2c3e55").unwrap();
     put_login("login", &entry);
 

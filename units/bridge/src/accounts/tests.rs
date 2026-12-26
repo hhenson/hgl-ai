@@ -891,13 +891,10 @@ async fn an_in_flight_reading_from_before_a_renewal_is_discarded_and_blocks_admi
     );
     assert_eq!(t.accounts.shown.account(&cfg), None);
 
-    // Completing the superseded in-flight reading restores nothing and publishes no event.
-    let _ = in_flight.answer.send(Ok(Said {
-        exit: 0,
-        result: figures(FIRST, OLD),
-    }));
-    // The reader immediately starts a fresh reading at the new generation.
+    // While the pre-renewal reading is still withheld, the reader cancels it
+    // and starts a fresh reading at the new generation immediately.
     t.asks_now().await;
+    assert!(in_flight.answer.is_closed());
     assert_eq!(
         t.accounts.shown.admit(&cfg, &task, &state, now),
         Err(Bar::Unread)
@@ -906,8 +903,58 @@ async fn an_in_flight_reading_from_before_a_renewal_is_discarded_and_blocks_admi
 
     // Only the post-renewal reading publishes and re-opens admissions.
     t.reading(0, figures("8b4d0f2c3e55", OLD), 2).await;
+    assert!(
+        in_flight
+            .answer
+            .send(Ok(Said {
+                exit: 0,
+                result: figures(FIRST, OLD),
+            }))
+            .is_err()
+    );
     assert_eq!(
         t.accounts.shown.admit(&cfg, &task, &state, now),
         Ok(Some("8b4d0f2c3e55".into()))
     );
+}
+
+/// Renewing a login's file while a failed publication is sleeping for its retry
+/// wakes a fresh reading at once instead of waiting out `usage_min_s` (hgl-ai#5684).
+#[tokio::test(start_paused = true)]
+async fn renewing_during_a_publish_retry_sleep_wakes_a_fresh_reading_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("logins");
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = "[login]\nruntime = 'claude'\nuser = 'hgl'\nlogin_dir = true\n";
+    let put = || {
+        let stage = dir.join(".tmp-main");
+        std::fs::write(&stage, text).unwrap();
+        std::fs::rename(&stage, dir.join("main.toml")).unwrap();
+    };
+    put();
+
+    let mut t = T::new();
+    t.p.hub.cut("evt.bridge.account", 0);
+    let empty = BTreeMap::new();
+    let no_stamps = BTreeMap::new();
+    let (merged, stamps) = logins::load(tmp.path()).apply(&empty, &empty, &no_stamps, &empty);
+    t.accounts.set_stamps(stamps.clone());
+    t.follow(&merged, &Value::Null);
+    t.describe(true).await;
+    let asked = t.next("usage").await;
+    let result = figures(FIRST, OLD);
+    let _ = asked.answer.send(Ok(Said { exit: 0, result }));
+    t.shows("main", "warn", "not confirmed").await;
+    t.reported(0).await;
+
+    // Renew without advancing the clock: retry sleep is cancelled and a fresh reading starts now.
+    put();
+    let (merged2, stamps2) = logins::load(tmp.path()).apply(&empty, &merged, &stamps, &merged);
+    assert_ne!(stamps2, stamps);
+    t.accounts.set_stamps(stamps2);
+    t.follow(&merged2, &Value::Null);
+    t.asks_now().await;
+    t.reading(0, figures("8b4d0f2c3e55", OLD), 1).await;
+    let events = t.reported(1).await;
+    assert_eq!(events[0].body["account"], "8b4d0f2c3e55");
 }
