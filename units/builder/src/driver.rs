@@ -1048,11 +1048,8 @@ fn drive_at_width<const WIDTH: usize>(
     let all_tools_staged = planned
         .iter()
         .filter(|(_, plan)| !plan.is_skipped())
-        .all(|(step, _)| {
-            step.cxx_cache
-                .as_ref()
-                .is_none_or(|c| cxx_tools.contains_key(&c.source))
-        });
+        .filter_map(|(step, _)| step.cxx_cache.as_ref())
+        .all(|c| cxx_tools.contains_key(&c.source));
     let origin = opts
         .cxx_origin
         .as_ref()

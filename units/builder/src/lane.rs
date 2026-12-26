@@ -1585,18 +1585,13 @@ mod tests {
 
     #[test]
     fn only_unmodified_active_recipe_builds_can_publish_cxx_candidates() {
+        let omitted = Some("runtime-plain");
         let one = [String::from("runtime-plain")];
         for purpose in ["artifact", "release", "gate", "ready"] {
             assert!(cxx_active(purpose, false, None, None), "{purpose}");
-            assert!(!cxx_active(purpose, true, None, None), "{purpose} pins");
-            assert!(
-                !cxx_active(purpose, false, Some("runtime-plain"), None),
-                "{purpose} without"
-            );
-            assert!(
-                !cxx_active(purpose, false, None, Some(&one)),
-                "{purpose} only"
-            );
+            assert!(!cxx_active(purpose, true, None, None), "{purpose}");
+            assert!(!cxx_active(purpose, false, omitted, None), "{purpose}");
+            assert!(!cxx_active(purpose, false, None, Some(&one)), "{purpose}");
         }
         for purpose in ["iterate", "custom"] {
             assert!(!cxx_active(purpose, false, None, None), "{purpose}");
