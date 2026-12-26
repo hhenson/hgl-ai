@@ -1534,7 +1534,9 @@ mod tests {
                     }
                 }
             });
-            builder.doc_create(&format!("{BUILD}.{art_id}"), art).await?;
+            builder
+                .doc_create(&format!("{BUILD}.{art_id}"), art)
+                .await?;
         }
         let recorded = recorded_for(&lander, &ask).await?;
         assert!(recorded.contains("20261218-000000-000001"));
