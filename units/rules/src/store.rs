@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{
-    Doc, Draft, Hub, HubError, Message, Reply, Revision, Time, clock::utc_stamp, hub,
+    Doc, Draft, Hub, HubError, Message, Reply, Revision, State, Time, clock::utc_stamp, hub,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -253,8 +253,8 @@ async fn release(h: &dyn Hub, claim: Revision, revision: Revision) -> Result<()>
     }
 }
 
-// Even a no-op needs a receipt. Replaying a clear which originally
-// found nothing must not remove a hold added in the meantime.
+// Finish an answer without a rules revision. A refused edit or a clear that
+// found nothing must keep its answer even after the rules change.
 async fn settle(h: &dyn Hub, claim: Revision, outcome: &Value) -> Result<()> {
     let id = outcome["id"].as_str().context("missing request id")?;
     once(h, &receipt(id), outcome["receipt"].clone()).await?;
@@ -266,15 +266,20 @@ async fn remember(
     base: Revision,
     id: &str,
     fingerprint: &str,
-    result: Value,
+    reply: Reply,
 ) -> Result<Option<Reply>> {
-    let outcome =
-        json!({"base":base,"id":id,"receipt":{"fingerprint":fingerprint,"result":result}});
+    let mut receipt = json!({"fingerprint":fingerprint});
+    if reply.state == State::Refused {
+        receipt["refusal"] = serde_json::to_value(&reply)?;
+    } else {
+        receipt["result"] = json!(reply.value);
+    }
+    let outcome = json!({"base":base,"id":id,"receipt":receipt});
     let Some(claim) = cas(h, JOURNAL, json!({"outcome":outcome}), journal).await? else {
         return Ok(None);
     };
     settle(h, claim, &outcome).await?;
-    Ok(Some(Reply::value(result)))
+    Ok(Some(reply))
 }
 
 pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
@@ -289,7 +294,7 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
         let identity = json!([m.env.sender, seat, m.env.role, m.body]);
         fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&identity)?));
     }
-    for _ in 0..ATTEMPTS {
+    'attempt: for _ in 0..ATTEMPTS {
         let journal = h.doc_get(JOURNAL).await?;
         if let Some(j) = &journal
             && j.value.get("plan").is_some()
@@ -315,6 +320,19 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
         {
             settle(h, j.revision, outcome).await?;
             continue;
+        }
+        if let Input::Request(m) = input
+            && let Some(saved) = h.doc_get(&receipt(&m.env.id)).await?
+        {
+            ensure!(
+                saved.value["fingerprint"] == fingerprint,
+                "request id already used"
+            );
+            let reply = match saved.value.get("refusal") {
+                Some(refusal) => serde_json::from_value::<Reply>(refusal.clone())?,
+                None => Reply::value(saved.value["result"].clone()),
+            };
+            return Ok(reply.repeated());
         }
         let current = h.doc_get(RULES).await?;
         let base = current.as_ref().map_or(Revision(0), |d| d.revision);
@@ -343,7 +361,7 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
             }
         }
         let mut stamp = utc_stamp(h.clock().now());
-        let (document, mut event) = match input {
+        let planned = match input {
             Input::Initialize => {
                 if base.0 != 0 {
                     return Ok(Reply::done());
@@ -357,7 +375,7 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                         "incomplete rules archive"
                     );
                 }
-                if let Some(n) = latest {
+                Ok(if let Some(n) = latest {
                     let restored = at(h, n).await?;
                     let keys = restored
                         .as_object()
@@ -372,7 +390,7 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                         initial,
                         json!({"verb":"set","keys":["fleet","stall_limits","urgent"],"by":"rules","reason":"initial v2 limits and urgent events"}),
                     )
-                }
+                })
             }
             Input::Tick(time) => {
                 let mut holds = edit::holds(&old)?;
@@ -392,22 +410,16 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                 holds.remove(|h| h.id == id);
                 let mut next = old.clone();
                 next["dispatch_hold"] = json!(holds);
-                (
+                Ok((
                     next,
                     json!({"verb":"ended","keys":[format!("dispatch_hold.{id}")],"by":"rules","reason":reason}),
-                )
+                ))
             }
-            Input::Request(m) => {
-                ensure!(
-                    !legacy || (edit::owner(m) && m.body["key"] == "review"),
-                    "owner must replace or remove unverified legacy review"
-                );
-                if let Some(saved) = h.doc_get(&receipt(&m.env.id)).await? {
-                    ensure!(
-                        saved.value["fingerprint"] == fingerprint,
-                        "request id already used"
-                    );
-                    return Ok(Reply::value(saved.value["result"].clone()).repeated());
+            Input::Request(m) => 'edit: {
+                if legacy && !(edit::owner(m) && m.body["key"] == "review") {
+                    break 'edit Err(anyhow::anyhow!(
+                        "owner must replace or remove unverified legacy review"
+                    ));
                 }
                 let plan = match m.body["revert"].as_u64() {
                     Some(n) => at(h, n)
@@ -421,8 +433,10 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                     plan => plan,
                 };
                 // Check owner fields before recording even a stale result.
-                if let Ok((next, _)) = &plan {
-                    edit::authorize_change(m, &old, next)?;
+                if let Ok((next, _)) = &plan
+                    && let Err(err) = edit::authorize_change(m, &old, next)
+                {
+                    break 'edit Err(err);
                 }
                 // v2 CapsWrite: a retry which has already converged is
                 // unchanged even when the caller's snapshot is stale. A
@@ -433,47 +447,105 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                 {
                     let result =
                         json!({"state":"stale","stale":{"expected":expected,"current":base}});
-                    if let Some(reply) =
-                        remember(h, journal.as_ref(), base, &m.env.id, &fingerprint, result).await?
+                    if let Some(reply) = remember(
+                        h,
+                        journal.as_ref(),
+                        base,
+                        &m.env.id,
+                        &fingerprint,
+                        Reply::value(result),
+                    )
+                    .await?
                     {
                         return Ok(reply);
                     }
-                    continue;
+                    continue 'attempt;
                 }
-                plan?
+                plan
             }
         };
-        if matches!(input, Input::Initialize) && event.get("reverted_to").is_some() {
-            // Restoring committed state neither enrolls accounts nor activates rules.
-            validate::typed(&document)?;
-        } else {
-            validate::document(h, &document, &old, &event).await?;
+        let prepared = async {
+            let (document, mut event) = planned?;
+            if matches!(input, Input::Initialize) && event.get("reverted_to").is_some() {
+                // Restoring committed state neither enrolls accounts nor activates rules.
+                validate::typed(&document)?;
+            } else {
+                validate::document(h, &document, &old, &event).await?;
+            }
+            event["stamp"] = json!(stamp);
+            Ok::<_, anyhow::Error>(Plan {
+                base,
+                document,
+                event,
+                fingerprint: fingerprint.clone(),
+                review_checked: true,
+            })
         }
+        .await;
+        let plan = match prepared {
+            Ok(plan) => plan,
+            Err(err) => {
+                let Input::Request(m) = input else {
+                    return Err(err);
+                };
+                if passing(&err) {
+                    return Err(err);
+                }
+                if let Some(reply) = remember(
+                    h,
+                    journal.as_ref(),
+                    base,
+                    &m.env.id,
+                    &fingerprint,
+                    crate::refusal_reply(&err),
+                )
+                .await?
+                {
+                    return Ok(reply);
+                }
+                continue;
+            }
+        };
         // Reaffirming identical legacy rows still needs a new checked revision.
         // So does recovery, even of an empty document: its current key is missing.
-        if !legacy && document == old && matches!(input, Input::Request(_)) {
+        if let Input::Request(m) = input
+            && !legacy
+            && plan.document == old
+        {
             let result = json!({"state":"unchanged","revision":base});
-            let id = event["request"].as_str().context("missing request id")?;
-            if let Some(reply) =
-                remember(h, journal.as_ref(), base, id, &fingerprint, result).await?
+            if let Some(reply) = remember(
+                h,
+                journal.as_ref(),
+                base,
+                &m.env.id,
+                &fingerprint,
+                Reply::value(result),
+            )
+            .await?
             {
                 return Ok(reply);
             }
             continue;
         }
-        event["stamp"] = json!(stamp);
-        let plan = Plan {
-            base,
-            document,
-            event,
-            fingerprint: fingerprint.clone(),
-            review_checked: true,
-        };
         let entry = json!({"plan":plan});
-        ensure!(
-            serde_json::to_vec(&entry)?.len() <= hub::nats::MAX_MESSAGE_BYTES,
-            "rules document too large"
-        );
+        if serde_json::to_vec(&entry)?.len() > hub::nats::MAX_MESSAGE_BYTES {
+            let Input::Request(m) = input else {
+                bail!("rules document too large");
+            };
+            if let Some(reply) = remember(
+                h,
+                journal.as_ref(),
+                base,
+                &m.env.id,
+                &fingerprint,
+                Reply::refused("rules document too large"),
+            )
+            .await?
+            {
+                return Ok(reply);
+            }
+            continue;
+        }
         let Some(claim) = cas(h, JOURNAL, entry, journal.as_ref()).await? else {
             continue;
         };
