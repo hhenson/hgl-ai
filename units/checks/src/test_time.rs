@@ -134,14 +134,13 @@ struct Block {
 }
 
 /// Lexical brace blocks and scoped `use` bindings extracted from comment/literal-blanked code.
-pub struct Imports {
+struct Imports {
     blocks: Vec<Block>,
     by_scope: BTreeMap<Option<usize>, Vec<(String, String)>>,
 }
 
 impl Imports {
-    /// Parse the full file with comments and literals blanked, preserving offsets.
-    pub fn parse(full_code: &str) -> Self {
+    fn parse(full_code: &str) -> Self {
         let mut blocks = Vec::new();
         let mut stack = Vec::new();
         for (i, byte) in full_code.bytes().enumerate() {
@@ -218,7 +217,7 @@ impl Imports {
 
     /// Resolves a Rust path (e.g. `Instant`, `wall::Instant`, `Cmd`) in the lexical scope
     /// enclosing `offset`.
-    pub fn resolve(&self, offset: usize, raw_path: &str) -> String {
+    fn resolve(&self, offset: usize, raw_path: &str) -> String {
         let trimmed = raw_path.trim();
         let cleaned = clean_path(trimmed);
         if trimmed.starts_with("::") || cleaned.is_empty() {
