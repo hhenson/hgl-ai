@@ -290,3 +290,102 @@ async fn a_branch_from_before_a_raise_is_gated_with_mains_pin() {
     let row = repo.build("gate", THIRD, &head).await;
     assert_eq!(row["status"], "pass", "{row}");
 }
+
+#[tokio::test]
+async fn gate_and_ready_on_active_recipe_authorize_cxx_cache_candidates() {
+    let mut repo = Pins::new().await;
+    let mut cfg = repo.site.worker.lane.cfg.clone();
+    let url = repo.origin.display().to_string();
+    cfg.git_urls.insert(STD.to_owned(), url.clone());
+    let mut lane = Lane::for_shell(cfg).await.unwrap();
+    lane.exec = repo.site.worker.lane.exec.clone();
+    lane.arch = repo.site.worker.lane.arch.clone();
+    repo.site.worker = Worker::new(lane);
+
+    let ordinary = repo.change(&[("README.md", "change\n")]);
+    for (purpose, active) in [("gate", true), ("ready", true), ("iterate", false)] {
+        let job = repo.prepare(purpose, &ordinary);
+        let origin = job.opts.cxx_origin.as_ref().expect("configured origin");
+        assert_eq!(origin.url, url);
+        assert_eq!(origin.active, active, "{purpose}");
+    }
+
+    // A moved [[git]] pin alters the recipe from main's landed one.
+    let raised = repo.raise(&repo.new, "new\n");
+    for purpose in ["gate", "ready"] {
+        let job = repo.prepare(purpose, &raised);
+        assert!(
+            !job.opts.cxx_origin.as_ref().unwrap().active,
+            "{purpose} with moved pin"
+        );
+    }
+
+    // An omitted step (`without`) also disqualifies candidate publication.
+    let worker = &repo.site.worker;
+    let asked = repo.asked("gate", FIRST, &ordinary);
+    let mut row = worker.initial(repo.site.h.as_ref(), FIRST, asked);
+    row["without"] = "pins".into();
+    let lane = &worker.lane;
+    let job = lane.prepare(&row, &[], &Default::default()).unwrap();
+    assert!(lane.free_owned(FIRST).unwrap());
+    assert!(!job.opts.cxx_origin.as_ref().unwrap().active);
+
+    // Prepare a queued gate merged on base A before main advances.
+    let base_a = git(&repo.origin, &["rev-parse", "main"]);
+    git(&repo.origin, &["switch", "-qC", "queued", "main"]);
+    git(
+        &repo.origin,
+        &["merge", "-q", "--no-ff", "-m", "gate", &ordinary],
+    );
+    let merged_on_a = git(&repo.origin, &["rev-parse", "HEAD"]);
+    git(&repo.origin, &["switch", "-q", "main"]);
+
+    // Main advances without changing recipe.toml: the queued gate still matches.
+    write(&repo.origin, "notes.txt", "main moved\n");
+    commit(&repo.origin, "docs on main");
+    let key = format!("{LINUX}={STD}=12");
+    repo.site.give(&repo.origin, STD, &key, &merged_on_a);
+    let req = json!({"request":gate(STD, FIRST, &ordinary, &base_a).to_json()});
+    let row = repo.site.worker.initial(repo.site.h.as_ref(), FIRST, req);
+    let job = repo
+        .site
+        .worker
+        .lane
+        .prepare(&row, &[], &Default::default())
+        .unwrap();
+    assert!(repo.site.worker.lane.free_owned(FIRST).unwrap());
+    assert!(job.opts.cxx_origin.as_ref().unwrap().active);
+
+    // Main changes recipe.toml: both the queued gate on base A and a historical
+    // artifact build of A are no longer on the current active recipe.
+    let changed = recipe(&pin("compiler", COMPILER, &repo.old));
+    let changed = changed.replace("MODE='main'", "MODE='b'");
+    write(&repo.origin, "recipe.toml", &changed);
+    commit(&repo.origin, "change recipe on main");
+    repo.site.give(&repo.origin, STD, &key, &merged_on_a);
+    let req = json!({"request":gate(STD, FIRST, &ordinary, &base_a).to_json()});
+    let row = repo.site.worker.initial(repo.site.h.as_ref(), FIRST, req);
+    let job = repo
+        .site
+        .worker
+        .lane
+        .prepare(&row, &[], &Default::default())
+        .unwrap();
+    assert!(repo.site.worker.lane.free_owned(FIRST).unwrap());
+    assert!(!job.opts.cxx_origin.as_ref().unwrap().active);
+
+    let main_key = format!("{LINUX}={STD}");
+    repo.site.give(&repo.origin, STD, &main_key, &base_a);
+    let mut body = ask(STD, FIRST, &base_a);
+    body["purpose"] = "artifact".into();
+    let req = json!({"request":{"body":body}});
+    let row = repo.site.worker.initial(repo.site.h.as_ref(), FIRST, req);
+    let job = repo
+        .site
+        .worker
+        .lane
+        .prepare(&row, &[], &Default::default())
+        .unwrap();
+    assert!(repo.site.worker.lane.free_owned(FIRST).unwrap());
+    assert!(!job.opts.cxx_origin.as_ref().unwrap().active);
+}
