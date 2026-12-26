@@ -8,6 +8,8 @@ mod lines;
 pub use lines::SoftLimits;
 pub mod nofile;
 pub mod procs;
+#[cfg(target_os = "macos")]
+mod run_groups;
 pub mod sandbox;
 pub mod seatbelt;
 mod settings;
@@ -930,11 +932,19 @@ impl CapCommand {
             cmd.env(SLICE_ENV, s);
         }
         if self.session {
-            // SAFETY: setsid is async-signal-safe and called only in the child.
+            #[cfg(target_os = "macos")]
+            let registration = run_groups::prepare(&mut cmd)?;
+            // SAFETY: setsid and the prepared registration use only async-signal-safe
+            // operations. The parent owns the registration lock until spawn returns.
             unsafe {
-                cmd.pre_exec(|| {
-                    if libc::setsid() < 0 {
+                cmd.pre_exec(move || {
+                    let group = libc::setsid();
+                    if group < 0 {
                         return Err(io::Error::last_os_error());
+                    }
+                    #[cfg(target_os = "macos")]
+                    if let Some(record) = &registration {
+                        record.publish(group)?;
                     }
                     Ok(())
                 });
