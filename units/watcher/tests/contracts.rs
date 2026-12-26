@@ -13,14 +13,21 @@ use serde_json::{Value, json};
 mod inputs;
 use inputs::CONTRACTS;
 
-const UNITS: [&str; 5] = ["common", "watcher", "scheduler", "rules", "state"];
-const BESIDE: [&str; 2] = ["bridge", "usage"];
+const UNITS: [&str; 7] = [
+    "common",
+    "watcher",
+    "scheduler",
+    "rules",
+    "state",
+    "bridge",
+    "usage",
+];
 
 fn staged() -> OwnedDir {
     let dir = OwnedDir::new("watcher-contracts").unwrap();
     for (name, text) in CONTRACTS.iter() {
         let unit = name.split('/').next().unwrap();
-        if !UNITS.contains(&unit) && !BESIDE.contains(&unit) {
+        if !UNITS.contains(&unit) {
             continue;
         }
         let path = dir.path().join("contracts").join(name);
