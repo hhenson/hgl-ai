@@ -617,16 +617,18 @@ impl Journal {
         let bad = doc.value.get("_lease").cloned();
         let (doc, lease) = split(doc);
         if let Ok(kept) = Self::restore(repo, &doc.value) {
-            if let Some(done) = copy.as_ref().and_then(|copy| Self::answer(&kept, r.by, copy)) {
+            if let Some(done) = copy
+                .as_ref()
+                .and_then(|copy| Self::answer(&kept, r.by, copy))
+            {
                 // The answer was saved. If the lease broke again, wait for its repair
                 // before taking the journal and publishing the queue.
                 return lease.map(|_| done);
             }
             if lease.is_ok() {
-                return Err(NotRenewed(format!(
-                    "the lander can read {name} at revision {now}"
-                ))
-                .into());
+                return Err(
+                    NotRenewed(format!("the lander can read {name} at revision {now}")).into(),
+                );
             }
         }
         // Taking the lease moves the revision, so a repeat goes by the copy.
