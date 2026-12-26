@@ -9,9 +9,11 @@ use std::time::Duration;
 const LIMIT_GIB: u32 = crate::recipe::DEFAULT_MEMCAP_GB as u32;
 
 /// Each figure with its lowest and highest value in the rules document.
-pub(crate) const FIGURES: [(&str, u32, u32); 21] = [
+pub(crate) const FIGURES: [(&str, u32, u32); 23] = [
     ("step_pool_gib", 0, 65_536),
     ("step_reserve_gib", 0, 65_536),
+    ("step_idle_min_percent", 1, 100),
+    ("step_idle_wait_seconds", 1, u32::MAX),
     ("step_backfill_seconds", 0, u32::MAX),
     ("step_small_mib", 0, 1 << 20),
     ("step_small_total_mib", 0, 1 << 20),
@@ -23,7 +25,7 @@ pub(crate) const FIGURES: [(&str, u32, u32); 21] = [
     ("step_unmeasured_gib", 1, LIMIT_GIB),
     ("step_peak_runs", 0, 1000),
     ("step_peaks_kept", 0, 1000),
-    ("step_min_jobs", 0, 1024),
+    ("step_jobs", 1, 1024),
     ("step_sdk_jobs", 0, 1024),
     ("step_max_parallel", 0, 1024),
     // No rules but the pace of sampling and of a waiting build: never off.
@@ -58,13 +60,17 @@ impl Default for Times {
 }
 
 /// The figures in force, as admission uses them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Rules {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Rules {
     /// The pool's size, and the setting that caps it (0: only the reserve does).
     pub total: u64,
     pub pool_gib: u32,
     /// Memory the host keeps outside the pool.
     pub reserve: u64,
+    /// How long a fixed request may wait only on MemAvailable in an idle pool.
+    pub idle_wait: Duration,
+    /// Required fraction of a whole-pool job estimate for exclusive admission.
+    pub idle_min_percent: u32,
     /// How long smaller requests may pass a waiting one. `MAX`: always.
     pub backfill: Duration,
     /// A step that asks at most `small` may pass a request that does not fit after
@@ -88,13 +94,15 @@ pub(super) struct Rules {
     /// The measured runs kept for each step, so that a higher `peak_runs` finds them. Never
     /// fewer than that.
     pub peaks_kept: usize,
-    /// The least jobs of a step without `min_jobs`.
-    pub min_jobs: usize,
+    /// Default job count when the recipe omits it.
+    pub jobs: usize,
+    pub configured_jobs: bool,
+    pub jobs_by_step: std::sync::Arc<std::collections::BTreeMap<String, u32>>,
     /// The most jobs of an SDK installation, within its build's share of the cores.
     pub sdk_jobs: usize,
     /// Steps that one build runs at a time.
     pub parallel: usize,
-    pub times: Times,
+    pub(super) times: Times,
     /// See [`artifacts`]. Admission does not use it.
     pub artifacts: u64,
     /// How far a memory figure of the pool, in bytes, and the idle cores move before a
@@ -110,6 +118,8 @@ impl Rules {
             total,
             pool_gib: 0,
             reserve: 0,
+            idle_min_percent: 50,
+            idle_wait: Duration::from_secs(30 * 60),
             backfill: Duration::from_secs(120),
             small: 1 << 30,
             passed: 4 << 30,
@@ -120,13 +130,26 @@ impl Rules {
             unmeasured: u64::from(LIMIT_GIB) << 30,
             peak_runs: 10,
             peaks_kept: 50,
-            min_jobs: 2,
+            jobs: 2,
+            configured_jobs: false,
+            jobs_by_step: Default::default(),
             sdk_jobs: 4,
             parallel: 8,
             times: Times::default(),
             artifacts: ARTIFACT_LIMIT,
             report_bytes: 4 << 30,
             report_cores: 16,
+        }
+    }
+
+    /// Serial lanes use the same job policy without any memory figures.
+    pub(crate) fn unpooled(cfg: &Builder) -> Self {
+        let defaults = Self::of(0);
+        Self {
+            jobs_by_step: cfg.jobs_by_step.clone().into(),
+            configured_jobs: cfg.step_jobs.is_some(),
+            jobs: cfg.step_jobs.map_or(defaults.jobs, |n| n as usize),
+            ..defaults
         }
     }
 
@@ -143,7 +166,10 @@ impl Rules {
         if total == 0 {
             return Err("step_reserve_gib leaves no memory for steps".into());
         }
-        let was = Self::of(total);
+        let was = Self {
+            total,
+            ..Self::unpooled(cfg)
+        };
         let ms = |set: Option<u32>, was| set.map_or(was, |n| Duration::from_millis(n.into()));
         let mib = |set: Option<u32>, was| set.map_or(was, |n| u64::from(n) << 20);
         // 0 sets no limit.
@@ -157,6 +183,10 @@ impl Rules {
             total,
             pool_gib,
             reserve,
+            idle_min_percent: cfg.step_idle_min_percent.unwrap_or(was.idle_min_percent),
+            idle_wait: cfg
+                .step_idle_wait_seconds
+                .map_or(was.idle_wait, |n| Duration::from_secs(n.into())),
             backfill: match cfg.step_backfill_seconds {
                 Some(0) => Duration::MAX,
                 set => set.map_or(was.backfill, |n| Duration::from_secs(n.into())),
@@ -170,7 +200,9 @@ impl Rules {
             unmeasured: (cfg.step_unmeasured_gib).map_or(was.unmeasured, |n| u64::from(n) << 30),
             peak_runs,
             peaks_kept: runs(cfg.step_peaks_kept, was.peaks_kept).max(peak_runs),
-            min_jobs: cfg.step_min_jobs.map_or(was.min_jobs, |n| n as usize),
+            jobs_by_step: was.jobs_by_step,
+            configured_jobs: was.configured_jobs,
+            jobs: was.jobs,
             sdk_jobs: most(cfg.step_sdk_jobs, was.sdk_jobs),
             parallel: most(cfg.step_max_parallel, was.parallel),
             times: Times {
@@ -183,6 +215,24 @@ impl Rules {
                 .map_or(was.report_bytes, |n| u64::from(n) << 30),
             report_cores: cfg.step_wait_report_cores.unwrap_or(was.report_cores),
         })
+    }
+
+    /// Reject impossible live settings before replacing the last good set.
+    pub(crate) fn check_processors(&self, processors: usize) -> Result<(), String> {
+        if self.configured_jobs && self.jobs > processors {
+            return Err(format!(
+                "step_jobs requests {} jobs, host has {processors} processors",
+                self.jobs
+            ));
+        }
+        for (name, &jobs) in self.jobs_by_step.iter() {
+            if jobs as usize > processors {
+                return Err(format!(
+                    "jobs_by_step.{name} requests {jobs} jobs, host has {processors} processors"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// A measured `peak` with its margin.
@@ -206,7 +256,11 @@ impl Rules {
         };
         let bytes = |a, b| far(a, b, self.report_bytes);
         let cores = |w: &AdmissionWait| w.idle_cores.map(u64::from);
-        new.step != old.step
+        new.jobs != old.jobs
+            || new.other_jobs != old.other_jobs
+            || new.held_jobs != old.held_jobs
+            || new.free_jobs != old.free_jobs
+            || new.step != old.step
             || new.reason != old.reason
             || new.request_bytes != old.request_bytes
             || new.pool_bytes != old.pool_bytes
@@ -229,9 +283,11 @@ impl Rules {
             Duration::MAX => 0,
             bound => bound.as_secs(),
         };
-        json!({
+        let mut report = json!({
             "step_pool_gib": self.pool_gib,
             "step_reserve_gib": whole(self.reserve, 1 << 30),
+            "step_idle_min_percent": self.idle_min_percent,
+            "step_idle_wait_seconds": self.idle_wait.as_secs(),
             "step_backfill_seconds": backfill,
             "step_small_mib": self.small >> 20,
             "step_small_total_mib": self.passed >> 20,
@@ -242,7 +298,7 @@ impl Rules {
             "step_unmeasured_gib": self.unmeasured >> 30,
             "step_peak_runs": self.peak_runs,
             "step_peaks_kept": self.peaks_kept,
-            "step_min_jobs": self.min_jobs,
+            "step_jobs": self.jobs,
             "step_sdk_jobs": off(self.sdk_jobs),
             "step_max_parallel": off(self.parallel),
             "step_cpu_sample_ms": self.times.average.as_millis() as u64,
@@ -251,7 +307,11 @@ impl Rules {
             "step_artifacts_mib": artifacts_mib(self.artifacts),
             "step_wait_report_gib": self.report_bytes >> 30,
             "step_wait_report_cores": self.report_cores,
-        })
+        });
+        if !self.jobs_by_step.is_empty() {
+            report["jobs_by_step"] = json!(&*self.jobs_by_step);
+        }
+        report
     }
 }
 
@@ -283,6 +343,13 @@ pub(super) fn host_reserve(ram: u64, configured: Option<u32>, linux: bool) -> u6
 }
 
 fn check(cfg: &Builder) -> Result<(), String> {
+    if cfg
+        .jobs_by_step
+        .iter()
+        .any(|(name, n)| !crate::recipe::name_ok(name) || !(1..=1024).contains(n))
+    {
+        return Err("jobs_by_step requires step names and counts from 1 to 1024".into());
+    }
     let set = json!(cfg);
     for (name, low, high) in FIGURES {
         // Host files that were good before these figures had a range must stay so. More
@@ -330,6 +397,18 @@ pub(crate) fn live(
         ));
     }
     for (name, hosts) in section.as_object().into_iter().flatten() {
+        if name == "step_min_jobs" {
+            continue;
+        }
+        if name == "jobs_by_step" {
+            let hosts = hosts
+                .as_object()
+                .ok_or("jobs_by_step must be a table by host")?;
+            if let Some(value) = hosts.get(host) {
+                set[name] = value.clone();
+            }
+            continue;
+        }
         let Some(&(name, low, high)) = FIGURES.iter().find(|(known, ..)| known == name) else {
             if !hosts[host].is_null() {
                 unknown.push(crate::redact::single_line(name, 40));
@@ -358,7 +437,11 @@ pub(crate) fn of_host(section: &Value, host: &str) -> Value {
         let value = section.get(name)?.get(host)?;
         Some(((*name).to_owned(), value.clone()))
     });
-    Value::Object(set.collect())
+    let mut result = Value::Object(set.collect());
+    if let Some(value) = section.get("jobs_by_step").and_then(|v| v.get(host)) {
+        result["jobs_by_step"] = value.clone();
+    }
+    result
 }
 
 /// The section that sets for `host` what [`of_host`] gave.
@@ -372,6 +455,55 @@ pub(crate) fn section_of(set: &Value, host: &str) -> Value {
 mod tests {
     use super::*;
     const RAM: u64 = 128 << 30;
+
+    #[test]
+    fn retired_job_floor_is_read_but_never_applied() {
+        let file: Builder = toml::from_str("step_min_jobs=16").unwrap();
+        assert!(json!(file).get("step_min_jobs").is_none());
+        let section = json!({"step_min_jobs":{"a":8}});
+        let (cfg, unknown) = live(&file, &section, "a").unwrap();
+        assert!(unknown.is_empty());
+        assert_eq!(Rules::new(&cfg, RAM).unwrap().jobs, 2);
+    }
+
+    #[test]
+    fn job_settings_must_fit_the_host() {
+        let mut cfg = Builder {
+            step_jobs: Some(9),
+            ..Default::default()
+        };
+        for field in ["step_jobs", "jobs_by_step.test"] {
+            let rules = Rules::new(&cfg, RAM).unwrap();
+            assert!(rules.check_processors(9).is_ok());
+            let error = rules.check_processors(8).unwrap_err();
+            assert!(
+                error.contains(field) && error.contains("8 processors"),
+                "{error}"
+            );
+            cfg.step_jobs = Some(8);
+            cfg.jobs_by_step.insert("test".into(), 9);
+        }
+    }
+
+    #[test]
+    fn invalid_step_overrides_are_refused() {
+        for (name, count) in [("bad name", 4), ("compile", 0), ("compile", 1025)] {
+            let mut cfg = Builder::default();
+            cfg.jobs_by_step.insert(name.into(), count);
+            let error = Rules::new(&cfg, RAM).unwrap_err();
+            assert!(error.contains("jobs_by_step"), "{error}");
+        }
+    }
+
+    #[test]
+    fn named_job_counts_are_selected_by_host() {
+        let section = json!({"jobs_by_step":{"a":{"test":12},"b":{"test":4}}});
+        let (cfg, unknown) = live(&Builder::default(), &section, "a").unwrap();
+        assert_eq!(of_host(&section, "a"), json!({"jobs_by_step":{"test":12}}));
+        assert!(unknown.is_empty());
+        let rules = Rules::new(&cfg, RAM).unwrap();
+        assert_eq!(rules.report()["jobs_by_step"]["test"], 12);
+    }
 
     #[test]
     fn every_figure_is_a_setting_with_todays_value_as_its_default() {
@@ -398,11 +530,11 @@ mod tests {
         assert_eq!(rules.total, (128 - reserve) << 30);
         assert_eq!(
             rules.report(),
-            json!({"step_pool_gib":0,"step_reserve_gib":reserve,"step_backfill_seconds":120,
+            json!({"step_pool_gib":0,"step_reserve_gib":reserve,"step_backfill_seconds":120,"step_idle_wait_seconds":1800,"step_idle_min_percent":50,
                 "step_small_mib":1024,"step_small_total_mib":4096,"step_growth_percent":25,
                 "step_growth_largest_percent":100,
                 "step_peak_margin_percent":10,"step_peak_margin_mib":256,"step_unmeasured_gib":32,
-                "step_peak_runs":10,"step_peaks_kept":50,"step_min_jobs":2,
+                "step_peak_runs":10,"step_peaks_kept":50,"step_jobs":2,
                 "step_sdk_jobs":4,"step_max_parallel":8,"step_cpu_sample_ms":average,
                 "step_cpu_burst_ms":250,"step_poll_ms":1000,"step_artifacts_mib":256,
                 "step_wait_report_gib":4,"step_wait_report_cores":16})
@@ -478,7 +610,7 @@ mod tests {
         // In the host file a misspelt one is refused, as in v2.
         assert!(serde_json::from_value::<Builder>(json!({"step_growht_percent":1})).is_err());
         // The start's own values stay where the document names none for this host.
-        let section = json!({"step_later":{"h":1},"concurrency":{"h":9},"step_min_jobs":{"x":7}});
+        let section = json!({"step_later":{"h":1},"concurrency":{"h":9},"step_jobs":{"x":7}});
         let (cfg, unknown) = live(&start, &section, "h").unwrap();
         assert_eq!(json!(cfg), json!(start));
         assert_eq!(unknown, ["concurrency", "step_later"]);
@@ -497,8 +629,8 @@ mod tests {
         };
         let none = Rules::new(&Builder::default(), RAM).unwrap();
         assert_eq!(Rules::new(&start, RAM).unwrap().total, none.total);
-        let (cfg, _) = live(&start, &json!({"step_min_jobs":{"h":3}}), "h").unwrap();
-        assert_eq!(Rules::new(&cfg, RAM).unwrap().min_jobs, 3);
+        let (cfg, _) = live(&start, &json!({"step_jobs":{"h":3}}), "h").unwrap();
+        assert_eq!(Rules::new(&cfg, RAM).unwrap().jobs, 3);
         let section = json!({"step_pool_gib":{"h":u32::MAX}});
         assert!(live(&start, &section, "h").is_err());
     }

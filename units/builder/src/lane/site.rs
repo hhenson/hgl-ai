@@ -66,8 +66,8 @@ fn clear_cargo_home(parent: &OwnedFd, name: &str) -> std::io::Result<bool> {
 }
 
 impl Lane {
-    pub(super) async fn check_site(&self) -> Result<()> {
-        if let Some(ssh) = self.ssh.clone() {
+    pub(super) async fn check_site(&mut self) -> Result<()> {
+        let processors = if let Some(ssh) = self.ssh.clone() {
             let mut reachable = ssh.conn().watch();
             reachable.wait_for(|up| *up).await?;
             let remote = self
@@ -77,8 +77,26 @@ impl Lane {
                 .context("remote configuration missing")?;
             let tree = remote.tree.clone().context("missing remote tree")?;
             let checks = self.checks()?.to_owned();
-            tokio::task::spawn_blocking(move || ssh.check_commands(&tree, &checks)).await??;
+            tokio::task::spawn_blocking(move || {
+                ssh.check_commands(&tree, &checks)?;
+                ssh.processors().map_err(|e| anyhow::anyhow!("{e:?}"))
+            })
+            .await??
+        } else {
+            std::thread::available_parallelism()?.get()
+        };
+        self.accept_processors(processors)
+    }
+
+    fn accept_processors(&mut self, processors: usize) -> Result<()> {
+        if self.admission.is_none() {
+            self.serial_jobs
+                .get_mut()
+                .unwrap()
+                .check_processors(processors)
+                .map_err(anyhow::Error::msg)?;
         }
+        self.site_processors = Some(processors);
         Ok(())
     }
 
@@ -285,6 +303,54 @@ impl Lane {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    async fn serial_lane(root: &Path) -> Lane {
+        let cfg = json!({"host":"build-a","root":root,"tree":"unused","checks":"unused",
+            "toolchain":"example","resources":{"concurrency":0}});
+        Lane::new(serde_json::from_value(cfg).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_serial_lane_checks_its_startup_settings_before_caching_the_site_count() {
+        let root = tempfile::tempdir().unwrap();
+        let mut lane = serial_lane(root.path()).await;
+        assert!(lane.processors().is_ok());
+        lane.site_processors = None;
+        let rules = lane.serial_jobs.get_mut().unwrap();
+        rules.configured_jobs = true;
+        rules.jobs = 5;
+        let why = lane.accept_processors(4).unwrap_err().to_string();
+        assert!(why.contains("4 processors"), "{why}");
+        assert!(lane.processors().is_err());
+        lane.accept_processors(8).unwrap();
+        assert_eq!(lane.processors().unwrap(), 8);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn placement_accepts_a_recipe_for_a_larger_execution_host() {
+        let root = tempfile::tempdir().unwrap();
+        let mut lane = serial_lane(root.path()).await;
+        lane.accept_processors(2).unwrap();
+        let rev = "a".repeat(40);
+        let text = "repo='demo'\nunit='build'\n[[step]]\nname='test'\nrun='test'\njobs=8";
+        let recipe = lane
+            .placement_recipe("", "demo", "build", &rev, true, text)
+            .unwrap();
+        let installed = lane.cfg.installed_recipes("demo").join("build");
+        assert_eq!(fs::read_to_string(installed).unwrap(), text);
+        assert_eq!(
+            fs::read_to_string(root.path().join("placement").join(rev).join("build")).unwrap(),
+            text
+        );
+        assert!(
+            lane.check_jobs(&recipe)
+                .unwrap_err()
+                .to_string()
+                .contains("2 processors")
+        );
+    }
 
     #[test]
     fn a_cargo_home_keeps_its_downloads_and_nothing_that_changes_a_build() {

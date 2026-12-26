@@ -48,6 +48,8 @@ struct Schedule<'a> {
     unreachable: bool,
     /// How many rows had ended at the last progress.
     stated: usize,
+    shown_jobs: std::collections::BTreeMap<String, usize>,
+    shown_holders: std::collections::BTreeMap<String, usize>,
 }
 
 impl<'a> Schedule<'a> {
@@ -117,6 +119,8 @@ impl<'a> Schedule<'a> {
             stopped_by_failure: false,
             unreachable: false,
             stated: 0,
+            shown_jobs: Default::default(),
+            shown_holders: Default::default(),
         }
     }
 
@@ -279,6 +283,13 @@ impl<'a> Schedule<'a> {
             spec.mem_bytes = permit.session_limit(spec.mem_bytes);
             spec.track_profile = permit.track_profile;
             spec.slice = Some(permit.registration());
+        } else {
+            st.jobs = slot
+                .step
+                .jobs
+                .or(slot.step.min_jobs)
+                .map(|jobs| jobs as usize);
+            st.cmake_jobs = super::capacity::unpooled(slot.step, &mut spec.env);
         }
         slot.summary = Some(st.clone());
         Dispatch {
@@ -306,16 +317,18 @@ impl<'a> Schedule<'a> {
         running: usize,
         width: usize,
     ) -> Result<Dispatch, Idle> {
+        self.summary.waiting_jobs.clear();
+        self.summary.held_jobs.clear();
         if self.unreachable || running >= width {
             return Err(if running == 0 { Idle::Done } else { Idle::Wait });
         }
         // Snapshot the live failure policy once so readiness, barriers, and preparation
         // all follow the same decision.
-        let policy = ctx.opts.after_failure.as_ref().map(FailureSource::get);
+        let failure_policy = ctx.opts.after_failure.as_ref().map(FailureSource::get);
         if self.failed_step.is_some()
             && !self.stopped_by_failure
             && self.stop_rest.is_none()
-            && policy.is_some_and(|p| p.mode == AfterFailure::Stop)
+            && failure_policy.is_some_and(|p| p.mode == AfterFailure::Stop)
         {
             self.stopped_by_failure = true;
             child.cancel();
@@ -332,35 +345,6 @@ impl<'a> Schedule<'a> {
             }
             groups.push(slot.group());
         }
-        // Share this look's idle cores among distinct ready groups. Recompute
-        // after each dispatch with the preceding grant already charged.
-        let ready = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(i, s)| {
-                s.summary.is_none()
-                    && !s.plan.is_skipped()
-                    && s.missing.is_none()
-                    && self.after_failure_reason(*i, ctx, policy).is_none()
-            })
-            .take_while(|(_, s)| s.step.parallel_safe)
-            .filter(|(_, s)| {
-                s.deps.iter().all(|&dep| {
-                    self.slots[dep]
-                        .summary
-                        .as_ref()
-                        .is_some_and(|st| st.status == StepStatus::Pass)
-                })
-            })
-            .filter(|(_, s)| !groups.contains(&s.group()))
-            .map(|(_, s)| s.step)
-            .collect::<Vec<_>>();
-        let initial = ready
-            .iter()
-            .map(|s| s.cargo_group.as_deref().unwrap_or("default"))
-            .collect::<std::collections::HashSet<_>>();
-        let starting = initial.len().min(width - running).max(1);
         let mut blocked = false;
         let mut earlier_pending = false;
         for i in 0..self.slots.len() {
@@ -369,7 +353,8 @@ impl<'a> Schedule<'a> {
                 continue;
             }
             let stopping = external.is_cancelled() || self.stop_rest.is_some();
-            let leave_out = !stopping && self.after_failure_reason(i, ctx, policy).is_some();
+            let leave_out =
+                !stopping && self.after_failure_reason(i, ctx, failure_policy).is_some();
             let step = slot.step;
             // An unaudited step is a barrier in both directions. Never pass
             // it just because it is waiting on a dependency or on memory.
@@ -385,7 +370,7 @@ impl<'a> Schedule<'a> {
             if !self.ready(i, stopping, leave_out) {
                 continue;
             }
-            if !self.prepare(i, ctx, external, child, policy) {
+            if !self.prepare(i, ctx, external, child, failure_policy) {
                 if let Some((_, client)) = admission
                     && self.slots[i].prepared.take().is_some()
                     && let Some(st) = self.slots[i].summary.as_mut()
@@ -394,12 +379,20 @@ impl<'a> Schedule<'a> {
                 }
                 return Err(Idle::Retry);
             }
-            let Some((_, client)) = admission else {
+            let Some((policy, client)) = admission else {
                 return Ok(self.dispatch(i, None));
             };
-            match client.admit_ready(i, &ctx.opts.measured_as, step, starting, &ready) {
+            match client.admit_ready(i, &ctx.opts.measured_as, step) {
                 Ok(Some(permit)) => return Ok(self.dispatch(i, Some(permit))),
-                Ok(None) => blocked = true,
+                Ok(None) => {
+                    blocked = true;
+                    if let Ok(jobs) = policy.host.jobs(step) {
+                        if self.summary.waiting_jobs.is_empty() {
+                            self.summary.held_jobs = client.holders();
+                        }
+                        self.summary.waiting_jobs.insert(step.name.clone(), jobs);
+                    }
+                }
                 Err(HostError::Unreachable(reason)) => {
                     self.summary.reason = Some(reason);
                     self.unreachable = true;
@@ -431,6 +424,8 @@ impl<'a> Schedule<'a> {
     }
 
     fn publish(&mut self, progress: &mut dyn FnMut(&Summary)) {
+        self.shown_holders.clone_from(&self.summary.held_jobs);
+        self.shown_jobs.clone_from(&self.summary.waiting_jobs);
         self.stated = self.ended();
         self.snapshot();
         progress(&self.summary);
@@ -443,7 +438,11 @@ impl<'a> Schedule<'a> {
 
     /// No start or end of a program states a row that ended without one.
     fn publish_unstarted(&mut self, progress: &mut dyn FnMut(&Summary)) {
-        if !self.unreachable && self.ended() != self.stated {
+        if !self.unreachable
+            && (self.ended() != self.stated
+                || self.shown_jobs != self.summary.waiting_jobs
+                || self.shown_holders != self.summary.held_jobs)
+        {
             self.publish(progress);
         }
     }
@@ -496,7 +495,13 @@ impl<'a> Schedule<'a> {
             if reason == HOST_OOM && st.status == StepStatus::NotRun {
                 self.summary.reason = Some(reason.clone());
             }
-            self.stop_after(reason, cancel);
+            // A sibling cancelled by an earlier failure must not replace that failure's
+            // `not run: STEP failed before it` reason on remaining steps.
+            let sibling_stopped =
+                self.stopped_by_failure && st.status == StepStatus::Stopped && reason != HOST_OOM;
+            if !sibling_stopped {
+                self.stop_after(reason, cancel);
+            }
         } else if st.status == StepStatus::Fail
             && let Some(source) = &opts.after_failure
         {
@@ -604,7 +609,11 @@ pub(super) fn run(
                 let _ = tx.send(None);
             }
         };
-        let client = ctx.opts.admission.as_ref().map(|a| a.client(wake()));
+        let client = ctx
+            .opts
+            .admission
+            .as_ref()
+            .map(|a| a.client(wake()).for_run(&state.summary.id));
         let _on_stop = external.hook(wake());
         let admission = ctx.opts.admission.as_ref().zip(client.as_ref());
         let shared = ctx.opts.admission.as_ref().is_some_and(|a| a.host.shared());
@@ -756,6 +765,8 @@ pub(super) fn run(
             }
         }
     });
+    state.summary.waiting_jobs.clear();
+    state.summary.held_jobs.clear();
     state.snapshot();
     if !state.unreachable {
         state.summary.status = if state.summary.reason.as_deref() == Some(HOST_OOM) {
@@ -768,5 +779,94 @@ pub(super) fn run(
     Driven {
         summary: state.summary,
         unreachable: state.unreachable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::driver::scripted::Script;
+    use crate::driver::{Meta, Options, start};
+    use crate::exec::{StepRun, Workspace};
+    use crate::parse::Parsed;
+    use crate::recipe::Recipe;
+
+    fn completion(name: &str, status: StepStatus) -> Completion {
+        Completion {
+            summary: StepSummary::new(name, status),
+            parsed: Parsed::default(),
+            unreachable: false,
+            host_oom: false,
+            child_ranges: Vec::new(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopped_sibling_in_custom_run_preserves_not_run_failure_reason() {
+        let recipe = Recipe::parse(
+            "repo = 'fixture'\n\
+             [[step]]\nname = 'busy'\nrun = 'busy'\nparallel_safe = true\n\
+             [[step]]\nname = 'fail'\nrun = 'fail'\nparallel_safe = true\n\
+             [[step]]\nname = 'short'\nrun = 'short'\nparallel_safe = true\n",
+        )
+        .unwrap();
+        let mut opts = Options {
+            release: false,
+            keep_going: false,
+            after_failure: Some(FailureSource::fixed(AfterFailure::Stop, 5)),
+            ..Default::default()
+        };
+        opts.step_usual_ms.insert("short".into(), 1_000);
+        let exec = Script(|_: &StepSpec, _: &std::path::Path, _: &Cancel| StepRun::default());
+        let ws = Workspace {
+            src: String::new(),
+            build: String::new(),
+            tmp: String::new(),
+        };
+        let started = tokio::time::Instant::now().into_std();
+        let external = Cancel::default();
+        let child = Cancel::default();
+        let ctx = StepContext {
+            started,
+            exec: &exec,
+            ws: &ws,
+            build_stop: &external,
+            recipe: &recipe,
+            opts: &opts,
+            build_env: Vec::new(),
+            scratch_root: String::new(),
+        };
+        let plan: Vec<_> = recipe
+            .steps
+            .iter()
+            .map(|step| (step, StepPlan::default()))
+            .collect();
+        let summary = start(
+            &Meta::default(),
+            &exec,
+            std::path::Path::new(""),
+            BuildStatus::Running,
+        );
+        let mut state = Schedule::new(plan, HashMap::new(), summary, started);
+        state.slots[0].summary = Some(StepSummary::new("busy", StepStatus::Running));
+        state.slots[1].summary = Some(StepSummary::new("fail", StepStatus::Running));
+
+        // Process `fail` and the cancelled sibling `busy` before `choose` settles `short`.
+        let failed = completion("fail", StepStatus::Fail);
+        state.finished(1, failed, &ctx, &external, &child);
+        assert!(state.stopped_by_failure);
+        assert!(child.is_cancelled());
+        let stopped = completion("busy", StepStatus::Stopped);
+        state.finished(0, stopped, &ctx, &external, &child);
+        assert!(state.stop_rest.is_none());
+
+        assert!(matches!(
+            state.choose(&ctx, &external, &child, None, 0, 2),
+            Err(Idle::Retry)
+        ));
+        let short = state.slots[2].summary.as_ref().unwrap();
+        assert_eq!(short.status, StepStatus::NotRun);
+        let why = Some("not run: fail failed before it");
+        assert_eq!(short.reason.as_deref(), why);
     }
 }

@@ -382,27 +382,82 @@ fn custom_run_without_keep_going_obeys_after_failure_modes() {
 }
 
 #[test]
+fn parallel_custom_stop_preserves_failure_reason_after_sibling_is_cancelled() {
+    use StepStatus::{Fail, NotRun, Stopped};
+    let mut build = parallel_build(&["busy", "fail", "short"]);
+    build.opts.release = false;
+    build.opts.keep_going = false;
+    build.opts.after_failure = Some(FailureSource::fixed(AfterFailure::Stop, 5));
+    build.opts.step_usual_ms = BTreeMap::from([("short".into(), 1_000)]);
+
+    let started = Gate::new();
+    let attempts = AtomicUsize::new(0);
+    let exec = Script(
+        |step: &StepSpec, _: &Path, cancel: &Cancel| match step.name.as_str() {
+            "busy" => {
+                let stop = Gate::new();
+                let tx = stop.tx.clone();
+                let _hook = cancel.hook(move || tx.send(()).unwrap());
+                started.open();
+                stop.wait();
+                StepRun {
+                    stopped: true,
+                    ..Default::default()
+                }
+            }
+            "fail" => {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    started.wait();
+                }
+                fail()
+            }
+            other => panic!("step {other} should not start under after_failure = stop"),
+        },
+    );
+    let summary = build.run::<2>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(summary.status, BuildStatus::Fail);
+    assert_eq!(statuses(&summary), [Stopped, Fail, NotRun]);
+    let why = Some("not run: fail failed before it");
+    assert_eq!(summary.steps[2].reason.as_deref(), why);
+}
+
+#[test]
 fn policy_flip_to_go_on_cannot_bypass_prerequisites_or_barrier() {
     use StepStatus::{Fail, NotRun, Pass};
     use std::sync::atomic::AtomicBool;
-    let mut build = Build::new(&[("fail", &[]), ("busy", &[]), ("dep", &["busy"])]);
-    build.recipe.steps[0].parallel_safe = true;
-    build.recipe.steps[1].parallel_safe = true;
-    build.recipe.steps[2].parallel_safe = false;
+    let host = crate::driver::admission::Host::new(4 << 30, 32, true);
+    let mut build = Build::new(&[
+        ("fail", &[]),
+        ("busy", &[]),
+        ("dep", &["busy"]),
+        ("after", &[]),
+    ]);
+    for (step, group) in build.recipe.steps.iter_mut().zip(["a", "b", "c", "d"]) {
+        step.parallel_safe = step.name != "dep";
+        step.memcap_gb = Some(1);
+        step.memory_per_job_mib = Some(1024);
+        step.cargo_group = Some(group.into());
+    }
+    build.opts.admission = Some(host.build());
     build.opts.keep_going = true;
-    build.opts.step_usual_ms = BTreeMap::from([("dep".into(), 20 * MIN_MS)]);
+    let usual = BTreeMap::from([("dep".into(), 20 * MIN_MS), ("after".into(), MIN_MS)]);
+    build.opts.step_usual_ms = usual;
 
     let busy_started = Gate::new();
     let release_busy = Gate::new();
     let busy_done = AtomicBool::new(false);
+    let barrier_held = AtomicBool::new(false);
     let fail_attempts = AtomicUsize::new(0);
-    // Flip from FinishRunning to GoOn after the first policy read following `fail`'s
-    // completion, exercising the window between readiness/barrier checks and preparation.
+    // Flip from FinishRunning to GoOn right after the first armed read following `fail`'s
+    // completion, exercising the pooled serial barrier and prerequisite check together.
     let armed = Arc::new(AtomicBool::new(false));
     let armed_read = armed.clone();
-    let flipped = AtomicBool::new(false);
+    let armed_reads = Arc::new(AtomicUsize::new(0));
+    let reads_ref = armed_reads.clone();
     build.opts.after_failure = Some(FailureSource::live(move || {
-        let mode = if armed_read.load(Ordering::SeqCst) && flipped.swap(true, Ordering::SeqCst) {
+        let mode = if armed_read.load(Ordering::SeqCst)
+            && reads_ref.fetch_add(1, Ordering::SeqCst) >= 1
+        {
             AfterFailure::GoOn
         } else {
             AfterFailure::FinishRunning
@@ -431,27 +486,41 @@ fn policy_flip_to_go_on_cannot_bypass_prerequisites_or_barrier() {
                 );
                 pass()
             }
+            "after" => {
+                // `after` runs only after `dep` is settled as NotRun and the next choose
+                // pass observes the flipped GoOn policy while `busy` is still running.
+                assert!(
+                    armed_reads.load(Ordering::SeqCst) >= 2,
+                    "expected the second armed policy read (GoOn) before releasing busy"
+                );
+                release_busy.open();
+                pass()
+            }
             other => panic!("unexpected step {other}"),
         },
     );
     let summary = build
-        .run::<2>(&exec, &Cancel::default(), |s| {
-            if s.steps
-                .iter()
-                .any(|st| st.name == "fail" && st.status == Fail)
+        .run::<1>(&exec, &Cancel::default(), |s| {
+            if !armed.load(Ordering::SeqCst)
+                && s.steps
+                    .iter()
+                    .any(|st| st.name == "fail" && st.status == Fail)
             {
+                assert!(
+                    !s.steps.iter().any(|st| st.name == "after"),
+                    "pooled serial barrier must hold `after` back before failure"
+                );
+                barrier_held.store(true, Ordering::SeqCst);
                 armed.store(true, Ordering::SeqCst);
-            }
-            if s.steps
-                .iter()
-                .any(|st| st.name == "dep" && st.status == NotRun)
-            {
-                release_busy.open();
             }
         })
         .summary;
+    assert!(barrier_held.load(Ordering::SeqCst));
+    assert!(armed_reads.load(Ordering::SeqCst) >= 2);
     assert_eq!(summary.status, BuildStatus::Fail);
-    assert_eq!(statuses(&summary), [Fail, Pass, NotRun]);
+    assert_eq!(statuses(&summary), [Fail, Pass, NotRun, Pass]);
+    let why = Some("not run: fail failed before it");
+    assert_eq!(summary.steps[2].reason.as_deref(), why);
 }
 
 #[test]
