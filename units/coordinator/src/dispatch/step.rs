@@ -12,7 +12,11 @@ use crate::{
     redact::single_line,
     worker::Named,
 };
-use hgl_ai_kit::{About, Draft, Place, Seat, Time, hub::NOTES, way::Changed};
+use hgl_ai_kit::{
+    About, Draft, Place, Record, Seat, Time,
+    hub::NOTES,
+    way::{Changed, Outcome},
+};
 use serde_json::json;
 
 pub(super) const WAYS: [&str; 2] = ["step", "unblock"];
@@ -23,9 +27,10 @@ pub(super) struct Stepped {
     asked: AskedBy,
     class: Option<Complexity>,
     set_aside: Vec<String>,
-    /// The order that asks a reviewer again.
+    /// The order that asks a reviewer again. Keep it off the stack of
+    /// every task row, especially during replay of a reopened task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    review: Option<routing::Order>,
+    review: Option<Box<routing::Order>>,
     /// Its note and its decision are out.
     done: bool,
 }
@@ -38,10 +43,34 @@ pub(super) struct Voided {
     what: String,
 }
 
+fn with_void(why: String, voided: Option<&str>, limit: usize) -> String {
+    match voided {
+        Some(v) => format!("{why}; already set aside: {}", single_line(v, limit)),
+        None => why,
+    }
+}
+
+/// The kit's durable answer is already formatted for the operator.
+async fn recorded(hub: &dyn Hub, request: &str) -> Result<Option<WayOutcome>> {
+    let key = format!("doc.coordinator.override.{request}");
+    let Some(doc) = hub.doc_get(&key).await? else {
+        return Ok(None);
+    };
+    let record: Record = serde_json::from_value(doc.value)?;
+    ensure!(
+        record.request == request,
+        "override record names another request"
+    );
+    Ok(Some(match record.outcome {
+        Outcome::Done => WayOutcome::Done(record.changed),
+        Outcome::Refused => WayOutcome::Refused(record.refusal.context("missing refusal")?),
+    }))
+}
+
 impl Stepped {
     /// The repeated review request that is not on record yet.
     pub(super) fn open_review(&self) -> Option<&routing::Order> {
-        self.review.as_ref().filter(|_| !self.done)
+        self.review.as_deref().filter(|_| !self.done)
     }
 
     /// A turn for the worker that the task has.
@@ -55,7 +84,7 @@ impl Stepped {
             asked,
             class,
             set_aside,
-            review,
+            review: review.map(Box::new),
             done: false,
         }
     }
@@ -180,6 +209,38 @@ pub(super) fn noted(note: &Message) -> Value {
 }
 
 impl Row {
+    fn voided_by(&self, request: &str) -> Option<&str> {
+        self.voided
+            .as_ref()
+            .filter(|v| v.request == request)
+            .map(|v| v.what.as_str())
+    }
+
+    /// Keep the complete answer with its request. A later takeover or
+    /// reopening can replace the row's last void before the kit records it.
+    pub(super) fn bind_refusal(&self, request: &str, why: &str, limit: usize) -> String {
+        with_void(single_line(why, limit), self.voided_by(request), limit)
+    }
+
+    /// Once the kit has recorded an answer it handles repeats itself. A
+    /// missing or unreadable record leaves the refusal in the next save.
+    async fn keep_unanswered(&mut self, hub: &dyn Hub) {
+        for (id, why) in std::mem::take(&mut self.refused_binds) {
+            if !matches!(recorded(hub, &id).await, Ok(Some(_))) {
+                self.refused_binds.insert(id, why);
+            }
+        }
+    }
+
+    /// The next save clears the obligation. Until then the step ID makes
+    /// publishing it again harmless.
+    pub(super) async fn renew_wait(&mut self, hub: &dyn Hub) -> Result<()> {
+        if let (Some(through), Some(step)) = (self.awaits, self.renewal.take()) {
+            Box::pin(crate::wake::renew(hub, &self.task, through, &step)).await?;
+        }
+        Ok(())
+    }
+
     /// Whether an operator's step waits to hear of this seat's bind.
     pub(super) fn binds_for_operator(&self, seat: &Seat) -> bool {
         let step = self.pending.as_ref().filter(|p| p.asked.is_some());
@@ -273,35 +334,10 @@ impl Handling<'_> {
         let mut last = String::new();
         // Kept here too, for when the row that names it cannot be saved.
         let mut voided = None;
-        let refused = |why: String, voided: Option<String>| {
-            WayOutcome::Refused(match voided {
-                Some(v) => {
-                    let v = single_line(&v, tuning.escalation_bytes);
-                    format!("{why}; already set aside: {v}")
-                }
-                None => why,
-            })
-        };
         for _ in 0..tuning.step_tries {
             self.reading.end();
-            let outcome = match &ask.land {
-                _ if ask.closes => {
-                    let asked = asked_by(&req.env.id, &ask, tuning.step_reason_bytes);
-                    Box::pin(self.close_by_word(hub, &ask.task, asked)).await
-                }
-                Some(change) => Box::pin(self.land_again(hub, &req.env.id, &ask, change)).await,
-                None => Box::pin(self.step(hub, &req.env.id, &ask, &mut voided)).await,
-            };
-            match outcome {
-                Ok(Ok(set_aside)) => {
-                    return WayOutcome::Done(Changed {
-                        set_aside,
-                        ..Changed::default()
-                    });
-                }
-                Ok(Err(why)) => {
-                    return refused(single_line(&why, tuning.escalation_bytes), voided);
-                }
+            match Box::pin(self.try_step(hub, &req.env.id, &ask, &mut voided)).await {
+                Ok(answer) => return answer,
                 Err(e) => last = e.to_string(),
             }
         }
@@ -312,7 +348,66 @@ impl Handling<'_> {
                 single_line(&last, tuning.escalation_bytes),
             ));
         }
-        refused(self.no_outcome(hub, &ask.task, last).await, voided)
+        // Even the last try can save a refusal and then fail to publish
+        // its wake. Read without taking up the timer's work.
+        if let Ok(row) = Box::pin(Row::newest(hub, &ask.task)).await
+            && let Some(why) = row.refused_binds.get(&req.env.id)
+        {
+            return WayOutcome::Refused(why.clone());
+        }
+        let why = self.no_outcome(hub, &ask.task, last).await;
+        WayOutcome::Refused(with_void(why, voided.as_deref(), tuning.escalation_bytes))
+    }
+
+    async fn try_step(
+        &self,
+        hub: &dyn Hub,
+        request: &str,
+        ask: &Ask,
+        voided: &mut Option<String>,
+    ) -> Result<WayOutcome> {
+        let tuning = self.tuning.get();
+        let task = &ask.task;
+        let result = match &ask.land {
+            _ if ask.closes => {
+                let asked = asked_by(request, ask, tuning.step_reason_bytes);
+                Box::pin(self.close_by_word(hub, task, asked)).await?
+            }
+            Some(change) => Box::pin(self.land_again(hub, request, ask, change)).await?,
+            None => {
+                let (mut j, rev) =
+                    Journal::load(hub, &self.reading, task, None, tuning.history_reads).await?;
+                // Another delivery may have finished since the kit read no
+                // answer. Recheck after loading the revision that could have
+                // dropped the refusal, before making a new reservation.
+                if let Some(answer) = recorded(hub, request).await? {
+                    return Ok(answer);
+                }
+                let rev = match rev {
+                    Some(rev) => rev,
+                    None => j.save(hub, None).await?,
+                };
+                // A timer may have saved a refusal but stopped before its park.
+                let rev = self.park(hub, &mut j, rev).await?;
+                if let Some(why) = j.row.refused_binds.get(request) {
+                    // Loading recovered the wake. Leave any timer to its owner.
+                    return Ok(WayOutcome::Refused(why.clone()));
+                }
+                Box::pin(self.step(hub, request, ask, voided, j, rev)).await?
+            }
+        };
+        let limit = tuning.escalation_bytes;
+        Ok(match result {
+            Ok(set_aside) => WayOutcome::Done(Changed {
+                set_aside,
+                ..Changed::default()
+            }),
+            Err(why) => WayOutcome::Refused(with_void(
+                single_line(&why, limit),
+                voided.as_deref(),
+                limit,
+            )),
+        })
     }
 
     /// Why no step is taken for a task of this repository, if none is.
@@ -424,17 +519,23 @@ impl Handling<'_> {
         let open = !j.row.work.ended
             && (j.row.pending.as_ref().is_some_and(|p| p.asked.is_some())
                 || j.row.stepped.as_ref().is_some_and(|s| !s.done));
-        match rev.filter(|_| open) {
-            Some(rev) => match self.resume(hub, &mut j, rev, Some(trigger)).await {
+        match rev {
+            Some(rev) if open => match self.resume(hub, &mut j, rev, Some(trigger)).await {
                 Ok((_, rev)) => {
                     self.park(hub, &mut j, rev).await?;
                 }
                 Err(_) => {
                     let later = Later::Unanswered(self.step_due(hub));
-                    return again::set(&STEP, hub, task, trigger, Some(later)).await;
+                    return again::step(hub, task, rev, trigger, Some(later)).await;
                 }
             },
-            None => again::set(&STEP, hub, task, trigger, None).await?,
+            Some(rev) if again::lists(&STEP, hub, task).await? => {
+                // A stop between listing and saving can leave just the timer.
+                // Fence that save before removing its entry.
+                let saved = j.save(hub, Some(rev)).await?;
+                again::step(hub, task, saved, trigger, None).await?;
+            }
+            _ => (),
         }
         Box::pin(self.fill_room(hub, trigger, false)).await
     }
@@ -472,16 +573,12 @@ impl Handling<'_> {
         request: &str,
         ask: &Ask,
         voided: &mut Option<String>,
+        mut j: Journal,
+        mut rev: Revision,
     ) -> Result<Result<Vec<String>, String>> {
         let tuning = self.tuning.get();
         let refused = |why: String| Ok(Err(why));
         let task = &ask.task;
-        let (mut j, rev) =
-            Journal::load(hub, &self.reading, task, None, tuning.history_reads).await?;
-        let mut rev = match rev {
-            Some(rev) => rev,
-            None => j.save(hub, None).await?,
-        };
         let own = |j: &Journal| {
             let step = j.row.stepped.as_ref();
             step.filter(|s| s.asked.request == request)
@@ -491,9 +588,10 @@ impl Handling<'_> {
         if let Some((true, set_aside)) = mine {
             return Ok(Ok(set_aside));
         }
-        if let Some(v) = j.row.voided.as_ref().filter(|v| v.request == request) {
-            *voided = Some(v.what.clone());
+        if let Some(v) = j.row.voided_by(request) {
+            *voided = Some(v.to_owned());
         }
+        j.row.keep_unanswered(hub).await;
         if ask.over && mine.is_none() {
             let done = self.void_elsewhere(hub, &mut j, &mut rev, (request, ask), voided);
             if let Err(why) = Box::pin(done).await? {
@@ -576,7 +674,7 @@ impl Handling<'_> {
                 asked,
                 class: None,
                 set_aside: order.set_aside().to_vec(),
-                review: Some(order),
+                review: Some(Box::new(order)),
                 done: false,
             };
             return Box::pin(self.take_up(hub, j, rev, step)).await;
@@ -766,7 +864,7 @@ impl Handling<'_> {
         }
         *rev = j.save(hub, Some(*rev)).await?;
         let task = &j.row.task;
-        again::set(&STEP, hub, task, 0, None).await?;
+        again::step(hub, task, *rev, 0, None).await?;
         self.bind_over(hub, task).await?;
         Ok(Ok(()))
     }
@@ -784,7 +882,7 @@ impl Handling<'_> {
         // Listed before anything goes out, so that no stop leaves it open for good.
         let tail = hub.events_tail().await?.seq;
         let later = Later::Record(self.step_due(hub));
-        again::set(&STEP, hub, &j.row.task, tail, Some(later)).await?;
+        again::step(hub, &j.row.task, rev, tail, Some(later)).await?;
         let rev = j.save(hub, Some(rev)).await?;
         let (outcome, _) = self.carry_out(hub, &mut j, rev, false, None).await?;
         Ok(match outcome {
@@ -819,16 +917,12 @@ impl Handling<'_> {
         let turn = step.is_some_and(|s| s.asked.seat.is_some());
         let outcome = if let Some(order) = &order {
             Box::pin(self.ask_again(hub, j, order)).await?
-        } else if j.row.pending.is_some() {
+        } else if let Some(pending) = &j.row.pending {
+            // A refusal clears the pending step. Keep its stable ID for the wake.
+            let renewal = (retry && j.row.awaits.is_some()).then(|| pending.id());
             let outcome = self.resolve(hub, j, &mut rev, retry).await?;
-            // The wake for the task's document can have come while this step
-            // was open, and it comes once. Before the save, so that a stop
-            // between the two leaves the step to do it again.
-            if retry
-                && outcome != Handled::Done
-                && let Some(through) = j.row.awaits
-            {
-                crate::wake::renew(hub, &j.row.task, through).await?;
+            if outcome != Handled::Done {
+                j.row.renewal = renewal;
             }
             outcome
         } else {
@@ -852,7 +946,10 @@ impl Handling<'_> {
             });
         }
         rev = j.save(hub, Some(rev)).await?;
-        again::set(&STEP, hub, &j.row.task, 0, None).await?;
+        // An earlier publication could be consumed with the bind still open.
+        // Keep the timer until the saved refusal's wake is out.
+        j.row.renew_wait(hub).await?;
+        again::step(hub, &j.row.task, rev, 0, None).await?;
         self.bind_over(hub, &j.row.task).await?;
         Ok((outcome, rev))
     }
