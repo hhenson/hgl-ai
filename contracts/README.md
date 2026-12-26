@@ -23,7 +23,7 @@ Its name on the hub, with its major version:
 
 A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply.v1`,
 `override.v1`, `override.v2`, `override-record.v1`, `override-part.v1`, `aside.v1`, `health.v1`, `up.v1`, `alive.v1`, `file.unit.v1`,
-`file.hub.v1`, `binding.v1`, `key-token.v1`, `progress.v1`. A `unit.toml` names ids. The example names of page 5, such as
+`file.hub.v1`, `binding.v1`, `key-token.v1`, `progress.v1`, `work-pass.v1`. A `unit.toml` names ids. The example names of page 5, such as
 `bridge.seat.v1`, are read as ids: `evt.bridge.seat.v1`.
 
 ## Its files
@@ -127,7 +127,7 @@ common shapes:
 | `binding.v1` | the value: a worker's binding, a part |
 | `key-token.v1` | the value: one part of a key, a string |
 | `progress.v1` | the value: the body of an `evt.<unit>.progress` |
-| `work-pass.v1` | the value of `doc.<unit>.pass.<schedule>.<repo>` for a daily job |
+| `work-pass.v1` | the value of `doc.<unit>.pass.<schedule>.<repo>.<tick>` for a daily job or integration run |
 
 ## The hub
 

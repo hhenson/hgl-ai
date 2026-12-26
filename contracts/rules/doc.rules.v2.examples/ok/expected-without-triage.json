@@ -16,6 +16,7 @@
         "repo": "demo",
         "schedule": "nightly",
         "source": "nightly",
+        "platforms": ["linux-x86_64", "macos-arm64"],
         "enabled": true,
         "first_due": "20261226T060000Z",
         "every_seconds": 86400,

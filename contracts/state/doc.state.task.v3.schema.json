@@ -638,6 +638,15 @@
     {
       "description": "An open task: no closed_at.",
       "properties": {
+        "state": {
+          "oneOf": [
+            {"properties": {"paused": {"enum": []}}},
+            {
+              "required": ["paused", "for"],
+              "properties": {"name": {"const": "WAITING"}, "for": {"const": "hold"}}
+            }
+          ]
+        },
         "closed_at": {
           "enum": [],
           "description": "Absent (no value passes an empty enum)."
@@ -650,6 +659,7 @@
         "closed_at"
       ],
       "properties": {
+        "state": {"properties": {"paused": {"enum": []}}},
         "pending": {
           "enum": [],
           "description": "Absent: closing retired every row."

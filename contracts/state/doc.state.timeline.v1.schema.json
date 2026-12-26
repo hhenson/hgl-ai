@@ -55,6 +55,19 @@
           },
           "change": {
             "type": "object",
+            "oneOf": [
+              {},
+              {
+                "description": "Refuse a pause outside WAITING.",
+                "required": ["paused"],
+                "properties": {"to": {"oneOf": [{}, {"const": "WAITING"}]}}
+              },
+              {
+                "description": "Refuse a pause without a hold, including an absent reason.",
+                "required": ["paused"],
+                "properties": {"for": {"oneOf": [{}, {"const": "hold"}]}}
+              }
+            ],
             "description": "The change of the task's state that this event caused, where it caused one: from which state to which, and for WAITING for what.",
             "properties": {
               "from": {
