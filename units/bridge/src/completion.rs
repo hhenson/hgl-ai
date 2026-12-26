@@ -1063,12 +1063,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_suspended_publisher_cannot_repeat_an_end_after_takeover() {
-        for at_send in [false, true] {
-            suspended_publisher(at_send).await;
-        }
-    }
-
-    async fn suspended_publisher(at_send: bool) {
         let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
         let first = Bus {
             hub: p.connect("bridge.first"),
@@ -1104,12 +1098,8 @@ mod tests {
             value: value.clone(),
             writing: None,
         };
-        let gate = if at_send {
-            // Suspend the actual send after all bridge-side checks.
-            p.hub.gate("publish:evt.bridge.turn")
-        } else {
-            p.hub.gate(&format!("get:{name}"))
-        };
+        // The event lookup and the seat read have both observed the old state.
+        let gate = p.hub.gate(&format!("get:{name}"));
         let pending = tokio::spawn(async move { publish_owed(&first, &mut old).await });
         gate.reached().await;
         p.clock.advance(chrono::Duration::minutes(2));

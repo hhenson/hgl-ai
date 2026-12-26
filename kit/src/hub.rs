@@ -688,9 +688,6 @@ impl Message {
 /// What a sender gives; the kit stamps the rest of the envelope.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Draft {
-    /// For Hub::publish only. Store a new event only if the event stream
-    /// still ends at this sequence, otherwise return HubError::Conflict.
-    pub expected_events_tail: Option<u64>,
     pub kind: String,
     pub v: u32,
     /// `None`: a new id. The same id publishes once in a day ([`Hub::publish`]), and asks
@@ -709,7 +706,6 @@ pub struct Draft {
 impl Draft {
     pub fn new(kind: impl Into<String>, body: Value) -> Self {
         Self {
-            expected_events_tail: None,
             kind: kind.into(),
             v: 1,
             id: None,
@@ -1064,9 +1060,6 @@ pub trait Hub: Send + Sync {
     /// it is another message. That is far more than the longest that an `unskip` takes to be
     /// taken over, three times [`Service::retry`](crate::Service::retry) (90 s by default), so
     /// what each of its attempts publishes under one id is there once.
-    /// With [`Draft::expected_events_tail`], the stream compares its last
-    /// sequence atomically with storing a new event. A lost comparison
-    /// returns [`HubError::Conflict`] without appending anything.
     async fn publish(&self, event: Draft) -> Result<SendReceipt>;
 
     /// Send a note, of kind `note.<kind>`, to `note.<seat>`, once for its id as

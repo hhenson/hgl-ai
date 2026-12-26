@@ -61,9 +61,6 @@ impl Hub for Lossy {
     fn clock(&self) -> Arc<dyn Clock> {
         self.hub.clock()
     }
-    async fn events_tail(&self) -> hub::Result<kit::Place> {
-        self.hub.events_tail().await
-    }
     async fn publish(&self, event: Draft) -> hub::Result<SendReceipt> {
         self.hub.publish(event).await
     }

@@ -669,9 +669,7 @@ impl NatsHub {
         msg: &Message,
         headers: Option<async_nats::HeaderMap>,
     ) -> Result<SendReceipt> {
-        let sent = self
-            .put_where(subject, msg_id, msg, headers, false, None)
-            .await?;
+        let sent = self.put_where(subject, msg_id, msg, headers, false).await?;
         Ok(sent.expect("a put on no condition is stored"))
     }
 
@@ -685,7 +683,6 @@ impl NatsHub {
         msg: &Message,
         headers: Option<async_nats::HeaderMap>,
         first: bool,
-        expected_tail: Option<u64>,
     ) -> Result<Option<SendReceipt>> {
         msg.env
             .check()
@@ -697,12 +694,6 @@ impl NatsHub {
             let n = bytes.len();
             let why = format!("{subject}: {n} bytes encoded; the limit is {MAX_MESSAGE_BYTES}");
             return Err(HubError::Invalid(why));
-        }
-        let mut headers = headers;
-        if let Some(seq) = expected_tail {
-            headers
-                .get_or_insert_with(async_nats::HeaderMap::new)
-                .insert("Nats-Expected-Last-Sequence", seq.to_string().as_str());
         }
         let publish = match headers {
             Some(h) => Publish::build().headers(h),
@@ -720,13 +711,11 @@ impl NatsHub {
                 let ack = conn.js.send_publish(subject.to_owned(), publish).await;
                 let ack = ack.map_err(|e| conn.failed(&what, e))?.await;
                 ack.map_err(|e| match e.kind() {
-                    // A competing write won the stream or subject comparison.
-                    jetstream::context::PublishErrorKind::WrongLastSequence
-                        if first || expected_tail.is_some() =>
-                    {
+                    // Not a fault: the subject holds a message.
+                    jetstream::context::PublishErrorKind::WrongLastSequence if first => {
                         HubError::Conflict {
                             key: subject.to_owned(),
-                            expected: expected_tail.unwrap_or_default(),
+                            expected: 0,
                         }
                     }
                     _ => conn.failed(&what, e),
@@ -776,7 +765,7 @@ impl NatsHub {
         let reply = self.message(draft);
         let mut headers = async_nats::HeaderMap::new();
         headers.insert(REQUEST_HEADER, binding(request).as_str());
-        self.put_where(&subject, &reply.env.id, &reply, Some(headers), first, None)
+        self.put_where(&subject, &reply.env.id, &reply, Some(headers), first)
             .await
             .map(drop)
     }
@@ -1850,12 +1839,8 @@ impl Hub for NatsHub {
     async fn publish(&self, event: Draft) -> Result<SendReceipt> {
         check_name("evt", &event.kind)?;
         let subject = event.kind.clone();
-        let expected = event.expected_events_tail;
         let msg = self.message(event);
-        let sent = self
-            .put_where(&subject, &msg.env.id, &msg, None, false, expected)
-            .await?;
-        Ok(sent.expect("only a first reply can be skipped"))
+        self.put_once(&subject, &msg.env.id, &msg).await
     }
 
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {

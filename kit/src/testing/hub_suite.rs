@@ -185,14 +185,7 @@ pub async fn publishes_once_for_an_id(f: &dyn Fixture) {
     assert!(!first.duplicate);
     assert!(again.duplicate);
     assert_eq!(again.place, first.place);
-    let mut guarded = event("evt.once.x", 3).id("e2");
-    guarded.expected_events_tail = Some(first.place.seq - 1);
-    assert!(matches!(
-        hub.publish(guarded.clone()).await,
-        Err(crate::hub::HubError::Conflict { .. })
-    ));
-    guarded.expected_events_tail = Some(first.place.seq);
-    assert!(!hub.publish(guarded).await.unwrap().duplicate);
+    hub.publish(event("evt.once.x", 3).id("e2")).await.unwrap();
     let mut d = hub.consume("c", &["evt.once.>".into()]).await.unwrap();
     let a = next(&mut d).await;
     assert_eq!(a.message.as_ref().unwrap().body["n"], 1);
