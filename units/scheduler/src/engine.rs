@@ -14,14 +14,16 @@
 //! a crash between (2) and (3) republishes the exact same `id`, which JetStream
 //! deduplicates, then clears `pending_tick`.
 
+use std::collections::BTreeSet;
+
 use hgl_ai_kit::Draft;
 use hgl_ai_kit::clock::parse_stamp;
 use serde::{Deserialize, Serialize};
 
 use crate::schedule::{Schedule, Secs};
 use crate::wire::{
-    Created, Hb, ScheduleSource, ScheduleSpec, TICK_KIND, TRIGGER_MAX_AGE, TickEvent, TimerName,
-    TriggerRequest, normalize_instance, secs_to_stamp, tick_event_id,
+    Created, Hb, ScheduleSource, ScheduleSpec, TICK_KIND, TickEvent, TimerName, TriggerRequest,
+    normalize_instance, secs_to_stamp, tick_event_id,
 };
 
 /// Upper bound on slots counted in a single catch-up step.
@@ -110,12 +112,18 @@ pub struct ScheduleState {
     /// Last manual trigger request id processed (idempotent across restarts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_trigger_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub taken_trigger_ids: BTreeSet<String>,
     /// Tick allocated and persisted, awaiting publish confirmation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_tick: Option<PendingTick>,
 }
 
 impl ScheduleState {
+    pub fn took_trigger(&self, id: &str) -> bool {
+        self.last_trigger_id.as_deref() == Some(id) || self.taken_trigger_ids.contains(id)
+    }
+
     /// True when the schedule has a due instant at or before `now`.
     pub fn is_overdue(&self, now: Secs) -> bool {
         self.next.is_some_and(|n| n <= now)
@@ -167,6 +175,7 @@ pub fn reconcile_schedule(
                 seq: 0,
                 misses: 0,
                 last_trigger_id: None,
+                taken_trigger_ids: BTreeSet::new(),
                 pending_tick: None,
             };
             (st, true)
@@ -248,11 +257,11 @@ pub fn step_due(st: &mut ScheduleState, created: Created, now: Secs) -> DueOutco
 /// Process a manual trigger request for `st` at `now`.
 ///
 /// Guards against stale and duplicate requests:
-/// - Idempotent by `req.id`: if `st.last_trigger_id == Some(req.id)` or a tick is already
+/// - Idempotent by `req.id`: if the request ID was already taken or a tick is already
 ///   pending, returns `None`.
-/// - Rejects stale requests whose `req.at` is unparseable, older than [`TRIGGER_MAX_AGE`]
-///   at `now`, or earlier than `st.created_at`.
-/// - Single-slot overwrite semantics: concurrent triggers between scheduler steps coalesce
+/// - Rejects stale requests whose `req.at` is unparseable or earlier than `st.created_at`.
+///   The kit checks request expiry at intake.
+/// - Concurrent triggers delivered together coalesce
 ///   into one tick.
 /// - A manual trigger does NOT shift `st.next`.
 pub fn step_manual_trigger(
@@ -264,17 +273,20 @@ pub fn step_manual_trigger(
     if st.pending_tick.is_some() {
         return None;
     }
-    if st.last_trigger_id.as_deref() == Some(req.id.as_str()) {
+    if st.took_trigger(&req.id) {
         return None;
     }
     let req_at = parse_stamp(&req.at)?.timestamp();
-    if now.saturating_sub(req_at) > TRIGGER_MAX_AGE {
-        return None;
-    }
     if st.created_at > 0 && req_at < st.created_at {
         return None;
     }
-    st.last_trigger_id = Some(req.id.clone());
+    st.taken_trigger_ids.insert(req.id.clone());
+    if let Some(previous) = st.last_trigger_id.replace(req.id.clone()) {
+        st.taken_trigger_ids.insert(previous);
+    }
+    if st.last_manual == Some(req_at) || st.last_manual == Some(now) {
+        return None;
+    }
     Some(allocate_tick(st, created, now, now, true))
 }
 
@@ -516,7 +528,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_manual_triggers_by_age_or_prior_registration_are_ignored() {
+    fn taken_manual_trigger_can_finish_late_but_must_match_registration() {
         let d = every_desired("watch", 300, 60, 60);
         // Recreated at t=500 with gen=2.
         let (mut st, _) = reconcile_schedule(None, &d, 2, 500);
@@ -535,26 +547,13 @@ mod tests {
         );
         assert_eq!(st.seq, 0);
 
-        // Day-old trigger (past TRIGGER_MAX_AGE): ignored even if after created_at.
-        let day_old = TriggerRequest {
-            id: "trig-day-old".into(),
+        let taken = TriggerRequest {
+            id: "trig-taken".into(),
             by: "owner".into(),
             at: secs_to_stamp(505),
         };
-        assert_eq!(
-            step_manual_trigger(&mut st, &day_old, CREATED, 505 + TRIGGER_MAX_AGE + 1),
-            None
-        );
-        assert_eq!(st.seq, 0);
-
-        // Fresh trigger at boundary (now - at == TRIGGER_MAX_AGE) is accepted.
-        let fresh = TriggerRequest {
-            id: "trig-fresh".into(),
-            by: "owner".into(),
-            at: secs_to_stamp(505),
-        };
-        let tick = step_manual_trigger(&mut st, &fresh, CREATED, 505 + TRIGGER_MAX_AGE)
-            .expect("fresh trigger at boundary accepted");
+        let tick = step_manual_trigger(&mut st, &taken, CREATED, 900)
+            .expect("request taken in time can finish after its deadline");
         assert!(tick.manual);
         assert_eq!(tick.seq, 1);
     }

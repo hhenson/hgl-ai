@@ -294,8 +294,12 @@ impl SchedulerEngine {
                 backend.clear_trigger(&name, &req.id).await?;
                 continue;
             };
-            if let Some(tick) = step_manual_trigger(st, &req, created, now) {
+            let already_taken = st.took_trigger(&req.id);
+            let tick = step_manual_trigger(st, &req, created, now);
+            if !already_taken && st.took_trigger(&req.id) {
                 backend.put_state(st).await?;
+            }
+            if let Some(tick) = tick {
                 let receipt = backend.publish_tick(&st.name, &tick).await?;
                 if receipt.duplicate {
                     return Err(StoreError::Invalid(format!(

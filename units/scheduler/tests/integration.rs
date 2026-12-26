@@ -8,6 +8,7 @@ use std::process::{Child, Command};
 use std::sync::Arc;
 
 use futures::StreamExt;
+use hgl_ai_kit::testing::contract;
 use hgl_ai_kit::testing::hub_process::OwnedDir;
 use hgl_ai_kit::testing::layout::{LaidOut, Layout};
 use hgl_ai_kit::testing::relay::PlayedRelay;
@@ -36,30 +37,17 @@ impl Drop for Daemon {
     }
 }
 
-fn layout() -> Layout {
-    let hubs = CONTRACTS
-        .iter()
-        .filter(|(name, _)| name.ends_with("/hub.toml"));
-    let hubs: Vec<_> = hubs
-        .map(|(name, text)| (name.clone(), text.clone()))
-        .collect();
-    Layout::from_files(&hubs).unwrap()
-}
-
-/// The unit's program: in the pack's `bin/` where this test runs from its `tests/`.
+/// The release executable lives beside the packed tests.
 fn program() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let dir = exe.parent().unwrap();
-    if dir.ends_with("tests") {
-        dir.with_file_name("bin").join("hgl-ai-scheduler")
-    } else {
-        env!("CARGO_BIN_EXE_hgl-ai-scheduler").into()
-    }
+    contract::pack().map_or_else(
+        || env!("CARGO_BIN_EXE_hgl-ai-scheduler").into(),
+        |pack| pack.join("bin").join("hgl-ai-scheduler"),
+    )
 }
 
 #[tokio::test]
 async fn live_scheduler_ticks_cli_relay_and_restart() {
-    let layout = layout();
+    let layout = Layout::built().unwrap();
     let live = LaidOut::start(
         &layout,
         &["scheduler", "rules", "operator", "watcher", "bridge.host-a"],
@@ -89,37 +77,11 @@ async fn live_scheduler_ticks_cli_relay_and_restart() {
             .unwrap(),
     );
 
-    // Seed `doc.rules.rules` with a 10 s periodic schedule and a long-period schedule.
-    rules
-        .doc_create(
-            RULES_DOC,
-            json!({
-                "schedules": {
-                    "fast-tick": {
-                        "name": "fast-tick",
-                        "spec": {
-                            "schedule": { "every": { "period": 10, "offset": 0 } },
-                            "not_after": 60,
-                            "grace": 60
-                        },
-                        "by": "owner",
-                        "at": "20261206T120000Z"
-                    },
-                    "hourly-check": {
-                        "name": "hourly-check",
-                        "spec": {
-                            "schedule": { "every": { "period": 3600, "offset": 0 } },
-                            "not_after": 300,
-                            "grace": 300
-                        },
-                        "by": "owner",
-                        "at": "20261206T120000Z"
-                    }
-                }
-            }),
-        )
-        .await
-        .unwrap();
+    // Play the fleet rules document, shortening watch's period for this live run.
+    let mut rules_doc: Value =
+        serde_json::from_str(&CONTRACTS["rules/doc.rules.v2.examples/ok/fleet.json"]).unwrap();
+    rules_doc["schedules"]["watch"]["spec"]["schedule"]["every"]["period"] = json!(10);
+    rules.doc_create(RULES_DOC, rules_doc).await.unwrap();
 
     let mut hb_watch = watcher.doc_watch(HB_DOC).await.unwrap();
     let mut ticks = watcher
@@ -170,16 +132,16 @@ async fn live_scheduler_ticks_cli_relay_and_restart() {
     let rows: Value = serde_json::from_slice(&list_out.stdout).unwrap();
     let arr = rows.as_array().unwrap();
     assert_eq!(arr.len(), 2);
-    assert_eq!(arr[0]["name"], "fast-tick");
-    assert_eq!(arr[0]["pending"], false);
-    assert_eq!(arr[1]["name"], "hourly-check");
+    assert_eq!(arr[0]["name"], "nightly");
+    assert_eq!(arr[1]["name"], "watch");
+    assert_eq!(arr[1]["pending"], false);
 
-    // `schedule trigger hourly-check --json` as operator emits a manual tick.
+    // `schedule trigger nightly --json` as operator emits a manual tick.
     let settings_trig = settings.clone();
     let trig_out = tokio::task::spawn_blocking(move || {
         Command::new(program())
             .env("HGL_AI_HOST_FILE", &settings_trig)
-            .args(["schedule", "trigger", "hourly-check", "--json"])
+            .args(["schedule", "trigger", "nightly", "--json"])
             .output()
             .unwrap()
     })
@@ -187,10 +149,10 @@ async fn live_scheduler_ticks_cli_relay_and_restart() {
     .unwrap();
     assert!(trig_out.status.success(), "{trig_out:?}");
     let trig_json: Value = serde_json::from_slice(&trig_out.stdout).unwrap();
-    assert_eq!(trig_json["schedule"], "hourly-check");
+    assert_eq!(trig_json["schedule"], "nightly");
     assert_eq!(trig_json["state"], "accepted");
 
-    // Wait for both the manual tick for `hourly-check` and a scheduled tick for `fast-tick`.
+    // Wait for both the manual tick for `nightly` and a scheduled tick for `watch`.
     let mut saw_manual = false;
     let mut saw_scheduled = false;
     while !(saw_manual && saw_scheduled) {
@@ -202,10 +164,10 @@ async fn live_scheduler_ticks_cli_relay_and_restart() {
             "bad tick: {}",
             msg.body
         );
-        if msg.body["schedule"] == "hourly-check" && msg.body["manual"] == true {
+        if msg.body["schedule"] == "nightly" && msg.body["manual"] == true {
             saw_manual = true;
         }
-        if msg.body["schedule"] == "fast-tick" && msg.body.get("manual").is_none() {
+        if msg.body["schedule"] == "watch" && msg.body.get("manual").is_none() {
             saw_scheduled = true;
         }
     }
@@ -234,7 +196,7 @@ async fn live_scheduler_ticks_cli_relay_and_restart() {
             .env_clear()
             .env("HGL_AI_HOST_FILE", &missing_for_relay)
             .envs(relay_env)
-            .args(["schedule", "trigger", "hourly-check", "--json"])
+            .args(["schedule", "trigger", "nightly", "--json"])
             .output()
             .unwrap()
     })
@@ -243,7 +205,8 @@ async fn live_scheduler_ticks_cli_relay_and_restart() {
     assert!(relay_out.status.success(), "{relay_out:?}");
     let relay_json: Value = serde_json::from_slice(&relay_out.stdout).unwrap();
     assert_eq!(relay_json["state"], "accepted");
-    assert!(!relay.exchanges().is_empty());
+    let exchanges = relay.exchanges();
+    assert_eq!(relay_json["trigger_id"], exchanges[0]["reply"]["ok"]["id"]);
 
     // Stop the first daemon cleanly via SIGTERM, then start a second daemon and confirm
     // it acquires a new lease generation and continues seamlessly.
@@ -265,4 +228,33 @@ async fn live_scheduler_ticks_cli_relay_and_restart() {
     };
     assert!(schema::accepts("doc.scheduler.heartbeat.v1", &hb2.value));
     assert_eq!(hb2.value["schedules"], 2);
+    // Remove a schedule through the rules document and wait for reconciliation.
+    let mut rules_doc = rules.doc_get(RULES_DOC).await.unwrap().unwrap();
+    rules_doc.value["schedules"]
+        .as_object_mut()
+        .unwrap()
+        .remove("nightly");
+    rules
+        .doc_update(RULES_DOC, rules_doc.value, rules_doc.revision)
+        .await
+        .unwrap();
+    loop {
+        let heartbeat = hb_watch.next().await.unwrap().unwrap();
+        if heartbeat.value["schedules"] == 1 {
+            break;
+        }
+    }
+    let listed = tokio::task::spawn_blocking(move || {
+        Command::new(program())
+            .env("HGL_AI_HOST_FILE", &settings)
+            .args(["schedule", "list", "--json"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let rows: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["name"], "watch");
 }

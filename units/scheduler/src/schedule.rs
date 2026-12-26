@@ -53,9 +53,11 @@ fn local_first(tz: Tz, at: NaiveDateTime) -> Option<Secs> {
 }
 
 /// The next multiple of `period` after `t`, counted from the epoch plus `offset`.
-pub fn next_every(period: Secs, offset: Secs, t: Secs) -> Secs {
-    let p = period.max(1);
-    offset + (t - offset).div_euclid(p) * p + p
+pub fn next_every(period: Secs, offset: Secs, t: Secs) -> Option<Secs> {
+    let p = i128::from(period.max(1));
+    let t = i128::from(t);
+    let offset = i128::from(offset);
+    Secs::try_from(t + p - (t - offset).rem_euclid(p)).ok()
 }
 
 /// Fixed-delay `after` with exponential backoff: `first` after a failure, doubling with
@@ -558,7 +560,7 @@ impl Schedule {
     /// a calendar has none.
     pub fn slot_after(&self, t: Secs) -> Option<Secs> {
         match self {
-            Schedule::Every { period, offset } => Some(next_every(*period, *offset, t)),
+            Schedule::Every { period, offset } => next_every(*period, *offset, t),
             Schedule::Cron(c) => c.next_after(t),
             Schedule::Window(w) => w.next_boundary(t),
             Schedule::After { .. } | Schedule::At { .. } => None,
@@ -578,8 +580,9 @@ impl Schedule {
     pub fn slot_at_or_before(&self, t: Secs) -> Option<Secs> {
         match self {
             Schedule::Every { period, offset } => {
-                let p = (*period).max(1);
-                Some(offset + (t - offset).div_euclid(p) * p)
+                let p = i128::from((*period).max(1));
+                let t = i128::from(t);
+                Secs::try_from(t - (t - i128::from(*offset)).rem_euclid(p)).ok()
             }
             Schedule::Cron(c) => c.at_or_before(t),
             Schedule::Window(w) => w.last_boundary(t),
@@ -665,16 +668,18 @@ mod tests {
 
     #[test]
     fn every_falls_on_epoch_multiples_with_offset() {
-        assert_eq!(next_every(300, 0, 0), 300);
-        assert_eq!(next_every(300, 0, 299), 300);
-        assert_eq!(next_every(300, 0, 300), 600);
-        assert_eq!(next_every(300, 60, 300), 360);
-        assert_eq!(next_every(300, 60, 359), 360);
-        assert_eq!(next_every(300, 60, 360), 660);
+        assert_eq!(next_every(300, 0, 0), Some(300));
+        assert_eq!(next_every(300, 0, 299), Some(300));
+        assert_eq!(next_every(300, 0, 300), Some(600));
+        assert_eq!(next_every(300, 60, 300), Some(360));
+        assert_eq!(next_every(300, 60, 359), Some(360));
+        assert_eq!(next_every(300, 60, 360), Some(660));
         // Before the epoch, too: floor, not truncation.
-        assert_eq!(next_every(300, 0, -1), 0);
+        assert_eq!(next_every(300, 0, -1), Some(0));
+        assert_eq!(next_every(60, i64::MIN, 0), Some(52));
+        assert_eq!(next_every(60, 0, i64::MAX), None);
         let a = t("2026-12-03T10:07:12Z");
-        assert_eq!(next_every(900, 0, a), t("2026-12-03T10:15:00Z"));
+        assert_eq!(next_every(900, 0, a), Some(t("2026-12-03T10:15:00Z")));
         let s = Schedule::Every {
             period: 900,
             offset: 0,

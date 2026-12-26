@@ -173,98 +173,40 @@ mod tests {
 
     #[test]
     fn rejects_invalid_scheduler_entries() {
-        for bad in [
-            // Period below MIN_PERIOD
-            json!({
-                "schedules": {
-                    "a": {
-                        "name": "a",
-                        "spec": {
-                            "schedule": { "every": { "period": 5, "offset": 0 } },
-                            "grace": 60,
-                            "not_after": 60
-                        },
-                        "by": "owner",
-                        "at": "20261206T120000Z"
-                    }
-                }
-            }),
-            // Bad cron timezone
-            json!({
-                "schedules": {
-                    "a": {
-                        "name": "a",
-                        "spec": {
-                            "schedule": { "cron": { "expr": "0 * * * *", "tz": "No/Zone" } },
-                            "grace": 60,
-                            "not_after": 60
-                        },
-                        "by": "owner",
-                        "at": "20261206T120000Z"
-                    }
-                }
-            }),
-            // Zero not_after
-            json!({
-                "schedules": {
-                    "a": {
-                        "name": "a",
-                        "spec": {
-                            "schedule": { "every": { "period": 60, "offset": 0 } },
-                            "grace": 60,
-                            "not_after": 0
-                        },
-                        "by": "owner",
-                        "at": "20261206T120000Z"
-                    }
-                }
-            }),
-            // Mismatched key and name
-            json!({
-                "schedules": {
-                    "a": {
-                        "name": "b",
-                        "spec": {
-                            "schedule": { "every": { "period": 60, "offset": 0 } },
-                            "grace": 60,
-                            "not_after": 60
-                        },
-                        "by": "owner",
-                        "at": "20261206T120000Z"
-                    }
-                }
-            }),
-            // Disallowed after form
-            json!({
-                "schedules": {
-                    "a": {
-                        "name": "a",
-                        "spec": {
-                            "schedule": { "after": { "period": 60, "first": 10 } },
-                            "grace": 60,
-                            "not_after": 60
-                        },
-                        "by": "owner",
-                        "at": "20261206T120000Z"
-                    }
-                }
-            }),
-            // Negative grace
-            json!({
-                "schedules": {
-                    "a": {
-                        "name": "a",
-                        "spec": {
-                            "schedule": { "every": { "period": 60, "offset": 0 } },
-                            "grace": -1,
-                            "not_after": 60
-                        },
-                        "by": "owner",
-                        "at": "20261206T120000Z"
-                    }
-                }
-            }),
+        let every = json!({ "every": { "period": 60, "offset": 0 } });
+        for (schedule, grace, lifetime, name) in [
+            (
+                json!({ "every": { "period": 5, "offset": 0 } }),
+                60,
+                60,
+                "a",
+            ),
+            (
+                json!({ "cron": { "expr": "0 * * * *", "tz": "No/Zone" } }),
+                60,
+                60,
+                "a",
+            ),
+            (every.clone(), 60, 0, "a"),
+            (every.clone(), 60, 60, "b"),
+            (
+                json!({ "after": { "period": 60, "first": 10 } }),
+                60,
+                60,
+                "a",
+            ),
+            (every, -1, 60, "a"),
         ] {
+            let bad = json!({
+                "schedules": {
+                    "a": {
+                        "name": name,
+                        "spec": { "schedule": schedule, "grace": grace, "not_after": lifetime },
+                        "by": "owner",
+                        "at": "20261206T120000Z"
+                    }
+                }
+            });
             assert!(validate_rules_doc(&bad).is_err(), "{bad}");
         }
 

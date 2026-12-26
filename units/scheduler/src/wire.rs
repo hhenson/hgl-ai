@@ -41,7 +41,7 @@ pub const LEASE_DOC: &str = "doc.scheduler.lease";
 pub const HB_DOC: &str = "doc.scheduler.heartbeat";
 /// Prefix of per-schedule runtime state documents (`doc.scheduler.schedule.<name>`).
 pub const STATE_DOC_PREFIX: &str = "doc.scheduler.schedule.";
-/// Prefix of single-slot coalesced manual trigger documents (`doc.scheduler.trigger.<name>`).
+/// Prefix of manual trigger queue documents (`doc.scheduler.trigger.<name>`).
 pub const TRIGGER_DOC_PREFIX: &str = "doc.scheduler.trigger.";
 /// Event kind of published ticks (`evt.scheduler.tick.v1`).
 pub const TICK_KIND: &str = "evt.scheduler.tick";
@@ -114,7 +114,7 @@ pub fn schedule_state_doc(name: &TimerName) -> String {
     format!("{STATE_DOC_PREFIX}{name}")
 }
 
-/// Document name of a single-slot coalesced manual trigger: `doc.scheduler.trigger.<name>`.
+/// Document name of a schedule’s manual trigger queue: `doc.scheduler.trigger.<name>`.
 pub fn schedule_trigger_doc(name: &TimerName) -> String {
     format!("{TRIGGER_DOC_PREFIX}{name}")
 }
@@ -281,7 +281,7 @@ impl TriggerBody {
 /// envelope `id` and `time` together with its body `by`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriggerRequest {
-    /// Unique request id; the scheduler records the last processed id per schedule so
+    /// Unique request id; the scheduler records processed IDs per schedule so
     /// restarts never double-fire a trigger.
     pub id: String,
     /// Who requested the trigger.

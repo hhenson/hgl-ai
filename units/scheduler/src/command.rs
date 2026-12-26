@@ -135,23 +135,21 @@ async fn list(hub: &dyn Hub) -> Result<Done> {
         );
     }
     // Include schedule rows from `doc.rules.rules` not yet reconciled by a stopped scheduler.
-    if let Ok(snap) = read_rules_schedules(hub).await {
-        for def in snap.valid {
-            rows.entry(def.name.clone()).or_insert_with(|| ListRow {
-                name: def.name.to_string(),
-                schedule: def.spec.schedule.to_string(),
-                source: ScheduleSource::Rules,
-                last_ran: None,
-                last_due: None,
-                last_manual: None,
-                next: None,
-                seq: 0,
-                misses: 0,
-                grace_secs: def.spec.grace,
-                not_after_secs: def.spec.not_after,
-                pending: true,
-            });
-        }
+    for def in read_rules_schedules(hub).await?.valid {
+        rows.entry(def.name.clone()).or_insert_with(|| ListRow {
+            name: def.name.to_string(),
+            schedule: def.spec.schedule.to_string(),
+            source: ScheduleSource::Rules,
+            last_ran: None,
+            last_due: None,
+            last_manual: None,
+            next: None,
+            seq: 0,
+            misses: 0,
+            grace_secs: def.spec.grace,
+            not_after_secs: def.spec.not_after,
+            pending: true,
+        });
     }
     let list: Vec<ListRow> = rows.into_values().collect();
     let value = serde_json::to_value(&list)?;
@@ -204,13 +202,12 @@ async fn send_trigger_body(hub: &dyn Hub, body: Value) -> Result<Done> {
         .unwrap_or_default()
         .to_string();
     let now = hub.clock().now();
-    let id = trigger_id(&utc_stamp(now));
     let deadline = now + Duration::seconds(TRIGGER_MAX_AGE);
-    let draft = Draft::new(TRIGGER_KIND, body).id(id.clone());
+    let draft = Draft::new(TRIGGER_KIND, body).id(trigger_id(&utc_stamp(now)));
     match hub.request(draft, deadline).await? {
         Answer::NoAnswer { id } => bail!("no answer for {id}, outcome unknown"),
         Answer::Reply(msg) => {
-            let (_, reply) = Reply::of(&msg.body).context("invalid scheduler reply")?;
+            let (id, reply) = Reply::of(&msg.body).context("invalid scheduler reply")?;
             if reply.state == State::Refused {
                 let reason = reply.reason.unwrap_or_else(|| "refused".into());
                 return Err(WithValue::new(anyhow!("refused: {reason}"), msg.body).into());
@@ -219,7 +216,7 @@ async fn send_trigger_body(hub: &dyn Hub, body: Value) -> Result<Done> {
                 "schedule": schedule,
                 "trigger_id": id,
                 "state": reply.state,
-                "coalescing": "last-writer-wins",
+                "coalescing": "one-tick-per-step",
             });
             let text = format!("queued manual trigger for schedule {schedule} ({id})");
             Ok(Done::new(value, text))

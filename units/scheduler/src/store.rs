@@ -5,8 +5,8 @@
 //!
 //! All schedule state mutations commit through [`hgl_ai_kit::lease::fenced_write`] on
 //! `doc.scheduler.lease`, which enforces single-writer revision fencing against stale
-//! holders. Committed schedule states are mirrored to `doc.scheduler.schedule.<name>`
-//! for `hgl-ai schedule list`.
+//! holders. The CLI reads the fenced state. Legacy per-schedule documents are
+//! retained as mirrors and as a migration source.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -229,14 +229,23 @@ impl TimerStore {
         let mut next_vault = self.vault.clone();
         next_vault.next_gen = next_vault.next_gen.max(state.generation);
         next_vault.states.insert(state.name.clone(), state.clone());
+        let key = schedule_state_doc(&state.name);
+        let mirror = self.hub.doc_get(&key).await;
         let rev = self.commit_vault(next_vault).await?;
-        let mirror = serde_json::to_value(state)
+        let value = serde_json::to_value(state)
             .map_err(|e| StoreError::Invalid(format!("encoding schedule state: {e}")))?;
-        upsert_doc(self.hub.as_ref(), &schedule_state_doc(&state.name), mirror).await?;
+        let result = match mirror {
+            Ok(Some(doc)) => self.hub.doc_update(&key, value, doc.revision).await,
+            Ok(None) => self.hub.doc_create(&key, value).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
+            tracing::warn!(doc = %key, error = %e, "could not mirror fenced state");
+        }
         Ok(rev)
     }
 
-    /// Fenced removal of one schedule's state, deleting `doc.scheduler.schedule.<name>`.
+    /// Fenced removal of one schedule's state, deleting its per-schedule mirror.
     pub async fn delete_state(&mut self, name: &TimerName) -> Result<Revision> {
         if self.stopped {
             return Err(self.lost());
@@ -244,8 +253,17 @@ impl TimerStore {
         let mut next_vault = self.vault.clone();
         next_vault.states.remove(name);
         next_vault.next_gen = self.next_generation();
+        let key = schedule_state_doc(name);
+        let mirror = self.hub.doc_get(&key).await;
         let rev = self.commit_vault(next_vault).await?;
-        delete_doc_if_present(self.hub.as_ref(), &schedule_state_doc(name)).await?;
+        let result = match mirror {
+            Ok(Some(doc)) => self.hub.doc_delete(&key, doc.revision).await,
+            Ok(None) => Ok(()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
+            tracing::warn!(doc = %key, error = %e, "could not remove schedule mirror");
+        }
         Ok(rev)
     }
 
@@ -265,7 +283,37 @@ impl TimerStore {
                 "heartbeat failed doc.scheduler.heartbeat.v1 schema".into(),
             ));
         }
-        Ok(upsert_doc(self.hub.as_ref(), HB_DOC, value).await?)
+        for _ in 0..8 {
+            let current = self.hub.doc_get(HB_DOC).await?;
+            if self.hub.clock().now() >= self.lease.record().until
+                || current.as_ref().is_some_and(|doc| {
+                    doc.value["lease"]
+                        .as_u64()
+                        .is_some_and(|token| token > hb.lease)
+                })
+            {
+                self.stopped = true;
+                return Err(self.lost());
+            }
+            let result = match current {
+                Some(doc) => {
+                    self.hub
+                        .doc_update(HB_DOC, value.clone(), doc.revision)
+                        .await
+                }
+                None => self.hub.doc_create(HB_DOC, value.clone()).await,
+            };
+            match result {
+                Ok(revision) => return Ok(revision),
+                Err(HubError::Conflict { .. }) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(HubError::Conflict {
+            key: HB_DOC.into(),
+            expected: 0,
+        }
+        .into())
     }
 
     async fn commit_vault(&mut self, next_vault: FencedVault) -> Result<Revision> {
@@ -295,51 +343,14 @@ fn time_to_nanos(t: hgl_ai_kit::Time) -> Created {
     i128::from(t.timestamp()) * 1_000_000_000 + i128::from(t.timestamp_subsec_nanos())
 }
 
-/// Create or update a hub document with optimistic CAS retry.
-pub async fn upsert_doc(
-    hub: &dyn Hub,
-    name: &str,
-    value: Value,
-) -> hgl_ai_kit::hub::Result<Revision> {
-    for _ in 0..8 {
-        match hub.doc_get(name).await? {
-            None => match hub.doc_create(name, value.clone()).await {
-                Ok(rev) => return Ok(rev),
-                Err(HubError::Conflict { .. }) => continue,
-                Err(e) => return Err(e),
-            },
-            Some(doc) => match hub.doc_update(name, value.clone(), doc.revision).await {
-                Ok(rev) => return Ok(rev),
-                Err(HubError::Conflict { .. }) => continue,
-                Err(e) => return Err(e),
-            },
-        }
-    }
-    Err(HubError::Conflict {
-        key: name.to_string(),
-        expected: 0,
-    })
-}
-
-async fn delete_doc_if_present(hub: &dyn Hub, name: &str) -> hgl_ai_kit::hub::Result<()> {
-    for _ in 0..4 {
-        let Some(doc) = hub.doc_get(name).await? else {
-            return Ok(());
-        };
-        match hub.doc_delete(name, doc.revision).await {
-            Ok(()) => return Ok(()),
-            Err(HubError::Conflict { .. }) => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-/// Read one schedule's runtime state from `doc.scheduler.schedule.<name>`.
+/// Read one schedule from the fenced vault or its legacy mirror before migration.
 pub async fn schedule_get(
     hub: &dyn Hub,
     name: &TimerName,
 ) -> hgl_ai_kit::hub::Result<Option<ScheduleState>> {
+    if let Some(mut vault) = read_vault(hub).await? {
+        return Ok(vault.states.remove(name));
+    }
     let key = schedule_state_doc(name);
     let Some(doc) = hub.doc_get(&key).await? else {
         return Ok(None);
@@ -349,8 +360,23 @@ pub async fn schedule_get(
         .map_err(|e| HubError::Invalid(format!("decoding {key}: {e}")))
 }
 
-/// List all schedules recorded under `doc.scheduler.schedule.*`, sorted by name.
+async fn read_vault(hub: &dyn Hub) -> hgl_ai_kit::hub::Result<Option<FencedVault>> {
+    let Some(doc) = hub.doc_get(LEASE_DOC).await? else {
+        return Ok(None);
+    };
+    if doc.value.get("states").is_none() {
+        return Ok(None);
+    }
+    serde_json::from_value(doc.value)
+        .map(Some)
+        .map_err(|e| HubError::Invalid(format!("decoding {LEASE_DOC}: {e}")))
+}
+
+/// List fenced schedule state, falling back to the per-schedule docs before migration.
 pub async fn schedule_list(hub: &dyn Hub) -> hgl_ai_kit::hub::Result<Vec<ScheduleState>> {
+    if let Some(vault) = read_vault(hub).await? {
+        return Ok(vault.states.into_values().collect());
+    }
     let keys = hub.doc_keys(STATE_DOC_PREFIX).await?;
     let mut out = Vec::with_capacity(keys.len());
     for key in keys {
@@ -385,19 +411,60 @@ pub async fn read_rules_schedules(hub: &dyn Hub) -> Result<ScheduleDefsSnapshot>
     snapshot_from_rules(&doc.value).map_err(StoreError::Invalid)
 }
 
-/// Write a single-slot coalesced manual trigger to `doc.scheduler.trigger.<name>`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredTriggers {
+    Queue(Vec<TriggerRequest>),
+    Single(TriggerRequest),
+}
+
+fn decode_triggers(value: Value) -> hgl_ai_kit::hub::Result<Vec<TriggerRequest>> {
+    match serde_json::from_value(value) {
+        Ok(StoredTriggers::Queue(requests)) => Ok(requests),
+        Ok(StoredTriggers::Single(request)) => Ok(vec![request]),
+        Err(e) => Err(HubError::Invalid(format!("decoding trigger queue: {e}"))),
+    }
+}
+
+/// Queue each accepted id for the schedule, retaining earlier requests for coalescing.
 pub async fn put_trigger(
     hub: &dyn Hub,
     name: &TimerName,
     req: &TriggerRequest,
 ) -> hgl_ai_kit::hub::Result<Revision> {
     req.check().map_err(HubError::Invalid)?;
-    let value = serde_json::to_value(req)
-        .map_err(|e| HubError::Invalid(format!("encoding trigger request: {e}")))?;
-    upsert_doc(hub, &schedule_trigger_doc(name), value).await
+    let key = schedule_trigger_doc(name);
+    for _ in 0..8 {
+        let current = hub.doc_get(&key).await?;
+        let (mut requests, revision) = match current {
+            Some(doc) => (decode_triggers(doc.value)?, Some(doc.revision)),
+            None => (Vec::new(), None),
+        };
+        if let Some(rev) = revision
+            && requests.iter().any(|pending| pending.id == req.id)
+        {
+            return Ok(rev);
+        }
+        requests.push(req.clone());
+        let value = encode_triggers(&requests)?;
+        let result = match revision {
+            Some(rev) => hub.doc_update(&key, value, rev).await,
+            None => hub.doc_create(&key, value).await,
+        };
+        match result {
+            Err(HubError::Conflict { .. }) => continue,
+            result => return result,
+        }
+    }
+    Err(HubError::Conflict { key, expected: 0 })
 }
 
-/// List all queued single-slot manual triggers under `doc.scheduler.trigger.*`, sorted by name.
+fn encode_triggers(requests: &[TriggerRequest]) -> hgl_ai_kit::hub::Result<Value> {
+    serde_json::to_value(requests)
+        .map_err(|e| HubError::Invalid(format!("encoding trigger queue: {e}")))
+}
+
+/// List queued manual triggers in schedule order and in insertion order for each schedule.
 pub async fn list_triggers(
     hub: &dyn Hub,
 ) -> hgl_ai_kit::hub::Result<Vec<(TimerName, TriggerRequest)>> {
@@ -411,11 +478,14 @@ pub async fn list_triggers(
             continue;
         };
         if let Some(doc) = hub.doc_get(&key).await? {
-            match serde_json::from_value::<TriggerRequest>(doc.value) {
-                Ok(req) if req.check().is_ok() => out.push((name, req)),
-                Ok(_) => tracing::warn!(key = %key, "skipping invalid trigger request"),
+            match decode_triggers(doc.value) {
+                Ok(requests) => out.extend(
+                    requests
+                        .into_iter()
+                        .filter_map(|req| req.check().is_ok().then(|| (name.clone(), req))),
+                ),
                 Err(e) => {
-                    tracing::warn!(key = %key, error = %e, "skipping malformed trigger request");
+                    tracing::warn!(key = %key, error = %e, "skipping malformed trigger queue")
                 }
             }
         }
@@ -424,24 +494,36 @@ pub async fn list_triggers(
     Ok(out)
 }
 
-/// Remove `doc.scheduler.trigger.<name>` only if it still holds `id`, so a newer
-/// concurrent trigger written while we were publishing is preserved.
+/// Remove only the processed id, leaving requests that other instances have queued.
 pub async fn delete_trigger_if_same(
     hub: &dyn Hub,
     name: &TimerName,
     id: &str,
 ) -> hgl_ai_kit::hub::Result<()> {
     let key = schedule_trigger_doc(name);
-    let Some(doc) = hub.doc_get(&key).await? else {
-        return Ok(());
-    };
-    if doc.value.get("id").and_then(Value::as_str) != Some(id) {
-        return Ok(());
+    for _ in 0..8 {
+        let Some(doc) = hub.doc_get(&key).await? else {
+            return Ok(());
+        };
+        let mut requests = decode_triggers(doc.value)?;
+        let count = requests.len();
+        requests.retain(|req| req.id != id);
+        if requests.len() == count {
+            return Ok(());
+        }
+        let result = if requests.is_empty() {
+            hub.doc_delete(&key, doc.revision).await
+        } else {
+            hub.doc_update(&key, encode_triggers(&requests)?, doc.revision)
+                .await
+                .map(|_| ())
+        };
+        match result {
+            Err(HubError::Conflict { .. }) => continue,
+            result => return result,
+        }
     }
-    match hub.doc_delete(&key, doc.revision).await {
-        Ok(()) | Err(HubError::Conflict { .. }) => Ok(()),
-        Err(e) => Err(e),
-    }
+    Err(HubError::Conflict { key, expected: 0 })
 }
 
 #[cfg(test)]
@@ -507,6 +589,76 @@ mod tests {
             std::task::Poll::Ready(Err(StoreError::Lease(LeaseError::Held { .. })))
         ));
         assert_eq!(attempts.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn taking_one_trigger_preserves_every_other_queued_id() {
+        let (memory, clock) = MemoryHub::scripted();
+        let hub = memory.connect("scheduler");
+        let name = TimerName::new("watch").unwrap();
+        let first = TriggerRequest {
+            id: "first".into(),
+            by: "operator".into(),
+            at: hgl_ai_kit::clock::utc_stamp(clock.now()),
+        };
+        let second = TriggerRequest {
+            id: "second".into(),
+            ..first.clone()
+        };
+        put_trigger(&hub, &name, &first).await.unwrap();
+        put_trigger(&hub, &name, &second).await.unwrap();
+        put_trigger(&hub, &name, &first).await.unwrap();
+        assert_eq!(list_triggers(&hub).await.unwrap().len(), 2);
+        delete_trigger_if_same(&hub, &name, &first.id)
+            .await
+            .unwrap();
+        assert_eq!(list_triggers(&hub).await.unwrap(), vec![(name, second)]);
+    }
+
+    #[tokio::test]
+    async fn unanswered_write_preserves_committed_state_and_stops_the_holder() {
+        let (memory, _) = MemoryHub::scripted();
+        let hub: Arc<dyn Hub> = Arc::new(memory.connect("scheduler"));
+        let mut store = TimerStore::try_acquire(hub.clone(), "old").await.unwrap();
+        let state = sample_state("watch", 1);
+        let gate = memory.gate(&format!("wrote:{LEASE_DOC}"));
+        tokio::select! {
+            result = store.put_state(&state) => panic!("unexpected write reply: {result:?}"),
+            () = gate.reached() => {}
+        }
+
+        let later = sample_state("later", 2);
+        assert!(store.put_state(&later).await.unwrap_err().is_lease_lost());
+        assert!(store.is_stopped());
+        assert_eq!(schedule_list(hub.as_ref()).await.unwrap(), vec![state]);
+    }
+
+    #[tokio::test]
+    async fn delayed_refresh_reply_cannot_restore_a_writer_after_takeover() {
+        let (memory, clock) = MemoryHub::scripted();
+        let hub: Arc<dyn Hub> = Arc::new(memory.connect("scheduler"));
+        let mut old = TimerStore::try_acquire(hub.clone(), "old").await.unwrap();
+        clock.advance(Duration::seconds(1));
+        let gate = memory.gate(&format!("wrote:{LEASE_DOC}"));
+        {
+            let refresh = old.refresh();
+            tokio::pin!(refresh);
+            tokio::select! {
+                result = &mut refresh => panic!("unexpected refresh reply: {result:?}"),
+                () = gate.reached() => {}
+            }
+            clock.advance(Duration::seconds(LEASE_TTL));
+            let successor = TimerStore::try_acquire(hub, "new").await.unwrap();
+            gate.open();
+            assert!(refresh.await.unwrap_err().is_lease_lost());
+            assert!(successor.states().is_empty());
+        }
+        assert!(
+            old.put_state(&sample_state("watch", 1))
+                .await
+                .unwrap_err()
+                .is_lease_lost()
+        );
     }
 
     #[tokio::test]

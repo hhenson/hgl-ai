@@ -38,7 +38,13 @@ fn staged() -> OwnedDir {
 }
 
 fn roots(staged: &Path) -> Vec<PathBuf> {
-    UNITS.map(|name| staged.join("contracts").join(name)).into()
+    let root = contract::root().join("contracts");
+    let root = if UNITS.iter().all(|unit| root.join(unit).is_dir()) {
+        root
+    } else {
+        staged.join("contracts")
+    };
+    UNITS.map(|name| root.join(name)).into()
 }
 
 fn example(path: &str) -> Value {
@@ -141,14 +147,9 @@ fn compiled_schemas_and_types_match_every_example() {
 /// fires once on restart.
 #[tokio::test]
 async fn every_schedule_of_fleet_example_fires_and_missed_tick_fires_once() {
-    let dir = staged();
-    let mut schemas = Schemas::new(&roots(dir.path()));
-    let tick_schema = dir
-        .path()
-        .join("contracts/scheduler/evt.scheduler.tick.v1.schema.json");
-    let hb_schema = dir
-        .path()
-        .join("contracts/scheduler/doc.scheduler.heartbeat.v1.schema.json");
+    let mut schemas = Schemas::built();
+    let tick_schema = Path::new("contracts/scheduler/evt.scheduler.tick.v1.schema.json");
+    let hb_schema = Path::new("contracts/scheduler/doc.scheduler.heartbeat.v1.schema.json");
 
     let fleet = example("rules/doc.rules.v2.examples/ok/fleet.json");
     let (memory, clock) = MemoryHub::scripted();
@@ -177,7 +178,7 @@ async fn every_schedule_of_fleet_example_fires_and_missed_tick_fires_once() {
         .await
         .unwrap()
         .unwrap();
-    let hb_errors = schemas.validate(&hb_schema, &hb_doc.value);
+    let hb_errors = schemas.validate(hb_schema, &hb_doc.value);
     assert!(hb_errors.is_empty(), "{hb_errors:?}");
 
     // Advance to 00:05:00Z -> `watch` fires.
@@ -185,7 +186,7 @@ async fn every_schedule_of_fleet_example_fires_and_missed_tick_fires_once() {
     let d1 = ticks.next().await.unwrap().unwrap();
     let m1 = d1.message.clone().unwrap();
     d1.ack().await.unwrap();
-    assert!(schemas.validate(&tick_schema, &m1.body).is_empty());
+    assert!(schemas.validate(tick_schema, &m1.body).is_empty());
     assert_eq!(m1.body["schedule"], "watch");
     assert_eq!(m1.body["due"], "20261218T000500Z");
 
@@ -196,7 +197,7 @@ async fn every_schedule_of_fleet_example_fires_and_missed_tick_fires_once() {
         let d = ticks.next().await.unwrap().unwrap();
         let m = d.message.clone().unwrap();
         d.ack().await.unwrap();
-        let errs = schemas.validate(&tick_schema, &m.body);
+        let errs = schemas.validate(tick_schema, &m.body);
         assert!(errs.is_empty(), "{errs:?}");
         seen.push(m.body["schedule"].as_str().unwrap().to_string());
     }
@@ -215,7 +216,7 @@ async fn every_schedule_of_fleet_example_fires_and_missed_tick_fires_once() {
     let d3 = ticks.next().await.unwrap().unwrap();
     let m3 = d3.message.clone().unwrap();
     d3.ack().await.unwrap();
-    assert!(schemas.validate(&tick_schema, &m3.body).is_empty());
+    assert!(schemas.validate(tick_schema, &m3.body).is_empty());
     assert_eq!(m3.body["schedule"], "watch");
     assert_eq!(m3.body["due"], "20261218T021000Z");
 

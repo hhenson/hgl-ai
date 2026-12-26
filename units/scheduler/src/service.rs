@@ -15,10 +15,10 @@ use tokio::sync::{Mutex, Notify, watch};
 use crate::runner::{HubSchedulerBackend, SchedulerBackend, SchedulerEngine};
 use crate::schedule::Secs;
 use crate::schema;
-use crate::store::{TimerStore, put_trigger, read_rules_schedules, schedule_get};
+use crate::store::{TimerStore, put_trigger, read_rules_schedules};
 use crate::wire::{
-    LEASE_DOC, RULES_DOC, TRIGGER_DOC_PREFIX, TRIGGER_KIND, TRIGGER_MAX_AGE, TriggerBody,
-    TriggerRequest, normalize_instance, secs_to_stamp,
+    LEASE_DOC, RULES_DOC, TRIGGER_DOC_PREFIX, TRIGGER_KIND, TriggerBody, TriggerRequest,
+    normalize_instance, secs_to_stamp,
 };
 
 struct Active {
@@ -83,9 +83,6 @@ impl Unit for SchedulerUnit {
         }
         let now = ctx.hub.clock().now().timestamp();
         let req_at = msg.env.time.timestamp();
-        if now.saturating_sub(req_at) > TRIGGER_MAX_AGE {
-            return Reply::refused("late: trigger request is older than TRIGGER_MAX_AGE");
-        }
         let req = TriggerRequest {
             id: msg.env.id.clone(),
             by: body.by,
@@ -96,6 +93,11 @@ impl Unit for SchedulerUnit {
         }
 
         let mut guard = self.shared.state.lock().await;
+        match read_rules_schedules(ctx.hub.as_ref()).await {
+            Ok(snapshot) if snapshot.valid.iter().any(|def| def.name == body.schedule) => {}
+            Ok(_) => return Reply::refused(format!("no such schedule `{}`", body.schedule)),
+            Err(e) => return Reply::refused(format!("reading schedules failed: {e}")),
+        }
         if let Some(active) = guard.as_mut() {
             let has_schedule = |a: &Active| {
                 a.backend
@@ -120,27 +122,14 @@ impl Unit for SchedulerUnit {
                     Err(e) => return Reply::refused(format!("reconcile failed: {e}")),
                 }
             }
-            let Some(mut st) = st else {
+            let Some(st) = st else {
                 return Reply::refused(format!("no such schedule `{}`", body.schedule));
             };
-            if st.last_trigger_id.as_deref() == Some(req.id.as_str()) {
+            if st.took_trigger(&req.id) {
                 return Reply::accepted().repeated();
             }
             if st.created_at > 0 && req_at < st.created_at {
                 return Reply::refused("stale: trigger predates schedule registration");
-            }
-            // Coalesce concurrent triggers arriving at the same instant into one tick.
-            if st.last_manual == Some(now) {
-                st.last_trigger_id = Some(req.id.clone());
-                return match active.backend.put_state(&st).await {
-                    Ok(()) => Reply::accepted(),
-                    Err(e) if e.is_lease_lost() => {
-                        *guard = None;
-                        self.shared.wake.notify_one();
-                        Reply::refused("scheduler lost generator lease")
-                    }
-                    Err(e) => Reply::refused(format!("trigger failed: {e}")),
-                };
             }
             if let Err(e) = put_trigger(ctx.hub.as_ref(), &body.schedule, &req).await {
                 return Reply::refused(format!("queueing trigger failed: {e}"));
@@ -153,21 +142,15 @@ impl Unit for SchedulerUnit {
                 Err(e) if e.is_lease_lost() => {
                     *guard = None;
                     self.shared.wake.notify_one();
-                    Reply::refused("scheduler lost generator lease")
+                    Reply::accepted()
                 }
-                Err(e) => Reply::refused(format!("trigger failed: {e}")),
+                Err(e) => {
+                    tracing::warn!(error = %e, "processing queued trigger failed");
+                    self.shared.wake.notify_one();
+                    Reply::accepted()
+                }
             }
         } else {
-            // Standby instance: verify the schedule exists and queue into the single trigger slot.
-            let known_in_rules = read_rules_schedules(ctx.hub.as_ref())
-                .await
-                .is_ok_and(|snap| snap.valid.iter().any(|d| d.name == body.schedule));
-            let known_in_state = schedule_get(ctx.hub.as_ref(), &body.schedule)
-                .await
-                .is_ok_and(|s| s.is_some());
-            if !known_in_rules && !known_in_state {
-                return Reply::refused(format!("no such schedule `{}`", body.schedule));
-            }
             if let Err(e) = put_trigger(ctx.hub.as_ref(), &body.schedule, &req).await {
                 return Reply::refused(format!("queueing trigger failed: {e}"));
             }
@@ -297,8 +280,8 @@ async fn drive(hub: Arc<dyn Hub>, shared: Arc<Shared>) {
     let mut triggers_watch = open_watch_all(&hub, TRIGGER_DOC_PREFIX).await;
     let mut lease_watch = open_watch(&hub, LEASE_DOC).await;
 
-    // Drain initial snapshots already covered by `start_with`'s initial step.
-    let mut skip_initial_wait = false;
+    // Recheck after opening the watches in case a deadline passed during startup.
+    let mut skip_initial_wait = true;
 
     loop {
         if *stop_rx.borrow() {
@@ -423,14 +406,15 @@ mod tests {
     use std::collections::BTreeSet;
 
     use futures::StreamExt;
-    use hgl_ai_kit::hub::memory::MemoryHub;
-    use hgl_ai_kit::{Answer, Clock, Draft, Reply, State};
+    use hgl_ai_kit::hub::Deliveries;
+    use hgl_ai_kit::hub::memory::{MemoryClient, MemoryHub};
+    use hgl_ai_kit::{Answer, Clock, Draft, Reply, ScriptedClock, State};
     use serde::Deserialize;
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::store::{schedule_list, scheduler_hb};
-    use crate::wire::{HB_DOC, LEASE_TTL, TICK_KIND, TickEvent, TimerName};
+    use crate::store::{schedule_get, schedule_list, scheduler_hb};
+    use crate::wire::{HB_DOC, LEASE_TTL, TICK_KIND, TRIGGER_MAX_AGE, TickEvent, TimerName};
 
     fn fleet_rules_example() -> Value {
         json!({
@@ -459,10 +443,7 @@ mod tests {
         })
     }
 
-    /// Proof from #2393: on paused/scripted time every schedule of an example rules
-    /// document fires, and a tick missed while the scheduler was down fires once.
-    #[tokio::test]
-    async fn every_schedule_fires_and_missed_tick_while_down_fires_once() {
+    async fn seeded_hub() -> (MemoryHub, ScriptedClock, MemoryClient, Deliveries) {
         let (memory, clock) = MemoryHub::scripted();
         let rules = memory.connect("rules");
         rules
@@ -471,10 +452,19 @@ mod tests {
             .unwrap();
 
         let reader = memory.connect("watcher");
-        let mut ticks = reader
+        let ticks = reader
             .consume("watcher", &[TICK_KIND.to_string()])
             .await
             .unwrap();
+
+        (memory, clock, reader, ticks)
+    }
+
+    /// Proof from #2393: on paused/scripted time every schedule of an example rules
+    /// document fires, and a tick missed while the scheduler was down fires once.
+    #[tokio::test]
+    async fn every_schedule_fires_and_missed_tick_while_down_fires_once() {
+        let (memory, clock, reader, mut ticks) = seeded_hub().await;
 
         // Start at 2026-12-18T00:00:00Z. `watch` is due at 00:05:00Z, `nightly` at 02:00:00Z.
         let sched_hub: Arc<dyn Hub> = Arc::new(memory.connect("scheduler"));
@@ -537,19 +527,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manual_trigger_coalesces_deduplicates_and_refuses_late() {
-        let (memory, clock) = MemoryHub::scripted();
+    async fn manual_trigger_coalesces_deduplicates_and_refuses_unknown_schedule() {
+        let (memory, clock, _, mut ticks) = seeded_hub().await;
         memory.only(TRIGGER_KIND, &["operator"]);
-        let rules = memory.connect("rules");
-        rules
-            .doc_create(RULES_DOC, fleet_rules_example())
-            .await
-            .unwrap();
-        let reader = memory.connect("watcher");
-        let mut ticks = reader
-            .consume("watcher", &[TICK_KIND.to_string()])
-            .await
-            .unwrap();
 
         let sched_hub: Arc<dyn Hub> = Arc::new(memory.connect("scheduler"));
         let (running, driver) = start_with(sched_hub, "host-1:1".into()).await.unwrap();
@@ -593,7 +573,7 @@ mod tests {
         let replay = op
             .request(
                 Draft::new(TRIGGER_KIND, json!({ "schedule": "watch", "by": "owner" }))
-                    .id("trig-same-2"),
+                    .id("trig-same-1"),
                 deadline2,
             )
             .await
