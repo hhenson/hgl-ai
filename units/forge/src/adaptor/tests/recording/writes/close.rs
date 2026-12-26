@@ -42,8 +42,8 @@ impl Rig {
             binding::table(vec![json!({"repo":"demo","writer_id":8})]);
     }
 
-    async fn remove_saved_writer(&self) {
-        let name = format!("doc.forge.write.{}", crate::fact::digest("k"));
+    async fn remove_saved_writer(&self, key: &str) {
+        let name = format!("doc.forge.write.{}", crate::fact::digest(key));
         let hub = &self.ingress.hub;
         let mut doc = hub.doc_get(&name).await.unwrap().unwrap();
         assert_eq!(
@@ -219,7 +219,7 @@ async fn a_lost_close_reply_then_a_writer_change_preserves_the_reopen() {
         drop(asked);
         assert_eq!(rig.state(), "closed");
         if legacy {
-            rig.remove_saved_writer().await;
+            rig.remove_saved_writer("k").await;
         }
 
         rig.set_state("open");
@@ -250,7 +250,7 @@ async fn a_lost_reason_reply_then_a_writer_change_does_not_repeat_the_comment() 
         drop(asked);
         assert_eq!(rig.writes(), BOTH[..1]);
         if legacy {
-            rig.remove_saved_writer().await;
+            rig.remove_saved_writer("k").await;
         }
         rig.restart_with_new_writer();
         rig.clock.advance(chrono::Duration::seconds(121));
@@ -267,6 +267,29 @@ async fn a_lost_reason_reply_then_a_writer_change_does_not_repeat_the_comment() 
             assert_eq!(rig.state(), "closed");
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_legacy_reason_can_retry_after_rotation_when_the_other_key_owns_the_comment() {
+    let [key, named] = clashing();
+    let mut rig = Rig::new();
+    rig.old_comment("A duplicate of demo#13.", &named);
+    rig.old_document(&comment(&named, 12), Some(50)).await;
+    rig.board(|b| b.faults.push_back(Fault::Lost));
+    let msg = rig.v3("a", &close(&key));
+    let mut asked = rig.begin(msg.clone());
+    assert!(poll(&mut asked).is_none());
+    drop(asked);
+    assert_eq!(rig.writes(), BOTH[..1]);
+    rig.remove_saved_writer(&key).await;
+    rig.restart_with_new_writer();
+    rig.clock.advance(chrono::Duration::seconds(121));
+
+    let reply = rig.end(rig.begin(msg));
+    assert_eq!(reply.state, State::Done, "{reply:?}");
+    assert_eq!(reply.value.unwrap()["closed"], true);
+    assert_eq!(rig.writes(), [BOTH[0], BOTH[0], BOTH[1]]);
+    assert_eq!(rig.state(), "closed");
 }
 
 #[tokio::test(start_paused = true)]

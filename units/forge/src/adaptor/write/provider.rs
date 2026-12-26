@@ -305,10 +305,15 @@ impl Target<'_> {
         if legacy_close {
             let marker = self.asked.marker();
             let old_marker = self.asked.old_marker();
-            if rows.iter().any(|row| {
-                row["user"]["id"] != writer
-                    && (Self::marked(row, &marker) || Self::marked(row, &old_marker))
-            }) {
+            let mut other = rows.iter().filter(|row| row["user"]["id"] != writer);
+            let mut old = other.clone().filter(|row| Self::marked(row, &old_marker));
+            let clashing_comment = match self.asked.clash() {
+                Some(clash) if old.clone().next().is_some() => self.comment_of(&clash).await?,
+                _ => None,
+            };
+            if other.any(|row| Self::marked(row, &marker))
+                || old.any(|row| !clashing_comment.is_some_and(|id| row["id"] == id))
+            {
                 return Err(Stop::Refused(
                     "the close reason may already be on the forge, and its writer was not saved"
                         .into(),
