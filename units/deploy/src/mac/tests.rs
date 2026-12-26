@@ -721,7 +721,11 @@ fn a_roll_that_is_cut_off_anywhere_ends_with_one_worker_and_can_be_followed() {
         "manager launchd-pair\n",
         "manager launchd-pair\nhands_over yes\n",
     ] {
-        let reboots: &[bool] = if kind.is_empty() { &[false] } else { &[false, true] };
+        let reboots: &[bool] = if kind.is_empty() {
+            &[false]
+        } else {
+            &[false, true]
+        };
         for &reboot in reboots {
             let mut cuts = 0;
             loop {
