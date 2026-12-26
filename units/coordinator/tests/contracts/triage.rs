@@ -849,6 +849,7 @@ async fn independent_clock_detects_a_lost_tick_and_reloads_the_rule() {
     r.expect_daily().await;
     let mut reports = r.ctx.hub.doc_watch("doc.coordinator.work").await.unwrap();
     let watch = tokio::spawn(hgl_ai_coordinator::expected::watch(
+        Monitor::default(),
         r.ctx.hub.clone(),
         Default::default(),
         Default::default(),

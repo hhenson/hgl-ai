@@ -82,16 +82,9 @@ impl Ledger {
 
     async fn flush(&mut self, hub: &dyn Hub, rev: Revision) -> Result<Revision> {
         for (id, body) in &self.pending {
-            if let Some(m) = hub.fetch(id).await? {
-                ensure!(
-                    m.env.kind == "evt.coordinator.alert"
-                        && m.env.sender == hub.identity()
-                        && m.body == *body,
-                    "alert id reused"
-                );
-            } else {
-                hub.publish(Draft::new("evt.coordinator.alert", body.clone()).id(id))
-                    .await?;
+            let draft = Draft::new("evt.coordinator.alert", body.clone()).id(id);
+            if routing::published(hub, &draft, None).await?.is_none() {
+                hub.publish(draft).await?;
             }
         }
         self.pending.clear();

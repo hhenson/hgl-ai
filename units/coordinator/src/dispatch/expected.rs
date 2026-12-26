@@ -353,15 +353,51 @@ fn seconds(doc: &Doc, field: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) struct Offer {
+    pub(super) revision: Revision,
+    at: i64,
+    rules: bool,
+}
+
+impl Offer {
+    pub(super) fn new(doc: &Doc, event: &Message, now: Time) -> Self {
+        let rules = event.env.kind == "evt.rules.changed";
+        // A queued wake can be much older than its delivery.
+        let at = if rules { now } else { event.env.time };
+        Self {
+            revision: doc.revision,
+            at: at.timestamp(),
+            rules,
+        }
+    }
+
+    pub(super) fn repeats(self, last: &Self, doc: &Doc) -> bool {
+        self.revision == last.revision
+            && (self.rules
+                || (last.rules
+                    && (self.at.saturating_sub(last.at).max(0) as u64)
+                        < seconds(doc, "progress_seconds", 300)))
+    }
+}
+
 /// A process starts with a fresh admission pass. The normal event consumer
 /// owns the reservation journal and the existing retry timers.
 #[derive(Default)]
 pub struct Monitor {
     last: Option<Time>,
     paused: bool,
+    followed: BTreeSet<String>,
 }
 
 impl Monitor {
+    pub fn new(landing: &crate::LandingSettings) -> Self {
+        Self {
+            followed: landing.followed_repos(),
+            ..Default::default()
+        }
+    }
+
     pub async fn check(
         &mut self,
         hub: &dyn Hub,
@@ -390,8 +426,10 @@ impl Monitor {
         }
         if let Some((rows, at)) = reading.rows(hub).await? {
             let tasks = reading.slots(hub, &mut Snapshot::default()).await?;
+            let rules: Rules = serde_json::from_value(doc.value.clone())?;
             let mut waiting = false;
             for row in rows {
+                let mut held = false;
                 if !row.questions.is_empty() || row.wants_room {
                     let questions = row.asks_owner(hub, &reading).await?;
                     for q in &questions {
@@ -399,11 +437,12 @@ impl Monitor {
                             question: q.id.clone(),
                         });
                     }
-                    if !questions.is_empty() {
+                    held = !questions.is_empty();
+                    if held && questions == row.questions {
                         continue;
                     }
                 }
-                if !row.wants_room
+                if !row.eligible(&rules, self.followed.contains(&row.task.repo))
                     || row.awaits.is_some()
                     || row.pending.is_some()
                     || row.begun()
@@ -420,8 +459,11 @@ impl Monitor {
                     {
                         continue;
                     }
-                    waiting = true;
-                    if paused {
+                    // Old versions parked a zero limit as an owner wait.
+                    // Admission can correct it and register new questions
+                    // even while starting a worker is impossible.
+                    waiting |= held || !paused || row.parked != Some(For::Pause);
+                    if paused || held {
                         continue;
                     }
                     if row.parked == Some(For::Room) {
@@ -437,16 +479,16 @@ impl Monitor {
                     }
                 }
             }
-            if waiting && !paused && (self.paused || due) {
+            if waiting && (self.paused != paused || due) {
                 // Replay the very same wake after an uncertain publish. A
                 // later period or a changed pool can ask for a fresh reading.
                 let slot = now.timestamp().max(0) as u64 / progress;
                 let id = format!("queue-{}-{}-{slot}", doc.revision.0, at.0);
-                if hub.fetch(&id).await?.is_none() {
-                    let body = json!({"trigger":0,"rule":RECHECK,"action":"again","state":"not-acted",
+                let body = json!({"trigger":0,"rule":RECHECK,"action":"again","state":"not-acted",
                         "to":null,"candidates":[],"reason":"recheck the waiting queue through admission"});
-                    hub.publish(Draft::new("evt.coordinator.decision", body).v(2).id(id))
-                        .await?;
+                let draft = Draft::new("evt.coordinator.decision", body).v(2).id(id);
+                if routing::published(hub, &draft, None).await?.is_none() {
+                    hub.publish(draft).await?;
                 }
             }
         }
@@ -461,9 +503,13 @@ impl Monitor {
 
 /// This service has no scheduler dependency. Reopen a broken watch and
 /// retry an interrupted check, including unsent alert transitions.
-pub async fn watch(hub: Arc<dyn Hub>, tuning: crate::Live, kept: Kept) -> std::convert::Infallible {
+pub async fn watch(
+    mut monitor: Monitor,
+    hub: Arc<dyn Hub>,
+    tuning: crate::Live,
+    kept: Kept,
+) -> std::convert::Infallible {
     let clock = hub.clock();
-    let mut monitor = Monitor::default();
     let mut changes = None;
     let mut failed = false;
     let mut wait = 60;

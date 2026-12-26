@@ -140,11 +140,12 @@ async fn serve(path: PathBuf) -> Result<()> {
         tuning: Live::at(path.clone()),
         kept: kept.clone(),
     };
+    let monitor = hgl_ai_coordinator::expected::Monitor::new(&dispatch.landing);
     let running = dispatch.start(service).await?;
     // Parked rows wake when their task timeline catches up (wake.rs).
     tokio::select! {
         done = running.join() => done?,
-        never = hgl_ai_coordinator::expected::watch(hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
+        never = hgl_ai_coordinator::expected::watch(monitor, hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
         never = hgl_ai_coordinator::watch_accounts(hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
         watched = hgl_ai_coordinator::watch(hub, Live::at(path), kept) => {
             watched?;
