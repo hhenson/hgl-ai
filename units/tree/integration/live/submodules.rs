@@ -158,6 +158,21 @@ fn every_checkout_has_its_submodules() {
 }
 
 #[test]
+fn a_train_copy_checks_cleanliness_after_resetting_its_submodules() {
+    let w = world();
+    let f = &w.f;
+    let gate = dir(&f.ok(&["copy"], f.gate()));
+    fs::write(gate.join("src").join(DEEP).join("README"), "edit").unwrap();
+    f.free(&format!("{KEY}=gate"), build());
+
+    let mut ask = f.gate();
+    ask["merge"]["head"] = staged(f).into();
+    let made = f.ok(&["copy"], ask);
+    assert_eq!(made["reused"], true);
+    w.proved(&gate);
+}
+
+#[test]
 fn a_tree_used_again_follows_the_pins_of_its_commit() {
     let w = world();
     let f = &w.f;

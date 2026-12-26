@@ -11,6 +11,9 @@ path = "src/root.rs"
 
 [workspace]
 
+[build-dependencies]
+toml = "0.8"
+
 [features]
 integration = []
 

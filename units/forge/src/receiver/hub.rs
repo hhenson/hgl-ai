@@ -36,6 +36,51 @@ impl Bound {
     }
 }
 
+/// The receiver compares sequence numbers. Deciding whether each PR has
+/// enough reviews belongs to the lander. No train may omit the receipt
+/// subject or bind receiver reports, even indirectly through a wildcard.
+pub(super) fn train_bounds(bounds: &[Bound]) -> Result<()> {
+    const STREAMS: &[&str] = include!(concat!(env!("OUT_DIR"), "/streams.rs"));
+    let mut receipts = false;
+    for b in bounds {
+        ensure!(
+            b.valid() && STREAMS.contains(&b.stream.as_str()),
+            "invalid train stream or subject"
+        );
+        let subject = b.subject.as_str();
+        if b.stream == hgl_ai_kit::hub::EVENTS {
+            ensure!(
+                subject.starts_with("evt.")
+                    && !subject.starts_with("evt.receiver.")
+                    && !subject.contains(['*', '>']),
+                "expected an exact train event subject"
+            );
+            receipts |= subject == "evt.roles.receipt";
+        } else {
+            let bucket = b
+                .stream
+                .strip_prefix("KV_doc_")
+                .context("not a document stream")?;
+            ensure!(
+                bucket != "receiver" && subject.starts_with(&format!("$KV.doc_{bucket}.")),
+                "document subject does not match its stream"
+            );
+        }
+        let mut tokens = subject.split('.').peekable();
+        while let Some(token) = tokens.next() {
+            ensure!(
+                !token.is_empty()
+                    && (token == "*"
+                        || (token == ">" && tokens.peek().is_none())
+                        || !token.contains(['*', '>', '\0'])),
+                "invalid train subject"
+            );
+        }
+    }
+    ensure!(receipts, "the train binds no receipt events");
+    Ok(())
+}
+
 /// The hub has gone past a bound place: `found` is the first message after it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[error("the hub changed: {subject} at {found}, after {after}")]
