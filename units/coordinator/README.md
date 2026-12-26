@@ -705,6 +705,14 @@ review that it did not count gives no such baseline. Only the lander proves
 Git carry. A configured architect
 outside the contributors can sign the current visit independently.
 
+Coordinator routes on published `main` using the stage's `main`. Only Lander
+applies `train_main` above a predecessor (#6023). A wait on the batch line
+leaves the ask queued. The receipt line still reports the review on published
+main. Each landed event ends its own task and records the shared
+`resulting_main`. For an intermediate rules merge, Coordinator skips that
+repository's review pass on this event. The tip or ordinary reconciliation
+can then pick up the remaining asks.
+
 ### A seat's state that comes again
 
 A bridge states what each seat does now (`idle`, `busy`, `held`, `limited` and so

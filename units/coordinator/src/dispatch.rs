@@ -122,6 +122,11 @@ struct Handling<'a> {
     reading: Reading,
 }
 
+enum Repositories<'a> {
+    Only(&'a str),
+    Except(&'a str),
+}
+
 impl<'a> Handling<'a> {
     fn new(dispatch: &'a Dispatch) -> Self {
         Self {
@@ -1365,19 +1370,24 @@ impl Handling<'_> {
         Box::pin(self.fill_room(hub, trigger, false)).await
     }
 
-    /// Route the reviews of a repository, or of all, but not `past`. One whose
+    /// Route the selected repositories' reviews except for `past`. One whose
     /// bind had no answer waits for its next try, unless this event is its `own`.
     async fn route_reviews(
         &self,
         hub: &dyn Hub,
         trigger: u64,
-        repo: Option<&str>,
+        repos: Option<Repositories<'_>>,
         past: Option<&Task>,
         own: Option<&Task>,
     ) -> Result<()> {
         for input in self.review_inputs(hub).await? {
             let task = &input.task;
-            if repo.is_some_and(|r| r != task.repo) || past == Some(task) {
+            let included = match repos {
+                None => true,
+                Some(Repositories::Only(r)) => r == task.repo,
+                Some(Repositories::Except(r)) => r != task.repo,
+            };
+            if !included || past == Some(task) {
                 continue;
             }
             // Read for each: a route before this one can take a while.
@@ -2244,8 +2254,21 @@ impl Handling<'_> {
             // One that landed or began was routed above.
             let own = task.as_ref().filter(|_| !landed && !began);
             let closing = task.as_ref().filter(|_| landed);
-            let repo = repo.as_deref().filter(|_| closing.is_none());
-            self.route_reviews(hub, m.place.seq, repo, closing, own)
+            // A train publishes its members in order, all naming the tip.
+            // Rerouting here could review the next member just before its
+            // landing arrives. Skip only this event's pass for this repo:
+            // a late report can also name a newer main with no tip to follow.
+            let merge = &m.body["merge"];
+            let prefix = landed
+                && matches!(m.body["mark"].as_str(), None | Some("rules"))
+                && merge["merge_commit"] != merge["resulting_main"];
+            let repos = match (repo.as_deref(), closing) {
+                (Some(_), None) if prefix => return Ok(result),
+                (Some(r), Some(_)) if prefix => Some(Repositories::Except(r)),
+                (Some(r), None) => Some(Repositories::Only(r)),
+                _ => None,
+            };
+            self.route_reviews(hub, m.place.seq, repos, closing, own)
                 .await?;
             // An end makes room, and so can other rules.
             if rules || landed || began {
