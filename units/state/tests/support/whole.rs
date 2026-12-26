@@ -420,6 +420,99 @@ async fn a_row_with_no_event_is_withdrawn_by_a_rebuild_and_can_come_back() {
 }
 
 #[tokio::test]
+async fn a_partial_task_with_no_event_gets_its_identity_from_the_key() {
+    use hgl_ai_kit::testing::schema::Schemas;
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, labelled(2399), 1).await;
+    let key = "doc.state.task.demo.1";
+    let partial = json!({"repo":"demo"});
+    c.hub.doc_create(key, partial.clone()).await.unwrap();
+
+    let change = rebuild(&p, &c, key, "partial").await;
+    assert_eq!(change.before, Some(partial));
+    let left = get(&c, "task.demo.1").await;
+    assert_eq!(change.after.as_ref(), Some(&left));
+    // The coordinator reads this exact row in a_bad_document_is_an_error_until_it_is_mended.
+    assert_eq!(
+        left,
+        json!({"repo":"demo","issue":1,"withdrawn":true,"folded":{"id":"event-1","place":1}})
+    );
+    let schema = std::path::Path::new("contracts/state/doc.state.task.v3.schema.json");
+    let errors = Schemas::built().validate(schema, &left);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let service = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+    service.stop().await.unwrap();
+    assert_eq!(get(&c, "task.demo.1").await, left);
+    assert_eq!(
+        rebuild(&Projector::default(), &c, key, "partial").await,
+        change
+    );
+}
+
+#[tokio::test]
+async fn a_new_rebuild_can_mend_an_incomplete_withdrawal() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, labelled(2399), 1).await;
+    let key = "doc.state.task.a_2eb_5fc.42";
+    let partial = json!({"withdrawn":true,"folded":{"id":"event-1","place":1}});
+    c.hub.doc_create(key, partial.clone()).await.unwrap();
+    let change = rebuild(&p, &c, key, "mend").await;
+    assert_eq!(change.before, Some(partial));
+    assert_eq!(
+        change.after.unwrap(),
+        json!({"repo":"a.b_c","issue":42,"withdrawn":true,"folded":{"id":"event-1","place":1}})
+    );
+    assert_eq!(
+        ask(&p, &c, &request(key, "again")).await,
+        WayOutcome::Refused("no events for that key".into())
+    );
+}
+
+#[tokio::test]
+async fn a_rebuild_does_not_guess_a_task_from_an_invalid_key() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, labelled(2399), 1).await;
+    for (n, suffix) in ["demo.0", "demo.01", "demo_2F.1", "_2edemo.1", "demo.1.2"]
+        .iter()
+        .enumerate()
+    {
+        let key = format!("doc.state.task.{suffix}");
+        let rev = c
+            .hub
+            .doc_create(&key, json!({"repo":"demo"}))
+            .await
+            .unwrap();
+        let req = request(&key, &format!("invalid-{n}"));
+        assert_eq!(
+            ask(&p, &c, &req).await,
+            WayOutcome::Refused("invalid task key".into())
+        );
+        assert_eq!(c.hub.doc_get(&key).await.unwrap().unwrap().revision, rev);
+    }
+}
+
+#[tokio::test]
+async fn replay_withdraws_a_partial_task_by_its_key_when_its_event_is_skipped() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, labelled(2399), 1).await;
+    apply(&p, &c, skip_first(), 2).await;
+    let key = "doc.state.task.hgl-ai.2399";
+    let partial = json!({"folded":{"id":"event-1","place":1}});
+    put(&c, key, partial.clone()).await;
+    let change = rebuild(&p, &c, key, "skipped").await;
+    assert_eq!(change.before, Some(partial));
+    assert_eq!(
+        change.after.unwrap(),
+        json!({"repo":"hgl-ai","issue":2399,"withdrawn":true,"folded":{"id":"event-2","place":2}})
+    );
+}
+
+#[tokio::test]
 async fn a_thread_with_no_event_is_withdrawn_with_all_its_parts() {
     let (_, c) = context();
     let p = Projector::default();
