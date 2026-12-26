@@ -3216,8 +3216,7 @@ impl Trees {
             let st = fstat(&fd).map_err(|e| TreeError::io(&full, e.into()))?;
             if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile {
                 let mut file = std::fs::File::from(fd);
-                let exec = u32::from(st.st_mode & 0o111);
-                let print = aside::stream_print_file(&mut file, exec)
+                let print = aside::stream_print_file(&mut file, st.st_mode)
                     .map_err(|e| TreeError::io(&full, e))?;
                 out.insert(path, Some(print));
             }
@@ -4023,8 +4022,7 @@ fn stream_print(file: &mut std::fs::File, st: &rustix::fs::Stat, path: &Path) ->
     use std::io::Seek as _;
     file.seek(std::io::SeekFrom::Start(0))
         .map_err(|e| TreeError::io(path, e))?;
-    let exec = u32::from(st.st_mode & 0o111);
-    aside::stream_print_file(file, exec).map_err(|e| TreeError::io(path, e))
+    aside::stream_print_file(file, st.st_mode).map_err(|e| TreeError::io(path, e))
 }
 
 /// Compare two open regular files in fixed chunks, including executable mode bits.

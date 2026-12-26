@@ -9,8 +9,8 @@ use crate::{Result, TreeError, redact::single_line};
 use rustix::{
     fd::{AsFd, OwnedFd},
     fs::{
-        AtFlags, FileType, Mode, OFlags, RenameFlags, linkat, mkdirat, open, openat, readlinkat,
-        renameat, renameat_with, statat, unlinkat,
+        AtFlags, FileType, Mode, OFlags, RawMode, RenameFlags, linkat, mkdirat, open, openat,
+        readlinkat, renameat, renameat_with, statat, unlinkat,
     },
     io::Errno,
 };
@@ -52,7 +52,7 @@ fn sub_dir(at: impl AsFd, name: impl rustix::path::Arg) -> rustix::io::Result<Ow
 /// Stream-hash an open regular file with its exact executable mask (`st_mode & 0o111`).
 pub(super) fn stream_print_file(
     file: &mut std::fs::File,
-    exec_mask: u32,
+    mode: RawMode,
 ) -> std::io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 8192];
@@ -64,6 +64,7 @@ pub(super) fn stream_print_file(
             Err(e) => return Err(e),
         }
     }
+    let exec_mask = mode & 0o111;
     let hash = hasher.finalize();
     if exec_mask == 0 {
         Ok(format!("file {hash:x}"))
@@ -89,8 +90,7 @@ fn print_of(at: impl AsFd, name: &OsStr) -> std::io::Result<Option<String>> {
         FileType::RegularFile => {
             let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
             let mut file = std::fs::File::from(openat(&at, name, flags, Mode::empty())?);
-            let exec = u32::from(stat.st_mode & 0o111);
-            stream_print_file(&mut file, exec)?
+            stream_print_file(&mut file, stat.st_mode)?
         }
         _ => "other".into(),
     }))
