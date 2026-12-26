@@ -383,11 +383,11 @@ fn binding_is_newer(binding: &[u8], login: &[u8]) -> bool {
     ) else {
         return false;
     };
-    let acct = |v: &Value| {
+    fn acct(v: &Value) -> Option<&str> {
         v["tokens"]["account_id"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
-    };
+    }
     let (Some(ba), Some(la)) = (acct(&b), acct(&l)) else {
         return false;
     };
@@ -869,9 +869,10 @@ mod tests {
         let (release_tx, release_rx) = mpsc::channel();
         let (second_tx, second_rx) = mpsc::channel();
 
+        let login = login.as_path();
         std::thread::scope(|s| {
-            let t1 = s.spawn(|| {
-                install_with(&login, first, || {
+            let t1 = s.spawn(move || {
+                install_with(login, first, || {
                     entered_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
                 })
@@ -880,11 +881,11 @@ mod tests {
             // Wait until `t1` has acquired `.auth.lock` inside `install_with`.
             entered_rx.recv().unwrap();
             assert_eq!(
-                try_lock(&login).err().map(|e| e.kind()),
+                try_lock(login).err().map(|e| e.kind()),
                 Some(io::ErrorKind::WouldBlock)
             );
-            let t2 = s.spawn(|| {
-                install_with(&login, second, || {
+            let t2 = s.spawn(move || {
+                install_with(login, second, || {
                     second_tx.send(()).unwrap();
                 })
                 .unwrap();
