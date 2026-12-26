@@ -144,7 +144,9 @@ fn references<'a>(
     if let Some(r) = map.get("$ref").and_then(Value::as_str) {
         let (file, pointer) = r.split_once('#').unwrap_or((r, ""));
         let resolved = target_path(path, file);
-        let target = schemas.get(resolved.as_str()).and_then(|s| s.pointer(pointer));
+        let target = schemas
+            .get(resolved.as_str())
+            .and_then(|s| s.pointer(pointer));
         if shared
             || !peers.is_empty()
             || map

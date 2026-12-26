@@ -108,9 +108,7 @@ impl ReferencePaths<'_> {
         if file.is_empty() {
             return Some(caller.to_owned());
         }
-        if file.starts_with('/')
-            || (cfg!(windows) && (file.contains('\\') || file.contains(':')))
-        {
+        if file.starts_with('/') || (cfg!(windows) && (file.contains('\\') || file.contains(':'))) {
             return None;
         }
         let (parent, _) = caller.rsplit_once('/')?;

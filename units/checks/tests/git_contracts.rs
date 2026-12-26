@@ -346,10 +346,19 @@ fn an_unrelated_symlink_does_not_hide_a_state_alias() {
 
     let event = "contracts/demo/evt.demo.snapshot.v1.schema.json";
     repo.write(event, r#"{"$ref":"state"}"#);
-    repo.write("contracts/demo/evt.demo.snapshot.v1.examples/ok/one.json", "{}");
-    repo.write("contracts/demo/evt.demo.snapshot.v1.examples/bad/one.json", "1");
+    repo.write(
+        "contracts/demo/evt.demo.snapshot.v1.examples/ok/one.json",
+        "{}",
+    );
+    repo.write(
+        "contracts/demo/evt.demo.snapshot.v1.examples/bad/one.json",
+        "1",
+    );
     run(&repo, 3, &[event, "must declare"]);
-    repo.write(event, r#"{"$ref":"state","description":"Level: the task's."}"#);
+    repo.write(
+        event,
+        r#"{"$ref":"state","description":"Level: the task's."}"#,
+    );
     run(&repo, 0, &["contracts: pass"]);
 }
 
