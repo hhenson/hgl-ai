@@ -150,6 +150,27 @@ impl Record {
         format!("release-bump/{}/{}/{}", self.name, self.next, self.base)
     }
 
+    fn superseded(&self) -> bool {
+        self.extra.get("superseded") == Some(&Value::Bool(true))
+    }
+
+    pub(super) fn check_replacement(&self, plan: &super::Plan<'_>, cancelled: bool) -> Result<()> {
+        if self.next != plan.next {
+            return Ok(());
+        }
+        // Older writers could supersede before landing. A new base alone
+        // does not mean the version in the source files has advanced.
+        if self.superseded() {
+            return Err(invalid(format!("version {} was superseded", plan.next)));
+        }
+        if cancelled && self.base == plan.main {
+            return Err(invalid(
+                "bump PR closed without merging; reopen it to resume this version",
+            ));
+        }
+        Ok(())
+    }
+
     fn target_matches(&self, target: &ResolvedRepo, s: &Settings) -> bool {
         match &self.target {
             Some(recorded) => {
@@ -597,7 +618,7 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
         && let Some(r) = &saved
         && r.name == name
         && let Some(merged) = &r.landed
-        && (!r.done || (merged == &latest && r.extra.get("superseded") != Some(&Value::Bool(true))))
+        && (!r.done || (merged == &latest && !r.superseded()))
     {
         if let Some(merge) = merge
             && !r.merge_targets.iter().any(|m| m == merge)
@@ -634,10 +655,8 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
             merge,
         };
         let plan = plan_snapshot(forge, author.public.as_ref(), req).await?;
-        if cancelled && saved.is_some_and(|r| r.base == plan.main && r.next == plan.next) {
-            return Err(invalid(
-                "bump PR closed without merging; reopen it to resume this version",
-            ));
+        if let Some(previous) = &saved {
+            previous.check_replacement(&plan, cancelled)?;
         }
         let r = Record {
             name: name.into(),

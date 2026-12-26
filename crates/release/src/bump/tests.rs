@@ -394,8 +394,46 @@ fn workspace_members() -> BTreeSet<String> {
 }
 
 #[tokio::test]
+async fn a_saved_supersession_blocks_reuse_even_after_main_moves() {
+    let prior: execute::Record = serde_json::from_value(json!({
+        "name": "tool", "base": MAIN, "current": "1.2.3", "next": "1.2.4", "tag": "v1.2.4",
+        "revision": 1, "created": "2026-01-01T00:00:00Z", "merge_targets": [],
+        "head": null, "pr": null, "landed": null, "tag_intent": false, "tagged": false,
+        "done": true, "superseded": true
+    }))
+    .unwrap();
+    let config = Config::parse("tool", SEMVER_RELEASE).unwrap();
+    let entry = config.select("tool", None).unwrap();
+    for (base, version) in [(MAIN, "1.2.3"), (NEW_MAIN, "1.2.3"), (NEW_MAIN, "1.2.4")] {
+        let gh = ReadOnly(
+            FakeGh::default()
+                .on("git/ref/heads/main", &main_ref(base))
+                .on(&format!("contents/VERSION?ref={base}"), &file(version))
+                .on("/tags?per_page=100", "[]"),
+        );
+        let req = PlanOpts {
+            repo: "tool",
+            merge: None,
+            part: Some(Part::Patch),
+            ..opts(entry)
+        };
+        let patch = plan(&gh, None, &settings(), req).await.unwrap();
+        let result = prior.check_replacement(&patch, false);
+        if version == "1.2.3" {
+            assert_eq!(patch.next, "1.2.4");
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("superseded"), "{err}");
+        } else {
+            assert_eq!(patch.next, "1.2.5");
+            result.unwrap();
+        }
+    }
+}
+
+const SEMVER_RELEASE: &str = "[[release]]\n[release.version]\nscheme='semver'\ntag='v{version}'\nsources=[{kind='file',path='VERSION'}]\n[release.trigger]\nkind='tag'\ntimeout='1m'";
+
+#[tokio::test]
 async fn tier_one_requires_only_the_exact_version_edits_and_file_modes() {
-    let config = "[[release]]\n[release.version]\nscheme='semver'\ntag='v{version}'\nsources=[{kind='file',path='VERSION'}]\n[release.trigger]\nkind='tag'\ntimeout='1m'";
     let branch = format!("release-bump/tool/1.2.4/{MAIN}");
     for (new_mode, new_content, extra, allowed) in [
         ("100644", "1.2.4\n", false, true),
@@ -411,7 +449,7 @@ async fn tier_one_requires_only_the_exact_version_edits_and_file_modes() {
             .to_string()
         };
         let gh = FakeGh::default()
-            .on("contents/release.toml", &file(config))
+            .on("contents/release.toml", &file(SEMVER_RELEASE))
             .on(&format!("git/trees/{MAIN}"), &tree("100644", MAIN, false))
             .on(
                 &format!("git/trees/{NEW_MAIN}"),

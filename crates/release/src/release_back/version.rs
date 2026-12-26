@@ -791,6 +791,12 @@ pub async fn supersede(
         if rec.done {
             return Err(invalid(format!("{version} is already finished")));
         }
+        // Before landing, main and tags still yield this same number on the next bump.
+        if rec.landed.is_none() {
+            return Err(invalid(format!(
+                "{version} has not landed and cannot be superseded"
+            )));
+        }
         if rec
             .publication
             .as_ref()
