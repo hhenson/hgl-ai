@@ -179,11 +179,7 @@ impl State {
     // join. Keep each such deadline paired with its own FIFO timestamp.
     fn protection(&self, bound: Duration) -> Option<Protection> {
         let mut pairs = self.queue.iter().map(|w| {
-            let remaining = if w.need.jobs > 0 {
-                Duration::ZERO
-            } else {
-                bound.saturating_sub(w.prior.queued)
-            };
+            let remaining = bound.saturating_sub(w.prior.queued);
             (w.since, w.since.saturating_add(remaining))
         });
         let head = pairs.next()?;
@@ -1160,11 +1156,14 @@ impl Client {
         };
         let fits =
             |n: &Need| reach.map_or(n.minimum, |reach| n.alone(reach, total / 2)) <= free.bytes;
-        if need.jobs > free.cores
-            || !fits(&need)
-            || state.queue.iter().take_while(|w| w.key != key).any(|w| {
-                w.need.jobs > 0 || fits(&w.need) || w.elapsed(now).queued >= rules.backfill
-            })
+        // Processors hold no step back: it gets the jobs it asks for, and the operating
+        // system shares the processors among all that run. Only memory is waited for.
+        if !fits(&need)
+            || state
+                .queue
+                .iter()
+                .take_while(|w| w.key != key)
+                .any(|w| fits(&w.need) || w.elapsed(now).queued >= rules.backfill)
         {
             return Ok(None);
         }
@@ -1905,7 +1904,7 @@ mod tests {
         free(20);
         assert!(head.admit(0, "demo", &big, 1).unwrap().is_none());
         assert!(head.admit(0, "demo", &big, 1).unwrap().is_none());
-        assert!(next.admit(0, "demo", &small, 1).unwrap().is_none());
+        drop(next.admit(0, "demo", &small, 1).unwrap().expect("it fits"));
         at(REACH_WATCH.as_secs());
         let Err(HostError::Failed(why)) = head.admit(0, "demo", &big, 1) else {
             panic!("the idle pool never had room for all jobs");
@@ -2213,22 +2212,47 @@ mod tests {
         drop(head);
     }
 
+    /// A pool of `gib` with twelve processors that shares its ledger in `dir`.
+    fn shared_gib(dir: &std::path::Path, gib: u64) -> Arc<Host> {
+        Host::with_ledger(
+            gib << 30,
+            move || {
+                Ok(Capacity {
+                    since: None,
+                    bytes: gib << 30,
+                    cores: 12,
+                })
+            },
+            false,
+            Some(Ledger::open(dir).unwrap()),
+        )
+    }
+
+    #[test]
+    fn a_waiting_recipe_step_holds_a_small_one_of_the_other_tester_back_past_the_bound_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = || shared_gib(dir.path(), 12);
+        let (mut a, mut b) = (pool(), pool());
+        let clocks = [a.script_clock(), b.script_clock()];
+        let (first, next) = (a.build().client(|| {}), b.build().client(|| {}));
+        let large = step("jobs=8\nmemory_per_job_mib=1024");
+        let small = step("jobs=1\nmemory_per_job_mib=1024");
+        let held = first.admit(0, "demo", &large, 1).unwrap().unwrap();
+        assert!(first.admit(1, "demo", &large, 1).unwrap().is_none());
+        for (at, passes) in [(119, true), (120, false)] {
+            clocks.iter().for_each(|time| time(at));
+            let peer = next.admit(0, "demo", &small, 1).unwrap();
+            assert_eq!(peer.is_some(), passes, "{at}");
+        }
+        drop(held);
+        assert!(first.admit(1, "demo", &large, 1).unwrap().is_some());
+    }
+
     #[test]
     fn a_profile_grant_blocks_a_second_full_request_across_handover() {
         let dir = tempfile::tempdir().unwrap();
         let pool = || {
-            let mut pool = Host::with_ledger(
-                80 << 30,
-                || {
-                    Ok(Capacity {
-                        since: None,
-                        bytes: 80 << 30,
-                        cores: 12,
-                    })
-                },
-                false,
-                Some(Ledger::open(dir.path()).unwrap()),
-            );
+            let mut pool = shared_gib(dir.path(), 6);
             let host = Arc::get_mut(&mut pool).unwrap();
             host.session_jobs = Some(3);
             host.profiles = true;
@@ -2287,22 +2311,6 @@ mod tests {
         free.store(8 * G, Ordering::SeqCst);
         let grant = client.admit(0, "demo", &work, 1).unwrap().unwrap();
         assert_eq!((grant.jobs, grant.reserved), (8, 8 * G));
-    }
-
-    #[test]
-    fn a_full_request_waits_for_memory_and_keeps_its_place() {
-        let host = Host::new(8 << 30, 16, true);
-        let (a, b) = (host.build().client(|| {}), host.build().client(|| {}));
-        let held = a.take(5 << 30, false).unwrap();
-        let large = step("jobs=8\nmemory_per_job_mib=512");
-        let small = step("jobs=1\nmemory_per_job_mib=512");
-        assert!(a.admit(1, "demo", &large, 1).unwrap().is_none());
-        assert!(b.admit(2, "demo", &small, 1).unwrap().is_none());
-        drop(held);
-        assert!(b.admit(2, "demo", &small, 1).unwrap().is_none());
-        let grant = a.admit(1, "demo", &large, 1).unwrap().unwrap();
-        assert_eq!((grant.jobs, grant.reserved), (8, 4 << 30));
-        assert_eq!(b.admit(2, "demo", &small, 1).unwrap().unwrap().jobs, 1);
     }
 
     #[test]
@@ -2861,12 +2869,11 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_host_rule_applies_to_the_waiter_only() {
+    fn a_changed_host_rule_applies_to_the_next_step_only() {
         let (host, set) = adjustable(48);
         let (a, b) = (host.build().client(|| {}), host.build().client(|| {}));
         let work = step("jobs=12\nmemory_per_job_mib=128");
         let held = a.admit(0, "demo", &work, 1).unwrap().unwrap();
-        assert!(b.admit(0, "demo", &work, 1).unwrap().is_none());
         set(&|rules| {
             rules.jobs_by_step = std::collections::BTreeMap::from([("compile".into(), 4)]).into()
         });
@@ -2875,37 +2882,15 @@ mod tests {
     }
 
     #[test]
-    fn a_smaller_step_cannot_pass_a_waiter_for_processors() {
-        let host = Host::new(64 << 30, 16, true);
-        let holding = host.build().client(|| {}).for_run("run");
-        let first = host.build().client(|| {});
-        let later = host.build().client(|| {});
-        let large = step("jobs=12\nmemory_per_job_mib=128");
-        let small = step("jobs=4\nmemory_per_job_mib=128");
-        let grant = holding.admit(0, "demo", &large, 1).unwrap().unwrap();
-        assert!(first.admit(0, "demo", &large, 1).unwrap().is_none());
-        assert_eq!(first.holders().get("run/compile"), Some(&12));
-        assert!(later.admit(0, "demo", &small, 1).unwrap().is_none());
-        drop(grant);
-        assert!(later.admit(0, "demo", &small, 1).unwrap().is_none());
-        let a = first.admit(0, "demo", &large, 1).unwrap().unwrap();
-        let b = later.admit(0, "demo", &small, 1).unwrap().unwrap();
-        assert_eq!((a.jobs, b.jobs), (12, 4));
-    }
-
-    #[test]
-    fn a_launch_keeps_all_processors_until_release() {
+    fn a_step_starts_although_every_processor_is_taken() {
         let host = Host::new(64 << 30, 12, true);
         let (a, b) = (host.build().client(|| {}), host.build().client(|| {}));
         let large = step("jobs=12\nmemory_per_job_mib=128");
         let held = a.admit(0, "demo", &large, 8).unwrap().unwrap();
-        held.registration()
-            .record_start(None, Duration::from_secs(1));
+        let second = b.admit(0, "demo", &large, 1).unwrap().unwrap();
         let small = step("jobs=1\nmemory_per_job_mib=128");
-        assert!(b.admit(0, "demo", &small, 1).unwrap().is_none());
-        assert_eq!(held.jobs, 12);
-        drop(held);
-        assert_eq!(b.admit(0, "demo", &small, 1).unwrap().unwrap().jobs, 1);
+        let third = b.admit(1, "demo", &small, 1).unwrap().unwrap();
+        assert_eq!((held.jobs, second.jobs, third.jobs), (12, 12, 1));
         assert!(
             host.jobs(&step("jobs=13"))
                 .unwrap_err()
