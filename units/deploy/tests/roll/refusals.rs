@@ -57,6 +57,65 @@ async fn ended(f: &Fleet, p: &Plan) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn lost_answer_then_repeated_null_keeps_the_pin_pending() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    f.pin(&["deploy"]).await;
+    let p = f.tick().await;
+    let local = Fake::new(true);
+    let h = f.hub("rules");
+    let mut asks = h.requests("rules").await.unwrap();
+    // Stop after the request, before the answer. The old reader answers a replay.
+    let req = tokio::select! {
+        r = f.apply(&p, &local) => panic!("no answer yet: {r:?}"),
+        m = asks.next() => m.unwrap().unwrap(),
+    };
+    let m = req.message.as_ref().unwrap();
+    let pending = record(&f).await["pending"].clone();
+    assert_eq!(pending, p.flight.as_ref().unwrap().id());
+    assert_eq!(rolled_back(&f), 0);
+    let reply = Reply::value(Value::Null).repeated().body(&m.env.id);
+    h.answer(m, reply).await.unwrap();
+    f.apply(&p, &local).await.unwrap();
+    req.ack().await.unwrap();
+    let r = record(&f).await;
+    assert_eq!(r["pending"], pending);
+    assert_eq!(r["refused_pins"], 1);
+    assert!(r["completed"].is_null());
+    assert_eq!(rolled_back(&f), 0);
+    let retry = ask(&f, &p, &local, Reply::value(json!({"changed":9}))).await;
+    assert_ne!(retry.env.id, m.env.id);
+    assert_eq!(retry.body, m.body);
+    ended(&f, &p).await;
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn changed_without_the_restored_build_keeps_the_pin_pending() {
+    let (f, running, p, local, first) = refused().await;
+    let mut wrong = first.body["value"].clone();
+    wrong["build"] = json!(BUILD);
+    set_pin(&f, wrong).await;
+    let rev = f
+        .hub("rules")
+        .doc_get(RULES)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    let reply = Reply::value(json!({"state":"changed","revision":rev}));
+    ask(&f, &p, &local, reply).await;
+    let r = record(&f).await;
+    assert_eq!(r["pending"], p.flight.as_ref().unwrap().id());
+    assert!(r["completed"].is_null());
+    assert_eq!(rolled_back(&f), 0);
+    set_pin(&f, first.body["value"].clone()).await;
+    f.apply(&p, &local).await.unwrap();
+    ended(&f, &p).await;
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_refused_pin_is_asked_again_under_a_new_id() {
     let (f, running, p, local, first) = refused().await;
     let late = Reply::refused("late: received after its until");
@@ -72,12 +131,10 @@ async fn a_refused_pin_is_asked_again_under_a_new_id() {
     let ids = [&first, &second, &m].map(|m| m.env.id.clone());
     assert_eq!(std::collections::BTreeSet::from(ids).len(), 3);
     assert_eq!(first.body["value"], m.body["value"]);
-    let again = async {
-        let reply = Reply::value(json!({"changed":9})).body(&m.env.id);
-        h.answer(&m, reply).await.unwrap();
-        third.ack().await.unwrap();
-    };
-    let ((), ()) = tokio::join!(async { f.apply(&p, &local).await.unwrap() }, again);
+    // The write landed but the answer was lost. Read back the pin.
+    set_pin(&f, m.body["value"].clone()).await;
+    f.apply(&p, &local).await.unwrap();
+    third.ack().await.unwrap();
     ended(&f, &p).await;
     running.stop().await.unwrap();
 }
@@ -95,6 +152,12 @@ async fn a_pin_that_is_set_or_changed_after_the_refusal_is_kept() {
             r = f.apply(&p, &local) => r.unwrap(),
             _ = f.answer("rules", SET_RULE, Value::Null) => panic!("asked over the pin"),
         }
+        if owner {
+            assert_eq!(record(&f).await["pending"], p.flight.as_ref().unwrap().id());
+            assert_eq!(rolled_back(&f), 0);
+            set_pin(&f, first.body["value"].clone()).await;
+            f.apply(&p, &local).await.unwrap();
+        }
         ended(&f, &p).await;
         running.stop().await.unwrap();
     }
@@ -105,8 +168,8 @@ async fn an_older_pin_gives_way_to_the_pin_of_the_roll_back() {
     let (f, running, p, local, _) = refused().await;
     let old = json!({"version":MAIN,"reason":"try it","by":"owner","at":"20261217T000000Z"});
     set_pin(&f, old).await;
-    let m = ask(&f, &p, &local, Reply::value(json!({"changed":9}))).await;
     let revision = f.hub("rules").doc_get(RULES).await.unwrap().unwrap();
+    let m = ask(&f, &p, &local, Reply::value(json!({"changed":9}))).await;
     assert_eq!(m.body["if_revision"], revision.revision.0);
     ended(&f, &p).await;
     running.stop().await.unwrap();

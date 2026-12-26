@@ -506,7 +506,7 @@ impl Deploy {
                     ));
                     p.ways.insert(op.unit.clone(), end);
                 } else if r.pending.is_some() && r.refused_pins > 0 {
-                    // The agent takes a pin that somebody else set since the roll-back.
+                    // The agent accepts a manual pin of the restored image.
                     let pin = ways::pin(&op.unit, &op.prior, &f.prior_build, &stamp(h));
                     p.blocked = Some(format!(
                         "{} was rolled back on {}, and rules refuse its pin. `{pin}` sets it",
@@ -1394,7 +1394,7 @@ impl Proof<'_> {
 }
 
 /// The pin of a unit, if it is in force.
-fn pin<'r>(rules: &'r Value, unit: &str, now: &str) -> Option<&'r Value> {
+pub(crate) fn pin<'r>(rules: &'r Value, unit: &str, now: &str) -> Option<&'r Value> {
     let pin = rules["pins"].get(unit).filter(|pin| !pin.is_null())?;
     let ended = pin["until"].as_str().is_some_and(|end| end <= now);
     (!ended).then_some(pin)

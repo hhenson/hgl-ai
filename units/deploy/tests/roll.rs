@@ -412,6 +412,24 @@ impl Fleet {
         let m = req.message.as_ref().unwrap();
         assert_eq!(m.env.kind, kind);
         self.check(&format!("{kind}.v{}", m.env.v), &m.body);
+        // The stories' {"changed":N} shorthand plays a committed pin.
+        // Explicit wire replies can also exercise missing or wrong writes.
+        let reply = if kind == "req.rules.set"
+            && let Some(unit) = m.body["key"].as_str().unwrap().strip_prefix("pins.")
+            && reply
+                .value
+                .as_ref()
+                .is_some_and(|v| v["changed"].is_number())
+        {
+            let mut d = h.doc_get(RULES).await.unwrap().unwrap();
+            assert_eq!(m.body["if_revision"], d.revision.0);
+            d.value["pins"][unit] = m.body["value"].clone();
+            self.check("doc.rules.v2", &d.value);
+            let rev = h.doc_update(RULES, d.value, d.revision).await.unwrap();
+            Reply::value(json!({"state":"changed","revision":rev}))
+        } else {
+            reply
+        };
         h.answer(m, reply.body(&m.env.id)).await.unwrap();
         req.ack().await.unwrap();
         m.clone()
