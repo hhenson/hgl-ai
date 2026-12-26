@@ -137,7 +137,10 @@ EOF
 env -i HOME="$seat" TMPDIR="$b" PATH="$seat/.local/bin:/usr/bin:/bin" HGL_AI_HOST_FILE="$seat/host.toml" \
     "$seat/bin/seat-codex" usage --account codex-h-hn-mac192 --json >"$b/usage"
 jq -e '[.buckets[] | select(.scope=="all") | .window] | sort == ["5h","week"]' "$b/usage" >/dev/null
-echo "PASS seat-codex usage, all 5h and week"
+account codex codex-h-hn-mac192 reading >"$b/reading"
+jq -e --arg u "$(id -un)" --slurpfile r "$b/usage" '
+    . == ($r[0] | {host,login,runtime,account,user:$u})' "$b/reading" >/dev/null
+echo "PASS seat-codex usage, all 5h and week, seat reading"
 # Roll to a different build of the adaptor at the same commit.
 cargo build --locked -j "${JOBS:-4}" --manifest-path units/seat-codex/Cargo.toml --bins
 cp "$CARGO_TARGET_DIR/debug/seat-codex" "$set_/seat/bin/"
@@ -224,8 +227,13 @@ operator() {
     'usage show') cat "$HOME/usage" ;;
     'status --json') cat "$HOME/status" ;;
     'hold list') cat "$HOME/holds" ;;
-    'hold set') jq -n --arg h "$4" --arg w "$6" '[{id:1,covers:{host:$h},reason:$w}]' >"$HOME/holds" ;;
-    'hold clear') echo '[]' >"$HOME/holds" ;;
+    'hold set')
+        [ "$3" = --covers ] && [ "$5" = --reason ] || return 1
+        jq -e --argjson scope "$4" --arg w "$6" 'select($scope.kind=="host" and $scope.host) |
+            . + [{id:1,covers:$scope,reason:$w}]' "$HOME/holds" >"$HOME/next" && mv "$HOME/next" "$HOME/holds"
+        if [ -e "$HOME/race" ]; then mv "$HOME/race" "$HOME/doc"; fi ;;
+    'hold clear')
+        jq --argjson id "$3" 'map(select(.id!=$id))' "$HOME/holds" >"$HOME/next" && mv "$HOME/next" "$HOME/holds" ;;
     'state get') return 0 ;;
     *) return 1 ;;
     esac
@@ -244,7 +252,7 @@ cat >"$hub/usage" <<'EOF'
 EOF
 cat >"$hub/doc" <<'EOF'
 {"models":{"a":{"family":"gemini"},"b":{"family":"gpt"},"c":{"family":"gpt"}},
- "accounts":{"agy-linux192":{"runtime":"agy"},"codex-h-hn":{"runtime":"codex"}},
+ "accounts":{"agy-linux192":{"runtime":"agy"},"codex-h-hn":{"runtime":"codex","host":"linux","user":"sibling"}},
  "usage_dispatch":{"guards":{}},"review":{"keep":true},
  "mix":[{"role":"review","class":"complex","models":[{"model":"a","accounts":["agy-linux192"]},
     {"model":"b","effort":"high","accounts":["codex-h-hn"]}]},
@@ -253,12 +261,36 @@ EOF
 linux() { HOME=$hub MAC_HOST=bench WAIT_SECONDS=0 PATH="$hub:/usr/bin:/bin" sh "$hub/golive/macbridge.sh" "$@"; }
 remote() { HOME=$hub ACCOUNT_HOST=bench WAIT_SECONDS=0 PATH="$hub:/usr/bin:/bin" sh "$hub/golive/account.sh" "$@"; }
 jq -S . "$hub/doc" >"$b/before"
-linux check >/dev/null
+echo '{"tasks":[],"seats":[{"host":"bench","seat":"controller","turn":true}]}' >"$hub/status"
+linux check >"$b/check"
+grep -qx 'turns on bench controller' "$b/check"
+echo '{"tasks":[],"seats":[]}' >"$hub/status"
+echo '[{"id":2,"host":"bench","reason":"AI workers on the Mac (hgl-ai#5285), for maintenance"}]' >"$hub/holds"
 linux hold
+jq -e 'length==2 and .[1].covers=={kind:"host",host:"bench"}' "$hub/holds" >/dev/null
 linux release
-jq -e 'length==0' "$hub/holds" >/dev/null
+jq -e 'length==1 and .[0].id==2' "$hub/holds" >/dev/null
+echo '[]' >"$hub/holds"
 ( MAC_CODEX_PRINT=000000000000 refuses linux rules codex )
 ( MAC_CODEX_5H=90 refuses linux rules codex )
+refuses remote codex Uppercase check
+cp "$hub/usage" "$b/mac-report"
+jq '.[1].buckets[0].window="biweek"' "$b/mac-report" >"$hub/usage"
+refuses linux rules codex
+# Map the disposable sign-in to the fixture print and OS user. Only the
+# Linux sibling is visible at the hub, even before the first preview.
+jq '.account="ed531c3480fa" | .user="worker"' "$b/reading" >"$b/proof"
+jq '.[1] += {host:"linux",login:"codex-h-hn",user:"sibling"}' "$b/mac-report" >"$hub/usage"
+refuses linux rules codex
+refuses remote codex codex-h-hn-mac192 rules --reading <"$b/reading"
+remote codex codex-h-hn-mac192 rules --reading <"$b/proof" >/dev/null
+plan=$hub/golive/roll/macbridge/bench/codex-h-hn-mac192/rules.json
+jq -e '.["accounts.codex-h-hn-mac192"].user=="worker"' "$plan" >/dev/null
+cp "$hub/usage" "$b/linux-report"
+cp "$b/mac-report" "$hub/usage"
+( ACCOUNT_PEER='' remote codex codex-h-hn-mac192 rules ) >/dev/null
+jq -e 'has("mix")|not' "$plan" >/dev/null
+( ACCOUNT_ROLE=impl refuses remote agy agy-mac192 rules )
 linux rules codex >"$b/diff"
 grep -q '^+.*codex-h-hn-mac192' "$b/diff"
 linux rules agy >/dev/null
@@ -266,6 +298,8 @@ jq -S . "$hub/doc" | cmp - "$b/before"
 linux set agy
 refuses linux set codex
 linux rules codex >/dev/null
+# A Linux poll between preview and set must not change the Mac user.
+cp "$b/linux-report" "$hub/usage"
 linux set codex
 linux set codex
 jq -e '
@@ -287,6 +321,13 @@ jq -e '.usage_dispatch.guards as $g |
     $g["codex-h-hn-mac192"].model=="b" and $g["codex-h-hn-mac192"].waivers[0].owner_comment==1 and
     any($g[]; .model=="aa" and .waivers==null)' "$hub/doc" >/dev/null
 mv "$b/previous" "$hub/doc"
+cp "$b/mac-report" "$hub/usage"
+echo "PASS typed host hold, shared account before preview, during set and on a later model change"
+cp "$seat/.host-generation" "$b/generation"
+echo drift >"$seat/.host-generation"
+refuses mac away codex
+[ -z "$(find "$kit" -name 'away-*')" ]
+mv "$b/generation" "$seat/.host-generation"
 for gone in codex agy; do
     if [ "$gone" = codex ]; then other=agy-mac192; else other=codex-h-hn-mac192; fi
     linux back "$gone"
@@ -334,11 +375,24 @@ for runtime in kimi claude codex agy; do
     mkdir -p "$hub/manifests/seat-$runtime"
     echo "name='seat-$runtime'" >"$hub/manifests/seat-$runtime/unit.toml"
     printf '#!/bin/sh\necho "%s-cli 1.2.3"\n' "$runtime" >"$hub/.local/bin/$runtime"
+    if [ "$runtime" = kimi ]; then printf '#!/bin/sh\necho "kimi, version 1.2.3"\n' >"$hub/.local/bin/kimi"; fi
     cp "$hub/.local/bin/$runtime" "$hub/bin/seat-$runtime"
     chmod 700 "$hub/bin/seat-$runtime" "$hub/.local/bin/$runtime"
     (cd "$hub" && shasum -a 256 COMMIT bin/* manifests/*/* >SHA256SUMS)
+    if [ "$runtime" = codex ]; then
+        cp "$hub/SHA256SUMS" "$b/sealed"
+        for part in bin/seat-codex manifests/seat-codex/unit.toml bin/install bin/roles COMMIT; do
+            awk -v p="$part" '$2!=p' "$b/sealed" >"$hub/SHA256SUMS"
+            refuses login_cli "$runtime" "$name" add
+            grep -qxF "STOP: unsealed $part" "$b/refused"
+            case $part in *seat-codex*) refuses login_cli "$runtime" "$name" table "$hub" ;; esac
+            jq -e 'length==0' "$hub/holds" >/dev/null
+        done
+        mv "$b/sealed" "$hub/SHA256SUMS"
+    fi
     login_cli "$runtime" "$name" check >/dev/null
     login_cli "$runtime" "$name" add >"$b/owner"
+    jq -e 'length==1 and .[0].covers=={kind:"host",host:"linux"}' "$hub/holds" >/dev/null
     grep -qxF "[program.\"seat-$runtime\"]" "$hub/staged"
     login_cli "$runtime" "$name" table "$hub" >"$b/roll-table"
     grep -qxF "[program.\"seat-$runtime\"]" "$b/roll-table"
@@ -377,6 +431,23 @@ for runtime in kimi claude codex agy; do
     jq -e --arg l "$name" --arg p "$peer" '.accounts[$l].workers==3 and .usage_dispatch.guards[$l].model=="future"
         and .mix[0].models[0].accounts==(if $p=="" then ["peer"] else ["peer",$l] end)' "$hub/doc" >/dev/null
     login_cli "$runtime" "$name" back
+    if [ "$runtime" = codex ]; then
+        cp "$hub/doc" "$b/unreferenced"
+        for ref in '.seat=[{account:$l}]' '.deputy.models={first:{accounts:[$l]}}'; do
+            jq --arg l "$name" "$ref" "$b/unreferenced" >"$hub/doc"
+            cp "$hub/doc" "$b/referenced"
+            refuses login_cli "$runtime" "$name" away
+            cmp "$hub/doc" "$b/referenced"
+            jq -e 'length==0' "$hub/holds" >/dev/null
+        done
+        mv "$hub/doc" "$hub/race"
+        cp "$b/unreferenced" "$hub/doc"
+        refuses login_cli "$runtime" "$name" away
+        cmp "$hub/doc" "$b/referenced"
+        jq -e 'length==0' "$hub/holds" >/dev/null
+        mv "$b/unreferenced" "$hub/doc"
+        echo "PASS Linux checksum coverage, seat and deputy refusal before and during hold"
+    fi
     login_cli "$runtime" "$name" away
     ! grep -qF "$name" "$hub/service/bridge/host.toml" || exit 1
     jq -e 'length==0' "$hub/holds" >/dev/null

@@ -39,15 +39,26 @@ Only HUB has an operator key.
 
 7. HUB runs `sh account.sh codex codex-h-hn-mac192 release` after sign-in, or immediately if the
    owner defers it. Hold again for a retry. Add `--reauth` for a new sign-in.
-8. HUB runs `sh account.sh codex codex-h-hn-mac192 rules`. Check the print, worker count,
-   guards and diff. Run `sh account.sh codex codex-h-hn-mac192 set` only after inspection.
+8. For this shared account, pipe a fresh SEAT reading into HUB after sign-in
+   or reauthentication. Run the pipe from HUB with the Mac's SSH alias and seat
+   paths. Both ends need jq. Only the host, login, runtime, print and OS user cross the pipe.
+
+       ssh MAC sudo -n -H -u SEAT sh SEATHOME/golive/account.sh codex codex-h-hn-mac192 reading |
+         sh account.sh codex codex-h-hn-mac192 rules --reading
+
+   The hub keeps one usage record per runtime and print. Linux may have
+   reported last. The preview uses those shared windows and the verified Mac
+   user. Later previews can use plain `rules` with the existing guarded login.
+9. Check the print, worker count, guards and diff.
+   Run `sh account.sh codex codex-h-hn-mac192 set` only after inspection.
    A stale edit stops the sequence. Earlier writes stand. Run `rules` again
    and inspect before retrying. Watch the first review and coding receipts.
    Coding that pushes needs a worker Git identity and write access. Check
    the seat's compiler and tools before assigning builds.
 
 For Agy substitute `agy agy-mac192` for `codex codex-h-hn-mac192` throughout.
-The owner pastes Google's code with the printed `--pasted` line.
+The owner pastes Google's code with the printed `--pasted` line. For a
+distinct account use plain `rules` in step 8 once the bridge reports it.
 Agy keeps one native login per OS user. Run Agy rules again if a later hub
 edit replaces the peer's review offers.
 
@@ -79,11 +90,16 @@ support multiple logins per home. The installer enforces native login limits.
   Use a CLI on the service PATH, an executable `golive/KIND-cli` or an
   absolute `ACCOUNT_PROGRAM` to link. For `agy-linux192` the expected print
   defaults to `93d5398435b7` and the Gemini stops to 90% for 5h and 95% for week.
-  Stage takes the adaptor from the running release. The command holds
-  just that host through the owner's sign-in. Run `rules` to release and
+  Stage requires checksum entries for the adaptor, manifest, installer,
+  roles and commit of the running release. The command holds every seat on
+  that host, including the controller. Run `rules` to release and
   preview, then `set`. Use `release` if sign-in is deferred or a step fails.
+  For a shared Linux login, run `sh account.sh KIND LOGIN reading |
+  sh account.sh KIND LOGIN rules --reading` in the service home.
 - Give `rules` the expected `ACCOUNT_PRINT` and optionally a same-runtime
-  `ACCOUNT_PEER` whose offers it should join. Without a peer, the account
+  `ACCOUNT_PEER` whose offers it should join. Use `ACCOUNT_ROLE` to limit
+  placement to one role, or clear it with `ACCOUNT_ROLE=''` to include all.
+  Without a peer (`ACCOUNT_PEER=''` to clear a default), the account
   gets guards for its family's models in the rules and the mix stays intact.
   Add the first offer separately before dispatch. Set `ACCOUNT_WORKERS`,
   `ACCOUNT_WEEK`, `ACCOUNT_5H` as needed. Adding a model in the hub rules
@@ -91,9 +107,10 @@ support multiple logins per home. The installer enforces native login limits.
 
 ## Withdraw or roll
 
-HUB runs `sh macbridge.sh back codex` to stop new assignments. After the
-last task finishes run `sh macbridge.sh away codex` to remove the guards
-and account. To unregister on the Mac, hold the host, run
+HUB runs `sh macbridge.sh back codex` to stop new assignments. Reassign
+any control seat or deputy that still names the login. After the last task
+finishes run `sh macbridge.sh away codex` to remove the account and then
+its guards. To unregister on the Mac, hold the host, run
 `sh macbridge.sh away codex` as SEAT and release. Substitute `agy` to
 withdraw only Agy. Linux `account.sh` handles the local hold and removal
 together. The installer has no unregister command. Removal backs up the

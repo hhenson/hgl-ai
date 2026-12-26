@@ -1,5 +1,5 @@
 #!/bin/sh
-# account.sh KIND LOGIN check | add [SET] | rules | set | back | away | put | hold | release | table SET
+# account.sh KIND LOGIN check | add [SET] | reading | rules [--reading] | set | back | away | put | hold | release | table SET
 # macbridge.sh in the Mac build home: build SET | pack SET
 # Mac seat home: put set NAME | put cred | put forge | put agy | put codex
 #                check [SET] | add SET [agy|codex] | away KIND | doctor | stop | start
@@ -7,6 +7,7 @@
 # See MACBRIDGE.md for the order. Sign-ins and rule changes select one login.
 set -eu
 umask 077
+export LC_ALL=C
 no() { echo "STOP: $*" >&2; exit 1; }
 usage() { sed -n '2,7p' "$0" >&2; exit 2; }
 here=$(cd -P "$(dirname "$0")" && pwd)
@@ -20,7 +21,7 @@ if [ "$platform" = Darwin ] && [ "${HGL_MAC_ENV:-}" != clean ]; then
         STABLE_SECONDS="${STABLE_SECONDS:-15}" RETRY_SECONDS="${RETRY_SECONDS:-1}" \
         /bin/sh "$here/$me" "$@"
 fi
-ACCOUNT_KIND= ACCOUNT_LOGIN= local_seat=false
+ACCOUNT_KIND= ACCOUNT_LOGIN= local_seat=false from_seat=false
 if [ "${1:-}" = --macbridge ]; then
     [ $# -ge 2 ] || usage
     step=$2
@@ -32,7 +33,8 @@ else
     shift 3
     case $step in
         check|add|table) [ $# -le 1 ] || usage ;;
-        put|rules|set|back|away|hold|release) [ $# -eq 0 ] || usage ;;
+        rules) if [ $# -eq 1 ] && [ "$1" = --reading ]; then from_seat=true; elif [ $# -ne 0 ]; then usage; fi ;;
+        put|reading|set|back|away|hold|release) [ $# -eq 0 ] || usage ;;
         *) usage ;;
     esac
 fi
@@ -82,7 +84,8 @@ select_login() {
     esac
     if [ -n "${ACCOUNT_KIND:-}" ]; then
         login=$ACCOUNT_LOGIN
-        peer=${ACCOUNT_PEER:-$peer}
+        peer=${ACCOUNT_PEER-$peer}
+        only_role=${ACCOUNT_ROLE-$only_role}
         print=${ACCOUNT_PRINT:-$print}
         workers=${ACCOUNT_WORKERS:-$workers}
         week=${ACCOUNT_WEEK:-$week}
@@ -100,6 +103,15 @@ if [ -n "${ACCOUNT_KIND:-}" ]; then
 fi
 sha() {
     if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
+}
+# A successful checksum pass only verifies the listed files. Require each
+# input to have a digest line in the format understood by both checkers.
+sealed() {
+    awk -v part="$2" '
+        substr($0,1,64) ~ /^[[:xdigit:]]+$/ && substr($0,65,2) ~ /^ [ *]$/ &&
+            (substr($0,67) == part || substr($0,67) == "./" part) { found=1 }
+        END { exit !found }
+    ' "$1/SHA256SUMS" || no "unsealed $2"
 }
 owner_line() {
     if signed; then echo "$login already registered"; return; fi
@@ -121,9 +133,19 @@ version() (
     if [ "$prefix" != - ]; then
         case $said in "$prefix "[0-9]*) ;; *) exit 1 ;; esac
     fi
-    printf '%s\n' "$said" | grep -E '^[[:alnum:] ._+()/-]*[0-9]+\.[0-9]+[[:alnum:] ._+()/-]*$' | tail -1 | grep .
+    printf '%s\n' "$said" | grep -E '^[[:alnum:] ,._+()/-]*[0-9]+\.[0-9]+[[:alnum:] ,._+()/-]*$' | tail -1 | grep .
 )
 signed() { grep -qxF "[bridge.logins.$login]" "$host" 2>/dev/null; }
+# Only these public fields cross hosts. A hub usage record can change
+# reporters between sign-in and preview, even before the first preview.
+seat_reading() {
+    signed || no "sign in first"
+    report=$(HGL_AI_HOST_FILE="$host" "$base/bin/seat-$kind" usage --account "$login" --json) ||
+        no "cannot read $login"
+    printf %s "$report" | jq -ec --arg u "$(id -un)" --arg h "$HOST" --arg l "$login" --arg k "$kind" '
+        select(.host==$h and .login==$l and .runtime==$k and (.account|test("^[0-9a-f]{12}$")))
+        | {host,login,runtime,account,user:$u}'
+}
 program() {
     printf "\n[program.\"%s\"]\npath = '%s'\nsha256 = '%s'\nmanifest = '%s'\nreplace = true\n" \
         "$1" "$set_/bin/$2" "$(sha "$set_/bin/$2")" "$set_/manifests/$2/unit.toml"
@@ -135,6 +157,7 @@ unregister() (
     if [ "$base" = "$HOME" ]; then idle; fi
     journal=$base/.host-generation
     old=$(mktemp -d "$here/away-$login.XXXXXX")
+    trap 'rm -rf "$old"' EXIT
     cp "$host" "$journal" "$old/"
 
     before=$(sha "$old/host.toml")
@@ -152,6 +175,7 @@ unregister() (
     cmp -s "$host" "$old/host.toml" && cmp -s "$journal" "$old/.host-generation" || no "host changed. Retry"
     # Same two-generation rename protocol as install::client::Host::save.
     printf '%s\n%s' "$before" "$after" >"$old/intent"
+    trap - EXIT
     mv "$old/intent" "$journal"
     mv "$old/next" "$host"
     printf %s "$after" >"$old/final"
@@ -177,9 +201,16 @@ if [ "$platform" != Darwin ]; then
     fi
     doc() { operator rules show | jq -ec .document; }
     reading() {
-        operator usage show --json | jq -ec --arg l "$login" --arg h "$target_host" --arg k "$kind" '
-            [.. | objects | select(.login? == $l and .host? == $h and (.runtime? // $k) == $k and .buckets?)]
-            | if length == 1 then .[0] else empty end'
+        # The hub keeps one record per runtime and print. Only borrow the
+        # buckets of another reporter when we have a verified target user.
+        operator usage show --json | jq -ec --arg l "$login" --arg h "$target_host" --arg k "$kind" \
+            --arg u "${1:-}" --arg p "${2:-}" '
+            [.. | objects | select(.runtime == $k and .buckets and .replaced_by == null)] as $rows
+            | [$rows[] | select(.host==$h and .login==$l)]
+            | if length == 1 then .[0]
+              elif length == 0 and $u != "" then
+                [$rows[] | select(.account==$p)] | select(length==1) | .[0] | .user=$u
+              else empty end'
     }
     say_reading() {
         jq -r '"account \(.account), user \(.user), " + ([.buckets[] | "\(.scope) \(.window) \(.used_pct)%"] | join(", "))'
@@ -187,11 +218,14 @@ if [ "$platform" != Darwin ]; then
     held() {
         h=$(operator hold list --json) || return 1
         printf %s "$h" | jq -r --arg w "$why" --arg h "$target_host" '
-            (if type == "array" then . else .holds end)[] | select((.covers.host // .host) == $h and (.reason | startswith($w))) | .id'
+            (if type == "array" then . else .holds end)[]
+            | select(.covers.kind=="host" and .covers.host==$h and (.reason | startswith($w))) | .id'
     }
     turns() {
         t=$(operator status --json) || return 1
-        printf %s "$t" | jq -r --arg h "$target_host" '.seats[] | select(.turn and .host == $h) | "\(.task.repo)#\(.task.issue)"'
+        printf %s "$t" | jq -r --arg h "$target_host" '.seats[] | select(.turn and .host == $h)
+            | (.turn.task? // .task) as $t
+            | if $t.repo and $t.issue then "\($t.repo)#\($t.issue)" else (.seat // .name // .role // "control") end'
     }
     rule() {
         reply=$(operator rules set "$1" "$2" --reason "$why, $step $login" --if-revision "$rev") ||
@@ -200,7 +234,9 @@ if [ "$platform" != Darwin ]; then
     }
     hold() {
         ids=$(held) || no "holds unavailable"
-        [ -n "$ids" ] || operator hold set --host "$target_host" --reason "$why, for maintenance" >/dev/null
+        # A legacy --host hold exempts the controller.
+        [ -n "$ids" ] || operator hold set --covers "$(jq -cn --arg h "$target_host" '{kind:"host",host:$h}')" \
+            --reason "$why, for maintenance" >/dev/null
         end=$(($(date +%s) + 60 * ${WAIT_MINUTES:-30}))
         # Allow a just-started turn to appear on the next status read.
         while :; do
@@ -232,13 +268,19 @@ if [ "$platform" != Darwin ]; then
     case $step in
     hold) hold ;;
     release) release ;;
+    reading)
+        $local_seat || no "run reading in the seat home"
+        PATH="$bin/v3/bin:$SYSTEM:$bin:$HOME/.cargo/bin" seat_reading ;;
     add|table)
         $local_seat || no "for a remote seat, use hold here and add in its seat home"
         set_=$(cd -P "${1:-$RELEASE}" && pwd)
         [ -x "$set_/bin/seat-$kind" ] || no "set lacks seat-$kind"
         [ -f "$set_/manifests/seat-$kind/unit.toml" ] || no "missing manifest for seat-$kind"
         (cd "$set_" && { if command -v sha256sum >/dev/null; then sha256sum -c SHA256SUMS; else shasum -a 256 -c SHA256SUMS; fi; } >/dev/null 2>&1) || no "bad release checksums"
+        sealed "$set_" "bin/seat-$kind"
+        sealed "$set_" "manifests/seat-$kind/unit.toml"
         if [ "$step" = table ]; then linux_table; exit 0; fi
+        for part in COMMIT bin/roles bin/install; do sealed "$set_" "$part"; done
         cmp -s "$set_/COMMIT" "$RELEASE/COMMIT" && cmp -s "$set_/bin/roles" "$v3/services/bin/roles" ||
             no "use the running release"
         path="$bin/v3/bin:$SYSTEM:$bin:$HOME/.cargo/bin"
@@ -293,24 +335,45 @@ if [ "$platform" != Darwin ]; then
                   (.accounts[$l].host == $h and .accounts[$l].runtime == $k))') ||
                 no "rules unavailable or login belongs elsewhere"
         }
+        removable() {
+            printf %s "$current" | jq -e --arg l "$login" '
+                all(.mix[].models[].accounts[]; . != $l) and
+                all(.seat[]?; .account != $l) and
+                all(.deputy.models[]?.accounts[]; . != $l)' >/dev/null ||
+                no "run back and remove any control seat or deputy references to $login first"
+            t=$(operator status --json) || no "status unavailable"
+            printf %s "$t" | jq -e --arg l "$login" 'all(.tasks[]; .state.name == "DONE" or all(.workers[]?; .account != $l))' >/dev/null ||
+                no "a task still has a worker under $login"
+        }
         case $step in
         rules)
             rm -f "$file"
             if $local_seat; then signed || no "sign in first"; release; fi
             [ -n "$print" ] || no "specify ACCOUNT_PRINT"
             [ "$login" != "$peer" ] || no "specify another account with ACCOUNT_PEER"
+            snapshot
+            if $from_seat; then
+                user=$(jq -esr --arg h "$target_host" --arg l "$login" --arg k "$kind" --arg p "$print" '
+                    select(length==1) | .[0] | select(.host==$h and .login==$l and .runtime==$k and .account==$p)
+                    | .user | strings | select(length>0)') || no "seat reading does not match $login on $target_host and print $print"
+            else
+                # A later preview may reuse an already guarded binding.
+                user=$(printf %s "$current" | jq -r --arg l "$login" --arg k "$kind" --arg p "$print" '
+                    select(any(.usage_dispatch.guards[]?; .profile==$l and .runtime==$k and .account==$p))
+                    | .accounts[$l].user // empty')
+            fi
             end=$(($(date +%s) + ${WAIT_SECONDS:-180}))
-            until now=$(reading); do
-                [ "$(date +%s)" -lt "$end" ] || no "no reading for $login on $target_host. Check the bridge"
+            until now=$(reading "$user" "$print"); do
+                [ "$(date +%s)" -lt "$end" ] || no "no reading for $login on $target_host. For a shared account pipe the seat's reading to rules --reading"
                 sleep "${RETRY_SECONDS:-3}"
             done
             printf %s "$now" | say_reading
-            printf %s "$now" | jq -e --arg p "$print" --arg s "$scope" --argjson short "$short" '
+            printf %s "$now" | jq -e --arg p "$print" --arg s "$scope" --argjson short "$short" --arg u "$user" '
                 .account == $p and ($p | test("^[0-9a-f]{12}$")) and (.user | strings | length > 0)
+                and ($u == "" or .user == $u)
                 and ([.buckets[] | select(.scope == $s) | .window] |
-                    contains(if $short == null then ["week"] else ["5h","week"] end))' >/dev/null ||
+                    index("week") != null and ($short == null or index("5h") != null))' >/dev/null ||
                 no "expected print $print and guard windows for $scope. Verify the sign-in before retrying"
-            snapshot
             printf %s "$current" >"$at/now.json"
             # A guard matches one model. Use a separate key for each additional model.
             jq -e --arg l "$login" --arg k "$kind" --arg h "$target_host" --arg p "$peer" \
@@ -362,7 +425,9 @@ if [ "$platform" != Darwin ]; then
             echo "Inspect $file before running set for $login" ;;
         set)
             [ -f "$file" ] || no "first run rules for $login"
-            now=$(reading) || no "missing reading. Run rules again"
+            user=$(jq -er --arg l "$login" '.["accounts."+$l].user' "$file")
+            print=$(jq -er 'first(to_entries[] | select(.key | startswith("usage_dispatch.guards.")) | .value.account)' "$file")
+            now=$(reading "$user" "$print") || no "missing reading. Run rules again"
             jq -e --arg l "$login" --argjson r "$now" '
                 .["accounts."+$l].user == $r.user and
                 all(to_entries[] | select(.key | startswith("usage_dispatch.guards.")); .value.account == $r.account)
@@ -387,25 +452,25 @@ if [ "$platform" != Darwin ]; then
             echo "no new turns for $login" ;;
         away)
             snapshot
-            printf %s "$current" | jq -e --arg l "$login" '[.mix[].models[].accounts[]] | index($l) == null' >/dev/null ||
-                no "first run back for $login"
-            t=$(operator status --json) || no "status unavailable"
-            printf %s "$t" | jq -e --arg l "$login" 'all(.tasks[]; .state.name == "DONE" or all(.workers[]?; .account != $l))' >/dev/null ||
-                no "a task still has a worker under $login"
+            removable
             if $local_seat; then
+                prior=$(held) || no "holds unavailable"
                 hold
-                # The hold changed the revision. Recheck the mix before removal.
+                # If a concurrent edit blocks removal, undo our own hold.
+                [ -n "$prior" ] || trap 'release' EXIT
+                # The hold changed the revision. Check all references again.
                 snapshot
-                printf %s "$current" | jq -e --arg l "$login" '[.mix[].models[].accounts[]] | index($l) == null' >/dev/null ||
-                    no "mix changed during hold"
+                removable
             fi
             rm -f "$file"
             keys=$(printf %s "$current" | jq -r --arg l "$login" --arg k "$kind" '
                 (.usage_dispatch.guards // {}) | to_entries[] | select(.value.profile == $l and .value.runtime == $k) | .key')
-            for key in $keys; do rule "usage_dispatch.guards.$key" null; done
+            # A rejected account deletion must leave every guard in force.
             rule "accounts.$login" null
+            for key in $keys; do rule "usage_dispatch.guards.$key" null; done
             echo "rules removed for $login"
             if $local_seat; then
+                trap - EXIT
                 if signed; then unregister; fi
                 release
             fi ;;
@@ -434,7 +499,7 @@ seat_set() {
     for u in $shared $own $optional; do
         [ -x "$1/bin/$u" ] || no "missing $u"
         for part in "bin/$u" "manifests/$u/unit.toml"; do
-            cut -c67- "$1/SHA256SUMS" | grep -qxF "$part" || no "unsealed $part"
+            sealed "$1" "$part"
         done
     done
 }
@@ -566,6 +631,7 @@ stop() {
 }
 
 case $step in
+reading) [ -n "$ACCOUNT_KIND" ] || usage; seat_reading ;;
 put)
     what=${ACCOUNT_KIND:-${1:-}}
     [ ! -t 0 ] || no "put reads stdin"
