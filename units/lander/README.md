@@ -706,9 +706,17 @@ while line 2 reports the standalone review.
 For a single repository target the gate preview keeps the tip under
 `refs/landing/ahead/`. It checks that the comparison from published main
 covers every member path, then asks once per platform. Later arrivals wait
-in the next train. A pass leaves `train_gate` pinned. The preview never
-writes a landing attempt or moves main. Repairing an unrelated queue
-entry keeps the running gate and its membership.
+in the next train. Save the builder's answers separately from the gate
+identity so a restart or queue repair keeps the accepted work.
+
+The gate preview stops with the pass pinned. An integration test can
+also exercise dispatch against a scripted receiver. It refreshes every
+member's risk and records one decision under the lease. It judges each
+member again and checks the revisions behind the shared build and tests.
+For two or more members, one v2 mark binds the earliest bound per hub
+subject and each member's Forge answer. A single push advances the mark
+and moves main from the published base to the tip. One member uses v1.
+No live setting selects this path.
 
 Recovery reads both mark versions. A saved train uses the final PR as
 its active queue entry and pins the earlier asks with their reviews.

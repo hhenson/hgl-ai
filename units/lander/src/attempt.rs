@@ -9,7 +9,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 mod train;
-pub(crate) use train::{Mark, Train};
+pub(crate) use train::{Batch, Bounds, Mark, Member, Train};
 
 /// The first line of every mark commit, before the attempt.
 const TITLE: &str = "lander mark";

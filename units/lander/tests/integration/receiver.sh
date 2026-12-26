@@ -85,11 +85,13 @@ fi
 text=$(git show --no-patch --format=%B "$mark" -- | sed -n 3p)
 nonce=$(field nonce)
 [ "$(git show --no-patch --format=%s "$mark" --)" = "lander mark" ] || refuse "no attempt"
-[ "$(field v)" = 1 ] || refuse "an unknown version"
+version=$(field v)
+case $version in 1 | 2) ;; *) refuse "an unknown version" ;; esac
 [ "$(field receiver)" = "$id" ] || refuse "the attempt names another receiver"
 previous=$(git rev-list --no-walk --parents "$mark" -- | cut -d' ' -f2- -s)
 [ "${previous:-$zero}" = "$mark_old" ] || refuse "the mark does not follow the previous one"
 if [ -z "$main" ]; then
+  [ "$version" = 1 ] || refuse "v2 without main"
   [ -z "$(field pr)" ] || refuse "a landing without main"
   [ ! -e "$here/no-fence" ] || refuse "no mark is taken"
   exit 0
@@ -108,6 +110,28 @@ fi
 by=$(field by)
 case $by in rules | override) ;; *) refuse "neither by the rules nor an override" ;; esac
 [ "$(field base)" = "$main_old" ] || refuse "main is not at the attempt's base"
+if [ "$version" = 2 ]; then
+  [ "$count" = 2 ] && [ "$by" = rules ] || refuse "expected one rules push"
+  [ "$(field tip)" = "$main" ] && [ "$(field tree)" = "$(at "$main^{tree}")" ] ||
+    refuse "the gate names another tip"
+  # The fixture receives compact JSON. Only issues (numbers) nest in a member.
+  members=$(printf '%s\n' "$text" | sed 's/^.*"members":\[//;s/}\].*$//')
+  parent=$main_old
+  n=0
+  for text in $(printf '%s\n' "$members" | awk -F '},[{]' '{for(i=1;i<=NF;i++)print $i}'); do
+    pr=$(field pr)
+    merge=$(field merge)
+    [ "$(git rev-list --no-walk --parents "$merge" --)" = "$merge $parent $(field head)" ] ||
+      refuse "wrong train parents"
+    [ "$(field head)" = "$(source_of "$pr")" ] || refuse "a train source moved"
+    [ "$(field visit)" = "$(visit "$pr")" ] || refuse "a train visit changed"
+    [ "$(field facts)" = "$(cat "$here/facts")" ] || refuse "train facts changed"
+    parent=$merge
+    n=$((n + 1))
+  done
+  [ "$n" -gt 1 ] && [ "$parent" = "$main" ] || refuse "incomplete train"
+  exit 0
+fi
 [ "$(git rev-list --no-walk --parents "$main" --)" = "$main $main_old $(field head)" ] ||
   refuse "the merge does not join base and head"
 [ "$(field head)" = "$(source_of "$(field pr)")" ] || refuse "the source branch moved"

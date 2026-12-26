@@ -244,6 +244,7 @@ pub(crate) use gate::{current_visit, platforms};
 pub(crate) use landed::landed_id;
 pub(crate) use renew::{NotRenewed, Renewal, Renewed};
 use train::SavedTrain;
+pub(crate) use train::{MemberCheck, TrainWork};
 
 const OTHER_PRIMARY: &str = "attempt is not bound to this primary";
 const UNSETTLED: &str = "an earlier attempt is not settled";
@@ -663,6 +664,8 @@ struct Kept {
     /// no standing: every look proves each member again.
     train: Vec<Admission>,
     train_gate: Option<TrainGate>,
+    /// Replies are separate from the membership that determines request IDs.
+    train_answers: crate::plan::Asked,
     /// By the request of each `queue-renew` whose answer the kit has not recorded: what
     /// it set aside.
     renewed: BTreeMap<String, Vec<String>>,
@@ -684,6 +687,7 @@ impl Kept {
             gates: Vec::new(),
             train: Vec::new(),
             train_gate: None,
+            train_answers: BTreeMap::new(),
             renewed: BTreeMap::new(),
             untold: None,
         })
@@ -716,6 +720,9 @@ impl Kept {
         }
         if let Some(gate) = &self.train_gate {
             value["train_gate"] = json!(gate);
+            if !self.train_answers.is_empty() {
+                value["train_answers"] = json!(self.train_answers);
+            }
         }
         if !self.renewed.is_empty() {
             value["renewed"] = json!(self.renewed);
@@ -1336,6 +1343,7 @@ impl Journal {
             gates: part(value, "gates")?.unwrap_or_default(),
             train: part(value, "train")?.unwrap_or_default(),
             train_gate: TrainGate::read(value)?,
+            train_answers: part(value, "train_answers")?.unwrap_or_default(),
             renewed: part(value, "renewed")?.unwrap_or_default(),
             untold,
         })
@@ -1829,6 +1837,24 @@ impl Journal {
         self.kept.train_gate.as_ref()
     }
 
+    pub(crate) fn train_answers(&self) -> &crate::plan::Asked {
+        &self.kept.train_answers
+    }
+
+    pub(crate) async fn save_train_answers(
+        &mut self,
+        gate: &TrainGate,
+        replies: crate::plan::Asked,
+    ) -> Result<()> {
+        ensure!(
+            self.train_gate() == Some(gate),
+            "train changed during gate requests"
+        );
+        let mut kept = self.kept.clone();
+        kept.train_answers.extend(replies);
+        self.save(kept).await
+    }
+
     pub(crate) async fn save_train(
         &mut self,
         train: Vec<Admission>,
@@ -1839,6 +1865,9 @@ impl Journal {
         }
         let mut kept = self.kept.clone();
         kept.train = train;
+        if kept.train_gate != gate {
+            kept.train_answers.clear();
+        }
         kept.train_gate = gate;
         self.save(kept).await
     }
@@ -2347,6 +2376,7 @@ impl Journal {
                 &staged,
                 &mark,
                 proof,
+                None,
                 &current_evt,
             )
             .await?;
@@ -2379,6 +2409,7 @@ impl Journal {
                 &record.staged,
                 &record.mark,
                 proof,
+                None,
                 &current_evt,
             )
             .await?;
@@ -2532,7 +2563,11 @@ impl Journal {
         // A former holder stops here even before a successor advances the mark.
         self.require_held()?;
         self.sent = Sent::Yes(None);
-        let pushed = remote.land(&record.staged, &record.mark, next).await?;
+        let mut movement = record.staged.clone();
+        if let Some(train) = &record.train {
+            movement.main.clone_from(&train.attempt.land.base);
+        }
+        let pushed = remote.land(&movement, &record.mark, next).await?;
         if pushed.taken {
             return Ok(());
         }

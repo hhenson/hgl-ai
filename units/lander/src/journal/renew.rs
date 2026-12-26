@@ -1320,6 +1320,11 @@ impl Sorter<'_> {
             Ok(gate) => kept.train_gate = gate,
             Err(e) => dropped.push(format!("train_gate: {e:#}")),
         }
+        match part(raw, "train_answers") {
+            Ok(Some(replies)) => kept.train_answers = replies,
+            Ok(None) => {}
+            Err(e) => dropped.push(format!("train_answers: {e:#}")),
+        }
         Ok(kept)
     }
 

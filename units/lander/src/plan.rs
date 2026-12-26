@@ -2,7 +2,7 @@
 //! answer them. A request's ids follow from the ask, both commits and the
 //! work it replaces, so a restart asks the same request again.
 use crate::{
-    builds::{Change, Want, is_service, platform as stated},
+    builds::{Change, DispatchPass, Want, is_service, platform as stated},
     evidence::{Target, earlier},
     journal::{Work, current_visit},
     landing::Staged,
@@ -196,7 +196,7 @@ pub const LATE: &str = "late: received after its until";
 /// The builder's answer to a gate request. The hub keeps it for the request's
 /// id, so a request that was not taken is sent again under another, from `again`
 /// on: whatever wakes the lander before that, a short fault can still last.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Told {
     Accepted,
     /// It was too late for the builder, which never saw it.
@@ -353,7 +353,7 @@ impl Gate<'_> {
         &self,
         hub: &dyn Hub,
         platform: &str,
-    ) -> Result<Result<Work, BTreeMap<String, String>>> {
+    ) -> Result<Result<(Work, DispatchPass), BTreeMap<String, String>>> {
         let mut refused = BTreeMap::new();
         for verdict in self.events("tester", "evt.tester.verdict").rev() {
             let Some(built) = self
@@ -396,15 +396,18 @@ impl Gate<'_> {
                 change: self.change,
             };
             match want.verdict_state(hub, built, verdict).await {
-                Ok(_) => {
-                    return Ok(Ok(Work {
-                        build: built.place.seq,
-                        verdict: verdict.place.seq,
-                        build_recipe,
-                        test_recipe: self.test_recipe,
-                        packed,
-                        base,
-                    }));
+                Ok(pass) => {
+                    return Ok(Ok((
+                        Work {
+                            build: built.place.seq,
+                            verdict: verdict.place.seq,
+                            build_recipe,
+                            test_recipe: self.test_recipe,
+                            packed,
+                            base,
+                        },
+                        pass,
+                    )));
                 }
                 // Unread is not refuted: the next look reads it again.
                 Err(e) if e.is::<HubError>() => {
@@ -442,7 +445,7 @@ impl Gate<'_> {
     /// that was last asked for. `None`: nothing does yet, and nothing is asked for.
     pub async fn decided(&self, hub: &dyn Hub, platform: &str) -> Result<Option<Work>> {
         let refusals = match self.pass(hub, platform).await? {
-            Ok(work) => return Ok(Some(work)),
+            Ok((work, _)) => return Ok(Some(work)),
             Err(refusals) => refusals,
         };
         let asked = |past: &Past<'_>| {
@@ -465,10 +468,31 @@ impl Gate<'_> {
 
     /// `Err` ends the ask: the gate failed, or was not run.
     pub async fn state(&self, hub: &dyn Hub, platform: &str) -> Result<State> {
-        let refusals = match self.pass(hub, platform).await? {
-            Ok(work) => return Ok(State::Pass(work)),
-            Err(refusals) => refusals,
-        };
+        match self.pass(hub, platform).await? {
+            Ok((work, _)) => Ok(State::Pass(work)),
+            Err(refusals) => self.pending(hub, platform, refusals).await,
+        }
+    }
+
+    /// A train keeps the revisions of every producer behind the pass.
+    pub(crate) async fn train_state(
+        &self,
+        hub: &dyn Hub,
+        platform: &str,
+    ) -> Result<Result<DispatchPass, State>> {
+        ensure!(self.past.is_none(), "a train needs its own gate");
+        match self.pass(hub, platform).await? {
+            Ok((_, pass)) => Ok(Ok(pass)),
+            Err(refusals) => Ok(Err(self.pending(hub, platform, refusals).await?)),
+        }
+    }
+
+    async fn pending(
+        &self,
+        hub: &dyn Hub,
+        platform: &str,
+        refusals: BTreeMap<String, String>,
+    ) -> Result<State> {
         // Asked for on an earlier main, it stays there for as long as that counts.
         let on = |past: &Past<'_>| {
             let main = past.asked_on(&self.ask.request, self.unit, platform)?;

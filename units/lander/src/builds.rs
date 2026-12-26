@@ -26,7 +26,7 @@ pub struct Want<'a> {
     pub change: Option<&'a Change>,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DispatchPass {
     pub build: u64,
     pub verdict: u64,

@@ -1,7 +1,7 @@
-//! Form a train and optionally exercise a one-unit gate without landing (#6010).
+//! Form, gate and dispatch a train in an isolated integration run (#6010).
 //! Only the integration tier selects this path.
 use super::*;
-use crate::journal::{Admission, TrainGate};
+use crate::journal::{Admission, MemberCheck, TrainGate, TrainWork};
 use crate::landing::lander_identity;
 use sha2::{Digest, Sha256};
 
@@ -10,6 +10,7 @@ pub(super) struct Train {
     members: Vec<Staged>,
     paths: Vec<BTreeSet<String>>,
     gate: bool,
+    dispatch: bool,
     active: usize,
     passed: bool,
 }
@@ -130,21 +131,27 @@ impl Lander {
     /// or ordinary service loop enables the preview.
     #[cfg(feature = "integration")]
     pub async fn preview_train(&self, repo: &str) -> Result<Vec<Staged>> {
-        Ok(self.preview(repo, false).await?.members)
+        Ok(self.preview(repo, false, false).await?.members)
     }
 
     /// Exercise the real gate against scripted peers. No main update.
     #[cfg(feature = "integration")]
     pub async fn preview_train_gate(&self, repo: &str) -> Result<(Vec<Staged>, bool)> {
-        let train = self.preview(repo, true).await?;
+        let train = self.preview(repo, true, false).await?;
         Ok((train.members, train.passed))
     }
 
     #[cfg(feature = "integration")]
-    async fn preview(&self, repo: &str, gate: bool) -> Result<Train> {
+    pub async fn exercise_train(&self, repo: &str) -> Result<bool> {
+        Ok(self.preview(repo, true, true).await?.passed)
+    }
+
+    #[cfg(feature = "integration")]
+    async fn preview(&self, repo: &str, gate: bool, dispatch: bool) -> Result<Train> {
         let mut lane = Lane::new(repo.to_owned());
         lane.train = Some(Train {
             gate,
+            dispatch,
             ..Train::default()
         });
         let (again, trouble) = self.round(&mut lane).await?;
@@ -172,6 +179,7 @@ impl Lander {
             )
         };
         let mut plan = None;
+        let mut candidates = Vec::new();
         let limit = active.as_ref().map_or(usize::MAX, |a| a.members.len());
         // Preserve first admission through restarts. Queue order breaks
         // ties between changes first found ready in this look.
@@ -187,12 +195,20 @@ impl Lander {
             if judged.stands && judged.standing.only_gate_open() && judged.standing.end().is_none()
             {
                 let train = lane.train.as_mut().expect("preview");
-                let visit = asked.map_err(anyhow::Error::msg)?.visit;
+                let answered = asked.map_err(anyhow::Error::msg)?;
+                let visit = answered.visit.clone();
                 if train.gate && ready.len() < limit {
                     let remote = lane.remotes.as_ref().context("no Git remotes")?;
-                    match train.plan(&remote.ws, &judged, ask, view).await {
+                    match train.plan(&remote.ws, &judged, ask).await {
                         Ok(next) => {
                             plan = Some(next);
+                            candidates.push(Candidate {
+                                ask,
+                                answered,
+                                view,
+                                scope: judged.scope.clone(),
+                                rows: judged.rows.clone(),
+                            });
                             ready.push(train.admit(ask, visit, &mut judged)?);
                         }
                         Err(e) if e.is::<Unmet>() => judged.standing.replace(5, e),
@@ -257,12 +273,21 @@ impl Lander {
             "train queue changed"
         );
         journal.save_train(ready, gate.clone()).await?;
+        let answers = journal.train_answers().clone();
         drop(slot);
         if let (Some(plan), Some(gate)) = (plan, gate) {
             let remote = lane.remotes.as_ref().context("no Git remotes")?;
-            train.passed = self
-                .train_gate(s, r, remote, &gate, plan, &lane.asked)
+            let view = &candidates.last().context("missing train evidence")?.view;
+            let work = self
+                .train_gate(s, r, remote, &gate, plan, view, &answers)
                 .await?;
+            train.passed = work.is_some();
+            if train.dispatch
+                && let Some(work) = work
+            {
+                let mark = lane.mark.take().context("no train mark")?;
+                return Box::pin(self.land_train(s, r, remote, mark, work, &candidates)).await;
+            }
         }
         for (ask, place, mut judged) in statuses {
             train.describe(ask.pr, &mut judged);
@@ -281,20 +306,13 @@ impl Lander {
 struct Tip {
     ask: LandAsk,
     staged: Staged,
-    view: View,
     change: Change,
     recipe: u64,
     platforms: Vec<String>,
 }
 
 impl Train {
-    async fn plan(
-        &self,
-        ws: &GitWorkspace,
-        judged: &Judged,
-        ask: &LandAsk,
-        view: View,
-    ) -> Result<Tip> {
+    async fn plan(&self, ws: &GitWorkspace, judged: &Judged, ask: &LandAsk) -> Result<Tip> {
         let [target] = judged.targets.as_slice() else {
             return Err(on(5, "train gates need multi-unit support"));
         };
@@ -329,7 +347,6 @@ impl Train {
         Ok(Tip {
             ask: ask.clone(),
             staged,
-            view,
             change,
             recipe: plan::recipe_rev(tests.as_bytes()),
             platforms: target.platforms.clone(),
@@ -338,6 +355,7 @@ impl Train {
 }
 
 impl Lander {
+    #[allow(clippy::too_many_arguments)]
     async fn train_gate(
         &self,
         s: &Settings,
@@ -345,10 +363,11 @@ impl Lander {
         remote: &Remotes,
         active: &TrainGate,
         mut tip: Tip,
+        view: &View,
         asked: &plan::Asked,
-    ) -> Result<bool> {
+    ) -> Result<Option<TrainWork>> {
         let originals =
-            complete_originals(&tip.view.events, &tip.view.passed).map_err(anyhow::Error::msg)?;
+            complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
         let after = active
             .members
             .iter()
@@ -372,18 +391,25 @@ impl Lander {
             recorded: None,
         };
         let mut requests = Vec::new();
-        let mut passed = true;
+        let mut passes = Vec::new();
         ensure!(!active.platforms.is_empty(), "no train platforms");
         for platform in &active.platforms {
-            match gate.state(self.hub.as_ref(), platform).await? {
-                State::Pass(_) => continue,
-                State::Open(draft) | State::Unheard(draft) => requests.push(*draft),
-                State::Held(_) | State::Building(_) | State::Testing(_) => {}
+            match gate.train_state(self.hub.as_ref(), platform).await? {
+                Ok(pass) => passes.push(pass),
+                Err(State::Open(draft) | State::Unheard(draft)) => requests.push(*draft),
+                Err(State::Held(_) | State::Building(_) | State::Testing(_)) => {}
+                Err(State::Pass(_)) => anyhow::bail!("missing train pass revisions"),
             }
-            passed = false;
         }
         if requests.is_empty() {
-            return Ok(passed);
+            return Ok((passes.len() == active.platforms.len()).then(|| TrainWork {
+                gate: active.clone(),
+                unit: GateUnit {
+                    unit: plan::REPOSITORY.into(),
+                    platforms: active.platforms.clone(),
+                },
+                passes,
+            }));
         }
         let head = &tip.ask.head;
         let name = crate::landing::ahead_ref(head);
@@ -404,6 +430,8 @@ impl Lander {
         );
         drop(slot);
         let until = hgl_ai_kit::clock::whole_second_up(self.now() + seconds(s.figures.ask_seconds));
+        let mut replies = plan::Asked::new();
+        let mut error = None;
         for answer in join_all(
             requests
                 .into_iter()
@@ -411,12 +439,142 @@ impl Lander {
         )
         .await
         {
-            let (_, told) = answer?;
-            ensure!(
-                matches!(told, Told::Accepted),
-                "train gate was not accepted: {told:?}"
-            );
+            match answer {
+                Ok((id, told)) => {
+                    replies.insert(id, (tip.ask.request.clone(), told));
+                }
+                Err(e) => error = Some(e),
+            }
         }
-        Ok(false)
+        if !replies.is_empty() {
+            let mut slot = r.slot.lock().await;
+            let journal = self.journal(&mut slot, &tip.ask.repo, &s.figures).await?;
+            journal.refresh().await?;
+            journal.save_train_answers(active, replies).await?;
+        }
+        if let Some(e) = error {
+            return Err(e);
+        }
+        Ok(None)
+    }
+}
+
+struct Candidate<'a> {
+    ask: &'a LandAsk,
+    answered: Asked,
+    view: View,
+    scope: Vec<String>,
+    rows: Value,
+}
+
+impl Lander {
+    async fn land_train(
+        &self,
+        s: &Settings,
+        r: &Repo,
+        remote: &Remotes,
+        mark: String,
+        work: TrainWork,
+        candidates: &[Candidate<'_>],
+    ) -> Result<()> {
+        let repo = &candidates.first().context("empty train")?.ask.repo;
+        let full = s.full(repo);
+        let empty = Works::new();
+        let holds = || self.settings.current().hold_labels;
+        let concerns = |m: &Message| {
+            candidates
+                .iter()
+                .any(|c| m.place.seq > c.view.through && c.view.concerns(m))
+        };
+        let news = || {
+            r.heard
+                .lock()
+                .expect("heard")
+                .iter()
+                .flatten()
+                .any(concerns)
+        };
+        let last = candidates
+            .iter()
+            .map(|c| c.view.through)
+            .min()
+            .context("no train history")?;
+        let scopes: Vec<Vec<_>> = candidates
+            .iter()
+            .map(|c| c.scope.iter().map(String::as_str).collect())
+            .collect();
+        let mut checks = Vec::new();
+        for ((c, scope), member) in candidates.iter().zip(&scopes).zip(&work.gate.members) {
+            let gate = Gate {
+                asked: Ok(&c.answered),
+                events: &c.view.events,
+                passed: &c.view.passed,
+                settings: &s.landing,
+                scope,
+                full_repo: &full,
+                issues: &c.view.issues,
+                risk_wait: seconds(s.figures.risk_seconds),
+                hold_labels: &holds,
+                limits: s.figures.review(),
+                unit: plan::REPOSITORY,
+                rows: Some(&c.rows),
+                checks: s.checks.as_deref(),
+                work: &empty,
+                revoked: &|_, _| false,
+                news: &news,
+                held: &|| Box::pin(async { Ok(()) }),
+            };
+            // Do not block a withdrawal while the forge refreshes risk.
+            let proving = {
+                let mut slot = r.slot.lock().await;
+                ensure!(slot.fenced, "lost train fence");
+                let journal = self.journal(&mut slot, repo, &s.figures).await?;
+                journal.proving(remote, &gate, &member.staged).await?
+            };
+            let proof = proving.wait(&gate).await?;
+            checks.push(MemberCheck {
+                ask: c.ask,
+                gate,
+                proof,
+                through: c.view.through,
+            });
+        }
+        let mut slot = r.slot.lock().await;
+        ensure!(slot.fenced, "lost train fence");
+        let journal = self.journal(&mut slot, repo, &s.figures).await?;
+        let through = Cell::new(last);
+        let tail = async || {
+            self.same_evt().await?;
+            let place = self.hub.events_tail().await?.seq;
+            self.tail.fetch_max(place, Ordering::Relaxed);
+            ensure!(place >= through.get(), "train event history moved back");
+            for seq in through.get() + 1..=place {
+                let event = self.hub.read_at(&Place::new(hub::EVENTS, seq)).await?;
+                ensure!(
+                    event.as_ref().is_some_and(|m| !concerns(m)),
+                    "news during train dispatch"
+                );
+            }
+            through.set(place);
+            Ok(place)
+        };
+        *r.heard.lock().expect("heard") = Some(Vec::new());
+        let result = journal
+            .dispatch_train(remote, mark, work, &checks, tail)
+            .await;
+        *r.heard.lock().expect("heard") = None;
+        settle(journal, remote, |j| self.show_count(repo, j)).await?;
+        self.show_count(repo, journal);
+        if candidates.iter().any(|c| {
+            journal
+                .queue()
+                .asks()
+                .iter()
+                .any(|a| a.request == c.ask.request)
+        }) {
+            result?;
+            anyhow::bail!("train did not land");
+        }
+        Ok(())
     }
 }

@@ -63,6 +63,12 @@ impl Mark {
 }
 
 impl Train {
+    pub(crate) fn message(&self) -> Result<String> {
+        let value = serde_json::to_value(self)?;
+        Self::read(value.clone())?;
+        Ok(format!("{TITLE}\n\n{value}\n"))
+    }
+
     pub(crate) fn read(value: Value) -> Result<Self> {
         ensure!(
             schema::accepts("landing-attempt.v2", &value),

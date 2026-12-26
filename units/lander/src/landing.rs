@@ -123,12 +123,16 @@ impl Remotes {
 
     /// The mark commit of an attempt, after the mark `previous`.
     pub async fn mark(&self, previous: &str, attempt: &Attempt) -> Result<String> {
+        self.mark_message(previous, &attempt.message()?).await
+    }
+
+    pub(crate) async fn mark_message(&self, previous: &str, message: &str) -> Result<String> {
         let parents: &[&str] = if previous.is_empty() {
             &[]
         } else {
             &[previous]
         };
-        self.empty_commit(&attempt.message()?, parents).await
+        self.empty_commit(message, parents).await
     }
 
     pub(crate) async fn required_main(&self) -> Result<String> {

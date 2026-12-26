@@ -15,6 +15,8 @@ pub(super) struct Reviewed {
     pub ask: LandAsk,
     pub staged: Staged,
     pub review: Judgement,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<crate::contract_read::Read>,
 }
 
 impl SavedTrain {
@@ -25,7 +27,6 @@ impl SavedTrain {
             train.nonce == record.nonce
                 && (train.receiver == record.primary || record.state != State::Dispatched)
                 && record.over.is_none()
-                && record.read.is_none()
                 && record.unit.unit == crate::plan::REPOSITORY
                 && record.proofs.len() == record.unit.platforms.len()
                 && record.proofs.iter().all(|p| p.main.is_none())
@@ -128,5 +129,262 @@ impl Record {
             "train mark and primary main disagree"
         );
         Ok(accepted)
+    }
+}
+
+/// The pass is for the ordered membership and the exact proposed tip.
+pub(crate) struct TrainWork {
+    pub gate: TrainGate,
+    pub unit: GateUnit,
+    pub passes: Vec<crate::builds::DispatchPass>,
+}
+
+pub(crate) struct MemberCheck<'a> {
+    pub ask: &'a LandAsk,
+    pub gate: Gate<'a>,
+    pub proof: Proof,
+    pub through: u64,
+}
+
+/// One set of bounds for the receiver. Keep the earliest observation of a
+/// shared subject. A replacement stream invalidates the entire decision.
+fn combined(evidence: Vec<attempt::Evidence>) -> Result<attempt::Bounds> {
+    let settings = evidence.first().context("empty train")?.settings.clone();
+    let mut hub = BTreeMap::new();
+    let mut streams = BTreeMap::new();
+    for member in evidence {
+        ensure!(member.settings == settings, "landing settings changed");
+        for bound in member.hub {
+            let created = streams.entry(bound.stream.clone()).or_insert(bound.created);
+            ensure!(*created == bound.created, "evidence stream replaced");
+            let key = (bound.stream.clone(), bound.subject.clone());
+            hub.entry(key)
+                .and_modify(|first: &mut attempt::Bound| first.after = first.after.min(bound.after))
+                .or_insert(bound);
+        }
+    }
+    Ok(attempt::Bounds {
+        settings,
+        hub: hub.into_values().collect(),
+    })
+}
+
+impl Journal {
+    /// The activation path stays closed. Integration tests exercise this
+    /// with the same lease, receiver questions and recovery as singles.
+    pub(crate) async fn dispatch_train(
+        &mut self,
+        remote: &Remotes,
+        mark: String,
+        work: TrainWork,
+        checks: &[MemberCheck<'_>],
+        tail: impl AsyncFn() -> Result<u64>,
+    ) -> Result<()> {
+        self.sent = Sent::No;
+        let members = &work.gate.members;
+        let base = &members.first().context("empty train")?.staged.main;
+        let tip = &members.last().context("empty train")?.staged;
+        let last = checks.last().context("missing train checks")?;
+        let primary = self.primary(remote, &last.gate).await?;
+        self.refresh().await?;
+        ensure!(
+            !self.outstanding() && self.overriding().is_none(),
+            UNSETTLED
+        );
+        ensure!(
+            checks.len() == members.len()
+                && self.train_gate() == Some(&work.gate)
+                && self.train().starts_with(members)
+                && work.unit.platforms == work.gate.platforms,
+            "train changed before dispatch"
+        );
+        self.unspent(tip, &mark, &primary)?;
+        let mut kept = self.kept.clone();
+        let active = kept.queue.begin(last.ask)?;
+        let hub = self.hub.clone();
+        let mut decisions = Vec::new();
+        let mut reviewed = Vec::new();
+        let mut entries = Vec::new();
+        let mut overlaps = Vec::new();
+        let mut observations = Vec::new();
+        for (member, check) in members.iter().zip(checks) {
+            let staged = &member.staged;
+            let asked = check.gate.asked.map_err(|why| anyhow::anyhow!("{why}"))?;
+            ensure!(asked.receiver == primary, OTHER_PRIMARY);
+            ensure!(
+                asked.visit == member.visit
+                    && asked.after <= member.after
+                    && self.to_dispatch(staged)? == *check.ask
+                    && check.ask.request == member.request,
+                "train member changed"
+            );
+            let (decision, _) = check
+                .gate
+                .check(
+                    hub.as_ref(),
+                    remote,
+                    check.ask,
+                    staged,
+                    &mark,
+                    &check.proof,
+                    Some((base, &work)),
+                    async || Ok(check.through),
+                )
+                .await?;
+            observations.push(decision.before(hub.as_ref()).await?);
+            reviewed.push(Reviewed {
+                ask: check.ask.clone(),
+                staged: staged.clone(),
+                review: decision.review.clone(),
+                read: decision.read.clone(),
+            });
+            entries.push(attempt::Member {
+                pr: staged.pr,
+                head: staged.head.clone(),
+                visit: asked.visit.clone(),
+                merge: staged.merge.clone(),
+                issues: asked.issues.clone(),
+                facts: asked.facts.clone(),
+            });
+            overlaps.extend(member.overlaps.iter().map(|pr| [*pr, staged.pr]));
+            decisions.push(decision);
+        }
+        let read = tail().await?;
+        let mut evidence = Vec::new();
+        for ((decision, before), check) in decisions.iter().zip(observations).zip(checks) {
+            evidence.push(decision.evidence(
+                check.gate.asked.map_err(|why| anyhow::anyhow!("{why}"))?,
+                before,
+                read,
+            ));
+        }
+        let nonce = hub::new_id();
+        let final_review = reviewed.pop().context("missing final review")?;
+        let (train, message) = if reviewed.is_empty() {
+            // A one-member train still uses the single-landing contract.
+            kept.train_gate = None;
+            let entry = entries.pop().context("missing member")?;
+            let land = Land {
+                pr: tip.pr,
+                base: base.clone(),
+                head: tip.head.clone(),
+                visit: entry.visit,
+                by: By::Rules,
+                evidence: evidence.pop(),
+            };
+            (None, Attempt::new(&primary, &nonce, Some(land)).message()?)
+        } else {
+            let attempt = attempt::Train {
+                v: 2,
+                receiver: primary.clone(),
+                nonce: nonce.clone(),
+                land: attempt::Batch {
+                    by: By::Rules,
+                    base: base.clone(),
+                    tip: tip.merge.clone(),
+                    tree: tip.tree.clone(),
+                    members: entries,
+                    evidence: combined(evidence)?,
+                },
+            };
+            let message = attempt.message()?;
+            let saved = SavedTrain {
+                attempt,
+                prefix: reviewed,
+                overlaps,
+            };
+            (Some(Box::new(saved)), message)
+        };
+        let record = Record {
+            ask: active,
+            staged: tip.clone(),
+            primary,
+            mark,
+            nonce,
+            review: final_review.review,
+            read: final_review.read,
+            train,
+            unit: work.unit.clone(),
+            proofs: decisions.last().context("missing pass")?.proofs(),
+            over: None,
+            state: State::Dispatched,
+        };
+        record.validate(&self.repo)?;
+        kept.attempt = Some(record.clone());
+        self.save(kept).await?;
+        self.refresh().await?;
+        // Recheck every member after saving. All observations predate this
+        // second collect, including the bounds on sets of documents.
+        let mut policies = Vec::new();
+        for ((member, check), decision) in members.iter().zip(checks).zip(&decisions) {
+            let (current, facts) = check
+                .gate
+                .check(
+                    hub.as_ref(),
+                    remote,
+                    check.ask,
+                    &member.staged,
+                    &record.mark,
+                    &check.proof,
+                    Some((base, &work)),
+                    async || Ok(check.through),
+                )
+                .await?;
+            ensure!(&current == decision, "train decision changed");
+            remote.ready(&member.staged, &record.mark).await?;
+            policies.push(
+                current
+                    .before_acceptance(hub.as_ref(), &facts, check.gate.settings)
+                    .await?,
+            );
+        }
+        let next = remote.mark_message(&record.mark, &message).await?;
+        self.refresh().await?;
+        tail().await?;
+        for decision in &decisions {
+            decision.unchanged(hub.as_ref()).await?;
+        }
+        for ((check, decision), rules) in checks.iter().zip(&decisions).zip(&policies) {
+            let gate = &check.gate;
+            decision.settled(
+                gate.settings,
+                rules,
+                &self.repo,
+                hub.clock().now(),
+                &(gate.hold_labels)(),
+            )?;
+            ensure!(!(gate.news)(), "news of the train during the last checks");
+        }
+        self.push(remote, &record, &next).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_bounds_keep_the_earliest_place_and_one_stream_creation() -> Result<()> {
+        let member = |after| attempt::Evidence {
+            issues: vec![],
+            facts: "facts".into(),
+            settings: "same".into(),
+            hub: vec![attempt::Bound {
+                stream: "EVT".into(),
+                subject: "evt.roles.receipt".into(),
+                created: Time::UNIX_EPOCH,
+                after,
+            }],
+        };
+        let merged = combined(vec![member(9), member(4), member(7)])?;
+        assert_eq!(merged.hub, member(4).hub);
+        let mut changed = member(7);
+        changed.settings = "other".into();
+        assert!(combined(vec![member(4), changed]).is_err());
+        let mut remade = member(1);
+        remade.hub[0].subject = "evt.builder.built".into();
+        remade.hub[0].created = Time::from_timestamp(1, 0).unwrap();
+        assert!(combined(vec![member(4), remade]).is_err());
+        Ok(())
     }
 }
