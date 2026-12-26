@@ -663,3 +663,42 @@ async fn a_passed_artifact_request_goes_by_the_packages_at_its_admission() {
 }
 
 crate::integration_items!("src_service_tests_hosts_placement.rs");
+
+#[tokio::test(start_paused = true)]
+async fn placement_uses_local_grants_and_only_the_current_peer_row() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    up(&memory, MAC).await;
+    let worker = pair(&site, "x86_64").await;
+    let h = site.h.as_ref();
+    let b = ready(FIRST).body;
+    let choose = || worker.select(h, &b, None, None);
+    let row = |owner, used| json!({"owner":owner,"in_force":{"figures":{"slots":1}},"used":used});
+    h.doc_create("doc.builder.resources.host-a", row(1, 0))
+        .await
+        .unwrap();
+    let hold = worker.slots.acquire().await.unwrap();
+    assert_eq!(choose().await.unwrap().as_deref(), Some(MAC));
+    drop(hold);
+
+    let peer = memory.connect("builder.host-b");
+    peer.doc_create(&owner::owner_doc(MAC), json!({"epoch":2}))
+        .await
+        .unwrap();
+    let name = "doc.builder.resources.host-b";
+    let old = peer.doc_create(name, row(1, 1)).await.unwrap();
+    let bridge = memory.connect(&memory.identity_of("bridge", MAC));
+    bridge
+        .doc_create(
+            "doc.bridge.load.host-b",
+            json!({
+                "at": hgl_ai_kit::clock::utc_stamp(h.clock().now()),
+                "every_s":60, "now":{"load_1":1}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(choose().await.unwrap().as_deref(), Some(MAC));
+    peer.doc_update(name, row(2, 1), old).await.unwrap();
+    assert_eq!(choose().await.unwrap().as_deref(), Some(LINUX));
+}

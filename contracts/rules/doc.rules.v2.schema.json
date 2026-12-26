@@ -1183,14 +1183,19 @@
             "maximum": 1000
           }
         },
+        "slots": {
+          "type": "object",
+          "description": "Live run limit by host. Falls back to concurrency. Running work finishes after a decrease.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}
+        },
         "step_jobs": {
           "type": "object",
-          "description": "Default jobs per step by host.",
+          "description": "Default CPU ceiling per step by host. Defaults to 8 and is clamped to the execution host.",
           "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 1024}
         },
         "jobs_by_step": {
           "type": "object",
-          "description": "Exact job counts by host, then step name. Overrides the recipe.",
+          "description": "CPU ceilings by host, then step name. Overrides the recipe.",
           "additionalProperties": {
             "type": "object",
             "description": "Keys must be valid step names matching ^[a-z0-9][a-z0-9_.-]{0,39}$.",
@@ -1208,7 +1213,7 @@
         },
         "step_sdk_jobs": {
           "type": "object",
-          "description": "The most jobs of an SDK installation. 0: no limit.",
+          "description": "Retired. Accepted for older documents.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,
@@ -1226,7 +1231,7 @@
         },
         "step_cpu_sample_ms": {
           "type": "object",
-          "description": "The shortest interval of the average reading of idle cores, in milliseconds. Never off.",
+          "description": "Retired. Accepted for older documents.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 100,
@@ -1235,7 +1240,7 @@
         },
         "step_cpu_burst_ms": {
           "type": "object",
-          "description": "The same for the recent reading, which dispatches this close together share. Never off.",
+          "description": "Retired. Accepted for older documents.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 10,
@@ -1280,7 +1285,7 @@
         },
         "step_wait_report_cores": {
           "type": "object",
-          "description": "Added (hgl-ai#3249): the same for the idle cores. Default 16. 0: each figure that moved counts; a look at which none moved still writes nothing.",
+          "description": "Retired. Accepted for older documents.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,
@@ -1320,14 +1325,19 @@
             "maximum": 4294967295
           }
         },
+        "slots": {
+          "type": "object",
+          "description": "Live run limit by host. Falls back to concurrency. Running work finishes after a decrease.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}
+        },
         "step_jobs": {
           "type": "object",
-          "description": "Default jobs per step by host.",
+          "description": "Default CPU ceiling per step by host. Defaults to 8 and is clamped to the execution host.",
           "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 1024}
         },
         "jobs_by_step": {
           "type": "object",
-          "description": "Exact job counts by host, then step name. Overrides the recipe.",
+          "description": "CPU ceilings by host, then step name. Overrides the recipe.",
           "additionalProperties": {
             "type": "object",
             "description": "Keys must be valid step names matching ^[a-z0-9][a-z0-9_.-]{0,39}$.",

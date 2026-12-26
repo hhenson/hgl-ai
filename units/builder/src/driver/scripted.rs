@@ -2307,10 +2307,7 @@ fn a_reported_wait_is_looked_at_again_only_after_a_wake() {
         }
         let _ = looked.send(());
         Ok(super::capacity::Capacity {
-            idle_measured: true,
-            since: None,
             bytes: if look % 2 == 1 { 11 << 30 } else { 13 << 30 },
-            cores: 32,
         })
     });
     let peer = host.build().client(|| {});
@@ -2601,7 +2598,7 @@ fn a_fence_before_or_during_a_step_returns_a_partial_build_for_redelivery() {
 }
 
 #[test]
-fn a_failed_prerequisites_group_does_not_take_idle_cores() {
+fn a_failed_prerequisites_group_does_not_take_a_worker() {
     let mut host = super::admission::Host::new(12 << 30, 12, false);
     std::sync::Arc::get_mut(&mut host).unwrap().profiles = true;
     let mut build = pooled_build(
@@ -2892,15 +2889,15 @@ fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
 }
 
 #[test]
-fn an_oversized_request_refuses_the_recipe_before_any_program_starts() {
+fn a_larger_ceiling_is_clamped_before_the_step_starts() {
     let host = super::admission::Host::new(64 << 30, 8, true);
     let mut build = Build::new(&[("first", &[]), ("second", &[])]);
     build.opts.admission = Some(host.build());
     build.recipe.steps[1].jobs = Some(9);
-    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| panic!("started an invalid recipe"));
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
     let result = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
-    assert_eq!(result.status, BuildStatus::NotRun);
-    assert!(result.reason.unwrap().contains("8 processors"));
+    assert_eq!(result.status, BuildStatus::Pass);
+    assert_eq!(result.steps[1].jobs, Some(8));
 }
 
 #[test]
@@ -2951,6 +2948,7 @@ fn unaudited_steps_are_exclusive_barriers_even_across_distinct_groups() {
     build.recipe.steps[1].parallel_safe = false;
     for s in &mut build.recipe.steps {
         s.memcap_gb = Some(44);
+        s.jobs = Some(1);
     }
     let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
         assert_eq!(step.mem_bytes, 44 << 30);
@@ -3356,10 +3354,21 @@ fn a_backfill_leaves_the_shown_wait_in_place() {
     ];
     let build = pooled_build(&host, &steps);
     let queued = Gate::new();
-    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+    let stop = Cancel::default();
+    let (started, start) = std::sync::mpsc::channel();
+    let exec = Script(|step: &StepSpec, _: &Path, cancel: &Cancel| {
         match step.name.as_str() {
-            "first" => queued.wait(),
-            "small" => drop(held.lock().unwrap().take()),
+            "first" => {
+                let tx = queued.tx.clone();
+                let _guard = cancel.hook(move || {
+                    let _ = tx.send(());
+                });
+                queued.wait();
+            }
+            "small" => {
+                let _ = started.send(());
+                drop(held.lock().unwrap().take());
+            }
             _ => {}
         }
         pass()
@@ -3370,10 +3379,20 @@ fn a_backfill_leaves_the_shown_wait_in_place() {
             host.wait_for_queued();
             queued.open();
         });
-        build.run::<3>(&exec, &Cancel::default(), |s| {
+        let guard = stop.clone();
+        scope.spawn(move || {
+            let limit = std::time::Duration::from_secs(60);
+            // test-sleeps: exception: cancel a hung build if backfill never starts small.
+            if start.recv_timeout(limit).is_err() {
+                guard.cancel();
+            }
+        });
+        let result = build.run::<3>(&exec, &stop, |s| {
             let small = s.steps.iter().any(|st| st.name == "small");
             seen.push((small, s.admission.as_ref().map(|w| w.step.clone())));
-        })
+        });
+        let _ = started.send(());
+        result
     });
     assert_eq!(statuses(&result.summary), [StepStatus::Pass; 3]);
     let start = seen.iter().find(|(small, _)| *small).unwrap();
@@ -3517,4 +3536,45 @@ fn checks_compile_receives_only_the_prepared_proof_base() {
             assert!(ran.is_empty());
         }
     }
+}
+
+#[test]
+fn backfill_reports_only_waiters_that_can_run_beside_it() {
+    let mut host = super::admission::Host::new(12 << 30, 32, true);
+    let _time = host.script_clock();
+    let peer = host.build().client(|| {});
+    let held = peer.take(8 << 30, false).unwrap();
+    hgl_ai_kit::testing::admission::backfill(held, |steps, show| {
+        let build = pooled_build(&host, steps);
+        let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+        let result = build.run::<3>(&exec, &Cancel::default(), |s| {
+            let mut waits = Vec::new();
+            if let Some(wait) = &s.admission {
+                waits.push(wait.step.clone());
+                waits.extend(wait.other_jobs.keys().cloned());
+            }
+            show(waits);
+        });
+        assert_eq!(statuses(&result.summary), [StepStatus::Pass; 3]);
+    });
+}
+
+#[test]
+fn a_transient_width_change_cannot_omit_the_final_step() {
+    let mut host = super::admission::Host::new(12 << 30, 16, true);
+    let _time = host.script_clock();
+    let build = pooled_build(&host, &[("first", 1, None), ("required", 1, None)]);
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+    let mut changed = false;
+    let result = build.run::<8>(&exec, &Cancel::default(), |s| {
+        if !changed && statuses(s) == [StepStatus::Pass] {
+            // The scheduler sees eight places both before and after the locked check.
+            assert_eq!(host.build().width(), 8);
+            *host.next_admission_width.lock().unwrap() = Some(1);
+            changed = true;
+        }
+    });
+    assert!(changed && host.next_admission_width.lock().unwrap().is_none());
+    assert_eq!(result.summary.status, BuildStatus::Pass);
+    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 2]);
 }

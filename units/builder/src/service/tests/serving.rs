@@ -1967,7 +1967,14 @@ async fn a_held_step_starts_when_the_rules_document_changes_its_figure() {
     }
 
     let good = set(json!({"step_pool_gib":{"host-a":40,"host-b":7},"later":{"host-a":1}})).await;
-    let row = next().await;
+    // Grants and releases also publish rows, including the previous revision.
+    let mut applied = async |revision: u64| loop {
+        let row = next().await;
+        if row["in_force"]["rules_revision"] == revision {
+            return row;
+        }
+    };
+    let row = applied(good).await;
     assert_eq!(row["in_force"]["figures"]["step_pool_gib"], 40, "{row}");
     assert_eq!(row["in_force"]["rules_revision"], good);
     assert_eq!(
@@ -1979,9 +1986,17 @@ async fn a_held_step_starts_when_the_rules_document_changes_its_figure() {
     site.worker.drained().await;
 
     // Without the row the host file's figure is in force again.
-    set(json!({})).await;
-    let row = next().await;
+    let reset = set(json!({})).await;
+    let row = applied(reset).await;
     assert_eq!(row["in_force"]["figures"], start["in_force"]["figures"]);
+    // Both values clamp to the same site count. The saved set must name
+    // the rules revision that actually supplied it.
+    for jobs in [5, 6] {
+        let revision = set(json!({"step_jobs":{"host-a":jobs}})).await;
+        let row = applied(revision).await;
+        assert_eq!(row["in_force"]["figures"]["step_jobs"], 2);
+        assert_eq!(row["in_force"]["set"]["step_jobs"], jobs);
+    }
     shown.0.abort();
 }
 
@@ -2023,6 +2038,7 @@ async fn a_restart_keeps_the_last_good_figures_and_shows_its_own_alone() {
         let (figures, _) = next.lane.pool().unwrap().figures();
         assert_eq!(figures["step_backfill_seconds"], 60, "{figures}");
         assert_eq!(figures["step_small_mib"], 7, "{figures}");
+        assert_eq!(figures["step_jobs"], 2);
         next.shows.send_replace(Some(epoch));
         let row = follow(&next).await;
         assert_eq!(row["owner"], epoch);

@@ -16,6 +16,8 @@
       "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
       "description": "The builder's host, as in the key."
     },
+    "used": {"type": "integer", "minimum": 0},
+    "waiting": {"type": "integer", "minimum": 0},
     "owner": {
       "type": "integer",
       "description": "The epoch of the builder's start that wrote it. A former start writes it no more."

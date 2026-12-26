@@ -12,6 +12,7 @@ use std::{
     },
 };
 
+pub(crate) const PROCESSORS: usize = 2;
 pub(crate) const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const TREE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const RECIPE: &str = "dddddddddddddddddddddddddddddddddddddddd";

@@ -1026,16 +1026,15 @@ impl Lane {
         ]))
     }
 
-    pub(crate) fn processors(&self) -> Result<usize> {
-        self.site_processors
-            .context("execution site processor count unavailable")
+    pub(crate) fn processors(&self) -> usize {
+        self.site_processors.unwrap_or(usize::MAX)
     }
 
     fn check_jobs(&self, recipe: &Recipe) -> Result<()> {
         if let Some(host) = &self.admission {
             host.check_jobs(recipe, self.exec.platform())
         } else {
-            let processors = self.processors()?;
+            let processors = self.processors();
             self.serial_jobs.read().unwrap().check_recipe(
                 recipe,
                 self.exec.platform(),
@@ -1335,14 +1334,16 @@ impl Lane {
             without.is_none_or(|n| n == "pack" || recipe.steps.iter().any(|s| s.name == n)),
             "unknown omitted step"
         );
-        if self.admission.is_none() {
-            let processors = self.processors()?;
-            self.serial_jobs
-                .read()
-                .unwrap()
+        let serial_sdk_jobs = if self.admission.is_none() {
+            let processors = self.processors();
+            let rules = self.serial_jobs.read().unwrap();
+            rules
                 .set_jobs(&mut recipe, platform, &self.arch, processors)
                 .map_err(anyhow::Error::msg)?;
-        }
+            Some(rules.jobs.min(processors))
+        } else {
+            None
+        };
         let cxx_active = cxx_active(
             purpose,
             !pins.is_empty(),
@@ -1351,6 +1352,7 @@ impl Lane {
             only.as_deref(),
         );
         let opts = Options {
+            serial_sdk_jobs,
             left_out,
             without: without.map(str::to_owned),
             // Explicit steps are no implicit iteration; strict guards still need a base.

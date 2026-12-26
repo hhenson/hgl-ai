@@ -362,7 +362,11 @@ impl Lane {
         Self::with_method(cfg, Method::detect())
     }
     pub fn with_method(cfg: Settings, method: Method) -> Result<Self> {
-        Self::with_processors(cfg, method, std::thread::available_parallelism()?.get())
+        Self::with_processors(
+            cfg,
+            method,
+            std::thread::available_parallelism().map_or(usize::MAX, usize::from),
+        )
     }
     pub(crate) fn with_processors(
         cfg: Settings,
@@ -390,7 +394,6 @@ impl Lane {
                 false,
                 #[cfg(target_os = "macos")]
                 crate::exec::record::Records::new(records.clone()),
-                cfg.resources.concurrency,
                 processors,
                 &cfg.root.join("ledger"),
                 move || figures.read().rules.clone(),
@@ -1445,12 +1448,7 @@ mod piece_tests {
             &recipe,
             crate::build::Platform::current().unwrap()
         ));
-        assert!(
-            lane.check_jobs(&recipe)
-                .unwrap_err()
-                .to_string()
-                .contains("2 processors")
-        );
+        lane.check_jobs(&recipe).unwrap();
     }
 
     /// hgl-ai#3940
