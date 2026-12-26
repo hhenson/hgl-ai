@@ -37,10 +37,7 @@ fn figures(ctx: &command::Ctx) -> Tuning {
     tuning
 }
 
-fn with_hub<Fut>(
-    ctx: &command::Ctx,
-    run: impl FnOnce(Arc<dyn Hub>) -> Fut,
-) -> Result<command::Done>
+fn with_hub<Fut>(ctx: &command::Ctx, run: impl FnOnce(Arc<dyn Hub>) -> Fut) -> Result<command::Done>
 where
     Fut: Future<Output = Result<command::Done>>,
 {
@@ -74,13 +71,19 @@ impl command::Command for Coordinator {
             return health::run(self, ctx);
         }
         if let Some(asked) = accounts::asked(ctx)? {
-            return with_hub(ctx, |hub| async move { accounts::show(hub.as_ref(), &asked).await });
+            return with_hub(ctx, |hub| async move {
+                accounts::show(hub.as_ref(), &asked).await
+            });
         }
         if let Some(asked) = blocked::asked(ctx)? {
-            return with_hub(ctx, |hub| async move { blocked::show(hub.as_ref(), &asked).await });
+            return with_hub(ctx, |hub| async move {
+                blocked::show(hub.as_ref(), &asked).await
+            });
         }
         if let Some(asked) = triage::asked(ctx)? {
-            return with_hub(ctx, |hub| async move { triage::show(hub.as_ref(), &asked).await });
+            return with_hub(ctx, |hub| async move {
+                triage::show(hub.as_ref(), &asked).await
+            });
         }
         if let Some(asked) = one_more::asked(ctx)? {
             return with_hub(ctx, |hub| async move {

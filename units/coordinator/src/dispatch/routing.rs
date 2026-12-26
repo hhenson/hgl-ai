@@ -607,7 +607,8 @@ fn plan_item(
                 let model = b.model.as_deref().ok_or("no reviewer model")?;
                 let family = pool.rules.family(model)?;
                 b.account.as_ref().ok_or("no reviewer account")?;
-                let prospective = row.prospective_receipt(&key, &w, b, model, family, pool.snapshot);
+                let prospective =
+                    row.prospective_receipt(&key, &w, b, model, family, pool.snapshot);
                 refuses(&prospective).map_or(Ok(()), Err)
             })?;
             let mut reason = format!("rule {rule} path {} stage {stage}", path.id);
