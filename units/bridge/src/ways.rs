@@ -452,24 +452,32 @@ fn closes(found: &Found) -> Option<String> {
     ))
 }
 
+pub(super) fn played(tree: PlayedTree) -> Arc<dyn Adaptor> {
+    Arc::new(ScriptedTree(tree))
+}
+
+/// `hgl-ai tree`, or what a test plays for it.
+pub(super) fn tree(opts: &Options) -> Arc<dyn Adaptor> {
+    match &opts.played_tree {
+        Some(tree) => played(tree.clone()),
+        None => Arc::new(Program("hgl-ai".into(), vec!["tree".into()])),
+    }
+}
+
 pub(super) struct Ways {
     bus: Bus,
     /// Has the seats' lock files.
     data: std::path::PathBuf,
-    tree: Box<dyn Adaptor>,
+    tree: Arc<dyn Adaptor>,
     shown: tuning::Shown,
 }
 
 impl Ways {
     pub fn new(bus: &Bus, opts: &Options, shown: &tuning::Shown) -> Self {
-        let tree: Box<dyn Adaptor> = match &opts.played_tree {
-            Some(played) => Box::new(ScriptedTree(played.clone())),
-            None => Box::new(Program("hgl-ai".into(), vec!["tree".into()])),
-        };
         Self {
             bus: bus.clone(),
             data: opts.data_dir.clone(),
-            tree,
+            tree: tree(opts),
             shown: shown.clone(),
         }
     }
@@ -1563,7 +1571,7 @@ mod tests {
                         },
                         // No way of these takes a seat's lock.
                         data: Default::default(),
-                        tree: Box::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
+                        tree: Arc::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
                         shown: Default::default(),
                     })
                 })
@@ -2138,7 +2146,7 @@ mod tests {
                 link: None,
             },
             data: data.into(),
-            tree: Box::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
+            tree: Arc::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
             shown: Default::default(),
         }
     }

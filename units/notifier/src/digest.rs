@@ -1888,7 +1888,12 @@ mod tests {
         // Expire only the first (retained) ask while answering the two readable omitted asks.
         bus.remove(&places[0]);
         for (i, id) in [(2, "q-00000002"), (3, "q-00000003")] {
-            let body = json!({ "id": id, "text": "Go with a." });
+            let body = json!({
+                "id": id,
+                "type": "answer",
+                "user": "github:owner",
+                "choice": "accept",
+            });
             let draft = Draft::new(ANSWER, body).id(format!("ans-{i}"));
             owner.publish(draft).await.unwrap();
         }
@@ -1963,7 +1968,12 @@ mod tests {
         // Expire omitted q-00000012 (still open); answer retained q-00000011 and omitted 13.
         bus.remove(&places[1]);
         for (i, id) in [(1, "q-00000011"), (3, "q-00000013")] {
-            let body = json!({ "id": id, "text": "Go with a." });
+            let body = json!({
+                "id": id,
+                "type": "answer",
+                "user": "github:owner",
+                "choice": "accept",
+            });
             let draft = Draft::new(ANSWER, body).id(format!("ans-{i}"));
             owner.publish(draft).await.unwrap();
         }
