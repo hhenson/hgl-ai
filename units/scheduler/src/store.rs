@@ -655,13 +655,14 @@ mod tests {
             id: "second".into(),
             ..first.clone()
         };
+        // The kit's post-write gate applies to updates. Seed the queue first.
+        put_trigger(&hub, &name, &second).await.unwrap();
         let gate = memory.gate(&format!("wrote:{}", schedule_trigger_doc(&name)));
         tokio::select! {
             result = put_trigger(&hub, &name, &first) => panic!("unexpected queue reply: {result:?}"),
             () = gate.reached() => {}
         }
         assert!(trigger_accepted(&hub, &name, &first.id).await.unwrap());
-        put_trigger(&hub, &name, &second).await.unwrap();
         put_trigger(&hub, &name, &first).await.unwrap();
         assert_eq!(list_triggers(&hub).await.unwrap().len(), 2);
         delete_trigger_if_same(&hub, &name, &first.id)
