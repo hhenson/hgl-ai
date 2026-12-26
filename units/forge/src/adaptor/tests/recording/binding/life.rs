@@ -210,6 +210,85 @@ async fn an_open_pull_request_that_the_list_lacks_is_found_by_its_number() {
     assert_eq!(claim(&ingress).await["marker"], saved["marker"]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_lost_creation_reply_and_a_lagging_list_preserve_the_original_claim() {
+    for hidden_by_other in [false, true] {
+        let (bus, clock) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge {
+            lose_reply: true,
+            ..Default::default()
+        }));
+        let ingress = start(&bus, &state);
+        let first = ready(&ingress, "first", 12, BRANCH, "host-a");
+        assert!(matches!(apply(&ingress, &first).await, Handled::Stuck(_)));
+        let saved = claim(&ingress).await;
+        assert_eq!(saved["unsent"], false);
+        assert!(saved["created"].is_null() && saved["pr"].is_null());
+        drop(ingress);
+        {
+            let mut f = state.lock().unwrap();
+            f.lose_reply = false;
+            f.unlisted = Some(40);
+            if hidden_by_other {
+                // The branch lookup names an unrelated closed PR instead.
+                f.pulls[0] = pull(39, BRANCH);
+                f.pulls[0]["state"] = json!("closed");
+            }
+            f.change = Some(("pulls?state=all", 2, |f| f.unlisted = None));
+        }
+        let ingress = start(&bus, &state);
+        clock.advance(super::claim::settle() + chrono::Duration::seconds(1));
+        reopen(&bus, "host-b").await;
+        next_pull(&state, LATER);
+        let msg = later(&ingress, "second", LATER, "host-b");
+        if hidden_by_other {
+            // Only the preflight list sees #40. Retry with the original marker.
+            assert!(matches!(apply(&ingress, &msg).await, Handled::Stuck(_)));
+            assert_eq!(state.lock().unwrap().unlisted, None);
+            assert_eq!(state.lock().unwrap().posts, 1);
+            assert_eq!(claim(&ingress).await["marker"], saved["marker"]);
+        }
+        let why = refusal(apply(&ingress, &msg).await);
+        assert!(
+            why.contains("#40 of branch tasks/demo-12 is still open"),
+            "{why}"
+        );
+        assert_eq!(state.lock().unwrap().posts, 1);
+        assert_eq!(claim(&ingress).await["marker"], saved["marker"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn conflicting_reads_of_a_lost_creation_wait_until_closure_is_confirmed() {
+    let (bus, clock) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        lose_reply: true,
+        ..Default::default()
+    }));
+    let ingress = start(&bus, &state);
+    let first = ready(&ingress, "first", 12, BRANCH, "host-a");
+    assert!(matches!(apply(&ingress, &first).await, Handled::Stuck(_)));
+    let saved = claim(&ingress).await;
+    clock.advance(super::claim::settle());
+    reopen(&bus, "host-b").await;
+    next_pull(&state, LATER);
+    {
+        let mut f = state.lock().unwrap();
+        f.lose_reply = false;
+        // The branch still showed #40 open when the list saw it close.
+        f.change = Some(("pulls?state=all", 1, |f| {
+            f.pulls[1]["state"] = json!("closed");
+        }));
+    }
+    let msg = later(&ingress, "second", LATER, "host-b");
+    assert!(matches!(apply(&ingress, &msg).await, Handled::Stuck(_)));
+    assert_eq!(state.lock().unwrap().posts, 1);
+    assert_eq!(claim(&ingress).await["marker"], saved["marker"]);
+    assert_eq!(apply(&ingress, &msg).await, Handled::Done);
+    assert_eq!(state.lock().unwrap().posts, 2);
+    assert_eq!(claim(&ingress).await["past"], json!([{"pr":40}]));
+}
+
 /// It got as far as the binding, and was not published.
 #[tokio::test(start_paused = true)]
 async fn an_unpublished_ready_does_not_take_the_open_pull_request_into_the_later_life() {

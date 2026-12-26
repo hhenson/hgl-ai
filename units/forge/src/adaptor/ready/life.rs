@@ -42,7 +42,7 @@ impl Ready<'_> {
     /// life: the forge takes no second one of its branch. The caller adopts the life for
     /// that one, once the Ready is published: no other may bind it to this life.
     pub(super) async fn reopened(
-        &self,
+        &mut self,
         hub: &dyn Hub,
         key: &str,
         mut intent: Intent,
@@ -56,7 +56,7 @@ impl Ready<'_> {
                 let read_at = hub.clock().now();
                 let mut made = self.reported(&intent).await?;
                 if made.is_none() {
-                    made = self.lost(&intent).await?;
+                    made = self.recover_creation(&intent).await?;
                 }
                 if made.is_none()
                     && self
@@ -90,15 +90,19 @@ impl Ready<'_> {
             }
             return Ok((intent, revision, false));
         }
-        let mut past = intent.past;
+        let mut past = std::mem::take(&mut intent.past);
         if let Some((pr, _)) = last {
             let created = intent.created;
-            let empty_opening = intent.empty_opening.filter(|_| created == Some(pr));
+            let empty_opening = intent.empty_opening.take().filter(|_| created == Some(pr));
             past.push(Past { pr, empty_opening });
         }
         let mut claim = self.claim(past);
-        (claim.life, claim.begun) = (intent.life, intent.begun);
-        claim.since = intent.since;
+        claim.life = intent.life;
+        claim.begun = std::mem::take(&mut intent.begun);
+        claim.since = std::mem::take(&mut intent.since);
+        if !intent.unsent && intent.pr.is_none() {
+            self.previous = Some(Box::new(intent));
+        }
         claim.adopt(life, &self.work.worker);
         Ok((claim, revision, true))
     }

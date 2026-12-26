@@ -281,24 +281,51 @@ impl Ready<'_> {
         Err(unusable())
     }
 
+    /// A branch lookup can see a create before it reaches the list. Conversely,
+    /// the branch can name a different PR, so neither read replaces the other.
+    pub(super) async fn recover_creation(&self, intent: &Intent) -> Result<Option<(u64, bool)>> {
+        let path = format!("{}/pulls/{}/{}", self.api()?, intent.base, intent.branch);
+        let direct = self
+            .repo
+            .get_opt("pull request of an ended life", &path, MAX_JSON)
+            .await
+            .map_err(|_| unread("the ended life's branch"))?;
+        self.lost(intent, direct.as_ref()).await
+    }
+
     /// As [`Self::lost`], if it is closed.
     pub(super) async fn lost_closed(&self, intent: &Intent) -> Result<Option<u64>> {
-        let lost = self.lost(intent).await?;
+        let lost = self.lost(intent, None).await?;
         Ok(lost.and_then(|(number, open)| (!open).then_some(number)))
     }
 
-    /// The pull request of a create whose answer was lost, and whether it is open. Only
-    /// the claim's marker tells whose it is. It is newer than its task.
-    pub(super) async fn lost(&self, intent: &Intent) -> Result<Option<(u64, bool)>> {
+    /// Only the marker proves ownership. A different PR on the branch is
+    /// harmless, but conflicting accounts of the same PR must be retried.
+    async fn lost(&self, intent: &Intent, direct: Option<&Value>) -> Result<Option<(u64, bool)>> {
         let pulls = format!("{}/pulls", self.api()?);
-        let pulls = self.pulls_after(&pulls, self.work.issue).await?;
-        // The newest comes first, as for the start.
-        let own = pulls.iter().find_map(|pull| {
-            let number = pull["number"].as_u64()?;
+        let listed = self.pulls_after(&pulls, self.work.issue).await?;
+        let conflict = || retry("the forge disagrees about the ended life's pull request");
+        let mut found = None;
+        for pull in direct.into_iter().chain(&listed) {
+            let number = pull["number"]
+                .as_u64()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| unread("the ended life's pull request"))?;
             let own = intent.matches_identity(number, pull);
-            own.then_some((number, pull))
-        });
-        Ok(own.map(|(number, pull)| (number, pull["state"] != "closed")))
+            if let Some(other) = direct
+                && other["number"] == number
+                && intent.matches_identity(number, other) != own
+            {
+                return Err(conflict());
+            }
+            if own {
+                let current = (number, pull["state"] != "closed");
+                if found.replace(current).is_some_and(|prior| prior != current) {
+                    return Err(conflict());
+                }
+            }
+        }
+        Ok(found)
     }
 
     /// As [`Self::own`], of the one at `path`. None also if the forge has none there.
@@ -315,6 +342,18 @@ impl Ready<'_> {
     /// now. A closed one is refused: after a lost response it still spent the claim.
     fn own(&self, pull: &Value) -> Result<Option<u64>> {
         let unusable = || unread("the branch's pull request");
+        // The list can catch up between recovery and preflight. Check the old
+        // marker before filtering on the new branch, even for a newly seen
+        // closed PR: recovery must put that number in the claim's history.
+        if let Some(previous) = &self.previous
+            && let Some(number) = pull["number"].as_u64()
+            && previous.matches_identity(number, pull)
+            && (pull["state"] != "closed" || !self.past.contains(&number))
+        {
+            return Err(retry(
+                "the pull request of the ended life appeared during preflight",
+            ));
+        }
         let branch = &self.work.branch;
         if pull["head"]["ref"].as_str().ok_or_else(unusable)? != branch {
             return Ok(None);

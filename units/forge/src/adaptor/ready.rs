@@ -360,6 +360,8 @@ struct Ready<'a> {
     settle_s: u32,
     /// The pull requests of the task's ended lives. A closed one of them is not looked at.
     past: Vec<u64>,
+    /// Keep the ended life's marker through the last list read before replacement.
+    previous: Option<Box<Intent>>,
 }
 
 struct Tracking<'a> {
@@ -993,6 +995,7 @@ async fn publish(
         quoted: ingress.refusals.quoted(),
         settle_s: ingress.writes.settle_s(),
         past: Vec::new(),
+        previous: None,
     };
     let full = repo.full(name);
     let mut saved = match read_doc(hub, &key, attempt).await? {
