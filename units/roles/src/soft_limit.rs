@@ -25,18 +25,33 @@ pub type Replies = mpsc::Receiver<Value>;
 /// A soft limit of cap's that the run passed.
 pub struct Passed {
     progress: String,
-    /// Cap's hard deadline, which only its time line tells: both limits count from the
-    /// start of the command, and cap can start that long after the role spawned it.
-    hard_at: Option<Instant>,
+    /// When cap's own time line was read. The command shares cap's stderr, so any other
+    /// line warns and tells no time.
+    timed: Option<Instant>,
 }
 impl Passed {
     /// Reads a line of cap's as it arrives. None for any other than a soft line.
     pub fn read(line: &Value) -> Option<Self> {
+        let own = line["limit"] == "time" && line["soft"] == format!("{SOFT_MINS}m");
         (line["cap"] == "soft").then(|| Self {
             progress: format!("soft {} limit {} passed", line["limit"], line["soft"]),
-            hard_at: (line["limit"] == "time")
-                .then(|| Instant::now() + Duration::from_secs(HARD_SECS - SOFT_MINS * 60)),
+            timed: own.then(Instant::now),
         })
+    }
+}
+
+/// An end that stopped the model's run.
+#[derive(Debug, PartialEq)]
+pub struct End {
+    pub reason: String,
+    /// Whether it answers a warning. If not, it ends the turn at any time.
+    pub scoped: bool,
+}
+impl End {
+    /// Whether it came in time, by cap's result. Cap's soft line reaches the role late, so
+    /// an answer to a warning can pass here when cap has already reached its hard limit.
+    pub fn applies(&self, cap: &Value) -> bool {
+        !self.scoped || cap["time_limit"] != true
     }
 }
 
@@ -147,7 +162,7 @@ impl<'a> Control<'a> {
         let warning = json!({"id":id,"kind":"evt.roles.limit","body":body});
         json!({"warning":self.job.told(warning)})
     }
-    fn apply(&mut self, answer: &Value) -> Option<String> {
+    fn apply(&mut self, answer: &Value) -> Option<End> {
         let now = Instant::now();
         if answer["turn"] != self.job.turn_id || answer.get("v").is_some_and(|v| v != 1) {
             return None;
@@ -173,7 +188,14 @@ impl<'a> Control<'a> {
                 }
                 None
             }
-            "end" => Some(crate::redact::single_line(reason, 512)),
+            "end" => {
+                // A repeat of it must not end the steps after the run.
+                self.current = None;
+                Some(End {
+                    reason: crate::redact::single_line(reason, 512),
+                    scoped,
+                })
+            }
             _ => None,
         }
     }
@@ -197,8 +219,8 @@ impl<'a> Control<'a> {
                 biased;
                 done = &mut step => return done,
                 Some(answer) = self.replies.recv() => {
-                    if let Some(reason) = self.apply(&answer) {
-                        self.ended.get_or_insert(reason);
+                    if let Some(end) = self.apply(&answer) {
+                        self.ended.get_or_insert(end.reason);
                         self.stop.set(true);
                     }
                 }
@@ -230,8 +252,8 @@ impl<'a> Control<'a> {
             let mut quiet = true;
             while let Ok(line) = self.replies.try_recv() {
                 quiet = false;
-                if let Some(reason) = self.apply(&line) {
-                    self.ended.get_or_insert(reason);
+                if let Some(end) = self.apply(&line) {
+                    self.ended.get_or_insert(end.reason);
                 }
             }
             // A full queue holds the reader up. So it is done only once it had room and
@@ -249,24 +271,31 @@ impl<'a> Control<'a> {
         mut limits: mpsc::Receiver<Passed>,
         out: &mut dyn Write,
         stop: impl FnOnce(),
-    ) -> (T, Option<String>) {
-        // The earliest that it can be: the command has not started yet.
-        self.hard_at = Instant::now() + Duration::from_secs(HARD_SECS);
+    ) -> (T, Option<End>) {
+        // Cap counts both limits from the start of the command, which is still to come. So
+        // this is the earliest, until cap's soft line tells the start.
+        let soft_at = Instant::now() + Duration::from_secs(SOFT_MINS * 60);
+        let left = Duration::from_secs(HARD_SECS - SOFT_MINS * 60);
+        self.hard_at = soft_at + left;
+        let mut told = false;
         tokio::pin!(turn);
         loop {
             let event = tokio::select! {
                 biased;
                 done=&mut turn=>return (done,None),
                 Some(passed)=limits.recv()=>{
-                    // Never earlier: the command can write such a line too.
-                    self.hard_at=self.hard_at.max(passed.hard_at.unwrap_or(self.hard_at));
+                    // Cap writes it once, and not before `soft_at`.
+                    if let Some(at)=passed.timed.filter(|at|!told && *at>=soft_at){
+                        told=true;
+                        self.hard_at=at+left;
+                    }
                     self.event(&passed.progress)
                 }
                 _=tokio::time::sleep_until(self.next.unwrap_or(self.hard_at)),if self.next.is_some()=>self.event("still running after go-on"),
                 Some(answer)=self.replies.recv()=>{
-                    if let Some(reason)=self.apply(&answer){
+                    if let Some(end)=self.apply(&answer){
                         stop();
-                        return (turn.await,Some(reason))
+                        return (turn.await,Some(end))
                     }
                     continue;
                 }
@@ -302,7 +331,7 @@ mod tests {
     fn passed(progress: String) -> Passed {
         Passed {
             progress,
-            hard_at: None,
+            timed: None,
         }
     }
 
@@ -390,7 +419,7 @@ mod tests {
         };
         let ((done, reason), ()) = tokio::join!(run, answer);
         done.unwrap();
-        assert_eq!(reason.as_deref(), Some("stop"));
+        assert_eq!(reason.unwrap().reason, "stop");
     }
 
     // Cap starts the command 60 seconds after the role spawned cap and began to watch: its
@@ -471,37 +500,100 @@ mod tests {
             let (exit, cap) = tokio::sync::oneshot::channel();
             let stops = Cell::new(0);
             let mut control = Control::new(&j, replies);
-            let t0 = Instant::now();
-            let stop = || stops.set(stops.get() + 1);
-            let run = control.beside(cap, limits, &mut out, stop);
-            tokio::pin!(run);
-            assert!(polled(run.as_mut()).await.is_pending());
-            at(t0, SOFT_AT).await;
-            cross.try_send(soft_line()).unwrap();
-            assert!(polled(run.as_mut()).await.is_pending());
-            let warning = warnings.try_recv().unwrap();
+            let mut end;
+            {
+                let t0 = Instant::now();
+                let stop = || stops.set(stops.get() + 1);
+                let run = control.beside(cap, limits, &mut out, stop);
+                tokio::pin!(run);
+                assert!(polled(run.as_mut()).await.is_pending());
+                at(t0, SOFT_AT).await;
+                cross.try_send(soft_line()).unwrap();
+                assert!(polled(run.as_mut()).await.is_pending());
+                let warning = warnings.try_recv().unwrap();
 
-            at(t0, secs).await;
-            let end = answer(&j.turn_id, &warning, json!({"action":"end"}));
-            send.try_send(end.clone()).unwrap();
+                at(t0, secs).await;
+                end = answer(&j.turn_id, &warning, json!({"action":"end"}));
+                send.try_send(end.clone()).unwrap();
+                send.try_send(end.clone()).unwrap();
+                assert!(polled(run.as_mut()).await.is_pending());
+                assert_eq!(stops.get(), i32::from(ends), "{secs}");
+                exit.send(143).unwrap();
+                let ended = ends.then(|| End {
+                    reason: "as asked".into(),
+                    scoped: true,
+                });
+                assert_eq!(polled(run).await, Poll::Ready((Ok(143), ended)), "{secs}");
+            }
+
+            // The repeat, which came while cap stopped the run, does not end the push after it.
+            {
+                let step = control.step(std::future::pending::<()>());
+                tokio::pin!(step);
+                assert!(polled(step.as_mut()).await.is_pending());
+            }
+            assert!(control.ended().is_none(), "{secs}");
+            assert!(send.capacity() == send.max_capacity());
+            // An end of the turn does.
+            end.as_object_mut().unwrap().remove("warning");
             send.try_send(end).unwrap();
-            assert!(polled(run.as_mut()).await.is_pending());
-            assert_eq!(stops.get(), i32::from(ends), "{secs}");
-            exit.send(143).unwrap();
-            let reason = ends.then(|| "as asked".to_string());
-            assert_eq!(polled(run).await, Poll::Ready((Ok(143), reason)), "{secs}");
+            {
+                let step = control.step(std::future::pending::<()>());
+                tokio::pin!(step);
+                assert!(polled(step.as_mut()).await.is_pending());
+            }
+            assert_eq!(control.ended().unwrap().0, "controller ended: as asked");
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn only_the_time_line_of_cap_moves_the_hard_limit_and_only_later() {
+    async fn an_end_that_a_late_soft_line_let_through_yields_to_the_result_of_cap() {
         let j = Job::parse(&example("assign")).unwrap();
-        let line = |limit| Passed::read(&json!({"cap":"soft","limit":limit,"soft":"1"})).unwrap();
+        let (send, replies) = mpsc::channel(8);
+        let (cross, limits) = mpsc::channel(8);
+        let (tx, mut warnings) = mpsc::unbounded_channel();
+        let mut out = Output(vec![], tx);
+        let (exit, cap) = tokio::sync::oneshot::channel();
+        let mut control = Control::new(&j, replies);
+        let t0 = Instant::now();
+        let run = control.beside(cap, limits, &mut out, || ());
+        tokio::pin!(run);
+        assert!(polled(run.as_mut()).await.is_pending());
+        at(t0, SOFT_AT).await;
+        tokio::time::advance(Duration::from_millis(40)).await;
+        cross.try_send(soft_line()).unwrap();
+        assert!(polled(run.as_mut()).await.is_pending());
+        let warning = warnings.try_recv().unwrap();
+
+        // Cap has reached its limit and waits for the command to stop.
+        at(t0, HARD_AT).await;
+        tokio::time::advance(Duration::from_millis(10)).await;
+        let end = answer(&j.turn_id, &warning, json!({"action":"end"}));
+        send.try_send(end).unwrap();
+        assert!(polled(run.as_mut()).await.is_pending());
+        exit.send(143).unwrap();
+        let Poll::Ready((Ok(143), Some(end))) = polled(run).await else {
+            panic!("no end");
+        };
+        assert!(!end.applies(&json!({"time_limit":true})));
+        assert!(end.applies(&json!({"time_limit":false})));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_first_time_line_of_cap_itself_moves_the_hard_limit() {
+        let j = Job::parse(&example("assign")).unwrap();
         assert!(Passed::read(&json!({"cap":"result"})).is_none());
-        for (secs, limit, hard) in [
-            (0, "time", HARD_SECS),
-            (SOFT_AT, "memory", HARD_SECS),
-            (SOFT_AT, "time", HARD_AT),
+        let own = ("time", "90m");
+        // The lines of one run, in order, and the hard limit after them.
+        for (lines, hard) in [
+            // Before cap can have written it, and then cap's.
+            (vec![(100, own)], HARD_SECS),
+            (vec![(100, own), (SOFT_AT, own)], HARD_AT),
+            (vec![(SOFT_AT, ("memory", "90m"))], HARD_SECS),
+            (vec![(SOFT_AT, ("time", "1h"))], HARD_SECS),
+            // After cap's.
+            (vec![(SOFT_AT, own), (HARD_AT - 1, ("time", "1h"))], HARD_AT),
+            (vec![(SOFT_AT, own), (HARD_AT - 1, own)], HARD_AT),
         ] {
             let (cross, limits) = mpsc::channel(1);
             let mut control = Control::new(&j, mpsc::channel(1).1);
@@ -511,11 +603,15 @@ mod tests {
                 let run = control.beside(std::future::pending::<()>(), limits, &mut out, || ());
                 tokio::pin!(run);
                 assert!(polled(run.as_mut()).await.is_pending());
-                at(t0, secs).await;
-                cross.try_send(line(limit)).unwrap();
-                assert!(polled(run.as_mut()).await.is_pending());
+                for (secs, (limit, soft)) in &lines {
+                    at(t0, *secs).await;
+                    let line = json!({"cap":"soft","limit":limit,"soft":soft});
+                    cross.try_send(Passed::read(&line).unwrap()).unwrap();
+                    assert!(polled(run.as_mut()).await.is_pending());
+                }
             }
-            assert_eq!(control.hard_at - t0, Duration::from_secs(hard), "{limit}");
+            let found = control.hard_at - t0;
+            assert_eq!(found, Duration::from_secs(hard), "{lines:?}");
         }
     }
 
@@ -562,7 +658,7 @@ mod tests {
         let mut ctrl = Control::new(&j, mpsc::channel(1).1);
         let event = ctrl.event("still running");
         let mut end = json!({"turn":j.turn_id,"warning":event["warning"]["id"],"reason":"stop","decision":{"action":"end"}});
-        assert_eq!(ctrl.apply(&end).as_deref(), Some("stop"));
+        assert_eq!(ctrl.apply(&end).unwrap().reason, "stop");
         let record = json!({"args":["--request","turn.json","--json"],"request":req,"control":{"out":[event],"in":[end]},"exit":0,
           "result":{"messages":[],"outcome":"failed","failure":{"turn_id":j.turn_id,"why":"stop","ending":{"kind":"controller-ended","reason":"stop"}}}});
         let dir = crate::inputs::staged(|name| name.ends_with(".schema.json"));
@@ -571,8 +667,11 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         end.as_object_mut().unwrap().remove("warning");
         assert_eq!(
-            Control::new(&j, mpsc::channel(1).1).apply(&end).as_deref(),
-            Some("stop")
+            Control::new(&j, mpsc::channel(1).1).apply(&end),
+            Some(End {
+                reason: "stop".into(),
+                scoped: false
+            })
         );
     }
 }
