@@ -715,6 +715,20 @@ fn asked_body(row: &Value) -> Option<&Value> {
         .and_then(|src| src.get("body"))
 }
 
+/// Compute elapsed time at the reader. A quiet build has no progress writes.
+pub(crate) fn progress_age(row: &mut Value, now: hgl_ai_kit::clock::Time) {
+    if row["status"] == "running"
+        && let Some(last) = row["progress_at"]
+            .as_str()
+            .and_then(hgl_ai_kit::clock::parse_stamp)
+    {
+        let minutes = (now - last).num_minutes();
+        if minutes >= 1 {
+            row["progress"] = format!("no progress for {minutes} min").into();
+        }
+    }
+}
+
 /// Concise human-readable summary for `hgl-ai build status BUILD`.
 pub fn status(row: &Value) -> String {
     let mut out = String::new();
@@ -722,6 +736,12 @@ pub fn status(row: &Value) -> String {
     let raw_status = opt_str(row, "status");
     let state = raw_status.map_or_else(|| "UNKNOWN".into(), |s| clean(s, 40).to_ascii_uppercase());
     let mut qualifiers = Vec::new();
+    if let Some(phase) = opt_str(row, "phase") {
+        qualifiers.push(clean(phase, 40));
+    }
+    if let Some(progress) = opt_str(row, "progress") {
+        qualifiers.push(clean(progress, 80));
+    }
     if let Some(cause) = opt_str(row, "not_run_cause") {
         qualifiers.push(clean(cause, 60));
     }
@@ -1885,6 +1905,7 @@ alive_every     30s
 alive_for       2m
 artifact_copy   1m
 artifact_retry  5s
+build_limit     0s
 cap_grace       25s
 fault_known     7d
 fetch_main      10m

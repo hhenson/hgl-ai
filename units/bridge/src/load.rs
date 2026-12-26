@@ -460,7 +460,7 @@ impl Keeper {
                 &self.named,
                 self.work.as_deref(),
                 &self.machine,
-                &*clock,
+                &clock,
                 wait
             )
         );
@@ -523,7 +523,11 @@ impl Keeper {
         let varz = self.port.varz(set.monitor, tuning.hub_store_answer_bytes);
         let varz = tokio::select! {
             biased;
-            varz = varz => varz?,
+            varz = varz => {
+                // The port future can first yield its reply after the deadline.
+                anyhow::ensure!(clock.now() < until, "no answer in {wait} s");
+                varz?
+            },
             () = clock.until(until) => anyhow::bail!("no answer in {wait} s"),
         };
         set.stated(&varz).map(Some)

@@ -24,6 +24,9 @@ pub(crate) struct Script {
     pub recipe: String,
     pub tree: Mutex<Tree>,
     pub make: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub pack: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub free: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub freed: tokio::sync::Notify,
     pub run: Mutex<Option<Arc<Run>>>,
     pub kept: AtomicBool,
@@ -56,6 +59,12 @@ impl Script {
     ) -> Result<(Option<i32>, Value)> {
         if cmd == "make" {
             let wait = self.make.lock().unwrap().take();
+            if let Some(wait) = wait {
+                wait();
+            }
+        }
+        if cmd == "free" {
+            let wait = self.free.lock().unwrap().take();
             if let Some(wait) = wait {
                 wait();
             }
@@ -109,6 +118,12 @@ impl Executor for Script {
     }
     fn git(&self, _: &str, args: &[&str]) -> Result<Out, HostError> {
         let text = match args {
+            ["show", "HEAD:units/release/release.toml"] => {
+                if let Some(wait) = self.release.lock().unwrap().take() {
+                    wait();
+                }
+                ""
+            }
             [
                 "show",
                 "-s",
@@ -126,7 +141,13 @@ impl Executor for Script {
                 "040000 tree demo\tunits/demo"
             }
             ["--no-replace-objects", "diff-tree", ..] => "A\0units/demo/change\0",
-            ["ls-tree", "-r", "HEAD", ..] => "100644 blob tests\tunits/demo/tests.toml",
+            ["ls-tree", "-r", "HEAD", ..] => {
+                let wait = self.pack.lock().unwrap().take();
+                if let Some(wait) = wait {
+                    wait();
+                }
+                "100644 blob tests\tunits/demo/tests.toml"
+            }
             ["fetch" | "merge-base", ..]
             | [
                 "--no-replace-objects",

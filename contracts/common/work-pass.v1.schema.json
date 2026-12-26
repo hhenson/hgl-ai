@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "work-pass.v1, the value of doc.<unit>.pass.<schedule>.<repo>.<tick> for a daily job (#5874). Encode the schedule and repository with key-token.v1. Use the automatic tick's envelope ID verbatim as the last token. Record the start once and append the terminal result to that key once. Retain it across later slots and restarts. Never reuse a key for another tick. A manual trigger, a join or an earlier run cannot write a result for this slot. The coordinator checks the key, tick ID, repository and times against the expectation and received event.",
+  "type": "object",
+  "required": ["repo", "tick", "started_at"],
+  "properties": {
+    "repo": {"type": "string", "pattern": "^[a-z0-9_-][a-z0-9._-]{0,99}$"},
+    "tick": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$"},
+    "started_at": {"type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$"},
+    "ended": {
+      "type": "object",
+      "required": ["at", "result", "count"],
+      "properties": {
+        "at": {"type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$"},
+        "result": {"enum": ["passed", "failed"]},
+        "count": {"type": "integer", "minimum": 0, "description": "Items processed, including zero on an empty pass."}
+      }
+    }
+  }
+}

@@ -7,6 +7,9 @@ rust-version = "1.89"
 license = "MIT"
 publish = false
 
+[lib]
+path = "src/root.rs"
+
 [workspace]
 
 [[bin]]
@@ -29,3 +32,18 @@ thiserror = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 linux-raw-sys = { version = "0.12", features = ["landlock"] }
+
+[[test]]
+name = "integration_cap"
+path = "integration/cap.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "integration"
+path = "integration/integration.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "integration_engine"
+path = "integration/engine.rs"
+required-features = ["integration"]

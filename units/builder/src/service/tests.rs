@@ -5,7 +5,6 @@ mod faulty;
 mod finishing;
 mod full_hub;
 mod hosts;
-#[cfg(feature = "integration")]
 mod serving;
 use futures::FutureExt;
 use hgl_ai_kit::hub::memory::MemoryHub;
@@ -898,78 +897,7 @@ async fn a_handover_still_gives_a_follower_its_running_leaders_result() {
     assert_eq!((result.id.as_str(), how), (FIRST, ReuseKind::Attached));
 }
 
-#[cfg(feature = "integration")]
-#[tokio::test]
-async fn task_removal_waits_for_the_landed_artifact_and_survives_restart() {
-    use std::{fs, path::Path};
-    for task_first in [false, true] {
-        let (_memory, h) = hub();
-        let place = tempfile::tempdir().unwrap();
-        let root = place.path().canonicalize().unwrap();
-        let tree = root.join("tree");
-        std::os::unix::fs::symlink(
-            Path::new("tests/support/tree").canonicalize().unwrap(),
-            &tree,
-        )
-        .unwrap();
-        let cfg:crate::lane::Settings=serde_json::from_value(json!({"host":"host-a","root":root,"tree":tree,"checks":"unused","toolchain":"example"})).unwrap();
-        let worker = Worker::new(Lane::new(cfg.clone()).await.unwrap());
-        for (id, purpose, issue) in [(FIRST, "gate", 40), (SECOND, "iterate", 12)] {
-            let mut item = record(id, "pass");
-            item["issue"] = issue.into();
-            item["asked"]["request"]["env"]["about"] = json!({"repo":"demo","issue":12,"pr":40});
-            item["purpose"] = purpose.into();
-            item["published"] = true.into();
-            h.doc_create(&key(id), item).await.unwrap();
-            fs::create_dir_all(root.join("artifacts").join(id)).unwrap();
-        }
-        let mut artifact = record(THIRD, "running");
-        artifact["purpose"] = "artifact".into();
-        artifact["landing"] = 12.into();
-        let rev = h.doc_create(&key(THIRD), artifact.clone()).await.unwrap();
-        let mut parts = [json!({"builds":[THIRD]}), json!({"ended":true})];
-        if task_first {
-            parts.reverse();
-        }
-        for part in parts {
-            worker
-                .record_landing(h.as_ref(), "demo", 12, part)
-                .await
-                .unwrap();
-            assert!(!root.join("removed").exists());
-        }
-        artifact["status"] = "not-run".into();
-        artifact["published"] = true.into();
-        h.doc_update(&key(THIRD), artifact.clone(), rev)
-            .await
-            .unwrap();
-        worker.artifact_ended(h.as_ref(), THIRD).await.unwrap();
-        assert!(!root.join("removed").exists());
-        let retry = "20261218-163500-4c2a22";
-        artifact["id"] = retry.into();
-        artifact["retry_of"] = THIRD.into();
-        artifact["status"] = "pass".into();
-        artifact["reused"] = json!({"from":FIRST,"how":"pass","host":"host-a"});
-        artifact["published"] = true.into();
-        h.doc_create(&key(retry), artifact).await.unwrap();
-        if task_first {
-            worker.artifact_ended(h.as_ref(), retry).await.unwrap();
-        }
-        let restarted = Worker::new(Lane::new(cfg).await.unwrap());
-        restarted.reconcile_runs(h.clone()).await.unwrap();
-        assert_eq!(
-            fs::read_to_string(root.join("removed")).unwrap(),
-            "host-a=demo=12\n"
-        );
-        assert!(root.join("artifacts").join(FIRST).is_dir());
-        assert!(!root.join("artifacts").join(SECOND).exists());
-        assert_eq!(get(h.as_ref(), FIRST).await.unwrap().value["gone"], true);
-        assert_eq!(
-            get(h.as_ref(), SECOND).await.unwrap().value["removed"],
-            true
-        );
-    }
-}
+crate::integration_items!("src_service_tests.rs");
 
 #[tokio::test(start_paused = true)]
 async fn a_drain_records_new_builds_and_starts_them_on_resume() {
@@ -1618,26 +1546,6 @@ async fn publication_fills_missing_change_metadata_from_the_build() {
 }
 
 #[cfg(feature = "integration")]
-#[tokio::test]
-async fn live_task_end_acknowledges_unpushed_work_and_salvage_completes_cleanup() {
-    let examples = crate::integration::examples::Examples::new();
-    for (action, decision_first, restart) in [
-        ("closed", true, false),
-        ("closed", true, true),
-        ("landed", true, false),
-        ("landed", false, false),
-    ] {
-        check_salvage(
-            Contracts::open(&examples.roots()).unwrap(),
-            action,
-            decision_first,
-            restart,
-        )
-        .await;
-    }
-}
-
-#[cfg(feature = "integration")]
 async fn check_salvage(contracts: Contracts, action: &str, decision_first: bool, restart: bool) {
     use std::{fs, path::Path};
     let (_, h) = hub();
@@ -1757,73 +1665,6 @@ async fn check_salvage(contracts: Contracts, action: &str, decision_first: bool,
         true
     );
     assert!(!artifacts.exists());
-}
-
-#[cfg(feature = "integration")]
-#[tokio::test]
-async fn task_end_cleans_up_the_gate_even_if_the_build_finishes_during_cancellation() {
-    use std::{fs, path::Path};
-    for (action, status) in [("closed", "pass"), ("landed", "fail")] {
-        let (_, h) = hub();
-        let place = tempfile::tempdir().unwrap();
-        let root = place.path().canonicalize().unwrap();
-        let tree = root.join("tree");
-        std::os::unix::fs::symlink(
-            Path::new("tests/support/tree").canonicalize().unwrap(),
-            &tree,
-        )
-        .unwrap();
-        let cfg = serde_json::from_value(json!({"host":"host-a","root":root,"tree":tree,"checks":"unused","toolchain":"example"})).unwrap();
-        let worker = Worker::new(Lane::new(cfg).await.unwrap());
-        let mut gate = record(FIRST, "running");
-        gate["purpose"] = "gate".into();
-        gate["issue"] = 40.into();
-        gate["asked"]["request"]["env"]["about"] = json!({"repo":"demo","issue":12,"pr":40});
-        let mut other = gate.clone();
-        other["id"] = SECOND.into();
-        other["status"] = "pass".into();
-        other["asked"]["request"]["env"]["about"] = json!({"repo":"demo","pr":40});
-        assert_eq!(task_issue(&other), Some(40));
-        h.doc_create(&key(SECOND), other).await.unwrap();
-        let rev = h.doc_create(&key(FIRST), gate.clone()).await.unwrap();
-        fs::create_dir_all(root.join("artifacts").join(FIRST)).unwrap();
-        let cancel = Cancel::default();
-        worker
-            .active
-            .lock()
-            .unwrap()
-            .insert(FIRST.into(), cancel.clone());
-        let event = json!({"env":{"id":"decision","kind":"evt.coordinator.decision","v":2,
-            "time":"20261218T172001Z","sender":"coordinator","about":{"repo":"demo","issue":12,"pr":40}},
-            "body":{"action":action,"state":"applied","trigger":0}});
-        let message = Message::decode(
-            &serde_json::to_vec(&event).unwrap(),
-            hgl_ai_kit::hub::Place::new("EVT", 1),
-        )
-        .unwrap();
-        if action == "landed" {
-            worker
-                .record_landing(h.as_ref(), "demo", 12, json!({"builds":[]}))
-                .await
-                .unwrap();
-        }
-        let cleanup = worker.handle(h.clone(), &message);
-        tokio::pin!(cleanup);
-        assert!(cleanup.as_mut().now_or_never().is_none());
-        assert!(cancel.is_cancelled());
-        gate["status"] = status.into();
-        h.doc_update(&key(FIRST), gate, rev).await.unwrap();
-        cleanup.await.unwrap();
-        assert_eq!(
-            fs::read_to_string(root.join("removed")).unwrap(),
-            "host-a=demo=12\n"
-        );
-        assert_ne!(get(h.as_ref(), SECOND).await.unwrap().value["gone"], true);
-        assert!(!root.join("artifacts").join(FIRST).exists());
-        assert_eq!(get(h.as_ref(), FIRST).await.unwrap().value["gone"], true);
-        let why = worker.end(h.as_ref(), FIRST).await.unwrap_err().to_string();
-        assert!(why.starts_with("already built"), "{why}");
-    }
 }
 
 /// A reader of v1 would take a step that the plan left out for one that ran.
@@ -1988,7 +1829,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     set("kept_retry = '1h'");
     let (worker, task) = start(&h).await;
     let shown = watch.next().await.unwrap();
-    let first = json!({"reread":"30s","kept_retry":"3600s","owner_retry":"30s","fetch_main":"600s","remote_grace":"10s",
+    let first = json!({"reread":"30s","kept_retry":"3600s","owner_retry":"30s","build_limit":"0s","fetch_main":"600s","remote_grace":"10s",
         "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","artifact_copy":"60s",
         "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s"});
@@ -2002,10 +1843,10 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
         waits.pause(clock_now.as_ref(), |w| w.kept_retry).await;
     });
     tokio::task::yield_now().await;
-    set("kept_retry = '30s'");
+    set("kept_retry = '30s'\nbuild_limit = '40m'");
     clock.advance(chrono::Duration::seconds(30));
     let shown = watch.next().await.unwrap();
-    let good = json!({"reread":"30s","kept_retry":"30s","owner_retry":"30s","fetch_main":"600s","remote_grace":"10s",
+    let good = json!({"reread":"30s","kept_retry":"30s","owner_retry":"30s","build_limit":"2400s","fetch_main":"600s","remote_grace":"10s",
         "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","artifact_copy":"60s",
         "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s"});

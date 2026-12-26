@@ -35,6 +35,8 @@ pub const RUN_WAIT: Duration = Duration::from_secs(10 * 60);
 pub const MAX_DISPATCHES: usize = 3;
 const LEASE_WAIT: Duration = Duration::from_secs(5);
 const TEXT_MAX: usize = 300;
+/// A removed release's staged intent was retired after verifying no PR existed.
+pub(crate) const RETIRED_BEFORE_PR: &str = "retired_before_pr";
 
 /// One dispatch of a release workflow, stored before its request is sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -480,6 +482,12 @@ pub async fn publish_pass(
             rec.next
         )));
     }
+    if rec.done && rec.rest.get(RETIRED_BEFORE_PR) == Some(&Value::Bool(true)) {
+        return Err(invalid(format!(
+            "{} was retired before publication",
+            rec.next
+        )));
+    }
     if rec.done {
         return Ok(VersionOutcome::Nothing(format!(
             "{} is already published",
@@ -794,6 +802,12 @@ pub async fn supersede(
     if !rec.superseded {
         if rec.done {
             return Err(invalid(format!("{version} is already finished")));
+        }
+        // Before landing, main and tags still yield this same number on the next bump.
+        if rec.landed.is_none() {
+            return Err(invalid(format!(
+                "{version} has not landed and cannot be superseded"
+            )));
         }
         if rec
             .publication

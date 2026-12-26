@@ -22,7 +22,7 @@ cat "$work/built" > "$work/messages"
 # step's artifacts. It leaves a larger file out, so the tester found no tests. Without
 # symbols too: a panic still names its file and line, and only a backtrace lacks names.
 CARGO_PROFILE_DEV_DEBUG=false CARGO_PROFILE_TEST_DEBUG=false CARGO_PROFILE_TEST_STRIP=symbols \
-    build test --no-run --features integration
+    build test --no-run
 # Cargo also builds the service in that profile. The builder packs each program that
 # is named here, so that one is left out.
 jq -c 'select(.reason != "compiler-artifact" or .executable == null or .profile.test)' \
@@ -37,7 +37,7 @@ while read -r kind name test program; do
         test/*/true) cp "$program" "$dir/tests/$name" ;;
     esac
 done
-for name in hgl-ai-coordinator tests/lib tests/unit tests/contracts tests/integration; do
+for name in hgl-ai-coordinator tests/lib tests/unit tests/contracts; do
     test -x "$dir/$name"
 done
 cp "$dir/hgl-ai-coordinator" "$out/"

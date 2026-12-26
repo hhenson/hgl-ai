@@ -1,42 +1,8 @@
-# The release tests of seat-claude (file.tester.tests.v1, design/v3/5-build-and-change.md),
-# run whole on a build's artifacts. Until v3's tester reads it, `sh ci/v3-gate.sh
-# seat-claude` runs these tiers.
 repo = "hgl-ai"
 unit = "seat-claude"
 
-# No real time, no process, no hub.
 [[step]]
 name = "unit"
 run = "tests/hgl_ai_seat_claude"
 parser = "cargo"
 time = "10m"
-
-# The kit's process cases (kit/tests/proc.rs, #2605), on this unit's build. On Linux
-# one makes a service manager's socket below TMPDIR, so the step needs `sockets`, which
-# the tester refuses on macOS (hgl-ai#4412): one step for each.
-[[step]]
-name = "proc"
-run = "tests/proc"
-parser = "cargo"
-platforms = ["linux"]
-sockets = true
-needs = ["step:unit"]
-time = "10m"
-
-[[step]]
-name = "proc-macos"
-run = "tests/proc"
-parser = "cargo"
-platforms = ["macos"]
-needs = ["step:unit"]
-time = "10m"
-
-# The built program with the stand-in for the `claude` CLI (tests/stand-in/claude).
-# No real CLI (the ignored `real::` tests need one), sign-in or login of the fleet.
-[[step]]
-name = "integration"
-run = "tests/seat"
-parser = "cargo"
-# Not `proc`: a needed step of the other platform leaves this one not run.
-needs = ["step:unit"]
-time = "20m"

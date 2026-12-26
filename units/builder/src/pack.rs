@@ -130,6 +130,11 @@ fn check_stamp(service: Option<&(String, &str)>, name: &str, file: &Path) -> Res
 }
 
 pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Result<()> {
+    let check = || {
+        ensure!(!cancel.is_cancelled(), "packing ended");
+        Ok::<_, anyhow::Error>(())
+    };
+    check()?;
     let root = lane.cfg.root.join("artifacts");
     fs::create_dir_all(&root)?;
     let mut tries = Tries::new(job.opts.waits.clone());
@@ -150,6 +155,7 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
             step.name
         );
         for path in &row.artifacts {
+            check()?;
             let relative = path
                 .strip_prefix("artifacts/")
                 .context("invalid artifact name")?;
@@ -170,6 +176,7 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
             let f = fs::File::open(job.opts.log_dir.join(format!("{}.log", row.name)))?;
             // A tool that the step runs may print any bytes between them.
             for line in BufReader::new(f).split(b'\n') {
+                check()?;
                 let Ok(v) = serde_json::from_slice::<Value>(&line?) else {
                     continue;
                 };
@@ -282,7 +289,9 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
     // tracked paths, the executor opens each one with its no-follow walk.
     let mut args = vec!["ls-tree", "-r", "HEAD", "--"];
     args.extend(wanted.iter().map(String::as_str));
+    check()?;
     let list = lane.git(&job.ws.src, &args)?;
+    check()?;
     if is_area {
         let plan = job.reviewed.as_ref().context("no reviewed plan")?;
         let on = (lane.exec.platform(), lane.arch.as_str());
@@ -403,7 +412,7 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
         names.contains("artifacts/pack/tests.toml"),
         "no release test recipe"
     );
-    ensure!(!cancel.is_cancelled(), "packing ended");
+    check()?;
     fs::rename(tmp.path(), root.join(&s.id))?;
     if let Some(row) = s.steps.iter_mut().find(|s| s.name == "pack") {
         row.artifacts.extend(names);

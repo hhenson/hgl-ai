@@ -1,0 +1,10 @@
+repo = "hgl-ai"
+unit = "deploy"
+
+[pack]
+targets = [
+    "integration_roll",
+    "integration_command_health",
+    "integration_helper",
+    "integration_deploy_deadline",
+]

@@ -30,10 +30,30 @@ fn collect(root: &Path, dir: &Path, out: &mut fs::File) -> io::Result<()> {
     }
     Ok(())
 }
+// The kit suite re-execs its own binary with exact, crate-root test names.
+// include! accepts items, so leave the kit crate's header behind.
+#[cfg(feature = "integration")]
+fn proc_suite(out: &Path) -> io::Result<()> {
+    const SOURCE: &str = "../../kit/tests/proc.rs";
+    println!("cargo:rerun-if-changed={SOURCE}");
+    let source = fs::read_to_string(SOURCE)?;
+    let (docs, items) = source
+        .split_once("#![cfg(feature = \"integration\")]")
+        .expect("expected the kit process suite's integration gate");
+    assert!(
+        docs.lines()
+            .all(|line| line.starts_with("//!") || line.is_empty())
+    );
+    fs::write(out.join("proc.rs"), items)
+}
+
 fn main() -> io::Result<()> {
     let root = Path::new("../../contracts");
-    let mut out =
-        fs::File::create(Path::new(&env::var_os("OUT_DIR").unwrap()).join("examples.rs"))?;
+    let dir = env::var_os("OUT_DIR").unwrap();
+    let dir = Path::new(&dir);
+    #[cfg(feature = "integration")]
+    proc_suite(dir)?;
+    let mut out = fs::File::create(dir.join("examples.rs"))?;
     writeln!(out, "&[")?;
     for owner in ["common", "seat", "bridge"] {
         let dir = root.join(owner);

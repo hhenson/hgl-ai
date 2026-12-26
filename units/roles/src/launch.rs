@@ -168,7 +168,7 @@ fn cap(
         "--time",
         &soft_limit::HARD_SECS.to_string(),
         "--soft-time",
-        "90m",
+        &format!("{}m", soft_limit::SOFT_MINS),
         "--profile",
         profile,
     ]);
@@ -676,8 +676,8 @@ pub async fn launch(
                 }
                 return Ok(());
             };
-            if v["cap"] == "soft" {
-                let _ = tx.try_send(format!("soft {} limit {} passed", v["limit"], v["soft"]));
+            if let Some(passed) = soft_limit::Passed::read(&v) {
+                let _ = tx.try_send(passed);
             } else if v["cap"] == "result" {
                 ensure!(cap_result.is_null(), "duplicate cap result");
                 cap_result = v;
@@ -690,6 +690,8 @@ pub async fn launch(
         done=control.beside(turn,limits,out,stop)=>done,
         err=endpoint.serve(handler,bridge.as_ref())=>{stop();child.wait().await?;err?;bail!("listener stopped");}
     };
+    // Of two cap results neither is proof.
+    let end = control.settle(end, cap.is_ok() && cap_result["time_limit"] == true);
     let exit = status.as_ref().ok().and_then(|status| status.code());
     let unread = cap.is_ok() && seat.is_ok() && run.unread(exit, &cap_result);
     let ended = (|| -> Result<i32> {

@@ -104,6 +104,71 @@ fn parse_duration(s: &str) -> Option<u64> {
 
 pub const DEFAULT_MEMCAP_GB: u64 = 32;
 
+pub(crate) const INTEGRATION_LINT: &str =
+    "cargo clippy --test 'integration*' --all-features --locked -- -D warnings";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IntegrationPack {
+    targets: Vec<String>,
+    #[serde(default)]
+    prepare: bool,
+    #[serde(default)]
+    needs: Vec<String>,
+}
+
+impl IntegrationPack {
+    fn steps(self) -> Result<toml::Value, RecipeError> {
+        let mut seen = BTreeSet::new();
+        let mut tests = String::new();
+        for name in &self.targets {
+            if !integration_target(name) || !seen.insert(name) {
+                return Err(RecipeError::Invalid(format!(
+                    "bad or repeated integration target {name:?}"
+                )));
+            }
+            tests.push_str(" --test ");
+            tests.push_str(name);
+        }
+        if tests.is_empty() {
+            return Err(RecipeError::Invalid("no integration targets".into()));
+        }
+        let prepare = if self.prepare { "sh pack.sh && " } else { "" };
+        let mut needs = vec!["step:clippy".to_owned()];
+        needs.extend(self.needs);
+        let pack = format!(
+            "{prepare}cargo test --locked --features integration --no-run --message-format=json{tests}"
+        );
+        let run = format!("cargo test --locked --features integration --no-fail-fast{tests}");
+        let steps = toml::toml! {
+            [[step]]
+            name = "clippy"
+            run = (INTEGRATION_LINT)
+            needs = ["tool:cargo"]
+            time = "30m"
+            [[step]]
+            name = "pack"
+            parser = "cargo"
+            run = (pack)
+            needs = (needs)
+            time = "30m"
+            [[step]]
+            name = "integration"
+            run = (run)
+            needs = ["step:pack"]
+            time = "60m"
+        };
+        Ok(steps["step"].clone())
+    }
+}
+
+pub(crate) fn integration_target(name: &str) -> bool {
+    (name == "integration" || name.starts_with("integration_") || name.starts_with("integration-"))
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
@@ -641,6 +706,36 @@ impl Recipe {
         Ok(r)
     }
 
+    /// Both the checkout runner and the unit judge use the same expansion.
+    /// The landing rehearsal has explicit steps instead of Cargo test targets.
+    pub fn parse_integration(text: &str) -> Result<Recipe, RecipeError> {
+        let parse = |e: toml::de::Error| RecipeError::Parse(e.to_string());
+        let mut table = toml::from_str::<toml::Table>(text).map_err(parse)?;
+        if let Some(pack) = table.remove("pack") {
+            let pack: IntegrationPack = pack.try_into().map_err(parse)?;
+            if table.insert("step".into(), pack.steps()?).is_some() {
+                return Err(RecipeError::Invalid("choose pack or explicit steps".into()));
+            }
+        }
+        let recipe: Self = table.try_into().map_err(parse)?;
+        recipe.validate()?;
+        if !recipe.env.is_empty()
+            || recipe.steps.iter().any(|step| {
+                matches!(step.name.as_str(), "pack" | "integration")
+                    && (!step.env.is_empty()
+                        || step.cwd != "."
+                        || step.target.is_some()
+                        || step.package.is_some())
+            })
+        {
+            return Err(RecipeError::Invalid(
+                "integration pack and run must use the unit directory and inherited environment"
+                    .into(),
+            ));
+        }
+        Ok(recipe)
+    }
+
     pub fn parse(text: &str) -> Result<Recipe, RecipeError> {
         let r: Recipe = toml::from_str(text).map_err(|e| RecipeError::Parse(e.to_string()))?;
         r.validate()?;
@@ -931,6 +1026,57 @@ impl Recipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integration_recipe_expands_the_same_targets_for_pack_and_run() {
+        let text = r#"
+            repo = "hgl-ai"
+            unit = "install"
+            [pack]
+            targets = ["integration", "integration_packed"]
+            prepare = true
+            needs = ["tool:jq", "tool:tar"]
+        "#;
+        let plan = Recipe::parse_integration(text).unwrap();
+        let [lint, pack, run] = plan.steps.as_slice() else {
+            panic!("expected three steps")
+        };
+        assert_eq!(lint.run, Run::One(INTEGRATION_LINT.into()));
+        assert_eq!(pack.needs, ["step:clippy", "tool:jq", "tool:tar"]);
+        assert_eq!(run.needs, ["step:pack"]);
+        for step in [pack, run] {
+            let Run::One(cmd) = &step.run else { panic!() };
+            assert!(cmd.ends_with("--test integration --test integration_packed"));
+            assert_eq!(cmd.starts_with("sh pack.sh && "), step.name == "pack");
+            assert_eq!(cmd.contains("--no-run"), step.name == "pack");
+        }
+        for bad in [
+            "ordinary",
+            "integration;false",
+            "integration",
+            "integration_$(tool)",
+        ] {
+            assert!(Recipe::parse_integration(&text.replace("integration_packed", bad)).is_err());
+        }
+    }
+
+    #[test]
+    fn integration_recipe_cannot_override_the_gate_runner_or_directory() {
+        let env = "env = { CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER = 'true' }";
+        for name in ["pack", "integration"] {
+            let text = format!("repo='demo'\n[[step]]\nname='{name}'\nrun='cargo test'\n");
+            assert!(Recipe::parse_integration(&text).is_ok());
+            for invalid in [
+                format!("{env}\n{text}"),
+                format!("{text}{env}"),
+                format!("{text}cwd='other'"),
+                format!("{text}package='other'"),
+                format!("{text}target='other'"),
+            ] {
+                assert!(Recipe::parse_integration(&invalid).is_err(), "{invalid}");
+            }
+        }
+    }
 
     const R: &str = r#"
 repo = "demo"

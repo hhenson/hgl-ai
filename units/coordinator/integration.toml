@@ -1,0 +1,9 @@
+repo = "hgl-ai"
+unit = "coordinator"
+
+[pack]
+targets = [
+    "integration",
+    "integration_unit",
+    "integration_contracts",
+]

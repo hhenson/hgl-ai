@@ -1,5 +1,3 @@
-# The release tests of the bridge, run whole on a build's artifacts. The
-# pack (pack.sh) holds every program, unit.toml and the contracts of the build.
 repo = "hgl-ai"
 unit = "bridge"
 
@@ -16,10 +14,3 @@ run = "cd units/bridge && tests/contracts"
 parser = "cargo"
 needs = ["step:unit", "tool:bash"]
 time = "25m" # 336 tests took 582 s on the Mac on 25 Dec
-
-[[step]]
-name = "integration"
-run = "cd units/bridge && tests/integration"
-parser = "cargo"
-needs = ["step:contracts", "tool:nats-server"]
-time = "10m"
