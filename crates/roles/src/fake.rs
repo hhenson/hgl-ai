@@ -106,9 +106,9 @@ struct Inner {
     sent_ids: Mutex<std::collections::HashSet<String>>,
     /// Every `send_with_id` attempt (message id, note) in call order, including retries.
     sent_id_calls: Mutex<Vec<(String, Note)>>,
-    /// Committed notes retained in the simulated `HGL_NOTES` stream: `(recipient, subject, seq, id)`.
+    /// Committed notes retained in the simulated `HGL_NOTES` stream.
     /// Survives `expire_dup_window` so `retained_note` reconciles prior publication.
-    retained_notes: Mutex<Vec<(Seat, String, u64, String)>>,
+    retained_notes: Mutex<Vec<hgl_ai_bus::StreamNote>>,
     /// Simulated `HGL_BUILD` KV revisions per key: `key -> Vec<(revision, bytes)>`.
     build_entries: Mutex<BuildEntries>,
     /// Simulated `HGL_STATE/moved.build.<id>` entries.
@@ -720,11 +720,11 @@ impl FakeBus {
         let seq = self.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let subject = subject.into();
         if let Some(id) = &msg_id {
-            g(&self.0.retained_notes).push((
-                note.recipient.clone(),
-                subject.clone(),
+            g(&self.0.retained_notes).push(hgl_ai_bus::StreamNote::with_meta(
                 seq,
-                id.clone(),
+                subject.clone(),
+                Some(id.clone()),
+                note.clone(),
             ));
         }
         self.enqueue(Seat::new(to).unwrap(), (seq, 1, subject, msg_id, note, 0));
@@ -1439,19 +1439,23 @@ impl InboxBus for FakeBus {
     ) -> Result<Option<u64>> {
         Ok(g(&self.0.retained_notes)
             .iter()
-            .find(|(to, _, seq, id)| to == recipient && *seq >= from && id == msg_id)
-            .map(|(_, _, seq, _)| *seq))
+            .find(|n| {
+                &n.note.recipient == recipient
+                    && n.seq >= from
+                    && n.msg_id.as_deref() == Some(msg_id)
+            })
+            .map(|n| n.seq))
     }
     async fn retained_note_on(
         &self,
         subject: &str,
         from: u64,
         msg_id: &str,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<hgl_ai_bus::StreamNote>> {
         Ok(g(&self.0.retained_notes)
             .iter()
-            .find(|(_, subj, seq, id)| subj == subject && *seq >= from && id == msg_id)
-            .map(|(_, _, seq, _)| *seq))
+            .find(|n| n.subject == subject && n.seq >= from && n.msg_id.as_deref() == Some(msg_id))
+            .cloned())
     }
     async fn resolve_build_delivery(&self, delivery: &FakeDelivery) -> Result<BuildDelivery> {
         use hgl_ai_proto::build::{
@@ -1558,11 +1562,11 @@ impl InboxBus for FakeBus {
             let seq = self.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
             g(&self.0.sent).push(note.clone());
             self.0.changed.notify_waiters();
-            g(&self.0.retained_notes).push((
-                note.recipient.clone(),
-                note.subject(),
+            g(&self.0.retained_notes).push(hgl_ai_bus::StreamNote::with_meta(
                 seq,
-                id.to_string(),
+                note.subject(),
+                Some(id.to_string()),
+                note.clone(),
             ));
             self.0.watch.bump();
         }

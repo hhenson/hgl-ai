@@ -746,7 +746,13 @@ async fn wide_review_handover_retries_cleanup_when_the_missing_task_file_returns
     wide_review_handover(AuditFault::MissingTaskFile).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_review_handover_rescans_after_a_full_journal_drains() {
+    wide_review_handover(AuditFault::Full).await;
+}
+
 enum AuditFault {
+    Full,
     End,
     Journal,
     Both,
@@ -755,9 +761,12 @@ enum AuditFault {
 }
 
 async fn wide_review_handover(fault: AuditFault) {
-    let h = harness();
+    let mut h = harness();
     let head = h.git.run(&h.seed, ["rev-parse", "HEAD"]).unwrap();
-    let journal_blocked = matches!(fault, AuditFault::Journal | AuditFault::Both);
+    let journal_blocked = matches!(
+        fault,
+        AuditFault::Journal | AuditFault::Both | AuditFault::Full
+    );
     let end_blocked = matches!(fault, AuditFault::End | AuditFault::Both);
     let unreadable = matches!(fault, AuditFault::TaskFile | AuditFault::MissingTaskFile);
     let damage = match fault {
@@ -843,7 +852,7 @@ async fn wide_review_handover(fault: AuditFault) {
     h.bus
         .wait_until(|| h.bus.events(seq).contains(&Ev::Ack))
         .await;
-    let successor = if matches!(fault, AuditFault::End) {
+    let successor = if matches!(fault, AuditFault::End | AuditFault::Full) {
         stop(tx, j).await;
         None
     } else {
@@ -877,6 +886,10 @@ async fn wide_review_handover(fault: AuditFault) {
         );
         if journal_blocked {
             std::fs::remove_dir(&obstruction).unwrap();
+        }
+        if matches!(fault, AuditFault::Full) {
+            super::ends::full_cleanup_journal(&journal);
+            h.opts.cleanup_retry = Duration::from_millis(150);
         }
         if unreadable {
             std::fs::rename(dir.join("saved.json"), dir.join("task.json")).unwrap();

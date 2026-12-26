@@ -330,6 +330,20 @@ impl<B: BusApi> Bridge<B> {
                 st.deferred.push((d, Instant::now() + self.opts.hub_retry));
                 return;
             }
+            let recovered = lock(&seat.cleanup).recover_missing(&task, |review| {
+                self.roles
+                    .task_dir(seat.name(), &task, review)
+                    .is_some_and(|dir| matches!(dir.try_exists(), Ok(false)))
+            });
+            match recovered {
+                Ok(true) => self.flush_cleanup_reports(seat).await,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(seat = %seat.name(), %task, "recovering cleanup result: {e}");
+                    st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                    return;
+                }
+            }
             let known_end = match self.known_end(seat, &task, seq).await {
                 Ok(Some(end)) if seq < end => {
                     // Sent before its task ended, delivered after (hgl-ai#2): moot.
@@ -551,12 +565,12 @@ impl<B: BusApi> Bridge<B> {
         if let Some((subject, msg_id)) = counterpart
             && let Some(floor) = self.bus.inbox_settled_through(seat.name()).await?
             && floor > 0
-            && let Some(prior_seq) = self
+            && let Some(prior) = self
                 .bus
                 .retained_note_on(&subject, key.delivery, &msg_id)
                 .await?
-            && prior_seq < seq
-            && prior_seq <= floor
+            && prior.seq < seq
+            && prior.seq <= floor
         {
             st.record_completed_completion(key.clone());
             return Ok(true);
@@ -894,6 +908,7 @@ impl<B: BusApi> Bridge<B> {
         // A branch recorded in task.json is not enough: a turn may have checked out
         // another PR without updating that record yet.
         let mut matching = [note.kind != Kind::Landed; 2];
+        let mut scopes = [None, None];
         if note.kind == Kind::Landed {
             for review in [false, true] {
                 let Some(dir) = self.roles.task_dir(seat.name(), &task, review) else {
@@ -901,6 +916,11 @@ impl<B: BusApi> Bridge<B> {
                 };
                 let Some(file) = self.roles.read_removal(&dir) else {
                     continue;
+                };
+                scopes[review as usize] = if review {
+                    file.head.clone()
+                } else {
+                    file.branch.clone()
                 };
                 if review {
                     matching[1] = note.pr == Some(task.issue)
@@ -1046,6 +1066,7 @@ impl<B: BusApi> Bridge<B> {
         let mut errors = Vec::new();
         let mut failures = Vec::new();
         let mut cleared = Vec::new();
+        let mut completed = Vec::new();
         for review in [false, true] {
             if invalid_repo || !matching[review as usize] {
                 continue;
@@ -1064,31 +1085,50 @@ impl<B: BusApi> Bridge<B> {
                 tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = end, %target, "the running turn is of a restart after this end; left alone");
                 continue;
             }
-            if let Some(dir) = self
-                .roles
-                .task_dir(seat.name(), &task, review)
-                .filter(|p| p.exists())
-            {
-                let start = self
-                    .roles
-                    .read_removal(&dir)
+            let expected = scopes[review as usize].take();
+            let Some(dir) = self.roles.task_dir(seat.name(), &task, review) else {
+                continue;
+            };
+            let exists = match dir.try_exists() {
+                Ok(exists) => exists,
+                Err(_) => {
+                    st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                    return;
+                }
+            };
+            if exists {
+                let file = self.roles.read_removal(&dir);
+                if note.kind == Kind::Landed
+                    && file
+                        .as_ref()
+                        .is_none_or(|f| (if review { &f.head } else { &f.branch }) != &expected)
+                {
+                    // Never downgrade a matched landing to unscoped cleanup.
+                    st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                    return;
+                }
+                let start = file
                     .as_ref()
-                    .and_then(|f| hgl_ai_bus::DeliveryStamp::checkout(f, stamp.stream_created));
+                    .and_then(|f| DeliveryStamp::checkout(f, stamp.stream_created));
                 if !ends(start) {
                     tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = end, ?start, %target, "a tree made after this end; left alone");
                     continue;
                 }
+                if let Err(e) =
+                    lock(&seat.cleanup).begin_removal(&task, review, stamp, expected.as_deref())
+                {
+                    tracing::warn!(seat = %seat.name(), %task, "journaling cleanup intent: {e}");
+                    st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                    return;
+                }
             }
-            let expected = if note.kind == Kind::Landed {
-                self.roles
-                    .task_dir(seat.name(), &task, review)
-                    .and_then(|dir| self.roles.read_removal(&dir))
-                    .and_then(|file| if review { file.head } else { file.branch })
-            } else {
-                None
-            };
             let (s, t) = (seat.name().clone(), task.clone());
-            let failed = match self.roles.remove(self, s, t, review).await {
+            let result = if exists {
+                self.roles.remove(self, s, t, review).await
+            } else {
+                Ok(None)
+            };
+            let failed = match result {
                 Ok(Some(rm)) => {
                     let _reg = self.registry_lock(&rm.key).await;
                     if let Err(e) = self.bus.tree_del(&rm.key).await {
@@ -1113,7 +1153,9 @@ impl<B: BusApi> Bridge<B> {
                     failures.push((review, e, expected));
                 }
                 None => {
-                    lock(&seat.cleanup).settle(&task, review);
+                    if exists {
+                        completed.push(review);
+                    }
                     if !review {
                         self.retire_assignment(seat, st, &task, stamp).await;
                     }
@@ -1126,7 +1168,7 @@ impl<B: BusApi> Bridge<B> {
         lock(&seat.busy_told).retain(|t| !cleared.contains(t));
         lock(&seat.prep_told).retain(|t| !cleared.contains(t));
         lock(&seat.blocked_told).retain(|t| !cleared.contains(t));
-        if !removed.is_empty() || stopped || !errors.is_empty() {
+        if !completed.is_empty() || stopped || !errors.is_empty() {
             let body = service::cleanup_body(
                 &self.cfg.host,
                 seat.name(),
@@ -1146,6 +1188,9 @@ impl<B: BusApi> Bridge<B> {
             // Commit every failed tree together with its initial receipt.
             let saved = {
                 let mut journal = lock(&seat.cleanup);
+                for review in completed {
+                    journal.forget(&task, review);
+                }
                 for (review, error, expected) in failures {
                     journal.owe_scoped(&task, review, stamp, &error, expected.as_deref());
                 }
@@ -1272,7 +1317,8 @@ impl<B: BusApi> Bridge<B> {
                 && Self::audit_matches(seat, &tree, seq)
                 && let Err(error) = lock(&seat.cleanup).begin_audit(&tree, seq)
             {
-                // begin_audit keeps the generation in memory for retry.
+                // A size-limit rollback can discard the in-memory generation.
+                complete = false;
                 tracing::warn!(%key, %error, "cannot journal recovered audit");
             }
         }
@@ -1396,7 +1442,10 @@ impl<B: BusApi> Bridge<B> {
                 }
             }
         }
-        for o in owed.into_iter().filter(|o| !o.is_invalid_removal()) {
+        for o in owed
+            .into_iter()
+            .filter(|o| !o.is_invalid_removal() && !o.done)
+        {
             let task = o.task();
             let target = Target::Tree {
                 task: task.clone(),
@@ -1441,6 +1490,7 @@ impl<B: BusApi> Bridge<B> {
             match dir.try_exists() {
                 Err(_) => continue,
                 Ok(false) => {}
+                Ok(true) if o.expected.is_none() && self.roles.removal_remainder(&dir) => {}
                 Ok(true) => {
                     // An unreadable marker proves neither retirement nor ownership.
                     let Some(file) = self.roles.read_removal(&dir) else {
@@ -1506,32 +1556,25 @@ impl<B: BusApi> Bridge<B> {
                         None => "nothing was left to remove".to_string(),
                     };
                     tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), %task, "{what}");
+                    let reason = if o.tries == 0 {
+                        o.error.clone()
+                    } else {
+                        format!("the removal at its end had failed: {}", o.error)
+                    };
                     let body = format!(
-                        "[bridge] {}/{}: Cleanup: {}#{}: {what} (the removal at its end had failed: {}).",
+                        "[bridge] {}/{}: Cleanup: {}#{}: {what} ({reason}).",
                         self.cfg.host,
                         seat.name(),
                         task.repo,
-                        task.issue,
-                        o.error
+                        task.issue
                     );
                     let receipt = Receipt {
                         task: task.clone(),
-                        id: format!(
-                            "cleanup/{}/{}/{}/retry/{}",
-                            seat.name(),
-                            o.end_stream,
-                            o.end,
-                            o.review
-                        ),
+                        id: o.recovery_id(seat.name()),
                         search_after: 0,
                         body,
                     };
-                    let result = {
-                        let mut journal = lock(&seat.cleanup);
-                        journal.forget(&task, o.review);
-                        journal.record(receipt)
-                    };
-                    if let Err(e) = result {
+                    if let Err(e) = lock(&seat.cleanup).complete(&o, receipt) {
                         tracing::warn!(seat = %seat.name(), %task, "saving cleanup receipt: {e}");
                         return;
                     }
@@ -1547,34 +1590,86 @@ impl<B: BusApi> Bridge<B> {
 
     // Deliver in journal order so recovery never overtakes the failure.
     async fn flush_cleanup_reports(&self, seat: &SeatRt) {
-        let receipts = lock(&seat.cleanup).receipts();
+        let (mut receipts, compact) = {
+            let journal = lock(&seat.cleanup);
+            (journal.receipts(), journal.completed())
+        };
+        for item in compact {
+            let task = item.task();
+            let body = format!(
+                "[bridge] {}/{}: Cleanup: {}#{}: removal complete for {}.",
+                self.cfg.host,
+                seat.name(),
+                task.repo,
+                task.issue,
+                self.roles.task_dir_name(&task, item.review)
+            );
+            receipts.push(Receipt {
+                task,
+                id: item.recovery_id(seat.name()),
+                search_after: 0,
+                body,
+            });
+        }
         for receipt in receipts {
-            if let Err(e) = self.publish_cleanup(seat.name(), &receipt).await {
+            if let Err(e) = self
+                .publish_cleanup(
+                    seat.name(),
+                    Some(&receipt.task),
+                    &receipt.id,
+                    receipt.search_after,
+                    &receipt.body,
+                    None,
+                )
+                .await
+            {
                 tracing::warn!(seat = %seat.name(), "reporting cleanup: {e}");
-                break;
+                return;
             }
-            lock(&seat.cleanup).reported(&receipt.id);
+            lock(&seat.cleanup).reported(seat.name(), &receipt.id);
         }
     }
 
-    async fn publish_cleanup(&self, seat: &Seat, receipt: &Receipt) -> hgl_ai_bus::Result<()> {
+    async fn publish_cleanup(
+        &self,
+        seat: &Seat,
+        task: Option<&TaskKey>,
+        id: &str,
+        after: u64,
+        body: &str,
+        legacy: Option<(&str, &str, i128)>,
+    ) -> hgl_ai_bus::Result<()> {
         let to = self.cfg.controller()?;
+        let subject = to.subject();
         if self
             .bus
-            .retained_note_on(
-                &to.subject(),
-                receipt.search_after.saturating_add(1),
-                &receipt.id,
-            )
+            .retained_note_on(&subject, after.saturating_add(1), id)
             .await?
             .is_some()
         {
             return Ok(());
         }
-        let mut note = Note::new(seat.clone(), to, Kind::Done, receipt.body.clone());
-        note.repo = Some(receipt.task.repo.clone());
-        note.issue = receipt.task.issue;
-        self.bus.send_with_id(&note, &receipt.id).await?;
+        // The pre-upgrade ID omitted the task. Authenticate the original
+        // envelope and compare the entire task-specific suffix, including
+        // the sequence. A moved seat may have a different host prefix.
+        if let Some((old_id, suffix, stream)) = legacy
+            && let Some(old) = self.bus.retained_note_on(&subject, 1, old_id).await?
+            && old.note.kind == Kind::Done
+            && old.note.task().is_none()
+            && old.note.sender == *seat
+            && old.note.recipient == to
+            && old.note.body.starts_with("[bridge] ")
+            && old.note.body.trim_end().ends_with(suffix)
+            && (stream == 0 || self.bus.inbox_stream(seat).await? == stream)
+        {
+            return Ok(());
+        }
+        let mut note = Note::new(seat.clone(), to, Kind::Done, body.to_owned());
+        if let Some(task) = task {
+            note.repo = Some(task.repo.clone());
+            note.issue = task.issue;
+        }
+        self.bus.send_with_id(&note, id).await?;
         if let Some(event) = hgl_ai_proto::Event::for_note(&note) {
             self.bus.publish_event_best_effort(event).await;
         }
@@ -1586,32 +1681,26 @@ impl<B: BusApi> Bridge<B> {
         seat: &Seat,
         task: &TaskKey,
         stamp: DeliveryStamp,
-    ) -> std::result::Result<(), BusError> {
+    ) -> hgl_ai_bus::Result<()> {
         use sha2::{Digest, Sha256};
-        let to = self.cfg.controller()?;
         let end = stamp.seq;
         let repo_id = hex::encode(Sha256::digest(task.repo.as_bytes()));
         let id = format!(
             "invalid-cleanup/{seat}/{}/{end}/{repo_id}/{}",
             stamp.stream_created, task.issue
         );
-        // The report lives at least as long as the ending note. Reconcile it even
-        // after the broker has forgotten the publish ID for deduplication.
-        if self
-            .bus
-            .retained_note_on(&to.subject(), 1, &id)
-            .await?
-            .is_some()
-        {
-            return Ok(());
-        }
         let repo = hgl_ai_proto::redact::single_line(&task.repo, 100);
-        let body = format!(
-            "[bridge] {}/{seat}: Cleanup: {repo}#{} (seq {end}) dropped because the repository name is invalid.",
-            self.cfg.host, task.issue
+        let suffix = format!(
+            "/{seat}: Cleanup: {repo}#{} (seq {end}) dropped because the repository name is invalid.",
+            task.issue
         );
-        let note = hgl_ai_proto::Note::new(seat.clone(), to, Kind::Done, body);
-        self.bus.send_with_id(&note, &id).await
+        let body = format!("[bridge] {}{suffix}", self.cfg.host);
+        let old = format!("invalid-cleanup/{seat}/{end}");
+        // A redacted or truncated legacy body cannot establish task identity.
+        let legacy =
+            (repo == task.repo).then_some((old.as_str(), suffix.as_str(), stamp.stream_created));
+        self.publish_cleanup(seat, None, &id, 0, &body, legacy)
+            .await
     }
 
     /// `runtime family/model`.

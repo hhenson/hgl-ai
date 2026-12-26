@@ -128,12 +128,10 @@ pub trait InboxBus: Send + Sync {
     /// `HGL_NOTES` at or after `from`.
     fn retained_note_on(
         &self,
-        _subject: &str,
-        _from: u64,
-        _msg_id: &str,
-    ) -> impl Future<Output = Result<Option<u64>>> + Send {
-        async { Ok(None) }
-    }
+        subject: &str,
+        from: u64,
+        msg_id: &str,
+    ) -> impl Future<Output = Result<Option<hgl_ai_bus::StreamNote>>> + Send;
     /// Validate and resolve a protected build receipt (`hgl.notes.builder.<seat>`) or
     /// coordinator build-recovery notice (`hgl.notes.build-recovery.<seat>`).
     fn resolve_build_delivery(
@@ -553,12 +551,8 @@ impl InboxBus for hgl_ai_bus::Bus {
         subject: &str,
         from: u64,
         msg_id: &str,
-    ) -> Result<Option<u64>> {
-        Ok(
-            hgl_ai_bus::Bus::retained_note_on(self, subject, from.max(1), msg_id)
-                .await?
-                .map(|n| n.seq),
-        )
+    ) -> Result<Option<hgl_ai_bus::StreamNote>> {
+        hgl_ai_bus::Bus::retained_note_on(self, subject, from.max(1), msg_id).await
     }
     async fn resolve_build_delivery(
         &self,

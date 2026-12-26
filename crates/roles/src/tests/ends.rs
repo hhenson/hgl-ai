@@ -108,6 +108,40 @@ async fn invalid_repository_cleanups_are_reported_once_and_forgotten() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn upgrade_reconciles_only_the_task_in_the_legacy_invalid_report() {
+    use hgl_ai_bridge::bus::InboxBus;
+    let h = harness();
+    h.bus
+        .deliver_in_stream("w2", 10, 40, 1, note(Kind::Note, "w2", 1, "unserved"));
+    let prior = Note::new(
+        seat("w1"),
+        seat("claude"),
+        Kind::Done,
+        "[bridge] old-host/w1: Cleanup: owner/demo#7 (seq 40) dropped because the repository name is invalid.",
+    );
+    h.bus.lose_send_reply(Kind::Done, 1);
+    h.bus
+        .send_with_id(&prior, "invalid-cleanup/w1/40")
+        .await
+        .unwrap_err();
+    h.bus.expire_dup_window();
+    let path = h.root.join("data/bridge/cleanup/w1.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, serde_json::json!([
+        {"repo":"owner/demo","issue":7,"review":false,"end":40,"error":"invalid repo","tries":1},
+        {"repo":"owner/demo","issue":8,"review":false,"end":40,"error":"invalid repo","tries":1}
+    ]).to_string()).unwrap();
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .wait_until(|| !h.bus.sent_containing("owner/demo#8").is_empty())
+        .await;
+    stop_after_fetch(tx, j).await;
+    assert_eq!(h.bus.sent_containing("owner/demo#7").len(), 1);
+    assert_eq!(h.bus.sent_containing("owner/demo#8").len(), 1);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
+}
+
+#[tokio::test(start_paused = true)]
 async fn invalid_cleanup_reports_distinguish_reused_end_sequences() {
     let h = harness();
     let path = h.root.join("data/bridge/cleanup/w1.json");
@@ -1375,34 +1409,126 @@ fn obstruct_landing(h: &H) -> PathBuf {
 
 #[tokio::test(start_paused = true)]
 async fn an_unwritable_cleanup_journal_leaves_the_end_for_redelivery() {
-    let h = harness();
-    let dir = obstruct_landing(&h);
-    let tmp = h.root.join("data/bridge/cleanup/w1.json.tmp");
-    std::fs::create_dir_all(&tmp).unwrap();
-    let (tx, j) = h.start(&["w1"]);
-    h.bus
-        .until("held or acknowledged", || {
-            h.bus.progressed(42) || !h.bus.events(42).is_empty()
-        })
-        .await;
-    assert!(h.bus.events(42).is_empty());
-    assert_eq!(h.bus.ended("w1", "demo", 90), None);
-    assert!(h.bus.sent_containing("Cleanup: demo#90").is_empty());
-    stop_after_fetch(tx, j).await;
+    for blocked in [false, true] {
+        let h = harness();
+        let dir = if blocked {
+            obstruct_landing(&h)
+        } else {
+            let dir = legacy_checkout(&h);
+            h.bus
+                .deliver_in_stream("w1", 10, 42, 1, landed_for(&h, "w1", 90, false));
+            dir
+        };
+        let tmp = h.root.join("data/bridge/cleanup/w1.json.tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let (tx, j) = h.start(&["w1"]);
+        h.bus
+            .until("held or acknowledged", || {
+                h.bus.progressed(42) || !h.bus.events(42).is_empty()
+            })
+            .await;
+        assert!(h.bus.events(42).is_empty());
+        assert_eq!(h.bus.ended("w1", "demo", 90), None);
+        assert!(h.bus.sent_containing("Cleanup: demo#90").is_empty());
+        stop_after_fetch(tx, j).await;
 
-    std::fs::remove_dir(&tmp).unwrap();
-    std::fs::remove_dir_all(dir.join(hgl_ai_tree::REMOVING_FILE)).unwrap();
-    // Shutdown returned the original delivery to the scripted broker.
+        assert!(dir.join("src/.git").exists());
+        std::fs::remove_dir(&tmp).unwrap();
+        if blocked {
+            std::fs::remove_dir_all(dir.join(hgl_ai_tree::REMOVING_FILE)).unwrap();
+        }
+        // Shutdown returned the original delivery to the scripted broker.
+        let (tx, j) = h.start(&["w1"]);
+        h.bus
+            .until("original end settled", || {
+                h.bus.events(42).contains(&Ev::Ack)
+            })
+            .await;
+        stop_after_fetch(tx, j).await;
+        assert!(!dir.exists());
+        assert_eq!(h.bus.ended("w1", "demo", 90), Some(42));
+        assert_eq!(h.bus.sent_containing("removed demo-90").len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn replay_recovers_a_landing_interrupted_after_removal() {
+    let h = harness();
+    let mut end = note(Kind::Landed, "w1", 90, "landed");
+    end.branch = Some("codex/q90-legacy".into());
+    let path = h.root.join("data/bridge/cleanup/w1.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, r#"[{"repo":"demo","issue":90,"review":false,"end":42,"end_stream":10,"expected":"codex/q90-legacy","error":"interrupted before the result was recorded","tries":0}]"#).unwrap();
+    for delivery in [2, 3] {
+        h.bus.expire_dup_window();
+        h.bus.deliver_in_stream("w1", 10, 42, delivery, end.clone());
+        let (tx, j) = h.start(&["w1"]);
+        h.bus
+            .until("landing acknowledged", || {
+                h.bus.events(42).len() == delivery as usize - 1
+            })
+            .await;
+        stop_after_fetch(tx, j).await;
+        assert_eq!(h.bus.sent_containing("Cleanup: demo#90").len(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn closed_retry_finishes_scratch_but_keeps_an_unreadable_checkout() {
+    let h = harness();
+    let live = legacy_checkout(&h);
+    std::fs::write(live.join("task.json"), "broken").unwrap();
+    let partial = h.work().join("w1/demo-91");
+    std::fs::create_dir_all(partial.join("scratch")).unwrap();
+    std::fs::write(partial.join("scratch/file"), "scratch").unwrap();
+    let path = h.root.join("data/bridge/cleanup/w1.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let entries = [90,91,92].map(|issue| serde_json::json!({"repo":"demo","issue":issue,"review":false,"end":issue,"error":"rmdir failed","tries":1}));
+    std::fs::write(&path, serde_json::to_vec(&entries).unwrap()).unwrap();
     let (tx, j) = h.start(&["w1"]);
     h.bus
-        .until("original end settled", || {
-            h.bus.events(42).contains(&Ev::Ack)
-        })
+        .wait_until(|| !h.bus.sent_containing("Cleanup: demo#92").is_empty())
         .await;
     stop_after_fetch(tx, j).await;
-    assert!(!dir.exists());
-    assert_eq!(h.bus.ended("w1", "demo", 90), Some(42));
-    assert_eq!(h.bus.sent_containing("removed demo-90").len(), 1);
+    assert!(live.join("src/.git").exists());
+    assert!(owed(&h, 90).is_some());
+    assert!(!partial.exists());
+    assert!(owed(&h, 91).is_none());
+    assert_eq!(h.bus.sent_containing("Cleanup: demo#91").len(), 1);
+}
+
+// The first two legacy retries share an end. Neither entry is large
+// enough to store a detailed receipt in place. The last one fills the file.
+pub(super) fn full_cleanup_journal(path: &std::path::Path) {
+    let mut entries = [91,92,93].map(|issue| serde_json::json!({"repo":"demo","issue":issue,"review":false,"end":40,"error":"x","tries":1}));
+    entries[2]["expected"] = "".into();
+    let free = (16 << 20) - serde_json::to_vec(&entries).unwrap().len();
+    entries[2]["expected"] = "x".repeat(free).into();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, serde_json::to_vec(&entries).unwrap()).unwrap();
+    assert_eq!(std::fs::metadata(path).unwrap().len(), 16 << 20);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_cleanup_journal_drains_each_task_with_the_same_legacy_end() {
+    let h = harness();
+    let path = h.root.join("data/bridge/cleanup/w1.json");
+    full_cleanup_journal(&path);
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .wait_until(|| !h.bus.sent_containing("Cleanup: demo#93").is_empty())
+        .await;
+    stop_after_fetch(tx, j).await;
+    for issue in [91, 92, 93] {
+        assert_eq!(
+            h.bus
+                .sent_containing(&format!("Cleanup: demo#{issue}"))
+                .len(),
+            1
+        );
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1460,6 +1586,10 @@ async fn unreadable_landing_marker_waits_for_proof_of_the_checkout() {
         stop_after_fetch(tx, j).await;
         std::fs::remove_dir_all(dir.join(hgl_ai_tree::REMOVING_FILE)).unwrap();
         let mut file = hgl_ai_tree::read_task(&dir).unwrap();
+        assert_eq!(
+            owed(&h, 90).unwrap()["expected"],
+            file.branch.as_deref().unwrap()
+        );
         std::fs::write(dir.join("task.json"), "unreadable").unwrap();
         let path = h.root.join("data/bridge/cleanup/w1.json");
         // A later absent tree's receipt marks the end of each journal pass.
