@@ -1323,21 +1323,35 @@ sequenceDiagram
     participant B as bridge
     participant Ro as roles (triage)
     alt on the schedule
-        Sc->>C: evt.scheduler.tick (the schedule in doc.rules triage)
+        Sc->>C: evt.scheduler.tick (the schedule in doc.rules.triage)
     else enough new issues
         F->>A: new issue opened
         A->>C: evt.forge.issue (issue-opened)
     end
-    C->>C: checks doc.rules triage and doc.coordinator.triage.<repo> (one pass at a time)
+    C->>C: checks doc.rules.triage and doc.coordinator.triage.<repo> (one pass at a time)
     C->>C: writes doc.coordinator.triage.<repo> (pass, note id from cause and repo)
-    C->>B: note.SEAT triage (repo, no issue, cause, since, opened)
-    B->>Ro: runs roles turn (no topic, no tree; read-only main from shared clone; base layers)
-    Ro->>A: req.forge.find (list open issues, show one whole, search)
-    A-->>Ro: issues and threads (from its copy)
-    Ro->>A: req.forge.write (new issue, comment, label, close_issue in this repo)
-    A->>F: writes on the forge (each keyed, once)
-    Ro->>B: evt.roles.done (count, naming the repository alone), forgets the session
-    B->>C: evt.bridge.turn (ended or failed; or evt.bridge.note if dropped)
+    C->>B: note.SEAT triage (repo, no issue, cause; optional since and opened)
+    alt note dropped before a turn starts
+        B->>C: evt.bridge.note (dropped)
+    else turn starts
+        B->>Ro: runs roles turn (no topic, no tree; read-only main from shared clone; base layers)
+        Ro->>B: relay req.forge.find (list open issues, show one whole, search)
+        B->>A: req.forge.find (v2, stamped with triage role)
+        A-->>B: issues and threads (from its copy)
+        B-->>Ro: reply
+        Ro->>B: relay req.forge.write (new issue, comment, label, close_issue in this repo)
+        B->>A: req.forge.write (v3, stamped with triage role)
+        A->>F: writes on the forge (each keyed, once)
+        A-->>B: done
+        B-->>Ro: reply
+        Ro->>Ro: forgets the session
+        alt clean pass with count and session forgotten
+            Ro->>B: evt.roles.done (count, naming the repository alone)
+            B->>C: evt.bridge.turn (ended)
+        else turn fails, no count, or session cleanup fails
+            B->>C: evt.bridge.turn (failed, no count)
+        end
+    end
     C->>C: marks the pass ended in doc.coordinator.triage.<repo>
 ```
 
@@ -1356,20 +1370,22 @@ sequenceDiagram
   repository as the project layer), over a read-only copy of `main`'s files from the host's
   shared clone, with no round end and no handoff. The role forgets the session before and
   after the run.
-- **Reads and writes through the relay.** The bridge sends `req.forge.find` (v2: search, list
-  open issues, show one whole) and `req.forge.write` (v3: new issue, comment, label, and
-  `close_issue`, which only the triage seat may ask) for the pass's repository alone;
-  `ask` and any write to another repository are refused.
+- **Reads and writes through the relay.** Through the bridge, the turn sends `req.forge.find`
+  (v2: search, list open issues, show one whole; not limited to the pass's repository) and
+  `req.forge.write` (v3: new issue, comment, label, and `close_issue`, which among roles only
+  triage may ask, beside the operator) for the pass's repository alone; `ask` and any write to
+  another repository are refused.
 - **End and failure.** The model ends the pass with `note send --kind done`
-  (`evt.roles.done`, naming the repository alone); without it the turn fails.
-  `evt.bridge.turn` (ended or failed) or `evt.bridge.note` (dropped) marks the pass ended in
+  (`evt.roles.done`, naming the repository alone); without it, or if forgetting the session
+  fails or an end stops it, the turn fails and gives no count. `evt.bridge.turn` (ended or
+  failed) or `evt.bridge.note` (dropped before a turn starts) marks the pass ended in
   `doc.coordinator.triage.<repo>`. A failed pass is not retried: the next cause starts
   another. If enough new issues opened during the pass, its end starts the next pass at once.
 - **Restart and ways out.** The coordinator writes `doc.coordinator.triage.<repo>` before
   sending `note.triage`, with the note's ID made from the causing event and the repository,
   so a redelivery sends the same note once. A waiting pass that does not start is ended by
-  `hgl-ai bridge override drop NOTE --at REVISION|none`; a running turn ends by its limits or
-  `req.bridge.run` (`end`).
+  `hgl-ai bridge override drop NOTE --at REVISION|none --reason TEXT`; a running turn ends by
+  its limits or `req.bridge.run` (`end`).
 
 ## What a feature looks like across these workflows
 

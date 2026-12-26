@@ -656,13 +656,13 @@ One unit for each vendor, one card.
 | `req.rules.set` | console, slack, the operator's command line; a bridge for its controller role; deploy for its restart hold and its roll-back pin only |
 | `req.lander.land` | coordinator; console, slack and the operator's command line at the owner's word. Every one goes through the same gate |
 | `req.<unit>.override` | the operator's command line, and no other. The lander also obeys it only from a sender that the root-owned landing settings name |
-| `req.builder.run` | a bridge for its roles, lander, release, the operator's command line |
+| `req.builder.run` | a bridge for roles with a task (not triage), lander, release, the operator's command line |
 | `req.builder.again` | coordinator, by rule; deploy, for a build it waits for; a bridge for its controller role; the operator's command line |
 | `req.builder.log` | a bridge for its roles, the operator's command line |
-| `req.tester.run` | a bridge for its roles; deploy, for a rehearsal; the operator's command line |
+| `req.tester.run` | a bridge for roles with a task (not triage); deploy, for a rehearsal; the operator's command line |
 | `req.tester.again` | coordinator, by rule; deploy, for a run it waits for; a bridge for its controller role; the operator's command line |
 | `req.tester.log` | a bridge for its roles, the operator's command line |
-| `req.forge.write` | a bridge for its roles (`close_issue` for its triage role only), release, the operator's command line (dependencies and `close_issue` too) |
+| `req.forge.write` | a bridge for a worker (new issue in its task's repository), for a control seat opening a layer-change task (new issue in the layer's repository), and for its triage role (new issue, comment, label or `close_issue` in the pass's repository); release; integration (new issue with no labels); the operator's command line (dependencies and `close_issue` too) |
 | `req.forge.find` | a bridge for its roles, the operator's command line |
 | `req.forge.read` | release, the operator's command line |
 | `req.coordinator.review` | release |
@@ -679,6 +679,6 @@ One unit for each vendor, one card.
 | `req.owner.answer` | as above. The passkey session and the new touch are taken from console only, and an accepted proposal or a plain act not from slack |
 | `req.owner.find` | console, slack; a bridge for its roles; the operator's command line |
 | `req.rules.set`, `req.lander.land`, `req.deploy.roll` | owner, in the place of console and slack. The others as above. `tapped`, on `req.rules.set`, is taken from owner only |
-| `req.forge.write` | owner as well, for the three writes that the adaptor's card names |
+| `req.forge.write` | as above, and owner for the three writes that the adaptor's card names; refused for the deputy |
 | `req.builder.again`, `req.tester.again`, `req.bridge.run` | owner as well |
-| `req.forge.write`, `req.builder.run`, `req.tester.run` | a bridge for every role but the deputy |
+| `req.builder.run`, `req.tester.run` | as above (roles with a task; refused for the deputy and for triage) |

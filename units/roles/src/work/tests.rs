@@ -921,6 +921,285 @@ fn conflict_markers_of_a_configured_size_are_refused() {
     assert!(!is_marker("<<<<<<<< x", 7) && !is_marker("<<<<<<<x", 7) && !is_marker("<<", 3));
 }
 
+/// hgl-ai#4879: Git shows the first file as binary, and its text merge leaves markers in it.
+/// The second has them in the checkout's encoding, and the third quotes the merged commit.
+#[cfg(feature = "integration")]
+#[test]
+fn conflict_markers_that_a_plain_text_diff_does_not_show_are_refused() {
+    let utf16 = |text: &str| text.chars().flat_map(|c| [c, '\0']).collect::<String>();
+    for (attributes, encoded, quotes) in [
+        ("c.txt -diff merge=text", false, false),
+        ("c.txt working-tree-encoding=UTF-16LE", true, false),
+        ("c.txt -diff merge=text", false, true),
+    ] {
+        let e = env();
+        let write = |text: &str| match encoded {
+            true => e.write("c.txt", &utf16(text)),
+            false => e.write("c.txt", text),
+        };
+        commit(&e.git, &e.seed, "c.txt", "theirs\n", "main moved");
+        let base = e.land(&[]);
+        e.write(".gitattributes", &format!("{attributes}\n"));
+        write(&if quotes {
+            format!("> {base}\nours\n")
+        } else {
+            "ours\n".into()
+        });
+        e.turn_end().unwrap();
+        let before = e.head();
+        e.shown(&base);
+        assert_eq!(e.record().merging.unwrap().sizes, Some([7].into()));
+        let pushed = e.pushes();
+        // The markers alone take more than the limit of `rules`.
+        let mut rules = rules();
+        rules.max_file_bytes = 1000;
+        // Unmerged in the index, then marked as resolved.
+        for add in [false, true] {
+            if add {
+                e.git.run(&e.src(), ["add", "c.txt"]).unwrap();
+            }
+            let end = e.trees.work_turn_end(&e.dir, &e.file, &rules);
+            match end.now().unwrap().unwrap_err() {
+                Refused::Conflict(n) => assert_eq!(n.items[0], "c.txt:1", "{n:?}"),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!((e.head(), e.pushes()), (before.clone(), pushed));
+            // Another size for later merges changes nothing of the markers that are there.
+            let wider = format!("{attributes} conflict-marker-size=10\n");
+            e.write(".gitattributes", &wider);
+        }
+        write("both\n");
+        assert!(e.turn_end().unwrap().pushed);
+        assert_eq!(e.rev(&e.src(), "HEAD^2"), base);
+    }
+}
+
+/// hgl-ai#4879: another Git does not take the work lock. It cannot move the branch in the
+/// merge, and its files outlive a merge that it did move.
+#[cfg(feature = "integration")]
+#[test]
+fn a_conflict_is_merged_only_onto_the_head_that_it_is_of() {
+    let e = env();
+    e.write("both.txt", "ours\n");
+    e.write("tracked.txt", "one\n");
+    e.turn_end().unwrap();
+    commit(&e.git, &e.seed, "both.txt", "theirs\n", "main moved");
+    commit(&e.git, &e.seed, "added.txt", "theirs\n", "main moved again");
+    // A name that is free after the merge.
+    let base = e.land(&["rm", "--quiet", "README"]);
+    let head = e.head();
+    let none = |_: &str| Some("late".to_owned());
+    let merged = e.trees.merge_conflict(&e.dir, &base, &none).unwrap();
+    assert_eq!(merged, Merged::Stale("late".into()));
+    assert_eq!((e.record().merging, e.status()), (None, String::new()));
+
+    // After the last check, right before the merge.
+    let src = e.src();
+    let edit = format!(
+        "{}echo two >>'{src}/tracked.txt'\necho new >'{src}/new.txt'\n",
+        e.user_git("commit --quiet --allow-empty -m moved"),
+        src = src.display()
+    );
+    e.at("merge", &edit);
+    let stale = |now: &str| (now != head).then(|| "late".to_owned());
+    let merged = e.trees.merge_conflict(&e.dir, &base, &stale).unwrap();
+    assert_eq!((merged, e.head()), (Merged::Yes, head.clone()));
+    let kept = || {
+        let text = |name: &str| std::fs::read_to_string(src.join(name)).unwrap();
+        assert_eq!(text("tracked.txt"), "one\ntwo\n");
+        assert_eq!(text("new.txt"), "new\n");
+    };
+    kept();
+
+    // The role died there. The next one takes the merge away, and nothing else.
+    let git = |args: &[&str]| e.git.run(&src, args).unwrap();
+    let gone = || {
+        let text = std::fs::read_to_string(src.join("both.txt")).unwrap();
+        assert_eq!((text.as_str(), e.head()), ("ours\n", head.clone()));
+        assert!(!src.join("added.txt").exists() && !e.git_dir().join("MERGE_HEAD").exists());
+        assert!(src.join("README").is_file());
+        assert_eq!(e.record().merging, None);
+    };
+    let clear = || {
+        git(&["reset", "--quiet", "--hard"]);
+        git(&["clean", "--quiet", "-fd"]);
+    };
+    e.trees.drop_merge(&e.dir).unwrap();
+    gone();
+    kept();
+    clear();
+
+    // Also when it died after labeling separators and before saving the work tree.
+    e.at("merge", &edit);
+    let merged = e.trees.merge_conflict(&e.dir, &base, &stale).unwrap();
+    assert_eq!(merged, Merged::Yes);
+    let mut rec = e.record();
+    assert!(rec.merging.as_ref().unwrap().labeled.is_some());
+    rec.merging.as_mut().unwrap().tree = None;
+    write_work(&e.dir, &rec).unwrap();
+    e.trees.drop_merge(&e.dir).unwrap();
+    gone();
+    kept();
+    clear();
+
+    // So does the undoing of a merge that had to be clean.
+    e.at("merge", &edit);
+    let merged = e.trees.merge_main(&e.dir, &base, MergeFor::Ready).unwrap();
+    assert_eq!(merged, Merged::No("it conflicts in both.txt".into()));
+    gone();
+    kept();
+    clear();
+
+    // A change to a file of the merge itself keeps all of it.
+    let merged = e.trees.merge_conflict(&e.dir, &base, &stale).unwrap();
+    assert_eq!(merged, Merged::Yes);
+    e.write("added.txt", "mine\n");
+    let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+    assert!(why.ends_with("it was not undone: added.txt"), "{why}");
+    assert!(e.record().merging.is_some() && e.git_dir().join("MERGE_HEAD").exists());
+    // So does one that only the index has, and somebody's resolution of the conflict.
+    git(&["add", "added.txt"]);
+    e.write("added.txt", "theirs\n");
+    let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+    assert!(why.ends_with("it was not undone: added.txt"), "{why}");
+    assert_eq!(git(&["show", ":added.txt"]), "mine\n");
+    git(&["add", "added.txt"]);
+    let conflict = std::fs::read_to_string(src.join("both.txt")).unwrap();
+    e.write("both.txt", "settled\n");
+    let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+    assert!(why.ends_with("it was not undone: both.txt"), "{why}");
+    let text = std::fs::read_to_string(src.join("both.txt")).unwrap();
+    assert_eq!(text, "settled\n");
+    e.write("both.txt", &conflict);
+    // And another file under the name of one that has to come back.
+    std::fs::create_dir(src.join("README")).unwrap();
+    e.write("README/note", "mine\n");
+    for staged in [false, true] {
+        if staged {
+            git(&["add", "README/note"]);
+            std::fs::remove_dir_all(src.join("README")).unwrap();
+        }
+        let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+        assert!(why.ends_with("it was not undone: README/note"), "{why}");
+        assert!(e.record().merging.is_some() && src.join("added.txt").exists());
+    }
+    assert_eq!(git(&["show", ":README/note"]), "mine\n");
+    git(&["rm", "--quiet", "--cached", "README/note"]);
+
+    // A file that changes after the checks is given back as it is.
+    let added = src.join("added.txt");
+    let late = format!(
+        "echo mine >'{}'\n{}",
+        added.display(),
+        e.tried("add added.txt", "late-edit")
+    );
+    e.at("update-index", &late);
+    let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+    e.failed_on_a_lock("late-edit");
+    assert!(why.ends_with("it was not undone: added.txt"), "{why}");
+    assert_eq!(std::fs::read_to_string(&added).unwrap(), "mine\n");
+    let text = std::fs::read_to_string(src.join("both.txt")).unwrap();
+    assert_eq!(text, conflict);
+    assert_eq!(e.record().merging.unwrap().restoring, None);
+    e.write("added.txt", "theirs\n");
+
+    // One that comes while the files are written stays, and the next step goes on, also
+    // where a model was shown the merge.
+    let both = src.join("both.txt");
+    e.at(
+        "checkout-index",
+        &format!("echo mine >'{}'\n", both.display()),
+    );
+    let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+    assert!(why.contains("both.txt already exists"), "{why}");
+    assert_eq!(std::fs::read_to_string(&both).unwrap(), "mine\n");
+    assert!(added.exists() && !e.dir.join("undo").exists());
+    let mut rec = e.record();
+    let merging = rec.merging.as_mut().unwrap();
+    assert!(merging.restoring.is_some());
+    merging.shown = true;
+    write_work(&e.dir, &rec).unwrap();
+    let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+    assert!(why.ends_with("it was not undone: both.txt"), "{why}");
+    e.write("both.txt", &conflict);
+
+    // Whoever has a file open can write to it after it was moved, or make it anew.
+    let write = format!(
+        "for f in '{}'/*; do if [ \"$(cat \"$f\")\" = theirs ]; then echo mine >\"$f\"; fi; done\n",
+        e.dir.join("undo").display()
+    );
+    let anew = format!("echo mine >'{}'\n", added.display());
+    for script in [write, anew] {
+        e.write("both.txt", &conflict);
+        e.at("checkout-index", &script);
+        let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+        assert!(why.ends_with("not wholly undone: added.txt"), "{why}");
+        let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+        assert!(why.ends_with("it was not undone: added.txt"), "{why}");
+        assert_eq!(std::fs::read_to_string(&added).unwrap(), "mine\n");
+        assert!(e.record().merging.is_some() && e.git_dir().join("MERGE_HEAD").exists());
+        e.write("added.txt", "theirs\n");
+    }
+
+    // Nobody stages anything between the checks and the new index.
+    let late = format!(
+        "echo mine >'{added}'\n{}echo theirs >'{added}'\n",
+        e.tried("add added.txt", "late-add"),
+        added = added.display()
+    );
+    e.at("update-index", &late);
+    e.trees.drop_merge(&e.dir).unwrap();
+    e.failed_on_a_lock("late-add");
+    gone();
+    assert_eq!(e.status(), "");
+    assert!(!e.git_dir().join("index.lock").exists());
+    assert!(!e.dir.join("undo").exists());
+
+    // A run was given the merge, and the role died after only an unrelated edit.
+    e.at("merge", &edit);
+    e.shown(&base);
+    e.write("own.txt", "own\n");
+    e.trees.drop_merge(&e.dir).unwrap();
+    gone();
+    kept();
+    assert_eq!(
+        std::fs::read_to_string(src.join("own.txt")).unwrap(),
+        "own\n"
+    );
+    clear();
+
+    // Settling a merge path back to HEAD's version still keeps a shown merge.
+    e.shown(&base);
+    e.write("both.txt", "ours\n");
+    e.trees.drop_merge(&e.dir).unwrap();
+    assert!(e.record().merging.is_some() && e.git_dir().join("MERGE_HEAD").exists());
+    assert_eq!(
+        std::fs::read_to_string(src.join("both.txt")).unwrap(),
+        "ours\n"
+    );
+    clear();
+    e.trees.drop_merge(&e.dir).unwrap();
+    let mut rec = e.record();
+    rec.merging = None;
+    write_work(&e.dir, &rec).unwrap();
+
+    // The branch moved before the next role.
+    e.at("merge", &edit);
+    let merged = e.trees.merge_conflict(&e.dir, &base, &stale).unwrap();
+    assert_eq!(merged, Merged::Yes);
+    let moved = git(&["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "moved"]);
+    git(&["update-ref", "HEAD", moved.trim()]);
+    let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+    assert!(why.contains("the branch moved from"), "{why}");
+    kept();
+    assert!(e.record().merging.is_some() && e.git_dir().join("MERGE_HEAD").exists());
+
+    // Nothing of it is left once somebody cleared it away.
+    clear();
+    e.trees.drop_merge(&e.dir).unwrap();
+    assert_eq!((e.record().merging, e.head()), (None, moved.trim().into()));
+}
+
 /// hgl-ai#4997: the merge's own labels tell its markers, whatever their size.
 #[test]
 fn the_markers_of_a_merge_are_known_by_their_labels_and_the_sizes_it_used() {
@@ -1259,7 +1538,6 @@ fn a_file_that_git_cannot_read_is_an_error_and_not_an_empty_one() {
     );
     f.script.done();
 }
-
 /// Review 14993 P2: no hook runs in a step, the fetch of origin's head included.
 #[cfg(feature = "integration")]
 #[test]
@@ -2804,7 +3082,9 @@ fn a_merge_that_no_model_was_shown_is_undone() {
     e.write("both.txt", "ours\n");
     e.turn_end().unwrap();
     let before = e.head();
-    let base = commit(&e.git, &e.seed, "both.txt", "theirs\n", "main moved");
+    commit(&e.git, &e.seed, "both.txt", "theirs\n", "main moved");
+    std::fs::create_dir(e.seed.join("on-main")).unwrap();
+    let base = commit(&e.git, &e.seed, "on-main/new.txt", "theirs\n", "again");
     e.git
         .run(&e.seed, ["push", "-q", "origin", "main"])
         .unwrap();
@@ -2820,25 +3100,36 @@ fn a_merge_that_no_model_was_shown_is_undone() {
         assert_eq!(conflicts[0].kind, "both sides added it");
         assert!(conflicts[0].marked && !conflicts[0].pin);
         if stopped_inside {
-            // Files written, and no merge state yet.
+            // Files written, and no index or merge state yet.
             std::fs::remove_file(e.git_dir().join("MERGE_HEAD")).unwrap();
-            e.write("new-on-main.txt", "theirs\n");
+            e.git.run(&e.src(), ["read-tree", "HEAD"]).unwrap();
         }
-        e.trees.drop_merge(&e.dir, false).unwrap();
+        e.trees.drop_merge(&e.dir).unwrap();
+        assert!(!e.src().join("on-main").exists());
         assert_eq!((e.head(), e.status()), (before.clone(), String::new()));
         assert_eq!(e.record().merging, None);
     }
 
-    // Once shown, only an untouched one goes, and only after a failed run.
-    e.trees
-        .merge_main(&e.dir, &base, MergeFor::SentBack)
-        .unwrap();
+    // Once shown, an untouched one goes until a run accepted it, and never a changed one.
+    let shown = |accepted| {
+        e.trees
+            .merge_main(&e.dir, &base, MergeFor::SentBack)
+            .unwrap();
+        let mut rec = e.record();
+        let merging = rec.merging.as_mut().unwrap();
+        (merging.shown, merging.accepted) = (true, accepted);
+        write_work(&e.dir, &rec).unwrap();
+        e.trees.drop_merge(&e.dir).unwrap();
+        e.record().merging.is_some()
+    };
+    assert!(!shown(false));
+    assert_eq!((e.head(), e.status()), (before.clone(), String::new()));
+    assert!(shown(true));
     let mut rec = e.record();
-    rec.merging.as_mut().unwrap().shown = true;
+    rec.merging.as_mut().unwrap().accepted = false;
     write_work(&e.dir, &rec).unwrap();
-    e.trees.drop_merge(&e.dir, false).unwrap();
     e.write("both.txt", "settled\n");
-    e.trees.drop_merge(&e.dir, true).unwrap();
+    e.trees.drop_merge(&e.dir).unwrap();
     assert_eq!(
         std::fs::read_to_string(e.src().join("both.txt")).unwrap(),
         "settled\n"
@@ -2870,7 +3161,11 @@ fn a_file_is_not_put_back_over_what_else_stands_there() {
         ("a/file/b/c", Some("a/file")),
         ("link/file", Some("link")),
     ] {
-        assert_eq!(obstacle(src, file).unwrap().as_deref(), way, "{file}");
+        assert_eq!(
+            obstacle(src, Path::new(file)).unwrap().as_deref(),
+            way,
+            "{file}"
+        );
     }
 }
 
@@ -2980,15 +3275,18 @@ fn a_merge_is_not_undone_over_what_replaced_a_submodule() {
     let base = e.land(&["update-index", "--cacheinfo", &pin]);
     e.shown(&base);
     assert_eq!(e.record().behind, Behind::from([("dep".into(), old)]));
-    // Untouched, it goes.
-    e.trees.drop_merge(&e.dir, true).unwrap();
+    // Untouched, it goes, with its pin, also where Git is told to pass over submodules.
+    let git = |args: &[&str]| e.git.run(&e.src(), args).unwrap();
+    git(&["config", "diff.ignoreSubmodules", "all"]);
+    e.trees.drop_merge(&e.dir).unwrap();
+    git(&["config", "--unset", "diff.ignoreSubmodules"]);
     assert_eq!((e.record().merging, e.status()), (None, String::new()));
 
     e.shown(&base);
     let dep = e.src().join("dep");
     std::fs::remove_dir_all(&dep).unwrap();
     std::fs::write(&dep, "mine\n").unwrap();
-    e.trees.drop_merge(&e.dir, true).unwrap();
+    e.trees.drop_merge(&e.dir).unwrap();
     assert!(e.record().merging.is_some());
     assert_eq!(std::fs::read_to_string(&dep).unwrap(), "mine\n");
 }
@@ -3014,7 +3312,7 @@ fn no_merge_begins_over_the_directory_of_a_submodule_that_main_removed() {
         matches!(&merged, Merged::No(why) if why.contains("without a commit")),
         "{merged:?}"
     );
-    e.trees.drop_merge(&e.dir, false).unwrap();
+    e.trees.drop_merge(&e.dir).unwrap();
     assert_eq!(e.head(), before);
     assert!(e.src().join("dep/.git").is_dir() && e.src().join("dep/s.txt").is_file());
 }
@@ -3028,7 +3326,8 @@ fn a_merge_s_mark_check_reads_a_hidden_file_but_none_over_the_size_limit() {
     let base = e.land(&[]);
     e.shown(&base);
     let read = e.root.join("read");
-    e.at("cat-file", &format!(": >'{}'\n", read.display()));
+    // The command that reads a hidden file's blob.
+    e.at("blob", &format!(": >'{}'\n", read.display()));
     e.write("big.bin", &"\0".repeat(65));
     match e.turn_end().unwrap_err() {
         Refused::Size(n) => assert_eq!(n.items, ["big.bin (65 bytes)"]),
