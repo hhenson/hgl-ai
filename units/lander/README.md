@@ -707,7 +707,8 @@ For a single repository target the gate preview keeps the tip under
 `refs/landing/ahead/`. It checks that the comparison from published main
 covers every member path, then asks once per platform. Later arrivals wait
 in the next train. A pass leaves `train_gate` pinned. The preview never
-writes a landing attempt or moves main.
+writes a landing attempt or moves main. Repairing an unrelated queue
+entry keeps the running gate and its membership.
 
 Recovery reads both mark versions. A saved train uses the final PR as
 its active queue entry and pins the earlier asks with their reviews.

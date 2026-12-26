@@ -1246,6 +1246,11 @@ impl Sorter<'_> {
         }
         kept.gates
             .retain(|gate| asks.iter().any(|ask| ask.request == gate.request));
+        kept.train
+            .retain(|member| asks.iter().any(|ask| ask.request == member.request));
+        if landed.is_some() {
+            kept.train_gate = None;
+        }
         kept.queue = Queue::of(repo, asks, accepted, dropping);
         kept.attempt = record;
         if !whole {
@@ -1303,6 +1308,18 @@ impl Sorter<'_> {
         // Without its row the gate is asked for again.
         let sound = |gate: &AskedOn| crate::git::full_head(&gate.main);
         kept.gates = last_of_each(rows(raw, "gates", sound, dropped), dropped);
+        kept.train = rows(
+            raw,
+            "train",
+            |m: &Admission| hub::is_id(&m.request),
+            dropped,
+        );
+        // A pinned gate can still own work even if one of its asks was lost.
+        // Keep the whole decision until it is settled.
+        match TrainGate::read(raw) {
+            Ok(gate) => kept.train_gate = gate,
+            Err(e) => dropped.push(format!("train_gate: {e:#}")),
+        }
         Ok(kept)
     }
 

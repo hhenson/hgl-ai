@@ -933,6 +933,36 @@ mod train {
     }
 
     #[tokio::test]
+    async fn queue_repair_keeps_the_running_gate_apart_from_later_asks() -> Result<()> {
+        use super::super::queue_renew::{done, edit, renewal};
+        let (run, later) = repository(&["native/a", "src/b", "docs/c"], 2).await?;
+        let (first, _) = run.lander.preview_train_gate("demo").await?;
+        assert_eq!(first.len(), 2);
+        for ask in later {
+            assert_eq!(
+                run.fleet.ask("coordinator", ask).await?.state,
+                Said::Accepted
+            );
+        }
+        let (at, _) = edit(&run.fleet, |raw| raw["fences"] = json!(false)).await?;
+        let run = run.restarted().await?;
+        done(renewal(&run.fleet, at).await?);
+        caught_up(&run).await?;
+        let (all, pass) = run.lander.preview_train_gate("demo").await?;
+        assert!(!pass);
+        assert_eq!(all.len(), 3);
+        assert_eq!(&all[..2], first);
+        assert_eq!(gates(&run.hub).len(), 2);
+        assert!(
+            row(&told(&run.hub, 36).pop().unwrap(), 9)
+                .1
+                .starts_with("next train member")
+        );
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn renewing_a_lost_train_states_each_merge_in_order_without_a_push() -> Result<()> {
         use super::super::queue_renew::{done, edit, renewal};
         let (run, _) = repository(&["native/a", "src/b", "docs/c"], 3).await?;

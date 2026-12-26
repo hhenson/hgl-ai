@@ -48,6 +48,31 @@ pub(crate) struct TrainGate {
     pub platforms: Vec<String>,
 }
 
+impl TrainGate {
+    fn read(value: &Value) -> Result<Option<Self>> {
+        let Some(gate) = part::<Self>(value, "train_gate")? else {
+            return Ok(None);
+        };
+        let mut seen = BTreeSet::new();
+        let sound = !gate.members.is_empty()
+            && !gate.platforms.is_empty()
+            && gate.members.iter().all(|m| seen.insert(&m.request))
+            && gate
+                .members
+                .windows(2)
+                .all(|w| w[0].staged.merge == w[1].staged.main);
+        in_part(
+            "train_gate",
+            if sound {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!("invalid train prefix"))
+            },
+        )?;
+        Ok(Some(gate))
+    }
+}
+
 /// The work that proved one target on one platform: its EVT places and the
 /// revision of each record behind them.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -1310,7 +1335,7 @@ impl Journal {
             counted: part(value, "counted")?.unwrap_or_default(),
             gates: part(value, "gates")?.unwrap_or_default(),
             train: part(value, "train")?.unwrap_or_default(),
-            train_gate: part(value, "train_gate")?,
+            train_gate: TrainGate::read(value)?,
             renewed: part(value, "renewed")?.unwrap_or_default(),
             untold,
         })
