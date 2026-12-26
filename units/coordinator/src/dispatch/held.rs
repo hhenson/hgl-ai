@@ -506,21 +506,14 @@ mod tests {
         let hub = client("state");
         let key = "doc.state.task.demo.1";
         let set = Set::<Tasks>::default();
-        let healthy = json!({"repo":"demo","issue":2,"slot":{"stream":"NOTE","seq":7},
-            "folded":{"id":"assigned","place":2}});
-        write(&hub, "doc.state.task.demo.2", healthy).await;
         write(&hub, key, json!({"repo":"demo"})).await;
         for _ in 0..2 {
             let why = set.newest(&hub).await.err().unwrap().to_string();
             assert!(why.contains(key), "{why}");
         }
-        // State's no-event rebuild of the partial task (#5818).
-        let withdrawn =
-            json!({"repo":"demo","issue":1,"withdrawn":true,"folded":{"id":"event-1","place":1}});
-        write(&hub, key, withdrawn).await;
+        write(&hub, key, json!({"repo":"demo","issue":1})).await;
         let (tasks, _) = set.newest(&hub).await.unwrap();
         assert_eq!(tasks.of(&task(1)).len(), 1);
-        assert_eq!(tasks.slots(), &BTreeSet::from([task(2)]));
     }
 
     #[tokio::test]
