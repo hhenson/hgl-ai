@@ -431,17 +431,30 @@ impl Worker {
             // Active guard completes retirement, including on a fence.
             return;
         }
-        self.retire(&owner);
+        // A sweep can lose its waiter while its blocking writer continues.
+        // Keep the last reader in the drain until the ended owner is retired.
+        while !self.retire(&owner) {
+            if self.active.lock().unwrap().contains_key(&owner) {
+                // A stopped job needs the kept entry for release_after_stop.
+                return;
+            }
+            self.slots.writer_done(&owner).await;
+        }
+        // The owner's waiter may have been cancelled before it saw Lent.
+        self.returned(&owner, Outcome::Freed);
     }
 
-    fn retire(&self, id: &str) {
-        self.kept.0.lock().unwrap().remove(id);
-        // A job that still states the result lets the build go itself.
+    /// Return false while a writer still needs the build's live file.
+    fn retire(&self, id: &str) -> bool {
         let active = self.active.lock().unwrap();
-        if !active.contains_key(id) && !self.slots.writing(id) {
-            self.live.release(id);
-            self.lane.retired(id);
-        }
+        self.slots.without_writer(id, || {
+            self.kept.0.lock().unwrap().remove(id);
+            // A job that still states the result lets the build go itself.
+            if !active.contains_key(id) {
+                self.live.release(id);
+                self.lane.retired(id);
+            }
+        })
     }
 
     async fn clear_claim(&self, h: &dyn Hub, id: &str) -> Result<()> {

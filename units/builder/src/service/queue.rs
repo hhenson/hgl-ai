@@ -473,8 +473,14 @@ impl Places {
         }
     }
 
-    pub(super) fn writing(&self, id: &str) -> bool {
-        self.0.borrow().writers.contains_key(id)
+    /// Exclude a new recovery writer until the build's live file is released.
+    pub(super) fn without_writer(&self, id: &str, release: impl FnOnce()) -> bool {
+        let held = self.0.borrow();
+        if held.writers.contains_key(id) {
+            return false;
+        }
+        release();
+        true
     }
 
     pub(super) async fn writer_done(&self, id: &str) {

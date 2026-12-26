@@ -294,23 +294,101 @@ async fn prepare_pair(site: &Site) {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn the_last_reader_can_finish_before_the_owner_resumes() {
-    let site = kit().await;
-    prepare_pair(&site).await;
-    let worker = &site.worker;
-    let mut row = gate(&site, FIRST, "demo");
-    row["status"] = "running".into();
+async fn lender(site: &Site, status: &str) -> Value {
+    prepare_pair(site).await;
+    let mut row = gate(site, FIRST, "demo");
+    row["status"] = status.into();
     row["taking_tree"] = true.into();
-    site.h.doc_create(&key(FIRST), row).await.unwrap();
-    let mut d = get(site.h.as_ref(), FIRST).await.unwrap();
+    site.h.doc_create(&key(FIRST), row.clone()).await.unwrap();
+    assert!(site.worker.live.take(FIRST).unwrap());
+    row
+}
+
+fn active<'a>(worker: &'a Worker, id: &'a str) -> deadline::Active<'a> {
     worker
         .active
         .lock()
         .unwrap()
-        .insert(FIRST.into(), Cancel::default());
-    let active = deadline::Active(worker, FIRST);
-    assert!(worker.live.take(FIRST).unwrap());
+        .insert(id.into(), Cancel::default());
+    deadline::Active(worker, id)
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_last_reader_drains_only_after_the_lenders_recovery_writer() {
+    let site = kit().await;
+    let row = lender(&site, "pass").await;
+    let worker = &site.worker;
+    let reader = active(worker, SECOND);
+    let lent = worker.lane.release(PLACE, FIRST).unwrap();
+    assert_eq!(lent, Outcome::Lent);
+    worker.returned(FIRST, lent);
+    worker.keep(site.h.as_ref(), &row).await;
+
+    // A sweep lost its waiter. Only its blocking writer remains.
+    let writer = worker.slots.releasing(FIRST).await.unwrap();
+    let freed = worker.lane.release(PLACE, SECOND).unwrap();
+    assert!(worker.returned(SECOND, freed));
+    worker.quiesce();
+    let mut finish = std::pin::pin!(async {
+        worker.retire_lender(site.h.as_ref(), SECOND).await;
+        drop(reader);
+    });
+    assert!(finish.as_mut().now_or_never().is_none());
+    assert!(worker.kept.has(FIRST));
+    assert!(worker.drained().now_or_never().is_none());
+    drop(writer);
+    finish.await;
+    worker.drained().await;
+    assert_retired(&site).await;
+}
+
+async fn stop_lender(site: &Site, writer_exited: bool) {
+    let row = lender(site, "running").await;
+    let worker = &site.worker;
+    let owner = active(worker, FIRST);
+    let mut writer = Some(worker.writing(&row).unwrap());
+    // The build limit drops the waiter before it observes Lent.
+    assert_eq!(worker.lane.release(PLACE, FIRST).unwrap(), Outcome::Lent);
+    assert!(worker.free_owned(site.h.as_ref(), SECOND).await.unwrap());
+    if writer_exited {
+        drop(writer.take());
+    }
+    let d = get(site.h.as_ref(), FIRST).await.unwrap();
+    worker
+        .finish(site.h.as_ref(), d, Some("build limit"))
+        .await
+        .unwrap();
+    assert_eq!(worker.kept.has(FIRST), !writer_exited);
+    worker.release_after_stop(site.h.clone(), FIRST.into());
+    let mut others = crate::live::Live::new(&worker.lane.cfg.root)
+        .others()
+        .unwrap();
+    let held = others.builds.pop().unwrap();
+    assert_eq!(held.build, FIRST);
+    drop(owner);
+    drop(writer);
+    assert!(held.released().await.unwrap().is_none());
+    assert!(worker.reserved.lock().unwrap().is_empty());
+    assert_retired(site).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stopped_lender_keeps_its_retry_until_the_free_writer_exits() {
+    stop_lender(&kit().await, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stopped_lender_retires_its_reservation_if_the_writer_already_exited() {
+    stop_lender(&kit().await, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_last_reader_can_finish_before_the_owner_resumes() {
+    let site = kit().await;
+    lender(&site, "running").await;
+    let worker = &site.worker;
+    let mut d = get(site.h.as_ref(), FIRST).await.unwrap();
+    let active = active(worker, FIRST);
     let released = worker.lane.release(PLACE, FIRST).unwrap();
     assert_eq!(released, Outcome::Lent);
     assert!(worker.free_owned(site.h.as_ref(), SECOND).await.unwrap());
