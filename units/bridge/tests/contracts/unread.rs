@@ -429,6 +429,7 @@ async fn a_served_control_seat_is_held_alone_and_served_on() {
 /// the seat is claimed.
 #[tokio::test(start_paused = true)]
 async fn a_control_seat_that_no_start_could_recover_is_not_claimed() {
+    let _tree = scope::shared(&contracts(), false);
     let id = "20261219T120000Z-first-desk-1";
     let start = json!({"id":"20261219T120000Z-first-desk-2","started_at":"20261219T120000Z",
         "seat":desk(),"phase":"started","notes":[{"id":"gone"}],"can_write":false,
@@ -496,6 +497,7 @@ async fn a_control_seat_that_no_start_could_recover_is_not_claimed() {
 /// of a turn that owes no round end. The last holds another seat's start.
 #[tokio::test(start_paused = true)]
 async fn a_topic_that_no_start_could_recover_is_held_alone() {
+    let _tree = scope::shared(&contracts(), false);
     let id = "20261219T120000Z-first-1";
     let to = json!({"kind":"topic","name":"desk","repo":"demo","issue":12});
     let turn = json!({"id":id,"started_at":"20261219T120000Z","notes":["gone"],"end_id":"end",
