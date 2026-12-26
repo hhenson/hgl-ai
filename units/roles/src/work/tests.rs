@@ -1115,8 +1115,7 @@ fn a_conflict_is_merged_only_onto_the_head_that_it_is_of() {
     assert_eq!(std::fs::read_to_string(&both).unwrap(), "mine\n");
     assert!(added.exists());
     let undo = e.dir.join("undo");
-    #[cfg(target_os = "linux")]
-    assert!(!undo.exists());
+    assert_eq!(undo.exists(), !e.record().archived.is_empty());
     assert!(!undo.join(aside::name_of(b"both.txt")).exists());
     assert!(!undo.join(aside::name_of(b"added.txt")).exists());
     let mut rec = e.record();
@@ -1158,7 +1157,7 @@ fn a_conflict_is_merged_only_onto_the_head_that_it_is_of() {
     gone();
     assert_eq!(e.status(), "");
     assert!(!e.git_dir().join("index.lock").exists());
-    assert!(!e.dir.join("undo").exists());
+    assert_eq!(e.dir.join("undo").exists(), !e.record().archived.is_empty());
 
     // A run was given the merge, and the role died after only an unrelated edit.
     e.at("merge", &edit);
@@ -3475,7 +3474,10 @@ fn replace_labeled_files_replaces_untouched_and_preserves_changes() {
         assert!(rec.merging.as_ref().unwrap().restoring.is_none());
         assert!(rec.merging.as_ref().unwrap().dirty.is_empty());
         cleanup_archived(dir.path(), &mut rec).unwrap();
-        assert!(!dir.path().join(aside::HELD).exists());
+        assert_eq!(
+            dir.path().join(aside::HELD).exists(),
+            !rec.archived.is_empty()
+        );
     }
 
     // Executable mode change (`chmod +x` on a 100644 file) is detected and preserved.
@@ -4440,6 +4442,8 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
         assert!(err_rec.contains(&want), "{err_rec}");
         assert!(held.exists());
         let mut writer = holder.lock().unwrap().take().unwrap();
+        aside::run_without_lease(|| e.trees.drop_merge(&e.dir).unwrap());
+        assert!(e.record().archived.contains_key(arch_name));
         writer.set_len(0).unwrap();
         writer.seek(std::io::SeekFrom::Start(0)).unwrap();
         writer.write_all(b"after-drop-merge\n").unwrap();
@@ -4452,13 +4456,11 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
     }
 
     // 10. Non-lease fallback end-to-end through `merge_main` and `drop_merge`:
-    // (a) clean undo removes `<dir>/undo` completely with no leftover directory beside `src`;
-    // (b) a post-`merge_main` write through the original open fd is detected and kept by
-    // `drop_merge` via `Merging.archived`.
+    // Clean undo retains archives and still reconciles interrupted duplicate links.
     #[cfg(target_os = "linux")]
     {
         use std::io::{Seek as _, Write as _};
-        // (a) Clean undo removes `<dir>/undo` completely.
+        // (a) Clean undo retains every archived original.
         let e = env();
         commit(&e.git, &e.src(), "both.txt", "ours\n", "ours");
         commit(&e.git, &e.seed, "both.txt", "theirs\n", "theirs");
@@ -4469,14 +4471,17 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
                 .unwrap()
         });
         assert_eq!(merged, Merged::Yes);
-        assert!(!e.record().archived.is_empty());
+        let archived = e.record().archived;
+        assert!(!archived.is_empty());
         aside::run_without_lease(|| e.trees.drop_merge(&e.dir).unwrap());
         assert_eq!(e.record().merging, None);
-        assert!(e.record().archived.is_empty());
-        assert!(!e.dir.join(aside::HELD).exists());
+        for (name, entry) in archived {
+            assert_eq!(e.record().archived.get(&name), Some(&entry));
+            assert!(e.dir.join(aside::HELD).join(name).is_file());
+        }
 
         // (b) Interrupted `linkat` + `unlinkat` pair (two hard links for the same inode)
-        // reconciles cleanly on `drop_merge` and removes `<dir>/undo`.
+        // reconciles cleanly on `drop_merge`, keeping the archived name.
         let e = env();
         commit(&e.git, &e.src(), "both.txt", "ours\n", "ours");
         commit(&e.git, &e.seed, "both.txt", "theirs\n", "theirs");
@@ -4498,11 +4503,11 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
         write_work(&e.dir, &rec).unwrap();
         aside::run_without_lease(|| e.trees.drop_merge(&e.dir).unwrap());
         assert_eq!(e.record().merging, None);
-        assert!(e.record().archived.is_empty());
-        assert!(!e.dir.join(aside::HELD).exists());
+        assert!(e.record().archived.contains_key(arch_name));
+        assert!(arch_path.is_file());
+        assert!(!held_path.exists());
 
-        // (c) Post-swap open-fd write is detected and preserved by `drop_merge`, and
-        // `round_end` rejects modified archives BEFORE moving HEAD or owing a commit.
+        // (c) An original open across recovery remains reachable for a later write.
         let e = env();
         commit(&e.git, &e.src(), "both.txt", "ours\n", "ours");
         commit(&e.git, &e.seed, "both.txt", "theirs\n", "theirs");
@@ -4540,10 +4545,8 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
         writer.write_all(b"late-fallback-edit\n").unwrap();
         writer.flush().unwrap();
         drop(writer);
-        let err = aside::run_without_lease(|| e.trees.drop_merge(&e.dir).unwrap_err().to_string());
-        assert!(err.contains(&arch_path.display().to_string()), "{err}");
         assert_eq!(std::fs::read(&arch_path).unwrap(), b"late-fallback-edit\n");
-        // Resolving checkout and running `round_end` fails BEFORE moving HEAD or owing a commit.
+        // A fresh commit checks the archive before moving HEAD or owing a commit.
         let head_before = e.head();
         std::fs::write(&target, b"resolved\n").unwrap();
         let err = aside::run_without_lease(|| e.turn_end().unwrap_err());
@@ -4554,4 +4557,48 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
         assert!(after.committing.is_none() && after.pending.is_none());
         assert!(after.archived.contains_key(arch_name));
     }
+}
+
+#[cfg(all(feature = "integration", target_os = "linux"))]
+#[test]
+fn a_journaled_commit_retry_stops_if_a_retained_conflict_original_changed() {
+    let e = env();
+    commit(&e.git, &e.src(), "both.txt", "ours\n", "ours");
+    commit(&e.git, &e.seed, "both.txt", "theirs\n", "theirs");
+    let base = e.land(&[]);
+    aside::run_without_lease(|| {
+        assert_eq!(
+            e.trees
+                .merge_main(&e.dir, &base, MergeFor::SentBack)
+                .unwrap(),
+            Merged::Yes
+        );
+        e.write("both.txt", "my resolution of the conflicting versions\n");
+        let parent = e.head();
+        e.stopped_at(Until::Journal);
+        let before = e.record();
+        assert!(before.committing.is_some());
+        assert_eq!(e.head(), parent);
+        let name = before.archived.keys().next().unwrap();
+        let archive = e.dir.join(aside::HELD).join(name);
+        std::fs::write(&archive, b"late edit to the original\n").unwrap();
+
+        let err = e
+            .trees
+            .work_turn_end(&e.dir, &e.file, &rules())
+            .now()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("modified archived originals"), "{err}");
+        assert!(err.contains(&archive.display().to_string()), "{err}");
+        assert_eq!(e.head(), parent);
+        let after = e.record();
+        assert_eq!(after.committing, before.committing);
+        assert_eq!(after.pending, before.pending);
+        assert_eq!(after.archived, before.archived);
+        assert_eq!(
+            std::fs::read(&archive).unwrap(),
+            b"late edit to the original\n"
+        );
+    });
 }

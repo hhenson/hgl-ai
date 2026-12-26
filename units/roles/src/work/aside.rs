@@ -228,7 +228,7 @@ pub(super) fn unlink_if_same_inode(
 }
 
 /// Move `held_name` inside `held_fd` (`<dir>/undo`) to an unambiguous `orig.<held_name>*`
-/// name persisted in `Merging.archived` before linking, via `linkat` + inode-bound `unlinkat`,
+/// name persisted in `WorkRecord.archived` before linking, via `linkat` + inode-bound `unlinkat`,
 /// so the inode never drops to 0 links when kernel lease exclusivity is unavailable.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn archive_in_undo(
@@ -339,55 +339,59 @@ pub(super) fn print_of_entry(dir_fd: &OwnedFd, name: &str, path: &Path) -> Resul
     print_of(dir_fd, OsStr::new(name)).map_err(|e| TreeError::io(path, e))
 }
 
-/// Unlink a regular file `name` in `dir_fd` only if it still matches `expected_print`, has
+pub(super) enum ArchiveCleanup {
+    Removed,
+    Retained,
+    Changed,
+}
+
+/// Unlink an archived regular file `name` in `dir_fd` only if it still matches `expected_print`, has
 /// no open writer on Linux, and still refers to the verified inode at unlink time.
-pub(super) fn unlink_regular_if_idle(
+pub(super) fn cleanup_archive(
     dir_fd: &OwnedFd,
     name: &str,
     path: &Path,
     expected_print: &str,
-) -> Result<bool> {
+) -> Result<ArchiveCleanup> {
     let io_path = |e: Errno| TreeError::io(path, e.into());
-    let io_err = |e| TreeError::io(path, e);
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let fd = match openat(dir_fd, name, flags, Mode::empty()) {
         Ok(fd) => fd,
-        Err(Errno::NOENT) => return Ok(true),
-        Err(Errno::LOOP | Errno::ISDIR | Errno::NXIO | Errno::OPNOTSUPP) => return Ok(false),
+        Err(Errno::NOENT) => return Ok(ArchiveCleanup::Removed),
+        Err(Errno::LOOP | Errno::ISDIR | Errno::NXIO | Errno::OPNOTSUPP) => {
+            return Ok(ArchiveCleanup::Changed);
+        }
         Err(e) => return Err(io_path(e)),
     };
     let mut file = std::fs::File::from(fd);
-
     #[cfg(target_os = "linux")]
-    match try_exclusive_lease(&file, path)? {
-        ExclusiveLease::Busy => return Ok(false),
-        ExclusiveLease::Acquired(guard) => {
-            let pre_st = fstat(&file).map_err(io_path)?;
-            if FileType::from_raw_mode(pre_st.st_mode) != FileType::RegularFile
-                || pre_st.st_nlink != 1
-            {
-                return Ok(false);
-            }
-            let got = stream_print_reader(&mut file, pre_st.st_mode).map_err(io_err)?;
-            let post_st = fstat(&file).map_err(io_path)?;
-            if got != expected_print || !same_stat(&pre_st, &post_st) || !guard.still_exclusive() {
-                return Ok(false);
-            }
-            return unlink_if_same_inode(dir_fd, name, path, &file, &pre_st, false);
-        }
-        ExclusiveLease::Unsupported => {}
-    }
+    let lease = match try_exclusive_lease(&file, path)? {
+        ExclusiveLease::Acquired(guard) => Some(guard),
+        ExclusiveLease::Busy | ExclusiveLease::Unsupported => None,
+    };
 
     let pre_st = fstat(&file).map_err(io_path)?;
-    if FileType::from_raw_mode(pre_st.st_mode) != FileType::RegularFile || pre_st.st_nlink != 1 {
-        return Ok(false);
+    if FileType::from_raw_mode(pre_st.st_mode) != FileType::RegularFile
+        || stream_print_reader(&mut file, pre_st.st_mode).map_err(|e| TreeError::io(path, e))?
+            != expected_print
+        || !same_stat(&pre_st, &fstat(&file).map_err(io_path)?)
+    {
+        return Ok(ArchiveCleanup::Changed);
     }
-    let got = stream_print_reader(&mut file, pre_st.st_mode).map_err(io_err)?;
-    let post_st = fstat(&file).map_err(io_path)?;
-    if got != expected_print || !same_stat(&pre_st, &post_st) {
-        return Ok(false);
+
+    #[cfg(target_os = "linux")]
+    if let Some(lease) = lease
+        && lease.still_exclusive()
+    {
+        return if pre_st.st_nlink == 1
+            && unlink_if_same_inode(dir_fd, name, path, &file, &pre_st, false)?
+        {
+            Ok(ArchiveCleanup::Removed)
+        } else {
+            Ok(ArchiveCleanup::Changed)
+        };
     }
-    unlink_if_same_inode(dir_fd, name, path, &file, &pre_st, false)
+    Ok(ArchiveCleanup::Retained)
 }
 
 /// Stream-hash regular file bytes with their exact executable mask (`st_mode & 0o111`).
@@ -560,7 +564,12 @@ impl<'a> Aside<'a> {
 
     /// Remove the files `paths` that still are as their prints say (and, for regular files on
     /// Linux, have no open write descriptor). Returns the others.
-    pub(super) fn discard(&self, paths: &BTreeSet<Vec<u8>>) -> Result<BTreeSet<Vec<u8>>> {
+    pub(super) fn discard(
+        &self,
+        paths: &BTreeSet<Vec<u8>>,
+        is_taken: &dyn Fn(&str) -> bool,
+        on_record: &mut dyn FnMut(&str, Option<Archived>) -> Result<()>,
+    ) -> Result<BTreeSet<Vec<u8>>> {
         let mut late = BTreeSet::new();
         let Some(held) = &self.held else {
             return Ok(late);
@@ -574,7 +583,10 @@ impl<'a> Aside<'a> {
             let failed = |e| TreeError::io(&path, e);
             let is_regular = print.starts_with("file ") || print.starts_with("program:");
             if is_regular {
-                if !unlink_regular_if_idle(held, &name, &path, print)? {
+                if self
+                    .discard_regular_held(held, &name, p, print, is_taken, on_record)?
+                    .is_some()
+                {
                     late.insert(p.clone());
                 }
             } else if print_of(held, name.as_ref()).map_err(failed)?.as_ref() == Some(print) {

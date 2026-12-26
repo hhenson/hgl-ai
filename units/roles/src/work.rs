@@ -1514,6 +1514,9 @@ impl Trees {
             }
             Some(why) => return Err(TreeError::Invalid(format!("{why}; the journal is kept"))),
         }
+        if head == j.parent {
+            check_archived(dir, rec)?;
+        }
         // On the branch already, or applied again now from its parent.
         let on_branch = head == j.commit
             || (head == j.parent
@@ -3168,7 +3171,12 @@ impl Trees {
                 return Err(e);
             }
             // Whoever had one open can have written to it until now.
-            let mut late = aside.discard(&changed)?;
+            let taken: BTreeSet<_> = rec.archived.keys().cloned().collect();
+            let mut late = aside.discard(
+                &changed,
+                &|name| taken.contains(name),
+                &mut |name, entry| set_archived_entry(dir, rec, name, entry),
+            )?;
             let mut mismatched = BTreeSet::new();
             let gave = give_back_recorded(&aside, dir, rec, &touched, &mut mismatched);
             if !mismatched.is_empty() {
@@ -4348,9 +4356,8 @@ fn check_archived(dir: &Path, rec: &WorkRecord) -> Result<()> {
     Ok(())
 }
 
-/// Verify and remove all untouched archived originals in `<dir>/undo` when a merge ends,
-/// removing `<dir>/undo` once empty so clean tree removal (`BRIDGE_ENTRIES`) succeeds.
-/// Keeps and reports any archived original that was modified or still has an active writer.
+/// Remove untouched archives only with writer exclusion. Keep the remaining originals
+/// and their journal entries until task tree removal, reporting any changed originals.
 fn cleanup_archived(dir: &Path, rec: &mut WorkRecord) -> Result<()> {
     use rustix::{
         fs::{AtFlags, Mode, OFlags, open, unlinkat},
@@ -4375,10 +4382,16 @@ fn cleanup_archived(dir: &Path, rec: &mut WorkRecord) -> Result<()> {
     let mut kept = Vec::new();
     for (name, entry) in entries {
         let path = undo.join(&name);
-        if aside::unlink_regular_if_idle(&held_fd, &name, &path, &entry.print)? {
-            rec.archived.remove(&name);
-        } else {
-            kept.push(format!("{} is in {}", entry.path, path.display()));
+        match aside::cleanup_archive(&held_fd, &name, &path, &entry.print)? {
+            aside::ArchiveCleanup::Removed => {
+                rec.archived.remove(&name);
+            }
+            aside::ArchiveCleanup::Retained => {
+                tracing::warn!(path = %path.display(), "retaining archived original without writer exclusion");
+            }
+            aside::ArchiveCleanup::Changed => {
+                kept.push(format!("{} is in {}", entry.path, path.display()));
+            }
         }
     }
     let _ = unlinkat(&dir_fd, aside::HELD, AtFlags::REMOVEDIR);
@@ -4394,7 +4407,7 @@ fn cleanup_archived(dir: &Path, rec: &mut WorkRecord) -> Result<()> {
 
 enum Discard {
     /// Held file was untouched and has been removed (with Linux read lease) or archived into
-    /// `<dir>/undo/orig.<name>*` under `Merging.archived` (without leases).
+    /// `<dir>/undo/orig.<name>*` under `WorkRecord.archived` (without leases).
     Removed,
     /// Held file was modified, replaced, or held open by a writer and stays named at this path.
     Kept(PathBuf),
@@ -4404,8 +4417,8 @@ enum Discard {
 /// `expected`. On Linux, an `F_RDLCK` lease on the `O_RDONLY` descriptor guarantees no process
 /// holds the inode open for writing before unlinking, and `unlink_if_same_inode` binds removal
 /// to the verified inode. On platforms without leases, the original inode is never unlinked
-/// to 0 links: it is archived into `<dir>/undo/orig.<name>*` under `Merging.archived` so late
-/// open-fd writes are detected on recovery and clean merges/undos remove `<dir>/undo` whole.
+/// to 0 links: it is archived into `<dir>/undo/orig.<name>*` under `WorkRecord.archived` so late
+/// open-fd writes are detected on recovery.
 #[allow(clippy::too_many_arguments)]
 fn discard_if_untouched(
     dir: &Path,

@@ -20,10 +20,11 @@ struct Cleaning {
 /// The task directory's own entries beside `src`, the bridge's, disposable with the tree,
 /// with whether each is a directory (else a regular file). Anything else, or one of
 /// another type (a symlink or a FIFO included), keeps the tree.
-pub const BRIDGE_ENTRIES: [(&str, bool); 11] = [
+pub const BRIDGE_ENTRIES: [(&str, bool); 12] = [
     ("src", true),
     (TASK_FILE, false),
     ("turn.lock", false),
+    ("undo", true),
     ("work.json", false),
     ("work.lock", false),
     ("tmp", true),
@@ -831,6 +832,41 @@ pub(crate) fn only_bridge_entries(
             .is_ok_and(|m| if *want_dir { m.is_dir() } else { m.is_file() });
         if !ok {
             return Err(format!("{name} beside src is not the bridge's"));
+        }
+        if name == "undo" {
+            check_undo_archives(dir, &e.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// The operator allows journaled originals to go with the tree. An interrupted undo can
+/// also hold the only copy of an edit under a different name, so keep the tree in that case.
+fn check_undo_archives(dir: &Path, undo: &Path) -> std::result::Result<(), String> {
+    let unread = || "undo beside src cannot be read".to_string();
+    let mut entries = std::fs::read_dir(undo).map_err(|_| unread())?.peekable();
+    if entries.peek().is_none() {
+        return Ok(());
+    }
+    let journal = crate::open_regular(&dir.join("work.json"))
+        .ok()
+        .and_then(|file| serde_json::from_reader::<_, serde_json::Value>(file).ok())
+        .ok_or_else(|| "undo beside src has no readable work journal".to_string())?;
+    let archives = journal
+        .get("archived")
+        .and_then(serde_json::Value::as_object);
+    for entry in entries {
+        let entry = entry.map_err(|_| unread())?;
+        let name = entry.file_name();
+        let tracked = name.to_str().is_some_and(|name| {
+            name.starts_with("orig.")
+                && archives.is_some_and(|archives| archives.contains_key(name))
+        });
+        if !tracked || !entry.file_type().map_err(|_| unread())?.is_file() {
+            return Err(format!(
+                "untracked entry in undo beside src: {}",
+                name.to_string_lossy()
+            ));
         }
     }
     Ok(())
