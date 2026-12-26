@@ -6,100 +6,197 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 use anyhow::{Context, Result, bail};
 
-use super::{Imports, line_of};
+use super::{
+    Imports, Receiver, binding_let_pos, extract_path_before, extract_receiver, hub_starts,
+    is_process_spawn, line_of, statement_semi,
+};
 use crate::rust_source::{matching_delimiter, re, strip_comments};
 
-// Follow just the receiver. A status() inside an argument, or on an
-// unrelated value in the same statement, does not start this command.
-fn launches(mut suffix: &str) -> bool {
-    let method = re!(r"^\s*\.\s*(\w+)\s*\(");
-    while let Some(call) = method.captures(suffix) {
-        if matches!(&call[1], "status" | "output" | "spawn") {
-            return true;
-        }
-        let Some(close) = matching_delimiter(suffix, call[0].len() - 1, b'(', b')') else {
-            break;
-        };
-        suffix = &suffix[close + 1..];
-    }
-    false
+// Bindings are published at the end of the initializer. In particular, the
+// receiver in 'let c = c.arg(...)' still refers to the previous command.
+#[derive(Default)]
+struct Scope<'a> {
+    commands: BTreeMap<&'a str, bool>,
+    pending: Option<Binding<'a>>,
 }
 
-fn starts_process(body: &str, base: usize, imports: &Imports) -> bool {
-    let new = re!(r"\b(\w+(?:\s*::\s*\w+)*)\s*::\s*new\s*\(");
-    let command = |m: regex::Match<'_>| {
-        matches!(
-            imports.resolve(base + m.start(), m.as_str()).as_str(),
-            "Command" | "process::Command" | "std::process::Command" | "tokio::process::Command"
-        )
-    };
-    let mut constructors = std::collections::BTreeSet::new();
-    for call in new.captures_iter(body) {
-        let whole = call.get(0).unwrap();
-        if command(call.get(1).unwrap()) {
-            constructors.insert(whole.start());
-            if let Some(close) = matching_delimiter(body, whole.end() - 1, b'(', b')')
-                && launches(&body[close + 1..])
-            {
-                return true;
-            }
+struct Binding<'a> {
+    semi: usize,
+    scope: usize,
+    name: &'a str,
+    command: bool,
+}
+
+fn command_receiver(
+    code: &str,
+    base: usize,
+    end: usize,
+    scopes: &[Scope<'_>],
+    imports: &Imports,
+) -> bool {
+    match extract_receiver(code, end) {
+        Some(Receiver::Type(pos, ty)) => is_process_spawn(&imports.resolve(base + pos, ty)),
+        Some(Receiver::Var(_, name)) => {
+            scopes.iter().rev().find_map(|s| s.commands.get(name)) == Some(&true)
         }
+        None => false,
     }
-    if constructors.is_empty() {
-        return false;
-    }
-    // The old receiver is still in scope in the initializer. Publish a
-    // binding at its semicolon, not at a semicolon in a nested block.
-    #[derive(Default)]
-    struct Scope<'a> {
-        bindings: BTreeMap<&'a str, bool>,
-        pending: Option<(&'a str, bool)>,
-    }
+}
+
+fn starts_command(body: &str, base: usize, imports: &Imports) -> bool {
     let token = re!(r"(?x)
         [{};]
-        | \blet\s+(?:mut\s+)?(\w+)(?:\s*:\s*(?:\w+\s*::\s*)*\w+)?\s*=
-        | \b(\w+)\s*([=.])
+        | (?:::|\.)\s*(?:spawn|status|output)\s*\(
+        | \blet\s+(?:mut\s+)?(?P<decl>\w+)\b(?:\s*:\s*(?:\w+\s*::\s*)*\w+)?\s*=?
+        | \b(?P<assign>\w+)\s*=
     ");
     let mut scopes = vec![Scope::default()];
     for item in token.captures_iter(body) {
         let whole = item.get(0).unwrap();
+        let start = whole.start();
         match whole.as_str() {
             "{" => scopes.push(Scope::default()),
             "}" => {
                 scopes.pop();
             }
             ";" => {
-                let scope = scopes.last_mut().unwrap();
-                if let Some((name, command)) = scope.pending.take() {
-                    scope.bindings.insert(name, command);
+                if let Some(binding) = scopes
+                    .last_mut()
+                    .unwrap()
+                    .pending
+                    .take_if(|b| b.semi == start)
+                {
+                    scopes[binding.scope]
+                        .commands
+                        .insert(binding.name, binding.command);
+                }
+            }
+            method if method.starts_with("::") => {
+                if let Some((pos, ty)) = extract_path_before(body, start)
+                    && is_process_spawn(&imports.resolve(base + pos, ty))
+                {
+                    return true;
+                }
+            }
+            method if method.starts_with('.') => {
+                if command_receiver(body, base, start, &scopes, imports) {
+                    return true;
                 }
             }
             _ => {
-                let rest = &body[whole.end()..];
-                let is_command = || constructors.contains(&(body.len() - rest.trim_start().len()));
-                if let Some(name) = item.get(1) {
-                    scopes.last_mut().unwrap().pending = Some((name.as_str(), is_command()));
-                    continue;
-                }
-                let name = item.get(2).unwrap().as_str();
-                if &item[3] == "." {
-                    if scopes.iter().rev().find_map(|s| s.bindings.get(name)) == Some(&true)
-                        && launches(&body[whole.end() - 1..])
+                let (scope, name) = if let Some(name) = item.name("decl") {
+                    (scopes.len() - 1, name.as_str())
+                } else {
+                    let name = item.name("assign").unwrap().as_str();
+                    if body[..start].trim_end().ends_with(['.', ':'])
+                        || body[whole.end()..].starts_with(['=', '>'])
                     {
-                        return true;
+                        continue;
                     }
-                } else if !rest.starts_with(['=', '>'])
-                    && let Some(value) = scopes
-                        .iter_mut()
-                        .rev()
-                        .find_map(|s| s.bindings.get_mut(name))
-                {
-                    *value = is_command();
+                    let Some(target) = scopes.iter().rposition(|s| s.commands.contains_key(name))
+                    else {
+                        continue;
+                    };
+                    (target, name)
+                };
+                if let Some(semi) = statement_semi(body, whole.end()) {
+                    let command = whole.as_str().ends_with('=')
+                        && command_receiver(body, base, semi, &scopes, imports);
+                    scopes.last_mut().unwrap().pending = Some(Binding {
+                        semi,
+                        scope,
+                        name,
+                        command,
+                    });
                 }
             }
         }
     }
     false
+}
+
+// Builder's process-backed Site owns a LinkedFixture. A scripted Site in
+// another module may have exactly the same constructor names.
+type Sites = BTreeMap<Option<usize>, BTreeMap<String, bool>>;
+
+fn linked_sites(code: &str, imports: &Imports) -> Sites {
+    let mut sites = Sites::new();
+    let field = re!(r"\b\w+\s*:\s*((?:::)?\w+(?:\s*::\s*\w+)*)");
+    for site in re!(r"\bstruct\s+Site\s*\{([^}]*)\}").captures_iter(code) {
+        let fields = site.get(1).unwrap();
+        let linked = field.captures_iter(fields.as_str()).any(|cap| {
+            let ty = cap.get(1).unwrap();
+            imports
+                .resolve(fields.start() + ty.start(), ty.as_str())
+                .rsplit("::")
+                .next()
+                == Some("LinkedFixture")
+        });
+        // Also index qualified calls such as real::Site::new() in the parent.
+        let mut name = String::from("Site");
+        for scope in imports.enclosing_scopes(site.get(0).unwrap().start()) {
+            sites.entry(scope).or_default().insert(name.clone(), linked);
+            let Some(index) = scope else { break };
+            let before = &code[..imports.blocks[index].open];
+            let Some(module) = re!(r"\bmod\s+(\w+)\s*$").captures(before) else {
+                break;
+            };
+            name = format!("{}::{name}", &module[1]);
+        }
+    }
+    sites
+}
+
+fn starts_fixture(body: &str, base: usize, imports: &Imports, sites: &Sites) -> bool {
+    for call in re!(r"::\s*(new|with|with_recipe|rooted)\s*\(").captures_iter(body) {
+        let Some((pos, path)) = extract_path_before(body, call.get(0).unwrap().start()) else {
+            continue;
+        };
+        let ty = imports.resolve(base + pos, path);
+        match (ty.rsplit("::").next(), &call[1]) {
+            (Some("LinkedFixture"), "new" | "with_recipe" | "rooted") => return true,
+            (Some("Site"), "new" | "with") => {
+                let name = ty.strip_prefix("self::").unwrap_or(&ty);
+                for scope in imports.enclosing_scopes(base + pos) {
+                    if let Some(&linked) = sites.get(&scope).and_then(|types| types.get(name)) {
+                        if linked {
+                            return true;
+                        }
+                        break;
+                    }
+                    if scope.is_some_and(|i| imports.blocks[i].is_mod) {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn pauses_clock(code: &str, range: std::ops::Range<usize>, imports: &Imports) -> bool {
+    let base = range.start;
+    let body = &code[range];
+    let call = re!(r"\b(\w+(?:\s*::\s*\w+)*)\s*\(");
+    if call.captures_iter(body).any(|cap| {
+        let path = cap.get(1).unwrap();
+        !body[..path.start()].trim_end().ends_with('.')
+            && imports.resolve(base + path.start(), path.as_str()) == "tokio::time::pause"
+    }) {
+        return true;
+    }
+    let start_paused = re!(r"\.\s*start_paused\s*\(\s*true\s*,?\s*\)");
+    start_paused.find_iter(body).any(|call| {
+        let mut receiver = extract_receiver(code, base + call.start());
+        if let Some(Receiver::Var(pos, name)) = receiver {
+            receiver = binding_let_pos(code, pos, name, imports)
+                .and_then(|start| statement_semi(code, start))
+                .and_then(|end| extract_receiver(code, end));
+        }
+        matches!(receiver, Some(Receiver::Type(pos, ty))
+            if imports.resolve(pos, ty) == "tokio::runtime::Builder")
+    })
 }
 
 fn violation(text: &str) -> Option<usize> {
@@ -107,16 +204,18 @@ fn violation(text: &str) -> Option<usize> {
         return None;
     }
     let (_, code) = strip_comments(text);
-    let test = re!(r"#\s*\[\s*(?:tokio\s*::\s*)?test\b([^\]]*)\]");
+    let test = re!(r"#\s*\[\s*((?:::)?\w+(?:\s*::\s*\w+)*)\b([^\]]*)\]");
     let paused = re!(r"\bstart_paused\s*=\s*true\b");
-    let call = re!(r"\b(\w+(?:\s*::\s*\w+)*)\s*\(");
     let imports = Imports::parse(&code);
-    // Builder's former Site::new and Site::with both built a LinkedFixture (#5808).
-    let linked = re!(r"\bstruct\s+Site\s*\{[^}]*:\s*LinkedFixture\b").is_match(&code);
-    let site = re!(r"\bSite\s*::\s*(?:new|with)\s*\(");
-    let fixture =
-        re!(r"\b(?:LinkedFixture\s*::\s*(?:new|with_recipe|rooted)|LaidOut\s*::\s*start)\s*\(");
+    let sites = linked_sites(&code, &imports);
     for attr in test.captures_iter(&code) {
+        let path = attr.get(1).unwrap();
+        if !matches!(
+            imports.resolve(path.start(), path.as_str()).as_str(),
+            "test" | "tokio::test"
+        ) {
+            continue;
+        }
         let start = attr.get(0).unwrap().end();
         let Some(offset) = code[start..].find('{') else {
             continue;
@@ -126,19 +225,14 @@ fn violation(text: &str) -> Option<usize> {
             continue;
         };
         let body = &code[open + 1..close];
-        if !paused.is_match(&attr[1])
-            && !call.captures_iter(body).any(|cap| {
-                let path = cap.get(1).unwrap();
-                !body[..path.start()].trim_end().ends_with('.')
-                    && imports.resolve(open + 1 + path.start(), path.as_str())
-                        == "tokio::time::pause"
-            })
-        {
+        if !paused.is_match(&attr[2]) && !pauses_clock(&code, open + 1..close, &imports) {
             continue;
         }
-        if fixture.is_match(body)
-            || linked && site.is_match(body)
-            || starts_process(body, open + 1, &imports)
+        if starts_fixture(body, open + 1, &imports, &sites)
+            || starts_command(body, open + 1, &imports)
+            || hub_starts(&code, &imports, open + 1..close)
+                .next()
+                .is_some()
         {
             return Some(line_of(&code, attr.get(0).unwrap().start()));
         }
@@ -190,6 +284,132 @@ mod tests {
         violation(&format!(
             "#[tokio::test(start_paused = true)] async fn case() {{ {code} }}"
         ))
+    }
+
+    #[test]
+    fn follows_delayed_assignment_and_command_builders() {
+        for code in [
+            r#"let mut c; c = Command::new("git"); c.spawn();"#,
+            r#"let mut c = Command::new("git"); let c = c.arg("status"); c.output();"#,
+            "let mut c = Command::new(tool); let d; d = c.args(args); d.status();",
+            "let c = Command::new(tool); let mut d = c; d.spawn();",
+        ] {
+            assert_eq!(paused(code), Some(1), "{code}");
+        }
+        assert_eq!(
+            paused("let c = Command::new(tool); let c; c = response; c.status();"),
+            None
+        );
+    }
+
+    #[test]
+    fn response_fields_do_not_read_or_replace_local_commands() {
+        let bind = "let mut c = Command::new(tool);";
+        assert_eq!(paused(&format!("{bind} holder.c.status();")), None);
+        assert_eq!(
+            paused(&format!("{bind} holder.c = response; c.spawn();")),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn associated_command_launches_resolve_the_type() {
+        assert_eq!(
+            paused("std::process::Command::output(&mut std::process::Command::new(tool));"),
+            Some(1)
+        );
+        assert_eq!(
+            paused("use tokio::process::Command as Cmd; Cmd::spawn(&mut c);"),
+            Some(1)
+        );
+        assert_eq!(paused("use other::Command; Command::output(&mut c);"), None);
+    }
+
+    #[test]
+    fn a_renamed_tokio_attribute_still_pauses_time() {
+        assert_eq!(
+            violation(
+                "use tokio::test as async_test;\n#[async_test(start_paused = true)] async fn case() { Command::new(tool).status(); }"
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            violation(
+                "use other::test as async_test;\n#[async_test(start_paused = true)] fn case() { Command::new(tool).status(); }"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_plain_test_can_build_a_paused_runtime() {
+        let run = |arg| {
+            violation(&format!(
+                "#[test] fn case() {{ tokio::runtime::Builder::new_current_thread().enable_time()
+                 .start_paused({arg}).build().unwrap().block_on(async {{ Command::new(tool).status().unwrap() }}) }}"
+            ))
+        };
+        assert_eq!(run(true), Some(1));
+        assert_eq!(run(false), None);
+        let bound = |module| {
+            violation(&format!(
+            "#[test] fn case() {{ use {module}::Builder as B; let mut rt = B::new_current_thread();
+             rt.start_paused(true); rt.build().unwrap().block_on(async {{ Command::new(tool).status() }}); }}"
+        ))
+        };
+        assert_eq!(bound("tokio::runtime"), Some(1));
+        assert_eq!(bound("other"), None);
+    }
+
+    #[test]
+    fn fixture_aliases_use_the_imported_type() {
+        assert_eq!(
+            paused("use crate::integration::LinkedFixture as F; F::with_recipe(recipe).await;"),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn linked_sites_belong_to_their_declaring_module() {
+        let linked = "mod real { struct Site { fixture: LinkedFixture } }";
+        let test = "#[tokio::test(start_paused=true)] async fn t() { Site::new().await; }";
+        assert_eq!(
+            violation(&format!("{linked}\nuse real::Site; {test}")),
+            Some(2)
+        );
+        assert_eq!(
+            violation(&format!(
+                "struct Site {{ fixture: LinkedFixture }} mod fake {{ struct Site {{ script: Script }} }}\n{}",
+                test.replace("Site::", "fake::Site::")
+            )),
+            None
+        );
+        assert_eq!(
+            violation(&format!(
+                "{linked}\nmod scripted {{ struct Site {{ script: Script }} {test} }}"
+            )),
+            None
+        );
+        assert_eq!(
+            violation(&format!(
+                "mod real {{ use crate::integration::LinkedFixture as F; struct Site {{ fixture: F }}\n{test} }}"
+            )),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn real_hub_launches_also_count_in_integration_tests() {
+        for code in [
+            "TestHub::start().await;",
+            "HubOptions::flags().start().await;",
+            "use kit::testing::TestHub as Hub; Hub::try_start().await;",
+            "use kit::testing::HubOptions as Options; let opts = Options::flags(); opts.try_start().await;",
+            "use kit::testing::LaidOut as Repo; Repo::start().await;",
+        ] {
+            assert_eq!(paused(code), Some(1), "{code}");
+        }
+        assert_eq!(paused("service.start().await;"), None);
     }
 
     #[test]

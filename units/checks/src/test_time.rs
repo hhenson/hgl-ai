@@ -906,6 +906,29 @@ fn is_hub_options_type(resolved: &str) -> bool {
     resolved.rsplit("::").next() == Some("HubOptions")
 }
 
+/// Keep receiver and import offsets relative to the file even for a single test body.
+fn hub_starts<'a>(
+    code: &'a str,
+    imports: &'a Imports,
+    range: std::ops::Range<usize>,
+) -> impl Iterator<Item = usize> + 'a {
+    let base = range.start;
+    re!(r"(?:::|\.)\s*(?:start|try_start)\s*\(")
+        .find_iter(&code[range])
+        .filter_map(move |call| {
+            let at = base + call.start();
+            if call.as_str().starts_with("::") {
+                let (start, ty) = extract_path_before(code, at)?;
+                return is_real_hub_type(&imports.resolve(start, ty)).then_some(start);
+            }
+            let is_hub = match extract_receiver(code, at)? {
+                Receiver::Type(pos, ty) => is_hub_options_type(&imports.resolve(pos, ty)),
+                Receiver::Var(pos, var) => is_hub_options_var(code, pos, var, imports, 0),
+            };
+            is_hub.then_some(at)
+        })
+}
+
 /// The lines that a line-comment exception leaves out: its own, where code stands beside it,
 /// else the next line that holds code. Block comments and string literals never match.
 fn excepted(raw: &str) -> BTreeSet<usize> {
@@ -1054,25 +1077,7 @@ fn scan(files: &Tree, manifests: &Tree, boundary: bool) -> Sites {
                 }
             }
 
-            for m in re!(r"::\s*(?:start|try_start)\s*\(").find_iter(&code) {
-                if let Some((start, raw_path)) = extract_path_before(&code, m.start())
-                    && is_real_hub_type(&imports.resolve(start, raw_path))
-                {
-                    hub_offsets.insert(start);
-                }
-            }
-            for m in re!(r"\.\s*(?:start|try_start)\s*\(").find_iter(&code) {
-                let is_hub = match extract_receiver(&code, m.start()) {
-                    Some(Receiver::Type(pos, ty)) => is_hub_options_type(&imports.resolve(pos, ty)),
-                    Some(Receiver::Var(pos, var)) => {
-                        is_hub_options_var(&code, pos, var, &imports, 0)
-                    }
-                    None => false,
-                };
-                if is_hub {
-                    hub_offsets.insert(m.start());
-                }
-            }
+            hub_offsets.extend(hub_starts(&code, &imports, 0..code.len()));
         }
 
         let lines = |offsets: BTreeSet<usize>| -> Vec<usize> {
