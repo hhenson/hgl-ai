@@ -294,7 +294,7 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
         let identity = json!([m.env.sender, seat, m.env.role, m.body]);
         fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&identity)?));
     }
-    for _ in 0..ATTEMPTS {
+    'attempt: for _ in 0..ATTEMPTS {
         let journal = h.doc_get(JOURNAL).await?;
         if let Some(j) = &journal
             && j.value.get("plan").is_some()
@@ -459,7 +459,7 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                     {
                         return Ok(reply);
                     }
-                    continue;
+                    continue 'attempt;
                 }
                 plan
             }
