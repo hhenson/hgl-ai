@@ -481,7 +481,7 @@ fn cross_job_objects_follow_compiler_inputs() {
     let root = tmp.path().canonicalize().unwrap();
     let local = Local::new(root.join("lane"), Default::default(), Default::default());
     let recipe =
-        crate::Recipe::parse(include_str!("../../../../tests/fixtures/ccache.toml")).unwrap();
+        crate::Recipe::parse(include_str!("../tests/fixtures/ccache.toml")).unwrap();
     let (step, suffix) = if cfg!(target_os = "macos") {
         ("macos-sdk-plain", "pch")
     } else {

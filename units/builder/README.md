@@ -669,16 +669,17 @@ has the main that it was built against.
 
 Registered plans for first units (each unit's author copies the four files unchanged):
 
-- `scheduler` (hgl-ai#5242): `tests.toml` names the library's (`hgl_ai_scheduler`),
-  `contracts` and `integration`.
-- `slack` (hgl-ai#5317): `tests.toml` names the library's (`hgl_ai_slack`),
-  `contracts` and `integration`.
-- `seat-kimi` (hgl-ai#5346): `tests.toml` names the library's (`hgl_ai_seat_kimi`)
-  and `seat`.
+- `scheduler` (hgl-ai#5242): `tests.toml` names the library's (`hgl_ai_scheduler`)
+  and `contracts`.
+- `slack` (hgl-ai#5317): `tests.toml` names the library's (`hgl_ai_slack`)
+  and `contracts`.
+- `seat-kimi` (hgl-ai#5346): `tests.toml` names the library's (`hgl_ai_seat_kimi`).
 - `watcher` (hgl-ai#5243, for #2399): `tests.toml` names the library's
-  (`hgl_ai_watcher`), `unit`, `contracts` and `integration`; `unit.toml` lists the
+  (`hgl_ai_watcher`), `unit` and `contracts`. `unit.toml` lists the
   documents that a stall comes from, with `doc.scheduler.heartbeat` for
   `scheduler_stale`.
+
+Each unit names its integration programs in its separate `integration.toml`.
 
 The rules come from v2 at `9fb8f993` (`crates/build-client/src/recipe.rs`, and the
 prepare steps in `crates/build/src/driver.rs`), where a recipe is read from main
@@ -966,10 +967,10 @@ and child programs with the kit's hub in memory. The cap,
 checks and tree programs are fixtures. On Linux some tests build
 `units/cap` from this tree and run under it. One of them, the dependency fetch, runs on
 macOS too. In a builder step there, which is under a Seatbelt profile already, it only
-checks that cap refuses a second one (hgl-ai#5198). GitHub's macOS `test` job in
+checks that cap refuses a second one (hgl-ai#5198). A manual run of GitHub's macOS `test` job in
 `.github/workflows/ci.yml` runs it whole outside any profile (hgl-ai#5212). By hand on a
 Mac, outside any profile, in `units/builder`:
-`cargo test --locked --features integration --lib real_cap_`.
+`cargo test --locked --features integration --test integration_engine real_cap_`.
 One test needs live JetStream.
 The two-instance tests use independent roots and simulated Linux and
 macOS execution platforms. They exercise both delivery orders, recovery
@@ -987,7 +988,7 @@ landings whose version is not the head, with a gate and a repeated
 request for each. It starts the packed programs on a live hub, puts the
 first back after the second, and reads each `up` and health. It runs on
 Linux only, as `usage` has no macOS build. It needs
-`nats-server` and the checkout, so it is a target of its own (`stamp`)
+`nats-server` and the checkout, so it is a target of its own (`integration_stamp`)
 that `tests.toml` does not name. The same target builds the kit and the
 contracts of this tree by their plans and runs each suite from its pack, with
 the checkout gone.

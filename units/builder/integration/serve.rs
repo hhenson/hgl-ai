@@ -22,7 +22,7 @@ use tokio::{
     net::unix::pipe,
     sync::mpsc,
 };
-#[path = "support/examples.rs"]
+#[path = "../tests/support/examples.rs"]
 mod examples;
 
 const BUILDS: [&str; 2] = ["20261219-090500-ab12cd", "20261219-090501-ab12cd"];

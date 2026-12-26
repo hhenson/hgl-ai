@@ -1,4 +1,3 @@
-//! Builder service and execution engine.
 pub mod build;
 pub mod cache;
 pub mod cap;
@@ -11,6 +10,9 @@ pub mod config;
 pub mod container;
 pub mod driver;
 mod durable;
+#[cfg(test)]
+#[path = "../tests/support/examples.rs"]
+pub(crate) mod examples;
 pub mod exec;
 pub mod git;
 pub mod lan;
@@ -64,9 +66,11 @@ fn read_limited(path: impl AsRef<Path>, limit: u64) -> io::Result<String> {
 }
 pub mod admit;
 pub mod cli;
-#[cfg(all(test, feature = "integration"))]
-#[path = "tests/integration.rs"]
-mod integration;
+crate::integration_items! {
+    #[cfg(all(test, feature = "integration"))]
+    #[path = "../integration/engine/integration.rs"]
+    mod integration;
+}
 pub mod lane;
 #[cfg(test)]
 #[path = "tests/local_tests.rs"]
@@ -84,3 +88,5 @@ fn rights(per_host: bool) -> serde_json::Value {
     rights["per_host"] = per_host.into();
     rights
 }
+
+include!("../../../ci/v3-unit.rs");
