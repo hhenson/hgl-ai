@@ -343,9 +343,6 @@ impl StepContext<'_> {
             let v = expand_vars(v, &env);
             env.push((k.clone(), v));
         }
-        if self.opts.admission.is_none() {
-            super::capacity::unpooled(step, exec.kind() == "local", &mut env);
-        }
         let script = step
             .run_for(exec.platform())
             .expect("planned steps run here")

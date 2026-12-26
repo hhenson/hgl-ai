@@ -2,19 +2,21 @@
 
 Part of hgl-ai#2400: what is urgent, and each release that is out, goes to the owner
 **at once**, by push or email, and is tried again until a channel takes it. Only a row of `wakes`
-at the stage `instead` lets one wait, for some minutes ("An event that waits"). It also keeps the owner's
-report ("The report") and times the gates ("Gate speed"). The digest and stalls follow
-("Left", below).
+at the stage `instead` lets one wait, for some minutes ("An event that waits"). Urgent stalls are
+pushed at once and re-pushed on later `watch` ticks while they stay active ("Stalls"). The rest
+arrives in the scheduled digest on `evt.scheduler.tick` ("The digest"). It also keeps the owner's
+report ("The report") and times the gates ("Gate speed").
 
 - Provides `doc.notifier.item.v1` (`doc.notifier.item.<event id>`), `doc.notifier.report.v1`,
   `doc.notifier.wakes.v1`, `note.wake.v1`, the kit's `health`, and
   `override` with `skip` and `unskip`.
 - Consumes `evt.coordinator.decision.v2`, `evt.roles.question.v1`,
   `evt.deploy.rolled_back.v1`, `evt.receiver.report.v1`, `evt.builder.fault.v1`,
-  `evt.release.published.v1`, `evt.release.stopped.v1`, every `evt.<unit>.override`
-  (`override-record.v1`) and `doc.rules.v2`. For the report `evt.owner.answer.v1`,
-  `doc.state.task.v1`, `doc.state.host.v1` and `doc.state.day.v1`, and for the
-  gate speed `evt.scheduler.tick.v1`, `doc.builder.build.v2` and `doc.tester.run.v2`.
+  `evt.release.published.v1`, `evt.release.stopped.v1`, `evt.watcher.stall.v2`,
+  `evt.scheduler.tick.v1`, `evt.lander.landed.v1`, `evt.owner.answer.v1`, every
+  `evt.<unit>.override` (`override-record.v1`), `doc.rules.v2`, `doc.owner.thread.v1`,
+  `doc.state.{unit.v1,pr.v1,seat.v2,host.v1,task.v1,day.v1}`, `doc.builder.build.v2`
+  and `doc.tester.run.v2`.
 - Commands: `hgl-ai notifier serve`, `health [--json]`, `wakes`, `override skip|unskip MESSAGE --reason ...`;
   `hgl-ai report post`, `report list`, `report show`.
 
@@ -38,6 +40,41 @@ GitHub that a person has to end, once ([release](../release/README.md), "What th
 told"). Its title names the repository, what stopped, the reason and the command that goes on. A
 long reason is cut and the command stays whole. A command that does not fit in `title_chars` even
 without the reason is left out: `hgl-ai release status` shows it.
+
+### Stalls
+
+An `evt.watcher.stall.v2` that matches an `urgent` row in `doc.rules.v2` (such as a critical
+`disk` stall or a `ready_stalled` pull request waiting `on` `landing`) is pushed at once and
+tracked in `doc.notifier.stalls`, this unit's own document, keyed by the stalled subject rather
+than by `env.id` (including `since` for `not_run_wait` build/run stalls and tracking named work
+`ids` for `not_run_wait` gate stalls so fresh work alerts immediately). Retained metadata is
+bounded so oversized unknown fields on an event cannot evict active deduplication state.
+
+- **Deduplication and backoff.** Repeated events for the same active stall are suppressed until
+  its repeat wait elapses. The first wait is `stall_repeat_min_seconds` (or
+  `doc.rules.stall_limits.disk_alert_every` for `disk`,
+  `controller_inbox_alert_every` for `unread_inbox`, clamped to 7 days), and each repeat doubles
+  up to `stall_repeat_max_seconds`. Where a `wakes` row at stage `instead` holds the item for
+  the deputy, no reminder goes out while the hold is active and the repeat wait starts after the
+  hold ends.
+- **Re-notification on ticks.** On each fresh `evt.scheduler.tick.v1` of schedule `watch` (not
+  past `not_after`), each tracked stall is verified against its current `doc.state.*` document
+  where one backs it (`doc.state.pr`, `doc.state.seat`, `doc.state.host`, `doc.state.task`). If
+  current state confirms it is still active, it still matches `urgent`, and its repeat wait has
+  elapsed, it is pushed again under a deterministic synthetic item id (`stall-<digest>`) with
+  its stall key and originating event provenance stored in `stall` (leaving `source` absent so
+  `source.id == id` always holds). For stalls without a backing state document, re-notification
+  waits for a fresh `evt.watcher.stall` observation past the repeat wait rather than pushing
+  from a pre-tick report.
+- **Resolution.** When `doc.state.*` shows a tracked stall has cleared (or, without a backing
+  state document, a full `watch` cycle passes with no report), every unsent reminder item
+  carrying that stall's key in `stall` is marked `dropped` before it is removed from
+  `doc.notifier.stalls`. Pending unsent reminders also reconcile their title against live state
+  on later ticks and at startup `restore` (and verify their own `stall.target` independently if
+  their ledger entry was evicted), so channel recovery neither delivers stale settled details
+  nor drops still-active evicted reminders.
+- The health check `stalls` reports how many active stalls are tracked, and warns if any were
+  evicted when `doc.notifier.stalls` hit the hub size cap.
 
 A hub that already has a rules document keeps its own rows. `hgl-ai rules set urgent JSON
 --reason TEXT` replaces the whole list, so send every row.
@@ -68,6 +105,48 @@ The text and its link have at most 4000 bytes together, since an ntfy server tak
 unless it is set otherwise. Where they would have more, the parts are cut shorter, down to
 100 characters; then fewer headlines are shown, and last fewer of the rest.
 
+### The digest
+
+On each `evt.scheduler.tick` of the `digest` schedule (that has not passed its `not_after`),
+the notifier reads the `EVT` stream by place (`event_next`) from after the last settled
+digest through the tick's place, so events passed over earlier are not lost while the hub
+holds them. Events that already received an immediate `doc.notifier.item.<id>` when handled
+are skipped, preserving the routing decision made at handle time even if `urgent` rules
+change later:
+
+- open `p2` questions (`evt.roles.question` of type `ask`), pruning any withdrawn by their
+  seat, answered by `evt.owner.answer`, or no longer `open` in `doc.owner.thread.<id>`;
+- landings (`evt.lander.landed`);
+- overrides (`evt.<unit>.override`), counted by unit and way;
+- currently set-aside messages (`aside` of `doc.state.unit.*`, joining multi-part sets and
+  ignoring `withdrawn` documents).
+
+If nothing is in the window and nothing is set aside, the cursor advances and nothing is sent.
+Otherwise one `doc.notifier.item.<tick id>` is written (`high` priority when open `p2`
+questions are present, else `normal`) and bounded to 4000 bytes with all untrusted strings
+redacted (links longer than 1000 bytes are omitted). A single `p2` question alone links to
+`<console_url>/#thread/<id>`; otherwise a digest with `p2` questions links to
+`<console_url>/#questions`, and one without links to `<console_url>/`.
+
+If a pending digest waits to retry and a `p2` question in it is answered or withdrawn before
+a channel takes it, that question is pruned before retry (dropping the digest and advancing
+the cursor if nothing else remains, or re-rendering the remaining entries).
+
+`doc.notifier.digest`, private to this unit, holds the settled sequence `through`, any
+`pending` digest item, and any `deferred` later tick that arrived while `pending` was still
+unsent (the bounded digest window and summary live on `doc.notifier.item.<tick id>`, with
+sharded `doc.notifier.digest-qs.<tick id>.*` overflow documents when open `p2` questions exceed
+one item document's budget, deleted on settlement and startup `restore`). Multiple valid
+`digest` ticks arriving while a digest is pending coalesce into the newest `deferred`
+boundary, so once `pending` settles a single catch-up digest delivers everything accumulated
+through that latest tick (with one snapshot of current set-aside items). `through` advances
+only once the digest item settles as `sent` (or `dropped`), and any `deferred` tick is
+materialized immediately upon settlement (and on restart reconciliation, honoring matching
+`wakes` rows including `instead`). A restart before delivery keeps `through` unadvanced and
+retries; a restart after `sent` is recorded reconciles the cursor without sending again. As
+for any item ("Delivery", 4), a process killed between a channel accepting the message and
+recording `sent` sends it once more after restart.
+
 ## Delivery
 
 1. The item is written as `unsent` before the event is acknowledged.
@@ -77,9 +156,12 @@ unless it is set otherwise. Where they would have more, the parts are cut shorte
    A new item goes before those that failed.
 4. Where only the record of a delivery fails, the record is written again and the message is
    not sent again. A process killed between the two sends it once more after its restart.
-5. A question that its own seat withdraws before a channel took it is `dropped`. Another
-   seat's withdrawal drops nothing, as the owner unit refuses it. The item keeps the thread
-   and the seat in `asked`, since the question's event can expire first.
+5. A question that its own seat withdraws, or that the owner answers (`evt.owner.answer` in
+   `EVT` or non-`open` `doc.owner.thread.<id>`), before a channel takes it is `dropped`
+   without sending — including when the answer arrived in `EVT` during downtime or ahead in
+   the backlog before the consumer folded it. Another seat's withdrawal drops nothing, as the
+   owner unit refuses it. The item keeps the thread and the seat in `asked`, since the
+   question's event can expire first.
 
 With no channel set, items stay `unsent`. The health check `delivery` says how many wait and
 why the oldest does. Both are warnings, so a dead channel does not roll the unit back.
@@ -278,6 +360,8 @@ follow one ntfy topic or Slack channel, or name both in `to`.
 | `keep_days` | 30 | 15 to 3650 | Records of items that are over, deleted at a start; and the days of `wakes` |
 | `first_start_minutes` | 60 | 0 to 20160 | See "Delivery" |
 | `release_headlines` | 5 | 1 to 20 | Headlines in the message of a release |
+| `stall_repeat_min_seconds` | 3600 | 1 to 86400 | First wait before an active stall is pushed again |
+| `stall_repeat_max_seconds` | 28800 | 1 to 604800 | Up to which an active stall's repeat wait doubles |
 
 ## Health of a host
 
@@ -304,6 +388,7 @@ Copied at `fae84b3177ab514c1e0b390b6f6fa8a98cfec344`.
 | `crates/notify/src/{lib,http,email,secret,tests}.rs` | `src/notify/` | The attempt's time-out is a setting |
 | `Notify`, `SmtpTls` and the channel checks of `crates/config/src/console.rs` | `src/channel.rs` | `to` is required: there are no console users here |
 | `on_new_question`, `on_status_from`, `tell_status`, `send_disk`, `p1_retry`, `disk_retry`, `p1_backoff`, `p1_loop`, `restore`, `restore_disk`, `undelivered` of `crates/console/src/service.rs` | `src/item.rs`, `src/sender.rs`, `src/service.rs` | The lists under `P1_KEY` and `DISK_KEY` are one document for each item, each with its own wait. The rules' rows replace the alert markers |
+| `crates/owner/src/digest.rs` and `p2_batch`, `p2_prune`, `p2_round` of `crates/console/src/service.rs` (at `825164c7a`) | `src/digest.rs`, `src/sender.rs`, `src/service.rs` | Triggered by `evt.scheduler.tick` (`digest`), reads `EVT` by place (`event_next`) and `doc.state.unit.*`, delivers through `doc.notifier.item.<tick id>`, advances `doc.notifier.digest` only after settlement |
 
 Copied at `825164c7a`, the commit that hgl-ai#5320 was checked at.
 
@@ -333,18 +418,13 @@ From units: the line layout of `redact.rs` and the shape of `settings.rs` from t
 
 ## Left of hgl-ai#2400
 
-- Stalls (`evt.watcher.stall`), pushed when still there on a later tick. No unit sends one yet.
-- The digest at `evt.scheduler.tick`, with the hourly `p2` batch, `evt.lander.landed`, the
-  overrides and what is set aside. It can read the events by place, so nothing that is
-  passed over now is lost to it while the hub holds it.
 - What v2 appended to a report that still remains: the review table (paused hosts and active
   holds, yesterday's landings from `doc.state.day`, and the task table from `doc.state.task`
   are appended in `report list`).
 - A report from a role's turn: v2's controller posted it there. It needs a request to the notifier,
   which no contract has (hgl-ai#5344).
-- No unit sends `evt.scheduler.tick` yet, so no gate-speed report is made until the scheduler is
-  there.
-- A question that was answered, not withdrawn, before a channel took it is still sent.
+- No unit sends `evt.scheduler.tick` yet, so no scheduled digest or gate-speed report is made
+  until the scheduler is there.
 
 Run `sh ci/v3-gate.sh --hub notifier` on Linux, and with `--integration` for the real program
 on a live hub.

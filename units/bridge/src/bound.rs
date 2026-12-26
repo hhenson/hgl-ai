@@ -17,6 +17,8 @@ const ANY_TREE: &str = "*";
 #[derive(Default)]
 pub(super) struct Documents {
     open: Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<Record>>>>,
+    /// The claims on trees that a recovery found, for the next pass of the loop to free.
+    pub left: Mutex<Vec<claims::Claim>>,
     /// Which seats, control seats too, this process may write for.
     pub locks: lock::SeatLocks,
     /// What the builder's and the tester's records are of, for the replies to asks.
@@ -229,16 +231,24 @@ pub(super) struct Admission {
     elsewhere: Vec<String>,
     host: String,
     task: Value,
+    /// Has the lock of the tree. None where no loop serves (tests).
+    data: Option<std::path::PathBuf>,
+}
+
+/// What an admission holds.
+pub(super) struct Held {
+    _records: Vec<tokio::sync::OwnedMutexGuard<Record>>,
+    /// For the turn to keep while its command runs: no bridge of this host frees a claim
+    /// there then, which takes the lock that roles needs.
+    pub tree: Option<Arc<SeatLock>>,
 }
 
 impl Admission {
     /// The records held, seats before topics as a seat's own pass takes
     /// them, each as the hub has it; none where one of them now waits on the
-    /// tree, or cannot be read, for this pass.
-    pub(super) async fn hold(
-        &self,
-        bus: &Bus,
-    ) -> Option<Vec<tokio::sync::OwnedMutexGuard<Record>>> {
+    /// tree, or cannot be read, for this pass. None too while a claim on the tree is
+    /// being freed.
+    pub(super) async fn hold(&self, bus: &Bus) -> Option<Held> {
         let mut held = Vec::new();
         let task = |a: &Value| {
             a["task"]["repo"] == self.task["repo"] && a["task"]["issue"] == self.task["issue"]
@@ -269,7 +279,26 @@ impl Admission {
             }
             held.push(record);
         }
-        self.free_elsewhere(bus).await.then_some(held)
+        if !self.free_elsewhere(bus).await {
+            return None;
+        }
+        let mut tree = None;
+        if let Some(data) = &self.data
+            && let Some(key) = seat::task_tree(&self.task, &self.host)
+        {
+            match bus.bound.locks.share(data, &key) {
+                Ok(Some(lock)) => tree = Some(lock),
+                Ok(None) => return None,
+                Err(error) => {
+                    tracing::warn!("the lock of {key} is not taken for an admission: {error}");
+                    return None;
+                }
+            }
+        }
+        Some(Held {
+            _records: held,
+            tree,
+        })
     }
 
     /// Whether no control seat that another bridge of this host may serve waits on the
@@ -339,6 +368,7 @@ pub(super) struct Trees {
     topics: Vec<(String, Value, Document)>,
     /// As in [`Admission`].
     elsewhere: Vec<String>,
+    data: Option<std::path::PathBuf>,
 }
 
 impl Trees {
@@ -372,6 +402,7 @@ impl Trees {
             elsewhere: self.elsewhere.clone(),
             host: self.host.clone(),
             task: task.clone(),
+            data: self.data.clone(),
         }
     }
 }
@@ -494,6 +525,11 @@ impl Bound {
     /// Whether a write of the document may still land, or one is on its way.
     fn unresolved(&self) -> bool {
         self.doc.try_lock().map_or(true, |d| d.writing.is_some())
+    }
+
+    /// Whether the command of its turn has not ended.
+    pub fn runs(&self) -> bool {
+        self.running.is_some() && self.done.is_none()
     }
 
     fn worker(&self) -> bool {
@@ -1160,11 +1196,14 @@ impl Bound {
         }
         let rules = state.revision;
         if cut {
-            let Some(_held) = admission.hold(bus).await else {
+            let Some(held) = admission.hold(bus).await else {
                 return Ok(());
             };
-            if let Some(job) = work::first(bus, &self.doc, &cfg, rules, admission).await? {
+            let first = work::first(bus, &self.doc, &cfg, rules, admission).await?;
+            if let Some((id, mut job)) = first {
+                job.tree = held.tree.clone();
                 let (doc, name) = (self.doc.clone(), self.name.clone());
+                let job = (id, job);
                 self.running = Some(work::run(bus, opts, cfg, doc, job, name, turns));
             }
             return self.look(bus).await;
@@ -1182,9 +1221,10 @@ impl Bound {
                 ways: &state.rules["ways"],
             };
             let mut job = order.job(bus).await?.context("no job")?;
-            let Some(_held) = admission.hold(bus).await else {
+            let Some(held) = admission.hold(bus).await else {
                 return Ok(());
             };
+            job.tree = held.tree.clone();
             if matches!(
                 work::begin(bus, &self.doc, &mut job, None, rules, None, admission).await?,
                 work::Begun::Started
@@ -1214,9 +1254,10 @@ impl Bound {
             let Some(mut job) = order.job(bus).await? else {
                 return Ok(());
             };
-            let Some(_held) = admission.hold(bus).await else {
+            let Some(held) = admission.hold(bus).await else {
                 return Ok(());
             };
+            job.tree = held.tree.clone();
             if matches!(
                 work::begin(bus, &self.doc, &mut job, None, rules, None, admission).await?,
                 work::Begun::Started
@@ -1289,6 +1330,7 @@ impl Bound {
             let Some(held) = admission.hold(bus).await else {
                 return Ok(());
             };
+            job.tree = held.tree.clone();
             let begun =
                 work::begin(bus, &self.doc, &mut job, Some(msg), rules, None, admission).await;
             drop(held);
@@ -1865,6 +1907,7 @@ impl Bridge {
                 .map(|(n, of, d)| (n.clone(), of, d.clone()))
                 .collect(),
             elsewhere: self.desks_elsewhere(),
+            data: Some(self.opts.data_dir.clone()),
         };
         for b in self.bound.values() {
             if let Some(tree) = seat::tree(&b.seat, host) {
@@ -1913,6 +1956,10 @@ impl Bridge {
                 // Being written now, for any task: every tree waits a pass.
                 Err(_) => trees.add(format!("{host}={ANY_TREE}=0"), name, Tree::Busy),
             }
+        }
+        // A turn cut short may still have it for tree, or a run of it may go on there.
+        for tree in self.claims.held() {
+            trees.add(tree.clone(), "", Tree::Busy);
         }
         // A seat whose document could not be read may run or owe there: its
         // tree is reserved until the next beat reads it.

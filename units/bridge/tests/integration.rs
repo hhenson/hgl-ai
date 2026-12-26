@@ -70,7 +70,9 @@ fi
 echo "$session" >> "DIR/sessions"
 echo "$request" >> "DIR/requests"
 # The test hears that it was accepted and has written its request.
-if [[ $request =~ '"notes":[{'.*'"id":"gated"' ]] && [ -p "DIR/gated" ]; then
+if [[ $request =~ '"notes":[{'.*'"id":"gated' ]] && [ -p "DIR/gated" ]; then
+  host_var="HGL_AI_HO""ST_FILE"
+  ls -i "${!host_var}" > "DIR/turn-host-ino-before" 2>/dev/null || true
   echo "$turn" > "DIR/gated"
   rm "DIR/gated"
 fi
@@ -86,11 +88,18 @@ if [[ $request =~ '"notes":[{'.*'"id":"'(capped|over)-([0-9]+)'"' ]]; then
   fi
 fi
 # The test says when this one ends.
-if [[ $request =~ '"notes":[{'.*'"id":"'(own-)?'gated"' ]]; then read -r _ < "DIR/go"; fi
+if [[ $request =~ '"notes":[{'.*'"id":"'(own-)?'gated' ]]; then read -r _ < "DIR/go"; fi
 if [ "$session" = '"none"' ]; then
   echo '{"outcome":"clean","messages":[]}'
 elif [[ $request =~ '"notes":[{'.*'"id":"own-' ]]; then
   printf '{"outcome":"clean","messages":[],"record":{"phase":"ended","id":"%s","host":"HOST","seat":{"kind":"control","name":"desk"},"family":"gpt","can_write":false,"notes":[],"started_at":"20261217T000000Z","ended_at":"20261217T000001Z","duration_ms":1000,"outcome":"clean","thinking":{"kind":"full","runtime":"codex","text":"%0300000d"}}}\n' "$turn" 0
+elif [[ $request =~ '"notes":[{'.*'"id":"gated-receipt"' ]]; then
+  host_var="HGL_AI_HO""ST_FILE"
+  ls -i "${!host_var}" > "DIR/turn-host-ino-after" || exit 1
+  cmp -s "DIR/turn-host-ino-before" "DIR/turn-host-ino-after" || exit 1
+  cat "${!host_var}" > "DIR/turn-host" || exit 1
+  cat "DIR/logins/login/sessions/worker.review.demo.12.$number/auth.json" > "DIR/turn-login" || exit 1
+  echo '{"outcome":"clean","messages":[{"kind":"evt.roles.receipt","about":{"repo":"demo","pr":41,"head":"HEAD_SHA"},"body":{"repo":"demo","batch":1,"tip":"HEAD_SHA","main":"HEAD_SHA","members":[{"pr":41,"head":"HEAD_SHA","verdict":"clean","evidence":"Read whole."}],"reviewer":"seat-r","family":"gpt","model":"model-a"}}],"run":{"session":"saved-session","result_ok":true}}'
 elif [[ $request =~ '"notes":[{'.*'"id":"asks"' ]]; then
   echo '{"outcome":"clean","messages":[{"kind":"req.builder.run","about":{"repo":"demo","issue":12},"body":{"id":"BUILD","repo":"demo","issue":12,"head":"HEAD_SHA","purpose":"iterate","unit":"demo"}}],"run":{"session":"saved-session","result_ok":true}}'
 elif [[ $request =~ '"notes":[{'.*'"id":"ships"' ]]; then
@@ -113,7 +122,9 @@ usage)
     exit 1
   fi
   now=$(date -u +%Y%m%dT%H%M%SZ)
-  echo '{"runtime":"codex","account":"7a3c9e1b2d44","host":"HOST","login":"'"$3"'","observed_at":"'"$now"'","collected_at":"'"$now"'","source_age_s":0,"buckets":[{"scope":"all","window":"5h","used_pct":12.5}]}' ;;
+  acct="7a3c9e1b2d44"
+  if [ -f "DIR/fingerprint.$3" ]; then acct=$(cat "DIR/fingerprint.$3"); fi
+  echo '{"runtime":"codex","account":"'"$acct"'","host":"HOST","login":"'"$3"'","observed_at":"'"$now"'","collected_at":"'"$now"'","source_age_s":0,"buckets":[{"scope":"all","window":"5h","used_pct":12.5}]}' ;;
 *)
   echo "$1" >> "DIR/adaptor"
   echo '{"forgotten":true}' ;;
@@ -121,11 +132,22 @@ esac
 "#;
 
 /// The front, as the bridge finds it on the PATH: `tree list` of a host with one
-/// tree. It waits while the pipe `trees` is there and not written to.
+/// tree. It waits while the pipe `trees` is there and not written to. The file `user`
+/// has the user of the tree. The pipe `freed` is given what `tree free` is asked.
 const FRONT: &str = r#"#!/usr/bin/env bash
+if [ "$1 $2 $3" = "tree free --request" ]; then
+  request=$(cat "$4")
+  if [ -p "DIR/freed" ]; then printf '%s' "$request" > "DIR/freed"; fi
+  key="HOST=demo=12"
+  [[ $request =~ '"key":"'([^'"']*) ]] && key=${BASH_REMATCH[1]}
+  printf '{"key":"%s","freed":true}\n' "$key"
+  exit
+fi
 [ "$*" = "tree list --local --json" ] || exit 2
 if [ -p "DIR/trees" ]; then read -r _ < "DIR/trees"; fi
-echo '[{"host":"HOST","key":"HOST=demo=12","kind":"task","task":{"repo":"demo","issue":12},"path":"DIR/work/demo-12","branch":null,"created_at":"20261217T000000Z","size_bytes":912,"build_bytes":null,"age_secs":60}]'
+user=
+if [ -f "DIR/user" ]; then user="\"user\":$(cat "DIR/user"),"; fi
+echo '[{'"$user"'"host":"HOST","key":"HOST=demo=12","kind":"task","task":{"repo":"demo","issue":12},"path":"DIR/work/demo-12","branch":null,"created_at":"20261217T000000Z","size_bytes":912,"build_bytes":null,"age_secs":60}]'
 "#;
 
 /// The pack's program, one level above this test, else the one that Cargo
@@ -513,7 +535,9 @@ impl Drop for Rig {
         let mut open = fs::OpenOptions::new();
         let open = open.write(true).custom_flags(libc::O_NONBLOCK);
         // The test itself can be at the pipe `gated`, on a thread of its own.
-        for name in ["go", "trees", "gated", "go.12", "go.13", "at.12", "at.13"] {
+        for name in [
+            "go", "trees", "gated", "freed", "go.12", "go.13", "at.12", "at.13",
+        ] {
             if let Ok(mut pipe) = open.open(self.dir.path().join(name)) {
                 let _ = pipe.write_all(b"go\n");
             }
@@ -874,6 +898,23 @@ async fn a_listing_that_does_not_end_delays_no_turn() {
     fs::write(&trees, "go\n").unwrap();
     let room = next(&mut rooms, |_| true).await;
     assert_eq!(room.body["trees"][0]["key"], format!("{HOST}=demo=12"));
+    rig.bind().await;
+    assert!(running.stop().success());
+}
+
+/// No document names the turn that has the tree any more: the first listing does
+/// (hgl-ai#5032).
+#[tokio::test]
+async fn a_start_frees_the_tree_of_a_turn_that_only_the_listing_names() {
+    let rig = Rig::new().await;
+    let user = json!({"kind":"turn","seat":worker(),
+        "turn":format!("20261216T220800Z-{HOST}-impl-demo-12-1-1")});
+    fs::write(rig.dir.path().join("user"), user.to_string()).unwrap();
+    let pipe = rig.pipe("freed");
+    let freed = tokio::task::spawn_blocking(move || fs::read_to_string(pipe).unwrap());
+    let running = Program::start(&rig);
+    let asked: Value = serde_json::from_str(&freed.await.unwrap()).unwrap();
+    assert_eq!(asked, json!({"key":format!("{HOST}=demo=12"),"user":user}));
     rig.bind().await;
     assert!(running.stop().success());
 }
@@ -1602,4 +1643,139 @@ async fn a_start_without_a_hub_or_its_settings_ends_and_says_so() {
     let (code, why) = run(&format!("{bridge}hubb = 1\n"), &file);
     assert_eq!(code, Some(1));
     assert!(why.contains("hubb"), "{why}");
+}
+
+/// While a turn runs, a new login is added and the running turn's login is
+/// renewed via per-login files under `<data_dir>/logins/`. Neither touches
+/// `host.toml`: the bridge reports both changes while the turn is still in
+/// flight, and the turn goes on, reads its host file and login, and ends with
+/// its receipt (hgl-ai#5684). Waits for one beat of the bridge (30 s).
+#[tokio::test]
+async fn a_turn_goes_on_and_ends_with_its_receipt_while_logins_are_added_and_renewed() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let rig = Rig::new().await;
+    let rules = rig.connect("rules").await;
+    let doc = rules.doc_get("doc.rules.rules").await.unwrap().unwrap();
+    let mut value = doc.value;
+    value["accounts"]["added"] = json!({"host":HOST,"user":user(),"runtime":"codex"});
+    value["mix"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"review","class":"standard",
+            "models":[{"model":"model-a","accounts":["login","added"]}]}));
+    rules
+        .doc_update("doc.rules.rules", value, doc.revision)
+        .await
+        .unwrap();
+
+    let logins_dir = rig.dir.path().join("bridge/logins");
+    fs::create_dir_all(&logins_dir).unwrap();
+    let put_login = |name: &str, text: &str| {
+        let stage = logins_dir.join(format!(".tmp-{name}"));
+        fs::write(&stage, text).unwrap();
+        fs::rename(&stage, logins_dir.join(format!("{name}.toml"))).unwrap();
+    };
+    let entry = format!(
+        "[login]\nruntime = 'codex'\nuser = '{}'\nlogin_dir = true\n",
+        user()
+    );
+    put_login("login", &entry);
+    let auth_dir = rig.dir.path().join("logins/login");
+    let binding_dir = auth_dir.join("sessions/worker.review.demo.12.1");
+    fs::create_dir_all(&binding_dir).unwrap();
+    let auth_file = auth_dir.join("auth.json");
+    fs::write(&auth_file, r#"{"token":"initial"}"#).unwrap();
+    std::os::unix::fs::symlink(&auth_file, binding_dir.join("auth.json")).unwrap();
+    let auth_before = fs::metadata(&auth_file).unwrap();
+
+    let host_file = rig.dir.path().join("host.toml");
+    let host_text = fs::read_to_string(&host_file).unwrap();
+    let host_before = fs::metadata(&host_file).unwrap();
+
+    let gate = rig.gate();
+    let at_gate = rig.at_gate();
+    let mut ups = rig.events("ups", "evt.bridge.up").await;
+    let mut accounts = rig.events("accounts", "evt.bridge.account").await;
+    let mut turns = rig.events("turns", "evt.bridge.turn").await;
+    let mut receipts = rig.events("receipts", "evt.roles.receipt").await;
+
+    let running = Program::start(&rig);
+    next(&mut ups, |_| true).await;
+    let initial = next(&mut accounts, |b| b["login"] == "login").await;
+    assert_eq!(initial.body["account"], "7a3c9e1b2d44");
+
+    let review = Seat::Worker {
+        role: "review".into(),
+        repo: "demo".into(),
+        issue: 12,
+    };
+    let bind = json!({"worker":review,"number":1,"account":"login","model":"model-a",
+        "host":HOST,"step":"dec-review-1"});
+    let bound = rig.ask(&rig.coordinator, "req.bridge.bind", bind).await;
+    assert_eq!(bound["state"], "done", "{bound}");
+
+    let about = About {
+        repo: Some("demo".into()),
+        issue: Some(12),
+        ..Default::default()
+    };
+    let body = json!({"text":"review"});
+    let note = Draft::new("note.assign", body)
+        .id("gated-receipt")
+        .about(about);
+    rig.coordinator.send_note_to(&review, note).await.unwrap();
+    let turn_id = at_gate.await.unwrap();
+    let turn_id = turn_id.trim().to_owned();
+    next(&mut turns, |b| {
+        b["phase"] == "started" && b["id"] == turn_id
+    })
+    .await;
+
+    // While the turn is at its gate: add `added` and atomically replace `login`'s auth.json.
+    fs::write(rig.dir.path().join("fingerprint.added"), "112233445566").unwrap();
+    put_login("added", &entry);
+    let renewed_auth = r#"{"token":"renewed-8b4d0f2c3e55"}"#;
+    let staged_auth = auth_dir.join(".tmp-auth.json");
+    fs::write(&staged_auth, renewed_auth).unwrap();
+    fs::rename(&staged_auth, &auth_file).unwrap();
+    let auth_after = fs::metadata(&auth_file).unwrap();
+    let auth_id = (auth_after.dev(), auth_after.ino());
+    assert_ne!(auth_id, (auth_before.dev(), auth_before.ino()));
+    fs::write(rig.dir.path().join("fingerprint.login"), "8b4d0f2c3e55").unwrap();
+    put_login("login", &entry);
+
+    let mut saw_added = false;
+    let mut saw_renewed = false;
+    while !saw_added || !saw_renewed {
+        let d = accounts.next().await.unwrap().unwrap();
+        let ev = d.message.clone().unwrap();
+        d.ack().await.unwrap();
+        if ev.body["login"] == "added" && ev.body["account"] == "112233445566" {
+            saw_added = true;
+        }
+        if ev.body["login"] == "login" && ev.body["account"] == "8b4d0f2c3e55" {
+            saw_renewed = true;
+        }
+    }
+
+    // host.toml was never rewritten or replaced.
+    let host_after = fs::metadata(&host_file).unwrap();
+    let after_id = (host_after.dev(), host_after.ino());
+    assert_eq!(after_id, (host_before.dev(), host_before.ino()));
+    assert_eq!(fs::read_to_string(&host_file).unwrap(), host_text);
+
+    // Release the turn: it reads host.toml and its login file and ends with its receipt.
+    fs::write(&gate, "go\n").unwrap();
+    let receipt = next(&mut receipts, |_| true).await;
+    assert_eq!(receipt.env.sender, format!("bridge.{HOST}"));
+    assert_eq!(receipt.body["repo"], "demo");
+    assert_eq!(receipt.body["members"][0]["verdict"], "clean");
+    let ended = next(&mut turns, |b| b["phase"] == "ended" && b["id"] == turn_id).await;
+    assert_eq!(ended.body["outcome"], "clean", "{}", ended.body);
+    let read_host = fs::read_to_string(rig.dir.path().join("turn-host")).unwrap();
+    assert_eq!(read_host, host_text);
+    let read_login = fs::read_to_string(rig.dir.path().join("turn-login")).unwrap();
+    assert_eq!(read_login, renewed_auth);
+    assert!(running.stop().success());
 }

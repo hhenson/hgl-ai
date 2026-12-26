@@ -25,10 +25,14 @@ use tokio::{sync::mpsc, task::JoinHandle};
 mod inputs;
 use inputs::CONTRACTS;
 
+#[path = "support/digest.rs"]
+mod digest;
 #[path = "support/instead.rs"]
 mod instead;
 #[path = "support/reports.rs"]
 mod reports;
+#[path = "support/stalls.rs"]
+mod stalls;
 #[path = "support/wakes.rs"]
 mod wakes;
 
@@ -115,6 +119,7 @@ impl Fleet {
             { "event": "evt.builder.fault" },
             { "event": "evt.release.stopped" },
             { "event": "evt.watcher.stall" },
+            { "event": "evt.builder.done" },
             { "event": "evt.lander.override", "when": { "way": ["merge"] } },
         ]});
         let rules = fleet.bus.connect("rules");
@@ -1008,7 +1013,7 @@ async fn an_event_waits_for_rules_that_cannot_be_read() {
     let (level, detail) = fleet.check("urgent").await;
     assert_eq!(level, Level::Ok);
     assert!(
-        detail.ends_with("not read by this version: evt.watcher.stall"),
+        detail.ends_with("not read by this version: evt.builder.done"),
         "{detail}"
     );
 }

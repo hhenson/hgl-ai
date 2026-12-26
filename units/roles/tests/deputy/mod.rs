@@ -79,7 +79,7 @@ fn since(bridge: &TcpListener, reply: &Value) {
         *send,
         json!({"kind":"req.owner.find","body":{"from":"20261223T154500Z"}})
     );
-    let (_dir, mut contracts) = schemas();
+    let mut contracts = Contracts::built().unwrap();
     let errors = contracts.check_value("req.owner.find.v1", &send["body"]);
     assert!(errors.is_empty(), "{errors:?}");
     taken.answer(&reply.to_string());
@@ -285,7 +285,7 @@ fn after(bridge: &TcpListener, from: &str, reply: &Value) {
     let send = &taken.1["send"];
     let place = json!({"thread":THREAD,"message":from,"before":0});
     assert_eq!(*send, json!({"kind":"req.owner.find","body":place}));
-    let (_dir, mut contracts) = schemas();
+    let mut contracts = Contracts::built().unwrap();
     let errors = contracts.check_value("req.owner.find.v1", &send["body"]);
     assert!(errors.is_empty(), "{errors:?}");
     taken.answer(&reply.to_string());
@@ -834,7 +834,7 @@ const PROPOSED: &str = "evt.roles.proposed";
 fn proposals(r: &Value) -> Vec<Value> {
     let sent = r["messages"].as_array().unwrap().iter();
     let ours = sent.filter(|m| m["kind"] == PROPOSED);
-    let (_dir, mut contracts) = schemas();
+    let mut contracts = Contracts::built().unwrap();
     ours.map(|m| {
         assert_eq!(m["about"], json!({"ask":THREAD}));
         let errors = contracts.check_value("evt.roles.proposed.v1", &m["body"]);

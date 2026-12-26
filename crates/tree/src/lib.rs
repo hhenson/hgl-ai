@@ -69,6 +69,47 @@ pub enum TreeError {
 }
 
 impl TreeError {
+    // Git diagnostics can quote credential-bearing URLs and arbitrary remote output.
+    fn remote(self, operation: &str) -> Self {
+        match self {
+            Self::Git { code, stderr, .. } => {
+                let lower = stderr.to_ascii_lowercase();
+                let cause = [
+                    "could not resolve host",
+                    "connection refused",
+                    "failed to connect",
+                    "timed out",
+                    "timeout",
+                    "authentication failed",
+                    "permission denied",
+                    "couldn't find remote ref",
+                    "cannot lock ref",
+                    "not a git repository",
+                    "does not appear to be a git repository",
+                    "could not read from remote repository",
+                    "ssl certificate problem",
+                    "no space left on device",
+                ]
+                .into_iter()
+                .find(|s| lower.contains(s));
+                let status = lower
+                    .split_once("returned error: ")
+                    .and_then(|(_, s)| s.split_whitespace().next()?.parse::<u16>().ok())
+                    .filter(|n| (400..600).contains(n));
+                Self::Git {
+                    args: operation.into(),
+                    code,
+                    stderr: status.map_or_else(
+                        || cause.unwrap_or("command failed").into(),
+                        |n| format!("HTTP {n}"),
+                    ),
+                }
+            }
+            Self::Io { source, .. } => Self::Invalid(format!("git {operation}: {}", source.kind())),
+            other => other,
+        }
+    }
+
     pub fn io(path: &Path, source: std::io::Error) -> Self {
         TreeError::Io {
             path: path.to_path_buf(),
@@ -445,15 +486,17 @@ impl Trees {
             pushed
         } else if on_remote {
             // A fetch that fails fails the create: the note is held (hgl-ai#89).
-            self.git.run(
-                clone,
-                [
-                    "fetch",
-                    "--quiet",
-                    "origin",
-                    &format!("+refs/heads/{branch}:{tracking}"),
-                ],
-            )?;
+            self.git
+                .run(
+                    clone,
+                    [
+                        "fetch",
+                        "--quiet",
+                        "origin",
+                        &format!("+refs/heads/{branch}:{tracking}"),
+                    ],
+                )
+                .map_err(|e| e.remote("fetch branch"))?;
             tracking.as_str()
         } else {
             base_ref.as_str()
@@ -537,6 +580,71 @@ impl Trees {
             assign_done_seq: None,
             sequence_start: None,
         })
+    }
+
+    /// Test the two freshly advertised tips, even if another worktree moves a tracking
+    /// ref or a deleted branch left one behind. Landings keep the head as a parent.
+    /// A repository that starts squash merging will need a different check.
+    pub fn branch_merged(
+        &self,
+        repo: &str,
+        base: &str,
+        branch: &str,
+        merged_pr: impl FnOnce() -> Result<bool>,
+    ) -> Result<bool> {
+        for name in [base, branch] {
+            hgl_ai_proto::check_branch(name)
+                .map_err(|_| TreeError::Invalid("invalid branch for merge check".into()))?;
+        }
+        let clone = self.layout.clone_dir(repo)?;
+        let head_ref = format!("refs/heads/{branch}");
+        let base_ref = format!("refs/heads/{base}");
+        let refs = self
+            .git
+            .run(
+                &clone,
+                ["ls-remote", "--heads", "origin", &head_ref, &base_ref],
+            )
+            .map_err(|e| e.remote("ls-remote"))?;
+        let tip = |name: &str| {
+            refs.lines()
+                .filter_map(|line| line.split_once('\t'))
+                .find_map(|(sha, r)| (r == name).then_some(sha))
+        };
+        let Some(head) = tip(&head_ref) else {
+            return Ok(false);
+        };
+        // Assignments can also pin a full commit instead of naming a base branch.
+        let target = tip(&base_ref)
+            .or_else(|| hgl_ai_proto::check_head(base).is_ok().then_some(base))
+            .ok_or_else(|| TreeError::Invalid("merge base branch missing on origin".into()))?;
+        for sha in [head, target] {
+            hgl_ai_proto::check_head(sha)
+                .map_err(|_| TreeError::Invalid("invalid origin commit for merge check".into()))?;
+        }
+        self.git
+            .run(
+                &clone,
+                [
+                    "fetch",
+                    "--quiet",
+                    "--no-write-fetch-head",
+                    "--no-tags",
+                    "origin",
+                    head,
+                    target,
+                ],
+            )
+            .map_err(|e| e.remote("fetch merge candidates"))?;
+        match self
+            .git
+            .run(&clone, ["merge-base", "--is-ancestor", head, target])
+        {
+            Ok(_) => Ok(true),
+            // The branch may have advanced after landing.
+            Err(TreeError::Git { code: Some(1), .. }) => merged_pr(),
+            Err(e) => Err(e.remote("merge-base --is-ancestor")),
+        }
     }
 
     fn discover_branch(
@@ -1695,7 +1803,9 @@ impl Trees {
         }
         // No `--prune`: a merged branch deleted upstream keeps its tracking ref, so its
         // pushed commits do not look unpushed at removal.
-        self.git.run(&clone, ["fetch", "--quiet", "origin"])?;
+        self.git
+            .run(&clone, ["fetch", "--quiet", "origin"])
+            .map_err(|e| e.remote("fetch origin"))?;
         Ok(clone)
     }
 
@@ -1714,7 +1824,10 @@ impl Trees {
     }
 
     fn remote_heads(&self, clone: &Path) -> Result<Vec<String>> {
-        let out = self.git.run(clone, ["ls-remote", "--heads", "origin"])?;
+        let out = self
+            .git
+            .run(clone, ["ls-remote", "--heads", "origin"])
+            .map_err(|e| e.remote("ls-remote"))?;
         Ok(out
             .lines()
             .filter_map(|l| l.split_once('\t'))

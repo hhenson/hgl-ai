@@ -8,7 +8,7 @@
 //! the fields that `contracts/builder/file.builder.recipe.v1` and `step.v1` add are
 //! `unit`, `left_out`, and a step's `arch`, `target` and `package`; `release` (hgl-ai#2441)
 //! is v2's, with its checks, and `Step::applies` is carried (private) for them;
-//! a step's `min_jobs` (hgl-ai#3076) is v2's too, with its check;
+//! a step takes an exact `jobs` count or the older `min_jobs` spelling with an estimate.
 //! `tests.toml` is read as `file.tester.tests.v1`: the same, with `unit` and none of
 //! `inert`, `source`, `git`, `generated`, `release` and `left_out`. Not carried: what
 //! plans or runs a build (`plan`, `time_limit`, `budget`, `memcap_bytes`,
@@ -452,14 +452,16 @@ pub struct Step {
     /// Opt in to sharing this checkout with other opted-in steps.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub parallel_safe: bool,
-    /// Expected memory for one job, also the minimum needed to start.
+    /// Expected memory per processor reserved for this step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_per_job_mib: Option<u32>,
     /// Optional working budget for inner jobs, leaving room for other processes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_budget_mib: Option<u32>,
-    /// Fewest inner jobs to grant while memory allows, however busy the host
-    /// is at dispatch: a grant never grows, so a long step keeps it for life.
+    /// Exact number of processors to reserve until the step ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<u32>,
+    /// Older recipes use this spelling and require a memory estimate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_jobs: Option<u32>,
     /// Cargo output group for an audited concurrent recipe.
@@ -864,19 +866,24 @@ impl Recipe {
                     "job_budget_mib requires memory_per_job_mib and must fit one job",
                 ));
             }
-            if let Some(jobs) = s.min_jobs {
+            if s.jobs.is_some() && s.min_jobs.is_some() {
+                return Err(at("jobs cannot accompany min_jobs"));
+            }
+            if let Some(jobs) = s.jobs.or(s.min_jobs) {
                 let budget = s
                     .job_budget_mib
-                    .map_or(s.memcap_gb.unwrap_or(DEFAULT_MEMCAP_GB) << 30, |mib| {
-                        u64::from(mib) << 20
-                    });
-                if jobs == 0
-                    || s.memory_per_job_mib
-                        .is_none_or(|job| u64::from(jobs) > budget / (u64::from(job) << 20))
+                    .map_or(s.memcap_gb.unwrap_or(DEFAULT_MEMCAP_GB) << 10, u64::from);
+                let too_many = s
+                    .memory_per_job_mib
+                    .is_some_and(|mib| u64::from(mib) * u64::from(jobs) > budget);
+                if s.min_jobs.is_some() && (jobs == 0 || s.memory_per_job_mib.is_none() || too_many)
                 {
                     return Err(at(
                         "min_jobs must be at least 1, requires memory_per_job_mib and must fit the job budget",
                     ));
+                }
+                if jobs == 0 || too_many {
+                    return Err(at("jobs must be positive and fit the job budget"));
                 }
             }
             if let Some(t) = &s.time
@@ -1216,6 +1223,13 @@ time = "40m"
         assert!(parse("memory_per_job_mib=1\njob_budget_mib=1025\nmemcap_gb=1").is_err());
         assert!(parse("memory_per_job_mib=2\njob_budget_mib=1").is_err());
         for (fields, ok) in [
+            ("jobs=12", true),
+            ("jobs=2\nmemory_per_job_mib=512\nmemcap_gb=1", true),
+            ("jobs=3\nmemory_per_job_mib=512\nmemcap_gb=1", false),
+            ("jobs=4294967296", false),
+            ("jobs=0", false),
+            ("jobs=4\nmemory_per_job_mib=512\njob_budget_mib=1024", false),
+            ("jobs=2\nmin_jobs=2\nmemory_per_job_mib=512", false),
             ("min_jobs=2", false),
             ("min_jobs=0\nmemory_per_job_mib=512", false),
             (
@@ -1384,6 +1398,8 @@ on = ["main", "release"]
         let jobs = format!("repo = 'x'\n{step}memory_per_job_mib = 512\nmin_jobs = 8\n");
         let kept = Recipe::parse_tests(&jobs).unwrap();
         assert_eq!(kept.steps[0].min_jobs, Some(8));
+        let fixed = format!("repo = 'x'\n{step}jobs = 12\n");
+        assert_eq!(Recipe::parse_tests(&fixed).unwrap().steps[0].jobs, Some(12));
         for extra in [
             "inert = []\n",
             "[[left_out]]\nwhat = 'package'\npackage = 'z'\nby = 'o'\non = '2026-12-18'\nwhy = 'w'\n",

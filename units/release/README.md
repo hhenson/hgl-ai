@@ -1,30 +1,32 @@
 # Release
 
 Pieces R1 (hgl-ai#4348), R4 (hgl-ai#4351), R2 (hgl-ai#4349), R3 (hgl-ai#4350), R5
-(hgl-ai#4352), R6 (hgl-ai#4353) and R12 (hgl-ai#4359) of the design on hgl-ai#4341: the release list, `status`,
-`plan`, `prepare`, which takes a release through its proofs, reviews, blockers and rehearsal, the
+(hgl-ai#4352), R6 (hgl-ai#4353), R7 (hgl-ai#4354) and R12 (hgl-ai#4359) of the design on
+hgl-ai#4341: the release list, `status`, `plan`, `prepare`, which takes a release through its
+proofs, reviews, blockers, rehearsal, recheck, and where needed the question to the owner, the
 request for a review (hgl-ai#4639), the client of GitHub, the sync, the intake of what the public
-opens there, and the ways past a stop (hgl-ai#4783, hgl-ai#4985). The service publishes and tags nothing yet, and asks the owner
-nothing. What it writes is its own documents, issues, `main` by the sync, and on GitHub the branch
-of a rehearsal, whose workflows it starts.
+opens there, and the ways past a stop (hgl-ai#4783, hgl-ai#4985). The service tags and publishes
+nothing yet. What it writes is its own documents, issues, `evt.release.question`, `main` by the
+sync, and on GitHub the branch of a rehearsal, whose workflows it starts.
 
 - Provides `file.release.release.v1` (the list, `release.toml`), `doc.release.run.v1`, the
   kit's `health` with the checks `list`, `landing` (the revoked bridges), `prepare`, `public`,
-  `sync` and `intake` (the settings in force), `start-REPO` (why no run could be started), `run-REPO` (an
-  open run that `serves` does not name, or one there that cannot be read), `sync-REPO` (how
-  its sync stands) and `intake-REPO` (how its intake stands), `evt.release.stopped.v1` (hgl-ai#4564), and `override` v3 with
-  `base`, `skip` and `unskip`.
+  `sync` and `intake` (the settings in force), `start-REPO` (why no run could be started),
+  `run-REPO` (an open run that `serves` does not name, or one there that cannot be read),
+  `sync-REPO` (how its sync stands) and `intake-REPO` (how its intake stands),
+  `evt.release.stopped.v1` (hgl-ai#4564), `evt.release.question.v1` (hgl-ai#4354), and
+  `override` v3 with `base`, `skip` and `unskip`.
 - Consumes `evt.scheduler.tick.v1` (the schedules `release-prepare` and `github-sync`),
   `evt.lander.landed.v1`, `evt.release.published.v1`, `evt.roles.receipt.v2`,
   `evt.coordinator.decision.v2` (a review that it asked for, and the end of a task),
-  `evt.forge.issue.v1`, `evt.builder.built.v1` and `v2`, `evt.builder.not_run.v1`,
-  `evt.tester.verdict.v1`, `evt.tester.not_run.v1`; reads `doc.builder.build.v2` and
-  `doc.tester.run.v1` and `v2`; asks `req.forge.write.v2`, `req.forge.read.v1`,
-  `req.builder.run.v2` and `req.coordinator.review.v1`; reads `landing.revoked` of
-  `file.lander.landing.v1`.
-- Commands: `hgl-ai release serve`, `status`, `plan REPO`, `prepare REPO [VERSION]`,
-  `sync REPO`, `again REPO`, `withdraw REPO`, `abandon REPO VERSION`, `override`,
-  `github-proof SCRATCH_REPO`.
+  `evt.forge.issue.v1`, `evt.owner.answer.v1`, `evt.builder.built.v1` and `v2`,
+  `evt.builder.not_run.v1`, `evt.tester.verdict.v1`, `evt.tester.not_run.v1`; reads
+  `doc.builder.build.v2` and `doc.tester.run.v1` and `v2`; asks `req.forge.write.v2`,
+  `req.forge.read.v1`, `req.builder.run.v2` and `req.coordinator.review.v1`; reads
+  `landing.revoked` of `file.lander.landing.v1`.
+- Commands: `hgl-ai release serve`, `status [REPO]`, `intake [REPO]`, `plan REPO`,
+  `prepare REPO [VERSION]`, `sync REPO`, `again REPO`, `withdraw REPO`,
+  `abandon REPO VERSION`, `override`, `github-proof SCRATCH_REPO`.
 
 **Requests.** `req.release.run.v1` is served whole. `override.release.v3` is served in part:
 `publish` and `settle` come with hgl-ai#4357. Neither is in `provides` yet: a unit's contract
@@ -267,6 +269,7 @@ says why, with every value in force.
 | Key | Default | |
 | --- | --- | --- |
 | `serves` | none | The repositories that are prepared: those that v3's lander serves |
+| `approval.REPO` | `none` | `none` (goes out without a question once every proof holds) or `owner` (one question to the owner first); read again at each use, shown in `health` (`prepare`) and `release status`. Until a table was read well once, no release goes out |
 | `every_days.REPO` | the list's | Days between two releases |
 | `timeout.REPO` | the list's | The limit of its workflows, for the rehearsal |
 | `fetch_wait` | `10m` | One Git command, or one read of the forge |
@@ -359,6 +362,11 @@ list of its own.
 - **One that fails** is tried again every `retry_every` for `retry_for`. Then it stops, with its
   reason and `hgl-ai release sync REPO` in `status`, and the next tick tries it again. There is no
   `evt.release.stopped` for it. If the document cannot be read, nothing is filed.
+- **What came in** is shown by `hgl-ai release intake [REPO]`, from that document alone: each that
+  is begun and not filed (`pending`), and the forge issue of each that was filed (`filed`), by the
+  number on GitHub. Without `REPO` it is every repository that has the document. With `--json` that
+  is `intake`, a row for each. A document that cannot be read is named, the others are shown, and
+  the command exits 1. Why one is still pending is in `hgl-ai release status REPO`.
 
 `[release.intake]` is read again at each use, as `[release.prepare]` is.
 
@@ -385,7 +393,7 @@ No look, tick or restart repeats it. The notifier's part is not here.
 | `need` | Repository and version or commit | After `stop_wait` | It is there |
 | `setting`, `unread` | The setting, label or read | After `stop_wait` | A look finds it there |
 | `unread` | `run`, `waits` | At once | The run is ended, or it can be read |
-| `not_served` | `question`; the reason says when every check held, and what to see to before a release by hand | After `stop_wait` | The run is ended, or a later version goes on |
+| `not_served` | `tag`; the reason says when the recheck held (or waivers were approved) and that this version does not tag or publish yet | After `stop_wait` | The run is ended, or a later version goes on |
 | `foreign_commit`, `other_tree`, `no_main`, `pin`, `submodule`, `limit`, `wrong` | The commit, the repository, the path, or what was done and the status | When the sync stops | A sync passes, or comes past the check that stopped it |
 
 - **A stop that comes back is new** once the unit has found it gone, also if it looks the same.
@@ -502,6 +510,9 @@ demo: publishing 0.9.42 at 89abcdef0123, since 20261224T050000Z
   sync: in sync with 89abcdef0123456789abcdef0123456789abcdef, seen 20261224T050200Z
 ```
 
+`hgl-ai release status REPO` shows that one alone. It fails where `REPO` is neither in the list nor
+has a run.
+
 | Stop | Command shown |
 | --- | --- |
 | What the run recorded as `stop` | Its own; or that a person has to put something right first |
@@ -511,7 +522,7 @@ demo: publishing 0.9.42 at 89abcdef0123, since 20261224T050000Z
 | A pin or a needed commit is not on GitHub | `hgl-ai release sync` for that repository; `withdraw` where the list does not send it there |
 | A proof was not run | `hgl-ai build again`, `hgl-ai test again` |
 | A proof failed or its commit status is missing, a landing has no review, a blocker is open, the rehearsal failed; each with its issue | `hgl-ai release override publish REPO COMMIT` |
-| Every check held, which is as far as this version goes. The proofs and the blockers are not looked at again before hgl-ai#4354, so it says when that was and what to see to first | The owner's own release command (hgl-ai#4340), then `hgl-ai release withdraw REPO` |
+| Every check held at the recheck (or the owner approved waived items), and the run is in `publishing` before the tag, which is as far as this version goes | Release by hand (hgl-ai#4340), then `hgl-ai release withdraw REPO` |
 | The run cannot be read | `hgl-ai release withdraw REPO`, or `abandon REPO VERSION` |
 | No run could be started | `hgl-ai release prepare REPO`, once the reason is mended |
 | It is not known which landing GitHub's last tag stands for | `hgl-ai release override base REPO COMMIT TAG` |

@@ -40,7 +40,9 @@ pub struct Tuning {
     /// Each login is read again after this, or sooner where a guard of the
     /// rules takes only younger figures.
     pub usage_every_s: u32,
-    /// But never sooner after a reading than this, also after a turn.
+    /// But never sooner after a reading than this, also after a turn, except
+    /// when a per-login file is replaced (renewed), which wakes a reading at
+    /// once at the next beat.
     pub usage_min_s: u32,
     /// How long one command of a seat adaptor may take for a reading.
     pub usage_limit_s: u32,
@@ -274,27 +276,43 @@ impl Shown {
 }
 
 impl Bridge {
-    /// Take the figures and the logins of the host file as it is now.
+    /// Take the figures and the logins of the host file and `<data_dir>/logins`
+    /// as they are now.
     pub(super) fn retune(&mut self) {
-        let Some(file) = &self.opts.file else {
-            return;
-        };
-        let wrong = match Options::load_from(file) {
-            Ok(opts) => {
-                if opts.tuning != self.state.tuning {
-                    tracing::info!("the settings in force are now: {}", opts.tuning);
+        let mut issues = Vec::new();
+        if let Some(file) = &self.opts.file {
+            match Options::load_host(file) {
+                Ok(opts) => {
+                    if opts.tuning != self.state.tuning {
+                        tracing::info!("the settings in force are now: {}", opts.tuning);
+                    }
+                    self.state.tuning = opts.tuning;
+                    self.opts.tuning = opts.tuning;
+                    self.accounts.set_base_logins(opts.logins);
                 }
-                self.state.tuning = opts.tuning;
-                self.opts.tuning = opts.tuning;
-                self.opts.logins = opts.logins;
-                None
+                Err(error) => {
+                    tracing::warn!("the settings stay as they were: {error}");
+                    issues.push(error.to_string());
+                }
             }
-            Err(error) => {
-                tracing::warn!("the settings stay as they were: {error}");
-                Some(error.to_string())
-            }
-        };
-        self.shown.set(self.state.tuning, wrong);
+        }
+        let loaded = logins::load(&self.opts.data_dir);
+        let (merged, stamps) = loaded.apply(
+            self.accounts.base_logins(),
+            &self.opts.logins,
+            self.accounts.stamps(),
+            &self.opts.logins,
+        );
+        self.opts.logins = merged;
+        self.accounts.set_stamps(stamps);
+        self.accounts.refresh_programs(&self.opts);
+        if !loaded.errors.is_empty() {
+            let joined = loaded.errors.join("; ");
+            tracing::warn!("login files: {joined}");
+            issues.push(joined);
+        }
+        self.shown
+            .set(self.state.tuning, logins::format_errors(&issues));
     }
 }
 
@@ -356,6 +374,7 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
+            claims: Default::default(),
             drain: service::Drain::load(
                 &bus,
                 PLAYED_HOST,

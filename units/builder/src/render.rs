@@ -126,11 +126,20 @@ pub(crate) fn waiting(w: &AdmissionWait) -> String {
     let cores = w.idle_cores.map_or("idle cores not measured".into(), |n| {
         format!("{n} idle cores")
     });
+    let free = w
+        .free_jobs
+        .map(|n| format!(", {n} jobs free"))
+        .unwrap_or_default();
     format!(
-        "waiting: step {} asks {}, held by {}{ahead}; {pool}; {available}; {cores}",
+        "waiting: step {} asks {}{}, held by {}{free}{ahead}; {pool}; {available}; {cores}",
         cut(&w.step, 60),
         size(w.request_bytes),
-        w.reason.as_str(),
+        w.jobs.map(|n| format!(" and {n} jobs")).unwrap_or_default(),
+        if w.free_jobs.is_some() {
+            "processors in use"
+        } else {
+            w.reason.as_str()
+        },
     )
 }
 
@@ -219,6 +228,12 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
         .filter(|_| s.status == BuildStatus::Running)
     {
         let _ = writeln!(o, "  {}", waiting(w));
+        for (name, jobs) in &w.held_jobs {
+            let _ = writeln!(o, "  {} holds {jobs} jobs", cut(name, 100));
+        }
+        for (name, jobs) in &w.other_jobs {
+            let _ = writeln!(o, "  waiting: step {} asks for {jobs} jobs", cut(name, 60));
+        }
     }
     if let Some(r) = &s.reason {
         let _ = writeln!(o, "  {}", cut(r, width));
@@ -426,12 +441,14 @@ const RESOURCE_COLUMNS: [(&str, bool); 9] = [
     ("POOL", true),
     ("RESERVE", true),
     ("PARALLEL", true),
-    ("MIN_JOBS", true),
+    ("JOBS_SET", true),
     ("SDK_JOBS", true),
     ("ARTIFACTS", true),
     ("REV", false),
     ("STATUS", false),
 ];
+
+const WAITS_COLUMNS: [(&str, bool); 2] = [("WAIT", false), ("DURATION", false)];
 
 /// One group's summary row for the human-readable `build speed` table.
 #[derive(Debug, Clone, PartialEq)]
@@ -496,7 +513,7 @@ pub fn resources(rows: &[Value]) -> String {
             let par = fig("step_max_parallel")
                 .and_then(Value::as_u64)
                 .map_or_else(|| "-".into(), limit_or_unlimited);
-            let min = fig("step_min_jobs")
+            let jobs = fig("step_jobs")
                 .and_then(Value::as_u64)
                 .map_or_else(|| "-".into(), |n| n.to_string());
             let sdk = fig("step_sdk_jobs")
@@ -510,10 +527,21 @@ pub fn resources(rows: &[Value]) -> String {
                 .and_then(Value::as_u64)
                 .map_or_else(|| "-".into(), |r| format!("r{r}"));
             let status = resource_status(row, in_force.is_some());
-            [host, pool, res, par, min, sdk, art, rev, status]
+            [host, pool, res, par, jobs, sdk, art, rev, status]
         })
         .collect();
-    format_table(&RESOURCE_COLUMNS, &cells)
+    let mut table = format_table(&RESOURCE_COLUMNS, &cells);
+    for row in rows {
+        if let Some(jobs) = row["in_force"]["figures"]["jobs_by_step"].as_object() {
+            let host = row["host"].as_str().unwrap_or("-");
+            let _ = writeln!(
+                table,
+                "{host}: jobs_by_step {}",
+                Value::Object(jobs.clone())
+            );
+        }
+    }
+    table
 }
 
 fn number_unit_g(v: &Value) -> Option<String> {
@@ -783,7 +811,7 @@ fn status_commits(out: &mut String, row: &Value) {
         (None, None) => {}
     }
     if let Some(compared) = opt_str(row, "compared")
-        && Some(compared) != base_sha
+        && Some(compared) != base_sha.or(base_ref)
     {
         let _ = writeln!(out, "compared: {}", clean(compared, 80));
     }
@@ -890,16 +918,27 @@ fn status_meta(out: &mut String, row: &Value, raw_status: Option<&str>) {
         let text = waiting(&wait);
         let rest = text.strip_prefix("waiting: ").unwrap_or(&text);
         let _ = writeln!(out, "waiting:  {}", clean(rest, 320));
+        for (name, jobs) in &wait.held_jobs {
+            let _ = writeln!(out, "holding:  {} holds {jobs} jobs", clean(name, 100));
+        }
+        for (name, jobs) in &wait.other_jobs {
+            let _ = writeln!(
+                out,
+                "waiting:  step {} asks for {jobs} jobs",
+                clean(name, 60)
+            );
+        }
     }
     if let Some(reason) = opt_str(row, "reason") {
         let _ = writeln!(out, "reason:   {}", clean(reason, 240));
     }
 }
 
-const PLAN_OMIT_REASONS: [&str; 3] = [
+const PLAN_OMIT_REASONS: [&str; 4] = [
     "left out by the landed recipe",
     "left out by the override (without)",
     "iteration build has no comparison base",
+    "build has no comparison base",
 ];
 
 /// Whether a `skipped` step row was excluded before execution (and thus omitted from a
@@ -1238,6 +1277,85 @@ fn status_extras(out: &mut String, row: &Value) {
     }
 }
 
+fn format_wait_duration(secs: u64) -> String {
+    if secs == 0 {
+        "0s".into()
+    } else if secs.is_multiple_of(86_400) {
+        format!("{}d", secs / 86_400)
+    } else if secs.is_multiple_of(3_600) {
+        format!("{}h", secs / 3_600)
+    } else if secs.is_multiple_of(60) {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn wait_duration_cell(value: &Value) -> String {
+    match value {
+        Value::Null => "-".to_owned(),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                "-".to_owned()
+            } else if !s.chars().any(char::is_control)
+                && let Some(d) = hgl_ai_kit::settings::parse_duration(trimmed)
+            {
+                format_wait_duration(d.as_secs())
+            } else {
+                clean(s, 80)
+            }
+        }
+        other => clean(&other.to_string(), 80),
+    }
+}
+
+/// Concise human-readable summary for `hgl-ai build waits [--host HOST]`.
+pub fn waits(host: &str, doc: &Value) -> String {
+    let mut out = String::new();
+    let host = if host.trim().is_empty() {
+        "-".to_owned()
+    } else {
+        clean(host, 80)
+    };
+    let owner = doc.get("owner");
+    let owner = owner
+        .and_then(Value::as_i64)
+        .map(i128::from)
+        .or_else(|| owner.and_then(Value::as_u64).map(i128::from));
+    if let Some(owner) = owner {
+        let _ = writeln!(out, "waits on {host} (owner {owner})");
+    } else {
+        let _ = writeln!(out, "waits on {host}");
+    }
+    if let Some(refused) = opt_str(doc, "refused") {
+        let _ = writeln!(out, "refused: {}", clean(refused, 240));
+    }
+    let Some(in_force) = doc
+        .get("in_force")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+    else {
+        out.push_str("no waits in force\n");
+        return out;
+    };
+    let mut entries: Vec<_> = in_force.iter().collect();
+    entries.sort_by_key(|(k, _)| k.as_str());
+    let cells: Vec<[String; 2]> = entries
+        .into_iter()
+        .map(|(k, v)| {
+            let key = if k.trim().is_empty() {
+                "-".to_owned()
+            } else {
+                clean(k, 80)
+            };
+            [key, wait_duration_cell(v)]
+        })
+        .collect();
+    out.push_str(&format_table(&WAITS_COLUMNS, &cells));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use crate::build::{BuildStatus, Summary};
@@ -1260,6 +1378,21 @@ mod tests {
                     request; pool charged 150G of 159G (48G resident); MemAvailable allows 62G; \
                     77 idle cores\n";
         assert!(super::render(&s).contains(line), "{}", super::render(&s));
+        let w = s.admission.as_mut().unwrap();
+        (w.reason, w.jobs, w.ahead_bytes) = (crate::build::AdmissionBlock::Paused, Some(12), None);
+        w.free_jobs = Some(2);
+        w.other_jobs.insert("lint".into(), 4);
+        w.held_jobs.insert("peer/compile".into(), 8);
+        let wire = serde_json::to_value(&*w).unwrap();
+        assert_eq!(wire["reason"], "paused");
+        assert_eq!(wire["free_jobs"], 2);
+        assert!(super::render(&s).contains("12 jobs, held by processors in use"));
+        assert!(super::render(&s).contains("step lint asks for 4 jobs"));
+        assert!(super::render(&s).contains("peer/compile holds 8 jobs"));
+        s.admission.as_mut().unwrap().held_jobs.clear();
+        s.admission.as_mut().unwrap().other_jobs.clear();
+        s.admission.as_mut().unwrap().jobs = None;
+        s.admission.as_mut().unwrap().free_jobs = None;
         // A macOS pool: no MemAvailable, a fixed CPU share, no cgroup RSS.
         let w = s.admission.as_mut().unwrap();
         (w.reason, w.ahead_bytes) = (crate::build::AdmissionBlock::MemoryPool, None);
@@ -1340,7 +1473,8 @@ demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s  -
                     "figures": {
                         "step_reserve_gib": 12.5,
                         "step_max_parallel": 0,
-                        "step_min_jobs": 0,
+                        "step_jobs": 2,
+                        "jobs_by_step": {"test": 8},
                         "step_sdk_jobs": 0,
                         "step_artifacts_mib": 0
                     },
@@ -1355,11 +1489,12 @@ demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s  -
             }),
         ];
         let want = "\
-HOST     POOL  RESERVE   PARALLEL  MIN_JOBS   SDK_JOBS  ARTIFACTS  REV   STATUS
+HOST     POOL  RESERVE   PARALLEL  JOBS_SET   SDK_JOBS  ARTIFACTS  REV   STATUS
 build-1     -        -          -         -          -          -  -     refused: the step pool cannot be read
-build-2  116G      12G          8         2          4       256M  r812  refused (r815): step_reserve_gib leaves no memory for steps; unknown: step_colour
+build-2  116G      12G          8         -          4       256M  r812  refused (r815): step_reserve_gib leaves no memory for steps; unknown: step_colour
 build-3     -        -          -         -          -       256M  -     ok
-build-4   64G    12.5G  unlimited         0  unlimited  unlimited  r9    ok
+build-4   64G    12.5G  unlimited         2  unlimited  unlimited  r9    ok
+build-4: jobs_by_step {\"test\":8}
 ";
         assert_eq!(super::resources(&rows), want);
     }
@@ -1614,6 +1749,26 @@ build-4   64G    12.5G  unlimited         0  unlimited  unlimited  r9    ok
         );
         assert!(!out.contains("way_out"), "{out}");
 
+        // Ready records its comparison commit in `base` and `compared` with no
+        // `base_sha`: show that commit once rather than repeating it on a second line.
+        let sha = "dd89230b3cad6c215c3fa63ace259db25906413a";
+        let ready = json!({
+            "v": 1,
+            "id": "20261226-041448-b1503a",
+            "repo": "hgl-compiler",
+            "unit": "repository",
+            "purpose": "ready",
+            "platform": "linux",
+            "host": "lab1",
+            "base": sha,
+            "compared": sha,
+            "status": "pass",
+            "steps": []
+        });
+        let out = super::status(&ready);
+        assert!(out.contains(&format!("base:     {sha}\n")), "{out}");
+        assert!(!out.contains("compared:"), "{out}");
+
         let mut fail: Value = serde_json::from_str(include_str!(
             "../../../contracts/builder/doc.builder.build.v2.examples/ok/v2-protocol-summary.json"
         ))
@@ -1691,5 +1846,107 @@ build-4   64G    12.5G  unlimited         0  unlimited  unlimited  r9    ok
             out.contains(r"way_out:  hgl-ai build again 20261218-160000-000003\nrm -rf"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn waits_renders_empty_populated_and_refused_summaries() {
+        use serde_json::json;
+
+        assert_eq!(
+            super::waits("host-a", &json!({})),
+            "waits on host-a\nno waits in force\n"
+        );
+        assert_eq!(
+            super::waits("", &json!({"in_force": {}})),
+            "waits on -\nno waits in force\n"
+        );
+        let empty = json!({
+            "owner": 42,
+            "in_force": {},
+            "refused": "the host file is not TOML"
+        });
+        assert_eq!(
+            super::waits("host-a", &empty),
+            "waits on host-a (owner 42)\nrefused: the host file is not TOML\nno waits in force\n"
+        );
+
+        let mut doc = serde_json::to_value(crate::waits::Shown::default()).unwrap();
+        doc["owner"] = json!(1_734_540_000_000_000_000i64);
+        let want = "\
+waits on host-a (owner 1734540000000000000)
+WAIT            DURATION
+alive_every     30s
+alive_for       2m
+artifact_copy   1m
+artifact_retry  5s
+cap_grace       25s
+fault_known     7d
+fetch_main      10m
+kept_retry      30s
+look_retry      30s
+owner_retry     30s
+remote_grace    10s
+reply_kept      30s
+reread          30s
+result_retry    15s
+rules_retry     30s
+standby_return  2s
+step_output     5s
+";
+        assert_eq!(super::waits("host-a", &doc), want);
+
+        let refused = json!({
+            "owner": 7,
+            "in_force": {
+                "artifact_copy": "0s",
+                "fetch_main": "3600s",
+                "kept_retry": "90s"
+            },
+            "refused": "waits.kept_retry is not from 1s to 3600s"
+        });
+        let want = "\
+waits on host-b (owner 7)
+refused: waits.kept_retry is not from 1s to 3600s
+WAIT           DURATION
+artifact_copy  0s
+fetch_main     1h
+kept_retry     90s
+";
+        assert_eq!(super::waits("host-b", &refused), want);
+    }
+
+    #[test]
+    fn waits_sanitizes_control_characters_and_sensitive_text() {
+        use serde_json::json;
+
+        let secret_path = ["/", "home", "/alice/secret"].concat();
+        let doc = json!({
+            "owner": 9,
+            "in_force": {
+                "bad\nkey\x1b[31m": "30s\nforged\x1b[0m",
+                "empty_val": "",
+                "null_val": null
+            },
+            "refused": format!("bad\tline\r\n\x1b[31m\0 token=supersecret123 at {secret_path}")
+        });
+        let out = super::waits("host-a\nforged\x1b[31m", &doc);
+        let no_ctrl = out.chars().all(|c| c == '\n' || !c.is_control());
+        assert!(no_ctrl, "{out:?}");
+        assert!(!out.contains('\x1b'), "{out:?}");
+        assert!(!out.contains('\r'), "{out:?}");
+        assert!(!out.contains('\t'), "{out:?}");
+        assert!(!out.contains('\0'), "{out:?}");
+        assert!(!out.contains("supersecret123"), "{out}");
+        assert!(!out.contains(&secret_path), "{out}");
+        assert!(
+            out.starts_with("waits on host-a\\nforged\\u{1b}[31m (owner 9)\n"),
+            "{out}"
+        );
+        assert!(out.contains(r"bad\nkey\u{1b}[31m"), "{out}");
+        assert!(out.contains(r"30s\nforged\u{1b}[0m"), "{out}");
+        assert!(out.contains("[redacted]"), "{out}");
+        let row = |name: &str| out.lines().find(|l| l.starts_with(name)).unwrap();
+        assert!(row("empty_val").ends_with("  -"), "{out}");
+        assert!(row("null_val").ends_with("  -"), "{out}");
     }
 }

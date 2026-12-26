@@ -8,6 +8,7 @@ mod bindings;
 mod bound;
 mod cadence;
 mod chores;
+mod claims;
 mod command;
 mod completion;
 mod deputy;
@@ -22,6 +23,7 @@ mod host;
 mod leaving;
 mod load;
 mod lock;
+mod logins;
 mod note_send;
 mod outage;
 mod owner_ways;
@@ -134,10 +136,27 @@ impl Options {
     }
 
     pub fn load_from(file: &std::path::Path) -> kit::settings::Result<Self> {
+        let (opts, _) = Self::load_from_with_warnings(file)?;
+        Ok(opts)
+    }
+
+    pub(crate) fn load_host(file: &std::path::Path) -> kit::settings::Result<Self> {
         let mut opts: Self = kit::settings::load_from(file, "bridge")?;
         opts.tuning = opts.tuning.valid()?;
         opts.file = Some(file.into());
         Ok(opts)
+    }
+
+    pub(crate) fn load_from_with_warnings(
+        file: &std::path::Path,
+    ) -> kit::settings::Result<(Self, Vec<String>)> {
+        let mut opts = Self::load_host(file)?;
+        let loaded = logins::load(&opts.data_dir);
+        let empty = BTreeMap::new();
+        let no_stamps = BTreeMap::new();
+        let (merged, _) = loaded.apply(&opts.logins, &empty, &no_stamps, &empty);
+        opts.logins = merged;
+        Ok((opts, loaded.errors))
     }
 }
 
@@ -507,6 +526,8 @@ pub struct Bridge {
     shown: tuning::Shown,
     waiting: passed::Waiting,
     accounts: accounts::Accounts,
+    /// The claims on trees that turns cut short left here.
+    claims: claims::Claims,
 }
 
 impl Bridge {
@@ -667,6 +688,7 @@ impl Bridge {
                         self.discover(&mut workers).await;
                         self.tell_unreported().await;
                         self.retry_binds().await;
+                        self.claims.again(&self.bus);
                         if !self.state.invalid {
                             let waiting = std::mem::take(&mut self.state.unavailable);
                             self.take_seats(waiting).await?;
@@ -694,6 +716,7 @@ impl Bridge {
                         let (name, done) = done?;
                         self.finish_chore(&name, done).await;
                     }
+                    step = self.claims.next() => self.claim_step(step?),
                     Some(retired) = self.state.retirements.join_next() => {
                         let (key, result) = retired?;
                         if let Err(error) = result {
