@@ -30,7 +30,7 @@
         },
         "result": {
           "type": "object",
-          "description": "For an issue require `op`, `key`, `number` and `created` as in `CreatedIssue` of forge-write-result.v1 (reader check). For a comment on the open task of a layer, which the adaptor answers with no number (`CommentOutcome`, `posted`), the role's own: `number` and `commented`, both the task that took it, and the write's `key` where it is given.",
+          "description": "For an issue require `op`, `key`, `number` and `created` as in `CreatedIssue` of forge-write-result.v1 (reader check). For a comment on the open task of a layer, which the adaptor answers with no number (`CommentOutcome`, `posted`), the role's own: `number` and `commented`, both the task that took it, and the write's `key`. For either outcome require the same key as the request (reader check).",
           "properties": {
             "op": {
               "const": "create_issue"

@@ -1,0 +1,7 @@
+{
+  "args": ["--waiting=true", "--json"],
+  "exit": 2,
+  "result": {
+    "error": "Invalid waiting flag."
+  }
+}

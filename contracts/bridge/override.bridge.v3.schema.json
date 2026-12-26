@@ -47,7 +47,7 @@
           "properties": {
             "id": {
               "type": "string",
-              "description": "At most 256 characters. Use the canonical `Seat::key` form with `_5f` for underscore and `_2e` for dot. Require a positive u64 issue no greater than 18446744073709551615 in either form (reader check).",
+              "description": "At most 256 characters. Use the canonical `Seat::key` form with `_5f` for underscore and `_2e` for dot. Use `control.desk_5fa` on the wire for `doc.bridge.seat.control.desk_a`. Only workers and topics require a positive u64 issue, at most 18446744073709551615, whether named by key or parts (reader check).",
               "pattern": "^(control\\.[a-z0-9]([a-z0-9-]|_5f){0,31}|(worker\\.(impl|review|debug|test|pin|review-[a-z][a-z0-9-]{0,30})|topic\\.[a-z0-9]([a-z0-9-]|_5f){0,31})\\.([A-Za-z0-9-]|_5f)([A-Za-z0-9-]|_5f|_2e){0,99}\\.[1-9][0-9]{0,19})$"
             },
             "seat": {
