@@ -1763,7 +1763,7 @@ impl Lander {
     /// before `in_order` reads `lane.gates`.
     async fn flush_pending_wide(&self, lane: &mut Lane, r: &Repo, s: &Settings) -> Result<()> {
         while let Some(gates) = lane.pending_wide.first().cloned() {
-            self.record_started_wide(lane, r, s, &gates, false).await?;
+            self.record_started_wide(lane, r, s, &gates).await?;
             lane.pending_wide.remove(0);
         }
         Ok(())
@@ -1850,6 +1850,7 @@ impl Lander {
             }
             if started {
                 lane.untaken.remove(&ask.request);
+                lane.wide_idle.remove(&ask.request);
                 for (unit, platform) in targets {
                     started_rows.push(AskedOn {
                         request: ask.request.clone(),
@@ -1863,8 +1864,7 @@ impl Lander {
             }
         }
         if !started_rows.is_empty() {
-            self.record_started_wide(lane, r, s, &started_rows, true)
-                .await?;
+            self.record_started_wide(lane, r, s, &started_rows).await?;
         }
         Ok(())
     }
@@ -3118,6 +3118,9 @@ impl Lander {
                         }
                     }
                 }
+                if accepted {
+                    lane.wide_idle.remove(&ask.request);
+                }
                 if accepted && fresh {
                     started_wide.extend(fresh_rows);
                     started_count += 1;
@@ -3145,7 +3148,7 @@ impl Lander {
                 }
             }
             if !started_wide.is_empty() {
-                let save = self.record_started_wide(lane, r, s, &started_wide, false);
+                let save = self.record_started_wide(lane, r, s, &started_wide);
                 if let Err(e) = save.await {
                     lane.pending_wide.push(started_wide);
                     return Err(e);
@@ -3163,16 +3166,15 @@ impl Lander {
     }
 
     /// Persist `AskedOn` rows for fresh wide asks once a builder has accepted, recorded, or
-    /// timed out on at least one request. With `promote`, flips any matching `pending` rows
-    /// on the same `main` to live in place so a request claimed before a timeout keeps its
-    /// original dispatch order.
+    /// timed out on at least one request. Always promotes any matching `pending` rows on the
+    /// same `main` to live in place so a request confirmed after a timeout keeps its original
+    /// dispatch order.
     async fn record_started_wide(
         &self,
         lane: &mut Lane,
         r: &Repo,
         s: &Settings,
         gates: &[AskedOn],
-        promote: bool,
     ) -> Result<()> {
         let mut slot = r.slot.lock().await;
         self.journal(&mut slot, &lane.repo, &s.figures).await?;
@@ -3191,11 +3193,7 @@ impl Lander {
         if gates.is_empty() {
             return Ok(());
         }
-        let saved = match promote {
-            true => journal.promote_gates(gates).await,
-            false => journal.ask_gates(gates).await,
-        };
-        if let Err(e) = saved {
+        if let Err(e) = journal.promote_gates(gates).await {
             self.let_go(&lane.repo, &mut slot).await;
             return Err(e);
         }

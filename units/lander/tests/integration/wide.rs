@@ -1493,3 +1493,291 @@ async fn delayed_admission_for_contracts_gate_keeps_order_ahead_of_release() -> 
     run.running.stop().await?;
     Ok(())
 }
+
+/// With `stack_ahead > 0`, #34's `contracts` requests time out with no build records (writing
+/// `pending: true` rows ahead of #35 `release`), and are later confirmed through an accepted
+/// retry reply rather than `reconcile_wide_gates`. The reply path promotes #34's `pending`
+/// rows in place ahead of #35 so #35 holds behind #34 even if #35 finishes first.
+#[tokio::test]
+async fn pending_contracts_confirmed_by_retry_reply_keeps_order_ahead_of_release() -> Result<()> {
+    let release_files = [
+        (
+            "units/release/unit.toml",
+            "name='release'\nplatforms=['linux-x86_64']\n",
+        ),
+        ("units/release/recipe.toml", TESTS),
+        ("units/release/tests.toml", TESTS),
+        ("units/release/release.toml", "[[release]]\nrepo='demo'\n"),
+    ];
+    let rig = rig_with(&release_files, &[("contracts/a.json", "2\n")]).await?;
+    let clock = ScriptedClock::new(stamp("20261218T020000Z"));
+    let idle = Arc::new(tokio::sync::Notify::new());
+    let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
+    let of = hub.clone();
+    let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
+    let units = format!(
+        "{}[github.gate.demo.units.release]\nverdicts=['linux-x86_64']\n",
+        waived_rows()
+    );
+    let work = Work::DelayedReply("contracts", "release");
+    let fleet = Fleet::of(connect, clock, work, rig, &units).await?;
+    install_checks(&fleet)?;
+    fleet.wide("at_once=1\nhours='01:00-07:00'")?;
+    let lease = 3 * RETRY;
+    fleet.figures(&format!(
+        "retry_seconds={RETRY}\nask_seconds={RETRY}\nlease_seconds={lease}\n\
+         gates_ahead=6\nstack_ahead=3"
+    ))?;
+
+    let s = &fleet.rig.staged;
+    let ws = &fleet.rig.primary;
+    let facts = fleet.facts().await?;
+    fleet.publish(&facts).await?;
+    let head_35 = with_text(ws, &s.main, "units/release/src/a", "35\n").await?;
+    ws.run_checked(&["update-ref", "refs/pull/35/head", &head_35], None, None)
+        .await?;
+    fleet
+        .publish(&for_other(&facts, &s.head, &head_35, 1))
+        .await?;
+    let mut ask_35 = fleet.landing_of("land-35", 35, &head_35);
+    ask_35.about.as_mut().unwrap().issue = Some(13);
+
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    for ask in [fleet.landing(), ask_35] {
+        let reply = fleet.ask("coordinator", ask).await?;
+        assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    }
+    let run = Run {
+        fleet,
+        hub,
+        idle,
+        lander,
+        running,
+    };
+    designers(&run.fleet, &["designer"]).await?;
+    let trigger = run.fleet.hub("lander").events_tail().await?.seq;
+    ask_read(&run.fleet, trigger).await?;
+    read(&run.fleet).await?;
+
+    let promoted_34 = |hub: &MemoryHub| {
+        hub.writes()
+            .into_iter()
+            .rev()
+            .find(|w| w.name == KEY)
+            .and_then(|w| w.value["gates"].as_array().cloned())
+            .is_some_and(|gates| {
+                let live = |r: &Value| {
+                    r["request"] == "land-34" && !r["pending"].as_bool().unwrap_or(false)
+                };
+                let has_35 = gates.iter().any(|r| r["request"] == "land-35");
+                gates.iter().any(live) && has_35
+            })
+    };
+    let held_35 = |hub: &MemoryHub| {
+        told(hub, 35)
+            .iter()
+            .any(|m| row(m, 1).1.contains("#34 is ahead") && row(m, 5).0 == "holds")
+    };
+    let act = async {
+        loop {
+            tokio::select! {
+                biased;
+                () = run.hub.until(promoted_34) => break,
+                () = run.idle.notified() => run.fleet.clock.advance(seconds(RETRY)),
+            }
+        }
+        let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+        let saved_gates = saved["gates"].as_array().unwrap();
+        let pos_34 = saved_gates
+            .iter()
+            .position(|r| r["request"] == "land-34")
+            .unwrap();
+        let pos_35 = saved_gates
+            .iter()
+            .position(|r| r["request"] == "land-35")
+            .unwrap();
+        assert!(pos_34 < pos_35, "{saved_gates:?}");
+        assert!(
+            saved_gates
+                .iter()
+                .all(|r| !r["pending"].as_bool().unwrap_or(false)),
+            "{saved_gates:?}"
+        );
+
+        finish_unit(&run, 35, "release").await?;
+        loop {
+            tokio::select! {
+                biased;
+                () = run.hub.until(held_35) => break,
+                () = run.idle.notified() => run.fleet.clock.advance(seconds(RETRY)),
+            }
+        }
+        assert!(landings(&run.hub).is_empty());
+
+        finish_unit(&run, 34, "contracts").await?;
+        loop {
+            tokio::select! {
+                biased;
+                () = run.hub.until(|hub| landings(hub).len() == 2) => break,
+                () = run.idle.notified() => run.fleet.clock.advance(seconds(RETRY)),
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        ended = act => ended?,
+        ended = run.lander.work() => panic!("{ended:?}"),
+    }
+    assert_eq!(landings(&run.hub), [34, 35]);
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// With `stack_ahead > 0`, #34's `contracts` requests time out right as `wide.hours` closes,
+/// so #35 (`release`) starts while #34 is deferred past hours (`lane.wide_idle` set). When
+/// #34's delayed build records then appear before #35 lands, `reconcile_wide_gates` clears
+/// `lane.wide_idle` as well as `lane.untaken` so #35 holds behind #34 and lands second.
+#[tokio::test]
+async fn delayed_admission_after_window_close_clears_wide_idle_ahead_of_release() -> Result<()> {
+    let release_files = [
+        (
+            "units/release/unit.toml",
+            "name='release'\nplatforms=['linux-x86_64']\n",
+        ),
+        ("units/release/recipe.toml", TESTS),
+        ("units/release/tests.toml", TESTS),
+        ("units/release/release.toml", "[[release]]\nrepo='demo'\n"),
+    ];
+    let rig = rig_with(&release_files, &[("contracts/a.json", "2\n")]).await?;
+    let clock = ScriptedClock::new(stamp("20261218T065930Z"));
+    let idle = Arc::new(tokio::sync::Notify::new());
+    let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
+    let of = hub.clone();
+    let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
+    let units = format!(
+        "{}[github.gate.demo.units.release]\nverdicts=['linux-x86_64']\n",
+        waived_rows()
+    );
+    let work = Work::SilentAndSlow("contracts", "release");
+    let fleet = Fleet::of(connect, clock, work, rig, &units).await?;
+    install_checks(&fleet)?;
+    fleet.wide("at_once=1\nhours='01:00-07:00'")?;
+    let lease = 3 * RETRY;
+    fleet.figures(&format!(
+        "retry_seconds={RETRY}\nask_seconds={RETRY}\nlease_seconds={lease}\n\
+         gates_ahead=6\nstack_ahead=3"
+    ))?;
+
+    let s = &fleet.rig.staged;
+    let ws = &fleet.rig.primary;
+    let facts = fleet.facts().await?;
+    fleet.publish(&facts).await?;
+    let head_35 = with_text(ws, &s.main, "units/release/src/a", "35\n").await?;
+    ws.run_checked(&["update-ref", "refs/pull/35/head", &head_35], None, None)
+        .await?;
+    fleet
+        .publish(&for_other(&facts, &s.head, &head_35, 1))
+        .await?;
+    let mut ask_35 = fleet.landing_of("land-35", 35, &head_35);
+    ask_35.about.as_mut().unwrap().issue = Some(13);
+
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    for ask in [fleet.landing(), ask_35] {
+        let reply = fleet.ask("coordinator", ask).await?;
+        assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    }
+    let run = Run {
+        fleet,
+        hub,
+        idle,
+        lander,
+        running,
+    };
+    designers(&run.fleet, &["designer"]).await?;
+    let trigger = run.fleet.hub("lander").events_tail().await?.seq;
+    ask_read(&run.fleet, trigger).await?;
+    read(&run.fleet).await?;
+
+    let deferred_34 = |hub: &MemoryHub| {
+        let building = |m: &Message| row(m, 5).1.contains("build ");
+        says_line5(hub, 34, "wait until") && told(hub, 35).iter().any(building)
+    };
+    let held_35 = |hub: &MemoryHub| {
+        told(hub, 35)
+            .iter()
+            .any(|m| row(m, 1).1.contains("#34 is ahead") && row(m, 5).0 == "holds")
+    };
+    let act = async {
+        loop {
+            tokio::select! {
+                biased;
+                () = run.hub.until(deferred_34) => break,
+                () = run.idle.notified() => run.fleet.clock.advance(seconds(RETRY)),
+            }
+        }
+        // Record delayed admission for #34's Round 1 requests while #34 is in `lane.wide_idle`.
+        let builder = run.fleet.hub("builder");
+        let mut seen = std::collections::BTreeSet::new();
+        let reqs_34: Vec<_> = stated(&run.hub, GATE)
+            .into_iter()
+            .filter(|m| seen.insert(m.env.id.clone()))
+            .filter(|m| m.body["issue"] == 34 && m.body["unit"] == "contracts")
+            .collect();
+        assert_eq!(reqs_34.len(), 2);
+        for m in &reqs_34 {
+            let id = m.body["id"].as_str().unwrap();
+            let key = format!("doc.builder.build.{id}");
+            let queued = json!({"id":id,"status":"queued","asked":{"request":m.to_json()}});
+            builder.doc_create(&key, queued).await?;
+        }
+
+        // Finishing #35 triggers the next round on the same live Lane while still past hours.
+        finish_unit(&run, 35, "release").await?;
+        loop {
+            tokio::select! {
+                biased;
+                () = run.hub.until(held_35) => break,
+                () = run.idle.notified() => run.fleet.clock.advance(seconds(RETRY)),
+            }
+        }
+        assert!(landings(&run.hub).is_empty());
+        let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+        let saved_gates = saved["gates"].as_array().unwrap();
+        let pos_34 = saved_gates
+            .iter()
+            .position(|r| r["request"] == "land-34")
+            .unwrap();
+        let pos_35 = saved_gates
+            .iter()
+            .position(|r| r["request"] == "land-35")
+            .unwrap();
+        assert!(pos_34 < pos_35, "{saved_gates:?}");
+        assert!(
+            saved_gates
+                .iter()
+                .all(|r| !r["pending"].as_bool().unwrap_or(false)),
+            "{saved_gates:?}"
+        );
+
+        finish_unit(&run, 34, "contracts").await?;
+        loop {
+            tokio::select! {
+                biased;
+                () = run.hub.until(|hub| landings(hub).len() == 2) => break,
+                () = run.idle.notified() => run.fleet.clock.advance(seconds(RETRY)),
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        ended = act => ended?,
+        ended = run.lander.work() => panic!("{ended:?}"),
+    }
+    assert_eq!(landings(&run.hub), [34, 35]);
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}

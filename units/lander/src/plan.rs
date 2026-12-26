@@ -711,6 +711,7 @@ async fn find_recorded_retry(
         return Ok(None);
     }
     let req_prefix = format!("gate-{}-", ask_tag(ask, visit_after));
+    let mut legacy = BTreeMap::new();
     for id in recorded_ids {
         if skip.contains(id) {
             continue;
@@ -721,26 +722,35 @@ async fn find_recorded_retry(
         let req = &doc.value["asked"]["request"];
         let env = &req["env"];
         let body = &req["body"];
-        let Some(req_id) = env["id"].as_str().filter(|s| s.starts_with(&req_prefix)) else {
-            continue;
+        let body_matches = body["id"] == *id
+            && body["repo"] == ask.repo
+            && body["head"] == ask.head
+            && body["base"] == main
+            && body["unit"] == unit
+            && stated(body) == platform;
+        if let Some(req_id) = env["id"].as_str().filter(|s| s.starts_with(&req_prefix)) {
+            if !body_matches || doc_replaced(hub, &doc.value).await? {
+                continue;
+            }
+            let draft = Draft::new("req.builder.run", body.clone())
+                .v(2)
+                .id(req_id)
+                .about(ask.about());
+            return Ok(Some((id.clone(), draft)));
+        }
+        let is_legacy_id = match env["id"].as_str() {
+            None => true,
+            Some(s) => s.strip_prefix("gate-").is_some_and(|r| !r.contains('-')),
         };
-        if body["id"] != *id
-            || body["repo"] != ask.repo
-            || body["head"] != ask.head
-            || body["base"] != main
-            || body["unit"] != unit
-            || stated(body) != platform
+        if is_legacy_id
+            && (!body.is_object() || body_matches)
+            && !doc_replaced(hub, &doc.value).await?
         {
-            continue;
+            legacy.insert(id.clone(), doc.value);
         }
-        if doc_replaced(hub, &doc.value).await? {
-            continue;
-        }
-        let draft = Draft::new("req.builder.run", body.clone())
-            .v(2)
-            .id(req_id)
-            .about(ask.about());
-        return Ok(Some((id.clone(), draft)));
+    }
+    if legacy.is_empty() {
+        return Ok(None);
     }
     // Compatibility fallback for in-flight retries recorded with pre-upgrade `gate-<digest>`.
     let mut after = String::new();
@@ -751,12 +761,8 @@ async fn find_recorded_retry(
         if !walked.insert(id.clone()) {
             break;
         }
-        if !skip.contains(&id)
-            && recorded_ids.contains(&id)
-            && let Some(doc) = hub.doc_get(&format!("{BUILD}.{id}")).await?
-            && !doc_replaced(hub, &doc.value).await?
-        {
-            let req = &doc.value["asked"]["request"];
+        if let Some(value) = legacy.get(&id) {
+            let req = &value["asked"]["request"];
             let legacy_id = format!("gate-{}", &digest[..24]);
             let env_id = req["env"]["id"].as_str();
             if env_id.is_none_or(|found| found == legacy_id) {
@@ -788,6 +794,14 @@ async fn find_recorded_retry(
             }
         }
         after = id;
+    }
+    if let Some((id, _)) = legacy.iter().find(|(_, value)| {
+        matches!(
+            value["status"].as_str(),
+            Some("queued" | "running" | "pass") | None
+        )
+    }) {
+        anyhow::bail!("cannot verify legacy build {id} beyond {LEGACY_RETRY_CHAIN} retries");
     }
     Ok(None)
 }
@@ -1451,6 +1465,88 @@ mod tests {
                 Ok(_) => panic!("{gone}: no new request"),
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_retry_beyond_chain_errors_instead_of_treating_gate_fresh() -> Result<()> {
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.unit("builder", "builder", false);
+        let ask: LandAsk = serde_json::from_value(json!({
+            "repo":"demo","pr":34,"issue":12,
+            "head":"a".repeat(40),"asked_at":"20261218T000000Z","request":"land-1",
+            "revision":1
+        }))?;
+        let main = "b".repeat(40);
+        let staged = Staged {
+            pr: 34,
+            main: main.clone(),
+            head: ask.head.clone(),
+            tree: "c".repeat(40),
+            merge: "d".repeat(40),
+        };
+        let mut after = String::new();
+        let mut digest = String::new();
+        for _ in 0..=LEGACY_RETRY_CHAIN {
+            digest = request_digest(&ask, &main, "contracts", "linux-x86_64", &after, 0);
+            after = build_id_of(&ask, &digest);
+        }
+        let build_id = after;
+        let legacy_env_id = format!("gate-{}", &digest[..24]);
+        let key = format!("{BUILD}.{build_id}");
+        let builder = hub.connect("builder");
+        let lander = hub.connect("lander");
+        let doc = |status: &str| {
+            json!({
+                "id": build_id,
+                "status": status,
+                "asked": {
+                    "request": {
+                        "env": {"id": legacy_env_id},
+                        "body": {
+                            "id": build_id,
+                            "repo": ask.repo,
+                            "head": ask.head,
+                            "base": main,
+                            "unit": "contracts",
+                            "platform": "linux",
+                            "arch": "x86_64"
+                        }
+                    }
+                }
+            })
+        };
+        let rev = builder.doc_create(&key, doc("queued")).await?;
+        let recorded = recorded_for(&lander, &ask).await?;
+        assert!(recorded.contains(&build_id));
+
+        let asked = Asked::new();
+        let gate = Gate {
+            ask: &ask,
+            staged: &staged,
+            unit: "contracts",
+            test_recipe: 1,
+            change: None,
+            originals: &[],
+            after: 0,
+            asked: &asked,
+            past: None,
+            recorded: Some(&recorded),
+        };
+        let e = gate.state(&lander, "linux-x86_64").await.unwrap_err();
+        assert!(e.to_string().contains("cannot verify legacy"), "{e}");
+        let pair = ("contracts", "linux-x86_64");
+        let known = (&[][..], &recorded);
+        let e = started_on(&lander, known, &ask, &main, pair, 0)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("cannot verify legacy"), "{e}");
+
+        // A failed legacy build beyond the chain cutoff does not block a fresh gate.
+        builder.doc_update(&key, doc("fail"), rev).await?;
+        assert!(!started_on(&lander, known, &ask, &main, pair, 0).await?);
+        let state = gate.state(&lander, "linux-x86_64").await?;
+        assert!(matches!(state, State::Open(_)));
         Ok(())
     }
 }

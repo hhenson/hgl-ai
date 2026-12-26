@@ -170,6 +170,12 @@ pub(super) enum Work {
     LateThenLost(&'static str),
     /// Requests for this unit receive no reply and record no build; other units pass.
     SilentUnit(&'static str),
+    /// First unit receives no reply and records no build; second unit records as queued
+    /// and does not end.
+    SilentAndSlow(&'static str, &'static str),
+    /// First two requests for the first unit receive no reply and record no build; later
+    /// retries of the first unit and requests for the second record as queued and do not end.
+    DelayedReply(&'static str, &'static str),
     /// Holds this unit's requests (no reply, no record yet) until another unit's request
     /// arrives, then finishes recording the held builds as queued after answering the other.
     DelayedRecord(&'static str),
@@ -481,6 +487,7 @@ async fn play_gate(
     let mut requests = builder.requests("builder").await?;
     let mut waiting = Vec::new();
     let mut delayed: Vec<Message> = Vec::new();
+    let mut dropped = 0usize;
     while let Some(delivery) = requests.next().await {
         let delivery = delivery?;
         let m = delivery.message.clone().unwrap();
@@ -489,7 +496,18 @@ async fn play_gate(
             gates.push(m.clone());
             gates.len()
         };
-        if matches!(work, Work::SilentUnit(unit) if m.body["unit"] == unit) {
+        if matches!(
+            work,
+            Work::SilentUnit(unit) | Work::SilentAndSlow(unit, _) if m.body["unit"] == unit
+        ) {
+            delivery.ack().await?;
+            continue;
+        }
+        if matches!(
+            work,
+            Work::DelayedReply(unit, _) if m.body["unit"] == unit && dropped < 2
+        ) {
+            dropped += 1;
             delivery.ack().await?;
             continue;
         }
@@ -537,10 +555,14 @@ async fn play_gate(
         let slow = match work {
             Work::Slow(unit)
             | Work::LateAndSlow(_, unit)
+            | Work::SilentAndSlow(_, unit)
             | Work::Lost(unit, _)
             | Work::LateAndLost(unit)
             | Work::LateThenLost(unit)
             | Work::DelayedRecord(unit) => m.body["unit"] == unit,
+            Work::DelayedReply(first, second) => {
+                m.body["unit"] == first || m.body["unit"] == second
+            }
             _ => false,
         };
         // As the builder does, before its answer.
@@ -553,6 +575,8 @@ async fn play_gate(
             Work::Silent => true,
             Work::Slow(_)
             | Work::LateAndSlow(..)
+            | Work::SilentAndSlow(..)
+            | Work::DelayedReply(..)
             | Work::LateAndLost(_)
             | Work::LateThenLost(_)
             | Work::DelayedRecord(_) => slow,

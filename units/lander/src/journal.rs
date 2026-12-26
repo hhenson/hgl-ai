@@ -1180,6 +1180,14 @@ impl Journal {
             if kept.gates.iter().filter(|old| of(old)).eq([&new]) {
                 continue;
             }
+            if new.pending
+                && kept
+                    .gates
+                    .iter()
+                    .any(|old| of(old) && !old.pending && old.main == new.main)
+            {
+                continue;
+            }
             let pos = kept
                 .gates
                 .iter()
