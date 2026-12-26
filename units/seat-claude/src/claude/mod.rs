@@ -132,7 +132,8 @@ pub struct Settings {
 /// last good one keeps, and each command is a process of its own, so that one is in a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Kept {
-    pub time: Duration,
+    /// Absent when a bad setting leaves the retention period unknown.
+    pub time: Option<Duration>,
     /// Why the value in force is not the one written.
     pub bad: Option<String>,
     last_good: PathBuf,
@@ -146,15 +147,30 @@ impl Kept {
         let last_good = logins.join(".keep_transcripts");
         let read = |s: &str| hgl_ai_kit::settings::parse_duration(s);
         let (time, bad) = match written {
-            None => (KEEP_TRANSCRIPTS, None),
+            None => (Some(KEEP_TRANSCRIPTS), None),
             Some(v) => match v.as_str().and_then(read) {
-                Some(time) => (time, None),
+                Some(time) => (Some(time), None),
                 None => {
-                    let last = std::fs::read_to_string(&last_good).ok();
-                    (
-                        last.and_then(|s| read(&s)).unwrap_or(KEEP_TRANSCRIPTS),
-                        Some(format!("keep_transcripts is not a duration (`14d`): {v}")),
-                    )
+                    let mut bad = format!("keep_transcripts is not a duration (`14d`): {v}");
+                    let time = match std::fs::read_to_string(&last_good) {
+                        Ok(text) => read(&text).or_else(|| {
+                            bad.push_str("; .keep_transcripts does not contain a duration");
+                            None
+                        }),
+                        // A read also reports NotFound for a dangling symlink.
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::NotFound
+                                && std::fs::symlink_metadata(&last_good)
+                                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                        {
+                            Some(KEEP_TRANSCRIPTS)
+                        }
+                        Err(e) => {
+                            bad.push_str(&format!("; cannot read .keep_transcripts: {e}"));
+                            None
+                        }
+                    };
+                    (time, Some(bad))
                 }
             },
         };
@@ -167,10 +183,11 @@ impl Kept {
 
     /// Note a good value that comes into force.
     pub fn note(&self) -> std::io::Result<()> {
-        let text = format!("{}s", self.time.as_secs());
-        if self.bad.is_some()
-            || std::fs::read_to_string(&self.last_good).is_ok_and(|last| last == text)
-        {
+        let Some(time) = self.time.filter(|_| self.bad.is_none()) else {
+            return Ok(());
+        };
+        let text = format!("{}s", time.as_secs());
+        if std::fs::read_to_string(&self.last_good).is_ok_and(|last| last == text) {
             return Ok(());
         }
         let part = self
@@ -559,7 +576,10 @@ mod tests {
                 .unwrap()
                 .keep_transcripts;
             kept.note().unwrap();
-            (kept.time.as_secs() / 86_400, kept.bad.is_some())
+            (
+                kept.time.map(|time| time.as_secs() / 86_400),
+                kept.bad.is_some(),
+            )
         };
         for (line, days, bad) in [
             ("keep_transcripts = \"soon\"", 14, true),
@@ -573,8 +593,17 @@ mod tests {
             ("keep_transcripts = \"-1d\"", 14, true),
             ("keep_transcripts = \"0d\"", 0, false),
         ] {
-            assert_eq!(read(line), (days, bad), "{line}");
+            assert_eq!(read(line), (Some(days), bad), "{line}");
         }
+
+        let last_good = d.path().join(".keep_transcripts");
+        std::fs::write(&last_good, "invalid").unwrap();
+        assert_eq!(read("keep_transcripts = 3"), (None, true));
+        assert_eq!(std::fs::read_to_string(&last_good).unwrap(), "invalid");
+        std::fs::remove_file(&last_good).unwrap();
+        std::fs::create_dir(&last_good).unwrap();
+        assert_eq!(read("keep_transcripts = 3"), (None, true));
+        assert!(last_good.is_dir());
     }
 
     #[test]

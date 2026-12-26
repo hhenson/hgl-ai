@@ -1,22 +1,26 @@
-//! A pull request can have events before the one that names its task: the forge
-//! states the reviews of a new one before its opening. Such a link decides who
-//! owned those events at their places (hgl-ai#4445). It changes nothing before
-//! the first of them, so the picture as it was then is kept, and only what
-//! came since is folded again. The result is that of a full fold.
+//! A review can precede the PR's task link (hgl-ai#4445), and a copied
+//! Ready result can precede the build that proves what it replaces.
+//! Keep the picture before the first affected event so only events since
+//! then need folding again. The result is that of a full fold.
 use super::*;
 
-/// The pull requests without an owner for which a copy is kept. Most new ones
-/// get theirs within a few events, and some never do.
+/// Number of unresolved links for which a copy is kept.
 const POINTS: usize = 8;
 /// How near its end a full read keeps copies.
 pub(super) const NEAR: usize = 1_000;
 
-/// The picture before the first event of `pr`, which is at `place`. It is
+#[derive(Clone, PartialEq)]
+enum Link {
+    Pr(String, u64),
+    Build(String),
+}
+
+/// The picture before the first event needing `link`, at `place`. It is
 /// without the IDs, which the later picture has too. The tasks and documents
 /// are shared until they change.
 #[derive(Clone)]
 pub(super) struct Point {
-    pr: (String, u64),
+    link: Link,
     place: u64,
     picture: Picture,
 }
@@ -24,6 +28,13 @@ pub(super) struct Point {
 impl Picture {
     /// Before the fold of `e`: keep a copy if a later link can change it.
     pub(super) fn keep_point(&mut self, e: &Event) {
+        if let Some(id) = self.fleet.requests.missing_source(e) {
+            if !self.far {
+                self.keep_link(e, Link::Build(id.into()));
+            }
+            self.fleet.requests.defer(id);
+            return;
+        }
         if self.far || e.task().is_some() {
             return;
         }
@@ -31,6 +42,10 @@ impl Picture {
         if !self.table.unseen(&pr) || self.table.link(&pr).is_some() {
             return;
         }
+        self.keep_link(e, Link::Pr(pr.0, pr.1));
+    }
+
+    fn keep_link(&mut self, e: &Event, link: Link) {
         let ids = std::mem::take(&mut self.ids);
         let dirty = std::mem::take(&mut self.dirty);
         let mut points = std::mem::take(&mut self.points);
@@ -38,7 +53,7 @@ impl Picture {
             points.remove(0);
         }
         points.push(Point {
-            pr,
+            link,
             place: e.msg.place.seq,
             picture: self.clone(),
         });
@@ -69,11 +84,15 @@ impl Picture {
             } else if !ids.insert(msg.env.id.as_str())
                 || self.ids.contains_key(&msg.env.id)
                 || waits(entry)
-                || !self.table.discover(&event, &mut heads)
             {
                 continue;
-            } else {
+            } else if self.fleet.requests.late_source(&event).is_some() {
+                "identifies the source of a build copy before this picture"
+            } else if self.table.discover(&event, &mut heads) {
                 "links a pull request whose first events are too far back"
+            } else {
+                self.fleet.requests.discover(&event);
+                continue;
             };
             return Ok(Some(format!("{} {why}", named(msg))));
         }
@@ -102,8 +121,8 @@ pub(super) fn named(msg: &Message) -> String {
     format!("{} {} at {} {}", env.kind, env.id, place.stream, place.seq)
 }
 
-/// `old` with `msg`, the event after it, which links events of its pull request
-/// that `old` folded without an owner. None: there is no copy from before them,
+/// Fold a late PR owner or build source from the first event that needs it.
+/// None: there is no copy from before that event,
 /// or it cannot tell every document.
 pub(super) async fn relink(
     hub: &dyn Hub,
@@ -111,11 +130,17 @@ pub(super) async fn relink(
     msg: &Message,
     reading: &Reading,
 ) -> Result<Option<Picture>> {
-    let pr = Event::new(msg, String::new()).pr();
-    let at = old.points.iter().position(|p| Some(&p.pr) == pr.as_ref());
+    let event = Event::new(msg, String::new());
+    let link = if let Some(id) = old.fleet.requests.late_source(&event) {
+        Link::Build(id.into())
+    } else if let Some((repo, number)) = event.pr() {
+        Link::Pr(repo, number)
+    } else {
+        return Ok(None);
+    };
+    let at = old.points.iter().position(|p| p.link == link);
     let Some(at) = at else { return Ok(None) };
-    // The later copies have the same events without their owner. The fold
-    // makes them again.
+    // The later copies lack this link. The fold makes them again.
     old.points.truncate(at + 1);
     let Some(point) = old.points.pop() else {
         return Ok(None);
