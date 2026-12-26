@@ -35,6 +35,7 @@ pub(super) struct Followed {
     file: Option<PathBuf>,
     /// The host's memory.
     ram: u64,
+    pub(super) processors: usize,
     /// What of it the start's settings keep for scratch.
     scratch: u64,
     now: Mutex<InForce>,
@@ -44,7 +45,7 @@ pub(super) struct Followed {
 
 impl Followed {
     /// The figures of the start, by the host file alone.
-    pub fn new(cfg: &Settings, ram: u64) -> Result<Self, String> {
+    pub fn new(cfg: &Settings, ram: u64, processors: usize) -> Result<Self, String> {
         cfg.figures.check()?;
         cfg.check_scratch()?;
         let scratch = cfg.scratch_memory();
@@ -52,7 +53,7 @@ impl Followed {
         let now = InForce {
             figures: cfg.figures.clone(),
             resources: cfg.resources.clone(),
-            rules: together(&cfg.resources, &set, ram, scratch)?,
+            rules: together(&cfg.resources, &set, ram, scratch, processors)?,
             set,
             refused: None,
         };
@@ -60,6 +61,7 @@ impl Followed {
         Ok(Self {
             file: cfg.host_file.clone(),
             ram,
+            processors,
             scratch,
             now: Mutex::new(now),
             changed: watch::channel(()).0,
@@ -81,8 +83,20 @@ impl Followed {
                 s.check_scratch()?;
                 // It must be good alone too, as at a start: the rules document may take
                 // back what it sets at any time.
-                together(&s.resources, &json!({}), self.ram, self.scratch)?;
-                let rules = together(&s.resources, &now.set, self.ram, self.scratch)?;
+                together(
+                    &s.resources,
+                    &json!({}),
+                    self.ram,
+                    self.scratch,
+                    self.processors,
+                )?;
+                let rules = together(
+                    &s.resources,
+                    &now.set,
+                    self.ram,
+                    self.scratch,
+                    self.processors,
+                )?;
                 Ok((s, rules))
             });
         match read {
@@ -113,8 +127,13 @@ impl Followed {
     /// Put `set` in the place of the host file's step figures. A bad set changes nothing.
     pub fn set(&self, set: Value) -> Result<(), String> {
         let mut now = self.read();
-        let both = figures::over(&now.resources, &set)?;
-        now.rules = Rules::new(&both, self.ram)?.without(self.scratch)?;
+        now.rules = together(
+            &now.resources,
+            &set,
+            self.ram,
+            self.scratch,
+            self.processors,
+        )?;
         now.set = set;
         Ok(())
     }
@@ -126,9 +145,19 @@ impl Followed {
 
 /// The step figures of the host file with those of `set` in their place, and the pool
 /// without the memory for `scratch`.
-fn together(file: &Builder, set: &Value, ram: u64, scratch: u64) -> Result<Rules, String> {
+fn together(
+    file: &Builder,
+    set: &Value,
+    ram: u64,
+    scratch: u64,
+    processors: usize,
+) -> Result<Rules, String> {
     figures::over(file, set)
-        .and_then(|both| Rules::new(&both, ram))
+        .and_then(|both| {
+            let rules = Rules::new(&both, ram)?;
+            rules.check_processors(processors)?;
+            Ok(rules)
+        })
         .map_err(|e| format!("resources.{e}"))
         .and_then(|rules| rules.without(scratch))
 }
@@ -151,8 +180,22 @@ mod tests {
         std::fs::write(&path, host_toml(dir.path(), "artifact_tries = 5\n")).unwrap();
         let mut cfg: Settings = load_from(&path, "tester").unwrap();
         cfg.host_file = Some(path.clone());
-        let followed = Followed::new(&cfg, RAM).unwrap();
+        let followed = Followed::new(&cfg, RAM, 8).unwrap();
         (dir, path, followed)
+    }
+
+    #[test]
+    fn a_bad_live_override_keeps_the_last_good_map() {
+        let (_dir, _path, followed) = setup();
+        let good = json!({"jobs_by_step":{"suite":1}});
+        followed.set(good.clone()).unwrap();
+        for bad in [0, 9] {
+            assert!(followed.set(json!({"jobs_by_step":{"suite":bad}})).is_err());
+        }
+        assert_eq!(
+            followed.read().rules.report()["jobs_by_step"],
+            good["jobs_by_step"]
+        );
     }
 
     #[test]

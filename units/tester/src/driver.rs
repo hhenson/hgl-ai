@@ -56,6 +56,8 @@ pub struct Options {
     pub times: u32,
     /// Resource policy supplied by a native builder lane.
     pub admission: Option<BuildAdmission>,
+    /// The same host limit that the serial lane used when reading the recipe.
+    pub serial_processors: Option<usize>,
     /// The runs whose measured peaks count for the steps of this one ([`peaks::scope`]).
     pub measured_as: String,
     /// Only these steps.
@@ -109,6 +111,8 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
         ended_at: None,
         wall_ms: 0,
         log_dir: log_dir.display().to_string(),
+        waiting_jobs: Default::default(),
+        held_jobs: Default::default(),
         steps: Vec::new(),
         total_steps: None,
         errors: Vec::new(),
@@ -198,6 +202,30 @@ fn drive_at_width<const WIDTH: usize>(
     let started = Instant::now();
     let log_dir = opts.log_dir.as_path();
     let mut s = start(meta, exec, log_dir, BuildStatus::Running);
+    let mut serial;
+    let mut recipe = recipe;
+    let checked = match &opts.admission {
+        Some(policy) => policy.host.check_jobs(recipe, exec.platform()),
+        None if opts.serial_processors.is_some() || exec.kind() == "local" => {
+            serial = recipe.clone();
+            let result = figures::Rules::of(0).set_jobs(
+                &mut serial,
+                exec.platform(),
+                std::env::consts::ARCH,
+                opts.serial_processors
+                    .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from)),
+            );
+            recipe = &serial;
+            result
+        }
+        None => Ok(()),
+    };
+    if let Err(why) = checked {
+        return Driven {
+            summary: not_run(s, why),
+            unreachable: false,
+        };
+    }
     let failed = |s, why: String| Driven {
         summary: not_run(s, why),
         unreachable: false,

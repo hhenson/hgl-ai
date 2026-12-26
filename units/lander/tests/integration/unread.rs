@@ -3,6 +3,7 @@
 //! rebuild by itself.
 use super::follow::{merged, recorded, told};
 use super::loss::{is_turn, keep_worker, start};
+use super::renew::second_change;
 use super::repository::with_text;
 use super::skip::{COMMAND, SKIPPED, astray, shown, skip};
 use super::*;
@@ -217,6 +218,128 @@ async fn an_unreadable_dispatch_document_is_named_with_its_part_and_revision() -
     };
     retried(&fleet, &lander, &hub, &idle, taken).await;
     running.stop().await?;
+    Ok(())
+}
+
+/// What was kept of the dropped ask of 34 cannot be read. An ask for another pull request is
+/// taken all the same, and the document is rebuilt (hgl-ai#5258).
+#[tokio::test]
+async fn a_document_beside_the_queue_that_cannot_be_read_burns_no_ask() -> Result<()> {
+    for of in ["newest", "fence", "spent", "place", "dropped"] {
+        let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+        let (_lander, running) = fleet.start(fleet.site()).await?;
+        fleet.ask("coordinator", fleet.landing()).await?;
+        dropped(&fleet, "land-34", "drop-1").await?;
+        let (head, _) = second_change(&fleet).await?;
+        let all = hub.stored();
+        let mut asks = all.iter().filter_map(|s| s.decode().ok());
+        let place = asks.find(|m| m.env.id == "land-34").unwrap().place.seq;
+        let name = match of {
+            "newest" => "doc.lander.newest.demo.34".to_owned(),
+            "fence" => format!("doc.lander.fence.demo.34.12.{}", fleet.rig.staged.head),
+            "spent" => "doc.lander.spent.demo.land-34".to_owned(),
+            "dropped" => "doc.lander.dropped.demo.drop-1".to_owned(),
+            _ => format!("doc.lander.place.demo.{place}"),
+        };
+        let own = fleet.hub("lander");
+        let mut old = json!("text");
+        if of == "dropped" {
+            // It reads, and is of another override.
+            old = own.doc_get(KEY).await?.unwrap().value["drops"][0].clone();
+            assert_eq!(old["by"], "drop-1");
+            old["by"] = json!("drop-2");
+        }
+        own.doc_create(&name, old.clone()).await?;
+        let mut ask = fleet.landing_of("land-35", 35, &head);
+        ask.about.as_mut().unwrap().issue = Some(13);
+        let reply = fleet.ask("coordinator", ask).await?;
+        assert_eq!(reply.state, Said::Accepted, "{of}: {reply:?}");
+        rebuilt(&fleet, &name, &old).await?;
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// A document beside the queue reads and says something else than the row that is to move there.
+/// It stays, and an ask for another pull request can come again (hgl-ai#5258).
+#[tokio::test]
+async fn a_conflicting_document_beside_the_queue_burns_no_ask() -> Result<()> {
+    for of in ["spent", "place", "dropped"] {
+        let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+        let (_lander, running) = fleet.start(fleet.site()).await?;
+        fleet.ask("coordinator", fleet.landing()).await?;
+        dropped(&fleet, "land-34", "drop-1").await?;
+        let (head, _) = second_change(&fleet).await?;
+        let all = hub.stored();
+        let mut asks = all.iter().filter_map(|s| s.decode().ok());
+        let place = asks.find(|m| m.env.id == "land-34").unwrap().place.seq;
+        let own = fleet.hub("lander");
+        let (name, other) = match of {
+            "spent" => {
+                let intake = "2026-12-18T20:10:00Z";
+                let other = json!({"seq":place,"intake":intake,"digest":"other","entry":"other"});
+                ("doc.lander.spent.demo.land-34".to_owned(), other)
+            }
+            "place" => {
+                let name = format!("doc.lander.place.demo.{place}");
+                (name, json!({"request":"land-33"}))
+            }
+            _ => {
+                let mut row = own.doc_get(KEY).await?.unwrap().value["drops"][0].clone();
+                assert_eq!(row["by"], "drop-1");
+                row["ask"]["pr"] = json!(36);
+                ("doc.lander.dropped.demo.drop-1".to_owned(), row)
+            }
+        };
+        let at = own.doc_create(&name, other.clone()).await?;
+        let ask = |id: &str| {
+            let mut ask = fleet.landing_of(id, 35, &head);
+            ask.about.as_mut().unwrap().issue = Some(13);
+            ask
+        };
+        let reply = fleet.ask("coordinator", ask("land-35")).await?;
+        not_now(&reply, &format!("conflicting document {name}"));
+        assert_eq!(own.doc_get(&name).await?.unwrap().value, other);
+        own.doc_delete(&name, at).await?;
+        let reply = fleet.ask("coordinator", ask("land-36")).await?;
+        assert_eq!(reply.state, Said::Accepted, "{of}: {reply:?}");
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// The document of the ask's own place names no request, and goes. Or the one that says that
+/// the ask was refused names another: the ask can be made again.
+#[tokio::test]
+async fn a_document_that_does_not_name_its_request_burns_no_ask() -> Result<()> {
+    for lost in [false, true] {
+        let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+        let (_lander, running) = fleet.start(fleet.site()).await?;
+        let all = hub.stored();
+        let requests = all.iter().filter(|s| s.place.stream == "REQ");
+        let next = requests.map(|s| s.place.seq).max().unwrap_or(0) + 1;
+        let (name, request) = match lost {
+            true => ("doc.lander.lost.demo.land-34".to_owned(), "another-id"),
+            false => (format!("doc.lander.place.demo.{next}"), ""),
+        };
+        let own = fleet.hub("lander");
+        let old = json!({"request":request});
+        let bad = own.doc_create(&name, old.clone()).await?;
+        let reply = fleet.ask("coordinator", fleet.landing()).await?;
+        if lost {
+            assert_eq!(reply.state, Said::Refused, "{reply:?}");
+            assert_eq!(reply.value, Some(json!({"again":true})), "{reply:?}");
+            assert!(reply.reason.unwrap().contains(&name));
+            own.doc_delete(&name, bad).await?;
+            let again = fleet.landing().id("land-again");
+            let reply = fleet.ask("coordinator", again).await?;
+            assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+        } else {
+            assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+            rebuilt(&fleet, &name, &old).await?;
+        }
+        running.stop().await?;
+    }
     Ok(())
 }
 

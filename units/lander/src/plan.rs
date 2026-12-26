@@ -657,7 +657,7 @@ fn build_id_of(ask: &LandAsk, digest: &str) -> String {
 
 /// Stable prefix in `req.builder.run`'s envelope `id` binding every attempt and retry of
 /// `(ask.request, visit_after)` without changing `env.about`.
-fn ask_tag(ask: &LandAsk, visit_after: u64) -> String {
+pub(crate) fn ask_tag(ask: &LandAsk, visit_after: u64) -> String {
     let key = format!("{}\0{visit_after}", ask.request);
     format!("{:x}", Sha256::digest(key))[..16].to_owned()
 }

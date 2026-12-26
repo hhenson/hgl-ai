@@ -84,6 +84,42 @@ impl ForgejoForge<'_> {
         }))
     }
 
+    /// Positive evidence for a branch that advanced after landing. Forgejo 15 may
+    /// return any one PR for the pair, so this cannot replace the ancestry check.
+    pub async fn merged_pr(&self, repo: &str, base: &str, branch: &str) -> Result<bool> {
+        let segment = |name: &str| {
+            hgl_ai_proto::check_branch(name).map_err(|_| invalid("invalid PR branch"))?;
+            Ok::<String, crate::Error>(
+                url::form_urlencoded::byte_serialize(name.as_bytes()).collect(),
+            )
+        };
+        let path = format!(
+            "{}/pulls/{}/{}",
+            self.repo_api(repo)?,
+            segment(base)?,
+            segment(branch)?
+        );
+        let Some(pull) = self.get_opt("branch PR", &path, ITEM_MAX).await? else {
+            return Ok(false);
+        };
+        let slug = self.full(repo);
+        if pull["head"]["ref"] != branch
+            || pull["base"]["ref"] != base
+            || ["head", "base"].iter().any(|side| {
+                !pull[*side]["repo"]["full_name"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&slug))
+            })
+        {
+            return Err(invalid("branch PR identity mismatch"));
+        }
+        match (pull["state"].as_str(), pull["merged"].as_bool()) {
+            (Some("closed"), Some(merged)) => Ok(merged),
+            (Some("open"), Some(false)) => Ok(false),
+            _ => Err(invalid("invalid branch PR state")),
+        }
+    }
+
     /// This repository's pull requests on `branch` in the asked state: Forgejo cannot
     /// filter by head branch, so the whole list for the state is read and filtered.
     pub(super) async fn read_branch_pulls(

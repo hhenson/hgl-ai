@@ -472,7 +472,24 @@ impl Wide {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[serde(default)]
+pub struct Gate {
+    pub stop_on_failure: bool,
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        Self {
+            stop_on_failure: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Settings {
+    #[serde(default)]
+    pub gate: Gate,
     pub hub: HubSettings,
     /// The root-owned landing settings, `file.lander.landing.v1` as TOML.
     pub landing: PathBuf,
@@ -566,9 +583,10 @@ impl Live {
         let settings = self.current();
         let labels = settings.hold_labels.join(", ");
         let line = format!(
-            "{}, {}, hold_labels [{labels}]",
+            "{}, {}, gate.stop_on_failure {}, hold_labels [{labels}]",
             settings.figures.line(),
-            settings.wide.line()
+            settings.wide.line(),
+            settings.gate.stop_on_failure
         );
         (line, self.state.lock().expect("settings").1.clone())
     }
@@ -589,6 +607,14 @@ mod tests {
         write("")?;
         let live = Live::open(file.path())?;
         assert_eq!(live.current().figures, Figures::default());
+        assert!(live.current().gate.stop_on_failure);
+        write("[lander.gate]\nstop_on_failure=false\n")?;
+        assert!(!live.current().gate.stop_on_failure);
+        write("[lander.gate]\nstop_on_failure='false'\n")?;
+        let (line, error) = live.shown();
+        assert!(line.contains("gate.stop_on_failure false") && error.is_some());
+        write("")?;
+        assert!(live.current().gate.stop_on_failure);
         write("[lander.figures]\nretry_seconds=7\n")?;
         assert_eq!(live.current().figures.retry_seconds, 7);
         assert_eq!(live.current().figures.stack_ahead, 0);
