@@ -11,33 +11,56 @@ use std::{
     process::{Command, Stdio},
 };
 hgl_ai_kit::command_player_test!();
+#[path = "ask/mod.rs"]
 mod ask;
+#[path = "busy/mod.rs"]
 mod busy;
+#[path = "close/mod.rs"]
 mod close;
+#[path = "conflict/mod.rs"]
 mod conflict;
+#[path = "debug/mod.rs"]
 mod debug;
+#[path = "deputy/mod.rs"]
 mod deputy;
+#[path = "distil/mod.rs"]
 mod distil;
+#[path = "ended/mod.rs"]
 mod ended;
+#[path = "escalate/mod.rs"]
 mod escalate;
+#[path = "layers/mod.rs"]
 mod layers;
+#[path = "lines/mod.rs"]
 mod lines;
+#[path = "main_moved/mod.rs"]
 mod main_moved;
+#[path = "overridden/mod.rs"]
 mod overridden;
+#[path = "pin/mod.rs"]
 mod pin;
+#[path = "platform/mod.rs"]
 mod platform;
+#[path = "prepared/mod.rs"]
 mod prepared;
+#[path = "record/mod.rs"]
 mod record;
+#[path = "relay/mod.rs"]
 mod relay;
+#[path = "review/mod.rs"]
 mod review;
+#[path = "said/mod.rs"]
 mod said;
+#[path = "stalled/mod.rs"]
 mod stalled;
+#[path = "test_writer/mod.rs"]
 mod test_writer;
+#[path = "triage/mod.rs"]
 mod triage;
 
-#[path = "support/inputs.rs"]
+#[path = "../tests/support/inputs.rs"]
 mod inputs;
-#[path = "support/service.rs"]
+#[path = "../tests/support/service.rs"]
 mod service;
 
 /// The contract file at `path` under `contracts/`.
