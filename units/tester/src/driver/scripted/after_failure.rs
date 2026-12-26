@@ -173,40 +173,34 @@ fn go_on_starts_long_and_unknown_steps_after_failure() {
 #[test]
 fn stop_cancels_running_siblings_and_leaves_out_even_short_steps() {
     use StepStatus::{Fail, NotRun, Stopped};
-    let mut build = parallel_build(&["busy", "fail", "short"]);
-    build.opts.after_failure = Some(FailureSource::fixed(AfterFailure::Stop, 5));
-    build.opts.step_usual_ms = BTreeMap::from([("short".into(), 1_000)]);
+    for (release, keep_going) in [(true, true), (false, false)] {
+        let mut build = parallel_build(&["busy", "fail", "short"]);
+        build.opts.release = release;
+        build.opts.keep_going = keep_going;
+        build.opts.after_failure = Some(FailureSource::fixed(AfterFailure::Stop, 5));
+        build.opts.step_usual_ms = BTreeMap::from([("short".into(), 1_000)]);
 
-    let started = Gate::new();
-    let attempts = AtomicUsize::new(0);
-    let exec = Script(
-        |step: &StepSpec, _: &Path, cancel: &Cancel| match step.name.as_str() {
-            "busy" => {
-                let stop = Gate::new();
-                let tx = stop.tx.clone();
-                let _hook = cancel.hook(move || tx.send(()).unwrap());
-                started.open();
-                stop.wait();
-                StepRun {
-                    stopped: true,
-                    ..Default::default()
+        let started = Gate::new();
+        let attempts = AtomicUsize::new(0);
+        let exec = Script(
+            |step: &StepSpec, _: &Path, cancel: &Cancel| match step.name.as_str() {
+                "busy" => wait_until_stopped(&started, cancel),
+                "fail" => {
+                    if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        started.wait();
+                    }
+                    fail()
                 }
-            }
-            "fail" => {
-                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-                    started.wait();
-                }
-                fail()
-            }
-            other => panic!("step {other} should not start under after_failure = stop"),
-        },
-    );
-    let summary = build.run::<2>(&exec, &Cancel::default(), |_| {}).summary;
-    assert_eq!(summary.status, BuildStatus::Fail);
-    assert_eq!(attempts.into_inner(), 2);
-    assert_eq!(statuses(&summary), [Stopped, Fail, NotRun]);
-    let why = Some("not run: fail failed before it");
-    assert_eq!(summary.steps[2].reason.as_deref(), why);
+                other => panic!("step {other} should not start under after_failure = stop"),
+            },
+        );
+        let summary = build.run::<2>(&exec, &Cancel::default(), |_| {}).summary;
+        assert_eq!(summary.status, BuildStatus::Fail);
+        assert_eq!(attempts.into_inner(), 2);
+        assert_eq!(statuses(&summary), [Stopped, Fail, NotRun]);
+        let why = Some("not run: fail failed before it");
+        assert_eq!(summary.steps[2].reason.as_deref(), why);
+    }
 }
 
 #[test]
@@ -225,15 +219,7 @@ fn stop_during_sibling_retry_keeps_first_attempt_failure() {
                 if busy_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                     fail()
                 } else {
-                    let stop = Gate::new();
-                    let tx = stop.tx.clone();
-                    let _hook = cancel.hook(move || tx.send(()).unwrap());
-                    in_retry.open();
-                    stop.wait();
-                    StepRun {
-                        stopped: true,
-                        ..Default::default()
-                    }
+                    wait_until_stopped(&in_retry, cancel)
                 }
             }
             "fail" => {
@@ -379,46 +365,6 @@ fn custom_run_without_keep_going_obeys_after_failure_modes() {
             }
         }
     }
-}
-
-#[test]
-fn parallel_custom_stop_preserves_failure_reason_after_sibling_is_cancelled() {
-    use StepStatus::{Fail, NotRun, Stopped};
-    let mut build = parallel_build(&["busy", "fail", "short"]);
-    build.opts.release = false;
-    build.opts.keep_going = false;
-    build.opts.after_failure = Some(FailureSource::fixed(AfterFailure::Stop, 5));
-    build.opts.step_usual_ms = BTreeMap::from([("short".into(), 1_000)]);
-
-    let started = Gate::new();
-    let attempts = AtomicUsize::new(0);
-    let exec = Script(
-        |step: &StepSpec, _: &Path, cancel: &Cancel| match step.name.as_str() {
-            "busy" => {
-                let stop = Gate::new();
-                let tx = stop.tx.clone();
-                let _hook = cancel.hook(move || tx.send(()).unwrap());
-                started.open();
-                stop.wait();
-                StepRun {
-                    stopped: true,
-                    ..Default::default()
-                }
-            }
-            "fail" => {
-                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-                    started.wait();
-                }
-                fail()
-            }
-            other => panic!("step {other} should not start under after_failure = stop"),
-        },
-    );
-    let summary = build.run::<2>(&exec, &Cancel::default(), |_| {}).summary;
-    assert_eq!(summary.status, BuildStatus::Fail);
-    assert_eq!(statuses(&summary), [Stopped, Fail, NotRun]);
-    let why = Some("not run: fail failed before it");
-    assert_eq!(summary.steps[2].reason.as_deref(), why);
 }
 
 #[test]

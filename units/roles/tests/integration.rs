@@ -1,8 +1,6 @@
 //! One built program, a real checkout and bare forge. The programs for
 //! other units are kit players. Shell glue supplies only their side effects.
-use hgl_ai_kit::testing::{
-    command_player::CommandPlayer, hub_process::OwnedDir, player::Contracts,
-};
+use hgl_ai_kit::testing::{command_player::CommandPlayer, player::Contracts};
 use hgl_ai_roles::Git;
 use serde_json::{Value, json};
 use std::{
@@ -46,16 +44,23 @@ mod service;
 fn contract(path: &str) -> Value {
     serde_json::from_str(&inputs::CONTRACTS[path]).unwrap()
 }
-/// Every schema, for as long as its directory is held.
-fn schemas() -> (OwnedDir, Contracts) {
-    let dir = inputs::staged(|name| name.ends_with(".schema.json"));
-    let contracts = Contracts::open(&[dir.path().to_owned()]).unwrap();
-    (dir, contracts)
-}
 fn check(id: &str, value: &Value) -> Vec<String> {
-    let (_dir, mut contracts) = schemas();
+    let mut contracts = Contracts::built().unwrap();
     contracts.check(id, value)
 }
+
+#[test]
+fn embedded_turn_schema_rejects_a_malformed_result() {
+    let mut record = contract("roles/cmd.roles.turn.v2.examples/ok/assign.json");
+    let mut contracts = Contracts::built().unwrap();
+    let errors = contracts.check("cmd.roles.turn.v2", &record);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    record["result"]["outcome"] = json!(false);
+    let errors = contracts.check("cmd.roles.turn.v2", &record);
+    assert!(!errors.is_empty(), "{record}");
+}
+
 /// The unit's program: in the pack's `bin/` where this test runs from its `tests/`.
 fn program() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
@@ -299,7 +304,7 @@ hgl-ai note send --kind ready --headline Sooner. --to controller --body done --j
         if !lines.is_empty() {
             record["control"] = json!({"out":lines,"in":[]});
         }
-        let (_dir, mut contracts) = schemas();
+        let mut contracts = Contracts::built().unwrap();
         let errors = contracts.check("cmd.roles.turn.v2", &record);
         assert!(errors.is_empty(), "{errors:?} {record}");
         for msg in result["messages"].as_array().unwrap() {
@@ -507,7 +512,7 @@ fn assist_mode_commits_and_pushes_what_a_turn_leaves() {
             .contains("note-0007-7c1e")
     );
     let receipt = read(f.root.join("stamped"));
-    let (_dir, mut contracts) = schemas();
+    let mut contracts = Contracts::built().unwrap();
     for (kind, result) in [
         ("blocked", receipt.clone()),
         ("ready", read(f.root.join("ack"))),

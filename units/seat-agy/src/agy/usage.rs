@@ -205,14 +205,26 @@ fn agy_signed_in(success: bool, result: &serde_json::Value) -> Option<bool> {
     }
 }
 
-/// Snapshot existing `cli-*.log` sizes by `(dev, ino)` right before `/usage` so
-/// usage attribution only reads account lines written by the current `/usage` call.
-fn snapshot_logs(home: &Path) -> Result<std::collections::HashMap<(u64, u64), u64>, String> {
-    use std::os::unix::fs::MetadataExt as _;
+fn login_log_dir(home: &Path) -> Result<PathBuf, String> {
     let dir = home.join("log");
     if dir.is_symlink() {
         return Err("unsafe login log directory".into());
     }
+    Ok(dir)
+}
+
+fn is_login_log(entry: &std::fs::DirEntry) -> bool {
+    entry
+        .file_name()
+        .to_str()
+        .is_some_and(|n| n.starts_with("cli-") && n.ends_with(".log"))
+}
+
+/// Snapshot existing `cli-*.log` sizes by `(dev, ino)` right before `/usage` so
+/// usage attribution only reads account lines written by the current `/usage` call.
+fn snapshot_logs(home: &Path) -> Result<std::collections::HashMap<(u64, u64), u64>, String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let dir = login_log_dir(home)?;
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -223,11 +235,7 @@ fn snapshot_logs(home: &Path) -> Result<std::collections::HashMap<(u64, u64), u6
     let mut sizes = std::collections::HashMap::new();
     for entry in entries {
         let entry = entry.map_err(|e| format!("agy's logs at {}: {e}", dir.display()))?;
-        let ok = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|n| n.starts_with("cli-") && n.ends_with(".log"));
-        if !ok {
+        if !is_login_log(&entry) {
             continue;
         }
         match std::fs::symlink_metadata(entry.path()) {
@@ -242,24 +250,13 @@ fn snapshot_logs(home: &Path) -> Result<std::collections::HashMap<(u64, u64), u6
     Ok(sizes)
 }
 
-fn agy_login(
-    home: &Path,
-    before: &std::collections::HashMap<(u64, u64), u64>,
-) -> Result<String, String> {
-    agy_login_with(home, before, MAX_FILE_BYTES)
-}
-
 fn agy_login_with(
     home: &Path,
     before: &std::collections::HashMap<(u64, u64), u64>,
     max_bytes: u64,
 ) -> Result<String, String> {
-    let dir = home.join("log");
-    if dir.is_symlink() {
-        return Err("unsafe login log directory".into());
-    }
-    let logs = newest(&dir, |n| n.starts_with("cli-") && n.ends_with(".log"))
-        .map_err(|e| format!("agy's logs at {}: {e}", dir.display()))?;
+    let dir = login_log_dir(home)?;
+    let logs = newest(&dir).map_err(|e| format!("agy's logs at {}: {e}", dir.display()))?;
     logs.into_iter()
         .filter_map(|(_, p)| read_new_tail(&p, before, max_bytes).ok().flatten())
         .take(AGY_LOGS_TRIED)
@@ -320,13 +317,12 @@ fn read_new_tail(
     Ok(Some(String::from_utf8_lossy(slice).into_owned()))
 }
 
-/// Files of `dir` whose names pass `keep`, newest first (by modification time).
-fn newest(dir: &Path, keep: impl Fn(&str) -> bool) -> std::io::Result<Vec<(SystemTime, PathBuf)>> {
+/// Login log files in `dir`, newest first (by modification time).
+fn newest(dir: &Path) -> std::io::Result<Vec<(SystemTime, PathBuf)>> {
     let mut found = Vec::new();
     for e in std::fs::read_dir(dir)? {
         let e = e?;
-        let ok = e.file_name().to_str().is_some_and(&keep);
-        if ok && e.file_type()?.is_file() {
+        if is_login_log(&e) && e.file_type()?.is_file() {
             found.push((mtime(&e.path()), e.path()));
         }
     }
@@ -418,7 +414,8 @@ pub async fn collect(cfg: &super::Config, login: &str) -> Result<UsageRecord, Sk
         .as_str()
         .ok_or_else(|| Skipped::new("agy returned no usage table"))?;
     let now = Utc::now();
-    let account = agy_login(src.dir, &before).map_err(|why| Skipped::new(&why))?;
+    let account =
+        agy_login_with(src.dir, &before, MAX_FILE_BYTES).map_err(|why| Skipped::new(&why))?;
     let parsed = agy_usage(text);
     Ok(UsageRecord {
         runtime: "agy",
@@ -578,8 +575,12 @@ mod tests {
         let shrink_body = format!("{prior}trailing diagnostic\n");
         write_at("cli-old.log", prior, 10);
         write_at("cli-shrink.log", &shrink_body, 15);
+        write_at("cli-stale.log", prior, 50);
+        write_at("other.log", prior, 60);
         // Snapshot right before `/usage` (after any prior login or `models` probe).
         let before = snapshot_logs(d.path()).unwrap();
+        assert_eq!(before.len(), 3);
+        write_at("other.log", &format!("{prior}{prior}"), 60);
         // A metadata error while snapshotting fails closed instead of omitting an existing log.
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -637,5 +638,30 @@ mod tests {
         write_at("cli-large.log", &head_only, 40);
         fs::remove_file(log_dir.join("cli-exact.log")).unwrap();
         assert!(agy_login_with(d.path(), &before, 128).is_err());
+
+        let mut stale = fs::OpenOptions::new()
+            .append(true)
+            .open(log_dir.join("cli-stale.log"))
+            .unwrap();
+        stale
+            .write_all(b"applyAuthResult: email=current@a.example, authMethod=consumer\n")
+            .unwrap();
+        stale.set_modified(at(55)).unwrap();
+        assert_eq!(
+            agy_login_with(d.path(), &before, 128).unwrap(),
+            "current@a.example"
+        );
+
+        let real_log_dir = d.path().join("real-log");
+        fs::rename(&log_dir, &real_log_dir).unwrap();
+        std::os::unix::fs::symlink(&real_log_dir, &log_dir).unwrap();
+        assert_eq!(
+            snapshot_logs(d.path()).unwrap_err(),
+            "unsafe login log directory"
+        );
+        assert_eq!(
+            agy_login_with(d.path(), &before, 128).unwrap_err(),
+            "unsafe login log directory"
+        );
     }
 }

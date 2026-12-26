@@ -941,12 +941,11 @@ async fn reasked_wide_after_failed_build_does_not_jump_ahead_with_stack_ahead() 
     Ok(())
 }
 
-/// With `stack_ahead > 0`, a fresh `contracts` gate (#34) has both builds recorded while
-/// both replies are lost, followed in the same round by a `release` ask (#35, no packed
-/// inputs). `ask_gates` accounts for #34's recorded builds before advancing to #35's
-/// segment, keeping #34 out of `untaken` and ahead of #35 both live and across restart.
-#[tokio::test]
-async fn lost_replies_for_recorded_contracts_gate_keep_order_ahead_of_release() -> Result<()> {
+async fn contracts_and_release(
+    at: &str,
+    work: Work,
+    figures: &str,
+) -> Result<(Fleet, MemoryHub, Arc<tokio::sync::Notify>, Draft)> {
     let release_files = [
         (
             "units/release/unit.toml",
@@ -957,7 +956,7 @@ async fn lost_replies_for_recorded_contracts_gate_keep_order_ahead_of_release() 
         ("units/release/release.toml", "[[release]]\nrepo='demo'\n"),
     ];
     let rig = rig_with(&release_files, &[("contracts/a.json", "2\n")]).await?;
-    let clock = ScriptedClock::new(stamp("20261218T020000Z"));
+    let clock = ScriptedClock::new(stamp(at));
     let idle = Arc::new(tokio::sync::Notify::new());
     let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
     let of = hub.clone();
@@ -966,14 +965,10 @@ async fn lost_replies_for_recorded_contracts_gate_keep_order_ahead_of_release() 
         "{}[github.gate.demo.units.release]\nverdicts=['linux-x86_64']\n",
         waived_rows()
     );
-    let work = Work::Lost("contracts", false);
     let fleet = Fleet::of(connect, clock, work, rig, &units).await?;
     install_checks(&fleet)?;
     fleet.wide("at_once=1\nhours='01:00-07:00'")?;
-    let lease = 3 * RETRY;
-    fleet.figures(&format!(
-        "retry_seconds={RETRY}\nlease_seconds={lease}\ngates_ahead=6\nstack_ahead=3"
-    ))?;
+    fleet.figures(figures)?;
 
     let s = &fleet.rig.staged;
     let ws = &fleet.rig.primary;
@@ -987,6 +982,23 @@ async fn lost_replies_for_recorded_contracts_gate_keep_order_ahead_of_release() 
         .await?;
     let mut ask_35 = fleet.landing_of("land-35", 35, &head_35);
     ask_35.about.as_mut().unwrap().issue = Some(13);
+
+    Ok((fleet, hub, idle, ask_35))
+}
+
+/// With `stack_ahead > 0`, a fresh `contracts` gate (#34) has both builds recorded while
+/// both replies are lost, followed in the same round by a `release` ask (#35, no packed
+/// inputs). `ask_gates` accounts for #34's recorded builds before advancing to #35's
+/// segment, keeping #34 out of `untaken` and ahead of #35 both live and across restart.
+#[tokio::test]
+async fn lost_replies_for_recorded_contracts_gate_keep_order_ahead_of_release() -> Result<()> {
+    let lease = 3 * RETRY;
+    let (fleet, hub, idle, ask_35) = contracts_and_release(
+        "20261218T020000Z",
+        Work::Lost("contracts", false),
+        &format!("retry_seconds={RETRY}\nlease_seconds={lease}\ngates_ahead=6\nstack_ahead=3"),
+    )
+    .await?;
 
     let (lander, running) = fleet.start(fleet.site()).await?;
     for ask in [fleet.landing(), ask_35] {
@@ -1137,46 +1149,13 @@ async fn crash_after_retried_contracts_gate_preserves_priority_with_stack_ahead(
 /// retry build clears the stale `untaken` marker so #34 stays live ahead of #35.
 #[tokio::test]
 async fn late_then_lost_recorded_contracts_gate_clears_untaken_ahead_of_release() -> Result<()> {
-    let release_files = [
-        (
-            "units/release/unit.toml",
-            "name='release'\nplatforms=['linux-x86_64']\n",
-        ),
-        ("units/release/recipe.toml", TESTS),
-        ("units/release/tests.toml", TESTS),
-        ("units/release/release.toml", "[[release]]\nrepo='demo'\n"),
-    ];
-    let rig = rig_with(&release_files, &[("contracts/a.json", "2\n")]).await?;
-    let clock = ScriptedClock::new(stamp("20261218T020000Z"));
-    let idle = Arc::new(tokio::sync::Notify::new());
-    let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
-    let of = hub.clone();
-    let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
-    let units = format!(
-        "{}[github.gate.demo.units.release]\nverdicts=['linux-x86_64']\n",
-        waived_rows()
-    );
-    let work = Work::LateThenLost("contracts");
-    let fleet = Fleet::of(connect, clock, work, rig, &units).await?;
-    install_checks(&fleet)?;
-    fleet.wide("at_once=1\nhours='01:00-07:00'")?;
     let lease = 3 * RETRY;
-    fleet.figures(&format!(
-        "retry_seconds={RETRY}\nlease_seconds={lease}\ngates_ahead=6\nstack_ahead=3"
-    ))?;
-
-    let s = &fleet.rig.staged;
-    let ws = &fleet.rig.primary;
-    let facts = fleet.facts().await?;
-    fleet.publish(&facts).await?;
-    let head_35 = with_text(ws, &s.main, "units/release/src/a", "35\n").await?;
-    ws.run_checked(&["update-ref", "refs/pull/35/head", &head_35], None, None)
-        .await?;
-    fleet
-        .publish(&for_other(&facts, &s.head, &head_35, 1))
-        .await?;
-    let mut ask_35 = fleet.landing_of("land-35", 35, &head_35);
-    ask_35.about.as_mut().unwrap().issue = Some(13);
+    let (fleet, hub, idle, ask_35) = contracts_and_release(
+        "20261218T020000Z",
+        Work::LateThenLost("contracts"),
+        &format!("retry_seconds={RETRY}\nlease_seconds={lease}\ngates_ahead=6\nstack_ahead=3"),
+    )
+    .await?;
 
     let (lander, running) = fleet.start(fleet.site()).await?;
     let reply = fleet.ask("coordinator", fleet.landing()).await?;
@@ -1402,47 +1381,16 @@ async fn legacy_retried_contracts_gate_recovers_after_upgrade_past_hours() -> Re
 /// the stale `untaken` marker so #35 does not land first and void #34's running gate.
 #[tokio::test]
 async fn delayed_admission_for_contracts_gate_keeps_order_ahead_of_release() -> Result<()> {
-    let release_files = [
-        (
-            "units/release/unit.toml",
-            "name='release'\nplatforms=['linux-x86_64']\n",
-        ),
-        ("units/release/recipe.toml", TESTS),
-        ("units/release/tests.toml", TESTS),
-        ("units/release/release.toml", "[[release]]\nrepo='demo'\n"),
-    ];
-    let rig = rig_with(&release_files, &[("contracts/a.json", "2\n")]).await?;
-    let clock = ScriptedClock::new(stamp("20261218T020000Z"));
-    let idle = Arc::new(tokio::sync::Notify::new());
-    let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
-    let of = hub.clone();
-    let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
-    let units = format!(
-        "{}[github.gate.demo.units.release]\nverdicts=['linux-x86_64']\n",
-        waived_rows()
-    );
-    let work = Work::DelayedRecord("contracts");
-    let fleet = Fleet::of(connect, clock, work, rig, &units).await?;
-    install_checks(&fleet)?;
-    fleet.wide("at_once=1\nhours='01:00-07:00'")?;
     let lease = 3 * RETRY;
-    fleet.figures(&format!(
-        "retry_seconds={RETRY}\nask_seconds={RETRY}\nlease_seconds={lease}\n\
-         gates_ahead=6\nstack_ahead=3"
-    ))?;
-
-    let s = &fleet.rig.staged;
-    let ws = &fleet.rig.primary;
-    let facts = fleet.facts().await?;
-    fleet.publish(&facts).await?;
-    let head_35 = with_text(ws, &s.main, "units/release/src/a", "35\n").await?;
-    ws.run_checked(&["update-ref", "refs/pull/35/head", &head_35], None, None)
-        .await?;
-    fleet
-        .publish(&for_other(&facts, &s.head, &head_35, 1))
-        .await?;
-    let mut ask_35 = fleet.landing_of("land-35", 35, &head_35);
-    ask_35.about.as_mut().unwrap().issue = Some(13);
+    let (fleet, hub, idle, ask_35) = contracts_and_release(
+        "20261218T020000Z",
+        Work::DelayedRecord("contracts"),
+        &format!(
+            "retry_seconds={RETRY}\nask_seconds={RETRY}\nlease_seconds={lease}\n\
+             gates_ahead=6\nstack_ahead=3"
+        ),
+    )
+    .await?;
 
     let (lander, running) = fleet.start(fleet.site()).await?;
     for ask in [fleet.landing(), ask_35] {
@@ -1511,47 +1459,16 @@ async fn wait_for(run: &Run, done: impl Fn(&MemoryHub) -> bool) -> Result<()> {
 /// rows in place ahead of #35 so #35 holds behind #34 even if #35 finishes first.
 #[tokio::test]
 async fn pending_contracts_confirmed_by_retry_reply_keeps_order_ahead_of_release() -> Result<()> {
-    let release_files = [
-        (
-            "units/release/unit.toml",
-            "name='release'\nplatforms=['linux-x86_64']\n",
-        ),
-        ("units/release/recipe.toml", TESTS),
-        ("units/release/tests.toml", TESTS),
-        ("units/release/release.toml", "[[release]]\nrepo='demo'\n"),
-    ];
-    let rig = rig_with(&release_files, &[("contracts/a.json", "2\n")]).await?;
-    let clock = ScriptedClock::new(stamp("20261218T020000Z"));
-    let idle = Arc::new(tokio::sync::Notify::new());
-    let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
-    let of = hub.clone();
-    let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
-    let units = format!(
-        "{}[github.gate.demo.units.release]\nverdicts=['linux-x86_64']\n",
-        waived_rows()
-    );
-    let work = Work::DelayedReply("contracts", "release");
-    let fleet = Fleet::of(connect, clock, work, rig, &units).await?;
-    install_checks(&fleet)?;
-    fleet.wide("at_once=1\nhours='01:00-07:00'")?;
     let lease = 3 * RETRY;
-    fleet.figures(&format!(
-        "retry_seconds={RETRY}\nask_seconds={RETRY}\nlease_seconds={lease}\n\
-         gates_ahead=6\nstack_ahead=3"
-    ))?;
-
-    let s = &fleet.rig.staged;
-    let ws = &fleet.rig.primary;
-    let facts = fleet.facts().await?;
-    fleet.publish(&facts).await?;
-    let head_35 = with_text(ws, &s.main, "units/release/src/a", "35\n").await?;
-    ws.run_checked(&["update-ref", "refs/pull/35/head", &head_35], None, None)
-        .await?;
-    fleet
-        .publish(&for_other(&facts, &s.head, &head_35, 1))
-        .await?;
-    let mut ask_35 = fleet.landing_of("land-35", 35, &head_35);
-    ask_35.about.as_mut().unwrap().issue = Some(13);
+    let (fleet, hub, idle, ask_35) = contracts_and_release(
+        "20261218T020000Z",
+        Work::DelayedReply("contracts", "release"),
+        &format!(
+            "retry_seconds={RETRY}\nask_seconds={RETRY}\nlease_seconds={lease}\n\
+             gates_ahead=6\nstack_ahead=3"
+        ),
+    )
+    .await?;
 
     let (lander, running) = fleet.start(fleet.site()).await?;
     for ask in [fleet.landing(), ask_35] {
@@ -1634,47 +1551,16 @@ async fn pending_contracts_confirmed_by_retry_reply_keeps_order_ahead_of_release
 /// `lane.wide_idle` as well as `lane.untaken` so #35 holds behind #34 and lands second.
 #[tokio::test]
 async fn delayed_admission_after_window_close_clears_wide_idle_ahead_of_release() -> Result<()> {
-    let release_files = [
-        (
-            "units/release/unit.toml",
-            "name='release'\nplatforms=['linux-x86_64']\n",
-        ),
-        ("units/release/recipe.toml", TESTS),
-        ("units/release/tests.toml", TESTS),
-        ("units/release/release.toml", "[[release]]\nrepo='demo'\n"),
-    ];
-    let rig = rig_with(&release_files, &[("contracts/a.json", "2\n")]).await?;
-    let clock = ScriptedClock::new(stamp("20261218T065930Z"));
-    let idle = Arc::new(tokio::sync::Notify::new());
-    let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
-    let of = hub.clone();
-    let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
-    let units = format!(
-        "{}[github.gate.demo.units.release]\nverdicts=['linux-x86_64']\n",
-        waived_rows()
-    );
-    let work = Work::SilentAndSlow("contracts", "release");
-    let fleet = Fleet::of(connect, clock, work, rig, &units).await?;
-    install_checks(&fleet)?;
-    fleet.wide("at_once=1\nhours='01:00-07:00'")?;
     let lease = 3 * RETRY;
-    fleet.figures(&format!(
-        "retry_seconds={RETRY}\nask_seconds={RETRY}\nlease_seconds={lease}\n\
-         gates_ahead=6\nstack_ahead=3"
-    ))?;
-
-    let s = &fleet.rig.staged;
-    let ws = &fleet.rig.primary;
-    let facts = fleet.facts().await?;
-    fleet.publish(&facts).await?;
-    let head_35 = with_text(ws, &s.main, "units/release/src/a", "35\n").await?;
-    ws.run_checked(&["update-ref", "refs/pull/35/head", &head_35], None, None)
-        .await?;
-    fleet
-        .publish(&for_other(&facts, &s.head, &head_35, 1))
-        .await?;
-    let mut ask_35 = fleet.landing_of("land-35", 35, &head_35);
-    ask_35.about.as_mut().unwrap().issue = Some(13);
+    let (fleet, hub, idle, ask_35) = contracts_and_release(
+        "20261218T065930Z",
+        Work::SilentAndSlow("contracts", "release"),
+        &format!(
+            "retry_seconds={RETRY}\nask_seconds={RETRY}\nlease_seconds={lease}\n\
+             gates_ahead=6\nstack_ahead=3"
+        ),
+    )
+    .await?;
 
     let (lander, running) = fleet.start(fleet.site()).await?;
     for ask in [fleet.landing(), ask_35] {

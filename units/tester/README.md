@@ -407,13 +407,16 @@ refusal names it too. For a run that waits for another one that is the other's.
 
 ## Jobs for a test step
 
-Set `jobs = 12` on a step in `tests.toml` to run with twelve processors.
+Set `jobs = 12` on a step in `tests.toml` to run it with twelve jobs. It starts with
+that count as soon as a slot and its memory are free. No count and no
+reading of processors holds it back: the operating system shares them among all that
+runs. If the work backs up, change the slots or the counts.
 Older recipes with `min_jobs` and `memory_per_job_mib` keep that count as
 an exact request. Use only one spelling. Remove `step_min_jobs` from host
 files and live rules. The tester ignores it.
 
-With positive `[tester.resources] concurrency`, the tester queues steps in
-arrival order for their full count and memory. A host override for the step
+With positive `[tester.resources] concurrency`, a step waits for its memory
+(see below). A host override for the step
 name takes precedence over the recipe. Without either, `step_jobs` applies.
 The built-in default is two, reduced to one on a single processor or with
 a one-job budget. Explicit counts must fit the host and the job budget.

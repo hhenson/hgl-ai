@@ -80,6 +80,19 @@ impl Gate {
     }
 }
 
+/// Wait until `cancel` fires after signaling `ready`, then report a stopped step.
+fn wait_until_stopped(ready: &Gate, cancel: &Cancel) -> StepRun {
+    let stop = Gate::new();
+    let tx = stop.tx.clone();
+    let _hook = cancel.hook(move || tx.send(()).unwrap());
+    ready.open();
+    stop.wait();
+    StepRun {
+        stopped: true,
+        ..Default::default()
+    }
+}
+
 struct Build {
     tmp: tempfile::TempDir,
     recipe: Recipe,
@@ -1301,48 +1314,6 @@ fn only_a_step_that_the_pool_admitted_is_marked_so() {
 }
 
 #[test]
-fn an_earlier_waiter_goes_first_even_across_groups() {
-    for (group, busy) in [("default", 0), ("lint", 7), ("lint", 0)] {
-        let mut host = super::admission::Host::new((12 + busy) << 30, 32, true);
-        let _clock = host.script_clock();
-        let peer = host.build().client(|| {});
-        let mut held = peer.take(8 << 30, false);
-        let mut steps = ["a", "b", "c", "d", "e", "f", "g"]
-            .into_iter()
-            .take(busy as usize)
-            .map(|name| (name, 1, Some(name)))
-            .collect::<Vec<_>>();
-        steps.extend([("large", 8, None), ("backfill", 4, Some(group))]);
-        let build = pooled_build(&host, &steps);
-        let release = Gate::new();
-        let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
-            if step.name.len() == 1 {
-                release.wait();
-            }
-            pass()
-        });
-        let mut observed = None;
-        let result = build.run::<1>(&exec, &Cancel::default(), |s| {
-            if held.is_some() && s.waiting_jobs.get("large") == Some(&1) {
-                assert_eq!(s.waiting_jobs.get("backfill"), Some(&1));
-                assert!(!s.steps.iter().any(|st| st.name == "backfill"));
-                // The large step now fits, but can it actually dispatch?
-                drop(held.take());
-                observed = Some(peer.take(8 << 30, false).is_some());
-                for _ in 0..busy {
-                    release.open();
-                }
-            }
-        });
-        assert_eq!(observed, Some(false), "{group}, {busy} busy");
-        assert_eq!(
-            statuses(&result.summary),
-            vec![StepStatus::Pass; steps.len()]
-        );
-    }
-}
-
-#[test]
 fn ready_steps_keep_cargo_groups_exclusive() {
     use super::admission::Host;
     let host = Host::new(12 << 30, 32, true);
@@ -1728,17 +1699,7 @@ fn pooled_gate_failure_stops_siblings_and_skips_pending_even_with_keep_going() {
     let attempts = std::sync::atomic::AtomicUsize::new(0);
     let exec = Script(
         |step: &StepSpec, _: &Path, cancel: &Cancel| match step.name.as_str() {
-            "busy" => {
-                let stop = Gate::new();
-                let tx = stop.tx.clone();
-                let _hook = cancel.hook(move || tx.send(()).unwrap());
-                started.open();
-                stop.wait();
-                StepRun {
-                    stopped: true,
-                    ..Default::default()
-                }
-            }
+            "busy" => wait_until_stopped(&started, cancel),
             "failure" => {
                 // The retry fails at once: only its final failure stops `busy`.
                 if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
