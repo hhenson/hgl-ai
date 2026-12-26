@@ -4,20 +4,27 @@
 
 use std::{collections::BTreeMap, fmt};
 
-use hgl_ai_kit::{About, Message, Time, adaptor::stamp::sha256_hex, redact::redact};
+use hgl_ai_kit::{
+    About, EventStep, Hub, Message, Place, Time,
+    adaptor::stamp::sha256_hex,
+    hub::{self, EVENTS},
+    redact::redact,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
     notify::{Notification, Priority},
     redact::bound,
-    release,
+    release, schema,
     settings::Settings,
     stall::{self, ActiveStall},
 };
 
 pub const PREFIX: &str = "doc.notifier.item.";
 pub(crate) const QUESTION: &str = "evt.roles.question";
+pub(crate) const ANSWER: &str = "evt.owner.answer";
+pub(crate) const THREAD_PREFIX: &str = "doc.owner.thread.";
 /// The most bytes of the deputy's message that go out. All of it is in its thread.
 const SAID_BYTES: usize = 1500;
 /// A message is not cut to fewer bytes than this: it is left out.
@@ -144,6 +151,10 @@ pub struct Item {
     pub wake: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said: Option<Said>,
+    /// Window and bounded summary of a scheduled digest item (distinguishes it from an
+    /// ordinary urgent `evt.scheduler.tick` and keeps retry pruning atomic with the item).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<crate::digest::DigestItem>,
 }
 
 use hgl_ai_kit::clock::compact::option as stamp;
@@ -193,6 +204,7 @@ impl Item {
             let link = settings.link(msg.env.about.as_ref());
             (title, Priority::Urgent, link)
         };
+        let ask = msg.env.kind == QUESTION && msg.body["type"] == "ask";
         let stall = (msg.env.kind == stall::KIND && repeat).then(|| {
             let (fields, fields_complete, rows_ref) = match snap {
                 Some((s, r)) => (s.fields, s.complete, r),
@@ -222,7 +234,7 @@ impl Item {
                 id: msg.env.id.clone(),
                 seq: Some(msg.place.seq),
             }),
-            asked: Asked::of(msg).filter(|_| msg.env.kind == QUESTION),
+            asked: Asked::of(msg).filter(|_| ask),
             stall,
             state: ItemState::Unsent,
             channel: None,
@@ -232,6 +244,7 @@ impl Item {
             next_at: Some(now),
             wake: None,
             said: None,
+            digest: None,
         }
     }
 
@@ -281,6 +294,41 @@ impl Item {
             next_at: Some(now),
             wake: None,
             said: None,
+            digest: None,
+        }
+    }
+
+    /// The item of a scheduled digest tick, to be sent now.
+    pub fn digest_at(
+        id: &str,
+        digest: crate::digest::DigestItem,
+        title: String,
+        priority: Priority,
+        link: String,
+        now: Time,
+    ) -> Self {
+        let seq = digest.through;
+        Self {
+            id: id.to_owned(),
+            title,
+            priority,
+            link,
+            source: Some(Source {
+                kind: crate::digest::TICK.into(),
+                id: id.to_owned(),
+                seq: Some(seq),
+            }),
+            asked: None,
+            stall: None,
+            state: ItemState::Unsent,
+            channel: None,
+            failures: Vec::new(),
+            created_at: Some(now),
+            sent_at: None,
+            next_at: Some(now),
+            wake: None,
+            said: None,
+            digest: Some(digest),
         }
     }
 
@@ -302,6 +350,7 @@ impl Item {
             next_at: Some(now),
             wake: None,
             said: None,
+            digest: None,
         }
     }
 
@@ -496,6 +545,95 @@ pub fn rows(rules: &Value) -> Result<Vec<Row>, String> {
     }
 }
 
+/// Whether `title` has the shape written by [`title`] for an `evt.roles.question` of type `ask`
+/// (distinguishes expired pre-upgrade `message` / `withdraw` items that also populated `asked`).
+fn is_ask_title(title: &str) -> bool {
+    ["p1 question:", "p2 question:", "p3 question:"]
+        .iter()
+        .any(|prefix| title.starts_with(prefix))
+}
+
+/// Whose `ask` question `item` is, distinguishing pre-upgrade `message`/`withdraw` items that
+/// also populated `asked`. Reads the event by place while it is still on the hub (a `fetch`
+/// looks among notes too, which this unit may not read), and falls back to `item.asked` plus
+/// the ask title shape once the event has expired.
+pub(crate) async fn item_asked(
+    hub: &dyn Hub,
+    item: &Item,
+    source: &Source,
+) -> hub::Result<Option<Asked>> {
+    if let Some(seq) = source.seq
+        && let Some(m) = hub.read_at(&Place::new(EVENTS, seq)).await?
+        && m.env.id == source.id
+    {
+        return Ok((m.body["type"] == "ask")
+            .then(|| item.asked.clone().or_else(|| Asked::of(&m)))
+            .flatten());
+    }
+    Ok(item.asked.clone().filter(|_| is_ask_title(&item.title)))
+}
+
+/// Whether `doc.owner.thread.<ask>` exists and is no longer open (answered, withdrawn or
+/// closed). Absent: not yet folded or no owner unit, so the question stays open here.
+pub(crate) async fn thread_closed(hub: &dyn Hub, ask: &str) -> hub::Result<bool> {
+    let Some(doc) = hub.doc_get(&format!("{THREAD_PREFIX}{ask}")).await? else {
+        return Ok(false);
+    };
+    let state = doc.value.get("state").and_then(Value::as_str);
+    Ok(state.is_some_and(|state| state != "open"))
+}
+
+/// Whether `asked` is already resolved: either `doc.owner.thread.<ask>` is non-`open`, or
+/// `EVT` already holds an `evt.owner.answer` or matching asker `withdraw` after `after_seq`.
+pub(crate) async fn question_resolved(
+    hub: &dyn Hub,
+    asked: &Asked,
+    after_seq: Option<u64>,
+) -> hub::Result<bool> {
+    if thread_closed(hub, &asked.ask).await? {
+        return Ok(true);
+    }
+    let tail = hub.events_tail().await?;
+    let mut at = Place::new(EVENTS, after_seq.unwrap_or(0));
+    if at.seq >= tail.seq {
+        return Ok(false);
+    }
+    let filters = [ANSWER.to_owned(), QUESTION.to_owned()];
+    loop {
+        match hub.event_next(&filters, &at, &tail).await? {
+            EventStep::End => return Ok(false),
+            EventStep::Passed(place) | EventStep::Gap { last: place, .. } => at = place,
+            EventStep::Unread(m) => at = m.place,
+            EventStep::Event(m) => {
+                at = m.place.clone();
+                if resolves_question(&m, asked) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+}
+
+/// Whether event `m` answers `asked` or withdraws it as the seat that asked.
+pub(crate) fn resolves_question(m: &Message, asked: &Asked) -> bool {
+    if m.env.v != 1 {
+        return false;
+    }
+    match m.env.kind.as_str() {
+        ANSWER => {
+            m.env.sender == "owner"
+                && schema::accepts("evt.owner.answer.v1", &m.body)
+                && m.body["id"].as_str() == Some(asked.ask.as_str())
+        }
+        QUESTION => {
+            m.body["type"] == "withdraw"
+                && schema::accepts("evt.roles.question.v1", &m.body)
+                && Asked::of(m).as_ref() == Some(asked)
+        }
+        _ => false,
+    }
+}
+
 /// `demo#12`, with the pull request where there is one.
 pub(crate) fn about(about: Option<&About>) -> String {
     let Some(a) = about else {
@@ -562,6 +700,12 @@ fn title(msg: &Message, max: usize) -> String {
         "evt.receiver.report" => format!("landing on {on}: {}", text("text")),
         "evt.builder.fault" => format!("{on} {}: {}", text("step"), text("text")),
         "evt.release.stopped" => return stopped(&on, b, max),
+        "evt.lander.landed" => match text("mark") {
+            "" | "rules" => format!("landed {on}"),
+            mark => format!("landed {on} ({mark})"),
+        },
+        "evt.owner.answer" => format!("{} answered: {}", text("id"), text("choice")),
+        "evt.scheduler.tick" => format!("tick {} #{}", text("schedule"), b["seq"]),
         // `evt.<unit>.override`.
         kind => {
             let unit = kind.split('.').nth(1).unwrap_or_default();

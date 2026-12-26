@@ -1618,7 +1618,7 @@ async fn a_set_aside_whose_saved_row_is_damaged_is_not_refused_after_a_renewal()
             own.doc_create(ARCHIVE, less).await?;
         }
 
-        let (_lander, mut running) = fleet.start(fleet.site()).await?;
+        let (mut lander, mut running) = fleet.start(fleet.site()).await?;
         done(renewal(&fleet, at).await?);
         let kept = own.doc_get(ARCHIVE).await?.unwrap();
         if archived {
@@ -1627,11 +1627,16 @@ async fn a_set_aside_whose_saved_row_is_damaged_is_not_refused_after_a_renewal()
             let times = running.status().deferred.len() + 1;
             fleet.clock.advance(seconds(RETRY));
             put_off(ask.as_mut(), &mut running, times).await;
+            // Once it has stopped, the time of the next try is set.
+            running.stop().await?;
+            drop(lander);
             assert_eq!(kept.value, raw["drops"][0]);
             let answers = stated(&hub, "evt.lander.override");
             assert!(answers.iter().all(|m| m.body["request"] != "aside"));
             own.doc_update(ARCHIVE, good.clone(), kept.revision).await?;
+            (lander, running) = fleet.start(fleet.site()).await?;
         }
+        fleet.clock.advance(seconds(RETRY));
         let (reply, _) = reply_of(&fleet, &mut running, ask.as_mut()).await?;
         done(reply);
         let said = record(&hub, "aside");
@@ -1639,6 +1644,7 @@ async fn a_set_aside_whose_saved_row_is_damaged_is_not_refused_after_a_renewal()
         assert_eq!(said["after"], good["aside"], "{state}");
         assert!(stated(&hub, LANDED).is_empty());
         running.stop().await?;
+        drop(lander);
     }
     Ok(())
 }
