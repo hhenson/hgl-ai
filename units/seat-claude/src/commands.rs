@@ -1812,18 +1812,27 @@ mod tests {
 
     #[test]
     fn unreadable_last_good_retention_preserves_transcripts() {
-        for (saved, reason) in [
+        for (kind, reason) in [
             (
-                Some("invalid"),
+                "malformed file",
                 ".keep_transcripts does not contain a duration",
             ),
-            (None, "cannot read .keep_transcripts"),
+            ("directory", "cannot read .keep_transcripts"),
+            ("dangling symlink", "cannot read .keep_transcripts"),
         ] {
             let d = tempfile::tempdir().unwrap();
-            if saved.is_none() {
-                std::fs::create_dir_all(d.path().join("logins/.keep_transcripts")).unwrap();
+            let logins = d.path().join("logins");
+            std::fs::create_dir(&logins).unwrap();
+            let last_good = logins.join(".keep_transcripts");
+            match kind {
+                "malformed file" => std::fs::write(&last_good, "invalid").unwrap(),
+                "directory" => std::fs::create_dir(&last_good).unwrap(),
+                "dangling symlink" => {
+                    std::os::unix::fs::symlink("missing-retention", &last_good).unwrap();
+                }
+                _ => unreachable!(),
             }
-            let check = retention_case(d.path(), "soon", saved, "20261201T000000000Z", false);
+            let check = retention_case(d.path(), "soon", None, "20261201T000000000Z", false);
             assert_eq!(check.level, hgl_ai_kit::way::Level::Warn);
             assert!(check.detail.contains("transcript retention is unknown"));
             assert!(check.detail.contains(reason), "{check:?}");

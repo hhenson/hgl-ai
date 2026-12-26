@@ -157,7 +157,12 @@ impl Kept {
                             bad.push_str("; .keep_transcripts does not contain a duration");
                             None
                         }),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        // A read also reports NotFound for a dangling symlink.
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::NotFound
+                                && std::fs::symlink_metadata(&last_good)
+                                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                        {
                             Some(KEEP_TRANSCRIPTS)
                         }
                         Err(e) => {
