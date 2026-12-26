@@ -2758,7 +2758,11 @@ async fn waived_blockers_retains_unverified_open_other_while_blocker_list_refuse
     // Keep `release-blocker` refused while `bug` stays readable. Issue #783 carries both
     // `bug` and `release-blocker` with a P2 title, and arrives as a bare reopen.
     case.bench.board.lock().unwrap().no_label = vec!["release-blocker".into()];
-    case.open_issue(783, "[P2] Minor cosmetic issue", &["bug", "release-blocker"]);
+    case.open_issue(
+        783,
+        "[P2] Minor cosmetic issue",
+        &["bug", "release-blocker"],
+    );
     let mut bare = example("forge/evt.forge.issue.v1.examples/ok/opened.json");
     bare["env"]["about"] = json!({ "repo": "hgraph" });
     bare["body"] = json!({ "kind": "issue-opened", "number": 783 });
