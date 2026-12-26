@@ -2788,6 +2788,7 @@ fn strip_outer_parens(code: &str, mut start: usize, mut end: usize) -> (usize, u
             && bytes[start] == b'('
             && let Some(close) = rust_source::matching_delimiter(code, start, b'(', b')')
             && close + 1 == end
+            && split_args(code, start + 1, close).len() <= 1
         {
             start += 1;
             end = close;
@@ -2813,8 +2814,204 @@ fn parse_opt_label(code: &str, pos: usize, end: usize) -> (Option<String>, usize
     (None, pos)
 }
 
-/// Split `code[start..end]` on a top-level two-byte operator `op` (e.g. `b"&&"` or `b"||"`).
-fn split_top_op(code: &str, start: usize, end: usize, op: &[u8; 2]) -> Vec<(usize, usize)> {
+/// Whether the token immediately preceding `pos` in `no_comments[start..pos]` can end a
+/// value expression (so a following `||` or `&&` is a binary operator rather than a
+/// zero-argument closure or double reference).
+fn can_end_expr(no_comments: &str, start: usize, pos: usize) -> bool {
+    let trimmed = no_comments[start..pos].trim_end();
+    let Some(&last) = trimmed.as_bytes().last() else {
+        return false;
+    };
+    if matches!(last, b')' | b']' | b'}' | b'"' | b'\'' | b'?' | b'0'..=b'9') {
+        return true;
+    }
+    if last.is_ascii_alphanumeric() || last == b'_' {
+        let mut w_start = trimmed.len();
+        let tb = trimmed.as_bytes();
+        while w_start > 0 && (tb[w_start - 1].is_ascii_alphanumeric() || tb[w_start - 1] == b'_') {
+            w_start -= 1;
+        }
+        let word = &trimmed[w_start..];
+        return !matches!(
+            word,
+            "move"
+                | "async"
+                | "static"
+                | "return"
+                | "break"
+                | "in"
+                | "if"
+                | "while"
+                | "match"
+                | "else"
+        );
+    }
+    false
+}
+
+/// If `code[pos..end]` starts a Rust closure (`[for<...>] [async] [static] [move] |...| [-> Ret]
+/// body`), return `(body_start, is_braced)` where `body_start` points to `{` when `is_braced` is
+/// true, or to the start of the unbraced expression body otherwise.
+fn parse_closure_at(code: &str, pos: usize, end: usize) -> Option<(usize, bool)> {
+    let bytes = code.as_bytes();
+    let mut cur = rust_source::skip_space(code, pos);
+    if ident_at(code, cur, end) == Some("for") {
+        let lt = rust_source::skip_space(code, cur + 3);
+        if lt < end && bytes[lt] == b'<' {
+            let mut angle = 1usize;
+            let mut p = lt + 1;
+            while p < end && angle > 0 {
+                match bytes[p] {
+                    b'<' => angle += 1,
+                    b'>' => angle -= 1,
+                    _ => {}
+                }
+                p += 1;
+            }
+            if angle != 0 {
+                return None;
+            }
+            cur = rust_source::skip_space(code, p);
+        }
+    }
+    while let Some(kw @ ("async" | "static" | "move")) = ident_at(code, cur, end) {
+        cur = rust_source::skip_space(code, cur + kw.len());
+    }
+    if cur >= end || bytes[cur] != b'|' {
+        return None;
+    }
+    let after_pipes = if bytes.get(cur + 1) == Some(&b'|') {
+        cur + 2
+    } else {
+        let mut p = cur + 1;
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut brace = 0usize;
+        let mut angle = 0usize;
+        let mut close_pipe = None;
+        while p < end {
+            match bytes[p] {
+                b'(' => paren += 1,
+                b')' => paren = paren.saturating_sub(1),
+                b'[' => bracket += 1,
+                b']' => bracket = bracket.saturating_sub(1),
+                b'{' => brace += 1,
+                b'}' => brace = brace.saturating_sub(1),
+                b'-' if bytes.get(p + 1) == Some(&b'>') => {
+                    p += 2;
+                    continue;
+                }
+                b'<' => angle += 1,
+                b'>' => angle = angle.saturating_sub(1),
+                b'|' if paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
+                    close_pipe = Some(p + 1);
+                    break;
+                }
+                b';' if paren == 0 && bracket == 0 && brace == 0 => return None,
+                _ => {}
+            }
+            p += 1;
+        }
+        close_pipe?
+    };
+    let body_start = rust_source::skip_space(code, after_pipes);
+    if body_start >= end {
+        return None;
+    }
+    if bytes[body_start] == b'{' {
+        return Some((body_start, true));
+    }
+    if bytes.get(body_start..body_start + 2) == Some(b"->") {
+        let mut p = body_start + 2;
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut angle = 0usize;
+        while p < end {
+            match bytes[p] {
+                b'(' => paren += 1,
+                b')' => paren = paren.saturating_sub(1),
+                b'[' => bracket += 1,
+                b']' => bracket = bracket.saturating_sub(1),
+                b'-' if bytes.get(p + 1) == Some(&b'>') => {
+                    p += 2;
+                    continue;
+                }
+                b'<' => angle += 1,
+                b'>' => angle = angle.saturating_sub(1),
+                b'{' if paren == 0 && bracket == 0 && angle == 0 => {
+                    return Some((p, true));
+                }
+                b';' if paren == 0 && bracket == 0 => return None,
+                _ => {}
+            }
+            p += 1;
+        }
+        return None;
+    }
+    Some((body_start, false))
+}
+
+/// If `code[start..end]` (the RHS of a `let` statement) ends with a top-level `else { ... }`
+/// diverging clause (not belonging to an `if` expression), return
+/// `(else_pos, open_brace, close_brace)`.
+fn find_let_else(code: &str, start: usize, end: usize) -> Option<(usize, usize, usize)> {
+    let bytes = code.as_bytes();
+    let mut pos = start;
+    while pos < end {
+        pos = rust_source::skip_space(code, pos);
+        if pos >= end {
+            break;
+        }
+        if matches!(bytes[pos], b'(' | b'[' | b'{') {
+            let open_b = bytes[pos];
+            let close_b = closing_delimiter(open_b);
+            pos = rust_source::matching_delimiter(code, pos, open_b, close_b)
+                .map_or(end, |c| (c + 1).min(end));
+            continue;
+        }
+        if let Some(word) = ident_at(code, pos, end) {
+            if !preceded_by_dot_or_colon(code, pos) {
+                if word == "if" {
+                    let Some((b'{', open)) = find_expr_end(code, pos + 2, end) else {
+                        return None;
+                    };
+                    let Some(close) = rust_source::matching_delimiter(code, open, b'{', b'}')
+                    else {
+                        return None;
+                    };
+                    pos = skip_else_chain(code, close.min(end) + 1, end);
+                    continue;
+                }
+                if word == "else" {
+                    let after_else = rust_source::skip_space(code, pos + 4);
+                    if after_else < end
+                        && bytes[after_else] == b'{'
+                        && let Some(close) =
+                            rust_source::matching_delimiter(code, after_else, b'{', b'}')
+                        && close < end
+                        && code[close + 1..end].trim().is_empty()
+                    {
+                        return Some((pos, after_else, close));
+                    }
+                }
+            }
+            pos += word.len();
+            continue;
+        }
+        pos = next_char_pos(code, pos);
+    }
+    None
+}
+
+/// Split `code[start..end]` on a top-level binary two-byte operator `op` (`b"&&"` or `b"||"`),
+/// ignoring zero-argument closures (`|| ...`) and double references (`&&x`).
+fn split_top_op(
+    code: &str,
+    no_comments: &str,
+    start: usize,
+    end: usize,
+    op: &[u8; 2],
+) -> Vec<(usize, usize)> {
     let bytes = code.as_bytes();
     let mut out = Vec::new();
     let mut cur = start;
@@ -2824,7 +3021,10 @@ fn split_top_op(code: &str, start: usize, end: usize, op: &[u8; 2]) -> Vec<(usiz
         match bytes[pos] {
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            _ if depth == 0 && bytes.get(pos..pos + 2) == Some(op.as_slice()) => {
+            _ if depth == 0
+                && bytes.get(pos..pos + 2) == Some(op.as_slice())
+                && can_end_expr(no_comments, cur, pos) =>
+            {
                 out.push((cur, pos));
                 pos += 2;
                 cur = pos;
@@ -4069,7 +4269,7 @@ impl FlowScanner<'_, '_, '_> {
                 BlockOutcome::fallthrough(),
             );
         }
-        let or_parts = split_top_op(self.env.code, s, e, b"||");
+        let or_parts = split_top_op(self.env.code, self.env.no_comments, s, e, b"||");
         if or_parts.len() > 1 {
             let mut true_exits = Vec::new();
             let mut out = BlockOutcome::fallthrough();
@@ -4089,7 +4289,7 @@ impl FlowScanner<'_, '_, '_> {
             let t_res = (!true_exits.is_empty()).then(|| FlowState::merge(true_exits));
             return (t_res, cur, out);
         }
-        let and_parts = split_top_op(self.env.code, s, e, b"&&");
+        let and_parts = split_top_op(self.env.code, self.env.no_comments, s, e, b"&&");
         if and_parts.len() > 1 {
             let mut false_exits = Vec::new();
             let mut out = BlockOutcome::fallthrough();
@@ -4813,6 +5013,7 @@ impl FlowScanner<'_, '_, '_> {
                         let dst = cfg_state.as_mut().unwrap_or(state);
                         let mut bound = false;
                         let mut expr_out = BlockOutcome::fallthrough();
+                        let mut let_else_block = None;
                         if let Some(ident) = ident_at(self.env.code, cur, semi) {
                             let after_ident =
                                 rust_source::skip_space(self.env.code, cur + ident.len());
@@ -4820,10 +5021,13 @@ impl FlowScanner<'_, '_, '_> {
                                 || matches!(bytes[after_ident], b';' | b':' | b'=');
                             if simple {
                                 if let Some(eq) = find_assign_eq(self.env.code, after_ident, semi) {
+                                    let le = find_let_else(self.env.code, eq + 1, semi);
+                                    let rhs_end = le.map_or(semi, |(ep, _, _)| ep);
+                                    let_else_block = le.map(|(_, eo, ec)| (eo, ec));
                                     expr_out = if ident == "_" {
-                                        self.scan_expr(eq + 1, semi, dst)
+                                        self.scan_expr(eq + 1, rhs_end, dst)
                                     } else {
-                                        self.eval_and_bind(ident, true, eq + 1, semi, dst)
+                                        self.eval_and_bind(ident, true, eq + 1, rhs_end, dst)
                                     };
                                 } else if ident != "_" {
                                     self.set_singleton(ident, true, SingleVal::Uninit, dst);
@@ -4832,9 +5036,23 @@ impl FlowScanner<'_, '_, '_> {
                             }
                         }
                         if !bound && let Some(eq) = find_assign_eq(self.env.code, after, semi) {
-                            expr_out = self.scan_expr(eq + 1, semi, dst);
+                            let le = find_let_else(self.env.code, eq + 1, semi);
+                            let rhs_end = le.map_or(semi, |(ep, _, _)| ep);
+                            let_else_block = le.map(|(_, eo, ec)| (eo, ec));
+                            expr_out = self.scan_expr(eq + 1, rhs_end, dst);
                         }
                         let falls = outcome.absorb(expr_out);
+                        if falls && let Some((e_open, e_close)) = let_else_block {
+                            let mut else_state = dst.clone();
+                            else_state.push_scope();
+                            let mut else_out =
+                                self.scan_block(e_open + 1, e_close, &mut else_state);
+                            self.unwind_outcome(&mut else_out);
+                            if outcome.absorb(else_out) {
+                                self.pop_scope(&mut else_state);
+                                dst.merge_from(&else_state);
+                            }
+                        }
                         if let Some(cs) = cfg_state {
                             if falls {
                                 state.merge_from(&cs);
@@ -4997,7 +5215,80 @@ impl FlowScanner<'_, '_, '_> {
         outcome
     }
 
+    fn scan_closure_body(
+        &mut self,
+        body_start: usize,
+        is_braced: bool,
+        end: usize,
+        state: &mut FlowState,
+    ) -> usize {
+        if is_braced
+            && let Some(close) =
+                rust_source::matching_delimiter(self.env.code, body_start, b'{', b'}')
+        {
+            let close = close.min(end);
+            let mut body_state = state.clone();
+            body_state.push_scope();
+            let inner = self.scan_block(body_start + 1, close, &mut body_state);
+            if inner.falls_through {
+                self.pop_scope(&mut body_state);
+                state.merge_from(&body_state);
+            }
+            return close + 1;
+        }
+        let mut body_state = state.clone();
+        body_state.push_scope();
+        let body_out = self.scan_expr(body_start, end, &mut body_state);
+        if body_out.falls_through {
+            self.pop_scope(&mut body_state);
+            state.merge_from(&body_state);
+        }
+        end
+    }
+
+    fn scan_short_circuit(
+        &mut self,
+        parts: &[(usize, usize)],
+        state: &mut FlowState,
+    ) -> BlockOutcome {
+        let mut cur = state.clone();
+        let mut out = self.scan_expr(parts[0].0, parts[0].1, &mut cur);
+        if !out.falls_through {
+            return out;
+        }
+        let mut exits = vec![cur.clone()];
+        for &(ps, pe) in &parts[1..] {
+            let part_out = self.scan_expr(ps, pe, &mut cur);
+            if !out.absorb(part_out) {
+                break;
+            }
+            exits.push(cur.clone());
+        }
+        *state = FlowState::merge(exits);
+        out.falls_through = true;
+        out
+    }
+
     fn scan_expr(&mut self, start: usize, end: usize, state: &mut FlowState) -> BlockOutcome {
+        let (start, end) = strip_outer_parens(self.env.code, start, end);
+        if start >= end {
+            return BlockOutcome::fallthrough();
+        }
+        if let Some((body_start, is_braced)) = parse_closure_at(self.env.code, start, end) {
+            let next_pos = self.scan_closure_body(body_start, is_braced, end, state);
+            if next_pos < end {
+                return self.scan_expr(next_pos, end, state);
+            }
+            return BlockOutcome::fallthrough();
+        }
+        let or_parts = split_top_op(self.env.code, self.env.no_comments, start, end, b"||");
+        if or_parts.len() > 1 {
+            return self.scan_short_circuit(&or_parts, state);
+        }
+        let and_parts = split_top_op(self.env.code, self.env.no_comments, start, end, b"&&");
+        if and_parts.len() > 1 {
+            return self.scan_short_circuit(&and_parts, state);
+        }
         let bytes = self.env.code.as_bytes();
         let oo_re = re!(r"^(?:(?:std::)?fs::)?OpenOptions::new\s*\(\s*\)");
         let cmd_re = re!(r"^(?:(?:std::)?process::)?Command::new\s*\(");
@@ -5027,44 +5318,65 @@ impl FlowScanner<'_, '_, '_> {
                     continue;
                 }
             }
+            if !can_end_expr(self.env.no_comments, start, pos)
+                && let Some((body_start, is_braced)) = parse_closure_at(self.env.code, pos, end)
+            {
+                pending_label = None;
+                pos = self.scan_closure_body(body_start, is_braced, end, state);
+                continue;
+            }
             if bytes[pos] == b'{' {
                 let label = pending_label.take();
                 if let Some(close) = rust_source::matching_delimiter(self.env.code, pos, b'{', b'}')
                 {
                     let close = close.min(end);
-                    let is_closure =
-                        label.is_none() && self.env.code[start..pos].trim_end().ends_with('|');
-                    if is_closure {
-                        let mut body_state = state.clone();
-                        body_state.push_scope();
-                        let inner = self.scan_block(pos + 1, close, &mut body_state);
-                        if inner.falls_through {
-                            self.pop_scope(&mut body_state);
-                            *state = FlowState::merge(vec![state.clone(), body_state]);
+                    let mut block_state = state.clone();
+                    block_state.push_scope();
+                    let mut inner = self.scan_block(pos + 1, close, &mut block_state);
+                    self.unwind_outcome(&mut inner);
+                    let mut exits = Vec::new();
+                    if inner.falls_through {
+                        self.pop_scope(&mut block_state);
+                        exits.push(block_state);
+                    }
+                    for (b_lbl, b_state) in inner.breaks {
+                        if label.is_some() && b_lbl == label {
+                            exits.push(b_state);
+                        } else {
+                            expr_out.breaks.push((b_lbl, b_state));
                         }
-                    } else {
-                        let mut block_state = state.clone();
-                        block_state.push_scope();
-                        let mut inner = self.scan_block(pos + 1, close, &mut block_state);
-                        self.unwind_outcome(&mut inner);
-                        let mut exits = Vec::new();
-                        if inner.falls_through {
-                            self.pop_scope(&mut block_state);
-                            exits.push(block_state);
-                        }
-                        for (b_lbl, b_state) in inner.breaks {
-                            if label.is_some() && b_lbl == label {
-                                exits.push(b_state);
-                            } else {
-                                expr_out.breaks.push((b_lbl, b_state));
-                            }
-                        }
-                        expr_out.continues.extend(inner.continues);
-                        if exits.is_empty() {
-                            expr_out.falls_through = false;
+                    }
+                    expr_out.continues.extend(inner.continues);
+                    if exits.is_empty() {
+                        expr_out.falls_through = false;
+                        break;
+                    }
+                    *state = FlowState::merge(exits);
+                    pos = close + 1;
+                    continue;
+                }
+                pos = next_char_pos(self.env.code, pos);
+                continue;
+            }
+            if matches!(bytes[pos], b'(' | b'[') {
+                pending_label = None;
+                let open_b = bytes[pos];
+                let close_b = closing_delimiter(open_b);
+                if let Some(close) =
+                    rust_source::matching_delimiter(self.env.code, pos, open_b, close_b)
+                {
+                    let close = close.min(end);
+                    let mut diverged = false;
+                    for (a_s, a_e) in split_args(self.env.code, pos + 1, close) {
+                        let arg_out = self.scan_expr(a_s, a_e, state);
+                        if !expr_out.absorb(arg_out) {
+                            diverged = true;
                             break;
                         }
-                        *state = FlowState::merge(exits);
+                    }
+                    if diverged {
+                        expr_out.falls_through = false;
+                        break;
                     }
                     pos = close + 1;
                     continue;
@@ -6946,6 +7258,31 @@ mod tests {
             (
                 "units/tree/build.rs",
                 "fn main() { let mut p = std::path::PathBuf::from(\"src\"); let _ = 'done: { let _ = loop { p = std::path::PathBuf::from(\"..\"); break 'done; }; }; let _ = std::fs::read(p.join(\"cap/unit.toml\")); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/build.rs",
+                "fn main() { let Some(_) = std::env::var_os(\"X\") else { return; }; let _ = std::fs::read(\"../cap/unit.toml\"); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/build.rs",
+                "fn main() { let mut p = std::path::PathBuf::from(\"src\"); 'done: { let Some(_) = std::env::var_os(\"X\") else { p = std::path::PathBuf::from(\"..\"); break 'done; }; } let _ = std::fs::read(p.join(\"cap/unit.toml\")); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/build.rs",
+                "fn t(flag: bool) -> bool { let _ = flag && { return false; }; let _ = std::fs::read(\"../cap/unit.toml\"); true }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/build.rs",
+                "fn t() { let f = || return; let _ = f; let _ = std::fs::read(\"../cap/unit.toml\"); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/build.rs",
+                "fn t() { let f = || -> () { return; }; let _ = f; let _ = std::fs::read(\"../cap/unit.toml\"); }\n",
                 "`cap`",
             ),
             (
