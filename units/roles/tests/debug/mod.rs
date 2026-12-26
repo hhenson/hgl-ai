@@ -46,6 +46,22 @@ impl Fixture {
         f.git
             .run(&src, ["checkout", "-q", "--detach", "origin/q12-fix"])
             .unwrap();
+        // Keep the free player's request recording, with a reply for the debug tree.
+        let free = f.root.join("free/program");
+        fs::rename(&free, free.with_file_name("played")).unwrap();
+        script(
+            &free,
+            &format!(
+                r#"
+free/played "$@" >debug-released || {{ cat debug-released; exit 1; }}
+if [ -f debug-free-answer ]; then
+    cat debug-free-answer
+else
+    sed 's/host-a=demo=12=gate/{KEY}/' debug-released
+fi
+"#,
+            ),
+        );
         script(
             &f.root.join("bin/seat-claude"),
             r#"
@@ -397,22 +413,68 @@ fn a_tree_that_the_dead_turn_is_not_known_to_have_is_left_alone() {
 
 #[test]
 fn a_tree_that_is_not_given_back_leaves_the_round_end_owed() {
+    let req = of_run();
+    let user = json!({"kind":"turn","seat":req["seat"],"turn":req["turn_id"]});
+    let busy = |holder: Value| {
+        json!({"code":"in-use","error":"another user holds the tree","holder":holder})
+    };
+    let unconfirmed = format!("tree free did not confirm release of {KEY}");
+    for (answer, refusal) in [
+        (
+            json!({"key":"host-a=demo=12","freed":true}),
+            unconfirmed.as_str(),
+        ),
+        (json!({"key":KEY}), unconfirmed.as_str()),
+        (
+            json!({"code":"in-use","error":"another command holds the place lock"}),
+            "in-use",
+        ),
+        (busy(json!({})), "in-use"),
+        (
+            busy(json!({"kind":"turn","seat":req["seat"],"turn":"invalid"})),
+            "in-use",
+        ),
+        (busy(user.clone()), "in-use"),
+    ] {
+        let f = Fixture::debugger();
+        let success = f.root.join("debug-free-answer");
+        if refusal == "in-use" {
+            f.refuses("free", &answer);
+        } else {
+            fs::write(&success, answer.to_string()).unwrap();
+        }
+        let r = f.debugs(&req);
+        assert_eq!(r["outcome"], "failed", "{answer}: {r}");
+        names(&r, "the debug tree is not given back", &[]);
+        assert!(find(&r, "note.report").is_some() && find(&r, "evt.roles.done").is_some());
+        // The edits are on the forge all the same, and the report says where.
+        let head = f.tried();
+        assert_eq!(find(&r, "note.report").unwrap()["body"]["head"], head);
+        let end = json!({"head":head,"branch":"probe","commits":[head],"pushed":false,
+            "refusal":refusal});
+        assert_eq!(r["round_end"], end);
+        assert_eq!(r["handoff"]["role"]["owed"], true);
+        assert_eq!(read(f.record_file())["open"], true);
+
+        if refusal == "in-use" {
+            fs::remove_file(f.root.join("free-answer")).unwrap();
+        }
+        fs::write(&success, json!({"key":KEY,"freed":false}).to_string()).unwrap();
+        let r = f.turn(&owed_alone());
+        assert_eq!(r["owed_end"], f.paid(&head), "{r}");
+        assert_eq!(read(f.record_file())["open"], false);
+        assert_eq!(
+            f.free.runs().last().unwrap()["request"],
+            json!({"key":KEY,"user":user})
+        );
+    }
+
     let f = Fixture::debugger();
-    let busy = json!({"code":"in-use","error":"another command holds the place lock"});
-    f.refuses("free", &busy);
-    let r = f.debugs(&of_run());
-    assert_eq!(r["outcome"], "failed", "{r}");
-    names(&r, "the debug tree is not given back", &[]);
-    assert!(find(&r, "note.report").is_some() && find(&r, "evt.roles.done").is_some());
-    // The edits are on the forge all the same, and the report says where.
-    let head = f.tried();
-    assert_eq!(find(&r, "note.report").unwrap()["body"]["head"], head);
-    let end = json!({"head":head,"branch":"probe","commits":[head],"pushed":false,
-        "refusal":"in-use"});
-    assert_eq!(r["round_end"], end);
-    fs::remove_file(f.root.join("free-answer")).unwrap();
-    let r = f.turn(&owed_alone());
-    assert_eq!(r["owed_end"], f.paid(&head), "{r}");
+    f.refuses("free", &busy(json!({"kind":"build","build":BUILD})));
+    let r = f.debugs(&req);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert_eq!(r["round_end"]["pushed"], true);
+    assert_eq!(r["round_end"]["head"], f.tried());
     assert_eq!(read(f.record_file())["open"], false);
 }
 
