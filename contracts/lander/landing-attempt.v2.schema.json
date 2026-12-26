@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "landing-attempt.v2 (#6002): one train in the message of the commit pushed to `refs/lander/mark`. An example is the JSON value following `lander mark` and a blank line. The mark commit has the previous mark as its sole parent, or no parent for the first mark. One atomic push advances the mark and moves `main` directly from `base` to `tip`. No other ref moves. The receiver refuses both on any stale or unverifiable input. Keep landing-attempt.v1 for single landings and mark-only fences. Select by `v` and refuse an unknown version. Enable v2 writes only once the receiver and all recovery readers understand v2.",
+  "type": "object",
+  "properties": {
+    "v": {"const": 2},
+    "receiver": {
+      "description": "Identity of the destination repository's receiver, the same in every receiver-answer.v1. A copy or restored backup has another.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "nonce": {
+      "description": "Fresh for each attempt, including one with the same parent and members.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "land": {
+      "description": "One acceptance decision. While Git holds both refs, hold the Forge database and all source locks through commit or abort. Under those locks verify the receiver and that each PR remains open onto `main` with the stated source head, visit and facts. Check the combined hub evidence last. Never push a prefix or retry member by member.",
+      "type": "object",
+      "properties": {
+        "by": {"description": "Every member must pass its own rules. No evidence-free train.", "const": "rules"},
+        "base": {
+          "description": "The old main, against which the train was judged.",
+          "type": "string",
+          "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+          "minLength": 40,
+          "maxLength": 40
+        },
+        "tip": {
+          "description": "The new main. The receiver requires it to equal the last member's merge.",
+          "type": "string",
+          "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+          "minLength": 40,
+          "maxLength": 40
+        },
+        "tree": {
+          "description": "The exact tree that passed the shared gate on every required platform. The receiver checks that tip has this tree.",
+          "type": "string",
+          "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+          "minLength": 40,
+          "maxLength": 40
+        },
+        "members": {
+          "description": "In landing order, first to last. The reader rejects repeated PRs, heads or merges. Before pushing, save the ordered attempt with each PR's judgement. Confirm the tip on main from Git before publishing evt.lander.landed once per member in order, with its own merge, review and stable event ID. Resume after interruption without a second landing push.",
+          "type": "array",
+          "oneOf": [
+            {"const": [], "description": "An empty array matches both branches and is refused."},
+            {"type": "array"}
+          ],
+          "items": {
+            "description": "One receiver-question.v1 per PR before reading its evidence. Use that answer's head, visit and facts together.",
+            "type": "object",
+            "properties": {
+              "pr": {"description": "Pull request in the destination repository.", "type": "integer", "minimum": 1},
+              "head": {
+                "description": "The source commit judged for this PR.",
+                "type": "string",
+                "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+                "minLength": 40,
+                "maxLength": 40
+              },
+              "visit": {
+                "description": "Newest move of this source branch. Leaving the head and returning changes the visit.",
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "merge": {
+                "description": "The receiver verifies the commit's subject `Batch: merge #PR at HEAD` with this PR and full head, exactly two parents (previous member's merge or base first, this head second), and the clean Git merge tree of those parents.",
+                "type": "string",
+                "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+                "minLength": 40,
+                "maxLength": 40
+              },
+              "issues": {
+                "description": "Issues named in this PR's question, in this repository. Absent or empty means none.",
+                "type": "array",
+                "items": {"type": "integer", "minimum": 1}
+              },
+              "facts": {
+                "description": "Digest of Forge facts for this PR and its issues from receiver-answer.v1.",
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            },
+            "required": ["pr", "head", "visit", "merge", "facts"]
+          }
+        },
+        "evidence": {
+          "description": "One set of bounds for all members and the gate of the whole train.",
+          "type": "object",
+          "properties": {
+            "settings": {
+              "description": "SHA-256 of the bytes of file.lander.landing.v1 used for every member. The receiver also compares it where the same file is installed.",
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "hub": {
+              "description": "Bind every event subject, document and document set read for any member or the gate, including all risk and work revisions. Identical bounds can be shared. Never replace an earlier bound with a later one. The receiver requires an EVT bound and refuses streams outside contracts/receiver/hub.toml.",
+              "type": "array",
+              "oneOf": [
+                {"const": [], "description": "An empty array matches both branches and is refused."},
+                {"type": "array"}
+              ],
+              "items": {
+                "description": "As in landing-attempt.v1, refuse if the stream changed, lost coverage after this place or holds a later message matching this subject.",
+                "type": "object",
+                "properties": {
+                  "stream": {"description": "EVT or a document bucket's stream KV_doc_<unit>.", "type": "string", "pattern": "^[A-Za-z0-9_-]+$"},
+                  "subject": {"description": "A subject or filter, including $KV.doc_<unit>.<key> for a document.", "type": "string", "pattern": "^[^\\s]+$"},
+                  "after": {"description": "Document revision, EVT place read through, or stream tail before reading a set or absent key.", "type": "integer", "minimum": 0},
+                  "created": {"description": "Stream creation time from the hub.", "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"}
+                },
+                "required": ["stream", "subject", "after", "created"]
+              }
+            }
+          },
+          "required": ["settings", "hub"]
+        }
+      },
+      "required": ["by", "base", "tip", "tree", "members", "evidence"]
+    }
+  },
+  "required": ["v", "receiver", "nonce", "land"]
+}
