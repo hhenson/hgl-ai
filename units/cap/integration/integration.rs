@@ -8,6 +8,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
+#[path = "../tests/inputs/mod.rs"]
 mod inputs;
 
 /// The built command: `bin/hgl-ai` beside the pack's `tests/`, else Cargo's. A pack
