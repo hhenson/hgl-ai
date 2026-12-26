@@ -85,7 +85,7 @@ struct Unrun {
     /// When the next step is due, once this one has its answer.
     #[serde(default)]
     due: Option<Time>,
-    /// The controller is told of this step.
+    /// The escalation order for this step has been saved.
     #[serde(default)]
     told: bool,
     /// The controller was told of a step before, so nothing more is said.
@@ -618,10 +618,16 @@ impl routing::Routing {
         land.is_some_and(|l| l.wanted.take_if(|a| a.request == request).is_some())
     }
 
-    /// The controller is told what `attention` gave. Saved with that order.
+    /// Whether the refused gate has an escalation order saved with it.
+    pub(super) fn unrun_told(&self, now: &Visit) -> Option<bool> {
+        let land = self.step(Some(now))?;
+        land.unrun().map(|_| land.unrun.told)
+    }
+
+    /// Save the escalation marker with its order, before delivery.
     pub(super) fn told_controller(&mut self) {
         if let Some(land) = &mut self.land {
-            land.unrun.told |= land.unrun().is_some();
+            land.unrun.told = true;
         }
     }
 
