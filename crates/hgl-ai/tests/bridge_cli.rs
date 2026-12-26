@@ -1619,13 +1619,24 @@ fn a_cap_inside_a_turn_is_held_to_the_turn_cap() {
         return;
     }
     let d = Scratch::new("nested-cap");
+    // The default 20 GiB host reserve can refuse admission (125) on a small
+    // runner before the nested command starts. Keep the real cap limits.
+    let mut cfg = Config::new("test-host");
+    cfg.cap.reserve_gib = 0;
+    cfg.save(&d.0.join("cap.toml")).unwrap();
     let tmp = d.0.join("tmp");
     std::fs::create_dir_all(&tmp).unwrap();
-    let out = d.0.join("out");
-    let script = format!(
-        "\"$HGL\" cap 512M -- sh -c 'ls \"$TMPDIR\"; exec dd if=/dev/zero of=/dev/null bs=250M count=1 iflag=fullblock' > {o}.ls 2>/dev/null; echo $? > {o}",
-        o = out.display()
-    );
+    // A working user scope need not have the memory controller. Check in
+    // the turn itself, before running cap. Even an unlimited memory.max
+    // must reach the kill assertion.
+    let script = r#"
+cg=$(sed -n 's/^0:://p' /proc/self/cgroup) || exit 1
+if [ -z "$cg" ] || [ ! -e "/sys/fs/cgroup$cg/memory.max" ]; then
+    exit 77
+fi
+"$HGL" --config cap.toml cap 512M -- sh -c 'ls "$TMPDIR"; exec dd if=/dev/zero of=/dev/null bs=250M count=1 iflag=fullblock' > out.ls
+echo $? > out
+"#;
     let spec = CmdSpec {
         isolated: false,
         program: "sh".into(),
@@ -1658,15 +1669,19 @@ fn a_cap_inside_a_turn_is_held_to_the_turn_cap() {
         None,
         None,
     ));
-    assert_eq!(r.ended, Ended::Exited(0), "{}", r.stderr_tail);
     assert!(r.reaped);
+    if r.ended == Ended::Exited(77) {
+        eprintln!("skipped: the turn's systemd scope has no delegated cgroup v2 memory.max");
+        return;
+    }
+    assert_eq!(r.ended, Ended::Exited(0), "{}", r.stderr_tail);
     assert_eq!(
-        std::fs::read_to_string(&out).unwrap().trim(),
+        std::fs::read_to_string(d.0.join("out")).unwrap().trim(),
         "137",
         "the 250M allocation is killed under the turn's 128M: {}",
         r.stderr_tail
     );
-    let listing = std::fs::read_to_string(format!("{}.ls", out.display())).unwrap();
+    let listing = std::fs::read_to_string(d.0.join("out.ls")).unwrap();
     assert_eq!(
         listing
             .lines()
