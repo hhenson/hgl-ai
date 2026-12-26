@@ -7,7 +7,8 @@ use serde_json::Value;
 use std::time::Duration;
 
 use super::{
-    BumpRepo, PlanOpts, Release, TargetIdentity, config::TriggerKind, get, plan_snapshot, publish,
+    BumpRepo, Plan, PlanOpts, Release, TargetIdentity, config::TriggerKind, get, plan_snapshot,
+    publish,
 };
 use crate::{
     Error, Result, Settings,
@@ -117,6 +118,30 @@ impl std::fmt::Display for Report {
     }
 }
 
+/// A superseded tag belongs to the public repository. Version numbers are
+/// independent across named releases in that repository.
+#[derive(Clone, Serialize, Deserialize)]
+struct Supersession {
+    public_target: Option<TargetIdentity>,
+    name: String,
+    version: String,
+    tag: String,
+}
+
+impl Supersession {
+    fn excludes(&self, target: &TargetIdentity, plan: &Plan<'_>) -> bool {
+        // A profile rename changes neither the API repository nor the Git ref.
+        // A legacy record without a public pin is scoped to this journal.
+        self.public_target.as_ref().is_none_or(|prior| {
+            (!prior.git_digest.is_empty() && prior.git_digest == target.git_digest)
+                || (prior.provider == target.provider
+                    && prior.api_base.eq_ignore_ascii_case(&target.api_base)
+                    && prior.owner.eq_ignore_ascii_case(&target.owner)
+                    && prior.repo.eq_ignore_ascii_case(&target.repo))
+        }) && (self.tag == plan.tag || (self.name == plan.release && self.version == plan.next))
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Record {
     pub name: String,
@@ -141,6 +166,8 @@ pub(super) struct Record {
     status_after: Option<u64>,
     report: Option<Report>,
     done: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    supersessions: Vec<Supersession>,
     /// FORGE-17's fields (M's tree, R, the publication intent, supersession), kept as written.
     #[serde(flatten, default)]
     pub(super) extra: serde_json::Map<String, Value>,
@@ -152,23 +179,6 @@ impl Record {
 
     fn superseded(&self) -> bool {
         self.extra.get("superseded") == Some(&Value::Bool(true))
-    }
-
-    pub(super) fn check_replacement(&self, plan: &super::Plan<'_>, cancelled: bool) -> Result<()> {
-        if self.next != plan.next {
-            return Ok(());
-        }
-        // Older writers could supersede before landing. A new base alone
-        // does not mean the version in the source files has advanced.
-        if self.superseded() {
-            return Err(invalid(format!("version {} was superseded", plan.next)));
-        }
-        if cancelled && self.base == plan.main {
-            return Err(invalid(
-                "bump PR closed without merging; reopen it to resume this version",
-            ));
-        }
-        Ok(())
     }
 
     fn target_matches(&self, target: &ResolvedRepo, s: &Settings) -> bool {
@@ -239,6 +249,134 @@ pub fn publication_target(s: &Settings, repo: &str) -> Result<ResolvedRepo> {
         Ok(public)
     } else {
         Ok(s.resolved_repo(repo))
+    }
+}
+
+/// Keep the journal's exclusions even when its latest intent cannot be replayed.
+pub(super) struct Checkpoint {
+    saved: Option<Record>,
+    supersessions: Vec<Supersession>,
+    working: TargetIdentity,
+    public: Option<TargetIdentity>,
+}
+
+impl Checkpoint {
+    pub(super) fn read(
+        bytes: Option<&[u8]>,
+        s: &Settings,
+        working: &ResolvedRepo,
+        public: Option<&ResolvedRepo>,
+    ) -> Result<Self> {
+        let mut checkpoint = Self {
+            saved: None,
+            supersessions: Vec::new(),
+            working: TargetIdentity::of(working),
+            public: public.map(TargetIdentity::of),
+        };
+        let Some(bytes) = bytes else {
+            return Ok(checkpoint);
+        };
+        if public.is_some() {
+            serde_json::from_slice::<crate::release_back::version::VersionRecord>(bytes)
+                .map_err(|_| invalid("invalid version record on hub"))?
+                .validate()?;
+        }
+        let record: Record = serde_json::from_slice(bytes)
+            .map_err(|_| invalid("invalid release progress on hub"))?;
+        checkpoint.supersessions = record.supersessions.clone();
+        // Fold the last supersession into the next intent in the same revision
+        // check. This also covers records written before the landing check.
+        if record.superseded() {
+            checkpoint.supersessions.push(Supersession {
+                public_target: record.public_target.clone(),
+                name: record.name.clone(),
+                version: record.next.clone(),
+                tag: record.tag.clone(),
+            });
+        }
+        if record.target_matches(working, s)
+            && (record.public_target.is_none() || record.public_target == checkpoint.public)
+        {
+            checkpoint.saved = Some(record);
+        } else if !record.done {
+            return Err(invalid(
+                "an unfinished release belongs to a different forge profile or repository",
+            ));
+        }
+        Ok(checkpoint)
+    }
+
+    pub(super) fn intent_at_main(
+        &mut self,
+        latest: &str,
+        repo: &str,
+        name: &str,
+        config: &release::Config,
+    ) -> Result<&mut Option<Record>> {
+        // The head is checkpointed before publishing a branch. Only an
+        // untouched intent for a removed release can be replaced across names.
+        if let Some(r) = &self.saved
+            && !r.done
+        {
+            let untouched = r.head.is_none()
+                && r.pr.is_none()
+                && r.landed.is_none()
+                && !r.tag_intent
+                && !r.tagged
+                && r.report.is_none();
+            if untouched
+                && r.base != latest
+                && (r.name == name
+                    || (self.public.is_some() && config.select(repo, Some(&r.name)).is_err()))
+            {
+                self.saved = None;
+            } else if r.name != name {
+                return Err(invalid(
+                    "an unfinished release requires its original named configuration and revision",
+                ));
+            }
+        }
+        Ok(&mut self.saved)
+    }
+
+    pub(super) fn start(self, plan: Plan<'_>, created: String) -> Result<Record> {
+        if self.saved.as_ref().is_some_and(|r| !r.done) {
+            return Err(invalid("cannot replace an unfinished release"));
+        }
+        let target = self.public.as_ref().unwrap_or(&self.working);
+        if self
+            .supersessions
+            .iter()
+            .any(|prior| prior.excludes(target, &plan))
+        {
+            return Err(invalid(format!(
+                "version or tag for {} was superseded",
+                plan.next
+            )));
+        }
+        Ok(Record {
+            name: plan.release.into(),
+            base: plan.main,
+            current: plan.current,
+            next: plan.next,
+            tag: plan.tag,
+            target: Some(self.working),
+            public_target: self.public,
+            revision: plan.config_revision,
+            created,
+            merge_targets: plan.merge_targets.into_iter().map(str::to_owned).collect(),
+            head: None,
+            pr: None,
+            landed: None,
+            builds: None,
+            tag_intent: false,
+            tagged: false,
+            status_after: None,
+            report: None,
+            done: false,
+            supersessions: self.supersessions,
+            extra: serde_json::Map::new(),
+        })
     }
 }
 
@@ -449,47 +587,25 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
     let api = target.api();
     let fork = released_back(s, repo);
     guard.check("starting the release").await?;
+    let key = format!("bump.{repo}");
+    let entry = bus.build_get(&key).await?;
     let mut journal = Journal {
         bus,
-        key: format!("bump.{repo}"),
-        rev: 0,
+        key,
+        rev: entry.as_ref().map_or(0, |entry| entry.revision),
     };
-    let mut saved = match bus.build_get(&journal.key).await? {
-        Some(entry) => {
-            journal.rev = entry.revision;
-            if fork {
-                // Validate the publication fields on the same checkpoint as the bump.
-                serde_json::from_slice::<crate::release_back::version::VersionRecord>(&entry.value)
-                    .map_err(|_| invalid("invalid version record on hub"))?
-                    .validate()?;
-            }
-            Some(
-                serde_json::from_slice::<Record>(&entry.value)
-                    .map_err(|_| invalid("invalid release progress on hub"))?,
-            )
-        }
-        None => None,
-    };
+    let mut checkpoint = Checkpoint::read(
+        entry.as_ref().map(|entry| entry.value.as_slice()),
+        s,
+        &working,
+        fork.then_some(&target.resolved),
+    )?;
     if !super::config::component(name) {
         return Err(invalid("release name cannot form a safe version branch"));
     }
-    if let Some(r) = &saved
-        && (!r.target_matches(&working, s)
-            || r.public_target
-                .as_ref()
-                .is_some_and(|t| !fork || *t != TargetIdentity::of(&target.resolved)))
-    {
-        if !r.done {
-            return Err(invalid(
-                "an unfinished release belongs to a different forge profile or repository",
-            ));
-        }
-        // Never return a prior profile's completed report/URLs as a release on the new profile.
-        saved = None;
-    }
     // Publication is already verified. Replaying the status needs only
     // the authenticated report and cursor, even if its import was replaced.
-    if let Some(r) = saved.take_if(|r| !r.done && r.report.is_some()) {
+    if let Some(r) = checkpoint.saved.take_if(|r| !r.done && r.report.is_some()) {
         if r.name != name {
             return Err(invalid("an unfinished release requires its original name"));
         }
@@ -504,7 +620,8 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
         .landing_main_head(repo)
         .await
         .map_err(crate::redacted_gh_error("could not read main"))?;
-    if let Some(r) = &saved
+    let saved = checkpoint.intent_at_main(&latest, repo, name, opts.config)?;
+    if let Some(r) = saved.as_ref()
         && r.done
         && r.name == name
         && let Some(report) = &r.report
@@ -515,16 +632,15 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
     let mut recovering_merge = false;
     // A closed unmerged PR stays closed. Once its base is stale a fresh plan
     // uses a different branch. A merged PR always resumes publication.
-    if let Some(r) = &saved
+    if let Some(r) = saved.as_ref()
         && !r.done
-        && r.name == name
         && (r.base != latest || (fork && r.pr.is_some()))
         && r.landed.is_none()
+        && (r.pr.is_some() || r.head.is_some())
     {
         let prior = match r.pr {
             Some(n) => Some(n),
-            None if r.head.is_some() => prior_pr(forge, repo, &r.branch()).await?,
-            None => None,
+            None => prior_pr(forge, repo, &r.branch()).await?,
         };
         let stale = if let Some(n) = prior {
             let pr = bump_pull(forge, repo, n, r, &full, &author.login).await?;
@@ -553,7 +669,7 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
             true
         };
         if stale {
-            saved = None;
+            *saved = None;
         }
     }
     // A reopened PR on the same base still owns its deterministic branch.
@@ -568,7 +684,7 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
                 && r.extra.get("cancelled") == Some(&Value::Bool(true))
         });
     if cancelled
-        && let Some(r) = &mut saved
+        && let Some(r) = saved.as_mut()
         && let Some(n) = r.pr
     {
         let pr = bump_pull(forge, repo, n, r, &full, &author.login).await?;
@@ -580,12 +696,11 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
     // Only an authenticated journal can override the active import. A lost
     // push reply leaves tag_intent set even before tagged is checkpointed.
     let pinned;
-    let config = if let Some(r) = &saved
+    let config = if let Some(r) = saved.as_ref()
         && !r.done
     {
-        if r.name != name
-            || (r.revision != opts.revision
-                && !(r.tag_intent || recovering_merge || (fork && r.landed.is_some())))
+        if r.revision != opts.revision
+            && !(r.tag_intent || recovering_merge || (fork && r.landed.is_some()))
         {
             return Err(invalid(
                 "an unfinished release requires its original named configuration and revision",
@@ -615,7 +730,7 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
         opts.merge
     };
     if fork
-        && let Some(r) = &saved
+        && let Some(r) = saved.as_ref()
         && r.name == name
         && let Some(merged) = &r.landed
         && (!r.done || (merged == &latest && !r.superseded()))
@@ -655,31 +770,19 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
             merge,
         };
         let plan = plan_snapshot(forge, author.public.as_ref(), req).await?;
-        if let Some(previous) = &saved {
-            previous.check_replacement(&plan, cancelled)?;
+        if cancelled
+            && saved
+                .as_ref()
+                .is_some_and(|r| r.base == plan.main && r.next == plan.next)
+        {
+            return Err(invalid(
+                "bump PR closed without merging; reopen it to resume this version",
+            ));
         }
-        let r = Record {
-            name: name.into(),
-            base: plan.main,
-            current: plan.current,
-            next: plan.next,
-            tag: plan.tag,
-            target: Some(TargetIdentity::of(&working)),
-            public_target: fork.then(|| TargetIdentity::of(&target.resolved)),
-            revision: plan.config_revision,
-            created: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            merge_targets: plan.merge_targets.into_iter().map(str::to_owned).collect(),
-            head: None,
-            pr: None,
-            landed: None,
-            builds: None,
-            tag_intent: false,
-            tagged: false,
-            status_after: None,
-            report: None,
-            done: false,
-            extra: serde_json::Map::new(),
-        };
+        let r = checkpoint.start(
+            plan,
+            Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        )?;
         let active = bus
             .build_get(&release::config_key(repo))
             .await?
