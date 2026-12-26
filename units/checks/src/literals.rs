@@ -23,7 +23,7 @@ use regex::Regex;
 use crate::{
     finding::{Finding, Report},
     options::Options,
-    rust_source::{mask_rust_tests, re, string_spans, unescape},
+    rust_source::{Span, mask_rust_tests, re, string_spans, unescape},
     source::Input,
 };
 
@@ -167,11 +167,12 @@ struct Hit {
     literal: String,
 }
 
+fn normalize_dots(text: &str) -> String {
+    text.replace(r"\.", ".").replace("[.]", ".")
+}
+
 fn normalize(text: &str) -> String {
-    text.replace(r"\\", "\\")
-        .replace(r"\.", ".")
-        .replace(r"\/", "/")
-        .replace("[.]", ".")
+    normalize_dots(&text.replace(r"\\", "\\").replace(r"\/", "/"))
 }
 
 fn placeholder_segment(value: &str) -> bool {
@@ -270,23 +271,45 @@ struct Finder<'a> {
     protocol: &'a BTreeSet<String>,
     text: &'a str,
     lines: &'a [(usize, usize)],
+    strings: &'a [(usize, usize)],
     spelled_escapes: bool,
     seen: BTreeSet<(String, usize, usize)>,
     findings: Vec<Hit>,
 }
 
 impl Finder<'_> {
+    fn string_at(&self, offset: usize) -> Option<(usize, usize)> {
+        let index = self.strings.partition_point(|&(open, _)| open <= offset);
+        let &(open, close) = self.strings.get(index.checked_sub(1)?)?;
+        (offset <= close).then_some((open, close))
+    }
+
+    fn paired_quotes(&self, left: usize, right: usize) -> bool {
+        match (self.string_at(left), self.string_at(right)) {
+            (None, None) => true,
+            (Some((open, close)), Some(other)) if (open, close) == other => {
+                // A quoted field in embedded text can have two interior delimiters.
+                // A Rust string delimiter can only pair with its own other end.
+                (left == open) == (right == close)
+            }
+            _ => false,
+        }
+    }
+
     fn apply(&mut self, rule: Rule) {
         let (regex, category, left, right, quoted) = rule.pattern();
         let mut pos = 0;
         while let Some(caps) = regex.captures_at(self.text, pos) {
             let matched = caps.get(0).unwrap();
             let bytes = self.text.as_bytes();
+            let value = caps.get(if quoted { 2 } else { 1 }).unwrap();
             if !(boundary(matched.start().checked_sub(1).map(|i| bytes[i]), left)
                 || matches!(rule, Rule::Home)
                     && after_option_or_escape(bytes, matched.start(), self.spelled_escapes))
                 || !boundary(bytes.get(matched.end()).copied(), right)
                 || (quoted && bytes[matched.start()] != bytes[matched.end() - 1])
+                || ((quoted || rule.is_quoted_field())
+                    && !self.paired_quotes(value.start() - 1, value.end()))
             {
                 // A rejected match must not consume candidates that begin inside it.
                 pos = matched.start()
@@ -298,8 +321,16 @@ impl Finder<'_> {
                 continue;
             }
             pos = matched.end();
-            let value = caps.get(if quoted { 2 } else { 1 }).unwrap();
             let literal = value.as_str();
+            let host;
+            let literal = if matches!(rule, Rule::Domain | Rule::DomainSuffix)
+                && literal.contains(['[', '\\'])
+            {
+                host = normalize_dots(literal);
+                host.as_str()
+            } else {
+                literal
+            };
             let lower = literal.to_ascii_lowercase();
             let tld = lower
                 .split(':')
@@ -382,6 +413,17 @@ enum Rule {
 }
 
 impl Rule {
+    fn is_quoted_field(self) -> bool {
+        matches!(
+            self,
+            Self::OwnerField
+                | Self::SeatField
+                | Self::ModelField
+                | Self::BranchField
+                | Self::RepoField
+        )
+    }
+
     fn pattern(
         self,
     ) -> (
@@ -402,7 +444,7 @@ impl Rule {
             ),
             Domain => (
                 re!(
-                    r###"(?i)((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63})(?::[1-9][0-9]{0,4})?)"###
+                    r###"(?i)((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.|\\\.|\[\.\]))+(?:[a-z]{2,63})(?::[1-9][0-9]{0,4})?)"###
                 ),
                 "host",
                 "a-z0-9_.-",
@@ -410,9 +452,9 @@ impl Rule {
                 false,
             ),
             DomainSuffix => (
-                re!(r###"(?i)((?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?){2,})"###),
+                re!(r###"(?i)((?:(?:\.|\\\.|\[\.\])[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?){2,})"###),
                 "host",
-                "a-z0-9_-",
+                "a-z0-9_-\\",
                 "a-z0-9_-",
                 false,
             ),
@@ -584,6 +626,7 @@ fn findings(
     text: &str,
     protocol: &BTreeSet<String>,
     lines: &[(usize, usize)],
+    strings: &[(usize, usize)],
     spelled_escapes: bool,
 ) -> Vec<Hit> {
     use Rule::*;
@@ -591,6 +634,7 @@ fn findings(
         protocol,
         text,
         lines,
+        strings,
         spelled_escapes,
         seen: BTreeSet::new(),
         findings: Vec::new(),
@@ -661,12 +705,13 @@ fn append_lines(text: &mut String, lines: &mut Vec<(usize, usize)>, line: &mut u
     text.push_str(chunk);
 }
 
-fn rust_text(source: &str) -> (String, Vec<(usize, usize)>) {
+fn rust_text(source: &str) -> (String, Vec<(usize, usize)>, Vec<Span>) {
     let source = mask_rust_tests(source);
     let mut text = String::new();
     let mut lines = vec![(0, 1)];
     let mut line = 1;
     let mut cursor = 0;
+    let mut strings = Vec::new();
     for ((start, end), body, raw) in string_spans(&source) {
         append_lines(
             &mut text,
@@ -675,6 +720,7 @@ fn rust_text(source: &str) -> (String, Vec<(usize, usize)>) {
             &normalize(&source[cursor..start]),
         );
         // Keep the quotes so field and quoted-value rules still see the assignment.
+        let open = text.len();
         text.push('"');
         if raw {
             append_lines(&mut text, &mut lines, &mut line, body);
@@ -686,6 +732,7 @@ fn rust_text(source: &str) -> (String, Vec<(usize, usize)>) {
             });
             text.push_str(&decoded);
         }
+        strings.push((open, text.len()));
         text.push('"');
         cursor = end;
     }
@@ -695,7 +742,7 @@ fn rust_text(source: &str) -> (String, Vec<(usize, usize)>) {
         &mut line,
         &normalize(&source[cursor..]),
     );
-    (text, lines)
+    (text, lines, strings)
 }
 
 /// The findings of one file's text; a Rust file's test code is masked first.
@@ -704,7 +751,7 @@ fn file_findings(path: &str, text: &str, protocol: &BTreeSet<String>) -> Vec<Hit
         return Vec::new();
     }
     let rust = path.ends_with(".rs");
-    let (text, lines) = if rust {
+    let (text, lines, strings) = if rust {
         rust_text(text)
     } else {
         let text = normalize(text);
@@ -713,9 +760,9 @@ fn file_findings(path: &str, text: &str, protocol: &BTreeSet<String>) -> Vec<Hit
             .enumerate()
             .map(|(index, start)| (start, index + 1))
             .collect();
-        (text, lines)
+        (text, lines, Vec::new())
     };
-    let mut hits = findings(&text, protocol, &lines, !rust);
+    let mut hits = findings(&text, protocol, &lines, &strings, !rust);
     // The `repo` of a recipe.toml and a tests.toml is this repository's name
     // (file.builder.recipe.v1 requires it): in those two files alone.
     if matches!(path.rsplit('/').next(), Some("recipe.toml" | "tests.toml")) {
@@ -887,6 +934,40 @@ const URL: &str = "nats://\
             )])
             .is_empty()
         );
+    }
+
+    #[test]
+    fn rust_regexes_with_escaped_dots_still_report_hosts() {
+        let path = "units/demo/src/lib.rs";
+        for source in [
+            r#"const PATTERN: &str = r"^runtime[.]corp[.]net$";"#,
+            r#"const PATTERN: &str = r"^runtime\.corp\.net$";"#,
+            r#"const PATTERN: &str = "^runtime\\.corp\\.net$";"#,
+        ] {
+            let result = found(&[(path, source)]);
+            assert_eq!(result, [format!("{path}:1 host runtime.corp.net")]);
+        }
+    }
+
+    #[test]
+    fn rust_field_values_keep_their_literal_delimiters() {
+        let path = "units/demo/src/lib.rs";
+        for source in [
+            r#"let owner = "alicecorp\"";"#,
+            r#"let owner = "\"alicecorp";"#,
+            r##"let owner = r#"alicecorp""#;"##,
+        ] {
+            let result = found(&[(path, source)]);
+            assert!(result.is_empty(), "{source}: {result:?}");
+        }
+        for source in [
+            r#"let owner = "alicecorp";"#,
+            r##"let owner = r#"alicecorp"#;"##,
+            r##"let config = r#"owner = "alicecorp""#;"##,
+        ] {
+            let result = found(&[(path, source)]);
+            assert_eq!(result, [format!("{path}:1 owner alicecorp")]);
+        }
     }
 
     #[test]
