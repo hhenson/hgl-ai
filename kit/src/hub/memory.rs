@@ -38,10 +38,10 @@ use crate::hub::nats::{bucket, check_under};
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
     Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
-    Result, Revision, Revisions, Seat, SendReceipt, StreamState, bucket_made_again, check_durable,
-    check_event_filters, check_inbox_filters, check_kv_key, check_message_stream, check_name,
-    control_inbox_filters, covers, event_step, first_after, gap_before, is_host, is_token, matches,
-    reply_kind, stream_and_subject, unit_of,
+    Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
+    check_durable, check_event_filters, check_inbox_filters, check_kv_key, check_message_stream,
+    check_name, control_inbox_filters, covers, event_step, first_after, gap_before, is_host,
+    is_token, matches, reply_kind, stream_and_subject, unit_of,
 };
 use crate::testing::layout::DUPLICATE_WINDOW;
 use crate::way::is_late;
@@ -1102,20 +1102,33 @@ impl MemoryClient {
             };
             if stream == REQUESTS && !msg.env.passed {
                 // The id is bound to what its sender first fixed, also once it is taken.
-                let first = state.ids.get(&key).and_then(|(_, order)| {
-                    let first = state.messages.iter().find(|m| m.order == *order)?;
-                    first.decode().ok()
+                let first = state.ids.get(&key).and_then(|(place, order)| {
+                    if let Some((target, _)) = state.removed_reply_routes.get(place) {
+                        return Some((target.binding.clone(), target.subject.clone()));
+                    }
+                    let first = state
+                        .messages
+                        .iter()
+                        .find(|m| m.order == *order)?
+                        .decode()
+                        .ok()?;
+                    Some((binding(&first), first.env.reply?))
                 });
-                if let Some(first) = &first
-                    && (first.env.fixed() != msg.env.fixed() || first.body != msg.body)
+                if let Some((bound, _)) = &first
+                    && *bound != binding(msg)
                 {
                     return Err(HubError::Invalid(format!(
                         "{id} names another request to {subject}"
                     )));
                 }
                 msg.env.reply = match (&live, first) {
-                    (Some(_), Some(first)) => first.env.reply,
-                    _ => Some(format!("_INBOX.{}.{}", self.identity, state.order + 1)),
+                    (Some(_), Some((_, reply))) => Some(reply),
+                    (Some(_), None) => {
+                        return Err(HubError::NoRoute(format!(
+                            "request {id} has no saved reply subject"
+                        )));
+                    }
+                    (None, _) => Some(format!("_INBOX.{}.{}", self.identity, state.order + 1)),
                 };
             }
             match live {
@@ -1587,6 +1600,7 @@ impl Hub for MemoryClient {
     }
 
     async fn replace_reply(&self, target: &ReplyTarget, body: Value) -> Result<()> {
+        target.check()?;
         let routed = {
             let state = self.hub.lock();
             if let Some((saved, subject)) = state.removed_reply_routes.get(&target.place) {
@@ -1871,7 +1885,12 @@ mod tests {
         assert!(hub.stored().iter().all(|saved| saved.place != place));
 
         let mut wrong_binding = target.clone();
-        wrong_binding.binding.push('0');
+        let first = if target.binding.starts_with('0') {
+            "1"
+        } else {
+            "0"
+        };
+        wrong_binding.binding.replace_range(..1, first);
         let mut wrong_place = target.clone();
         wrong_place.place = Place::new(REQUESTS, place.seq + 1);
         for forged in [wrong_binding, wrong_place] {
@@ -1883,6 +1902,88 @@ mod tests {
         let new = json!({"id": "r", "state": "done", "value": "new"});
         unit.replace_reply(&target, new.clone()).await.unwrap();
         assert_eq!(hub.take_reply(target.subject()).unwrap().body, new);
+    }
+
+    #[tokio::test]
+    async fn an_ask_again_reads_its_own_replacement_after_req_removal() {
+        let (hub, clock) = MemoryHub::scripted();
+        hub.only("req.a.x", &["op"]);
+        let asker = hub.connect("op");
+        let unit = hub.connect("a");
+        let mut requests = unit.requests("a").await.unwrap();
+        let until = clock.now() + chrono::Duration::seconds(30);
+        let draft = |id| Draft::new("req.a.x", json!({"key": id})).id(id);
+        let response = |id| json!({"id": id, "state": "done", "value": id});
+        let replace_a = async {
+            let got = requests.next().await.unwrap().unwrap();
+            let target = got.message.as_ref().unwrap().reply_target().unwrap();
+            hub.remove(got.place());
+            unit.replace_reply(&target, response("a")).await.unwrap();
+            target
+        };
+        let (original, target) = tokio::join!(asker.request(draft("a"), until), replace_a);
+        assert!(matches!(original, Ok(Answer::Reply(reply)) if reply.body == response("a")));
+
+        let serve_b = async {
+            let delivery = requests.next().await.unwrap().unwrap();
+            let request = delivery.message.as_ref().unwrap();
+            assert_eq!(request.env.id, "b");
+            assert_ne!(request.env.reply.as_deref(), Some(target.subject()));
+            unit.answer(request, response("b")).await.unwrap();
+            delivery.ack().await.unwrap();
+        };
+        let (again, next, ()) = tokio::join!(
+            asker.request(draft("a"), until),
+            asker.request(draft("b"), until),
+            serve_b,
+        );
+        assert!(matches!(again, Ok(Answer::Reply(reply)) if reply.body == response("a")));
+        assert!(matches!(next, Ok(Answer::Reply(reply)) if reply.body == response("b")));
+
+        let changed = Draft::new("req.a.x", json!({"key": "changed"})).id("a");
+        let mut rejected = std::pin::pin!(asker.request(changed, until));
+        assert!(matches!(
+            futures::poll!(&mut rejected),
+            std::task::Poll::Ready(Err(HubError::Invalid(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn event_records_cannot_be_saved_reply_targets() {
+        let (hub, clock) = MemoryHub::scripted();
+        let (mut env, body) = Draft::new("evt.a.x", json!({})).id("e").stamp("a", &clock);
+        let subject = "_INBOX.a.event";
+        env.reply = Some(subject.into());
+        let mut event = Message {
+            env,
+            body,
+            place: Place::new(EVENTS, 0),
+        };
+        event.place = hub.inject(&event.env.kind, event.encode());
+        let target = ReplyTarget {
+            kind: event.env.kind.clone(),
+            id: event.env.id.clone(),
+            subject: subject.into(),
+            binding: crate::hub::binding(&event),
+            place: event.place.clone(),
+            about: None,
+        };
+        let unit = hub.connect("a");
+        assert!(matches!(
+            unit.replace_reply(&target, json!({"id": "e", "state": "done"}))
+                .await,
+            Err(HubError::Invalid(_))
+        ));
+        assert!(hub.take_reply(subject).is_none());
+        assert!(matches!(event.reply_target(), Err(HubError::Invalid(_))));
+        let mut request_kind = event.clone();
+        request_kind.env.kind = "req.a.x".into();
+        assert!(matches!(
+            request_kind.reply_target(),
+            Err(HubError::Invalid(_))
+        ));
+        event.place = Place::new(REQUESTS, 1);
+        assert!(matches!(event.reply_target(), Err(HubError::Invalid(_))));
     }
 
     #[tokio::test]

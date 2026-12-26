@@ -155,8 +155,8 @@ A unit names its requests that change nothing: `Service::read_only(&["artifact"]
 neither `request-claim` nor `request-host`.
 
 - In time, each delivery goes to the unit and is answered again.
-- Late, it is refused, also where an earlier delivery was in time. That refusal does not
-  replace a reply that is there.
+- A late delivery goes to `Unit::late_request`, including after an earlier in-time
+  delivery. Its default refusal preserves any reply already stored for the request.
 - With no `request-claim`, another body under a used id is not refused for the id.
 - With no host named, `Unit::request_host` is read at each delivery. The pass to another host
   stays single by the hub: it stores a pass once for its kind and id within the duplicate
@@ -165,6 +165,9 @@ neither `request-claim` nor `request-host`.
   beside its pass, and a pass repeated after the window is one more read.
 
 Every other request keeps its documents, so name only one that writes nothing.
+For either kind of request, returning `Ok(false)` from `Unit::answer_or_later` gives
+back that delivery for retry after `Service::retry`. The service continues handling
+other requests.
 
 ## A command in a turn
 

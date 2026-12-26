@@ -792,6 +792,7 @@ impl NatsHub {
     }
 
     async fn answer_target(&self, target: &ReplyTarget, body: Value, first: bool) -> Result<()> {
+        target.check()?;
         let (id, kind, subject) = (&target.id, &target.kind, &target.subject);
         // `reply.v1`: it names the request it answers.
         if body.get("id").and_then(Value::as_str) != Some(id.as_str()) {
@@ -804,9 +805,7 @@ impl NatsHub {
         let rest = subject.strip_prefix(&format!("{REPLY_PREFIX}.{unit}."));
         let tokens: Vec<&str> = rest.unwrap_or_default().split('.').collect();
         let ours = match tokens[..] {
-            [nkey, _] if kind.starts_with("req.") && is_token(nkey) => {
-                *subject == reply_subject(unit, nkey, kind, id)
-            }
+            [nkey, _] if is_token(nkey) => *subject == reply_subject(unit, nkey, kind, id),
             _ => false,
         };
         if !ours {

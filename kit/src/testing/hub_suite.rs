@@ -131,6 +131,7 @@ pub async fn run(f: &dyn Fixture) {
     refuses_bad_seat_stamps(f).await;
     answers_a_request(f).await;
     answers_first_only_where_none(f).await;
+    Box::pin(rejects_malformed_binding_without_replacing_reply(f)).await;
     Box::pin(saved_reply_targets_outlive_their_requests(f)).await;
     Box::pin(keeps_request_intake(f)).await;
     Box::pin(requests_by_host(f)).await;
@@ -1160,6 +1161,37 @@ pub async fn answers_first_only_where_none(f: &dyn Fixture) {
         // Kept until now: a retry joins a request that is not yet acknowledged.
         got.ack().await.unwrap();
     }
+}
+
+pub async fn rejects_malformed_binding_without_replacing_reply(f: &dyn Fixture) {
+    let asker = f.connect("asker").await;
+    let unit = f.connect("answerer").await;
+    let id = "malformed-binding";
+    let until = f.clock().now() + chrono::Duration::seconds(30);
+    let draft = || Draft::new("req.answerer.add", json!({})).id(id);
+    let prior = Reply::value(json!("prior reply")).body(id);
+    let mut requests = unit.requests("answerer").await.unwrap();
+    let publish = async {
+        let delivery = next(&mut requests).await;
+        let request = delivery.message.as_ref().unwrap();
+        unit.answer(request, prior.clone()).await.unwrap();
+        (request.reply_target().unwrap(), delivery)
+    };
+    let (answer, (target, delivery)) = tokio::join!(asker.request(draft(), until), publish);
+    assert_eq!(reply(answer).body, prior);
+
+    let mut too_long = target.clone();
+    too_long.binding.push('0');
+    let mut malformed = target;
+    malformed.binding.replace_range(..1, "g");
+    for forged in [too_long, malformed] {
+        assert!(matches!(
+            unit.replace_reply(&forged, Reply::done().body(id)).await,
+            Err(HubError::Invalid(_))
+        ));
+        assert_eq!(reply(asker.request(draft(), until).await).body, prior);
+    }
+    delivery.ack().await.unwrap();
 }
 
 pub async fn saved_reply_targets_outlive_their_requests(f: &dyn Fixture) {

@@ -572,6 +572,30 @@ impl ReplyTarget {
     pub fn subject(&self) -> &str {
         &self.subject
     }
+
+    fn check_route(kind: &str, place: &Place) -> Result<()> {
+        check_name("req", kind)?;
+        if place.stream != memory::REQUESTS {
+            return Err(HubError::Invalid(format!("{place} is not a request place")));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        Self::check_route(&self.kind, &self.place)?;
+        if self.binding.len() != 64
+            || !self
+                .binding
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        {
+            return Err(HubError::Invalid(format!(
+                "request {} has an invalid reply binding",
+                self.id
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// The form on the hub: the place is the hub's and is not in the bytes. A message is
@@ -606,6 +630,7 @@ enum NoteTarget<'a> {
 impl Message {
     /// Keep enough of this request to replace its reply after the request itself is gone.
     pub fn reply_target(&self) -> Result<ReplyTarget> {
+        ReplyTarget::check_route(&self.env.kind, &self.place)?;
         let subject =
             self.env.reply.clone().ok_or_else(|| {
                 HubError::NoRoute(format!("request {} has no reply", self.env.id))

@@ -177,7 +177,8 @@ pub trait Unit: Send + Sync + 'static {
         self.answer(ctx, msg, reply).await.map(|()| true)
     }
 
-    /// A read-only request after its deadline. The default sends the kit's late refusal.
+    /// Choose the reply to a read-only request after its deadline. `None` uses the kit's
+    /// late refusal.
     fn late_request(&self, _msg: &Message) -> Option<Reply> {
         None
     }
@@ -220,8 +221,8 @@ pub struct Status {
     /// The place of each request settled: answered, passed on, moved to another instance
     /// before this one took it, or unread.
     pub settled: Vec<Place>,
-    /// The ids of the overrides asked again later: another instance or request took
-    /// them, or what they act on, first; or the unit's own way answered not yet.
+    /// The ids of deliveries returned for retry. A reply can be deferred by
+    /// [`Unit::answer_or_later`], and an override can wait for its claim or way.
     pub deferred: Vec<String>,
 }
 
@@ -295,8 +296,9 @@ impl Service {
 
     /// The unit's own requests that only read, by the name after `req.<unit>.` (none by
     /// default): one changes nothing, however often it is asked. The kit keeps no document
-    /// of it. Taken in time it goes to the unit at each delivery; late, it is refused, also
-    /// where an earlier delivery was in time.
+    /// of it. Taken in time, each delivery goes to [`Unit::request`]. A late delivery goes
+    /// to [`Unit::late_request`], including after an earlier in-time delivery. The default
+    /// late refusal preserves a reply already stored for the request.
     pub fn read_only(mut self, requests: &[&str]) -> Self {
         self.read_only = requests.iter().map(|r| (*r).to_owned()).collect();
         self
@@ -330,8 +332,8 @@ impl Service {
         self
     }
 
-    /// How long a stuck message waits before it is tried again, on the hub's clock; and
-    /// an override left for another instance, or whose way answered not yet.
+    /// How long a stuck message, a deferred reply, or an override left waiting takes
+    /// before it is tried again, on the hub's clock.
     pub fn retry(mut self, every: chrono::Duration) -> Self {
         self.retry = every;
         self
