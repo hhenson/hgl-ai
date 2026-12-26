@@ -406,7 +406,8 @@ async fn each_owner_field_changes_only_through_an_owner_channel() {
     for field in ["host", "user", "runtime"] {
         let mut moved = limits.clone();
         moved[field] = json!("other");
-        refuse_intact(&ctx, &controller(set("move", "accounts.a", moved))).await;
+        let edit = controller(set(&format!("move-{field}"), "accounts.a", moved));
+        refuse_intact(&ctx, &edit).await;
     }
     refuse_intact(&ctx, &controller(set("drop", "accounts", Value::Null))).await;
     assert_eq!(current(&ctx).await["accounts"]["a"], limits);

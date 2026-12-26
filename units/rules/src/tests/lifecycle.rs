@@ -180,7 +180,8 @@ async fn a_revert_restores_a_retired_rule_but_does_not_revive_it() {
     .await;
     ok(&ctx, &revert("gone", &end["revision"])).await;
     assert_eq!(row(&ctx).await, retired);
-    refuse_for(&ctx, &undo, "retired").await;
+    let undo_restored = on(FIRST, revert("undo-restored", &active["revision"]));
+    refuse_for(&ctx, &undo_restored, "retired").await;
     ok(&ctx, &revert("shadow", &added["revision"])).await;
     assert_eq!(row(&ctx).await, shadow());
     ok(&ctx, &revert("over", &end["revision"])).await;
