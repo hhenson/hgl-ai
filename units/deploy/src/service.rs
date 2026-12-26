@@ -427,6 +427,10 @@ impl Deploy {
                 _ => continue,
             };
             // One command per unit. The active flight takes precedence.
+            let std::collections::btree_map::Entry::Vacant(entry) = p.ways.entry(op.unit.clone())
+            else {
+                continue;
+            };
             let pin = ways::pin(&op.unit, &op.prior, &f.prior_build, &now);
             if blocked.is_none()
                 && p.flight
@@ -438,7 +442,8 @@ impl Deploy {
                     op.unit, op.host
                 ));
             }
-            p.ways.entry(op.unit.clone()).or_insert(pin);
+            p.pin_orders.insert(op.unit.clone(), f.id().into());
+            entry.insert(pin);
         }
         Ok(blocked)
     }
@@ -449,6 +454,7 @@ impl Deploy {
         }
         let proof = self.proof(h);
         p.ways.clear();
+        p.pin_orders.clear();
         p.no_way.clear();
         p.turn = None;
         p.targets.clear();

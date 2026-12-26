@@ -79,6 +79,7 @@ async fn ended(f: &Fleet, p: &Plan) {
     assert_eq!(rolled_back(f), 1);
     let settled = f.tick().await;
     assert!(settled.ended.is_empty());
+    assert!(settled.pin_orders.is_empty());
     assert!(settled.flight.is_none());
     // A failed build may still have an override, but its pin needs no repair.
     assert!(
@@ -319,24 +320,75 @@ async fn a_refused_pin_can_be_repaired_after_the_flight_is_lost() {
     running.stop().await.unwrap();
 }
 
-async fn manual_conflict() -> (Fleet, hgl_ai_kit::Running, Plan, Fake, Value) {
-    let (f, running, p, mut local) = rollback().await;
+async fn roll_into_conflict(f: &Fleet, p: &Plan, local: &mut Fake, manual: &Value) {
     local.answer = Some(Default::default());
-    let manual = json!({"version":OLD,"build":BUILD,"reason":"hold","by":"owner","at":BOOT});
     let change = async {
         let [asked, answer] = local.answer.as_ref().unwrap();
         asked.notified().await;
-        set_pin(&f, manual.clone()).await;
+        set_pin(f, manual.clone()).await;
         answer.notify_one();
     };
     tokio::select! {
-        (r, ()) = async { tokio::join!(f.apply(&p, &local), change) } => r.unwrap(),
+        (r, ()) = async { tokio::join!(f.apply(p, local), change) } => r.unwrap(),
         _ = f.answer("rules", SET_RULE, Value::Null) => panic!("asked over the pin"),
     }
     assert!(pin_calls(&f.memory.as_ref().unwrap().0).is_empty());
-    assert_eq!(record(&f).await["pending"], p.flight.as_ref().unwrap().id());
-    assert_eq!(rolled_back(&f), 0);
+    assert_eq!(record(f).await["pending"], p.flight.as_ref().unwrap().id());
+    assert_eq!(rolled_back(f), 0);
+}
+
+async fn manual_conflict() -> (Fleet, hgl_ai_kit::Running, Plan, Fake, Value) {
+    let (f, running, p, mut local) = rollback().await;
+    let manual = json!({"version":OLD,"build":BUILD,"reason":"hold","by":"owner","at":BOOT});
+    roll_into_conflict(&f, &p, &mut local, &manual).await;
     (f, running, p, local, manual)
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_ended_order_owns_the_pin_repair_while_the_same_unit_rolls_elsewhere() {
+    let (f, running) = memory().await;
+    let (p, id) = ends::two_hosts(&f).await;
+    let manual = json!({"version":MAIN,"build":BUILD,"reason":"hold","by":"owner","at":BOOT});
+    roll_into_conflict(&f, &p, &mut Fake::new(true), &manual).await;
+    ways::lose_the_flight(&f).await;
+    let shown = f.tick().await;
+    assert_eq!(shown.ended["demo"].id(), id);
+    let active = shown.flight.as_ref().unwrap().op();
+    assert_eq!(active.host, "other");
+    assert_eq!(active.unit, "builder");
+    let pin = &shown.ways["builder"];
+    assert!(pin.starts_with("hgl-ai rules set pins.builder ") && pin.contains(BASE));
+    for host in [Some("demo"), None, Some("other")] {
+        let mut args = vec!["deploy".into(), "status".into(), "--stalled".into()];
+        if let Some(name) = host {
+            args.extend(["--host".into(), name.into()]);
+        }
+        let status = hgl_ai_deploy::command(f.hub("operator"), &args)
+            .await
+            .unwrap();
+        let set = &status["set"];
+        assert!(
+            set["flight"].is_null(),
+            "{host:?} included the healthy flight"
+        );
+        assert!(
+            status["hosts"]["doc.deploy.host.other"].is_null(),
+            "{host:?} included other, stall {}",
+            set["stalled"]["builder"]
+        );
+        if host == Some("other") {
+            assert!(set["ways"]["builder"].is_null());
+            assert!(set["pin_orders"]["builder"].is_null());
+            assert!(set["stalled"]["builder"].is_null());
+            assert!(set["ended"]["demo"].is_null());
+        } else {
+            assert_eq!(set["ways"]["builder"], *pin);
+            assert_eq!(set["pin_orders"]["builder"], id);
+            assert_eq!(set["ended"]["demo"]["signed"]["order"]["id"], id);
+            assert_eq!(status["hosts"][HOST]["units"]["builder"]["pending"], id);
+        }
+    }
+    running.stop().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
