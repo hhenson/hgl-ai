@@ -1,0 +1,7 @@
+repo = "hgl-ai"
+unit = "scheduler"
+
+[pack]
+targets = [
+    "integration",
+]

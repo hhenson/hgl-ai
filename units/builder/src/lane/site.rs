@@ -1,12 +1,55 @@
 //! Operations at the execution site, including transfers across the SSH boundary.
 use super::*;
 use std::os::fd::OwnedFd;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// What a step can leave in its Cargo home that every later build of the checkout would use
 /// and no diff shows (hgl-ai#3563): settings, programs and unpacked sources. Cargo checks
 /// a `.crate` against the lock only when it unpacks it, so it unpacks each again.
 const CARGO_LEFT: [&str; 4] = ["config.toml", "config", "bin", "registry/src"];
+
+/// Select the reusable build directory after tree has granted ownership and the
+/// executor has settled former commands. Only a launched step records its roots.
+fn warm_build(dir: &Path, roots: &crate::exec::BuildRoots) -> Result<(SlotUse, Option<String>)> {
+    let previous = crate::exec::BuildRoots::read(dir).context("reading the build slot's roots")?;
+    let build = dir.join("build");
+    if previous.as_ref() == Some(roots) && build.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Ok((SlotUse::Warm, None));
+    }
+
+    let generation = roots.generation;
+    let reason = match previous {
+        Some(old) if old.root != roots.root => "the builder's roots directory changed".into(),
+        Some(old) if old.generation != generation => format!(
+            "builder roots changed from generation {} to {generation}",
+            old.generation
+        ),
+        Some(_) => "the build slot's output directory is missing or unusable".into(),
+        None => format!("the build slot has no recorded roots generation (current: {generation})"),
+    };
+    crate::exec::BuildRoots::forget(dir).context("invalidating the build slot's roots")?;
+    match build.symlink_metadata() {
+        Ok(_) if fs::remove_dir(&build).is_ok() => {}
+        Ok(_) => {
+            // Rename without traversing old outputs, which can contain unreadable files.
+            let tmp = dir.join("tmp");
+            fs::create_dir_all(&tmp)?;
+            ensure!(
+                tmp.symlink_metadata()?.is_dir(),
+                "invalid checkout scratch directory"
+            );
+            let stale = tempfile::Builder::new()
+                .prefix(crate::exec::RETIRED_BUILD_PREFIX)
+                .tempdir_in(tmp)?;
+            fs::rename(&build, stale.path().join("build")).context("retiring the build slot")?;
+            let _ = stale.keep();
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("checking the build slot"),
+    }
+    fs::create_dir(&build)?;
+    Ok((SlotUse::Cold, Some(reason)))
+}
 
 /// Make the Cargo home `home` without [`CARGO_LEFT`]. No link that a step left there is
 /// followed: one in place of a directory is removed. Where a step took the rights to change
@@ -66,8 +109,25 @@ fn clear_cargo_home(parent: &OwnedFd, name: &str) -> std::io::Result<bool> {
 }
 
 impl Lane {
-    pub(super) async fn check_site(&self) -> Result<()> {
-        if let Some(ssh) = self.ssh.clone() {
+    pub(super) fn select_build_slot(
+        &self,
+        dir: &str,
+        id: &str,
+        cold: bool,
+    ) -> Result<(String, crate::build::SlotUse, Option<String>)> {
+        use crate::build::SlotUse;
+        if cold {
+            return Ok((format!("{dir}/build/{id}"), SlotUse::Cold, None));
+        }
+        let (slot, reason) = match self.exec.build_roots() {
+            Some(roots) => warm_build(Path::new(dir), &roots)?,
+            None => (SlotUse::Warm, None),
+        };
+        Ok((format!("{dir}/build"), slot, reason))
+    }
+
+    pub(super) async fn check_site(&mut self) -> Result<()> {
+        let processors = if let Some(ssh) = self.ssh.clone() {
             let mut reachable = ssh.conn().watch();
             reachable.wait_for(|up| *up).await?;
             let remote = self
@@ -77,8 +137,26 @@ impl Lane {
                 .context("remote configuration missing")?;
             let tree = remote.tree.clone().context("missing remote tree")?;
             let checks = self.checks()?.to_owned();
-            tokio::task::spawn_blocking(move || ssh.check_commands(&tree, &checks)).await??;
+            tokio::task::spawn_blocking(move || {
+                ssh.check_commands(&tree, &checks)?;
+                ssh.processors().map_err(|e| anyhow::anyhow!("{e:?}"))
+            })
+            .await??
+        } else {
+            std::thread::available_parallelism()?.get()
+        };
+        self.accept_processors(processors)
+    }
+
+    fn accept_processors(&mut self, processors: usize) -> Result<()> {
+        if self.admission.is_none() {
+            self.serial_jobs
+                .get_mut()
+                .unwrap()
+                .check_processors(processors)
+                .map_err(anyhow::Error::msg)?;
         }
+        self.site_processors = Some(processors);
         Ok(())
     }
 
@@ -211,6 +289,10 @@ impl Lane {
         args: &[&str],
         input: Option<Value>,
     ) -> Result<(Option<i32>, Value)> {
+        #[cfg(test)]
+        if let Some(script) = &self.cfg.script {
+            return script.command(cmd, args, input);
+        }
         if let Some(ssh) = &self.ssh {
             let remote = self
                 .cfg
@@ -241,7 +323,17 @@ impl Lane {
                 Ok(file)
             })
             .transpose()?;
-        let out = c.stdin(Stdio::null()).output()?;
+        // Only tree knows the path of a newly created checkout. Until it
+        // replies, an interrupted mutation can affect any checkout.
+        let launcher = self
+            .exec
+            .unit_launcher()
+            .context("missing local launcher")?;
+        let out = if cmd == "list" {
+            launcher.unit_output("tree list", &[], &mut c)?
+        } else {
+            launcher.unit_output("tree", &[Path::new("/")], &mut c)?
+        };
         drop(request);
         let result: Value = serde_json::from_slice(&out.stdout).context("unreadable tree reply")?;
         Ok((out.status.code(), result))
@@ -256,6 +348,11 @@ impl Lane {
         checks: &str,
         request: &Value,
     ) -> Result<(Option<i32>, Value)> {
+        #[cfg(test)]
+        if self.cfg.script.is_some() {
+            assert_eq!(request["tree"]["units/demo/change"], "after");
+            return Ok((Some(0), json!({"areas":["units/demo"],"findings":[]})));
+        }
         const FILE: &str = "change.json";
         let staged = tempfile::tempdir_in(&self.cfg.root)?;
         let file = staged.path().join(FILE);
@@ -273,7 +370,12 @@ impl Lane {
         } else {
             let mut command = Command::new(checks);
             command.args(["change", "--json", "--request"]).arg(&file);
-            let out = command.stdin(Stdio::null()).output()?;
+            let root = Path::new(ws.job.as_ref().unwrap_or(&ws.src));
+            let launcher = self
+                .exec
+                .unit_launcher()
+                .context("missing local launcher")?;
+            let out = launcher.unit_output("checks", &[root], &mut command)?;
             (out.status.code(), out.stdout)
         };
         // Without a result it can judge nothing, whatever its exit.
@@ -285,6 +387,131 @@ impl Lane {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    #[tokio::test]
+    async fn a_warm_build_slot_only_keeps_outputs_from_the_current_roots() {
+        let place = tempfile::tempdir().unwrap();
+        let root = place.path().canonicalize().unwrap();
+        let builder = root.join("builder");
+        let dir = root.join("checkout");
+        let checkout = dir.to_str().unwrap();
+        let output = dir.join("build/configured");
+        fs::create_dir_all(dir.join("build")).unwrap();
+        fs::write(&output, "legacy").unwrap();
+        let first = serial_lane(&builder).await;
+        let (build, slot, reason) = first.select_build_slot(checkout, "id", false).unwrap();
+        assert_eq!(slot, SlotUse::Cold);
+        assert!(reason.unwrap().contains("no recorded roots generation"));
+        assert!(!output.exists());
+        let ws = Workspace {
+            src: format!("{checkout}/src"),
+            build,
+            tmp: format!("{checkout}/tmp/id"),
+            job: Some(checkout.into()),
+            clone: None,
+            base_sha: None,
+            slot: true,
+        };
+        first.exec.cleanup(&ws).unwrap();
+        assert_eq!(fs::read_dir(dir.join("tmp")).unwrap().count(), 0);
+        // Selection alone does not mark the build directory as used.
+        assert_eq!(
+            first.select_build_slot(checkout, "id", false).unwrap().1,
+            SlotUse::Cold
+        );
+
+        fs::write(&output, "generation one").unwrap();
+        let roots = first.exec.build_roots().unwrap();
+        assert_eq!(roots.generation, 1);
+        roots.record(&dir).unwrap();
+        let selection = first.select_build_slot(checkout, "id", false).unwrap();
+        assert_eq!((selection.1, selection.2), (SlotUse::Warm, None));
+        assert_eq!(fs::read_to_string(&output).unwrap(), "generation one");
+
+        let blocked = dir.join("build/unreadable");
+        fs::create_dir(&blocked).unwrap();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o0)).unwrap();
+        fs::write(builder.join("generation"), "2\n").unwrap();
+        let second = serial_lane(&builder).await;
+        let (build, slot, reason) = second.select_build_slot(checkout, "id", false).unwrap();
+        assert_eq!(Path::new(&build), dir.join("build").as_path());
+        assert_eq!(slot, SlotUse::Cold);
+        assert_eq!(
+            reason.as_deref(),
+            Some("builder roots changed from generation 1 to 2")
+        );
+        assert!(!output.exists());
+        let retired = fs::read_dir(dir.join("tmp"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path().join("build/unreadable"))
+            .find(|path| path.exists())
+            .unwrap();
+        fs::set_permissions(retired, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&output, "generation two").unwrap();
+        second.exec.build_roots().unwrap().record(&dir).unwrap();
+        let selection = second.select_build_slot(checkout, "id", false).unwrap();
+        assert_eq!((selection.1, selection.2), (SlotUse::Warm, None));
+        assert_eq!(fs::read_to_string(&output).unwrap(), "generation two");
+
+        let other_root = root.join("other-builder");
+        fs::create_dir(&other_root).unwrap();
+        fs::write(other_root.join("generation"), "2\n").unwrap();
+        let other = serial_lane(&other_root).await;
+        let (_, slot, reason) = other.select_build_slot(checkout, "id", false).unwrap();
+        assert_eq!(slot, SlotUse::Cold);
+        assert_eq!(
+            reason.as_deref(),
+            Some("the builder's roots directory changed")
+        );
+        assert!(!output.exists());
+    }
+
+    async fn serial_lane(root: &Path) -> Lane {
+        let cfg = json!({"host":"build-a","root":root,"tree":"unused","checks":"unused",
+            "toolchain":"example","resources":{"concurrency":0}});
+        Lane::new(serde_json::from_value(cfg).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_serial_lane_checks_its_startup_settings_before_caching_the_site_count() {
+        let root = tempfile::tempdir().unwrap();
+        let mut lane = serial_lane(root.path()).await;
+        assert!(lane.processors().is_ok());
+        lane.site_processors = None;
+        let rules = lane.serial_jobs.get_mut().unwrap();
+        Arc::make_mut(&mut rules.jobs_by_step).insert("test".into(), 5);
+        let why = lane.accept_processors(4).unwrap_err().to_string();
+        assert!(why.contains("4 processors"), "{why}");
+        assert!(lane.processors().is_err());
+        lane.accept_processors(8).unwrap();
+        assert_eq!(lane.processors().unwrap(), 8);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn placement_accepts_a_recipe_for_a_larger_execution_host() {
+        let root = tempfile::tempdir().unwrap();
+        let mut lane = serial_lane(root.path()).await;
+        lane.accept_processors(2).unwrap();
+        let rev = "a".repeat(40);
+        let text = "repo='demo'\nunit='build'\n[[step]]\nname='test'\nrun='test'\njobs=8";
+        let recipe = lane
+            .placement_recipe("", "demo", "build", &rev, true, text)
+            .unwrap();
+        let installed = lane.cfg.installed_recipes("demo").join("build");
+        assert_eq!(fs::read_to_string(installed).unwrap(), text);
+        assert_eq!(
+            fs::read_to_string(root.path().join("placement").join(rev).join("build")).unwrap(),
+            text
+        );
+        assert!(
+            lane.check_jobs(&recipe)
+                .unwrap_err()
+                .to_string()
+                .contains("2 processors")
+        );
+    }
 
     #[test]
     fn a_cargo_home_keeps_its_downloads_and_nothing_that_changes_a_build() {

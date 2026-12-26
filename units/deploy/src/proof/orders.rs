@@ -146,9 +146,54 @@ struct Change {
     copy: Option<u64>,
 }
 
+// The skipped originals are replayed after the ordered stream, in either direction.
+struct Messages {
+    order: Vec<(E, Message)>,
+    late: Vec<(E, Message)>,
+}
+
+impl Messages {
+    fn prepare(events: &[E], changed: &[Change]) -> Self {
+        let mut order = Vec::new();
+        for (n, event) in events.iter().copied().enumerate() {
+            let change = changed.iter().find(|change| change.event == n);
+            let first = 10 * (n as u64 + 1);
+            if change.is_none_or(|change| !change.skipped) {
+                order.push((first, first, event));
+            }
+            if let Some(copy) = change.and_then(|change| change.copy) {
+                order.push((copy, first, event));
+            }
+        }
+        order.sort_by_key(|(at, ..)| *at);
+        let order = order
+            .into_iter()
+            .map(|(at, first, event)| (event, event.given(at, first)))
+            .collect();
+        let late = changed
+            .iter()
+            .filter(|change| change.skipped)
+            .map(|change| {
+                let first = 10 * (change.event as u64 + 1);
+                let event = events[change.event];
+                (event, event.at(first))
+            })
+            .collect();
+        Self { order, late }
+    }
+
+    fn iter(&self, last_first: bool) -> impl Iterator<Item = &(E, Message)> {
+        let late = self.late.iter();
+        self.order
+            .iter()
+            .chain(late.clone().filter(move |_| !last_first))
+            .chain(late.rev().filter(move |_| last_first))
+    }
+}
+
 struct Case<'a> {
     events: &'a [E],
-    changed: Vec<Change>,
+    messages: &'a Messages,
     attempts: usize,
     // A landing that a package's record shows, and the step before which it does.
     found: Option<(usize, usize)>,
@@ -169,29 +214,7 @@ async fn run(proof: &Proof<'_>, case: &Case<'_>, prune: Prune, last_first: bool)
         ..Default::default()
     };
     p.limits.values.attempts = case.attempts;
-    let mut order: Vec<(u64, u64, E)> = Vec::new();
-    for (n, event) in case.events.iter().enumerate() {
-        let change = case.changed.iter().find(|change| change.event == n);
-        let first = 10 * (n as u64 + 1);
-        if change.is_none_or(|change| !change.skipped) {
-            order.push((first, first, *event));
-        }
-        if let Some(copy) = change.and_then(|change| change.copy) {
-            order.push((copy, first, *event));
-        }
-    }
-    order.sort_by_key(|(at, ..)| *at);
-    let mut late: Vec<_> = case
-        .changed
-        .iter()
-        .filter(|change| change.skipped)
-        .map(|change| (10 * (change.event as u64 + 1), change.event))
-        .map(|(first, n)| (first, first, case.events[n]))
-        .collect();
-    if last_first {
-        late.reverse();
-    }
-    for (n, (at, first, event)) in order.into_iter().chain(late).enumerate() {
+    for (n, (event, message)) in case.messages.iter(last_first).enumerate() {
         if let Some((landing, step)) = case.found
             && step == n
             && let Land(version, unit) = case.events[landing]
@@ -202,8 +225,8 @@ async fn run(proof: &Proof<'_>, case: &Case<'_>, prune: Prune, last_first: bool)
                 proof.prune(&mut p, &Map::new()).await.unwrap();
             }
         }
-        p.ingest(&event.given(at, first), REPO);
-        if let Ask(version) = event {
+        p.ingest(message, REPO);
+        if let Ask(version) = *event {
             let ask = Roll {
                 unit: "builder".into(),
                 version: named(version),
@@ -259,9 +282,10 @@ async fn any_change(events: &[E], changed: Vec<Change>, expected: &Says) {
     let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
     let hub = hub.connect("deploy");
     let schemas = Schemas::built().unwrap();
+    let messages = Messages::prepare(events, &changed);
     let case = Case {
         events,
-        changed,
+        messages: &messages,
         attempts: 1,
         found: None,
     };
@@ -287,9 +311,10 @@ async fn any_order(events: &[E], most: usize) {
     let hub = hub.connect("deploy");
     let schemas = Schemas::built().unwrap();
     let proof = proof(&hub, &schemas);
+    let straight_messages = Messages::prepare(events, &[]);
     let straight = Case {
         events,
-        changed: vec![],
+        messages: &straight_messages,
         attempts: 8,
         found: None,
     };
@@ -297,9 +322,15 @@ async fn any_order(events: &[E], most: usize) {
     let truth = says(&mut p, events, false);
     let asked = events.iter().any(|event| matches!(event, Ask(_)));
     for changed in changes(events, most) {
-        let late = changed.iter().filter(|change| change.skipped).count();
-        let copies = changed.iter().filter(|change| change.copy.is_some());
-        let steps = events.len() + copies.count();
+        let prepared;
+        let messages = if changed.is_empty() {
+            &straight_messages
+        } else {
+            prepared = Messages::prepare(events, &changed);
+            &prepared
+        };
+        let late = messages.late.len();
+        let steps = messages.order.len() + late;
         // Each skipped landing can be found before any step. With many
         // changes, only where nothing was copied.
         let few = changed.len() < 3 || changed.iter().all(|change| change.copy.is_none());
@@ -324,7 +355,7 @@ async fn any_order(events: &[E], most: usize) {
                     }
                     let case = Case {
                         events,
-                        changed: changed.clone(),
+                        messages,
                         attempts,
                         found,
                     };

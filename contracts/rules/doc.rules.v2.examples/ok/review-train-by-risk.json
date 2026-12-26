@@ -1,0 +1,60 @@
+{
+  "review": {
+    "rule": [
+      {
+        "id": "ordinary",
+        "when": {
+          "risk": [
+            "ordinary"
+          ]
+        },
+        "path": [
+          {
+            "id": "one",
+            "stage": [
+              {
+                "id": "review",
+                "proof": [
+                  "bridge"
+                ],
+                "seat_not_in": [
+                  "contributors"
+                ],
+                "main": "current",
+                "train_main": "stacked",
+                "after_findings": true
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "sensitive",
+        "when": {
+          "risk": [
+            "sensitive"
+          ]
+        },
+        "path": [
+          {
+            "id": "one",
+            "stage": [
+              {
+                "id": "review",
+                "proof": [
+                  "bridge"
+                ],
+                "seat_not_in": [
+                  "contributors"
+                ],
+                "main": "current",
+                "train_main": "disjoint",
+                "after_findings": true
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

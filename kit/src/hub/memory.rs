@@ -459,6 +459,7 @@ impl MemoryHub {
     }
 
     /// Hold the next call at `point` (see [`Gate`]) until the gate is opened.
+    /// `publish:<subject>` pauses an event publish before storage.
     pub fn gate(&self, point: &str) -> Gate {
         let gate = Gate::default();
         self.lock().gates.push((point.to_owned(), gate.clone()));
@@ -1046,6 +1047,7 @@ impl MemoryClient {
         subject: &str,
         stream: &'static str,
         msg: &mut Message,
+        expected_events_tail: Option<u64>,
     ) -> Result<SendReceipt> {
         let id = msg.env.id.clone();
         // What it stores is what a reader reads: an envelope that `envelope.v1` refuses is
@@ -1108,6 +1110,14 @@ impl MemoryClient {
                     duplicate: true,
                 },
                 None => {
+                    if let Some(expected) = expected_events_tail
+                        && state.places.get(EVENTS).copied().unwrap_or_default() != expected
+                    {
+                        return Err(HubError::Conflict {
+                            key: subject.to_owned(),
+                            expected,
+                        });
+                    }
                     let stored =
                         state.store(subject, msg.encode(), stream, Some(&self.identity), now);
                     match stream {
@@ -1135,7 +1145,7 @@ impl MemoryClient {
         if !self.hub.lock().may_write(&self.identity, &subject) {
             return Err(State::denied(&self.identity, &subject));
         }
-        self.put_once(&subject, NOTES, &mut msg)
+        self.put_once(&subject, NOTES, &mut msg, None)
     }
 
     fn message(&self, draft: Draft) -> Message {
@@ -1442,8 +1452,10 @@ impl Hub for MemoryClient {
             return Err(State::denied(&self.identity, &subject));
         }
         self.hub.take_cut(&subject)?;
+        let expected = event.expected_events_tail;
         let mut msg = self.message(event);
-        self.put_once(&subject, EVENTS, &mut msg)
+        self.hub.pass(&format!("publish:{subject}")).await;
+        self.put_once(&subject, EVENTS, &mut msg, expected)
     }
 
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
@@ -1484,7 +1496,7 @@ impl Hub for MemoryClient {
         // Subscribed before it asks: a reply already sent to the request that it joins
         // is seen, as is one sent later. Each asker leaves the reply for the others.
         let mut rx = self.hub.changed.subscribe();
-        self.put_once(&msg.env.request_subject(), REQUESTS, &mut msg)?;
+        self.put_once(&msg.env.request_subject(), REQUESTS, &mut msg, None)?;
         let reply = msg.env.reply.clone().unwrap_or_default();
         let late = self.hub.clock.until(until);
         tokio::pin!(late);
@@ -1541,7 +1553,7 @@ impl Hub for MemoryClient {
         if self.host.is_none() || unit_of(&subject) != self.hub.unit_of(&self.identity).as_deref() {
             return Err(State::denied(&self.identity, &subject));
         }
-        self.put_once(&subject, REQUESTS, &mut msg)
+        self.put_once(&subject, REQUESTS, &mut msg, None)
     }
 
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {

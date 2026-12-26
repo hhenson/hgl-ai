@@ -26,6 +26,8 @@ mod admin;
 mod alive;
 pub use admin::Admin;
 mod beside;
+mod cancel;
+mod deadline;
 pub(crate) use alive::stand_in;
 mod fault;
 mod gone;
@@ -354,6 +356,9 @@ pub struct Worker {
     admin: Arc<dyn Admin>,
     active: Arc<Mutex<HashMap<String, Cancel>>>,
     slots: queue::Places,
+    /// From taking the checkout through its verified release, even across
+    /// cancellation of the async job and publication of its result.
+    reserved: Arc<Mutex<BTreeMap<String, queue::Hold>>>,
     replies: Arc<replies::Replies>,
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
     retry_landing: Arc<tokio::sync::Notify>,
@@ -397,6 +402,7 @@ impl Worker {
             lane,
             active: Default::default(),
             slots: queue::Places::new(slots),
+            reserved: Default::default(),
             replies: Default::default(),
             unsubmitted: Default::default(),
             retry_landing: Default::default(),
@@ -496,16 +502,21 @@ impl Worker {
         let asked = self.slots.number();
         let worker = self.clone();
         tokio::spawn(async move {
-            let result = worker.run_job(h.clone(), &id, &cancel, asked).await;
+            let _active = deadline::Active(&worker, &id);
+            let result = worker.supervise(h.clone(), &id, &cancel, asked).await;
             let mut lost = worker.lost(h.as_ref(), &id).await;
             if !lost {
                 if let Err(error) = result {
-                    tracing::warn!(%id,%error,"builder could not finish");
-                    let ended = worker.insist(h.as_ref(), &id, || {
-                        worker.recover(h.as_ref(), &id, Some(&error))
-                    });
-                    if let Err(e) = ended.await {
-                        tracing::error!(%id,%e,"publication needs recovery");
+                    if let Some(why) = error.downcast_ref::<deadline::Interrupted>() {
+                        tracing::error!(%id, %why, "builder job interrupted");
+                        let ended = worker
+                            .insist(h.as_ref(), &id, || worker.interrupted(h.as_ref(), &id, why));
+                        if let Err(e) = ended.await {
+                            tracing::error!(%id,%e,"publication needs recovery");
+                        }
+                        worker.release_after_stop(h.clone(), id.clone());
+                    } else {
+                        tracing::error!(%id,%error,"publication needs recovery");
                     }
                 }
                 let ended =
@@ -520,16 +531,6 @@ impl Worker {
                 tracing::warn!(%id, "build left to the successor");
                 worker.leave(h.as_ref(), &id).await;
             }
-            {
-                let mut active = worker.active.lock().unwrap();
-                active.remove(&id);
-                // Under the lock, so that no new job for it has the file by now. A checkout
-                // that is not free keeps it: see `free_kept`.
-                if !worker.kept.has(&id) && !worker.lane.holds(&id) {
-                    worker.live.release(&id);
-                }
-            }
-            worker.finished.send_replace(());
         });
     }
     /// Give back a tree that a fenced build still has. Its record is the successor's, and
@@ -537,12 +538,12 @@ impl Worker {
     /// build that tree names as the user. One on another machine does not, so this worker
     /// goes on trying.
     async fn leave(&self, h: &dyn Hub, id: &str) {
-        if !self.lane.holds(id) {
+        if !self.lane.holds(id) && !self.reserved.lock().unwrap().contains_key(id) {
             return;
         }
         let mut told = false;
         loop {
-            let unproven = match self.free_owned(id).await {
+            let unproven = match self.free_owned(h, id).await {
                 Ok(true) => return,
                 Ok(false) => {
                     tracing::warn!(%id, "a command may still write in the tree of a lost build");
@@ -702,7 +703,7 @@ impl Worker {
     async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel, asked: u64) -> Result<()> {
         loop {
             match self.run_queued(h.clone(), id, cancel, asked).await {
-                Err(error) if error.is::<QueuedAgain>() => {}
+                Err(error) if error.is::<QueuedAgain>() => deadline::queued(),
                 result => return result,
             }
         }
@@ -767,8 +768,9 @@ impl Worker {
         waiting: Value,
         claim: Option<&str>,
     ) -> Result<anyhow::Error> {
+        self.phase(h, d, "cleanup").await?;
         ensure!(
-            self.free_owned(field(&d.value, "id")?).await?,
+            self.free_owned(h, field(&d.value, "id")?).await?,
             "an earlier command may still run in the checkout"
         );
         self.put_back(h, d, waiting, claim).await
@@ -794,6 +796,7 @@ impl Worker {
                 }
             }
         }
+        deadline::clear(&mut waiting);
         waiting["status"] = "queued".into();
         if !d.value["gate_place"].is_null() {
             waiting["gate_place"] = d.value["gate_place"].clone();
@@ -806,9 +809,12 @@ impl Worker {
         let Some(mut d) = self.take_queued(h.as_ref(), id, cancel).await? else {
             return Ok(());
         };
+        if let Some(reason) = cancel::reason(h.as_ref(), &d.value).await? {
+            return self.conclude(h.as_ref(), d, Some(&reason)).await;
+        }
         let (tree, turn) = (queue::tree(&d.value), turn(&d.value));
         let claimed = self.claim_as(h.as_ref(), &mut d, cancel, asked).await?;
-        let Some((mut main_guard, slot)) = claimed else {
+        let Some((main_guard, slot)) = claimed else {
             return Ok(());
         };
         // Only a build that has begun: a queued one stays for the next builder.
@@ -852,9 +858,11 @@ impl Worker {
             }
             return self.complete(h.as_ref(), d, summary, cancel).await;
         }
+        // Until preparation identifies the recipe, use the history across recipes.
+        let history = records(h.as_ref()).await?;
+        deadline::usual(progress::median(&history, r, false));
         if r["purpose"] == "gate" {
-            r["gate_place"] = records(h.as_ref())
-                .await?
+            r["gate_place"] = history
                 .iter()
                 .any(|old| {
                     old["host"] == r["host"]
@@ -873,7 +881,13 @@ impl Worker {
         self.save(h.as_ref(), &mut d).await?;
         let r = &mut d.value;
         // One choice of the checks program for the whole build.
-        let mut landed = self.landed_checks_for(h.as_ref(), r).await?;
+        let mut landed = if r["repo"] == crate::unit::HOME {
+            self.landed_checks(&history)
+        } else {
+            Vec::new()
+        };
+        drop(history);
+        self.reserve_checkout(id, main_guard);
         let mut job = match self.prepare(h.as_ref(), r, &landed, cancel).await {
             Ok(job) => job,
             Err(error) => {
@@ -895,6 +909,7 @@ impl Worker {
             r["files"] = json!(files);
         }
         r["recipe_rev"] = job.meta.recipe_rev.into();
+        deadline::progress(h.as_ref(), r, "admission");
         if let Some(base) = &job.meta.base {
             r["base"] = base.clone().into();
         }
@@ -925,23 +940,30 @@ impl Worker {
         // A leader keeps its own: with the checkout it would hold up a gate.
         let mut slot = Some(slot);
         let mut released = false;
+        let mut suspended = None;
         let mut freed = true;
         let answer = if let Some(leader) = self.landed_work(h.as_ref(), r).await? {
             Some((leader, ReuseKind::Pass))
         } else {
-            let admitted = admit_while(h.as_ref(), r, &name, cancel, &self.shutdown, async {
+            let input = r.clone();
+            let admitted = admit_while(h.as_ref(), &input, &name, cancel, &self.shutdown, async {
+                self.phase(h.as_ref(), &mut d, "cleanup").await?;
                 ensure!(
-                    self.free(&tree_key, id).await?,
+                    self.free(&tree_key, &d.value).await?,
                     "an earlier command may still run in the checkout"
                 );
-                drop((main_guard.take(), slot.take()));
+                self.phase(h.as_ref(), &mut d, "admission").await?;
+                drop(slot.take());
+                suspended = deadline::suspend(h.as_ref());
                 released = true;
                 Ok(())
             })
             .await?;
+            let r = &d.value;
             match admitted {
                 Admitted::Lead => None,
                 Admitted::Answer(leader, how) => {
+                    deadline::resume(h.as_ref(), suspended.take());
                     // The leader packed the same builds, and one can be replaced since.
                     if self.repacks(h.as_ref(), r).await? {
                         let again = self.queue_again(h.as_ref(), &mut d, waiting, None);
@@ -951,6 +973,7 @@ impl Worker {
                 }
                 Admitted::Successor => {
                     // The tree is free. Queue the build as it was claimed.
+                    deadline::clear(&mut waiting);
                     waiting["status"] = "queued".into();
                     waiting["gate_place"] = r["gate_place"].clone();
                     d.value = waiting;
@@ -958,8 +981,8 @@ impl Worker {
                 }
             }
         };
+        let r = &d.value;
         let summary = if let Some((leader, how)) = answer {
-            drop(slot.take());
             let mut own = crate::driver::start(
                 &job.meta,
                 self.lane.exec.as_ref(),
@@ -975,8 +998,8 @@ impl Worker {
         } else {
             // If a leader did not run, take a new checkout and verify
             // the inputs again before acting on its vacated claim.
-            let _held = match slot.take() {
-                Some(slot) => (None, slot),
+            let _slot = match slot.take() {
+                Some(slot) => slot,
                 None => {
                     let both = self.slots.both(asked, turn, tree, cancel);
                     let both = tokio::select! {
@@ -1000,10 +1023,14 @@ impl Worker {
                         });
                         return again.await;
                     };
-                    both
+                    deadline::resume(h.as_ref(), suspended.take());
+                    self.reserve_checkout(id, both.0);
+                    both.1
                 }
             };
             if released {
+                self.phase(h.as_ref(), &mut d, "prepare").await?;
+                let r = &d.value;
                 // The files of a program can have gone in the meantime. Then another one
                 // judges, and the inputs are no longer the same.
                 landed.retain(|program| self.lane.has_checks(program));
@@ -1033,13 +1060,17 @@ impl Worker {
                 self.faults.notify_one();
             }
             let result = result?;
-            freed = self.free(&tree_key, id).await?;
+            self.phase(h.as_ref(), &mut d, "cleanup").await?;
+            freed = self.free(&tree_key, &d.value).await?;
             released = true;
             result
         };
         if !released {
-            freed = self.free(&tree_key, id).await?;
+            // Immediate reuse still needs its slot to start cleanup during a takeover.
+            self.phase(h.as_ref(), &mut d, "cleanup").await?;
+            freed = self.free(&tree_key, &d.value).await?;
         }
+        drop(slot);
         if freed {
             d.value.as_object_mut().unwrap().remove("taking_tree");
         }
@@ -1063,6 +1094,7 @@ impl Worker {
         r.as_object_mut()
             .unwrap()
             .extend(portable.as_object().unwrap().clone());
+        r.as_object_mut().unwrap().remove("admission");
         if cancel.is_cancelled() {
             return self.conclude(h, d, Some("ended")).await;
         }
@@ -1096,12 +1128,6 @@ impl Worker {
             .filter_map(|r| self.lane.landed_checks(r, work(r)))
             .collect()
     }
-    async fn landed_checks_for(&self, h: &dyn Hub, r: &Value) -> Result<Vec<crate::lane::Landed>> {
-        if r["repo"] != crate::unit::HOME {
-            return Ok(Vec::new());
-        }
-        Ok(self.landed_checks(&records(h).await?))
-    }
     async fn prepare(
         &self,
         h: &dyn Hub,
@@ -1112,18 +1138,39 @@ impl Worker {
         self.free_kept(h, Some(&owner::place(r))).await;
         let lane = self.lane.clone();
         let (input, landed, cancel) = (r.clone(), landed.to_vec(), cancel.clone());
-        let mut job =
-            tokio::task::spawn_blocking(move || lane.prepare(&input, &landed, &cancel)).await??;
+        let writing = self.writing(r)?;
+        let job = self
+            .blocking(writing, move || lane.prepare(&input, &landed, &cancel))
+            .await??;
         if r["unit"] == "release" {
-            self.resolve_packages(h, &mut job, r).await?;
+            return self.prepare_packages(h, r, job).await;
         }
         Ok(job)
     }
-    async fn free(&self, key: &str, id: &str) -> Result<bool> {
+    fn reserve_checkout(&self, id: &str, checkout: Option<queue::Hold>) {
+        if let Some(held) = checkout {
+            self.reserved.lock().unwrap().insert(id.into(), held);
+        }
+    }
+    fn returned(&self, id: &str, freed: bool) -> bool {
+        if freed {
+            self.reserved.lock().unwrap().remove(id);
+        }
+        freed
+    }
+    fn writing(&self, r: &Value) -> Result<queue::Hold> {
+        self.slots
+            .writer(field(r, "id")?, Some(queue::tree(r)))
+            .context("build already has a writer")
+    }
+    async fn free(&self, key: &str, r: &Value) -> Result<bool> {
         let lane = self.lane.clone();
         let tree = key.to_owned();
-        let user = id.to_owned();
-        tokio::task::spawn_blocking(move || lane.free(&tree, &user)).await?
+        let user = field(r, "id")?.to_owned();
+        let freed = self
+            .blocking(self.writing(r)?, move || lane.free(&tree, &user))
+            .await??;
+        Ok(self.returned(field(r, "id")?, freed))
     }
     pub async fn drained(&self) {
         let mut finished = self.finished.subscribe();
@@ -1313,7 +1360,7 @@ impl Worker {
         if pending(&d.value) {
             self.check_owner(&d.value)?;
             if !d.value["taking_tree"].is_null() {
-                match self.free_owned(id).await {
+                match self.free_owned(h, id).await {
                     Ok(true) => {
                         d.value.as_object_mut().unwrap().remove("taking_tree");
                     }
@@ -1346,12 +1393,14 @@ impl Worker {
         }
     }
     async fn finish(&self, h: &dyn Hub, mut d: Doc, why: Option<&str>) -> Result<()> {
-        if let Some(reason) = why {
+        deadline::clear(&mut d.value);
+        let stop = cancel::reason(h, &d.value).await?;
+        if let Some(reason) = stop.as_deref().or(why) {
             let r = &mut d.value;
             r["status"] = "not-run".into();
             r["reason"] = crate::redact::single_line(reason, 240).into();
             r["ended_at"] = utc_stamp(h.clock().now()).into();
-            if matches!(reason, "ended" | "builder restarted") {
+            if stop.is_some() || matches!(reason, "ended" | "builder restarted") {
                 r["not_run_cause"] = "ended".into();
             }
         }
@@ -1626,6 +1675,7 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
         "gate_place",
         "planned",
         "retry_of",
+        "automatic_retry",
         "asked",
         "published",
         "artifact_source",
@@ -1781,20 +1831,33 @@ impl Worker {
                 && self.has_package(work(v))
         })
     }
-    async fn resolve_packages(&self, h: &dyn Hub, job: &mut Prepared, r: &Value) -> Result<()> {
+    async fn prepare_packages(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        mut job: Prepared,
+    ) -> Result<Prepared> {
+        self.refresh_inputs(h, r).await?;
+        let rows = records(h).await?;
+        let (worker, input) = (self.clone(), r.clone());
+        self.blocking(self.writing(r)?, move || {
+            worker.resolve_packages(&rows, &mut job, &input)?;
+            Ok(job)
+        })
+        .await?
+    }
+    fn resolve_packages(&self, rows: &[Value], job: &mut Prepared, r: &Value) -> Result<()> {
         let list = self
             .lane
             .git(&job.ws.src, &["show", "HEAD:units/release/release.toml"])?;
         let list: Value = toml::from_str(&list)?;
-        self.refresh_inputs(h, r).await?;
-        let rows = records(h).await?;
         let mut packed = Vec::new();
         let mut builds = BTreeSet::new();
         let os = self.lane.exec.platform().as_str();
         let arch = self.lane.arch.as_str();
         for unit in release_units(&list, os, arch)? {
             let version = self.lane.version(&job.ws.src, &crate::unit::dir(unit))?;
-            let Some(found) = self.package(&rows, r, unit, &version) else {
+            let Some(found) = self.package(rows, r, unit, &version) else {
                 let unit = unit.to_owned();
                 return Err(MissingInput { unit, version }.into());
             };
@@ -1905,6 +1968,12 @@ impl Worker {
             r["without"] = old["without"].clone();
         }
         if way == "again" {
+            if m.env.sender == "coordinator" {
+                if let Some(reason) = cancel::reason(h.as_ref(), old).await? {
+                    bail!(reason);
+                }
+                r["automatic_retry"] = true.into();
+            }
             if old["replaces"].is_string() {
                 r["replaces"] = old["replaces"].clone();
             }
@@ -2101,6 +2170,7 @@ impl Worker {
     async fn request(&self, h: Bus, m: &Message) -> Result<Reply> {
         self.check_identity(h.as_ref())?;
         match m.env.kind.as_str() {
+            "req.builder.cancel" => self.cancel_work(h.as_ref(), m).await,
             "req.builder.run" => {
                 let id = field(&m.body, "id")?;
                 let mut r = self.initial(h.as_ref(), id, json!({"request":m.to_json()}));

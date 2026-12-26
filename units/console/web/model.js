@@ -23,7 +23,7 @@ const text = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
 /** The step in words, by `state.name`. */
 const STEPS = {
-  QUEUED: "In the queue",
+  QUEUED: "Idle",
   CODING: "Writing the change",
   FIXING: "Correcting the change",
   REVIEWING: "Under review",
@@ -44,6 +44,7 @@ const WAITS = {
   owner: "Waits for a person",
   blocked: "Reported as blocked",
   hold: "Held back by a hold",
+  paused: "Dispatch paused",
   room: "Waits for a free place",
   allowance: "Waits until an account may work again",
   family: "Waits for a model family that may review it",
@@ -111,7 +112,11 @@ const reported = ({ state }) => state?.name === "WAITING" && state.for === "owne
  * The task's state, with a reported block by a word of its own. `asked`: a question about the
  * task is open, so a block waits for the answer.
  */
-const stateOf = (t, asked = false) => (reported(t) && !asked ? { ...t.state, for: "blocked" } : t.state);
+function stateOf(t, asked = false) {
+  if (reported(t) && !asked) return { ...t.state, for: "blocked" };
+  if (t.state?.paused) return { ...t.state, for: "paused" };
+  return t.state;
+}
 
 /** Whether a person has to do something before the task goes on. */
 const person = (t, asked) => stateOf(t, asked)?.for === "owner";
@@ -181,8 +186,8 @@ function group(t, now, landedHours, asked) {
     return t.landed && now - since(t) < landedHours * 3_600_000 ? "landed" : null;
   }
   if (t.closed_at) return null;
-  // A task that only waits for a free place is in the queue: it asks nobody.
-  if (state && state !== "QUEUED" && reason !== "room") return "active";
+  // A dispatch pause and a full pool both leave the task in queue order.
+  if (state && state !== "QUEUED" && reason !== "room" && reason !== "paused") return "active";
   if (state === "WAITING") return "queue";
   return t.queue ? "queue" : "unready";
 }
@@ -241,8 +246,9 @@ export function row(key, t, status, title = "", asked = false, locale = []) {
   const name = `${t.repo}#${t.issue}`;
   const { area, says } = sentence(title);
   const state = stateOf(t, asked);
+  const stateName = state?.name ?? "QUEUED";
   const blocked = state?.for === "blocked";
-  const landed = t.landed && state?.name === "DONE";
+  const landed = t.landed && stateName === "DONE";
   // The title of a fault says what was wrong, so alone it reads as if that had landed.
   const fixed = landed && PRIORITY.test(title) ? "Fixed: " : "";
   return {
@@ -252,14 +258,19 @@ export function row(key, t, status, title = "", asked = false, locale = []) {
     title: says ? fixed + says : name,
     area,
     issue: link(status.issue_url, t.repo, t.issue),
-    step: landed ? "Landed" : step(state?.name ?? "QUEUED", state?.for),
+    state: stateName,
+    step: landed ? "Landed"
+      : stateName === "QUEUED" ? (t.queue ? "In the queue" : "Not ready")
+      : asked && state?.for === "owner" ? "Waits for the owner’s answer"
+      : step(stateName, state?.for),
     part: part(state),
-    waits: state?.name === "WAITING",
+    waits: stateName === "WAITING",
     detail: blocked ? "" : detail(state),
     blocked,
     person: person(t, asked),
     act: person(t, asked) ? act(state, asked) : "",
-    since: t.state?.since ?? null,
+    // Eligibility can change without a change of state.
+    since: stateName === "QUEUED" ? null : state?.since ?? null,
     workers: workers(t, locale),
     cost: figure(t.cost, locale),
     round: t.round || null,
@@ -306,6 +317,12 @@ export const about = (rows) => count(rows.map((r) => r.area.split(",")[0] || r.r
 /** What the rows wait for, in the words of their steps. */
 export const waits = (rows) => count(rows.map((r) => r.step.replace(/^Waits:? /, "").replace(/^(?:Held|Reported)/, (word) => word.toLowerCase())));
 
+/** The status counts waits in both lists. A question is counted separately. */
+export function statusWaits({ active, queue }) {
+  const waiting = [...active, ...queue].filter((r) => !r.person && r.waits);
+  return { total: waiting.length, reasons: waits(waiting) };
+}
+
 /** The rows by the day on which they landed, in the reader's zone, and by project. */
 export function days(rows, now, locale = []) {
   const [today, yesterday] = [new Date(now), new Date(now)];
@@ -338,6 +355,20 @@ export const task = (docs, key, status, locale = []) => {
 
 /** The place in the hub of the last event folded into a task: its timeline has it too. */
 export const folded = (docs, key) => docs[TASK + key]?.folded?.place ?? 0;
+
+/** The task stream and the timeline request can arrive in either order. */
+export function taskTimeline(docs, key, held) {
+  const place = folded(docs, key);
+  if (held?.key !== key || held.place !== place) return null;
+  if (held.why) return { why: held.why, again: held.again };
+  const last = held.told?.rows.at(-1);
+  // The initial feed omits old DONE tasks before their timelines expire.
+  const history = !docs[TASK + key] && last?.state === "DONE";
+  if (held.told && !history && last?.place !== place) {
+    return { why: "The timeline and task are out of sync. Trying again.", again: held.again };
+  }
+  return held;
+}
 
 const EVENTS = {
   "evt.bridge.seat": "Worker",
@@ -377,6 +408,8 @@ function note(n) {
   return `${what}${from}${to}: ${n.state === "ended" ? `ended, ${n.end}` : n.state}`;
 }
 
+const changeReason = (r) => r.paused ? "paused" : r.change?.for;
+
 /** A timeline, newest first. */
 export const timeline = (rows) =>
   rows.map((r) => ({
@@ -385,7 +418,7 @@ export const timeline = (rows) =>
     event: EVENTS[r.kind] ?? r.kind,
     kind: r.kind,
     says: r.summary ?? note(r.note),
-    change: r.change ? { from: step(r.change.from), to: step(r.change.to, r.change.for) } : null,
+    change: r.change ? { from: step(r.change.from), to: step(r.change.to, changeReason(r)) } : null,
     sender: r.sender,
   })).reverse();
 
@@ -954,9 +987,9 @@ function whole(reviews) {
  * A task's timeline as its story: the rounds, each with its steps, how long each took, what
  * it waited for before it, and what the reviews found. A round ends where the change is
  * corrected after a review that asked for it. The lengths are between the hub's own times.
- * `blocked`: the task is reported as blocked now, which its timeline does not tell.
+ * The current task row tells whether it is ready or reported as blocked, unlike the timeline.
  */
-export function story(rows, reviews, now, blocked = false) {
+export function story(rows, reviews, now, current = null) {
   const steps = [];
   let [open, waits] = [null, []];
   const close = (at) => {
@@ -970,7 +1003,7 @@ export function story(rows, reviews, now, blocked = false) {
   let asked = false;
   for (const r of rows) {
     const at = time(r.at);
-    const reason = r.change?.for;
+    const reason = changeReason(r);
     const [name, words, fixed] = OUTCOME[r.kind] ?? [];
     if (name) {
       const says = fixed ?? words[r.summary?.split(" ")[0]] ?? "";
@@ -994,10 +1027,7 @@ export function story(rows, reviews, now, blocked = false) {
     if (to !== "WAITING") [open.waits, waits] = [waits, []];
     steps.push(open);
   }
-  if (open?.name === "WAITING") {
-    open.waits = waits;
-    if (blocked) open.for = "blocked";
-  }
+  if (open?.name === "WAITING") open.waits = waits;
   const landed = rows.some((r) => r.kind === "evt.lander.landed");
 
   const rounds = [];
@@ -1006,17 +1036,20 @@ export function story(rows, reviews, now, blocked = false) {
   for (const s of steps) {
     if (!rounds.length || s.next) rounds.push({ n: rounds.length + 1, begins: s.from, steps: [] });
     const done = s.name === "DONE";
-    const ms = (s.to ?? now) - s.from;
+    // QUEUED covers both eligible and withdrawn issues. Only explicit waits are timed.
+    const timed = !done && !s.beside && s.name !== "QUEUED";
+    const took = timed ? (s.to ?? now) - s.from : null;
     const [did, counts] = DID[s.name] ?? [step(s.name, s.for), "Waiting"];
-    if (!done && !s.beside) spend(counts, ms);
+    if (timed) spend(counts, took);
     for (const w of s.waits) spend("Waiting", w.ms);
+    const live = current?.state === s.name ? current.step : step(s.name, s.for);
     rounds.at(-1).steps.push({
       name: s.name,
       now: s.to === null && !done,
-      says: done ? (landed ? "Landed" : "Closed") : s.to === null ? step(s.name, s.for) : did,
+      says: done ? (landed ? "Landed" : "Closed") : s.to === null ? live : did,
       outcome: [...new Set(s.outcomes.filter(Boolean))].join(", "),
-      from: s.from,
-      took: done || s.beside ? null : ms,
+      from: s === open && s.name === "QUEUED" ? null : s.from,
+      took,
       waits: s.waits.filter((w) => w.ms >= 60_000),
       reviews: [],
     });

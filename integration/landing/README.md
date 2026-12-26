@@ -7,10 +7,8 @@ nats-server on `PATH`, and Linux. It starts its own servers and needs no credent
 
 It is an integration test of two units, so it is in neither unit's suite and
 not in the `v3` step of every build. The periodic tier runs it (hgl-ai#3362).
-In v3 it is the release test of the unit `repository`: the root `recipe.toml`
-packs the test, the two programs and each `contracts/*/hub.toml`, and
-`tests.toml` runs them without a checkout. `run.sh` runs that same step: the test lays
-out such a pack, below a long path with a space and a quote, and the tester's own
+The root `integration.toml` builds and runs the rehearsal. Its `packed.toml`
+runs the programs and contracts from an extracted pack. The test lays out the pack, below a long path with a space and a quote, and the tester's own
 launcher starts it (hgl-ai#3591). The hub's side of the tester and the confinement by
 `cap` are not in it.
 

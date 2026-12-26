@@ -219,7 +219,7 @@ pub(crate) async fn serve_lane(
     }
     .await;
     // Keep tester.lock until any work dispatched before the error has ended,
-    // and a takeover that a stop interrupted.
+    // including takeover and scratch cleanup from an interrupted start.
     worker.shutdown().await;
     drop(lock);
     served?;
@@ -951,145 +951,7 @@ fn help_reads_no_host_file_and_no_relay() {
     }
 }
 
-#[cfg(test)]
-mod in_a_turn {
-    use super::*;
-    use hgl_ai_kit::{
-        ScriptedClock,
-        hub::memory::{MemoryClient, MemoryHub},
-        testing::relay::PlayedRelay,
-    };
-
-    const RUN: &str = "20261218-181500-6e7f80";
-
-    /// A hub with the tester's rights and one run, and a controller's turn on it.
-    async fn turn() -> (MemoryHub, ScriptedClock, MemoryClient, PlayedRelay) {
-        let (hub, clock) = MemoryHub::scripted();
-        let rights = include_str!("../../../contracts/tester/hub.toml");
-        let mut rights: Value = toml::from_str(rights).unwrap();
-        rights["per_host"] = true.into();
-        hub.rights(&rights);
-        hub.unit("bridge", "bridge", true);
-        let run = include_str!(
-            "../../../contracts/tester/doc.tester.run.v2.examples/ok/ready-from-built.json"
-        );
-        let mut run: Value = serde_json::from_str(run).unwrap();
-        run["id"] = RUN.into();
-        let tester = hub.connect("tester.test-a");
-        let name = format!("doc.tester.run.{RUN}");
-        tester.doc_create(&name, run).await.unwrap();
-        let sends = [("req.tester.log", 1), ("req.tester.again", 1)];
-        let bridge = Arc::new(hub.connect("bridge.host-a"));
-        let relay = PlayedRelay::serve(bridge, "desk", "controller", &sends).await;
-        (hub, clock, tester, relay.unwrap())
-    }
-
-    /// The command as the turn runs it. It has no host file.
-    async fn run(relay: &PlayedRelay, args: &[&str]) -> Result<Done> {
-        let words = ["test"].iter().chain(args);
-        let ctx = Ctx {
-            args: words.map(|a| (*a).to_owned()).collect(),
-            host_file: Some("missing.toml".into()),
-            env: relay.env(),
-            ..Ctx::default()
-        };
-        let run = tokio::task::spawn_blocking(move || Test.run(&ctx));
-        run.await.unwrap()
-    }
-
-    #[tokio::test]
-    async fn a_command_gives_what_it_gives_on_the_hub() {
-        let (hub, _clock, tester, relay) = turn().await;
-        let mut requests = tester.requests("tester").await.unwrap();
-        tokio::spawn(async move {
-            while let Some(given) = requests.next().await {
-                let given = given.unwrap();
-                let m = given.message.clone().unwrap();
-                let value = match m.env.kind.as_str() {
-                    "req.tester.log" => json!({"data":STANDARD.encode("test unit ... ok\n")}),
-                    _ => json!({"id":"20261218-181501-6e7f80"}),
-                };
-                let reply = Reply::value(value).body(&m.env.id);
-                tester.answer(&m, reply).await.unwrap();
-                given.ack().await.unwrap();
-            }
-        });
-        let operator = hub.connect("operator");
-        for args in [
-            &["status", RUN][..],
-            &["list"],
-            &["list", "builder"],
-            &["list", "--status", "pass", "--platform", "linux"],
-            &["speed"],
-            &["speed", "builder", "--platform", "linux-x86_64"],
-            &["log", RUN, "--step", "unit"],
-            &["again", RUN],
-        ] {
-            let given: Vec<_> = args[1..].iter().map(|a| (*a).to_owned()).collect();
-            let on_the_hub = client(&operator, args[0], &given, None).await.unwrap();
-            let empty = [json!([]), json!({})].contains(&on_the_hub.value);
-            assert!(!empty, "{args:?}");
-            let before = relay.exchanges().len();
-            assert_eq!(run(&relay, args).await.unwrap(), on_the_hub, "{args:?}");
-            assert!(relay.exchanges().len() > before, "{args:?}");
-        }
-    }
-
-    #[tokio::test]
-    async fn json_output_works_for_list_and_speed() {
-        let (_hub, _clock, _tester, relay) = turn().await;
-        for args in [
-            &["test", "list", "--repo", "hgl-ai", "--limit", "1", "--json"][..],
-            &["test", "speed", "builder", "--platform", "linux", "--json"],
-        ] {
-            let listed = args[1] == "list";
-            let env = relay.env();
-            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-            let (code, out, err) = tokio::task::spawn_blocking(move || {
-                let mut ctx = command::parse(&args, &mut std::io::empty()).unwrap();
-                ctx.host_file = Some("missing.toml".into());
-                ctx.env = env;
-                let (mut out, mut err) = (Vec::new(), Vec::new());
-                let code = command::run_parsed(
-                    &Test,
-                    &args,
-                    Ok(ctx),
-                    &mut std::io::empty(),
-                    &mut out,
-                    &mut err,
-                );
-                let out = String::from_utf8(out).unwrap();
-                let err = String::from_utf8(err).unwrap();
-                (code, out, err)
-            })
-            .await
-            .unwrap();
-            assert_eq!(code, command::EXIT_OK, "{err}");
-            assert!(err.is_empty(), "{err}");
-            let parsed: Value = serde_json::from_str(out.trim()).unwrap();
-            assert!(parsed.is_array() || parsed.is_object(), "{parsed}");
-            if listed {
-                assert_eq!(parsed[0]["id"], RUN);
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn an_again_with_no_answer_names_its_request() {
-        let (_hub, clock, tester, relay) = turn().await;
-        let mut requests = tester.requests("tester").await.unwrap();
-        let taken = async {
-            let given = requests.next().await.unwrap().unwrap();
-            let id = given.message.as_ref().unwrap().env.id.clone();
-            given.ack().await.unwrap();
-            clock.advance(chrono::Duration::minutes(5));
-            id
-        };
-        let (lost, id) = tokio::join!(run(&relay, &["again", RUN]), taken);
-        let lost = lost.unwrap_err().to_string();
-        assert_eq!(lost, format!("outcome unknown for {id}"));
-    }
-}
+crate::integration_items!("src_cli.rs");
 
 #[test]
 fn an_override_can_name_the_tester_that_acts() {
@@ -2081,10 +1943,11 @@ mod flakes_and_resources {
         assert_eq!(none.text, "no tester has shown its figures");
 
         let a = json!({"host":"test-a","in_force":{"figures":{"step_pool_gib":96,
-            "step_reserve_gib":24,"step_backfill_seconds":120,"step_min_jobs":4,
+            "step_reserve_gib":24,"step_backfill_seconds":120,"step_jobs":4,"jobs_by_step":{"test":8},
             "step_peak_runs":10,"step_peak_margin_percent":10,"step_peak_margin_mib":256,
-            "step_unmeasured_gib":32,"step_poll_ms":1000},"pool_bytes":64u64 << 30,
-            "since":"20261218T100000Z","rules_revision":3,"set":{"step_min_jobs":4}},
+            "step_unmeasured_gib":32,"step_poll_ms":1000,"after_failure":"finish-running",
+            "after_failure_minutes":5},"pool_bytes":64u64 << 30,
+            "since":"20261218T100000Z","rules_revision":3,"set":{"step_jobs":4}},
             "refused":{"rules_revision":5,"error":"too many"},"unknown":[]});
         let b = json!({"host":"test-b","in_force":null,"refused":null,"unknown":["later"]});
         for row in [&a, &b] {
@@ -2095,13 +1958,14 @@ mod flakes_and_resources {
         assert_eq!(all.value, json!([a, b]));
         let head = "HOST    FOR STEPS  POOL GIB";
         assert!(all.text.starts_with(head), "{}", all.text);
-        let line_a = "test-a 64G 96 24 120 4 10 10 256 32 20261218T100000Z";
-        let line_b = "test-b - - - - - - - - - -";
+        let line_a = "test-a 64G 96 24 120 4 10 10 256 32 finish-running 5 20261218T100000Z";
+        let line_b = "test-b - - - - - - - - - - - -";
+        let jobs = r#"test-a: jobs_by_step {"test":8}"#;
         let refused = "test-a: refused rules revision 5: too many";
         let unknown = "test-b: unknown in the rules: later";
-        assert_eq!(cells(&all.text), [line_a, line_b, refused, unknown]);
+        assert_eq!(cells(&all.text), [line_a, line_b, jobs, refused, unknown]);
         let one = ask(&h, "resources", &["test-a"]).await;
         assert_eq!(one.value, json!([a]));
-        assert_eq!(cells(&one.text), [line_a, refused]);
+        assert_eq!(cells(&one.text), [line_a, jobs, refused]);
     }
 }

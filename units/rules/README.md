@@ -133,6 +133,16 @@ pauses of up to a minute, also past its `until`: the write may have landed.
 A refusal is final. `doc.rules.archive.rN` retains the document and event
 beyond the bucket history. Login reports are ordered by event position.
 
+On rollback keep a refusal-aware rules reader. New refusals use
+`refusal_fingerprint` even in a pending journal outcome. The reader at
+`f3a08bb2` rejects those IDs as already used. Earlier receipts containing
+both `fingerprint` and `refusal` remain readable here but that reader can
+return `Done(null)` for them. Do not downgrade across such outstanding edits.
+Before switching, compare each pending rollback's `installed` and `build`
+in `hgl-ai deploy status --json` with the active `version` and `build` in
+`document.pins.UNIT` from `hgl-ai rules show --json` (`doc.rules.rules`).
+Resolve discrepancies and verify the pending orders clear. Corrected edits need fresh IDs.
+
 ## The deputy
 
 `deputy` is optional, and the first document has none: then there is no deputy.

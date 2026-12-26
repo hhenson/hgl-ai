@@ -192,7 +192,7 @@ async fn an_old_head_or_a_closed_pull_request_gets_no_label() {
 
 #[tokio::test(start_paused = true)]
 async fn only_an_applied_decision_on_the_tasks_own_pull_request_writes() {
-    let rig = Rig::bound().await;
+    let mut rig = Rig::bound().await;
     let mut not_acted = decision(5, HEAD, 2);
     not_acted.body["state"] = json!("not-acted");
     let mut no_tier = decision(6, HEAD, 2);
@@ -213,6 +213,14 @@ async fn only_an_applied_decision_on_the_tasks_own_pull_request_writes() {
     for m in [foreign, short, decision(11, HEAD, 4)] {
         assert!(matches!(rig.hear(&m).await, Handled::Refused(_)));
     }
+    // A configured row without a matching repository writes nothing either.
+    rig.work.abort();
+    rig.ingress = start(&rig.bus, &rig.state);
+    Arc::get_mut(&mut rig.ingress).unwrap().rows = rows(&["demo", "missing"]);
+    rig.work = working(&rig.ingress);
+    let mut missing = decision(12, HEAD, 2);
+    missing.env.about.as_mut().unwrap().repo = Some("missing".into());
+    assert_eq!(rig.hear(&missing).await, Handled::Done);
     assert_eq!(rig.writes(), Vec::<String>::new());
 }
 

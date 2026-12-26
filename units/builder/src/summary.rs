@@ -179,6 +179,7 @@ pub(crate) mod tests {
             reused: None,
             builder_job: false,
             slot: None,
+            slot_reason: None,
             worktree: false,
             reoffered_from: None,
             queued_ms: None,
@@ -328,7 +329,14 @@ pub(crate) mod tests {
             render(&s).contains("\n  cold: from scratch, without using the change's warm slot\n")
         );
         assert!(crate::store::receipt_body(&s).contains(r#""slot":"cold""#));
+        let reason = "builder roots changed from generation 1 to 2";
+        s.slot_reason = Some(reason.into());
+        assert!(render(&s).contains(reason));
+        let receipt: serde_json::Value =
+            serde_json::from_str(&crate::store::receipt_body(&s)).unwrap();
+        assert_eq!(receipt["slot_reason"], reason);
         s.slot = Some(SlotUse::Warm);
+        s.slot_reason = None;
         assert!(render(&s).contains("\n  warm: in the change's build slot\n"));
     }
 

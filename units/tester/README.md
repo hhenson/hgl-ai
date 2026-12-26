@@ -31,7 +31,7 @@ Copied from v2 at `5d60fb4daba39ed7ed9fe02f3c1be9c20906ca61`.
 Routing by host and the owner of an automatic test are new in v3 (#2678).
 The shared run path uses the landed #2406 port of v2
 `d7c9aae8c2aa433fae99d4eed35cde1fc1e745fd`. See #2405 for the split.
-A step's `min_jobs` is v2's too (#3076, PR #3099).
+Older step recipes with `min_jobs` remain readable.
 
 | v2 source | Tester |
 | --- | --- |
@@ -154,8 +154,11 @@ request, unit, platform and processor ends as not run (hgl-ai#4606). Its reason 
 with `replaced` and names that build. Newer is the one that the same sender asked for
 later, also if the older one finishes last or the tester restarts in between: the newest
 build of each gate is kept in `doc.tester.gate.*`. A run that has begun goes on, and so
-does one asked for by hand (`again`, `fresh`). A Ready's run is not dropped: the
-coordinator would ask for it again.
+does one asked for by hand (`again`, `fresh`). This queue rule leaves Ready runs alone.
+
+The lander can also stop queued and running tests of a failed gate or an older PR head,
+including Ready tests of that head. A saved `doc.lander.cancel.<build>` stops a late
+handoff and a coordinator retry. A manual retry can still run.
 
 While it runs, `steps` has a row for each step that runs or has ended, and from
 the first row on each one that the plan leaves out, `skipped` with its word.
@@ -402,6 +405,33 @@ refusal names it too. For a run that waits for another one that is the other's.
   latest of these changes nothing, also when `unskip` gives it late (hgl-ai#4642).
 - `override skip MESSAGE` sets aside a message that the tester cannot get past.
 
+## Jobs for a test step
+
+Set `jobs = 12` on a step in `tests.toml` to run it with twelve jobs. It starts with
+that count as soon as a slot and its memory are free. No count and no
+reading of processors holds it back: the operating system shares them among all that
+runs. If the work backs up, change the slots or the counts.
+Older recipes with `min_jobs` and `memory_per_job_mib` keep that count as
+an exact request. Use only one spelling. Remove `step_min_jobs` from host
+files and live rules. The tester ignores it.
+
+With positive `[tester.resources] concurrency`, a step waits for its memory
+(see below). A host override for the step
+name takes precedence over the recipe. Without either, `step_jobs` applies.
+The built-in default is two, reduced to one on a single processor or with
+a one-job budget. Explicit counts must fit the host and the job budget.
+To replace a host's overrides while it runs, use
+
+    hgl-ai rules set tester.jobs_by_step.HOST '{"test":12,"lint":1}' --reason TEXT
+
+Host settings accept 1 to 1024. With `memory_per_job_mib`, the count times
+that estimate must fit `job_budget_mib` or, if absent, the step's memory cap.
+`test resources` shows the active default and overrides. Waiting steps pick
+up the change. Running steps keep their count through completion. Without
+a pool, the tester resolves counts when it prepares the recipe.
+`test status` shows waiting requests and the jobs held by each run and step
+at the last admission check, including other runs in the pool.
+
 ## The memory that a step reserves
 
 With `[tester.resources] concurrency` set, a step reserves memory in the host's pool
@@ -414,8 +444,7 @@ platform and processor, passed or failed. A step that was stopped does not count
   one `step_unmeasured_gib`. If the recipe has `memory_per_job_mib`, that times the
   jobs is reserved instead (Linux).
 - A peak counts with the jobs that its run had. With `memory_per_job_mib` each job more
-  than those adds that much (hgl-ai#4461), and the step gets no more jobs than fit in
-  the free memory.
+  than those adds that much (hgl-ai#4461), and the step waits for that reservation.
 - The limit that ends a step stays `memcap_gb` (32 GiB without it). A step that uses
   more than it reserved goes on, and its new peak counts from the next run.
 - The peaks come from the hub's records of the runs, read at the start, and then from
@@ -428,12 +457,14 @@ status` shows them as `reserved` and `peak`, the latter with the limit.
 | --- | --- | --- | --- |
 | `step_pool_gib` | 0 | 0 to 65536 | The pool's size, at most what the reserve leaves. 0: only the reserve bounds it. |
 | `step_reserve_gib` | 24 on Linux (at most a quarter of memory), an eighth of memory on macOS | 0 to 65536 | Memory that the host keeps outside the pool. |
-| `step_backfill_seconds` | 120 | 0 to 4294967295 | How long smaller steps may pass a waiting one. 0: always. |
-| `step_min_jobs` | 2 | 0 to 1024 | The least jobs of a step whose recipe sets no `min_jobs`, while memory allows. On macOS a step gets its session's fixed share of the cores, or its recipe's `min_jobs` where that is more. |
+| `step_backfill_seconds` | 120 | 0 to 4294967295 | Backfill window for legacy requests. |
+| `step_jobs` | 2 | 1 to 1024 | Default processor count for a step. |
 | `step_peak_runs` | 10 | 0 to 1000 | How many of the last measured runs count. A very high peak drops out after that many. 0: each step reserves as before its first run. |
 | `step_peak_margin_percent` | 10 | 0 to 1000 | The margin, in percent of the peak. |
 | `step_peak_margin_mib` | 256 | 0 to 1048576 | The least margin. |
 | `step_unmeasured_gib` | 32 | 1 to 32 | See above. |
+| `after_failure` | `finish-running` | `finish-running`, `go-on`, `stop` | What a run does after a step fails for good (hgl-ai#5711). Host file: `[tester]`. `finish-running`: running steps finish, and waiting steps start only if their usual passing time on this host is at most `after_failure_minutes`. `go-on`: every step runs. `stop`: running steps stop too. Left-out steps are `not-run` (`not run: STEP failed before it`) and the run fails. A night's run, a release's run, and `test override fresh` always go on. |
+| `after_failure_minutes` | 5 | 0 to 1440 | Longest usual step duration, in minutes, that may start under `after_failure = "finish-running"`. 0: no waiting step starts. Host file: `[tester]`. |
 | `step_cpu_sample_ms` | 2000, on macOS 1000 | 100 to 60000 | Host file only. The shortest interval of the average reading of idle cores (Linux). |
 | `step_cpu_burst_ms` | 250 | 10 to 60000 | Host file only. The same for the recent reading, which steps that start this close together share (Linux). |
 | `step_poll_ms` | 1000 | 100 to 60000 | Host file only. How often a waiting run looks again for what another process released. |
@@ -442,13 +473,15 @@ The ranges are those of the rules document. A host file may give `step_pool_gib`
 `step_reserve_gib` up to 4294967295, as before there was a range. `doc.rules.v2` has no
 `tester` figure for those marked host file only, and one set there is shown as `unknown`.
 
-These have the builder's names, defaults and meaning of 0 (hgl-ai#3191). Each can be set in
-`[tester.resources]` of the host file, which the running service reads again as it does the
-settings under Running. A misspelt name there is refused, and so is a file whose figures are
-not good without those of the rules. A change that is read wakes the waiting steps too. The
-owner's channels and the operator change one with a command, and that goes over the host file's figure:
+The `step_*` figures have the builder's names, defaults and meaning of 0 (hgl-ai#3191) and
+are set in `[tester.resources]` of the host file; `after_failure` and
+`after_failure_minutes` are set directly in `[tester]`. The running service reads both
+sections again as it does the settings under Running. A misspelt name in `[tester.resources]`
+is refused, and so is a file whose figures are not good without those of the rules. A change
+that is read wakes the waiting steps too. The owner's channels and the operator change one
+with a command, and that goes over the host file's figure:
 
-    hgl-ai rules set tester.step_backfill_seconds.HOST 60 --reason TEXT
+    hgl-ai rules set tester.step_jobs.HOST 4 --reason TEXT
 
 `null` in place of the value brings the host file's figure back. The tester follows
 `doc.rules.rules` and applies a change to waiting steps at once, with no restart. A running
@@ -467,11 +500,6 @@ was refused of the rules and why, and the names there that this version does not
 that the hub does not take is written again after `rules_retry_seconds`, and the figures
 change all the same. `health` shows the figures too, and whether the host file is refused.
 
-Steps that wait for memory stand in one line. A smaller one that fits passes a larger one
-that does not, until the larger one has waited `step_backfill_seconds`. From then on none
-passes it. This is on purpose: otherwise small steps could keep the pool too full for the
-large one for ever.
-
 On Linux less than the pool may be free also when no step runs. A step that is alone in
 the pool therefore waits for no more than comes free (hgl-ai#4604):
 
@@ -481,7 +509,8 @@ the pool therefore waits for no more than comes free (hgl-ai#4604):
   of the reserve begins this anew.
 - The step waits for its measured peak if that comes free, and else for seven eighths of
   what does, but at least half of the pool. If it asked for more than is free, it gets
-  what is free, with the jobs for that, and no other step starts beside it, also when the
+  what is free only if it can cover the requested jobs. It keeps its full count.
+  No other step starts beside it, also when the
   pool is made larger meanwhile.
 - If less than half of the pool was free in those 30 minutes, and never enough for the
   step, it does not run, and its reason says so. The steps behind it go on.
@@ -604,12 +633,12 @@ Cleanup uses the directory-handle traversal from tree at `89e6beef4`.
 It restores owner permissions on read-only directories and unlinks
 symlinks without following them.
 
-Run `cargo test --locked` for unit and contract tests. With
-`--features integration` the suite also runs the installed command and
+Run `cargo test --locked` for unit and contract tests. The separate
+`integration.toml` runs the installed command and
 packed programs with the kit hub, a simulated builder and a cap double.
-On Linux `tests/cap.rs` builds `units/cap` with Cargo and asks it for the
+On Linux `integration/cap.rs` builds `units/cap` with Cargo and asks it for the
 profile and the grants of a step. It needs a checkout, so `tests.toml` does not run it.
 Set `HGL_AI_TEST_CAP` to an absolute path to the v3 cap command or its `hgl-ai`
-binary to exercise the real cap boundary, including takeover. Only `tests/hub.rs` uses live JetStream: it starts the
+binary to exercise the real cap boundary, including takeover. Only `integration/hub.rs` uses live JetStream: it starts the
 program, stops it with a signal, rolls it with a test running, kills it, and runs
 two of it as two hosts, on a `nats-server` from `PATH` (hgl-ai#3740).

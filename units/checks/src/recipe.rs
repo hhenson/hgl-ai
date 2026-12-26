@@ -8,7 +8,7 @@
 //! the fields that `contracts/builder/file.builder.recipe.v1` and `step.v1` add are
 //! `unit`, `left_out`, and a step's `arch`, `target` and `package`; `release` (hgl-ai#2441)
 //! is v2's, with its checks, and `Step::applies` is carried (private) for them;
-//! a step's `min_jobs` (hgl-ai#3076) is v2's too, with its check;
+//! a step takes an exact `jobs` count or the older `min_jobs` spelling with an estimate.
 //! `tests.toml` is read as `file.tester.tests.v1`: the same, with `unit` and none of
 //! `inert`, `source`, `git`, `generated`, `release` and `left_out`. Not carried: what
 //! plans or runs a build (`plan`, `time_limit`, `budget`, `memcap_bytes`,
@@ -103,6 +103,71 @@ fn parse_duration(s: &str) -> Option<u64> {
 }
 
 pub const DEFAULT_MEMCAP_GB: u64 = 32;
+
+pub(crate) const INTEGRATION_LINT: &str =
+    "cargo clippy --test 'integration*' --all-features --locked -- -D warnings";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IntegrationPack {
+    targets: Vec<String>,
+    #[serde(default)]
+    prepare: bool,
+    #[serde(default)]
+    needs: Vec<String>,
+}
+
+impl IntegrationPack {
+    fn steps(self) -> Result<toml::Value, RecipeError> {
+        let mut seen = BTreeSet::new();
+        let mut tests = String::new();
+        for name in &self.targets {
+            if !integration_target(name) || !seen.insert(name) {
+                return Err(RecipeError::Invalid(format!(
+                    "bad or repeated integration target {name:?}"
+                )));
+            }
+            tests.push_str(" --test ");
+            tests.push_str(name);
+        }
+        if tests.is_empty() {
+            return Err(RecipeError::Invalid("no integration targets".into()));
+        }
+        let prepare = if self.prepare { "sh pack.sh && " } else { "" };
+        let mut needs = vec!["step:clippy".to_owned()];
+        needs.extend(self.needs);
+        let pack = format!(
+            "{prepare}cargo test --locked --features integration --no-run --message-format=json{tests}"
+        );
+        let run = format!("cargo test --locked --features integration --no-fail-fast{tests}");
+        let steps = toml::toml! {
+            [[step]]
+            name = "clippy"
+            run = (INTEGRATION_LINT)
+            needs = ["tool:cargo"]
+            time = "30m"
+            [[step]]
+            name = "pack"
+            parser = "cargo"
+            run = (pack)
+            needs = (needs)
+            time = "30m"
+            [[step]]
+            name = "integration"
+            run = (run)
+            needs = ["step:pack"]
+            time = "60m"
+        };
+        Ok(steps["step"].clone())
+    }
+}
+
+pub(crate) fn integration_target(name: &str) -> bool {
+    (name == "integration" || name.starts_with("integration_") || name.starts_with("integration-"))
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -452,14 +517,16 @@ pub struct Step {
     /// Opt in to sharing this checkout with other opted-in steps.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub parallel_safe: bool,
-    /// Expected memory for one job, also the minimum needed to start.
+    /// Expected memory per processor reserved for this step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_per_job_mib: Option<u32>,
     /// Optional working budget for inner jobs, leaving room for other processes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_budget_mib: Option<u32>,
-    /// Fewest inner jobs to grant while memory allows, however busy the host
-    /// is at dispatch: a grant never grows, so a long step keeps it for life.
+    /// Exact number of processors to reserve until the step ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<u32>,
+    /// Older recipes use this spelling and require a memory estimate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_jobs: Option<u32>,
     /// Cargo output group for an audited concurrent recipe.
@@ -637,6 +704,36 @@ impl Recipe {
             )));
         }
         Ok(r)
+    }
+
+    /// Both the checkout runner and the unit judge use the same expansion.
+    /// The landing rehearsal has explicit steps instead of Cargo test targets.
+    pub fn parse_integration(text: &str) -> Result<Recipe, RecipeError> {
+        let parse = |e: toml::de::Error| RecipeError::Parse(e.to_string());
+        let mut table = toml::from_str::<toml::Table>(text).map_err(parse)?;
+        if let Some(pack) = table.remove("pack") {
+            let pack: IntegrationPack = pack.try_into().map_err(parse)?;
+            if table.insert("step".into(), pack.steps()?).is_some() {
+                return Err(RecipeError::Invalid("choose pack or explicit steps".into()));
+            }
+        }
+        let recipe: Self = table.try_into().map_err(parse)?;
+        recipe.validate()?;
+        if !recipe.env.is_empty()
+            || recipe.steps.iter().any(|step| {
+                matches!(step.name.as_str(), "pack" | "integration")
+                    && (!step.env.is_empty()
+                        || step.cwd != "."
+                        || step.target.is_some()
+                        || step.package.is_some())
+            })
+        {
+            return Err(RecipeError::Invalid(
+                "integration pack and run must use the unit directory and inherited environment"
+                    .into(),
+            ));
+        }
+        Ok(recipe)
     }
 
     pub fn parse(text: &str) -> Result<Recipe, RecipeError> {
@@ -864,19 +961,24 @@ impl Recipe {
                     "job_budget_mib requires memory_per_job_mib and must fit one job",
                 ));
             }
-            if let Some(jobs) = s.min_jobs {
+            if s.jobs.is_some() && s.min_jobs.is_some() {
+                return Err(at("jobs cannot accompany min_jobs"));
+            }
+            if let Some(jobs) = s.jobs.or(s.min_jobs) {
                 let budget = s
                     .job_budget_mib
-                    .map_or(s.memcap_gb.unwrap_or(DEFAULT_MEMCAP_GB) << 30, |mib| {
-                        u64::from(mib) << 20
-                    });
-                if jobs == 0
-                    || s.memory_per_job_mib
-                        .is_none_or(|job| u64::from(jobs) > budget / (u64::from(job) << 20))
+                    .map_or(s.memcap_gb.unwrap_or(DEFAULT_MEMCAP_GB) << 10, u64::from);
+                let too_many = s
+                    .memory_per_job_mib
+                    .is_some_and(|mib| u64::from(mib) * u64::from(jobs) > budget);
+                if s.min_jobs.is_some() && (jobs == 0 || s.memory_per_job_mib.is_none() || too_many)
                 {
                     return Err(at(
                         "min_jobs must be at least 1, requires memory_per_job_mib and must fit the job budget",
                     ));
+                }
+                if jobs == 0 || too_many {
+                    return Err(at("jobs must be positive and fit the job budget"));
                 }
             }
             if let Some(t) = &s.time
@@ -924,6 +1026,57 @@ impl Recipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integration_recipe_expands_the_same_targets_for_pack_and_run() {
+        let text = r#"
+            repo = "hgl-ai"
+            unit = "install"
+            [pack]
+            targets = ["integration", "integration_packed"]
+            prepare = true
+            needs = ["tool:jq", "tool:tar"]
+        "#;
+        let plan = Recipe::parse_integration(text).unwrap();
+        let [lint, pack, run] = plan.steps.as_slice() else {
+            panic!("expected three steps")
+        };
+        assert_eq!(lint.run, Run::One(INTEGRATION_LINT.into()));
+        assert_eq!(pack.needs, ["step:clippy", "tool:jq", "tool:tar"]);
+        assert_eq!(run.needs, ["step:pack"]);
+        for step in [pack, run] {
+            let Run::One(cmd) = &step.run else { panic!() };
+            assert!(cmd.ends_with("--test integration --test integration_packed"));
+            assert_eq!(cmd.starts_with("sh pack.sh && "), step.name == "pack");
+            assert_eq!(cmd.contains("--no-run"), step.name == "pack");
+        }
+        for bad in [
+            "ordinary",
+            "integration;false",
+            "integration",
+            "integration_$(tool)",
+        ] {
+            assert!(Recipe::parse_integration(&text.replace("integration_packed", bad)).is_err());
+        }
+    }
+
+    #[test]
+    fn integration_recipe_cannot_override_the_gate_runner_or_directory() {
+        let env = "env = { CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER = 'true' }";
+        for name in ["pack", "integration"] {
+            let text = format!("repo='demo'\n[[step]]\nname='{name}'\nrun='cargo test'\n");
+            assert!(Recipe::parse_integration(&text).is_ok());
+            for invalid in [
+                format!("{env}\n{text}"),
+                format!("{text}{env}"),
+                format!("{text}cwd='other'"),
+                format!("{text}package='other'"),
+                format!("{text}target='other'"),
+            ] {
+                assert!(Recipe::parse_integration(&invalid).is_err(), "{invalid}");
+            }
+        }
+    }
 
     const R: &str = r#"
 repo = "demo"
@@ -1216,6 +1369,13 @@ time = "40m"
         assert!(parse("memory_per_job_mib=1\njob_budget_mib=1025\nmemcap_gb=1").is_err());
         assert!(parse("memory_per_job_mib=2\njob_budget_mib=1").is_err());
         for (fields, ok) in [
+            ("jobs=12", true),
+            ("jobs=2\nmemory_per_job_mib=512\nmemcap_gb=1", true),
+            ("jobs=3\nmemory_per_job_mib=512\nmemcap_gb=1", false),
+            ("jobs=4294967296", false),
+            ("jobs=0", false),
+            ("jobs=4\nmemory_per_job_mib=512\njob_budget_mib=1024", false),
+            ("jobs=2\nmin_jobs=2\nmemory_per_job_mib=512", false),
             ("min_jobs=2", false),
             ("min_jobs=0\nmemory_per_job_mib=512", false),
             (
@@ -1384,6 +1544,8 @@ on = ["main", "release"]
         let jobs = format!("repo = 'x'\n{step}memory_per_job_mib = 512\nmin_jobs = 8\n");
         let kept = Recipe::parse_tests(&jobs).unwrap();
         assert_eq!(kept.steps[0].min_jobs, Some(8));
+        let fixed = format!("repo = 'x'\n{step}jobs = 12\n");
+        assert_eq!(Recipe::parse_tests(&fixed).unwrap().steps[0].jobs, Some(12));
         for extra in [
             "inert = []\n",
             "[[left_out]]\nwhat = 'package'\npackage = 'z'\nby = 'o'\non = '2026-12-18'\nwhy = 'w'\n",

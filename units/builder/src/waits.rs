@@ -21,6 +21,9 @@ pub struct Waits {
     /// Between two tries to take a queued build after the hub did not answer.
     #[serde(with = "text")]
     pub owner_retry: Duration,
+    /// Slot to result, including preparation and packing. Zero selects the historical limit.
+    #[serde(with = "text")]
+    pub build_limit: Duration,
     /// The limit of one fetch of main. It holds locks that other builds wait for.
     #[serde(with = "text")]
     pub fetch_main: Duration,
@@ -78,6 +81,7 @@ impl Default for Waits {
             reread: Duration::from_secs(30),
             kept_retry: Duration::from_secs(30),
             owner_retry: Duration::from_secs(30),
+            build_limit: Duration::ZERO,
             fetch_main: Duration::from_secs(600),
             remote_grace: Duration::from_secs(10),
             step_output: Duration::from_secs(5),
@@ -109,6 +113,7 @@ impl Waits {
                 "reread" => &mut waits.reread,
                 "kept_retry" => &mut waits.kept_retry,
                 "owner_retry" => &mut waits.owner_retry,
+                "build_limit" => &mut waits.build_limit,
                 "fetch_main" => &mut waits.fetch_main,
                 "remote_grace" => &mut waits.remote_grace,
                 "step_output" => &mut waits.step_output,
@@ -144,6 +149,7 @@ impl Waits {
         within("reread", self.reread, 1, 3600)?;
         within("kept_retry", self.kept_retry, 1, 3600)?;
         within("owner_retry", self.owner_retry, 1, 3600)?;
+        within("build_limit", self.build_limit, 0, 7 * 86400)?;
         within("fetch_main", self.fetch_main, 10, 3600)?;
         // cap gives its own command 5 s after a TERM, and the remote kill as a whole has
         // 30 s to answer.
@@ -359,6 +365,10 @@ mod tests {
             (
                 "[builder.waits]\nfault_known = '59m'\n",
                 "waits.fault_known is not from 3600s to 7776000s",
+            ),
+            (
+                "[builder.waits]\nbuild_limit = '8d'\n",
+                "waits.build_limit is not from 0s to 604800s",
             ),
             (
                 "[builder.waits]\nstandby_return = '0s'\n",

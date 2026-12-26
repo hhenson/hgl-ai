@@ -13,16 +13,68 @@ pub(super) struct Change {
 #[derive(Clone, PartialEq)]
 struct Rows {
     steps: Value,
+    waiting_jobs: Value,
+    held_jobs: Value,
     total: Option<u32>,
 }
 
 impl Rows {
     fn of(s: &Summary, roots: &[&std::path::Path]) -> Self {
         Self {
-            steps: json!(crate::summary::shared(s, roots).steps),
+            steps: json!(crate::client::summary::shared_steps(&s.steps, roots)),
+            waiting_jobs: json!(s.waiting_jobs),
+            held_jobs: json!(s.held_jobs),
             total: s.total_steps,
         }
     }
+}
+
+#[test]
+fn progress_projects_steps_without_visiting_failures() {
+    use crate::client::summary::{FAILURE_VISITS, shared};
+
+    let root = std::path::Path::new("/fixture/private");
+    let roots = [root];
+    let mut run: Summary = serde_json::from_value(json!({
+        "v":1, "id":"20261218-000000-001102", "repo":"demo", "host":"lab1",
+        "platform":"linux", "executor":"local", "status":"running",
+        "started_at":"20261218T000000Z", "log_dir":root, "total_steps":2,
+        "steps":[{
+            "name":"suite", "status":"fail", "reason":"failed in /fixture/private/work",
+            "log":"suite.log", "artifacts":["current.xml"],
+            "first_attempt":{
+                "reason":"failed in /fixture/private/previous", "wall_ms":15,
+                "log_bytes":50, "errors":0, "warnings":0, "artifacts":["previous.xml"]
+            }
+        }, {"name":"other", "status":"running"}]
+    }))
+    .unwrap();
+    let empty = Rows::of(&run, &roots);
+    run.tests.failed = 200;
+    run.tests.failures = (0..200)
+        .map(|i| crate::build::TestFailure {
+            step: "suite".into(),
+            name: format!("case-{i}"),
+            message: "a failure".into(),
+            start: 0,
+            end: 9,
+            source: None,
+        })
+        .collect();
+    FAILURE_VISITS.set(0);
+    let progress = Rows::of(&run, &roots);
+    assert!(progress == empty);
+    assert_eq!(FAILURE_VISITS.get(), 0);
+    run.status = crate::build::BuildStatus::Fail;
+    let final_result = shared(&run, &roots);
+    assert_eq!(FAILURE_VISITS.get(), 200);
+    assert_eq!(final_result.tests.failures.len(), 20);
+    assert_eq!(progress.steps, json!(final_result.steps));
+    assert!(!progress.steps.to_string().contains("/fixture/private"));
+    let suite = &progress.steps[0];
+    assert!(suite["log"].is_null());
+    assert!(suite["artifacts"].is_null());
+    assert_eq!(suite["first_attempt"]["artifacts"], json!([]));
 }
 
 /// Keep the record's rows at the driver's last ones. While the hub is slow a
@@ -38,6 +90,16 @@ async fn keep_rows(h: &dyn Hub, id: &str, mut rows: tokio::sync::watch::Receiver
             if let Some(now) = &now {
                 amend(h, id, |r| {
                     ensure!(r["status"] == "running", "ended");
+                    for (field, jobs) in [
+                        ("waiting_jobs", &now.waiting_jobs),
+                        ("held_jobs", &now.held_jobs),
+                    ] {
+                        if jobs == &json!({}) {
+                            r.as_object_mut().unwrap().remove(field);
+                        } else {
+                            r[field] = jobs.clone();
+                        }
+                    }
                     r["steps"] = now.steps.clone();
                     r["total_steps"] = json!(now.total.unwrap_or_default());
                     ensure!(fit_rows(r)?, "the rows exceed the hub message limit");
@@ -311,105 +373,4 @@ fn the_usual_length_is_the_median_of_the_passes_of_the_same_tests() {
     assert_eq!(of(&probe, &[here]), Some(50));
 }
 
-#[cfg(all(test, feature = "integration"))]
-mod tests {
-    use super::*;
-    use crate::{cut::Cut, examples::Examples};
-    use hgl_ai_kit::testing::player::Player;
-    use std::path::{Path, PathBuf};
-
-    const PROGRESS: &str = "evt.tester.progress";
-
-    /// A run with three events of progress that were not sent yet.
-    struct Run {
-        p: Player,
-        hub: Arc<Cut>,
-        over: tokio::sync::watch::Sender<bool>,
-        dir: tempfile::TempDir,
-    }
-
-    fn host_file(dir: &Path, wait: u32) -> PathBuf {
-        let path = dir.join("host.toml");
-        let text = format!("[tester]\nhost='test-a'\nroot={dir:?}\nprogress_wait_seconds={wait}\n");
-        std::fs::write(&path, text).unwrap();
-        path
-    }
-
-    impl Run {
-        fn new(wait: u32, over: bool) -> (Self, impl Future<Output = ()>) {
-            let e = Examples::new();
-            let p = Player::new(&e.roots()).unwrap();
-            let (good, _) = p.contracts.examples("doc.tester.run.v2").unwrap();
-            let run = good.into_iter().next().unwrap().value;
-            let hub = Cut::new(p.connect("tester"));
-            let (send, queued) = tokio::sync::mpsc::unbounded_channel();
-            for left in (0..3).rev() {
-                let suite = Some("unit".into());
-                let (passed, failed) = (0, 0);
-                let change = Change {
-                    passed,
-                    failed,
-                    left,
-                    suite,
-                };
-                assert!(send.send(change).is_ok());
-            }
-            let (over, stop) = tokio::sync::watch::channel(over);
-            let dir = tempfile::tempdir().unwrap();
-            let path = host_file(dir.path(), wait);
-            let mut cfg: lane::Settings = hgl_ai_kit::settings::load_from(&path, "tester").unwrap();
-            cfg.host_file = Some(path);
-            let lane = Arc::new(Lane::new(cfg).unwrap());
-            let telling = tell(hub.clone(), run, queued, stop, lane);
-            (Self { p, hub, over, dir }, telling)
-        }
-        fn sent(&self) -> usize {
-            let stored = self.p.hub.stored();
-            let sent = stored.iter().filter_map(|m| m.decode().ok());
-            sent.filter(|m| m.env.kind == PROGRESS).count()
-        }
-    }
-
-    #[tokio::test]
-    async fn progress_left_at_the_end_is_sent_unless_the_hub_refuses_it() {
-        let (run, telling) = Run::new(0, true);
-        telling.await;
-        assert_eq!(run.sent(), 3);
-        // One attempt each, and none after the first that fails.
-        let (run, telling) = Run::new(5, true);
-        run.p.hub.cut(PROGRESS, 0);
-        telling.await;
-        assert_eq!(run.sent(), 0);
-    }
-
-    #[tokio::test]
-    async fn a_hub_that_never_answers_holds_an_ended_run_for_the_set_wait() {
-        let (run, telling) = Run::new(5, true);
-        run.hub.stall_publish(PROGRESS);
-        tokio::pin!(telling);
-        tokio::select! {
-            biased;
-            _ = &mut telling => panic!("dropped before its wait"),
-            _ = run.hub.publish_stalled.notified() => {}
-        }
-        run.p.clock.advance(chrono::Duration::seconds(4));
-        assert!(futures::poll!(&mut telling).is_pending());
-        run.p.clock.advance(chrono::Duration::seconds(1));
-        telling.await;
-        assert_eq!(run.sent(), 0);
-    }
-
-    #[tokio::test]
-    async fn the_wait_is_the_one_in_force_when_the_program_ends() {
-        let (run, telling) = Run::new(600, false);
-        run.hub.stall_publish(PROGRESS);
-        tokio::pin!(telling);
-        assert!(futures::poll!(&mut telling).is_pending());
-        host_file(run.dir.path(), 5);
-        run.over.send_replace(true);
-        assert!(futures::poll!(&mut telling).is_pending());
-        run.p.clock.advance(chrono::Duration::seconds(5));
-        assert!(futures::poll!(&mut telling).is_ready());
-        assert_eq!(run.sent(), 0);
-    }
-}
+crate::integration_items!("src_service_progress.rs");

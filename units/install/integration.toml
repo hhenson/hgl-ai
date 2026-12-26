@@ -1,0 +1,11 @@
+repo = "hgl-ai"
+unit = "install"
+
+[pack]
+targets = [
+    "integration",
+    "integration_packed",
+    "integration_engine",
+]
+prepare = true
+needs = ["tool:jq", "tool:tar"]

@@ -153,6 +153,10 @@ impl Visits {
         Ok(self.hub.stream_state(PULLS).await?)
     }
 
+    pub(crate) fn same_visit(&self, pr: u64, visit: &str) -> bool {
+        self.seen.get(&pr).is_some_and(|s| s.visit == visit)
+    }
+
     /// Whether the receiver was asked since this place of `evt` told of the
     /// head.
     pub fn knows(&self, pr: u64, told: u64, evt: &StreamState) -> bool {

@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     os::unix::fs::PermissionsExt,
@@ -75,6 +75,8 @@ pub struct Lane {
     /// The root as set and as the system names it.
     roots: Vec<PathBuf>,
     scratch: Option<scratch::Scratch>,
+    #[cfg(all(test, feature = "integration"))]
+    pub(crate) before_startup_clear: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub launcher: Launcher,
     /// Held while a run's directory is made, and while a task's empty one is removed.
     task_dirs: Mutex<()>,
@@ -82,6 +84,7 @@ pub struct Lane {
     /// What this host runs.
     pub(crate) here: Peer,
     admission: Option<Arc<driver::admission::Host>>,
+    step_times: Arc<Mutex<driver::times::StepTimes>>,
     // Those that this program was built with.
     contracts: Mutex<Contracts>,
     followed: Arc<Followed>,
@@ -359,10 +362,17 @@ impl Lane {
         Self::with_method(cfg, Method::detect())
     }
     pub fn with_method(cfg: Settings, method: Method) -> Result<Self> {
+        Self::with_processors(cfg, method, std::thread::available_parallelism()?.get())
+    }
+    pub(crate) fn with_processors(
+        cfg: Settings,
+        method: Method,
+        processors: usize,
+    ) -> Result<Self> {
         ensure!(hgl_ai_kit::hub::is_host(&cfg.host), "invalid host");
         // Also without a pool, so that turning it on later cannot stop the start.
         let ram = driver::admission::physical_memory()?;
-        let followed = Arc::new(Followed::new(&cfg, ram).map_err(anyhow::Error::msg)?);
+        let followed = Arc::new(Followed::new(&cfg, ram, processors).map_err(anyhow::Error::msg)?);
         let rustup = cfg.figures.rustup_check(|name| std::env::var(name).ok());
         tracing::info!(check = %rustup.line(), "toolchain of the steps");
         fs::create_dir_all(&cfg.root)?;
@@ -381,8 +391,9 @@ impl Lane {
                 #[cfg(target_os = "macos")]
                 crate::exec::record::Records::new(records.clone()),
                 cfg.resources.concurrency,
+                processors,
                 &cfg.root.join("ledger"),
-                move || figures.read().rules,
+                move || figures.read().rules.clone(),
             )?)
         } else {
             None
@@ -395,8 +406,11 @@ impl Lane {
             followed,
             roots,
             scratch,
+            #[cfg(all(test, feature = "integration"))]
+            before_startup_clear: Mutex::default(),
             cfg,
             admission,
+            step_times: Arc::new(Mutex::new(driver::times::StepTimes::default())),
             contracts: Mutex::new(build_contracts()?),
         })
     }
@@ -418,6 +432,12 @@ impl Lane {
         if let Some(scratch) = &self.scratch
             && !self.launcher.fenced()
         {
+            #[cfg(all(test, feature = "integration"))]
+            if id.is_none()
+                && let Some(before_clear) = self.before_startup_clear.lock().unwrap().take()
+            {
+                before_clear();
+            }
             scratch.clear(id);
         }
     }
@@ -471,11 +491,15 @@ impl Lane {
             pool.open();
         }
     }
-    /// The step figures in force by name, and the bytes of the pool, if there is one.
+    /// The step and failure figures in force by name, and the bytes of the pool, if there
+    /// is one.
     pub(crate) fn step_figures(&self) -> (Value, Option<u64>) {
-        let rules = self.in_force_now().rules;
-        let pool = self.admission.as_ref().map(|_| rules.total);
-        (rules.report(), pool)
+        let now = self.in_force_now();
+        let mut report = now.rules.report();
+        report["after_failure"] = json!(now.figures.after_failure);
+        report["after_failure_minutes"] = json!(now.figures.after_failure_minutes);
+        let pool = self.admission.as_ref().map(|_| now.rules.total);
+        (report, pool)
     }
     /// Told when the host file changed a step figure.
     pub(crate) fn step_figure_changes(&self) -> tokio::sync::watch::Receiver<()> {
@@ -485,11 +509,50 @@ impl Lane {
     pub(crate) fn pool(&self) -> Option<&Arc<driver::admission::Host>> {
         self.admission.as_ref()
     }
-    /// The steps of later runs reserve what these records show that theirs used.
+    /// The steps of later runs reserve what these records show that theirs used, and judge
+    /// short steps after a failure by their usual duration here.
     pub(crate) fn learn(&self, runs: &[Value]) {
         if let Some(pool) = &self.admission {
             pool.learn(peaks::Peaks::of(runs, &self.here));
         }
+        self.step_times
+            .lock()
+            .unwrap()
+            .merge(driver::times::StepTimes::of(
+                runs,
+                &self.cfg.host,
+                &self.here,
+            ));
+    }
+    /// Whether `r` always goes on after a failure, whatever the host's `after_failure` says:
+    /// a whole night's or release's run (`kind == "release"`), `test override fresh` (and
+    /// its retries), and an explicit `--keep-going` custom request.
+    fn always_go_on(r: &Value) -> bool {
+        (r["kind"] == "release" && matches!(r["purpose"].as_str(), Some("nightly" | "release")))
+            || r["replaces"].is_string()
+            || r["asked"]["request"]["body"]["keep_going"] == true
+    }
+    /// The failure policy source for `r`.
+    fn after_failure(&self, r: &Value) -> driver::FailureSource {
+        if Self::always_go_on(r) {
+            driver::FailureSource::fixed(crate::config::AfterFailure::GoOn, 0)
+        } else {
+            let followed = self.followed.clone();
+            driver::FailureSource::live(move || followed.read().after_failure_policy())
+        }
+    }
+    /// Usual step durations for `recipe` on this host, scaled by `times`.
+    fn step_usual_ms(
+        &self,
+        r: &Value,
+        recipe: &Recipe,
+        build_only: &BTreeSet<String>,
+        times: u32,
+    ) -> BTreeMap<String, u64> {
+        self.step_times
+            .lock()
+            .unwrap()
+            .for_recipe(r, recipe, build_only, times)
     }
     pub(crate) fn rustup_check(&self) -> hgl_ai_kit::Check {
         self.figures().rustup_check(|name| std::env::var(name).ok())
@@ -539,6 +602,20 @@ impl Lane {
             Some(why) => bail!(why),
         }
     }
+    fn check_jobs(&self, recipe: &Recipe) -> Result<()> {
+        let platform = crate::build::Platform::current().context("unknown tester platform")?;
+        self.in_force_now()
+            .rules
+            .check_recipe(
+                recipe,
+                platform,
+                std::env::consts::ARCH,
+                self.followed.processors,
+            )
+            .map_err(anyhow::Error::msg)?;
+        Ok(())
+    }
+
     /// A build's own test recipe alone, without the pack around it.
     pub async fn recipe(&self, h: &dyn Hub, b: &Value) -> Result<Recipe> {
         let mut text = Vec::new();
@@ -558,6 +635,7 @@ impl Lane {
             if text.len() as u64 == size {
                 let recipe = Recipe::parse(std::str::from_utf8(&text)?)?;
                 check_owner(&recipe, b)?;
+                // Nightly selection reads metadata. Prepare validates the execution host.
                 return Ok(recipe);
             }
         }
@@ -815,7 +893,9 @@ impl Lane {
             crate::recipe::read(&pack.join("tests.toml")).context("unusable packed tests.toml")?;
         let mut recipe = Recipe::parse(&text)?;
         check_owner(&recipe, r)?;
+        self.check_jobs(&recipe)?;
         let only = crate::plan::selectors(r)?;
+        let mut build_only = BTreeSet::new();
         if let Some(names) = &only {
             for name in names {
                 if !recipe.steps.iter().any(|s| &s.name == name) {
@@ -826,8 +906,20 @@ impl Lane {
                     recipe.steps.push(serde_json::from_value(
                         json!({"name":name,"run":format!("tests/{name}")}),
                     )?);
+                    build_only.insert(name.clone());
                 }
             }
+        }
+        if self.admission.is_none() {
+            self.in_force_now()
+                .rules
+                .set_jobs(
+                    &mut recipe,
+                    crate::build::Platform::current().context("unknown tester platform")?,
+                    std::env::consts::ARCH,
+                    self.followed.processors,
+                )
+                .map_err(anyhow::Error::msg)?;
         }
         let figures = self.figures();
         let (taken, rustup_home) = figures.taken_over(|name| std::env::var(name).ok());
@@ -850,11 +942,15 @@ impl Lane {
             recipe_rev: Some(digest(text.as_bytes())),
             ..Default::default()
         };
+        let times = crate::plan::times(&r["times"])?;
+        let after_failure = Some(self.after_failure(r));
+        let step_usual_ms = self.step_usual_ms(r, &recipe, &build_only, times);
         let opts = driver::Options {
             admission: self.admission.as_ref().map(|h| h.build()),
+            serial_processors: self.admission.is_none().then_some(self.followed.processors),
             measured_as: peaks::scope(r),
             release: r["kind"] == "release",
-            times: crate::plan::times(&r["times"])?,
+            times,
             only,
             plan: crate::plan::test_plan(r, &b)
                 .cloned()
@@ -868,6 +964,10 @@ impl Lane {
                 .unwrap_or_default(),
             keep_going: r["kind"] == "release"
                 || r["asked"]["request"]["body"]["keep_going"] == true,
+            after_failure,
+            step_usual_ms,
+            step_times: Some(self.step_times.clone()),
+            time_scope: driver::times::scope(r),
             env,
             artifact_limit: figures.step_artifacts(),
             failed: figures.failed,
@@ -959,6 +1059,135 @@ fn remove_pruned(dir: &Path) {
 }
 
 #[test]
+fn nightly_release_and_fresh_runs_always_go_on_while_others_follow_the_hosts_figure() {
+    use crate::config::AfterFailure;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("host.toml");
+    fs::write(
+        &path,
+        format!(
+            "[tester]\nhost='test-a'\nroot={:?}\nafter_failure='stop'\nafter_failure_minutes=7\n",
+            dir.path()
+        ),
+    )
+    .unwrap();
+    let mut cfg: Settings = hgl_ai_kit::settings::load_from(&path, "tester").unwrap();
+    cfg.host_file = Some(path);
+    let lane = Lane::with_method(cfg, Method::Rlimit).unwrap();
+
+    // Regular release-kind runs and custom requests (even on release/nightly builds without
+    // `--keep-going`) follow the host's figure and live rules overrides.
+    for run in [
+        json!({"repo":"demo","unit":"compiler","kind":"release","purpose":"ready"}),
+        json!({"repo":"demo","unit":"compiler","kind":"release","purpose":"gate"}),
+        json!({"repo":"demo","unit":"compiler","kind":"release","purpose":"artifact"}),
+        json!({"repo":"demo","unit":"compiler","kind":"custom","purpose":"release"}),
+        json!({"repo":"demo","unit":"compiler","kind":"custom","purpose":"nightly"}),
+        json!({"repo":"demo","unit":"compiler","kind":"custom","purpose":"iterate"}),
+    ] {
+        let source = lane.after_failure(&run);
+        assert_eq!(
+            source.get(),
+            driver::FailurePolicy {
+                mode: AfterFailure::Stop,
+                minutes: 7,
+            },
+            "{run}"
+        );
+        // Live rules update reaches the source immediately.
+        lane.set_step_figures(json!({"after_failure":"finish-running","after_failure_minutes":3}))
+            .unwrap();
+        assert_eq!(
+            source.get(),
+            driver::FailurePolicy {
+                mode: AfterFailure::FinishRunning,
+                minutes: 3,
+            },
+            "{run}"
+        );
+        lane.set_step_figures(json!({})).unwrap();
+    }
+
+    // Whole nightly/release runs, `test override fresh` (and its retry), and `--keep-going`
+    // always go on.
+    for run in [
+        json!({"repo":"demo","unit":"compiler","kind":"release","purpose":"nightly"}),
+        json!({"repo":"demo","unit":"compiler","kind":"release","purpose":"release"}),
+        json!({
+            "repo":"demo","unit":"compiler","kind":"release","purpose":"gate",
+            "replaces":"20261226-060000-abcdef"
+        }),
+        json!({
+            "repo":"demo","unit":"compiler","kind":"release","purpose":"ready",
+            "replaces":"20261226-060000-abcdef","retry_of":"20261226-061000-abcdef"
+        }),
+        json!({
+            "repo":"demo","unit":"compiler","kind":"custom","purpose":"gate",
+            "asked":{"request":{"body":{"keep_going":true}}}
+        }),
+    ] {
+        assert_eq!(
+            lane.after_failure(&run).get().mode,
+            AfterFailure::GoOn,
+            "{run}"
+        );
+    }
+
+    // Learned step durations from prior hub runs populate `step_usual_ms`; build-only
+    // packed tests stay scoped to their own build.
+    let here = Peer::here();
+    let history = [
+        json!({
+            "id": "20261226-050000-000001",
+            "host": "test-a",
+            "repo": "demo",
+            "unit": "compiler",
+            "kind": "release",
+            "purpose": "artifact",
+            "build": "20261226-050000-aaaaaa",
+            "platform": here.platform,
+            "arch": here.arch,
+            "steps": [{"name": "sdk-plain", "status": "pass", "wall_ms": 1_560_000}],
+        }),
+        json!({
+            "id": "20261226-051000-000002",
+            "host": "test-a",
+            "repo": "demo",
+            "unit": "compiler",
+            "kind": "custom",
+            "purpose": "gate",
+            "build": "20261226-051000-bbbbbb",
+            "platform": here.platform,
+            "arch": here.arch,
+            "steps": [{"name": "probe", "status": "pass", "wall_ms": 5_000}],
+        }),
+    ];
+    lane.learn(&history);
+    let recipe = Recipe::parse(
+        "repo='demo'\n[[step]]\nname='sdk-plain'\nrun='a'\n\
+         [[step]]\nname='probe'\nrun='tests/probe'\n[[step]]\nname='unknown'\nrun='c'\n",
+    )
+    .unwrap();
+    let build_only = BTreeSet::from(["probe".into()]);
+    let same_build = json!({
+        "repo":"demo","unit":"compiler","kind":"custom","purpose":"gate",
+        "build":"20261226-051000-bbbbbb"
+    });
+    assert_eq!(
+        lane.step_usual_ms(&same_build, &recipe, &build_only, 1),
+        BTreeMap::from([("probe".into(), 5_000), ("sdk-plain".into(), 1_560_000)])
+    );
+    let other_build = json!({
+        "repo":"demo","unit":"compiler","kind":"custom","purpose":"gate",
+        "build":"20261226-052000-cccccc"
+    });
+    assert_eq!(
+        lane.step_usual_ms(&other_build, &recipe, &build_only, 1),
+        BTreeMap::from([("sdk-plain".into(), 1_560_000)])
+    );
+}
+
+#[test]
 fn only_an_issue_on_task_work_names_a_task() {
     let of = |kind: &str, purpose: &str, about: Value| {
         task(&json!({"repo":"demo","kind":kind,"purpose":purpose,"about":about}))
@@ -1014,7 +1243,7 @@ fn a_build_is_judged_by_the_programs_own_contracts_not_by_a_named_directory() {
 }
 
 #[test]
-fn a_job_floor_out_of_range_stops_the_start_with_and_without_a_pool() {
+fn a_job_count_out_of_range_stops_the_start_with_and_without_a_pool() {
     let root = tempfile::tempdir().unwrap();
     let start = |resources: Value| {
         let cfg = json!({"host":"test-a","root":root.path(),
@@ -1022,14 +1251,14 @@ fn a_job_floor_out_of_range_stops_the_start_with_and_without_a_pool() {
         Lane::with_method(serde_json::from_value(cfg).unwrap(), Method::Rlimit)
     };
     for resources in [
-        json!({"step_min_jobs":1025}),
-        json!({"step_min_jobs":1025,"concurrency":0}),
-        json!({"step_min_jobs":1025,"concurrency":1}),
+        json!({"step_jobs":1025}),
+        json!({"step_jobs":1025,"concurrency":0}),
+        json!({"step_jobs":1025,"concurrency":1}),
     ] {
         let e = start(resources.clone()).err().unwrap().to_string();
-        assert!(e.contains("resources.step_min_jobs"), "{resources}: {e}");
+        assert!(e.contains("resources.step_jobs"), "{resources}: {e}");
     }
-    assert!(start(json!({"step_min_jobs":1024})).is_ok());
+    assert!(start(json!({"step_jobs":1})).is_ok());
 }
 
 #[test]
@@ -1185,6 +1414,44 @@ mod piece_tests {
 
     const BUILD: &str = "20261219-110000-abcdef";
     const PATH: &str = "artifacts/build/tests.tar";
+
+    #[tokio::test(start_paused = true)]
+    async fn nightly_inspection_can_skip_an_oversized_daytime_test() {
+        let (memory, _) = MemoryHub::scripted();
+        memory
+            .rights(&toml::from_str(include_str!("../../../contracts/builder/hub.toml")).unwrap());
+        let builder = memory.connect(&memory.identity_of("builder", "test-a"));
+        let h = memory.connect(&memory.identity_of("tester", "test-a"));
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = json!({"host":"test-a","root":dir.path()});
+        let lane =
+            Lane::with_processors(serde_json::from_value(cfg).unwrap(), Method::Rlimit, 2).unwrap();
+        let build = json!({"id":BUILD,"host":"test-a","repo":"demo"});
+        let mut asks = builder.requests("builder").await.unwrap();
+        let serve = async {
+            let d = asks.next().await.unwrap().unwrap();
+            let m = d.message.clone().unwrap();
+            let text = "repo='demo'\n[[step]]\nname='day'\nrun='test'\njobs=3";
+            let value = json!({"size":text.len(),"mode":0o644,"data":STANDARD.encode(text)});
+            builder
+                .answer(&m, Reply::value(value).body(&m.env.id))
+                .await
+                .unwrap();
+            d.ack().await.unwrap();
+        };
+        let (read, ()) = tokio::join!(lane.recipe(&h, &build), serve);
+        let recipe = read.unwrap();
+        assert!(!driver::has_night_tests(
+            &recipe,
+            crate::build::Platform::current().unwrap()
+        ));
+        assert!(
+            lane.check_jobs(&recipe)
+                .unwrap_err()
+                .to_string()
+                .contains("2 processors")
+        );
+    }
 
     /// hgl-ai#3940
     #[tokio::test(start_paused = true)]

@@ -522,6 +522,11 @@ pub struct Summary {
     /// Directory of the step logs and `summary.json`, on `host` (or `proxy`).
     pub log_dir: String,
     pub steps: Vec<StepSummary>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub waiting_jobs: BTreeMap<String, usize>,
+    /// Jobs held at admission, keyed by run ID and step name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub held_jobs: BTreeMap<String, usize>,
     /// Planned steps for this build's platform (`planned.len()` in the driver).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_steps: Option<u32>,

@@ -1,4 +1,3 @@
-//! Artifact test engine.
 pub mod build;
 pub mod cap;
 pub mod client {
@@ -59,8 +58,13 @@ mod cut;
 #[path = "../tests/support/examples.rs"]
 mod examples;
 pub mod flakes;
-#[cfg(all(test, feature = "integration"))]
-mod integration;
+crate::integration_items! {
+    #[cfg(all(test, feature = "integration"))]
+    #[path = "../integration/live.rs"]
+    mod integration;
+}
 pub mod lane;
 mod plan;
 pub mod service;
+
+include!("../../../ci/v3-unit.rs");
