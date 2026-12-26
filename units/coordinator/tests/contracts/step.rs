@@ -641,7 +641,7 @@ async fn a_refused_takeover_still_names_the_void_after_reopening() {
     // The kit has not recorded ov-2 yet. Close and reopen the issue
     // before it gives the same request to a new process.
     let m = Message::decode(
-        &serde_json::to_vec(&labelled()).unwrap(),
+        &serde_json::to_vec(&*LABELLED).unwrap(),
         Place::new("EVT", 1),
     )
     .unwrap();
