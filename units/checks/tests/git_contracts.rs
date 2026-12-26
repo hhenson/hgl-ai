@@ -321,6 +321,41 @@ fn a_kept_caller_prevents_removing_its_unlisted_payload() {
     check_payload_removal("", |_| {});
 }
 
+#[test]
+fn an_already_broken_reference_does_not_prevent_removing_an_unused_file() {
+    use hgl_ai_kit::testing::schema::Schemas;
+    use serde_json::json;
+
+    for intermediate_is_directory in [false, true] {
+        let repo = Fixture::new();
+        repo.init();
+        let caller = "contracts/demo/caller.v1.schema.json";
+        let payload = "contracts/demo/payload";
+        repo.write(caller, r#"{"$ref":"sub/../payload"}"#);
+        repo.write("contracts/demo/caller.v1.examples/ok/one.json", r#""one""#);
+        repo.write("contracts/demo/caller.v1.examples/bad/one.json", "1");
+        repo.write(payload, r#"{"type":"string"}"#);
+        if intermediate_is_directory {
+            repo.write("contracts/demo/sub/keep", "");
+        }
+        repo.commit();
+        repo.git(&["checkout", "-q", "-b", "change"]);
+
+        let validate = || {
+            Schemas::new(&[repo.root().join("contracts")])
+                .validate(&repo.root().join(caller), &json!("one"))
+        };
+        assert_eq!(validate().is_empty(), intermediate_is_directory);
+        repo.git(&["rm", "-q", payload]);
+        assert!(!validate().is_empty());
+        if intermediate_is_directory {
+            run(&repo, 3, &[caller, "version-in-use", payload]);
+        } else {
+            run(&repo, 0, &["contracts: pass"]);
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn an_unrelated_symlink_does_not_hide_a_removed_payload() {

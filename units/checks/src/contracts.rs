@@ -80,9 +80,16 @@ fn link_paths(entries: &str) -> BTreeSet<String> {
         .collect()
 }
 
-#[derive(Default)]
+fn directory_paths(paths: &[String]) -> BTreeSet<&str> {
+    paths
+        .iter()
+        .flat_map(|path| path.match_indices('/').map(move |(end, _)| &path[..end]))
+        .collect()
+}
+
 struct ReferencePaths<'a> {
     links: BTreeSet<String>,
+    directories: BTreeSet<&'a str>,
     checkout: Option<&'a Path>,
 }
 
@@ -103,12 +110,23 @@ impl ReferencePaths<'_> {
         ancestors.into_iter().rev().any(|path| self.is_link(path))
     }
 
-    /// Check each component before a later `..` can cancel it.
+    fn is_directory(&self, path: &str) -> bool {
+        match self.checkout {
+            Some(root) => root.join(path).is_dir(),
+            None => self.directories.contains(path),
+        }
+    }
+
+    /// Reject links before normalization. A canceled component must have been
+    /// a directory, even when its name does not occur in the normalized path.
     fn target(&self, caller: &str, file: &str) -> Option<String> {
         if file.is_empty() {
             return Some(caller.to_owned());
         }
-        if file.starts_with('/') || (cfg!(windows) && (file.contains('\\') || file.contains(':'))) {
+        if file.starts_with('/')
+            || matches!(file.rsplit('/').next()?, "" | "." | "..")
+            || (cfg!(windows) && (file.contains('\\') || file.contains(':')))
+        {
             return None;
         }
         let (parent, _) = caller.rsplit_once('/')?;
@@ -117,6 +135,9 @@ impl ReferencePaths<'_> {
             match part {
                 "" | "." => {}
                 ".." => {
+                    if !self.is_directory(&parts.join("/")) {
+                        return None;
+                    }
                     parts.pop()?;
                 }
                 _ => {
@@ -370,21 +391,26 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
         .map(|(&path, schema)| (path, schema))
         .collect();
     // Follow references through files of any suffix, in each tree by its own paths.
-    let (base_refs, head_refs) = if let Some((root, commit)) = &input.git {
+    let (base_links, head_links, checkout) = if let Some((root, commit)) = &input.git {
         let base_entries = git(root, &["ls-tree", "-r", "-z", commit, "--", DIR])?;
         let head_entries = git(root, &["ls-files", "-s", "-z", "--", DIR])?;
         (
-            ReferencePaths {
-                links: link_paths(&base_entries),
-                checkout: None,
-            },
-            ReferencePaths {
-                links: link_paths(&head_entries),
-                checkout: Some(root),
-            },
+            link_paths(&base_entries),
+            link_paths(&head_entries),
+            Some(root.as_path()),
         )
     } else {
-        (ReferencePaths::default(), ReferencePaths::default())
+        (BTreeSet::new(), BTreeSet::new(), None)
+    };
+    let base_refs = ReferencePaths {
+        links: base_links,
+        directories: directory_paths(&base_paths),
+        checkout: None,
+    };
+    let head_refs = ReferencePaths {
+        links: head_links,
+        directories: directory_paths(&head_paths),
+        checkout,
     };
     let base_aliases = aliases(base.as_ref(), &was, &old_schemas, &base_refs)?;
     let mut new_schemas: BTreeMap<&str, &Value> = head_schemas
