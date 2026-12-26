@@ -1784,8 +1784,8 @@ impl Client {
             }
         };
         let mut protected = None;
-        // A protected step that needs the whole pool starts only once nothing runs. A
-        // stream of small steps would keep it waiting for ever, so none passes it.
+        // Where a protected step does not fit beside all that may pass it, a stream of
+        // small steps would keep it waiting for ever, so none passes it.
         let mut alone = false;
         // The peer's first step that fits but is not past its bound.
         let mut early = None;
@@ -1801,7 +1801,7 @@ impl Client {
                 view.holds(minimum, free.bytes) && (protected.is_none() || may_pass(minimum));
             let due = now >= place.deadline;
             if !fits && due {
-                alone |= minimum == total;
+                alone |= minimum.saturating_add(rules.passed) > total;
                 protected.get_or_insert(first);
             }
             // A gate of the other builder goes at once before a later gate and before a
@@ -2723,7 +2723,7 @@ mod tests {
         use crate::config::Builder;
         let cfg = |change: fn(&mut Builder)| {
             let mut cfg = Builder {
-                step_pool_gib: Some(4),
+                step_pool_gib: Some(8),
                 step_reserve_gib: Some(0),
                 ..Default::default()
             };
@@ -2749,11 +2749,11 @@ mod tests {
         // behind it, until the change.
         type Case = (u64, u64, u64, fn(&mut Builder), bool);
         let cases: [Case; 5] = [
-            (3, 2, 2, |c| c.step_pool_gib = Some(5), false),
-            (3, 2, 2, |c| c.step_pool_gib = Some(0), false),
-            (1, 4, 2, |c| c.step_backfill_seconds = Some(0), true),
-            (1, 4, 2, |c| c.step_backfill_seconds = Some(600), true),
-            (2, 3, 2, |c| c.step_small_mib = Some(2048), true),
+            (7, 2, 2, |c| c.step_pool_gib = Some(9), false),
+            (7, 2, 2, |c| c.step_pool_gib = Some(0), false),
+            (1, 8, 2, |c| c.step_backfill_seconds = Some(0), true),
+            (1, 8, 2, |c| c.step_backfill_seconds = Some(600), true),
+            (5, 4, 2, |c| c.step_small_mib = Some(2048), true),
         ];
         for (n, (held, first, next, change, passes)) in cases.into_iter().enumerate() {
             let mut host = pool();
@@ -3334,9 +3334,9 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let available = Arc::new(Mutex::new(39 * G));
             let ([a, b], time) = sharing_pools(dir.path(), &available, (G, 4 * G));
-            for pool in [&a, &b] {
-                pool.rules.write().unwrap().total = 40 * G;
-            }
+            // The other builder may have read a larger pool already.
+            a.rules.write().unwrap().total = 40 * G;
+            b.rules.write().unwrap().total = 41 * G;
             let (waiting, host) = (a.build().client(|| {}), if peer { &b } else { &a });
             let small = host.build().client(|| {});
             let first = small.take(G, false).unwrap();
