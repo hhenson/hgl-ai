@@ -338,9 +338,9 @@ The kit's test programs run from a pack with no checkout, which may be read-only
 
 | In the pack | |
 | --- | --- |
-| `tests/<program>` | `hgl_ai_kit`, `contracts`, `harness`, `sample_unit`; with the feature `integration` also `nats` and `proc`, and more tests in `hgl_ai_kit`. The contracts alone need `contracts`. |
+| `tests/<program>` | `hgl_ai_kit`, `contracts`, `harness`, `sample_unit`. The `integration` feature adds `command_main`, `nats`, `proc` and more tests in `hgl_ai_kit`. The contracts alone need `contracts`. |
 | `contracts/` | The tree's, whole. |
-| `kit/tests/fixtures/`, `kit/tests/sample_unit/unit.toml` | At those paths, for each program but `proc`, which reads none of the data. |
+| `kit/tests/fixtures/`, `kit/tests/sample_unit/unit.toml` | At those paths for each program except `command_main` and `proc`, which read none of the data. |
 
 A program in a directory `tests` reads the pack around it, and never the checkout that
 built it. It refuses a pack in which a JSON or TOML file of these is missing, changed since

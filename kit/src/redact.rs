@@ -42,7 +42,7 @@ static NAME: LazyLock<Regex> = LazyLock::new(|| {
         r#"\\*["']?"#,
         blank!(),
         r"*[:=]{1,2}>?[ \t]*",
-        r"|pass=[ \t]*|(?:Bearer|Basic)\b)",
+        r"|(?:Bearer|Basic)\b)",
     ))
     .expect("name pattern")
 });
@@ -257,21 +257,21 @@ impl Line {
         (next.run == self.quotes[quote].run).then_some(quote + 1)
     }
 
-    /// A fragment may follow several escaped quotes, of either mark.
+    /// A fragment may follow several escaped quotes, of either mark. A drop
+    /// from three backslashes to one still leaves an escaped quote.
     fn after_escapes(&self, at: usize) -> Option<usize> {
-        let level = self.quotes[at].quote.slashes;
-        if level == 0 {
-            return None;
-        }
+        let mut open = at;
         let mut quote = at;
-        while let Some(next) = self.joined(quote) {
+        while self.quotes[open].quote.slashes > 0
+            && let Some(next) = self.joined(quote)
+        {
             self.read(1);
-            if self.quotes[next].quote.slashes < level {
-                return Some(next);
+            if self.quotes[next].quote.slashes < self.quotes[open].quote.slashes {
+                open = next;
             }
             quote = next;
         }
-        None
+        (open != at).then_some(open)
     }
 
     /// The quote after `after` that closes the text in the quote `open`, and whether only a
@@ -329,6 +329,17 @@ impl Line {
             Step::Opens { open, .. } if self.quotes[open].quote == outer => Some(open),
             _ => None,
         }
+    }
+
+    /// A single-quoted fragment of a nested command can start the value or
+    /// follow another fragment, including one in double quotes.
+    fn nested(&self, at: usize) -> Option<Step> {
+        let quote = self.quotes[at].quote;
+        if quote.mark != b'\'' {
+            return None;
+        }
+        let open = self.reopened(at, quote)?;
+        Some(Step::Nested { open, quoted: true })
     }
 
     /// The end of the text in the shell's `$'` at `open` if the first quote that closes it is
@@ -712,12 +723,7 @@ fn fields(s: &str) -> Vec<Range<usize>> {
         let before_quote = before.map(|before| line.quotes[before].quote);
         let mut header = before;
         let first = line.quote_at(from);
-        let nested = first.and_then(|i| {
-            let quote = line.quotes[i].quote;
-            (quote.mark == b'\'')
-                .then(|| line.reopened(i, quote))
-                .flatten()
-        });
+        let nested = first.and_then(|i| line.nested(i));
         if let Some(first) = first
             && !digest
             && after_scheme(line.quotes[first].text()).1
@@ -772,8 +778,11 @@ fn fields(s: &str) -> Vec<Range<usize>> {
             let text = header
                 .map(|open| line.enclosed(s, open, true, around, context, &mut HashMap::new()));
             let (end, sure) = text.map_or((line.end, true), |text| (text.end, text.sure));
-            digest_end = digest_end.max(end);
-            digest_sure = sure && !inside || digest_end == line.end;
+            // A contained header cannot change the certainty of the outer end.
+            if end > digest_end {
+                digest_end = end;
+                digest_sure = sure && !inside || end == line.end;
+            }
             found.push(name.start()..end);
         }
         if (inside || !header_text)
@@ -833,8 +842,8 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                     unclosed: Unclosed::Line,
                 }
             })];
-            if second && let Some(open) = nested {
-                steps.push(Step::Nested { open, quoted: true });
+            if second && let Some(step) = nested {
+                steps.push(step);
             }
             // Where a quote can be read in two ways, the value has the text of both. A step
             // that an earlier name went through adds what that name's value has. It is gone
@@ -910,6 +919,9 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                     }
                     Step::Closed { close, open } => match line.joined(close) {
                         Some(next) => {
+                            if second && let Some(step) = line.nested(next) {
+                                steps.push(step);
+                            }
                             // After the fragment, and as after a word.
                             steps.push(line.next(s, next, Some(open), around));
                             steps.push(Step::Stops(next));
@@ -1283,16 +1295,19 @@ mod tests {
 
     #[test]
     fn a_name_is_a_credential_only_as_a_whole() {
-        for name in [
-            "TOKEN",
-            "PASS",
-            "DB_PASSWORD",
-            "AWS_SECRET_ACCESS_KEY",
-            "seed",
-        ] {
+        for name in ["TOKEN", "DB_PASSWORD", "AWS_SECRET_ACCESS_KEY", "seed"] {
             assert!(is_credential(name), "{name}");
         }
-        for name in ["HOME", "TOKEN_COUNT", "random_seed", "x token", ""] {
+        // The rules document's powers.pass and the tester's PASS are ordinary fields.
+        for name in [
+            "pass",
+            "PASS",
+            "HOME",
+            "TOKEN_COUNT",
+            "random_seed",
+            "x token",
+            "",
+        ] {
             assert!(!is_credential(name), "{name}");
         }
     }
@@ -1445,6 +1460,7 @@ mod tests {
     #[test]
     fn ordinary_prose_is_not_over_matched() {
         for prose in [
+            "pass=12 pass=true",
             "PASS: 12 tests",
             "ghs_foo.",
             "See ghs_foo. Next sentence.",
