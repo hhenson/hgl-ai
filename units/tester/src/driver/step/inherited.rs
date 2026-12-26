@@ -1,45 +1,20 @@
 //! What a step finds of its prerequisites, in real workspaces.
 use super::*;
-use crate::exec::{launch::Launcher, local::Local};
-use std::os::unix::fs::PermissionsExt;
 
 /// Run the steps of `recipe`, all of them the program `script`, one after another.
 fn drive(recipe: &str, script: &str) -> (tempfile::TempDir, crate::build::Summary) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    let path = |name: &str| {
-        let p = root.join(name);
-        std::fs::create_dir_all(&p).unwrap();
-        p.display().to_string()
-    };
-    let ws = Workspace {
-        src: path("pack"),
-        build: path("out"),
-        tmp: path("scratch"),
-    };
-    path("pack/tests");
-    let program = root.join("pack/tests/check");
-    std::fs::write(&program, script).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
     // Outside of the workspaces, for a script that tells its attempts apart.
-    let mark = path("mark");
-    let mut launcher = Launcher::recorded(root.join("records"), crate::cap::Method::Rlimit);
-    launcher.marks.push(root.join("mark"));
-    let exec = Local {
-        launcher,
-        input_root: root.clone(),
-        inputs: Default::default(),
-        place: None,
-        sdk: Default::default(),
-        rustup_home: None,
-        states: Default::default(),
-    };
+    let mark = root.join("mark");
+    std::fs::create_dir(&mark).unwrap();
+    let (ws, exec) = packed_fixture(&root, script, &mark);
     let opts = Options {
         release: true,
         times: 1,
         keep_going: true,
         log_dir: root,
-        env: vec![("MARK".into(), mark)],
+        env: vec![("MARK".into(), mark.display().to_string())],
         ..Default::default()
     };
     let done = crate::driver::drive_at_width::<1>(
