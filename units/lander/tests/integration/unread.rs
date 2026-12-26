@@ -6,6 +6,7 @@ use super::loss::{is_turn, keep_worker, start};
 use super::repository::with_text;
 use super::skip::{COMMAND, SKIPPED, astray, shown, skip};
 use super::*;
+use hgl_ai_lander::visits::Visits;
 
 const BYHAND: &str = "doc.lander.byhand.demo";
 
@@ -18,7 +19,7 @@ pub(super) async fn spoil(fleet: &Fleet, name: &str, value: &Value) -> Result<()
 }
 
 /// The old value is kept whole, and the health check names the document.
-async fn rebuilt(fleet: &Fleet, name: &str, old: &Value) -> Result<()> {
+pub(super) async fn rebuilt(fleet: &Fleet, name: &str, old: &Value) -> Result<()> {
     let own = fleet.hub("lander");
     let of = name.strip_prefix("doc.lander.").unwrap();
     let prefix = format!("doc.lander.unread.{of}.");
@@ -215,6 +216,87 @@ async fn an_unreadable_dispatch_document_is_named_with_its_part_and_revision() -
         last.is_some_and(|w| w.value["_lease"].is_object())
     };
     retried(&fleet, &lander, &hub, &idle, taken).await;
+    running.stop().await?;
+    Ok(())
+}
+
+async fn tell_pr(fleet: &Fleet, pr: u64, kind: &str) -> Result<hgl_ai_kit::Place> {
+    let draft = Draft::new("evt.forge.pr", json!({"kind": kind})).about(About {
+        repo: Some("demo".into()),
+        pr: Some(pr),
+        ..Default::default()
+    });
+    Ok(fleet.hub("forge").publish(draft).await?.place)
+}
+
+/// hgl-ai#5390: a rebuilt visits document stays unsure across an EVT remake.
+#[tokio::test]
+async fn a_rebuilt_visits_document_stays_unsure_across_an_evt_remake() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    tell_pr(&fleet, 34, "pull-request-opened").await?;
+    spoil(&fleet, VISITS, &json!({"seen":{"34":{"visit":1}}})).await?;
+    Visits::load(fleet.hub("lander"), "demo").await?;
+    let doc = fleet.hub("lander").doc_get(VISITS).await?.unwrap().value;
+    let before = doc["unsure"].clone();
+    assert!(before.is_object());
+
+    hub.remake_stream("EVT");
+    fleet.clock.advance(seconds(600));
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    // Two rounds of `see()` in the new EVT must neither reset nor clear `unsure`.
+    for kind in ["pull-request-opened", "pull-request-synchronized"] {
+        let seq = tell_pr(&fleet, 36, kind).await?.seq;
+        until(&lander, &hub, |hub| {
+            let last = hub.writes().into_iter().rfind(|w| w.name == VISITS);
+            last.is_some_and(|w| w.value["refused"]["36"]["told"] == seq)
+        })
+        .await;
+    }
+    let read = tell_pr(&fleet, 34, "pull-request-read").await?.seq;
+    until(&lander, &hub, |hub| {
+        let last = hub.writes().into_iter().rfind(|w| w.name == VISITS);
+        last.is_some_and(|w| w.value["seen"]["34"]["told"] == read)
+    })
+    .await;
+    let doc = fleet.hub("lander").doc_get(VISITS).await?.unwrap().value;
+    assert_eq!(doc["unsure"], before);
+    assert_eq!(doc["seen"]["34"]["first"], json!(false));
+    let visits = Visits::load(fleet.hub("lander"), "demo").await?;
+    assert_eq!(visits.began(34), Some(read + 1));
+    running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#5390: a rebuilt visits document stays unsure across a missing EVT range.
+#[tokio::test]
+async fn a_rebuilt_visits_document_stays_unsure_across_a_missing_gap() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    let lost = tell_pr(&fleet, 34, "pull-request-opened").await?;
+    hub.remove(&lost);
+    let second = tell_pr(&fleet, 36, "pull-request-opened").await?.seq;
+    spoil(&fleet, VISITS, &json!({"seen":{"34":{"visit":1}}})).await?;
+    Visits::load(fleet.hub("lander"), "demo").await?;
+    let doc = fleet.hub("lander").doc_get(VISITS).await?.unwrap().value;
+    let before = doc["unsure"].clone();
+    assert!(before.is_object());
+
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    until(&lander, &hub, |hub| {
+        let last = hub.writes().into_iter().rfind(|w| w.name == VISITS);
+        last.is_some_and(|w| w.value["refused"]["36"]["told"] == second)
+    })
+    .await;
+    let read = tell_pr(&fleet, 34, "pull-request-read").await?.seq;
+    until(&lander, &hub, |hub| {
+        let last = hub.writes().into_iter().rfind(|w| w.name == VISITS);
+        last.is_some_and(|w| w.value["seen"]["34"]["told"] == read)
+    })
+    .await;
+    let doc = fleet.hub("lander").doc_get(VISITS).await?.unwrap().value;
+    assert_eq!(doc["unsure"], before);
+    assert_eq!(doc["seen"]["34"]["first"], json!(false));
+    let visits = Visits::load(fleet.hub("lander"), "demo").await?;
+    assert_eq!(visits.began(34), Some(read + 1));
     running.stop().await?;
     Ok(())
 }

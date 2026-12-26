@@ -96,6 +96,9 @@ struct Gate {
     owner_bar: bool,
     bar: Bar,
     signoff_paths: Vec<String>,
+    /// Prefixes whose change the designer reads, as one of `contracts/`.
+    #[serde(deserialize_with = "read_paths")]
+    read_paths: Vec<String>,
     /// Another lander lands there, so nothing is started or asked for.
     followed: bool,
     #[serde(rename = "gpt_review_waiver")]
@@ -112,11 +115,20 @@ struct Gate {
 fn tier3_paths<'de, D: serde::Deserializer<'de>>(
     input: D,
 ) -> Result<Option<Vec<String>>, D::Error> {
+    prefixes(input, "empty tier3_paths prefix").map(Some)
+}
+
+fn read_paths<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<String>, D::Error> {
+    prefixes(input, "empty read_paths prefix")
+}
+
+// An empty prefix would match every path.
+fn prefixes<'de, D: Deserializer<'de>>(input: D, empty: &str) -> Result<Vec<String>, D::Error> {
     let paths = Vec::<String>::deserialize(input)?;
     if paths.iter().any(String::is_empty) {
-        return Err(serde::de::Error::custom("empty tier3_paths prefix"));
+        return Err(D::Error::custom(empty));
     }
-    Ok(Some(paths))
+    Ok(paths)
 }
 
 #[derive(Debug, Deserialize)]
@@ -153,6 +165,23 @@ const REPOSITORY: &str = "repository";
 const KIT: &str = "kit";
 const CONTRACTS: &str = "contracts";
 
+fn kit_dependency(path: &str) -> bool {
+    matches!(path, "kit/Cargo.toml" | "kit/Cargo.lock")
+}
+
+fn unit_lock(path: &str) -> bool {
+    path.strip_prefix("units/")
+        .and_then(|rest| rest.strip_suffix("/Cargo.lock"))
+        .is_some_and(|unit| !unit.is_empty() && !unit.contains('/'))
+}
+
+/// The kit's dependencies, with the locks of the units that have them
+/// (`refresh` in units/lander/src/plan.rs).
+fn refresh(files: &[String]) -> bool {
+    files.iter().any(|p| kit_dependency(p))
+        && files.iter().all(|p| kit_dependency(p) || unit_lock(p))
+}
+
 impl Gate {
     /// The settings say that the repository has no `units/`.
     fn whole(&self) -> bool {
@@ -171,7 +200,7 @@ impl Gate {
 
     /// The target that owns a path, as the lander chooses the gate (`unit_of`
     /// in units/lander/src/plan.rs).
-    fn target<'a>(&self, path: &'a str) -> Result<&'a str, String> {
+    fn target<'a>(&self, path: &'a str, refresh: bool) -> Result<&'a str, String> {
         if !self.whole() {
             match path.split_once('/') {
                 Some(("units", rest)) => {
@@ -179,7 +208,7 @@ impl Gate {
                         if matches!(unit, REPOSITORY | KIT | CONTRACTS) {
                             return Err(format!("a reserved name under units/: {path}"));
                         }
-                        return Ok(unit);
+                        return Ok(if refresh { KIT } else { unit });
                     }
                 }
                 Some((top @ (KIT | CONTRACTS), _)) => return Ok(top),
@@ -195,9 +224,10 @@ impl Gate {
 
     /// Whether one row serves all these paths.
     fn serves(&self, files: &[String]) -> Result<(), String> {
+        let refresh = refresh(files);
         let mut targets = BTreeSet::new();
         for path in files {
-            targets.insert(self.target(path)?);
+            targets.insert(self.target(path, refresh)?);
         }
         let mut targets = targets.into_iter();
         let target = targets.next().ok_or("the change touches no path")?;
@@ -251,6 +281,9 @@ pub struct Area {
     /// It touches `contracts/`, so the designer reads it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub contracts: bool,
+    /// It touches one of `read_paths`, so the designer reads it too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read: bool,
     /// Why no single gate serves it. Then nothing asks for its landing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unserved: Option<String>,
@@ -259,6 +292,11 @@ pub struct Area {
 impl Area {
     pub(crate) fn plain(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Whether the designer reads it before its last review.
+    pub(crate) fn needs_read(&self) -> bool {
+        self.contracts || self.read
     }
 }
 
@@ -338,13 +376,14 @@ impl LandingSettings {
     pub(crate) fn area(&self, repo: &str, files: &[String]) -> Area {
         let Some(gate) = self.github.gate.get(repo) else {
             return Area {
-                contracts: false,
                 unserved: Some("missing landing settings".into()),
+                ..Area::default()
             };
         };
         let contract = |p: &String| p.split_once('/').is_some_and(|(top, _)| top == CONTRACTS);
         Area {
             contracts: !gate.whole() && files.iter().any(contract),
+            read: touches(files, &gate.read_paths),
             unserved: gate.serves(files).err(),
         }
     }
@@ -420,6 +459,95 @@ mod tests {
                 "{paths}"
             );
         }
+    }
+
+    #[test]
+    fn read_paths_are_an_optional_array_of_nonempty_strings() {
+        use serde_json::json;
+        let read = |paths: serde_json::Value| {
+            serde_json::from_value::<LandingSettings>(json!({
+                "github":{"gate":{"demo":{"read_paths":paths}}},
+                "landing":{"overriders":[]}
+            }))
+        };
+        for bad in [
+            json!(null),
+            json!("path"),
+            json!([1]),
+            json!([""]),
+            json!(["context/core.md", ""]),
+        ] {
+            assert!(read(bad.clone()).is_err(), "{bad}");
+        }
+        assert!(read(json!([])).is_ok());
+        assert!(read(json!(["context/core.md"])).is_ok());
+        let toml = |line: &str| {
+            toml::from_str::<LandingSettings>(&format!(
+                "[github.gate.demo]\n{line}\n[landing]\noverriders = []"
+            ))
+        };
+        assert!(toml("").unwrap().github.gate["demo"].read_paths.is_empty());
+        let why = toml("read_paths = [\"\"]").unwrap_err().to_string();
+        assert!(why.contains("empty read_paths prefix"), "{why}");
+    }
+
+    #[test]
+    fn a_read_path_needs_the_read_in_every_repository() {
+        use serde_json::json;
+        let row = json!({"verdicts":["linux-x86_64"]});
+        let alone = json!({"repository":row});
+        let units = json!({"repository":row,"contracts":row,"tree":row});
+        let set = json!(["context/core.md", "units/tree/layer/"]);
+        let none = json!([]);
+        // (rows, read_paths, files, contracts, read)
+        for (rows, paths, files, contracts, read) in [
+            (&alone, &set, vec!["context/core.md"], false, true),
+            (&units, &set, vec!["context/core.md"], false, true),
+            (&units, &set, vec!["units/tree/layer/a"], false, true),
+            (&alone, &set, vec!["src/a", "context/core.md"], false, true),
+            // A prefix, as an entry of signoff_paths is.
+            (&alone, &set, vec!["context/core.md.old"], false, true),
+            (&alone, &set, vec!["context/other.md"], false, false),
+            (&alone, &set, vec!["a/context/core.md"], false, false),
+            (&units, &set, vec!["units/tree/a"], false, false),
+            (&units, &set, vec!["contracts/a"], true, false),
+            (&units, &none, vec!["contracts/a"], true, false),
+            (&alone, &none, vec!["contracts/a"], false, false),
+            (&alone, &none, vec!["context/core.md"], false, false),
+        ] {
+            let settings: LandingSettings = serde_json::from_value(json!({
+                "github":{"gate":{"demo":{"read_paths":paths,"units":rows}}},
+                "landing":{"overriders":[]}
+            }))
+            .unwrap();
+            let files: Vec<String> = files.into_iter().map(str::to_owned).collect();
+            let area = settings.area("demo", &files);
+            assert_eq!((area.contracts, area.read), (contracts, read), "{files:?}");
+            assert_eq!(area.needs_read(), contracts || read, "{files:?}");
+            assert_eq!(area.unserved, None, "{files:?}");
+        }
+    }
+
+    #[test]
+    fn an_area_saved_before_read_paths_reads_as_before() {
+        use serde_json::json;
+        for (saved, needs) in [
+            (json!({}), false),
+            (json!({"contracts":true}), true),
+            (json!({"unserved":"no gate"}), false),
+            (json!({"contracts":true,"unserved":"no gate"}), true),
+        ] {
+            let area: Area = serde_json::from_value(saved.clone()).unwrap();
+            assert!(!area.read);
+            assert_eq!(area.needs_read(), needs, "{saved}");
+            assert_eq!(serde_json::to_value(&area).unwrap(), saved);
+        }
+        let area = Area {
+            read: true,
+            ..Area::default()
+        };
+        assert!(!area.plain());
+        assert_eq!(serde_json::to_value(&area).unwrap(), json!({"read":true}));
     }
 
     #[test]
@@ -756,6 +884,78 @@ mod tests {
         }
         // A repository without units/ has one gate for every path.
         assert!(area(&json!({"repository":row}), &["contracts/a", "src/b"]).plain());
+    }
+
+    #[test]
+    fn a_kit_refresh_with_unit_locks_is_served_by_kit() {
+        use serde_json::{Value, json};
+        let row = json!({"verdicts":["linux-x86_64"]});
+        let area = |units: &Value, files: &[&str]| {
+            let settings: LandingSettings = serde_json::from_value(json!({
+                "github":{"gate":{"demo":{"tier3_paths":[],"units":units}}},
+                "landing":{"overriders":[]}
+            }))
+            .unwrap();
+            let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+            settings.area("demo", &files)
+        };
+        let units = json!({"kit":row,"tree":row,"cap":row,"contracts":row,
+            "repository":{"verdicts":["linux-x86_64"],"paths":["docs/"]}});
+        for files in [
+            &["kit/Cargo.toml", "units/tree/Cargo.lock"][..],
+            &["kit/Cargo.lock", "units/tree/Cargo.lock"],
+            &[
+                "kit/Cargo.toml",
+                "kit/Cargo.lock",
+                "units/cap/Cargo.lock",
+                "units/tree/Cargo.lock",
+            ],
+            &["kit/Cargo.toml", "kit/src/a"],
+            &["units/tree/Cargo.lock"],
+        ] {
+            assert!(area(&units, files).plain(), "{files:?}");
+        }
+        for files in [
+            &["kit/src/a", "units/tree/Cargo.lock"][..],
+            &["kit/Cargo.toml", "kit/src/a", "units/tree/Cargo.lock"],
+            &["kit/Cargo.toml", "units/tree/Cargo.toml"],
+            &["kit/Cargo.toml", "units/tree/sub/Cargo.lock"],
+            &["units/cap/Cargo.lock", "units/tree/Cargo.lock"],
+            &["kit/Cargo.toml", "units/tree/Cargo.lock", "docs/a"],
+            &["kit/Cargo.toml", "units/tree/Cargo.lock", "contracts/a"],
+            &["kit/Cargo.toml", "units//Cargo.lock"],
+        ] {
+            let found = area(&units, files);
+            let contracts = files.contains(&"contracts/a");
+            assert_eq!(found.contracts, contracts, "{files:?}");
+            let why = found.unserved.unwrap_or_default();
+            assert!(why.contains("two gates"), "{files:?}: {why}");
+        }
+        for files in [
+            &["kit/Cargo.lock", "units/kit/Cargo.lock"][..],
+            &["kit/Cargo.toml", "units/contracts/Cargo.lock"],
+            &["kit/Cargo.toml", "units/repository/Cargo.lock"],
+        ] {
+            let why = area(&units, files).unserved.unwrap_or_default();
+            assert!(why.contains("reserved name"), "{files:?}: {why}");
+        }
+        let refresh = &["kit/Cargo.toml", "units/tree/Cargo.lock"];
+        // Without a kit gate, a refresh fails for kit rather than two gates.
+        for no_kit in [
+            json!({"tree":row}),
+            json!({"tree":row,"kit":{"verdicts":[]}}),
+        ] {
+            let why = area(&no_kit, refresh).unserved.unwrap();
+            assert!(why.contains("no gate for kit"), "{why}");
+        }
+        // Without a tree gate, a kit refresh still passes while a lone lock fails for tree.
+        let kit_only = json!({"kit":row});
+        assert!(area(&kit_only, refresh).plain());
+        let lock = &["units/tree/Cargo.lock"];
+        let why = area(&kit_only, lock).unserved.unwrap();
+        assert!(why.contains("no gate for tree"), "{why}");
+        // A repository without units/ still serves all paths under repository.
+        assert!(area(&json!({"repository":row}), refresh).plain());
     }
 
     #[test]

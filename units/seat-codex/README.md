@@ -13,8 +13,14 @@ seat-codex health --json
 
 In the host file, `[seat-codex]` accepts `program` (default `codex`),
 `logins` (default `.config/hgl-ai/seat-codex/logins` under the home directory), `host` (default
-host name), `max_line` (16 MiB), `usage_timeout` (2m for the version probe;
-the read of the current limits has 30 s of it at most) and `keep_transcripts` (`14d`).
+host name), `max_line` (16 MiB), `usage_timeout` (`2m` for the version probe;
+the read of the current limits has 30 s of it at most), `login_timeout` (`15m`, for device
+sign-in), `cleanup_timeout` (`5s`, for the CLI's killed process group to go), `drain_timeout`
+(`2s`, for output still open after the CLI's exit) and `keep_transcripts` (`14d`). A bad or
+zero `usage_timeout`, `login_timeout`, `cleanup_timeout` or `drain_timeout` stops no command:
+the last good value stays in force, kept in `.hgl-settings.json` in the logins root, and
+`health` warns. A command that updates that file reads the host file again under a lock, so an
+older value never replaces a newer one.
 
 Device sign-in uses a fresh private `CODEX_HOME` under the selected account.
 Only a successful challenge with a new valid file replaces the account's
@@ -36,6 +42,10 @@ account's apps, mail among them, `--disable plugins` those of plugins, and
 `--ignore-user-config` those of the binding's `config.toml`. That file also holds the
 trust without which a checkout's `.codex/config.toml` is not read. No role's profile can
 name a server yet. The stand-in refuses a run without the three.
+
+Each run, fresh and resumed, passes `-c project_doc_max_bytes=0` (#5112) so the CLI does
+not load `AGENTS.md` from the working directory on top of the project's layer that roles
+gives it. The stand-in refuses a run without it.
 
 A result is `refused`, with the provider's message in `error`, where the provider refused
 the content, also after work (#3278), or rejected the turn before any work. Another failure
@@ -67,6 +77,18 @@ still reads the limits in the kept ones.
 - An earlier version refuses the key and deletes none of these: before a roll back, take the
   key out of the host file and remove `sessions/.ended/` and
   `sessions/.ending/`.
+
+## Health
+
+`seat-codex health --json` is read-only and never starts `codex`, writes kept settings, or
+touches a keyring. It checks settings (reporting effective `usage_timeout`, `login_timeout`,
+`cleanup_timeout`, and `drain_timeout`, warning when a bad or zero wait falls back), CLI
+availability,
+`CODEX_HOME`, `keep_transcripts`, the logins root directory (placement apart from the native
+Codex directory, non-symlink, owner, and no group/other write bits), each valid account
+directory and its `auth.json` via held directory descriptors (failing on symlinks, unsafe
+permissions, or unreadable/oversized/malformed JSON; warning when unsigned), and leftover
+entries under `sessions/.ending/` when no live `forget` holds its lock.
 
 ## Usage
 

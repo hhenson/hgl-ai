@@ -499,12 +499,91 @@ async fn one_whose_gate_cannot_be_planned_holds_up_none_behind_a_gate_under_way(
     Ok(())
 }
 
-/// The builder never takes the gate of the first, so that is not under way.
+/// The builder never takes the gate of the first, so that is not under way. It does not keep
+/// the only place either.
 #[tokio::test]
 async fn a_gate_that_no_builder_takes_holds_up_no_landing() -> Result<()> {
-    let run = asked(Work::Late("demo"), THREE, 6).await?;
-    run.until_or_refused(|hub| landings(hub).len() == 2).await?;
+    for figure in [6, 1] {
+        let run = asked(Work::Late("demo"), THREE, figure).await?;
+        run.until_or_refused(|hub| landings(hub).len() == 2).await?;
+        assert_eq!(landed_set(&run.hub), [35, 36], "{figure}");
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+/// The first has a gate on two platforms. The one is never taken, and the request for the
+/// other is taken when it is sent again, before the first is due. Once that has passed, what
+/// is left is not under way. The clock stands still, so it is not asked for again either.
+#[tokio::test]
+async fn a_gate_that_is_taken_in_part_does_not_keep_the_only_place() -> Result<()> {
+    let run = asked(Work::LateAndLost("demo"), THREE, 1).await?;
+    let (one, both) = ("['linux-x86_64']", "['macos-arm64','linux-x86_64']");
+    let demo = |on: &str| format!("units.demo]\nverdicts={on}\n");
+    let rows = units().replace(&demo(one), &demo(both));
+    assert_ne!(rows, units());
+    Fleet::rows(run.fleet.dir.path(), &rows)?;
+    let main = run.fleet.rig.staged.main.clone();
+    let act = async {
+        run.hub.until(|hub| gates(hub).len() == 2).await;
+        let news = threads(&run.fleet.facts().await?, "news", 0);
+        run.fleet.publish(&[news]).await?;
+        run.hub.until(|hub| under_way(hub, 34, &main)).await;
+        end(&run, 34, Work::Pass).await?;
+        run.hub.until(|hub| landings(hub).len() == 2).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = run.lander.work() => panic!("{ended:?}"),
+    }
     assert_eq!(landed_set(&run.hub), [35, 36]);
+    let of_first = gates(&run.hub).iter().filter(|(pr, _)| *pr == 34).count();
+    assert_eq!(of_first, 2);
+    let waits = told(&run.hub, 34).pop().unwrap();
+    assert!(row(&waits, 5).1.contains("macos-arm64: no build yet"));
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// Both have their pass. The forge does not read the risk of the first again at its first
+/// attempt, and the mark is not used up by that.
+#[tokio::test]
+async fn one_whose_attempt_stops_before_the_push_is_not_passed_over() -> Result<()> {
+    let files = [THREE[0], "units/demo/src/b", THREE[1]];
+    let run = asked(Work::Slow("demo"), files, 6).await?;
+    run.until(|hub| gates(hub).len() == 3).await?;
+    end(&run, 35, Work::Pass).await?;
+    run.until_or_refused(|hub| behind(hub, 35, 34)).await?;
+    // The reply does not name the pull request, and the result right before it does.
+    let refuses = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (now, mut before) = (refuses.clone(), false);
+    run.fleet.adaptor.on_result(move |doc| {
+        let first = doc["pr"] == 34 && doc["read"]["refresh"]["asks"].is_array();
+        now.store(first && !before, std::sync::atomic::Ordering::Relaxed);
+        before |= first;
+    });
+    run.fleet.adaptor.on_reply(move |reply| {
+        if refuses.load(std::sync::atomic::Ordering::Relaxed) {
+            *reply = Some(Reply::refused("busy"));
+        }
+    });
+    end(&run, 34, Work::Pass).await?;
+    let of_demo = |hub: &MemoryHub| {
+        let mut all = landings(hub);
+        all.retain(|pr| *pr != 36);
+        all
+    };
+    run.until_or_refused(|hub| !of_demo(hub).is_empty()).await?;
+    assert_eq!(of_demo(&run.hub), [34]);
+    let missed = |m: &Message| row(m, 1).1.contains("refused to refresh the risk: busy");
+    assert!(told(&run.hub, 34).iter().any(missed));
+    // The landing made the pass of the second void, as ever.
+    run.until_or_refused(|hub| gates(hub).len() == 4).await?;
+    end(&run, 35, Work::Pass).await?;
+    run.until_or_refused(|hub| landings(hub).len() == 3).await?;
+    assert_eq!(of_demo(&run.hub), [34, 35]);
     run.running.stop().await?;
     Ok(())
 }
@@ -525,8 +604,8 @@ async fn a_gate_whose_reply_was_lost_keeps_its_place() -> Result<()> {
     Ok(())
 }
 
-/// The first, which no builder takes, has the only place left. The gate of the second
-/// runs since before that.
+/// The first, which no builder takes, is asked for again and has no place. The gate of the
+/// second runs since before the figure fell, and has the only one.
 #[tokio::test]
 async fn a_running_gate_keeps_its_place_when_the_figure_falls() -> Result<()> {
     let run = asked(Work::LateAndSlow("demo", "next"), CHECKED, 3).await?;

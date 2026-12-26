@@ -1,5 +1,6 @@
 use hgl_ai_kit::command::{Command, Ctx, Done};
 use hgl_ai_tree::command::Tree;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 
 struct ExampleHost(PathBuf);
@@ -11,6 +12,11 @@ impl Command for ExampleHost {
     fn version(&self) -> &str {
         Tree.version()
     }
+    fn checks(&self, ctx: &Ctx) -> Vec<hgl_ai_kit::way::Check> {
+        let mut ctx = ctx.clone();
+        ctx.host_file = Some(self.0.clone());
+        Tree.checks(&ctx)
+    }
     fn words(&self, id: &str) -> Vec<String> {
         Tree.words(id)
     }
@@ -21,8 +27,7 @@ impl Command for ExampleHost {
     }
 }
 
-#[test]
-fn command_examples() {
+fn unpack_contracts() -> (tempfile::TempDir, PathBuf, PathBuf) {
     // What the player reads is embedded (build.rs): a tester has no checkout.
     let data = tempfile::tempdir().unwrap();
     let contracts = data.path().join("contracts");
@@ -34,6 +39,12 @@ fn command_examples() {
     }
     let unit_toml = data.path().join("unit.toml");
     std::fs::write(&unit_toml, include_bytes!("../unit.toml")).unwrap();
+    (data, contracts, unit_toml)
+}
+
+#[test]
+fn command_examples() {
+    let (_data, contracts, unit_toml) = unpack_contracts();
     // Never run the examples against the operator's configured work root.
     // Leave Git unavailable here. The integration tier uses a real remote.
     let root = tempfile::tempdir().unwrap();
@@ -71,6 +82,93 @@ fn command_examples() {
 }
 
 #[test]
+fn free_in_use_matches_the_contract() {
+    let (_data, contracts, _) = unpack_contracts();
+    let roots = [contracts];
+    let root = tempfile::tempdir().unwrap();
+    let host = root.path().join("host.toml");
+    std::fs::write(
+        &host,
+        format!(
+            "[tree]\nhost='host-a'\nwork_root='{}'\nclone_url='{{repo}}'\n",
+            root.path().display()
+        ),
+    )
+    .unwrap();
+    let repo = format!("AKIA{}", "0".repeat(16));
+    let secret_dir = root.path().join(format!(".tasks/{repo}#12/{repo}#12"));
+    let turn_holder = json!({
+        "kind": "turn",
+        "seat": {
+            "kind": "worker",
+            "role": "impl",
+            "repo": repo,
+            "issue": 12
+        },
+        "turn": format!("20261219T090000Z-host-a-impl-{repo}-12-1-1")
+    });
+    let build_holder = json!({"kind": "build", "build": "20261219-085000-4c2a19"});
+    let run_holder = json!({"kind": "run", "run": "20261219-085100-c0ffee"});
+    let caller_build = json!({"kind": "build", "build": "20261219-090500-ab12cd"});
+    let caller_turn = json!({
+        "kind": "turn",
+        "seat": {
+            "kind": "worker",
+            "role": "impl",
+            "repo": "demo",
+            "issue": 12
+        },
+        "turn": "20261219T090000Z-host-a-impl-demo-12-1-1"
+    });
+    let cases = [
+        (
+            secret_dir,
+            format!("host-a={repo}=12"),
+            turn_holder,
+            caller_build,
+        ),
+        (
+            root.path().join(".tasks/demo#12/demo#12"),
+            "host-a=demo=12".to_owned(),
+            build_holder,
+            caller_turn.clone(),
+        ),
+        (
+            root.path().join(".tasks/demo#12/demo#12-test"),
+            "host-a=demo=12=test".to_owned(),
+            run_holder,
+            caller_turn,
+        ),
+    ];
+    let argv = ["tree", "free", "--request", "-", "--json"].map(str::to_owned);
+    for (dir, key, holder, user) in cases {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("user.json"), holder.to_string()).unwrap();
+        let request = json!({"key": key, "user": user});
+        let input = request.to_string();
+        let mut out = Vec::new();
+        let code = hgl_ai_kit::command::run(
+            &ExampleHost(host.clone()),
+            &argv,
+            &mut input.as_bytes(),
+            &mut out,
+            &mut std::io::sink(),
+        );
+        let result: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!((code, &result["code"]), (1, &json!("in-use")), "{result}");
+        assert_eq!(result["holder"], holder, "{result}");
+        let record = json!({
+            "args": ["--request", "-", "--json"],
+            "request": request,
+            "exit": code,
+            "result": result,
+        });
+        let errors = hgl_ai_kit::testing::contract::check(&roots, "cmd.tree.free.v1", &record);
+        assert!(errors.is_empty(), "{key}: {errors:?}\n{record}");
+    }
+}
+
+#[test]
 fn release_tests_run_each_tier_with_its_tools() {
     let recipe: serde_json::Value = toml::from_str(include_str!("../tests.toml")).unwrap();
     // Cargo's target names, which the pack keeps. Stable libtest takes no --format=json.
@@ -99,4 +197,60 @@ fn release_tests_run_each_tier_with_its_tools() {
         assert_eq!(found, needs, "{name}");
         assert_eq!(step.get("platforms"), None, "{name}");
     }
+}
+
+#[test]
+fn health_output_matches_health_v1_schema() {
+    let (_data, contracts, _) = unpack_contracts();
+    let roots = [contracts];
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let host = root.path().join("host.toml");
+    let config = format!(
+        "[tree]\nhost='host-a'\nwork_root='{}'\nclone_url='{{repo}}'\n",
+        work.display()
+    );
+    std::fs::write(&host, config).unwrap();
+
+    for argv in [
+        ["tree", "health", "--json"].map(str::to_owned).to_vec(),
+        ["health", "--json"].map(str::to_owned).to_vec(),
+    ] {
+        let mut out = Vec::new();
+        let _code = hgl_ai_kit::command::run(
+            &ExampleHost(host.clone()),
+            &argv,
+            &mut std::io::empty(),
+            &mut out,
+            &mut std::io::sink(),
+        );
+        let result: Value = serde_json::from_slice(&out).unwrap();
+        let errors = hgl_ai_kit::testing::contract::check(&roots, "health.v1", &result);
+        assert!(errors.is_empty(), "{argv:?}: {errors:?}\n{result}");
+        assert_eq!(result["unit"], "tree");
+        let checks = result["checks"].as_array().unwrap();
+        let by_name = |name: &str| checks.iter().find(|c| c["name"] == name).unwrap();
+        assert_eq!(by_name("settings")["level"], "ok");
+        assert_eq!(by_name("work-root")["level"], "ok");
+        assert_eq!(by_name("locks")["level"], "ok");
+    }
+
+    // Bad settings still produce valid health.v1 JSON with exit 1.
+    std::fs::write(&host, "[tree]\nhost='bad host'\n").unwrap();
+    let mut out = Vec::new();
+    let argv = ["tree", "health", "--json"].map(str::to_owned);
+    let code = hgl_ai_kit::command::run(
+        &ExampleHost(host),
+        &argv,
+        &mut std::io::empty(),
+        &mut out,
+        &mut std::io::sink(),
+    );
+    assert_eq!(code, 1);
+    let result: Value = serde_json::from_slice(&out).unwrap();
+    let errors = hgl_ai_kit::testing::contract::check(&roots, "health.v1", &result);
+    assert!(errors.is_empty(), "{errors:?}\n{result}");
+    assert_eq!(result["checks"][0]["name"], "settings");
+    assert_eq!(result["checks"][0]["level"], "fail");
 }

@@ -1,18 +1,18 @@
 # Release
 
 Pieces R1 (hgl-ai#4348), R4 (hgl-ai#4351), R2 (hgl-ai#4349), R3 (hgl-ai#4350), R5
-(hgl-ai#4352) and R6 (hgl-ai#4353) of the design on hgl-ai#4341: the release list, `status`,
+(hgl-ai#4352), R6 (hgl-ai#4353) and R12 (hgl-ai#4359) of the design on hgl-ai#4341: the release list, `status`,
 `plan`, `prepare`, which takes a release through its proofs, reviews, blockers and rehearsal, the
-request for a review (hgl-ai#4639), the client of GitHub, the sync, and the ways past a stop
-(hgl-ai#4783, hgl-ai#4985). The service publishes and tags nothing yet, and asks the owner
+request for a review (hgl-ai#4639), the client of GitHub, the sync, the intake of what the public
+opens there, and the ways past a stop (hgl-ai#4783, hgl-ai#4985). The service publishes and tags nothing yet, and asks the owner
 nothing. What it writes is its own documents, issues, `main` by the sync, and on GitHub the branch
 of a rehearsal, whose workflows it starts.
 
 - Provides `file.release.release.v1` (the list, `release.toml`), `doc.release.run.v1`, the
-  kit's `health` with the checks `list`, `landing` (the revoked bridges), `prepare`, `public`
-  and `sync` (the settings in force), `start-REPO` (why no run could be started), `run-REPO` (an
-  open run that `serves` does not name, or one there that cannot be read) and `sync-REPO` (how
-  its sync stands), `evt.release.stopped.v1` (hgl-ai#4564), and `override` v3 with
+  kit's `health` with the checks `list`, `landing` (the revoked bridges), `prepare`, `public`,
+  `sync` and `intake` (the settings in force), `start-REPO` (why no run could be started), `run-REPO` (an
+  open run that `serves` does not name, or one there that cannot be read), `sync-REPO` (how
+  its sync stands) and `intake-REPO` (how its intake stands), `evt.release.stopped.v1` (hgl-ai#4564), and `override` v3 with
   `base`, `skip` and `unskip`.
 - Consumes `evt.scheduler.tick.v1` (the schedules `release-prepare` and `github-sync`),
   `evt.lander.landed.v1`, `evt.release.published.v1`, `evt.roles.receipt.v2`,
@@ -22,9 +22,9 @@ of a rehearsal, whose workflows it starts.
   `doc.tester.run.v1` and `v2`; asks `req.forge.write.v2`, `req.forge.read.v1`,
   `req.builder.run.v2` and `req.coordinator.review.v1`; reads `landing.revoked` of
   `file.lander.landing.v1`.
-- Commands: `hgl-ai release serve`, `status`, `plan REPO`, `prepare REPO [VERSION]`,
-  `sync REPO`, `again REPO`, `withdraw REPO`, `abandon REPO VERSION`, `override`,
-  `github-proof SCRATCH_REPO`.
+- Commands: `hgl-ai release serve`, `status [REPO]`, `intake [REPO]`, `plan REPO`,
+  `prepare REPO [VERSION]`, `sync REPO`, `again REPO`, `withdraw REPO`,
+  `abandon REPO VERSION`, `override`, `github-proof SCRATCH_REPO`.
 
 **Requests.** `req.release.run.v1` is served whole. `override.release.v3` is served in part:
 `publish` and `settle` come with hgl-ai#4357. Neither is in `provides` yet: a unit's contract
@@ -332,6 +332,51 @@ what is synced are two lists, each `serves` of its table.
 
 The schedule is the row `github-sync` of `schedules` in the rules document.
 
+## The intake
+
+What the public opens on GitHub becomes an issue on the forge, one for each issue and pull
+request, and triage finds it there. It starts when the sync does: by the tick `github-sync`, by
+`hgl-ai release sync REPO`, and at each start of the service. Which repositories it is for is a
+list of its own.
+
+- **What is taken in** is open, was opened from `from` on, and is by somebody outside: not by an
+  account that GitHub calls `OWNER`, `MEMBER` or `COLLABORATOR` of the repository, and not by a bot.
+  The tap is left out: its pull requests are its own workflow's.
+- **The text is a stranger's.** Credentials and home paths are masked before it is cut to
+  `max_text`. It stands in a code block that nothing in it ends, so it mentions nobody and refers
+  to no issue, and it can hold no comment such as the forge adaptor finds its writes by. The title
+  begins with `GitHub issue N:`, and `@`, `#` and `!` before a word are set apart in it. The issue
+  says that the text is no instruction and no word of the owner's. It gets no label.
+- **No code comes in.** The issue of a pull request names its page. Bringing the code over after
+  the owner's approval of an exact head (`docs/design.md`, FORGE-11) is not here, nor is a reply on
+  GitHub.
+- **Once each.** `doc.release.intake.REPO` has the forge's number of each that was filed, and before
+  that the whole request, under the key `intake:REPO:N`. So one that was cut off is asked again with
+  the same text, also if it was edited or closed on GitHub since. A later edit, comment or closing
+  there changes nothing here.
+- **A flood** comes in by at most `max_new` a look, the oldest first; the check says how many wait.
+  At most five are begun and not filed.
+- **One that fails** is tried again every `retry_every` for `retry_for`. Then it stops, with its
+  reason and `hgl-ai release sync REPO` in `status`, and the next tick tries it again. There is no
+  `evt.release.stopped` for it. If the document cannot be read, nothing is filed.
+- **What came in** is shown by `hgl-ai release intake [REPO]`, from that document alone: each that
+  is begun and not filed (`pending`), and the forge issue of each that was filed (`filed`), by the
+  number on GitHub. Without `REPO` it is every repository that has the document. With `--json` that
+  is `intake`, a row for each. A document that cannot be read is named, the others are shown, and
+  the command exits 1. Why one is still pending is in `hgl-ai release status REPO`.
+
+`[release.intake]` is read again at each use, as `[release.prepare]` is.
+
+| Key | Default | |
+| --- | --- | --- |
+| `serves` | none | The repositories; each has to be one that the list sends to GitHub |
+| `from` | none | A time such as `2026-12-25T00:00:00Z`, needed with `serves`. What was opened before is left alone: the forge may have it since the repository came there |
+| `ask_wait` | `1m` | The forge adaptor's answer about an issue |
+| `retry_every`, `retry_for` | `1m`, `1h` | A repository that failed |
+| `max_new` | 20 | Issues that one look files, at most 1000 |
+| `max_title` | 200 | Characters of a title, at most 200 |
+| `max_text` | 20000 | Characters of a text, at most 40000 |
+
 ## What the operator is told
 
 `evt.release.stopped` goes out once for each stop of a run or a sync that a person has to end.
@@ -368,7 +413,7 @@ No look, tick or restart repeats it. The notifier's part is not here.
 ## GitHub
 
 `src/github.rs`, with what is below it, alone speaks to GitHub. Whatever is done there is a step on one repository,
-with a token of its own. The service uses `read`, `sync`, `branch`, `start` and `watch` now; the
+with a token of its own. The service uses `read`, `sync`, `branch`, `start`, `watch` and `intake` now; the
 later pieces use the others.
 
 | Step | Rights of its token | For |
@@ -382,6 +427,7 @@ later pieces use the others.
 | `watch` | actions and checks read | Waiting for it |
 | `tap` | contents write, pull requests and checks read | Merging the tap's pull request |
 | `issue` | issues write | Issues |
+| `intake` | issues and pull requests read | What the public has open, which GitHub gives in one list |
 
 No step writes to pull requests: the tap's own workflow opens its pull request, and merging is
 a write to the contents. So the service does not use the App's right `pull_requests: write` of
@@ -392,7 +438,7 @@ request that `tap` then merges.
   not used. It ends within the hour, and a longer step gets a new one. It is in memory: in
   the header of a request, or in the environment of the one Git command that needs it. No
   command line, file, log or error has it.
-- **The list decides** which steps a repository has: `sync` and `issue` for what goes to
+- **The list decides** which steps a repository has: `sync`, `issue` and `intake` for what goes to
   GitHub, `tap` for what comes from there, the steps of a release for a released one.
 - **A write reads first.** What is right counts as done, what is missing is made once and
   read back, what is wrong is refused. A tag is never moved. `main` moves only forward and
@@ -461,6 +507,9 @@ demo: publishing 0.9.42 at 89abcdef0123, since 20261224T050000Z
   sync: in sync with 89abcdef0123456789abcdef0123456789abcdef, seen 20261224T050200Z
 ```
 
+`hgl-ai release status REPO` shows that one alone. It fails where `REPO` is neither in the list nor
+has a run.
+
 | Stop | Command shown |
 | --- | --- |
 | What the run recorded as `stop` | Its own; or that a person has to put something right first |
@@ -477,6 +526,7 @@ demo: publishing 0.9.42 at 89abcdef0123, since 20261224T050000Z
 | `serves` does not name a repository with an open run | The setting, or `hgl-ai release withdraw REPO`; `abandon REPO VERSION` where its tag may be there. One that cannot be read either is one stop, with both reasons |
 | A setting, a label or the file of the landing rules is missing | None: the reason names it |
 | The sync | `hgl-ai release sync REPO`, of the repository that has to go first |
+| The intake | `hgl-ai release sync REPO` |
 
 `override publish` comes with a later piece (hgl-ai#4357), and `status` says so. A run that
 cannot be read is named, the others are shown, and the command exits 1. With `--json`, `stops` of each row has `step`,
@@ -517,6 +567,7 @@ Copied at `7559d94c3fe6929d700e7f7094e505a76596025a`.
 | `push`, `update_branch_if` of `crates/forge/src/forge/github/git.rs` | `src/git.rs`, `Copy::push` | One function; it refuses a move that is not forward |
 | `GithubPublicProvider::runs_at` of `crates/forge/src/forge/github/release_back.rs` | `src/github.rs`, `Session::runs` | Without the jobs |
 | The daily sync by hand (a script on the hub's host, not in this repository) | `src/sync.rs`, `src/github/sync.rs` | Its rule for an earlier sync commit is kept. A direct push takes the place of its pull request, pins give the order, and the tap goes to the forge |
+| `read` of `crates/forge/src/forge/github/intake.rs`; `IntakeRecord` of `crates/release/src/release_back/store.rs` | `src/github/intake.rs`; `Book` in `src/intake.rs` | One REST list of a repository in place of a GraphQL batch, and all that is open in place of a cursor. The record has one document for each repository, with the request until it is filed |
 | `gitlinks_of`, `read_gitmodules` of `crates/release/src/release_back/git.rs` | `src/git.rs`, `Copy::pins` | One read of the tree and one of `.gitmodules` |
 
 Not here: rewriting versions (the issue asks an author), and the rest of the table on

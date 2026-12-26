@@ -470,6 +470,15 @@ impl Row {
             notes.any(|(seq, seat)| self.proofs.answers(&[*seq], seat, target) > 0)
         })
     }
+
+    /// Whether the request that created this unsent review was already answered
+    /// `NotYet`, so its open bind is only settled and never sent.
+    fn landed_refused(&self) -> bool {
+        self.routing.landed.as_ref().is_some_and(|l| {
+            l.asked.is_none()
+                && matches!(self.landed_answers.get(&l.request), Some(Said::NotYet(_)))
+        })
+    }
 }
 
 impl Routing {
@@ -529,7 +538,7 @@ impl Handling<'_> {
                 let why = e.to_string();
                 let (now, saved) = load().await?;
                 (j, rev) = (now, saved.context("missing task pool")?);
-                // What was asked is saved, and is tried again by itself.
+                // The open bind stays on record until it is settled, with no note sent.
                 if j.row.routing.landed.is_some() {
                     self.bind_later(hub, &ask.task, at, e).await?;
                 }
@@ -541,7 +550,7 @@ impl Handling<'_> {
         let answers = &mut j.row.landed_answers;
         let said = answers.entry(ask.request.clone()).or_insert(said).clone();
         j.save(hub, Some(rev)).await?;
-        if matches!(said, Said::Asked(_)) {
+        if !j.row.binds() {
             self.bind_over(hub, &ask.task).await?;
         }
         Ok((said, false))
@@ -870,7 +879,7 @@ impl Handling<'_> {
         };
         let done = Box::pin(self.deliver(hub, j, &order, rev, rules, retry)).await?;
         let refused = match done {
-            // The live service has no inbox for an escalation yet.
+            // Kept pending if the inbox holds escalations back.
             Delivery::Pending => return Ok(Ok(())),
             Delivery::Sent => {
                 order.sent = true;
@@ -914,19 +923,21 @@ impl Handling<'_> {
             self.retire_unsent(hub, j, rev).await?;
             return Ok(false);
         }
-        let now = hub.doc_get(RULES).await?.context("missing rules")?.revision;
-        if order.revision == now || hub.fetch(&order.id).await?.is_some() {
+        if hub.fetch(&order.id).await?.is_some() {
             return Ok(true);
         }
         let Some(plan) = self.plan_now(hub, j, rev, at).await? else {
             return Ok(true);
         };
-        if plan.pick.is_ok_and(|(want, _)| want == order.intent) {
-            j.row.routing.review = Some(Order {
-                revision: plan.revision,
-                ..order
-            });
-            *rev = j.save(hub, Some(*rev)).await?;
+        let same = |(want, bind): (Intent, bool)| want == order.intent && (!bind || order.bind);
+        if plan.pick.is_ok_and(same) {
+            if order.revision != plan.revision {
+                j.row.routing.review = Some(Order {
+                    revision: plan.revision,
+                    ..order
+                });
+                *rev = j.save(hub, Some(*rev)).await?;
+            }
             return Ok(true);
         }
         self.retire_unsent(hub, j, rev).await?;
@@ -989,7 +1000,7 @@ impl Handling<'_> {
             j.row.landed_out();
             *rev = j.save(hub, Some(*rev)).await?;
         }
-        if j.row.landed_answered() {
+        if j.row.landed_answered() || j.row.landed_refused() {
             self.retire_unsent(hub, j, rev).await?;
             j.row.routing.drop_landed();
             *rev = j.save(hub, Some(*rev)).await?;

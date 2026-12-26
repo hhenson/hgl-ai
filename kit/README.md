@@ -134,7 +134,18 @@ a per-host identity. A single identity takes every request. For a shared request
 a per-host service can implement `Unit::request_host` to read who owns the work
 before writing anything. Return `Ok(None)` to act here or `Ok(Some(host))` to name
 the owner. Only that instance checks the deadline and answers. A named request,
-`health` or `override` skips this step. The player runs a named or passed example
+`health` or `override` skips this step.
+
+A passed request stays with its host, with one exception: that host is away and has not
+taken its copy (hgl-ai#3122). The original stays at the hub and is looked at again each
+`Service::retry` until the copy is taken, so nobody has to ask again: an ask under the same
+id stores nothing new. A host is away once its `alive.v1` is older than three of its beats,
+by the hub's times. `request_host` is then asked again. Another host gets the request; the
+same one, or one that is away too, refuses it with the reason, as does one that is late by
+then. A copy that finds its request moved is dropped, and so is one of an earlier record
+under the id, refused before a later one was passed to the same host. One that was taken stays with its host,
+also where that is down. A service whose identity's host is not the name in its `up.v1` moves
+nothing, and neither is a request moved that only reads. The player runs a named or passed example
 under the destination identity and checks its reply.
 
 ## A request that only reads
@@ -192,7 +203,16 @@ gives the files.
 
 The marks are read on connecting. After a change of the layout a unit connects anew.
 `fetch` by a unit that reads no note gives `None` for a note's id. Where the unit writes
-notes it is `Denied` for each id that is not an event's, as the id may be of its own note.
+notes it is `Denied` for each id that is not a stored event's, as the id may be of its own
+note. So a unit that writes notes and asks for an event that may not be out yet, or for a
+note that it sent, needs the read of the notes. If it consumes none, a row gives it:
+`target = { kind = "stream", stream = "NOTE" }`, `access = "r"`.
+
+The hub in memory holds a unit to the same reads once `Player::limit_reads` gives it a
+`unit.toml`. Of the rows that `MemoryHub::rights` took it counts those that give each read of
+what they name: a `stream` of `EVT` or `NOTE`, and `keys` with `>`. Any other read row, as
+`by-sequence`, gives some reads on NATS and none in memory. One of `stream-info` or `canary`
+gives the hub's right, but no mark: the kit's client still refuses it.
 
 ## The contracts in the program
 
@@ -370,7 +390,7 @@ The kit's own documents, which no other unit reads (`units/README.md`, rule 8):
 
 | Document | |
 | --- | --- |
-| `doc.<unit>.request-host.<kind>.<id>` | The first choice of host for a shared request and whether it was passed, so a redelivery follows the same decision. None for a request that only reads. |
+| `doc.<unit>.request-host.<kind>.<id>` | The choice of host for a shared request, whether it was passed and whether that host has `taken` its copy, so a redelivery follows the same decision. A host writes `taken` before it acts; until then another instance may write another choice (`moves` counts them, `from` is the original that it was made for) or `refused` over it, where the host is away. Each is put-if-revision, so never both. None for a request that only reads. |
 | `doc.<unit>.request-claim.<kind>.<id>` | What was first decided of a request of the unit's own, taken in time or refused as late, with the digest of its fixed envelope and body and its place: written once, before the unit is asked or the refusal is sent, so of two deliveries the first to write decides for both. One taken goes to the unit again however late it comes, as where the unit stopped before the hub had its answer; another request under its id is refused. One refused as late and asked again, a later record, is decided anew. Kept, as the other documents of a request are: a purge would leave a marker of its size under the same key. None for a request that only reads. |
 | `doc.<unit>.override-claim.<id>` | An override's first write: a refusal (late, or no override), which is spent; or the claim to act, with the fixed envelope, the body and the event's id; then that its record is published. A unit's way that answers not yet (`Unit::way_or_later`) leaves the claim with no record and no reply, and is asked again each `Service::retry`, until it is done or refused. |
 | `doc.<unit>.override.<id>` | Its record (`override-record.v1`), written once, also of a refusal of a well-formed override; `evt.<unit>.override` is published from it. A request over a bound of `override.v2` is refused before the way runs, and its record has `cut`. A `set_aside` over the contract's bounds is cut, and its last entry says so. |

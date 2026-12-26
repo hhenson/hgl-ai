@@ -16,7 +16,9 @@ use crate::{find::Bounds, model::Limits, store::ENVELOPE_ROOM};
 
 /// The console's address, for the link to a thread in a task that the deputy files.
 const CONSOLE: &str = "console_url";
-const FIX: &str = "correct [owner.tuning] in the host file, no restart is needed";
+/// The forge's address, with the owner of its repositories, for the links to issues.
+const FORGE: &str = "forge_url";
+const FIX: &str = "correct [owner] in the host file, no restart is needed";
 
 /// `[owner.tuning]`, each figure with a default and a range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,7 +30,8 @@ pub struct Tuning {
     pub changes_kept: u32,
     /// The proposals that a thread's record keeps, and the most that can be open in it.
     pub proposals_kept: u32,
-    /// KiB of one text in a record: a message, the context, the question.
+    /// KiB of one text in a record: a message, the context, the question. A release question's
+    /// context uses `record_kib` instead.
     pub text_kib: u32,
     /// KiB of a whole record.
     pub record_kib: u32,
@@ -202,7 +205,7 @@ impl Tuning {
         let mut bad = Vec::new();
         for name in table
             .keys()
-            .filter(|k| !["hub", "tuning", CONSOLE].contains(&k.as_str()))
+            .filter(|k| !["hub", "tuning", CONSOLE, FORGE].contains(&k.as_str()))
         {
             bad.push(format!("unknown key {name:?}"));
         }
@@ -300,17 +303,19 @@ impl Tuning {
     }
 }
 
-/// [`CONSOLE`] of `[owner]`, without a trailing slash. As the notifier reads its own.
-fn console(table: &Table) -> Result<Option<String>, String> {
-    let Some(value) = table.get(CONSOLE) else {
+/// The address `key` of `[owner]`, without a trailing slash. As the notifier reads its own.
+fn address(table: &Table, key: &str) -> Result<Option<String>, String> {
+    let Some(value) = table.get(key) else {
         return Ok(None);
     };
     let url = value.as_str().filter(|s| {
         (s.starts_with("https://") || s.starts_with("http://"))
             && !s.contains(|c: char| c.is_whitespace() || "<>".contains(c))
+            // It stands in the parentheses of a link.
+            && !(key == FORGE && s.contains(['(', ')']))
     });
     url.map(|s| Some(s.trim_end_matches('/').to_owned()))
-        .ok_or_else(|| format!("{CONSOLE} is not an http(s) address"))
+        .ok_or_else(|| format!("{key} is not an http(s) address"))
 }
 
 /// The settings in force, kept with the file that they come from.
@@ -319,6 +324,7 @@ pub struct Live {
     path: Option<PathBuf>,
     state: Mutex<(Tuning, Vec<String>)>,
     console: Mutex<Option<String>>,
+    forge: Mutex<Option<String>>,
 }
 
 impl Live {
@@ -341,13 +347,16 @@ impl Live {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn url(&self) -> MutexGuard<'_, Option<String>> {
-        self.console.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// The console's address, as the last [`Live::refresh`] read it.
     pub fn console(&self) -> Option<String> {
-        self.url().clone()
+        let url = self.console.lock();
+        url.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The forge's address, as the last [`Live::refresh`] read it.
+    pub fn forge(&self) -> Option<String> {
+        let url = self.forge.lock();
+        url.unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Read the file again. One that cannot be read whole, such as one half written,
@@ -362,9 +371,11 @@ impl Live {
             None => {}
             Some(Ok(table)) => {
                 state.1 = state.0.apply(&table);
-                match console(&table) {
-                    Ok(url) => *self.url() = url,
-                    Err(why) => state.1.push(why),
+                for (key, slot) in [(CONSOLE, &self.console), (FORGE, &self.forge)] {
+                    match address(&table, key) {
+                        Ok(url) => *slot.lock().unwrap_or_else(PoisonError::into_inner) = url,
+                        Err(why) => state.1.push(why),
+                    }
                 }
             }
             // The parser's error can quote the file, so it is not shown.
@@ -440,6 +451,23 @@ mod tests {
         write("[owner]\nconsole_url = \"console\"\n[owner.tuning]\nmessages_kept = 41");
         assert!(live.check().detail.contains("console_url is not"));
         assert_eq!(live.console(), url);
+        assert_eq!(live.forge(), None);
+        write("[owner]\nforge_url = \"https://forge.example/team/\"");
+        live.refresh();
+        let forge = Some("https://forge.example/team".to_owned());
+        assert_eq!((live.forge(), live.console()), (forge.clone(), None));
+        for bad in [
+            "\"forge\"",
+            "7",
+            "\"https://forge.example/a b\"",
+            "\"https://forge.example/(a\"",
+        ] {
+            write(&format!(
+                "[owner]\nforge_url = {bad}\n[owner.tuning]\nmessages_kept = 41"
+            ));
+            assert!(live.check().detail.contains("forge_url is not"), "{bad}");
+            assert_eq!(live.forge(), forge);
+        }
         write("[owner\ntoken = \"SECRET\"");
         let check = live.check();
         assert_eq!(check.level, hgl_ai_kit::Level::Warn);

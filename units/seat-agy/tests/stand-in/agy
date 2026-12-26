@@ -66,9 +66,16 @@ if test "$1" = models; then
 fi
 test "$(cat "$token")" = disposable
 case "$1" in
-  models) echo fixture-model; exit 0 ;;
+  models)
+    if test -f "$dir/log/models-auth.log"; then
+        cat "$dir/log/models-auth.log" >> "$dir/log/cli-models.log"
+    fi
+    echo fixture-model; exit 0 ;;
   -p)
     test "$*" = '-p /usage --output-format json'
+    if test -f "$dir/log/cli-20261127_214126.log"; then
+        cat "$dir/log/cli-20261127_214126.log" >> "$dir/log/cli-usage.log"
+    fi
     cat "$HOME/usage.json"
     exit 0 ;;
 esac
@@ -84,7 +91,7 @@ shift 6
 id=C1
 if test "$1" = --conversation; then
     id=$2
-    test -s "$dir/conversations/$id.pb"
+    test -s "$dir/conversations/$id.db" || test -s "$dir/conversations/$id.pb"
     shift 2
 else
     echo '[{"role":"user","content":"first"},{"role":"assistant","content":"answer","thinking":"private"},{"role":"tool","content":"hidden"}]' > "$dir/conversations/$id.pb"

@@ -11,6 +11,7 @@ use serde_json::Value;
 use std::net::SocketAddrV4;
 
 const ROW: &str = "hub store";
+const CONSUMERS_ROW: &str = "hub consumers";
 
 #[derive(Debug, PartialEq)]
 pub struct Store {
@@ -18,15 +19,45 @@ pub struct Store {
     pub limit: u64,
 }
 
-pub fn check(sys: &dyn System, host: &Host, limits: &Limits) -> Check {
-    let store = installed(host).and_then(|(monitor, name)| read(sys, monitor, &name));
-    row(store, limits)
+struct Installed {
+    monitor: SocketAddrV4,
+    name: String,
+    consumers: Option<i64>,
 }
 
-/// The monitor address and the server name of the hub that is installed here.
-fn installed(host: &Host) -> Result<(SocketAddrV4, String)> {
-    let conf = conf(host)?;
-    Ok((monitor(&conf)?, hub::checked_name(&conf)?))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveConsumers {
+    Limit(u64),
+    Unlimited,
+    Unset,
+}
+
+pub fn checks(sys: &dyn System, host: &Host, limits: &Limits) -> Vec<Check> {
+    let read = installed(host).and_then(|hub| {
+        let varz = fetch(sys, hub.monitor, &hub.name)?;
+        Ok((hub.consumers, varz))
+    });
+    let store = read
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("{e:#}"))
+        .and_then(|(_, varz)| stated(varz));
+    let consumers = read
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("{e:#}"))
+        .map(|(configured, varz)| (*configured, live_consumers(varz)));
+    vec![row(store, limits), consumers_row(consumers)]
+}
+
+/// The monitor address, server name and configured consumer limit of the installed hub.
+fn installed(host: &Host) -> Result<Installed> {
+    let text = conf(host)?;
+    let parsed =
+        crate::conf::parse(&text).map_err(|_| anyhow::anyhow!("invalid NATS configuration"))?;
+    Ok(Installed {
+        monitor: monitor_from(&parsed)?,
+        name: hub::checked_name(&text)?,
+        consumers: configured_consumers(&parsed),
+    })
 }
 
 fn conf(host: &Host) -> Result<String> {
@@ -45,14 +76,27 @@ pub fn table(host: &Host, limits: &Limits) -> Result<toml::Table> {
     Ok(table)
 }
 
-fn monitor(conf: &str) -> Result<SocketAddrV4> {
-    let conf =
-        crate::conf::parse(conf).map_err(|_| anyhow::anyhow!("invalid NATS configuration"))?;
+fn monitor_from(conf: &crate::conf::Value) -> Result<SocketAddrV4> {
     let at = conf.get("http").and_then(crate::conf::Value::as_str);
     Ok(at.context("the hub has no monitor port")?.parse()?)
 }
 
-pub fn read(sys: &dyn System, monitor: SocketAddrV4, name: &str) -> Result<Store> {
+fn monitor(conf: &str) -> Result<SocketAddrV4> {
+    let parsed =
+        crate::conf::parse(conf).map_err(|_| anyhow::anyhow!("invalid NATS configuration"))?;
+    monitor_from(&parsed)
+}
+
+fn configured_consumers(conf: &crate::conf::Value) -> Option<i64> {
+    conf.get("jetstream")?
+        .get("limits")?
+        .get("default_max_consumers")?
+        .as_str()?
+        .parse()
+        .ok()
+}
+
+fn fetch(sys: &dyn System, monitor: SocketAddrV4, name: &str) -> Result<Value> {
     let url = format!("http://{monitor}/varz");
     let out = sys.run(
         &Cmd::new("/usr/bin/curl")
@@ -60,16 +104,68 @@ pub fn read(sys: &dyn System, monitor: SocketAddrV4, name: &str) -> Result<Store
             .bounded_output(1 << 20),
     )?;
     ensure!(out.ok(), "the hub's monitor port does not answer");
-    stated(&serde_json::from_str(&out.stdout)?, name)
+    let varz: Value = serde_json::from_str(&out.stdout)?;
+    ensure!(varz["server_name"] == name, "another hub answers");
+    Ok(varz)
 }
 
-fn stated(varz: &Value, name: &str) -> Result<Store> {
-    ensure!(varz["server_name"] == name, "another hub answers");
+fn stated(varz: &Value) -> Result<Store> {
     let store = &varz["jetstream"];
     let used = store["stats"]["storage"].as_u64();
     let limit = store["config"]["max_storage"].as_u64().filter(|n| *n > 0);
     let (used, limit) = used.zip(limit).context("the hub does not state it")?;
     Ok(Store { used, limit })
+}
+
+fn live_consumers(varz: &Value) -> LiveConsumers {
+    match varz["jetstream"]["limits"]["default_max_consumers"].as_i64() {
+        Some(n) if n > 0 => LiveConsumers::Limit(n as u64),
+        Some(-1) => LiveConsumers::Unlimited,
+        _ => LiveConsumers::Unset,
+    }
+}
+
+fn consumers_row(state: Result<(Option<i64>, LiveConsumers)>) -> Check {
+    match state {
+        Ok((Some(want), LiveConsumers::Limit(live))) if want > 0 && want as u64 == live => {
+            Check::ok(
+                CONSUMERS_ROW,
+                format!("{live} per stream (stream_consumers of the hub's profile)"),
+            )
+        }
+        Ok((None, LiveConsumers::Limit(live))) => Check::warn(
+            CONSUMERS_ROW,
+            format!("{live} per stream (server default; not set in the hub's configuration)"),
+            "run install apply to set stream_consumers on the hub",
+        ),
+        Ok((None, LiveConsumers::Unset)) => Check::warn(
+            CONSUMERS_ROW,
+            "not set on the running hub (server default applies)",
+            "run install apply to set stream_consumers on the hub",
+        ),
+        Ok((_, LiveConsumers::Unlimited)) => Check::warn(
+            CONSUMERS_ROW,
+            "unlimited (-1) on the running hub (outside stream_consumers bounds)",
+            "run install apply to set stream_consumers on the hub",
+        ),
+        Ok((Some(want), LiveConsumers::Limit(live))) => Check::warn(
+            CONSUMERS_ROW,
+            format!(
+                "{live} per stream on the running hub, but the hub's configuration sets {want}"
+            ),
+            "run install apply to reload stream_consumers on the hub",
+        ),
+        Ok((Some(want), LiveConsumers::Unset)) => Check::warn(
+            CONSUMERS_ROW,
+            format!("not reported on the running hub, though the hub's configuration sets {want}"),
+            "run install apply to set stream_consumers on the hub",
+        ),
+        Err(e) => Check::warn(
+            CONSUMERS_ROW,
+            format!("the live consumer limit is not known: {e:#}"),
+            "check that the hub runs, then run doctor again",
+        ),
+    }
 }
 
 fn row(store: Result<Store>, limits: &Limits) -> Check {
@@ -175,7 +271,7 @@ mod tests {
         }
         let port = monitor("port: 4322\nhttp: \"127.0.0.1:8323\"\n").unwrap();
         assert!(monitor("port: 4322\n").is_err());
-        let ask = |varz| read(&Port(varz), port, "ours");
+        let ask = |varz| fetch(&Port(varz), port, "ours").and_then(|v| stated(&v));
         let varz = |name: &str, used: Value, limit: Value| {
             Some(json!({"server_name": name, "jetstream": {
                 "config": {"max_storage": limit}, "stats": {"storage": used}}}))
@@ -193,6 +289,68 @@ mod tests {
             Some(json!({"server_name": "ours"})),
         ] {
             let check = row(ask(bad.clone()), &Limits::default());
+            assert_eq!(check.level, Level::Warn, "{bad:?}");
+            assert!(check.detail.contains("not known"), "{}", check.detail);
+        }
+
+        let conf_limit = |s| configured_consumers(&crate::conf::parse(s).unwrap());
+        let with_limit = "jetstream { limits { default_max_consumers: 10000 } }";
+        assert_eq!(conf_limit(with_limit), Some(10_000));
+        assert_eq!(conf_limit("jetstream {}"), None);
+        let with_unlimited = "jetstream { limits { default_max_consumers: -1 } }";
+        assert_eq!(conf_limit(with_unlimited), Some(-1));
+
+        let consumers = |configured: Option<i64>, varz| {
+            let found = fetch(&Port(varz), port, "ours").map(|v| (configured, live_consumers(&v)));
+            consumers_row(found)
+        };
+        let with = |name: &str, limit: Value| {
+            Some(json!({"server_name": name, "jetstream": {
+                "limits": {"default_max_consumers": limit}}}))
+        };
+        assert_eq!(
+            consumers(Some(10_000), with("ours", json!(10000))).line(),
+            "ok   hub consumers: 10000 per stream (stream_consumers of the hub's profile)"
+        );
+        // Pre-#5403 hub: NATS 2.15.3 fills server default 1000 in /varz without a limits block.
+        let pre = consumers(None, with("ours", json!(1000)));
+        assert_eq!(pre.level, Level::Warn);
+        assert!(
+            pre.detail.contains("1000 per stream")
+                && pre.detail.contains("server default")
+                && pre.detail.contains("not set in the hub's configuration"),
+            "{}",
+            pre.detail
+        );
+        // Explicit -1 (unlimited) is distinct from the server default.
+        for configured in [None, Some(-1), Some(10_000)] {
+            let check = consumers(configured, with("ours", json!(-1)));
+            assert_eq!(check.level, Level::Warn, "{configured:?}");
+            assert!(check.detail.contains("unlimited (-1)"), "{}", check.detail);
+        }
+        // Pending reload or live/config drift.
+        let drift = consumers(Some(20_000), with("ours", json!(10000)));
+        assert_eq!(drift.level, Level::Warn);
+        assert!(
+            drift.detail.contains("10000 per stream") && drift.detail.contains("20000"),
+            "{}",
+            drift.detail
+        );
+        // Missing or zero live value.
+        for unset in [
+            with("ours", json!(0)),
+            with("ours", Value::Null),
+            Some(json!({"server_name": "ours"})),
+        ] {
+            let check = consumers(None, unset.clone());
+            assert_eq!(check.level, Level::Warn, "{unset:?}");
+            assert!(check.detail.contains("not set"), "{}", check.detail);
+            let check = consumers(Some(10_000), unset.clone());
+            assert_eq!(check.level, Level::Warn, "{unset:?}");
+            assert!(check.detail.contains("not reported"), "{}", check.detail);
+        }
+        for bad in [None, with("theirs", json!(10000))] {
+            let check = consumers(Some(10_000), bad.clone());
             assert_eq!(check.level, Level::Warn, "{bad:?}");
             assert!(check.detail.contains("not known"), "{}", check.detail);
         }

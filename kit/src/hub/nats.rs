@@ -1920,7 +1920,11 @@ impl Hub for NatsHub {
 
     async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
         let msg = request.to_host(host)?;
-        let key = format!("pass:{}:{}", msg.env.kind, msg.env.id);
+        // The first pass has the key that an earlier kit gives it.
+        let key = match msg.env.moves {
+            0 => format!("pass:{}:{}", msg.env.kind, msg.env.id),
+            n => format!("pass-{n}:{}:{}", msg.env.kind, msg.env.id),
+        };
         self.put_once(&msg.env.request_subject(), &key, &msg).await
     }
 
@@ -1968,7 +1972,8 @@ impl Hub for NatsHub {
     }
 
     /// An identity that reads no note is not told of one. Where it writes notes, the id may
-    /// be of one that it sent, so it is refused and not told that there is none.
+    /// be of one that it sent, so it is refused and not told that there is none. With the
+    /// read of the notes, by a row of its `hub.toml` too, each id has its answer.
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
         for stream in [EVENTS, NOTES] {
             if stream == NOTES && !self.conn.reads_notes() {

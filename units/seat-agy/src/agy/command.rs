@@ -59,6 +59,9 @@ fn command_with_policy(
     cargo_home: Option<&OsStr>,
     confined: bool,
 ) -> CmdSpec {
+    // Checked on agy 1.6.4 (1.5.x not checked): the CLI loads the checkout's AGENTS.md
+    // on its own and has no flag, setting or env var to turn that off without replacing
+    // the default agent (#5119).
     let mut a: Vec<OsString> = Vec::new();
     let s = |a: &mut Vec<OsString>, v: &[&str]| a.extend(v.iter().map(OsString::from));
     s(
@@ -105,7 +108,7 @@ fn command_with_policy(
     }
 }
 
-const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// Antigravity names a model with its effort: `SLUG-EFFORT`, unless the slug has one.
 pub fn agy_model(model: &str, effort: Option<&str>) -> String {
     match effort {

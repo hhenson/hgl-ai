@@ -19,6 +19,19 @@ pub const TOKEN_ENV: &str = "HGL_AI_NOTE_TOKEN";
 const MAX_REQUEST: usize = 7 * (1 << 20) + 64 * 1024;
 const MAX_IN_FLIGHT: usize = 8;
 
+/// `evt.roles.run` could not be sent because neither the turn nor its login's
+/// standing reading had a vendor account fingerprint (hgl-ai#5247).
+#[derive(Debug)]
+pub(super) struct NoAccount;
+
+impl std::fmt::Display for NoAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the login has no usage reading for its vendor account")
+    }
+}
+
+impl std::error::Error for NoAccount {}
+
 pub(super) struct Handler {
     pub bus: Bus,
     pub cfg: SeatConfig,
@@ -85,9 +98,9 @@ pub(super) fn version(role: &str, kind: &str) -> Option<u32> {
     // The list is its own: a kind added below for the other roles is not opened for it.
     if role == deputy::ROLE {
         return match kind {
-            "evt.roles.run" => Some(2),
-            "evt.roles.question" | "evt.roles.proposed" | "req.owner.find" | "req.forge.find"
-            | "req.builder.log" | "req.tester.log" => Some(1),
+            "evt.roles.run" | "req.forge.find" => Some(2),
+            "evt.roles.question" | "evt.roles.proposed" | "req.owner.find" | "req.builder.log"
+            | "req.tester.log" => Some(1),
             _ => None,
         };
     }
@@ -109,14 +122,12 @@ pub(super) fn version(role: &str, kind: &str) -> Option<u32> {
         {
             Some(1)
         }
-        // Only these versions list issues, read one whole and close one. Every other
-        // role keeps version 1, which an older forge adaptor takes too.
-        "req.forge.find" if role == "triage" => Some(2),
+        // It reads alone: this version also lists issues and gives one whole (hgl-ai#5149).
+        "req.forge.find" => Some(2),
+        // Only this version closes an issue.
         "req.forge.write" if role == "triage" => Some(3),
-        "req.tester.run" | "req.builder.log" | "req.tester.log" | "req.forge.find"
-        | "req.forge.write" | "evt.roles.blocked" | "evt.roles.asked" | "evt.roles.question" => {
-            Some(1)
-        }
+        "req.tester.run" | "req.builder.log" | "req.tester.log" | "req.forge.write"
+        | "evt.roles.blocked" | "evt.roles.asked" | "evt.roles.question" => Some(1),
         _ => None,
     }
 }
@@ -130,6 +141,8 @@ fn deputys(name: &str) -> bool {
             "doc.usage.seat.",
             "doc.lander.queue.",
             "doc.deploy.host.",
+            "doc.coordinator.blocked.",
+            "doc.coordinator.triage.",
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix))
@@ -491,6 +504,19 @@ impl Handler {
         Ok(())
     }
 
+    /// The life of the task that a build is of: a worker's own binding names it, and for
+    /// any other seat the binding of the task's implementor. None: the first.
+    async fn build_life(&self, seat: &kit::hub::Seat, about: &kit::About) -> Result<Option<u64>> {
+        if matches!(seat, kit::hub::Seat::Worker { .. }) {
+            let doc = self.bus.record(&self.doc).await?;
+            return Ok(bindings::task_life(&doc.value));
+        }
+        let repo = about.repo.as_deref().context("missing repository")?;
+        let issue = about.issue.context("missing task")?;
+        let life = topics::implementors_life(&self.bus, repo, issue).await?;
+        Ok(life.map(|(life, _)| life))
+    }
+
     /// The note that started the turn, where one alone did. An interrupted write of the
     /// document is not settled here: the event's own send says which ID it left open.
     async fn started_by(&self) -> Result<Option<Value>> {
@@ -502,6 +528,34 @@ impl Handler {
             Some([note]) => Some(note.clone()),
             _ => None,
         })
+    }
+
+    /// The vendor account fingerprint for `evt.roles.run` (hgl-ai#5247):
+    /// from the turn in the seat's document, else (only when the field is
+    /// absent, for a turn started by an older bridge) from the login's standing
+    /// reading. Never made up.
+    async fn run_account(&self) -> Result<Option<String>> {
+        let mut doc = self.doc.lock().await;
+        if doc.value.is_null() {
+            doc.reload(&self.bus).await?;
+        }
+        let turn = &doc.value["turn"];
+        ensure!(turn["id"] == self.turn, "turn ended");
+        let recorded = turn.get(accounts::TURN_ACCOUNT).cloned();
+        drop(doc);
+        match recorded {
+            Some(Value::String(fp)) if accounts::is_fingerprint(&fp) => Ok(Some(fp)),
+            // New turns record explicit `null` when no reading stood at start:
+            // never fall back to a later standing reading.
+            Some(_) => Ok(None),
+            // Absent field: turn started by an older bridge; fall back to
+            // the login's standing reading.
+            None => Ok(self
+                .bus
+                .link
+                .as_ref()
+                .and_then(|link| link.logins().account(&self.cfg))),
+        }
     }
 
     pub(super) fn insert_ask(next: &mut Value, ask: Value) -> Result<()> {
@@ -653,6 +707,14 @@ impl Handler {
                 body["task"] = seat::task(&seat);
                 body["binding"] = self.cfg.binding["number"].clone();
             }
+            let Some(account) = self.run_account().await? else {
+                tracing::warn!(
+                    "turn {}: evt.roles.run is not sent: no vendor account reading for login",
+                    self.turn
+                );
+                return Err(NoAccount.into());
+            };
+            body["account"] = json!(account);
         }
         // The Ready of an override is the one that was asked for, and goes out once,
         // whichever of its turns sends it.
@@ -707,11 +769,19 @@ impl Handler {
                     );
                     body["notify"] = json!(self.cfg.name);
                 }
-                Some(if kind == "req.builder.run" {
-                    "build"
+                if kind == "req.builder.run" {
+                    // Without it tree refuses the place of a task that was opened again.
+                    // The bridge alone names it, whatever the seat gave.
+                    let life = self.build_life(&seat, &about).await?;
+                    let fields = body.as_object_mut().context("invalid body")?;
+                    fields.remove("life");
+                    if let Some(life) = life {
+                        fields.insert("life".into(), json!(life));
+                    }
+                    Some("build")
                 } else {
-                    "test"
-                })
+                    Some("test")
+                }
             }
             "evt.roles.question" if body["type"] == "ask" => Some("question"),
             "evt.roles.asked" => {
@@ -813,7 +883,24 @@ impl Handler {
                 ensure!(!journaled, requests::Unknown(id));
                 return Err(error);
             }
-            requests::submit(&self.bus, &self.doc, draft, false).await
+            let (bus, doc, turn) = (&self.bus, &self.doc, &self.turn);
+            // Whether a turn on workers' lines runs again rests on this.
+            let marked = kind == "req.forge.write" && !bound;
+            if marked {
+                gather::writes(bus, doc, turn, &id).await?;
+            }
+            let sent = requests::submit(bus, doc, draft, false).await;
+            let unrouted = |error: &anyhow::Error| {
+                let error = error.downcast_ref::<kit::HubError>();
+                matches!(error, Some(kit::HubError::NoRoute(_)))
+            };
+            if marked
+                && sent.as_ref().is_err_and(unrouted)
+                && let Err(error) = gather::unwritten(bus, doc, turn, &id).await
+            {
+                tracing::warn!("turn {turn} counts as one that asked the forge: {error:#}");
+            }
+            sent
         } else {
             if once && self.bus.hub.fetch(&id).await?.is_some() {
                 return Ok(json!({"id":id}));
@@ -948,6 +1035,9 @@ fn refusal(error: &anyhow::Error) -> String {
     if error.chain().any(|e| e.is::<kit::HubError>()) {
         return "the hub did not carry out the command".into();
     }
+    if let Some(no_account) = error.downcast_ref::<NoAccount>() {
+        return no_account.to_string();
+    }
     let own = error
         .downcast_ref::<String>()
         .map(String::as_str)
@@ -1073,10 +1163,12 @@ mod relay_tests {
             "architect",
             "designer",
         ] {
-            assert_eq!(version(role, "req.forge.find"), Some(1), "{role}");
+            assert_eq!(version(role, "req.forge.find"), Some(2), "{role}");
             assert_eq!(version(role, "req.forge.write"), Some(1), "{role}");
         }
-        assert_eq!(version("triage", "req.forge.find"), Some(2));
+        for role in ["triage", deputy::ROLE] {
+            assert_eq!(version(role, "req.forge.find"), Some(2), "{role}");
+        }
         assert_eq!(version("triage", "req.forge.write"), Some(3));
     }
 
@@ -1115,7 +1207,7 @@ mod relay_tests {
                 ("evt.roles.question", 1),
                 ("evt.roles.run", 2),
                 ("req.builder.log", 1),
-                ("req.forge.find", 1),
+                ("req.forge.find", 2),
                 ("req.owner.find", 1),
                 ("req.tester.log", 1),
             ]
@@ -1130,7 +1222,7 @@ mod relay_tests {
                 ("evt.roles.run", 2),
                 ("req.builder.log", 1),
                 ("req.builder.run", 2),
-                ("req.forge.find", 1),
+                ("req.forge.find", 2),
                 ("req.forge.write", 1),
                 ("req.tester.log", 1),
                 ("req.tester.run", 1),
@@ -1170,6 +1262,8 @@ mod relay_tests {
             more,
             [
                 "doc.coordinator.accounts",
+                "doc.coordinator.blocked",
+                "doc.coordinator.triage",
                 "doc.deploy.host",
                 "doc.lander.queue",
                 "doc.notifier.wakes",
@@ -1200,6 +1294,10 @@ mod relay_tests {
             "doc.notifier.wakes.x",
             "doc.coordinator.",
             "doc.coordinator.accounts.x",
+            "doc.coordinator.blocked",
+            "doc.coordinator.triage",
+            "doc.coordinator.task.demo.12",
+            "doc.coordinator.override.r1",
         ] {
             assert!(!public(deputy::ROLE, name), "{name}");
         }
@@ -1324,18 +1422,19 @@ mod relay_tests {
         ));
         let find = json!({"words":"passkey","repos":["demo","other"]});
         let found = json!({"issues":[{"repo":"demo","issue":9,"title":"A passkey","state":"open",
-            "updated_at":"20261223T160500Z"}],"as_of":"20261223T165900Z"});
+            "labels":[],"created_at":"20261223T160500Z","updated_at":"20261223T160500Z"}],
+            "as_of":"20261223T165900Z"});
         let created = json!({"op":"create_issue","key":issue["key"],"number":2400,"created":true});
         let forge = p.connect(&p.identity("forge"));
         let mut requests = forge.requests("forge").await.unwrap();
-        for (kind, body, sent, value) in [
-            ("req.forge.find", &find, &find, found),
-            ("req.forge.write", &issue, &named, created),
+        for (kind, v, body, sent, value) in [
+            ("req.forge.find", 2, &find, &find, found),
+            ("req.forge.write", 1, &issue, &named, created),
         ] {
             let answer = async {
                 let d = requests.next().await.unwrap().unwrap();
                 let m = d.message.clone().unwrap();
-                assert_eq!((m.env.kind.as_str(), m.env.v), (kind, 1));
+                assert_eq!((m.env.kind.as_str(), m.env.v), (kind, v));
                 assert_eq!(m.env.role.as_deref(), Some("debugger"));
                 assert_eq!(m.body, *sent);
                 let reply = Reply::value(value.clone()).body(&m.env.id);
@@ -1424,9 +1523,9 @@ mod relay_tests {
     #[tokio::test(start_paused = true)]
     async fn a_control_seats_requests_go_in_its_roles_version() {
         for (role, kind, v) in [
-            (deputy::ROLE, "req.forge.find", 1),
+            (deputy::ROLE, "req.forge.find", 2),
             (deputy::ROLE, "req.owner.find", 1),
-            ("architect", "req.forge.find", 1),
+            ("architect", "req.forge.find", 2),
             ("architect", "req.forge.write", 1),
             ("triage", "req.forge.find", 2),
             ("triage", "req.forge.write", 3),
@@ -1458,20 +1557,66 @@ mod relay_tests {
         }
     }
 
-    /// Version 1 has no such op, and no list of issues.
+    /// A worker, a control seat and the deputy search by words and read one issue whole. Each
+    /// answer reaches the turn as the adaptor gave it, also its refusal.
     #[tokio::test(start_paused = true)]
-    async fn only_triage_closes_an_issue_or_lists_them() {
+    async fn every_role_finds_by_words_and_reads_one_issue_whole() {
+        for role in ["debugger", "architect", deputy::ROLE] {
+            let (mut p, handler) = if role == "debugger" {
+                let (p, handler) = bound_relay().await;
+                prepare(&handler).await;
+                (p, handler)
+            } else {
+                relay(role)
+            };
+            let (examples, _) = p.contracts.examples("forge-find-result.v2").unwrap();
+            let result = |name: &str| {
+                let example = examples.iter().find(|e| e.file.ends_with(name));
+                example.unwrap().value.clone()
+            };
+            let issue = |repo: &str| json!({"issue":{"repo":repo,"number":12}});
+            let private = "private, or not known to be public: hidden";
+            let forge = p.connect(&p.identity("forge"));
+            let mut requests = forge.requests("forge").await.unwrap();
+            for (body, reply) in [
+                (
+                    json!({"words":"passkey"}),
+                    Reply::value(result("found.json")),
+                ),
+                (issue("demo"), Reply::value(result("issue.json"))),
+                (issue("hidden"), Reply::refused(private)),
+            ] {
+                let answer = async {
+                    let d = requests.next().await.unwrap().unwrap();
+                    let m = d.message.clone().unwrap();
+                    assert_eq!((m.env.kind.as_str(), m.env.v), ("req.forge.find", 2));
+                    assert_eq!(m.env.role.as_deref(), Some(role));
+                    assert_eq!(m.body, body);
+                    let reply = reply.body(&m.env.id);
+                    forge.answer(&m, reply.clone()).await.unwrap();
+                    d.ack().await.unwrap();
+                    reply
+                };
+                let asked = [json!({"send":{"kind":"req.forge.find","body":body}})];
+                let (said, reply) = tokio::join!(replies(&mut p, &handler, &asked), answer);
+                assert_eq!(said[0], json!({"ok":reply}), "{role}");
+            }
+            let errors = p.check_published(&UnitToml::load(Path::new("unit.toml")).unwrap());
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+
+    /// The version of `req.forge.write` that every other role sends has no such op.
+    #[tokio::test(start_paused = true)]
+    async fn only_triage_closes_an_issue() {
         let close = json!({"op":"close_issue","key":"desk:close:demo-31","repo":"demo",
             "number":31,"comment":"A duplicate of demo#12."});
-        let list = json!({"repos":["demo"],"state":"open"});
         for role in ["architect", "controller", "designer"] {
             let (mut p, handler) = relay(role);
-            for (kind, body) in [("req.forge.write", &close), ("req.forge.find", &list)] {
-                let asked = [json!({"send":{"kind":kind,"body":body}})];
-                let said = replies(&mut p, &handler, &asked).await;
-                let why = format!("the body breaks the contract {kind}.v1");
-                assert_eq!(said[0], json!({"error":why}), "{role}");
-            }
+            let asked = [json!({"send":{"kind":"req.forge.write","body":close}})];
+            let said = replies(&mut p, &handler, &asked).await;
+            let why = "the body breaks the contract req.forge.write.v1";
+            assert_eq!(said[0], json!({"error":why}), "{role}");
             assert!(p.hub.stored().is_empty() && p.hub.sent_calls().is_empty());
         }
     }
@@ -1638,6 +1783,97 @@ mod relay_tests {
             assert!(handler.send(ask).now_or_never().is_none(), "{ask}");
             let live = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
             assert_eq!(live.value["asks"].as_array().unwrap().len(), n + 2);
+        }
+    }
+
+    /// The body of the build request that the seat `name` sends for task 12, whose own
+    /// text names a life. `own` and `implementors`: the lives that the two bindings name.
+    async fn build_asked(name: &str, own: Option<u64>, implementors: Option<u64>) -> Value {
+        const TURN: &str = "20261219T120000Z-one-seat-1";
+        let host = kit::testing::player::PLAYED_HOST;
+        let (p, mut handler) = bound_relay().await;
+        handler.cfg.name = name.into();
+        let role = match name.split('.').nth(1) {
+            Some("impl") => "implementor",
+            Some("debug") => "debugger",
+            _ => "designer",
+        };
+        handler.cfg.role = role.into();
+        handler.confirmed.store(true, Ordering::Release);
+        (handler.turn, handler.job) = (TURN.into(), TURN.into());
+        let binding = |life: Option<u64>| {
+            let mut binding = json!({"number":1,"host":host,"step":"s","request":"r"});
+            if let Some(life) = life {
+                binding["life"] = json!(life);
+            }
+            binding
+        };
+        let mut value = json!({"seat":handler.cfg.seat(),
+            "turn":{"id":TURN,"end_id":"t1-end","notes":["one"],"prepared":{},
+                "started_at":"20261219T120000Z"}});
+        if seat::is_bound(name) {
+            value["repo"] = json!("demo");
+            value["issue"] = json!(12);
+            value["bindings"] = json!([binding(own)]);
+            value["turn"]["binding"] = json!(1);
+        } else {
+            value["serving"] = json!(host);
+        }
+        let hub = &handler.bus.hub;
+        let key = seat::document(name);
+        // The debug worker's document is there from the start.
+        let live = hub.doc_get(&key).await.unwrap();
+        let written = match live {
+            Some(live) => hub.doc_update(&key, value.clone(), live.revision).await,
+            None => hub.doc_create(&key, value.clone()).await,
+        };
+        *handler.doc.lock().await = Record {
+            name: key,
+            revision: Some(written.unwrap()),
+            writing: None,
+            value,
+        };
+        let implementor = "worker.impl.demo.12";
+        if name != implementor {
+            let doc = json!({"seat":seat::parts(implementor).unwrap(),"repo":"demo","issue":12,
+                "bindings":[binding(implementors)]});
+            let key = seat::document(implementor);
+            hub.doc_create(&key, doc).await.unwrap();
+        }
+
+        let builder = p.connect(&p.identity("builder"));
+        let mut requests = builder.requests("builder").await.unwrap();
+        let ask = json!({"kind":"req.builder.run","about":{"repo":"demo","issue":12},
+            "body":{"id":"20261219-085000-4c2a19","repo":"demo","issue":12,
+                "head":"1".repeat(40),"purpose":"iterate","unit":"demo","life":7}});
+        let answer = async {
+            let asked = requests.next().await.unwrap().unwrap();
+            let m = asked.message.clone().unwrap();
+            let reply = Reply::refused("not now").body(&m.env.id);
+            builder.answer(&m, reply).await.unwrap();
+            m.body
+        };
+        let send = async { handler.send(&ask).await.unwrap() };
+        let (sent, body) = tokio::join!(send, answer);
+        assert_eq!(sent["state"], "refused", "{name}");
+        body
+    }
+
+    /// Tree makes the removed place of a reopened task again only for its new life.
+    #[tokio::test(start_paused = true)]
+    async fn a_build_request_names_the_life_of_its_task_from_the_binding_alone() {
+        const LIFE: u64 = 118204;
+        // A worker's own binding says it, and for the others the implementor's.
+        for (name, own, implementors) in [
+            ("worker.impl.demo.12", Some(LIFE), None),
+            ("worker.debug.demo.12", Some(LIFE), None),
+            ("topic.desk.demo.12", None, Some(LIFE)),
+            ("desk", None, Some(LIFE)),
+        ] {
+            let body = build_asked(name, own, implementors).await;
+            assert_eq!(body["life"], LIFE, "{name}");
+            let first = build_asked(name, None, None).await;
+            assert!(first.get("life").is_none(), "{name}");
         }
     }
 
@@ -1921,9 +2157,19 @@ mod relay_tests {
     /// that roles names (#3991).
     #[tokio::test(start_paused = true)]
     async fn a_run_carries_its_turns_id_and_not_one_from_roles() {
+        const FP: &str = "5e1f0c2a9b77";
         let control = relay("deputy");
+        control.1.doc.lock().await.value["turn"][accounts::TURN_ACCOUNT] = json!(FP);
         let worker = bound_relay().await;
         prepare(&worker.1).await;
+        {
+            let key = seat::document("worker.debug.demo.12");
+            let hub = &worker.1.bus.hub;
+            let live = hub.doc_get(&key).await.unwrap().unwrap();
+            let mut next = live.value;
+            next["turn"][accounts::TURN_ACCOUNT] = json!(FP);
+            hub.doc_update(&key, next, live.revision).await.unwrap();
+        }
         let cases = [(control, "v3-control-no-task"), (worker, "v3-binding-1")];
         for ((mut p, mut handler), example) in cases {
             handler.cfg.binding["runtime"] = json!("codex");
@@ -1942,10 +2188,762 @@ mod relay_tests {
                 let id = sent["id"].as_str().unwrap();
                 let event = handler.bus.hub.fetch(id).await.unwrap().unwrap();
                 assert_eq!(event.body["turn"], handler.turn, "{example} {supplied:?}");
+                assert_eq!(event.body["account"], FP, "{example} {supplied:?}");
                 let errors = p.contracts.check("evt.roles.run.v2", &event.to_json());
                 assert!(errors.is_empty(), "{errors:?}");
             }
         }
+    }
+
+    fn usage_reading(account: &str, at: &str) -> Value {
+        json!({
+            "runtime": "codex",
+            "account": account,
+            "host": kit::testing::player::PLAYED_HOST,
+            "observed_at": at,
+            "collected_at": at,
+            "source_age_s": 0,
+            "signed_in": true,
+            "buckets": [{"scope": "all", "window": "5h", "used_pct": 12.5}]
+        })
+    }
+
+    fn run_message(p: &Player, example: &str) -> Value {
+        let (examples, _) = p.contracts.examples("evt.roles.run.v2").unwrap();
+        let file = format!("ok/{example}.json");
+        let found = examples.iter().find(|e| e.file.ends_with(&file)).unwrap();
+        json!({"kind": "evt.roles.run", "body": found.value["body"].clone()})
+    }
+
+    fn bound_job(cfg: &SeatConfig, id: &str, at: &str) -> Job {
+        let start = json!({
+            "phase": "started", "id": id, "host": cfg.binding["host"], "seat": cfg.seat(),
+            "role": cfg.role, "task": {"repo": "demo", "issue": 12}, "binding": 1,
+            "runtime": cfg.binding["runtime"], "family": cfg.binding["family"],
+            "model": cfg.binding["model"], "account": cfg.binding["account"],
+            "can_write": false, "notes": [{"id": "one"}], "started_at": at
+        });
+        Job {
+            id: id.into(),
+            turn: json!({
+                "id": id, "started_at": at, "notes": ["one"], "end_id": "t1-end",
+                "binding": 1, "prepared": {"session": "new"}, "start": start
+            }),
+            request: json!({}),
+            delivered: false,
+            ready: false,
+            read: None,
+        }
+    }
+
+    struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Two logins of one vendor account give one value in evt.roles.run, and two
+    /// vendor accounts give two (hgl-ai#5247). Only fingerprints pass.
+    #[tokio::test(start_paused = true)]
+    async fn two_logins_of_one_vendor_account_give_one_value_and_two_accounts_give_two() {
+        const VENDOR_A: &str = "5e1f0c2a9b77";
+        const VENDOR_B: &str = "0123456789ab";
+        let paths = [PathBuf::from("../../contracts")];
+        let mut p = Player::new(&paths).unwrap();
+        let hub = p.connect(&p.identity("bridge"));
+        let link = outage::Link::new(hub.clone(), Default::default());
+        let bus = Bus {
+            hub: hub.clone(),
+            contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: Some(link.clone()),
+        };
+        let host = kit::testing::player::PLAYED_HOST;
+        let user = accounts::own_user().unwrap();
+        let login = Login {
+            runtime: "codex".into(),
+            user: user.clone(),
+            login_dir: true,
+        };
+        let now = hub.clock().now();
+        let at = utc_stamp(now);
+        let state = RunState {
+            rules: json!({
+                "accounts": {
+                    "login-a": {"host": host, "user": user, "runtime": "codex"},
+                    "login-b": {"host": host, "user": user, "runtime": "codex"},
+                    "login-c": {"host": host, "user": user, "runtime": "codex"},
+                }
+            }),
+            logins: link.logins().clone(),
+            ..Default::default()
+        };
+        for (name, fp) in [
+            ("login-a", VENDOR_A),
+            ("login-b", VENDOR_A),
+            ("login-c", VENDOR_B),
+        ] {
+            state
+                .logins
+                .set_reading(name, &login, true, Some(usage_reading(fp, &at)));
+        }
+        let (env, body) = Draft::new("note.assign", json!({"text": "work"}))
+            .id("n1")
+            .stamp("coordinator", hub.clock().as_ref());
+        let note = Message {
+            env,
+            body,
+            place: kit::Place::new("notes", 1),
+        };
+        let mut sent_accounts = Vec::new();
+        for login_name in ["login-a", "login-b", "login-c"] {
+            let cfg = SeatConfig {
+                name: "desk".into(),
+                role: "designer".into(),
+                binding: json!({
+                    "host": host,
+                    "account": login_name,
+                    "runtime": "codex",
+                    "family": "gpt",
+                    "model": "model-a"
+                }),
+                text: String::new(),
+            };
+            let account = state.admit(&cfg, &Value::Null, now).unwrap();
+            let mut job = Job::new(&cfg, &Value::Null, 1, &note, 1, now);
+            job.with_account(account.as_deref());
+            let doc = Arc::new(tokio::sync::Mutex::new(Record {
+                name: seat::document("desk"),
+                revision: None,
+                writing: None,
+                value: json!({"seat": cfg.seat(), "serving": host, "turn": job.turn}),
+            }));
+            let handler = Handler::new(
+                bus.clone(),
+                cfg,
+                doc,
+                (job.id.clone(), job.id.clone()),
+                Default::default(),
+            );
+            let message = run_message(&p, "v3-control-no-task");
+            let sent = handler.send(&message).await.unwrap();
+            let id = sent["id"].as_str().unwrap();
+            let event = hub.fetch(id).await.unwrap().unwrap();
+            let errors = p.contracts.check("evt.roles.run.v2", &event.to_json());
+            assert!(errors.is_empty(), "{errors:?}");
+            sent_accounts.push(event.body["account"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(sent_accounts[0], VENDOR_A);
+        assert_eq!(sent_accounts[0], sent_accounts[1]);
+        assert_ne!(sent_accounts[0], sent_accounts[2]);
+        assert_eq!(sent_accounts[2], VENDOR_B);
+
+        // Only 12-hex fingerprints pass; raw vendor ids never enter the turn.
+        let cfg = SeatConfig {
+            name: "desk".into(),
+            role: "designer".into(),
+            binding: json!({
+                "host": host, "account": "login-a", "runtime": "codex",
+                "family": "gpt", "model": "model-a"
+            }),
+            text: String::new(),
+        };
+        let mut job = Job::new(&cfg, &Value::Null, 1, &note, 1, now);
+        for raw in ["user@example.org", "5E1F0C2A9B77", "5e1f0c2a9b7", ""] {
+            job.with_account(Some(raw));
+            assert_eq!(
+                job.turn.get(accounts::TURN_ACCOUNT),
+                Some(&Value::Null),
+                "{raw:?}"
+            );
+        }
+    }
+
+    /// A login whose account changes (or signs out) during a turn keeps the
+    /// fingerprint recorded when the turn started; the field stays private to
+    /// the seat document (hgl-ai#5247).
+    #[tokio::test(start_paused = true)]
+    async fn a_login_whose_account_changes_during_a_turn_keeps_the_first() {
+        const FIRST_FP: &str = "5e1f0c2a9b77";
+        const LATER_FP: &str = "0123456789ab";
+        let host = kit::testing::player::PLAYED_HOST;
+        let user = accounts::own_user().unwrap();
+        let login = Login {
+            runtime: "codex".into(),
+            user: user.clone(),
+            login_dir: true,
+        };
+        for bound in [false, true] {
+            let paths = [PathBuf::from("../../contracts")];
+            let mut p = Player::new(&paths).unwrap();
+            let hub = p.connect(&p.identity("bridge"));
+            let link = outage::Link::new(hub.clone(), Default::default());
+            let bus = Bus {
+                hub: hub.clone(),
+                contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
+                publications: Default::default(),
+                bound: Default::default(),
+                senders: Default::default(),
+                link: Some(link.clone()),
+            };
+            let now = hub.clock().now();
+            let at = utc_stamp(now);
+            let state = RunState {
+                rules: json!({
+                    "accounts": {"login": {"host": host, "user": user, "runtime": "codex"}}
+                }),
+                logins: link.logins().clone(),
+                ..Default::default()
+            };
+            state
+                .logins
+                .set_reading("login", &login, true, Some(usage_reading(FIRST_FP, &at)));
+            let (name, role, binding, example) = if bound {
+                (
+                    "worker.debug.demo.12",
+                    "debugger",
+                    json!({"number": 1, "host": host, "account": "login", "runtime": "codex",
+                           "family": "gpt", "model": "model-a"}),
+                    "v3-binding-1",
+                )
+            } else {
+                (
+                    "desk",
+                    "designer",
+                    json!({"host": host, "account": "login", "runtime": "codex",
+                           "family": "gpt", "model": "model-a"}),
+                    "v3-control-no-task",
+                )
+            };
+            let cfg = SeatConfig {
+                name: name.into(),
+                role: role.into(),
+                binding,
+                text: String::new(),
+            };
+            let task = if bound {
+                json!({"repo": "demo", "issue": 12})
+            } else {
+                Value::Null
+            };
+            let admitted = state.admit(&cfg, &task, now).unwrap();
+            assert_eq!(admitted.as_deref(), Some(FIRST_FP));
+            let (env, body) = Draft::new("note.assign", json!({"text": "work"}))
+                .id("n1")
+                .stamp("coordinator", hub.clock().as_ref());
+            let note = Message {
+                env,
+                body,
+                place: kit::Place::new("notes", 1),
+            };
+            let mut job = if bound {
+                bound_job(&cfg, &format!("{at}-{host}-debug-demo-12-1"), &at)
+            } else {
+                Job::new(&cfg, &Value::Null, 1, &note, 1, now)
+            };
+            job.with_account(admitted.as_deref());
+            assert_eq!(job.turn[accounts::TURN_ACCOUNT], FIRST_FP);
+            // Private: bound::turn_event omits it.
+            assert!(
+                bound::turn_event(&job.turn)
+                    .get(accounts::TURN_ACCOUNT)
+                    .is_none()
+            );
+
+            let key = seat::document(name);
+            let seat_doc = if bound {
+                json!({"seat": cfg.seat(), "repo": "demo", "issue": 12,
+                       "bindings": [{"number": 1, "host": host, "account": "login", "model": "model-a"}],
+                       "turn": job.turn})
+            } else {
+                json!({"seat": cfg.seat(), "serving": host, "turn": job.turn})
+            };
+            let rev = hub.doc_create(&key, seat_doc.clone()).await.unwrap();
+            let doc = Arc::new(tokio::sync::Mutex::new(Record {
+                name: key,
+                revision: Some(rev),
+                writing: None,
+                value: seat_doc,
+            }));
+            if !bound {
+                // Private: SeatRt::beat strips it from evt.bridge.seat.
+                let dir = tempfile::tempdir().unwrap();
+                let mut seat_rt = SeatRt {
+                    unread: Default::default(),
+                    ends: Default::default(),
+                    held: None,
+                    renewed: false,
+                    done: None,
+                    known: Default::default(),
+                    desk: Default::default(),
+                    cfg: cfg.clone(),
+                    _lock: lock::SeatLocks::default()
+                        .serve(dir.path(), "desk")
+                        .unwrap()
+                        .unwrap(),
+                    activity: Activity::default(),
+                    doc: doc.clone(),
+                    topics: BTreeMap::new(),
+                    inbox: Box::pin(futures::stream::empty()),
+                    replays: requests::Replays::new(),
+                    owed: Default::default(),
+                    gather: Default::default(),
+                    pending: VecDeque::new(),
+                    running: Some(RunningTurn {
+                        id: job.id.clone(),
+                        job: job.id.clone(),
+                        delivery: Some(Delivery::detached(note)),
+                        more: Vec::new(),
+                        topic: None,
+                        claims: None,
+                        login: json!("login"),
+                        decision: mpsc::channel(1).0,
+                        warning: Default::default(),
+                        ending: false,
+                    }),
+                    retiring: false,
+                };
+                seat_rt.beat(&bus, &state).await.unwrap();
+                let advertised = p.hub.stored().last().unwrap().decode().unwrap();
+                assert_eq!(advertised.env.kind, "evt.bridge.seat");
+                assert!(
+                    advertised.body["turn"]
+                        .get(accounts::TURN_ACCOUNT)
+                        .is_none()
+                );
+            }
+
+            let handler = Handler::new(
+                bus.clone(),
+                cfg,
+                doc,
+                (job.id.clone(), job.id.clone()),
+                Default::default(),
+            );
+            if bound {
+                handler.confirmed.store(true, Ordering::Release);
+            }
+            // The login switches to another vendor account, then signs out.
+            for changed in [
+                Some(usage_reading(LATER_FP, &at)),
+                Some(json!({"signed_in": false})),
+                None,
+            ] {
+                state.logins.set_reading("login", &login, true, changed);
+                let message = run_message(&p, example);
+                let sent = handler.send(&message).await.unwrap();
+                let id = sent["id"].as_str().unwrap();
+                let event = hub.fetch(id).await.unwrap().unwrap();
+                assert_eq!(event.body["account"], FIRST_FP, "bound={bound}");
+                let errors = p.contracts.check("evt.roles.run.v2", &event.to_json());
+                assert!(errors.is_empty(), "{errors:?}");
+            }
+        }
+    }
+
+    /// A restart during a turn preserves the account saved in the seat document;
+    /// a turn with none (started by an older bridge) falls back to the login's
+    /// standing reading (hgl-ai#5247).
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_during_a_turn_keeps_its_account_and_an_older_turn_uses_standing_reading() {
+        const FIRST_FP: &str = "5e1f0c2a9b77";
+        const LATER_FP: &str = "0123456789ab";
+        let host = kit::testing::player::PLAYED_HOST;
+        let user = accounts::own_user().unwrap();
+        let login = Login {
+            runtime: "codex".into(),
+            user,
+            login_dir: true,
+        };
+        let paths = [PathBuf::from("../../contracts")];
+        let mut p = Player::new(&paths).unwrap();
+        let hub = p.connect(&p.identity("bridge"));
+        let now = hub.clock().now();
+        let at = utc_stamp(now);
+        let name = "worker.debug.demo.12";
+        let key = seat::document(name);
+        let cfg = SeatConfig {
+            name: name.into(),
+            role: "debugger".into(),
+            binding: json!({"number": 1, "host": host, "account": "login", "runtime": "codex",
+                            "family": "gpt", "model": "model-a"}),
+            text: String::new(),
+        };
+        let start = json!({
+            "phase": "started", "id": BOUND_TURN, "host": host, "seat": cfg.seat(),
+            "role": "debugger", "task": {"repo": "demo", "issue": 12}, "binding": 1,
+            "runtime": "codex", "family": "gpt", "model": "model-a", "account": "login",
+            "can_write": false, "notes": [{"id": "one"}], "started_at": at
+        });
+        let seat_doc = json!({
+            "seat": cfg.seat(), "repo": "demo", "issue": 12,
+            "bindings": [{"number": 1, "host": host, "account": "login", "model": "model-a"}],
+            "turn": {
+                "id": BOUND_TURN, "end_id": "t1-end", "notes": ["one"], "binding": 1,
+                "started_at": at, "prepared": {"session": "new"}, "start": start,
+                "account": FIRST_FP
+            }
+        });
+        hub.doc_create(&key, seat_doc).await.unwrap();
+        hub.doc_create(
+            &dispatch::note_key("one"),
+            json!({"seat": cfg.seat(), "note": "one", "seq": 1,
+                   "end": {"kind": "turn", "turn": BOUND_TURN, "at": at}}),
+        )
+        .await
+        .unwrap();
+
+        // After a restart: fresh Link (first empty, then with a different account)
+        // and fresh Record reopened from the hub. The turn's saved account wins.
+        for reading in [None, Some(usage_reading(LATER_FP, &at))] {
+            let link = outage::Link::new(hub.clone(), Default::default());
+            if let Some(found) = reading {
+                link.logins()
+                    .set_reading("login", &login, true, Some(found));
+            }
+            let bus = Bus {
+                hub: hub.clone(),
+                contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
+                publications: Default::default(),
+                bound: Default::default(),
+                senders: Default::default(),
+                link: Some(link),
+            };
+            let doc = Arc::new(tokio::sync::Mutex::new(Record::unknown(name)));
+            let handler = Handler::new(
+                bus,
+                cfg.clone(),
+                doc,
+                (BOUND_TURN.into(), BOUND_TURN.into()),
+                Default::default(),
+            );
+            handler.confirmed.store(true, Ordering::Release);
+            let sent = handler
+                .send(&run_message(&p, "v3-binding-1"))
+                .await
+                .unwrap();
+            let event = hub
+                .fetch(sent["id"].as_str().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(event.body["account"], FIRST_FP);
+            let errors = p.contracts.check("evt.roles.run.v2", &event.to_json());
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+
+        // Recovery after a restart accepts the seat document with the private
+        // field and publishes the restart end without leaking it.
+        let bus = Bus {
+            hub: hub.clone(),
+            contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let doc = Arc::new(tokio::sync::Mutex::new(Record::unknown(name)));
+        work::recover(&bus, &doc, &json!({})).await.unwrap();
+        let after = hub.doc_get(&key).await.unwrap().unwrap().value;
+        assert!(after.get("turn").is_none());
+        let end = hub.fetch("t1-end").await.unwrap().unwrap();
+        assert_eq!(end.body["phase"], "failed");
+        assert_eq!(end.body["ending"]["kind"], "restart");
+        assert_eq!(end.body["account"], "login");
+
+        // A turn started by an older bridge (no private account field on `turn`):
+        // falls back to the login's standing reading.
+        let link = outage::Link::new(hub.clone(), Default::default());
+        link.logins()
+            .set_reading("login", &login, true, Some(usage_reading(LATER_FP, &at)));
+        let bus = Bus {
+            hub: hub.clone(),
+            contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: Some(link),
+        };
+        let live = hub.doc_get(&key).await.unwrap().unwrap();
+        let mut legacy = live.value;
+        legacy["turn"] = json!({
+            "id": BOUND_TURN, "end_id": "t2-end", "notes": ["one"], "binding": 1,
+            "started_at": at, "prepared": {"session": "new"}, "start": start
+        });
+        hub.doc_update(&key, legacy, live.revision).await.unwrap();
+        let doc = Arc::new(tokio::sync::Mutex::new(Record::unknown(name)));
+        let handler = Handler::new(
+            bus,
+            cfg,
+            doc,
+            (BOUND_TURN.into(), BOUND_TURN.into()),
+            Default::default(),
+        );
+        handler.confirmed.store(true, Ordering::Release);
+        let sent = handler
+            .send(&run_message(&p, "v3-binding-1"))
+            .await
+            .unwrap();
+        let event = hub
+            .fetch(sent["id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.body["account"], LATER_FP);
+        let errors = p.contracts.check("evt.roles.run.v2", &event.to_json());
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// With neither a turn account nor a standing reading — or a new turn
+    /// forced to start with explicit absence even if an account signs in
+    /// before send — no evt.roles.run is sent, a warning naming the turn id is
+    /// logged, and the turn's end still goes out (hgl-ai#5247).
+    #[tokio::test(start_paused = true)]
+    async fn no_reading_at_all_sends_no_run_event_and_still_states_the_end() {
+        use tracing::instrument::WithSubscriber;
+        const LATER_FP: &str = "0123456789ab";
+        let host = kit::testing::player::PLAYED_HOST;
+        let user = accounts::own_user().unwrap();
+        let login = Login {
+            runtime: "codex".into(),
+            user,
+            login_dir: true,
+        };
+        for (bound, signed_out, forced_then_signed_in) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let paths = [PathBuf::from("../../contracts")];
+            let p = Player::new(&paths).unwrap();
+            let hub = p.connect(&p.identity("bridge"));
+            let link = outage::Link::new(hub.clone(), Default::default());
+            if signed_out {
+                link.logins()
+                    .set_reading("login", &login, true, Some(json!({"signed_in": false})));
+            }
+            let bus = Bus {
+                hub: hub.clone(),
+                contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
+                publications: Default::default(),
+                bound: Default::default(),
+                senders: Default::default(),
+                link: Some(link.clone()),
+            };
+            let now = hub.clock().now();
+            let at = utc_stamp(now);
+            let (name, role, binding, example) = if bound {
+                (
+                    "worker.debug.demo.12",
+                    "debugger",
+                    json!({"number": 1, "host": host, "account": "login", "runtime": "codex",
+                           "family": "gpt", "model": "model-a"}),
+                    "v3-binding-1",
+                )
+            } else {
+                (
+                    "desk",
+                    "designer",
+                    json!({"host": host, "account": "login", "runtime": "codex",
+                           "family": "gpt", "model": "model-a"}),
+                    "v3-control-no-task",
+                )
+            };
+            let cfg = SeatConfig {
+                name: name.into(),
+                role: role.into(),
+                binding,
+                text: String::new(),
+            };
+            let (env, body) = Draft::new("note.assign", json!({"text": "work"}))
+                .id("one")
+                .stamp("coordinator", hub.clock().as_ref());
+            let note = Message {
+                env,
+                body,
+                place: kit::Place::new("notes", 1),
+            };
+            let mut job = if bound {
+                bound_job(&cfg, &format!("{at}-{host}-debug-demo-12-1"), &at)
+            } else {
+                Job::new(&cfg, &Value::Null, 1, &note, 1, now)
+            };
+            if forced_then_signed_in {
+                job.with_account(None);
+                assert_eq!(job.turn.get(accounts::TURN_ACCOUNT), Some(&Value::Null));
+                // A different account signs in before evt.roles.run is sent.
+                link.logins().set_reading(
+                    "login",
+                    &login,
+                    true,
+                    Some(usage_reading(LATER_FP, &at)),
+                );
+            }
+            let key = seat::document(name);
+            let seat_doc = if bound {
+                json!({"seat": cfg.seat(), "repo": "demo", "issue": 12,
+                       "bindings": [{"number": 1, "host": host, "account": "login", "model": "model-a"}],
+                       "turn": job.turn})
+            } else {
+                json!({"seat": cfg.seat(), "serving": host, "turn": job.turn})
+            };
+            let rev = hub.doc_create(&key, seat_doc.clone()).await.unwrap();
+            let doc = Arc::new(tokio::sync::Mutex::new(Record {
+                name: key,
+                revision: Some(rev),
+                writing: None,
+                value: seat_doc,
+            }));
+            let handler = Handler::new(
+                bus.clone(),
+                cfg.clone(),
+                doc.clone(),
+                (job.id.clone(), job.id.clone()),
+                Default::default(),
+            );
+            if bound {
+                handler.confirmed.store(true, Ordering::Release);
+            }
+            let result = json!({
+                "outcome": "clean",
+                "messages": [
+                    run_message(&p, example),
+                    {"kind": "evt.roles.done", "body": {"text": "Finished."}},
+                ],
+                "run": {"session": "model-a-[seat]", "result_ok": true},
+            });
+
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let sink = captured.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || LogBuf(sink.clone()))
+                .with_ansi(false)
+                .finish();
+            let out = role_service::finish_result(&job, &handler, result)
+                .with_subscriber(subscriber)
+                .await
+                .unwrap();
+            assert_eq!(out.outcome, "clean");
+            assert!(out.ending.is_none());
+
+            let logged = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+            assert!(logged.contains(&job.id), "missing turn id in log: {logged}");
+
+            let runs: Vec<_> = p
+                .hub
+                .stored()
+                .into_iter()
+                .filter(|s| s.subject == "evt.roles.run")
+                .collect();
+            assert!(runs.is_empty(), "evt.roles.run must not be sent");
+            let dones: Vec<_> = p
+                .hub
+                .stored()
+                .into_iter()
+                .filter(|s| s.subject == "evt.roles.done")
+                .collect();
+            assert_eq!(dones.len(), 1);
+
+            // The turn's end still goes out.
+            if bound {
+                assert!(
+                    work::finish(&bus, &doc, &job.id, &out, false)
+                        .await
+                        .unwrap()
+                );
+            } else {
+                let dir = tempfile::tempdir().unwrap();
+                let mut seat_rt = SeatRt {
+                    unread: Default::default(),
+                    ends: Default::default(),
+                    held: None,
+                    renewed: false,
+                    done: None,
+                    known: Default::default(),
+                    desk: Default::default(),
+                    cfg,
+                    _lock: lock::SeatLocks::default()
+                        .serve(dir.path(), "desk")
+                        .unwrap()
+                        .unwrap(),
+                    activity: Activity::default(),
+                    doc,
+                    topics: BTreeMap::new(),
+                    inbox: Box::pin(futures::stream::empty()),
+                    replays: requests::Replays::new(),
+                    owed: Default::default(),
+                    gather: Default::default(),
+                    pending: VecDeque::new(),
+                    running: Some(RunningTurn {
+                        id: job.id.clone(),
+                        job: job.id.clone(),
+                        delivery: Some(Delivery::detached(note)),
+                        more: Vec::new(),
+                        topic: None,
+                        claims: None,
+                        login: json!("login"),
+                        decision: mpsc::channel(1).0,
+                        warning: Default::default(),
+                        ending: false,
+                    }),
+                    retiring: false,
+                };
+                seat_rt.finish(&bus, Ok(out)).await.unwrap();
+            }
+            let end_id = job.turn["end_id"].as_str().unwrap();
+            let end = hub.fetch(end_id).await.unwrap().unwrap();
+            assert_eq!(end.env.kind, "evt.bridge.turn");
+            assert_eq!(end.body["phase"], "ended");
+            assert_eq!(end.body["outcome"], "clean");
+            assert_eq!(end.body["started_at"], at);
+        }
+    }
+
+    /// Whatever roles wrote in `account` (wrong fingerprint, invalid string,
+    /// null, or omitted) is replaced from the turn before checking evt.roles.run
+    /// (hgl-ai#5247).
+    #[tokio::test(start_paused = true)]
+    async fn a_value_that_roles_wrote_in_run_account_is_replaced_before_checking() {
+        const FP: &str = "5e1f0c2a9b77";
+        let (mut p, mut handler) = relay("designer");
+        handler.cfg.binding["runtime"] = json!("codex");
+        handler.cfg.binding["host"] = json!(kit::testing::player::PLAYED_HOST);
+        handler.doc.lock().await.value["turn"][accounts::TURN_ACCOUNT] = json!(FP);
+        for supplied in [
+            Some(json!("deadbeef0000")),
+            Some(json!("not-a-valid-fingerprint")),
+            Some(Value::Null),
+            None,
+        ] {
+            let mut message = run_message(&p, "v3-control-no-task");
+            match &supplied {
+                Some(v) => message["body"]["account"] = v.clone(),
+                None => {
+                    message["body"].as_object_mut().unwrap().remove("account");
+                }
+            }
+            let sent = handler.send(&message).await.unwrap();
+            let id = sent["id"].as_str().unwrap();
+            let event = handler.bus.hub.fetch(id).await.unwrap().unwrap();
+            assert_eq!(event.body["account"], FP, "{supplied:?}");
+            let errors = p.contracts.check("evt.roles.run.v2", &event.to_json());
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+        // Other contract violations are still refused after filling `account`.
+        let mut bad = run_message(&p, "v3-control-no-task");
+        bad["body"]["at"] = json!("not-a-stamp");
+        let err = handler.send(&bad).await.unwrap_err().to_string();
+        assert_eq!(err, "the body breaks the contract evt.roles.run.v2");
     }
 
     #[tokio::test(start_paused = true)]
@@ -2122,6 +3120,163 @@ mod relay_tests {
             }
             assert_eq!(said[2], private(own));
             assert_eq!(said[3], above("doc.lander."));
+        }
+    }
+
+    /// `hgl-ai coordinator blocked` lists `doc.coordinator.blocked.` and reads each key through
+    /// the turn relay: allowed for the deputy under `unit.toml`'s `consumes`, refused for other
+    /// roles and for sibling coordinator documents (hgl-ai#5569).
+    #[tokio::test(start_paused = true)]
+    async fn the_deputy_lists_and_reads_blocked_tasks_and_other_roles_are_refused() {
+        let unit = UnitToml::load(Path::new("unit.toml")).unwrap();
+        let prefix = "doc.coordinator.blocked.";
+        let demo_prefix = "doc.coordinator.blocked.demo.";
+        let first = "doc.coordinator.blocked.demo.12";
+        let second = "doc.coordinator.blocked.other.7";
+        let missing = "doc.coordinator.blocked.demo.99";
+        let bare = "doc.coordinator.blocked";
+        let task = "doc.coordinator.task.demo.12";
+        let override_doc = "doc.coordinator.override.r1";
+        let private = |name: &str| json!({"error":format!("{name} is private")});
+        let above = |prefix: &str| {
+            let why = format!("not every document under {prefix} may be read");
+            json!({"error":why})
+        };
+        let roles = [
+            deputy::ROLE,
+            "controller",
+            "designer",
+            "architect",
+            "triage",
+            "implementor",
+            "reviewer",
+        ];
+        for role in roles {
+            let (mut p, handler) = relay(role);
+            p.limit_reads(&unit);
+            let id = "doc.coordinator.blocked.v1";
+            let (examples, _) = p.contracts.examples(id).unwrap();
+            assert!(examples.len() >= 2);
+            let held = examples[0].value.clone();
+            let waiting = examples[1].value.clone();
+            let hub = p.connect(&p.identity("coordinator"));
+            let rev = hub.doc_create(first, held.clone()).await.unwrap();
+            hub.doc_create(second, waiting.clone()).await.unwrap();
+            hub.doc_create(task, json!({})).await.unwrap();
+            hub.doc_create(override_doc, json!({})).await.unwrap();
+            let asked = [
+                json!({"list":{"prefix":prefix}}),
+                json!({"list":{"prefix":demo_prefix}}),
+                json!({"read":{"doc":first}}),
+                json!({"read":{"doc":first,"revision":rev.0}}),
+                json!({"read":{"doc":second}}),
+                json!({"read":{"doc":missing}}),
+                json!({"read":{"doc":bare}}),
+                json!({"read":{"doc":task}}),
+                json!({"read":{"doc":override_doc}}),
+                json!({"list":{"prefix":"doc.coordinator."}}),
+            ];
+            let said = replies(&mut p, &handler, &asked).await;
+            if role == deputy::ROLE {
+                let ok_first = json!({"ok":{"revision":rev.0,"value":held}});
+                assert_eq!(said[0], json!({"ok":{"names":[first, second]}}));
+                assert_eq!(said[1], json!({"ok":{"names":[first]}}));
+                assert_eq!(said[2], ok_first);
+                assert_eq!(said[3], ok_first);
+                assert_eq!(said[4]["ok"]["value"], waiting);
+                assert_eq!(said[5], json!({"ok":{"missing":true}}));
+            } else {
+                assert_eq!(said[0], above(prefix), "{role}");
+                assert_eq!(said[1], above(demo_prefix), "{role}");
+                assert_eq!(said[2], private(first), "{role}");
+                assert_eq!(said[3], private(first), "{role}");
+                assert_eq!(said[4], private(second), "{role}");
+                assert_eq!(said[5], private(missing), "{role}");
+            }
+            assert_eq!(said[6], private(bare), "{role}");
+            assert_eq!(said[7], private(task), "{role}");
+            assert_eq!(said[8], private(override_doc), "{role}");
+            assert_eq!(said[9], above("doc.coordinator."), "{role}");
+            let refused = p.refused_reads(&unit);
+            assert!(refused.is_empty(), "{role}: {refused:?}");
+        }
+    }
+
+    /// `hgl-ai coordinator triage` lists `doc.coordinator.triage.` and reads each key through
+    /// the turn relay: allowed for the deputy under `unit.toml`'s `consumes`, refused for other
+    /// roles and for sibling coordinator documents (hgl-ai#5587).
+    #[tokio::test(start_paused = true)]
+    async fn the_deputy_lists_and_reads_triage_state_and_other_roles_are_refused() {
+        let unit = UnitToml::load(Path::new("unit.toml")).unwrap();
+        let prefix = "doc.coordinator.triage.";
+        let first = "doc.coordinator.triage.demo";
+        let second = "doc.coordinator.triage.other";
+        let missing = "doc.coordinator.triage.absent";
+        let bare = "doc.coordinator.triage";
+        let task = "doc.coordinator.task.demo.12";
+        let override_doc = "doc.coordinator.override.r1";
+        let private = |name: &str| json!({"error":format!("{name} is private")});
+        let above = |prefix: &str| {
+            let why = format!("not every document under {prefix} may be read");
+            json!({"error":why})
+        };
+        let roles = [
+            deputy::ROLE,
+            "controller",
+            "designer",
+            "architect",
+            "triage",
+            "implementor",
+            "reviewer",
+        ];
+        for role in roles {
+            let (mut p, handler) = relay(role);
+            p.limit_reads(&unit);
+            let id = "doc.coordinator.triage.v1";
+            let (examples, _) = p.contracts.examples(id).unwrap();
+            assert!(examples.len() >= 2);
+            let demo = examples[0].value.clone();
+            let mut other = examples[1].value.clone();
+            other["repo"] = json!("other");
+            handler.bus.check(id, &demo).unwrap();
+            handler.bus.check(id, &other).unwrap();
+            let hub = p.connect(&p.identity("coordinator"));
+            let rev = hub.doc_create(first, demo.clone()).await.unwrap();
+            hub.doc_create(second, other.clone()).await.unwrap();
+            hub.doc_create(task, json!({})).await.unwrap();
+            hub.doc_create(override_doc, json!({})).await.unwrap();
+            let asked = [
+                json!({"list":{"prefix":prefix}}),
+                json!({"read":{"doc":first}}),
+                json!({"read":{"doc":first,"revision":rev.0}}),
+                json!({"read":{"doc":second}}),
+                json!({"read":{"doc":missing}}),
+                json!({"read":{"doc":bare}}),
+                json!({"read":{"doc":task}}),
+                json!({"read":{"doc":override_doc}}),
+                json!({"list":{"prefix":"doc.coordinator."}}),
+            ];
+            let said = replies(&mut p, &handler, &asked).await;
+            if role == deputy::ROLE {
+                let ok_first = json!({"ok":{"revision":rev.0,"value":demo}});
+                assert_eq!(said[0], json!({"ok":{"names":[first, second]}}));
+                assert_eq!(said[1], ok_first);
+                assert_eq!(said[2], ok_first);
+                assert_eq!(said[3]["ok"]["value"], other);
+                assert_eq!(said[4], json!({"ok":{"missing":true}}));
+            } else {
+                assert_eq!(said[0], above(prefix), "{role}");
+                assert_eq!(said[1], private(first), "{role}");
+                assert_eq!(said[2], private(first), "{role}");
+                assert_eq!(said[3], private(second), "{role}");
+                assert_eq!(said[4], private(missing), "{role}");
+            }
+            assert_eq!(said[5], private(bare), "{role}");
+            assert_eq!(said[6], private(task), "{role}");
+            assert_eq!(said[7], private(override_doc), "{role}");
+            assert_eq!(said[8], above("doc.coordinator."), "{role}");
+            let refused = p.refused_reads(&unit);
+            assert!(refused.is_empty(), "{role}: {refused:?}");
         }
     }
 
@@ -2819,6 +3974,7 @@ mod relay_tests {
             inbox: Box::pin(futures::stream::empty()),
             replays: requests::Replays::new(),
             owed: Default::default(),
+            gather: Default::default(),
             pending: VecDeque::new(),
             running: None,
             retiring: false,
@@ -2936,6 +4092,7 @@ mod relay_tests {
             inbox: Box::pin(futures::stream::empty()),
             replays: requests::Replays::new(),
             owed: Default::default(),
+            gather: Default::default(),
             pending: VecDeque::new(),
             running: None,
             retiring: false,
@@ -3146,11 +4303,13 @@ mod relay_tests {
                     inbox: Box::pin(futures::stream::empty()),
                     replays: requests::Replays::new(),
                     owed: Default::default(),
+                    gather: Default::default(),
                     pending: VecDeque::new(),
                     running: Some(RunningTurn {
                         job: job.id.clone(),
                         id: job.id,
                         delivery: Some(Delivery::detached(note)),
+                        more: Vec::new(),
                         topic: None,
                         claims: None,
                         login: Value::Null,

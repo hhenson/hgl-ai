@@ -5,6 +5,8 @@
 use crate::git::{GitAuth, GitEndpoint};
 use crate::review_judge::Limits;
 use anyhow::{Context, Result, ensure};
+use chrono::{NaiveTime, Timelike};
+use hgl_ai_kit::clock::Time;
 use hgl_ai_kit::settings::{HubSettings, expand, load_from};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -96,8 +98,29 @@ pub struct Figures {
     /// How long its answer is kept in memory for the kit to ask again. The time that the
     /// front waits for other overrides does not count.
     pub override_late_seconds: u32,
-    /// The size at which an evidence page is full.
+    /// How many judgement-and-push attempts one `override merge` makes.
+    pub override_merge_tries: u32,
+    /// The size at which an evidence page or `queue-renew` plan page is full.
     pub page_bytes: usize,
+    /// How many pages the evidence head names itself before they move into the index.
+    pub evidence_head_pages: usize,
+    /// How many earlier evidence pages stay in memory after a read.
+    pub evidence_page_cache: usize,
+    /// The most rows or child references in one evidence index document.
+    pub evidence_index_rows: usize,
+    /// How many evidence index documents stay in memory after a read.
+    pub evidence_index_cache: usize,
+    /// The most missing ranges that a rebuilt evidence head keeps before merging the oldest.
+    pub evidence_missing_ranges: usize,
+    /// How many spent requests, fences and drops, of each, one save moves out of the dispatch
+    /// document.
+    pub dispatch_compact_batch: usize,
+    /// Bytes of dropped-part lines kept in the private `queue-renew` plan.
+    pub renew_listed_bytes: usize,
+    /// Characters kept of one line in the private `queue-renew` plan before cutting.
+    pub renew_listed_line_chars: usize,
+    /// Characters kept of the forge receiver error in a `queue-renew` diagnostic.
+    pub receiver_error_chars: usize,
     /// How many of a repository's first landing attempts are counted.
     pub attempts_counted: u32,
     /// Characters kept of the forge's reason for refusing one of them.
@@ -140,7 +163,17 @@ impl Default for Figures {
             override_wait_seconds: 5,
             override_judge_seconds: 60,
             override_late_seconds: 600,
+            override_merge_tries: 3,
             page_bytes: 128 << 10,
+            evidence_head_pages: 16,
+            evidence_page_cache: 32,
+            evidence_index_rows: 256,
+            evidence_index_cache: 64,
+            evidence_missing_ranges: 4096,
+            dispatch_compact_batch: 32,
+            renew_listed_bytes: 256 << 10,
+            renew_listed_line_chars: 1024,
+            receiver_error_chars: 100,
             attempts_counted: 20,
             attempts_reason_chars: 200,
             overdue_seconds: 30 * 60,
@@ -162,6 +195,9 @@ const ATTEMPTS: usize = hgl_ai_kit::hub::nats::MAX_DOC_BYTES / 2;
 const ATTEMPT: usize = 512;
 /// Bytes of one character at most, as JSON writes it.
 const CHAR: usize = 6;
+/// Worst-case bytes of one page ID and one missing range in `doc.lander.evidence`.
+const HEAD_PAGE: usize = 64;
+const HEAD_RANGE: usize = 48;
 
 impl Figures {
     /// Of `[lander]` in the host file, for one run of a command. It has no last good
@@ -196,11 +232,26 @@ impl Figures {
             ("git_seconds", self.git_seconds),
             ("override_wait_seconds", self.override_wait_seconds),
             ("override_judge_seconds", self.override_judge_seconds),
+            ("override_merge_tries", self.override_merge_tries),
             ("overdue_seconds", self.overdue_seconds),
             ("override_request_seconds", self.override_request_seconds),
         ] {
             ensure!(value > 0, "{name} is zero");
         }
+        for (name, value) in [
+            ("evidence_head_pages", self.evidence_head_pages),
+            ("evidence_missing_ranges", self.evidence_missing_ranges),
+            ("dispatch_compact_batch", self.dispatch_compact_batch),
+            ("renew_listed_bytes", self.renew_listed_bytes),
+            ("receiver_error_chars", self.receiver_error_chars),
+        ] {
+            ensure!(value > 0, "{name} is zero");
+        }
+        // The private renewal plan keeps at least the 256 characters of `override-record.v1`.
+        ensure!(
+            self.renew_listed_line_chars >= 256,
+            "renew_listed_line_chars is below 256"
+        );
         ensure!(
             (2..=self.lease_seconds.max(2)).contains(&self.lease_refreshes),
             "lease_refreshes is below 2 or above lease_seconds"
@@ -219,6 +270,20 @@ impl Figures {
         ensure!(
             (1..=hgl_ai_kit::hub::nats::MAX_DOC_BYTES).contains(&self.page_bytes),
             "page_bytes is zero or above a hub document"
+        );
+        // An index document needs at least two children per internal node to terminate.
+        ensure!(
+            (2..=2048).contains(&self.evidence_index_rows),
+            "evidence_index_rows is not from 2 to 2048"
+        );
+        // The evidence head keeps its inline page names and missing ranges in one document.
+        let head = self
+            .evidence_head_pages
+            .saturating_mul(HEAD_PAGE)
+            .saturating_add(self.evidence_missing_ranges.saturating_mul(HEAD_RANGE));
+        ensure!(
+            head <= ATTEMPTS,
+            "evidence_head_pages with evidence_missing_ranges is above half of a hub document"
         );
         // The dispatch document keeps each attempt with its reason.
         let each = self.attempts_reason_chars.saturating_mul(CHAR);
@@ -263,8 +328,12 @@ impl Figures {
         format!(
             "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
              recheck_seconds {}, ask_seconds {}, gates_ahead {}, stack_ahead {}, risk_seconds {}, \
-             git_seconds {}, override_wait_seconds {}, override_judge_seconds {}, override_late_seconds {}, \
-             page_bytes {}, attempts_counted {}, attempts_reason_chars {}, \
+             git_seconds {}, override_wait_seconds {}, override_judge_seconds {}, \
+             override_late_seconds {}, override_merge_tries {}, page_bytes {}, \
+             evidence_head_pages {}, evidence_page_cache {}, evidence_index_rows {}, \
+             evidence_index_cache {}, evidence_missing_ranges {}, dispatch_compact_batch {}, \
+             renew_listed_bytes {}, renew_listed_line_chars {}, receiver_error_chars {}, \
+             attempts_counted {}, attempts_reason_chars {}, \
              attempts_hub_percent {}, overdue_seconds {}, override_request_seconds {}, \
              review_search_limit {}, review_value_bytes {}, review_reason_bytes {}, \
              policy_id_bytes {}, policy_error_bytes {}",
@@ -281,7 +350,17 @@ impl Figures {
             self.override_wait_seconds,
             self.override_judge_seconds,
             self.override_late_seconds,
+            self.override_merge_tries,
             self.page_bytes,
+            self.evidence_head_pages,
+            self.evidence_page_cache,
+            self.evidence_index_rows,
+            self.evidence_index_cache,
+            self.evidence_missing_ranges,
+            self.dispatch_compact_batch,
+            self.renew_listed_bytes,
+            self.renew_listed_line_chars,
+            self.receiver_error_chars,
             self.attempts_counted,
             self.attempts_reason_chars,
             self.attempts_hub_percent,
@@ -298,6 +377,97 @@ impl Figures {
 
 pub fn seconds(n: u32) -> chrono::Duration {
     chrono::Duration::seconds(n.into())
+}
+
+/// Minutes since midnight of `HH:MM`. `twenty_four`: allow `24:00` (1440).
+fn clock_minutes(s: &str, twenty_four: bool) -> Option<u16> {
+    let b = s.as_bytes();
+    if b.len() != 5 || b[2] != b':' || !b[..2].iter().chain(&b[3..5]).all(u8::is_ascii_digit) {
+        return None;
+    }
+    let h: u16 = s[..2].parse().ok()?;
+    let m: u16 = s[3..5].parse().ok()?;
+    if twenty_four && h == 24 && m == 0 {
+        return Some(24 * 60);
+    }
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+/// Start and end, in minutes since midnight, of `HH:MM-HH:MM` (UTC); they differ.
+/// `end` may be `24:00`, so `00:00-24:00` allows every hour.
+fn parse_hours(s: &str) -> Option<(u16, u16)> {
+    let (start, end) = s.split_once('-')?;
+    let (start, end) = (clock_minutes(start, false)?, clock_minutes(end, true)?);
+    (start != end).then_some((start, end))
+}
+
+fn contains_minute(start: u16, end: u16, minute: u16) -> bool {
+    if start < end {
+        (start..end).contains(&minute)
+    } else {
+        minute >= start || minute < end
+    }
+}
+
+/// Limits on wide (`kit/` and `contracts/`) landings: how many may have a gate
+/// or land at once, and in which UTC hours new wide gates may begin.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Wide {
+    /// How many wide landings may be under way at once. 0 holds new ones while
+    /// letting any already begun end.
+    pub at_once: u32,
+    /// UTC hours `HH:MM-HH:MM` when new wide gates may begin; may wrap midnight.
+    /// `00:00-24:00` allows any hour.
+    pub hours: String,
+}
+
+impl Default for Wide {
+    fn default() -> Self {
+        Self {
+            at_once: 1,
+            hours: "00:00-24:00".into(),
+        }
+    }
+}
+
+impl Wide {
+    fn check(&self) -> Result<()> {
+        ensure!(
+            parse_hours(&self.hours).is_some(),
+            "wide.hours is not HH:MM-HH:MM"
+        );
+        Ok(())
+    }
+
+    /// Whether `now` (UTC) is within `self.hours`.
+    pub fn allows(&self, now: Time) -> bool {
+        let Some((start, end)) = parse_hours(&self.hours) else {
+            return false;
+        };
+        let minute = (now.hour() * 60 + now.minute()) as u16;
+        contains_minute(start, end, minute)
+    }
+
+    /// When `self.hours` next opens after `now`, or `None` if `now` is within it.
+    pub fn next_open(&self, now: Time) -> Option<Time> {
+        let (start, end) = parse_hours(&self.hours)?;
+        let minute = (now.hour() * 60 + now.minute()) as u16;
+        if contains_minute(start, end, minute) {
+            return None;
+        }
+        let time = NaiveTime::from_hms_opt(u32::from(start / 60), u32::from(start % 60), 0)?;
+        let date = if minute < start {
+            now.date_naive()
+        } else {
+            now.date_naive().succ_opt()?
+        };
+        Some(date.and_time(time).and_utc())
+    }
+
+    fn line(&self) -> String {
+        format!("wide.at_once {}, wide.hours {}", self.at_once, self.hours)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -319,6 +489,8 @@ pub struct Settings {
     #[serde(default = "hold_labels")]
     pub hold_labels: Vec<String>,
     #[serde(default)]
+    pub wide: Wide,
+    #[serde(default)]
     pub figures: Figures,
 }
 
@@ -330,6 +502,7 @@ fn hold_labels() -> Vec<String> {
 impl Settings {
     fn read(path: &Path) -> Result<Self> {
         let settings: Self = load_from(path, "lander")?;
+        settings.wide.check()?;
         settings.figures.check()?;
         ensure!(
             settings
@@ -392,7 +565,11 @@ impl Live {
     pub fn shown(&self) -> (String, Option<String>) {
         let settings = self.current();
         let labels = settings.hold_labels.join(", ");
-        let line = format!("{}, hold_labels [{labels}]", settings.figures.line());
+        let line = format!(
+            "{}, {}, hold_labels [{labels}]",
+            settings.figures.line(),
+            settings.wide.line()
+        );
         (line, self.state.lock().expect("settings").1.clone())
     }
 }
@@ -473,6 +650,92 @@ mod tests {
         assert_eq!(figures, Figures::default());
         assert!(why.unwrap().contains("overdue_seconds"));
         assert_eq!(Figures::of_command(None), (Figures::default(), None));
+        Ok(())
+    }
+
+    #[test]
+    fn internal_tuning_figures_have_defaults_and_bounds() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let write = |tail: &str| std::fs::write(file.path(), format!("{FILE}{tail}"));
+        write("")?;
+        let live = Live::open(file.path())?;
+        let d = live.current().figures;
+        assert_eq!(d.override_merge_tries, 3);
+        assert_eq!(d.evidence_head_pages, 16);
+        assert_eq!(d.evidence_page_cache, 32);
+        assert_eq!(d.evidence_index_rows, 256);
+        assert_eq!(d.evidence_index_cache, 64);
+        assert_eq!(d.evidence_missing_ranges, 4096);
+        assert_eq!(d.dispatch_compact_batch, 32);
+        assert_eq!(d.renew_listed_bytes, 256 << 10);
+        assert_eq!(d.renew_listed_line_chars, 1024);
+        assert_eq!(d.receiver_error_chars, 100);
+
+        let set = "[lander.figures]\n\
+            override_merge_tries=5\n\
+            evidence_head_pages=8\n\
+            evidence_page_cache=0\n\
+            evidence_index_rows=2\n\
+            evidence_index_cache=0\n\
+            evidence_missing_ranges=128\n\
+            dispatch_compact_batch=4\n\
+            renew_listed_bytes=4096\n\
+            renew_listed_line_chars=256\n\
+            receiver_error_chars=24\n";
+        write(set)?;
+        let f = live.current().figures;
+        assert_eq!(f.override_merge_tries, 5);
+        assert_eq!(f.evidence_head_pages, 8);
+        assert_eq!(f.evidence_page_cache, 0);
+        assert_eq!(f.evidence_index_rows, 2);
+        assert_eq!(f.evidence_index_cache, 0);
+        assert_eq!(f.evidence_missing_ranges, 128);
+        assert_eq!(f.dispatch_compact_batch, 4);
+        assert_eq!(f.renew_listed_bytes, 4096);
+        assert_eq!(f.renew_listed_line_chars, 256);
+        assert_eq!(f.receiver_error_chars, 24);
+        let (line, why) = live.shown();
+        assert!(why.is_none(), "{why:?}");
+        for expected in [
+            "override_merge_tries 5",
+            "evidence_head_pages 8",
+            "evidence_page_cache 0",
+            "evidence_index_rows 2",
+            "evidence_index_cache 0",
+            "evidence_missing_ranges 128",
+            "dispatch_compact_batch 4",
+            "renew_listed_bytes 4096",
+            "renew_listed_line_chars 256",
+            "receiver_error_chars 24",
+        ] {
+            assert!(line.contains(expected), "{line}");
+        }
+
+        write("[lander.figures]\nevidence_index_rows=2048\n")?;
+        assert_eq!(live.current().figures.evidence_index_rows, 2048);
+        assert!(live.shown().1.is_none());
+
+        for bad in [
+            "override_merge_tries=0",
+            "evidence_head_pages=0",
+            "evidence_page_cache=-1",
+            "evidence_index_rows=0",
+            "evidence_index_rows=1",
+            "evidence_index_rows=2049",
+            "evidence_index_cache=-1",
+            "evidence_missing_ranges=0",
+            "evidence_head_pages=20000",
+            "evidence_missing_ranges=20000",
+            "dispatch_compact_batch=0",
+            "renew_listed_bytes=0",
+            "renew_listed_line_chars=0",
+            "renew_listed_line_chars=255",
+            "receiver_error_chars=0",
+        ] {
+            write(&format!("[lander.figures]\n{bad}\n"))?;
+            assert_eq!(live.current().figures.evidence_index_rows, 2048, "{bad}");
+            assert!(live.shown().1.is_some(), "{bad}");
+        }
         Ok(())
     }
 
@@ -614,5 +877,182 @@ mod tests {
         assert_eq!(endpoint.url, "https://forge/demo.git");
         assert!(endpoint.auth == GitAuth::HttpAuthHeader("token example".into()));
         Ok(())
+    }
+
+    #[test]
+    fn wide_settings_are_live_shown_and_bad_values_keep_last_good() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let write = |tail: &str| std::fs::write(file.path(), format!("{FILE}{tail}"));
+        write("")?;
+        let live = Live::open(file.path())?;
+        assert_eq!(live.current().wide, Wide::default());
+        assert_eq!(live.current().wide.at_once, 1);
+        assert_eq!(live.current().wide.hours, "00:00-24:00");
+        let (line, why) = live.shown();
+        assert!(why.is_none());
+        assert!(
+            line.contains("wide.at_once 1, wide.hours 00:00-24:00"),
+            "{line}"
+        );
+
+        for (at_once, hours) in [
+            (0, "01:00-07:00"),
+            (2, "21:00-03:00"),
+            (3, "23:00-24:00"),
+            (1, "23:00-00:00"),
+            (1, "00:00-06:00"),
+            (1, "00:00-24:00"),
+        ] {
+            let text = format!("[lander.wide]\nat_once={at_once}\nhours='{hours}'\n");
+            write(&text)?;
+            assert_eq!(
+                live.current().wide,
+                Wide {
+                    at_once,
+                    hours: hours.into(),
+                }
+            );
+            let (line, why) = live.shown();
+            assert!(why.is_none(), "{at_once} {hours}: {why:?}");
+            assert!(
+                line.contains(&format!("wide.at_once {at_once}, wide.hours {hours}")),
+                "{line}"
+            );
+        }
+
+        write("[lander.wide]\nat_once=2\nhours='01:00-07:00'\n")?;
+        assert_eq!(live.current().wide.at_once, 2);
+        assert_eq!(live.current().wide.hours, "01:00-07:00");
+
+        for bad in [
+            "at_once=-1",
+            "at_once='x'",
+            "at_once=1.5",
+            "hours=''",
+            "hours='any'",
+            "hours='01:00'",
+            "hours='1:00-07:00'",
+            "hours='01:00-7:00'",
+            "hours='01:00 - 07:00'",
+            "hours='01:00-01:00'",
+            "hours='00:00-00:00'",
+            "hours='24:00-06:00'",
+            "hours='24:00-24:00'",
+            "hours='01:00-24:01'",
+            "hours='25:00-07:00'",
+            "hours='01:60-07:00'",
+            "hours='01:00-07:60'",
+            "hours='+1:00-07:00'",
+            "hours='01:00-07:00Z'",
+            "hours='01:00-07:00-08:00'",
+            "hours=123",
+            "extra=1",
+        ] {
+            write(&format!("[lander.wide]\n{bad}\n"))?;
+            assert_eq!(live.current().wide.at_once, 2, "{bad}");
+            assert_eq!(live.current().wide.hours, "01:00-07:00", "{bad}");
+            let (line, why) = live.shown();
+            assert!(
+                line.contains("wide.at_once 2, wide.hours 01:00-07:00"),
+                "{line}"
+            );
+            assert!(why.is_some(), "{bad}");
+        }
+
+        write("[lander.wide]\nat_once=1\nhours='02:00-06:00'\n")?;
+        assert_eq!(live.current().wide.at_once, 1);
+        assert_eq!(live.current().wide.hours, "02:00-06:00");
+        assert!(live.shown().1.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn wide_hours_check_membership_and_next_opening() {
+        let stamp = |s: &str| hgl_ai_kit::clock::parse_stamp(s).unwrap();
+        let wide = |hours: &str| Wide {
+            at_once: 1,
+            hours: hours.into(),
+        };
+        let cases: &[(&str, &str, bool, Option<&str>)] = &[
+            ("00:00-24:00", "20261218T000000Z", true, None),
+            ("00:00-24:00", "20261218T235959Z", true, None),
+            (
+                "01:00-07:00",
+                "20261218T005959Z",
+                false,
+                Some("20261218T010000Z"),
+            ),
+            ("01:00-07:00", "20261218T010000Z", true, None),
+            ("01:00-07:00", "20261218T065959Z", true, None),
+            (
+                "01:00-07:00",
+                "20261218T070000Z",
+                false,
+                Some("20261219T010000Z"),
+            ),
+            (
+                "01:00-07:00",
+                "20261231T080000Z",
+                false,
+                Some("20270101T010000Z"),
+            ),
+            (
+                "21:00-03:00",
+                "20261218T205959Z",
+                false,
+                Some("20261218T210000Z"),
+            ),
+            ("21:00-03:00", "20261218T210000Z", true, None),
+            ("21:00-03:00", "20261218T235959Z", true, None),
+            ("21:00-03:00", "20261219T000000Z", true, None),
+            ("21:00-03:00", "20261219T025959Z", true, None),
+            (
+                "21:00-03:00",
+                "20261219T030000Z",
+                false,
+                Some("20261219T210000Z"),
+            ),
+            (
+                "23:00-24:00",
+                "20261218T225959Z",
+                false,
+                Some("20261218T230000Z"),
+            ),
+            ("23:00-24:00", "20261218T230000Z", true, None),
+            ("23:00-24:00", "20261218T235959Z", true, None),
+            (
+                "23:00-24:00",
+                "20261219T000000Z",
+                false,
+                Some("20261219T230000Z"),
+            ),
+            (
+                "23:00-00:00",
+                "20261218T225959Z",
+                false,
+                Some("20261218T230000Z"),
+            ),
+            ("23:00-00:00", "20261218T230000Z", true, None),
+            (
+                "23:00-00:00",
+                "20261219T000000Z",
+                false,
+                Some("20261219T230000Z"),
+            ),
+            ("00:00-06:00", "20261218T000000Z", true, None),
+            (
+                "00:00-06:00",
+                "20261218T060000Z",
+                false,
+                Some("20261219T000000Z"),
+            ),
+        ];
+        for &(hours, now, allowed, expected_next) in cases {
+            let w = wide(hours);
+            let t = stamp(now);
+            assert_eq!(w.allows(t), allowed, "{hours} at {now}");
+            let got = w.next_open(t).map(hgl_ai_kit::clock::utc_stamp);
+            assert_eq!(got.as_deref(), expected_next, "{hours} at {now}");
+        }
     }
 }

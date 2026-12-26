@@ -71,10 +71,19 @@ async fn task_life(bus: &Bus, topic: &Seat) -> Result<Option<(u64, bool)>> {
     let Seat::Topic { repo, issue, .. } = topic else {
         return Ok(None);
     };
+    implementors_life(bus, repo, *issue).await
+}
+
+/// The same for the task `repo`#`issue`, whichever seat names it.
+pub(super) async fn implementors_life(
+    bus: &Bus,
+    repo: &str,
+    issue: u64,
+) -> Result<Option<(u64, bool)>> {
     let worker = Seat::Worker {
         role: "impl".into(),
-        repo: repo.clone(),
-        issue: *issue,
+        repo: repo.into(),
+        issue,
     };
     let Some(doc) = bound::readable(bus, &seat::key(&worker)?).await? else {
         return Ok(None);
@@ -778,7 +787,10 @@ impl SeatRt {
         let own = bus.record(&self.doc).await?.value.clone();
         let task = seat::task(&topic);
         // Also a close: it has a turn only where the role distils, with a model.
-        let barred = state.barred(&cfg, &task, bus.hub.clock().now()).is_some();
+        let (barred, account) = match state.admit(&cfg, &task, bus.hub.clock().now()) {
+            Ok(account) => (false, account),
+            Err(_) => (true, state.logins.account(&cfg)),
+        };
         // A reply to the seat's own older ask passes the topic's waits, which
         // stay.
         // The control seat's hold is the topic's too, whose admission then asks for a
@@ -821,6 +833,7 @@ impl SeatRt {
             self.known.because(&msg.env.id, work::no_inputs(name)?);
             return Ok(Taken::Waits);
         };
+        job.with_account(account.as_deref());
         job.delivered = kept;
         // A closure ends the seat's own asks before the admission, and a
         // reply's wait goes once its note is claimed. Both under the seat's
@@ -915,12 +928,12 @@ impl SeatRt {
             };
             // A hold of the control seat, or of its topic, holds the close.
             let task = seat::task(&topic);
-            if state.holding(&self.cfg, &task).is_some()
-                || state.holding(&cfg, &task).is_some()
-                || state.barred(&cfg, &task, now).is_some()
-            {
+            if state.holding(&self.cfg, &task).is_some() || state.holding(&cfg, &task).is_some() {
                 continue;
             }
+            let Ok(account) = state.admit(&cfg, &task, now) else {
+                continue;
+            };
             let Some(msg) = work::closing_note(bus, &name, closing).await? else {
                 continue;
             };
@@ -939,6 +952,7 @@ impl SeatRt {
             let Some(mut job) = order.job(bus).await? else {
                 continue;
             };
+            job.with_account(account.as_deref());
             if matches!(
                 work::begin(
                     bus,

@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     cmp::Reverse,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
@@ -41,18 +41,11 @@ pub(super) const REQUEST: &str = "req.forge.find";
 /// The one who may read every repository. A bridge asks for a role, and no rule says yet
 /// which role may read a private one.
 const OPERATOR: &str = "operator";
-/// Bytes of an answer, encoded: well under what the hub takes.
-const MAX_ANSWER: usize = 256 << 10;
 /// The copy is complete to no time while it is filled the first time.
 const NEVER: &str = "19700101T000000Z";
 
 /// The repository's bare name and the number.
 type Target = (String, u64);
-
-/// The longest hit in characters: a text can repeat the words without an end.
-const MAX_HIT: usize = 1000;
-/// What the forge said of a repository holds for so many of `visibility_s`.
-const LOOKS: i64 = 3;
 
 /// Whether a repository is public, as far as is known.
 #[derive(Default)]
@@ -70,7 +63,9 @@ struct Seen {
 
 impl Seen {
     fn public(&self, now: Time, figures: &Figures) -> bool {
-        let holds = chrono::Duration::seconds(LOOKS * i64::from(figures.visibility_s));
+        let looks = i64::from(figures.visibility_looks);
+        let secs = looks.saturating_mul(i64::from(figures.visibility_s));
+        let holds = chrono::Duration::try_seconds(secs).unwrap_or(chrono::Duration::MAX);
         self.private == Some(false) && self.at.is_some_and(|at| now - at < holds)
     }
 }
@@ -82,6 +77,11 @@ struct Held {
     loaded: bool,
     seen: Seen,
     items: BTreeMap<u64, Arc<Entry>>,
+    /// How often a label got another name: what was read before one can have the old name.
+    renames: u64,
+    /// What was gone from the forge when it was read, since the last page of a full read was
+    /// asked for: that page can still show it.
+    removed: BTreeSet<u64>,
     mark: Option<Mark>,
     /// The start of a full read of which something is still to be copied.
     listed: Option<Time>,
@@ -170,11 +170,13 @@ struct Search {
     rows: Vec<Row>,
     files: BTreeMap<String, Files>,
     figures: Figures,
+    as_of: String,
+    filling: bool,
+    withheld: Vec<String>,
 }
 
 struct Page {
-    issues: Vec<Value>,
-    next: Option<String>,
+    value: Result<Value, String>,
     /// Their files are gone.
     lost: Vec<Target>,
 }
@@ -226,7 +228,7 @@ fn hits(item: &Item, words: &[String], figures: &Figures) -> Vec<Value> {
     all.sort_by_key(|(n, _)| *n);
     let shown = all.into_iter().map(|(_, (comment, found))| {
         let (mut hit, mut after) = (found.hit, found.after);
-        if let Some((end, _)) = hit.char_indices().nth(MAX_HIT) {
+        if let Some((end, _)) = hit.char_indices().nth(figures.hit_chars as usize) {
             hit.truncate(end);
             after = "\u{2026}".into();
         }
@@ -244,8 +246,140 @@ fn hits(item: &Item, words: &[String], figures: &Figures) -> Vec<Value> {
     shown.collect()
 }
 
+fn json_char_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if c < ' ' => 6,
+        c => c.len_utf8(),
+    }
+}
+
+fn trim_left(s: &str, room: usize) -> String {
+    const ELLIPSIS: &str = "\u{2026}";
+    let el = ELLIPSIS.len();
+    if room <= el {
+        return String::new();
+    }
+    let mut used = el;
+    let mut start = s.len();
+    for (at, c) in s.char_indices().rev() {
+        let len = json_char_len(c);
+        if used + len > room {
+            break;
+        }
+        used += len;
+        start = at;
+    }
+    if start == s.len() {
+        String::new()
+    } else {
+        format!("{ELLIPSIS}{}", &s[start..])
+    }
+}
+
+fn trim_right(s: &str, room: usize) -> String {
+    const ELLIPSIS: &str = "\u{2026}";
+    let el = ELLIPSIS.len();
+    if room <= el {
+        return String::new();
+    }
+    let mut used = el;
+    let mut end = 0;
+    for (at, c) in s.char_indices() {
+        let len = json_char_len(c);
+        if used + len > room {
+            break;
+        }
+        used += len;
+        end = at + c.len_utf8();
+    }
+    if end == 0 {
+        String::new()
+    } else {
+        format!("{}{ELLIPSIS}", &s[..end])
+    }
+}
+
+/// Fit non-empty match `hits` (encoded as `,"hits":[...]`) within `budget` bytes by dropping
+/// secondary hits and trimming context. Never returns an empty hit list or truncates the match
+/// itself without a marker; returns `false` if the match cannot fit.
+fn fit_hits(hits: &mut Vec<Value>, budget: usize) -> bool {
+    const FIELD: usize = r#","hits":"#.len();
+    let fits = |hits: &[Value]| FIELD + json!(hits).to_string().len() <= budget;
+    if hits.is_empty() {
+        return true;
+    }
+    while hits.len() > 1 && !fits(hits) {
+        hits.pop();
+    }
+    if fits(hits) {
+        return true;
+    }
+    let Some(obj) = hits[0].as_object_mut() else {
+        return false;
+    };
+    let before = obj
+        .remove("before")
+        .and_then(|v| v.as_str().map(str::to_owned));
+    // Preserve an `after: "…"` truncation marker set by `hit_chars`.
+    let keep_after = obj.get("after").and_then(Value::as_str) == Some("\u{2026}");
+    let after = if keep_after {
+        None
+    } else {
+        obj.remove("after")
+            .and_then(|v| v.as_str().map(str::to_owned))
+    };
+    let core_len = FIELD + json!(hits).to_string().len();
+    if core_len > budget {
+        return false;
+    }
+    let mut rem = budget - core_len;
+    let count = usize::from(before.is_some()) + usize::from(after.is_some());
+    let share = if count == 2 { rem / 2 } else { rem };
+    if let Some(before) = before {
+        let full = r#","before":"#.len() + json!(&before).to_string().len();
+        let chosen = if full <= share {
+            Some((before, full))
+        } else {
+            let overhead = r#","before":"#.len() + 2;
+            let trimmed = trim_left(&before, share.saturating_sub(overhead));
+            if trimmed.is_empty() {
+                None
+            } else {
+                let cost = r#","before":"#.len() + json!(&trimmed).to_string().len();
+                (cost <= rem).then_some((trimmed, cost))
+            }
+        };
+        if let Some((text, cost)) = chosen {
+            hits[0]["before"] = json!(text);
+            rem -= cost;
+        }
+    }
+    if let Some(after) = after {
+        let full = r#","after":"#.len() + json!(&after).to_string().len();
+        let chosen = if full <= rem {
+            Some(after)
+        } else {
+            let overhead = r#","after":"#.len() + 2;
+            let trimmed = trim_right(&after, rem.saturating_sub(overhead));
+            if trimmed.is_empty() {
+                None
+            } else {
+                let cost = r#","after":"#.len() + json!(&trimmed).to_string().len();
+                (cost <= rem).then_some(trimmed)
+            }
+        };
+        if let Some(text) = chosen {
+            hits[0]["after"] = json!(text);
+        }
+    }
+    fits(hits)
+}
+
 impl Search {
     fn run(self) -> Page {
+        const TOO_SMALL: &str =
+            "the answer does not fit in [forge.find] answer_bytes: raise answer_bytes";
         let Self {
             query,
             labelled,
@@ -255,6 +389,9 @@ impl Search {
             rows,
             files,
             figures,
+            as_of,
+            filling,
+            withheld,
         } = self;
         let has = |e: &Entry, label: &String| e.labels.contains(label);
         let wanted = |e: &Entry| {
@@ -283,52 +420,96 @@ impl Search {
         let most = figures.rows as usize;
         let limit = query.limit.and_then(|n| usize::try_from(n).ok());
         let limit = limit.map_or(most, |n| n.min(most));
-        let (mut issues, mut lost, mut size) = (Vec::new(), Vec::new(), 0);
+        let mut value = json!({ "issues": [], "as_of": as_of });
+        if filling {
+            value["filling"] = json!(true);
+        }
+        if !withheld.is_empty() {
+            value["withheld"] = json!(withheld);
+        }
+        let base_len = value.to_string().len();
+        if base_len > figures.answer_bytes {
+            return Page {
+                value: Err(TOO_SMALL.into()),
+                lost: Vec::new(),
+            };
+        }
+        let (mut issues, mut lost, mut used) = (Vec::new(), Vec::new(), 0);
         let mut last = None;
-        for (rank, repo, number, entry) in rows.iter().take(limit) {
+        let mut failed = false;
+        for (i, (rank, repo, number, entry)) in rows.iter().take(limit).enumerate() {
+            let sep = usize::from(!issues.is_empty());
+            let next_overhead = if i + 1 < rows.len() {
+                r#","next":"#.len() + json!(written(&fields, rank)).to_string().len()
+            } else {
+                0
+            };
+            let overhead = base_len + used + sep + next_overhead;
+            if overhead >= figures.answer_bytes {
+                if issues.is_empty() {
+                    failed = true;
+                }
+                break;
+            }
+            let row_budget = figures.answer_bytes - overhead;
             let mut row = json!({ "repo": repo, "issue": number, "title": entry.title,
                 "state": entry.state, "updated_at": entry.updated_at });
             if labelled {
                 row["labels"] = json!(entry.labels);
                 row["created_at"] = json!(entry.created_at);
             }
+            let bare_len = row.to_string().len();
+            if bare_len > row_budget {
+                if issues.is_empty() {
+                    failed = true;
+                }
+                break;
+            }
             if let Some(words) = &words {
                 match files.get(repo).and_then(|f| f.item(*number)) {
                     Some(item) => {
-                        let mut hits = hits(&item, words, &figures);
-                        // Whatever the settings allow, one row fits in an answer.
-                        while json!(hits).to_string().len() > MAX_ANSWER / 2 {
-                            hits.pop();
-                        }
-                        if !hits.is_empty() {
-                            row["hits"] = json!(hits);
+                        let mut found = hits(&item, words, &figures);
+                        if !found.is_empty() {
+                            if !fit_hits(&mut found, row_budget - bare_len) {
+                                if issues.is_empty() {
+                                    failed = true;
+                                }
+                                break;
+                            }
+                            row["hits"] = json!(found);
                         }
                     }
                     None => lost.push((repo.clone(), *number)),
                 }
             }
-            size += row.to_string().len() + 1;
-            // One row is always given, so that a search goes on.
-            if size > MAX_ANSWER && !issues.is_empty() {
+            let row_len = row.to_string().len();
+            if row_len > row_budget {
+                if issues.is_empty() {
+                    failed = true;
+                }
                 break;
             }
+            used += sep + row_len;
             issues.push(row);
             last = Some(rank);
         }
+        if failed {
+            return Page {
+                value: Err(TOO_SMALL.into()),
+                lost,
+            };
+        }
         let more = issues.len() < rows.len();
-        let next = last.filter(|_| more).map(|rank| written(&fields, rank));
-        Page { issues, next, lost }
-    }
-}
-
-/// How far an answer and the copy go.
-fn reached(value: &mut Value, next: Option<String>, as_of: String, filling: bool) {
-    value["as_of"] = json!(as_of);
-    if let Some(next) = next {
-        value["next"] = json!(next);
-    }
-    if filling {
-        value["filling"] = json!(true);
+        value["issues"] = json!(issues);
+        if let Some(next) = last.filter(|_| more).map(|rank| written(&fields, rank)) {
+            value["next"] = json!(next);
+        }
+        let value = if value.to_string().len() > figures.answer_bytes {
+            Err(TOO_SMALL.into())
+        } else {
+            Ok(value)
+        };
+        Page { value, lost }
     }
 }
 
@@ -370,6 +551,12 @@ impl Texts {
             };
         }
         self
+    }
+
+    /// The items that wait to be read again. They wait no more.
+    #[cfg(test)]
+    pub fn take_heard(&self) -> Vec<Target> {
+        std::mem::take(&mut *self.due()).into_keys().collect()
     }
 
     fn held(&self) -> MutexGuard<'_, BTreeMap<String, Held>> {
@@ -535,6 +722,9 @@ impl Texts {
             rows,
             files: self.files.clone(),
             figures: self.figures.now().0,
+            as_of,
+            filling,
+            withheld,
         };
         // Deliveries are taken while it runs.
         let page = tokio::task::spawn_blocking(move || search.run()).await;
@@ -542,12 +732,7 @@ impl Texts {
         for (repo, number) in page.lost {
             self.hear(&repo, number, clock.now());
         }
-        let mut value = json!({ "issues": page.issues });
-        reached(&mut value, page.next, as_of, filling);
-        if !withheld.is_empty() {
-            value["withheld"] = json!(withheld);
-        }
-        Ok(value)
+        page.value
     }
 
     /// One issue, or pull request, with its whole text.
@@ -578,11 +763,20 @@ impl Texts {
                 "{repo}#{number} is not in the copy of the issues{filling}"
             ));
         }
+        let answer_bytes = self.figures.now().0.answer_bytes;
         let files = self.files.get(&repo).cloned();
         let name = repo.clone();
         let read = tokio::task::spawn_blocking(move || {
             let item = files?.item(number)?;
-            Some(whole::part(&name, &item, &fields, after.as_deref()))
+            Some(whole::part(
+                &name,
+                &item,
+                &fields,
+                after.as_deref(),
+                as_of,
+                filling,
+                answer_bytes,
+            ))
         });
         let Some(part) = read.await.map_err(|_| "the issue could not be read")? else {
             self.hear(&repo, number, clock.now());
@@ -590,13 +784,10 @@ impl Texts {
                 "the copy of {repo}#{number} is gone and is read again: ask again later"
             ));
         };
-        let (issue, next) = part?;
-        let mut value = json!({ "issue": issue });
-        reached(&mut value, next, as_of, filling);
-        Ok(value)
+        part
     }
 
-    pub fn check(&self) -> Check {
+    pub fn check(&self, now: Time) -> Check {
         const NAME: &str = "issues";
         let (figures, wrong) = self.figures.now();
         let slowest = self
@@ -620,9 +811,9 @@ impl Texts {
                 true => "",
                 false => ", still being filled",
             };
-            let private = match h.seen.private {
-                Some(false) => "",
-                _ => ", for the operator only",
+            let private = match h.seen.public(now, &figures) {
+                true => "",
+                false => ", for the operator only",
             };
             format!("{name}: {} copied{filled}{private}", h.items.len())
         });
@@ -631,7 +822,10 @@ impl Texts {
         let walks = walks.filter_map(|(name, h)| Some(format!("{name}: {}", h.trouble.as_ref()?)));
         let looks = held.iter();
         let looks = looks.filter_map(|(name, h)| {
-            let why = h.seen.trouble.as_ref()?;
+            // It was public, and the forge was not asked again in time.
+            let old = h.seen.private == Some(false) && !h.seen.public(now, &figures);
+            let old = old.then_some("the last answer of the forge is too old");
+            let why = h.seen.trouble.as_deref().or(old)?;
             Some(format!("{name}: not known to be public: {why}"))
         });
         let mut troubles: Vec<String> = walks.chain(looks).collect();

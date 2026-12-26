@@ -210,6 +210,11 @@ async fn live_service_and_commands() {
         text.contains("\nhgl_core: only synced\n  sync: not synced: "),
         "{text}"
     );
+    // The caller may read what was taken in from GitHub, here nothing.
+    let intake = run(&["release", "intake"], &called);
+    assert!(intake.status.success(), "{intake:?}");
+    let text = String::from_utf8(intake.stdout).unwrap();
+    assert!(text.contains("nothing was taken in"), "{text}");
 
     // The ways past a stop, with the rights that the hub gives to each side.
     let again = run(&["release", "again", "hgraph", "--wait", "2m"], &called);
@@ -613,7 +618,7 @@ fn the_proof_runs_over_http_and_git() {
         "{shown}{:?}",
         String::from_utf8(done.stderr)
     );
-    assert_eq!(shown.lines().count(), 16, "{shown}");
+    assert_eq!(shown.lines().count(), 17, "{shown}");
     assert!(
         shown.lines().all(|line| line.starts_with("proved")),
         "{shown}"

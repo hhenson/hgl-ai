@@ -18,6 +18,7 @@ use hgl_ai_release::{
     git::{Copies, Shelf},
     github::{Client, http::Http, proof::prove},
     installed::Installed,
+    intake::{self, Intake},
     prepare::Preparer,
     revoked::Rules,
     service,
@@ -27,7 +28,7 @@ use hgl_ai_release::{
 };
 
 /// `[release]` of the service's host file, as far as it is fixed from its start.
-/// `[release.prepare]` and `[release.sync]` are read again at each use ([`Live`]).
+/// `[release.prepare]`, `[release.sync]` and `[release.intake]` are read again at each use ([`Live`]).
 #[derive(serde::Deserialize)]
 struct Settings {
     hub: HubSettings,
@@ -86,7 +87,12 @@ impl command::Command for Release {
                         wait,
                     } => prepare(hub.as_ref(), repo, version.as_deref(), *wait).await,
                     Cmd::Sync { repo, wait } => sync(hub.as_ref(), repo, *wait).await,
-                    Cmd::Status { wait } => status(hub.as_ref(), &List::own()?, *wait).await,
+                    Cmd::Status { repo, wait } => {
+                        status(hub.as_ref(), &List::own()?, repo.as_deref(), *wait).await
+                    }
+                    Cmd::Intake(repo) => {
+                        intake::show(hub.as_ref(), &List::own()?, repo.as_deref()).await
+                    }
                     Cmd::Act(asked) => act(hub.as_ref(), asked).await,
                     Cmd::Override(order) => way::send(hub.as_ref(), order).await,
                     Cmd::Serve | Cmd::Plan(_) | Cmd::Ways | Cmd::GithubProof(_) => {
@@ -147,6 +153,8 @@ async fn serve(host_file: PathBuf) -> Result<command::Done> {
         forge.clone(),
         github.clone(),
     );
+    let taken = Arc::new(Live::new(Some(host_file.clone())));
+    let intake = Intake::new(hub.clone(), list.clone(), taken, github.clone());
     let preparer = Preparer::new(
         hub.clone(),
         list,
@@ -156,7 +164,7 @@ async fn serve(host_file: PathBuf) -> Result<command::Done> {
         Rules::new(Some(host_file.clone())),
     );
     let installed = Installed::new(Some(host_file));
-    let running = service::start(hub, preparer, syncer, installed).await?;
+    let running = service::start(hub, preparer, syncer, intake, installed).await?;
     running.join().await?;
     Ok(command::Done::new(serde_json::Value::Null, ""))
 }

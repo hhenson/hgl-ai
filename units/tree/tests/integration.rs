@@ -13,6 +13,8 @@ use std::{
 
 #[path = "integration/kept.rs"]
 mod kept;
+#[path = "integration/life.rs"]
+mod life;
 #[path = "integration/recover.rs"]
 mod recover;
 #[path = "integration/submodules.rs"]
@@ -2289,4 +2291,90 @@ fn a_pipe_in_the_place_of_a_staged_patch_is_reported() {
     }
     fs::remove_file(&staged).unwrap();
     f.ok(&REOPEN, Value::Null);
+}
+
+#[test]
+fn free_in_use_names_the_holder_when_error_is_redacted() {
+    let f = Fixture::new();
+    let repo = format!("AKIA{}", "0".repeat(16));
+    testing::remote(&f.git, &f.root, &repo);
+    let key = format!("host-a={repo}=12");
+    let holder = json!({
+        "kind": "turn",
+        "seat": {
+            "kind": "worker",
+            "role": "impl",
+            "repo": repo,
+            "issue": 12
+        },
+        "turn": format!("20261219T103000Z-host-a-impl-{repo}-12-1-1")
+    });
+    let ask = json!({
+        "task": {"repo": repo, "issue": 12},
+        "create": {
+            "kind": "implement",
+            "title": "Fix",
+            "delivery": {"seq": 3, "stream_created": 42}
+        },
+        "user": holder
+    });
+    let tree = dir(&f.ok(&["make"], ask));
+
+    let (code, refused) = f.call(&["free"], json!({"key": key, "user": build()}));
+    assert_eq!((code, &refused["code"]), (1, &json!("in-use")), "{refused}");
+    assert_eq!(refused["holder"], holder, "{refused}");
+    let error = refused["error"].as_str().unwrap();
+    assert!(!error.contains(&repo), "{error}");
+    assert!(error.contains("[redacted]"), "{error}");
+
+    assert_eq!(f.free(&key, holder), true);
+    let build_ask = json!({
+        "task": {"repo": repo, "issue": 12},
+        "at": f.head(&tree),
+        "user": build()
+    });
+    f.ok(&["make"], build_ask);
+    let (code, refused) = f.call(&["free"], json!({"key": key, "user": turn("impl")}));
+    assert_eq!((code, &refused["code"]), (1, &json!("in-use")), "{refused}");
+    assert_eq!(refused["holder"], build(), "{refused}");
+}
+
+#[test]
+fn health_rejects_malformed_request_before_decoding_and_reports_ok_on_binary() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.root.join("work")).unwrap();
+
+    // Healthy binary run via `tree health --json`.
+    let (code, v) = f.call(&["health"], Value::Null);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["unit"], "tree");
+    let checks = v["checks"].as_array().unwrap();
+    assert!(checks.iter().all(|c| c["level"] == "ok"), "{v}");
+
+    // `--request -` with malformed JSON returns Usage (exit 2), not parse failure (1).
+    for args in [
+        &["tree", "health", "--request", "-"][..],
+        &["tree", "health", "--json", "--request", "-"][..],
+        &["health", "--request", "-"][..],
+        &["health", "extra"][..],
+    ] {
+        let mut cmd = Command::new(binary());
+        cmd.env("HGL_AI_HOST_FILE", f.root.join("host.toml"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        if let Some(mut input) = child.stdin.take() {
+            let _ = write!(input, "{{not valid json");
+        }
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("usage: tree health [--json]"),
+            "{args:?}: {err}"
+        );
+    }
 }

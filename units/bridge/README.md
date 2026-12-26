@@ -273,7 +273,9 @@ No host file can set `played`, which answers a test's readings of a login in pla
 of that program, `played_tree`, which answers for `hgl-ai tree`, or `tree`, a test's contracts directory in place of the built-in ones.
 `[bridge.tuning]` sets these figures, none of them 0:
 `close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10), `state_beats` (20),
-`late_note_s` (30), `return_after_s` (1, at most 300, the hub's acknowledgement wait), `hub_retry_s` (2, at most 30), `usage_every_s` (900),
+`late_note_s` (30), `return_after_s` (1, at most 300, the hub's acknowledgement wait), `hub_retry_s` (2, at most 30),
+`seat_lease_s` (120, at least that: how long another host's control seat is left alone after
+its last write), `usage_every_s` (900),
 `usage_min_s` (60), `usage_limit_s` (300), `usage_age_s` (3600), `load_every_s` (30, at
 most `load_history_every_s`), `load_history_every_s` (600), `load_history_s` (86400, at
 most 288 times `load_history_every_s`), `host_every_s` (600), `hub_store_wait_s` (5, in
@@ -337,7 +339,7 @@ hgl-ai bridge override turns REPO#N --reason TEXT ...
 hgl-ai bridge override skip|unskip MESSAGE --reason TEXT ...
 hgl-ai bridge end turn TURN --reason TEXT [--id ID]
 hgl-ai bridge end wait SEAT ASK [--task REPO#N] --reason TEXT [--id ID]
-hgl-ai bridge status [--json]
+hgl-ai bridge status [--host HOST] [--seat SEAT] [--waiting] [--json]
 ```
 
 `bridge end` sends `req.bridge.run` (`src/ending.rs`, #4388): it ends one running turn, or
@@ -362,6 +364,11 @@ the command that gets past it.
   admission. Where the records do not prove it, the text says so and names `bridge end wait`.
   A control seat's or a topic's wait keeps its task's tree until the reply is taken.
 - A note for which the hub shows no cause is `busy`, and its text says so.
+- `--host HOST` keeps only that host and the seats and notes served by it; `--seat SEAT`
+  keeps only matching seats and waiting notes (control, worker, or topic seat key);
+  `--waiting` keeps only waiting notes and hosts that are away or have a waiting note or
+  non-idle seat. `--host` and `--seat` take either `--flag VALUE` or `--flag=VALUE`;
+  `--waiting` is a bare flag.
 
 A note's way acts on its document at the revision `--at` (`none`: it has no document
 yet), and a refusal states the one that it has now. `notes` is the health check of that
@@ -513,6 +520,50 @@ A control seat's note that names no issue opens no topic, as `note.triage`, whic
 a repository alone (#4554). Its turn is the seat's own: the request has no `topic` and
 no `binding.number`, it claims no tree, and `evt.bridge.turn` names the note and no task.
 
+### The workers' lines
+
+`src/gather.rs` (hgl-ai#5111). A `note.distil` has a cleared worker's lines for a context layer.
+It names no task, and its turn is the seat's own.
+
+- **It waits for the next tick** of the schedule `distil` of the rules. The seat's document has
+  the newest one in `gathered`, and a note is due when that is later than the note, both by the
+  hub's time with its fraction. Without the schedule each note has a turn of its own at once.
+- **Each seat reads `evt.scheduler.tick` by a durable of its own,** `distil-<seat>`, from the first
+  note that waits for a tick. The tick is written before it is acknowledged. So a stop, or a
+  tick that came while no bridge or another host had the seat, loses nothing.
+- **One turn takes all that are due,** the oldest first, 50 at most, and fewer where the request
+  would pass the kit's `MAX_REQUEST_BYTES`. After a start and after each new tick it begins once
+  the inbox gave no note for a beat and the note stream was read by place past the tick, from
+  the last note that the inbox gave. What it has for the seat there and the inbox has not given
+  is taken in from it. Only a note from after the tick, for any seat, shows that it was read past
+  it, since empty places can be a hole. Where none comes, the turn begins an acknowledgement wait
+  (five minutes) after the first tick whose turn is still to come, however many follow, or after
+  the start for a tick from before it. A note that is found later goes into the next turn.
+  A turn takes the notes from before that first tick alone. Those from between it and a later one
+  have the next turn, once the stream was read past that one too.
+- **A note that roles would refuse goes alone,** as it refuses the whole request for one: a note
+  that was moved here keeps its first address, and one can have no valid line. One whose request
+  would be over the limit by itself starts no turn. The check `notes` lists it with the reason.
+- **Each note's document names the turn as its end.** Those writes follow the one that starts
+  the turn. After a stop between them the next bridge writes the ones that are missing. A note
+  that was dropped or moved first is taken out of the turn. `more` in the turn has the notices of
+  the notes after the first one. The turn's events are about a repository only where all its notes
+  name that one. `abouts` has what each is about, for when one is taken out.
+- **No other note waits behind it,** and it is no stall: it is not counted in `held.queued`, and
+  `notes` does not list it. `bridge status` has it as `busy`, with the time of the next tick
+  where the rules' schedule gives one (`src/cadence.rs`). `deliver` lets one note go alone.
+- **A turn that died** has any outcome but `clean`, unless a person ended it. Before its first
+  `req.forge.write` its notes have one more turn, by the row in `again` of the document. Each
+  such request is in `spoke` of the turn before it goes out, and is taken out only where no unit
+  answered at all. The notes of the row are fetched from the hub where the inbox has not given
+  them, and one that the hub holds no longer leaves the row. They keep the end by the first turn,
+  which is stated once. A person's end is in `ended_by` of the turn before it is answered, so a
+  restart runs no such turn again. While the seat is held by its document the end is refused, as
+  it could not be kept. Where the hub leaves open whether it is, the turn goes on, and each beat
+  tries again: the turn hears of its end once that is kept. A second turn whose request has grown over the limit, with all its notes,
+  goes without the list of topics. Where the owner's ways alone are too much it waits, and `notes` says so. After a second death, or a write, the notes are over, and the
+  end of the turn names them.
+
 ### The owner's ways of working
 
 `src/owner_ways.rs`, `design/v3/9-chat.md` (hgl-ai#3985). The request of a turn that can run a
@@ -576,7 +627,9 @@ and writes no handoff.
   the turn before. A thread that is not there, or is not by its contract, is left out.
 - **A turn that dies** has any outcome but `clean`, unless a person ended it. Where it had
   published nothing, its end leaves a row for the note in `again` of the document, and the
-  note has one more turn, in its place. The note's own end stays the first turn. Otherwise
+  note has one more turn, in its place. The note's own end stays the first turn, and the
+  second turn's start does not state it again. A person's end is in `ended_by` of the turn
+  before it is answered, so a restart runs no such turn again (as for workers' lines). Otherwise
   the row of the end has `died`, an `evt.bridge.note` that is published with it: `ended` by
   that turn, with a `reason`. `spoke` in the turn has the ids of its events that are out or
   still go: each is written with the event's draft, which a restart sends, and taken out if
@@ -592,11 +645,12 @@ and writes no handoff.
   the turn's note into it as `note`, and refuses one in which the role wrote a `note`, or that
   names another thread than that note's. It is staged and sent again as a message is.
 - **It may read,** beside what every role reads, `doc.usage.account.*`, `doc.usage.seat.*`,
-  `doc.lander.queue.*`, `doc.deploy.host.*`, `doc.notifier.wakes` and
-  `doc.coordinator.accounts`. Every other document of these units is private: among them
-  `doc.deploy.set`, which holds the pending requests, and `doc.notifier.item.*`, whose failures
-  can quote the servers and addresses of the owner's channels. `doc.usage.cost.*`, `model.*`
-  and `host.*` and `doc.notifier.report` are to be added once a unit writes them.
+  `doc.lander.queue.*`, `doc.deploy.host.*`, `doc.notifier.wakes`,
+  `doc.coordinator.accounts`, `doc.coordinator.blocked.*` and `doc.coordinator.triage.*`.
+  Every other document of these units is private: among them `doc.deploy.set`, which holds the
+  pending requests, and `doc.notifier.item.*`, whose failures can quote the servers and
+  addresses of the owner's channels. `doc.usage.cost.*`, `model.*` and `host.*` and
+  `doc.notifier.report` are to be added once a unit writes them.
 
 A new session starts at `task-only`, with the task's thread in one text,
 read under the state's key tokens. Its parts must agree on task and fold. A
@@ -622,6 +676,9 @@ the start is published, the ownership is read again, and the reply is
 two steps. `refused` is said only where the document shows that nothing was
 saved for the turn. Every other failure is an `error`, which grants nothing.
 The bridge guesses no head.
+
+A turn whose command could not start, as the host has no process or descriptor left or
+the program is not there, ends as `crashed` with that reason in `error`.
 
 Both halves of a turn keep the saved binding, head and `can_write`. The end
 of a turn that never prepared is decided with its start in one write: both
@@ -710,6 +767,12 @@ A bind's `life` (#4465) is the task's, not the worker's: the place in EVT at whi
 its issue was opened again. It stays in the binding, and each turn under that binding
 gives it to roles, so that tree makes the task's place again. Absent: the first life.
 The same step with another `life` is refused.
+
+The bridge also sets `life` in each `req.builder.run` of a seat (#5193), so that a build
+makes the place again: a worker's from its own binding, a topic's or a control seat's from
+the binding of the task's implementor. What the seat gives there is dropped. While the
+implementor's document cannot be read, a build request of a topic or a control seat is
+refused.
 
 No bind writes a topic, so its `life` is the one that the binding of the task's
 implementor names, read at each note but a closure (#4612). It stays in the topic's
@@ -824,12 +887,16 @@ uncertain outcome leaves the draft for recovery.
 - `version()` says which role may send which kind. `req.coordinator.again` is the
   controller's alone.
 - The deputy has a list of its own, and sends less than the others (see "The deputy").
-- Every role may send `req.forge.find`. A worker's `req.forge.write` is a new issue
-  only (`create_issue`), in its task's repository and with `unit:*` labels alone.
-  The bridge puts a first line in its text that names the role, task and seat
-  (#4455). A control seat's writes go as they are, and the forge unit checks them.
-- The role `triage` sends `req.forge.find` at v2 and `req.forge.write` at v3; every
-  other role sends v1 (#4554). Only v3 has `close_issue`, so only triage closes an issue.
+- Every role may send `req.forge.find`, at v2: it searches by words, lists issues and
+  gives one whole (#5149). It only reads, and what the forge adaptor refuses stays
+  refused, such as a private repository. A forge adaptor from before #4550 does not
+  know v2, so it no longer answers these roles.
+- A worker's `req.forge.write` is a new issue only (`create_issue`), in its task's
+  repository and with `unit:*` labels alone. The bridge puts a first line in its
+  text that names the role, task and seat (#4455). A control seat's writes go as they
+  are, and the forge unit checks them.
+- The role `triage` sends `req.forge.write` at v3; every other role that may send it
+  sends v1 (#4554). Only v3 has `close_issue`, so only triage closes an issue.
 - A refusal gives the bridge's own reason in one line, masked and cut. An error of
   the hub or of a library gives no detail.
 - A request that no unit takes says so, and the turn goes on.
@@ -965,6 +1032,9 @@ whether a helper is bound to the task. It ends the wait and starts the asker's t
 An ask that is still a draft, or whose report is already queued here, is left alone.
 A report that comes later starts a turn as any other note does.
 The coordinator's `note.report.v3`, its refusal of the ask, ends the wait at once.
+Either word may state no work. A build or a run that it does state has to be the one
+that was asked about, as roles checks too: by the ask's row, or for an older row by the
+event that asked. Otherwise the word is held as a report that is not proven (#5190).
 
 Where a turn's events need a sender's seat name, a note from no seat under an
 identity with a dot (per host) is named by its unit (`seat-ref.v1`).

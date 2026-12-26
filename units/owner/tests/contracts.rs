@@ -39,16 +39,6 @@ const V2: &str = "owner/req.owner.answer.v2.examples/ok/";
 /// tests go on with a search.
 const NEXT: &str = "owner/req.owner.find.v1.examples/ok/decisions-next.json";
 
-/// The good example of what the unit does not do yet: a button for a rule, which it refuses as
-/// it comes.
-const LATER: [&str; 1] = ["act-rule"];
-
-fn is_later(name: &str) -> bool {
-    let example = name.strip_prefix(V2);
-    let example = example.and_then(|name| name.strip_suffix(".json"));
-    example.is_some_and(|name| LATER.contains(&name))
-}
-
 /// The kit's player reads a directory: the contracts and the unit's manifest in one, less
 /// the files whose names begin as one of `without`.
 fn staged(without: &[&str], unit: &str) -> OwnedDir {
@@ -56,7 +46,7 @@ fn staged(without: &[&str], unit: &str) -> OwnedDir {
     for (name, text) in CONTRACTS.iter() {
         let owner = name.split('/').next().unwrap();
         let left_out = without.iter().any(|start| name.starts_with(start));
-        if !UNITS.contains(&owner) || left_out || is_later(name) {
+        if !UNITS.contains(&owner) || left_out {
             continue;
         }
         let path = dir.path().join("contracts").join(name);
@@ -279,6 +269,28 @@ fn the_results_examples_are_read_as_the_contract_has_them() {
         let ok = rest.starts_with("ok/");
         assert_eq!(schema::accepts(id, &value), ok, "{name}");
         assert_eq!(schemas.validate(&schema, &value).is_empty(), ok, "{name}");
+        seen[usize::from(ok)] += 1;
+    }
+    assert!(seen[0] > 0 && seen[1] > 0);
+}
+
+/// The kit and the unit read `note.answer.v1` alike, including `closed` without `by`.
+#[test]
+fn the_note_answer_examples_are_read_as_the_contract_has_them() {
+    let id = "note.answer.v1";
+    let dir = staged(&[], "");
+    let mut schemas = Schemas::new(&roots(dir.path()));
+    let schema = dir.path().join(format!("contracts/roles/{id}.schema.json"));
+    let mut seen = [0, 0];
+    for (name, text) in CONTRACTS.iter() {
+        let Some(rest) = name.strip_prefix("roles/note.answer.v1.examples/") else {
+            continue;
+        };
+        let value: Value = serde_json::from_str(text).unwrap();
+        let body = &value["body"];
+        let ok = rest.starts_with("ok/");
+        assert_eq!(schema::accepts(id, body), ok, "{name}");
+        assert_eq!(schemas.validate(&schema, body).is_empty(), ok, "{name}");
         seen[usize::from(ok)] += 1;
     }
     assert!(seen[0] > 0 && seen[1] > 0);

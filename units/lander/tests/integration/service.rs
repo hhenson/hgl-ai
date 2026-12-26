@@ -22,10 +22,12 @@ mod loss;
 mod matrix;
 mod merge;
 mod queue_renew;
+mod read_paths;
 mod renew;
 mod repository;
 mod skip;
 mod unread;
+mod wide;
 
 pub(super) const LANDED: &str = "evt.lander.landed";
 pub(super) const REFUSED: &str = "evt.lander.refused";
@@ -160,9 +162,31 @@ pub(super) enum Work {
     Late(&'static str),
     /// The first target is as in `Late`, the second as in `Slow`.
     LateAndSlow(&'static str, &'static str),
+    /// First two requests for this unit are late; later retries record and emit a passing
+    /// build event without tests.
+    LateThenBuilt(&'static str),
+    /// First two requests for this unit are late; later retries record a queued build and
+    /// lose their replies.
+    LateThenLost(&'static str),
+    /// Requests for this unit receive no reply and record no build; other units pass.
+    SilentUnit(&'static str),
+    /// First unit receives no reply and records no build; second unit's first request records
+    /// as queued and does not end, while later requests pass.
+    SilentAndSlow(&'static str, &'static str),
+    /// First two requests for the first unit receive no reply and record no build; later
+    /// retries of the first unit and the second unit's first request record as queued and do
+    /// not end, while later requests for the second unit pass.
+    DelayedReply(&'static str, &'static str),
+    /// Holds this unit's requests (no reply, no record yet) until another unit's request
+    /// arrives, then finishes recording the held builds as queued after answering the other.
+    DelayedRecord(&'static str),
     /// Passes all but this target. Its build is recorded, no reply about it can be read,
     /// and it has no verdict. `true`: the build passes.
     Lost(&'static str, bool),
+    /// Passes all but this target. Its requests for another system than Linux come too late.
+    /// The build for Linux is recorded and does not end, and the first reply about it cannot
+    /// be read.
+    LateAndLost(&'static str),
     /// Passes, with another test recipe for this target.
     Swapped(&'static str),
 }
@@ -235,6 +259,18 @@ impl Fleet {
         Ok(())
     }
 
+    pub fn wide(&self, wide: &str) -> Result<()> {
+        let file = self.dir.path().join("host.toml");
+        let text = std::fs::read_to_string(&file)?;
+        let (head, figures) = match text.split_once("[lander.figures]") {
+            Some((head, tail)) => (head, format!("[lander.figures]{tail}")),
+            None => (text.as_str(), String::new()),
+        };
+        let head = head.split("[lander.wide]").next().unwrap();
+        std::fs::write(&file, format!("{head}[lander.wide]\n{wide}\n{figures}"))?;
+        Ok(())
+    }
+
     async fn new(connect: Connect, clock: ScriptedClock, work: Work) -> Result<Self> {
         let rig = unit_rig().await?;
         let units = "[github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n";
@@ -274,6 +310,9 @@ impl Fleet {
         let made = lander.stream_state("evt.forge.pr").await?.created;
         let seen =
             |pr| json!({"visit":visit_of(&rig.visit, pr),"after":0,"made":made,"told":u64::MAX});
+        // Its head is there before any other document. The next start adds the time of the seats.
+        let head = json!({"made":made,"through":0,"missing":[],"pages":[],"facts":0});
+        lander.doc_create(EVIDENCE, head).await?;
         lander
             .doc_create(VISITS, json!({"seen":{"34":seen(34),"35":seen(35)}}))
             .await?;
@@ -448,6 +487,9 @@ async fn play_gate(
 ) -> Result<()> {
     let mut requests = builder.requests("builder").await?;
     let mut waiting = Vec::new();
+    let mut delayed: Vec<Message> = Vec::new();
+    let mut dropped = 0usize;
+    let mut slowed = false;
     while let Some(delivery) = requests.next().await {
         let delivery = delivery?;
         let m = delivery.message.clone().unwrap();
@@ -456,10 +498,45 @@ async fn play_gate(
             gates.push(m.clone());
             gates.len()
         };
+        if matches!(
+            work,
+            Work::SilentUnit(unit) | Work::SilentAndSlow(unit, _) if m.body["unit"] == unit
+        ) {
+            delivery.ack().await?;
+            continue;
+        }
+        if matches!(
+            work,
+            Work::DelayedReply(unit, _) if m.body["unit"] == unit && dropped < 2
+        ) {
+            dropped += 1;
+            delivery.ack().await?;
+            continue;
+        }
+        if matches!(work, Work::DelayedRecord(unit) if m.body["unit"] == unit) {
+            let id = m.body["id"].as_str().unwrap().to_owned();
+            let known = builder
+                .doc_get(&format!("doc.builder.build.{id}"))
+                .await?
+                .is_some();
+            if !known {
+                delayed.push(m);
+                delivery.ack().await?;
+                continue;
+            }
+        }
         let refusal = match work {
             Work::Refused => Some("no builder of the platform"),
             Work::Once(why) if nth == 1 => Some(why),
             Work::Late(unit) | Work::LateAndSlow(unit, _) if m.body["unit"] == unit => {
+                Some("late: received after its until")
+            }
+            Work::LateAndLost(unit) if m.body["unit"] == unit && m.body["platform"] != "linux" => {
+                Some("late: received after its until")
+            }
+            Work::LateThenBuilt(unit) | Work::LateThenLost(unit)
+                if m.body["unit"] == unit && nth <= 2 =>
+            {
                 Some("late: received after its until")
             }
             _ => None,
@@ -478,20 +555,39 @@ async fn play_gate(
             .await?
             .is_some();
         let slow = match work {
-            Work::Slow(unit) | Work::LateAndSlow(_, unit) | Work::Lost(unit, _) => {
-                m.body["unit"] == unit
+            Work::Slow(unit)
+            | Work::LateAndSlow(_, unit)
+            | Work::Lost(unit, _)
+            | Work::LateAndLost(unit)
+            | Work::LateThenLost(unit)
+            | Work::DelayedRecord(unit) => m.body["unit"] == unit,
+            Work::SilentAndSlow(_, second) => {
+                let first_second = m.body["unit"] == second && !slowed;
+                slowed |= first_second;
+                first_second
+            }
+            Work::DelayedReply(first, second) => {
+                let first_second = m.body["unit"] == second && !slowed;
+                slowed |= first_second;
+                m.body["unit"] == first || first_second
             }
             _ => false,
         };
         // As the builder does, before its answer.
         if slow && !known {
-            let queued = json!({"id":id,"status":"queued"});
+            let queued = json!({"id":id,"status":"queued","asked":{"request":m.to_json()}});
             let key = format!("doc.builder.build.{id}");
             builder.doc_create(&key, queued).await?;
         }
         let silent = match work {
             Work::Silent => true,
-            Work::Slow(_) | Work::LateAndSlow(..) => slow,
+            Work::Slow(_)
+            | Work::LateAndSlow(..)
+            | Work::SilentAndSlow(..)
+            | Work::DelayedReply(..)
+            | Work::LateAndLost(_)
+            | Work::LateThenLost(_)
+            | Work::DelayedRecord(_) => slow,
             Work::Lost(_, built) => slow && !built,
             Work::Without(unit, os) => m.body["unit"] == unit && m.body["platform"] == os,
             Work::LinuxAsX86 => m.body["platform"] != "linux",
@@ -507,7 +603,8 @@ async fn play_gate(
         };
         let body = match work {
             // It states no outcome, so the lander knows as much as without a reply.
-            Work::Lost(..) if slow => json!({"id":m.env.id}),
+            Work::Lost(..) | Work::LateThenLost(_) if slow => json!({"id":m.env.id}),
+            Work::LateAndLost(_) if slow && !known => json!({"id":m.env.id}),
             _ => reply.body(&m.env.id),
         };
         builder.answer(&m, body).await?;
@@ -520,6 +617,14 @@ async fn play_gate(
         }
         for (m, id, tree) in waiting.drain(..) {
             answer_gate(builder.as_ref(), tester.as_ref(), work, &m, &id, &tree).await?;
+        }
+        for held in delayed.drain(..) {
+            let id = held.body["id"].as_str().unwrap().to_owned();
+            let key = format!("doc.builder.build.{id}");
+            if builder.doc_get(&key).await?.is_none() {
+                let queued = json!({"id":id,"status":"queued","asked":{"request":held.to_json()}});
+                builder.doc_create(&key, queued).await?;
+            }
         }
     }
     Ok(())
@@ -600,7 +705,10 @@ async fn answer_gate(
     let event = Draft::new("evt.builder.built", built.clone()).v(2);
     let event = event.id(format!("built-{id}")).about(about.clone());
     builder.publish(event).await?;
-    let untested = matches!(work, Work::Lost(unit, _) if m.body["unit"] == unit);
+    let untested = matches!(
+        work,
+        Work::Lost(unit, _) | Work::LateThenBuilt(unit) if m.body["unit"] == unit
+    );
     if untested || work == Work::BuildFails {
         return Ok(());
     }
@@ -1549,6 +1657,217 @@ async fn a_generated_file_or_a_local_path_does_not_land() -> Result<()> {
         assert!(fleet.gates.lock().unwrap().is_empty());
         running.stop().await?;
     }
+    Ok(())
+}
+
+/// hgl-ai#5308: change-sized Git outputs are bounded; past the limit line 1 fails and
+/// the ask waits without requesting a gate.
+#[tokio::test]
+async fn oversize_diff_log_or_path_list_fails_line_one() -> Result<()> {
+    let huge_diff = format!("{}\n", "a".repeat(4 << 20));
+    let huge_msg = "m".repeat((1 << 20) + 1);
+    for (case, why) in [
+        (
+            "diff",
+            "the change's diff exceeds 4194304 bytes, and the lander reads 4194304 at most",
+        ),
+        (
+            "log",
+            "the change's commit log exceeds 1048576 bytes, and the lander reads 1048576 at most",
+        ),
+        (
+            "paths",
+            "the change's path list exceeds 1048576 bytes, and the lander reads 1048576 at most",
+        ),
+    ] {
+        let (mut fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+        let (ws, main) = (fleet.rig.primary.clone(), fleet.rig.staged.main.clone());
+        let head = match case {
+            "diff" => {
+                let big = huge_diff.as_str();
+                let files = [("a", "1\n"), ("big", big), ("tests.toml", TESTS)];
+                unit_commit(&ws, &[&main], "demo", &files).await?
+            }
+            "log" => {
+                let files = [("a", "1\n"), ("b", "2\n"), ("tests.toml", TESTS)];
+                let commit = unit_commit(&ws, &[&main], "demo", &files).await?;
+                let tree = ws.tree_of(&commit).await?;
+                let who = CommitIdentity {
+                    name: "test".into(),
+                    email: "test@example.invalid".into(),
+                };
+                ws.commit_tree(&tree, &[&main], &huge_msg, &who, Time::UNIX_EPOCH)
+                    .await?
+            }
+            "paths" => {
+                let empty = ws
+                    .run_checked(&["hash-object", "-w", "--stdin"], None, Some(b""))
+                    .await?;
+                let empty = empty.trim();
+                let tests = ws
+                    .run_checked(
+                        &["hash-object", "-w", "--stdin"],
+                        None,
+                        Some(TESTS.as_bytes()),
+                    )
+                    .await?;
+                let mut rows = format!("100644 blob {}\ttests.toml\n", tests.trim());
+                let pad = "p".repeat(200);
+                for n in 0..5000_u32 {
+                    rows += &format!("100644 blob {empty}\t{pad}-{n:04}\n");
+                }
+                let demo = ws
+                    .run_checked(&["mktree"], None, Some(rows.as_bytes()))
+                    .await?;
+                let units = ws
+                    .run_checked(
+                        &["mktree"],
+                        None,
+                        Some(format!("040000 tree {}\tdemo\n", demo.trim()).as_bytes()),
+                    )
+                    .await?;
+                let root = ws
+                    .run_checked(
+                        &["mktree"],
+                        None,
+                        Some(format!("040000 tree {}\tunits\n", units.trim()).as_bytes()),
+                    )
+                    .await?;
+                let who = CommitIdentity {
+                    name: "test".into(),
+                    email: "test@example.invalid".into(),
+                };
+                ws.commit_tree(root.trim(), &[&main], "demo", &who, Time::UNIX_EPOCH)
+                    .await?
+            }
+            _ => unreachable!(),
+        };
+        for to in [SOURCE, "refs/pull/34/head"] {
+            ws.run_checked(&["update-ref", to, &head], None, None)
+                .await?;
+        }
+        let remote = &fleet.rig.remote;
+        fleet.rig.staged = remote.stage(34, &main, &head, Time::UNIX_EPOCH).await?;
+        fleet.publish(&fleet.facts().await?).await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        fleet.ask("coordinator", fleet.landing()).await?;
+        until(&lander, &hub, |hub| {
+            landed(hub)
+                || ended(hub)
+                || stated(hub, STATUS)
+                    .last()
+                    .is_some_and(|m| row(m, 1) == ("fails", why))
+        })
+        .await;
+        assert!(!landed(&hub) && !ended(&hub), "{case}");
+        assert!(fleet.gates.lock().unwrap().is_empty(), "{case}");
+        assert_eq!(fleet.on(MAIN).await?, main, "{case}");
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// hgl-ai#5308: a large nested `units/` tree without many top-level units does not
+/// trip the inventory limit when checking for `unit.toml`.
+#[tokio::test]
+async fn large_nested_units_directory_does_not_trip_inventory_limit() -> Result<()> {
+    let ws = GitWorkspace::new().await?;
+    let empty = ws
+        .run_checked(&["hash-object", "-w", "--stdin"], None, Some(b""))
+        .await?;
+    let empty = empty.trim();
+    let mut rows = String::new();
+    let pad = "p".repeat(200);
+    for n in 0..5000_u32 {
+        rows += &format!("100644 blob {empty}\t{pad}-{n:04}\n");
+    }
+    let misc = ws
+        .run_checked(&["mktree"], None, Some(rows.as_bytes()))
+        .await?;
+    let units = ws
+        .run_checked(
+            &["mktree"],
+            None,
+            Some(format!("040000 tree {}\tmisc\n", misc.trim()).as_bytes()),
+        )
+        .await?;
+    let root = ws
+        .run_checked(
+            &["mktree"],
+            None,
+            Some(format!("040000 tree {}\tunits\n", units.trim()).as_bytes()),
+        )
+        .await?;
+    let who = CommitIdentity {
+        name: "test".into(),
+        email: "test@example.invalid".into(),
+    };
+    let commit = ws
+        .commit_tree(root.trim(), &[], "nested", &who, Time::UNIX_EPOCH)
+        .await?;
+    assert_eq!(ws.first_unit(&commit).await?, None);
+
+    // Adding a real unit.toml is still discovered cleanly.
+    let demo = ws
+        .run_checked(
+            &["mktree"],
+            None,
+            Some(format!("100644 blob {empty}\tunit.toml\n").as_bytes()),
+        )
+        .await?;
+    let both = format!(
+        "040000 tree {}\tdemo\n040000 tree {}\tmisc\n",
+        demo.trim(),
+        misc.trim()
+    );
+    let units = ws
+        .run_checked(&["mktree"], None, Some(both.as_bytes()))
+        .await?;
+    let root = ws
+        .run_checked(
+            &["mktree"],
+            None,
+            Some(format!("040000 tree {}\tunits\n", units.trim()).as_bytes()),
+        )
+        .await?;
+    let commit = ws
+        .commit_tree(root.trim(), &[&commit], "unit", &who, Time::UNIX_EPOCH)
+        .await?;
+    assert_eq!(
+        ws.first_unit(&commit).await?.as_deref(),
+        Some("units/demo/unit.toml")
+    );
+
+    // A gitlink named unit.toml whose target commit is absent locally is still detected.
+    let absent = "1".repeat(40);
+    let sub = ws
+        .run_checked(
+            &["mktree"],
+            None,
+            Some(format!("160000 commit {absent}\tunit.toml\n").as_bytes()),
+        )
+        .await?;
+    let units = ws
+        .run_checked(
+            &["mktree"],
+            None,
+            Some(format!("040000 tree {}\tsub\n", sub.trim()).as_bytes()),
+        )
+        .await?;
+    let root = ws
+        .run_checked(
+            &["mktree"],
+            None,
+            Some(format!("040000 tree {}\tunits\n", units.trim()).as_bytes()),
+        )
+        .await?;
+    let commit = ws
+        .commit_tree(root.trim(), &[&commit], "sub", &who, Time::UNIX_EPOCH)
+        .await?;
+    assert_eq!(
+        ws.first_unit(&commit).await?.as_deref(),
+        Some("units/sub/unit.toml")
+    );
     Ok(())
 }
 
@@ -2938,6 +3257,105 @@ async fn an_evt_made_again_after_the_attempt_was_saved_stops_the_push() -> Resul
     assert!(stated(&hub, LANDED).is_empty());
     assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
     assert!(health(&fleet).await?.contains(REMADE));
+    running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#5255: every other request waits behind an ask, so it does not wait for the lease of
+/// another holder.
+#[tokio::test]
+async fn an_ask_does_not_wait_for_the_lease_of_another() -> Result<()> {
+    let (fleet, _) = Fleet::on_memory(Work::Silent).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let hub = fleet.hub("lander");
+    let other = hgl_ai_kit::lock_acquire(hub, KEY, "other", seconds(200)).await?;
+    // The clock stands still.
+    let reply = fleet.ask("coordinator", fleet.landing()).await?;
+    not_now(&reply, "is held by other");
+    assert!(other.release().await?);
+    let next = fleet.landing().id("land-34-2");
+    let reply = fleet.ask("coordinator", next).await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#5255: the drop could not begin, and the repository is followed when the kit asks
+/// again. A dispatch document would say that this lander had served it.
+#[tokio::test]
+async fn a_drop_that_did_nothing_makes_no_queue_of_a_repository_followed_since() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    let (_lander, mut running) = fleet.start(fleet.site()).await?;
+    hub.cut(KEY, 0);
+    let item = json!({"repo":"demo","pr":34,"head":fleet.rig.staged.head,"at":1,"id":"land-34"});
+    let body = json!({"way":"drop","item":item,"reason":"stuck"});
+    let request = Draft::new("req.lander.override", body).id("drop-1");
+    let (reply, changed) = tokio::join!(fleet.ask("operator", request), async {
+        running.wait(|s| s.deferred.len() == 1).await;
+        let changed = follow::settings(&fleet, "followed=true");
+        fleet.clock.advance(seconds(30));
+        changed
+    });
+    changed?;
+    let reply = reply?;
+    assert_eq!(reply.state, Said::Refused, "{reply:?}");
+    assert!(reply.reason.unwrap().contains("another lander"));
+    assert_eq!(fleet.hub("lander").doc_get(KEY).await?, None);
+    assert!(!health(&fleet).await?.contains("holds a lease"));
+    running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#5255: the save of an ask fails, and so does letting go of the lease. That is this
+/// lander's own lease, so the ask does not wait for its end.
+#[tokio::test]
+async fn an_ask_takes_back_the_lease_that_its_own_lander_could_not_let_go() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Silent).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let reply = fleet.ask("coordinator", fleet.landing()).await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    let writes = || hub.writes().into_iter().filter(|w| w.name == KEY);
+    let token = |w: hgl_ai_kit::Doc| w.value["_lease"]["token"].clone();
+    let before = fleet.hub("lander").doc_get(KEY).await?.map(token);
+    let known = writes().count();
+    // The save, then the release.
+    hub.cut(KEY, 0);
+    hub.cut(KEY, 0);
+    let next = fleet.landing().id("land-34-2");
+    // The clock stands still.
+    let reply = tokio::select! {
+        biased;
+        reply = fleet.ask("coordinator", next) => reply?,
+        () = idle.notified() => panic!("the ask waits for its own lease"),
+    };
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    let after = fleet.hub("lander").doc_get(KEY).await?.map(token);
+    assert_ne!(after, before);
+    // No write let the lease go.
+    assert!(writes().skip(known).all(|w| w.value["_lease"].is_object()));
+    running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#5255: a dropped head whose fence cannot be read is met after EVT was made again. The
+/// copy of the old EVT cannot say whether the branch came back since, so nothing is decided.
+#[tokio::test]
+async fn a_lost_fence_is_not_judged_by_the_evidence_of_another_evt() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let ask = async |who: &str, id: &str| fleet.ask(who, fleet.landing().id(id)).await;
+    ask("owner", "owner-1").await?;
+    dropped(&fleet, "owner-1", "drop-1").await?;
+    // Its save moves the fence to its document.
+    assert_eq!(ask("owner", "owner-2").await?.state, Said::Accepted);
+    let head = &fleet.rig.staged.head;
+    let fence = format!("doc.lander.fence.demo.34.12.{head}");
+    unread::spoil(&fleet, &fence, &json!("text")).await?;
+    hub.remake_stream("EVT");
+    let reply = ask("coordinator", "late-1").await?;
+    not_now(&reply, "not known to be of this EVT");
+    assert_eq!(fleet.asks().await?[0]["request"], "owner-2");
     running.stop().await?;
     Ok(())
 }

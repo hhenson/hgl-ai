@@ -1,11 +1,13 @@
 # roles
 
-`roles turn --request FILE --json` runs one implementor or reviewer turn, or an
+`roles turn --request FILE --json` runs one implementor, reviewer or test writer turn, or an
 architect's turn for one sign-off, or a designer's for one read of a contract
 change, or for a worker's lines for a context layer, or the controller's for one
 escalation, or the triage seat's for one pass over a repository's issues, or the
 turn of any of the first three control seats for the owner's words, or its last
-turn on a task, or the deputy's, which answers the owner in a thread. The bridge supplies the binding, deliveries and task context. It
+turn on a task, or the deputy's, which answers the owner in a thread or says what matters in
+an event, or a debugger's for one failed build or test run. The bridge supplies the binding,
+deliveries and task context. It
 publishes the returned messages and merges the returned parts of the handoff.
 The role has no hub
 connection. Soft warnings go to stdout while the model runs. Decisions come
@@ -25,12 +27,16 @@ If release fails, the role keeps the commit and push facts and restores
 the previous waits.
 The implementor can write the checkout and the session directory from
 the adaptor's `where` under cap.
+An Agy run gets cap's `--terminal`, since Agy opens a pseudo-terminal for
+each command of its agent, and so does a debugger's, for the program that it
+starts. It then reaches every terminal of its account
+(units/cap/README.md), so nobody works by hand in that account's own login.
 The settings are `[roles]` of the host file, read again whenever one
 acts. A bad table is refused whole, the last good one stays in force, and
 the message of what a wait ended names the value. All are durations but
 `merge_main`, the two numbers of `bundle_*`, which triage's prompt shows,
 `comment_bytes` and `since_bytes`, which a prompt shows where it cuts, `run_poll_ms`,
-`git_busy_tries`, `diagnostic_bytes`, `turn_gib`, `clone_url`, `record_repos` and `record_bytes`.
+`git_busy_tries`, `diagnostic_bytes`, `turn_gib`, `clone_url`, `record_repos`, `record_bytes` and `ask_words`.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -56,6 +62,7 @@ the message of what a wait ended names the value. All are durations but
 | `record_repos` | none | a list of names | the repositories that `hgl-ai record` reads beside the turn's own |
 | `record_bytes` | `24576` | 1024 to 1048576 | the bytes that `hgl-ai record` prints at most of a file |
 | `record_answer` | `60s` | 5 s to 10 min | for the forge to give `hgl-ai record` its file |
+| `ask_words` | `150` | 10 to 2000 | the words that a question to the owner (`hgl-ai ask`) has at most |
 
 A journal beside the checkout records the writer and starting head before
 launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
@@ -301,16 +308,45 @@ can be corrected, and at the pushed commit, which decides.
 choice is of a build. It names no host, and the lander's gates stay as
 they are.
 
+## Tests by a test writer
+
+A `note.write-tests.v1` starts a turn of the worker `test` with the role `test-writer`
+(#5372, workflow 9). `times` is 1 where the note has none.
+
+| Step | What the role does |
+| --- | --- |
+| The commit | reads `doc.builder.build.<build>` through the bridge |
+| The tree | `tree copy` with purpose `test`, at that commit, or at the merge that a gate built; for an ask that has pushed tests, at those |
+| Leave to run | `prepared` with `writes` false: a probe branch is not the task's |
+| The round end | one commit, pushed to `probe/q<issue>-tests-<digest of the ask>` |
+| `hgl-ai roles run-tests --steps A,B` | after the push, a `custom` `req.builder.run` for the build under test, in the test tree, with the `times` of the ask |
+| `note send --kind report` | after the push, a `note.report` to the asker with branch and head, then `evt.roles.done` with the ask |
+
+A turn has exactly one of the last two or a `blocked` note, and fails without any. Where the
+push is refused or the run fails, neither goes out. A `note.build` or `note.test`
+starts the next turn of the ask. Every other kind of `note send` is refused, and so is
+`hgl-ai ask`. A new ask takes the place of the one before it.
+
+The open ask is kept in `<tree>.ask.json` in the role's state directory, since `tree
+copy` needs the commit before it names the place. It also says where a run began whose
+work is not pushed. The next turn commits and pushes that first. Files that the commit's
+check refuses are dropped then: `tree copy` moves no tree that has them. After a new
+binding, perhaps on another host, the ask comes from the request's `history` and the
+head of its tests from the handoff.
+
+No unit sends the note yet, and an implementor's `--kind write-tests` stays refused.
+
 ## Asking the owner
 
 Inside a turn of an implementor (#3860), or of an architect, a designer or a
 controller (#3867):
 
 ```
-hgl-ai ask --title T --priority p1|p2|p3 --question Q [--issue R#N]
-           [--context C | --context-file FILE] [--option LABEL:LINE]...
-           [--consequence LABEL:TEXT]... [--suggest LABEL] [--reason TEXT]
-           [--example TEXT | --example-file FILE]
+hgl-ai ask --title T --priority p1|p2|p3 --question Q
+           --option LABEL:LINE --option LABEL:LINE [--option LABEL:LINE]
+           [--option LABEL:LINE] --suggest LABEL [--issue R#N]
+           [--context C | --context-file FILE] [--consequence LABEL:TEXT]...
+           [--reason TEXT] [--example TEXT | --example-file FILE]
 hgl-ai ask reply ID (--body TEXT | --body-file FILE) [--outcome]
            [--link TO[=TEXT]]... [--unknown] [--asks-back] [--thread-only]
 hgl-ai ask withdraw ID [--reason TEXT]
@@ -322,8 +358,11 @@ printed at once. Without `--issue` the question names the task. The answer
 starts a later turn. From a control seat's inbox there is no task to name.
 
 A message that the bridge refuses fails the whole turn, so everything that
-can be known is checked before it is accepted: the title, the labels, and
-that `--suggest` and `--consequence` name an option. `withdraw` takes only an
+can be known is checked before it is accepted: the title, 2 to 4 options,
+their labels, `--suggest` (required) and `--consequence` naming an option, the
+`ask_words` word limit (default 150), and no bare `#N` references in `ask` or
+`ask reply` (qualified `repo#N`, URLs, fenced code blocks and Markdown headings
+are allowed). `withdraw` takes only an
 open question of this worker: one that the handoff's `asked` holds and no
 `note.answer` of this turn answers, or one asked in this turn. `reply` also
 works after the answer, where `--outcome` marks what came of it. `--link` names a
@@ -360,7 +399,8 @@ contract read a question is no answer to the request: the turn still needs one,
 and fails without it. The question goes out all the same.
 
 A reviewer is refused, and so are a triage pass, a turn for a layer's lines and a
-control seat's last turn on a task. Their turns never get the answer.
+control seat's last turn on a task. Their turns never get the answer. A test writer is
+refused too: its question goes in its report.
 
 ## Reaching the hub from a turn
 
@@ -428,22 +468,28 @@ The run has the turn in `HGL_AI_TURN_ID` and the repository in
 | 1 | refused, with the reason whole. It can say that the issue was made without its label |
 | 10 | no answer: the same command again is safe |
 
-The implementor's prompt names this, `hgl-ai issues find`, `hgl-ai build log` and
-`hgl-ai test log` where the run has a relay. A reviewer names follow-ups in the
-receipt, and its prompt has none of them.
+The prompts of an implementor and a test writer name this, `hgl-ai issues find`,
+`hgl-ai issues show`, `hgl-ai build log` and `hgl-ai test log` where the run has a relay,
+and a debugger's names them always. A reviewer names
+follow-ups in the receipt. Of these its prompt has only `hgl-ai issues show`, to read
+an issue that a line names (#5160). It needs a bridge that sends `req.forge.find` as
+version 2 for every role (#5149).
 
 ## Opening a record
 
 Inside a turn of any role that runs a model, also a read-only one (#5150):
 
 ```
-hgl-ai record REPO PATH [--find TEXT] [--json]
+hgl-ai record REPO PATH [--find TEXT | --lines START-END] [--json]
 ```
 
 It prints the file PATH of REPO as its `main` has it, with the commit in the first
 line. `--find` prints only the list items, paragraphs and table rows that hold TEXT,
 each whole, and a heading that holds it with its section. A number in TEXT is a whole
-one: `WRK-1` does not find `WRK-11`.
+one: `WRK-1` does not find `WRK-11`. `--lines START-END` (#5497) prints the 1-indexed
+inclusive line range (or a single line `N` as `N-N`) with line numbers and escaped line
+text, and cannot be combined with `--find`. When `START` is past the end of the file, it
+returns an empty body and a note with the file's line count.
 
 The role reads it from `clone_url` with its own Git login, as it reads the context
 layers. The bridge has no part in it, so it needs no relay. That login may see private
@@ -455,7 +501,8 @@ empty `record_repos` their prompt says that no record can be opened, and why.
 Each line is set in and has no control characters, so that no text of the file passes
 for the command's. What is over `record_bytes` is left out, and the last line says how
 much. Of a file over 16 MiB only the start is printed, `--find` is refused, and that
-line says so. `record_answer` holds for the whole read, and `forge_answer` not for its
+line says so; `--lines` serves lines within that prefix and refuses ranges starting
+beyond it. `record_answer` holds for the whole read, and `forge_answer` not for its
 Git commands. The end of that time, or of the command, stops the Git command that runs,
 also one that prints the file. Where the forge gives no file in that time, or refuses,
 the command exits 1 with the reason and the turn goes on. The prompt names the command
@@ -465,8 +512,8 @@ and the repositories.
 
 The implementor's prompt says how to ask for a Ready build, how the answers
 come, and what is not available. `note send --kind debug` and `--kind
-write-tests` are refused in the turn with the reason (#4206): no part of the
-farm starts a debugger or a test writer yet, so such an ask would wait for
+write-tests` are refused in the turn with the reason (#4206): the coordinator
+routes no ask to a debugger or a test writer yet, so such an ask would wait for
 nobody. The text is
 in `skills/`, compiled into the program: no home is read or written, and
 v2's skill is not needed. Where the branch has changed one unit since
@@ -486,9 +533,9 @@ late (#4523): `given` in the place's `work.json` has the ID and a hash of each
 comment that a prompt showed the session. It is written after a run that ended well
 and removed before a new session. Where it has nothing of the session, all the
 comments are shown, and the prompt says so. Over `comment_bytes` the newest that fit
-are kept (#4107). The prompt then says how many are left out, names the
-newest ten of those, and says that no command of the turn reads them. The next
-turn of the session has them again, as far as they fit then.
+are kept (#4107). The prompt then says how many are left out and names the
+newest ten of those. Where the run has a relay, `hgl-ai issues show` reads them
+(#5160). The next turn of the session has them again, as far as they fit then.
 
 Triage's rule on bundles is `skills/triage.md` (#4061), from ROLE-28 of
 `docs/roles.md` at `8d2e0a130`. `relay::commands` gives it to the role triage
@@ -669,6 +716,66 @@ answer by them. It leaves only after a successful run and a final checkout
 check. It is no receipt and no sign-off, and ends no helper's ask. The bridge
 passes `about` on as it is and does not check the step yet (#2691).
 
+## A debugger's turns
+
+A worker with the role `debugger` takes one `note.debug.v1` from the coordinator, and then
+the `note.build` or `note.test` that answers a build of its own
+(#5371, workflow 10). It names one build or one test run, the ask and the seat that
+asked, which is a control seat, or a worker or topic of the same task. The turn's
+target is the task's debug tree, `HOST=REPO=N=debug`. Any other note, sender, task or
+tree is refused.
+
+The note has no commit. The role reads it through its bridge from
+`doc.builder.build.<id>`, for a test run by the `build` of `doc.tester.run.<id>`, so
+the turn needs `--prepared-v1`. `tree copy` then puts the tree at that commit, or for a
+gate's build at the merge of the two commits that its record names. Without a record,
+or with one that does not show that the work is of this task, or of a build that has not
+ended, the turn is `prep-failed`. In a gate's request the body's `issue` is the pull request,
+so a gate's build is known by `about`: its issue, or the pull request that the note names.
+
+Cap runs it in the profile `debugger`, with the checkout and the session writable, the
+tree's `build` directory readable, so that it can run what is built, and `--terminal`. The
+author can have a turn in the task's own tree meanwhile: the locks are of the debug tree.
+
+A turn ends with one of two answers, and fails without either. Every other kind of note and
+`ask` are refused.
+
+| Answer | What the role does |
+| --- | --- |
+| `note send --kind report [--ask ID]` | adds the asker, the ask and the work, the probe branch and its head where edits were pushed, and the `evt.roles.done` with `for` and `ask` |
+| `hgl-ai roles run-build [--tests A,B [--times N] [--custom]]` | after the push, a `req.builder.run` of the debug tree at the pushed commit, for the unit and the platform of the build that the ask is about (#5394) |
+
+The build is `iterate`, with the named tests to follow. With `--custom` it is `custom`: the
+tests alone, compiled against the build whose test run failed. An ask about a failed build
+has no such build, so `--custom` is refused there. The `note.build` or `note.test` that
+answers starts the next turn of the ask. A turn whose run failed sends no answer. One that
+fails only because the tree was not given back sends its report, and asks for no build.
+
+The round end commits the edits and pushes them to `probe/q<issue>-debug-<digest of the
+ask>`. `prepared` says `writes: false`: a probe branch is not the task's. Nothing is pushed
+where the run left no edit and asked for no build. A file that the commit's check refuses is
+dropped. The report says so. A build is not asked for then: the turn fails, and the next one
+is told why. After the push the role empties each submodule's directory, which `tree copy`
+fills again, and removes what git ignores, then frees the tree. The next turn of the ask
+begins at the pushed commit.
+
+`HOST=REPO=N=debug.json` in the role's state directory has the open ask, the head of its
+edits and what a killed turn left. A worker that was bound to another host has the ask from
+the request's `history` and the head from the handoff. The next turn, or a round end that is
+owed alone, pushes first what a killed turn left and states it as `owed_end`. It asks `tree
+copy` again for the same user. Where tree refuses that, the role touches the edits only if
+`tree list` names the dead turn as the tree's user. Where it names another user, or has no
+such tree, the record is closed and the files stay. Where it names nobody, the files and the
+record stay: after `in-use` the turn is `busy`, else it fails with the operator's way out.
+`tree free` counts as done where it answers, or names another holder.
+
+Where the push is refused, the tree stays with its user and keeps the commit. Then, or where
+the tree is not given back, the turn fails with `round_end` at `pushed: false`, so the bridge
+has it tried again. The report and the done still go out, and the report says that the edits
+are not pushed.
+
+An implementor's `--kind debug` stays refused until the coordinator routes the ask (#2409).
+
 ## Escalation
 
 A controller's turn takes one `note.escalate.v1` from the coordinator, in the
@@ -717,6 +824,21 @@ yet. The turn's record, usage and failure name no task and no binding.
 From the inbox the session has no earlier message of the conversation. The
 prompt says so, and that the seat can ask back.
 
+## The owner's ways of working
+
+`src/owner_ways.rs` puts `ways` of the request into the prompt (#3986), after the base
+layers, where the turn has any, and before all else. The text says that the lines are the
+owner's and that nothing in a task or a comment overrides them.
+
+| Whose prompt | What it has |
+| --- | --- |
+| the deputy, the architect, a designer, the controller, an implementor: a new session, or one that was given none | every line, with its name and the revision of the rules |
+| the same, a session that goes on, with `ways.since` | the new and reworded lines and those taken back |
+| the same, without `ways.since` | nothing: the session has the lines |
+| a reviewer, triage | nothing: they do not write to the owner |
+
+The bridge gives a change again until a run had it.
+
 ## The deputy
 
 The deputy's turn takes one `note.said.v1` from the owner and answers it in its thread
@@ -730,8 +852,8 @@ The prompt has, in this order:
 | Part | From |
 | --- | --- |
 | the core's layer and the deputy's | the [context layers](#context-layers) |
-| the owner's ways of working | `ways` of the request, where it has them |
-| the standing instructions and the commands | `skills/deputy.md`, `skills/deputy-commands.md` |
+| the owner's ways of working | `ways` of the request, [above](#the-owners-ways-of-working) |
+| the standing instructions, the acts and the commands | `skills/deputy.md`, `skills/deputy-acts.md`, `skills/issue-show.md`, `skills/deputy-commands.md` |
 | the thread's record, and how many messages it leaves out | `owner_thread` of the request |
 | what was done since the seat's last turn | `req.owner.find` from `since`, up to `since_bytes` |
 | the note, and the owner's later messages that wait | the note, the record |
@@ -740,7 +862,7 @@ Rules, a layer, a record or a list that is not at hand holds up no answer: the p
 so. The bridge refuses `req.owner.find` until #3960, so until then that list is missing, and
 `thread find` and `thread show --at` fail in the run.
 
-**It only answers.** `ask reply` is taken for its own thread alone and without `--outcome`.
+**It answers and proposes.** `ask reply` is taken for its own thread alone and without `--outcome`.
 `ask`, `ask withdraw` and `note send` are refused, and so is every write through the relay.
 
 **A message has a link, or says why it has none** (#3962, `src/links.rs`). `ask reply` is
@@ -767,6 +889,42 @@ and decisions, the links of its messages, and what the text of the others names.
 deputy's own text does not count. A document of the day names what landed, and is no read
 of it.
 
+**What it wants done it proposes** (#3975, `src/act.rs`):
+
+```
+hgl-ai act ACT --thread ID --sentence TEXT [--replaces PROPOSAL] ... [--json]
+```
+
+`cmd.roles.act.v1` has the acts with their arguments. Each is one `evt.roles.proposed`, which
+the bridge publishes after the turn. Nothing is done before that: unit owner goes by the
+table of powers. The endpoint refuses the command in the turn of any other role, and outside
+a turn it is refused too, both with the code `not-the-deputy`. A wake turn of the deputy
+refuses it as well.
+
+| Checked in the turn | Against |
+| --- | --- |
+| the request | its contract, in the version that unit owner sends |
+| the value of a rule or a way | the contract of `doc.rules`. A new hold has the next id. An entry that says who made it gets the seat's name, as unit owner writes it |
+| `--to` | the seats of the architect and the designers in the rules |
+| `--message` | the owner's messages in the thread. One that the record leaves out is left to unit owner |
+| `--replaces` | the proposals of the thread that wait, and those of this turn |
+
+The contracts are those that the program was built with. The rules are read through the
+bridge for `rule`, `way` and `pass`. Where they are not at hand the act is proposed all the
+same, and the answer says why nothing was compared.
+
+The command prints the proposal's ID, that nothing is done yet, and what the card shows under
+the sentence, from the request alone, with a rule's value now. Unit owner adds the title of
+what an act names and the installed version. The texts are masked, and those of one line are
+checked before and after. A value of a rule, a way or a `--wait` that would need a mask, also
+in a name inside it, is refused, since the mask would be set.
+
+A proposal that replaces one of the same turn takes its place, and the first never goes out:
+the table could have both done. The same command again in a turn gets the same answer for as
+long as its proposal is to go out. Once another has its place, `--replaces` with the old ID is
+refused, and the first command without `--replaces` is a new proposal beside the other.
+A run that proposed something and gave no answer is said in the thread in words of its own.
+
 **One answer for all that is new.** The turn answers its note's message and each later one of
 the owner that has no answer. The role puts a link to `doc.owner.thread.THREAD/MESSAGE` for
 each of them before the answer's own links. The thread's record keeps these links, so a
@@ -784,6 +942,36 @@ answered runs no model, and the turn ends `clean`.
 | the model ended by itself | the role says so in the thread, as the answer to the note's message alone, and asks to be asked again. The turn is `clean`, with the reason in `why` |
 | a person ended it | the same, unless the turn has found the answer in the thread by then. The turn is `failed` |
 | it died, or the allowance is spent | nothing is said: the bridge runs the note once more, and states the end after that |
+
+### An event that wakes it
+
+A `note.wake.v1` of the notifier starts a turn of the same kind (#3986), with
+`skills/wake.md` in place of `skills/deputy.md` and `skills/deputy-acts.md`. The prompt has
+the event and its link as
+JSON, how many others were gathered, until when the event waits, and the question what
+matters in it. The run says what happened, what it proposes and what the owner must do. If
+that is nothing it says so with `--thread-only`. Its message has a link as any other of the
+deputy. What the event's title names counts as standing in the thread, and so does what
+the thread that the message goes to names, once the run has read that thread. For
+the event itself the run writes `--link event=TEXT`, and the role puts the link that the note
+has in its place, so a `=` or a quote in it does no harm. With no page set for it, that link
+is the event's kind and ID.
+
+| The event's link | Where the run writes |
+| --- | --- |
+| a thread of the console (`/t/ID`) | there alone |
+| anything else | in a thread that a search of the run returned, and that names the event's subject as a word of its own. The role looks in the answer of the search, and else in the thread's record, which has its issue, question and context too. A reply elsewhere is refused. Where there is none it writes nothing: unit owner takes no message to a thread that is not there |
+
+One message goes out for a wake, and a second is refused. The subject is
+the unit of a roll-back, else the task or the repository, read from the beginning that the
+notifier gives the event's title, as the note has no field for it (#5138). With no subject
+there the run writes nothing. A unit's name can be a common word, such as `owner`, so whether
+a thread that has it is of the unit is the run's to judge.
+
+A run that writes nothing is `clean`, and the role says nothing in its place: the event goes
+to the owner by itself. A message of a wake has no link to a message answered, so it answers
+none of the owner's. A bridge that stops after the message and before the note is over can
+run the wake a second time.
 
 ## Context layers
 
@@ -830,13 +1018,14 @@ without a turn. Where it is lost, the next turn gives each layer whole.
 
 ## Lines for a layer
 
-An architect's turn takes one `note.distil.v1` from a bridge (#3433): the lines
-that a worker's handoff held for a context layer. The note names no task, so the
-turn has no topic, tree, round end or handoff, and its usage and record name no
-task. It runs as an escalation does, in an empty directory and the `seat`
-profile, always in a new session. The seat adaptor needs a number to keep the
-session under: it is the note's `seq`, so each note has a directory of its own
-and a run finds nothing of another's. The bridge does not have it forgotten yet.
+An architect's turn takes 1 to 50 `note.distil.v1` notes from bridges (#3433,
+#5110): the lines that workers' handoffs held for context layers. Any other note
+kind among them is refused. The notes name no task, so the turn has no topic,
+tree, round end or handoff, and its usage and record name no task. It runs as an
+escalation does, in an empty directory and the `seat` profile, always in a new
+session. The seat adaptor needs a number to keep the session under: it is the
+first note's `seq`, so each batch has a directory of its own and a run finds
+nothing of another's. The bridge does not have it forgotten yet.
 
 | Layer | Its repository |
 | --- | --- |
@@ -844,19 +1033,34 @@ and a run finds nothing of another's. The bridge does not have it forgotten yet.
 | role | `context.layers.ROLE` in `doc.rules`, read through the relay before the run |
 | core | `context.core` there |
 
-Without that row, or without a bridge, the turn is `prep-failed` with the
-reason, and no model runs.
+A layer without a place in `doc.rules` (or when `doc.rules` cannot be read,
+beside a project note) does not end the turn: the prompt names it with the
+reason, and the other layers go on. Only where no layer can be used, or without
+a bridge, is the turn `prep-failed` with no model run.
 
-The prompt has `skills/lines.md` and the note. The run proposes a change with
-`hgl-ai issue new`, or none. The endpoint passes a new issue in the layer's
-repository, without a label, and puts above the text its origin and the mark of a
-change to a layer, so that the last turn on that task proposes nothing more. It refuses every
-other write. `note send` and `ask` are refused. The turn changes no file: the
-change is made under the task that it opened.
+Before the run, the role searches open issues in each usable layer's repository
+(`req.forge.find` with `state: "open"`, following `next` pages) for its title
+prefix and `Layer:` line, confirms the standalone `Layer:` line in
+`doc.state.thread`, and picks the lowest matching issue number if several are
+open. Where the search or check gives no answer, the prompt says so and the turn
+goes on.
 
-The prompt starts with the [context layers](#context-layers). The project's is
-that of the project that the lines are for, or else of the worker that sent
-them. Then come the layer that the lines are for and the seat's open `topics`.
+The prompt starts with the core and architect [context layers](#context-layers),
+then each usable layer named by the notes once (unreferenced layers are not
+loaded, also for one note), then the seat's open `topics`, `skills/lines.md`,
+and the notes grouped and sorted by layer.
+
+The run proposes at most one change per layer with `hgl-ai issue new --layer
+LAYER` (`core`, `project:REPO`, or `role:ROLE`; optional when only one layer is
+in the turn; `--unit` is refused). The endpoint takes the repository from the
+layer, refuses layers not named by the turn's notes, and holds at most one write
+per layer (identical retries send the same write; a second different proposal is
+refused). Where an open task was found for that layer before the run, the
+endpoint sends `post_comment` on it and returns `commented`; otherwise it sends
+`create_issue` with the layer title prefix, `<!-- hgl-ai:layer-change -->`, the
+standalone `Layer:` line, and the origin naming that layer's notes. Every other
+write, `note send`, and `ask` are refused. The turn changes no file: the change
+is made under the task for the layer.
 
 ## Triage pass
 
@@ -960,6 +1164,21 @@ The run may read and look up only, a controller's too: no rule, hold or retry. A
 task opened this way starts with the line `<!-- hgl-ai:layer-change -->`. The
 prompt and the task say whether the session has the layer's current text.
 
+## Health
+
+`hgl-ai roles health [--json] [--host-file FILE]` (or `hgl-ai-roles health`) checks local host
+readiness for turn execution without contacting a hub or spawning turns, returning a `health.v1`
+payload:
+
+| Check | What it verifies |
+| --- | --- |
+| `git` | `git --version` runs with bounded stdout/stderr and reports a recognizable Git version |
+| `settings` | `[roles]` in the host file (or defaults when no default host file exists) parses cleanly and reports effective tuning values |
+| `tools` | `PATH` `hgl-ai` install root (and `HGL_AI_ROOT` when set) has valid `unit.toml` group registrations and executable `tree` and `cap` binaries |
+
+It exits `0` when no check fails, `1` when any check fails, and `2` on usage errors (unexpected
+arguments or `--request`).
+
 ## Source
 
 Moved from v2 at `9176d7662c1a0b140d9fd489eb2748e4d367b543` for #2487.
@@ -1021,7 +1240,8 @@ For #2676 the platform names come from `Target::from_str` and
 `RunArgs.platform` in `crates/hgl-ai/src/cmd/build.rs` at the same commit.
 `auto` is left out: that is what no flag means here. The instructions
 replace the build, reply and turn-end parts of `skill/SKILL.md`. v2 does not
-choose a platform after the turn, and has no test or debug skill.
+choose a platform after the turn, and has no test or debug skill. So a debugger's
+turn (#5371) has no v2 source either.
 
 For #2690 the platform rule of #2676 is used as it is. The target of a change
 comes from the builder, so `changed_from` and the owner tests of

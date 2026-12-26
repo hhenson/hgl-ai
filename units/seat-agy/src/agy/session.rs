@@ -96,16 +96,10 @@ fn local(root: &Path, relative: &Path) -> io::Result<PathBuf> {
     Ok(p)
 }
 
-// Kit keys start with worker., topic. or control. Keep the readable lowercase names.
-// Put mixed-case keys in a separate namespace with case-stable, bounded names
-// even on a case-insensitive volume. Use the same rule for tombstones.
+// Kit keys are always lowercase (`~<mask>` suffix for mixed-case repositories,
+// #2765), keeping session directories, locks and forgotten marks distinct even
+// on a case-insensitive volume.
 fn binding_path(login: &Path, path: PathBuf) -> io::Result<PathBuf> {
-    let key = path.file_name().unwrap().as_encoded_bytes();
-    let path = if key.iter().any(u8::is_ascii_uppercase) {
-        path.with_file_name(format!("case-{}", sha256_hex(key)))
-    } else {
-        path
-    };
     local(login, path.strip_prefix(login).unwrap())
 }
 
@@ -316,11 +310,18 @@ impl Drop for Lock {
 /// The lock beside the bindings. `None`: cap keeps this turn from it.
 fn lock_beside(login: &Path, b: &Binding) -> io::Result<Option<Lock>> {
     let file = binding_path(login, login.join("sessions/.locks").join(b.key()))?;
-    let opened = private_dir(file.parent().unwrap()).and_then(|()| open_lock(&file));
-    match opened {
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+    let locks = file.parent().unwrap();
+    match private_dir(locks).and_then(|()| open_lock(&file)) {
+        Err(e) if kept_out(&e, || locks.symlink_metadata().map(drop)) => Ok(None),
         file => Lock::new(file?).map(Some),
     }
+}
+
+/// Whether `e` is cap's refusal. Seatbelt lets mkdir answer that the directory exists,
+/// and refuses only the look at it (hgl-ai#5303).
+fn kept_out(e: &io::Error, look: impl FnOnce() -> io::Result<()>) -> bool {
+    let denied = |e: &io::Error| e.kind() == io::ErrorKind::PermissionDenied;
+    denied(e) || e.kind() == io::ErrorKind::AlreadyExists && look().is_err_and(|e| denied(&e))
 }
 
 /// Give the owner back the permissions a turn took from a directory.
@@ -659,12 +660,38 @@ fn encode_tag(tag: &Tag) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn conversation(dir: &Path, id: &str) -> io::Result<PathBuf> {
+/// The forms of a conversation's file: agy 1.6 writes a SQLite database, earlier ones a
+/// message (hgl-ai#5313). A database's log has what is not written back yet.
+const DB: &str = "db";
+const PB: &str = "pb";
+const LOG: &str = "db-wal";
+
+/// The file of `id` in the form `form`. Its own name may be anything a turn left there.
+/// No reader follows it.
+fn conversation_as(dir: &Path, id: &str, form: &str) -> io::Result<PathBuf> {
     if !id_ok(id) {
         return Err(io::Error::other("invalid conversation id"));
     }
-    // Its own name may be anything a turn left there. No reader follows it.
-    Ok(local(dir, Path::new(CONVERSATIONS))?.join(format!("{id}.pb")))
+    Ok(local(dir, Path::new(CONVERSATIONS))?.join(format!("{id}.{form}")))
+}
+
+/// The file of `id`: the database if there is one.
+fn conversation(dir: &Path, id: &str) -> io::Result<PathBuf> {
+    let db = conversation_as(dir, id, DB)?;
+    match db.symlink_metadata() {
+        Ok(_) => Ok(db),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => conversation_as(dir, id, PB),
+        Err(e) => Err(e),
+    }
+}
+
+/// The form that a conversation with these bytes has.
+fn form_of(data: &[u8]) -> &'static str {
+    if data.starts_with(b"SQLite format 3\0") {
+        DB
+    } else {
+        PB
+    }
 }
 
 fn selected(dir: &Path, b: &Binding, session: &str) -> Result<Tag, Refusal> {
@@ -802,12 +829,30 @@ pub struct Exported {
     pub sha256: String,
 }
 
+/// Refuse a database whose log has what it does not have yet.
+fn written_back(conversation: &Path) -> io::Result<()> {
+    if conversation.extension().is_none_or(|form| form != DB) {
+        return Ok(());
+    }
+    match conversation.with_extension(LOG).symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(m) if m.is_file() && m.len() == 0 => Ok(()),
+        Ok(_) => Err(io::Error::other(
+            "the conversation is not written back to its file",
+        )),
+        Err(e) => Err(e),
+    }
+}
+
 /// Prefix the opaque vendor file with its id to restore its name on import.
 pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Exported, Refusal> {
     let (dir, tag) = hold_session(login, b, session)?;
     let mut bytes = format!("{}\n", tag.id).into_bytes();
     let content = conversation(&dir, &tag.id)
-        .and_then(|p| read(&p, MAX_BUNDLE - bytes.len() as u64))
+        .and_then(|p| {
+            written_back(&p)?;
+            read(&p, MAX_BUNDLE - bytes.len() as u64)
+        })
         .map_err(|e| Refusal::io("reading conversation", e))?;
     if content.is_empty() {
         return Err(Refusal::new("no-session", "empty conversation"));
@@ -1073,7 +1118,8 @@ fn keep(login: &Path, dir: &Held, now: DateTime<Utc>) -> io::Result<()> {
         let Ok(name) = entry.file_name().to_str() else {
             continue;
         };
-        if !name.strip_suffix(".pb").is_some_and(id_ok) {
+        let form = name.split_once('.');
+        if !form.is_some_and(|(id, form)| id_ok(id) && [DB, PB, LOG].contains(&form)) {
             continue;
         }
         let stat = statat(&from, name, AtFlags::SYMLINK_NOFOLLOW)?;
@@ -1134,6 +1180,51 @@ pub fn expire(login: &Path, keep: Duration, now: DateTime<Utc>) -> io::Result<()
     failed
 }
 
+/// Where a `forget` stages a transcript in the layout that seat-codex has. No `forget` of
+/// this adaptor writes it, so nothing here would ever clear it.
+pub const ENDING: &str = "sessions/.ending";
+
+/// What interrupted commands left under a login.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Leftovers {
+    /// The bindings whose import blocks export and turns, by directory name.
+    pub imports: Vec<String>,
+    /// How many entries [`ENDING`] has.
+    pub ending: usize,
+}
+
+/// Look for [`Leftovers`]. It only reads, and takes no lock: a lock would refuse a command
+/// that starts meanwhile. So an import that runs now can be among them. A binding whose own
+/// permissions a turn took is not: the next command gives them back before it looks.
+pub fn leftovers(login: &Path) -> io::Result<Leftovers> {
+    let entries = |relative: &str| -> io::Result<Vec<fs::DirEntry>> {
+        match fs::read_dir(local(login, Path::new(relative))?) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            entries => entries?.collect(),
+        }
+    };
+    let mut found = Leftovers {
+        ending: entries(ENDING)?.len(),
+        ..Default::default()
+    };
+    for entry in entries("sessions")? {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // No binding's key begins with a dot.
+        if name.starts_with('.') || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let closed = |e: &io::Error| {
+            e.kind() == io::ErrorKind::PermissionDenied
+                && entry.metadata().is_ok_and(|m| m.mode() & 0o700 != 0o700)
+        };
+        if transaction::check(&entry.path()).is_err_and(|e| !closed(&e)) {
+            found.imports.push(name);
+        }
+    }
+    found.imports.sort();
+    Ok(found)
+}
+
 /// Remove the binding's copy: its directory, and nothing of another binding. The names
 /// it held are noted, so that a forgotten session is not continued, and its conversations
 /// are kept until [`expire`] deletes them. `false`: there was nothing to forget.
@@ -1177,6 +1268,61 @@ mod tests {
 
     fn forget(login: &Path, b: &Binding) -> io::Result<bool> {
         super::forget(login, b, at(0))
+    }
+
+    #[test]
+    fn only_a_refused_look_makes_an_existing_directory_a_refusal() {
+        let no = || Err(io::ErrorKind::PermissionDenied.into());
+        let exists = io::ErrorKind::AlreadyExists.into();
+        assert!(kept_out(&exists, no));
+        assert!(!kept_out(&exists, || Ok(())));
+        assert!(!kept_out(&io::ErrorKind::NotFound.into(), no));
+        assert!(kept_out(&io::ErrorKind::PermissionDenied.into(), || Ok(())));
+    }
+
+    /// The test starts itself in a profile that hides the locks, as cap's does. A
+    /// builder's own sandbox allows no second one: there it checks nothing.
+    #[cfg(all(target_os = "macos", feature = "integration"))]
+    #[test]
+    fn seatbelt_keeps_a_turn_from_the_lock_beside() {
+        const LOGIN: &str = "SEAT_AGY_TEST_KEPT_OUT";
+        let b = Binding::from_value(&json!({
+            "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 12},
+            "number": 2,
+        }))
+        .unwrap();
+        if let Some(login) = std::env::var_os(LOGIN) {
+            assert!(lock_beside(Path::new(&login), &b).unwrap().is_none());
+            return;
+        }
+        if crate::agy::command::seatbelt() {
+            eprintln!("skipped: already in a sandbox");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let login = tmp.path().canonicalize().unwrap();
+        assert!(lock_beside(&login, &b).unwrap().is_some());
+        let name = std::thread::current().name().unwrap().to_owned();
+        let ran = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-D",
+                &format!("LOCKS={}", login.join("sessions/.locks").display()),
+            ])
+            .args([
+                "-p",
+                "(version 1)(allow default)(deny file* (subpath (param \"LOCKS\")))",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", &name])
+            .env(LOGIN, &login)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        let why = String::from_utf8_lossy(&ran.stderr);
+        assert!(
+            ran.status.success() && said.contains("1 passed"),
+            "{said}{why}"
+        );
     }
 
     /// The directories of the kept transcripts, by name.
@@ -1328,6 +1474,100 @@ mod tests {
             let rest = Path::new(CONVERSATIONS).strip_prefix(parent).unwrap();
             let file = outside.join(rest).join("C1.pb");
             assert_eq!(fs::read(file).unwrap(), b"data", "{parent}");
+        }
+    }
+
+    #[test]
+    fn a_database_is_a_conversation_like_a_message_file() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = worker();
+        let bundle = b"C1\nSQLite format 3\0first";
+        import_as(login, bundle).unwrap();
+        let dir = directory(login, &b).unwrap();
+        let file = dir.join(CONVERSATIONS).join("C1.db");
+        assert_eq!(fs::read(&file).unwrap(), bundle[3..]);
+        // What a turn left in the earlier form does not hide it.
+        fs::write(file.with_extension(PB), "earlier").unwrap();
+        assert_eq!(conversation(&dir, "C1").unwrap(), file);
+        assert_eq!(resume(login, &b, "C1", "model").ok().unwrap().1, "C1");
+        let out = login.join("bundle");
+        export(login, &b, "C1", &out).ok().unwrap();
+        assert_eq!(fs::read(&out).unwrap(), bundle);
+        let log = file.with_extension(LOG);
+        fs::write(&log, "").unwrap();
+        export(login, &b, "C1", &login.join("empty log"))
+            .ok()
+            .unwrap();
+        fs::write(&log, "not written back").unwrap();
+        let refused = export(login, &b, "C1", &login.join("later")).err().unwrap();
+        assert!(refused.error.contains("not written back"));
+
+        fs::write(file.with_extension("db-shm"), "shared memory").unwrap();
+        assert!(forget(login, &b).unwrap());
+        let mut kept: Vec<_> = ended(login)[0]
+            .read_dir()
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        kept.sort();
+        assert_eq!(kept, ["C1.db", "C1.db-wal", "C1.pb"]);
+    }
+
+    /// Whatever a turn left under a name of the conversation, an import replaces it: a
+    /// database would hide a message file, and an old log would change a new database.
+    #[test]
+    fn an_import_replaces_every_file_of_its_conversation() {
+        let leave: [fn(&Path); 3] = [
+            |p| fs::write(p, "left").unwrap(),
+            |p| std::os::unix::fs::symlink("/", p).unwrap(),
+            |p| {
+                fs::create_dir_all(p.join("in")).unwrap();
+                fs::set_permissions(p, fs::Permissions::from_mode(0o000)).unwrap();
+            },
+        ];
+        for bundle in [&b"C1\nSQLite format 3\0new"[..], b"C1\nnew"] {
+            for leave in leave {
+                let root = tempfile::tempdir().unwrap();
+                let login = root.path();
+                let b = worker();
+                import_as(login, b"C1\nfirst").unwrap();
+                let dir = directory(login, &b).unwrap();
+                let conversations = dir.join(CONVERSATIONS);
+                for form in [PB, DB, LOG, "db-shm"] {
+                    let file = conversations.join(format!("C1.{form}"));
+                    transaction::remove(&file).unwrap();
+                    leave(&file);
+                }
+                import_as(login, bundle).unwrap();
+                assert_eq!(conversations.read_dir().unwrap().count(), 1);
+                let out = login.join("bundle");
+                export(login, &b, "C1", &out).ok().unwrap();
+                assert_eq!(fs::read(&out).unwrap(), bundle);
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_import_restores_the_prior_database() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        // The longest id that there is.
+        let id = "C".repeat(128);
+        let file = |form| conversation_as(dir, &id, form).unwrap();
+        private_dir(file(DB).parent().unwrap()).unwrap();
+        fs::write(file(DB), "original").unwrap();
+        fs::write(file(LOG), "its log").unwrap();
+        for new in [&b"SQLite format 3\0new"[..], b"new"] {
+            let result = transaction::install(dir, &id, new, b"new tag", b"", |_| {
+                assert_eq!(fs::read(file(form_of(new)))?, new);
+                assert!(!file(LOG).exists());
+                Err(io::Error::other("mark installation failed"))
+            });
+            assert_eq!(result.unwrap_err().to_string(), "mark installation failed");
+            assert_eq!(fs::read(file(DB)).unwrap(), b"original");
+            assert_eq!(fs::read(file(LOG)).unwrap(), b"its log");
+            assert!(!file(PB).exists() && !dir.join(TAG).exists());
         }
     }
 
@@ -1610,6 +1850,26 @@ mod tests {
         let before = moved.read_dir().unwrap().count();
         assert!(write_at(&held.lock.0, "taken", b"x").is_err());
         assert_eq!(moved.read_dir().unwrap().count(), before);
+    }
+
+    /// #2816: captures are written privately (0600) and never through a symlink.
+    #[test]
+    fn captures_are_private_and_never_follow_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let held = prepare(login, &worker()).unwrap();
+        let file = held.write_capture(br#"{"summary":"ok"}"#).unwrap();
+        let meta = file.symlink_metadata().unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&file).unwrap(), br#"{"summary":"ok"}"#);
+
+        let outside = tempfile::tempdir().unwrap();
+        let captures = held.join("captures");
+        fs::remove_dir_all(&captures).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &captures).unwrap();
+        assert!(held.write_capture(br#"{"summary":"no"}"#).is_err());
+        assert_eq!(outside.path().read_dir().unwrap().count(), 0);
     }
 
     /// The record can be read and not replaced: what a turn saved meanwhile is

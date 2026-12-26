@@ -363,7 +363,7 @@ impl Row {
     }
 
     pub(super) async fn next(&mut self, hub: &dyn Hub, reading: &Reading) -> Result<()> {
-        let mut seats = reading.seats(hub).await?;
+        let mut seats = reading.seats(hub, &[&self.task]).await?;
         // Without its last number the earlier worker could pass for a new one.
         if let Some(why) = seats.unread.remove(&self.task) {
             return Err(Unreadable(why).into());
@@ -482,7 +482,7 @@ impl Journal {
             read: row.routing.untold_read().cloned().map(Box::new),
             word: None,
         };
-        for (key, doc) in &self.reading.seat_documents(hub).await?.docs {
+        for (key, doc) in self.reading.seat_documents(hub).await?.of(&task) {
             if let Some(seat) = in_force(key, doc, &task) {
                 end.add(seat);
             }
@@ -648,6 +648,7 @@ impl Handling<'_> {
         // What was issued before the end is on record before it.
         // The task is over, so nothing new goes out here.
         self.hand_back(hub, j, rev, 0).await?;
+        self.tell_controller(hub, j, rev).await?;
         if let Some(order) = j.row.closing.end.as_mut().and_then(|e| e.told.take()) {
             self.record_told(hub, &j.row.task, &order).await?;
             *rev = j.save(hub, Some(*rev)).await?;

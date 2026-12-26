@@ -5,7 +5,7 @@
 use super::*;
 use crate::{
     follow,
-    history::History,
+    history::{self, History, Remade},
     queue::Readable,
     redact::redact,
     schema,
@@ -15,7 +15,6 @@ use crate::{
 use hgl_ai_kit::{
     Changed, EventStep, Override, Place, clock::utc_stamp, hub::nats::MAX_MESSAGE_BYTES, way,
 };
-use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
@@ -25,12 +24,7 @@ use forge::Told;
 /// The bounds that `override-record.v1` gives for what a way set aside.
 const ENTRIES: usize = 64;
 const ENTRY: usize = 256;
-/// The room of the dropped parts in the whole list of what was set aside, and of one line.
-const LISTED: usize = 256 << 10;
-const LISTED_LINE: usize = 1024;
 const SHORTENED: &str = " (cut: the old document has the part)";
-/// The size at which a page of the plan is full. A document can have more than 1 MiB.
-const PAGE: usize = 256 << 10;
 const TOO_LARGE: &str = "the old document is too large for this record: the lander's private \
                          copy under this request has it whole";
 const LOST: &str = "the lander's saved queue was lost: ask again";
@@ -61,6 +55,7 @@ pub(crate) struct Renewal<'a> {
     /// The landing settings.
     pub file: &'a Value,
     pub history: &'a Mutex<History>,
+    pub mended: &'a Arc<Mended>,
     pub figures: &'a Figures,
     pub holder: &'a str,
     /// Asked last before the mark moves, before an event is stated and before the save. Its
@@ -175,6 +170,9 @@ struct Plan {
     lost: Vec<String>,
     /// The fences that the landing ends, each at its revision: a later one stays.
     fences: BTreeMap<String, Revision>,
+    /// The old document's own fences that the landing ends ([Journal::end_fences]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ended: Vec<Fence>,
     /// The pages of all that was set aside, of which the answer has as much as it can.
     listed: Vec<String>,
 }
@@ -182,6 +180,8 @@ struct Plan {
 struct Sorted {
     kept: Kept,
     landed: Option<Landed>,
+    /// The old document's fences that the landing ends, and those that were over.
+    ended: Vec<Fence>,
     lost: Vec<LandAsk>,
     /// The fault, the attempt and the asks.
     first: Vec<String>,
@@ -217,35 +217,94 @@ fn digest(value: &Value) -> String {
     digest[..16].into()
 }
 
-/// Write this list in documents under `name`, as it can be too long for one. Their names.
-async fn write_pages<T: Serialize>(hub: &dyn Hub, name: &str, all: &[T]) -> Result<Vec<String>> {
-    let mut pages = vec![Vec::new()];
+/// The most page keys kept directly in one directory (the plan or a directory page).
+/// Even with maximum-length repo and override IDs, 128 keys stay well inside a hub document.
+const DIR_PAGES: usize = 128;
+/// Deepest nested directory tree accepted when reading a plan (`128^8` pages).
+const MAX_DIR_DEPTH: usize = 8;
+
+/// Write this list in documents under `name`, as it can be too long for one. If there are more
+/// than [DIR_PAGES] pages, group their keys into directory pages so the plan itself stays small
+/// regardless of `page_bytes`.
+async fn write_pages<T: Serialize>(
+    hub: &dyn Hub,
+    name: &str,
+    all: &[T],
+    page_bytes: usize,
+) -> Result<Vec<String>> {
+    let mut pages: Vec<Vec<Value>> = Vec::new();
     let mut size = 0;
     for one in all {
         let one = json!(one);
-        size += one.to_string().len() + 1;
-        if size > PAGE {
-            pages.push(Vec::new());
-            size = one.to_string().len();
+        let len = one.to_string().len();
+        match pages.last_mut() {
+            Some(page) if size + 1 + len <= page_bytes => {
+                page.push(one);
+                size += 1 + len;
+            }
+            _ => {
+                pages.push(vec![one]);
+                size = 2 + len;
+            }
         }
-        pages.last_mut().expect("a page").push(one);
     }
     let mut names = Vec::new();
-    for page in pages.into_iter().filter(|page| !page.is_empty()) {
+    for page in pages {
         let page = Value::Array(page);
         let key = format!("{name}-{}", digest(&page));
         write_once(hub, &key, page).await?;
         names.push(key);
+    }
+    while names.len() > DIR_PAGES {
+        let mut next = Vec::new();
+        for chunk in names.chunks(DIR_PAGES) {
+            let dir = json!({"pages": chunk});
+            let key = format!("{name}-dir-{}", digest(&dir));
+            write_once(hub, &key, dir).await?;
+            next.push(key);
+        }
+        names = next;
     }
     Ok(names)
 }
 
 async fn read_pages<T: DeserializeOwned>(hub: &dyn Hub, names: &[String]) -> Result<Vec<T>> {
     let mut all = Vec::new();
-    for name in names {
-        let page = hub.doc_get(name).await?;
+    let mut open: Vec<(String, usize)> = names.iter().rev().cloned().map(|n| (n, 0)).collect();
+    while let Some((name, depth)) = open.pop() {
+        ensure!(
+            depth <= MAX_DIR_DEPTH,
+            "the plan directory is too deep at {name}"
+        );
+        let page = hub.doc_get(&name).await?;
         let page = page.with_context(|| format!("the plan has lost {name}"))?;
-        all.extend(serde_json::from_value::<Vec<T>>(page.value)?);
+        let (stem, want) = name
+            .rsplit_once('-')
+            .with_context(|| format!("invalid plan page name {name}"))?;
+        ensure!(
+            digest(&page.value) == want,
+            "the plan page {name} was changed"
+        );
+        if let Some(base) = stem.strip_suffix("-dir") {
+            let obj = page
+                .value
+                .as_object()
+                .filter(|obj| obj.len() == 1 && obj.contains_key("pages"))
+                .with_context(|| format!("invalid plan directory {name}"))?;
+            let children: Vec<String> = serde_json::from_value(obj["pages"].clone())?;
+            ensure!(!children.is_empty(), "empty plan directory {name}");
+            let prefix = format!("{base}-");
+            for child in &children {
+                ensure!(
+                    child != &name && child.starts_with(&prefix),
+                    "invalid plan directory entry {child} in {name}"
+                );
+            }
+            open.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
+        } else {
+            ensure!(page.value.is_array(), "invalid plan page {name}");
+            all.extend(serde_json::from_value::<Vec<T>>(page.value)?);
+        }
     }
     Ok(all)
 }
@@ -340,6 +399,45 @@ fn rows<T: DeserializeOwned>(
     read
 }
 
+/// One row of each gate, the last one: they are in the order asked for.
+fn last_of_each(gates: Vec<AskedOn>, dropped: &mut Vec<String>) -> Vec<AskedOn> {
+    let mut kept = Vec::<AskedOn>::new();
+    for gate in gates {
+        let AskedOn {
+            request,
+            unit,
+            platform,
+            ..
+        } = &gate;
+        let known = kept.len();
+        kept.retain(|old| !old.is_of(request, unit, platform));
+        if kept.len() < known {
+            let why = "a later row is of the same gate";
+            dropped.push(format!("gates {request} {unit} {platform}: {why}"));
+        }
+        kept.push(gate);
+    }
+    kept
+}
+
+/// One fence of each head, the newest one.
+fn newest_of_each(fences: Vec<Fence>, dropped: &mut Vec<String>) -> Vec<Fence> {
+    let mut kept = Vec::<Fence>::new();
+    for fence in fences {
+        let Some(i) = kept.iter().position(|old| old.same(&fence)) else {
+            kept.push(fence);
+            continue;
+        };
+        let Fence { pr, task, head, .. } = &fence;
+        let why = "a newer row is of the same head";
+        dropped.push(format!("fences {pr} {task} {head}: {why}"));
+        if kept[i].at() < fence.at() {
+            kept[i] = fence;
+        }
+    }
+    kept
+}
+
 /// [rows] of an object whose keys are the IDs of requests.
 fn by_request<T: DeserializeOwned>(
     raw: &Value,
@@ -382,19 +480,27 @@ fn listed(what: &str, requests: &[&str]) -> Vec<String> {
 }
 
 /// Everything that was set aside. The asks are first, and the parts can be too many.
-fn inventory(first: Vec<String>, parts: Vec<String>) -> Vec<String> {
-    let cut = |line: &String| -> String {
+/// The first lines (fault, attempt and lost asks) keep at least [ENTRY] characters so the
+/// public record keeps every lost-ask line whole.
+fn inventory(
+    first: Vec<String>,
+    parts: Vec<String>,
+    max_bytes: usize,
+    line_chars: usize,
+) -> Vec<String> {
+    let cut = |line: &String, limit: usize| -> String {
         let line = redact(line);
-        if line.chars().count() <= LISTED_LINE {
+        if line.chars().count() <= limit {
             return line;
         }
-        let kept: String = line.chars().take(LISTED_LINE).collect();
+        let kept: String = line.chars().take(limit).collect();
         kept + SHORTENED
     };
-    let mut lines: Vec<String> = first.iter().map(cut).collect();
-    let mut room = LISTED;
+    let first_limit = line_chars.max(ENTRY);
+    let mut lines: Vec<String> = first.iter().map(|line| cut(line, first_limit)).collect();
+    let mut room = max_bytes;
     for (i, part) in parts.iter().enumerate() {
-        let part = cut(part);
+        let part = cut(part, line_chars);
         if room < part.len() {
             let more = parts.len() - i;
             lines.push(format!(
@@ -578,6 +684,8 @@ impl Journal {
             sent: Sent::Lost,
             count_first: r.figures.attempts_counted,
             reason_chars: r.figures.attempts_reason_chars,
+            compact_batch: r.figures.dispatch_compact_batch.max(1),
+            mended: r.mended.clone(),
         };
         let done = journal.rewrite(raw, &held, r, key).await;
         if let Err(e) = journal.release().await {
@@ -610,6 +718,9 @@ impl Journal {
                 let plan = self.while_held(sorter.plan(&raw)).await?;
                 // Git was read between the fence and this, so it was that forge's.
                 self.while_held(r.holds()).await?;
+                // So were the events of one EVT, that of the lander's copy.
+                let made = r.history.lock().await.made();
+                history::same_evt(hub.as_ref(), made).await?;
                 self.lease.refresh().await?;
                 write_once(hub.as_ref(), &key, json!(plan)).await?;
                 plan
@@ -667,6 +778,7 @@ impl Sorter<'_> {
         let Sorted {
             mut kept,
             landed,
+            ended,
             lost,
             first,
             mut parts,
@@ -684,7 +796,13 @@ impl Sorter<'_> {
         if bad_lease.is_some() {
             parts.insert(0, LEASE.into());
         }
-        let mut listed = inventory(first, parts);
+        let figures = self.r.figures;
+        let mut listed = inventory(
+            first,
+            parts,
+            figures.renew_listed_bytes,
+            figures.renew_listed_line_chars,
+        );
         if !self.r.fits(raw, &bounded(&listed)) {
             listed.insert(1, TOO_LARGE.into());
         }
@@ -692,13 +810,26 @@ impl Sorter<'_> {
         let value = kept.value()?;
         let queue = format!("{}.queue-{}", self.copy, digest(&value));
         write_once(hub, &queue, value).await?;
-        let lost = write_pages(hub, &format!("{}.lost", self.copy), &lost).await?;
-        let listed = write_pages(hub, &format!("{}.listed", self.copy), &listed).await?;
+        let lost = write_pages(
+            hub,
+            &format!("{}.lost", self.copy),
+            &lost,
+            figures.page_bytes,
+        )
+        .await?;
+        let listed = write_pages(
+            hub,
+            &format!("{}.listed", self.copy),
+            &listed,
+            figures.page_bytes,
+        )
+        .await?;
         Ok(Plan {
             queue,
             landed: landed.map(|landed| landed.settled),
             lost,
             fences,
+            ended,
             listed,
         })
     }
@@ -714,11 +845,30 @@ impl Sorter<'_> {
             let event = Draft::new("evt.lander.landed", body.clone());
             state_once(hub, event.id(id).about(landed.ask.about())).await?;
         }
+        for fence in &plan.ended {
+            self.end_fence(fence).await?;
+        }
         for (key, revision) in &plan.fences {
-            match hub.doc_delete(key, *revision).await {
-                // It is gone, or a later drop made it.
-                Ok(()) | Err(HubError::Conflict { .. }) => {}
-                Err(e) => return Err(e.into()),
+            let doc = hub.doc_get(key).await?;
+            let Some(doc) = doc.filter(|doc| doc.revision == *revision) else {
+                continue;
+            };
+            let done = match Fence::deserialize(&doc.value) {
+                Ok(fence) if fence.ended => continue,
+                Ok(fence) => {
+                    let end = json!(fence.end());
+                    let done = hub.doc_update(key, end, *revision).await;
+                    done.map(drop).map_err(Into::into)
+                }
+                Err(_) => {
+                    let how = "a landing ended the fence";
+                    unread::mend(hub, self.r.mended, &doc, None, how).await
+                }
+            };
+            match done {
+                // A later drop made it.
+                Err(e) if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) => {}
+                done => done?,
             }
         }
         for ask in read_pages::<LandAsk>(hub, &plan.lost).await? {
@@ -726,6 +876,26 @@ impl Sorter<'_> {
                 .id(refused_id(&ask.request))
                 .about(ask.about());
             state_once(hub, event).await?;
+        }
+        Ok(())
+    }
+
+    /// End a fence that the old document had. A former holder can have written its document
+    /// since the plan, or an earlier drop's can be there: that one ends at this place. Only a
+    /// later drop stays. After a conflict the kit asks again.
+    async fn end_fence(&self, fence: &Fence) -> Result<()> {
+        let hub = self.hub.as_ref();
+        let (key, end) = (fence.key(self.repo)?, fence.end());
+        let Some(doc) = hub.doc_get(&key).await? else {
+            hub.doc_create(&key, json!(end)).await?;
+            return Ok(());
+        };
+        let Ok(known) = Fence::deserialize(&doc.value) else {
+            let how = "a landing ended the fence";
+            return unread::mend(hub, self.r.mended, &doc, Some(json!(end)), how).await;
+        };
+        if known.at() < end.at() {
+            hub.doc_update(&key, json!(end), doc.revision).await?;
         }
         Ok(())
     }
@@ -811,9 +981,12 @@ impl Sorter<'_> {
             _ if is_over(raw) => Some("the attempt was over, and its record is dropped".into()),
             _ => Some("the attempt did not land, and its record is dropped".into()),
         });
+        // One that is over only has its document left to write.
+        let mut ended: Vec<_> = kept.fences.extract_if(.., |f| f.ended).collect();
         if let Some(landed) = &landed {
             kept.counted.add(&landed.nonce, Fate::Landed, first);
-            kept.fences.retain(|f| f.pr != landed.settled.ask.pr);
+            let of = |f: &mut Fence| f.pr == landed.settled.ask.pr;
+            ended.extend(kept.fences.extract_if(.., of));
             kept.ends.extend(landed.ended.clone());
         } else if !settled && let Some(nonce) = attempt["nonce"].as_str().filter(|n| hub::is_id(n))
         {
@@ -935,6 +1108,7 @@ impl Sorter<'_> {
         Ok(Sorted {
             kept,
             landed,
+            ended,
             lost,
             first: lines,
             parts,
@@ -955,7 +1129,7 @@ impl Sorter<'_> {
         let mut kept = Kept::empty(self.repo)?;
         // Each names a document later on.
         let sound = |f: &Fence| f.pr > 0 && f.task > 0 && crate::git::full_head(&f.head);
-        kept.fences = rows(raw, "fences", sound, dropped);
+        kept.fences = newest_of_each(rows(raw, "fences", sound, dropped), dropped);
         kept.drops = rows(raw, "drops", |d: &Dropped| hub::is_id(&d.by), dropped);
         // Saved when only the last one was kept.
         if raw.get("drops").is_none()
@@ -972,7 +1146,7 @@ impl Sorter<'_> {
         kept.counted = Counted::of(rows(raw, "counted", |_| true, dropped));
         // Without its row the gate is asked for again.
         let sound = |gate: &AskedOn| crate::git::full_head(&gate.main);
-        kept.gates = rows(raw, "gates", sound, dropped);
+        kept.gates = last_of_each(rows(raw, "gates", sound, dropped), dropped);
         Ok(kept)
     }
 
@@ -1092,7 +1266,11 @@ impl Sorter<'_> {
     /// What the lander's own copy of the events has of a pull request's head, each at its
     /// place: a newer push can have left EVT before an older one that was told late.
     async fn kept_heads(&self, pr: u64) -> Result<BTreeMap<u64, Told>> {
-        let facts = self.r.history.lock().await.of_pull(self.repo, pr).await;
+        let facts = {
+            let mut history = self.r.history.lock().await;
+            history.configure(self.r.figures);
+            history.of_pull(self.repo, pr).await
+        };
         let facts = match facts {
             Err(e) if !e.is::<HubError>() => {
                 let why = redact(&format!("{e:#}"));
@@ -1203,22 +1381,29 @@ impl Sorter<'_> {
             Some(ask) => Some(ask),
             None if named => LandAsk::named(repo, &id, &attempt["ask"]),
             None => {
-                let task = r.history.lock().await.task_of(repo, land.pr).await;
-                let task = match task {
-                    Err(e) if !e.is::<HubError>() => {
-                        let why = redact(&format!("{e:#}"));
-                        tracing::warn!(repo, pr = land.pr, %why, "task not known");
-                        None
-                    }
-                    task => task?,
-                };
-                let saved = attempt["ask"]["issue"].as_u64().filter(|_| same);
-                let issue = task.or(saved);
+                let issue = attempt["ask"]["issue"].as_u64().filter(|_| same);
                 let about = json!({"pr":land.pr,"head":land.head,"issue":issue});
                 LandAsk::named(repo, &id, &about)
             }
         };
-        let ask = ask.context("the mark names no change")?;
+        let mut ask = ask.context("the mark names no change")?;
+        if !stated {
+            // The event is for good. So it has the task that Forge names now, and what was
+            // saved only where that is not known.
+            r.history.lock().await.configure(r.figures);
+            let task = history::task_now(self.hub.as_ref(), r.history, repo, land.pr);
+            match task.await {
+                Err(e) if !e.is::<HubError>() && !e.is::<Remade>() => {
+                    let why = redact(&format!("{e:#}"));
+                    tracing::warn!(repo, pr = land.pr, %why, "task not known");
+                }
+                task => {
+                    if let Some(task) = task? {
+                        ask.issue = Some(task).filter(|task| *task != land.pr);
+                    }
+                }
+            }
+        }
         // What an override saved, where the attempt that it is in is this one.
         let request = match same {
             true => self.override_of(attempt, &land).await?,
@@ -1284,7 +1469,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_newest_fence_of_each_head_stays() {
+        let row = |head: &str, after, over, ended| Fence {
+            pr: 34,
+            task: 12,
+            head: head.into(),
+            after,
+            made: None,
+            over,
+            ended,
+        };
+        let newer = row("a", 5, 9, false);
+        let other = row("b", 1, 0, false);
+        let rows = vec![
+            row("a", 5, 2, true),
+            newer.clone(),
+            other.clone(),
+            row("a", 5, 2, false),
+        ];
+        let mut dropped = Vec::new();
+        assert_eq!(newest_of_each(rows, &mut dropped), [newer, other]);
+        let line = "fences 34 12 a: a newer row is of the same head";
+        assert_eq!(dropped, [line, line]);
+    }
+
+    #[test]
     fn what_was_set_aside_keeps_to_the_bounds_of_the_record() {
+        let defaults = Figures::default();
+        let (max_bytes, line_chars) = (
+            defaults.renew_listed_bytes,
+            defaults.renew_listed_line_chars,
+        );
         let ids: Vec<String> = (0..9).map(|n| format!("{n}{}", "i".repeat(99))).collect();
         let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
         let lines = listed("lost asks", &ids);
@@ -1292,7 +1507,7 @@ mod tests {
         assert!(lines.iter().all(|line| line.len() <= ENTRY), "{lines:?}");
         assert!(ids.iter().all(|id| lines.iter().any(|l| l.contains(id))));
         let parts = vec!["\u{e9}".repeat(2 * ENTRY); 2 * ENTRIES];
-        let all = inventory(lines.clone(), parts.clone());
+        let all = inventory(lines.clone(), parts.clone(), max_bytes, line_chars);
         assert_eq!(all.len(), 5 + parts.len());
         assert_eq!(all[5..], parts);
         let shown = bounded(&all);
@@ -1306,12 +1521,66 @@ mod tests {
         let one = bounded(&["y".repeat(ENTRY + 1)]);
         assert_eq!(one[0], "y".repeat(ENTRY));
         assert!(one[1].starts_with("0 more lines, and 1 cut here"));
-        let long = inventory(vec!["z".repeat(LISTED_LINE + 1)], Vec::new());
+        let long = inventory(
+            vec!["z".repeat(line_chars + 1)],
+            Vec::new(),
+            max_bytes,
+            line_chars,
+        );
         assert!(long[0].ends_with(SHORTENED));
         assert_eq!(bounded(&lines), lines);
         // However many parts there are, the plan has room for them.
-        let many = inventory(lines, vec!["x".repeat(LISTED_LINE); LISTED / 256]);
-        assert!(many.iter().map(String::len).sum::<usize>() < 2 * LISTED);
+        let many = inventory(
+            lines,
+            vec!["x".repeat(line_chars); max_bytes / 256],
+            max_bytes,
+            line_chars,
+        );
+        assert!(many.iter().map(String::len).sum::<usize>() < 2 * max_bytes);
+        // Even with a small line limit, first lines (such as lost asks) keep at least `ENTRY`
+        // characters so the public audit record never loses an ID, while parts honor the limit.
+        let lost_line = "lost asks, each refused: req-1".to_owned();
+        let tight = inventory(
+            vec![lost_line.clone(), "a".repeat(ENTRY + 25)],
+            vec!["b".repeat(12), "c".repeat(12), "d".repeat(12)],
+            24,
+            10,
+        );
+        assert_eq!(tight[0], lost_line);
+        assert_eq!(tight[1], format!("{}{SHORTENED}", "a".repeat(ENTRY)));
+        assert_eq!(tight[2], "3 more parts, which only the old document shows");
+        let fit = inventory(
+            Vec::new(),
+            vec!["b".repeat(8), "c".repeat(8), "d".repeat(8)],
+            16,
+            10,
+        );
+        assert_eq!(
+            fit,
+            [
+                "b".repeat(8),
+                "c".repeat(8),
+                "1 more parts, which only the old document shows".into()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_gate_with_two_rows_keeps_the_later_one() {
+        let gate = |unit: &str, main: &str| AskedOn {
+            request: "ask-1".into(),
+            unit: unit.into(),
+            platform: "linux-x86_64".into(),
+            main: main.repeat(40),
+            on: Vec::new(),
+            pending: false,
+        };
+        let mut dropped = Vec::new();
+        let rows = vec![gate("a", "1"), gate("b", "1"), gate("a", "2")];
+        let kept = last_of_each(rows, &mut dropped);
+        assert_eq!(kept, [gate("b", "1"), gate("a", "2")]);
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert!(dropped[0].starts_with("gates ask-1 a linux-x86_64: "));
     }
 
     /// To the byte, by the event as the kit sends it.
@@ -1361,16 +1630,86 @@ mod tests {
             LandAsk::named("demo", &format!("{n:0>160}"), &about).unwrap()
         };
         let all: Vec<_> = (1..=5000).map(ask).collect();
-        let names = write_pages(&hub, "doc.lander.renewal.demo.r.lost", &all).await?;
+        let page_bytes = Figures::default().page_bytes;
+        let names = write_pages(&hub, "doc.lander.renewal.demo.r.lost", &all, page_bytes).await?;
         assert!(json!(all).to_string().len() > MAX_DOC_BYTES && names.len() > 4);
         let sizes = memory
             .writes()
             .into_iter()
             .map(|w| w.value.to_string().len());
-        assert!(sizes.max() <= Some(PAGE + 2));
+        assert!(sizes.max() <= Some(page_bytes));
         assert_eq!(read_pages::<LandAsk>(&hub, &names).await?, all);
+        // A smaller configured `page_bytes` produces smaller pages.
+        let small: Vec<_> = (1..=20).map(ask).collect();
+        let before = memory.writes().len();
+        let names = write_pages(&hub, "doc.lander.renewal.demo.r.small", &small, 2048).await?;
+        assert!(names.len() > 1);
+        let sizes = memory
+            .writes()
+            .into_iter()
+            .skip(before)
+            .map(|w| w.value.to_string().len());
+        assert!(sizes.max() <= Some(2048));
+        assert_eq!(read_pages::<LandAsk>(&hub, &names).await?, small);
+        // Even with `page_bytes = 1` and more than `DIR_PAGES` pages, the returned directory
+        // stays bounded to `DIR_PAGES` keys and round-trips in order.
+        let many: Vec<String> = (0..DIR_PAGES + 50).map(|n| format!("part {n}")).collect();
+        let before = memory.writes().len();
+        let names = write_pages(&hub, "doc.lander.renewal.demo.r.many", &many, 1).await?;
+        assert!(names.len() <= DIR_PAGES && names.len() == 2);
+        let dir_sizes = memory
+            .writes()
+            .into_iter()
+            .skip(before)
+            .filter(|w| w.value.get("pages").is_some())
+            .map(|w| w.value.to_string().len());
+        assert!(dir_sizes.max().is_some_and(|n| n < MAX_DOC_BYTES));
+        assert_eq!(read_pages::<String>(&hub, &names).await?, many);
+        // A damaged directory document is rejected rather than silently dropping entries.
+        let damaged = &names[0];
+        let rev = hub.doc_get(damaged).await?.unwrap().revision;
+        hub.doc_update(damaged, json!({"pages": []}), rev).await?;
+        let err = read_pages::<String>(&hub, &names).await.unwrap_err();
+        assert!(err.to_string().contains("was changed"), "{err}");
+        // Even with matching digests, empty or malformed directory shapes and leaf non-arrays fail.
+        for (prefix, value, expected) in [
+            (
+                "doc.lander.renewal.demo.r.bad-dir",
+                json!({"pages": []}),
+                "empty plan directory",
+            ),
+            (
+                "doc.lander.renewal.demo.r.bad-dir",
+                json!({"pages": ["doc.lander.renewal.demo.r.bad-0"], "extra": 1}),
+                "invalid plan directory",
+            ),
+            (
+                "doc.lander.renewal.demo.r.bad-dir",
+                json!({"pages": ["doc.lander.renewal.other.r.bad-0"]}),
+                "invalid plan directory entry",
+            ),
+            (
+                "doc.lander.renewal.demo.r.leaf",
+                json!({"pages": []}),
+                "invalid plan page",
+            ),
+        ] {
+            let key = format!("{prefix}-{}", digest(&value));
+            write_once(&hub, &key, value).await?;
+            let err = read_pages::<String>(&hub, &[key]).await.unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+        // A repository name containing `-dir-` does not confuse leaf and directory keys.
+        let dir_repo = write_pages(
+            &hub,
+            "doc.lander.renewal.my-dir-repo.r.lost",
+            &["only".to_owned()],
+            page_bytes,
+        )
+        .await?;
+        assert_eq!(read_pages::<String>(&hub, &dir_repo).await?, ["only"]);
         assert!(
-            write_pages::<LandAsk>(&hub, "doc.x.y", &[])
+            write_pages::<LandAsk>(&hub, "doc.x.y", &[], page_bytes)
                 .await?
                 .is_empty()
         );

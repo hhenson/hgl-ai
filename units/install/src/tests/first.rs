@@ -8,7 +8,7 @@ use crate::{
 use futures::StreamExt;
 use hgl_ai_kit::{About, Deliveries, Level, Reply, Seat};
 use serde_json::json;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, os::fd::AsRawFd as _, sync::Arc, time::Duration};
 
 const LANDING: &str = "[landing]\noverriders=['operator']\n[github.gate.demo]\ntier3_paths=[]\n\
     [github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n";
@@ -34,10 +34,12 @@ fn said(program: &str, arg: &str) -> Result<String> {
 struct Port(u16, #[allow(dead_code)] tokio::net::TcpSocket);
 
 fn port() -> Result<Port> {
-    let socket = tokio::net::TcpSocket::new_v4()?;
-    socket.set_reuseaddr(true)?;
-    socket.bind("127.0.0.1:0".parse()?)?;
-    Ok(Port(socket.local_addr()?.port(), socket))
+    let socket = tokio::net::TcpSocket::new_v4().context("port: new_v4")?;
+    socket.set_reuseaddr(true).context("port: reuseaddr")?;
+    let addr = "127.0.0.1:0".parse()?;
+    socket.bind(addr).context("port: bind 127.0.0.1:0")?;
+    let local = socket.local_addr().context("port: local_addr")?;
+    Ok(Port(local.port(), socket))
 }
 
 /// It fails if Linux did not hold the port, or refused it to its server.
@@ -47,17 +49,33 @@ fn port() -> Result<Port> {
     ignore = "each test with such a port is Linux only"
 )]
 fn a_held_port_is_its_servers_alone() -> Result<()> {
-    let Port(held, _socket) = port()?;
+    let Port(held, _socket) = port().context("hold a port")?;
     // Without SO_REUSEADDR as with it: both ask for any port, which is never this one.
-    let any = tokio::net::TcpSocket::new_v4()?;
-    any.bind("127.0.0.1:0".parse()?)?;
-    assert_ne!(any.local_addr()?.port(), held);
-    let other = tokio::net::TcpSocket::new_v4()?;
+    let any = tokio::net::TcpSocket::new_v4().context("any: new_v4")?;
+    let addr = "127.0.0.1:0".parse()?;
+    any.bind(addr).context("any: bind 127.0.0.1:0")?;
+    let got = any.local_addr().context("any: local_addr")?;
+    assert_ne!(got.port(), held);
+    let other = tokio::net::TcpSocket::new_v4().context("other: new_v4")?;
     assert!(other.bind(([127, 0, 0, 1], held).into()).is_err());
     // Twice, as a server that starts again. The standard library sets it too.
-    for _ in 0..2 {
-        std::net::TcpListener::bind(("127.0.0.1", held))?;
+    // Hold a duplicate descriptor across the next bind, as a child forked before its
+    // exec would, so shutdown(SHUT_RDWR) is exercised too.
+    let mut held_open = Vec::with_capacity(2);
+    for attempt in 1..=2 {
+        let what = |step| format!("{step} server listener #{attempt} on 127.0.0.1:{held}");
+        let server = std::net::TcpListener::bind(("127.0.0.1", held));
+        let server = server.with_context(|| what("bind"))?;
+        held_open.push(server.try_clone().with_context(|| what("clone"))?);
+        // Another test may be starting a process, which has a copy of this socket until
+        // its exec. End the listening itself, not only this descriptor.
+        // SAFETY: the descriptor is open for the whole call.
+        let ended = unsafe { libc::shutdown(server.as_raw_fd(), libc::SHUT_RDWR) };
+        if ended != 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| what("shutdown"));
+        }
     }
+    drop(held_open);
     Ok(())
 }
 
@@ -69,12 +87,17 @@ impl Beside {
     pub(super) async fn with(layout: Layout, others: &[&str]) -> Result<Self> {
         let (dir, mut p, _, server) = setup()?;
         p.other_hosts = others.iter().map(|h| h.to_string()).collect();
-        let ports = [port()?, port()?];
-        [p.client, p.monitor] = [ports[0].0, ports[1].0];
+        let ports = [
+            port().context("Beside: hold client port")?,
+            port().context("Beside: hold monitor port")?,
+        ];
+        let [client, monitor] = [ports[0].0, ports[1].0];
+        [p.client, p.monitor] = [client, monitor];
         p.account = said("id", "-un")?;
         p.machine = said("uname", "-n")?;
         let manager = FixtureManager::new(&dir, server, &p);
-        run_with(&p, &manager, Mode::Apply, layout).await?;
+        let run = run_with(&p, &manager, Mode::Apply, layout).await;
+        run.with_context(|| format!("Beside: hub on :{client} / :{monitor}"))?;
         let base = p.home.join(".local/share/hgl-v3");
         Ok(Self {
             dir,
@@ -306,16 +329,24 @@ async fn doctor_shows_the_running_hubs_store_against_the_figures_in_force() -> R
     use hgl_ai_kit::Level;
     let f = Beside::new().await?;
     // As doctor does: each run opens the host and reads the settings again.
-    let row = || -> Result<hgl_ai_kit::Check> {
+    let rows = || -> Result<Vec<hgl_ai_kit::Check>> {
         let host = Host::open_at(f.p.home.clone(), false)?;
         let limits = host.settings()?.limits;
-        Ok(crate::store::check(&crate::sys::RealSystem, &host, &limits))
+        let sys = &crate::sys::RealSystem;
+        Ok(crate::store::checks(sys, &host, &limits))
     };
+    let row = || -> Result<hgl_ai_kit::Check> { Ok(rows()?.remove(0)) };
     f.stage("[limits]\nadaptor_seconds=600\n", true)?;
-    let first = row()?;
+    let all = rows()?;
+    assert_eq!(all.len(), 2);
+    let first = &all[0];
     assert_eq!(first.level, Level::Ok, "{}", first.line());
     assert!(first.detail.contains("of 0.3 GB used"), "{}", first.detail);
     assert!(first.detail.contains("warns from 60%"), "{}", first.detail);
+    assert_eq!(
+        all[1].line(),
+        "ok   hub consumers: 10000 per stream (stream_consumers of the hub's profile)"
+    );
 
     // 3 MB of the store's 256 MiB, in the stream that filled the live hub.
     let host = Host::open_at(f.p.home.clone(), false)?;
@@ -796,7 +827,7 @@ async fn real_services() -> Result<()> {
         Ok(path.display().to_string())
     };
     let word = "0123456789abcdef0123456789abcdef";
-    let hook = port()?;
+    let hook = port().context("real_services: hold forge hook port")?;
     let forge = format!(
         "url='http://127.0.0.1:{}/hook'\nevents=['pull_request','push','issues']\n\
          secret_file='{}'\ntoken_file='{}'\napi_base='http://127.0.0.1:1/api/v1'\nowner='owner'\n\
@@ -814,7 +845,7 @@ async fn real_services() -> Result<()> {
         "/path/to/slack.url",
         &private("slack.url", "http://127.0.0.1:1/x")?,
     );
-    let page = port()?;
+    let page = port().context("real_services: hold console page port")?;
     let console = example("**The owner's page.**", "toml")?;
     // `install console` needs root. Without its sign-in the page also runs from a stage.
     let (_, console) = console.split_once("[settings]").context("page")?;

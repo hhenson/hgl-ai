@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 pub(super) enum Look {
-    /// The write is done. What its result has of its own.
+    /// The write is done. What its result has of its own. `created` and `closed` say here
+    /// whether a request under this key did it, whichever that was.
     There(Value),
     /// The new issue is there and was never given these labels: the forge leaves them out
     /// with no error where the account may not set them.
@@ -63,6 +64,8 @@ pub(super) struct Target<'a> {
     pub writer: u64,
     /// When this attempt began: before it sends anything.
     pub begun: Time,
+    /// Clock-skew lookback subtracted from `?since=` timestamps.
+    pub skew: chrono::Duration,
     pub hub: &'a dyn Hub,
 }
 
@@ -84,15 +87,6 @@ pub(super) async fn writer(repo: &ForgejoForge) -> std::result::Result<u64, Stop
         .ok_or_else(|| unread(resp("forge writer", "no id")))
 }
 
-// A little before, whatever the clocks say.
-fn before(at: Time) -> Time {
-    at - chrono::Duration::minutes(10)
-}
-
-fn since(at: Time) -> String {
-    whole_second(before(at))
-}
-
 fn whole_second(at: Time) -> String {
     at.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
@@ -108,6 +102,15 @@ fn is_label(row: &Value, label: &str, added: bool) -> bool {
 }
 
 impl Target<'_> {
+    // A little before, whatever the clocks say.
+    fn before(&self, at: Time) -> Time {
+        at - self.skew
+    }
+
+    fn since(&self, at: Time) -> String {
+        whole_second(self.before(at))
+    }
+
     fn api(&self) -> std::result::Result<String, Stop> {
         self.repo.repo_api(&self.repo.repo).map_err(unread)
     }
@@ -171,7 +174,7 @@ impl Target<'_> {
         Ok(record.and_then(|record| record.sent?.made))
     }
 
-    pub async fn look(&self, record: &Record, wrote: bool) -> std::result::Result<Look, Stop> {
+    pub async fn look(&self, record: &Record) -> std::result::Result<Look, Stop> {
         let sent = record.sent.as_ref();
         match &self.asked.op {
             Op::Issue {
@@ -187,7 +190,7 @@ impl Target<'_> {
                         number.ok_or_else(|| unread(resp("issues", "issue without a number")))?;
                     let lacks = self.lacks(number, &row, labels).await?;
                     return Ok(if lacks.is_empty() {
-                        Look::There(json!({"number":number,"created":wrote}))
+                        Look::There(json!({"number":number,"created":sent.is_some()}))
                     } else {
                         Look::Unlabelled(number, lacks)
                     });
@@ -233,7 +236,7 @@ impl Target<'_> {
                 plan.after = after;
                 Ok(Look::Absent(plan))
             }
-            Op::Close { number, comment } => self.close(*number, comment, record, wrote).await,
+            Op::Close { number, comment } => self.close(*number, comment, record).await,
         }
     }
 
@@ -247,7 +250,7 @@ impl Target<'_> {
                 .map_err(unread)?
                 .filter(|row| row["number"] == made && self.mine(row)));
         }
-        let path = format!("{issues}?state=all&type=issues&since={}", since(from));
+        let path = format!("{issues}?state=all&type=issues&since={}", self.since(from));
         let mut rows = self.repo.list("issues", &path).await.map_err(unread)?;
         rows.retain(|row| row["pull_request"].is_null());
         rows.sort_by_key(|row| row["number"].as_u64());
@@ -289,7 +292,7 @@ impl Target<'_> {
             let row = row.map_err(unread)?;
             return Ok(row.filter(|row| row["id"] == made && self.mine(row)));
         }
-        let path = format!("{issues}/{number}/comments?since={}", since(record.at));
+        let path = format!("{issues}/{number}/comments?since={}", self.since(record.at));
         // With no such issue the write itself is declined.
         let rows = self.repo.list_opt("issue comments", &path).await;
         let rows = rows.map_err(unread)?.unwrap_or_default();
@@ -302,13 +305,12 @@ impl Target<'_> {
         Ok(Plan::new(Method::Post, path, Some(body)))
     }
 
-    /// First the comment, then the close. `wrote` is of the one that is looked for.
+    /// First the comment, then the close.
     async fn close(
         &self,
         number: u64,
         comment: &str,
         record: &Record,
-        wrote: bool,
     ) -> std::result::Result<Look, Stop> {
         let issue = format!("{}/issues/{number}", self.api()?);
         let row = self.repo.get_opt("issue", &issue, MAX_JSON).await;
@@ -334,12 +336,16 @@ impl Target<'_> {
             if self.comment(number, record).await?.is_some() {
                 return Ok(Look::Commented);
             }
+            // Somebody closed it while the comment was looked for.
+            if closed {
+                return there(false);
+            }
             return Ok(Look::Absent(self.new_comment(number, comment)?));
         }
         let (after, made) = self.recorded(number, sent).await?;
         // Somebody may have opened it again since: then it is not closed again.
         if closed || made {
-            return there(wrote && made);
+            return there(made);
         }
         let mut plan = Plan::new(Method::Patch, issue, Some(json!({"state":"closed"})));
         plan.after = after;
@@ -586,7 +592,7 @@ impl Target<'_> {
         sent: Option<&Sent>,
     ) -> std::result::Result<(u64, bool), Stop> {
         let issue = format!("{}/issues/{number}", self.api()?);
-        let mut from = before(sent.map_or(self.begun, |sent| sent.at));
+        let mut from = self.before(sent.map_or(self.begun, |sent| sent.at));
         // In seconds. None: up to the end.
         let mut span: Option<i64> = None;
         let mut last = 0;

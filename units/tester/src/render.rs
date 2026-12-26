@@ -2,7 +2,12 @@
 
 use std::fmt::Write as _;
 
-use crate::build::{BuildStatus, SlotUse, StepStatus, Summary};
+use serde_json::Value;
+
+use crate::{
+    build::{BuildStatus, SlotUse, StepStatus, Summary},
+    flakes::{Groups, ranked},
+};
 
 /// Errors and failing tests shown in the text and kept on the hub.
 pub const SHOWN: usize = 20;
@@ -65,26 +70,34 @@ fn log_name(s: &Summary, step: &str, source: Option<&str>) -> String {
 
 /// The text summary, at most [`TEXT_LIMIT`] bytes.
 pub fn render(s: &Summary) -> String {
+    fit("read summary.json", |width, shown| {
+        render_at(s, width, shown)
+    })
+}
+
+/// The text of `at` for the widest lines and the most findings that [`TEXT_LIMIT`] has room
+/// for. `rest` says where to read what is cut even so.
+fn fit(rest: &str, at: impl Fn(usize, usize) -> String) -> String {
     for width in [220, 160, 110, 80] {
-        let t = render_at(s, width, SHOWN);
+        let t = at(width, SHOWN);
         if t.len() <= TEXT_LIMIT {
             return t;
         }
     }
     for n in (0..SHOWN).rev() {
-        let t = render_at(s, 80, n);
+        let t = at(80, n);
         if t.len() <= TEXT_LIMIT {
             return t;
         }
     }
-    let mut t = render_at(s, 60, 0);
+    let mut t = at(60, 0);
     if t.len() > TEXT_LIMIT {
         let mut end = TEXT_LIMIT - 40;
         while !t.is_char_boundary(end) {
             end -= 1;
         }
         t.truncate(end);
-        t.push_str("\n... cut; read summary.json\n");
+        let _ = write!(t, "\n... cut; {rest}\n");
     }
     t
 }
@@ -94,8 +107,8 @@ fn short(s: &str) -> &str {
     s.char_indices().nth(12).map_or(s, |(end, _)| &s[..end])
 }
 
-fn render_at(s: &Summary, width: usize, shown: usize) -> String {
-    let mut o = String::new();
+/// The commit that ran and what it was merged onto, for a first line.
+fn commits(s: &Summary) -> String {
     let head = s
         .head
         .as_deref()
@@ -113,21 +126,78 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
         .as_deref()
         .map(|b| format!(" onto {}", short(b)))
         .unwrap_or_default();
-    let via = s
-        .proxy
+    format!("{head}{dirty}{base}")
+}
+
+fn via(s: &Summary) -> String {
+    s.proxy
         .as_deref()
         .map(|p| format!(", via {p}"))
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn render_at(s: &Summary, width: usize, shown: usize) -> String {
+    let mut o = String::new();
     let _ = writeln!(
         o,
-        "build {} {}{head}{dirty}{base} on {} ({}{via}): {} in {}",
+        "build {} {}{} on {} ({}{}): {} in {}",
         s.id,
         s.repo,
+        commits(s),
         s.host,
         s.platform,
+        via(s),
         s.status.as_str().to_uppercase(),
         ms(s.wall_ms)
     );
+    body(&mut o, s, width, shown);
+    o
+}
+
+/// The text of `test status`, from the run's document `row` and its summary `s`: at most
+/// [`TEXT_LIMIT`] bytes and, after them, the command that gets past the state.
+pub fn status(row: &Value, s: &Summary, way: Option<&str>) -> String {
+    let mut t = fit("`--json` gives the whole run", |width, shown| {
+        status_at(row, s, width, shown)
+    });
+    if let Some(way) = way {
+        let _ = writeln!(t, "way out: {way}");
+    }
+    t
+}
+
+fn status_at(row: &Value, s: &Summary, width: usize, shown: usize) -> String {
+    let text = |v: &Value| v.as_str().map(|v| cut(v, width));
+    let mut o = format!("test run {} {}", s.id, s.repo);
+    // A rehearsal is of a set of units, and names none.
+    if let Some(unit) = text(&row["unit"]) {
+        let _ = write!(o, "/{unit}");
+    }
+    let _ = write!(o, "{} on {} ({}", commits(s), s.host, s.platform);
+    if let Some(arch) = text(&row["arch"]) {
+        let _ = write!(o, "-{arch}");
+    }
+    let _ = write!(o, "{}): {}", via(s), s.status.as_str().to_uppercase());
+    // What has not started took no time.
+    if s.wall_ms > 0 || matches!(s.status, BuildStatus::Pass | BuildStatus::Fail) {
+        let _ = write!(o, " in {}", ms(s.wall_ms));
+    }
+    o.push('\n');
+    let kind = text(&row["purpose"]).or_else(|| text(&row["kind"]));
+    let build = text(&row["build"]).map(|b| format!("build {b}"));
+    let about: Vec<_> = [kind, build].into_iter().flatten().collect();
+    if !about.is_empty() {
+        let _ = writeln!(o, "  {}", about.join(", "));
+    }
+    if let Some(by) = text(&row["replaced"]["by"]) {
+        let _ = writeln!(o, "  replaced by test run {by}");
+    }
+    body(&mut o, s, width, shown);
+    o
+}
+
+/// All that follows the first line.
+fn body(o: &mut String, s: &Summary, width: usize, shown: usize) {
     if let Some(rev) = s.recipe_rev {
         let _ = write!(o, "  imported recipe r{rev}");
         if let Some(sha) = &s.checkout_sha {
@@ -178,10 +248,17 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
     }
     if !s.steps.is_empty() {
         let (passed, failed, skipped) = step_counts(s);
-        let _ = writeln!(
+        let _ = write!(
             o,
             "  steps: {passed} passed, {failed} failed, {skipped} skipped"
         );
+        for status in [StepStatus::NotRun, StepStatus::Stopped, StepStatus::Running] {
+            let n = s.steps.iter().filter(|x| x.status == status).count();
+            if n > 0 {
+                let _ = write!(o, ", {n} {}", status.as_str());
+            }
+        }
+        o.push('\n');
     }
     let wname = s
         .steps
@@ -351,6 +428,10 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
             shown_kinds.join(", ")
         );
     }
+    // A run that waits has no log yet.
+    if s.status == BuildStatus::Queued {
+        return;
+    }
     let location = if s.log_dir.is_empty() {
         String::new()
     } else {
@@ -362,7 +443,6 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
         s.proxy.as_deref().unwrap_or(&s.host),
         s.id
     );
-    o
 }
 
 /// `1.2G`, `340M`, `12K`, `512B`.
@@ -379,6 +459,142 @@ pub fn human_bytes(b: u64) -> String {
     } else {
         format!("{b} B")
     }
+}
+
+/// Columns as wide as their widest cell, two spaces apart.
+fn table(head: &[&str], rows: &[Vec<String>]) -> String {
+    let head: Vec<String> = head.iter().map(|h| (*h).to_owned()).collect();
+    let lines = || std::iter::once(&head).chain(rows);
+    let wide = |i: usize| lines().map(|l| l[i].chars().count()).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..head.len()).map(wide).collect();
+    let line = |cells: &Vec<String>| {
+        let mut o = String::new();
+        for (cell, width) in cells.iter().zip(&widths) {
+            let _ = write!(o, "{cell:<width$}  ");
+        }
+        o.trim_end().to_owned()
+    };
+    lines().map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// A value of a row as one line, `-` where the row has none.
+fn cell(v: &Value) -> String {
+    match v {
+        Value::Null => "-".to_owned(),
+        Value::String(s) => cut(s, 220),
+        v => v.to_string(),
+    }
+}
+
+/// The columns of `test list`, by their fields' names.
+const RUN: [(&str, &str); 8] = [
+    ("ID", "id"),
+    ("STATUS", "status"),
+    ("REPO", "repo"),
+    ("UNIT", "unit"),
+    ("PLATFORM", "platform"),
+    ("HOST", "host"),
+    ("PURPOSE", "purpose"),
+    ("STARTED AT", "started_at"),
+];
+
+/// The text of `test list`, from the run documents.
+pub fn runs(rows: &[Value]) -> String {
+    if rows.is_empty() {
+        return "no matching test runs".into();
+    }
+    let lines: Vec<_> = rows
+        .iter()
+        .map(|row| RUN.map(|(_, name)| cell(&row[name])).to_vec())
+        .collect();
+    table(&RUN.map(|(title, _)| title), &lines)
+}
+
+/// The text of `test flakes`.
+pub fn flakes(groups: &Groups) -> String {
+    let rows: Vec<_> = ranked(groups)
+        .into_iter()
+        .map(|(key, rate)| {
+            let unit = key.split_once('/').map_or(key, |(_, unit)| unit);
+            let advice = if rate.move_to_integration {
+                "move to integration"
+            } else {
+                ""
+            };
+            vec![
+                rate.repo.clone(),
+                unit.to_owned(),
+                rate.platform.to_string(),
+                rate.step.clone(),
+                format!("{}/{}", rate.flakes, rate.runs),
+                format!("{:.1}%", rate.percent()),
+                advice.to_owned(),
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        return "no matching test ran in the last 7 days".into();
+    }
+    let head = [
+        "REPO",
+        "UNIT",
+        "PLATFORM",
+        "STEP",
+        "FLAKES/RUNS",
+        "7-DAY RATE",
+        "",
+    ];
+    table(&head, &rows)
+}
+
+/// The columns of `test resources` that are figures, by their settings' names.
+const FIGURES: [(&str, &str); 8] = [
+    ("POOL GIB", "step_pool_gib"),
+    ("RESERVE GIB", "step_reserve_gib"),
+    ("BACKFILL S", "step_backfill_seconds"),
+    ("MIN JOBS", "step_min_jobs"),
+    ("PEAK RUNS", "step_peak_runs"),
+    ("MARGIN %", "step_peak_margin_percent"),
+    ("MARGIN MIB", "step_peak_margin_mib"),
+    ("UNMEASURED GIB", "step_unmeasured_gib"),
+];
+
+/// The text of `test resources`, from the rows that the testers wrote.
+pub fn resources(rows: &[Value]) -> String {
+    if rows.is_empty() {
+        return "no tester has shown its figures".into();
+    }
+    let mut head = vec!["HOST", "FOR STEPS"];
+    head.extend(FIGURES.map(|(title, _)| title));
+    head.push("SINCE");
+    let mut lines = Vec::new();
+    let mut notes = String::new();
+    for row in rows {
+        let (host, good) = (cell(&row["host"]), &row["in_force"]);
+        let pool = good["pool_bytes"].as_u64().map_or("-".into(), size);
+        let mut line = vec![host.clone(), pool];
+        line.extend(FIGURES.map(|(_, name)| cell(&good["figures"][name])));
+        line.push(cell(&good["since"]));
+        lines.push(line);
+        let refused = &row["refused"];
+        if !refused.is_null() {
+            let (revision, error) = (cell(&refused["rules_revision"]), cell(&refused["error"]));
+            let _ = write!(
+                notes,
+                "\n{host}: refused rules revision {revision}: {error}"
+            );
+        }
+        let unknown = row["unknown"].as_array().into_iter().flatten();
+        let unknown: Vec<_> = unknown.map(cell).collect();
+        if !unknown.is_empty() {
+            let _ = write!(
+                notes,
+                "\n{host}: unknown in the rules: {}",
+                unknown.join(", ")
+            );
+        }
+    }
+    table(&head, &lines) + &notes
 }
 
 #[test]
@@ -399,5 +615,125 @@ fn a_base_is_shortened_by_characters() {
             render(&s).contains(&format!(" onto {shown} on host")),
             "{base}"
         );
+    }
+}
+
+#[cfg(test)]
+mod status_text {
+    use super::*;
+    use serde_json::json;
+
+    const ID: &str = "20261218-181500-6e7f80";
+    const HEAD: &str =
+        "test run 20261218-181500-6e7f80 demo/builder at 081758b90417 on test-a (linux-x86_64): ";
+    const ABOUT: &str = "  ready, build 20261127-083000-3fa9c1\n";
+    const LOG: &str = "log: on test-a (hgl-ai test log 20261218-181500-6e7f80 \
+        --step STEP|REPORT --bytes START-END)\n";
+
+    fn text(edit: Value, way: Option<&str>) -> String {
+        let mut row = json!({
+            "v": 1, "id": ID, "repo": "demo", "unit": "builder", "host": "test-a",
+            "head": "081758b904176822cd468d609fe391b124fd07d3",
+            "platform": "linux", "arch": "x86_64", "executor": "local",
+            "kind": "release", "purpose": "ready", "build": "20261127-083000-3fa9c1",
+            "started_at": "20261218T181500Z", "log_dir": "", "steps": [],
+        });
+        for (k, v) in edit.as_object().unwrap() {
+            row[k] = v.clone();
+        }
+        let s = serde_json::from_value(row.clone()).unwrap();
+        status(&row, &s, way)
+    }
+
+    #[test]
+    fn a_pass_shows_its_steps_and_times() {
+        let t = text(
+            json!({"status": "pass", "wall_ms": 106_000,
+                "steps": [{"name": "unit", "status": "pass", "wall_ms": 8000}],
+                "tests": {"passed": 496, "failed": 0, "skipped": 0}}),
+            None,
+        );
+        let steps = "  steps: 1 passed, 0 failed, 0 skipped\n  unit pass        8.0s\n";
+        let tests = "tests: 496 passed, 0 failed, 0 skipped\n";
+        assert_eq!(t, format!("{HEAD}PASS in 106s\n{ABOUT}{steps}{tests}{LOG}"));
+    }
+
+    #[test]
+    fn a_fail_shows_the_failing_test_and_the_way_out() {
+        let t = text(
+            json!({"status": "fail", "wall_ms": 9000,
+                "steps": [{"name": "unit", "status": "fail", "wall_ms": 9000, "exit": 101}],
+                "tests": {"passed": 1, "failed": 1, "skipped": 0, "failures": [{"step": "unit",
+                    "name": "again", "message": "answered twice", "start": 5, "end": 60}]}}),
+            Some("COMMAND"),
+        );
+        assert!(t.starts_with(&format!("{HEAD}FAIL in 9.0s\n")), "{t}");
+        assert!(t.contains(" exit 101\n"), "{t}");
+        let failed = "  FAILED again: answered twice  [unit.log 5-60]\n";
+        assert!(t.contains(failed), "{t}");
+        assert!(t.ends_with(&format!("{LOG}way out: COMMAND\n")), "{t}");
+    }
+
+    #[test]
+    fn a_queued_run_shows_its_place_and_no_time_or_log() {
+        let t = text(
+            json!({"status": "queued", "queue_position": 2}),
+            Some("COMMAND"),
+        );
+        let place = "  position 2 in the queue of test-a\n";
+        let way = "way out: COMMAND\n";
+        assert_eq!(t, format!("{HEAD}QUEUED\n{ABOUT}{place}{way}"));
+    }
+
+    #[test]
+    fn a_running_run_counts_the_step_that_runs() {
+        let t = text(
+            json!({"status": "running", "wall_ms": 61_000, "steps": [
+                {"name": "unit", "status": "pass", "wall_ms": 8000},
+                {"name": "contract", "status": "running"}]}),
+            None,
+        );
+        assert!(t.starts_with(&format!("{HEAD}RUNNING in 61s\n")), "{t}");
+        let steps = "  steps: 1 passed, 0 failed, 0 skipped, 1 running\n";
+        assert!(t.contains(steps), "{t}");
+    }
+
+    #[test]
+    fn a_run_that_did_not_run_says_why() {
+        let t = text(
+            json!({"status": "not-run", "reason": "no room on the disk", "steps": [
+                {"name": "unit", "status": "not-run", "reason": "no cargo"}]}),
+            Some("COMMAND"),
+        );
+        let why = "  no room on the disk\n  steps: 0 passed, 0 failed, 0 skipped, 1 not-run\n";
+        let start = format!("{HEAD}NOT-RUN\n{ABOUT}{why}");
+        assert!(t.starts_with(&start), "{t}");
+        assert!(t.contains(": no cargo\n"), "{t}");
+        assert!(t.ends_with("way out: COMMAND\n"), "{t}");
+    }
+
+    #[test]
+    fn a_replaced_run_and_a_rehearsal_say_so() {
+        let by = "20261218-190000-1f2e3d";
+        let t = text(json!({"status": "pass", "replaced": {"by": by}}), None);
+        assert!(t.contains(&format!("\n  replaced by test run {by}\n")));
+        let t = text(
+            json!({"status": "queued", "kind": "rehearsal",
+                "unit": null, "purpose": null, "build": null, "head": null}),
+            None,
+        );
+        let first = format!("test run {ID} demo on test-a (linux-x86_64): QUEUED\n");
+        assert_eq!(t, format!("{first}  rehearsal\n"));
+    }
+
+    #[test]
+    fn a_long_text_is_cut_and_keeps_the_way_out() {
+        let steps: Vec<_> = (0..200)
+            .map(|n| json!({"name": format!("step-{n}"), "status": "pass"}))
+            .collect();
+        let t = text(json!({"status": "fail", "steps": steps}), Some("COMMAND"));
+        let end = "\n... cut; `--json` gives the whole run\nway out: COMMAND\n";
+        assert!(t.ends_with(end), "{t}");
+        assert!(t.len() <= TEXT_LIMIT + "way out: COMMAND\n".len());
     }
 }

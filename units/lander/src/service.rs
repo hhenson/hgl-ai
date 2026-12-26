@@ -9,7 +9,7 @@ use crate::{
     evidence::{Target, complete_originals},
     follow,
     git::{GitWorkspace, full_head},
-    history::{History, Remade, View, is_fact, is_news},
+    history::{self, History, Remade, View, is_fact, is_news},
     hygiene,
     journal::{
         Asked, Gate, GateUnit, Journal, NotRenewed, Renewal, Renewed, Saved, Stuck, Unread, Works,
@@ -28,14 +28,14 @@ use crate::{
     stack::{self, Change as Changes, Stack},
     standing::{End, LINE, Standing, Unmet, blocked, gone, of_target, on, refused, way_past},
     unread::Mended,
-    visits::{self, Pull, Visits},
+    visits::{self, Visits},
 };
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use futures::{StreamExt, future::LocalBoxFuture, future::join_all, stream::FuturesUnordered};
 use hgl_ai_kit::{
-    Answer, Changed, Ctx, Draft, EventStep, Handled, Hub, HubError, LeaseError, Message, Override,
-    Place, Reply, Revision, Running, Service, State as Said, Time, Unit, WayOutcome, hub,
+    Answer, Changed, Ctx, Draft, Handled, Hub, HubError, LeaseError, Message, Override, Place,
+    Reply, Revision, Running, Service, State as Said, Time, Unit, WayOutcome, hub,
     way::{At, Check},
 };
 use serde_json::{Value, json};
@@ -129,8 +129,21 @@ struct Lane {
     words: BTreeMap<String, String>,
     /// The main of each gate, as the journal has it.
     gates: Vec<AskedOn>,
-    /// The asks with a gate request that the builder refused or did not answer.
+    /// The asks with a gate request that the builder refused or did not answer. One stays
+    /// here while any of its gates waits to be asked for again.
     untaken: BTreeSet<String>,
+    /// Wide (`kit` or `contracts`) asks confirmed to have an active begun gate on `main`
+    /// at the last look (`request -> main`).
+    wide_begun: BTreeMap<String, String>,
+    /// Wide (`kit` or `contracts`) asks whose saved gates on `main` were found neither
+    /// running nor ready on the last look, so they do not hold up another wide ask.
+    wide_idle: BTreeSet<String>,
+    /// Accepted fresh wide gates whose `AskedOn` rows could not yet be saved, retried before
+    /// ordering on the next round.
+    pending_wide: Vec<Vec<AskedOn>>,
+    /// Per-round cache of `doc.builder.build.<asked_at>-*` IDs keyed by `ask_stamp`, shared
+    /// between `reconcile_wide_gates` and `Lander::gate` for wide asks.
+    wide_recorded: std::sync::Mutex<BTreeMap<String, BTreeSet<String>>>,
     /// What each open ask changes, as the last look saw it.
     changes: BTreeMap<String, Changes>,
     /// The asks of this round that a later one can stand on.
@@ -163,6 +176,10 @@ impl Lane {
             words: BTreeMap::new(),
             gates: Vec::new(),
             untaken: BTreeSet::new(),
+            wide_begun: BTreeMap::new(),
+            wide_idle: BTreeSet::new(),
+            pending_wide: Vec::new(),
+            wide_recorded: std::sync::Mutex::new(BTreeMap::new()),
             changes: BTreeMap::new(),
             stack: Stack::default(),
             kept: None,
@@ -206,6 +223,8 @@ const UNPROVEN: &str = "the forge is to read the risk again for the landing";
 const UNFENCED: &str = "the forge holds no unused mark, so no attempt can start. The health \
                         check landing has the forge's reason. If a push there has no recorded \
                         end, the way past it is the receiver's renew (units/forge/README.md)";
+/// Line 5 while `wide.at_once` is 0.
+const WIDE_HELD: &str = "no build yet: kit/ and contracts/ landings are held (wide.at_once is 0)";
 
 #[derive(Default)]
 struct Judged {
@@ -267,6 +286,11 @@ struct Asking {
     ask: LandAsk,
     requests: Vec<Draft>,
     base: Option<(String, Vec<String>)>,
+    /// Another gate of it was not taken, and is not due yet.
+    held: bool,
+    /// Wide (`kit` or `contracts`) ask whose gate has not begun yet: rechecked against live
+    /// `[lander.wide]`, the clock and begun wide asks before saving and sending.
+    fresh_wide: bool,
 }
 
 impl Asking {
@@ -352,8 +376,70 @@ impl Judged {
 struct Ahead {
     /// How many more asks can have one.
     left: u32,
+    /// All open asks of this round (`request -> pr`), to see saved wide gates ahead of their turn.
+    prs: BTreeMap<String, u64>,
+    /// Wide (`kit` or `contracts`) asks judged active in this round (`request -> pr`).
+    wide_active: BTreeMap<String, u64>,
+    /// Wide asks judged in this round whose gate has already begun and is active.
+    wide_begun: BTreeSet<String>,
+    /// Asks already judged in this round.
+    wide_seen: BTreeSet<String>,
+    /// Later asks assumed active from `lane.wide_begun` or `lane.gates` when an earlier wide
+    /// ask waited on them.
+    wide_assumed: BTreeSet<String>,
+    /// One of `wide_assumed` was no longer active when judged, so look again at once.
+    wide_recheck: bool,
     /// The requests to send once every ask was looked at.
     open: Vec<Asking>,
+}
+
+impl Ahead {
+    /// Other wide asks currently active: already judged active in this round, confirmed begun
+    /// on `main` at the last look, or saved on `main` for a later ask in this round that is not
+    /// known idle. Does not skip `lane.untaken`, since one late platform marks the whole ask
+    /// untaken even while other platforms are running.
+    fn wide_busy(
+        &self,
+        self_request: &str,
+        main: Option<&str>,
+        lane: &Lane,
+    ) -> Vec<(String, u64, bool)> {
+        let mut busy: BTreeMap<String, (u64, bool)> = BTreeMap::new();
+        for (req, &pr) in &self.wide_active {
+            if req != self_request {
+                busy.insert(req.clone(), (pr, false));
+            }
+        }
+        if let Some(main) = main {
+            for (req, saved_main) in &lane.wide_begun {
+                if req != self_request
+                    && saved_main == main
+                    && !self.wide_seen.contains(req)
+                    && let Some(&pr) = self.prs.get(req)
+                {
+                    busy.entry(req.clone()).or_insert((pr, true));
+                }
+            }
+            for row in &lane.gates {
+                if row.request != self_request
+                    && row.main == main
+                    && !row.pending
+                    && plan::is_area(&row.unit)
+                    && !self.wide_seen.contains(&row.request)
+                    && !lane.wide_idle.contains(&row.request)
+                    && let Some(&pr) = self.prs.get(&row.request)
+                {
+                    busy.entry(row.request.clone()).or_insert((pr, true));
+                }
+            }
+        }
+        let mut out: Vec<_> = busy
+            .into_iter()
+            .map(|(req, (pr, assumed))| (req, pr, assumed))
+            .collect();
+        out.sort_by_key(|(_, pr, _)| *pr);
+        out
+    }
 }
 
 enum Next {
@@ -373,7 +459,7 @@ pub struct Lander {
     repos: std::sync::Mutex<BTreeMap<String, Arc<Repo>>>,
     trouble: std::sync::Mutex<BTreeMap<String, String>>,
     /// The saved documents that this run could not read and rebuilt.
-    mended: Mended,
+    mended: Arc<Mended>,
     /// The leases held, each with its length in seconds.
     leases: std::sync::Mutex<BTreeMap<String, u32>>,
     /// The newest EVT place that this run knows of: of an own event, or of the
@@ -511,16 +597,18 @@ fn renewed(done: Renewed) -> Changed {
     }
 }
 
-/// Where the saved queue cannot be read: why, with the operator's whole command past it.
-async fn renewable(repo: &str, remotes: &Remotes, e: anyhow::Error) -> anyhow::Error {
-    let Some(at) = e.downcast_ref::<Unread>().map(|unread| unread.at) else {
-        return e;
-    };
-    let why = cut(&format!("{e:#}"), LINE);
-    let (receiver, then) = match remotes.identity().await {
+fn renewable_error(
+    repo: &str,
+    at: u64,
+    why: &anyhow::Error,
+    identity: Result<String>,
+    receiver_error_chars: usize,
+) -> anyhow::Error {
+    let why = cut(&format!("{why:#}"), LINE);
+    let (receiver, then) = match identity {
         Ok(now) => (now, String::new()),
         Err(e) => {
-            let e = cut(&format!("{e:#}"), 100);
+            let e = cut(&format!("{e:#}"), receiver_error_chars);
             (
                 "ID".into(),
                 format!(" (the receiver's ID is not known: {e})"),
@@ -529,6 +617,20 @@ async fn renewable(repo: &str, remotes: &Remotes, e: anyhow::Error) -> anyhow::E
     };
     let command = overrides::renewal(repo, at, &receiver);
     anyhow::anyhow!("{why}. If the forge is no copy, renew the queue: {command}{then}")
+}
+
+/// Where the saved queue cannot be read: why, with the operator's whole command past it.
+async fn renewable(
+    repo: &str,
+    remotes: &Remotes,
+    e: anyhow::Error,
+    receiver_error_chars: usize,
+) -> anyhow::Error {
+    let Some(at) = e.downcast_ref::<Unread>().map(|unread| unread.at) else {
+        return e;
+    };
+    let identity = remotes.identity().await;
+    renewable_error(repo, at, &e, identity, receiver_error_chars)
 }
 
 fn wrong_task(task: u64) -> String {
@@ -554,8 +656,9 @@ async fn settle(
 impl Lander {
     pub async fn open(hub: Arc<dyn Hub>, site: Box<dyn Site>, settings: Live) -> Result<Arc<Self>> {
         ensure!(hub.identity() == "lander", "requires lander identity");
-        let history = History::open(hub.clone()).await?;
-        let mended = Mended::default();
+        let figures = settings.current().figures;
+        let history = History::open(hub.clone(), &figures).await?;
+        let mended = Arc::new(Mended::default());
         if let Some((name, how)) = history.mended() {
             mended.add(name, how);
         }
@@ -656,18 +759,24 @@ impl Lander {
         repo: &str,
         figures: &Figures,
     ) -> Result<MutexGuard<'a, Slot>> {
-        let mut slot = r.slot.lock().await;
-        let taken = self.journal(&mut slot, repo, figures).await.map(|_| ());
-        match taken {
-            Ok(()) => return Ok(slot),
+        match self.free_slot(r, repo, figures).await {
             Err(e) if matches!(e.downcast_ref(), Some(LeaseError::Held { .. })) => {}
-            Err(e) => return Err(e),
+            done => return done,
         }
-        drop(slot);
         if let Some(until) = Journal::held_until(self.hub.as_ref(), repo).await? {
             tracing::info!(repo, "waiting for the previous lease");
             self.hub.clock().until(until).await;
         }
+        self.free_slot(r, repo, figures).await
+    }
+
+    /// The slot with its journal, if no other holder has the lease.
+    async fn free_slot<'a>(
+        &self,
+        r: &'a Repo,
+        repo: &str,
+        figures: &Figures,
+    ) -> Result<MutexGuard<'a, Slot>> {
         let mut slot = r.slot.lock().await;
         self.journal(&mut slot, repo, figures).await?;
         Ok(slot)
@@ -683,7 +792,8 @@ impl Lander {
         if slot.journal.is_none() {
             (slot.fenced, slot.fence) = (false, None);
             let ttl = seconds(figures.lease_seconds);
-            let taken = Journal::acquire(self.hub.clone(), repo, &self.holder, ttl).await?;
+            let mut taken = Journal::acquire(self.hub.clone(), repo, &self.holder, ttl).await?;
+            taken.mended_to(self.mended.clone());
             self.show_count(repo, &taken);
             slot.journal = Some(taken);
             slot.lease_seconds = figures.lease_seconds;
@@ -692,6 +802,7 @@ impl Lander {
         }
         let journal = slot.journal.as_mut().expect("journal");
         journal.count_first(figures.attempts_counted, figures.attempts_reason_chars);
+        journal.compact_batch(figures.dispatch_compact_batch);
         Ok(journal)
     }
 
@@ -774,6 +885,7 @@ impl Lander {
         // The copy can be behind, so it alone refuses and ends nothing.
         let (task, made) = {
             let mut history = self.history.lock().await;
+            history.configure(&s.figures);
             (history.task_of(repo, pr).await, history.made())
         };
         let task = task.context(NotNow("the lander cannot read its evidence"))?;
@@ -785,7 +897,17 @@ impl Lander {
         // The last failed try, and the revision that its save was sent at.
         let mut failed: Option<(Revision, anyhow::Error)> = None;
         loop {
-            let mut slot = match self.open_slot(&r, repo, &s.figures).await {
+            // It can be saved all the same, and that is read without a lease.
+            if let Some((sent, _)) = &failed
+                && let Ok(Saved::Taken(queue, entry)) =
+                    Journal::saved(self.hub.as_ref(), repo, *sent, msg).await
+            {
+                r.news.send_modify(|n| *n += 1);
+                return Ok(taken(&queue, &entry));
+            }
+            // Every other request waits behind this one, so the lease of another holder is
+            // not waited for: the asker asks again.
+            let mut slot = match self.free_slot(&r, repo, &s.figures).await {
                 Ok(slot) => slot,
                 Err(e) => {
                     let e = e.context(NotNow("the lander cannot open its queue"));
@@ -871,48 +993,28 @@ impl Lander {
 
     /// The task that Forge names for this pull request, read to the EVT tail.
     async fn task_now(&self, repo: &str, pr: u64) -> Result<Option<u64>> {
-        let same = self.same_evt().await;
-        same.context(NotNow("the evidence is not known to be of this EVT"))?;
-        let mut pull = Pull::default();
-        for m in &self.pulls(repo, pr).await? {
-            if let Some((name, new)) = Pull::of(m)
-                && name == (repo.to_owned(), pr)
-            {
-                pull.add(&new);
-            }
+        let figures = self.settings.current().figures;
+        self.history.lock().await.configure(&figures);
+        self.of_evt(history::task_now(self.hub.as_ref(), &self.history, repo, pr).await)
+    }
+
+    /// What was read of EVT. If that was made again, this run ends.
+    fn of_evt<T>(&self, read: Result<T>) -> Result<T> {
+        if read.as_ref().is_err_and(|e| e.is::<Remade>()) {
+            self.remade.notify_one();
         }
-        Ok(pull.task())
+        read
     }
 
     /// Whether the branch has left this head and come back since an EVT place.
     /// The asker can have read further than this lander has.
     async fn came_back(&self, change: (&str, u64, &str), after: u64) -> Result<bool> {
         let (repo, pr, _) = change;
-        let pulls = self.pulls(repo, pr).await?;
+        let figures = self.settings.current().figures;
+        self.history.lock().await.configure(&figures);
+        let pulls = history::pulls_now(self.hub.as_ref(), &self.history, repo, pr).await;
+        let pulls = self.of_evt(pulls)?;
         Ok(visits::came_back(pulls.iter(), change, after))
-    }
-
-    /// The facts of the copy that name this pull request, then each
-    /// `evt.forge.pr` after them up to the EVT tail.
-    async fn pulls(&self, repo: &str, pr: u64) -> Result<Vec<Message>> {
-        let (mut facts, through) = {
-            let mut history = self.history.lock().await;
-            let facts = history.of_pull(repo, pr).await;
-            let facts = facts.context(NotNow("the lander cannot read its evidence"))?;
-            (facts, history.through())
-        };
-        let tail = self.hub.events_tail().await?;
-        let pulls = ["evt.forge.pr".to_owned()];
-        let mut at = Place::new(hub::EVENTS, through);
-        loop {
-            let step = self.hub.event_next(&pulls, &at, &tail).await?;
-            let Some(place) = step.place() else { break };
-            at = place.clone();
-            if let EventStep::Event(m) = step {
-                facts.push(*m);
-            }
-        }
-        Ok(facts)
     }
 
     /// The ways `drop` and `set-aside`. `None`: not known yet whether it was done.
@@ -1030,6 +1132,15 @@ impl Lander {
             }
             Err(e) => return Err(e),
         };
+        // A plan is made only once, so its events have to be of one EVT. Where that was made
+        // again, the next start takes the request up.
+        if let Err(e) = self.same_evt().await {
+            if began || passes(&e) || e.is::<Remade>() {
+                self.note(repo, Some(format!("override {id}: {e:#}")));
+                return Ok(None);
+            }
+            return Err(e);
+        }
         // The settings can have changed during the waits.
         let allowed = || match permitted(&self.settings.current(), req, ov) {
             Ok(_) => Ok(()),
@@ -1052,6 +1163,7 @@ impl Lander {
                 remotes: &remotes,
                 file: &file,
                 history: &self.history,
+                mended: &self.mended,
                 figures: &s.figures,
                 holder: &self.holder,
                 allowed: &allowed,
@@ -1100,11 +1212,21 @@ impl Lander {
     ) -> Result<Option<Changed>> {
         let r = self.repo(repo);
         let mut slot = r.slot.lock().await;
+        let held = slot.journal.is_some();
         let saved = async {
+            // Without a queue nothing was dropped. The lease would make one, and a repository
+            // that is followed by now would count as served before ([follow::look]).
+            if !held && !Journal::exists(self.hub.as_ref(), repo).await? {
+                return Ok(None);
+            }
             let journal = self.journal(&mut slot, repo, &s.figures).await?;
             journal.dropped_by(id).await
         }
         .await;
+        // No loop may be left to let go of a lease that was taken for this answer alone.
+        if !held {
+            self.let_go(repo, &mut slot).await;
+        }
         match saved {
             Ok(Some((ask, after))) => {
                 r.news.send_modify(|n| *n += 1);
@@ -1297,6 +1419,7 @@ impl Lander {
         let mut trouble = None;
         lane.stuck = None;
         lane.unread = false;
+        lane.wide_recorded.lock().expect("recorded").clear();
         let (asks, refusing, stated) = {
             {
                 let mut slot = r.slot.lock().await;
@@ -1307,7 +1430,11 @@ impl Lander {
             }
             let mut slot = match self.open_slot(&r, &lane.repo, &s.figures).await {
                 Ok(slot) => slot,
-                Err(e) => return Err(renewable(&lane.repo, remotes, e).await),
+                Err(e) => {
+                    return Err(
+                        renewable(&lane.repo, remotes, e, s.figures.receiver_error_chars).await,
+                    );
+                }
             };
             let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
             let show = |j: &Journal| self.show_count(&lane.repo, j);
@@ -1361,8 +1488,9 @@ impl Lander {
                     // It can take long. A head pushed meanwhile is noted all the
                     // same, or its evidence would not count afterwards.
                     if waits
-                        && let Err(unseen) =
-                            self.see(&mut lane.visits, &lane.repo, remotes, &asks).await
+                        && let Err(unseen) = self
+                            .see(&mut lane.visits, &lane.repo, remotes, &asks, &s.figures)
+                            .await
                     {
                         let why = redact(&format!("{unseen:#}"));
                         tracing::warn!(repo = lane.repo, %why, "visits not known");
@@ -1426,10 +1554,18 @@ impl Lander {
         lane.told.retain(|request, _| open(request));
         lane.unproven.retain(|request, _| open(request));
         lane.untaken.retain(open);
+        lane.wide_begun.retain(|request, _| open(request));
+        lane.wide_idle.retain(open);
+        for gates in &mut lane.pending_wide {
+            gates.retain(|row| open(&row.request));
+        }
+        lane.pending_wide.retain(|gates| !gates.is_empty());
         lane.changes.retain(|request, _| open(request));
         lane.asked.retain(|_, (request, _)| open(request));
         // As soon as a head is known: evidence counts only from here on.
-        let unseen = self.see(&mut lane.visits, &lane.repo, remotes, &asks).await;
+        let unseen = self
+            .see(&mut lane.visits, &lane.repo, remotes, &asks, &s.figures)
+            .await;
         // Before any landing of this round, so that the events keep the order of `main`.
         let (more, unrecorded) = match self.by_hand(&lane.repo, remotes, &file).await {
             Ok(more) => (more, None),
@@ -1439,10 +1575,21 @@ impl Lander {
             }
         };
         self.bases(lane, &r, s.figures.stack_ahead).await?;
-        let asks = self.in_order(lane, &s, asks).await?;
+        self.flush_pending_wide(lane, &r, &s).await?;
+        let asks = self.in_order(lane, &r, &s, asks).await?;
         lane.stack = Stack::new(s.figures.stack_ahead);
+        let prs = asks
+            .iter()
+            .map(|(ask, _)| (ask.request.clone(), ask.pr))
+            .collect();
         let mut ahead = Ahead {
             left: s.figures.gates_ahead,
+            prs,
+            wide_active: BTreeMap::new(),
+            wide_begun: BTreeSet::new(),
+            wide_seen: BTreeSet::new(),
+            wide_assumed: BTreeSet::new(),
+            wide_recheck: false,
             open: Vec::new(),
         };
         for (ask, place) in &asks {
@@ -1455,7 +1602,8 @@ impl Lander {
                 }
             }
         }
-        match Box::pin(self.ask_gates(lane, &r, &s, ahead.open)).await {
+        let wide_begun = ahead.wide_begun.len();
+        match Box::pin(self.ask_gates(lane, &r, &s, ahead.open, wide_begun)).await {
             // Each status is to name the build that was asked for.
             Ok(true) => return Ok((true, None)),
             Ok(false) => {}
@@ -1476,7 +1624,7 @@ impl Lander {
             return Ok((true, trouble));
         }
         // After an error the rest is read at the next look.
-        let more = more && trouble.is_none();
+        let more = (more || ahead.wide_recheck) && trouble.is_none();
         if more {
             // `keep` runs the next round at once and does not say that this one was well.
             self.note(&lane.repo, None);
@@ -1611,34 +1759,166 @@ impl Lander {
         Ok(Ok(fence))
     }
 
+    /// Retry any accepted wide gate rows whose journal write failed in an earlier round,
+    /// before `in_order` reads `lane.gates`.
+    async fn flush_pending_wide(&self, lane: &mut Lane, r: &Repo, s: &Settings) -> Result<()> {
+        while let Some(gates) = lane.pending_wide.first().cloned() {
+            self.record_started_wide(lane, r, s, &gates).await?;
+            lane.pending_wide.remove(0);
+        }
+        Ok(())
+    }
+
+    async fn recorded_for_ask(&self, lane: &Lane, ask: &LandAsk) -> Result<BTreeSet<String>> {
+        let stamp = plan::ask_stamp(ask);
+        if let Some(ids) = lane.wide_recorded.lock().expect("recorded").get(&stamp) {
+            return Ok(ids.clone());
+        }
+        let ids = plan::recorded_for(self.hub.as_ref(), ask).await?;
+        lane.wide_recorded
+            .lock()
+            .expect("recorded")
+            .insert(stamp, ids.clone());
+        Ok(ids)
+    }
+
+    /// Before `stack::order`, restore or promote `AskedOn` rows for any wide ask that already
+    /// has recorded or built work on `main` (after a stop between builder acceptance and
+    /// `record_started_wide`, or after delayed builder admission).
+    async fn reconcile_wide_gates(
+        &self,
+        lane: &mut Lane,
+        r: &Repo,
+        s: &Settings,
+        asks: &[(LandAsk, (usize, usize))],
+        main: &str,
+    ) -> Result<()> {
+        let Ok(file) = landing_file(s) else {
+            return Ok(());
+        };
+        let rows = plan::rows(&file, &lane.repo);
+        let mut started_rows = Vec::new();
+        for (ask, _) in asks {
+            let Some(change) = lane.changes.get(&ask.request) else {
+                continue;
+            };
+            if !plan::is_area(&change.unit) {
+                continue;
+            }
+            if lane
+                .gates
+                .iter()
+                .any(|row| row.request == ask.request && row.main == main && !row.pending)
+            {
+                continue;
+            }
+            let targets = wide_targets(&change.unit, rows);
+            if targets.is_empty() {
+                continue;
+            }
+            let target = Target {
+                repo: &ask.repo,
+                issue: ask.task(),
+                pr: ask.pr,
+                head: &ask.head,
+                main,
+            };
+            let (view, made) = {
+                let mut history = self.history.lock().await;
+                history.configure(&s.figures);
+                let view = history.view_past(target, Default::default(), None).await?;
+                (view, history.made())
+            };
+            let Ok(originals) = complete_originals(&view.events, &view.passed) else {
+                continue;
+            };
+            let Ok(tier) = crate::tier::from_originals(target, &originals) else {
+                continue;
+            };
+            let seen = self.visits(&mut lane.visits, &lane.repo).await?;
+            let visit_after = tier.after.max(seen.after(ask.pr, made).unwrap_or(0));
+            let mut started = false;
+            let hub = self.hub.as_ref();
+            let recorded_ids = self.recorded_for_ask(lane, ask).await?;
+            let known = (originals.as_slice(), &recorded_ids);
+            for (unit, platform) in &targets {
+                let pair = (unit.as_str(), platform.as_str());
+                if plan::started_on(hub, known, ask, main, pair, visit_after).await? {
+                    started = true;
+                    break;
+                }
+            }
+            if started {
+                lane.untaken.remove(&ask.request);
+                lane.wide_idle.remove(&ask.request);
+                for (unit, platform) in targets {
+                    started_rows.push(AskedOn {
+                        request: ask.request.clone(),
+                        unit,
+                        platform,
+                        main: main.to_owned(),
+                        on: Vec::new(),
+                        pending: false,
+                    });
+                }
+            }
+        }
+        if !started_rows.is_empty() {
+            self.record_started_wide(lane, r, s, &started_rows).await?;
+        }
+        Ok(())
+    }
+
     /// The asks in the order in which they are to land ([stack::order]).
     async fn in_order(
         &self,
         lane: &mut Lane,
+        r: &Repo,
         s: &Settings,
         asks: Vec<(LandAsk, (usize, usize))>,
     ) -> Result<Vec<(LandAsk, (usize, usize))>> {
-        if s.figures.stack_ahead == 0 || asks.len() < 2 || lane.gates.is_empty() {
+        let has_area_row = landing_file(s).ok().is_some_and(|file| {
+            let rows = plan::rows(&file, &lane.repo);
+            rows.get(plan::KIT).is_some() || rows.get(plan::CONTRACTS).is_some()
+        });
+        if s.figures.stack_ahead == 0 || asks.len() < 2 || (lane.gates.is_empty() && !has_area_row)
+        {
+            return Ok(asks);
+        }
+        let main = {
+            let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+            let (ws, forge) = (&remotes.ws, &remotes.forge);
+            let main = ws.fetch_ref_history(forge, MAIN, "refs/hgl/main").await?;
+            let main = main.context("main is absent")?;
+            // After a restart no look has told yet. An ask whose change cannot be read holds up
+            // no other here: its own look says why.
+            for (ask, _) in &asks {
+                if !lane.changes.contains_key(&ask.request)
+                    && let Ok(change) = changed(remotes, s, ask, &main).await
+                {
+                    lane.changes.insert(ask.request.clone(), change);
+                }
+            }
+            main
+        };
+        Box::pin(self.reconcile_wide_gates(lane, r, s, &asks, &main)).await?;
+        if lane.gates.is_empty() {
             return Ok(asks);
         }
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
-        let (ws, forge) = (&remotes.ws, &remotes.forge);
-        let main = ws.fetch_ref_history(forge, MAIN, "refs/hgl/main").await?;
-        let main = main.context("main is absent")?;
-        // After a restart no look has told yet. An ask whose change cannot be read holds up
-        // no other here: its own look says why.
-        for (ask, _) in &asks {
-            if !lane.changes.contains_key(&ask.request)
-                && let Ok(change) = changed(remotes, s, ask, &main).await
-            {
-                lane.changes.insert(ask.request.clone(), change);
-            }
-        }
+        let ws = &remotes.ws;
         let requests: Vec<_> = asks.iter().map(|(ask, _)| ask.request.as_str()).collect();
         let mut live = BTreeSet::new();
         for request in &requests {
-            // One that no builder takes is not under way.
-            let mut counts = !lane.untaken.contains(*request);
+            // One that no builder takes, or a wide ask that did not start (including one
+            // with only `pending` rows), is not under way.
+            let own_live = lane
+                .gates
+                .iter()
+                .any(|row| row.request == *request && !row.pending);
+            let idle =
+                !own_live || lane.untaken.contains(*request) || lane.wide_idle.contains(*request);
+            let mut counts = !idle;
             for row in lane.gates.iter().filter(|row| row.request == *request) {
                 // What it would be asked for on now: `main` with those under it that are
                 // still to land. One that landed is in `main`.
@@ -1707,11 +1987,13 @@ impl Lander {
         repo: &str,
         remotes: &Remotes,
         asks: &[(LandAsk, (usize, usize))],
+        figures: &Figures,
     ) -> Result<()> {
         let known = self.visits(seen, repo).await?.pulls();
         let (pulls, through) = {
             let mut history = self.history.lock().await;
-            (history.told(repo, &known).await?, history.through())
+            history.configure(figures);
+            (history.told(repo, &known).await?, history.whole_through())
         };
         let known = self.visits(seen, repo).await?;
         if let Err(e) = known.forget(|pr| pulls.get(&pr) == Some(&None)).await {
@@ -1839,6 +2121,7 @@ impl Lander {
         };
         let (view, task) = {
             let mut history = self.history.lock().await;
+            history.configure(&s.figures);
             let view = history.view_past(target, issues, turns.as_ref()).await?;
             (view, history.task_of(&ask.repo, ask.pr).await?)
         };
@@ -1877,8 +2160,11 @@ impl Lander {
                 return Ok(None);
             }
             let remotes = lane.remotes.as_ref().context("no Git remotes")?;
-            if let Some(newer) = remotes.newer_main(main, &ask.head, &known).await? {
-                return Ok(Some(older_main(main, &newer)));
+            match remotes.newer_main(main, &ask.head, &known).await {
+                Ok(Some(newer)) => return Ok(Some(older_main(main, &newer))),
+                Ok(None) => {}
+                Err(e) if e.is::<Unmet>() => return Ok(Some(e.to_string())),
+                Err(e) => return Err(e),
             }
             compared = Some(known.into_iter().map(str::to_owned).collect());
         }
@@ -1906,26 +2192,102 @@ impl Lander {
         }
         let asked = asked.as_ref().map_err(String::as_str);
         judged.standing.word = lane.words.get(&ask.request).cloned();
+        let wide = judged
+            .change
+            .as_ref()
+            .is_some_and(|c| plan::is_area(&c.unit));
+        // A wide ask whose gate has already begun (work running or a proof passed on this main)
+        // may finish even after `wide.hours` ends or `wide.at_once` falls.
+        let begun = judged.running || !judged.work.is_empty();
+        if wide && judged.standing.end().is_none() && !begun && judged.gating {
+            let wide_cfg = self.settings.current().wide;
+            let now = self.now();
+            let only_gate_pre = !judged.standing.holds() && judged.standing.only_gate_open();
+            let defer = if wide_cfg.at_once == 0 {
+                Some(WIDE_HELD.into())
+            } else if let Some(until) = wide_cfg.next_open(now) {
+                Some(format!(
+                    "no build yet: kit/ and contracts/ landings wait until {} \
+                     (wide.hours is {} UTC)",
+                    hgl_ai_kit::clock::utc_stamp(until),
+                    wide_cfg.hours
+                ))
+            } else if only_gate_pre {
+                let busy = ahead.wide_busy(&ask.request, judged.main.as_deref(), lane);
+                if busy.len() >= wide_cfg.at_once as usize {
+                    for (req, _, assumed) in &busy {
+                        if *assumed {
+                            ahead.wide_assumed.insert(req.clone());
+                        }
+                    }
+                    let names = busy
+                        .iter()
+                        .map(|(_, pr, _)| format!("#{pr}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    Some(format!(
+                        "no build yet: kit/ and contracts/ landings wait for {names} to land \
+                         (wide.at_once is {})",
+                        wide_cfg.at_once
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(why) = defer {
+                judged.standing.replace(5, on(5, why));
+                judged.unplanned();
+                judged.stands = false;
+            }
+        }
         let body = judged.status(ask, place)?;
         let end = judged.standing.end();
         let waits = end.is_none() && !judged.standing.holds();
         let news = lane.told.get(&ask.request) != Some(&body);
         let only_gate = waits && judged.standing.only_gate_open();
         let lacks_gate = only_gate && judged.gating;
-        let gates = lacks_gate && ahead.left > 0;
-        ahead.left -= u32::from(gates);
+        // One that no builder takes is asked for again when that is due, and has no place: it
+        // would keep that from those behind it for as long as its builder is away.
+        let taken = !lane.untaken.contains(&ask.request);
+        let untaken = judged.gating && !judged.running && !taken;
+        let placed = lacks_gate && !untaken && ahead.left > 0;
+        ahead.left -= u32::from(placed);
+        let gates = placed || lacks_gate && untaken;
+        ahead.wide_seen.insert(ask.request.clone());
+        if wide && end.is_none() {
+            let active = (begun && (judged.running || judged.standing.holds() || lacks_gate))
+                || (gates && (!untaken || !judged.open.is_empty()));
+            if active {
+                lane.wide_idle.remove(&ask.request);
+                ahead.wide_active.insert(ask.request.clone(), ask.pr);
+                if begun {
+                    ahead.wide_begun.insert(ask.request.clone());
+                    if let Some(main) = &judged.main {
+                        lane.wide_begun.insert(ask.request.clone(), main.clone());
+                    }
+                } else {
+                    lane.wide_begun.remove(&ask.request);
+                }
+            } else {
+                lane.wide_begun.remove(&ask.request);
+                lane.wide_idle.insert(ask.request.clone());
+                if ahead.wide_assumed.contains(&ask.request) {
+                    ahead.wide_recheck = true;
+                }
+            }
+        }
         let change = judged.change.take();
         if let Some(change) = &change {
-            let refused = judged.gating && !judged.running && lane.untaken.contains(&ask.request);
             let ready = judged.standing.holds() || judged.standing.only_gate_open();
-            if end.is_none() && ready && judged.stands && !refused {
+            if end.is_none() && ready && judged.stands && !untaken {
                 lane.stack.add(&ask.request, ask.pr, &ask.head, change);
             }
             lane.changes.insert(ask.request.clone(), change.clone());
         }
         // One that runs keeps its place, whatever the figure is now or the last reply was.
         // Without a builder that takes it, a gate can stay out for long.
-        let taken = !lane.untaken.contains(&ask.request);
         let next = gates && taken;
         // Behind another that waits, one that lacks a place, or waits for those under it, keeps
         // its order too. One whose gate cannot be planned gives up its turn here as well.
@@ -1950,11 +2312,23 @@ impl Lander {
                     ask: ask.clone(),
                     requests: judged.open,
                     base: judged.base,
+                    held: judged.held.is_some(),
+                    fresh_wide: wide && !begun,
                 });
                 return Ok(Next::Waits);
             }
             return not_taken(judged.held.filter(|_| gates));
         }
+        // Until it has landed no later ask that is not independent of it does, whatever keeps
+        // it from landing at this look.
+        let held_up = match &end {
+            Some(_) => None,
+            None => {
+                let why = lane.stack.held_up(change.as_ref());
+                lane.stack.wait(ask.pr, change);
+                why
+            }
+        };
         // The round has the trouble, and looks again after its wait.
         if end.is_none() && lane.mark.is_none() {
             // An earlier ask of this round can have used the mark up in vain.
@@ -1967,11 +2341,7 @@ impl Lander {
             }
             return Ok(Next::Waits);
         }
-        if end.is_none()
-            && let Some(why) = lane.stack.held_up(change.as_ref())
-        {
-            // Its pass is not to be voided either.
-            lane.stack.wait(ask.pr, change);
+        if let Some(why) = held_up {
             let body = judged.unproven(ask, place, &why)?;
             if lane.told.get(&ask.request) != Some(&body) {
                 self.tell(ask, &body).await?;
@@ -2021,11 +2391,7 @@ impl Lander {
     /// The copy of the events is of the EVT that the hub has now.
     async fn same_evt(&self) -> Result<()> {
         let made = self.history.lock().await.made();
-        let same = crate::history::same_evt(self.hub.as_ref(), made).await;
-        if same.as_ref().is_err_and(|e| e.is::<Remade>()) {
-            self.remade.notify_one();
-        }
-        same
+        self.of_evt(crate::history::same_evt(self.hub.as_ref(), made).await)
     }
 
     /// The EVT tail bounds what a judgement rests on. In an EVT made again it
@@ -2136,7 +2502,15 @@ impl Lander {
             j.fetched = true;
             // Against an older `main` its own landings would count as the change's (#4815).
             let known = lane.known_mains();
-            if let Some(newer) = remotes.newer_main(&main, &ask.head, &known).await? {
+            let newer = match remotes.newer_main(&main, &ask.head, &known).await {
+                Ok(newer) => newer,
+                Err(e) if e.is::<Unmet>() => {
+                    j.standing.take::<()>(1, Err(e));
+                    return Ok(j);
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(newer) = newer {
                 let why = older_main(&main, &newer);
                 j.standing.take::<()>(1, Err(on(1, why)));
                 return Ok(j);
@@ -2164,7 +2538,14 @@ impl Lander {
         };
         // The push brings these commits to `main`, and the forge acts on their
         // closing keywords then.
-        let commits = ws.commit_messages(&main, &ask.head).await?;
+        let commits = match ws.commit_messages(&main, &ask.head).await {
+            Ok(commits) => commits,
+            Err(e) if e.is::<Unmet>() => {
+                j.standing.take::<()>(1, Err(e));
+                return Ok(j);
+            }
+            Err(e) => return Err(e),
+        };
         let closes = closing::check(&s.full(&ask.repo), ask.task(), &commits);
         if closes.is_err() {
             j.standing.take(1, closes);
@@ -2186,7 +2567,14 @@ impl Lander {
             head: &ask.head,
             main: &main,
         };
-        let paths = remotes.landing_paths(target, &staged.merge).await?;
+        let paths = match remotes.landing_paths(target, &staged.merge).await {
+            Ok(paths) => paths,
+            Err(e) if e.is::<Unmet>() => {
+                j.standing.take::<()>(1, Err(e));
+                return Ok(j);
+            }
+            Err(e) => return Err(e),
+        };
         let chosen = match landing_file(s) {
             Ok(file) => choose(ws, &ask.repo, &file, &paths, [&main, &staged.merge])
                 .await?
@@ -2449,6 +2837,10 @@ impl Lander {
             plan::REPOSITORY => Some(Change::read(&remotes.ws, staged).await?),
             _ => None,
         };
+        let recorded_ids = match plan::is_area(&changed.unit) {
+            true => Some(self.recorded_for_ask(lane, ask).await?),
+            false => None,
+        };
         let many = targets.len() > 1;
         let (mut waits, mut whole) = (Vec::new(), true);
         for (target, recipe) in targets.iter().zip(recipes) {
@@ -2467,18 +2859,25 @@ impl Lander {
                 after,
                 asked: &lane.asked,
                 past: Some(past),
+                recorded: recorded_ids.as_ref(),
             };
             // Such a change has one target.
             if let Some(above) = above {
-                let mut works = Works::new();
-                for platform in &target.platforms {
-                    if let Some(work) = gate.decided(self.hub.as_ref(), platform).await? {
-                        works.insert((unit.to_owned(), platform.clone()), work);
-                    }
-                }
                 // Such a pass lets it land now. While one before it holds it up it cannot,
                 // and that one can void the pass: it is gated on top meanwhile, if it can be.
                 let free = lane.stack.held_up(j.change.as_ref()).is_none();
+                let mut works = Works::new();
+                for platform in &target.platforms {
+                    match gate.decided(self.hub.as_ref(), platform).await {
+                        Ok(Some(work)) => {
+                            works.insert((unit.to_owned(), platform.clone()), work);
+                        }
+                        Ok(None) => {}
+                        // Nor does a failure end the ask then: that one can mend it.
+                        Err(e) if !free && plan::is_end(&e) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
                 let stands = match above {
                     Above::On(_) => free.then_some(true),
                     Above::Waits { stands, .. } => Some(*stands),
@@ -2559,72 +2958,253 @@ impl Lander {
         trouble
     }
 
-    /// Send the gate requests of a round together, once the main of each is saved.
-    /// `true`: look again, as the builder took all of an ask, or no entry is left.
-    /// An unanswered request is sent again under its own id. The builder answers what it
-    /// did. One that it did not take is an error here, and goes again under another id
-    /// after the wait ([plan::Told]).
+    /// Recheck fresh wide asks against live `[lander.wide]`, the clock and begun wide asks of
+    /// this round before sending. Retries of already-begun wide gates stay.
+    fn filter_fresh_wide(
+        &self,
+        lane: &mut Lane,
+        open: &mut Vec<Asking>,
+        wide_begun: usize,
+    ) -> bool {
+        if !open.iter().any(|asking| asking.fresh_wide) {
+            return false;
+        }
+        let wide = self.settings.current().wide;
+        let mut room = match wide.allows(self.now()) {
+            true => (wide.at_once as usize).saturating_sub(wide_begun),
+            false => 0,
+        };
+        let mut dropped = false;
+        open.retain(|asking| {
+            if !asking.fresh_wide {
+                return true;
+            }
+            if room > 0 {
+                room -= 1;
+                return true;
+            }
+            lane.wide_idle.insert(asking.ask.request.clone());
+            dropped = true;
+            false
+        });
+        dropped
+    }
+
+    /// Send the gate requests of a round together, once the main of each non-wide or
+    /// already-begun gate is saved. Fresh wide asks are rechecked synchronously right before
+    /// sending (with no journal write in between) and persisted only once a builder accepts
+    /// them. `true`: look again, as the builder took all of an ask, a fresh wide ask was held
+    /// back, or no entry is left. An unanswered request is sent again under its own id. The
+    /// builder answers what it did. One that it did not take is an error here, and goes again
+    /// under another id after the wait ([plan::Told]).
     async fn ask_gates(
         &self,
         lane: &mut Lane,
         r: &Repo,
         s: &Settings,
         mut open: Vec<Asking>,
+        mut wide_begun: usize,
     ) -> Result<bool> {
         let mut unkept = self.keep_bases(lane, &mut open).await;
+        let mut dropped = self.filter_fresh_wide(lane, &mut open, wide_begun);
         if open.is_empty() {
-            return unkept.map_or(Ok(false), Err);
+            return unkept.map_or(Ok(dropped), Err);
         }
-        if !self.save_gates(lane, r, s, &mut open, &mut unkept).await? {
-            return unkept.map_or(Ok(true), Err);
-        }
-        let until = hgl_ai_kit::clock::whole_second_up(self.now() + seconds(s.figures.ask_seconds));
-        let answers = join_all(open.into_iter().map(|asking| async move {
-            let each = asking
-                .requests
-                .into_iter()
-                .map(|request| self.send(s, request, until));
-            (asking.ask, join_all(each).await)
-        }));
-        let (mut sent, mut trouble) = (false, unkept);
-        for (ask, answers) in answers.await {
-            let mut failed = None;
-            for answer in answers {
-                match answer {
-                    Ok((id, told)) => {
-                        let why = match &told {
-                            Told::Accepted => None,
-                            Told::Late { .. } => Some(plan::LATE.to_owned()),
-                            Told::Refused { why, .. } => Some(why.clone()),
-                        };
-                        if why.is_some() {
-                            failed = not_taken(why).err();
-                        }
-                        lane.asked.insert(id, (ask.request.clone(), told));
+        let mut any_sent = false;
+        let mut trouble = unkept.take();
+        while !open.is_empty() {
+            // Split right after any run of fresh wide asks so no later ask is saved to
+            // `doc.lander.dispatch.gates` before those fresh wide asks are accepted and
+            // recorded. Every row already in `gates` is then strictly older than any
+            // unsaved fresh wide ask during recovery.
+            let split = match open.iter().position(|asking| asking.fresh_wide) {
+                Some(first_wide) => open[first_wide..]
+                    .iter()
+                    .position(|asking| !asking.fresh_wide)
+                    .map_or(open.len(), |offset| first_wide + offset),
+                None => open.len(),
+            };
+            let rest = open.split_off(split);
+            let mut batch = open;
+            open = rest;
+            if !self
+                .save_gates(lane, r, s, &mut batch, &mut trouble)
+                .await?
+            {
+                if !any_sent && open.is_empty() {
+                    return trouble.map_or(Ok(true), Err);
+                }
+                dropped = true;
+                continue;
+            }
+            // Final synchronous recheck right before dispatch: fresh wide asks were not saved in
+            // `save_gates`, so dropping any here needs no journal write and cannot be outraced.
+            dropped |= self.filter_fresh_wide(lane, &mut batch, wide_begun);
+            if batch.is_empty() {
+                continue;
+            }
+            let mut pairs = Vec::with_capacity(batch.len());
+            for asking in batch {
+                let fresh_rows = if asking.fresh_wide {
+                    let (ask, base) = (&asking.ask, asking.base.as_ref());
+                    let mut rows = Vec::with_capacity(asking.requests.len());
+                    for request in &asking.requests {
+                        rows.push(plan::asked_on(ask, request, &lane.gates, base)?);
                     }
-                    Err(e) => failed = Some(e),
+                    rows
+                } else {
+                    Vec::new()
+                };
+                pairs.push((asking, fresh_rows));
+            }
+            let until =
+                hgl_ai_kit::clock::whole_second_up(self.now() + seconds(s.figures.ask_seconds));
+            let answers = join_all(pairs.into_iter().map(|(asking, fresh_rows)| async move {
+                let each = asking.requests.into_iter().map(|request| async move {
+                    let build = request.body["id"].as_str().map(str::to_owned);
+                    (build, self.send(s, request, until).await)
+                });
+                (asking.ask, asking.held, fresh_rows, join_all(each).await)
+            }));
+            let mut started_wide = Vec::new();
+            let mut started_count = 0usize;
+            let mut uncertain_wide = false;
+            for (ask, held, fresh_rows, answers) in answers.await {
+                let fresh = !fresh_rows.is_empty();
+                let mut failed = None;
+                let mut accepted = false;
+                let mut timed_out = false;
+                let mut untaken = false;
+                for (build, answer) in answers {
+                    match answer {
+                        Ok((id, told)) => {
+                            let why = match &told {
+                                Told::Accepted => {
+                                    accepted = true;
+                                    None
+                                }
+                                Told::Late { .. } => Some(plan::LATE.to_owned()),
+                                Told::Refused { why, .. } => Some(why.clone()),
+                            };
+                            if why.is_some() {
+                                untaken = true;
+                                failed = not_taken(why).err();
+                            }
+                            lane.asked.insert(id, (ask.request.clone(), told));
+                        }
+                        Err(e) => {
+                            let recorded = match build.as_deref() {
+                                Some(id) => plan::recorded(self.hub.as_ref(), id).await,
+                                None => Ok(false),
+                            };
+                            match recorded {
+                                Ok(true) => accepted = true,
+                                Ok(false) => {
+                                    untaken = true;
+                                    if fresh {
+                                        timed_out = true;
+                                    }
+                                }
+                                Err(check_err) => {
+                                    untaken = true;
+                                    if fresh {
+                                        uncertain_wide = true;
+                                    }
+                                    let where_ = format!("{}#{}", ask.repo, ask.pr);
+                                    trouble.get_or_insert(check_err.context(where_));
+                                }
+                            }
+                            failed = Some(e);
+                        }
+                    }
+                }
+                if accepted {
+                    lane.wide_idle.remove(&ask.request);
+                }
+                if accepted && fresh {
+                    started_wide.extend(fresh_rows);
+                    started_count += 1;
+                } else if timed_out && fresh {
+                    started_wide.extend(fresh_rows.into_iter().map(|mut row| {
+                        row.pending = true;
+                        row
+                    }));
+                }
+                match failed {
+                    Some(e) => {
+                        if untaken {
+                            lane.untaken.insert(ask.request);
+                        } else if !held {
+                            lane.untaken.remove(&ask.request);
+                        }
+                        trouble.get_or_insert(e.context(format!("{}#{}", ask.repo, ask.pr)));
+                    }
+                    None => {
+                        if !held {
+                            lane.untaken.remove(&ask.request);
+                        }
+                        any_sent = true;
+                    }
                 }
             }
-            match failed {
-                Some(e) => {
-                    lane.untaken.insert(ask.request);
-                    trouble.get_or_insert(e.context(format!("{}#{}", ask.repo, ask.pr)));
+            if !started_wide.is_empty() {
+                let save = self.record_started_wide(lane, r, s, &started_wide);
+                if let Err(e) = save.await {
+                    lane.pending_wide.push(started_wide);
+                    return Err(e);
                 }
-                None => {
-                    lane.untaken.remove(&ask.request);
-                    sent = true;
-                }
+                wide_begun += started_count;
+            }
+            if uncertain_wide {
+                break;
             }
         }
         match trouble {
-            Some(e) if !sent => Err(e),
-            _ => Ok(sent),
+            Some(e) if !any_sent => Err(e),
+            _ => Ok(any_sent || dropped),
         }
+    }
+
+    /// Persist `AskedOn` rows for fresh wide asks once a builder has accepted, recorded, or
+    /// timed out on at least one request. Always promotes any matching `pending` rows on the
+    /// same `main` to live in place so a request confirmed after a timeout keeps its original
+    /// dispatch order.
+    async fn record_started_wide(
+        &self,
+        lane: &mut Lane,
+        r: &Repo,
+        s: &Settings,
+        gates: &[AskedOn],
+    ) -> Result<()> {
+        let mut slot = r.slot.lock().await;
+        self.journal(&mut slot, &lane.repo, &s.figures).await?;
+        let journal = slot.journal.as_mut().context("no lease")?;
+        let open: BTreeSet<String> = journal
+            .queue()
+            .asks()
+            .iter()
+            .map(|ask| ask.request.clone())
+            .collect();
+        let gates: Vec<_> = gates
+            .iter()
+            .filter(|row| open.contains(&row.request))
+            .cloned()
+            .collect();
+        if gates.is_empty() {
+            return Ok(());
+        }
+        if let Err(e) = journal.promote_gates(gates).await {
+            self.let_go(&lane.repo, &mut slot).await;
+            return Err(e);
+        }
+        lane.gates = journal.gates().to_vec();
+        Ok(())
     }
 
     /// Save the main of each of these gates, as a restart has to ask by the same one.
     /// Entries that left meanwhile are dropped from `open`. So are requests on a staged base
     /// under a lease that has not moved the fence: an earlier holder could still delete it.
+    /// Fresh wide asks are not saved here; they are recorded only once a builder accepts them.
     /// `false`: none is left.
     async fn save_gates(
         &self,
@@ -2659,14 +3239,19 @@ impl Lander {
                 ask,
                 requests,
                 base,
+                fresh_wide,
+                ..
             } in open.iter()
             {
+                if *fresh_wide {
+                    continue;
+                }
                 for request in requests {
                     let saved = journal.gates();
                     gates.push(plan::asked_on(ask, request, saved, base.as_ref())?);
                 }
             }
-            journal.ask_gates(gates).await
+            journal.promote_gates(gates).await
         };
         if let Err(e) = saved.await {
             self.let_go(&lane.repo, &mut slot).await;
@@ -2886,6 +3471,31 @@ impl Lander {
     }
 }
 
+/// Candidate `(unit, platform)` pairs for a wide (`kit` or `contracts`) gate from the
+/// landing settings rows, used when reconciling accepted wide work before ordering.
+fn wide_targets(primary: &str, rows: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(map) = rows.as_object() else {
+        return out;
+    };
+    let mut push_row = |unit: &str| {
+        if let Some(verdicts) = map.get(unit).and_then(|r| r["verdicts"].as_array()) {
+            for platform in verdicts.iter().filter_map(Value::as_str) {
+                out.push((unit.to_owned(), platform.to_owned()));
+            }
+        }
+    };
+    push_row(primary);
+    if primary == plan::KIT {
+        for unit in map.keys() {
+            if plan::is_unit(unit) {
+                push_row(unit);
+            }
+        }
+    }
+    out
+}
+
 /// An error, so that health shows it and the round looks again after its wait.
 fn not_taken(held: Option<String>) -> Result<Next> {
     match held {
@@ -2918,9 +3528,13 @@ async fn choose(
 ) -> Result<Result<String>> {
     let rows = plan::rows(file, repo);
     if plan::whole(rows) {
-        for commit in commits {
-            if let Some(unit) = ws.first_unit(commit).await? {
-                return Ok(Err(plan::out_of_date(repo, &unit)));
+        let trees = ["units/ in main", "units/ in the merge"];
+        for (commit, which) in commits.into_iter().zip(trees) {
+            match ws.first_unit_in(commit, which).await {
+                Ok(Some(unit)) => return Ok(Err(plan::out_of_date(repo, &unit))),
+                Ok(None) => {}
+                Err(e) if e.is::<Unmet>() => return Ok(Err(e)),
+                Err(e) => return Err(e),
             }
         }
     }
@@ -3029,7 +3643,10 @@ fn cut(why: &str, room: usize) -> String {
     if why.chars().count() <= room {
         return why;
     }
-    let kept: String = why.chars().take(room.saturating_sub(3)).collect();
+    if room <= 3 {
+        return why.chars().take(room).collect();
+    }
+    let kept: String = why.chars().take(room - 3).collect();
     kept + "..."
 }
 
@@ -3122,12 +3739,12 @@ impl Unit for Front {
         if let Err(e) = lander.same_evt().await {
             return Handled::Stuck(redact(&e.to_string()));
         }
-        let bytes = lander.settings.current().figures.page_bytes;
+        let figures = lander.settings.current().figures;
         let mut history = lander.history.lock().await;
-        let mut taken = history.take(msg, bytes).await;
+        let mut taken = history.take(msg, &figures).await;
         if taken.is_err() {
             // Another instance wrote first, or the write's outcome is lost.
-            match History::reload(lander.hub.clone()).await {
+            match History::reload(lander.hub.clone(), &figures).await {
                 Ok(saved) if saved.made() == history.made() => {
                     if let Some((name, how)) = saved.mended() {
                         lander.mended.add(name, how);
@@ -3140,7 +3757,7 @@ impl Unit for Front {
                 }
                 Err(e) => return Handled::Stuck(redact(&e.to_string())),
             }
-            taken = history.take(msg, bytes).await;
+            taken = history.take(msg, &figures).await;
         }
         drop(history);
         match taken {

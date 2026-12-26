@@ -11,10 +11,8 @@ use crate::review::routing::sendbacks::Lost;
 use crate::review::routing::unserved;
 use std::collections::BTreeMap;
 
-/// The questions were just listed.
-fn asked(name: &str, _: &Value) -> bool {
-    name == "doc.owner.thread."
-}
+const QUESTIONS: &str = "doc.owner.thread.";
+
 /// demo#11 found no account, for which the questions and the allowances were read.
 fn refused(name: &str, pool: &Value) -> bool {
     name == "doc.coordinator.pool" && pool["row"]["task"]["issue"] == 11
@@ -229,8 +227,10 @@ async fn work_that_is_due_waits_for_a_question_asked_since_the_task_before() {
             let before = out(&p);
             let p = Arc::new(p);
             let answering = p.answer_requests(&unit).await;
-            let ctx = altered::during(&ctx, asked, owner_asks(&p, since, due.issue()));
-            let done = due.service().handle(&ctx, &wake).await;
+            let asked = owner_asks(&p, since, due.issue());
+            let d = due.service();
+            let work = d.handle(&ctx, &wake);
+            let done = altered::after_a_look(&p, QUESTIONS, asked, work).await;
             assert_eq!(done, Handled::Done, "{due:?}");
             let sent = out(&p).split_off(before.len());
             if since {
@@ -281,60 +281,65 @@ async fn no_account(p: &Player, ctx: &Ctx) {
     }
 }
 
-/// The retry of a landed change's review was cut before its decision, and then the
-/// rules changed. demo#11 finds no account, and since then the reviewer's own is spent.
+/// The retry of a landed change's review was cut before its decision, with or without
+/// a rules change. demo#11 finds no account, and since then the reviewer's own is spent.
 #[tokio::test]
 async fn an_unsent_review_of_a_landed_change_is_planned_by_a_reading_of_its_own() {
-    for since in ["nothing", "a question", "a spent account"] {
-        let (p, unit, ctx, crash) = Due::Landed.setup().await;
-        spent_account(&p, &ctx).await;
-        quota::offered(&p, &["claude-c"]).await;
-        let answering = p.answer_requests(&unit).await;
-        p.hub.cut("evt.coordinator.decision", 0);
-        let cut = service().handle(&ctx, &crash).await;
-        assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
-        let order = &pool(&ctx).await["routing"]["review"];
-        assert_eq!(
-            (&order["sent"], &order["bind"]),
-            (&json!(false), &json!(false))
-        );
-        let picked = order["revision"].clone();
+    for revised in [false, true] {
+        for since in ["nothing", "a question", "a spent account"] {
+            let (p, unit, ctx, crash) = Due::Landed.setup().await;
+            spent_account(&p, &ctx).await;
+            quota::offered(&p, &["claude-c"]).await;
+            let answering = p.answer_requests(&unit).await;
+            p.hub.cut("evt.coordinator.decision", 0);
+            let cut = service().handle(&ctx, &crash).await;
+            assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+            let order = &pool(&ctx).await["routing"]["review"];
+            assert_eq!(
+                (&order["sent"], &order["bind"]),
+                (&json!(false), &json!(false))
+            );
+            let picked = order["revision"].clone();
 
-        no_account(&p, &ctx).await;
-        assert_eq!((asks(&p).len(), quota::waiting(&ctx).await), (1, 1));
-        revise(&p, "rules", "doc.rules.rules", |r| {
-            r["tasks_in_hand"] = json!(1)
-        })
-        .await;
-        let rules = ctx.hub.doc_get("doc.rules.rules").await.unwrap().unwrap();
-        assert_ne!(json!(rules.revision), picked);
-        let (own, _) = quota::reading(&ctx, "codex-b").await;
-
-        let known = quota::binds(&p).len();
-        let p = Arc::new(p);
-        let event = {
-            let p = p.clone();
-            async move {
-                match since {
-                    "a question" => ask(&p, "q-0123abcd", Some("demo#73")).await,
-                    "a spent account" => spend(&p, &own).await,
-                    _ => {}
-                }
+            no_account(&p, &ctx).await;
+            assert_eq!((asks(&p).len(), quota::waiting(&ctx).await), (1, 1));
+            if revised {
+                revise(&p, "rules", "doc.rules.rules", |r| {
+                    r["tasks_in_hand"] = json!(1)
+                })
+                .await;
             }
-        };
-        let m = offer(&p, "rules-1");
-        let ctx = altered::during(&ctx, refused, Box::pin(event));
-        play(&ctx, &m).await;
-        let sent = usize::from(since == "nothing");
-        assert_eq!(asks(&p).len(), 1 + sent, "{since}");
-        assert_eq!(quota::binds(&p).len(), known, "{since}");
-        let waits = 1 + usize::from(since == "a spent account");
-        assert_eq!(quota::waiting(&ctx).await, waits, "{since}");
-        assert_eq!(
-            quota::held(&ctx).await.len(),
-            usize::from(since == "a question")
-        );
-        assert!(answering.findings().is_empty());
+            let rules = ctx.hub.doc_get("doc.rules.rules").await.unwrap().unwrap();
+            assert_eq!(json!(rules.revision) != picked, revised);
+            let (own, _) = quota::reading(&ctx, "codex-b").await;
+
+            let known = quota::binds(&p).len();
+            let p = Arc::new(p);
+            let event = {
+                let p = p.clone();
+                async move {
+                    match since {
+                        "a question" => ask(&p, "q-0123abcd", Some("demo#73")).await,
+                        "a spent account" => spend(&p, &own).await,
+                        _ => {}
+                    }
+                }
+            };
+            let m = offer(&p, "rules-1");
+            let ctx = altered::during(&ctx, refused, Box::pin(event));
+            play(&ctx, &m).await;
+            let sent = usize::from(since == "nothing");
+            assert_eq!(asks(&p).len(), 1 + sent, "{revised} {since}");
+            assert_eq!(quota::binds(&p).len(), known, "{revised} {since}");
+            let waits = 1 + usize::from(since == "a spent account");
+            assert_eq!(quota::waiting(&ctx).await, waits, "{revised} {since}");
+            assert_eq!(
+                quota::held(&ctx).await.len(),
+                usize::from(since == "a question"),
+                "{revised} {since}"
+            );
+            assert!(answering.findings().is_empty());
+        }
     }
 }
 
@@ -402,8 +407,8 @@ async fn new_places_do_not_vouch_for_the_questions_of_an_older_reading() {
         assert_eq!(out(&p), ["req.bridge.bind"]);
 
         let p = Arc::new(p);
-        let ctx = altered::during(&ctx, asked, owner_asks(&p, since, 12));
-        landing::give(&ctx, &wake).await;
+        let asked = owner_asks(&p, since, 12);
+        altered::after_a_look(&p, QUESTIONS, asked, landing::give(&ctx, &wake)).await;
         // The bind is out, so its note follows.
         assert_eq!(all(&p, "note.assign").len(), 1);
         assert_eq!(asks(&p).len(), usize::from(!since));
@@ -497,9 +502,9 @@ async fn reviewed(p: &Player, ctx: &Ctx, issue: u64, pull: u64) {
     bridge_wrote(p, all(p, "req.bridge.bind").last().unwrap()).await;
 }
 
-/// How often a rules event lists what the tasks are judged by, with this many under
+/// How often a rules event looks at what the tasks are judged by, with this many under
 /// review.
-async fn lists(tasks: u64) -> usize {
+async fn looks(tasks: u64) -> usize {
     let (p, unit, ctx) = setup_unopened(14, true, Some(MAIN), None).await;
     upgrade(&p, 20);
     revise(&p, "rules", "doc.rules.rules", |r| {
@@ -513,19 +518,14 @@ async fn lists(tasks: u64) -> usize {
     assert_eq!(asks(&p).len() as u64, tasks);
     let before = out(&p);
     let rules = offer(&p, "rules-1");
-    let (counting, calls) = altered::counted(&ctx);
-    landing::give(&counting, &rules).await;
+    let ((), [looks]) = altered::looks(&p, [QUESTIONS], landing::give(&ctx, &rules)).await;
     assert_eq!(out(&p), before);
     assert!(answering.findings().is_empty());
-    let calls = calls.lock().unwrap();
-    calls
-        .iter()
-        .filter(|c| *c == "doc_keys doc.owner.thread.")
-        .count()
+    looks
 }
 
 #[tokio::test]
 async fn requests_that_stand_cost_no_reading() {
-    let (few, many) = tokio::join!(lists(20), lists(40));
+    let (few, many) = tokio::join!(looks(20), looks(40));
     assert_eq!((few, many), (1, 1));
 }

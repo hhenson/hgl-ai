@@ -131,14 +131,27 @@ newest are read from the hub each time. Two rules keep new work from an old read
   has not ended. A refusal, a park, a word to the controller and a request that is out
   stand.
 
-So a message that sends no new work reads each prefix once, and each piece of new work
+So a message that sends no new work asks for each prefix once, and each piece of new work
 adds at most two readings, however many tasks wait or have a request out. A question to
 the owner that opens between the last reading and the send can still be missed.
 
 The tasks' rows stay in memory between messages. They are good for one revision of
 `doc.coordinator.pool`, which each save moves on. If the pool is at another revision,
-another instance wrote, and all rows are read again. A message still reads each closed
-pull request and finished task once.
+another instance wrote, and all rows are read again. The first message that loads the pool
+reads them all, and none after it does. What picks among the tasks gets the rows of those
+that have not ended. A row of another is looked up by its task.
+
+The other units' documents stay in memory too, in one held set of the kit
+(`Hub::doc_hold`) for each of `doc.bridge.seat.`, `doc.state.task.`, `doc.state.pr.`,
+`doc.owner.thread.` and `doc.usage.account.` (#4861, `src/dispatch/held.rs`). Each reading
+asks the set anew, and gets all that the hub had then: a set that is behind holds the
+message up, and is never used as it was. A document is parsed when it changes. The open
+pull requests, the tasks with a slot, the tasks with a worker that is not cleared and the
+open questions are kept as lists, so no pick walks what is closed. After the first event a
+message asks the hub the same number of times whatever the history holds. One thing still
+grows with it, in memory alone: the kit gives a set whole, so the first look after a write
+under a prefix passes once over its keys to find what changed. A snapshot has the cleared
+workers only of a task with another worker in force, a reservation or the step itself.
 
 ### Room
 
@@ -336,8 +349,17 @@ A later debugger or test-writer ask reserves its current binding by ask ID.
 Opening the ask transfers the slot to the task row in one pool revision.
 Completion or cancellation releases only the matching ask. The task row
 keeps ended IDs per helper until closure so replay cannot take the slot
-again. Tests exercise the reservation methods directly until ask routing
-is wired.
+again. If the mix has no row with an account for the helper's role, or none for
+the task's class, the reservation fails with `NotInMix` before any limit is looked at
+(#4333), since no wait ends with that ask served. Tests exercise the
+reservation methods directly until ask routing is wired.
+
+The coordinator reads each `evt.roles.asked`. If the mix lacks the role in that
+sense, it publishes one decision, rule `helper-not-in-mix`, and sends the asker
+one `note.report.v3` with the reason. That ends the wait and starts the asker's
+turn, with no time limit. An ask that the mix can serve is not routed yet: the
+bridge ends its wait after `helper_report_s`. An ask in a repository that is only
+followed is left alone.
 
 Run `sh ci/v3-gate.sh --hub coordinator` on Linux. Tests use the kit in
 memory with kit seat parts for worker messages. The integration tier runs
@@ -410,6 +432,26 @@ does not end, the way past it depends on its note (Ways out in the bridge's READ
   bridge has taken in yet, as one sent while the seat's bridge was away: start that
   bridge, or `drop` the note by the ID that `triage` shows, with `--at none`.
 
+`hgl-ai coordinator triage [--repo REPO] [--json]` inspects per-repository triage
+state from `doc.coordinator.triage.*` (also accepting `triage` without the leading
+`coordinator` group word, #5575). It reads `doc.coordinator.triage.*` via
+`doc_keys` and `doc_get`, skips deleted or absent keys, filters by `--repo REPO`
+when supplied, and sorts deterministically by repository name. Unreadable or
+invalid documents are surfaced clearly without hiding other repositories.
+
+Plain text prints a table of repository, state (`idle`, `in-flight`, or
+`ended (<how>)`), seat, trigger, last pass timestamp, end timestamp, open-issue
+count since the last pass, and note ID, sanitized via `redact::line`, or
+`no triage state` when none match. Unfamiliar `cause` and `ended.how` labels are
+normalized to `other` per `doc.coordinator.triage.v1`. `--json` returns
+`{"triage": [...], "errors": [...]}` with each record's `revision`, `state`,
+`in_flight`, `opened_count`, `opened`, and `pass`. It connects through the turn's
+relay where set, else `[coordinator.hub]` or `[hub]` of the host file (live
+turn-relay reads of `doc.coordinator.triage.*` also require bridge relay access;
+tracked separately in #5587). `--request`, duplicate global flags (`--json`,
+`--host-file`), duplicate or invalid `--repo`, and unknown arguments fail with a
+usage error before reading files, standard input, or the hub.
+
 ## The state of each account
 
 `doc.coordinator.accounts` says for each account of the rules, and each model
@@ -422,7 +464,8 @@ where it gives anything, and the document states what ends last of it.
 A watcher (`src/accounts.rs`) writes the document beside the decisions, and only
 when it says something else. It looks when the rules, a reading, a seat's
 bindings, the pool, the list of sign-outs and spent turns or that of open binds
-(`doc.coordinator.binds`) change. It also looks
+(`doc.coordinator.binds`) change, and takes the seats and the readings from the sets that
+the messages use. It also looks
 when time alone does: a reset, the start or end of a reservation, a hold's end,
 or a reading that passes a guard's `max_age_s`. A look that fails is logged and
 tried again after `accounts_look_seconds`, and neither stops the unit nor holds
@@ -439,6 +482,18 @@ up a decision.
   ask it again.
 - `signed-out` is a login whose newest `evt.bridge.account` says so (#3917). It
   has no `until`: a person must sign in.
+
+`hgl-ai coordinator accounts [--family FAMILY] [--available|--blocked] [--json]`
+reads `doc.coordinator.accounts` (and `doc.rules.rules` for each offered model's
+family) and prints a table of each account's family, host, state (`available` or
+`blocked`), seats (`used/limit` or `used`), and reason, or structured JSON under
+`--json` (#5495). It connects through the turn's relay where set, else `[coordinator.hub]`
+or `[hub]` of the host file. Duplicate flags (including `--json` and `--host-file`)
+and `--request` are rejected as usage errors before reading files, standard input, or
+the hub. When `doc.coordinator.accounts` has not been published yet, it reports that
+clearly and returns `{"at": null, "accounts": []}` under `--json`. `--family` reports
+an error when `doc.rules.rules` cannot be read. Untrusted text and decode errors are
+redacted and escaped with `redact::line`.
 
 ## Live figures
 
@@ -614,9 +669,11 @@ precedes the note. Replay checks both IDs.
 A missing route records one `escalate` decision for the controller with
 the rule, stage and constraint, unless a place or an allowance is all that is
 short (see `for` above). Changes to the explanation keep the same
-step under that head and policy. Live delivery stays pending until #2947
-and its readers land. A played recipient checks the note and lost reply.
-An assignment would change task admission.
+step under that head and policy. Where the rules name one controller seat, the
+live service sends one `note.escalate.v1` under the decision's ID; otherwise it
+stays a decision only. Pending orders from before #3677 send their note once at
+the task's next visit if they still stand. An assignment would change task
+admission.
 
 Receipts must match the sent request and its historical binding. Compare
 the fixed envelope without the event ID and the complete body for
@@ -660,6 +717,14 @@ always taken up, and `cleared` removes the record.
 
 A change to `contracts/`, in a repository with units, needs the designer's read
 before its last review, so before the only review of a one-stage path (#2693).
+So does a change with a path that starts with an entry of `read_paths`, in any
+repository (#5144). That is a list of the repository's row in the landing
+settings, `github.gate.<repo>`, compared as `signoff_paths` is and over the same
+paths. It adds to `contracts/`. Absent or empty, it asks for nothing. An empty
+entry makes the file invalid. All below holds for both, also the rule's name. The
+texts say "the change" where no contract is touched. Restart the coordinator after
+a change of the setting.
+
 It adapts `plan_item`, `review_note` and `decision_event` of
 `crates/gh/src/routing.rs` and `routing/events.rs` at `9fb8f993`. The control
 step is new. It is no reviewer kind and no receipt: it binds nobody and takes no
@@ -697,12 +762,9 @@ asked for again, once: an answer to the early one that comes later asks for no
 third. Its receipt can still take an earlier stage. The same holds for a first
 review from before the read that a change of the policy makes the last.
 
-**Not ready for a rollout.** The tests play the designer. Today's roles cannot
-complete the read: `units/roles/src/job.rs` takes a topic turn of the architect
-alone, and `units/roles/src/note_send.rs` puts no `step` on a done, and no `pr`
-outside a review. A live contract change would end in a `contract-read`
-`escalate`, and a new head would only repeat it. Roles must first run the
-designer's topic turn and send that `about`.
+The tests play the designer. The roles' part of the read is in `units/roles/README.md`
+("Contract read"). The owner writes `read_paths` only when the coordinator, the
+lander (#5145) and roles all serve it (`file.lander.landing.v1`).
 
 ### The area of a change
 
@@ -713,7 +775,9 @@ reserved name under `units/`, or a target without a row that has platforms. The
 unit `release` is judged by its row, as each other unit. One
 `escalate` with the rule `area-unserved` gives the reason once the change could
 land. `kit/` and `contracts/` are targets of their own, each served only by a row
-of its name. Nothing else here forbids them. Add the row for `kit` or for
+of its name. A change of `kit/Cargo.toml` or `kit/Cargo.lock` with only
+`units/*/Cargo.lock` is also served by `kit`, as the lander serves it. Nothing
+else here forbids them. Add the row for `kit` or for
 `contracts` only when the builder can pack it (#2689), and for `contracts` also
 when roles can send the designer's read (#2692): with an earlier row an ask ends
 or waits for good (`units/lander/README.md`).
@@ -849,17 +913,21 @@ the task's newest Ready and the task is not over:
 
 - `to` is `worker` and the implementor is bound: one `note.sendback` with the
   line and the paths, then its decision.
-- Otherwise: one `escalate` for the controller with the line. Its note waits,
-  as every escalation's does, for a live service that sends `note.escalate`.
+- Otherwise: one `escalate` for the controller with the line, and its
+  `note.escalate` where the rules name one controller seat.
 
 Both have the rule `ready-refused` and go by the task, since there is often no
 pull request yet. What to say is saved in the task's row before anything goes
-out. Until it is out, a newer Ready or the task's end takes it back. A note
-that is out still gets its decision. If EVT no longer holds the Ready, the
-refusal counts if its head is that of the newest Ready in the row. If the
-worker already has a note of the same cause at the same head, the next such
-refusal goes to the controller, whatever other causes came in between. A refusal
-does not stop the review of a pull request that is open at the same head.
+out. Until it is out, a newer Ready or the task's end takes it back. A pending
+controller escalation whose decision is already out (as before #3677) is also
+dropped with no note if a later turn of the implementor has started or the
+rules no longer name that single controller seat; a worker send-back is not
+dropped by a turn start. A note that is out still gets its decision. If EVT no
+longer holds the Ready, the refusal counts if its head is that of the newest
+Ready in the row. If the worker already has a note of the same cause at the
+same head, the next such refusal goes to the controller, whatever other causes
+came in between. A refusal does not stop the review of a pull request that is
+open at the same head.
 
 ### A worker that stands still
 
@@ -898,9 +966,10 @@ where a turn names the task that the owner's thread is about. A task whose
 turns name it as a writer gets no review and no landing.
 
 IDs come from the event's place. What to say is saved in the task's row with
-the event, and the task's end takes back what is not out. The note is kept
-back, as every escalation's is, until a live service sends `note.escalate`. It
-then goes out, unless the worker's next turn has started.
+the event, and the task's end takes back what is not out. Where the rules name
+one controller seat, each sends one `note.escalate`. One whose note was held
+back before #3677 goes out at the task's next visit unless the task has ended
+or the worker's next turn has started.
 
 ### One more turn at the controller's word
 
@@ -927,11 +996,14 @@ It is refused, with the reason, if
 - the landing settings follow the repository. The controller is still told of a
   worker there, and the text names no command.
 
-An implementor's head is where its last turn ended, a reviewer's the one that it
-is asked to review. One that cannot be read counts as the same. If a turn was
-given at such a head, the next event that states where it started fills it in.
-An implementor that had such a turn and says that it is blocked can still move
-its head in that turn, so the escalation is judged and told at the turn's end.
+An implementor's head is the last head stated by its turns (a turn that ends
+with no `end_head` keeps the known head, and a `round-end-done` of an earlier
+turn than the last that could write does not count), a reviewer's the one that
+it is asked to review. One that cannot be read counts as the same. If a turn was
+given at such a head, the next event that states a head (`start_head`, or
+`end_head` where `start_head` is absent) fills it in. An implementor that had
+such a turn and says that it is blocked can still move its head in that turn, so
+the escalation is judged and told at the turn's end.
 
 After such a turn the next escalation of the worker at that head is the owner's:
 it is `applied`, its `to` is null, its reason starts with that, and no note goes
@@ -965,6 +1037,14 @@ spent allowance (`quota`) goes its own way and counts as no failure.
 
 A turn that the provider refused (`ending.kind` `refused`, `evt.bridge.turn.v3`)
 is a failed turn like any other. The escalation gives the provider's message.
+
+A review turn that fails twice for the same stated reason (`error`,
+`ending.why`, `ending.reason`, or `ending.limit`) since its reviewer's last
+clean turn stops at the second failure and gives the `turn-failed` escalation
+instead of asking again (#5302). The escalation names the `review` override
+step if the review is still owed. A bare crash or bridge restart with no stated
+reason is not matched as a repeated reason, and a clean turn that took in a
+note resets the per-reason counts.
 
 A turn that ended `prep-failed` did not run: the role could not prepare it, for
 example its checkout (#4419). It is treated as a failed turn, but the second one
@@ -1381,8 +1461,8 @@ settled first: written or void. Its note then never goes out.
 | refused, with no value | the request cannot be read, or its outcome is not known: it can come again under its ID |
 
 The row keeps the first answer to each ID, through every life of U. A bind with
-no answer is not yet for its request. It is tried again by itself, and the next
-request then gets the review.
+no answer is not yet for its request: its open bind is settled without sending a
+note, and the next request asks anew.
 
 ## Ways out
 
@@ -1595,3 +1675,41 @@ sources at `564092aba6cbcb1e934fbae7079941e4eb86914e`. Differences: one task in
 place of a repository or an ID, EVT in place of the routing stream, no
 `--exceptions`, and no publishing. V2's sidecar test stays behind with the
 sidecar.
+
+## Health check
+
+`hgl-ai coordinator health [--json]` (and `hgl-ai-coordinator health [--json]`)
+checks what `serve` needs offline without connecting to the hub (#5532):
+
+- `settings`: `[coordinator]` of the host file loads cleanly and `bind_seconds > 0`;
+- `credential`: `[coordinator.hub]` credential file exists and is readable;
+- `landing`: `coordinator.landing` exists and parses as `LandingSettings`;
+- `tuning`: `[coordinator.tuning]` validated with the same rules as
+  `Tuning::of_command`, warning when invalid or unknown keys fall back to
+  defaults.
+
+With `--json` it prints `health.v1`; without `--json` it prints
+`coordinator <version>` and one line per check. It exits `0` when no check fails
+(`ok` or `warn`), `1` when any check fails, and `2` on extra arguments,
+`--request`, or duplicate global flags (`--json`, `--host-file`).
+
+## Blocked tasks
+
+`hgl-ai coordinator blocked [--repo REPO] [--json]` lists all currently blocked
+tasks from `doc.coordinator.blocked.*` (also accepting `blocked` without the
+leading `coordinator` group word, #5533). It reads `doc.coordinator.blocked.*`
+via `doc_keys` and `doc_get`, skips withdrawn or absent keys, filters by
+`--repo REPO` when supplied, and sorts deterministically by `(repo, issue)`.
+Unreadable or invalid documents are surfaced clearly without hiding other
+blocked tasks.
+
+Plain text shows each task's `REPO#ISSUE`, revision (`rev N`, for
+`coordinator override unblock --at REV`), item/host/seat/waiver when set, and
+each reason (`code`, `reference`, `since`, `detail`, `clears`), single-line
+sanitized via `redact::line`, or `no blocked tasks` when none match. `--json`
+returns `{"blocked": [...], "errors": [...]}` with each record's `revision`. It
+connects through the turn's relay where set, else `[coordinator.hub]` or
+`[hub]` of the host file (live turn-relay reads of `doc.coordinator.blocked.*`
+also require bridge relay access; tracked separately in #5569). `--request`,
+duplicate global flags (`--json`, `--host-file`), and unknown arguments fail
+with a usage error before reading files, standard input, or the hub.
