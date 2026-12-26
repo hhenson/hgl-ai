@@ -5,12 +5,12 @@
 //! `doc.state.unit.*` holds set aside, writes one `doc.notifier.item.<tick id>`, and advances
 //! [`RECORD`] only once a channel has taken that item.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use hgl_ai_kit::{
     Check, EventStep, Hub, HubError, Message, Place, Revision, Time,
     clock::parse_stamp,
-    hub::{self, EVENTS},
+    hub::{self, EVENTS, new_id},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, to_value};
@@ -18,7 +18,7 @@ use serde_json::{Value, to_value};
 use crate::{
     item::{
         ANSWER, Asked, Item, ItemState, PREFIX, QUESTION, about, resolves_question, shown,
-        thread_closed, thread_closed_rev,
+        thread_closed,
     },
     notify::Priority,
     redact::bound,
@@ -51,6 +51,11 @@ const LINK_BYTES: usize = 1000;
 /// Cap on the serialized `Summary` kept inside a digest `doc.notifier.item.<tick id>`,
 /// leaving ample headroom below the hub's 1 MiB document limit (`kit/src/hub/nats.rs`).
 const SUMMARY_BYTES: usize = 512 * 1024;
+/// Private sharded overflow documents (`doc.notifier.digest-qs.<tick id>.<id>.<part>`) holding
+/// omitted open `p2` questions when a single digest exceeds `SUMMARY_BYTES`.
+pub const OVERFLOW_PREFIX: &str = "doc.notifier.digest-qs.";
+/// Cap per overflow shard document, safely below the hub's 1 MiB document limit.
+const OVERFLOW_PART_BYTES: usize = 512 * 1024;
 
 const SCAN_FILTERS: [&str; 4] = [QUESTION, ANSWER, LANDED, OVERRIDES];
 
@@ -98,30 +103,13 @@ pub struct DigestItem {
     pub after: u64,
     pub through: u64,
     pub summary: Summary,
-    /// `seq - 1` of the first omitted open question when `summary.compact` truncated overflow
-    /// questions (so every omitted open question has `seq > omitted_after`).
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub omitted_after: u64,
-    /// `seq` of the last omitted open question (so every omitted open question lies in
-    /// `(omitted_after, omitted_through]`).
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub omitted_through: u64,
-    /// Exact count of omitted open questions in `(omitted_after, omitted_through]` at assembly
-    /// time (excluding any question already resolved before assembly). Constant O(1) size.
+    /// Snapshot ID for sharded `doc.notifier.digest-qs.<tick id>.<overflow_id>.<part>`
+    /// documents holding exact omitted open `p2` questions when `summary.compact` overflowed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub overflow_id: String,
+    /// Number of sharded overflow documents (`0..overflow_parts`) under `overflow_id`.
     #[serde(default, skip_serializing_if = "is_zero")]
-    pub omitted_open: usize,
-    /// `EVT` tail seq scanned when pruning at assembly time: any answer or withdraw at
-    /// `seq <= assembled_tail` was already reflected in `omitted_open`.
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub assembled_tail: u64,
-    /// Highest `doc.owner.thread.*` revision seen already closed in `(omitted_after,
-    /// omitted_through]` at assembly time (for doc-only closures without an `EVT` event).
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub assembled_thread_rev: u64,
-    /// Count of previously-absorbed omitted questions (`seq > omitted_after`) later pruned from
-    /// `summary.questions` after their asks had already expired from `EVT`.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub omitted_expired_pruned: usize,
+    pub overflow_parts: usize,
 }
 
 /// One open `p2` question in the digest (v2's `crates/owner/src/digest.rs::Question`).
@@ -132,8 +120,6 @@ pub struct Question {
     pub seat: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub seq: u64,
 }
 
 /// Overrides in the window, counted by unit and way.
@@ -192,6 +178,12 @@ impl Summary {
     /// Compact non-question sections to what `render` can display plus overflow counts, and
     /// bound `questions` so the serialized summary always stays within `max_bytes`.
     pub fn compact(&mut self, title_chars: usize, max_bytes: usize) {
+        let _ = self.compact_overflow(title_chars, max_bytes);
+    }
+
+    /// Compact as [`Self::compact`], returning any omitted open `p2` questions in order so the
+    /// caller can persist them in sharded overflow documents.
+    pub fn compact_overflow(&mut self, title_chars: usize, max_bytes: usize) -> Vec<Question> {
         if self.landings.len() > LISTED {
             self.extra_landings += self.landings.len() - LISTED;
             self.landings.truncate(LISTED);
@@ -225,24 +217,29 @@ impl Summary {
             q.title = shown(&q.title, title_chars);
         }
         if json_bytes(self) <= max_bytes {
-            return;
+            return Vec::new();
         }
         for q in &mut self.questions {
             q.title = shown(&q.title, LEAST_CHARS);
         }
         if json_bytes(self) <= max_bytes {
-            return;
+            return Vec::new();
         }
         // Keep `id` and `seat` on every question beyond `QUESTIONS` so pruning stays exact.
         for q in self.questions.iter_mut().skip(QUESTIONS) {
             q.title.clear();
         }
+        let mut omitted = Vec::new();
         while json_bytes(self) > max_bytes && !self.questions.is_empty() {
             let drop_n = (self.questions.len() / 8).max(1);
             let keep = self.questions.len() - drop_n;
-            self.questions.truncate(keep);
+            for q in self.questions.drain(keep..).rev() {
+                omitted.push(q);
+            }
             self.extra_questions += drop_n;
         }
+        omitted.reverse();
+        omitted
     }
 }
 
@@ -252,12 +249,147 @@ fn json_bytes(summary: &Summary) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+fn overflow_key(tick_id: &str, overflow_id: &str, part: usize) -> String {
+    format!("{OVERFLOW_PREFIX}{tick_id}.{overflow_id}.{part}")
+}
+
+/// Active overflow key prefix kept by `item`, if it references sharded overflow questions.
+pub(crate) fn overflow_prefix(item: &Item) -> Option<String> {
+    let d = item.digest.as_ref()?;
+    (d.overflow_parts > 0 && !d.overflow_id.is_empty())
+        .then(|| format!("{OVERFLOW_PREFIX}{}.{}.", item.id, d.overflow_id))
+}
+
+async fn write_overflow(
+    hub: &dyn Hub,
+    tick_id: &str,
+    omitted: &[Question],
+    part_bytes: usize,
+) -> hub::Result<(String, usize)> {
+    if omitted.is_empty() {
+        return Ok((String::new(), 0));
+    }
+    let overflow_id = new_id();
+    let mut parts = 0usize;
+    let mut chunk: Vec<&Question> = Vec::new();
+    let mut chunk_bytes = 2usize;
+    for q in omitted {
+        let q_bytes = serde_json::to_vec(q).map(|v| v.len()).unwrap_or(0) + 1;
+        if !chunk.is_empty() && chunk_bytes + q_bytes > part_bytes {
+            let name = overflow_key(tick_id, &overflow_id, parts);
+            let value = to_value(&chunk).expect("overflow questions are JSON");
+            if let Err(e) = hub.doc_create(&name, value).await {
+                delete_overflow(hub, tick_id, &overflow_id, parts).await;
+                return Err(e);
+            }
+            parts += 1;
+            chunk.clear();
+            chunk_bytes = 2;
+        }
+        chunk.push(q);
+        chunk_bytes += q_bytes;
+    }
+    if !chunk.is_empty() {
+        let name = overflow_key(tick_id, &overflow_id, parts);
+        let value = to_value(&chunk).expect("overflow questions are JSON");
+        if let Err(e) = hub.doc_create(&name, value).await {
+            delete_overflow(hub, tick_id, &overflow_id, parts).await;
+            return Err(e);
+        }
+        parts += 1;
+    }
+    Ok((overflow_id, parts))
+}
+
+async fn read_overflow(
+    hub: &dyn Hub,
+    tick_id: &str,
+    overflow_id: &str,
+    parts: usize,
+) -> hub::Result<Option<Vec<Question>>> {
+    let mut out = Vec::new();
+    for part in 0..parts {
+        let name = overflow_key(tick_id, overflow_id, part);
+        let Some(doc) = hub.doc_get(&name).await? else {
+            return Ok(None);
+        };
+        let Ok(mut qs) = serde_json::from_value::<Vec<Question>>(doc.value) else {
+            return Ok(None);
+        };
+        out.append(&mut qs);
+    }
+    Ok(Some(out))
+}
+
+async fn delete_overflow(hub: &dyn Hub, tick_id: &str, overflow_id: &str, parts: usize) {
+    if overflow_id.is_empty() || parts == 0 {
+        return;
+    }
+    for part in 0..parts {
+        let name = overflow_key(tick_id, overflow_id, part);
+        if let Ok(Some(doc)) = hub.doc_get(&name).await {
+            let _ = hub.doc_delete(&name, doc.revision).await;
+        }
+    }
+}
+
+async fn delete_item_overflow(hub: &dyn Hub, tick_id: &str) {
+    let prefix = format!("{OVERFLOW_PREFIX}{tick_id}.");
+    if let Ok(keys) = hub.doc_keys(&prefix).await {
+        for name in keys {
+            if let Ok(Some(doc)) = hub.doc_get(&name).await {
+                let _ = hub.doc_delete(&name, doc.revision).await;
+            }
+        }
+    }
+}
+
+/// Delete any `doc.notifier.digest-qs.*` documents no longer referenced by an unsent digest.
+pub(crate) async fn prune_overflow(
+    hub: &dyn Hub,
+    keep_prefixes: &BTreeSet<String>,
+) -> hub::Result<()> {
+    for name in hub.doc_keys(OVERFLOW_PREFIX).await? {
+        if keep_prefixes.iter().any(|p| name.starts_with(p)) {
+            continue;
+        }
+        if let Some(doc) = hub.doc_get(&name).await? {
+            match hub.doc_delete(&name, doc.revision).await {
+                Ok(()) | Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Prepared digest ready to be persisted by [`create_tick`].
+pub(crate) struct PreparedDigest {
+    meta: DigestItem,
+    omitted: Vec<Question>,
+}
+
+/// Overflow shard cleanup token returned with [`DigestSend::Updated`].
+pub(crate) struct OverflowSwap {
+    old: Option<(String, usize)>,
+    new: Option<(String, usize)>,
+}
+
+impl OverflowSwap {
+    pub(crate) async fn finish(self, hub: &dyn Hub, tick_id: &str, committed: bool) {
+        let drop_it = if committed { self.old } else { self.new };
+        if let Some((id, parts)) = drop_it {
+            delete_overflow(hub, tick_id, &id, parts).await;
+        }
+    }
+}
+
 /// Outcome of refreshing a pending digest item right before a send attempt.
 pub(crate) enum DigestSend {
     /// Unchanged: send as-is.
     Send,
-    /// Updated: caller persists `Item` before sending.
-    Updated,
+    /// Updated: caller persists `Item` before sending, then calls [`OverflowSwap::finish`].
+    Updated(OverflowSwap),
     /// Everything in the digest was pruned (or cursor already settled past it): drop & settle.
     Drop,
 }
@@ -268,8 +400,8 @@ pub(crate) enum TickPlan {
     Done { has_item: bool },
     /// Recorded in `deferred`; wake and hold are applied when it materializes on settlement.
     Deferred,
-    /// Ready to create a fresh digest item for `(meta.after, meta.through]`.
-    Create(DigestItem),
+    /// Ready to create a fresh digest item.
+    Create(PreparedDigest),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -492,6 +624,7 @@ pub(crate) async fn settle(
     waker: &Waker,
 ) -> hub::Result<()> {
     settle_pending(hub, item_id, after, through).await?;
+    delete_item_overflow(hub, item_id).await;
     drain_deferred(hub, from, settings, queue, waker).await
 }
 
@@ -522,6 +655,7 @@ pub(crate) async fn reconcile(
             Some(ItemState::Sent | ItemState::Dropped) => {
                 let (id, after, seq) = (&pending.item, cursor.through, pending.through);
                 settle_pending(hub, id, after, seq).await?;
+                delete_item_overflow(hub, id).await;
                 load(hub).await?.0
             }
             None => clear_missing_pending(hub, &pending.item).await?,
@@ -605,7 +739,12 @@ async fn drop_unsent_item(hub: &dyn Hub, item_name: &str) -> hub::Result<()> {
         item.next_at = None;
         let value = to_value(&item).expect("an item is JSON");
         match hub.doc_update(item_name, value, doc.revision).await {
-            Ok(_) => return Ok(()),
+            Ok(_) => {
+                if item.digest.as_ref().is_some_and(|d| d.overflow_parts > 0) {
+                    delete_item_overflow(hub, &item.id).await;
+                }
+                return Ok(());
+            }
             Err(HubError::Conflict { .. }) => {}
             Err(e) => return Err(e),
         }
@@ -686,14 +825,14 @@ pub(crate) async fn prepare_tick(
         }
         let chars = settings.tuning.title_chars as usize;
         let (after, through) = (cursor.through, msg.place.seq);
-        let meta = assemble_item(hub, after, through, from, chars, SUMMARY_BYTES).await?;
-        if meta.summary.is_empty() {
+        let prepared = assemble_item(hub, after, through, from, chars, SUMMARY_BYTES).await?;
+        if prepared.meta.summary.is_empty() {
             if advance_empty(hub, cursor.through, msg.place.seq).await? {
                 return Ok(TickPlan::Done { has_item: false });
             }
             continue;
         }
-        return Ok(TickPlan::Create(meta));
+        return Ok(TickPlan::Create(prepared));
     }
 }
 
@@ -702,12 +841,12 @@ pub(crate) async fn prepare_tick(
 pub(crate) async fn create_tick(
     hub: &dyn Hub,
     msg: &Message,
-    meta: DigestItem,
+    prepared: PreparedDigest,
     settings: &Settings,
     queue: &Queue,
     hold: Option<&Hold>,
 ) -> hub::Result<bool> {
-    create_item(hub, &msg.env.id, meta, settings, queue, hold).await
+    create_item(hub, &msg.env.id, prepared, settings, queue, hold).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -728,8 +867,8 @@ async fn materialize(
         .await?
         .filter(|m| m.env.id == tick_id);
     let chars = settings.tuning.title_chars as usize;
-    let meta = assemble_item(hub, after_seq, through_seq, from, chars, SUMMARY_BYTES).await?;
-    if meta.summary.is_empty() {
+    let prepared = assemble_item(hub, after_seq, through_seq, from, chars, SUMMARY_BYTES).await?;
+    if prepared.meta.summary.is_empty() {
         if let (Some(rules), Some(msg)) = (rules.as_ref(), tick_msg.as_ref()) {
             waker.take(rules, msg, false, false).await?;
         }
@@ -749,7 +888,7 @@ async fn materialize(
         let guard = waker.hold_lock.lock().await;
         waker.defer_hold(tick_id);
         let hold = waker.take(rules, msg, true, true).await?;
-        let created = create_item(hub, tick_id, meta, settings, queue, hold.as_ref()).await?;
+        let created = create_item(hub, tick_id, prepared, settings, queue, hold.as_ref()).await?;
         waker.finish_hold(tick_id);
         drop(guard);
         waker.stir.notify_one();
@@ -758,7 +897,7 @@ async fn materialize(
     if let (Some(rules), Some(msg)) = (rules.as_ref(), tick_msg.as_ref()) {
         waker.take(rules, msg, true, false).await?;
     }
-    let created = create_item(hub, tick_id, meta, settings, queue, None).await?;
+    let created = create_item(hub, tick_id, prepared, settings, queue, None).await?;
     waker.finish_hold(tick_id);
     waker.stir.notify_one();
     Ok(created)
@@ -767,14 +906,18 @@ async fn materialize(
 async fn create_item(
     hub: &dyn Hub,
     tick_id: &str,
-    meta: DigestItem,
+    prepared: PreparedDigest,
     settings: &Settings,
     queue: &Queue,
     hold: Option<&Hold>,
 ) -> hub::Result<bool> {
     let now = hub.clock().now();
     let item_name = format!("{PREFIX}{tick_id}");
+    let mut meta = prepared.meta;
     let (after_seq, through_seq) = (meta.after, meta.through);
+    let (oid, parts) = write_overflow(hub, tick_id, &prepared.omitted, OVERFLOW_PART_BYTES).await?;
+    meta.overflow_id = oid.clone();
+    meta.overflow_parts = parts;
     let (title, priority, link) = render(&meta.summary, settings);
     let mut item = Item::digest_at(tick_id, meta, title, priority, link, now);
     if let Some(hold) = hold.filter(|h| h.until > now) {
@@ -784,10 +927,14 @@ async fn create_item(
     let stored = match hub.doc_create(&item_name, value).await {
         Ok(_) => Some(item),
         Err(HubError::Conflict { .. }) => {
+            delete_overflow(hub, tick_id, &oid, parts).await;
             let doc = hub.doc_get(&item_name).await?;
             doc.and_then(|d| serde_json::from_value::<Item>(d.value).ok())
         }
-        Err(e) => return Err(e),
+        Err(e) => {
+            delete_overflow(hub, tick_id, &oid, parts).await;
+            return Err(e);
+        }
     };
     match stored {
         Some(item) if item.state == ItemState::Unsent => {
@@ -802,6 +949,7 @@ async fn create_item(
         }
         Some(item) if matches!(item.state, ItemState::Sent | ItemState::Dropped) => {
             settle_pending(hub, tick_id, after_seq, through_seq).await?;
+            delete_item_overflow(hub, tick_id).await;
             Ok(true)
         }
         _ => Ok(false),
@@ -809,12 +957,23 @@ async fn create_item(
 }
 
 /// Prune answered/withdrawn `p2` questions from a digest item right before a channel send,
-/// using the `DigestItem` stored atomically on `item` itself.
+/// using the `DigestItem` stored on `item` and any sharded overflow question documents.
 pub(crate) async fn prepare_send(
     hub: &dyn Hub,
     item: &mut Item,
     from: Time,
     settings: &Settings,
+) -> hub::Result<DigestSend> {
+    prepare_send_bounded(hub, item, from, settings, SUMMARY_BYTES, OVERFLOW_PART_BYTES).await
+}
+
+async fn prepare_send_bounded(
+    hub: &dyn Hub,
+    item: &mut Item,
+    from: Time,
+    settings: &Settings,
+    max_bytes: usize,
+    part_bytes: usize,
 ) -> hub::Result<DigestSend> {
     let Some(meta) = item.digest.as_ref() else {
         return Ok(DigestSend::Send);
@@ -827,75 +986,68 @@ pub(crate) async fn prepare_send(
         return Ok(DigestSend::Send);
     }
     let mut updated = meta.summary.clone();
-    let mut expired_pruned = meta.omitted_expired_pruned;
-    let absorbed_before: Vec<String> = updated
-        .questions
-        .iter()
-        .filter(|q| meta.omitted_open > 0 && q.seq > meta.omitted_after)
-        .map(|q| q.id.clone())
-        .collect();
-    let prev_remaining_omitted = absorbed_before.len() + updated.extra_questions;
-    prune_questions(hub, &mut updated.questions, meta.through).await?;
-    let still_open: HashSet<&str> = updated.questions.iter().map(|q| q.id.as_str()).collect();
-    let pruned_absorbed: Vec<String> = absorbed_before
-        .into_iter()
-        .filter(|id| !still_open.contains(id.as_str()))
-        .collect();
-    let newly_pruned_absorbed = pruned_absorbed.len();
+    let mut new_overflow_id = meta.overflow_id.clone();
+    let mut new_overflow_parts = meta.overflow_parts;
+    let mut swap = OverflowSwap {
+        old: None,
+        new: None,
+    };
+    let chars = settings.tuning.title_chars as usize;
 
-    if updated.extra_questions > 0 {
-        if meta.omitted_open > 0 {
-            // Scan only the omitted open span `(omitted_after, omitted_through]` and exclude
-            // questions already resolved before assembly (`assembled_tail` /
-            // `assembled_thread_rev`), keeping omitted accounting exact and O(1).
-            let scan = assemble_omitted(hub, meta, from).await?;
-            for id in &pruned_absorbed {
-                if !scan.resolved.contains(id) {
-                    expired_pruned += 1;
-                }
-            }
-            let ids = updated.questions.iter().map(|q| q.id.clone());
-            let mut have: HashSet<String> = ids.collect();
-            for q in scan.open {
-                if have.insert(q.id.clone()) {
-                    updated.questions.push(q);
-                }
-            }
-            let open_omitted = updated
-                .questions
-                .iter()
-                .filter(|q| q.seq > meta.omitted_after)
-                .count();
-            if !scan.gapped {
+    if meta.overflow_parts > 0 && !meta.overflow_id.is_empty() {
+        let loaded = read_overflow(hub, &item.id, &meta.overflow_id, meta.overflow_parts).await?;
+        if let Some(extra) = loaded {
+            let mut all = updated.questions.clone();
+            all.extend(extra);
+            let before = all.len();
+            prune_questions(hub, &mut all, meta.through).await?;
+            if all.len() < before {
+                updated.questions = all;
                 updated.extra_questions = 0;
-            } else {
-                let accounted = open_omitted + scan.resolved.len() + expired_pruned;
-                let scan_expired = meta.omitted_open.saturating_sub(accounted);
-                let prev_bound = prev_remaining_omitted
-                    .saturating_sub(newly_pruned_absorbed)
-                    .saturating_sub(open_omitted);
-                updated.extra_questions = scan_expired.min(prev_bound);
+                let omitted = updated.compact_overflow(chars, max_bytes);
+                let (oid, parts) = write_overflow(hub, &item.id, &omitted, part_bytes).await?;
+                swap.old = Some((meta.overflow_id.clone(), meta.overflow_parts));
+                if parts > 0 {
+                    swap.new = Some((oid.clone(), parts));
+                }
+                new_overflow_id = oid;
+                new_overflow_parts = parts;
             }
         } else {
+            prune_questions(hub, &mut updated.questions, meta.through).await?;
+        }
+    } else {
+        prune_questions(hub, &mut updated.questions, meta.through).await?;
+        if updated.extra_questions > 0 {
+            // Pre-upgrade item without overflow shards: rescan when the EVT window is intact.
             let scan = assemble_questions(hub, meta.after, meta.through, from).await?;
             if !scan.gapped {
                 updated.questions = scan.open;
                 updated.extra_questions = 0;
+                let omitted = updated.compact_overflow(chars, max_bytes);
+                let (oid, parts) = write_overflow(hub, &item.id, &omitted, part_bytes).await?;
+                if parts > 0 {
+                    swap.new = Some((oid.clone(), parts));
+                }
+                new_overflow_id = oid;
+                new_overflow_parts = parts;
             }
         }
-        let chars = settings.tuning.title_chars as usize;
-        updated.compact(chars, SUMMARY_BYTES);
     }
+
     if updated.is_empty() {
+        swap.finish(hub, &item.id, false).await;
         return Ok(DigestSend::Drop);
     }
     let (title, priority, link) = render(&updated, settings);
     let changed = updated != meta.summary
-        || expired_pruned != meta.omitted_expired_pruned
+        || new_overflow_id != meta.overflow_id
+        || new_overflow_parts != meta.overflow_parts
         || item.title != title
         || item.priority != priority
         || item.link != link;
     if !changed {
+        swap.finish(hub, &item.id, false).await;
         return Ok(DigestSend::Send);
     }
     item.title = title;
@@ -903,9 +1055,10 @@ pub(crate) async fn prepare_send(
     item.link = link;
     if let Some(meta) = item.digest.as_mut() {
         meta.summary = updated;
-        meta.omitted_expired_pruned = expired_pruned;
+        meta.overflow_id = new_overflow_id;
+        meta.overflow_parts = new_overflow_parts;
     }
-    Ok(DigestSend::Updated)
+    Ok(DigestSend::Updated(swap))
 }
 
 /// Immediately prune a queued pending digest when an `evt.owner.answer` or `withdraw` arrives,
@@ -960,15 +1113,21 @@ pub(crate) async fn prune_pending(
                     Err(e) => return Err(e),
                 }
             }
-            DigestSend::Updated => {
+            DigestSend::Updated(swap) => {
                 let value = to_value(&item).expect("an item is JSON");
                 match hub.doc_update(&name, value, doc.revision).await {
                     Ok(_) => {
                         queue.bump_epoch();
+                        swap.finish(hub, &item.id, true).await;
                         return Ok(());
                     }
-                    Err(HubError::Conflict { .. }) => {}
-                    Err(e) => return Err(e),
+                    Err(HubError::Conflict { .. }) => {
+                        swap.finish(hub, &item.id, false).await;
+                    }
+                    Err(e) => {
+                        swap.finish(hub, &item.id, false).await;
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -1035,91 +1194,11 @@ async fn prune_questions(
 
 struct QuestionScan {
     open: Vec<Question>,
-    resolved: HashSet<String>,
     gapped: bool,
 }
 
-/// Re-scan omitted `p2` questions in `(meta.omitted_after, meta.omitted_through]`, discarding
-/// any ask already resolved before assembly (`assembled_tail` / `assembled_thread_rev`) and
-/// splitting the remaining readable asks into still-open vs newly-resolved post-assembly.
-async fn assemble_omitted(
-    hub: &dyn Hub,
-    meta: &DigestItem,
-    from: Time,
-) -> hub::Result<QuestionScan> {
-    let filters = [QUESTION.to_owned(), ANSWER.to_owned()];
-    let mut at = Place::new(EVENTS, meta.omitted_after);
-    let through = Place::new(EVENTS, meta.omitted_through);
-    let mut scan = Scan::default();
-    let mut gapped = false;
-    loop {
-        match hub.event_next(&filters, &at, &through).await? {
-            EventStep::End => break,
-            EventStep::Passed(place) => at = place,
-            EventStep::Gap { last: place, .. } => {
-                gapped = true;
-                at = place;
-            }
-            EventStep::Unread(m) => at = m.place,
-            EventStep::Event(m) => {
-                at = m.place.clone();
-                if meta.omitted_after == 0 && m.accepted_at().is_some_and(|t| t < from) {
-                    continue;
-                }
-                scan.take(&m);
-            }
-        }
-    }
-    let mut questions = Vec::new();
-    for id in scan.p2_order {
-        let Some((event_id, seat, title, seq)) = scan.p2_map.remove(&id) else {
-            continue;
-        };
-        if has_item(hub, &event_id).await? {
-            continue;
-        }
-        questions.push(Question {
-            id,
-            seat,
-            title,
-            seq,
-        });
-    }
-    // Discard asks already resolved in EVT before assembly (including within `through`).
-    prune_questions_evt(
-        hub,
-        &mut questions,
-        meta.omitted_through,
-        meta.assembled_tail,
-    )
-    .await?;
-    let mut remaining = Vec::with_capacity(questions.len());
-    let mut resolved = HashSet::new();
-    for q in questions {
-        match thread_closed_rev(hub, &q.id).await? {
-            Some(rev) if rev <= meta.assembled_thread_rev => {}
-            Some(_) => {
-                resolved.insert(q.id);
-            }
-            None => remaining.push(q),
-        }
-    }
-    let mut post: HashSet<String> = remaining.iter().map(|q| q.id.clone()).collect();
-    let tail = hub.events_tail().await?.seq;
-    prune_questions_evt(hub, &mut remaining, meta.assembled_tail, tail).await?;
-    for q in &remaining {
-        post.remove(&q.id);
-    }
-    resolved.extend(post);
-    Ok(QuestionScan {
-        open: remaining,
-        resolved,
-        gapped,
-    })
-}
-
 /// Re-scan only the `p2` questions in `(after_seq, through_seq]` (fallback for pre-upgrade
-/// items without `omitted_open` metadata).
+/// items without sharded overflow documents).
 async fn assemble_questions(
     hub: &dyn Hub,
     after_seq: u64,
@@ -1150,36 +1229,26 @@ async fn assemble_questions(
         }
     }
     let mut questions = Vec::new();
-    let mut candidates = HashSet::new();
     for id in scan.p2_order {
-        let Some((event_id, seat, title, seq)) = scan.p2_map.remove(&id) else {
+        let Some((event_id, seat, title)) = scan.p2_map.remove(&id) else {
             continue;
         };
         if has_item(hub, &event_id).await? {
             continue;
         }
-        candidates.insert(id.clone());
-        questions.push(Question {
-            id,
-            seat,
-            title,
-            seq,
-        });
+        questions.push(Question { id, seat, title });
     }
     prune_questions(hub, &mut questions, through_seq).await?;
-    for q in &questions {
-        candidates.remove(&q.id);
-    }
     Ok(QuestionScan {
         open: questions,
-        resolved: candidates,
         gapped,
     })
 }
 
 /// Scan `EVT` by place from `(after_seq, through_seq]`, skip events that already had their
 /// own immediate `doc.notifier.item.<id>` when handled, read set-aside items from
-/// `doc.state.unit.*`, and compact into a bounded [`DigestItem`].
+/// `doc.state.unit.*`, and compact into a bounded [`DigestItem`] plus any omitted open
+/// questions to store in sharded overflow documents.
 async fn assemble_item(
     hub: &dyn Hub,
     after_seq: u64,
@@ -1187,7 +1256,7 @@ async fn assemble_item(
     from: Time,
     title_chars: usize,
     max_bytes: usize,
-) -> hub::Result<DigestItem> {
+) -> hub::Result<PreparedDigest> {
     let filters: Vec<String> = SCAN_FILTERS.iter().map(|s| (*s).to_owned()).collect();
     let mut at = Place::new(EVENTS, after_seq);
     let through = Place::new(EVENTS, through_seq);
@@ -1213,31 +1282,15 @@ async fn assemble_item(
     // later rule changes.
     let mut questions = Vec::new();
     for id in scan.p2_order {
-        let Some((event_id, seat, title, seq)) = scan.p2_map.remove(&id) else {
+        let Some((event_id, seat, title)) = scan.p2_map.remove(&id) else {
             continue;
         };
         if has_item(hub, &event_id).await? {
             continue;
         }
-        questions.push(Question {
-            id,
-            seat,
-            title,
-            seq,
-        });
+        questions.push(Question { id, seat, title });
     }
-    let assembled_tail = hub.events_tail().await?.seq.max(through_seq);
-    let mut doc_closed = Vec::new();
-    let mut open = Vec::with_capacity(questions.len());
-    for q in questions {
-        if let Some(rev) = thread_closed_rev(hub, &q.id).await? {
-            doc_closed.push((q.seq, rev));
-        } else {
-            open.push(q);
-        }
-    }
-    let mut questions = open;
-    prune_questions_evt(hub, &mut questions, through_seq, assembled_tail).await?;
+    prune_questions(hub, &mut questions, through_seq).await?;
 
     let mut landings = Vec::new();
     for (event_id, line) in scan.landings {
@@ -1267,7 +1320,6 @@ async fn assemble_item(
         })
         .collect();
     let aside = read_asides(hub).await?;
-    let all_open_seqs: Vec<u64> = questions.iter().map(|q| q.seq).collect();
     let mut summary = Summary {
         questions,
         landings,
@@ -1275,36 +1327,19 @@ async fn assemble_item(
         aside,
         ..Summary::default()
     };
-    if !summary.is_empty() {
-        summary.compact(title_chars, max_bytes);
-    }
-    let mut meta = DigestItem {
+    let omitted = if summary.is_empty() {
+        Vec::new()
+    } else {
+        summary.compact_overflow(title_chars, max_bytes)
+    };
+    let meta = DigestItem {
         after: after_seq,
         through: through_seq,
         summary,
-        omitted_after: 0,
-        omitted_through: 0,
-        omitted_open: 0,
-        assembled_tail: 0,
-        assembled_thread_rev: 0,
-        omitted_expired_pruned: 0,
+        overflow_id: String::new(),
+        overflow_parts: 0,
     };
-    if meta.summary.extra_questions > 0 {
-        let omitted = &all_open_seqs[meta.summary.questions.len()..];
-        let omitted_after = omitted.first().map_or(after_seq, |&s| s.saturating_sub(1));
-        let omitted_through = omitted.last().copied().unwrap_or(through_seq);
-        meta.omitted_after = omitted_after;
-        meta.omitted_through = omitted_through;
-        meta.omitted_open = omitted.len();
-        meta.assembled_tail = assembled_tail;
-        meta.assembled_thread_rev = doc_closed
-            .iter()
-            .filter(|&&(seq, _)| seq > omitted_after && seq <= omitted_through)
-            .map(|&(_, rev)| rev)
-            .max()
-            .unwrap_or(0);
-    }
-    Ok(meta)
+    Ok(PreparedDigest { meta, omitted })
 }
 
 async fn has_item(hub: &dyn Hub, event_id: &str) -> hub::Result<bool> {
@@ -1315,7 +1350,7 @@ async fn has_item(hub: &dyn Hub, event_id: &str) -> hub::Result<bool> {
 struct Scan {
     seen: HashSet<String>,
     p2_order: Vec<String>,
-    p2_map: BTreeMap<String, (String, String, String, u64)>,
+    p2_map: BTreeMap<String, (String, String, String)>,
     landings: Vec<(String, String)>,
     overrides: Vec<(String, String, String, bool)>,
 }
@@ -1340,10 +1375,8 @@ impl Scan {
                         {
                             let title = m.body["title"].as_str().unwrap_or_default().to_owned();
                             self.p2_order.push(asked.ask.clone());
-                            self.p2_map.insert(
-                                asked.ask,
-                                (m.env.id.clone(), asked.seat, title, m.place.seq),
-                            );
+                            self.p2_map
+                                .insert(asked.ask, (m.env.id.clone(), asked.seat, title));
                         }
                     }
                     Some("withdraw") => {
@@ -1351,7 +1384,7 @@ impl Scan {
                             && self
                                 .p2_map
                                 .get(&by.ask)
-                                .is_some_and(|(_, seat, ..)| seat == &by.seat)
+                                .is_some_and(|(_, seat, _)| seat == &by.seat)
                         {
                             self.p2_map.remove(&by.ask);
                         }
@@ -1722,7 +1755,6 @@ mod tests {
                 id: "q-00000002".into(),
                 seat: "seat-a".into(),
                 title: "Pick a token=SECRET".into(),
-                seq: 0,
             }],
             ..Summary::default()
         };
@@ -1740,7 +1772,6 @@ mod tests {
                     id: format!("q-{n:08x}"),
                     seat: "seat-a".into(),
                     title: format!("Question {n}"),
-                    seq: n as u64,
                 })
                 .collect(),
             landings: vec!["hgl-ai#365 (contracts)".into()],
@@ -1791,7 +1822,6 @@ mod tests {
                     id: format!("q-{n:08x}"),
                     seat: "seat-a".into(),
                     title: long.clone(),
-                    seq: (n + 1) as u64,
                 })
                 .collect(),
             landings: vec![long.clone(); 20],
@@ -1834,7 +1864,6 @@ mod tests {
                     id: format!("q-{n:08x}"),
                     seat: "seat-a".into(),
                     title: long.clone(),
-                    seq: (n + 1) as u64,
                 })
                 .collect(),
             landings: (0..25).map(|n| format!("demo#{n}")).collect(),
@@ -1853,9 +1882,22 @@ mod tests {
         assert!(title.len() + link.len() <= release::MOST_BYTES);
     }
 
-    async fn compact_item(hub: &dyn Hub, through: u64, now: Time) -> DigestItem {
-        let item = assemble_item(hub, 0, through, now, 200, 180).await;
-        item.unwrap()
+    async fn compact_item(
+        hub: &dyn Hub,
+        tick_id: &str,
+        through: u64,
+        now: Time,
+        part_bytes: usize,
+    ) -> DigestItem {
+        let prepared = assemble_item(hub, 0, through, now, 200, 180).await;
+        let prepared = prepared.unwrap();
+        let mut meta = prepared.meta;
+        let (oid, parts) = write_overflow(hub, tick_id, &prepared.omitted, part_bytes)
+            .await
+            .unwrap();
+        meta.overflow_id = oid;
+        meta.overflow_parts = parts;
+        meta
     }
 
     #[tokio::test]
@@ -1890,13 +1932,15 @@ mod tests {
         }
 
         // Force ID truncation (`extra_questions > 0`) while retaining the first question.
-        let meta = compact_item(&hub, last_seq, clock.now()).await;
+        let now = clock.now();
+        let meta = compact_item(&hub, "tick-1", last_seq, now, OVERFLOW_PART_BYTES).await;
         assert_eq!(meta.summary.questions.len(), 1, "{meta:?}");
         assert_eq!(meta.summary.extra_questions, 2, "{meta:?}");
+        assert_eq!(meta.overflow_parts, 1);
 
         let s = settings();
         let (title, priority, link) = render(&meta.summary, &s);
-        let mut item = Item::digest_at("tick-1", meta, title, priority, link, clock.now());
+        let mut item = Item::digest_at("tick-1", meta, title, priority, link, now);
 
         // Answer every omitted question while keeping the retained first question open.
         for (i, id) in [(2, "q-00000002"), (3, "q-00000003")] {
@@ -1910,11 +1954,14 @@ mod tests {
             owner.publish(draft).await.unwrap();
         }
 
-        let now = clock.now();
         let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
-        assert!(matches!(res, DigestSend::Updated));
+        let DigestSend::Updated(swap) = res else {
+            panic!("expected Updated");
+        };
+        swap.finish(&hub, &item.id, true).await;
         let meta = item.digest.as_ref().unwrap();
         assert_eq!(meta.summary.extra_questions, 0);
+        assert_eq!(meta.overflow_parts, 0);
         assert_eq!(meta.summary.questions.len(), 1);
         assert_eq!(item.title, "p2 question: Question 1");
         assert_eq!(item.link, "https://console.example/#thread/q-00000001");
@@ -1953,27 +2000,26 @@ mod tests {
             places.push(bridge.publish(draft).await.unwrap().place);
         }
         let last_seq = places.last().unwrap().seq;
-
-        let meta = compact_item(&hub, last_seq, clock.now()).await;
+        let now = clock.now();
+        let meta = compact_item(&hub, "tick-1", last_seq, now, OVERFLOW_PART_BYTES).await;
         assert_eq!(meta.summary.questions.len(), 1);
         assert_eq!(meta.summary.extra_questions, 2);
 
         let s = settings();
         let (title, priority, link) = render(&meta.summary, &s);
-        let mut item = Item::digest_at("tick-1", meta, title, priority, link, clock.now());
+        let mut item = Item::digest_at("tick-1", meta, title, priority, link, now);
 
         // Expire every ask event in the window while the retained question is still open.
         for place in places {
             bus.remove(&place);
         }
 
-        let now = clock.now();
         let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
         assert!(matches!(res, DigestSend::Send));
         assert_eq!(item.digest.as_ref().unwrap().summary.questions.len(), 1);
         assert_eq!(item.digest.as_ref().unwrap().summary.extra_questions, 2);
 
-        // Answering the retained question in `doc.owner.thread` still prunes it across the gap.
+        // Answering the retained question promotes the remaining open overflow questions.
         let doc = json!({
             "id": "q-00000001",
             "kind": "question",
@@ -1990,8 +2036,20 @@ mod tests {
             .await
             .unwrap();
         let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
-        assert!(matches!(res, DigestSend::Updated));
-        assert!(item.digest.as_ref().unwrap().summary.questions.is_empty());
+        let DigestSend::Updated(swap) = res else {
+            panic!("expected Updated");
+        };
+        swap.finish(&hub, &item.id, true).await;
+        let meta = item.digest.as_ref().unwrap();
+        let ids: Vec<&str> = meta
+            .summary
+            .questions
+            .iter()
+            .map(|q| q.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["q-00000002", "q-00000003"]);
+        assert_eq!(meta.summary.extra_questions, 0);
+        assert_eq!(meta.overflow_parts, 0);
     }
 
     #[tokio::test]
@@ -2025,14 +2083,14 @@ mod tests {
             places.push(bridge.publish(draft).await.unwrap().place);
         }
         let last_seq = places.last().unwrap().seq;
-
-        let meta = compact_item(&hub, last_seq, clock.now()).await;
+        let now = clock.now();
+        let meta = compact_item(&hub, "tick-1", last_seq, now, OVERFLOW_PART_BYTES).await;
         assert_eq!(meta.summary.questions.len(), 1);
         assert_eq!(meta.summary.extra_questions, 2);
 
         let s = settings();
         let (title, priority, link) = render(&meta.summary, &s);
-        let mut item = Item::digest_at("tick-1", meta, title, priority, link, clock.now());
+        let mut item = Item::digest_at("tick-1", meta, title, priority, link, now);
         let mut item_all = item.clone();
 
         // Expire only the first (retained) ask while answering the two readable omitted asks.
@@ -2048,9 +2106,8 @@ mod tests {
             owner.publish(draft).await.unwrap();
         }
 
-        let now = clock.now();
         let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
-        assert!(matches!(res, DigestSend::Updated));
+        assert!(matches!(res, DigestSend::Updated(_)));
         let meta = item.digest.as_ref().unwrap();
         assert_eq!(meta.summary.extra_questions, 0);
         assert_eq!(meta.summary.questions.len(), 1);
@@ -2078,7 +2135,8 @@ mod tests {
         let res = prepare_send(&hub, &mut item_all, now, &s).await.unwrap();
         assert!(matches!(res, DigestSend::Drop));
 
-        // A resolved retained question must not be double-counted against an expired omitted ask.
+        // Expire omitted q-00000012; answering q-00000011 and q-00000013 promotes q-00000012
+        // across repeated passes, and answering q-00000012 too drops it even with its ask gone.
         let (bus, clock) = MemoryHub::scripted();
         bus.unit("bridge", "bridge", true);
         bus.grant("bridge", "evt.roles.>");
@@ -2105,13 +2163,14 @@ mod tests {
             places.push(bridge.publish(draft).await.unwrap().place);
         }
         let last_seq = places.last().unwrap().seq;
-        let meta = compact_item(&hub, last_seq, clock.now()).await;
+        let now = clock.now();
+        let meta = compact_item(&hub, "tick-2", last_seq, now, OVERFLOW_PART_BYTES).await;
         assert_eq!(meta.summary.questions.len(), 1);
         assert_eq!(meta.summary.extra_questions, 2);
         let (title, priority, link) = render(&meta.summary, &s);
-        let mut item = Item::digest_at("tick-2", meta, title, priority, link, clock.now());
+        let mut item = Item::digest_at("tick-2", meta, title, priority, link, now);
+        let mut item_all_three = item.clone();
 
-        // Expire omitted q-00000012 (still open); answer retained q-00000011 and omitted 13.
         bus.remove(&places[1]);
         for (i, id) in [(1, "q-00000011"), (3, "q-00000013")] {
             let body = json!({
@@ -2123,30 +2182,40 @@ mod tests {
             let draft = Draft::new(ANSWER, body).id(format!("ans-{i}"));
             owner.publish(draft).await.unwrap();
         }
-        let now = clock.now();
         let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
-        assert!(matches!(res, DigestSend::Updated));
+        assert!(matches!(res, DigestSend::Updated(_)));
         let meta = item.digest.as_ref().unwrap();
-        assert!(meta.summary.questions.is_empty());
-        assert_eq!(meta.summary.extra_questions, 1);
+        assert_eq!(meta.summary.questions.len(), 1);
+        assert_eq!(meta.summary.questions[0].id, "q-00000012");
+        assert_eq!(meta.summary.extra_questions, 0);
+        assert_eq!(item.title, "p2 question: Question 2");
+        assert_eq!(item.link, "https://console.example/#thread/q-00000012");
 
-        // A second pass with identical EVT and thread state must not double-subtract resolved IDs.
+        // Second pass and further ask expiries stay stable.
         let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
         assert!(matches!(res, DigestSend::Send));
-        let meta = item.digest.as_ref().unwrap();
-        assert!(meta.summary.questions.is_empty());
-        assert_eq!(meta.summary.extra_questions, 1);
-
-        // Expiring q-00000011 and q-00000013 too keeps extra_questions monotonically at 1.
         bus.remove(&places[0]);
-        let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
-        assert!(matches!(res, DigestSend::Send));
         bus.remove(&places[2]);
         let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
         assert!(matches!(res, DigestSend::Send));
-        let meta = item.digest.as_ref().unwrap();
-        assert!(meta.summary.questions.is_empty());
-        assert_eq!(meta.summary.extra_questions, 1);
+
+        // Answering expired omitted q-00000012 clears it on both the promoted and original items.
+        let ans2 = json!({
+            "id": "q-00000012",
+            "type": "answer",
+            "user": "github:owner",
+            "choice": "accept",
+        });
+        owner
+            .publish(Draft::new(ANSWER, ans2).id("ans-2"))
+            .await
+            .unwrap();
+        let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
+        assert!(matches!(res, DigestSend::Drop));
+        let res = prepare_send(&hub, &mut item_all_three, now, &s)
+            .await
+            .unwrap();
+        assert!(matches!(res, DigestSend::Drop));
     }
 
     #[tokio::test]
@@ -2182,22 +2251,22 @@ mod tests {
             places.push(bridge.publish(draft).await.unwrap().place);
         }
         let last_seq = places.last().unwrap().seq;
-        let meta = compact_item(&hub, last_seq, clock.now()).await;
+        let now = clock.now();
+        // Force multi-shard overflow with a 256-byte shard cap.
+        let meta = compact_item(&hub, "tick-one", last_seq, now, 256).await;
         assert_eq!(meta.summary.questions.len(), 1);
         assert_eq!(meta.summary.extra_questions, total - 1);
-        assert_eq!(meta.omitted_after, places[0].seq);
-        assert_eq!(meta.omitted_through, last_seq);
-        assert_eq!(meta.omitted_open, total - 1);
+        assert!(meta.overflow_parts > 10, "multi-shard overflow");
 
         let s = settings();
         let (title, priority, link) = render(&meta.summary, &s);
-        let mut item = Item::digest_at("tick-one", meta, title, priority, link, clock.now());
+        let mut item = Item::digest_at("tick-one", meta, title, priority, link, now);
 
-        // Expire the retained ask and one omitted ask (`places[1]`, kept open); answer the rest.
+        // Expire the retained ask and one omitted ask; answer 290 so 10 stay open across shards.
         bus.remove(&places[0]);
         bus.remove(&places[1]);
         for i in 1..=total {
-            if i == 2 {
+            if (2..=11).contains(&i) {
                 continue;
             }
             let body = json!({
@@ -2210,52 +2279,29 @@ mod tests {
             owner.publish(draft).await.unwrap();
         }
 
-        let now = clock.now();
-        let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
-        assert!(matches!(res, DigestSend::Updated));
+        let res = prepare_send_bounded(&hub, &mut item, now, &s, 180, 256)
+            .await
+            .unwrap();
+        let DigestSend::Updated(swap) = res else {
+            panic!("expected Updated");
+        };
+        swap.finish(&hub, &item.id, true).await;
         let meta = item.digest.as_ref().unwrap();
-        assert!(meta.summary.questions.is_empty());
-        assert_eq!(meta.summary.extra_questions, 1);
-        // Accounting is O(1) metadata independent of how many questions were resolved.
-        let encoded = serde_json::to_vec(meta).unwrap();
-        assert!(encoded.len() < 256, "constant metadata: {}", encoded.len());
+        assert_eq!(meta.summary.questions.len(), 1);
+        assert_eq!(meta.summary.questions[0].id, "q-00000002");
+        assert_eq!(meta.summary.extra_questions, 9);
+        assert!(meta.overflow_parts >= 2);
+        let keys = hub.doc_keys(OVERFLOW_PREFIX).await.unwrap();
+        assert_eq!(keys.len(), meta.overflow_parts);
 
-        // Second pass with identical state stays stable and does not double-subtract.
-        let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
+        // Second pass with identical state is idempotent.
+        let res = prepare_send_bounded(&hub, &mut item, now, &s, 180, 256)
+            .await
+            .unwrap();
         assert!(matches!(res, DigestSend::Send));
-        assert_eq!(item.digest.as_ref().unwrap().summary.extra_questions, 1);
 
-        // When only retained asks expire and all 300 questions are answered, the digest drops.
-        let (bus, clock) = MemoryHub::scripted();
-        bus.unit("bridge", "bridge", true);
-        bus.grant("bridge", "evt.roles.>");
-        let bridge = bus.connect("bridge.host-a");
-        let owner = bus.connect("owner");
-        let hub = bus.connect("notifier");
-        let mut places = Vec::with_capacity(total);
-        for i in 1..=total {
-            let body = json!({
-                "type": "ask",
-                "title": format!("Question {i}"),
-                "priority": "p2",
-                "question": "Which?",
-            });
-            let about = About {
-                ask: Some(format!("q-{i:08x}")),
-                ..About::default()
-            };
-            let draft = Draft::new(QUESTION, body)
-                .id(format!("ask-{i}"))
-                .about(about)
-                .from_seat("seat-a", "implementor");
-            places.push(bridge.publish(draft).await.unwrap().place);
-        }
-        let last_seq = places.last().unwrap().seq;
-        let meta = compact_item(&hub, last_seq, clock.now()).await;
-        let (title, priority, link) = render(&meta.summary, &s);
-        let mut item = Item::digest_at("tick-all", meta, title, priority, link, clock.now());
-        bus.remove(&places[0]);
-        for i in 1..=total {
+        // Answer all remaining 10 (including expired q-00000002) -> drops cleanly.
+        for i in 2..=11 {
             let body = json!({
                 "id": format!("q-{i:08x}"),
                 "type": "answer",
@@ -2265,8 +2311,9 @@ mod tests {
             let draft = Draft::new(ANSWER, body).id(format!("ans-{i}"));
             owner.publish(draft).await.unwrap();
         }
-        let now = clock.now();
-        let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
+        let res = prepare_send_bounded(&hub, &mut item, now, &s, 180, 256)
+            .await
+            .unwrap();
         assert!(matches!(res, DigestSend::Drop));
     }
 
@@ -2277,8 +2324,9 @@ mod tests {
 
         let s = settings();
 
-        // 1. Exact Round 8 counterexample: q2 answered after tick before assembly; expire q2,
-        // answer q1, q3, q4 -> must drop with no phantom question.
+        // 1. Round 9 interleaving 1: gate `get:doc.owner.thread.q-00000002` during assembly;
+        // while paused, close q2 then q3 in thread docs so assembly sees q2 open and q3 closed.
+        // Expiring q3's ask and answering q1 and q4 must drop (q2's thread closure still prunes).
         let (bus, clock) = MemoryHub::scripted();
         bus.unit("bridge", "bridge", true);
         bus.grant("bridge", "evt.roles.>");
@@ -2310,97 +2358,39 @@ mod tests {
             places.push(bridge.publish(draft).await.unwrap().place);
         }
         let through = places.last().unwrap().seq;
-        // Answer q2 after tick boundary (`through`) but before assembly.
-        let ans2 = json!({
-            "id": "q-00000002",
-            "type": "answer",
-            "user": "github:owner",
-            "choice": "accept",
+        let now = clock.now();
+        let gate = bus.gate("get:doc.owner.thread.q-00000002");
+        let hub_bg = bus.connect("notifier");
+        let task = tokio::spawn(async move {
+            compact_item(&hub_bg, "tick-race", through, now, OVERFLOW_PART_BYTES).await
         });
-        owner
-            .publish(Draft::new(ANSWER, ans2).id("ans-2"))
-            .await
-            .unwrap();
-
-        let meta = compact_item(&hub, through, clock.now()).await;
-        assert_eq!(meta.summary.questions.len(), 1);
-        assert_eq!(meta.summary.extra_questions, 2);
-        assert_eq!(meta.omitted_open, 2);
-        let (title, priority, link) = render(&meta.summary, &s);
-        let mut item = Item::digest_at("tick-pre-1", meta, title, priority, link, clock.now());
-
-        bus.remove(&places[1]);
-        for (i, id) in [(1, "q-00000001"), (3, "q-00000003"), (4, "q-00000004")] {
-            let body = json!({
+        gate.reached().await;
+        for (seq, id) in [(2, "q-00000002"), (3, "q-00000003")] {
+            let doc = json!({
                 "id": id,
-                "type": "answer",
-                "user": "github:owner",
-                "choice": "accept",
+                "kind": "question",
+                "title": format!("Question {seq}"),
+                "priority": "p2",
+                "state": "answered",
+                "seat": "seat-a",
+                "created_at": "20261218T000000Z",
+                "updated_at": "20261218T000000Z",
+                "seq": seq,
             });
             owner
-                .publish(Draft::new(ANSWER, body).id(format!("ans-{i}")))
+                .doc_create(&format!("doc.owner.thread.{id}"), doc)
                 .await
                 .unwrap();
         }
-        let now = clock.now();
-        let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
-        assert!(matches!(res, DigestSend::Drop));
-
-        // 2. Pre-resolved ask strictly inside the omitted span (`q3` between open `q2` and `q4`):
-        // (a) expiring `q3` and answering `q1, q2, q4` drops; (b) expiring open `q2` while keeping
-        // pre-resolved `q3` readable and answering `q1, q4` preserves `extra_questions == 1`
-        // across repeated passes.
-        let (bus, clock) = MemoryHub::scripted();
-        bus.unit("bridge", "bridge", true);
-        bus.grant("bridge", "evt.roles.>");
-        let bridge = bus.connect("bridge.host-a");
-        let owner = bus.connect("owner");
-        let hub = bus.connect("notifier");
-
-        let mut places = Vec::new();
-        for (i, id) in [
-            (1, "q-00000011"),
-            (2, "q-00000012"),
-            (3, "q-00000013"),
-            (4, "q-00000014"),
-        ] {
-            let body = json!({
-                "type": "ask",
-                "title": format!("Question {i}"),
-                "priority": "p2",
-                "question": "Which?",
-            });
-            let about = About {
-                ask: Some(id.into()),
-                ..About::default()
-            };
-            let draft = Draft::new(QUESTION, body)
-                .id(format!("ask-{i}"))
-                .about(about)
-                .from_seat("seat-a", "implementor");
-            places.push(bridge.publish(draft).await.unwrap().place);
-        }
-        let through = places.last().unwrap().seq;
-        let ans3 = json!({
-            "id": "q-00000013",
-            "type": "answer",
-            "user": "github:owner",
-            "choice": "accept",
-        });
-        owner
-            .publish(Draft::new(ANSWER, ans3).id("ans-3"))
-            .await
-            .unwrap();
-
-        let meta = compact_item(&hub, through, clock.now()).await;
+        gate.open();
+        let meta = task.await.unwrap();
         assert_eq!(meta.summary.questions.len(), 1);
         assert_eq!(meta.summary.extra_questions, 2);
-        assert_eq!(meta.omitted_open, 2);
         let (title, priority, link) = render(&meta.summary, &s);
-        let mut item = Item::digest_at("tick-mid-a", meta, title, priority, link, clock.now());
+        let mut item = Item::digest_at("tick-race", meta, title, priority, link, now);
 
         bus.remove(&places[2]);
-        for (i, id) in [(1, "q-00000011"), (2, "q-00000012"), (4, "q-00000014")] {
+        for (i, id) in [(1, "q-00000001"), (4, "q-00000004")] {
             let body = json!({
                 "id": id,
                 "type": "answer",
@@ -2412,11 +2402,12 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let now = clock.now();
         let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
         assert!(matches!(res, DigestSend::Drop));
 
-        // 2b: Same middle pre-resolved q3 (readable), expire open q2, answer q1 and q4.
+        // 2. Round 9 interleaving 2: q3 already closed in doc.owner.thread before assembly,
+        // then updated again after assembly keeping state answered; with q2 expired and open
+        // and q1, q4 answered, q2 must stay open instead of being dropped.
         let (bus, clock) = MemoryHub::scripted();
         bus.unit("bridge", "bridge", true);
         bus.grant("bridge", "evt.roles.>");
@@ -2448,7 +2439,6 @@ mod tests {
             places.push(bridge.publish(draft).await.unwrap().place);
         }
         let through = places.last().unwrap().seq;
-        // Close q3 via doc.owner.thread only before assembly (no EVT answer).
         let doc3 = json!({
             "id": "q-00000023",
             "kind": "question",
@@ -2460,18 +2450,23 @@ mod tests {
             "updated_at": "20261218T000000Z",
             "seq": 3,
         });
-        owner
-            .doc_create("doc.owner.thread.q-00000023", doc3)
+        let rev3 = owner
+            .doc_create("doc.owner.thread.q-00000023", doc3.clone())
             .await
             .unwrap();
 
-        let meta = compact_item(&hub, through, clock.now()).await;
+        let now = clock.now();
+        let meta = compact_item(&hub, "tick-mid-b", through, now, OVERFLOW_PART_BYTES).await;
         assert_eq!(meta.summary.questions.len(), 1);
         assert_eq!(meta.summary.extra_questions, 2);
-        assert_eq!(meta.omitted_open, 2);
         let (title, priority, link) = render(&meta.summary, &s);
-        let mut item = Item::digest_at("tick-mid-b", meta, title, priority, link, clock.now());
+        let mut item = Item::digest_at("tick-mid-b", meta, title, priority, link, now);
 
+        // Update q3's already-answered thread doc after assembly, bumping its revision.
+        owner
+            .doc_update("doc.owner.thread.q-00000023", doc3, rev3)
+            .await
+            .unwrap();
         bus.remove(&places[1]);
         for (i, id) in [(1, "q-00000021"), (4, "q-00000024")] {
             let body = json!({
@@ -2485,15 +2480,19 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let now = clock.now();
         let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
-        assert!(matches!(res, DigestSend::Updated));
+        let DigestSend::Updated(swap) = res else {
+            panic!("expected Updated");
+        };
+        swap.finish(&hub, &item.id, true).await;
         let meta = item.digest.as_ref().unwrap();
-        assert!(meta.summary.questions.is_empty());
-        assert_eq!(meta.summary.extra_questions, 1);
+        assert_eq!(meta.summary.questions.len(), 1);
+        assert_eq!(meta.summary.questions[0].id, "q-00000022");
+        assert_eq!(meta.summary.extra_questions, 0);
+        assert_eq!(item.title, "p2 question: Question 2");
+        assert_eq!(item.link, "https://console.example/#thread/q-00000022");
 
         let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
         assert!(matches!(res, DigestSend::Send));
-        assert_eq!(item.digest.as_ref().unwrap().summary.extra_questions, 1);
     }
 }

@@ -1598,3 +1598,49 @@ async fn a_standalone_ask_catches_drop_after_thread_check_before_dispatch() {
     assert!(fleet.attempts.try_recv().is_err(), "dropped ask not sent");
     fleet.settled("ask-1", "dropped", "HTTP 500").await;
 }
+
+/// A transient hub error writing `doc.notifier.wakes` on a fresh `instead` digest tick
+/// propagates `Stuck` before creating the item so retry still holds the digest for the deputy.
+#[tokio::test]
+async fn a_fresh_instead_digest_retains_hold_when_wakes_write_fails() {
+    let rows = json!([{
+        "event": "evt.scheduler.tick",
+        "stage": "instead",
+        "per_day": 10,
+        "minutes": 10,
+    }]);
+    let mut fleet = Fleet::waking(rows, 0).await;
+    let mut up = fleet.start().await;
+
+    fleet
+        .landed("land-1", "demo", 100, "notifier", "rules")
+        .await;
+    fleet.bus.cut("doc.notifier.wakes", 0);
+    fleet.schedule_tick("tick-digest-1", "digest", 1, 300).await;
+    stuck(&mut up, "tick-digest-1").await;
+    assert!(fleet.item("tick-digest-1").await.is_none());
+    assert!(fleet.attempts.try_recv().is_err(), "not sent without hold");
+
+    // On retry, `waker.take` succeeds and the digest waits for the deputy's message.
+    fleet.after(30);
+    assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
+    let notes = fleet.noted(1).await;
+    assert!(fleet.attempts.try_recv().is_err(), "held after retry");
+    let note = notes[0].env.id.clone();
+    let body = json!({ "type": "message", "note": note, "text": "Fresh retry clear." });
+    let about = About {
+        ask: Some("c-00000105".into()),
+        ..About::default()
+    };
+    let draft = Draft::new("evt.roles.question", body).id("dep-1");
+    let draft = draft.about(about).from_seat("deputy", "deputy");
+    let bridge = fleet.bus.connect("bridge.host-a");
+    bridge.publish(draft).await.unwrap();
+    assert_eq!(handled(&mut up, "dep-1").await, Handled::Done);
+
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert_eq!(sent.said.as_deref(), Some("Fresh retry clear."));
+    let expected = "Digest: 1 landed\nLanded:\n- demo#100 (notifier)";
+    assert_eq!(sent.title, expected);
+    fleet.settled("tick-digest-1", "sent", "").await;
+}
