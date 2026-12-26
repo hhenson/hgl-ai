@@ -1557,6 +1557,3 @@ fn replace_labeled_files_preserves_mid_swap_races_and_recovers() {
         assert_eq!(current, b"edited-new\n");
     }
 }
-
-/// hgl-ai#5681: a concurrent edit to a conflicted file between `git merge` and separator
-/// labeling is never overwritten and is preserved by selective undo and later `drop_merge`.
