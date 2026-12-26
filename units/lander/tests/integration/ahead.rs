@@ -796,6 +796,16 @@ mod train {
         Ok(members)
     }
 
+    async fn repository(files: &[&str], first: usize) -> Result<(Run, Vec<Draft>)> {
+        let rig = super::super::repository::change("", None, &[files[0]]).await?;
+        let set = set_up(rig, Work::Slow("repository"), 6).await?;
+        let rows = "tiers.2.review_receipt=false\n[github.gate.demo.units.repository]\nverdicts=['linux-x86_64','macos-arm64']\n";
+        Fleet::rows(set.0.dir.path(), rows)?;
+        let (run, later) = split_asks(set, files, "", first).await?;
+        caught_up(&run).await?;
+        Ok((run, later))
+    }
+
     #[tokio::test]
     async fn five_members_have_one_gate_per_platform_and_three_more_wait_through_restart()
     -> Result<()> {
@@ -809,12 +819,7 @@ mod train {
             "src/g",
             "src/h",
         ];
-        let rig = super::super::repository::change("", None, &[files[0]]).await?;
-        let set = set_up(rig, Work::Slow("repository"), 6).await?;
-        let rows = "tiers.2.review_receipt=false\n[github.gate.demo.units.repository]\nverdicts=['linux-x86_64','macos-arm64']\n";
-        Fleet::rows(set.0.dir.path(), rows)?;
-        let (run, later) = split_asks(set, &files, "", 5).await?;
-        caught_up(&run).await?;
+        let (run, later) = repository(&files, 5).await?;
         let (first, pass) = run.lander.preview_train_gate("demo").await?;
         assert!(!pass);
         assert_eq!(first.len(), 5);
@@ -874,6 +879,90 @@ mod train {
         assert_eq!(gates(&run.hub).len(), 2);
         assert_eq!(run.fleet.on(MAIN).await?, *main);
         assert!(attempts(&run.fleet.rig.primary).is_empty());
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    /// Play the result of a whole-train push on the primary. The preview
+    /// put the candidate objects there for the gate.
+    async fn primary_train(run: &Run, members: &[Staged]) -> Result<Value> {
+        let rig = &run.fleet.rig;
+        let ws = &rig.primary;
+        let previous = run.fleet.on(MARK).await?;
+        let last = members.last().unwrap();
+        let mut mark: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/lander/landing-attempt.v2.examples/ok/train.json"
+        ))?;
+        mark["receiver"] = json!(rig.receiver);
+        mark["land"]["base"] = json!(members[0].main);
+        mark["land"]["tip"] = json!(last.merge);
+        mark["land"]["tree"] = json!(last.tree);
+        mark["land"]["members"] = members
+            .iter()
+            .map(|m| {
+                json!({
+                    "pr":m.pr,"head":m.head,"visit":visit_of(&rig.visit,m.pr),
+                    "merge":m.merge,"issues":[],"facts":"f".repeat(64)
+                })
+            })
+            .collect();
+        let tree = ws.run_checked(&["mktree"], None, Some(b"")).await?;
+        let who = CommitIdentity {
+            name: "hgl-ai lander".into(),
+            email: "lander@hgl-ai.invalid".into(),
+        };
+        let next = ws
+            .commit_tree(
+                tree.trim(),
+                &[&previous],
+                &format!("lander mark\n\n{mark}\n"),
+                &who,
+                Time::UNIX_EPOCH,
+            )
+            .await?;
+        let updates = format!(
+            "update {MAIN} {} {}\nupdate {MARK} {next} {previous}\n",
+            last.merge, members[0].main
+        );
+        ws.run_checked(&["update-ref", "--stdin"], None, Some(updates.as_bytes()))
+            .await?;
+        Ok(mark)
+    }
+
+    #[tokio::test]
+    async fn renewing_a_lost_train_states_each_merge_in_order_without_a_push() -> Result<()> {
+        use super::super::queue_renew::{done, edit, renewal};
+        let (run, _) = repository(&["native/a", "src/b", "docs/c"], 3).await?;
+        let (members, _) = run.lander.preview_train_gate("demo").await?;
+        assert_eq!(members.len(), 3);
+        let mark = primary_train(&run, &members).await?;
+        let tip = &members[2].merge;
+        let (at, _) = edit(&run.fleet, |raw| {
+            raw["attempt"] =
+                json!({"nonce":mark["nonce"],"state":"Dispatched","staged":{"merge":tip}});
+        })
+        .await?;
+        let run = run.restarted().await?;
+        done(renewal(&run.fleet, at).await?);
+        assert_eq!(run.fleet.asks().await?, json!([]));
+        let events = stated(&run.hub, LANDED);
+        assert_eq!(events.len(), members.len());
+        for (m, event) in members.iter().zip(events) {
+            let about = event.env.about.unwrap();
+            assert_eq!(about.pr, Some(m.pr));
+            assert_eq!(about.head.as_ref(), Some(&m.head));
+            assert_eq!(about.issue, Some(m.pr - 22));
+            assert_eq!(
+                event.body["merge"],
+                json!({
+                    "previous_main":m.main,"merge_commit":m.merge,"resulting_main":tip
+                })
+            );
+            assert_eq!(event.body["mark"], "rules");
+        }
+        assert_eq!(run.fleet.on(MAIN).await?, *tip);
+        assert!(attempts(&run.fleet.rig.primary).is_empty());
+        assert!(stated(&run.hub, REFUSED).is_empty());
         run.running.stop().await?;
         Ok(())
     }

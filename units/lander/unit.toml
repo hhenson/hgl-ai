@@ -11,6 +11,7 @@ provides = [
   "receiver-question.v1"
 ]
 consumes = [
+  "landing-attempt.v2",
   "req.builder.cancel.v1", "req.tester.cancel.v1",
   "doc.rules.v2", "evt.roles.ready.v1", "evt.roles.receipt.v2", "evt.roles.signoff.v2",
   "evt.roles.done.v2", "evt.roles.blocked.v1", "evt.coordinator.decision.v2",

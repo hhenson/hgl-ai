@@ -3,10 +3,10 @@
 //! and does not serve (hgl-ai#3111) another lander moves `main`: the mark is
 //! `followed`. On a served one a person merged by hand (hgl-ai#4328): `owner`.
 use crate::{
-    attempt::{self, Land},
+    attempt,
     git::{GitWorkspace, full_head},
     journal::{GateUnit, landed_id},
-    landing::{MAIN, Remotes},
+    landing::{MAIN, Made, Remotes},
     overrides::SKIP_MERGE,
     plan, queue,
     redact::redact,
@@ -745,8 +745,13 @@ async fn brought(
     repo: &str,
     (pr, head): (u64, &str),
     merge: &str,
-    lands: &[Land],
+    lands: &[Made],
 ) -> Result<Option<Value>> {
+    // Forge can report the common tip for another member of the same
+    // train. That PR's event always uses its own merge ID.
+    if lands.iter().any(|land| land.train.contains(&pr)) {
+        return Ok(None);
+    }
     let mut landing = None;
     for land in lands.iter().filter(|land| land.pr != pr) {
         let id = landed_id(repo, land.pr, merge);

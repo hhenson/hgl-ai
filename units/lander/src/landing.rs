@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 use crate::{
-    attempt::{Answer, Attempt, Land, question},
+    attempt::{Answer, Attempt, By, Mark, Train, question},
     git::{CommitIdentity, GitEndpoint, GitWorkspace, MOST_LIST, Pushed, full_head},
     standing::gone,
 };
@@ -22,6 +22,16 @@ pub struct Remotes {
     pub ws: GitWorkspace,
     pub forge: GitEndpoint,
     pub mirror: GitEndpoint,
+}
+
+/// The step that brought a head. This is solely for recognising an earlier
+/// landing. It cannot be used to dispatch a member on its own.
+pub(crate) struct Made {
+    pub pr: u64,
+    pub base: String,
+    pub head: String,
+    pub by: By,
+    pub train: Vec<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,7 +148,7 @@ impl Remotes {
     /// did not make it. v2's lander commits by the same address, so a mark on the forge has
     /// to state the attempt as well. The pull request that Forge names the merge for can be
     /// another one, whose head it brought.
-    pub(crate) async fn made(&self, merge: &str) -> Result<Vec<Land>> {
+    pub(crate) async fn made(&self, merge: &str) -> Result<Vec<Made>> {
         ensure!(full_head(merge), "invalid merge commit");
         let args = ["show", "-s", "--format=%ce", merge];
         let by = self.ws.run_checked(&args, None, None).await?;
@@ -155,12 +165,75 @@ impl Remotes {
         let of = format!("--grep={head}");
         let args = ["log", "-z", "--format=%B", "--fixed-strings", &of, &mark];
         let marks = self.ws.run_checked(&args, None, None).await?;
-        let lands = marks
-            .split('\0')
-            .filter_map(|text| Attempt::of_message(text).ok()?.land);
-        Ok(lands
-            .filter(|land| land.base == *base && land.head == *head)
-            .collect())
+        let mut lands = Vec::new();
+        for text in marks.split_terminator('\0') {
+            match Mark::read(text)? {
+                Mark::Single(attempt) => {
+                    if let Some(land) = attempt.land
+                        && land.base == *base
+                        && land.head == *head
+                    {
+                        lands.push(Made {
+                            pr: land.pr,
+                            base: land.base,
+                            head: land.head,
+                            by: land.by,
+                            train: Vec::new(),
+                        });
+                    }
+                }
+                Mark::Train(train) => {
+                    if let Some((_, member)) = train.steps().find(|(_, m)| m.merge == merge) {
+                        let main = self.required_main().await?;
+                        self.verify_train(&train, &main).await?;
+                        lands.push(Made {
+                            pr: member.pr,
+                            base: base.clone(),
+                            head: head.clone(),
+                            by: By::Rules,
+                            train: train.land.members.iter().map(|m| m.pr).collect(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(lands)
+    }
+
+    /// A mark that reached the primary states an atomic landing. A missing
+    /// tip or a partial chain cannot be recovered as a successful prefix.
+    pub(crate) async fn verify_train(&self, train: &Train, main: &str) -> Result<()> {
+        ensure!(
+            self.ws.is_ancestor(&train.land.tip, main).await?,
+            "train tip missing from primary"
+        );
+        for (parent, member) in train.steps() {
+            let merge = &member.merge;
+            let tree = self
+                .ws
+                .batch_tree(parent, &member.head)
+                .await?
+                .context("train member conflicts")?;
+            let args = [
+                "--no-replace-objects",
+                "show",
+                "-s",
+                "--no-notes",
+                "--format=%H%x00%P%x00%T%x00%s",
+                merge,
+                "--",
+            ];
+            let actual = self.ws.run_checked(&args, None, None).await?;
+            let expected = format!(
+                "{merge}\0{parent} {}\0{tree}\0Batch: merge #{} at {}\n",
+                member.head, member.pr, member.head
+            );
+            ensure!(actual == expected, "train merge of #{} changed", member.pr);
+            if merge == &train.land.tip {
+                ensure!(tree == train.land.tree, "wrong train tree");
+            }
+        }
+        Ok(())
     }
 
     /// The newest of these `main`s that `head` holds and `main` lacks: the

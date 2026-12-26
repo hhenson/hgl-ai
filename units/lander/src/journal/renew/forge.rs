@@ -1,6 +1,6 @@
 //! What a renewal asks of the forge's repository, and what Forge told of a head.
 use crate::{
-    attempt::{Attempt, Land},
+    attempt::{Attempt, Land, Mark},
     git::full_head,
     landing::{Allowed, MARK, Remotes},
 };
@@ -11,29 +11,33 @@ use std::collections::{BTreeMap, BTreeSet};
 impl Remotes {
     /// The last landing here: what the newest mark that states one says, and its merge,
     /// if `main` holds that. `main` and the mark move in one push.
-    pub(in crate::journal) async fn last_landing(&self) -> Result<Option<(Attempt, String)>> {
-        let main = self.required_main().await?;
+    pub(in crate::journal) async fn last_landing(&self) -> Result<Option<(Mark, String)>> {
         let Some(mark) = self.current_mark().await? else {
             return Ok(None);
         };
-        // As [Attempt::message] writes it.
-        let land = "--grep=\"land\":{";
+        let main = self.required_main().await?;
+        let land = "--grep=\"land\"[[:space:]]*:";
         let args = [
             "log",
             "-z",
             "-n",
             "1",
             "--format=%B",
-            "--fixed-strings",
+            "--extended-regexp",
             land,
             &mark,
         ];
         let text = self.ws.run_checked(&args, None, None).await?;
-        let mut stated = text
-            .split('\0')
-            .filter_map(|text| Attempt::of_message(text).ok());
-        let Some(attempt) = stated.next() else {
+        let Some(text) = text.split_terminator('\0').next() else {
             return Ok(None);
+        };
+        let attempt = match Mark::read(text)? {
+            Mark::Single(attempt) => attempt,
+            Mark::Train(train) => {
+                self.verify_train(&train, &main).await?;
+                let tip = train.land.tip.clone();
+                return Ok(Some((Mark::Train(train), tip)));
+            }
         };
         let Some(Land { base, head, .. }) = &attempt.land else {
             return Ok(None);
@@ -45,7 +49,7 @@ impl Remotes {
         let args = ["rev-list", "--merges", "--parents", &range];
         let merges = self.ws.run_checked(&args, None, None).await?;
         let merge = merge_of(&merges, base, head).map(str::to_owned);
-        Ok(merge.map(|merge| (attempt, merge)))
+        Ok(merge.map(|merge| (Mark::Single(attempt), merge)))
     }
 
     /// The merges on `main`, by each head that they joined to it.

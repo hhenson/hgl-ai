@@ -155,10 +155,17 @@ struct Settled {
 }
 
 struct Landed {
+    prefix: Vec<Settled>,
     settled: Settled,
     nonce: String,
     /// Of an override: its request, and what the kit is to hear.
     ended: Option<(String, Ended)>,
+}
+
+impl Landed {
+    fn members(&self) -> impl Iterator<Item = &Settled> {
+        self.prefix.iter().chain([&self.settled])
+    }
 }
 
 /// What was decided. It is saved once, before any of it is done.
@@ -166,6 +173,9 @@ struct Landed {
 struct Plan {
     /// The name of the document that has the new queue.
     queue: String,
+    /// Earlier train members in landing order. Old plans have just `landed`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prefix: Vec<Settled>,
     landed: Option<Settled>,
     /// The pages of the asks to refuse, each a [LandAsk].
     lost: Vec<String>,
@@ -807,8 +817,8 @@ impl Sorter<'_> {
             mut parts,
         } = sorted;
         let mut fences = BTreeMap::new();
-        if let Some(landed) = &landed {
-            let under = fences_key(self.repo, landed.settled.ask.pr)?;
+        for member in landed.iter().flat_map(Landed::members) {
+            let under = fences_key(self.repo, member.ask.pr)?;
             for key in hub.doc_keys(&under).await? {
                 if let Some(doc) = hub.doc_get(&key).await? {
                     fences.insert(key, doc.revision);
@@ -847,9 +857,14 @@ impl Sorter<'_> {
             figures.page_bytes,
         )
         .await?;
+        let (prefix, landed) = match landed {
+            Some(landed) => (landed.prefix, Some(landed.settled)),
+            None => (Vec::new(), None),
+        };
         Ok(Plan {
             queue,
-            landed: landed.map(|landed| landed.settled),
+            prefix,
+            landed,
             lost,
             fences,
             ended,
@@ -863,9 +878,9 @@ impl Sorter<'_> {
     async fn carry_out(&self, plan: &Plan, raw: &Value) -> Result<()> {
         let hub = self.hub.as_ref();
         self.keep_drops(raw).await?;
-        if let Some(landed) = &plan.landed
-            && let Some(body) = &landed.event
-        {
+        let members = || plan.prefix.iter().chain(&plan.landed);
+        for landed in members() {
+            let Some(body) = &landed.event else { continue };
             let id = landed_id(self.repo, landed.ask.pr, &landed.merge);
             let event = Draft::new("evt.lander.landed", body.clone());
             state_once(hub, event.id(id).about(landed.ask.about())).await?;
@@ -896,7 +911,7 @@ impl Sorter<'_> {
                 done => done?,
             }
         }
-        if let Some(Settled { ask, .. }) = &plan.landed {
+        for Settled { ask, .. } in members() {
             // No ask for this head is among the lost ones.
             let (landed, request) = ((ask.pr, ask.head.as_str()), [ask.request.clone()]);
             let read = Readable::of(self.repo, raw);
@@ -1106,7 +1121,7 @@ impl Sorter<'_> {
         let mut ended: Vec<_> = kept.fences.extract_if(.., |f| f.ended).collect();
         if let Some(landed) = &landed {
             kept.counted.add(&landed.nonce, Fate::Landed, first);
-            let of = |f: &mut Fence| f.pr == landed.settled.ask.pr;
+            let of = |f: &mut Fence| landed.members().any(|m| f.pr == m.ask.pr);
             ended.extend(kept.fences.extract_if(.., of));
             kept.ends.extend(landed.ended.clone());
         } else if !settled && let Some(nonce) = attempt["nonce"].as_str().filter(|n| hub::is_id(n))
@@ -1133,8 +1148,11 @@ impl Sorter<'_> {
         let has_landed = |id: &str, k: &Known| {
             let ask = k.ask.as_ref().filter(|_| !is_decided(id));
             landed.as_ref().is_some_and(|landed| {
-                let done = &landed.settled.ask;
-                ask.is_some_and(|a| a.pr == done.pr && a.head == done.head)
+                ask.is_some_and(|a| {
+                    landed
+                        .members()
+                        .any(|m| a.pr == m.ask.pr && a.head == m.ask.head)
+                })
             })
         };
         let mut asks = Vec::new();
@@ -1574,6 +1592,118 @@ impl Sorter<'_> {
         Ok(named.then(|| id.to_owned()))
     }
 
+    /// Reconstruct one decision from the verified mark. The entire plan is
+    /// saved before the first missing event can be published.
+    async fn landed_train(
+        &self,
+        raw: &Value,
+        known: &BTreeMap<String, Known>,
+        asides: &[Value],
+        train: attempt::Train,
+    ) -> Result<Option<Landed>> {
+        let (repo, r) = (self.repo, self.r);
+        let attempt = &raw["attempt"];
+        let tip = &train.land.tip;
+        let exact = attempt["nonce"] == train.nonce || attempt["staged"]["merge"] == *tip;
+        let missed = asides.iter().any(|a| {
+            a["attempt"] == train.nonce
+                && a["merge"].as_str().is_none_or(|m| m == tip)
+                && (a["outcome"] == Said::Missed.word()
+                    || a["outcome"].is_null() && a["state"] == json!(State::Missed))
+        });
+        if missed {
+            return Ok(None);
+        }
+        if !exact {
+            let other = attempt["nonce"].as_str().is_some_and(hub::is_id)
+                || attempt["staged"]["merge"]
+                    .as_str()
+                    .is_some_and(crate::git::full_head)
+                || known.values().filter(|k| k.own).any(|k| {
+                    k.ask.as_ref().is_some_and(|a| {
+                        !train
+                            .land
+                            .members
+                            .iter()
+                            .any(|m| a.pr == m.pr && a.head == m.head)
+                    })
+                });
+            if other {
+                return Ok(None);
+            }
+        }
+        let mut prefix = Vec::new();
+        for (base, member) in train.steps() {
+            let (pr, merge) = (member.pr, &member.merge);
+            let id = landed_id(repo, pr, merge);
+            let prior = self.hub.fetch(&id).await?;
+            let about = json!({"pr":pr,"head":member.head});
+            let mut ask = known
+                .values()
+                .filter_map(|k| k.ask.as_ref())
+                .find(|a| a.pr == pr && a.head == member.head)
+                .cloned()
+                .or_else(|| LandAsk::named(repo, &id, &about))
+                .context("the mark names no change")?;
+            let moved = json!({"previous_main":base,"merge_commit":merge,"resulting_main":tip});
+            let event = if let Some(m) = prior {
+                ensure!(
+                    m.place.stream == hub::EVENTS
+                        && m.env.sender == "lander"
+                        && m.env.kind == "evt.lander.landed"
+                        && m.body["mark"] == "rules"
+                        && m.body["merge"] == moved
+                        && m.env
+                            .about
+                            .as_ref()
+                            .is_some_and(|a| a.repo.as_deref() == Some(repo)
+                                && a.pr == Some(pr)
+                                && a.head.as_ref() == Some(&member.head)),
+                    "conflicting train event {id}"
+                );
+                None
+            } else {
+                r.history.lock().await.configure(r.figures);
+                if let Some(task) =
+                    history::task_now(self.hub.as_ref(), r.history, repo, pr).await?
+                {
+                    ask.issue = Some(task).filter(|task| *task != pr);
+                }
+                // Name the deployed versions once, at the common tip.
+                let units = if merge == tip {
+                    follow::touched(&r.remotes.ws, r.file, repo, (&train.land.base, tip)).await?
+                } else {
+                    Vec::new()
+                };
+                let body = json!({"merge":moved,"units":units,"mark":"rules"});
+                ensure!(
+                    schema::accepts("evt.lander.landed.v1", &body),
+                    "invalid landed event"
+                );
+                Some(body)
+            };
+            prefix.push(Settled {
+                ask,
+                merge: merge.clone(),
+                event,
+            });
+        }
+        if !exact && prefix.iter().all(|m| m.event.is_none()) {
+            return Ok(None);
+        }
+        ensure!(
+            train.receiver == r.receiver,
+            "train mark is from another receiver"
+        );
+        let settled = prefix.pop().context("empty train")?;
+        Ok(Some(Landed {
+            prefix,
+            settled,
+            nonce: train.nonce,
+            ended: None,
+        }))
+    }
+
     /// The last landing on the forge, if it is the lost attempt's: one that what is left of
     /// the attempt names, or that is not stated where nothing names another. An older one can
     /// be unstated for good, as after a `set-aside` as missed (hgl-ai#5258).
@@ -1586,6 +1716,12 @@ impl Sorter<'_> {
         let r = self.r;
         let Some((made, merge)) = r.remotes.last_landing().await? else {
             return Ok(None);
+        };
+        let made = match made {
+            attempt::Mark::Single(made) => made,
+            attempt::Mark::Train(train) => {
+                return self.landed_train(raw, known, asides, train).await;
+            }
         };
         let Some(land) = made.land else {
             return Ok(None);
@@ -1728,6 +1864,7 @@ impl Sorter<'_> {
         };
         let settled = Settled { ask, merge, event };
         Ok(Some(Landed {
+            prefix: Vec::new(),
             settled,
             nonce: made.nonce,
             ended,
