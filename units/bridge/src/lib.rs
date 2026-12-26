@@ -23,6 +23,7 @@ mod host;
 mod leaving;
 mod load;
 mod lock;
+mod logins;
 mod note_send;
 mod outage;
 mod owner_ways;
@@ -135,10 +136,27 @@ impl Options {
     }
 
     pub fn load_from(file: &std::path::Path) -> kit::settings::Result<Self> {
+        let (opts, _) = Self::load_from_with_warnings(file)?;
+        Ok(opts)
+    }
+
+    pub(crate) fn load_host(file: &std::path::Path) -> kit::settings::Result<Self> {
         let mut opts: Self = kit::settings::load_from(file, "bridge")?;
         opts.tuning = opts.tuning.valid()?;
         opts.file = Some(file.into());
         Ok(opts)
+    }
+
+    pub(crate) fn load_from_with_warnings(
+        file: &std::path::Path,
+    ) -> kit::settings::Result<(Self, Vec<String>)> {
+        let mut opts = Self::load_host(file)?;
+        let loaded = logins::load(&opts.data_dir);
+        let empty = BTreeMap::new();
+        let no_stamps = BTreeMap::new();
+        let (merged, _) = loaded.apply(&opts.logins, &empty, &no_stamps, &empty);
+        opts.logins = merged;
+        Ok((opts, loaded.errors))
     }
 }
 
