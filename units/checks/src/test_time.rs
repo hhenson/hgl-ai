@@ -8,6 +8,8 @@
 //! `required-features` are not enabled by default) is excluded. An approved exception is
 //! marked `// test-time: exception: <why>` on its line or above it.
 
+pub mod paused;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
