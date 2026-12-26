@@ -719,6 +719,12 @@ async fn find_recorded_retry(
         let Some(doc) = hub.doc_get(&format!("{BUILD}.{id}")).await? else {
             continue;
         };
+        if doc.value["asked"]["event"].is_object() {
+            continue;
+        }
+        if doc.value["purpose"].as_str().is_some_and(|p| p != "gate") {
+            continue;
+        }
         let req = &doc.value["asked"]["request"];
         let env = &req["env"];
         let body = &req["body"];
@@ -727,7 +733,8 @@ async fn find_recorded_retry(
             && body["head"] == ask.head
             && body["base"] == main
             && body["unit"] == unit
-            && stated(body) == platform;
+            && stated(body) == platform
+            && body["purpose"].as_str().is_none_or(|p| p == "gate");
         if let Some(req_id) = env["id"].as_str().filter(|s| s.starts_with(&req_prefix)) {
             if !body_matches || doc_replaced(hub, &doc.value).await? {
                 continue;
@@ -738,15 +745,16 @@ async fn find_recorded_retry(
                 .about(ask.about());
             return Ok(Some((id.clone(), draft)));
         }
-        let is_legacy_id = match env["id"].as_str() {
-            None => true,
-            Some(s) => s.strip_prefix("gate-").is_some_and(|r| !r.contains('-')),
-        };
+        let has_legacy_env_id = env["id"]
+            .as_str()
+            .is_some_and(|s| s.strip_prefix("gate-").is_some_and(|r| !r.contains('-')));
+        let is_legacy_id = env["id"].is_null() || has_legacy_env_id;
         if is_legacy_id
             && (!body.is_object() || body_matches)
             && !doc_replaced(hub, &doc.value).await?
         {
-            legacy.insert(id.clone(), doc.value);
+            let verified = req.is_object() && has_legacy_env_id && body.is_object();
+            legacy.insert(id.clone(), (doc.value, verified));
         }
     }
     if legacy.is_empty() {
@@ -761,7 +769,7 @@ async fn find_recorded_retry(
         if !walked.insert(id.clone()) {
             break;
         }
-        if let Some(value) = legacy.get(&id) {
+        if let Some((value, _)) = legacy.get(&id) {
             let req = &value["asked"]["request"];
             let legacy_id = format!("gate-{}", &digest[..24]);
             let env_id = req["env"]["id"].as_str();
@@ -795,11 +803,12 @@ async fn find_recorded_retry(
         }
         after = id;
     }
-    if let Some((id, _)) = legacy.iter().find(|(_, value)| {
-        matches!(
-            value["status"].as_str(),
-            Some("queued" | "running" | "pass") | None
-        )
+    if let Some((id, _)) = legacy.iter().find(|(_, (value, verified))| {
+        *verified
+            && matches!(
+                value["status"].as_str(),
+                Some("queued" | "running" | "pass") | None
+            )
     }) {
         anyhow::bail!("cannot verify legacy build {id} beyond {LEGACY_RETRY_CHAIN} retries");
     }
@@ -1496,10 +1505,62 @@ mod tests {
         let key = format!("{BUILD}.{build_id}");
         let builder = hub.connect("builder");
         let lander = hub.connect("lander");
+        let pair = ("contracts", "linux-x86_64");
+        let asked = Asked::new();
+
+        // Same-second event-triggered artifact builds in another repo do not trigger
+        // legacy retry exhaustion.
+        for (art_id, status) in [
+            ("20261218-000000-000001", "pass"),
+            ("20261218-000000-000002", "queued"),
+        ] {
+            let art = json!({
+                "id": art_id,
+                "status": status,
+                "purpose": "artifact",
+                "asked": {
+                    "event": {
+                        "kind": "evt.lander.landed",
+                        "id": format!("landed-{art_id}"),
+                        "body": {
+                            "id": art_id,
+                            "repo": "other",
+                            "head": "e".repeat(40),
+                            "unit": "builder",
+                            "purpose": "artifact",
+                            "platform": "linux",
+                            "arch": "x86_64"
+                        }
+                    }
+                }
+            });
+            builder.doc_create(&format!("{BUILD}.{art_id}"), art).await?;
+        }
+        let recorded = recorded_for(&lander, &ask).await?;
+        assert!(recorded.contains("20261218-000000-000001"));
+        assert!(recorded.contains("20261218-000000-000002"));
+        let known = (&[][..], &recorded);
+        assert!(!started_on(&lander, known, &ask, &main, pair, 0).await?);
+        let gate = Gate {
+            ask: &ask,
+            staged: &staged,
+            unit: "contracts",
+            test_recipe: 1,
+            change: None,
+            originals: &[],
+            after: 0,
+            asked: &asked,
+            past: None,
+            recorded: Some(&recorded),
+        };
+        let state = gate.state(&lander, "linux-x86_64").await?;
+        assert!(matches!(state, State::Open(_)));
+
         let doc = |status: &str| {
             json!({
                 "id": build_id,
                 "status": status,
+                "purpose": "gate",
                 "asked": {
                     "request": {
                         "env": {"id": legacy_env_id},
@@ -1509,6 +1570,7 @@ mod tests {
                             "head": ask.head,
                             "base": main,
                             "unit": "contracts",
+                            "purpose": "gate",
                             "platform": "linux",
                             "arch": "x86_64"
                         }
@@ -1520,7 +1582,6 @@ mod tests {
         let recorded = recorded_for(&lander, &ask).await?;
         assert!(recorded.contains(&build_id));
 
-        let asked = Asked::new();
         let gate = Gate {
             ask: &ask,
             staged: &staged,
@@ -1535,7 +1596,6 @@ mod tests {
         };
         let e = gate.state(&lander, "linux-x86_64").await.err().unwrap();
         assert!(e.to_string().contains("cannot verify legacy"), "{e}");
-        let pair = ("contracts", "linux-x86_64");
         let known = (&[][..], &recorded);
         let e = started_on(&lander, known, &ask, &main, pair, 0)
             .await
