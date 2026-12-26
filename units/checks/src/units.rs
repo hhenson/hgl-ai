@@ -2146,7 +2146,12 @@ impl FlowState {
         let (hi, lo) = if i1 > i2 { (i1, i2) } else { (i2, i1) };
         let g_hi = self.groups.remove(hi);
         let g_lo = self.groups.remove(lo);
-        let merged = product_groups(g_lo, g_hi, &mut self.overflowed, &mut self.dirty_cmd_overflow);
+        let merged = product_groups(
+            g_lo,
+            g_hi,
+            &mut self.overflowed,
+            &mut self.dirty_cmd_overflow,
+        );
         self.groups.push(merged);
         Some(self.groups.len() - 1)
     }
@@ -2993,7 +2998,12 @@ impl FlowScanner<'_, '_, '_> {
         for orig in targets {
             let mut w = BTreeMap::new();
             w.insert(target_key.clone(), SingleVal::CmdAlias(orig));
-            insert_world_into(&mut group, w, &mut state.overflowed, &mut state.dirty_cmd_overflow);
+            insert_world_into(
+                &mut group,
+                w,
+                &mut state.overflowed,
+                &mut state.dirty_cmd_overflow,
+            );
         }
         state.groups.push(group);
         state.groups.sort();
@@ -3196,8 +3206,7 @@ impl FlowScanner<'_, '_, '_> {
                     };
                     for mut w in g.worlds.items {
                         let resolved = self.eval_var_in_world(&w, &src_key, after, a_end);
-                        let new_cwd =
-                            resolved.and_then(|(val, _)| val.resolve(&self.env.unit_dir));
+                        let new_cwd = resolved.and_then(|(val, _)| val.resolve(&self.env.unit_dir));
                         if let Some(SingleVal::Command { cwd, dirty, .. }) = w.get_mut(&cmd_key) {
                             *cwd = new_cwd;
                             *dirty = true;
@@ -6478,9 +6487,8 @@ mod tests {
                 i + 1
             ));
             cmd_overflow.push_str(&format!("    if flag {{ c.current_dir(\"d{i:02}\"); }}\n"));
-            cmd_overflow_scope.push_str(&format!(
-                "    if flag {{ c.current_dir(\"d{i:02}\"); }}\n"
-            ));
+            cmd_overflow_scope
+                .push_str(&format!("    if flag {{ c.current_dir(\"d{i:02}\"); }}\n"));
         }
         overflow_first.push_str("    let _ = std::fs::read(p.join(\"cap/unit.toml\"));\n}\n");
         overflow_last.push_str("    if flag { p = std::path::PathBuf::from(\"..\"); }\n");

@@ -8,6 +8,7 @@ mod bindings;
 mod bound;
 mod cadence;
 mod chores;
+mod claims;
 mod command;
 mod completion;
 mod deputy;
@@ -507,6 +508,8 @@ pub struct Bridge {
     shown: tuning::Shown,
     waiting: passed::Waiting,
     accounts: accounts::Accounts,
+    /// The claims on trees that turns cut short left here.
+    claims: claims::Claims,
 }
 
 impl Bridge {
@@ -667,6 +670,7 @@ impl Bridge {
                         self.discover(&mut workers).await;
                         self.tell_unreported().await;
                         self.retry_binds().await;
+                        self.claims.again(&self.bus);
                         if !self.state.invalid {
                             let waiting = std::mem::take(&mut self.state.unavailable);
                             self.take_seats(waiting).await?;
@@ -694,6 +698,7 @@ impl Bridge {
                         let (name, done) = done?;
                         self.finish_chore(&name, done).await;
                     }
+                    step = self.claims.next() => self.claim_step(step?),
                     Some(retired) = self.state.retirements.join_next() => {
                         let (key, result) = retired?;
                         if let Err(error) = result {
