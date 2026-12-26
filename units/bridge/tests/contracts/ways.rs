@@ -236,6 +236,7 @@ async fn a_stopped_bridge_refuses_to_deliver_and_still_drops() {
 /// where the turn that asked still runs, and only then does the record say so.
 #[tokio::test(start_paused = true)]
 async fn move_ends_the_wait_that_its_note_is_proven_to_answer_and_no_other() {
+    let _tree = scope::shared(&contracts(), false);
     const BUILD: &str = "20261217-000000-aaaaaa";
     for (replaced, runs) in [(false, false), (false, true), (true, false)] {
         let mut h = H::new(json!([hold_all()])).await;
@@ -345,6 +346,7 @@ async fn moves_a_reply_of(h: &H, name: &str) -> (Value, Value) {
 /// the last look reads its record. The wait is the new build's now, so it stays.
 #[tokio::test(start_paused = true)]
 async fn a_build_replaced_while_a_move_ends_its_wait_keeps_the_wait() {
+    let _tree = scope::shared(&contracts(), false);
     let build = format!("doc.builder.build.{MOVED_BUILD}");
     let control = "doc.bridge.seat.control.gone";
     for (name, point, read) in [
@@ -832,6 +834,7 @@ async fn a_dropped_reply_that_is_given_again_ends_no_wait() {
 /// seat's next beat, or drops it while the seat takes it. The task is not over.
 #[tokio::test(start_paused = true)]
 async fn a_dropped_closure_ends_no_topic_and_no_wait() {
+    let _tree = scope::shared(&contracts(), false);
     for raced in [false, true] {
         let mut h = H::new(json!([hold()])).await;
         let bridge = h.p.connect(&h.p.identity("bridge"));
@@ -954,6 +957,7 @@ async fn a_move_whose_id_is_another_messages_moves_nothing() {
 /// The record has the document that the operator read, with a `deliver` that waited.
 #[tokio::test(start_paused = true)]
 async fn a_record_has_the_document_as_it_was_before_the_way() {
+    let _tree = scope::shared(&contracts(), false);
     for way in ["drop", "move"] {
         let mut h = H::new(json!([])).await;
         h.change(with_deputy(json!([hold_all()]))).await;

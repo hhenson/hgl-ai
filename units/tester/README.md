@@ -463,6 +463,8 @@ status` shows them as `reserved` and `peak`, the latter with the limit.
 | `step_peak_margin_percent` | 10 | 0 to 1000 | The margin, in percent of the peak. |
 | `step_peak_margin_mib` | 256 | 0 to 1048576 | The least margin. |
 | `step_unmeasured_gib` | 32 | 1 to 32 | See above. |
+| `after_failure` | `finish-running` | `finish-running`, `go-on`, `stop` | What a run does after a step fails for good (hgl-ai#5711). Host file: `[tester]`. `finish-running`: running steps finish, and waiting steps start only if their usual passing time on this host is at most `after_failure_minutes`. `go-on`: every step runs. `stop`: running steps stop too. Left-out steps are `not-run` (`not run: STEP failed before it`) and the run fails. A night's run, a release's run, and `test override fresh` always go on. |
+| `after_failure_minutes` | 5 | 0 to 1440 | Longest usual step duration, in minutes, that may start under `after_failure = "finish-running"`. 0: no waiting step starts. Host file: `[tester]`. |
 | `step_cpu_sample_ms` | 2000, on macOS 1000 | 100 to 60000 | Host file only. The shortest interval of the average reading of idle cores (Linux). |
 | `step_cpu_burst_ms` | 250 | 10 to 60000 | Host file only. The same for the recent reading, which steps that start this close together share (Linux). |
 | `step_poll_ms` | 1000 | 100 to 60000 | Host file only. How often a waiting run looks again for what another process released. |
@@ -471,11 +473,13 @@ The ranges are those of the rules document. A host file may give `step_pool_gib`
 `step_reserve_gib` up to 4294967295, as before there was a range. `doc.rules.v2` has no
 `tester` figure for those marked host file only, and one set there is shown as `unknown`.
 
-These have the builder's names, defaults and meaning of 0 (hgl-ai#3191). Each can be set in
-`[tester.resources]` of the host file, which the running service reads again as it does the
-settings under Running. A misspelt name there is refused, and so is a file whose figures are
-not good without those of the rules. A change that is read wakes the waiting steps too. The
-owner's channels and the operator change one with a command, and that goes over the host file's figure:
+The `step_*` figures have the builder's names, defaults and meaning of 0 (hgl-ai#3191) and
+are set in `[tester.resources]` of the host file; `after_failure` and
+`after_failure_minutes` are set directly in `[tester]`. The running service reads both
+sections again as it does the settings under Running. A misspelt name in `[tester.resources]`
+is refused, and so is a file whose figures are not good without those of the rules. A change
+that is read wakes the waiting steps too. The owner's channels and the operator change one
+with a command, and that goes over the host file's figure:
 
     hgl-ai rules set tester.step_jobs.HOST 4 --reason TEXT
 
