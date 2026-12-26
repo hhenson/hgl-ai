@@ -16,7 +16,9 @@ impl Examples {
         )
         .unwrap();
         Self::one_identity(dir.path());
-        Self(dir)
+        let examples = Self(dir);
+        assert!(examples.manifest().is_file());
+        examples
     }
     /// The builder of these tests has one identity, whichever the tree's rows give it
     /// (hgl-ai#2680). `service/tests/hosts.rs` has the tests of one for each host.

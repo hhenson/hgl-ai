@@ -53,6 +53,69 @@ fn a_checkout_of_clean_units_passes() {
 }
 
 #[test]
+fn an_empty_root_is_rejected_even_from_a_subdirectory() {
+    let repo = repo();
+    repo.write("units/cap/README.md", "a unit without a manifest");
+    repo.commit();
+    let command = || {
+        let mut command = repo.command();
+        command
+            .current_dir(repo.root().join("units/tree"))
+            .arg("units");
+        command
+    };
+    for args in [&["--root="][..], &["--root", ""]] {
+        let (stdout, _) =
+            assert_output(command().args(args).output().unwrap(), 1, &["--root needs"]);
+        assert!(stdout.is_empty());
+    }
+    let expected = ["units/cap/unit.toml: unit-toml: unit.toml is missing"];
+    assert_output(command().output().unwrap(), 3, &expected);
+    assert_output(
+        command().arg("--root").arg(repo.root()).output().unwrap(),
+        3,
+        &expected,
+    );
+}
+
+#[test]
+fn an_untracked_manifest_cannot_supply_a_tracked_unit() {
+    let repo = repo();
+    let path = "units/tree/unit.toml";
+    let file = repo.root().join(path);
+    let manifest = std::fs::read_to_string(&file).unwrap();
+    repo.git(&["rm", "--cached", path]);
+    repo.git(&["commit", "-qm", "remove tracked manifest"]);
+    let expected = ["units/tree/unit.toml: unit-toml: unit.toml is missing"];
+    let with_leftover = assert_output(repo.check("units", &[]), 3, &expected);
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(
+        assert_output(repo.check("units", &[]), 3, &expected),
+        with_leftover
+    );
+    repo.write(path, &manifest);
+    repo.git(&["add", path]);
+    assert_output(repo.check("units", &[]), 0, &["units: pass"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_argument_returns_the_bad_option_status() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    let repo = repo();
+    let output = repo
+        .command()
+        .args(["units", "--root"])
+        .arg(OsString::from_vec(vec![0xff]))
+        .output()
+        .unwrap();
+    let (stdout, stderr) = assert_output(output, 1, &["arguments must be valid UTF-8"]);
+    assert!(stdout.is_empty());
+    assert!(!stderr.contains("panic"), "{stderr}");
+    assert_output(repo.check("units", &[]), 0, &["units: pass"]);
+}
+
+#[test]
 fn each_finding_names_the_rule_and_the_file_of_a_checkout() {
     let repo = repo();
     repo.write(
@@ -332,5 +395,12 @@ fn rule_reports_and_counts_only_the_named_rules() {
         );
         assert!(!stdout.contains(&format!("{found}: ")), "{stdout}");
         repo.assert_both_forms(command, &with(&["--rule="]), 2, &["--rule needs"]);
+        let (stdout, _) = repo.assert_both_forms(
+            command,
+            &with(&["--rule", "--rule=recipe", "--json"]),
+            2,
+            &["--rule needs"],
+        );
+        assert!(stdout.is_empty());
     }
 }
