@@ -1290,9 +1290,10 @@ async fn many_long_named_matching_rows_preserve_match_across_live_changes() {
     );
     up.stop().await;
 
-    // Part B: add row 261 with the 261st distinct live predicate `["50"]` and a present
-    // 65-byte field -> after event expiry, row 261 stays matched at 50 GB (tick + restarted
-    // pending reminder) and clears at 80 GB.
+    // Part B: add row 261 with the 261st distinct live predicate `["50"]` and row 262
+    // with `["12", "50"]` on unprojected 65-byte fields -> after event expiry, row 261
+    // stays matched at 50 GB (tick + restarted pending reminder), narrowing row 262 to
+    // `["50"]` preserves static-predicate proof at 50 GB, and 80 GB clears cleanly.
     let mut fleet = Fleet::new(&[None, Some("down")]).await;
     let name261 = format!("f261_{}", "y".repeat(60));
     body.insert(name261.clone(), json!("yes"));
@@ -1301,6 +1302,13 @@ async fn many_long_named_matching_rows_preserve_match_across_live_changes() {
     when261.insert("free_gb".into(), json!(["50"]));
     when261.insert(name261, json!(["yes"]));
     urgent_rows.push(json!({ "event": "evt.watcher.stall", "when": when261 }));
+    let name262 = format!("f262_{}", "w".repeat(60));
+    body.insert(name262.clone(), json!("yes"));
+    let mut when262 = serde_json::Map::new();
+    when262.insert("kind".into(), json!(["disk"]));
+    when262.insert("free_gb".into(), json!(["12", "50"]));
+    when262.insert(name262.clone(), json!(["yes"]));
+    urgent_rows.push(json!({ "event": "evt.watcher.stall", "when": when262 }));
     fleet.rule("urgent", Value::Array(urgent_rows)).await;
     fleet
         .set_state_doc("doc.state.host.host-m", host_doc("host-m", 12, 200))
@@ -1336,12 +1344,26 @@ async fn many_long_named_matching_rows_preserve_match_across_live_changes() {
     assert_eq!(recovered.title, want_50);
     fleet.settled(&rem_261, "sent", "").await;
 
-    // At 80 GB free: all rows fail -> clears cleanly!
+    // Narrow row 262 from `free_gb=["12", "50"]` to `["50"]` (dropping all other rows)
+    // while still at 50 GB and after event expiry: static-predicate proof stays valid!
+    let mut narrowed262 = serde_json::Map::new();
+    narrowed262.insert("kind".into(), json!(["disk"]));
+    narrowed262.insert("free_gb".into(), json!(["50"]));
+    narrowed262.insert(name262, json!(["yes"]));
+    let narrowed_rule = json!([{ "event": "evt.watcher.stall", "when": narrowed262 }]);
+    fleet.rule("urgent", narrowed_rule).await;
+    fleet.after(7200);
+    fleet.stall_tick("tick-261-narrow", "watch", 2, 300).await;
+    let repush2 = fleet.attempts.recv().await.unwrap();
+    assert_eq!(repush2.title, want_50);
+    assert_eq!(handled(&mut up, "tick-261-narrow").await, Handled::Done);
+
+    // At 80 GB free: narrowed row fails -> clears cleanly!
     fleet
         .set_state_doc("doc.state.host.host-m", host_doc("host-m", 80, 200))
         .await;
-    fleet.after(7200);
-    fleet.stall_tick("tick-261-2", "watch", 2, 300).await;
+    fleet.after(14400);
+    fleet.stall_tick("tick-261-2", "watch", 3, 300).await;
     assert_eq!(handled(&mut up, "tick-261-2").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err());
     assert_eq!(

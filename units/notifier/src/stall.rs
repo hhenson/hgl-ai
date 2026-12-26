@@ -429,7 +429,9 @@ fn pack_tags(mut tags: Vec<String>) -> String {
 }
 
 fn tags_contain(packed: &str, tag: &str) -> bool {
-    if tag.len() != 16 || !packed.is_ascii() || !packed.len().is_multiple_of(16) {
+    let packed = packed.as_bytes();
+    let tag = tag.as_bytes();
+    if tag.len() != 16 || !packed.len().is_multiple_of(16) {
         return false;
     }
     let count = packed.len() / 16;
@@ -565,6 +567,7 @@ fn matches_projected(
     rows: &[Row],
     live_fields: &BTreeMap<String, String>,
 ) -> bool {
+    let is_disk = fields.get("kind").map(String::as_str) == Some("disk");
     let mut merged = fields.clone();
     for (k, v) in live_fields {
         merged.insert(canonical_token(k), canonical_token(v));
@@ -576,21 +579,22 @@ fn matches_projected(
         if fields_complete || r.event != KIND {
             return false;
         }
-        // Require exact positive proof that this row's non-live predicates matched at
-        // arrival (`packed_rows`), then require a matching value for every measurement
-        // named by the row (rejecting absent `free_gb`/`min_free_gb` as `Row::matches` does).
-        let full = r.digest_hex();
-        let tag = &full[..16];
-        if !packed_rows.is_some_and(|p| tags_contain(p, tag)) {
+        let Some(packed) = packed_rows else {
             return false;
-        }
+        };
         let live_ok = live_fields
             .iter()
             .all(|(k, v)| r.allows_opt_field(k, Some(v)));
         let disk_ok = ["free_gb", "min_free_gb"]
             .into_iter()
             .all(|k| r.allows_opt_field(k, merged.get(k).map(String::as_str)));
-        live_ok && disk_ok
+        if !live_ok || !disk_ok {
+            return false;
+        }
+        // Require exact positive proof that this row's static (non-live) predicates
+        // matched at arrival (`packed_rows`), after verifying live measurements above.
+        let full = r.static_digest_hex(is_disk);
+        tags_contain(packed, &full[..16])
     })
 }
 
@@ -1021,6 +1025,7 @@ pub(crate) fn extract_fields(body: &Value, rows: &[Row]) -> FieldSnapshot {
             packed_rows: None,
         };
     };
+    let is_disk = body["kind"] == "disk";
     let static_matches: Vec<&Row> = rows
         .iter()
         .filter(|r| r.matches_static(KIND, body))
@@ -1028,9 +1033,10 @@ pub(crate) fn extract_fields(body: &Value, rows: &[Row]) -> FieldSnapshot {
     let mut out = BTreeMap::new();
     let mut used = 0_usize;
     let mut complete = true;
-    // Always preserve the event's own live-measured disk fields first so fallback matching
-    // never drops `free_gb`/`min_free_gb` when `doc.state.host` is absent.
-    for name in ["free_gb", "min_free_gb"] {
+    // Always preserve `kind` and the event's own live-measured disk fields first so
+    // fallback matching knows `is_disk` and never drops `free_gb`/`min_free_gb` when
+    // `doc.state.host` is absent.
+    for name in ["kind", "free_gb", "min_free_gb"] {
         if let Some(val) = map.get(name).and_then(raw_scalar) {
             let key = canonical_token(name);
             let canon = canonical_token(&val);
@@ -1078,7 +1084,7 @@ pub(crate) fn extract_fields(body: &Value, rows: &[Row]) -> FieldSnapshot {
     let packed_rows = (!complete).then(|| {
         let tags = static_matches
             .iter()
-            .map(|r| r.digest_hex()[..16].to_owned())
+            .map(|r| r.static_digest_hex(is_disk)[..16].to_owned())
             .collect();
         pack_tags(tags)
     });
@@ -1835,6 +1841,27 @@ mod tests {
             &big_rows2,
             &at_50,
         ));
+
+        // Narrowing an unprojected disk row's `free_gb` list after arrival preserves its
+        // static-predicate proof so the live stall stays matched at 50 GB.
+        let mut narrowed_when = serde_json::Map::new();
+        narrowed_when.insert("kind".into(), json!(["disk"]));
+        narrowed_when.insert("free_gb".into(), json!(["50"]));
+        let key1023 = format!("f1023_{}", "z".repeat(59));
+        narrowed_when.insert(key1023, json!(["yes"]));
+        let narrowed_rows = crate::item::rows(&json!({
+            "urgent": [{ "event": "evt.watcher.stall", "when": narrowed_when }]
+        }))
+        .unwrap();
+        assert!(matches_projected(
+            &big.fields,
+            big.complete,
+            big.packed_rows.as_deref(),
+            &narrowed_rows,
+            &at_50,
+        ));
+        assert!(!tags_contain(&"é".repeat(8), "0123456789abcdef"));
+        assert!(!tags_contain("short", "0123456789abcdef"));
 
         // Missing `free_gb` on the event AND empty `live_fields` MUST reject rows naming `free_gb`.
         let mut no_free = serde_json::Map::new();

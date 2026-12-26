@@ -48,6 +48,7 @@ impl Job {
             delivered: false,
             ready: false,
             read: None,
+            tree: None,
         }
     }
 

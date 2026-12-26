@@ -438,10 +438,20 @@ impl Row {
             })
     }
 
-    /// Stable 64-hex sha256 digest of this row, used for exact matching-row tags when a
-    /// stall's field projection overflows `MAX_FIELDS_BYTES`.
-    pub fn digest_hex(&self) -> String {
-        let json = serde_json::to_vec(self).expect("a row is JSON");
+    /// Stable 64-hex sha256 digest of this row's static (non-live) predicates, used for
+    /// exact matching-row tags when a stall's field projection overflows `MAX_FIELDS_BYTES`.
+    /// For `disk` stalls (`is_disk`), `free_gb` and `min_free_gb` are excluded so narrowing
+    /// or widening live disk thresholds preserves proof of the unchanged static fields.
+    pub fn static_digest_hex(&self, is_disk: bool) -> String {
+        let mut static_when: BTreeMap<&str, &[String]> = BTreeMap::new();
+        for (field, values) in &self.when {
+            if is_disk && matches!(field.as_str(), "free_gb" | "min_free_gb") {
+                continue;
+            }
+            static_when.insert(field.as_str(), values.as_slice());
+        }
+        let payload = (&self.event, static_when);
+        let json = serde_json::to_vec(&payload).expect("a row is JSON");
         sha256_hex(&json)
     }
 
