@@ -346,7 +346,7 @@ fn a_worker_finds_and_proposes_issues_through_its_bridge() {
             let send = taken.1["send"].clone();
             assert_eq!(send["kind"], "req.forge.write");
             let body = &send["body"];
-            let (_dir, mut contracts) = schemas();
+            let mut contracts = Contracts::built().unwrap();
             let errors = contracts.check_value("req.forge.write.v1", body);
             assert!(errors.is_empty(), "{errors:?} {body}");
             assert_eq!(

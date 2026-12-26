@@ -287,7 +287,7 @@ mod tests {
     }
 
     #[test]
-    fn a_small_step_waits_behind_the_earlier_large_one() {
+    fn a_small_step_waits_behind_a_large_one_that_has_waited_long() {
         let (pool, at) = Pool::new(48);
         let (large, small) = (step("large", "memcap_gb=40"), step("small", "memcap_gb=4"));
         let (first, second, third) = (pool.client(), pool.client(), pool.client());
@@ -295,7 +295,7 @@ mod tests {
         at(1);
         assert!(ask(&second, "gate", &large).is_none());
         at(120);
-        assert!(ask(&third, "gate", &small).is_none());
+        drop(ask(&third, "gate", &small).expect("it fits beside the held step"));
         at(121);
         assert!(ask(&third, "gate", &small).is_none());
         drop(held);
