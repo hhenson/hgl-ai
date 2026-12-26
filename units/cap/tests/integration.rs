@@ -2302,7 +2302,7 @@ done
 test -n "${HGL_AI_HOST_FILE:-}"
 test "$HGL_AI_HOST_FILE" != "$LIVE_HOST"
 case "$HGL_AI_HOST_FILE" in
-    "$TMPDIR"/*) exit 12 ;;
+    "$TMPDIR"/*|"$PWD/login/sessions/mine"/*) exit 12 ;;
 esac
 if [ -n "$flag_host" ]; then
     test "$flag_host" = "$HGL_AI_HOST_FILE"
@@ -2413,6 +2413,58 @@ printf '%s\n%s\n%s\n' "$HGL_AI_HOST_FILE" "$before" "$after"
         let snap_dir = snapshot.parent().unwrap();
         assert!(!snap_dir.exists(), "{label}: snapshot dir leaked");
     }
+
+    // Refuse to start when TMPDIR places the snapshot inside a writable grant.
+    let session = root.join("login/sessions/mine");
+    let nested = session.join("nested");
+    fs::create_dir(&nested).unwrap();
+    for overlap in [&session, &nested] {
+        let args = [
+            "1G",
+            "--profile",
+            "reviewer",
+            "--writable",
+            "login/sessions/mine",
+            "--",
+            "./seat-agy",
+            "run",
+            "--binding",
+            "binding.json",
+            "--cwd",
+            "task",
+        ];
+        let out = cap(&args)
+            .current_dir(&root)
+            .env("HOME", &root)
+            .env("TMPDIR", overlap)
+            .env_remove("HGL_AI_HOST_FILE")
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap();
+        assert_eq!(
+            check(&args, &out)["error"],
+            "hgl-ai cap: host file snapshot directory overlaps a writable directory"
+        );
+        assert!(out.stdout.is_empty());
+
+        let dry = [&["1G", "--dry-run"][..], &args[1..]].concat();
+        let out = cap(&dry)
+            .current_dir(&root)
+            .env("HOME", &root)
+            .env("TMPDIR", overlap)
+            .env_remove("HGL_AI_HOST_FILE")
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            err(&out).contains("host file snapshot directory overlaps a writable directory"),
+            "{}",
+            err(&out)
+        );
+        assert!(out.stdout.is_empty());
+    }
+    assert!(fs::read_dir(&nested).unwrap().next().is_none());
 }
 
 #[test]

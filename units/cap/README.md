@@ -221,8 +221,11 @@ already. Alone it selects the `seat` sandbox there too.
 On Linux a seat's resolved host file (an explicit `--host-file`, `HGL_AI_HOST_FILE`,
 or the default) is copied at turn start into a private per-run read-only file
 granted in the sandbox, and the child gets `HGL_AI_HOST_FILE` (and any explicit
-`--host-file` flag) pointing at that snapshot. The live host file is not granted, so
-replacing it atomically never breaks a running turn.
+`--host-file` flag) pointing at that snapshot. Cap adds no Landlock grant for the
+live host file itself (it stays readable only if another grant such as `--cwd` or
+`--readable` covers its directory), so replacing `host.toml` atomically never breaks
+a running turn. Snapshotting requires a regular file of at most 4 MiB and refuses
+to start if the snapshot directory (under `TMPDIR`) overlaps any writable grant.
 
 macOS uses Seatbelt and a per-run process marker. The child gets private
 scratch and, except for `seat-agy run`, a temporary home. Seat adaptors receive the granted

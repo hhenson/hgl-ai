@@ -86,7 +86,14 @@ fn snapshot_host_file(
     temp_root: &Path,
     rewrite_flag: bool,
     max_bytes: u64,
+    check_dir: impl FnOnce(&Root) -> io::Result<()>,
 ) -> io::Result<(HostSnapshot, File)> {
+    let dir = tempfile::Builder::new()
+        .prefix("cap-host-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(temp_root)?;
+    let snap_root = Root::open(dir.path())?;
+    check_dir(&snap_root)?;
     let src_fd = rustix::fs::open(
         source,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
@@ -96,17 +103,8 @@ fn snapshot_host_file(
     if !src.metadata()?.is_file() {
         return Err(io::Error::other("expected a regular host file"));
     }
-    let dir = tempfile::Builder::new()
-        .prefix("cap-host-")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in(temp_root)?;
-    let dir_fd = rustix::fs::open(
-        dir.path(),
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
     let dst_fd = rustix::fs::openat(
-        &dir_fd,
+        &snap_root.dir,
         "host.toml",
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
         Mode::RUSR,
@@ -120,12 +118,12 @@ fn snapshot_host_file(
     dst.set_permissions(std::fs::Permissions::from_mode(0o400))?;
     drop(dst);
     let pinned_fd = rustix::fs::openat(
-        &dir_fd,
+        &snap_root.dir,
         "host.toml",
         OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
-    let path = dir.path().join("host.toml");
+    let path = snap_root.path.join("host.toml");
     Ok((
         HostSnapshot {
             _dir: dir,
@@ -253,8 +251,12 @@ impl Rules {
             rules.grant(path, READ)?;
         }
         if let Some(host) = &opts.host {
+            if temp_root.parent().is_some() {
+                opts.check_scratch_parent(Some(&Root::open(&temp_root)?))?;
+            }
+            let check = |dir: &Root| opts.check_host_snapshot(dir, &private);
             let (snapshot, pinned) =
-                snapshot_host_file(host, &temp_root, opts.host_flag, HOST_FILE_MAX)?;
+                snapshot_host_file(host, &temp_root, opts.host_flag, HOST_FILE_MAX, check)?;
             rules.grant_fd(&pinned, LANDLOCK_ACCESS_FS_READ_FILE)?;
             rules.host_snapshot = Some(snapshot);
         }
@@ -678,7 +680,9 @@ mod tests {
         let live = root.join("host.toml");
         fs::write(&live, "v1\n").unwrap();
 
-        let (snapshot, pinned) = snapshot_host_file(&live, &root, true, HOST_FILE_MAX).unwrap();
+        let ok = |_: &Root| Ok(());
+        let res = snapshot_host_file(&live, &root, true, HOST_FILE_MAX, ok);
+        let (snapshot, pinned) = res.unwrap();
         assert!(snapshot.rewrite_flag);
         let dir_mode = snapshot.path.parent().unwrap().metadata().unwrap().mode() & 0o777;
         let file_mode = snapshot.path.metadata().unwrap().mode() & 0o777;
@@ -706,16 +710,52 @@ mod tests {
         let root = tmp.path().canonicalize().unwrap();
         let live = root.join("host.toml");
         fs::write(&live, "0123456789abcdefX").unwrap();
+        let ok = |_: &Root| Ok(());
 
         let link = root.join("link.toml");
         symlink(&live, &link).unwrap();
-        assert!(snapshot_host_file(&link, &root, false, HOST_FILE_MAX).is_err());
+        assert!(snapshot_host_file(&link, &root, false, HOST_FILE_MAX, ok).is_err());
 
         let sub = root.join("dir");
         fs::create_dir(&sub).unwrap();
-        assert!(snapshot_host_file(&sub, &root, false, HOST_FILE_MAX).is_err());
+        assert!(snapshot_host_file(&sub, &root, false, HOST_FILE_MAX, ok).is_err());
 
-        assert!(snapshot_host_file(&live, &root, false, 16).is_err());
-        assert!(snapshot_host_file(&live, &root, false, 17).is_ok());
+        assert!(snapshot_host_file(&live, &root, false, 16, ok).is_err());
+        assert!(snapshot_host_file(&live, &root, false, 17, ok).is_ok());
+    }
+
+    #[test]
+    fn snapshot_host_file_rejects_directory_overlapping_a_writable_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let writable = root.join("writable");
+        let sub = writable.join("sub");
+        let scratch = root.join("scratch");
+        for dir in [&sub, &scratch] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let live = root.join("host.toml");
+        fs::write(&live, "v1\n").unwrap();
+        let program = root.join("seat-agy");
+        fs::write(&program, []).unwrap();
+
+        let opts = LaunchOptions::with_home(
+            crate::sandbox::Profile::Reviewer,
+            std::slice::from_ref(&writable),
+            &program,
+            &["--host-file".into(), live.clone().into(), "run".into()],
+            Some(root.clone()),
+        )
+        .unwrap();
+        let scratch_root = Root::open(&scratch).unwrap();
+        let check = |dir: &Root| opts.check_host_snapshot(dir, &scratch_root);
+
+        for parent in [&writable, &sub, &scratch] {
+            let res = snapshot_host_file(&live, parent, true, HOST_FILE_MAX, check);
+            let err = res.err().unwrap().to_string();
+            assert_eq!(err, "host file snapshot directory overlaps a writable directory");
+        }
+        assert!(fs::read_dir(&sub).unwrap().next().is_none());
+        assert!(fs::read_dir(&scratch).unwrap().next().is_none());
     }
 }

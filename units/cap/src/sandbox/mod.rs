@@ -270,8 +270,9 @@ impl LaunchOptions {
         Ok(())
     }
 
-    /// Check whether creating a private scratch directory inside `parent` would overlap
-    /// a fetch checkout or a reviewer Git store, without creating any directory.
+    /// Check whether creating a private scratch or host-snapshot directory inside `parent`
+    /// would overlap a fetch checkout, a reviewer Git store, or (for a Linux seat host
+    /// snapshot) a writable grant, without creating any directory.
     fn check_scratch_parent(&self, parent: Option<&Root>) -> io::Result<()> {
         let Some(parent) = parent else {
             return Ok(());
@@ -287,6 +288,30 @@ impl LaunchOptions {
             if git.boundary.overlaps_child_in(parent) {
                 return Err(io::Error::other(
                     "a writable directory overlaps the reviewer Git store",
+                ));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if self.host.is_some() {
+            for write in &self.writable {
+                if parent.within(write) {
+                    return Err(io::Error::other(
+                        "host file snapshot directory overlaps a writable directory",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check that a Linux host-file snapshot directory does not overlap any writable root
+    /// or the run's writable scratch directory.
+    #[cfg(target_os = "linux")]
+    fn check_host_snapshot(&self, snapshot: &Root, scratch: &Root) -> io::Result<()> {
+        for write in self.writable.iter().chain([scratch]) {
+            if snapshot.within(write) || write.within(snapshot) {
+                return Err(io::Error::other(
+                    "host file snapshot directory overlaps a writable directory",
                 ));
             }
         }
