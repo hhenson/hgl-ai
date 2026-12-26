@@ -187,6 +187,8 @@ pub(super) enum Work {
     /// The build for Linux is recorded and does not end, and the first reply about it cannot
     /// be read.
     LateAndLost(&'static str),
+    /// Linux stays queued, macOS is late once and then passes.
+    LateMacOnce,
     /// Passes, with another test recipe for this target.
     Swapped(&'static str),
 }
@@ -534,6 +536,10 @@ async fn play_gate(
             Work::LateAndLost(unit) if m.body["unit"] == unit && m.body["platform"] != "linux" => {
                 Some("late: received after its until")
             }
+            Work::LateMacOnce if m.body["platform"] == "macos" && dropped == 0 => {
+                dropped += 1;
+                Some("late: received after its until")
+            }
             Work::LateThenBuilt(unit) | Work::LateThenLost(unit)
                 if m.body["unit"] == unit && nth <= 2 =>
             {
@@ -555,6 +561,7 @@ async fn play_gate(
             .await?
             .is_some();
         let slow = match work {
+            Work::LateMacOnce => m.body["platform"] == "linux",
             Work::Slow(unit)
             | Work::LateAndSlow(_, unit)
             | Work::Lost(unit, _)
@@ -586,6 +593,7 @@ async fn play_gate(
             | Work::SilentAndSlow(..)
             | Work::DelayedReply(..)
             | Work::LateAndLost(_)
+            | Work::LateMacOnce
             | Work::LateThenLost(_)
             | Work::DelayedRecord(_) => slow,
             Work::Lost(_, built) => slow && !built,
