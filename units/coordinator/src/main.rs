@@ -3,11 +3,12 @@ use hgl_ai_coordinator::{
     Dispatch, Kept, Live, Settings, Tuning, accounts, blocked, health, one_more, step, triage, why,
 };
 use hgl_ai_kit::{
-    Check, Service, UtcClock, command,
+    Check, Hub, Service, UtcClock, command,
     hub::nats::NatsHub,
     settings::{self, HubSettings},
 };
 use std::{
+    future::Future,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -36,6 +37,20 @@ fn figures(ctx: &command::Ctx) -> Tuning {
     tuning
 }
 
+fn with_hub<Fut>(ctx: &command::Ctx, run: impl FnOnce(Arc<dyn Hub>) -> Fut) -> Result<command::Done>
+where
+    Fut: Future<Output = Result<command::Done>>,
+{
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            // A turn has its relay, and may have no host file.
+            let hub = command::hub(ctx, || reader(&ctx.host_file()?)).await?;
+            run(hub).await
+        })
+}
+
 struct Coordinator;
 
 impl command::Command for Coordinator {
@@ -56,44 +71,24 @@ impl command::Command for Coordinator {
             return health::run(self, ctx);
         }
         if let Some(asked) = accounts::asked(ctx)? {
-            return tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?
-                .block_on(async {
-                    // A turn has its relay, and may have no host file.
-                    let hub = command::hub(ctx, || reader(&ctx.host_file()?)).await?;
-                    accounts::show(hub.as_ref(), &asked).await
-                });
+            return with_hub(ctx, |hub| async move {
+                accounts::show(hub.as_ref(), &asked).await
+            });
         }
         if let Some(asked) = blocked::asked(ctx)? {
-            return tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?
-                .block_on(async {
-                    // A turn has its relay, and may have no host file.
-                    let hub = command::hub(ctx, || reader(&ctx.host_file()?)).await?;
-                    blocked::show(hub.as_ref(), &asked).await
-                });
+            return with_hub(ctx, |hub| async move {
+                blocked::show(hub.as_ref(), &asked).await
+            });
         }
         if let Some(asked) = triage::asked(ctx)? {
-            return tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?
-                .block_on(async {
-                    // A turn has its relay, and may have no host file.
-                    let hub = command::hub(ctx, || reader(&ctx.host_file()?)).await?;
-                    triage::show(hub.as_ref(), &asked).await
-                });
+            return with_hub(ctx, |hub| async move {
+                triage::show(hub.as_ref(), &asked).await
+            });
         }
         if let Some(asked) = one_more::asked(ctx)? {
-            return tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?
-                .block_on(async {
-                    // A turn has its relay, and may have no host file.
-                    let hub = command::hub(ctx, || reader(&ctx.host_file()?)).await?;
-                    one_more::send(hub.as_ref(), asked, &figures(ctx)).await
-                });
+            return with_hub(ctx, |hub| async move {
+                one_more::send(hub.as_ref(), asked, &figures(ctx)).await
+            });
         }
         let step = step::asked(ctx)?;
         let asked = match step {
