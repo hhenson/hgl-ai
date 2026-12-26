@@ -50,6 +50,40 @@ impl Rules {
         if !schema::accepts("doc.rules.v2", value) {
             return Err("not doc.rules.v2".into());
         }
+        for name in [
+            "stale_bridge",
+            "stuck_bridge",
+            "queued_build",
+            "shutdown_requeues",
+            "turn_timeout",
+            "ready_stalled",
+            "operator_silent",
+            "nightly",
+            "controller_inbox_overdue",
+            "controller_inbox_alert_every",
+            "idle_intake_controller",
+            "idle_intake_owner",
+            "disk_alert_every",
+            "scheduler_stale",
+            "schedule_missed",
+            "restart_hold",
+            "reboot_pending",
+            "not_run_wait",
+            "forge_aside",
+            "handover",
+            "unbound_work",
+            "bound_after_task",
+            "round_end_owed",
+        ] {
+            if value["stall_limits"][name]
+                .as_str()
+                .is_some_and(|raw| parse_duration(raw).is_none())
+            {
+                return Err(format!(
+                    "stall_limits.{name} is outside the supported duration range"
+                ));
+            }
+        }
         serde_json::from_value(value.clone()).map_err(|e| format!("invalid doc.rules.v2: {e}"))
     }
 
@@ -389,6 +423,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejects_unrepresentable_configured_limit_by_name() {
+        let value = serde_json::json!({
+            "stall_limits": { "scheduler_stale": "9999999999999999s" }
+        });
+        assert!(schema::accepts("doc.rules.v2", &value));
+        let error = Rules::from_value(&value).unwrap_err();
+        assert!(error.contains("stall_limits.scheduler_stale"), "{error}");
+    }
+
+    #[test]
     fn parses_v2_duration_forms() {
         assert_eq!(parse_duration("30s"), Some(TimeDelta::seconds(30)));
         assert_eq!(parse_duration("5m"), Some(TimeDelta::minutes(5)));
@@ -396,7 +440,6 @@ mod tests {
         assert_eq!(parse_duration("1d"), Some(TimeDelta::days(1)));
         assert_eq!(parse_duration(" 120 "), Some(TimeDelta::seconds(120)));
         assert_eq!(parse_duration("0s"), Some(TimeDelta::zero()));
-        assert_eq!(parse_duration("9999999999999999s"), None);
         assert_eq!(parse_duration(""), None);
         assert_eq!(parse_duration("5w"), None);
         assert_eq!(parse_duration("-5m"), None);

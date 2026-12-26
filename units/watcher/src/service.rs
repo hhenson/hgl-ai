@@ -297,9 +297,7 @@ async fn check_heartbeat_only(hub: &dyn Hub) -> Result<(), HubError> {
     let Some(rules_doc) = hub.doc_get(RULES_KEY).await? else {
         return Ok(());
     };
-    let Ok(rules) = Rules::from_value(&rules_doc.value) else {
-        return Ok(());
-    };
+    let rules = Rules::from_value(&rules_doc.value).map_err(HubError::Invalid)?;
     let limits = rules.limits();
     if limits.scheduler_stale.is_none() {
         return Ok(());

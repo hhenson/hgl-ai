@@ -65,8 +65,12 @@ impl Stall {
 
 /// The `limit` object on an `evt.watcher.stall.v2` body.
 pub fn limit_secs(name: &str, limit: TimeDelta) -> Value {
-    let secs = limit.num_seconds().max(1);
-    json!({ "name": name, "seconds": secs })
+    let secs = limit.num_seconds();
+    if secs > 0 {
+        json!({ "name": name, "seconds": secs })
+    } else {
+        limit_named(name)
+    }
 }
 
 /// A `limit` object whose row is not a duration (such as `min_free_gb`).
@@ -77,6 +81,14 @@ pub fn limit_named(name: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_duration_reports_the_row_without_seconds() {
+        assert_eq!(
+            limit_secs("ready_stalled", TimeDelta::zero()),
+            json!({ "name": "ready_stalled" })
+        );
+    }
 
     #[test]
     fn single_line_collapses_controls_and_bounds_length() {
