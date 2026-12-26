@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -113,36 +113,29 @@ impl Schemas {
                 v
             }
         };
-        if self.is_plain(name, &path) {
+        if self.is_plain(name) {
             self.names.insert(name.into(), path.clone());
         }
         Ok((path, v))
     }
 
-    /// Whether `name` leads to `path` without a link below its root. A link can lead
-    /// elsewhere later, also out of the contracts.
-    fn is_plain(&self, name: &Path, path: &Path) -> bool {
+    /// Whether `name` passes no link below its root, also none that a `..` leaves again. A
+    /// link can lead elsewhere later, also out of the contracts.
+    fn is_plain(&self, name: &Path) -> bool {
         let Some(roots) = &self.roots else {
             return true;
         };
-        let mut plain = PathBuf::new();
-        for part in name.components() {
-            match part {
-                Component::ParentDir => {
-                    plain.pop();
-                }
-                part => plain.push(part),
-            }
-        }
         roots.iter().any(|root| {
-            let Ok(real) = std::fs::canonicalize(root) else {
-                return false;
-            };
-            let below = path.strip_prefix(&real).ok();
-            below.is_some()
-                && [root, &real]
-                    .iter()
-                    .any(|r| plain.strip_prefix(r).ok() == below)
+            let real = std::fs::canonicalize(root).ok();
+            let bases = [Some(root), real.as_ref()].into_iter().flatten();
+            let mut below = bases.filter_map(|base| Some((base, name.strip_prefix(base).ok()?)));
+            below.next().is_some_and(|(base, rest)| {
+                let mut at = base.clone();
+                rest.components().all(|part| {
+                    at.push(part);
+                    std::fs::symlink_metadata(&at).is_ok_and(|m| !m.is_symlink())
+                })
+            })
         })
     }
 
@@ -586,6 +579,29 @@ mod tests {
         );
         std::fs::remove_file(root.join("v/c.schema.json")).unwrap();
         assert!(schemas.validate(&b, &json!("x")).is_empty());
+    }
+
+    #[test]
+    fn a_name_that_leaves_a_linked_directory_again_is_not_kept() {
+        let text = json!({"type": "string"});
+        let root = dir(&[
+            ("u/a.schema.json", json!({"$ref": "link/../c.schema.json"})),
+            ("u/c.schema.json", text.clone()),
+            ("u/inner/d.schema.json", text.clone()),
+        ]);
+        let outside = dir(&[("c.schema.json", text), ("inner/d.schema.json", json!({}))]);
+        let link = root.join("u/link");
+        std::os::unix::fs::symlink(root.join("u/inner"), &link).unwrap();
+        let mut schemas = Schemas::new(std::slice::from_ref(&root));
+        let a = root.join("u/a.schema.json");
+        assert!(schemas.validate(&a, &json!("x")).is_empty());
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(outside.join("inner"), &link).unwrap();
+        let refused = schemas.validate(&a, &json!("x"));
+        assert!(
+            refused[0].contains("is not under the contracts"),
+            "{refused:?}"
+        );
     }
 
     #[test]
