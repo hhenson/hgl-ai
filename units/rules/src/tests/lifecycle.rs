@@ -67,23 +67,27 @@ async fn acting() -> (MemoryHub, ScriptedClock, Ctx, Value, Value) {
 async fn a_shadow_rule_acts_on_the_owners_answer() {
     let (bus, clock) = MemoryHub::scripted();
     let ctx = context(&bus);
-    let m = on(FIRST, set("act", KEY, act(shadow(), FIRST)));
+    let mut m = on(FIRST, set("act", KEY, act(shadow(), FIRST)));
     refuse_for(&ctx, &m, "must start in shadow").await;
     ok(&ctx, &set("add", KEY, shadow())).await;
     at(&clock, "20261224T235959Z");
+    m.env.id = "too-soon".into();
     refuse_for(&ctx, &m, "needs 7 days").await;
     at(&clock, WEEK);
+    m.env.id = "no-answer".into();
     refuse_for(&ctx, &m, "no owner thread").await;
     answer(&bus, FIRST, ADDED, WEEK).await;
     let unnamed = set("unnamed", KEY, act(shadow(), FIRST));
     refuse_for(&ctx, &unnamed, "needs its owner thread").await;
-    refuse_for(&ctx, &on(SECOND, unnamed), "needs its owner thread").await;
+    let wrong_thread = on(SECOND, set("wrong-thread", KEY, act(shadow(), FIRST)));
+    refuse_for(&ctx, &wrong_thread, "needs its owner thread").await;
     let changed = on(FIRST, set("changed", KEY, edited(act(shadow(), FIRST))));
     refuse_for(&ctx, &changed, "definition in shadow first").await;
     // The whole section is held to the same steps as one row.
     let section = json!({"r1":edited(act(shadow(), FIRST))});
     let section = on(FIRST, set("section", "screen_rules", section));
     refuse_for(&ctx, &section, "definition in shadow first").await;
+    m.env.id = "answered".into();
     ok(&ctx, &m).await;
     assert_eq!(row(&ctx).await, act(shadow(), FIRST));
 }
@@ -129,9 +133,10 @@ async fn an_edited_definition_needs_a_newer_question_and_its_own_week() {
     ok(&ctx, &again).await;
     at(&clock, "20261226T000000Z");
     ok(&ctx, &set("edit", KEY, edited(shadow()))).await;
-    let old = on(FIRST, set("old", KEY, edited(act(shadow(), FIRST))));
+    let mut old = on(FIRST, set("old", KEY, edited(act(shadow(), FIRST))));
     refuse_for(&ctx, &old, "needs 7 days").await;
     at(&clock, "20270102T000000Z");
+    old.env.id = "old-answer".into();
     refuse_for(&ctx, &old, "older than").await;
     // Asked about the old words and answered after the edit: no answer on the new ones.
     answer(&bus, SECOND, WEEK, "20261227T000000Z").await;
@@ -163,7 +168,8 @@ async fn a_revert_restores_a_retired_rule_but_does_not_revive_it() {
     assert_eq!(row(&ctx).await, retired);
     // Nor does it once the row is gone.
     ok(&ctx, &set("remove", KEY, Value::Null)).await;
-    refuse_for(&ctx, &undo, "must start in shadow").await;
+    let undo_missing = on(FIRST, revert("undo-missing", &active["revision"]));
+    refuse_for(&ctx, &undo_missing, "must start in shadow").await;
     // The retired row itself comes back, over no row and over one in shadow. An edit
     // may not write one.
     refuse_for(
@@ -174,7 +180,8 @@ async fn a_revert_restores_a_retired_rule_but_does_not_revive_it() {
     .await;
     ok(&ctx, &revert("gone", &end["revision"])).await;
     assert_eq!(row(&ctx).await, retired);
-    refuse_for(&ctx, &undo, "retired").await;
+    let undo_restored = on(FIRST, revert("undo-restored", &active["revision"]));
+    refuse_for(&ctx, &undo_restored, "retired").await;
     ok(&ctx, &revert("shadow", &added["revision"])).await;
     assert_eq!(row(&ctx).await, shadow());
     ok(&ctx, &revert("over", &end["revision"])).await;
