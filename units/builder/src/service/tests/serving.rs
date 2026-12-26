@@ -285,12 +285,7 @@ async fn a_handover_ends_while_a_build_waits_for_a_queued_fresh_build() {
     assert_eq!(follower["reused"]["from"], THIRD);
 }
 
-/// hgl-ai#4955: it had let its place go to wait for another build, which gave no result.
-/// Then the owner task ends, and with it what this builder knows of the others' places.
-#[tokio::test(start_paused = true)]
-async fn a_build_that_waits_for_a_place_again_is_queued_once_none_is_given() {
-    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
-
+async fn follower_behind_a_failed_leader(site: &Site) -> (String, queue::Hold) {
     site.submit(FIRST).await;
     let old = site.ended(FIRST).await;
     assert_eq!(old["status"], "pass", "{old}");
@@ -308,16 +303,56 @@ async fn a_build_that_waits_for_a_place_again_is_queued_once_none_is_given() {
 
     let slots = &site.worker.slots;
     let gate = site.memory.gate(&format!("get:{inputs}"));
+    let (entered, started) = oneshot::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    *site.script.free.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered.send(());
+        let _ = wait.recv();
+    }));
     site.submit(SECOND).await;
     gate.reached().await;
     // It has the only place, and lets it go to wait for THIRD.
     assert_eq!(slots.available_permits(), 0);
     gate.open();
-    let _busy = slots.acquire().await.unwrap();
+    started.await.unwrap();
+    assert_eq!(site.saved(SECOND).await["phase"], "cleanup");
+    drop(go);
+    let busy = slots.acquire().await.unwrap();
     leader["status"] = "not-run".into();
     leader["published"] = true.into();
     h.doc_update(&key(THIRD), leader, revision).await.unwrap();
     slots.asked().await;
+    (inputs.into(), busy)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_shows_the_second_preparation_after_a_failed_leader() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let (_, busy) = follower_behind_a_failed_leader(&site).await;
+    let (entered, started) = oneshot::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    *site.script.make.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered.send(());
+        let _ = wait.recv();
+    }));
+    drop(busy);
+    tokio::select! {
+        result = started => result.unwrap(),
+        row = site.ended(SECOND) => panic!("ended before preparation: {row}"),
+    }
+    assert_eq!(site.saved(SECOND).await["phase"], "prepare");
+    drop(go);
+    assert_eq!(site.ended(SECOND).await["status"], "pass");
+    site.worker.drained().await;
+}
+
+/// hgl-ai#4955: it had let its place go to wait for another build, which gave no result.
+/// Then the owner task ends, and with it what this builder knows of the others' places.
+#[tokio::test(start_paused = true)]
+async fn a_build_that_waits_for_a_place_again_is_queued_once_none_is_given() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let (inputs, _busy) = follower_behind_a_failed_leader(&site).await;
+    let h = site.h.as_ref();
     // The follower owns no slot while waiting to lead. Neither a long
     // wait nor losing the places can turn it into a timeout fault.
     site.clock.advance(chrono::Duration::hours(1));
@@ -334,7 +369,7 @@ async fn a_build_that_waits_for_a_place_again_is_queued_once_none_is_given() {
     let row = site.saved(SECOND).await;
     assert_eq!(row["status"], "queued", "{row}");
     assert!(row["taking_tree"].is_null(), "{row}");
-    assert!(h.doc_get(inputs).await.unwrap().is_none());
+    assert!(h.doc_get(&inputs).await.unwrap().is_none());
 
     site.script.tree.lock().unwrap().list = Some(json!([]));
     let next = Worker::new(Lane::new(site.worker.lane.cfg.clone()).await.unwrap());
@@ -871,8 +906,13 @@ async fn an_end_frees_the_checkout_only_after_the_step_of_a_job_that_has_just_st
 #[tokio::test(start_paused = true)]
 async fn overall_limit_ends_prepare_and_pack_even_with_live_host_beats() {
     use hgl_ai_kit::Clock as _;
-    for phase in ["prepare", "pack", "cleanup"] {
-        let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    for (phase, step) in [
+        ("prepare", "lint"),
+        ("pack", "lint"),
+        ("pack", "pack"),
+        ("cleanup", "lint"),
+    ] {
+        let site = Site::new(&format!("[[step]]\nname='{step}'\nrun='true'\n")).await;
         let (entered, up) = oneshot::channel();
         let (go, resume) = mpsc::channel::<()>();
         let wait = match phase {
@@ -929,7 +969,13 @@ async fn overall_limit_ends_prepare_and_pack_even_with_live_host_beats() {
         );
         site.worker.drained().await;
         assert_eq!(site.worker.slots.available_permits(), 1);
-        assert!(!site.worker.free_owned(FIRST).await.unwrap());
+        assert!(
+            !site
+                .worker
+                .free_owned(site.h.as_ref(), FIRST)
+                .await
+                .unwrap()
+        );
         assert!(site.script.tree.lock().unwrap().events.is_empty());
         assert_eq!(site.saved(FIRST).await["taking_tree"], true);
         assert!(signals.stop.is_cancelled());
@@ -1008,6 +1054,152 @@ async fn a_successor_cannot_free_a_tree_with_an_unproven_local_writer() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_successor_sees_a_parked_filesystem_writer_after_the_worker_is_gone() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let mut r = site.ask(FIRST);
+    r["status"] = "running".into();
+    r["taking_tree"] = true.into();
+    site.h.doc_create(&key(FIRST), r.clone()).await.unwrap();
+    let old = site.worker;
+    assert!(old.live.take(FIRST).unwrap());
+    let slots = old.slots.clone();
+    let cfg = old.lane.cfg.clone();
+    let (entered, started) = oneshot::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    let active = deadline::Active(&old, FIRST);
+    tokio::select! {
+        result = old.blocking(old.writing(&r).unwrap(), move || {
+            let _ = entered.send(());
+            let _ = wait.recv();
+        }) => panic!("writer returned early: {result:?}"),
+        result = started => result.unwrap(),
+    }
+    drop(active);
+    drop(old);
+    let next = Worker::new(Lane::new(cfg).await.unwrap());
+    let _beside = next.look_beside(site.h.as_ref()).await.unwrap();
+    next.reconcile_runs(site.h.clone()).await.unwrap();
+    assert!(next.held_beside(FIRST));
+    assert_eq!(
+        get(site.h.as_ref(), FIRST).await.unwrap().value["status"],
+        "running"
+    );
+    assert_eq!(next.slots.available_permits(), 0);
+    drop(go);
+    slots.writer_done(FIRST).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn release_git_runs_as_a_writer_after_the_hub_reads() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let mut input = site.ask(FIRST);
+    let worker = &site.worker;
+    let job = worker
+        .lane
+        .prepare(&input, &[], &Default::default())
+        .unwrap();
+    input["unit"] = "release".into();
+    let (entered, started) = oneshot::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    let supervisor = std::thread::current().id();
+    *site.script.release.lock().unwrap() = Some(Box::new(move || {
+        assert_ne!(supervisor, std::thread::current().id());
+        let _ = entered.send(crate::exec::build_stop());
+        let _ = wait.recv();
+    }));
+    let stop = crate::exec::BuildStop::default();
+    let resolve = worker.prepare_packages(site.h.as_ref(), &input, job);
+    let signals = tokio::select! {
+        result = crate::exec::BUILD_STOP.scope(stop.clone(), resolve) => panic!("release returned early: {:?}", result.err()),
+        signals = started => signals.unwrap(),
+    };
+    stop.stop.cancel();
+    assert!(signals.stop.is_cancelled());
+    assert!(worker.slots.releasing(FIRST).await.is_none());
+    drop(go);
+    worker.slots.writer_done(FIRST).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_recovery_is_stopped_and_keeps_its_writer_until_it_returns() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.list_build();
+    let (entered, started) = oneshot::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    *site.script.free.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered.send(crate::exec::build_stop());
+        let _ = wait.recv();
+    }));
+    let worker = &site.worker;
+    let mut release = Box::pin(worker.free_owned(site.h.as_ref(), FIRST));
+    let signals = tokio::select! {
+        result = &mut release => panic!("release returned early: {result:?}"),
+        signals = started => signals.unwrap(),
+    };
+    site.clock.advance(chrono::Duration::minutes(15));
+    assert!(release.await.unwrap_err().to_string().contains("900s"));
+    assert!(signals.stop.is_cancelled());
+    let next_start = crate::live::Live::new(&worker.lane.cfg.root);
+    assert!(!next_start.take(FIRST).unwrap());
+    site.clock.advance(chrono::Duration::seconds(25));
+    cancelled(&signals.kill).await;
+    let mut next = Box::pin(worker.free_owned(site.h.as_ref(), FIRST));
+    assert!(next.as_mut().now_or_never().is_none());
+    drop(go);
+    assert!(next.await.unwrap());
+    assert!(next_start.take(FIRST).unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_stops_a_sweep_before_its_deadline() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let (entered, started) = oneshot::channel();
+    let sweep = site.worker.cleanup_attempt(site.h.as_ref(), async {
+        let _ = entered.send(crate::exec::build_stop());
+        std::future::pending::<Result<()>>().await
+    });
+    let signals = tokio::select! {
+        result = sweep => panic!("sweep ended early: {result:?}"),
+        signals = started => signals.unwrap(),
+    };
+    assert!(signals.kill.is_cancelled());
+    assert!(signals.stop.is_cancelled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_spawn_cannot_hold_up_the_expiry_result() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let make = site.hold_make().await;
+    let cancel = site.worker.active.lock().unwrap()[FIRST].clone();
+    let (entered, started) = oneshot::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    let (called, stopped) = tokio::sync::mpsc::unbounded_channel();
+    let launch = tokio::task::spawn_blocking(move || {
+        cancel
+            .launch(|| {
+                let _ = entered.send(());
+                let _ = wait.recv();
+                anyhow::Ok(((), move || {
+                    let _ = called.send(());
+                }))
+            })
+            .unwrap()
+            .unwrap()
+    });
+    started.await.unwrap();
+    site.clock.advance(chrono::Duration::minutes(15));
+    let row = site.ended(FIRST).await;
+    assert_eq!(row["status"], "not-run");
+    assert!(row["reason"].as_str().unwrap().contains("overall limit"));
+    drop(go);
+    let _hook = launch.await.unwrap();
+    let mut stopped = stopped;
+    stopped.recv().await.unwrap();
+    drop(make);
+    site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_expired_writer_delays_root_replacement_without_using_a_slot() {
     let places = queue::Places::new(1);
     let slot = places.acquire().await.unwrap();
@@ -1019,6 +1211,10 @@ async fn an_expired_writer_delays_root_replacement_without_using_a_slot() {
     assert!(idle.as_mut().now_or_never().is_none());
     drop(writing);
     idle.await;
+    let mut release = Box::pin(places.releasing(SECOND));
+    assert!(release.as_mut().now_or_never().is_none());
+    drop(paused);
+    assert!(release.await.is_some());
 }
 
 /// Expiry gives the slot back before publication. The next user of this

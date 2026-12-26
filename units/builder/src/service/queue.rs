@@ -359,7 +359,9 @@ impl Places {
     /// Recovery by ID alone also excludes a concurrent release of that build.
     pub(super) fn writer(&self, id: &str, tree: Option<Tree>) -> Option<Hold> {
         let took = self.0.send_if_modified(|held| {
-            if held.writers.contains_key(id) {
+            // After the last slot returns, idle() and root replacement
+            // must see the same writer set until the pause is lifted.
+            if (held.stopped > 0 && held.used == 0) || held.writers.contains_key(id) {
                 return false;
             }
             held.writers.insert(id.to_owned(), tree.is_none());
@@ -388,6 +390,10 @@ impl Places {
             }
             changed.changed().await.expect("places alive");
         }
+    }
+
+    pub(super) fn writing(&self, id: &str) -> bool {
+        self.0.borrow().writers.contains_key(id)
     }
 
     pub(super) async fn writer_done(&self, id: &str) {

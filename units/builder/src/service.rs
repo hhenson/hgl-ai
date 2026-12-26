@@ -543,7 +543,7 @@ impl Worker {
         }
         let mut told = false;
         loop {
-            let unproven = match self.free_owned(id).await {
+            let unproven = match self.free_owned(h, id).await {
                 Ok(true) => return,
                 Ok(false) => {
                     tracing::warn!(%id, "a command may still write in the tree of a lost build");
@@ -768,8 +768,9 @@ impl Worker {
         waiting: Value,
         claim: Option<&str>,
     ) -> Result<anyhow::Error> {
+        self.phase(h, d, "cleanup").await?;
         ensure!(
-            self.free_owned(field(&d.value, "id")?).await?,
+            self.free_owned(h, field(&d.value, "id")?).await?,
             "an earlier command may still run in the checkout"
         );
         self.put_back(h, d, waiting, claim).await
@@ -944,17 +945,21 @@ impl Worker {
         let answer = if let Some(leader) = self.landed_work(h.as_ref(), r).await? {
             Some((leader, ReuseKind::Pass))
         } else {
-            let admitted = admit_while(h.as_ref(), r, &name, cancel, &self.shutdown, async {
+            let input = r.clone();
+            let admitted = admit_while(h.as_ref(), &input, &name, cancel, &self.shutdown, async {
+                self.phase(h.as_ref(), &mut d, "cleanup").await?;
                 ensure!(
-                    self.free(&tree_key, r).await?,
+                    self.free(&tree_key, &d.value).await?,
                     "an earlier command may still run in the checkout"
                 );
+                self.phase(h.as_ref(), &mut d, "admission").await?;
                 drop(slot.take());
                 suspended = deadline::suspend(h.as_ref());
                 released = true;
                 Ok(())
             })
             .await?;
+            let r = &d.value;
             match admitted {
                 Admitted::Lead => None,
                 Admitted::Answer(leader, how) => {
@@ -976,6 +981,7 @@ impl Worker {
                 }
             }
         };
+        let r = &d.value;
         let summary = if let Some((leader, how)) = answer {
             drop(slot.take());
             let mut own = crate::driver::start(
@@ -1024,6 +1030,8 @@ impl Worker {
                 }
             };
             if released {
+                self.phase(h.as_ref(), &mut d, "prepare").await?;
+                let r = &d.value;
                 // The files of a program can have gone in the meantime. Then another one
                 // judges, and the inputs are no longer the same.
                 landed.retain(|program| self.lane.has_checks(program));
@@ -1053,17 +1061,13 @@ impl Worker {
                 self.faults.notify_one();
             }
             let result = result?;
-            let mut row = Row::of(&mut d);
-            self.state(h.as_ref(), &mut row, |r| {
-                deadline::progress(h.as_ref(), r, "cleanup")
-            })
-            .await;
-            self.settle_done(h.as_ref(), id, &mut row).await?;
+            self.phase(h.as_ref(), &mut d, "cleanup").await?;
             freed = self.free(&tree_key, &d.value).await?;
             released = true;
             result
         };
         if !released {
+            self.phase(h.as_ref(), &mut d, "cleanup").await?;
             freed = self.free(&tree_key, &d.value).await?;
         }
         if freed {
@@ -1134,10 +1138,11 @@ impl Worker {
         let lane = self.lane.clone();
         let (input, landed, cancel) = (r.clone(), landed.to_vec(), cancel.clone());
         let writing = self.writing(r)?;
-        let mut job =
-            deadline::blocking(writing, move || lane.prepare(&input, &landed, &cancel)).await??;
+        let job = self
+            .blocking(writing, move || lane.prepare(&input, &landed, &cancel))
+            .await??;
         if r["unit"] == "release" {
-            self.resolve_packages(h, &mut job, r).await?;
+            return self.prepare_packages(h, r, job).await;
         }
         Ok(job)
     }
@@ -1161,7 +1166,9 @@ impl Worker {
         let lane = self.lane.clone();
         let tree = key.to_owned();
         let user = field(r, "id")?.to_owned();
-        let freed = deadline::blocking(self.writing(r)?, move || lane.free(&tree, &user)).await??;
+        let freed = self
+            .blocking(self.writing(r)?, move || lane.free(&tree, &user))
+            .await??;
         Ok(self.returned(field(r, "id")?, freed))
     }
     pub async fn drained(&self) {
@@ -1352,7 +1359,7 @@ impl Worker {
         if pending(&d.value) {
             self.check_owner(&d.value)?;
             if !d.value["taking_tree"].is_null() {
-                match self.free_owned(id).await {
+                match self.free_owned(h, id).await {
                     Ok(true) => {
                         d.value.as_object_mut().unwrap().remove("taking_tree");
                     }
@@ -1823,20 +1830,33 @@ impl Worker {
                 && self.has_package(work(v))
         })
     }
-    async fn resolve_packages(&self, h: &dyn Hub, job: &mut Prepared, r: &Value) -> Result<()> {
+    async fn prepare_packages(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        mut job: Prepared,
+    ) -> Result<Prepared> {
+        self.refresh_inputs(h, r).await?;
+        let rows = records(h).await?;
+        let (worker, input) = (self.clone(), r.clone());
+        self.blocking(self.writing(r)?, move || {
+            worker.resolve_packages(&rows, &mut job, &input)?;
+            Ok(job)
+        })
+        .await?
+    }
+    fn resolve_packages(&self, rows: &[Value], job: &mut Prepared, r: &Value) -> Result<()> {
         let list = self
             .lane
             .git(&job.ws.src, &["show", "HEAD:units/release/release.toml"])?;
         let list: Value = toml::from_str(&list)?;
-        self.refresh_inputs(h, r).await?;
-        let rows = records(h).await?;
         let mut packed = Vec::new();
         let mut builds = BTreeSet::new();
         let os = self.lane.exec.platform().as_str();
         let arch = self.lane.arch.as_str();
         for unit in release_units(&list, os, arch)? {
             let version = self.lane.version(&job.ws.src, &crate::unit::dir(unit))?;
-            let Some(found) = self.package(&rows, r, unit, &version) else {
+            let Some(found) = self.package(rows, r, unit, &version) else {
                 let unit = unit.to_owned();
                 return Err(MissingInput { unit, version }.into());
             };

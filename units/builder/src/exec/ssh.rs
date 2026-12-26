@@ -2479,6 +2479,11 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         if stopped() {
             return Err(HostError::Failed("ended".into()));
         }
+        // Closing scp doesn't prove the remote SFTP writer has exited.
+        // Give it a private, never reused path outside every checkout.
+        // Only a successful transfer may start the recorded installation.
+        let nonce = super::launch::new_nonce().map_err(|e| HostError::Failed(e.to_string()))?;
+        let stage = format!("{}/upload-{nonce}", self.work_dir);
         let generation = conn.generation();
         let mut cmd = Command::new(conn.program.with_file_name("scp"));
         cmd.arg("-s")
@@ -2488,7 +2493,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             .arg(&conn.program)
             .arg("--")
             .arg(local)
-            .arg(format!("{}:{remote}", conn.alias()));
+            .arg(format!("{}:{stage}", conn.alias()));
         let Captured { status, err, .. } =
             run_with_timeout(cmd, None, GIT_TIMEOUT, 64 << 10, false, &stopped)
                 .map_err(|e| HostError::Failed(format!("transferring artifact: {e}")))?;
@@ -2497,7 +2502,22 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             return Err(HostError::Failed("ended".into()));
         }
         if status == Some(0) {
-            return Ok(());
+            let (from, to) = (self.dialect.quote(&stage), self.dialect.quote(remote));
+            let install = match self.dialect {
+                Dialect::Posix => format!("mv -f -- {from} {to}"),
+                Dialect::PowerShell => format!(
+                    "Move-Item -LiteralPath {from} -Destination {to} -Force -ErrorAction Stop"
+                ),
+            };
+            let out = self.exec_recorded("upload", &[remote.into()], &install, GIT_TIMEOUT)?;
+            return if out.ok {
+                Ok(())
+            } else {
+                Err(HostError::Failed(format!(
+                    "installing artifact: {}",
+                    failure(&out)
+                )))
+            };
         }
         let why = match status {
             Some(code) => {

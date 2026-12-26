@@ -87,25 +87,25 @@ pub(super) fn clear(r: &mut Value) {
     }
 }
 
-/// Transfer both the stop signal and the checkout hold into the blocking thread.
-pub(super) async fn blocking<T: Send + 'static>(
-    writing: queue::Hold,
-    run: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, tokio::task::JoinError> {
-    let stop = crate::exec::build_stop();
-    tokio::task::spawn_blocking(move || {
-        let _writing = writing;
-        crate::exec::BUILD_STOP.sync_scope(stop, run)
-    })
-    .await
-}
-
 /// Runtime shutdown cancels timers while it waits for blocking threads.
 struct Escalate(Cancel);
 
 impl Drop for Escalate {
     fn drop(&mut self) {
         self.0.cancel();
+    }
+}
+
+/// Shutdown may drop a detached sweep before its timer has fired. There
+/// is then no runtime left to provide a grace period.
+struct RecoveryStop(Option<crate::exec::BuildStop>);
+
+impl Drop for RecoveryStop {
+    fn drop(&mut self) {
+        if let Some(stop) = self.0.take() {
+            stop.kill.cancel();
+            stop.stop.cancel();
+        }
     }
 }
 
@@ -125,6 +125,24 @@ fn escalate_after(
 pub(super) struct Interrupted(String);
 
 impl Worker {
+    /// A blocking writer can outlive its async waiter and even the last
+    /// Worker on shutdown. A successor must still see its live build file
+    /// while it can change the checkout directly, without any child process.
+    pub(super) async fn blocking<T: Send + 'static>(
+        &self,
+        writing: queue::Hold,
+        run: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, tokio::task::JoinError> {
+        let stop = crate::exec::build_stop();
+        let live = self.live.clone();
+        tokio::task::spawn_blocking(move || {
+            let _live = live;
+            let _writing = writing;
+            crate::exec::BUILD_STOP.sync_scope(stop, run)
+        })
+        .await
+    }
+
     async fn limit(&self, h: &dyn Hub, mut budget: watch::Receiver<Option<Budget>>) -> Duration {
         let clock = h.clock();
         let mut settings = self.lane.cfg.waits.changes();
@@ -181,18 +199,51 @@ impl Worker {
             }
         };
         // The async job (and its slot) is gone. Cancel even a command outside the driver.
-        let ended = cancel.is_cancelled();
+        let ended = cancel.request_stop();
+        self.stop_writer(h.as_ref(), stop);
+        if ended {
+            return Err(Interrupted("ended".into()).into());
+        }
+        Err(Interrupted(format!("builder host fault: {reason}")).into())
+    }
+
+    fn stop_writer(&self, h: &dyn Hub, stop: crate::exec::BuildStop) {
         let clock = h.clock();
         let kill_at = clock.now() + self.lane.cfg.waits.get().cap_grace;
         drop(escalate_after(stop.kill, async move {
             clock.until(kill_at).await
         }));
-        stop.stop.cancel();
-        cancel.cancel();
-        if ended {
-            return Err(Interrupted("ended".into()).into());
+        stop.stop.request_stop();
+    }
+
+    /// Within a build the caller's deadline already covers this work. A
+    /// sweep after expiry or restart needs its own bounded attempt. Dropping
+    /// the waiter leaves the writer and reservation for the next sweep.
+    pub(super) async fn cleanup_attempt<T>(
+        &self,
+        h: &dyn Hub,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        if BUDGET.try_with(|b| b.borrow().is_some()).unwrap_or(false) {
+            return work.await;
         }
-        Err(Interrupted(format!("builder host fault: {reason}")).into())
+        let stop = crate::exec::BuildStop::default();
+        let mut guard = RecoveryStop(Some(stop.clone()));
+        let (_budget, changes) = watch::channel(Some(Budget {
+            start: h.clock().now(),
+            usual: None,
+        }));
+        tokio::select! {
+            biased;
+            limit = self.limit(h, changes) => {
+                self.stop_writer(h, guard.0.take().unwrap());
+                bail!("checkout recovery exceeded {}s", limit.as_secs())
+            }
+            result = crate::exec::BUILD_STOP.scope(stop, work) => {
+                guard.0 = None;
+                result
+            }
+        }
     }
 
     /// Re-read after any write that might have committed just as the job was stopped.
@@ -291,7 +342,7 @@ impl Drop for Active<'_> {
         let Self(worker, id) = *self;
         let mut active = worker.active.lock().unwrap();
         active.remove(id);
-        if !worker.kept.has(id) && !worker.lane.holds(id) {
+        if !worker.kept.has(id) && !worker.lane.holds(id) && !worker.slots.writing(id) {
             worker.live.release(id);
         }
         worker.finished.send_replace(());

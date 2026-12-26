@@ -392,7 +392,12 @@ Expiry ends the build as a host fault (`evt.builder.not_run`), eligible for
 the coordinator's automatic retry. The slot is free. The checkout stays
 reserved until its writer returns and the executor proves its commands gone.
 A stopped cap gets TERM and CONT, then KILL after `cap_grace` if still there.
-The usual recovery of kept checkouts and unpublished results applies.
+The writer keeps the live build lock through shutdown. Each cleanup attempt
+outside the build gets its own `build_limit` (15 minutes at zero). An expired
+attempt leaves the checkout for a later sweep. Remote uploads use a unique
+staging file outside the checkout. Only a recorded move after a successful
+transfer writes to the checkout. An interrupted transfer can leave its
+private `upload-<nonce>` file on the remote.
 
 A follower that gives back its checkout and place waits for its leader with
 the limit paused. It resumes with the time already spent still counted. A

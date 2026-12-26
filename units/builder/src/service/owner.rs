@@ -295,14 +295,23 @@ impl Worker {
         Ok(())
     }
 
-    pub(super) async fn free_owned(&self, id: &str) -> Result<bool> {
-        let lane = self.lane.clone();
-        let user = id.to_owned();
-        let Some(writing) = self.slots.releasing(id).await else {
-            return Ok(false);
-        };
-        let freed = deadline::blocking(writing, move || lane.free_owned(&user)).await??;
-        Ok(self.returned(id, freed))
+    pub(super) async fn free_owned(&self, h: &dyn Hub, id: &str) -> Result<bool> {
+        self.cleanup_attempt(h, async {
+            let lane = self.lane.clone();
+            let user = id.to_owned();
+            let Some(writing) = self.slots.releasing(id).await else {
+                return Ok(false);
+            };
+            let live = self.live.clone();
+            let freed = self
+                .blocking(writing, move || {
+                    let _held = live.recovery(&user)?;
+                    lane.free_owned(&user)
+                })
+                .await??;
+            Ok(self.returned(id, freed))
+        })
+        .await
     }
 
     /// Try again to free the kept checkouts, or only those of the place `only`. One that is
@@ -316,7 +325,7 @@ impl Worker {
                     self.kept.0.lock().unwrap().remove(&id);
                     // A job that still states the result lets the build go itself.
                     let active = self.active.lock().unwrap();
-                    if !active.contains_key(&id) {
+                    if !active.contains_key(&id) && !self.slots.writing(&id) {
                         self.live.release(&id);
                     }
                 }
@@ -329,20 +338,28 @@ impl Worker {
             .filter(|(_, task)| task.is_none())
             .map(|(repo, _)| repo.clone());
         let lane = self.lane.clone();
-        let rest = tokio::task::spawn_blocking(move || -> Result<()> {
-            let shells = match all || main.is_some() {
-                true => lane.reclaim_shells(main.as_deref()),
-                false => Ok(()),
-            };
-            // A command of no kept checkout must end too.
-            if all {
-                let ended = lane.exec.settle(None);
-                lane.look_new();
-                ended.map_err(|e| anyhow::anyhow!("a command may still run: {e:?}"))?;
-            }
-            shells
+        if !all && main.is_none() {
+            return;
+        }
+        let rest = self.cleanup_attempt(h, async {
+            let writing = self
+                .slots
+                .releasing("shells")
+                .await
+                .context("shell cleanup busy")?;
+            self.blocking(writing, move || -> Result<()> {
+                let shells = lane.reclaim_shells(main.as_deref());
+                // A command of no kept checkout must end too.
+                if all {
+                    let ended = lane.exec.settle(None);
+                    lane.look_new();
+                    ended.map_err(|e| anyhow::anyhow!("a command may still run: {e:?}"))?;
+                }
+                shells
+            })
+            .await?
         });
-        if let Err(error) = rest.await.unwrap_or_else(|e| Err(e.into())) {
+        if let Err(error) = rest.await {
             tracing::warn!(%error, "cannot free all that ended");
         }
     }
@@ -365,7 +382,7 @@ impl Worker {
     }
 
     async fn free_kept_build(&self, h: &dyn Hub, id: &str) -> Result<bool> {
-        if !self.free_owned(id).await? {
+        if !self.free_owned(h, id).await? {
             return Ok(false);
         }
         loop {

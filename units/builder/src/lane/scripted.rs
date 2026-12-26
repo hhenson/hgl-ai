@@ -24,6 +24,7 @@ pub(crate) struct Script {
     pub recipe: String,
     pub tree: Mutex<Tree>,
     pub make: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub pack: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub free: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub freed: tokio::sync::Notify,
@@ -117,6 +118,12 @@ impl Executor for Script {
     }
     fn git(&self, _: &str, args: &[&str]) -> Result<Out, HostError> {
         let text = match args {
+            ["show", "HEAD:units/release/release.toml"] => {
+                if let Some(wait) = self.release.lock().unwrap().take() {
+                    wait();
+                }
+                ""
+            }
             [
                 "show",
                 "-s",

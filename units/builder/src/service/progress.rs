@@ -51,6 +51,13 @@ fn report<T>(runtime: &tokio::runtime::Handle, write: impl Future<Output = T>) -
 }
 
 impl Worker {
+    pub(super) async fn phase(&self, h: &dyn Hub, doc: &mut Doc, phase: &str) -> Result<()> {
+        let id = field(&doc.value, "id")?.to_owned();
+        let mut row = Row::of(doc);
+        self.state(h, &mut row, |r| deadline::progress(h, r, phase))
+            .await;
+        self.settle_done(h, &id, &mut row).await
+    }
     /// After a write that failed, read what the hub has. A successor's record is not ours.
     pub(super) async fn settle(&self, h: &dyn Hub, row: &mut Row<'_>) -> Result<()> {
         if row.unsure {
@@ -135,7 +142,7 @@ impl Worker {
             let mut running = BTreeSet::new();
             let mut last_done = None;
             let mut seq = 0;
-            let mut progress = |s: &Summary| {
+            let mut progress = |s: &Summary, packing: bool| {
                 let done = s
                     .steps
                     .iter()
@@ -158,15 +165,16 @@ impl Worker {
                 }
                 running = now;
                 last_done = Some(done);
-                if (!changes.is_empty() && !s.steps.is_empty())
+                if packing
+                    || (!changes.is_empty() && !s.steps.is_empty())
                     || s.admission.is_some()
                     || row.doc.value.get("admission").is_some()
                 {
                     let shown = crate::summary::portable(s);
                     let changed = !changes.is_empty();
                     let stated = worker.state(h.as_ref(), &mut row, |r| {
-                        if changed {
-                            let phase = if running.contains("pack") {
+                        if changed || packing {
+                            let phase = if packing || running.contains("pack") {
                                 "pack"
                             } else {
                                 "steps"
@@ -212,11 +220,11 @@ impl Worker {
                     }
                 }
             };
-            let summary = lane.execute_job(&job, &cancel, &mut progress)?;
+            let summary = lane.execute_with_progress(&job, &cancel, &mut progress)?;
             report(&runtime, worker.settle_done(h.as_ref(), &id, &mut row))??;
             Ok((summary, doc))
         };
-        let (summary, doc) = deadline::blocking(writing, run).await??;
+        let (summary, doc) = self.blocking(writing, run).await??;
         *d = doc;
         Ok(summary)
     }
