@@ -165,7 +165,7 @@ impl ReferencePaths<'_> {
 struct Aliases {
     files: Vec<(String, Value)>,
     missing: BTreeSet<(String, String)>,
-    resolved: BTreeMap<(String, String), String>,
+    targets: BTreeMap<(String, String), String>,
     blocked: BTreeSet<(String, String)>,
     incomplete: bool,
 }
@@ -209,7 +209,7 @@ fn aliases(
             result.missing.insert((caller, path));
             continue;
         }
-        result.resolved.insert((caller, file), path.clone());
+        result.targets.insert((caller, file), path.clone());
         if schemas.contains_key(path.as_str()) || !seen.insert(path.clone()) {
             continue;
         }
@@ -444,7 +444,7 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
         new_schemas.insert(path, value);
     }
     // A removed schema can break a caller whose file did not change. When a
-    // canceled directory is also gone, use the same reference's base target.
+    // canceled directory is also gone, require a loaded base target for that reference.
     let mut missing: BTreeSet<_> = head_aliases
         .missing
         .iter()
@@ -452,7 +452,8 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
         .map(|(caller, target)| (caller, target))
         .collect();
     for reference in &head_aliases.blocked {
-        if let Some(target) = base_aliases.resolved.get(reference)
+        if let Some(target) = base_aliases.targets.get(reference)
+            && old_schemas.contains_key(target.as_str())
             && !present.contains(target.as_str())
         {
             missing.insert((&reference.0, target));

@@ -326,7 +326,12 @@ fn an_already_broken_reference_does_not_prevent_removing_an_unused_file() {
     use hgl_ai_kit::testing::schema::Schemas;
     use serde_json::json;
 
-    for intermediate_is_directory in [false, true] {
+    let schema = r#"{"type":"string"}"#;
+    for (intermediate_is_directory, payload_text, valid_in_base) in [
+        (false, schema, false),
+        (true, schema, true),
+        (true, "legacy notes", false),
+    ] {
         let repo = Fixture::new();
         repo.init();
         let caller = "contracts/demo/caller.v1.schema.json";
@@ -334,7 +339,7 @@ fn an_already_broken_reference_does_not_prevent_removing_an_unused_file() {
         repo.write(caller, r#"{"$ref":"sub/../payload"}"#);
         repo.write("contracts/demo/caller.v1.examples/ok/one.json", r#""one""#);
         repo.write("contracts/demo/caller.v1.examples/bad/one.json", "1");
-        repo.write(payload, r#"{"type":"string"}"#);
+        repo.write(payload, payload_text);
         if intermediate_is_directory {
             repo.write("contracts/demo/sub/keep", "");
         }
@@ -345,14 +350,18 @@ fn an_already_broken_reference_does_not_prevent_removing_an_unused_file() {
             Schemas::new(&[repo.root().join("contracts")])
                 .validate(&repo.root().join(caller), &json!("one"))
         };
-        assert_eq!(validate().is_empty(), intermediate_is_directory);
+        assert_eq!(validate().is_empty(), valid_in_base);
         repo.git(&["rm", "-q", payload]);
         assert!(!validate().is_empty());
-        if intermediate_is_directory {
+        if valid_in_base {
             run(&repo, 3, &[caller, "version-in-use", payload]);
+        }
+        if intermediate_is_directory {
             repo.git(&["rm", "-q", "contracts/demo/sub/keep"]);
             assert!(!repo.root().join("contracts/demo/sub").exists());
             assert!(!validate().is_empty());
+        }
+        if valid_in_base {
             run(&repo, 3, &[caller, "version-in-use", payload]);
         } else {
             run(&repo, 0, &["contracts: pass"]);
