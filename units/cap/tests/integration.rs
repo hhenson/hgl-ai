@@ -2107,41 +2107,51 @@ fn each_seat_run_reads_the_host_file_its_kit_options_name() {
     }
     let script = r#"#!/bin/sh
 set -eu
-for file in $READS; do cat -- "$file"; done
+host=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --host-file=*) host=${1#--host-file=} ;;
+        --host-file) shift; [ "$#" -gt 0 ] || break; host=$1 ;;
+        --request=*) ;;
+        --request) shift; [ "$#" -gt 0 ] || break ;;
+    esac
+    shift
+done
+if [ -z "$host" ]; then
+    host="${HGL_AI_HOST_FILE:-$HOME/.config/hgl-ai/host.toml}"
+fi
+cat -- binding.json task/source "$host"
+cmp -- "$host" "$HGL_AI_HOST_FILE"
 for file in $DENIED; do
     if cat -- "$file" 2>/dev/null; then exit 11; fi
 done
 "#;
     let unit = ["--binding", "binding.json", "--cwd", "task"];
     let cases: [(&[&str], &str, &str); 6] = [
-        (
-            &["--host-file", explicit, "run"],
-            "binding.json task/source host/explicit.toml",
-            default,
-        ),
+        (&["--host-file", explicit, "run"], explicit, default),
         (
             &["--host-file=host/explicit.toml", "run"],
-            "binding.json task/source host/explicit.toml",
+            explicit,
             default,
         ),
         (
             &["--json", "run", "--host-file", explicit],
-            "binding.json task/source host/explicit.toml",
+            explicit,
             default,
         ),
         (
             &["--host-file", "--binding", "run"],
-            "binding.json task/source --binding",
+            "--binding",
             "host/explicit.toml .config/hgl-ai/host.toml",
         ),
         (
             &["--request", "--cwd", "run"],
-            "binding.json task/source .config/hgl-ai/host.toml",
+            default,
             "host/explicit.toml --binding",
         ),
         (
             &["--request=--cwd", "--host-file", "--binding", "run"],
-            "binding.json task/source --binding",
+            "--binding",
             "host/explicit.toml .config/hgl-ai/host.toml",
         ),
     ];
@@ -2150,7 +2160,12 @@ done
         fs::write(&seat, script).unwrap();
         fs::set_permissions(&seat, fs::Permissions::from_mode(0o700)).unwrap();
         let program = format!("./{adaptor}");
-        for (kit, reads, denied) in cases {
+        for (kit, host_name, denied) in cases {
+            let denied = if cfg!(target_os = "linux") {
+                format!("{denied} {host_name}")
+            } else {
+                denied.to_owned()
+            };
             let args = [
                 &[
                     "1G",
@@ -2170,21 +2185,19 @@ done
                 .env("HOME", &root)
                 .env_remove("HGL_AI_HOST_FILE")
                 .env_remove("XDG_CONFIG_HOME")
-                .env("READS", reads)
-                .env("DENIED", denied)
+                .env("DENIED", &denied)
                 .output()
                 .unwrap();
             if checked_sandbox_run(&args, &out) {
-                let expected: String = reads.split(' ').map(|f| format!("{f}\n")).collect();
+                let expected = format!("binding.json\ntask/source\n{host_name}\n");
                 assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{args:?}");
             }
         }
     }
 }
 
-// A command the seat runs reads the host file the flag named, as the seat does:
-// the child's environment names it. Without the flag the environment is the
-// caller's, and the unselected default stays denied.
+// A command the seat runs reads the same host file as the seat through
+// HGL_AI_HOST_FILE (the per-run snapshot on Linux), while unselected files stay denied.
 #[test]
 fn a_command_the_seat_runs_reads_the_explicit_host_file() {
     use std::fs;
@@ -2253,6 +2266,152 @@ if [ -n "${DENIED:-}" ] && cat -- "$DENIED" 2>/dev/null; then exit 11; fi
                 assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{args:?}");
             }
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn replacing_host_toml_atomically_does_not_break_a_running_seat() {
+    use std::fs;
+    use std::io::Read as _;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for name in ["task", "host", ".config/hgl-ai", "login/sessions/mine"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    fs::write(root.join("binding.json"), "binding\n").unwrap();
+    fs::write(root.join("task/source"), "source\n").unwrap();
+
+    // Reads its host file before and after the parent atomically replaces the
+    // live file, checks that the snapshot is read-only and separate from the
+    // live path and writable scratch, and confirms the live path stays denied.
+    let script = r#"#!/bin/sh
+set -eu
+flag_host=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --host-file=*) flag_host=${1#--host-file=} ;;
+        --host-file) shift; [ "$#" -gt 0 ] || break; flag_host=$1 ;;
+        --request=*) ;;
+        --request) shift; [ "$#" -gt 0 ] || break ;;
+    esac
+    shift
+done
+test -n "${HGL_AI_HOST_FILE:-}"
+test "$HGL_AI_HOST_FILE" != "$LIVE_HOST"
+case "$HGL_AI_HOST_FILE" in
+    "$TMPDIR"/*) exit 12 ;;
+esac
+if [ -n "$flag_host" ]; then
+    test "$flag_host" = "$HGL_AI_HOST_FILE"
+fi
+before=$(cat -- "$HGL_AI_HOST_FILE")
+printf 'ready\n'
+read -r _go || true
+after=$(cat -- "$HGL_AI_HOST_FILE")
+if [ -n "$flag_host" ]; then
+    after_flag=$(cat -- "$flag_host")
+    test "$after_flag" = "$after"
+fi
+if (printf 'mutated\n' > "$HGL_AI_HOST_FILE") 2>/dev/null; then exit 13; fi
+if rm -- "$HGL_AI_HOST_FILE" 2>/dev/null; then exit 14; fi
+if cat -- "$LIVE_HOST" 2>/dev/null; then exit 15; fi
+printf '%s\n%s\n%s\n' "$HGL_AI_HOST_FILE" "$before" "$after"
+"#;
+
+    let seat = root.join("seat-agy");
+    fs::write(&seat, script).unwrap();
+    fs::set_permissions(&seat, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let default_host = root.join(".config/hgl-ai/host.toml");
+    let env_host = root.join("host/env.toml");
+    let explicit_host = root.join("host/explicit.toml");
+    let explicit_inline = format!("--host-file={}", explicit_host.display());
+
+    let cases: [(&str, &Path, Option<&Path>, Vec<&str>); 4] = [
+        ("default", &default_host, None, vec!["run"]),
+        ("env", &env_host, Some(&env_host), vec!["run"]),
+        (
+            "flag-split",
+            &explicit_host,
+            None,
+            vec!["--host-file", explicit_host.to_str().unwrap(), "run"],
+        ),
+        (
+            "flag-inline",
+            &explicit_host,
+            None,
+            vec![explicit_inline.as_str(), "run"],
+        ),
+    ];
+
+    for (label, live_host, env_var, kit) in cases {
+        fs::write(live_host, "v1\n").unwrap();
+        let mut args = vec![
+            "1G",
+            "--profile",
+            "reviewer",
+            "--writable",
+            "login/sessions/mine",
+            "--",
+            "./seat-agy",
+        ];
+        args.extend(kit);
+        args.extend(["--binding", "binding.json", "--cwd", "task"]);
+
+        let mut cmd = cap(&args);
+        cmd.current_dir(&root)
+            .env("HOME", &root)
+            .env_remove("XDG_CONFIG_HOME")
+            .env("LIVE_HOST", live_host)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        match env_var {
+            Some(path) => {
+                cmd.env(hgl_ai_kit::settings::HOST_FILE_ENV, path);
+            }
+            None => {
+                cmd.env_remove(hgl_ai_kit::settings::HOST_FILE_ENV);
+            }
+        }
+        let mut child = cmd.spawn().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut ready = String::new();
+        stdout.read_line(&mut ready).unwrap();
+        if ready != "ready\n" {
+            drop(child.stdin.take());
+            let out = child.wait_with_output().unwrap();
+            let stderr = err(&out);
+            panic!("{label}: got {ready:?}; stderr={stderr}");
+        }
+
+        // Atomically replace the live host file with a new inode while the turn runs.
+        let replacement = live_host.with_extension("toml.next");
+        fs::write(&replacement, "v2\n").unwrap();
+        fs::rename(&replacement, live_host).unwrap();
+
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"go\n").unwrap();
+        drop(stdin);
+
+        let mut rest = String::new();
+        stdout.read_to_string(&mut rest).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(checked_sandbox_run(&args, &out), "{label}");
+
+        let lines: Vec<&str> = rest.lines().collect();
+        assert_eq!(lines.len(), 3, "{label}: {rest:?}");
+        let snapshot = PathBuf::from(lines[0]);
+        assert_eq!(lines[1], "v1", "{label}");
+        assert_eq!(lines[2], "v1", "{label}");
+        assert_eq!(fs::read_to_string(live_host).unwrap(), "v2\n", "{label}");
+        // Cap removes the private snapshot and its directory when the run ends.
+        assert!(!snapshot.exists(), "{label}: snapshot leaked");
+        let snap_dir = snapshot.parent().unwrap();
+        assert!(!snap_dir.exists(), "{label}: snapshot dir leaked");
     }
 }
 

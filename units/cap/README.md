@@ -218,9 +218,11 @@ step runs. Other accounts' terminals stay closed by their file mode. `source` an
 refuse the flag. On macOS it adds no terminal rights, since the other profiles have them
 already. Alone it selects the `seat` sandbox there too.
 
-On Linux a seat's explicit `--host-file` is the one host file granted, and the
-child gets `HGL_AI_HOST_FILE` naming it, so a command the seat runs reads the same
-file. The default stays denied. Without the flag the environment is unchanged.
+On Linux a seat's resolved host file (an explicit `--host-file`, `HGL_AI_HOST_FILE`,
+or the default) is copied at turn start into a private per-run read-only file
+granted in the sandbox, and the child gets `HGL_AI_HOST_FILE` (and any explicit
+`--host-file` flag) pointing at that snapshot. The live host file is not granted, so
+replacing it atomically never breaks a running turn.
 
 macOS uses Seatbelt and a per-run process marker. The child gets private
 scratch and, except for `seat-agy run`, a temporary home. Seat adaptors receive the granted
