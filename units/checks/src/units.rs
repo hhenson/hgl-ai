@@ -1994,6 +1994,7 @@ enum SingleVal {
         args: CandidateSet<(PathVal, bool)>,
         dirty: bool,
     },
+    CmdAlias(VarKey),
 }
 
 impl SingleVal {
@@ -2037,7 +2038,12 @@ impl Group {
     }
 }
 
-fn insert_world_into(group: &mut Group, world: WorldMap, overflowed: &mut BTreeSet<VarKey>) {
+fn insert_world_into(
+    group: &mut Group,
+    world: WorldMap,
+    overflowed: &mut BTreeSet<VarKey>,
+    dirty_cmd_overflow: &mut BTreeSet<VarKey>,
+) {
     if group.worlds.items.contains(&world) {
         return;
     }
@@ -2050,12 +2056,20 @@ fn insert_world_into(group: &mut Group, world: WorldMap, overflowed: &mut BTreeS
         for k in &group.keys {
             if first.get(k) != world.get(k) {
                 overflowed.insert(k.clone());
+                if matches!(world.get(k), Some(SingleVal::Command { dirty: true, .. })) {
+                    dirty_cmd_overflow.insert(k.clone());
+                }
             }
         }
     }
 }
 
-fn product_groups(a: Group, b: Group, overflowed: &mut BTreeSet<VarKey>) -> Group {
+fn product_groups(
+    a: Group,
+    b: Group,
+    overflowed: &mut BTreeSet<VarKey>,
+    dirty_cmd_overflow: &mut BTreeSet<VarKey>,
+) -> Group {
     let mut keys = a.keys;
     keys.extend(b.keys);
     let mut out = Group {
@@ -2069,7 +2083,7 @@ fn product_groups(a: Group, b: Group, overflowed: &mut BTreeSet<VarKey>) -> Grou
         for wb in &b.worlds.items {
             let mut combined = wa.clone();
             combined.extend(wb.iter().map(|(k, v)| (k.clone(), v.clone())));
-            insert_world_into(&mut out, combined, overflowed);
+            insert_world_into(&mut out, combined, overflowed, dirty_cmd_overflow);
         }
     }
     out
@@ -2082,6 +2096,7 @@ struct FlowState {
     depth: usize,
     groups: Vec<Group>,
     overflowed: BTreeSet<VarKey>,
+    dirty_cmd_overflow: BTreeSet<VarKey>,
 }
 
 impl FlowState {
@@ -2090,6 +2105,7 @@ impl FlowState {
             depth: 0,
             groups: Vec::new(),
             overflowed: BTreeSet::new(),
+            dirty_cmd_overflow: BTreeSet::new(),
         }
     }
 
@@ -2130,7 +2146,7 @@ impl FlowState {
         let (hi, lo) = if i1 > i2 { (i1, i2) } else { (i2, i1) };
         let g_hi = self.groups.remove(hi);
         let g_lo = self.groups.remove(lo);
-        let merged = product_groups(g_lo, g_hi, &mut self.overflowed);
+        let merged = product_groups(g_lo, g_hi, &mut self.overflowed, &mut self.dirty_cmd_overflow);
         self.groups.push(merged);
         Some(self.groups.len() - 1)
     }
@@ -2161,7 +2177,12 @@ impl FlowState {
             if let Some(val) = w.remove(key) {
                 removed.push(val);
             }
-            insert_world_into(&mut projected, w, &mut self.overflowed);
+            insert_world_into(
+                &mut projected,
+                w,
+                &mut self.overflowed,
+                &mut self.dirty_cmd_overflow,
+            );
         }
         self.groups.push(projected);
         self.groups.sort();
@@ -2178,6 +2199,7 @@ impl FlowState {
         for key in to_drop {
             self.detach_key(&key);
             self.overflowed.remove(&key);
+            self.dirty_cmd_overflow.remove(&key);
         }
         self.depth = self.depth.saturating_sub(1);
         self.groups.sort();
@@ -2196,8 +2218,10 @@ impl FlowState {
         }
         let depth = branches[0].depth;
         let mut overflowed = BTreeSet::new();
+        let mut dirty_cmd_overflow = BTreeSet::new();
         for b in &branches {
             overflowed.extend(b.overflowed.iter().cloned());
+            dirty_cmd_overflow.extend(b.dirty_cmd_overflow.iter().cloned());
         }
         let mut result_groups = Vec::new();
         let mut unchanged_keys = BTreeSet::new();
@@ -2230,7 +2254,9 @@ impl FlowState {
                     }
                     acc = Some(match acc {
                         None => g,
-                        Some(prev) => product_groups(prev, g, &mut overflowed),
+                        Some(prev) => {
+                            product_groups(prev, g, &mut overflowed, &mut dirty_cmd_overflow)
+                        }
                     });
                 }
                 let bg = acc.unwrap_or_else(|| Group {
@@ -2242,7 +2268,12 @@ impl FlowState {
                     for k in &changed_keys {
                         w.entry(k.clone()).or_insert(SingleVal::Uninit);
                     }
-                    insert_world_into(&mut merged_changed, w, &mut overflowed);
+                    insert_world_into(
+                        &mut merged_changed,
+                        w,
+                        &mut overflowed,
+                        &mut dirty_cmd_overflow,
+                    );
                 }
             }
             result_groups.push(merged_changed);
@@ -2252,6 +2283,7 @@ impl FlowState {
             depth,
             groups: result_groups,
             overflowed,
+            dirty_cmd_overflow,
         }
     }
 
@@ -2287,25 +2319,44 @@ impl FlowState {
             .any(|w| matches!(w.get(&key), Some(SingleVal::OpenOptions)))
     }
 
+    fn resolve_cmd_keys(&self, name: &str) -> Vec<VarKey> {
+        let Some(start_key) = self.find_key(name) else {
+            return Vec::new();
+        };
+        let mut out = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![start_key];
+        while let Some(key) = stack.pop() {
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let Some(idx) = self.group_of(&key) else {
+                continue;
+            };
+            for w in &self.groups[idx].worlds.items {
+                match w.get(&key) {
+                    Some(SingleVal::Command { .. }) => {
+                        out.insert(key.clone());
+                    }
+                    Some(SingleVal::CmdAlias(target)) => {
+                        stack.push(target.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+
     fn has_command(&self, name: &str) -> bool {
-        let Some(key) = self.find_key(name) else {
-            return false;
-        };
-        let Some(idx) = self.group_of(&key) else {
-            return false;
-        };
-        self.groups[idx]
-            .worlds
-            .items
-            .iter()
-            .any(|w| matches!(w.get(&key), Some(SingleVal::Command { .. })))
+        !self.resolve_cmd_keys(name).is_empty()
     }
 }
 
 struct BlockOutcome {
     falls_through: bool,
-    breaks: Vec<FlowState>,
-    continues: Vec<FlowState>,
+    breaks: Vec<(Option<String>, FlowState)>,
+    continues: Vec<(Option<String>, FlowState)>,
 }
 
 impl BlockOutcome {
@@ -2508,6 +2559,43 @@ fn find_assign_eq(code: &str, start: usize, end: usize) -> Option<usize> {
         pos += 1;
     }
     None
+}
+
+/// Strip balanced outermost `(...)` pairs around `code[start..end]`.
+fn strip_outer_parens(code: &str, mut start: usize, mut end: usize) -> (usize, usize) {
+    let bytes = code.as_bytes();
+    loop {
+        start = rust_source::skip_space(code, start);
+        while end > start && bytes[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        if start < end
+            && bytes[start] == b'('
+            && let Some(close) = rust_source::matching_delimiter(code, start, b'(', b')')
+            && close + 1 == end
+        {
+            start += 1;
+            end = close;
+            continue;
+        }
+        return (start, end);
+    }
+}
+
+/// Parse an optional lifetime/block label `'ident` at `pos`, returning `(label, next_pos)`.
+fn parse_opt_label(code: &str, pos: usize, end: usize) -> (Option<String>, usize) {
+    let bytes = code.as_bytes();
+    if pos < end && bytes[pos] == b'\'' {
+        let mut cur = pos + 1;
+        while cur < end && (bytes[cur].is_ascii_alphanumeric() || bytes[cur] == b'_') {
+            cur += 1;
+        }
+        if cur > pos + 1 && bytes.get(cur) != Some(&b'\'') {
+            let lbl = code[pos + 1..cur].to_owned();
+            return (Some(lbl), rust_source::skip_space(code, cur));
+        }
+    }
+    (None, pos)
 }
 
 /// Split `code[start..end]` on a top-level two-byte operator `op` (e.g. `b"&&"` or `b"||"`).
@@ -2797,6 +2885,34 @@ impl FlowScanner<'_, '_, '_> {
         }
     }
 
+    fn flush_detached(
+        &mut self,
+        removed: Vec<SingleVal>,
+        key_overflowed: bool,
+        dirty_cmd_ov: bool,
+    ) {
+        let mut dirty_off = None;
+        let mut any_off = None;
+        for val in removed {
+            if let SingleVal::Command {
+                decl_off, dirty, ..
+            } = &val
+            {
+                if any_off.is_none() {
+                    any_off = Some(*decl_off);
+                }
+                if *dirty && dirty_off.is_none() {
+                    dirty_off = Some(*decl_off);
+                }
+            }
+            self.flush_cmd_val(val);
+        }
+        let ov_off = dirty_off.or(if dirty_cmd_ov { any_off } else { None });
+        if key_overflowed && let Some(off) = ov_off {
+            self.record_overflow(off, "Command state");
+        }
+    }
+
     fn pop_scope(&mut self, state: &mut FlowState) {
         let d = state.depth;
         let to_drop: Vec<VarKey> = state
@@ -2805,10 +2921,10 @@ impl FlowScanner<'_, '_, '_> {
             .flat_map(|g| g.keys.iter().filter(|(kd, _)| *kd == d).cloned())
             .collect();
         for key in to_drop {
-            for val in state.detach_key(&key) {
-                self.flush_cmd_val(val);
-            }
-            state.overflowed.remove(&key);
+            let ov = state.overflowed.remove(&key);
+            let dirty_ov = state.dirty_cmd_overflow.remove(&key);
+            let removed = state.detach_key(&key);
+            self.flush_detached(removed, ov, dirty_ov);
         }
         state.depth = state.depth.saturating_sub(1);
         state.groups.sort();
@@ -2825,10 +2941,10 @@ impl FlowScanner<'_, '_, '_> {
     }
 
     fn unwind_outcome(&mut self, outcome: &mut BlockOutcome) {
-        for b in &mut outcome.breaks {
+        for (_, b) in &mut outcome.breaks {
             self.pop_scope(b);
         }
-        for c in &mut outcome.continues {
+        for (_, c) in &mut outcome.continues {
             self.pop_scope(c);
         }
     }
@@ -2841,14 +2957,45 @@ impl FlowScanner<'_, '_, '_> {
         state: &mut FlowState,
     ) {
         let key = state.target_key(name, is_define);
+        let ov = state.overflowed.remove(&key);
+        let dirty_ov = state.dirty_cmd_overflow.remove(&key);
         let removed = state.detach_key(&key);
         if is_define {
-            for prev in removed {
-                self.flush_cmd_val(prev);
-            }
+            self.flush_detached(removed, ov, dirty_ov);
         }
-        state.overflowed.remove(&key);
         state.groups.push(Group::singleton(key, val));
+        state.groups.sort();
+    }
+
+    fn set_cmd_alias(
+        &mut self,
+        target: &str,
+        is_define: bool,
+        targets: Vec<VarKey>,
+        state: &mut FlowState,
+    ) {
+        let target_key = state.target_key(target, is_define);
+        if targets.len() == 1 && targets[0] == target_key {
+            return;
+        }
+        let ov = state.overflowed.remove(&target_key);
+        let dirty_ov = state.dirty_cmd_overflow.remove(&target_key);
+        let removed = state.detach_key(&target_key);
+        if is_define {
+            self.flush_detached(removed, ov, dirty_ov);
+        }
+        let mut keys = BTreeSet::new();
+        keys.insert(target_key.clone());
+        let mut group = Group {
+            keys,
+            worlds: CandidateSet::default(),
+        };
+        for orig in targets {
+            let mut w = BTreeMap::new();
+            w.insert(target_key.clone(), SingleVal::CmdAlias(orig));
+            insert_world_into(&mut group, w, &mut state.overflowed, &mut state.dirty_cmd_overflow);
+        }
+        state.groups.push(group);
         state.groups.sort();
     }
 
@@ -2867,17 +3014,17 @@ impl FlowScanner<'_, '_, '_> {
         if src_key == target_key {
             return;
         }
+        let ov = state.overflowed.remove(&target_key);
+        let dirty_ov = state.dirty_cmd_overflow.remove(&target_key);
         let removed = state.detach_key(&target_key);
         if is_define {
-            for prev in removed {
-                self.flush_cmd_val(prev);
-            }
+            self.flush_detached(removed, ov, dirty_ov);
         }
-        let src_ov = state.overflowed.remove(&src_key);
-        if src_ov {
+        if state.overflowed.remove(&src_key) {
             state.overflowed.insert(target_key.clone());
-        } else {
-            state.overflowed.remove(&target_key);
+        }
+        if state.dirty_cmd_overflow.remove(&src_key) {
+            state.dirty_cmd_overflow.insert(target_key.clone());
         }
         let Some(idx) = state.group_of(&src_key) else {
             self.set_singleton(target, is_define, SingleVal::Unknown, state);
@@ -2897,7 +3044,12 @@ impl FlowScanner<'_, '_, '_> {
             if let Some(val) = w.remove(&src_key) {
                 w.insert(target_key.clone(), val);
             }
-            insert_world_into(&mut rebuilt, w, &mut state.overflowed);
+            insert_world_into(
+                &mut rebuilt,
+                w,
+                &mut state.overflowed,
+                &mut state.dirty_cmd_overflow,
+            );
         }
         state.groups.push(rebuilt);
         state.groups.sort();
@@ -3020,84 +3172,106 @@ impl FlowScanner<'_, '_, '_> {
         (a_start, a_end): (usize, usize),
         state: &mut FlowState,
     ) {
-        let Some(cmd_key) = state.find_key(cmd_var) else {
+        let cmd_keys = state.resolve_cmd_keys(cmd_var);
+        if cmd_keys.is_empty() {
             self.scan_expr(a_start, a_end, state);
             return;
-        };
+        }
         match self.classify_path_expr(state, a_start, a_end, true) {
             Some((_, _, Some((src_key, after)))) => {
-                let Some(idx) = state.ensure_same_group(&cmd_key, &src_key) else {
-                    return;
-                };
-                let src_ov = state.overflowed.contains(&src_key);
-                if src_ov {
-                    state.overflowed.insert(cmd_key.clone());
-                }
-                let g = state.groups.remove(idx);
-                let mut rebuilt = Group {
-                    keys: g.keys,
-                    worlds: CandidateSet {
-                        items: BTreeSet::new(),
-                        overflow: g.worlds.overflow,
-                    },
-                };
-                for mut w in g.worlds.items {
-                    let resolved = self.eval_var_in_world(&w, &src_key, after, a_end);
-                    let new_cwd = resolved.and_then(|(val, _)| val.resolve(&self.env.unit_dir));
-                    if let Some(SingleVal::Command { cwd, dirty, .. }) = w.get_mut(&cmd_key) {
-                        *cwd = new_cwd;
-                        *dirty = true;
+                for cmd_key in cmd_keys {
+                    let Some(idx) = state.ensure_same_group(&cmd_key, &src_key) else {
+                        continue;
+                    };
+                    if state.overflowed.contains(&src_key) {
+                        state.overflowed.insert(cmd_key.clone());
                     }
-                    insert_world_into(&mut rebuilt, w, &mut state.overflowed);
+                    let g = state.groups.remove(idx);
+                    let mut rebuilt = Group {
+                        keys: g.keys,
+                        worlds: CandidateSet {
+                            items: BTreeSet::new(),
+                            overflow: g.worlds.overflow,
+                        },
+                    };
+                    for mut w in g.worlds.items {
+                        let resolved = self.eval_var_in_world(&w, &src_key, after, a_end);
+                        let new_cwd =
+                            resolved.and_then(|(val, _)| val.resolve(&self.env.unit_dir));
+                        if let Some(SingleVal::Command { cwd, dirty, .. }) = w.get_mut(&cmd_key) {
+                            *cwd = new_cwd;
+                            *dirty = true;
+                        }
+                        insert_world_into(
+                            &mut rebuilt,
+                            w,
+                            &mut state.overflowed,
+                            &mut state.dirty_cmd_overflow,
+                        );
+                    }
+                    state.groups.push(rebuilt);
+                    state.groups.sort();
                 }
-                state.groups.push(rebuilt);
-                state.groups.sort();
             }
             Some((const_val, _, None)) => {
                 let new_cwd = const_val.and_then(|(val, _)| val.resolve(&self.env.unit_dir));
-                let Some(idx) = state.group_of(&cmd_key) else {
-                    return;
-                };
-                let g = state.groups.remove(idx);
-                let mut rebuilt = Group {
-                    keys: g.keys,
-                    worlds: CandidateSet {
-                        items: BTreeSet::new(),
-                        overflow: g.worlds.overflow,
-                    },
-                };
-                for mut w in g.worlds.items {
-                    if let Some(SingleVal::Command { cwd, dirty, .. }) = w.get_mut(&cmd_key) {
-                        *cwd = new_cwd.clone();
-                        *dirty = true;
+                for cmd_key in cmd_keys {
+                    let Some(idx) = state.group_of(&cmd_key) else {
+                        continue;
+                    };
+                    let g = state.groups.remove(idx);
+                    let mut rebuilt = Group {
+                        keys: g.keys,
+                        worlds: CandidateSet {
+                            items: BTreeSet::new(),
+                            overflow: g.worlds.overflow,
+                        },
+                    };
+                    for mut w in g.worlds.items {
+                        if let Some(SingleVal::Command { cwd, dirty, .. }) = w.get_mut(&cmd_key) {
+                            *cwd = new_cwd.clone();
+                            *dirty = true;
+                        }
+                        insert_world_into(
+                            &mut rebuilt,
+                            w,
+                            &mut state.overflowed,
+                            &mut state.dirty_cmd_overflow,
+                        );
                     }
-                    insert_world_into(&mut rebuilt, w, &mut state.overflowed);
+                    state.groups.push(rebuilt);
+                    state.groups.sort();
                 }
-                state.groups.push(rebuilt);
-                state.groups.sort();
             }
             None => {
                 self.scan_expr(a_start, a_end, state);
-                let Some(idx) = state.group_of(&cmd_key) else {
-                    return;
-                };
-                let g = state.groups.remove(idx);
-                let mut rebuilt = Group {
-                    keys: g.keys,
-                    worlds: CandidateSet {
-                        items: BTreeSet::new(),
-                        overflow: g.worlds.overflow,
-                    },
-                };
-                for mut w in g.worlds.items {
-                    if let Some(SingleVal::Command { cwd, dirty, .. }) = w.get_mut(&cmd_key) {
-                        *cwd = None;
-                        *dirty = true;
+                for cmd_key in cmd_keys {
+                    let Some(idx) = state.group_of(&cmd_key) else {
+                        continue;
+                    };
+                    let g = state.groups.remove(idx);
+                    let mut rebuilt = Group {
+                        keys: g.keys,
+                        worlds: CandidateSet {
+                            items: BTreeSet::new(),
+                            overflow: g.worlds.overflow,
+                        },
+                    };
+                    for mut w in g.worlds.items {
+                        if let Some(SingleVal::Command { cwd, dirty, .. }) = w.get_mut(&cmd_key) {
+                            *cwd = None;
+                            *dirty = true;
+                        }
+                        insert_world_into(
+                            &mut rebuilt,
+                            w,
+                            &mut state.overflowed,
+                            &mut state.dirty_cmd_overflow,
+                        );
                     }
-                    insert_world_into(&mut rebuilt, w, &mut state.overflowed);
+                    state.groups.push(rebuilt);
+                    state.groups.sort();
                 }
-                state.groups.push(rebuilt);
-                state.groups.sort();
             }
         }
     }
@@ -3108,96 +3282,116 @@ impl FlowScanner<'_, '_, '_> {
         (a_start, a_end): (usize, usize),
         state: &mut FlowState,
     ) {
-        let Some(cmd_key) = state.find_key(cmd_var) else {
+        let cmd_keys = state.resolve_cmd_keys(cmd_var);
+        if cmd_keys.is_empty() {
             self.scan_expr(a_start, a_end, state);
             return;
-        };
+        }
         match self.classify_path_expr(state, a_start, a_end, true) {
             Some((_, _, Some((src_key, after)))) => {
-                let Some(idx) = state.ensure_same_group(&cmd_key, &src_key) else {
-                    return;
-                };
                 let src_ov = state.overflowed.contains(&src_key);
-                let g = state.groups.remove(idx);
-                let mut rebuilt = Group {
-                    keys: g.keys,
-                    worlds: CandidateSet {
-                        items: BTreeSet::new(),
-                        overflow: g.worlds.overflow,
-                    },
-                };
-                for mut w in g.worlds.items {
-                    let resolved = self.eval_var_in_world(&w, &src_key, after, a_end);
-                    if let Some(SingleVal::Command { args, dirty, .. }) = w.get_mut(&cmd_key) {
-                        if let Some(pair) = resolved {
-                            args.insert(pair);
-                            *dirty = true;
+                for cmd_key in cmd_keys {
+                    let Some(idx) = state.ensure_same_group(&cmd_key, &src_key) else {
+                        continue;
+                    };
+                    let g = state.groups.remove(idx);
+                    let mut rebuilt = Group {
+                        keys: g.keys,
+                        worlds: CandidateSet {
+                            items: BTreeSet::new(),
+                            overflow: g.worlds.overflow,
+                        },
+                    };
+                    for mut w in g.worlds.items {
+                        let resolved = self.eval_var_in_world(&w, &src_key, after, a_end);
+                        if let Some(SingleVal::Command { args, dirty, .. }) = w.get_mut(&cmd_key) {
+                            if let Some(pair) = resolved {
+                                args.insert(pair);
+                                *dirty = true;
+                            }
+                            if src_ov {
+                                args.overflow = true;
+                                *dirty = true;
+                            }
                         }
-                        if src_ov {
-                            args.overflow = true;
-                            *dirty = true;
-                        }
+                        insert_world_into(
+                            &mut rebuilt,
+                            w,
+                            &mut state.overflowed,
+                            &mut state.dirty_cmd_overflow,
+                        );
                     }
-                    insert_world_into(&mut rebuilt, w, &mut state.overflowed);
+                    state.groups.push(rebuilt);
+                    state.groups.sort();
                 }
-                state.groups.push(rebuilt);
-                state.groups.sort();
             }
             Some((const_val, _, None)) => {
                 let Some(pair) = const_val else {
                     return;
                 };
-                let Some(idx) = state.group_of(&cmd_key) else {
-                    return;
-                };
-                let g = state.groups.remove(idx);
-                let mut rebuilt = Group {
-                    keys: g.keys,
-                    worlds: CandidateSet {
-                        items: BTreeSet::new(),
-                        overflow: g.worlds.overflow,
-                    },
-                };
-                for mut w in g.worlds.items {
-                    if let Some(SingleVal::Command { args, dirty, .. }) = w.get_mut(&cmd_key) {
-                        args.insert(pair.clone());
-                        *dirty = true;
+                for cmd_key in cmd_keys {
+                    let Some(idx) = state.group_of(&cmd_key) else {
+                        continue;
+                    };
+                    let g = state.groups.remove(idx);
+                    let mut rebuilt = Group {
+                        keys: g.keys,
+                        worlds: CandidateSet {
+                            items: BTreeSet::new(),
+                            overflow: g.worlds.overflow,
+                        },
+                    };
+                    for mut w in g.worlds.items {
+                        if let Some(SingleVal::Command { args, dirty, .. }) = w.get_mut(&cmd_key) {
+                            args.insert(pair.clone());
+                            *dirty = true;
+                        }
+                        insert_world_into(
+                            &mut rebuilt,
+                            w,
+                            &mut state.overflowed,
+                            &mut state.dirty_cmd_overflow,
+                        );
                     }
-                    insert_world_into(&mut rebuilt, w, &mut state.overflowed);
+                    state.groups.push(rebuilt);
+                    state.groups.sort();
                 }
-                state.groups.push(rebuilt);
-                state.groups.sort();
             }
             None => self.scan_expr(a_start, a_end, state),
         }
     }
 
     fn exec_cmd_var(&mut self, cmd_var: &str, off: usize, state: &mut FlowState) {
-        let Some(cmd_key) = state.find_key(cmd_var) else {
-            return;
-        };
-        let Some(idx) = state.group_of(&cmd_key) else {
-            return;
-        };
-        let g = state.groups.remove(idx);
-        let mut rebuilt = Group {
-            keys: g.keys,
-            worlds: CandidateSet {
-                items: BTreeSet::new(),
-                overflow: g.worlds.overflow,
-            },
-        };
-        for mut w in g.worlds.items {
-            if let Some(val) = w.get_mut(&cmd_key) {
-                self.check_command_val(val, off, false);
+        for cmd_key in state.resolve_cmd_keys(cmd_var) {
+            let Some(idx) = state.group_of(&cmd_key) else {
+                continue;
+            };
+            let g = state.groups.remove(idx);
+            let mut rebuilt = Group {
+                keys: g.keys,
+                worlds: CandidateSet {
+                    items: BTreeSet::new(),
+                    overflow: g.worlds.overflow,
+                },
+            };
+            for mut w in g.worlds.items {
+                if let Some(val) = w.get_mut(&cmd_key) {
+                    self.check_command_val(val, off, false);
+                }
+                insert_world_into(
+                    &mut rebuilt,
+                    w,
+                    &mut state.overflowed,
+                    &mut state.dirty_cmd_overflow,
+                );
             }
-            insert_world_into(&mut rebuilt, w, &mut state.overflowed);
+            if state.overflowed.contains(&cmd_key) {
+                self.record_overflow(off, "Command state");
+                state.dirty_cmd_overflow.remove(&cmd_key);
+            }
+            state.groups.push(rebuilt);
+            state.groups.sort();
         }
-        if state.overflowed.contains(&cmd_key) {
-            self.record_overflow(off, "Command state");
-        }
-        state.groups.push(rebuilt);
-        state.groups.sort();
     }
 
     fn handle_fs_call(
@@ -3327,16 +3521,17 @@ impl FlowScanner<'_, '_, '_> {
                             .unwrap_or_else(|| (0, target.to_owned()))
                     };
                     if let Some(tmp_key) = state.find_key(tmp) {
+                        let ov = state.overflowed.remove(&target_key);
+                        let dirty_ov = state.dirty_cmd_overflow.remove(&target_key);
                         let removed = state.detach_key(&target_key);
                         if is_define {
-                            for prev in removed {
-                                self.flush_cmd_val(prev);
-                            }
+                            self.flush_detached(removed, ov, dirty_ov);
                         }
                         if state.overflowed.remove(&tmp_key) {
                             state.overflowed.insert(target_key.clone());
-                        } else {
-                            state.overflowed.remove(&target_key);
+                        }
+                        if state.dirty_cmd_overflow.remove(&tmp_key) {
+                            state.dirty_cmd_overflow.insert(target_key.clone());
                         }
                         if let Some(idx) = state.group_of(&tmp_key) {
                             let mut g = state.groups.remove(idx);
@@ -3353,7 +3548,12 @@ impl FlowScanner<'_, '_, '_> {
                                 if let Some(val) = w.remove(&tmp_key) {
                                     w.insert(target_key.clone(), val);
                                 }
-                                insert_world_into(&mut rebuilt, w, &mut state.overflowed);
+                                insert_world_into(
+                                    &mut rebuilt,
+                                    w,
+                                    &mut state.overflowed,
+                                    &mut state.dirty_cmd_overflow,
+                                );
                             }
                             state.groups.push(rebuilt);
                             state.groups.sort();
@@ -3367,26 +3567,31 @@ impl FlowScanner<'_, '_, '_> {
                 return;
             }
         }
-        // Chained builder mutation returning `&mut Command` / `&mut OpenOptions`, e.g.
-        // `let c = c.arg("../cap/unit.toml");`.
-        if let Some(src) = ident_at(self.env.code, pos, end)
+        // Chained builder mutation or reference returning `&mut Command` / `&mut OpenOptions`,
+        // e.g. `let alias = c.arg("local");` or `let alias = &mut c;`, versus ownership move
+        // `let moved = c;`.
+        let ref_pos = strip_ref_prefix(self.env.code, self.env.no_comments, pos, end);
+        let is_ref = ref_pos != pos;
+        if let Some(src) = ident_at(self.env.code, ref_pos, end)
             && (state.has_command(src) || state.has_open_options(src))
         {
-            let calls = method_chain(self.env.code, pos + src.len());
+            let calls = method_chain(self.env.code, ref_pos + src.len());
             let chain_end = calls
                 .iter()
                 .take_while(|&&(_, _, a_end, _)| a_end < end)
                 .last()
-                .map_or(pos + src.len(), |&(_, _, a_end, _)| a_end + 1);
+                .map_or(ref_pos + src.len(), |&(_, _, a_end, _)| a_end + 1);
             let trailing_empty = self.env.code[chain_end..end]
                 .trim_matches(|c: char| c.is_whitespace() || c == '?')
                 .is_empty();
             if state.has_command(src) {
                 let mut pure_builder = trailing_empty;
+                let mut applied_calls = false;
                 for &(name, a_start, a_end, off) in &calls {
                     if a_end >= end {
                         break;
                     }
+                    applied_calls = true;
                     if name == "current_dir" {
                         self.apply_cmd_cwd_span(src, (a_start, a_end), state);
                     } else if name == "arg" {
@@ -3405,7 +3610,16 @@ impl FlowScanner<'_, '_, '_> {
                     self.scan_expr(chain_end, end, state);
                 }
                 if pure_builder {
-                    self.move_key_to(src, target, is_define, state);
+                    if applied_calls || is_ref {
+                        let targets = state.resolve_cmd_keys(src);
+                        if targets.is_empty() {
+                            self.set_singleton(target, is_define, SingleVal::Unknown, state);
+                        } else {
+                            self.set_cmd_alias(target, is_define, targets, state);
+                        }
+                    } else {
+                        self.move_key_to(src, target, is_define, state);
+                    }
                 } else {
                     self.set_singleton(target, is_define, SingleVal::Unknown, state);
                 }
@@ -3443,11 +3657,11 @@ impl FlowScanner<'_, '_, '_> {
                 let target_key = state.target_key(target, is_define);
                 let src_ov = state.overflowed.contains(&src_key);
                 if target_key != src_key {
+                    let ov = state.overflowed.remove(&target_key);
+                    let dirty_ov = state.dirty_cmd_overflow.remove(&target_key);
                     let removed = state.detach_key(&target_key);
                     if is_define {
-                        for prev in removed {
-                            self.flush_cmd_val(prev);
-                        }
+                        self.flush_detached(removed, ov, dirty_ov);
                     }
                 }
                 if let Some(idx) = state.group_of(&src_key) {
@@ -3474,7 +3688,12 @@ impl FlowScanner<'_, '_, '_> {
                             None => SingleVal::Unknown,
                         };
                         w.insert(target_key.clone(), sv);
-                        insert_world_into(&mut rebuilt, w, &mut state.overflowed);
+                        insert_world_into(
+                            &mut rebuilt,
+                            w,
+                            &mut state.overflowed,
+                            &mut state.dirty_cmd_overflow,
+                        );
                     }
                     state.groups.push(rebuilt);
                     state.groups.sort();
@@ -3482,6 +3701,7 @@ impl FlowScanner<'_, '_, '_> {
                 if derived && src_ov {
                     self.record_overflow(pos, "path expression");
                 }
+                state.dirty_cmd_overflow.remove(&target_key);
                 if src_ov {
                     state.overflowed.insert(target_key);
                 } else {
@@ -3507,73 +3727,84 @@ impl FlowScanner<'_, '_, '_> {
         self.set_singleton(target, is_define, SingleVal::Unknown, state);
     }
 
-    /// Evaluate a boolean / `let`-chain condition `env.code[start..end]` with exact `&&` and
-    /// `||` short-circuiting. Returns `(arm_true_state, false_fallthrough_state)` where
-    /// `arm_true_state` ALREADY has its inner scope pushed with any `if let` bindings defined.
+    /// Evaluate a boolean / `let`-chain condition `env.code[start..end]` with exact `&&`,
+    /// `||`, `!`, and parenthesized short-circuiting. Returns
+    /// `(arm_true_state, false_fallthrough_state)` where `arm_true_state` ALREADY has its
+    /// inner scope pushed with any `if let` bindings defined.
     fn eval_cond(&mut self, start: usize, end: usize, state: &FlowState) -> (FlowState, FlowState) {
-        let mut true_arms = Vec::new();
-        let mut cur_false = state.clone();
-        for (or_s, or_e) in split_top_op(self.env.code, start, end, b"||") {
-            let mut and_cur = cur_false.clone();
-            let mut arm_state = cur_false.clone();
-            arm_state.push_scope();
-            let mut and_false_exits = Vec::new();
-            for (seg_s, seg_e) in split_top_op(self.env.code, or_s, or_e, b"&&") {
-                let p = rust_source::skip_space(self.env.code, seg_s);
-                if p >= seg_e {
-                    continue;
-                }
-                if ident_at(self.env.code, p, seg_e) == Some("let") {
-                    let mut cur = rust_source::skip_space(self.env.code, p + 3);
-                    if ident_at(self.env.code, cur, seg_e) == Some("mut") {
-                        cur = rust_source::skip_space(self.env.code, cur + 3);
-                    }
-                    if let Some(ident) = ident_at(self.env.code, cur, seg_e) {
-                        let after_ident = rust_source::skip_space(self.env.code, cur + ident.len());
-                        let simple = self
-                            .env
-                            .code
-                            .as_bytes()
-                            .get(after_ident)
-                            .is_some_and(|&b| b == b'=' || b == b':');
-                        if simple
-                            && let Some(eq) = find_assign_eq(self.env.code, after_ident, seg_e)
-                        {
-                            if ident == "_" {
-                                self.scan_expr(eq + 1, seg_e, &mut arm_state);
-                            } else {
-                                self.eval_and_bind(ident, true, eq + 1, seg_e, &mut arm_state);
-                            }
-                            let mut popped = arm_state.clone();
-                            popped.drop_top_scope();
-                            and_cur = popped;
-                            and_false_exits.push(and_cur.clone());
-                            continue;
-                        }
-                    }
-                    if let Some(eq) = find_assign_eq(self.env.code, p + 3, seg_e) {
-                        self.scan_expr(eq + 1, seg_e, &mut arm_state);
-                    }
-                    let mut popped = arm_state.clone();
-                    popped.drop_top_scope();
-                    and_cur = popped;
-                    and_false_exits.push(and_cur.clone());
-                    continue;
-                }
-                self.scan_expr(p, seg_e, &mut arm_state);
-                let mut popped = arm_state.clone();
-                popped.drop_top_scope();
-                and_cur = popped;
-                and_false_exits.push(and_cur.clone());
-            }
-            true_arms.push(arm_state);
-            cur_false = if and_false_exits.is_empty() {
-                and_cur
-            } else {
-                FlowState::merge(and_false_exits)
-            };
+        let mut scoped = state.clone();
+        scoped.push_scope();
+        let (true_state, mut false_state) = self.eval_cond_inner(start, end, &scoped);
+        false_state.drop_top_scope();
+        (true_state, false_state)
+    }
+
+    fn eval_cond_inner(
+        &mut self,
+        start: usize,
+        end: usize,
+        state: &FlowState,
+    ) -> (FlowState, FlowState) {
+        let (s, e) = strip_outer_parens(self.env.code, start, end);
+        if s >= e {
+            return (state.clone(), state.clone());
         }
-        (FlowState::merge(true_arms), cur_false)
+        let or_parts = split_top_op(self.env.code, s, e, b"||");
+        if or_parts.len() > 1 {
+            let mut true_exits = Vec::new();
+            let mut cur = state.clone();
+            for (os, oe) in or_parts {
+                let (t, f) = self.eval_cond_inner(os, oe, &cur);
+                true_exits.push(t);
+                cur = f;
+            }
+            return (FlowState::merge(true_exits), cur);
+        }
+        let and_parts = split_top_op(self.env.code, s, e, b"&&");
+        if and_parts.len() > 1 {
+            let mut false_exits = Vec::new();
+            let mut cur = state.clone();
+            for (as_, ae) in and_parts {
+                let (t, f) = self.eval_cond_inner(as_, ae, &cur);
+                false_exits.push(f);
+                cur = t;
+            }
+            return (cur, FlowState::merge(false_exits));
+        }
+        if self.env.code.as_bytes()[s] == b'!' {
+            let (t, f) = self.eval_cond_inner(s + 1, e, state);
+            return (f, t);
+        }
+        let mut next = state.clone();
+        if ident_at(self.env.code, s, e) == Some("let") {
+            let mut cur = rust_source::skip_space(self.env.code, s + 3);
+            if ident_at(self.env.code, cur, e) == Some("mut") {
+                cur = rust_source::skip_space(self.env.code, cur + 3);
+            }
+            if let Some(ident) = ident_at(self.env.code, cur, e) {
+                let after_ident = rust_source::skip_space(self.env.code, cur + ident.len());
+                let simple = self
+                    .env
+                    .code
+                    .as_bytes()
+                    .get(after_ident)
+                    .is_some_and(|&b| b == b'=' || b == b':');
+                if simple && let Some(eq) = find_assign_eq(self.env.code, after_ident, e) {
+                    if ident == "_" {
+                        self.scan_expr(eq + 1, e, &mut next);
+                    } else {
+                        self.eval_and_bind(ident, true, eq + 1, e, &mut next);
+                    }
+                    return (next.clone(), next);
+                }
+            }
+            if let Some(eq) = find_assign_eq(self.env.code, s + 3, e) {
+                self.scan_expr(eq + 1, e, &mut next);
+            }
+            return (next.clone(), next);
+        }
+        self.scan_expr(s, e, &mut next);
+        (next.clone(), next)
     }
 
     fn scan_if_chain(
@@ -3762,18 +3993,20 @@ impl FlowScanner<'_, '_, '_> {
     fn scan_loop_like(
         &mut self,
         kw: &str,
+        label: Option<&str>,
         start: usize,
         end: usize,
         state: &mut FlowState,
-    ) -> (usize, bool) {
+    ) -> (usize, BlockOutcome) {
         let after_kw = start + kw.len();
         let Some((b'{', open)) = find_expr_end(self.env.code, after_kw, end) else {
-            return (end, true);
+            return (end, BlockOutcome::fallthrough());
         };
         let Some(close) = rust_source::matching_delimiter(self.env.code, open, b'{', b'}') else {
-            return (end, true);
+            return (end, BlockOutcome::fallthrough());
         };
         let close = close.min(end);
+        let matches_loop = |t: &Option<String>| t.is_none() || t.as_deref() == label;
         if kw == "for"
             && let Some(m) = re!(r"\bin\b").find(&self.env.code[after_kw..open])
         {
@@ -3798,7 +4031,11 @@ impl FlowScanner<'_, '_, '_> {
                 self.pop_scope(&mut body_state);
                 back_edges.push(body_state);
             }
-            back_edges.extend(out.continues);
+            for (c_lbl, c_state) in out.continues {
+                if matches_loop(&c_lbl) {
+                    back_edges.push(c_state);
+                }
+            }
             if back_edges.is_empty() {
                 break;
             }
@@ -3826,6 +4063,11 @@ impl FlowScanner<'_, '_, '_> {
         if out.falls_through {
             self.pop_scope(&mut body_state);
         }
+        let mut loop_out = BlockOutcome {
+            falls_through: false,
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        };
         let mut exits = Vec::new();
         if kw == "while" {
             if let Some(f) = cond_false {
@@ -3834,17 +4076,30 @@ impl FlowScanner<'_, '_, '_> {
         } else if kw == "for" {
             exits.push(head);
         }
-        exits.extend(out.breaks);
-        if exits.is_empty() {
-            return (close + 1, false);
+        for (b_lbl, b_state) in out.breaks {
+            if matches_loop(&b_lbl) {
+                exits.push(b_state);
+            } else {
+                loop_out.breaks.push((b_lbl, b_state));
+            }
         }
-        *state = FlowState::merge(exits);
-        (close + 1, true)
+        for (c_lbl, c_state) in out.continues {
+            if !matches_loop(&c_lbl) {
+                loop_out.continues.push((c_lbl, c_state));
+            }
+        }
+        if !exits.is_empty() {
+            *state = FlowState::merge(exits);
+            loop_out.falls_through = true;
+        }
+        (close + 1, loop_out)
     }
 
     fn scan_block(&mut self, start: usize, end: usize, state: &mut FlowState) -> BlockOutcome {
         let bytes = self.env.code.as_bytes();
         let mut outcome = BlockOutcome::fallthrough();
+        let mut pending_cfg = false;
+        let mut pending_label: Option<String> = None;
         let mut pos = start;
         while pos < end {
             pos = rust_source::skip_space(self.env.code, pos);
@@ -3853,12 +4108,15 @@ impl FlowScanner<'_, '_, '_> {
             }
             let prev_pos = pos;
             if bytes[pos] == b';' {
+                pending_cfg = false;
+                pending_label = None;
                 pos += 1;
                 continue;
             }
             if bytes[pos] == b'#' {
                 let mut cur = pos + 1;
-                if bytes.get(cur) == Some(&b'!') {
+                let is_inner = bytes.get(cur) == Some(&b'!');
+                if is_inner {
                     cur += 1;
                 }
                 cur = rust_source::skip_space(self.env.code, cur);
@@ -3867,6 +4125,10 @@ impl FlowScanner<'_, '_, '_> {
                     && let Some(close) =
                         rust_source::matching_delimiter(self.env.code, cur, b'[', b']')
                 {
+                    let attr = self.env.code[cur + 1..close].trim_start();
+                    if !is_inner && re!(r"^cfg\s*\(").is_match(attr) {
+                        pending_cfg = true;
+                    }
                     pos = (close + 1).min(end);
                     continue;
                 }
@@ -3878,8 +4140,10 @@ impl FlowScanner<'_, '_, '_> {
                 while cur < end && (bytes[cur].is_ascii_alphanumeric() || bytes[cur] == b'_') {
                     cur += 1;
                 }
+                let name_end = cur;
                 cur = rust_source::skip_space(self.env.code, cur);
-                if cur < end && bytes[cur] == b':' {
+                if name_end > pos + 1 && cur < end && bytes[cur] == b':' {
+                    pending_label = Some(self.env.code[pos + 1..name_end].to_owned());
                     pos = cur + 1;
                     continue;
                 }
@@ -3887,17 +4151,35 @@ impl FlowScanner<'_, '_, '_> {
             if bytes[pos] == b'{' {
                 if let Some(close) = rust_source::matching_delimiter(self.env.code, pos, b'{', b'}')
                 {
+                    let is_cfg = std::mem::take(&mut pending_cfg);
+                    let label = pending_label.take();
                     let close = close.min(end);
-                    state.push_scope();
-                    let mut inner = self.scan_block(pos + 1, close, state);
+                    let mut block_state = state.clone();
+                    block_state.push_scope();
+                    let mut inner = self.scan_block(pos + 1, close, &mut block_state);
                     self.unwind_outcome(&mut inner);
-                    outcome.breaks.extend(inner.breaks);
+                    let mut exits = if is_cfg {
+                        vec![state.clone()]
+                    } else {
+                        Vec::new()
+                    };
+                    if inner.falls_through {
+                        self.pop_scope(&mut block_state);
+                        exits.push(block_state);
+                    }
+                    for (b_lbl, b_state) in inner.breaks {
+                        if label.is_some() && b_lbl == label {
+                            exits.push(b_state);
+                        } else {
+                            outcome.breaks.push((b_lbl, b_state));
+                        }
+                    }
                     outcome.continues.extend(inner.continues);
-                    if !inner.falls_through {
+                    if exits.is_empty() {
                         outcome.falls_through = false;
                         break;
                     }
-                    self.pop_scope(state);
+                    *state = FlowState::merge(exits);
                     pos = close + 1;
                     continue;
                 }
@@ -3921,6 +4203,8 @@ impl FlowScanner<'_, '_, '_> {
                     }
                     "extern" => {
                         if ident_at(self.env.code, after, end) == Some("crate") {
+                            pending_cfg = false;
+                            pending_label = None;
                             let semi = find_stmt_semi(self.env.code, after, end).unwrap_or(end);
                             pos = (semi + 1).min(end);
                             continue;
@@ -3954,6 +4238,8 @@ impl FlowScanner<'_, '_, '_> {
                     }
                     "fn" | "mod" | "impl" | "trait" => {
                         if let Some((term, term_pos)) = find_item_body(self.env.code, after, end) {
+                            pending_cfg = false;
+                            pending_label = None;
                             if term == b'{'
                                 && let Some(close) = rust_source::matching_delimiter(
                                     self.env.code,
@@ -3977,6 +4263,8 @@ impl FlowScanner<'_, '_, '_> {
                     }
                     "struct" | "enum" | "union" => {
                         if let Some((term, term_pos)) = find_item_body(self.env.code, after, end) {
+                            pending_cfg = false;
+                            pending_label = None;
                             if term == b'{'
                                 && let Some(close) = rust_source::matching_delimiter(
                                     self.env.code,
@@ -3993,6 +4281,8 @@ impl FlowScanner<'_, '_, '_> {
                         }
                     }
                     "use" | "type" => {
+                        pending_cfg = false;
+                        pending_label = None;
                         let semi = find_stmt_semi(self.env.code, after, end).unwrap_or(end);
                         pos = (semi + 1).min(end);
                         continue;
@@ -4011,6 +4301,8 @@ impl FlowScanner<'_, '_, '_> {
                                 open_b,
                                 close_b,
                             ) {
+                                pending_cfg = false;
+                                pending_label = None;
                                 let close = close.min(end);
                                 let mut fresh = FlowState::new();
                                 self.scan_expr(delim + 1, close, &mut fresh);
@@ -4021,7 +4313,21 @@ impl FlowScanner<'_, '_, '_> {
                         }
                     }
                     "return" => {
+                        let is_cfg = std::mem::take(&mut pending_cfg);
+                        pending_label = None;
                         let stmt_end = find_stmt_end(self.env.code, after, end);
+                        if is_cfg {
+                            let mut cfg_state = state.clone();
+                            if after < stmt_end {
+                                self.scan_expr(after, stmt_end, &mut cfg_state);
+                            }
+                            pos = if stmt_end < end && bytes[stmt_end] == b';' {
+                                stmt_end + 1
+                            } else {
+                                stmt_end
+                            };
+                            continue;
+                        }
                         if after < stmt_end {
                             self.scan_expr(after, stmt_end, state);
                         }
@@ -4029,43 +4335,78 @@ impl FlowScanner<'_, '_, '_> {
                         break;
                     }
                     "break" => {
-                        let mut cur = after;
-                        if cur < end && bytes[cur] == b'\'' {
-                            cur += 1;
-                            while cur < end
-                                && (bytes[cur].is_ascii_alphanumeric() || bytes[cur] == b'_')
-                            {
-                                cur += 1;
-                            }
-                            cur = rust_source::skip_space(self.env.code, cur);
-                        }
+                        let is_cfg = std::mem::take(&mut pending_cfg);
+                        pending_label = None;
+                        let (target_label, cur) = parse_opt_label(self.env.code, after, end);
                         let stmt_end = find_stmt_end(self.env.code, cur, end);
+                        if is_cfg {
+                            let mut cfg_state = state.clone();
+                            if cur < stmt_end {
+                                self.scan_expr(cur, stmt_end, &mut cfg_state);
+                            }
+                            outcome.breaks.push((target_label, cfg_state));
+                            pos = if stmt_end < end && bytes[stmt_end] == b';' {
+                                stmt_end + 1
+                            } else {
+                                stmt_end
+                            };
+                            continue;
+                        }
                         if cur < stmt_end {
                             self.scan_expr(cur, stmt_end, state);
                         }
-                        outcome.breaks.push(state.clone());
+                        outcome.breaks.push((target_label, state.clone()));
                         outcome.falls_through = false;
                         break;
                     }
                     "continue" => {
-                        outcome.continues.push(state.clone());
+                        let is_cfg = std::mem::take(&mut pending_cfg);
+                        pending_label = None;
+                        let (target_label, cur) = parse_opt_label(self.env.code, after, end);
+                        let stmt_end = find_stmt_end(self.env.code, cur, end);
+                        outcome.continues.push((target_label, state.clone()));
+                        if is_cfg {
+                            pos = if stmt_end < end && bytes[stmt_end] == b';' {
+                                stmt_end + 1
+                            } else {
+                                stmt_end
+                            };
+                            continue;
+                        }
                         outcome.falls_through = false;
                         break;
                     }
                     "panic" | "unreachable" | "todo" | "unimplemented"
                         if after < end && bytes[after] == b'!' =>
                     {
+                        let is_cfg = std::mem::take(&mut pending_cfg);
+                        pending_label = None;
                         let stmt_end = find_stmt_end(self.env.code, pos, end);
+                        if is_cfg {
+                            let mut cfg_state = state.clone();
+                            self.scan_expr(pos, stmt_end, &mut cfg_state);
+                            pos = if stmt_end < end && bytes[stmt_end] == b';' {
+                                stmt_end + 1
+                            } else {
+                                stmt_end
+                            };
+                            continue;
+                        }
                         self.scan_expr(pos, stmt_end, state);
                         outcome.falls_through = false;
                         break;
                     }
                     "let" => {
+                        let is_cfg = std::mem::take(&mut pending_cfg);
+                        pending_label = None;
                         let semi = find_stmt_semi(self.env.code, after, end).unwrap_or(end);
                         let mut cur = after;
                         if ident_at(self.env.code, cur, semi) == Some("mut") {
                             cur = rust_source::skip_space(self.env.code, cur + 3);
                         }
+                        let mut cfg_state = is_cfg.then(|| state.clone());
+                        let dst = cfg_state.as_mut().unwrap_or(state);
+                        let mut bound = false;
                         if let Some(ident) = ident_at(self.env.code, cur, semi) {
                             let after_ident =
                                 rust_source::skip_space(self.env.code, cur + ident.len());
@@ -4074,39 +4415,75 @@ impl FlowScanner<'_, '_, '_> {
                             if simple {
                                 if let Some(eq) = find_assign_eq(self.env.code, after_ident, semi) {
                                     if ident == "_" {
-                                        self.scan_expr(eq + 1, semi, state);
+                                        self.scan_expr(eq + 1, semi, dst);
                                     } else {
-                                        self.eval_and_bind(ident, true, eq + 1, semi, state);
+                                        self.eval_and_bind(ident, true, eq + 1, semi, dst);
                                     }
                                 } else if ident != "_" {
-                                    self.set_singleton(ident, true, SingleVal::Uninit, state);
+                                    self.set_singleton(ident, true, SingleVal::Uninit, dst);
                                 }
-                                pos = (semi + 1).min(end);
-                                continue;
+                                bound = true;
                             }
                         }
-                        if let Some(eq) = find_assign_eq(self.env.code, after, semi) {
-                            self.scan_expr(eq + 1, semi, state);
+                        if !bound && let Some(eq) = find_assign_eq(self.env.code, after, semi) {
+                            self.scan_expr(eq + 1, semi, dst);
+                        }
+                        if let Some(cs) = cfg_state {
+                            state.merge_from(&cs);
                         }
                         pos = (semi + 1).min(end);
                         continue;
                     }
                     "if" => {
-                        let (next_pos, if_out) = self.scan_if_chain(pos, end, state);
+                        let is_cfg = std::mem::take(&mut pending_cfg);
+                        pending_label = None;
+                        let mut target_state = if is_cfg {
+                            state.clone()
+                        } else {
+                            std::mem::replace(state, FlowState::new())
+                        };
+                        let (next_pos, if_out) = self.scan_if_chain(pos, end, &mut target_state);
                         outcome.breaks.extend(if_out.breaks);
                         outcome.continues.extend(if_out.continues);
-                        if !if_out.falls_through {
+                        if is_cfg {
+                            if if_out.falls_through {
+                                state.merge_from(&target_state);
+                            }
+                        } else if !if_out.falls_through {
                             outcome.falls_through = false;
                             break;
+                        } else {
+                            *state = target_state;
                         }
                         pos = next_pos;
                         continue;
                     }
                     "while" | "for" | "loop" => {
-                        let (next_pos, falls_through) = self.scan_loop_like(word, pos, end, state);
-                        if !falls_through {
+                        let is_cfg = std::mem::take(&mut pending_cfg);
+                        let label = pending_label.take();
+                        let mut target_state = if is_cfg {
+                            state.clone()
+                        } else {
+                            std::mem::replace(state, FlowState::new())
+                        };
+                        let (next_pos, loop_out) = self.scan_loop_like(
+                            word,
+                            label.as_deref(),
+                            pos,
+                            end,
+                            &mut target_state,
+                        );
+                        outcome.breaks.extend(loop_out.breaks);
+                        outcome.continues.extend(loop_out.continues);
+                        if is_cfg {
+                            if loop_out.falls_through {
+                                state.merge_from(&target_state);
+                            }
+                        } else if !loop_out.falls_through {
                             outcome.falls_through = false;
                             break;
+                        } else {
+                            *state = target_state;
                         }
                         pos = next_pos;
                         continue;
@@ -4116,14 +4493,27 @@ impl FlowScanner<'_, '_, '_> {
                             && let Some(close) =
                                 rust_source::matching_delimiter(self.env.code, open, b'{', b'}')
                         {
+                            let is_cfg = std::mem::take(&mut pending_cfg);
+                            pending_label = None;
                             let close = close.min(end);
-                            self.scan_expr(after, open, state);
-                            let m_out = self.scan_match(open, close, state);
+                            let mut target_state = if is_cfg {
+                                state.clone()
+                            } else {
+                                std::mem::replace(state, FlowState::new())
+                            };
+                            self.scan_expr(after, open, &mut target_state);
+                            let m_out = self.scan_match(open, close, &mut target_state);
                             outcome.breaks.extend(m_out.breaks);
                             outcome.continues.extend(m_out.continues);
-                            if !m_out.falls_through {
+                            if is_cfg {
+                                if m_out.falls_through {
+                                    state.merge_from(&target_state);
+                                }
+                            } else if !m_out.falls_through {
                                 outcome.falls_through = false;
                                 break;
+                            } else {
+                                *state = target_state;
                             }
                             pos = close + 1;
                             continue;
@@ -4134,17 +4524,39 @@ impl FlowScanner<'_, '_, '_> {
                             && bytes[after] == b'='
                             && !matches!(bytes.get(after + 1), Some(b'=' | b'>'))
                         {
+                            let is_cfg = std::mem::take(&mut pending_cfg);
+                            pending_label = None;
                             let stmt_end =
                                 find_stmt_semi(self.env.code, after + 1, end).unwrap_or(end);
-                            self.eval_and_bind(word, false, after + 1, stmt_end, state);
+                            if is_cfg {
+                                let mut cfg_state = state.clone();
+                                self.eval_and_bind(
+                                    word,
+                                    false,
+                                    after + 1,
+                                    stmt_end,
+                                    &mut cfg_state,
+                                );
+                                state.merge_from(&cfg_state);
+                            } else {
+                                self.eval_and_bind(word, false, after + 1, stmt_end, state);
+                            }
                             pos = (stmt_end + 1).min(end);
                             continue;
                         }
                     }
                 }
             }
+            let is_cfg = std::mem::take(&mut pending_cfg);
+            pending_label = None;
             let stmt_end = find_stmt_end(self.env.code, pos, end);
-            self.scan_expr(pos, stmt_end, state);
+            if is_cfg {
+                let mut cfg_state = state.clone();
+                self.scan_expr(pos, stmt_end, &mut cfg_state);
+                state.merge_from(&cfg_state);
+            } else {
+                self.scan_expr(pos, stmt_end, state);
+            }
             pos = if stmt_end < end && bytes[stmt_end] == b';' {
                 stmt_end + 1
             } else {
@@ -4186,10 +4598,12 @@ impl FlowScanner<'_, '_, '_> {
                             *state = FlowState::merge(vec![state.clone(), body_state]);
                         }
                     } else {
-                        state.push_scope();
-                        let inner = self.scan_block(pos + 1, close, state);
+                        let mut block_state = state.clone();
+                        block_state.push_scope();
+                        let inner = self.scan_block(pos + 1, close, &mut block_state);
                         if inner.falls_through {
-                            self.pop_scope(state);
+                            self.pop_scope(&mut block_state);
+                            *state = block_state;
                         }
                     }
                     pos = close + 1;
@@ -4292,7 +4706,7 @@ impl FlowScanner<'_, '_, '_> {
                             continue;
                         }
                         "while" | "for" | "loop" => {
-                            let (next_pos, _) = self.scan_loop_like(word, pos, end, state);
+                            let (next_pos, _) = self.scan_loop_like(word, None, pos, end, state);
                             pos = next_pos;
                             continue;
                         }
@@ -5892,7 +6306,47 @@ mod tests {
             ),
             (
                 "units/tree/tests/integration.rs",
+                "fn t() { let mut c = std::process::Command::new(\"cat\"); let alias = c.arg(\"local\"); let _ = alias.status(); let _ = c.arg(\"../cap/unit.toml\").status(); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/tests/integration.rs",
+                "fn t() { let mut c = std::process::Command::new(\"cat\"); let alias = &mut c; alias.current_dir(\"..\"); let _ = c.arg(\"cap/unit.toml\").status(); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/tests/integration.rs",
                 "fn t(flag: bool) { let mut c = std::process::Command::new(\"cat\"); if flag && c.current_dir(\"src\").status().is_ok() {} let _ = c.arg(\"../cap/unit.toml\").status(); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/tests/integration.rs",
+                "fn t(flag: bool) { let mut c = std::process::Command::new(\"cat\"); if (flag && c.current_dir(\"src\").status().is_ok()) {} let _ = c.arg(\"../cap/unit.toml\").status(); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/tests/integration.rs",
+                "fn t(flag: bool) { let mut c = std::process::Command::new(\"cat\"); if !(flag && c.current_dir(\"src\").status().is_ok()) {} let _ = c.arg(\"../cap/unit.toml\").status(); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/build.rs",
+                "fn main() { #[cfg(windows)] return; let _ = std::fs::read(\"../cap/unit.toml\"); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/build.rs",
+                "fn main() { #[cfg(windows)] panic!(\"win\"); let _ = std::fs::read(\"../cap/unit.toml\"); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/build.rs",
+                "fn main() { 'done: { break 'done; } let _ = std::fs::read(\"../cap/unit.toml\"); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/build.rs",
+                "fn main() { let mut p = std::path::PathBuf::from(\"src\"); 'outer: loop { loop { p = std::path::PathBuf::from(\"..\"); break 'outer; } } let _ = std::fs::read(p.join(\"cap/unit.toml\")); }\n",
                 "`cap`",
             ),
             (
@@ -6012,6 +6466,9 @@ mod tests {
         let mut cmd_overflow = String::from(
             "fn t(flag: bool) {\n    let mut c = std::process::Command::new(\"cat\");\n",
         );
+        let mut cmd_overflow_scope = String::from(
+            "fn t(flag: bool) {\n    let mut c = std::process::Command::new(\"cat\");\n",
+        );
         for i in 0..32 {
             overflow_first.push_str(&format!(
                 "    if flag {{ p = std::path::PathBuf::from(\"d{i:02}\"); }}\n"
@@ -6021,18 +6478,28 @@ mod tests {
                 i + 1
             ));
             cmd_overflow.push_str(&format!("    if flag {{ c.current_dir(\"d{i:02}\"); }}\n"));
+            cmd_overflow_scope.push_str(&format!(
+                "    if flag {{ c.current_dir(\"d{i:02}\"); }}\n"
+            ));
         }
         overflow_first.push_str("    let _ = std::fs::read(p.join(\"cap/unit.toml\"));\n}\n");
         overflow_last.push_str("    if flag { p = std::path::PathBuf::from(\"..\"); }\n");
         overflow_last.push_str("    let _ = std::fs::read(p.join(\"cap/unit.toml\"));\n}\n");
         cmd_overflow.push_str("    if flag { c.current_dir(\"..\"); }\n");
         cmd_overflow.push_str("    let _ = c.arg(\"cap/unit.toml\").status();\n}\n");
+        cmd_overflow_scope.push_str("    if flag { c.current_dir(\"..\"); }\n");
+        cmd_overflow_scope.push_str("    c.arg(\"cap/unit.toml\");\n}\n");
         for (file, body, needle) in [
             ("units/tree/build.rs", overflow_first.as_str(), "`cap`"),
             ("units/tree/build.rs", overflow_last.as_str(), "limit"),
             (
                 "units/tree/tests/integration.rs",
                 cmd_overflow.as_str(),
+                "limit",
+            ),
+            (
+                "units/tree/tests/integration.rs",
+                cmd_overflow_scope.as_str(),
                 "limit",
             ),
         ] {
@@ -6164,6 +6631,9 @@ mod tests {
                  let mut looped = std::path::PathBuf::from(\"..\");\n\
                  loop { looped = std::path::PathBuf::from(\"src\"); break; }\n\
                  let _ = std::fs::read(looped.join(\"cap/unit.toml\"));\n\
+                 let mut outer_p = std::path::PathBuf::from(\"..\");\n\
+                 'outer: loop { outer_p = std::path::PathBuf::from(\"src\"); loop { break 'outer; } outer_p = std::path::PathBuf::from(\"..\"); break; }\n\
+                 let _ = std::fs::read(outer_p.join(\"cap/unit.toml\"));\n\
                  let mut c1 = std::process::Command::new(\"cat\");\n\
                  if flag { c1.current_dir(\"..\"); } else { c1.current_dir(\"src\"); c1.arg(\"cap/unit.toml\"); }\n\
                  let _ = c1.status();\n\
