@@ -64,7 +64,7 @@ async fn each_name_is_in_repos_and_none_comes_twice() {
 /// Earlier versions checked neither list against `repos`.
 #[tokio::test]
 async fn stored_names_that_are_not_in_repos_block_nothing_else() {
-    let (_, ctx) = fixture();
+    let (bus, ctx) = fixture();
     let h = ctx.hub.as_ref();
     let stored = json!({
         "repos":["a", "a"],
@@ -81,15 +81,33 @@ async fn stored_names_that_are_not_in_repos_block_nothing_else() {
 
     let why = "queue_priority names gone, which is not in repos";
     let still = set("still", "queue_priority", json!(["a", "gone"]));
-    refused(&ctx, &still, why).await;
+    let refusal = Rules.request(&ctx, &still).await;
+    assert_eq!(refusal, Reply::refused(why));
+    let mut conditional = still.clone();
+    conditional.env.id = "conditional".into();
+    conditional.body["if_revision"] = json!(h.doc_get(RULES).await.unwrap().unwrap().revision);
+    assert_eq!(Rules.request(&ctx, &conditional).await, refusal);
     ok(&ctx, &set("queue", "queue_priority", json!(["a"]))).await;
     ok(&ctx, &set("triage", "triage", json!({"repos":["a"]}))).await;
     ok(&ctx, &set("repos", "repos", json!(["a", "gone"]))).await;
+
+    let before = h.doc_get(RULES).await.unwrap();
+    let events = bus.stored().len();
+    let repeated = refusal.repeated();
+    assert_eq!(Rules.request(&ctx, &still).await, repeated);
+    assert_eq!(Rules.request(&ctx, &conditional).await, repeated);
+    assert_eq!(h.doc_get(RULES).await.unwrap(), before);
+    assert_eq!(current(&ctx).await["queue_priority"], json!(["a"]));
+    assert_eq!(bus.stored().len(), events);
 
     // A revert may not bring the settled lists back.
     let back = revert("back", &kept["revision"]);
     refused(&ctx, &back, "repos names a twice").await;
     ok(&ctx, &set("one", "repos", json!(["a"]))).await;
+    ok(&ctx, &set("restored", "repos", json!(["a", "gone"]))).await;
+    let mut fresh = still;
+    fresh.env.id = "fresh".into();
+    assert_eq!(ok(&ctx, &fresh).await["state"], "changed");
 }
 
 #[tokio::test]
