@@ -424,7 +424,7 @@ mod tests {
 
     use futures::StreamExt;
     use hgl_ai_kit::hub::memory::MemoryHub;
-    use hgl_ai_kit::{Answer, Draft, Reply, State};
+    use hgl_ai_kit::{Answer, Clock, Draft, Reply, State};
     use serde_json::{Value, json};
 
     use super::*;
