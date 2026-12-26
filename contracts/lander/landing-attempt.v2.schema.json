@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "landing-attempt.v2 (#6002): one train in the message of the commit pushed to `refs/lander/mark`. An example is the JSON value following `lander mark` and a blank line. The mark commit has the previous mark as its sole parent, or no parent for the first mark. One atomic push advances the mark and moves `main` directly from `base` to `tip`. No other ref moves. The receiver refuses both on any stale or unverifiable input. Keep landing-attempt.v1 for single landings and mark-only fences. Select by `v` and refuse an unknown version. Enable v2 writes only once the receiver and all recovery readers understand v2.",
+  "description": "landing-attempt.v2 (#6002): one train in the message of the commit pushed to `refs/lander/mark`. An example is the JSON value following `lander mark` and a blank line. The mark commit has the previous mark as its sole parent, or no parent for the first mark. One atomic push advances the mark and moves `main` directly from `base` to `tip`. No other ref moves. The receiver refuses both on any stale or unverifiable input. Keep landing-attempt.v1 for single landings, overrides and mark-only fences. Select by `v` and refuse an unknown version. Deploy the receiver first, then every recovery reader (journal restart, queue renewal, set-aside and recognition of earlier landings) before enabling v2 writes.",
   "type": "object",
   "properties": {
     "v": {"const": 2},
@@ -16,19 +16,19 @@
       "maxLength": 128
     },
     "land": {
-      "description": "One acceptance decision. While Git holds both refs, hold the Forge database and all source locks through commit or abort. Under those locks verify the receiver and that each PR remains open onto `main` with the stated source head, visit and facts. Check the combined hub evidence last. Never push a prefix or retry member by member.",
+      "description": "One acceptance decision. While Git holds both refs, hold the Forge database and all source locks through commit or abort. Under those locks recheck the receiver, each open PR's binding to its source and `main`, and its head, visit and facts. Check the combined hub evidence last. Never push a prefix or retry member by member.",
       "type": "object",
       "properties": {
         "by": {"description": "Every member must pass its own rules. No evidence-free train.", "const": "rules"},
         "base": {
-          "description": "The old main, against which the train was judged.",
+          "description": "The receiver requires the old main to equal this starting commit.",
           "type": "string",
           "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
           "minLength": 40,
           "maxLength": 40
         },
         "tip": {
-          "description": "The new main. The receiver requires it to equal the last member's merge.",
+          "description": "The new main. The receiver requires it to equal the last member's merge. Every member's landed event uses this same tip for resulting_main.",
           "type": "string",
           "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
           "minLength": 40,
@@ -42,7 +42,7 @@
           "maxLength": 40
         },
         "members": {
-          "description": "In landing order, first to last. The reader rejects repeated PRs, heads or merges. Before pushing, save the ordered attempt with each PR's judgement. Confirm the tip on main from Git before publishing evt.lander.landed once per member in order, with its own merge, review and stable event ID. Resume after interruption without a second landing push.",
+          "description": "In landing order. Reader checks: at least two members and no repeated PR. Save the whole ordered decision and reviews before pushing. On uncertainty verify the primary, fence late pushes and settle the exact chain from Git. Only on confirmed success publish evt.lander.landed.v1 once per member in order. Resume with the same repo/PR/merge IDs without another landing push.",
           "type": "array",
           "oneOf": [
             {"const": [], "description": "An empty array matches both branches and is refused."},
@@ -66,14 +66,14 @@
                 "pattern": "^[0-9a-f]{64}$"
               },
               "merge": {
-                "description": "The receiver verifies the commit's subject `Batch: merge #PR at HEAD` with this PR and full head, exactly two parents (previous member's merge or base first, this head second), and the clean Git merge tree of those parents.",
+                "description": "The receiver verifies the commit's subject `Batch: merge #PR at HEAD` with this PR and full head, exactly two parents (previous member's merge or base first, this head second), and the clean Git merge tree of those parents. The landed event names this merge as merge_commit and its first parent as previous_main, the base for this member's review.",
                 "type": "string",
                 "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
                 "minLength": 40,
                 "maxLength": 40
               },
               "issues": {
-                "description": "Issues named in this PR's question, in this repository. Absent or empty means none.",
+                "description": "The exact set of issues in this repository named in this PR's question. Empty if none.",
                 "type": "array",
                 "items": {"type": "integer", "minimum": 1}
               },
@@ -83,7 +83,7 @@
                 "pattern": "^[0-9a-f]{64}$"
               }
             },
-            "required": ["pr", "head", "visit", "merge", "facts"]
+            "required": ["pr", "head", "visit", "merge", "issues", "facts"]
           }
         },
         "evidence": {

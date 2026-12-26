@@ -20,7 +20,8 @@
         "pr": 14,
         "head": "dddddddddddddddddddddddddddddddddddddddd",
         "visit": "3333333333333333333333333333333333333333333333333333333333333333",
-        "merge": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        "merge": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "issues": []
       }
     ],
     "evidence": {
