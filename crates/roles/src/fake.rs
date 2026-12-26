@@ -1415,6 +1415,9 @@ impl InboxBus for FakeBus {
         map.insert((seat.clone(), slot), (None, new_rev));
         Ok(new_rev)
     }
+    async fn cleanup_position(&self) -> Result<(i128, u64)> {
+        Ok((*g(&self.0.inbox_stream), self.0.seq.load(Ordering::SeqCst)))
+    }
     async fn inbox_progress(&self, seat: &Seat) -> Result<hgl_ai_bus::DeliveryStamp> {
         let seq = self.inbox_settled_through(seat).await?.unwrap_or_default();
         Ok(hgl_ai_bus::DeliveryStamp {
@@ -1613,18 +1616,20 @@ impl LeaseBus for FakeBus {
 }
 
 impl CheckoutBus for FakeBus {
-    async fn deregister_generation(
+    async fn deregister_if(
         &self,
         key: &str,
-        tree: &hgl_ai_bus::power::DisplacedTree,
+        matches: impl FnOnce(&TreeRecord) -> bool + Send,
     ) -> Result<()> {
-        if self.0.tree_del_down.load(Ordering::SeqCst) {
+        if self.0.tree_del_down.load(Ordering::SeqCst)
+            || self.0.tree_read_down.load(Ordering::SeqCst)
+        {
             return Err(no_responders());
         }
         let mut trees = g(&self.0.trees);
         if trees
             .get(key)
-            .is_some_and(|record| hgl_ai_bus::power::DisplacedTree::from(record) == *tree)
+            .is_some_and(|record| record.key() == key && matches(record))
         {
             trees.remove(key);
         }

@@ -142,6 +142,43 @@ async fn upgrade_reconciles_only_the_task_in_the_legacy_invalid_report() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_live_invalid_end_ignores_earlier_or_suffix_only_legacy_reports() {
+    use hgl_ai_bridge::bus::InboxBus;
+    for earlier in [true, false] {
+        let h = harness();
+        let mut end = note(Kind::Closed, "w1", 7, "closed");
+        end.repo = Some("owner/demo".into());
+        if !earlier {
+            h.bus.deliver_in_stream("w1", 20, 40, 1, end.clone());
+        }
+        let repo = if earlier {
+            "owner/demo"
+        } else {
+            "team/w1: Cleanup: owner/demo"
+        };
+        let old = Note::new(
+            seat("w1"),
+            seat("claude"),
+            Kind::Done,
+            format!(
+                "[bridge] old-host/w1: Cleanup: {repo}#7 (seq 40) dropped because the repository name is invalid."
+            ),
+        );
+        h.bus
+            .send_with_id(&old, "invalid-cleanup/w1/40")
+            .await
+            .unwrap();
+        if earlier {
+            h.bus.deliver_in_stream("w1", 20, 40, 1, end);
+        }
+        let (tx, j) = h.start(&["w1"]);
+        assert_eq!(h.bus.wait_settled(40).await, [Ev::Ack]);
+        stop_after_fetch(tx, j).await;
+        assert_eq!(h.bus.sent_containing("owner/demo#7").len(), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn invalid_cleanup_reports_distinguish_reused_end_sequences() {
     let h = harness();
     let path = h.root.join("data/bridge/cleanup/w1.json");
@@ -1484,7 +1521,14 @@ async fn closed_retry_finishes_scratch_but_keeps_an_unreadable_checkout() {
     std::fs::write(partial.join("scratch/file"), "scratch").unwrap();
     let path = h.root.join("data/bridge/cleanup/w1.json");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let entries = [90,91,92].map(|issue| serde_json::json!({"repo":"demo","issue":issue,"review":false,"end":issue,"error":"rmdir failed","tries":1}));
+    let scoped = h.work().join("w1/demo-93");
+    std::fs::create_dir_all(&scoped).unwrap();
+    let mut entries = [90, 91, 93, 92].map(|issue| {
+        serde_json::json!({
+            "repo":"demo","issue":issue,"review":false,"end":issue,"error":"rmdir failed","tries":1
+        })
+    });
+    entries[2]["expected"] = "branch-a".into();
     std::fs::write(&path, serde_json::to_vec(&entries).unwrap()).unwrap();
     let (tx, j) = h.start(&["w1"]);
     h.bus
@@ -1494,6 +1538,8 @@ async fn closed_retry_finishes_scratch_but_keeps_an_unreadable_checkout() {
     assert!(live.join("src/.git").exists());
     assert!(owed(&h, 90).is_some());
     assert!(!partial.exists());
+    assert!(!scoped.exists());
+    assert_eq!(h.bus.sent_containing("Cleanup: demo#93").len(), 1);
     assert!(owed(&h, 91).is_none());
     assert_eq!(h.bus.sent_containing("Cleanup: demo#91").len(), 1);
 }
@@ -1528,6 +1574,178 @@ async fn a_full_cleanup_journal_drains_each_task_with_the_same_legacy_end() {
             1
         );
     }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
+}
+
+#[tokio::test(start_paused = true)]
+async fn unreadable_end_targets_are_held_until_age_and_scope_can_be_verified() {
+    for landed in [true, false] {
+        let h = harness();
+        let dir = legacy_checkout(&h);
+        let marker = dir.join("task.json");
+        let mut file = hgl_ai_tree::read_task(&dir).unwrap();
+        let end = if landed {
+            landed_for(&h, "w1", 90, false)
+        } else {
+            file.handoff_seq = Some(43);
+            note(Kind::Closed, "w1", 90, "closed")
+        };
+        h.bus.deliver_in_stream("w1", 10, 42, 1, end);
+        if landed {
+            let tmp = h.root.join("data/bridge/cleanup/w1.json.tmp");
+            std::fs::create_dir_all(&tmp).unwrap();
+            let (tx, j) = h.start(&["w1"]);
+            h.bus
+                .until("intent deferred", || h.bus.progressed(42))
+                .await;
+            stop_after_fetch(tx, j).await;
+            std::fs::remove_dir(tmp).unwrap();
+        }
+        std::fs::write(&marker, "unreadable").unwrap();
+        let count = h.bus.progress_count(42);
+        let (tx, j) = h.start(&["w1"]);
+        h.bus
+            .until("deferred or settled", || {
+                h.bus.progress_count(42) > count || h.bus.events(42).contains(&Ev::Ack)
+            })
+            .await;
+        assert!(!h.bus.events(42).contains(&Ev::Ack));
+        assert!(h.bus.ended("w1", "demo", 90).is_none());
+        assert!(dir.join("src/.git").exists());
+        hgl_ai_tree::write_task(&dir, &file).unwrap();
+        h.bus
+            .until("end settled", || h.bus.events(42).contains(&Ev::Ack))
+            .await;
+        stop_after_fetch(tx, j).await;
+        assert_eq!(dir.exists(), !landed);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interrupted_failure_is_reported_before_recovery() {
+    let h = harness();
+    let dir = obstruct_landing(&h);
+    let path = h.root.join("data/bridge/cleanup/w1.json");
+    let branch = hgl_ai_tree::read_task(&dir).unwrap().branch.unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        serde_json::json!([{
+            "repo":"demo","issue":90,"review":false,"end":42,"end_stream":10,
+            "expected":branch,"error":"interrupted before the result was recorded"
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    h.bus.fail_sends(Kind::Done, 1);
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .wait_until(|| {
+            h.bus
+                .sent_id_calls()
+                .iter()
+                .any(|(_, n)| n.body.contains("will be tried again"))
+        })
+        .await;
+    stop_after_fetch(tx, j).await;
+    assert!(owed(&h, 90).unwrap()["failure"].is_string());
+    std::fs::remove_dir_all(dir.join(hgl_ai_tree::REMOVING_FILE)).unwrap();
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .wait_until(|| !h.bus.sent_containing("removed demo-90").is_empty())
+        .await;
+    stop_after_fetch(tx, j).await;
+    let reports = h.bus.sent_containing("Cleanup: demo#90");
+    assert_eq!(reports.len(), 2);
+    assert!(reports[0].body.contains("tried again"));
+    assert!(reports[1].body.contains("removed demo-90"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_retry_reconciles_the_registration_before_reassignment() {
+    use hgl_ai_bus::Registry;
+    for replaced in [false, true] {
+        let h = harness();
+        h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+        let dir = legacy_checkout(&h);
+        let file = hgl_ai_tree::read_task(&dir).unwrap();
+        let mut record = trees_of(&h.cfg, h.git.clone()).record(&dir, &file, 0);
+        h.bus.tree_put(&record).await.unwrap();
+        // The unmatched review prevents a task-wide end from masking a stale assignment.
+        let review = h.work().join("w1/demo-90-review");
+        std::fs::create_dir_all(&review).unwrap();
+        let mut survivor = file.clone();
+        survivor.review = true;
+        survivor.head = Some("a".repeat(40));
+        hgl_ai_tree::write_task(&review, &survivor).unwrap();
+        h.bus.set_tree_del_down(true);
+        h.bus
+            .deliver_in_stream("w1", 10, 42, 1, landed_for(&h, "w1", 90, false));
+        let (tx, j) = h.start(&["w1"]);
+        assert_eq!(h.bus.wait_settled(42).await, [Ev::Ack]);
+        stop_after_fetch(tx, j).await;
+        assert!(!dir.exists());
+        assert_eq!(h.bus.ended("w1", "demo", 90), None);
+        assert_eq!(owed(&h, 90).unwrap()["tries"], 1);
+        let registered = h.bus.trees()[&record.key()].clone();
+        assert_eq!(registered.created_at, record.created_at);
+        assert_eq!(registered.handoff_position(), record.handoff_position());
+        h.bus.set_tree_del_down(false);
+        if replaced {
+            record.notes_stream = Some(20);
+            record.created_stream = Some(20);
+            h.bus.tree_put(&record).await.unwrap();
+        }
+        h.bus.deliver_in_stream(
+            "w1",
+            10,
+            45,
+            1,
+            note(Kind::Assign, "w1", 90, "[codex] Assign: demo#90 Again"),
+        );
+        let (tx, j) = h.start(&["w1"]);
+        assert_eq!(h.bus.wait_settled(45).await, [Ev::Ack]);
+        stop_after_fetch(tx, j).await;
+        assert_eq!(h.bus.sent_containing("Cleanup: demo#90").len(), 2);
+        assert!(owed(&h, 90).is_none());
+        assert!(review.exists());
+        if replaced {
+            assert_eq!(h.bus.trees()[&record.key()], record);
+        } else {
+            assert_eq!(h.calls("codex").len(), 1);
+            assert_eq!(hgl_ai_tree::read_task(&dir).unwrap().seq, Some(45));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_returning_host_reports_committed_cleanup_without_taking_the_lease() {
+    let h = harness();
+    let dir = legacy_checkout(&h);
+    h.bus.fail_sends(Kind::Done, 1);
+    h.bus
+        .deliver_in_stream("w1", 10, 42, 1, landed_for(&h, "w1", 90, false));
+    let (tx, j) = h.start(&["w1"]);
+    assert_eq!(h.bus.wait_settled(42).await, [Ev::Ack]);
+    stop_after_fetch(tx, j).await;
+    assert!(!dir.exists());
+    let path = h.root.join("data/bridge/cleanup/w1.json");
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        saved["receipts"][0]["position"],
+        serde_json::json!([10, 42])
+    );
+    h.bus.steal_lease("seat.w1", "build-2 pid 9 (bridge)");
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .wait_until(|| !h.bus.sent_containing("removed demo-90").is_empty())
+        .await;
+    stop_after_fetch(tx, j).await;
+    assert_eq!(
+        h.bus.lease_holder("seat.w1").as_deref(),
+        Some("build-2 pid 9 (bridge)")
+    );
     assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
 }
 

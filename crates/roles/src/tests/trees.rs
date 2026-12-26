@@ -722,6 +722,52 @@ async fn wide_review_restarts_after_either_completion_write_and_before_ack() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_review_requests_a_rescan_on_live_journal_overflow() {
+    let mut h = harness();
+    h.opts.cleanup_retry = Duration::from_millis(150);
+    let head = h.git.run(&h.seed, ["rev-parse", "HEAD"]).unwrap();
+    h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
+    let issue = hgl_ai_proto::WIDE_REVIEW_BIT | 5;
+    let mut request = note(
+        Kind::Review,
+        "r1",
+        issue,
+        "[coord] Wide Astra review of five Sol-only landings in demo",
+    );
+    request.sender = seat("coord");
+    request.head = Some(head.trim().to_owned());
+
+    // A legacy oversized receipt occupies the journal through the live
+    // completion. The startup scan has no local audit to recover yet.
+    let path = h.root.join("data/bridge/cleanup/r1.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut journal = serde_json::json!({"owed":[], "receipts":[
+        {"task":{"repo":"demo","issue":91},"id":"old","body":""}
+    ]});
+    let free = (16 << 20) - serde_json::to_vec(&journal).unwrap().len();
+    journal["receipts"][0]["body"] = "x".repeat(free).into();
+    std::fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    h.bus.fail_sends(Kind::Done, 1000);
+    let seq = h.bus.push("r1", request);
+    let (tx, j) = h.start(&["r1"]);
+    h.bus
+        .wait_until(|| h.bus.ended("r1", "demo", issue) == Some(seq))
+        .await;
+    let key = format!("build-1.r1.demo-{issue}-review");
+    assert_eq!(h.bus.trees()[&key].assign_done_seq, Some(seq));
+    h.bus.fail_sends(Kind::Done, 0);
+    h.bus
+        .wait_until(|| h.bus.events(seq).contains(&Ev::Ack) && !h.bus.trees().contains_key(&key))
+        .await;
+    stop(tx, j).await;
+    assert_eq!(h.calls("claude").len(), 1);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
+    let reports = h.bus.sent_containing("[truncated]");
+    assert_eq!(reports.len(), 1);
+    hgl_ai_bus::check_note(&reports[0]).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wide_review_handover_recovers_completion_without_the_first_hosts_journal() {
     wide_review_handover(AuditFault::End).await;
 }

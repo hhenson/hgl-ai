@@ -97,6 +97,9 @@ impl<B: BusApi> Bridge<B> {
                         // We hold this host's file lock. The successor owns
                         // delivery and acknowledgement, but cannot retire a
                         // checkout on this host.
+                        // Only publish results already committed under the
+                        // local seat lock. The lease owner handles new work.
+                        self.flush_cleanup_reports(seat).await;
                         self.retire_ended_audits(seat).await;
                         format!("the seat lease {key} is held by {holder} since {since}")
                     }

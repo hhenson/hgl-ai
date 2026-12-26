@@ -11,11 +11,55 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use hgl_ai_bus::{DeliveryStamp, power::DisplacedTree};
-use hgl_ai_proto::{Seat, TaskKey, check_task_repo};
+use hgl_ai_proto::{Seat, TaskKey, TreeRecord, check_task_repo};
 use serde::{Deserialize, Serialize};
 
 /// No successful save may exceed the read limit.
 const MAX_FILE: u64 = 16 << 20;
+
+/// Identity retained across local removal and the registry CAS. A notes
+/// stream replacement can reuse both creation and handoff sequences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutGeneration {
+    created_at: String,
+    created_stream: Option<i128>,
+    seq: Option<u64>,
+    notes_stream: Option<i128>,
+    handoff_seq: Option<u64>,
+    assign_seq: Option<u64>,
+}
+
+impl From<&hgl_ai_proto::task_tree::TaskFile> for CheckoutGeneration {
+    fn from(file: &hgl_ai_proto::task_tree::TaskFile) -> Self {
+        Self {
+            created_at: file.created_at.clone(),
+            created_stream: file.created_stream,
+            seq: file.seq,
+            notes_stream: file.notes_stream,
+            handoff_seq: file.handoff_seq,
+            assign_seq: file.assign_seq,
+        }
+    }
+}
+
+impl CheckoutGeneration {
+    pub fn matches(&self, record: &TreeRecord) -> bool {
+        self.created_at == record.created_at
+            && self.created_stream == record.created_stream
+            && self.seq == record.seq
+            && self.notes_stream == record.notes_stream
+            && self.handoff_seq == record.handoff_seq
+            && self.assign_seq == record.assign_seq
+    }
+}
+
+/// A failed retry of an interrupted intent still owes the initial report.
+/// Reassignment retires only the removal, leaving that report deliverable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Failure {
+    Retry,
+    Retired,
+}
 
 /// One removal owed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +79,10 @@ pub struct Owed {
     /// deregistration after the local task file has gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit: Option<DisplacedTree>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<CheckoutGeneration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure: Option<Failure>,
     /// The last error, one line.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
@@ -52,8 +100,37 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 }
 
 impl Owed {
+    fn removal(
+        task: &TaskKey,
+        review: bool,
+        stamp: DeliveryStamp,
+        expected: Option<&str>,
+        error: String,
+        tries: u32,
+    ) -> Self {
+        Self {
+            repo: task.repo.clone(),
+            issue: task.issue,
+            review,
+            end: stamp.seq,
+            end_stream: stamp.stream_created,
+            expected: expected.map(str::to_owned),
+            audit: None,
+            generation: None,
+            failure: None,
+            error,
+            tries,
+            done: false,
+        }
+    }
+
+    pub fn needs_removal(&self) -> bool {
+        !self.done && self.failure != Some(Failure::Retired) && !self.is_invalid_removal()
+    }
+
     fn targets(&self, task: &TaskKey, review: bool) -> bool {
         !self.done
+            && self.failure != Some(Failure::Retired)
             && self.audit.is_none()
             && self.review == review
             && self.issue == task.issue
@@ -65,7 +142,16 @@ impl Owed {
         self.error.clear();
         self.tries = 0;
         self.expected = None;
+        self.generation = None;
         self.done = true;
+    }
+
+    pub fn report_bound(&self) -> Option<(i128, u64)> {
+        (self.end_stream != 0).then_some((self.end_stream, self.end))
+    }
+
+    pub fn failure_id(&self, seat: &Seat) -> String {
+        format!("{}/failed", self.recovery_id(seat))
     }
 
     pub fn recovery_id(&self, seat: &Seat) -> String {
@@ -101,10 +187,9 @@ pub struct Receipt {
     pub task: TaskKey,
     pub id: String,
     pub body: String,
-    /// On the original stream the receipt must follow its end. After
-    /// restart a different stream can hold it at a lower sequence.
-    #[serde(skip)]
-    pub search_after: u64,
+    /// Broker generation and tail before publication. Older journals lack it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<(i128, u64)>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -142,20 +227,26 @@ impl Cleanup {
         review: bool,
         stamp: DeliveryStamp,
         expected: Option<&str>,
+        generation: Option<CheckoutGeneration>,
     ) -> std::io::Result<()> {
+        // A later end may replace an older retry, never its unsent report.
+        if self
+            .owed
+            .iter()
+            .any(|o| o.targets(task, review) && o.failure.is_some())
+        {
+            self.settle(task, review);
+        }
         self.flush()?;
-        let intent = Owed {
-            repo: task.repo.clone(),
-            issue: task.issue,
+        let mut intent = Owed::removal(
+            task,
             review,
-            end: stamp.seq,
-            end_stream: stamp.stream_created,
-            expected: expected.map(str::to_owned),
-            audit: None,
-            error: "interrupted before the result was recorded".into(),
-            tries: 0,
-            done: false,
-        };
+            stamp,
+            expected,
+            "interrupted before the result was recorded".into(),
+            0,
+        );
+        intent.generation = generation;
         let previous = self
             .owed
             .iter()
@@ -172,24 +263,65 @@ impl Cleanup {
         Ok(())
     }
 
-    /// Reconcile an interrupted removal before replay can ACK the end or
-    /// start another turn that would take ownership of the directory.
-    pub fn recover_missing(
-        &mut self,
-        task: &TaskKey,
-        missing: impl Fn(bool) -> bool,
-    ) -> std::io::Result<bool> {
-        let mut recovered = false;
-        for item in &mut self.owed {
-            if item.tries == 0 && item.targets(task, item.review) && missing(item.review) {
-                item.mark_done();
-                recovered = true;
-            }
-        }
-        if recovered {
+    pub fn for_task(&self, task: &TaskKey) -> Vec<Owed> {
+        self.owed
+            .iter()
+            .filter(|o| o.targets(task, o.review) && !o.is_invalid_removal())
+            .cloned()
+            .collect()
+    }
+
+    pub fn mark_removed(&mut self, item: &Owed) -> std::io::Result<()> {
+        if let Some(o) = self.owed.iter_mut().find(|o| *o == item) {
+            o.mark_done();
             self.save()?;
         }
-        Ok(recovered)
+        Ok(())
+    }
+
+    /// A legacy debt may predate generation tracking. Save its proof
+    /// before deleting the only local copy of the marker.
+    pub fn bind_generation(
+        &mut self,
+        item: &mut Owed,
+        generation: CheckoutGeneration,
+    ) -> std::io::Result<()> {
+        let Some(o) = self.owed.iter_mut().find(|o| *o == item) else {
+            return Err(std::io::Error::other("cleanup entry changed"));
+        };
+        o.generation = Some(generation);
+        item.clone_from(o);
+        self.save()
+    }
+
+    pub fn retry_failed(&mut self, item: &Owed, error: &str) -> std::io::Result<()> {
+        if item.tries > 0 {
+            self.owe_scoped(&item.task(), item.review, item.stamp(), error, None);
+            return self.save();
+        }
+        // Even a full journal can replace the interruption diagnostic with
+        // the compact failure flag and attempt count.
+        let stage = |journal: &mut Self, diagnostic: &str| {
+            let Some(o) = journal.owed.iter_mut().find(|o| *o == item) else {
+                return Err(std::io::Error::other("cleanup entry changed"));
+            };
+            o.failure = Some(Failure::Retry);
+            o.tries = 1;
+            o.error = diagnostic.into();
+            journal.save()
+        };
+        match stage(self, error) {
+            Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => stage(self, ""),
+            result => result,
+        }
+    }
+
+    pub fn failures(&self) -> Vec<Owed> {
+        self.owed
+            .iter()
+            .filter(|o| o.failure.is_some())
+            .cloned()
+            .collect()
     }
 
     pub fn receipts(&self) -> Vec<Receipt> {
@@ -207,6 +339,9 @@ impl Cleanup {
     /// the original entry. The compact form drops the old error, scope and
     /// attempt count, and keeps the complete identity for deduplication.
     pub fn complete(&mut self, item: &Owed, receipt: Receipt) -> std::io::Result<()> {
+        if item.failure.is_some() {
+            return self.mark_removed(item);
+        }
         self.forget(&item.task(), item.review);
         match self.record(receipt) {
             Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
@@ -227,7 +362,12 @@ impl Cleanup {
 
     pub fn reported(&mut self, seat: &Seat, id: &str) {
         self.receipts.retain(|r| r.id != id);
-        self.owed.retain(|o| !o.done || o.recovery_id(seat) != id);
+        self.owed.retain_mut(|o| {
+            if o.failure.is_some() && o.failure_id(seat) == id {
+                return o.failure.take() != Some(Failure::Retired);
+            }
+            !o.done || o.recovery_id(seat) != id
+        });
         self.save_logged();
     }
 
@@ -287,6 +427,8 @@ impl Cleanup {
             end_stream: 0,
             expected: None,
             audit: Some(tree.clone()),
+            generation: None,
+            failure: None,
             error: String::new(),
             tries: 0,
             done: false,
@@ -300,6 +442,7 @@ impl Cleanup {
     }
 
     /// Record (or update) a failed removal of `task`'s tree.
+    #[cfg(test)]
     pub fn owe(
         &mut self,
         task: &TaskKey,
@@ -337,25 +480,25 @@ impl Cleanup {
                 o.error = error;
                 o.tries += 1;
             }
-            None => self.owed.push(Owed {
-                repo: task.repo.clone(),
-                issue: task.issue,
-                review,
-                end: end.seq,
-                end_stream: end.stream_created,
-                expected: expected.map(str::to_owned),
-                audit: None,
-                error,
-                tries: 1,
-                done: false,
-            }),
+            None => self
+                .owed
+                .push(Owed::removal(task, review, end, expected, error, 1)),
         }
         self.dirty = true;
     }
 
     /// The removal of `task`'s tree is done, or no longer owed.
     pub fn settle(&mut self, task: &TaskKey, review: bool) {
-        if self.forget(task, review) {
+        if let Some(o) = self
+            .owed
+            .iter_mut()
+            .find(|o| o.targets(task, review) && o.failure.is_some())
+        {
+            o.failure = Some(Failure::Retired);
+            o.generation = None;
+            o.expected = None;
+            self.save_logged();
+        } else if self.forget(task, review) {
             self.save_logged();
         }
     }
@@ -535,23 +678,58 @@ mod tests {
             seq: 42,
         };
         let mut c = Cleanup::load(path.clone()).unwrap();
-        c.begin_removal(&task, false, stamp, Some("branch-a"))
+        c.begin_removal(&task, false, stamp, Some("branch-a"), None)
             .unwrap();
         assert!(c.forget(&task, false));
         let result = c.record(Receipt {
             task: task.clone(),
             id: "initial".into(),
             body: "x".repeat(MAX_FILE as usize),
-            search_after: stamp.seq,
+            position: Some((stamp.stream_created, stamp.seq)),
         });
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::FileTooLarge);
         for mut journal in [c, Cleanup::load(path.clone()).unwrap()] {
             assert_eq!(journal.list()[0].expected.as_deref(), Some("branch-a"));
             assert!(journal.pending(&task, false, stamp));
-            assert!(journal.recover_missing(&task, |review| !review).unwrap());
+            journal.mark_removed(&journal.for_task(&task)[0]).unwrap();
             journal.settle(&task, false);
             assert_eq!(Cleanup::load(path.clone()).unwrap().completed().len(), 1);
         }
+    }
+
+    #[test]
+    fn first_failure_fits_at_capacity_and_outlives_takeover() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("w1.json");
+        let task = TaskKey {
+            repo: "demo".into(),
+            issue: 90,
+        };
+        let stamp = DeliveryStamp {
+            stream_created: 10,
+            seq: 42,
+        };
+        let mut journal = Cleanup::load(path.clone()).unwrap();
+        journal
+            .begin_removal(&task, false, stamp, Some("branch-a"), None)
+            .unwrap();
+        let free = MAX_FILE - std::fs::metadata(&path).unwrap().len();
+        journal.owed[0]
+            .expected
+            .as_mut()
+            .unwrap()
+            .push_str(&"x".repeat(free as usize));
+        journal.save().unwrap();
+        let intent = journal.list().pop().unwrap();
+        journal.retry_failed(&intent, &"y".repeat(1024)).unwrap();
+        let mut journal = Cleanup::load(path.clone()).unwrap();
+        assert_eq!(journal.failures().len(), 1);
+        journal.settle(&task, false);
+        let mut journal = Cleanup::load(path).unwrap();
+        assert!(journal.for_task(&task).is_empty());
+        let seat = Seat::new("w1").unwrap();
+        journal.reported(&seat, &journal.failures()[0].failure_id(&seat));
+        assert!(journal.is_empty());
     }
 
     #[test]

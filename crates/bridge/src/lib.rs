@@ -282,6 +282,8 @@ pub struct SeatRt {
     ended: Mutex<EndedTasks>,
     /// Tree removals that failed, tried again until they work.
     cleanup: Mutex<Cleanup>,
+    /// A live audit can fill the journal after the startup scan completed.
+    retry_audit_scan: AtomicBool,
     /// No turn starts before this: a quota refusal with no binding left (PROTO-17).
     quota_until: Mutex<Option<Instant>>,
     /// When the seat last moved to a fallback binding; it returns to the primary after the
@@ -361,6 +363,7 @@ impl SeatRt {
         SeatRt {
             lost_why: Mutex::default(),
             cleanup: Mutex::default(),
+            retry_audit_scan: AtomicBool::new(false),
             cfg,
             usage,
             binding: Mutex::new(0),
@@ -975,7 +978,8 @@ impl<B: BusApi> Bridge<B> {
         // handed over its notes (hgl-ai#872): a reassignment still in the stream proves
         // the tree is the task's again, and it must not be removed first.
         let mut cleanup_at = Instant::now();
-        let mut retry_audit_scan = !self.recover_audits(seat).await;
+        seat.retry_audit_scan
+            .store(!self.recover_audits(seat).await, Ordering::Relaxed);
         let every = self.opts.in_progress_every;
         let mut tick = tokio::time::interval_at(Instant::now() + every, every);
         loop {
@@ -1071,7 +1075,8 @@ impl<B: BusApi> Bridge<B> {
             } else {
                 None
             };
-            let owed = retry_audit_scan || !lock(&seat.cleanup).is_empty();
+            let owed =
+                seat.retry_audit_scan.load(Ordering::Relaxed) || !lock(&seat.cleanup).is_empty();
             tokio::select! {
                 _ = control.changed(), if control_open => {}
                 _ = down(&mut lost), if !forced => {}
@@ -1140,8 +1145,8 @@ impl<B: BusApi> Bridge<B> {
                         cleanup_at = Instant::now() + self.opts.fetch_wait;
                         continue;
                     }
-                    if retry_audit_scan {
-                        retry_audit_scan = !self.recover_audits(seat).await;
+                    if seat.retry_audit_scan.load(Ordering::Relaxed) {
+                        seat.retry_audit_scan.store(!self.recover_audits(seat).await, Ordering::Relaxed);
                     }
                     self.retry_cleanup(seat, &mut st).await;
                     cleanup_at = Instant::now() + self.opts.cleanup_retry;
