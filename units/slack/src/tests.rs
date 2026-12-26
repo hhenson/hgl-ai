@@ -1512,7 +1512,7 @@ async fn switch_between_slack_and_console_on_one_conversation() {
         }),
     )
     .v(2);
-    let Answer::Reply(resp) = console
+    let hgl_ai_kit::Answer::Reply(resp) = console
         .request(start_req, clock.now() + chrono::Duration::seconds(5))
         .await
         .unwrap()
@@ -1675,7 +1675,7 @@ async fn switch_between_slack_and_console_on_one_conversation() {
         }),
     )
     .v(2);
-    let Answer::Reply(msg_reply) = console
+    let hgl_ai_kit::Answer::Reply(msg_reply) = console
         .request(msg_req, clock.now() + chrono::Duration::seconds(5))
         .await
         .unwrap()
