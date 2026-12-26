@@ -9,8 +9,8 @@ use crate::{Result, TreeError, redact::single_line};
 use rustix::{
     fd::{AsFd, OwnedFd},
     fs::{
-        AtFlags, FileType, Mode, OFlags, RawMode, RenameFlags, fstat, linkat, mkdirat, open, openat,
-        readlinkat, renameat, renameat_with, statat, unlinkat,
+        AtFlags, FileType, Mode, OFlags, RawMode, RenameFlags, fstat, linkat, mkdirat, open,
+        openat, readlinkat, renameat, renameat_with, statat, unlinkat,
     },
     io::Errno,
 };
@@ -172,7 +172,13 @@ pub(super) fn archive_held(
             format!("{held_name}.{attempt}")
         };
         let cand_path = kept_dir.join(&candidate);
-        match linkat(held_fd, held_name, &kept_fd, candidate.as_str(), AtFlags::empty()) {
+        match linkat(
+            held_fd,
+            held_name,
+            &kept_fd,
+            candidate.as_str(),
+            AtFlags::empty(),
+        ) {
             Ok(()) => break (candidate, cand_path),
             Err(Errno::EXIST) => attempt += 1,
             Err(e) => return Err(TreeError::io(&cand_path, e.into())),
@@ -454,8 +460,7 @@ impl<'a> Aside<'a> {
         }
 
         let pre_st = fstat(&file).map_err(io_held)?;
-        if FileType::from_raw_mode(pre_st.st_mode) != FileType::RegularFile
-            || pre_st.st_nlink != 1
+        if FileType::from_raw_mode(pre_st.st_mode) != FileType::RegularFile || pre_st.st_nlink != 1
         {
             return Ok(Some(held_path));
         }
