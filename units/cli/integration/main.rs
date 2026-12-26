@@ -2,7 +2,7 @@
 
 mod closed_stdout;
 mod non_utf8_args;
-#[path = "../support/mod.rs"]
+#[path = "../tests/support/mod.rs"]
 mod support;
 
 use std::ffi::OsStr;
