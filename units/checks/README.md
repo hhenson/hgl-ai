@@ -87,7 +87,7 @@ entries (`version` with `scheme` and `tag`, `trigger` with `kind`), `sync` entri
 `[[release.platform]]` exists under `units/`.
 
 `unit-read` (hgl-ai#4751, hgl-ai#5470) scans each unit's `Cargo.toml`, `build.rs`,
-`src/**/*.rs`, and `tests/**/*.rs` for path references reaching into another unit's
+`src/**/*.rs`, `tests/**/*.rs` and `integration/**/*.rs` for path references reaching into another unit's
 directory (`include_str!`/`include_bytes!`/`include!`, `#[path = ...]`, Cargo path entries,
 direct filesystem calls, anchored path chains, `OpenOptions::new()...open(...)`, and
 `Command::new(...)...arg(...)`; ignoring `contracts/`, `kit/`, and comments),
@@ -95,9 +95,15 @@ and refuses any cross-unit read not declared in `units/checks/unit-reads.tsv`. I
 refuses rows in `unit-reads.tsv` that are malformed, duplicate, name a nonexistent unit, or
 declare a self-read. Keep `units/lander/src/past.rs` in step when changing `unit-reads.tsv`.
 
+`Recipe::parse_integration` expands each unit's `[pack]` target list for both the judge
+and the checkout runner. The pack and run steps inherit the gate runner and run in
+the unit directory. Neither step may set `env`, `target` or `package`. The normal
+plan and its pack must select features statically or through known recipe and step
+variables. An unresolved feature selector fails the check.
+
 `recipe` also refuses the recipe of a unit with the feature `integration` where, on a platform
-of its `unit.toml` that has an applicable pull-request step, no step of a pull request runs exactly
-`cargo clippy --all-targets --all-features --locked -- -D warnings` and fails with it: a lint
+of its `unit.toml` that has an applicable pull-request step, no step of `integration.toml` runs exactly
+`cargo clippy --test 'integration*' --all-features --locked -- -D warnings` and fails with it: a lint
 error in the integration tests would land (hgl-ai#4320, hgl-ai#4712). Such a step runs in the
 unit's directory, has no `target` or `package`, and holds only plain `cargo` commands, joined
 by `&&` or on lines of their own, with comment lines and a first line `set -e` allowed. The lint
@@ -245,12 +251,7 @@ of `crates/`.
 Not carried: `crates/ci/src/workspace.rs` and its census, the role image tooling, and the
 crate group counts and every baseline with its count check.
 
-Tests: `cargo test` runs the unit tier and `tests/contracts.rs`, which plays every
-example of the unit's contracts through the kit; `cargo test --features integration`
-adds the fixtures that start git and the gate script (`tests/git_*.rs`, `tests/gate.rs`).
-
-`tests.toml` runs each Cargo test target by its name from an extracted pack:
-`tests/hgl_ai_checks` (the library's cases), `tests/contracts`, the five `tests/git_*`
-fixtures and `tests/gate`, with `bin/hgl-ai-checks` beside `tests/`. The programs embed
-the contracts, `unit.toml`, the recipes (`build.rs`) and `ci/v3-gate.sh`, so a tester needs
-no checkout or compiler. `tests/contracts.rs` holds the steps to the manifest's targets.
+`cargo test` runs the unit tier and the contract examples. The normal
+`tests.toml` runs `tests/hgl_ai_checks` and `tests/contracts` from the pack.
+`sh ci/v3-gate.sh --integration checks` selects `integration.toml` for the five
+Git fixtures and the gate script. `src/tiers.rs` checks the separation.

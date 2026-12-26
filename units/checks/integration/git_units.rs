@@ -1,5 +1,6 @@
 //! The `units` command in git fixtures (integration tier).
 
+#[path = "../tests/support/mod.rs"]
 mod support;
 
 use support::{Fixture, assert_output};

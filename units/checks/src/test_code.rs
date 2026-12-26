@@ -192,9 +192,10 @@ fn test_spans(code: &str, text: &str) -> Vec<Span> {
     spans
 }
 
-/// A target's `tests/` and `benches/`, and the kit's shared test support.
+/// Test programs in both tiers, benches and the kit's shared test support.
 fn test_directory(path: &str) -> bool {
-    re!(r"^(?:units/[^/]+|kit)/(?:tests|benches)/|^kit/src/testing(?:/|\.rs$)").is_match(path)
+    re!(r"^(?:units/[^/]+|kit)/(?:tests|integration|benches)/|^kit/src/testing(?:/|\.rs$)")
+        .is_match(path)
 }
 
 fn parent(path: &str) -> &str {
@@ -313,6 +314,12 @@ fn modules(path: &str, text: &str, raw: &str, is_root: bool) -> Vec<String> {
     let (_, text_code) = strip_comments(text);
     let inline = inline_modules(&raw_text, &raw_code);
     let mut candidates = Vec::new();
+    // A crate wrapper can include its implementation at the crate root.
+    for m in re!(r#"\binclude!\s*\(\s*"([^"]+\.rs)"\s*\)"#).captures_iter(&raw_text) {
+        if text_code[m.get(0).unwrap().start()..].starts_with("include!") {
+            candidates.push(normalize_join(parent(path), &m[1]));
+        }
+    }
     for m in module_decls(&text_code) {
         let offset = m.get(0).map_or(0, |m| m.start());
         let enclosed = inline
@@ -349,9 +356,18 @@ fn test_modules(path: &str, text: &str, raw: &str) -> Vec<String> {
     modules(path, text, raw, binary)
 }
 
-/// Each file with test code, cut to that code; its lines stay where they were. Test
-/// directories and modules declared by test code count whole.
+/// Each file with test code, cut to that code; its lines stay where they were.
+/// Test directories and modules declared only by test code count whole.
 pub fn test_code(files: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    // An integration harness can include the library or import a private
+    // production module. Keep scanning its test spans without treating every
+    // deadline in the program under test as a test deadline.
+    let roots = files
+        .keys()
+        .filter(|p| p.ends_with("/src/lib.rs") || p.ends_with("/src/main.rs"))
+        .cloned()
+        .collect();
+    let production = production_files(files, &roots, test_gated);
     let mut found = BTreeMap::new();
     let mut whole = Vec::new();
     for (path, raw) in files {
@@ -372,7 +388,11 @@ pub fn test_code(files: &BTreeMap<String, String>) -> BTreeMap<String, String> {
             continue;
         };
         if seen.insert(path.clone()) {
-            whole.extend(test_modules(&path, raw, raw));
+            whole.extend(
+                test_modules(&path, raw, raw)
+                    .into_iter()
+                    .filter(|child| !production.contains(child)),
+            );
             found.insert(path, raw.clone());
         }
     }
@@ -385,17 +405,11 @@ struct TargetConfig {
     enabled_tests: BTreeSet<String>,
 }
 
-fn default_features(table: &toml::Table) -> BTreeSet<String> {
+pub(crate) fn features_from(table: &toml::Table, root: &str) -> BTreeSet<String> {
     let Some(features) = table.get("features").and_then(toml::Value::as_table) else {
         return BTreeSet::new();
     };
-    let mut pending: Vec<String> = features
-        .get("default")
-        .and_then(toml::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str().map(str::to_owned))
-        .collect();
+    let mut pending = vec![root.to_owned()];
     let mut enabled = BTreeSet::new();
     while let Some(name) = pending.pop() {
         if !enabled.insert(name.clone()) {
@@ -450,7 +464,8 @@ fn target_config(
     let mut disabled_tests = BTreeSet::new();
 
     if let Some(table) = manifest.and_then(|text| toml::from_str::<toml::Table>(text).ok()) {
-        defaults = default_features(&table);
+        defaults = features_from(&table, "default");
+        defaults.remove("default");
         let package = table.get("package").and_then(toml::Value::as_table);
         let pkg_name = package
             .and_then(|p| p.get("name"))
@@ -587,15 +602,13 @@ fn target_config(
 /// target, with byte offsets and lines preserved.
 pub type UnitTestView = (String, String);
 
-fn unit_test_code_for_target_platform(
-    cfg: &TargetConfig,
-    defaults: &[&str],
+fn production_files(
     files: &BTreeMap<String, String>,
-    os: &str,
-    arch: &str,
-) -> BTreeMap<String, UnitTestView> {
+    roots: &BTreeSet<String>,
+    non_prod_cfg: impl Fn(&str) -> bool + Copy,
+) -> BTreeSet<String> {
     let mut production = BTreeSet::new();
-    let mut prod_pending: Vec<String> = cfg.prod_roots.iter().cloned().collect();
+    let mut prod_pending: Vec<String> = roots.iter().cloned().collect();
     while let Some(path) = prod_pending.pop() {
         let Some(raw) = files.get(&path) else {
             continue;
@@ -604,20 +617,32 @@ fn unit_test_code_for_target_platform(
             continue;
         }
         let (text, code) = strip_comments(raw);
-        let non_prod_cfg = |expr: &str| excluded_in_production(expr, defaults, os, arch);
         if file_cfg(&code, &text, non_prod_cfg) {
             continue;
         }
         let mut non_prod = cfg_spans_in(&code, &text, non_prod_cfg);
         non_prod.extend(test_fn_spans(&code));
         let prod_only = mask(&code, &non_prod);
-        for child in modules(&path, &prod_only, raw, cfg.prod_roots.contains(&path)) {
+        for child in modules(&path, &prod_only, raw, roots.contains(&path)) {
             if files.contains_key(&child) {
                 prod_pending.push(child);
             }
         }
     }
 
+    production
+}
+
+fn unit_test_code_for_target_platform(
+    cfg: &TargetConfig,
+    defaults: &[&str],
+    files: &BTreeMap<String, String>,
+    os: &str,
+    arch: &str,
+) -> BTreeMap<String, UnitTestView> {
+    let production = production_files(files, &cfg.prod_roots, |expr| {
+        excluded_in_production(expr, defaults, os, arch)
+    });
     let mut found = BTreeMap::new();
     let mut whole: Vec<String> = cfg.enabled_tests.iter().cloned().collect();
     for path in &production {
