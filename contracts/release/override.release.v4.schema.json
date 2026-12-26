@@ -19,6 +19,10 @@
       "description": "base: `repo`, `head`, the commit of `main` that the tag stands for, and `tag`. publish: `repo` and `head`, the commit of `main`. settle: `repo` and `step`, and `id` where the sender names the run that it read. review-renew takes `repo`, `row` and `at`. skip, unskip: `id`, the message's envelope id.",
       "type": "object"
     },
+    "value": {
+      "description": "No release override takes a caller-supplied value, including a replacement landing row.",
+      "enum": []
+    },
     "thread": {
       "description": "The thread of the owner's direction, where there is one.",
       "type": "string",
@@ -54,9 +58,11 @@
               "type": "string",
               "pattern": "^[A-Za-z0-9_@][A-Za-z0-9._+/@-]{0,254}$"
             },
-            "row": {
-              "enum": []
-            }
+            "id": { "enum": [] },
+            "pr": { "enum": [] },
+            "at": { "enum": [] },
+            "step": { "enum": [] },
+            "row": { "enum": [] }
           }
         }
       }
@@ -82,9 +88,12 @@
               "type": "string",
               "pattern": "^[0-9a-f]{40}$"
             },
-            "row": {
-              "enum": []
-            }
+            "id": { "enum": [] },
+            "pr": { "enum": [] },
+            "at": { "enum": [] },
+            "tag": { "enum": [] },
+            "step": { "enum": [] },
+            "row": { "enum": [] }
           }
         }
       }
@@ -116,9 +125,11 @@
               "type": "string",
               "pattern": "^[A-Za-z0-9_-]{1,160}$"
             },
-            "row": {
-              "enum": []
-            }
+            "pr": { "enum": [] },
+            "head": { "enum": [] },
+            "at": { "enum": [] },
+            "tag": { "enum": [] },
+            "row": { "enum": [] }
           }
         }
       }
@@ -151,21 +162,11 @@
               "type": "integer",
               "minimum": 1
             },
-            "head": {
-              "enum": []
-            },
-            "pr": {
-              "enum": []
-            },
-            "id": {
-              "enum": []
-            },
-            "tag": {
-              "enum": []
-            },
-            "step": {
-              "enum": []
-            }
+            "head": { "enum": [] },
+            "pr": { "enum": [] },
+            "id": { "enum": [] },
+            "tag": { "enum": [] },
+            "step": { "enum": [] }
           }
         }
       }
@@ -189,9 +190,13 @@
               "type": "string",
               "pattern": "^[A-Za-z0-9_-]{1,160}$"
             },
-            "row": {
-              "enum": []
-            }
+            "repo": { "enum": [] },
+            "pr": { "enum": [] },
+            "head": { "enum": [] },
+            "at": { "enum": [] },
+            "tag": { "enum": [] },
+            "step": { "enum": [] },
+            "row": { "enum": [] }
           }
         }
       }
