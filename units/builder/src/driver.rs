@@ -99,8 +99,8 @@ pub struct Options {
     pub gate: bool,
     /// A build run retrying a failed gate needs each selected step's whole suite.
     pub gate_rerun: bool,
-    /// A Ready build: its pass is proof a gate can reuse, so it runs every
-    /// base guard (hgl-ai#2913).
+    /// A Ready build: its pass is proof a gate can reuse when it has a prepared
+    /// comparison base (hgl-ai#2913, #5687).
     pub ready: bool,
     /// Environment of every step, before the recipe's (the caller's build variables).
     pub env: Vec<(String, String)>,
@@ -117,14 +117,9 @@ pub struct Options {
 }
 
 impl Options {
-    /// An implicit iteration without a comparison base: no prepared base
-    /// and no proof (see [`Self::implicit_iteration`]).
-    pub(crate) fn unbased_iteration(&self, ws: &Workspace) -> bool {
-        ws.base_sha.is_none() && self.implicit_iteration()
-    }
-
     /// No verdict, gate rerun, Ready proof, explicit or full steps, and no
-    /// local base. Only such a build may skip a strict base marker.
+    /// local base. Used by placement to skip strict base markers on unbased
+    /// iterations, and for the iteration-specific skip reason.
     pub(crate) fn implicit_iteration(&self) -> bool {
         !self.gate
             && !self.gate_rerun
@@ -142,6 +137,21 @@ impl Options {
     fn tracks_profiles(&self) -> bool {
         self.admission.as_ref().is_some_and(|a| a.profiling())
     }
+}
+
+/// The verified commit a marked step compares against, if the build has one.
+/// Only a local pull-request build takes its base from the trigger.
+pub(crate) fn comparison_base<'a>(
+    ws: &'a Workspace,
+    opts: &'a Options,
+    builder_job: bool,
+) -> Option<&'a str> {
+    let base = match (&ws.base_sha, &opts.trigger) {
+        (Some(sha), _) => Some(sha.as_str()),
+        (None, Trigger::PullRequest { base, .. }) if !builder_job => base.as_deref(),
+        _ => None,
+    };
+    base.filter(|s| crate::check_head(s).is_ok())
 }
 
 /// Resolve each declared repository through the builder's checkout configuration.
@@ -607,9 +617,15 @@ pub(crate) fn verify_input(
     let head = meta.head.as_deref().ok_or_else(fail)?;
     if let Some(base) = &meta.base {
         let start = ws.base_sha.as_deref().ok_or_else(fail)?;
-        if (crate::check_head(base).is_ok() && base != start)
-            || value(exec.merge_tree(&ws.src, &meta.repo, start, head)?)? != tree
-        {
+        if crate::check_head(base).is_ok() && base != start {
+            return Err(fail());
+        }
+        let ok = if meta.base_sha.is_some() {
+            value(exec.merge_tree(&ws.src, &meta.repo, start, head)?)? == tree
+        } else {
+            sha == head
+        };
+        if !ok {
             return Err(fail());
         }
     } else if sha != head || ws.base_sha.is_some() {
@@ -840,9 +856,9 @@ fn drive_at_width<const WIDTH: usize>(
             };
         }
     }
-    // Only an unbased iteration can skip a guard without a fallback.
-    // Explicit checks and verdicts always run the guard.
-    if opts.unbased_iteration(ws) {
+    // Without a comparison base, a strict step is skipped rather than failing
+    // with `HGL_AI_BASE_SHA=none`. A `fallback` step still runs its own comparison.
+    if comparison_base(ws, opts, meta.builder_job).is_none() {
         for (step, plan) in &mut planned {
             if step.skip_without_base() && !plan.is_skipped() {
                 plan.selection = None;

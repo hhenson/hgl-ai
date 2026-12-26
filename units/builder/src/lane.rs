@@ -828,7 +828,9 @@ impl Lane {
                     &expected,
                     of_life(json!({"task":task,"user":user,"purpose":"test","at":head})),
                 )?
-            } else if let Some(base) = record["base"].as_str() {
+            } else if record["purpose"] != "ready"
+                && let Some(base) = record["base"].as_str()
+            {
                 crate::check_head(base)?;
                 base_sha = Some(base.to_owned());
                 let merge = json!({"head":head,"base":base});
@@ -1017,7 +1019,7 @@ impl Lane {
         // An older builder accepted what a request is refused for now.
         request::check_tests(b)
             .map_err(|e| InvalidSteps(crate::recipe::RecipeError::Invalid(e.to_string())))?;
-        let (ws, tree_key) = self.take(record, cancel)?;
+        let (mut ws, tree_key) = self.take(record, cancel)?;
         let cold = b["measurement"] == true || b["cold"] == true || record["replaces"].is_string();
         let mut meta = Meta {
             slot: Some(if cold {
@@ -1029,7 +1031,10 @@ impl Lane {
             id: id.into(),
             repo: repo.into(),
             head: Some(head.into()),
-            base: record["base"].as_str().map(String::from),
+            base: record["base"]
+                .as_str()
+                .filter(|_| purpose != "ready")
+                .map(String::from),
             base_sha: ws.base_sha.clone(),
             host: self.cfg.host.clone(),
             issue: b["issue"].as_u64().filter(|&i| i > 0),
@@ -1048,12 +1053,13 @@ impl Lane {
         }
         let fetched_main = self.git(&ws.src, &["rev-parse", "origin/main"])?;
         let main = if let Some(base) = &ws.base_sha {
-            base.as_str()
+            base.clone()
         } else if matches!(purpose, "artifact" | "release") {
-            head
+            head.to_owned()
         } else {
-            &fetched_main
+            fetched_main
         };
+        let main = main.as_str();
         let proof = matches!(purpose, "gate" | "ready");
         let judge = (repo == crate::unit::HOME)
             .then(|| self.judge(&ws, main, programs))
@@ -1101,6 +1107,18 @@ impl Lane {
             self.keeps_stamp(&ws.src, unit, &candidate)?;
         }
         let omissions = candidate.left_out.clone();
+        // Ready prepares the merge base of its head and `main` as its comparison base,
+        // independent of whether whole-repository path selection later succeeds (a failed
+        // diff drops `compared` and runs all steps, which must still receive the resolved
+        // base so strict guards run). Record it in `base`, leaving `base_sha` absent
+        // because Ready does not merge onto `main` (hgl-ai#5687).
+        if purpose == "ready"
+            && ws.base_sha.is_none()
+            && let Some(base) = self.merge_base(&ws, main)?
+        {
+            ws.base_sha = Some(base.clone());
+            meta.base = Some(base);
+        }
         let whole = whole::planned(unit, purpose)
             .then(|| self.plan_whole(&ws, &landed, &candidate, main, b["full"] == true))
             .transpose()?;
@@ -1171,7 +1189,7 @@ impl Lane {
         // A marked step's result follows its exact comparison inputs, never
         // the tree alone. The driver decides the skip from the same options.
         let planning = compare::planning(b, purpose)?;
-        if let Some(c) = compare::comparison(&recipe, &ws, &planning, id) {
+        if let Some(c) = compare::comparison(&recipe, &ws, id) {
             inputs["compare"] = c;
         }
         if let Some(input) = whole.as_ref().and_then(|w| w.input.as_ref()) {
@@ -1194,6 +1212,7 @@ impl Lane {
         let work_key = Identity::of(b, &inputs, &recipe, &lane, without, &packed).key();
         let ready_key = if purpose == "ready"
             && compare::ready_reusable(&recipe, &ws)
+            && whole.as_ref().is_none_or(|w| w.compared.is_some())
             && self
                 .exec
                 .git(&ws.src, &["merge-base", "--is-ancestor", main, "HEAD"])
@@ -1254,7 +1273,7 @@ impl Lane {
         let opts = Options {
             left_out,
             without: without.map(str::to_owned),
-            // Explicit steps are no implicit iteration: a guard among them runs.
+            // Explicit steps are no implicit iteration; strict guards still need a base.
             only,
             plan: whole.as_ref().map(|w| w.steps.clone()),
             main: known,

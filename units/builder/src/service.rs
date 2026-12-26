@@ -895,6 +895,9 @@ impl Worker {
             r["files"] = json!(files);
         }
         r["recipe_rev"] = job.meta.recipe_rev.into();
+        if let Some(base) = &job.meta.base {
+            r["base"] = base.clone().into();
+        }
         if let Some(base) = &job.meta.base_sha {
             r["base_sha"] = base.clone().into();
         }

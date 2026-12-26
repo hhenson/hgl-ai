@@ -419,7 +419,24 @@ fn only_an_active_build_passing_every_selected_cache_step_can_seed() {
             }
             pass()
         });
-        let s = b.run::<1>(&ex, &Cancel::default(), |_| {}).summary;
+        let log = b.tmp.path().join("builder.log");
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(std::fs::File::create(&log).unwrap())
+            .finish();
+        let s = tracing::subscriber::with_default(subscriber, || {
+            b.run::<1>(&ex, &Cancel::default(), |_| {}).summary
+        });
+        let log = std::fs::read_to_string(log).unwrap();
+        assert_eq!(
+            log.contains("passed build gave no C++ cache candidate"),
+            !active && !fails
+        );
+        assert_eq!(
+            log.contains("recipe key and revision not confirmed active"),
+            !active && !fails
+        );
         assert_eq!(s.status == BuildStatus::Fail, fails);
         assert_eq!(cache.exists(), !active || fails);
         if seeded {

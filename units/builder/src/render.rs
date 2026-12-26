@@ -793,7 +793,7 @@ fn status_commits(out: &mut String, row: &Value) {
         (None, None) => {}
     }
     if let Some(compared) = opt_str(row, "compared")
-        && Some(compared) != base_sha
+        && Some(compared) != base_sha.or(base_ref)
     {
         let _ = writeln!(out, "compared: {}", clean(compared, 80));
     }
@@ -909,10 +909,11 @@ fn status_meta(out: &mut String, row: &Value, raw_status: Option<&str>) {
     }
 }
 
-const PLAN_OMIT_REASONS: [&str; 3] = [
+const PLAN_OMIT_REASONS: [&str; 4] = [
     "left out by the landed recipe",
     "left out by the override (without)",
     "iteration build has no comparison base",
+    "build has no comparison base",
 ];
 
 /// Whether a `skipped` step row was excluded before execution (and thus omitted from a
@@ -1717,6 +1718,26 @@ build-4   64G    12.5G  unlimited         2  unlimited  unlimited  r9    ok
             "{out}"
         );
         assert!(!out.contains("way_out"), "{out}");
+
+        // Ready records its comparison commit in `base` and `compared` with no
+        // `base_sha`: show that commit once rather than repeating it on a second line.
+        let sha = "dd89230b3cad6c215c3fa63ace259db25906413a";
+        let ready = json!({
+            "v": 1,
+            "id": "20261226-041448-b1503a",
+            "repo": "hgl-compiler",
+            "unit": "repository",
+            "purpose": "ready",
+            "platform": "linux",
+            "host": "lab1",
+            "base": sha,
+            "compared": sha,
+            "status": "pass",
+            "steps": []
+        });
+        let out = super::status(&ready);
+        assert!(out.contains(&format!("base:     {sha}\n")), "{out}");
+        assert!(!out.contains("compared:"), "{out}");
 
         let mut fail: Value = serde_json::from_str(include_str!(
             "../../../contracts/builder/doc.builder.build.v2.examples/ok/v2-protocol-summary.json"

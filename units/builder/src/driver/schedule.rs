@@ -140,7 +140,14 @@ impl<'a> Schedule<'a> {
                     .into(),
                 );
             } else if slot.plan.unbased {
-                st.reason = Some("iteration build has no comparison base".into());
+                st.reason = Some(
+                    if ctx.opts.implicit_iteration() {
+                        "iteration build has no comparison base"
+                    } else {
+                        "build has no comparison base"
+                    }
+                    .into(),
+                );
             }
         } else if let Some(why) = &self.stop_rest {
             st.status = StepStatus::Skipped;
