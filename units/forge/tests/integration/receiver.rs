@@ -40,6 +40,8 @@ use std::{
 mod hub;
 #[path = "receiver/risk.rs"]
 mod risk;
+#[path = "receiver/train.rs"]
+mod train;
 #[path = "receiver/words.rs"]
 mod words;
 
@@ -1572,7 +1574,11 @@ impl<'a> Repo<'a> {
     }
 
     fn probe(&self, issues: Option<&str>) -> Answer {
-        let said = self.question(issues);
+        self.probe_for(1, issues)
+    }
+
+    fn probe_for(&self, pr: u64, issues: Option<&str>) -> Answer {
+        let said = self.question_for(pr, issues);
         let line = said
             .lines()
             .find_map(|l| l.split_once("hgl-receiver "))
@@ -1582,11 +1588,20 @@ impl<'a> Repo<'a> {
 
     /// What the receiver says to a question, whether or not it is an answer.
     fn question(&self, issues: Option<&str>) -> String {
+        self.question_for(1, issues)
+    }
+
+    fn question_for(&self, pr: u64, issues: Option<&str>) -> String {
         let object = self.commit("lander", &[]);
         let name = format!("refs/lander/probe/{}", hgl_ai_kit::hub::new_id());
         let mut cmd = self.push_many("lander", "owner", &[&format!("{object}:{name}")]);
         if let Some(issues) = issues {
-            cmd.args(["-o", "hgl-pr=1", "-o", &format!("hgl-issues={issues}")]);
+            cmd.args([
+                "-o",
+                &format!("hgl-pr={pr}"),
+                "-o",
+                &format!("hgl-issues={issues}"),
+            ]);
         }
         let out = self.output(&mut cmd);
         assert!(!out.status.success(), "a question is never stored");
@@ -1640,9 +1655,13 @@ impl<'a> Repo<'a> {
     }
 
     fn mark_with(&self, previous: &str, attempt: &Attempt) -> String {
+        self.mark_message(previous, &attempt.message().unwrap())
+    }
+
+    fn mark_message(&self, previous: &str, message: &str) -> String {
         let tree = self.ok(self.git("lander").arg("mktree").stdin(Stdio::null()));
         let mut cmd = self.git("lander");
-        cmd.args(["commit-tree", &tree, "-m", &attempt.message().unwrap()]);
+        cmd.args(["commit-tree", &tree, "-m", message]);
         if !previous.is_empty() {
             cmd.args(["-p", previous]);
         }

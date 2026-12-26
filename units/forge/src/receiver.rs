@@ -3,7 +3,7 @@
 //!
 //! The lander pushes main and its mark in one atomic push. The new mark commit
 //! states the attempt. In the `prepared` phase Git holds both target refs. The
-//! hook then holds the forge's database and the source branch too, checks the
+//! hook then holds the forge's database and every source branch, checks the
 //! attempt against them and keeps them held until Git has committed or aborted.
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -24,8 +24,10 @@ mod hold;
 pub mod hub;
 mod record;
 mod report;
+mod train;
 
 use report::What;
+use train::Mark;
 
 pub use attempt::{Answer, Attempt, By, Evidence, Land, Refusal, Source};
 
@@ -255,16 +257,14 @@ impl Place {
     }
 }
 
-impl Evidence {
-    /// The file is on this host or it is not: then the lander's own read stands.
-    fn settings_unchanged(&self, cfg: &Config) -> Result<()> {
-        use sha2::{Digest, Sha256};
-        if let Some(file) = &cfg.landing_settings {
-            let now = hex::encode(Sha256::digest(std::fs::read(file)?));
-            ensure!(now == self.settings, "the landing settings changed");
-        }
-        Ok(())
+/// Without the file on this host the lander's own read stands.
+fn settings_unchanged(settings: &str, cfg: &Config) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    if let Some(file) = &cfg.landing_settings {
+        let now = hex::encode(Sha256::digest(std::fs::read(file)?));
+        ensure!(now == settings, "the landing settings changed");
     }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -375,13 +375,27 @@ fn moves(mut all: Vec<Update>, committed: bool) -> Result<Vec<Update>> {
 }
 
 fn parents(commit: &str) -> Result<Vec<String>> {
-    let line = git(&["rev-list", "--no-walk", "--parents", commit, "--"])?;
+    let line = git(&[
+        "--no-replace-objects",
+        "rev-list",
+        "--no-walk",
+        "--parents",
+        commit,
+        "--",
+    ])?;
     Ok(line.split_whitespace().skip(1).map(Into::into).collect())
 }
 
-fn attempt(place: &Place, mark: &str) -> Result<Attempt> {
-    let text = git(&["show", "--no-patch", "--format=%B", mark, "--"])?;
-    Attempt::read(&text, |nonce| {
+fn attempt(place: &Place, mark: &str) -> Result<Mark> {
+    let text = git(&[
+        "--no-replace-objects",
+        "show",
+        "--no-patch",
+        "--format=%B",
+        mark,
+        "--",
+    ])?;
+    Mark::read(&text, |nonce| {
         let _ = place.nonce.set(nonce.into());
     })
 }
@@ -470,20 +484,13 @@ fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Req
         (Some(main), Some(land)) => (main, land),
         _ => bail!("the mark and the pushed refs disagree"),
     };
-    if let Some(evidence) = &land.evidence {
+    if let Some((_, hub)) = land.evidence() {
         ensure!(
-            evidence
-                .hub
-                .iter()
-                .any(|b| b.stream == hgl_ai_kit::hub::EVENTS),
+            hub.iter().any(|b| b.stream == hgl_ai_kit::hub::EVENTS),
             "the attempt binds no events"
         );
     }
-    ensure!(main.old == land.base, "main is not at the attempt's base");
-    ensure!(
-        parents(&main.new)? == [land.base.as_str(), land.head.as_str()],
-        "the merge does not join the attempt's base and head"
-    );
+    land.verify(main)?;
     let cfg = cfg.clone();
     Ok(Some(hold::Request {
         cfg,
@@ -597,15 +604,20 @@ fn ended(place: &Place, all: Vec<Update>, committed: bool) -> Result<()> {
         && !kept
     {
         match attempt(place, &mark.new) {
-            Ok(Attempt { land: None, .. }) => {}
-            Ok(Attempt { land: Some(l), .. }) => {
-                let text = format!(
-                    "pull request {} landed at {}, but its locks were lost or gave no answer. \
-                     Check that its source branch and its reviews did not change first",
-                    l.pr, l.head
-                );
-                let land = Some((l.pr, l.head.as_str()));
-                told.push(report::tell(place, What::LocksLost, land, &text));
+            Ok(Mark { land: None, .. }) => {}
+            Ok(Mark {
+                land: Some(landing),
+                ..
+            }) => {
+                for l in landing.inputs() {
+                    let text = format!(
+                        "pull request {} landed at {}, but its locks were lost or gave no answer. \
+                         Check that its source branch and its reviews did not change first",
+                        l.pr, l.head
+                    );
+                    let land = Some((l.pr, l.head));
+                    told.push(report::tell(place, What::LocksLost, land, &text));
+                }
             }
             Err(err) => {
                 let text = format!("locks may be lost, mark {} is not read: {err:#}", mark.new);
@@ -648,14 +660,16 @@ fn pre_receive(place: &Place, all: &[Update]) -> Result<()> {
         record::Record::open(place, here()?.1)?.check(&cfg.main())?;
         if let Some(ask) = ask {
             let land = &ask.land;
-            let (now, _) = facts::read(&cfg, &ask.dir, ask.repo, land.pr, land.issues())?;
-            now.require(land)?;
-            if let Some(evidence) = &land.evidence {
-                evidence.settings_unchanged(&cfg)?;
+            for input in land.inputs() {
+                let (now, _) = facts::read(&cfg, &ask.dir, ask.repo, input.pr, input.issues)?;
+                now.require(&input)?;
+            }
+            if let Some((settings, hub)) = land.evidence() {
+                settings_unchanged(settings, &cfg)?;
                 let runtime = hub::runtime()?;
                 hub::within(&runtime, wait(&cfg.hub_wait)?, async {
                     let reader = hub::Reader::open(&cfg).await?;
-                    reader.unchanged(&evidence.hub).await
+                    reader.unchanged(hub).await
                 })?;
             }
         }
