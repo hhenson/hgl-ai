@@ -283,4 +283,43 @@ mod tests {
         assert!(run.launched.is_some());
         assert!(p.root.join("units/demo/ran").is_file());
     }
+
+    #[test]
+    fn normal_exit_137_stays_apart_from_sigkill() {
+        use std::io::Write;
+        let p = Pack::new();
+        for (name, body, want_code, want_signal, want_exit) in [
+            ("exit137", "exit 137", Some(137), None, 137),
+            ("sigkill", "kill -KILL $$", None, Some(libc::SIGKILL), 137),
+            ("sigterm", "kill -TERM $$", Some(143), None, 143),
+        ] {
+            let program = p.root.join("units/demo/tests").join(name);
+            fs::write(&program, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            let script = format!("units/demo/tests/{name}");
+            let mut child = command(&p.root, &script, &Default::default())
+                .unwrap()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.as_mut().unwrap().write_all(b"run\n").unwrap();
+            drop(child.stdin.take());
+            let out = child.wait_with_output().unwrap();
+            let expect = format!("{EXIT}{want_exit}\n");
+            let st = out.status;
+            assert_eq!(out.stdout, b"R", "{name}");
+            assert_eq!(out.stderr, expect.as_bytes(), "{name}");
+            assert_eq!(st.code(), want_code, "{name}: {st:?}");
+            assert_eq!(st.signal(), want_signal, "{name}: {st:?}");
+            // The launcher still accepts the packed exit proof when the
+            // helper itself re-raises SIGKILL.
+            let run = p.run(&script);
+            assert_eq!(run.exit, Some(want_exit), "{name}");
+            assert_eq!(run.error, None, "{name}");
+            assert_eq!(run.limit, None, "{name}");
+            assert!(run.launched.is_some(), "{name}");
+        }
+    }
 }

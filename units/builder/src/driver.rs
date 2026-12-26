@@ -169,6 +169,30 @@ pub(crate) fn comparison_base<'a>(
     base.filter(|s| crate::check_head(s).is_ok())
 }
 
+pub(crate) fn checks_unit(repo: &str, unit: Option<&str>) -> bool {
+    repo == crate::unit::HOME && unit == Some("checks")
+}
+
+pub(crate) fn checks_proof_base<'a>(
+    recipe: &Recipe,
+    ws: &'a Workspace,
+    opts: &Options,
+    builder_job: bool,
+) -> Result<Option<&'a str>, &'static str> {
+    if builder_job
+        && (opts.gate || opts.ready || opts.gate_rerun)
+        && checks_unit(&recipe.repo, recipe.unit.as_deref())
+    {
+        ws.base_sha
+            .as_deref()
+            .filter(|sha| crate::check_head(sha).is_ok())
+            .map(Some)
+            .ok_or("checks proof has no prepared comparison base")
+    } else {
+        Ok(None)
+    }
+}
+
 /// Resolve each declared repository through the builder's checkout configuration.
 pub fn git_urls(recipe: &Recipe, resolve: impl Fn(&str) -> String) -> BTreeMap<String, String> {
     recipe
@@ -798,6 +822,15 @@ fn drive_inner<const WIDTH: usize>(
     let started = Instant::now();
     let log_dir = opts.log_dir.as_path();
     let mut s = start(meta, exec, log_dir, BuildStatus::Running);
+    let checks_proof_base = match checks_proof_base(recipe, ws, opts, meta.builder_job) {
+        Ok(base) => base,
+        Err(why) => {
+            return Driven {
+                summary: not_run(s, why),
+                unreachable: false,
+            };
+        }
+    };
     let mut serial;
     let mut recipe = recipe;
     let checked = match &opts.admission {
@@ -1185,6 +1218,7 @@ fn drive_inner<const WIDTH: usize>(
         changed,
         cargo_root,
         scratch_root,
+        checks_proof_base,
     };
     let driven = schedule::run(&context, planned, s, started, cancel, progress, WIDTH);
     let tree = context.tree;
