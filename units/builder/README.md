@@ -178,8 +178,11 @@ Otherwise first make sure that the command is gone, then settle the record
 (see [Past a stall](#past-a-stall)).
 SSH steps use cap on Linux. macOS needs a native builder and Windows
 awaits the three commands (#2596).
-Set `jobs = 12` on a recipe step to reserve twelve processors until it ends.
-A native step waits in arrival order for its full count and memory. The host
+Set `jobs = 12` on a recipe step to run it with twelve jobs. A step starts with
+that count as soon as a slot and its memory are free. The builder counts,
+reserves and measures no processors before a start: the operating system shares
+them among all that runs. Readings of the load are for the choice of a host and
+for the reports. If the work backs up, change the slots or the counts. The host
 rejects a request above its processor count before running any recipe step.
 Older recipes can still use `min_jobs` with their memory estimate. Its value
 becomes the exact count. Use only one spelling. Remove `step_min_jobs` from
@@ -325,14 +328,14 @@ A start reads the peaks from the hub's records of this host's builds. The builde
 processes of a lane share those of their steps in `ledger/.peaks`, so a handover
 loses none. The newest runs are those whose step ended last; its time is in the build's summary (`peak_at_us`). A
 write that fails is tried again at each admission check and before the
-process ends. Recipe steps share one queue across handover.
+process ends. Waits for memory share one line across handover.
 
 While a ready step waits, the build's `status.json` records the first such
 step under `admission`. It includes the requested `jobs`, the reason
 (`memory-pool`, `mem-available`, `backfill` or `paused`) and the measured
-pool figures. A pause for processors includes `free_jobs`. The `other_jobs`
+pool figures. The `other_jobs`
 map lists the counts for additional waiting steps by name. The builder logs
-the first wait. A change to the requests, reason or free processor count
+the first wait. A change to the requests or the reason
 updates the report. Memory and idle-core readings use the thresholds
 `step_wait_report_gib` and `step_wait_report_cores`. An SDK installation that
 waits for memory before the first step shows the same, as the step
@@ -344,7 +347,7 @@ A build gets its checkout and its place on the host together, so a waiting build
 neither. The next free place goes to the first waiting build whose checkout is free: a
 build with purpose `gate` before those with purpose `iterate`, `custom` or `ready`
 (#3139), and else in the order asked. A gate whose checkout is in use changes the order
-of no other build. This priority applies to checkout placement. Recipe steps enter the processor queue in arrival order.
+of no other build. This priority applies to checkout placement.
 
 ## What a pending record states
 
