@@ -503,6 +503,8 @@ pub fn reads_of(unit: &UnitToml) -> Vec<String> {
         reads.extend(match stem {
             "up" => Some("evt.*.up".to_owned()),
             _ if id == ALIVE => Some("doc.*.alive.>".to_owned()),
+            // Per-tick work records belong to the unit that ran the job.
+            _ if id == "work-pass.v1" => Some("doc.*.pass.>".to_owned()),
             "override-record" => Some("evt.*.override".to_owned()),
             // The envelope alone: notes, whose bodies it leaves to another.
             _ if id == ENVELOPE => Some("note.>".to_owned()),
@@ -1478,6 +1480,42 @@ mod tests {
         bad_id["env"]["id"] = json!("not an id");
         let given = player.give_example("override.marker.v1", &bad_id, false);
         assert_eq!(given.unwrap().id.as_deref(), Some("not an id"));
+    }
+
+    #[tokio::test]
+    async fn work_pass_reads_are_scoped_to_pass_documents_and_version_one() {
+        let player = Player::new(&crate::testing::data::sample_contracts()).unwrap();
+        let unit = UnitToml {
+            name: "reader".into(),
+            consumes: vec!["work-pass.v1".into()],
+            ..UnitToml::default()
+        };
+        assert_eq!(reads_of(&unit), ["doc.*.pass.>"]);
+        player.limit_reads(&unit);
+        let reader = player.connect("reader");
+        for producer in ["reports", "integration"] {
+            let key = format!("doc.{producer}.pass.daily.my_2erepo.tick-1");
+            let value = json!({"repo":"my.repo","tick":"tick-1","started_at":"20261226T060000Z"});
+            player
+                .connect(producer)
+                .doc_create(&key, value.clone())
+                .await
+                .unwrap();
+            assert_eq!(reader.doc_get(&key).await.unwrap().unwrap().value, value);
+            assert!(
+                reader
+                    .doc_get(&format!("doc.{producer}.private.tick-1"))
+                    .await
+                    .is_err()
+            );
+        }
+        for id in ["work-pass.v2", "other-pass.v1"] {
+            let other = UnitToml {
+                consumes: vec![id.into()],
+                ..UnitToml::default()
+            };
+            assert!(reads_of(&other).is_empty());
+        }
     }
 
     /// What a `unit.toml` consumes is what its unit may read: events by subject, documents
