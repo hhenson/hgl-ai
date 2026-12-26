@@ -182,12 +182,7 @@ async fn coding() -> (Player, UnitToml, Ctx) {
 }
 
 fn controller_seat(name: &str) -> Value {
-    json!({
-        "name": name,
-        "role": "controller",
-        "account": "claude-a",
-        "model": "claude-opus-5-5"
-    })
+    json!({"name":name,"role":"controller","account":"claude-a","model":"claude-opus-5-5"})
 }
 
 fn set_controllers(rules: &mut Value, seats: usize) {
@@ -200,13 +195,11 @@ fn set_controllers(rules: &mut Value, seats: usize) {
 
 fn change_controllers(rules: &mut Value, change: &str) {
     let list = rules["seat"].as_array_mut().unwrap();
-    match change {
-        "removed" => list.retain(|s| s["role"] != "controller"),
-        "two" => list.push(controller_seat("controller-2")),
-        _ => {
-            list.retain(|s| s["role"] != "controller");
-            list.push(controller_seat("controller-2"));
-        }
+    if change != "two" {
+        list.retain(|s| s["role"] != "controller");
+    }
+    if change != "removed" {
+        list.push(controller_seat("controller-2"));
     }
 }
 

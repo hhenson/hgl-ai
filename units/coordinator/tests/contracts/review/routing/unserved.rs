@@ -455,7 +455,10 @@ async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
         assert_eq!(pre_upgrade().handle(&ctx, &m).await, Handled::Done);
         assert_eq!(handed(&p).len(), 1, "{change}");
         assert!(all(&p, "note.escalate").is_empty(), "{change}");
-        revise(&p, "rules", "doc.rules.rules", |r| change_controllers(r, change)).await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            change_controllers(r, change)
+        })
+        .await;
         play(&ctx, &m).await;
         play(&ctx, &m).await;
         assert_eq!(handed(&p).len(), 1, "{change}");
@@ -465,7 +468,10 @@ async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
 
     for seats in [0usize, 2] {
         let (mut p, unit, ctx) = coding().await;
-        revise(&p, "rules", "doc.rules.rules", |r| set_controllers(r, seats)).await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            set_controllers(r, seats)
+        })
+        .await;
         let ready = sent(&p, &ctx, "ready-1").await;
         play(&ctx, &refused(&p, &ready, "operator")).await;
         let said = handed(&p);

@@ -601,7 +601,10 @@ async fn a_kept_note_goes_out_once_or_ends_with_the_next_turn() {
         assert_eq!(pre_upgrade().handle(&ctx, &m).await, Handled::Done);
         assert_eq!(told(&p).len(), 1, "{change}");
         assert!(all(&p, "note.escalate").is_empty(), "{change}");
-        revise(&p, "rules", "doc.rules.rules", |r| change_controllers(r, change)).await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            change_controllers(r, change)
+        })
+        .await;
         play(&ctx, &m).await;
         play(&ctx, &m).await;
         assert_eq!(told(&p).len(), 1, "{change}");
@@ -610,7 +613,10 @@ async fn a_kept_note_goes_out_once_or_ends_with_the_next_turn() {
     }
     for seats in [0usize, 2] {
         let (mut p, unit, ctx) = coding().await;
-        revise(&p, "rules", "doc.rules.rules", |r| set_controllers(r, seats)).await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            set_controllers(r, seats)
+        })
+        .await;
         play(&ctx, &idle(&p, "idle-1", |_| ())).await;
         let said = told(&p);
         assert_eq!(said.len(), 1, "seats {seats}");
