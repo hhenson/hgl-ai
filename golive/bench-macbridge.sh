@@ -1,0 +1,352 @@
+#!/bin/sh
+# Run from the checkout on macOS arm64 under a cap. No live accounts or jobs.
+set -eu
+umask 077
+: "${TMPDIR:?}" "${CARGO_TARGET_DIR:?}" "${CARGO_HOME:?}"
+[ "$(uname -sm)" = "Darwin arm64" ]
+root=$(pwd -P)
+b=$(mktemp -d "$TMPDIR/macbridge.XXXXXX")
+b=$(cd -P "$b" && pwd)
+trap 'rm -rf "$b"' EXIT
+export GIT_CONFIG_GLOBAL=/dev/null RUST_TEST_THREADS=4 CARGO_PROFILE_DEV_DEBUG=0
+export HGL_AI_BUILD_COMMIT=$(git rev-parse HEAD)
+builder=$b/build seat=$b/seat hub=$b/hub
+set_=$builder/set
+kit=$seat/golive
+mkdir -p "$builder/queue-builder" "$set_/bin" "$seat/bin" "$seat/credentials" "$seat/logins" \
+    "$seat/queue-bridge" "$seat/work/src" "$b/tools" "$hub/golive"
+for home in "$builder" "$seat" "$hub"; do
+    mkdir -p "$home/golive"
+    cp golive/macbridge.sh golive/account.sh "$home/golive/"
+done
+ln -s "$root" "$set_/src"
+ln -s "$(rustc --print sysroot)" "$builder/toolchain"
+echo "$HGL_AI_BUILD_COMMIT" >"$set_/COMMIT"
+for unit in cap tree checks install bridge cli roles seat-agy seat-codex seat-claude; do
+    echo "$unit $HGL_AI_BUILD_COMMIT" >>"$set_/VERSIONS"
+done
+
+# Shared inputs of mac.sh. Save cap before building cli (both are called hgl-ai).
+for unit in cap tree checks install; do
+    cargo build --locked -j "${JOBS:-4}" --manifest-path "units/$unit/Cargo.toml" --bins \
+        --config 'profile.dev.package.sha2.opt-level=3'
+    case $unit in cap) exe=hgl-ai ;; tree) exe=tree ;; *) exe=hgl-ai-$unit ;; esac
+    cp "$CARGO_TARGET_DIR/debug/$exe" "$set_/bin/$unit"
+done
+(cd "$set_" && shasum -a 256 COMMIT VERSIONS bin/* >SHA256SUMS)
+# A private disposable credential, never displayed or sent to a server.
+cat >"$b/key.rs" <<'RS'
+fn main() {
+    let key = hgl_ai_kit::hub::cred::Credential::generate("bridge.bench").unwrap();
+    std::fs::write(std::env::args().nth(1).unwrap(), key.render()).unwrap();
+}
+RS
+deps=$CARGO_TARGET_DIR/debug
+lib=$(find "$deps" -name 'libhgl_ai_kit-*.rlib' | head -1)
+set -- -L "dependency=$deps/deps"
+for dir in "$deps"/build/*/*/out; do set -- "$@" -L "dependency=$dir"; done
+rustc --edition=2024 "$@" --extern "hgl_ai_kit=$lib" "$b/key.rs" -o "$b/key"
+"$b/key" "$b/key.cred"
+
+# Only launchd, its process table and Git transport are played on the Mac.
+cat >"$b/launch-bridge" <<EOF
+#!/bin/sh
+service_path=$b/tools:/usr/bin:/bin:/usr/sbin:/sbin
+[ "\$1" = start ] && touch "\$HOME/queue-bridge/ready"
+EOF
+cat >"$b/tools/git" <<'EOF'
+#!/bin/sh
+case $1 in ls-remote) exit 0 ;; config) exec /usr/bin/git "$@" ;; *) exit 1 ;; esac
+EOF
+cat >"$b/tools/launchctl" <<'EOF'
+#!/bin/sh
+if [ -e "$HOME/queue-bridge/ready" ]; then echo 'state = running'; else echo 'state = not running'; fi
+EOF
+cat >"$b/tools/ps" <<'EOF'
+#!/bin/sh
+[ ! -e "$HOME/queue-bridge/ready" ] || echo "123 $(id -u) $HOME/services/bin/bridge"
+[ ! -e "$HOME/turn" ] || echo "124 $(id -u) $HOME/bin/seat-codex run --account example"
+EOF
+chmod 700 "$b/launch-bridge" "$b/tools/"*
+cat >"$kit/mac.values" <<EOF
+HOST=bench
+ENDPOINT=nats://127.0.0.1:1
+CLONE_URL=https://forge.invalid/o/{repo}.git
+PARENT=$b
+export TMPDIR='$b'
+sleep() { :; }
+EOF
+cp "$kit/mac.values" "$builder/golive/"
+# Cache real Cargo builds between bench runs, outside the disposable set.
+cat >>"$builder/golive/mac.values" <<EOF
+export CARGO_PROFILE_RELEASE_OPT_LEVEL=0 CARGO_PROFILE_RELEASE_STRIP=none
+cargo() { CARGO_HOME='$CARGO_HOME' CARGO_TARGET_DIR='$CARGO_TARGET_DIR/bench' command cargo "\$@"; }
+EOF
+build() { HOME=$builder sh "$builder/golive/macbridge.sh" "$@"; }
+mac() { HOME=$seat sh "$kit/macbridge.sh" "$@"; }
+account() { HOME=$seat sh "$kit/account.sh" "$@"; }
+refuses() { if "$@" >"$b/refused" 2>&1; then echo "unexpected success $1 $2" >&2; exit 1; fi; }
+build build "$set_"
+build pack "$set_" >"$b/set.tar"
+mac put set first <"$b/set.tar"
+first=$kit/sets/first
+cp "$first/manifests/seat-codex/unit.toml" "$b/manifest"
+echo changed >>"$first/manifests/seat-codex/unit.toml"
+refuses mac check "$first"
+cp "$b/manifest" "$first/manifests/seat-codex/unit.toml"
+mac put cred <"$b/key.cred"
+printf '[http "https://forge.invalid/"]\nextraHeader = X-Bench: fixture\n' | mac put forge
+mac put agy <units/seat-agy/tests/stand-in/agy
+mac add "$first" agy >"$b/add-agy"
+grep -q 'install login agy-mac192 --runtime agy .* --pasted$' "$b/add-agy"
+sign() {
+    env -i HOME="$seat" TMPDIR="$b" PATH="$seat/.local/bin:/usr/bin:/bin" \
+        "$first/bin/install" install login "$1" --runtime "$2" --user "$(id -un)" ${3:+"$3"} 2>"$b/login.log"
+}
+printf '%s\n' pasted-code-0f3a | sign agy-mac192 agy --pasted
+cp -R "$seat/.gemini" "$b/agy-before"
+cp "$seat/.local/bin/agy" "$b/agy-cli"
+# The binding is the local receipt sink. The double has no hub access.
+cat >"$b/work" <<'EOF'
+case "$prompt" in
+    review)
+        grep -qx original input || exit 2
+        echo '{"role":"review","verdict":"clean","evidence":"checked input"}' >"$CODEX_HOME/receipt" ;;
+    second)
+        echo changed >output
+        grep -qx changed output || exit 2
+        echo '{"role":"impl","verdict":"done","evidence":"checked output"}' >"$CODEX_HOME/receipt" ;;
+    *) exit 2 ;;
+esac
+EOF
+sed "/^prompt=/r $b/work" units/seat-codex/tests/stand-in/codex >"$b/codex"
+refuses mac put codex <units/seat-agy/tests/stand-in/agy
+account codex codex-h-hn-mac192 put <"$b/codex"
+mac check "$first"
+mac add "$first" codex >"$b/add-codex"
+grep -q "install login codex-h-hn-mac192 --runtime codex --user $(id -un)$" "$b/add-codex"
+grep -q 'bridge unchanged' "$b/add-codex"
+sign codex-h-hn-mac192 codex
+cat >"$seat/logins/codex-h-hn-mac192/limits.json" <<'EOF'
+{"rateLimits":{"primary":{"usedPercent":12,"windowDurationMins":300},
+               "secondary":{"usedPercent":34,"windowDurationMins":10080}}}
+EOF
+env -i HOME="$seat" TMPDIR="$b" PATH="$seat/.local/bin:/usr/bin:/bin" HGL_AI_HOST_FILE="$seat/host.toml" \
+    "$seat/bin/seat-codex" usage --account codex-h-hn-mac192 --json >"$b/usage"
+jq -e '[.buckets[] | select(.scope=="all") | .window] | sort == ["5h","week"]' "$b/usage" >/dev/null
+echo "PASS seat-codex usage, all 5h and week"
+# Roll to a different build of the adaptor at the same commit.
+cargo build --locked -j "${JOBS:-4}" --manifest-path units/seat-codex/Cargo.toml --bins
+cp "$CARGO_TARGET_DIR/debug/seat-codex" "$set_/seat/bin/"
+(cd "$set_/seat" && find COMMIT VERSIONS bin manifests -type f | LC_ALL=C sort | xargs shasum -a 256 >SHA256SUMS)
+build pack "$set_" >"$b/next.tar"
+mac put set next <"$b/next.tar"
+account codex codex-h-hn-mac192 add "$kit/sets/next" >"$b/roll"
+cmp "$seat/bin/seat-codex" "$CARGO_TARGET_DIR/debug/seat-codex"
+grep -q 'already registered' "$b/roll"
+for account in agy-mac192 codex-h-hn-mac192; do
+    grep -qxF "[bridge.logins.$account]" "$seat/host.toml"
+    grep -qxF "[install.logins.$account]" "$seat/host.toml"
+done
+diff -qr "$b/agy-before" "$seat/.gemini"
+cmp "$seat/.local/bin/agy" "$b/agy-cli"
+touch "$seat/turn"
+refuses mac stop
+[ -f "$seat/queue-bridge/ready" ]
+rm "$seat/turn"
+echo "PASS Mac build, pack, put, check, stage, both sign-ins and roll"
+
+# cap cannot apply a second Seatbelt profile inside an existing seat. Only
+# accept inherited confinement when explicitly requested and proven by cap.
+turn() (
+    role=$1 profile=$2 prompt=$3
+    export HOME=$seat HGL_AI_HOST_FILE=$seat/host.toml
+    export PATH="$seat/.local/bin/v3/bin:/usr/bin:/bin:$seat/.local/bin"
+    export HGL_AI_SEAT="$role-demo#12" HGL_AI_ROLE="$profile" HGL_AI_TASK_DIR="$seat/work"
+    binding=$b/$role.json cwd=$seat/work/src
+    account=codex-h-hn-mac192
+    jq -n --arg role "$role" '{seat:{kind:"worker",role:$role,repo:"demo",issue:12},number:1}' >"$binding"
+    jq --arg l "$account" '{account:$l,binding:.}' "$binding" >"$b/request"
+    dir=$(seat-codex where --request "$b/request" --json | jq -er .dir)
+    set -- seat-codex --host-file "$seat/host.toml" run --account "$account" --serves "$HGL_AI_SEAT" --binding "$binding" --cwd "$cwd" --model bench-gpt
+    cap=$first/bin/cap
+    if "$cap" cap health --profile "$profile" --json >"$b/health"; then
+        set -- --writable "$dir" -- "$@"
+        if [ "$role" = impl ]; then set -- --writable "$cwd" "$@"; fi
+        set -- --profile "$profile" "$@"
+        mode=$profile
+    else
+        [ "${BENCH_INHERITED:-0}" = 1 ] &&
+            jq -e 'any(.checks[]; .name=="profile" and (.detail|contains("already confined")))' "$b/health" >/dev/null ||
+            { echo "cannot apply $profile" >&2; exit 1; }
+        set -- -- "$@"
+        mode='inherited Seatbelt only'
+    fi
+    receipt=$b/$role.jsonl
+    printf '%s\n' "$prompt" | "$cap" cap "${TURN_MEMORY:-16G}" --time "${TURN_TIME:-5m}" "$@" >"$receipt" ||
+        { tail -1 "$receipt" >&2; exit 1; }
+    jq -es 'map(select(.line=="result")) | length==1 and .[0].result_ok and .[0].ended.status==0
+        and (.[0].session_id | length>0)' "$receipt" >/dev/null
+    jq -e --arg r "$role" '.role==$r and .verdict==(if $r=="review" then "clean" else "done" end)' \
+        "$dir/receipt" >/dev/null
+    printf 'PASS %s (%s) ' "$role" "$mode"
+    tail -1 "$receipt" | jq -ce 'select(.line=="result") | {result_ok,status:.ended.status,session_id}'
+)
+echo original >"$seat/work/src/input"
+turn review reviewer review
+[ ! -e "$seat/work/src/output" ]
+turn impl implementor second
+grep -qx changed "$seat/work/src/output"
+
+# The Linux side is exercised locally with the kit's operator interface.
+cat >"$hub/uname" <<'EOF'
+#!/bin/sh
+echo Linux
+EOF
+chmod 700 "$hub/uname"
+cat >"$hub/golive/lib.sh" <<'EOF'
+v3=$HOME
+RELEASE=$HOME
+operator() {
+    case "$1 $2" in
+    'rules show') jq --argjson rev "$(cat "$HOME/rev")" '{revision:$rev,document:.}' "$HOME/doc" ;;
+    'rules set')
+        [ "$7" = --if-revision ] && [ "$8" = "$(cat "$HOME/rev")" ] || return 3
+        jq --arg key "$3" --argjson value "$4" '($key / ".") as $p |
+            if $value == null then delpaths([$p]) else setpath($p;$value) end' "$HOME/doc" >"$HOME/new" &&
+            mv "$HOME/new" "$HOME/doc" || return 1
+        echo "$(($8 + 1))" >"$HOME/rev"
+        jq '{revision:.}' "$HOME/rev" ;;
+    'usage show') cat "$HOME/usage" ;;
+    'status --json') cat "$HOME/status" ;;
+    'hold list') cat "$HOME/holds" ;;
+    'hold set') jq -n --arg h "$4" --arg w "$6" '[{id:1,covers:{host:$h},reason:$w}]' >"$HOME/holds" ;;
+    'hold clear') echo '[]' >"$HOME/holds" ;;
+    'state get') return 0 ;;
+    *) return 1 ;;
+    esac
+}
+sleep() { :; }
+EOF
+cp "$set_/COMMIT" "$hub/"
+echo 1 >"$hub/rev"
+echo '[]' >"$hub/holds"
+echo '{"tasks":[],"seats":[]}' >"$hub/status"
+cat >"$hub/usage" <<'EOF'
+[{"login":"agy-mac192","user":"worker","host":"bench","runtime":"agy","account":"906e1adabbc4",
+  "buckets":[{"scope":"gemini","window":"week"},{"scope":"gemini","window":"5h"}]},
+ {"login":"codex-h-hn-mac192","user":"worker","host":"bench","runtime":"codex","account":"ed531c3480fa",
+  "buckets":[{"scope":"all","window":"week"}]}]
+EOF
+cat >"$hub/doc" <<'EOF'
+{"models":{"a":{"family":"gemini"},"b":{"family":"gpt"},"c":{"family":"gpt"}},
+ "accounts":{"agy-linux192":{"runtime":"agy"},"codex-h-hn":{"runtime":"codex"}},
+ "usage_dispatch":{"guards":{}},"review":{"keep":true},
+ "mix":[{"role":"review","class":"complex","models":[{"model":"a","accounts":["agy-linux192"]},
+    {"model":"b","effort":"high","accounts":["codex-h-hn"]}]},
+    {"role":"impl","class":"standard","models":[{"model":"c","accounts":["codex-h-hn"]}]}]}
+EOF
+linux() { HOME=$hub MAC_HOST=bench WAIT_SECONDS=0 PATH="$hub:/usr/bin:/bin" sh "$hub/golive/macbridge.sh" "$@"; }
+jq -S . "$hub/doc" >"$b/before"
+linux check >/dev/null
+linux hold
+linux release
+jq -e 'length==0' "$hub/holds" >/dev/null
+( MAC_CODEX_PRINT=000000000000 refuses linux rules codex )
+( MAC_CODEX_5H=90 refuses linux rules codex )
+linux rules codex >"$b/diff"
+grep -q '^+.*codex-h-hn-mac192' "$b/diff"
+linux rules agy >/dev/null
+jq -S . "$hub/doc" | cmp - "$b/before"
+linux set agy
+refuses linux set codex
+linux rules codex >/dev/null
+linux set codex
+linux set codex
+jq -e '
+    .accounts["codex-h-hn-mac192"] == {host:"bench",runtime:"codex",workers:2,user:"worker"} and
+    .mix[0].models[0].accounts == ["agy-linux192","agy-mac192"] and
+    .mix[0].models[1].effort == "high" and
+    ([.mix[].models[]|select(.accounts|index("codex-h-hn-mac192"))|.model] == ["b","c"]) and
+    ([.usage_dispatch.guards[]|select(.profile=="codex-h-hn-mac192" and .account=="ed531c3480fa"
+      and .limits==[{scope:"all",window:"week",stop_at_pct:98}])|.model]|sort == ["b","c"])' "$hub/doc" >/dev/null
+refuses linux away codex
+for gone in codex agy; do
+    if [ "$gone" = codex ]; then other=agy-mac192; else other=codex-h-hn-mac192; fi
+    linux back "$gone"
+    linux away "$gone"
+    jq -e --arg o "$other" '.accounts[$o] and .usage_dispatch.guards[$o] and
+        any(.mix[].models[]; .accounts|index($o))' "$hub/doc" >/dev/null
+    mac away "$gone"
+    grep -qxF "[bridge.logins.$other]" "$seat/host.toml"
+    [ -f "$seat/queue-bridge/ready" ]
+    if [ "$gone" = codex ]; then
+        mac add "$first" codex >/dev/null
+        sign codex-h-hn-mac192 codex
+        linux rules codex >/dev/null
+        linux set codex
+    fi
+done
+mac add "$first" codex >/dev/null
+linux back codex
+linux away codex
+jq -S . "$hub/doc" | cmp - "$b/before"
+echo "PASS rules, stale set refusal, independent back/away, registration and re-stage"
+
+# Linux commands in another private home. A stand-in supplies the missing
+# seat-kimi unit and synthetic native sign-in, never an account key.
+cat >>"$hub/golive/lib.sh" <<'EOF'
+HOST=linux
+MACHINE=played
+ACCOUNT=$(id -un)
+ENDPOINT=nats://127.0.0.1:1
+v3=$HOME/service
+EOF
+mkdir -p "$hub/service/bridge" "$hub/service/services/bin" "$hub/bin" "$hub/.local/bin"
+echo role >"$hub/bin/roles"
+cp "$hub/bin/roles" "$hub/service/services/bin/"
+cat >"$hub/bin/install" <<'EOF'
+#!/bin/sh
+[ "$1 $2" = 'install stage' ] || exit 1
+cat >"$HOME/staged"
+EOF
+chmod 700 "$hub/bin/install"
+login_cli() { HOME=$hub WAIT_SECONDS=0 PATH="$hub:/usr/bin:/bin" sh "$hub/golive/account.sh" "$@"; }
+echo >"$hub/service/bridge/host.toml"
+for runtime in kimi claude codex; do
+    name=$runtime-other
+    mkdir -p "$hub/manifests/seat-$runtime"
+    echo "name='seat-$runtime'" >"$hub/manifests/seat-$runtime/unit.toml"
+    printf '#!/bin/sh\necho "%s-cli 1.2.3"\n' "$runtime" >"$hub/.local/bin/$runtime"
+    cp "$hub/.local/bin/$runtime" "$hub/bin/seat-$runtime"
+    chmod 700 "$hub/bin/seat-$runtime" "$hub/.local/bin/$runtime"
+    (cd "$hub" && shasum -a 256 COMMIT bin/* manifests/*/* >SHA256SUMS)
+    login_cli "$runtime" "$name" check >/dev/null
+    login_cli "$runtime" "$name" add >"$b/owner"
+    grep -qxF "[program.\"seat-$runtime\"]" "$hub/staged"
+    case $runtime in
+        kimi) grep -q 'key file' "$b/owner" ;;
+        claude) grep -q 'login claude-other --runtime claude .* --pasted$' "$b/owner" ;;
+        codex) grep -q "login codex-other --runtime codex --user $(id -un)$" "$b/owner" ;;
+    esac
+    for section in bridge install; do
+        printf '[%s.logins.%s]\nruntime = "%s"\n' "$section" "$name" "$runtime" >>"$hub/service/bridge/host.toml"
+    done
+    shasum -a 256 "$hub/service/bridge/host.toml" | cut -d' ' -f1 >"$hub/service/.host-generation"
+    family=$runtime
+    [ "$runtime" != codex ] || family=gpt
+    jq -n --arg k "$runtime" --arg f "$family" '
+        {models:{future:{family:$f}},accounts:{peer:{runtime:$k}},usage_dispatch:{guards:{}},
+         mix:[{role:"review",class:"standard",models:[{model:"future",accounts:["peer"]}]}]}' >"$hub/doc"
+    jq -n --arg l "$name" --arg k "$runtime" '
+        [{login:$l,user:"worker",host:"linux",runtime:$k,account:"000000000001",
+          buckets:[{scope:"all",window:"week"}]}]' >"$hub/usage"
+    ( ACCOUNT_PEER=peer ACCOUNT_PRINT=000000000001 ACCOUNT_WORKERS=3 login_cli "$runtime" "$name" rules ) >/dev/null
+    login_cli "$runtime" "$name" set
+    jq -e --arg l "$name" '.accounts[$l].workers==3 and .mix[0].models[0].accounts==["peer",$l]' "$hub/doc" >/dev/null
+    login_cli "$runtime" "$name" back
+    login_cli "$runtime" "$name" away
+    ! grep -qF "$name" "$hub/service/bridge/host.toml" || exit 1
+    jq -e 'length==0' "$hub/holds" >/dev/null
+done
+echo "PASS Linux simulation including Kimi, Claude and a second Codex login"

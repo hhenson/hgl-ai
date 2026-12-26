@@ -1,0 +1,122 @@
+# Seat accounts on the Mac and Linux
+
+Copy `account.sh` and `macbridge.sh` into each role's `$HOME/golive`. Run there
+as the named role with its own HOME. HUB uses the existing `lib.sh` and
+`values`. BUILD uses `mac.sh` and `mac.values`. SEAT needs `mac.values` too,
+including `REPOS` for its checkouts. Use the running main commit on both hosts.
+Only HUB has an operator key.
+
+## Add GPT beside Agy on the Mac
+
+1. HUB runs `sh macbridge.sh check`. Note the running commit, repositories,
+   bridge key and current offers. The hub profile must include the Mac in
+   `other_hosts`. Keep Agy's key, Git configuration, CLI and login in place.
+2. BUILD runs `sh macbridge.sh build SET` on native arm64. Use the set of
+   `mac.sh` for that commit. Pipe the verified set between the two roles.
+
+       sudo -H -u BUILD sh BUILDHOME/golive/macbridge.sh pack SET |
+         sudo -H -u SEAT sh SEATHOME/golive/macbridge.sh put set NAME
+
+3. On a **new** seat only, pipe the bridge credential from HUB directly to
+   `sh macbridge.sh put cred` as SEAT. Feed a read-only Git configuration with
+   the forge HTTP extraHeader to `sh macbridge.sh put forge` on stdin. Keep
+   keys and headers off command lines and logs.
+4. SEAT runs `sh macbridge.sh put codex < ARM64_CLI`, then
+   `sh macbridge.sh check sets/NAME`. Supply a standalone macOS executable.
+   The version probe uses an empty private home. No package manager is needed.
+5. HUB runs `sh macbridge.sh hold` and waits for the Mac to drain (#5684).
+   Serialize all stage, sign-in and removal commands on this host.
+6. SEAT runs `sh macbridge.sh add sets/NAME codex`. This places the program
+   in the seat's `.local/bin`, stages both adaptors and leaves a running
+   bridge in place. If the bridge binary differs, use the roll below.
+   The owner runs the printed line from their terminal on the Mac or via
+   `ssh -t`, opens the displayed URL and enters the device code.
+
+       sudo -u SEAT -H env PATH=SEATHOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin SET/bin/install install login codex-h-hn-mac192 --runtime codex --user SEAT
+
+7. HUB runs `sh macbridge.sh release` after sign-in, or immediately if the
+   owner defers it. Hold again for a retry. Add `--reauth` for a new sign-in.
+8. HUB runs `sh macbridge.sh rules codex`. Check the print, worker count,
+   guards and diff. Run `sh macbridge.sh set codex` only after inspection.
+   A stale edit stops the sequence. Earlier writes stand. Run `rules` again
+   and inspect before retrying. Watch the first review and coding receipts.
+   Coding that pushes needs a worker Git identity and write access. Check
+   the seat's compiler and tools before assigning builds.
+
+For Agy use `put agy`, `add sets/NAME agy`, `rules agy`, `set agy` in the
+same order. The owner pastes Google's code with the printed `--pasted` line.
+Agy keeps one native login per OS user. Run Agy rules again if a later hub
+edit replaces the peer's review offers.
+
+| Default Mac login | Peer and placement | Expected print | Limits |
+| --- | --- | --- | --- |
+| `codex-h-hn-mac192` | `codex-h-hn` in matching GPT offers, including review and impl | `ed531c3480fa` | all, week 98% |
+| `agy-mac192` | `agy-linux192` in Gemini review offers | `906e1adabbc4` | gemini, 5h 97%, week 95% |
+
+Each starts with two workers. The hub uses one guard per offered model.
+Codex can report both `all` windows. A weekly guard needs only `week`.
+Set `MAC_CODEX_5H` to require a five-hour bucket too. Override defaults with
+`MAC_HOST`, `MAC_{AGY,CODEX}_{LOGIN,PRINT,WORKERS,WEEK,5H}`,
+`AGY_LOGIN`, `CODEX_LOGIN` or `AGY_MODEL` (one review model).
+Confirm any print override with the owner. Use the same login names on both sides.
+
+## One command for other accounts
+
+Use `sh account.sh KIND LOGIN ACTION [SET]`. The kind table in
+`macbridge.sh` covers Claude (paste), Codex (device), Agy (paste) and Kimi
+(native key file, stand-in only until #2486). Each login has its own rules
+name even when the same account is used on two hosts. Claude and Codex
+support multiple logins per home. The installer enforces native login limits.
+
+- On HUB, `ACCOUNT_HOST` defaults to the hub's host. For a Mac, set it to
+  the Mac label for every HUB action. Use `check`, `hold`, `release`,
+  `rules`, `set`, `back` and `away` in the order above and below. On SEAT
+  use `put < CLI`, `check [SET]`, `add SET`, `away`. Use the same entry
+  point for a hold and its release.
+- For a Linux login run `check`, then `add SET` on HUB. The CLI must be on
+  the service PATH or supplied as an absolute `ACCOUNT_PROGRAM` to link.
+  Stage takes the adaptor from the running release. The command holds
+  just that host through the owner's sign-in. Run `rules` to release and
+  preview, then `set`. Use `release` if sign-in is deferred or a step fails.
+- Give `rules` the expected `ACCOUNT_PRINT` and an existing same-runtime
+  `ACCOUNT_PEER` whose offers it should join. Set `ACCOUNT_WORKERS`,
+  `ACCOUNT_WEEK`, `ACCOUNT_5H` as needed. Add models in the hub rules.
+  The command preserves review policy, model definitions and effort.
+
+## Withdraw or roll
+
+HUB runs `sh macbridge.sh back codex` to stop new assignments. After the
+last task finishes run `sh macbridge.sh away codex` to remove the guards
+and account. To unregister on the Mac, hold the host, run
+`sh macbridge.sh away codex` as SEAT and release. Substitute `agy` to
+withdraw only Agy. Linux `account.sh` handles the local hold and removal
+together. The installer has no unregister command. Removal backs up the
+host file and generation under `golive/away-*` and drops just the selected
+registration from both login tables. Programs and vendor sign-ins stay.
+The owner revokes the session separately.
+
+For a new set, repeat build, pack and put set under a fresh name. HUB holds,
+SEAT runs `sh macbridge.sh stop`, then `sh macbridge.sh add sets/NEW codex`
+with an installed CLI. Check both registrations before HUB releases.
+Both sign-ins survive. Roll back the same way with a set containing both
+adaptors. Include the stopped bridge in `SKIP_READERS` for `roll.sh`.
+Use `check` for missing inputs, launch state and health, or `doctor` for
+installer diagnostics. A stop refuses a running adaptor. Repeat stop to
+wait again. Tune `JOBS`, `START_SECONDS`, `STABLE_SECONDS`, `STOP_SECONDS`,
+`WAIT_MINUTES`, `SETTLE_SECONDS`, `WAIT_SECONDS`, `RETRY_SECONDS` and
+`MAX_AGE_SECONDS` for the installation.
+
+## Local proof
+
+From the checkout on arm64 macOS with Cargo, jq, private TMPDIR and
+CARGO_TARGET_DIR, run `hgl-ai cap 16G --time 30m -- sh golive/bench-macbridge.sh`.
+The bench builds real units with optimizations off, stages and signs in
+with the installer, runs bridge health, rolls and checks both logins.
+It plays launchd, Git transport, the Linux installer, operator and vendor
+CLIs. It checks review and coding work and the final seat result for each.
+No live provider, forge push, NATS or coordinator receipt is involved.
+
+Use `BENCH_INHERITED=1` only inside an existing Seatbelt seat. When cap
+confirms nested profiles are refused, the turns use the outer Seatbelt
+and cap limits. This was the scope on mac256. Run from an unconfined
+Mac to verify separate reviewer and implementor profiles.
