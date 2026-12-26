@@ -1,7 +1,7 @@
 //! One durable opening per cause. Save both the open set and its outgoing
 //! changes before publishing anything. A lost acknowledgement reuses the ID.
 use super::*;
-use slots::Scope;
+use slots::{Phase, Scope};
 
 const KEY: &str = "doc.coordinator.alerts";
 
@@ -144,18 +144,35 @@ pub(super) async fn load(hub: &dyn Hub) -> Result<(Ledger, Option<Revision>)> {
 }
 
 impl Ledger {
-    fn update(&mut self, current: Causes) -> bool {
+    fn start(&mut self, cause: &Alert) -> String {
+        let id = format!("alert-{}", hgl_ai_kit::hub::new_id());
+        self.change(cause, &id, false);
+        id
+    }
+
+    fn update(&mut self, current: Causes, phase: Phase) -> bool {
         let mut changed = false;
         let mut before: BTreeMap<_, _> = std::mem::take(&mut self.open)
             .into_iter()
             .map(|Opening(cause, id, due)| (cause, (id, due)))
             .collect();
         for (cause, due) in current {
-            let (opening, previous) = before.remove(&cause).unwrap_or_else(|| {
-                let id = format!("alert-{}", hgl_ai_kit::hub::new_id());
-                self.change(&cause, &id, false);
-                (id, None)
-            });
+            let (opening, previous) = match before.remove(&cause) {
+                Some((id, at))
+                    if phase == Phase::Deadline
+                        && matches!(cause, Alert::MissingTick { .. })
+                        && due.is_some()
+                        && due < at =>
+                {
+                    // A newly discovered late tick splits the outage. Pair
+                    // the first notification with that recovery and keep
+                    // the newer miss open at its own date under a fresh ID.
+                    self.change(&cause, &id, true);
+                    (self.start(&cause), at)
+                }
+                Some(existing) => existing,
+                None => (self.start(&cause), None),
+            };
             changed |= due > previous;
             self.open.push(Opening(cause, opening, due.max(previous)));
         }
@@ -175,7 +192,7 @@ impl Ledger {
         // Replay each deadline in order. Only the jobs in that observation
         // can close earlier causes. Other jobs and queue alerts stand.
         let mut advanced = false;
-        for ((due, _), rows) in history.past {
+        for ((due, phase), rows) in history.past {
             let mut then: Causes = self
                 .open
                 .iter()
@@ -199,7 +216,7 @@ impl Ledger {
             for observation in rows {
                 observe(&observation.row, &mut then, observation.scope);
             }
-            advanced |= self.update(then);
+            advanced |= self.update(then, phase);
         }
         // A read failure is an additional cause, never proof of recovery.
         // Schedule evidence can still be available when a pass is not.
@@ -224,7 +241,7 @@ impl Ledger {
                 current.entry(cause.clone()).or_insert(*at);
             }
         }
-        advanced |= self.update(current);
+        advanced |= self.update(current, Phase::Observed);
         if !advanced && self.pending.is_empty() && self.checked == history.checked {
             return Ok(());
         }
@@ -261,7 +278,7 @@ async fn a_large_backlog_saves_all_alerts_before_publishing() {
                 );
             }
         }
-        ledger.update(causes);
+        ledger.update(causes, Phase::Observed);
     }
     memory.cut("evt.coordinator.alert", 0);
     assert!(

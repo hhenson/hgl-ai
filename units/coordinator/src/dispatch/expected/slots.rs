@@ -73,12 +73,20 @@ pub(super) struct Observation {
     pub(super) scope: Scope,
 }
 
+// A synthetic deadline always has a matching observation in the same
+// scan. A missing tick in this phase therefore already has a recovery.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Phase {
+    Deadline,
+    Observed,
+}
+
 #[derive(Default)]
 pub(super) struct History {
     previous: BTreeMap<String, Cursor>,
     open_ticks: BTreeMap<String, Time>,
     pub(super) checked: BTreeMap<String, Cursor>,
-    pub(super) past: BTreeMap<(Time, bool), Vec<Observation>>,
+    pub(super) past: BTreeMap<(Time, Phase), Vec<Observation>>,
     pub(super) unreadable: BTreeSet<(String, String)>,
     pub(super) unreadable_ticks: BTreeSet<String>,
 }
@@ -109,7 +117,7 @@ impl History {
 
     fn replay(&mut self, due: Time, row: Value, scope: Scope) {
         self.past
-            .entry((due, true))
+            .entry((due, Phase::Observed))
             .or_default()
             .push(Observation { row, scope });
     }
@@ -118,7 +126,7 @@ impl History {
     // already journaled in isolation, its earlier slots add only pass
     // evidence, even if the original alert has since recovered.
     fn join_gap(&mut self, first: Time) {
-        if let Some(rows) = self.past.get_mut(&(first, true)) {
+        if let Some(rows) = self.past.get_mut(&(first, Phase::Observed)) {
             rows.retain_mut(|observation| {
                 if observation.scope == Scope::Tick {
                     return false;
@@ -146,7 +154,10 @@ impl History {
             let mut deadline = observation.clone();
             deadline.row["missing_tick"] = json!(missed);
             deadline.row["state"] = json!("overdue");
-            self.past.entry((due, false)).or_default().push(deadline);
+            self.past
+                .entry((due, Phase::Deadline))
+                .or_default()
+                .push(deadline);
         }
         self.replay(due, observation.row, observation.scope);
     }

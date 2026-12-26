@@ -948,6 +948,20 @@ impl Rig {
             .map(|a| a["state"].clone())
             .collect()
     }
+
+    async fn cut_after_one_alert(&self) {
+        self.p.hub.cut("evt.coordinator.alert", 1);
+        assert!(
+            Monitor::default()
+                .check(
+                    self.ctx.hub.as_ref(),
+                    &Default::default(),
+                    Default::default()
+                )
+                .await
+                .is_err()
+        );
+    }
 }
 
 #[tokio::test]
@@ -960,13 +974,7 @@ async fn expected_slots_reconcile_a_gap_and_a_failure_before_later_success() {
     r.p.clock.advance(chrono::Duration::seconds(3540));
     r.counted("second-success", "passed", 20).await;
     r.p.clock.advance(chrono::Duration::seconds(120));
-    r.p.hub.cut("evt.coordinator.alert", 1);
-    assert!(
-        Monitor::default()
-            .check(r.ctx.hub.as_ref(), &Default::default(), Default::default())
-            .await
-            .is_err()
-    );
+    r.cut_after_one_alert().await;
     for _ in 0..2 {
         assert_eq!(r.check_job().await["state"], "completed");
         for cause in ["missing_tick", "failed"] {
@@ -1531,6 +1539,56 @@ async fn restore_separate_gaps(r: &Rig, key: &str, restore_at_c: bool) {
     r.p.clock.advance(chrono::Duration::seconds(3420));
     r.counted("last", "passed", 0).await;
     two_recovered_gaps(r, "completed").await;
+}
+
+#[tokio::test]
+async fn expected_slots_restore_a_late_tick_before_an_open_isolated_gap() {
+    for cut in [false, true] {
+        let r = unseen_late_tick().await;
+        if cut {
+            r.cut_after_one_alert().await;
+            assert_eq!(r.transitions("missing_tick"), ["open", "recovered"]);
+        }
+        for _ in 0..2 {
+            assert_eq!(r.check_job().await["missing_tick"], true);
+            assert_eq!(r.transitions("missing_tick"), ["open", "recovered", "open"]);
+        }
+        recover_isolated_gap(&r).await;
+    }
+}
+
+#[tokio::test]
+async fn expected_slots_restore_a_late_tick_after_the_next_timely_tick() {
+    recover_isolated_gap(&unseen_late_tick().await).await;
+}
+
+async fn unseen_late_tick() -> Rig {
+    let r = Rig::new().await;
+    r.counts().await;
+    let mut a = r.tick("a");
+    a.body["schedule"] = json!("counts");
+    let key = tick_key(&a);
+    r.p.clock.advance(chrono::Duration::seconds(180));
+    r.play(&mut a).await;
+    r.p.clock.advance(chrono::Duration::seconds(3540));
+    assert_eq!(r.check_without(&key).await["missing_tick"], true);
+    assert_eq!(r.transitions("missing_tick"), ["open"]);
+    r
+}
+
+async fn recover_isolated_gap(r: &Rig) {
+    r.p.clock.advance(chrono::Duration::seconds(3420));
+    r.counted("c", "passed", 0).await;
+    two_recovered_gaps(r, "completed").await;
+    let ids: Vec<_> = r
+        .alerts()
+        .into_iter()
+        .filter(|a| a["cause"] == "missing_tick")
+        .map(|a| a["opening"].clone())
+        .collect();
+    assert_eq!(ids[0], ids[1]);
+    assert_ne!(ids[1], ids[2]);
+    assert_eq!(ids[2], ids[3]);
 }
 
 #[tokio::test]
