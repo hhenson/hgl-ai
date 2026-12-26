@@ -381,6 +381,26 @@ fn message(body: &Value) -> Message {
     Message::decode(m.to_string().as_bytes(), hgl_ai_kit::Place::new("REQ", 1)).unwrap()
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_build_ending_while_waiting_drops_its_admission_report() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let mut row = record(FIRST, "running");
+    row["admission"] = json!({"step":"test","jobs":8,"reason":"paused",
+        "pool_bytes":1024,"request_bytes":512,"held_jobs":{"other/compile":4}});
+    h.doc_create(&key(FIRST), row).await.unwrap();
+    let running = get(h.as_ref(), FIRST).await.unwrap();
+    let answer = serde_json::from_value(record(FIRST, "not-run")).unwrap();
+    worker
+        .complete(h.as_ref(), running, answer, &Cancel::default())
+        .await
+        .unwrap();
+    let ended = get(h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(ended["status"], "not-run");
+    assert!(ended.get("admission").is_none(), "{ended}");
+}
+
 /// hgl-ai#3028, item 1
 #[tokio::test(start_paused = true)]
 async fn a_tree_removal_leaves_a_waiting_build_its_record() {

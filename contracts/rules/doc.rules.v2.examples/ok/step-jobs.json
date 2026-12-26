@@ -1,5 +1,7 @@
 {
   "builder": {
+    "step_idle_min_percent": {"build-1": 50},
+    "step_idle_wait_seconds": {"build-1": 1800},
     "step_jobs": {"build-1": 4},
     "jobs_by_step": {"build-1": {"compile": 8}}
   },

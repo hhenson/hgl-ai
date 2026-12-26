@@ -1063,6 +1063,7 @@ impl Worker {
         r.as_object_mut()
             .unwrap()
             .extend(portable.as_object().unwrap().clone());
+        r.as_object_mut().unwrap().remove("admission");
         if cancel.is_cancelled() {
             return self.conclude(h, d, Some("ended")).await;
         }

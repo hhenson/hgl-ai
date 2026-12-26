@@ -2557,6 +2557,21 @@ fn an_oversized_request_refuses_the_recipe_before_any_program_starts() {
 }
 
 #[test]
+fn serial_summary_reports_a_narrower_native_budget() {
+    let mut build = Build::new(&[("sdk", &[])]);
+    build.recipe.steps[0].jobs = Some(8);
+
+    build
+        .recipe
+        .env
+        .insert("CMAKE_BUILD_PARALLEL_LEVEL".into(), "3".into());
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+    let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    let step = &summary.steps[0];
+    assert_eq!((step.jobs, step.cmake_jobs), (Some(8), Some(3)));
+}
+
+#[test]
 fn pooled_summary_distinguishes_cargo_freshness_from_the_native_budget() {
     let host = super::admission::Host::new(64 << 30, 32, true);
     let mut build = Build::new(&[("sdk", &[])]);

@@ -253,8 +253,13 @@ impl<'a> Schedule<'a> {
             spec.mem_bytes = permit.session_limit(spec.mem_bytes);
             spec.track_profile = permit.track_profile;
             spec.slice = Some(permit.registration());
-        } else if let Some(jobs) = slot.step.jobs.or(slot.step.min_jobs) {
-            st.jobs = Some(jobs as usize);
+        } else {
+            st.jobs = slot
+                .step
+                .jobs
+                .or(slot.step.min_jobs)
+                .map(|jobs| jobs as usize);
+            st.cmake_jobs = super::capacity::unpooled(slot.step, &mut spec.env);
         }
         slot.summary = Some(st.clone());
         Dispatch {

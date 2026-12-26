@@ -16,7 +16,7 @@ struct Following {
     worker: Worker,
     /// The set in force: its figures and its pool, with when and by which revision of the
     /// rules document it came, and what that document `set` for this host. A lane without a
-    /// step pool has the artifact limit alone.
+    /// step pool reports the artifact limit and job settings.
     good: Value,
     refused: Value,
     unknown: Vec<String>,
@@ -33,14 +33,7 @@ impl Worker {
     /// Take the figures that the rules document has now, then each change to them, until
     /// the task is ended. A hub that does not answer leaves the figures as they are.
     pub async fn follow_resources(&self, h: Bus) -> tokio::task::JoinHandle<()> {
-        let mut following = Following {
-            worker: self.clone(),
-            good: Value::Null,
-            refused: Value::Null,
-            unknown: Vec::new(),
-            written: None,
-            displaced: false,
-        };
+        let mut following = Following::new(self.clone());
         let mut watch = following.open(h.as_ref()).await;
         tokio::spawn(async move {
             loop {
@@ -57,6 +50,17 @@ impl Worker {
 }
 
 impl Following {
+    fn new(worker: Worker) -> Self {
+        Self {
+            worker,
+            good: Value::Null,
+            refused: Value::Null,
+            unknown: Vec::new(),
+            written: None,
+            displaced: false,
+        }
+    }
+
     /// Watch the document and take it as it is now. The watch is there first: one that
     /// begins without a document may begin after a first one that is written meanwhile.
     async fn open(&mut self, h: &dyn Hub) -> Result<Watch> {
@@ -217,6 +221,8 @@ impl Following {
     async fn apply(&self, section: Value) -> Result<(Applied, (Value, Option<u64>))> {
         let lane = self.worker.lane.clone();
         // The pool's ledger is on disk.
+        // Site failures belong to the retry loop, never to the refused revision.
+        let processors = lane.processors()?;
         Ok(tokio::task::spawn_blocking(move || {
             let pool = lane.pool();
             let applied = figures::live(&lane.cfg.resources, &section, &lane.cfg.host).and_then(
@@ -226,10 +232,7 @@ impl Following {
                         pool.adjust(&cfg)?;
                     } else {
                         let rules = figures::Rules::unpooled(&cfg);
-                        if rules.configured_jobs || !rules.jobs_by_step.is_empty() {
-                            rules
-                                .check_processors(lane.processors().map_err(|e| e.to_string())?)?;
-                        }
+                        rules.check_processors(processors)?;
                         *lane.serial_jobs.write().unwrap() = rules;
                     }
                     lane.artifact_limit.set(artifacts);
@@ -255,4 +258,34 @@ impl Following {
         })
         .await?)
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_site_count_is_retryable_and_does_not_refuse_the_rules() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({"host":"build-a","root":root.path(),"tree":"unused","checks":"unused",
+        "toolchain":"example","resources":{"concurrency":0}});
+    let mut lane = Lane::new(serde_json::from_value(cfg).unwrap())
+        .await
+        .unwrap();
+    let section = json!({"jobs_by_step":{"build-a":{"test":4}}});
+    lane.site_processors = None;
+    let mut following = Following::new(Worker::new(lane));
+    assert!(following.apply(section.clone()).await.is_err());
+    assert!(following.refused.is_null());
+
+    let mut connected = Lane::for_shell(following.worker.lane.cfg.clone())
+        .await
+        .unwrap();
+    connected.site_processors = Some(4);
+    following.worker.lane = Arc::new(connected);
+    let (accepted, (active, _)) = following.apply(section).await.unwrap();
+    accepted.unwrap();
+    assert_eq!(active["jobs_by_step"]["test"], 4);
+    let (refused, (kept, _)) = following
+        .apply(json!({"step_jobs":{"build-a":5}}))
+        .await
+        .unwrap();
+    assert!(refused.unwrap_err().contains("4 processors"));
+    assert_eq!(kept, active);
 }

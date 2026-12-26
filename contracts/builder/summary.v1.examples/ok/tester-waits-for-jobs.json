@@ -1,0 +1,37 @@
+{
+  "v": 1,
+  "id": "20261224-093000-5b8cf3",
+  "repo": "hgl-ai",
+  "head": "081758b904176822cd468d609fe391b124fd07d3",
+  "host": "lab1",
+  "platform": "linux",
+  "arch": "x86_64",
+  "executor": "local",
+  "status": "running",
+  "started_at": "20261224T093000Z",
+  "log_dir": "",
+  "total_steps": 3,
+  "steps": [
+    {
+      "name": "compile",
+      "status": "running",
+      "jobs": 8,
+      "wall_ms": 142000,
+      "peak_bytes": 3650000000,
+      "reserved_bytes": 34359738368,
+      "cap_bytes": 34359738368,
+      "log": "compile.log",
+      "log_bytes": 81920,
+      "errors": 0,
+      "warnings": 0,
+      "peak_at_us": 1798104742000000
+    }
+  ],
+  "waiting_jobs": {
+    "test": 12,
+    "lint": 4
+  },
+  "held_jobs": {
+    "20261224-093000-5b8cf3/compile": 8
+  }
+}
