@@ -53,8 +53,8 @@ async fn woken(p: &Player, ctx: &Ctx, n: usize) {
     watch.abort();
     give(ctx, all().last().unwrap()).await;
 }
-/// Every try fails until none is left.
-async fn used_up(p: &Player, ctx: &Ctx) {
+/// Reach the last try, which is still in the lander's queue.
+async fn last_try(p: &Player, ctx: &Ctx) {
     for (n, wait) in [60, 120, 240].into_iter().enumerate() {
         ends(p, ctx, 42 + 2 * n as u64).await;
         p.clock.advance(seconds(wait));
@@ -62,6 +62,11 @@ async fn used_up(p: &Player, ctx: &Ctx) {
         assert_eq!(asked(p).len(), n + 2);
         assert!(told(p).is_empty());
     }
+}
+
+/// Every try fails until none is left.
+async fn used_up(p: &Player, ctx: &Ctx) {
+    last_try(p, ctx).await;
     ends(p, ctx, 48).await;
 }
 
@@ -150,11 +155,7 @@ async fn each_try_waits_twice_as_long_and_then_the_controller_is_told_once() {
 #[tokio::test]
 async fn an_unsent_controller_note_is_recovered_after_a_rules_edit() {
     let (mut p, unit, ctx, _a) = queued(carries).await;
-    for (n, wait) in [60, 120, 240].into_iter().enumerate() {
-        ends(&p, &ctx, 42 + 2 * n as u64).await;
-        p.clock.advance(seconds(wait));
-        give(&ctx, &changed(43 + 2 * n as u64)).await;
-    }
+    last_try(&p, &ctx).await;
     let no = re(&p, no_gate(48));
     queue(&p, None).await;
     let dispatch = Dispatch {
@@ -173,6 +174,39 @@ async fn an_unsent_controller_note_is_recovered_after_a_rules_edit() {
             controller_note(&p).env.id,
             format!("note-{}", decision.env.id)
         );
+    }
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn an_unpublished_alert_goes_to_the_new_controller() {
+    let (mut p, unit, ctx, _a) = queued(carries).await;
+    last_try(&p, &ctx).await;
+    let no = re(&p, no_gate(48));
+    queue(&p, None).await;
+    p.hub.cut("evt.coordinator.decision", 0);
+    assert!(matches!(lands().handle(&ctx, &no).await, Handled::Stuck(_)));
+    assert!(told(&p).is_empty());
+    assert!(all(&p, "note.escalate").is_empty());
+
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        change_controllers(r, "renamed");
+    })
+    .await;
+    let restarted = Dispatch {
+        notes: Arc::new(Inbox),
+        ..lands()
+    };
+    let revised = changed(49);
+    for event in [&revised, &no, &revised] {
+        assert_eq!(restarted.handle(&ctx, event).await, Handled::Done);
+        assert_eq!(asked(&p).len(), 4);
+        let said = decisions(&p, "escalate");
+        let notes = all(&p, "note.escalate");
+        assert_eq!((said.len(), notes.len()), (1, 1));
+        assert_eq!(said[0].body["to"], "controller-2");
+        assert_eq!(notes[0].env.to.as_deref(), Some("controller-2"));
+        assert_eq!(notes[0].env.id, format!("note-{}", said[0].env.id));
     }
     keeps_contracts(&mut p, &unit);
 }

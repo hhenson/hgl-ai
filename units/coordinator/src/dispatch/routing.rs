@@ -1271,15 +1271,25 @@ impl Handling<'_> {
         {
             let intent = Intent::escalate(ask.change, &rules, why.into(), tuning.escalation_bytes);
             let told = j.row.routing.unrun_told(now);
-            // A saved order owns this alert. Keep its identity across rules
-            // edits so delivery can recover a note it may already have sent.
-            if told != Some(true)
-                || j.row
-                    .routing
-                    .review
-                    .as_ref()
-                    .is_some_and(|o| now.holds(o.visit) && o.matches(&intent, None))
-            {
+            let saved = j.row.routing.review.as_ref().filter(|order| {
+                if !now.holds(order.visit) {
+                    return false;
+                }
+                let mut want = intent.clone();
+                want.recipient = order.intent.recipient.clone();
+                order.matches(&want, None)
+            });
+            let due = match saved {
+                _ if told != Some(true) => true,
+                Some(order) if order.intent.recipient == intent.recipient => true,
+                // A new controller may take an alert whose decision is still
+                // unpublished. Once published, the decision fixes its recipient.
+                Some(order) if !order.sent => {
+                    published(hub, &order.decision(task), None).await?.is_none()
+                }
+                _ => false,
+            };
+            if due {
                 unrun_alert = told.is_some();
                 review = Some(intent);
             }
