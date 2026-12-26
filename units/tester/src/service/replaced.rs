@@ -364,7 +364,8 @@ mod tests {
             let id = "20261219-101502-bbbbbb";
             let new = run(&p, id, "20261219-090500-bbbbbb", "20261219T091000Z").await;
             let w = worker(dir.path());
-            let place = w.slots.clone().acquire_owned().await.unwrap();
+            let place = w.enter("busy", None);
+            place.acquire(&Cancel::default()).await.unwrap();
             let leader = "20261219-101501-cccccc";
             if result {
                 let build = w.build_of(h.as_ref(), &old).await.unwrap();

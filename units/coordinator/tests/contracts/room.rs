@@ -473,6 +473,37 @@ async fn the_landed_pull_that_state_still_shows_open_takes_no_place() {
 }
 
 #[tokio::test]
+async fn a_landed_pull_linked_only_by_its_task_releases_the_place_once() {
+    for (number, folded, given) in [
+        (365, 5, vec![FIRST, 77]),
+        (365, 12, vec![FIRST]),
+        (366, 5, vec![FIRST]),
+    ] {
+        let (p, unit, ctx, m) = full().await;
+        let answering = p.answer_requests(&unit).await;
+        revise(&p, "state", "doc.state.task.ready", |task| {
+            task["pr"] = json!({"number":365,"head":
+                "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"});
+            task["slot"] = json!({"seq":m.place.seq});
+        })
+        .await;
+        one_pull(&p, &ctx, |pr| {
+            pr.as_object_mut().unwrap().remove("task");
+            pr["number"] = json!(number);
+            pr["folded"]["place"] = json!(folded);
+        })
+        .await;
+        let mut landing = end(&m, 9, true);
+        landing.env.about.as_mut().unwrap().pr = Some(365);
+        for _ in 0..2 {
+            assert_eq!(dispatch().handle(&ctx, &landing).await, Handled::Done);
+            assert_eq!(assigned(&p), given, "{number} {folded}");
+        }
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn a_cut_offer_is_finished_past_a_task_that_its_repository_holds_back() {
     let mut cuts = 0;
     for point in [

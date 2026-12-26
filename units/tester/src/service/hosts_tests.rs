@@ -819,3 +819,214 @@ async fn a_log_of_no_such_step_names_each_step_that_has_one() {
         assert_eq!(reply, Reply::refused(why.clone()));
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_free_slot_beats_lower_load_and_lowest_load_beats_locality() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[("test-b", linux())]);
+    let build = json!({"platform":"linux","arch":linux().arch});
+    let at = hgl_ai_kit::clock::utc_stamp(h.clock().now());
+    bridge_loads(&two, &at, &[("test-a", 800), ("test-b", 60)]).await;
+    let choose = || tester.jobs.place(h.as_ref(), &build);
+    assert_eq!(choose().await.unwrap().as_deref(), Some("test-a"));
+    let peer = two.p.hub.connect("tester.test-b");
+    let name = "doc.tester.alive.test-b";
+    let expired = hgl_ai_kit::clock::utc_stamp(h.clock().now() - chrono::Duration::seconds(181));
+    let old = peer
+        .doc_create(name, json!({"at":expired,"every_s":60}))
+        .await
+        .unwrap();
+    assert_eq!(choose().await.unwrap().as_deref(), Some("test-a"));
+    peer.doc_update(name, json!({"at":at,"every_s":60}), old)
+        .await
+        .unwrap();
+    assert_eq!(choose().await.unwrap().as_deref(), Some("test-b"));
+    peer.doc_create(
+        "doc.tester.resources.test-b",
+        json!({"in_force":{"figures":{"slots":2}},"used":2}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(choose().await.unwrap().as_deref(), Some("test-a"));
+
+    let cut = crate::cut::Cut::new(h.clone());
+    cut.exhaust_next_listing(PREFIX);
+    assert_eq!(
+        tester
+            .jobs
+            .place(cut.as_ref(), &build)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("test-a")
+    );
+    assert!(
+        records(cut.as_ref()).await.is_err(),
+        "live counts must skip the listing"
+    );
+}
+
+async fn bridge_loads(two: &Two, at: &str, hosts: &[(&str, u32)]) {
+    for &(host, load) in hosts {
+        let bridge = two.p.hub.connect(&two.p.hub.identity_of("bridge", host));
+        bridge
+            .doc_create(
+                &format!("doc.bridge.load.{host}"),
+                json!({"host":host,"at":at,"every_s":60,"now":{"load_1":load}}),
+            )
+            .await
+            .unwrap();
+    }
+}
+
+async fn peer_sign(h: &dyn Hub) {
+    let at = hgl_ai_kit::clock::utc_stamp(h.clock().now());
+    h.doc_create("doc.tester.alive.test-b", json!({"at":at,"every_s":60}))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stopped_preferred_peer_cannot_own_an_unclaimed_event() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[("test-b", linux())]);
+    let (peer, other) = two.tester("test-b", linux(), &[("test-a", linux())]);
+    peer_sign(peer.as_ref()).await;
+    let held = tester.jobs.enter("held", None);
+    held.acquire(&Cancel::default()).await.unwrap();
+    let m = message(&two.example("evt.builder.built.v2", "gate-test-plan.json"));
+    let id = next_id(&m, m.body["id"].as_str().unwrap());
+    let first = tester.jobs.handle(h.as_ref(), &m);
+    tokio::pin!(first);
+    if let std::task::Poll::Ready(result) = futures::poll!(&mut first) {
+        panic!("did not give the preferred tester a turn: {result:?}");
+    }
+    assert!(h.doc_get(&key(&id)).await.unwrap().is_none());
+    two.p.clock.advance(chrono::Duration::seconds(1));
+    first.await.unwrap();
+    let run = get(h.as_ref(), &id).await.unwrap();
+    assert_eq!(run.value["host"], "test-a");
+    other.jobs.handle(peer.as_ref(), &m).await.unwrap();
+    assert_eq!(get(h.as_ref(), &id).await.unwrap().revision, run.revision);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_free_peer_claims_the_night_and_keeps_it_on_replay() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[("test-b", linux())]);
+    let (peer, other) = two.tester("test-b", linux(), &[("test-a", linux())]);
+    peer_sign(peer.as_ref()).await;
+    let held = tester.jobs.enter("held", None);
+    held.acquire(&Cancel::default()).await.unwrap();
+    let mut tick = two.example("evt.scheduler.tick.v1", "slot.json");
+    tick["body"]["schedule"] = "nightly".into();
+    let m = message(&tick);
+    let build = two.example("doc.builder.build.v2", "artifact-files.json");
+    let artifact = format!("{}{}", lane::BUILDS, build["id"].as_str().unwrap());
+    two.p
+        .connect("builder")
+        .doc_create(&artifact, build)
+        .await
+        .unwrap();
+    let name = format!("doc.tester.nightly.{}.{}", m.env.id, linux());
+    let full = crate::cut::Cut::new(h.clone());
+    full.exhaust_next_listing(lane::BUILDS);
+    let first = tester.jobs.plan_night(full.as_ref(), &m);
+    tokio::pin!(first);
+    assert!(futures::poll!(&mut first).is_pending());
+    let scan = two.p.hub.gate(&format!("get:{artifact}"));
+    let preferred = other.jobs.plan_night(peer.as_ref(), &m);
+    tokio::pin!(preferred);
+    assert!(futures::poll!(&mut preferred).is_pending());
+    scan.reached().await;
+    two.p.clock.advance(chrono::Duration::seconds(3));
+    first.await.unwrap();
+    assert!(
+        full.doc_keys(lane::BUILDS).await.is_err(),
+        "the full peer scanned history"
+    );
+    scan.open();
+    preferred.await.unwrap();
+    let plan = h.doc_get(&name).await.unwrap().unwrap();
+    assert_eq!(plan.value["host"], "test-b");
+    assert_eq!(plan.value["runs"][0]["host"], "test-b");
+    drop(held);
+    tester.jobs.plan_night(h.as_ref(), &m).await.unwrap();
+    assert_eq!(
+        h.doc_get(&name).await.unwrap().unwrap().revision,
+        plan.revision
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_leader_leaves_the_free_peer_next_in_line() {
+    let mut two = Two::new();
+    let (a, full) = two.tester(
+        "test-a",
+        linux(),
+        &[("test-b", linux()), ("test-c", linux())],
+    );
+    let (c, free) = two.tester(
+        "test-c",
+        linux(),
+        &[("test-b", linux()), ("test-a", linux())],
+    );
+    let b = two.p.hub.connect("tester.test-b");
+    peer_sign(&b).await;
+    let at = utc_stamp(a.clock().now());
+    c.doc_create("doc.tester.alive.test-c", json!({"at":at,"every_s":60}))
+        .await
+        .unwrap();
+    let held = full.jobs.enter("held", None);
+    held.acquire(&Cancel::default()).await.unwrap();
+    a.doc_create("doc.tester.alive.test-a", json!({"at":at,"every_s":60}))
+        .await
+        .unwrap();
+    a.doc_create(
+        "doc.tester.resources.test-a",
+        json!({"in_force":{"figures":{"slots":1}},"used":1}),
+    )
+    .await
+    .unwrap();
+    // Even the lower load of the full survivor cannot give it the first fallback.
+    bridge_loads(&two, &at, &[("test-b", 1), ("test-c", 3), ("test-a", 2)]).await;
+    let m = message(&two.example("evt.builder.built.v2", "gate-test-plan.json"));
+    let id = next_id(&m, m.body["id"].as_str().unwrap());
+    let first = full.jobs.handle(a.as_ref(), &m);
+    let second = free.jobs.handle(c.as_ref(), &m);
+    tokio::pin!(first, second);
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut second).is_pending());
+    two.p.clock.advance(chrono::Duration::seconds(1));
+    // Poll the full tester first so delivery order cannot mask a tied fallback.
+    assert!(futures::poll!(&mut first).is_pending());
+    second.await.unwrap();
+    first.await.unwrap();
+    assert_eq!(get(a.as_ref(), &id).await.unwrap().value["host"], "test-c");
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_resumes_a_nightly_claim_interrupted_before_selection() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    let mut tick = two.example("evt.scheduler.tick.v1", "slot.json");
+    tick["body"]["schedule"] = "nightly".into();
+    let m = message(&tick);
+    let name = format!("doc.tester.nightly.{}.{}", m.env.id, linux());
+    let cut = crate::cut::Cut::new(h.clone());
+    cut.exhaust_next_listing(lane::BUILDS);
+    assert!(tester.jobs.plan_night(cut.as_ref(), &m).await.is_err());
+    let claim = h.doc_get(&name).await.unwrap().unwrap();
+    assert_eq!(claim.value["state"], "selecting");
+
+    let (_, restart) = two.tester("test-a", linux(), &[]);
+    restart.jobs.start(h.clone()).await.unwrap();
+    restart.jobs.finish_discovery().await;
+    restart.jobs.drained().await;
+    let saved = h.doc_get(&name).await.unwrap().unwrap();
+    assert_eq!(saved.value["host"], "test-a");
+    assert_eq!(saved.value["tick"], claim.value["tick"]);
+    assert_eq!(saved.value["state"], "queued");
+    assert_eq!(saved.value["runs"], json!([]));
+    restart.jobs.shutdown().await;
+}

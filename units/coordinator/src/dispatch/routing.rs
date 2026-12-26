@@ -677,15 +677,59 @@ pub(super) async fn published(
         return Ok(None);
     };
     ensure!(
-        m.env.sender == hub.identity()
-            && m.env.kind == draft.kind
-            && m.env.v == draft.v
-            && m.env.about == draft.about
-            && to.is_none_or(|seat| m.env.recipient().as_ref() == Some(seat))
-            && m.body == draft.body,
+        matches_draft(hub, &m, draft, to),
         "review routing id already used"
     );
     Ok(Some(m.place.seq))
+}
+
+pub(super) fn matches_draft(hub: &dyn Hub, m: &Message, draft: &Draft, to: Option<&Seat>) -> bool {
+    draft.id.as_deref() == Some(m.env.id.as_str())
+        && m.env.sender == hub.identity()
+        && m.env.kind == draft.kind
+        && m.env.v == draft.v
+        && m.env.about == draft.about
+        && to.is_none_or(|seat| m.env.recipient().as_ref() == Some(seat))
+        && m.body == draft.body
+}
+
+/// Proof inputs shared by ordinary routing and controller repeat admission.
+struct ReviewChecks<'a> {
+    row: &'a Row,
+    candidate: &'a Candidate,
+    rules: &'a Rules,
+    snapshot: &'a Snapshot,
+    landing: &'a crate::LandingSettings,
+    after: u64,
+    denied: u64,
+}
+
+impl<'a> ReviewChecks<'a> {
+    fn check(&self, main: Option<&str>, carry: Option<u64>) -> Result<Checked<'a>, String> {
+        self.row.proofs.check(
+            &self.row.task,
+            self.candidate,
+            &self.row.review,
+            (self.rules, self.snapshot),
+            self.landing,
+            main,
+            carry,
+            self.after,
+        )
+    }
+
+    fn assumed_main(&self, main: Option<&str>) -> Option<String> {
+        // Until a land ask names main, go by the newest review's checkout.
+        // The lander still judges the ask against the real main (#3386).
+        if main.is_some() {
+            return None;
+        }
+        self.check(None, None).ok()?.checkout_main(self.denied)
+    }
+
+    fn carries(&self) -> [Option<u64>; 2] {
+        [None, Some(self.denied)]
+    }
 }
 
 /// Validate a landing before even staging a PR without a known task.
@@ -897,7 +941,7 @@ impl Handling<'_> {
         // The NOTE write can have succeeded just before a lost reply or
         // failed pool save. Recover its request even when today's policy
         // would choose a different reviewer, or the PR has moved on.
-        if let Some(order) = &mut j.row.routing.review
+        let recovered = if let Some(order) = &mut j.row.routing.review
             && !order.sent
             && let Some((w, b)) = &order.intent.reviewer
             && let Some(to) = &order.intent.recipient
@@ -909,6 +953,11 @@ impl Handling<'_> {
                 .proofs
                 .sent(seq, order.trigger, &order.intent.head, order.visit, w, b);
             order.sent = true;
+            true
+        } else {
+            false
+        };
+        if j.row.routing.retire_review_retry() || recovered {
             rev = j.save(hub, Some(rev)).await?;
         }
         if let Some(order) = &mut j.row.routing.signoff
@@ -1080,34 +1129,30 @@ impl Handling<'_> {
             self.reading.restore(hub, task, &mut snapshot).await?;
             let usage = self.reading.usage(hub).await?;
             let signed_out = allowance::signed_out(hub).await?;
+            // List waits using the same instant at which the picker saw the limit.
+            let now = hub.clock().now();
             if j.row.routing.quota.is_some() {
-                spent = rules.spent(&usage, &signed_out, hub.clock().now());
+                spent = rules.spent(&usage, &signed_out, now);
             }
             let pool = Pool {
                 rules: &rules,
                 snapshot: &snapshot,
                 usage: &usage,
                 signed_out: &signed_out,
-                now: hub.clock().now(),
+                now,
             };
-            let check = |main, carry| {
-                let (row, landing) = (&j.row, &self.landing);
-                let after = row.routing.signoff_after(visit.as_ref());
-                row.proofs
-                    .check(task, c, &row.review, &pool, landing, main, carry, after)
+            let checks = ReviewChecks {
+                row: &j.row,
+                candidate: c,
+                rules: &rules,
+                snapshot: &snapshot,
+                landing: &self.landing,
+                after: j.row.routing.signoff_after(visit.as_ref()),
+                denied: j.row.routing.denied(visit.as_ref()),
             };
-            let denied = j.row.routing.denied(visit.as_ref());
-            // The lander names `main` only for an ask, and the first ask needs
-            // a review (#3386). Until it does, go by the newest review's own
-            // checkout. The lander judges the ask against the real `main`.
-            let assumed = match main {
-                Some(_) => None,
-                None => check(None, None)
-                    .ok()
-                    .and_then(|facts| facts.checkout_main(denied)),
-            };
+            let assumed = checks.assumed_main(main);
             let base = main.or(assumed.as_deref());
-            let checked = check(base, None);
+            let checked = checks.check(base, None);
             if !j.row.routing.repeated.is_empty() {
                 let found = j.row.disputes(c, checked.as_ref().ok(), (known, newer));
                 let later = std::mem::take(&mut j.row.routing.repeated);
@@ -1133,7 +1178,7 @@ impl Handling<'_> {
             if let Some(d) = dispute {
                 // No other account can answer it.
                 let own = d.offer(task, &snapshot);
-                spent = rules.spent(&usage, &signed_out, hub.clock().now());
+                spent = rules.spent(&usage, &signed_out, now);
                 spent.retain(|o| own.as_ref() == Some(o));
             }
             if let Ok(facts) = &checked {
@@ -1218,10 +1263,11 @@ impl Handling<'_> {
                 None
             };
             // Ask the lander before another review of what may still carry.
-            let reviewed = [None, Some(denied)]
+            let reviewed = checks
+                .carries()
                 .into_iter()
                 .filter(|_| sendback.is_none() && dispute.is_none())
-                .filter_map(|carry| check(base, carry).ok())
+                .filter_map(|carry| checks.check(base, carry).ok())
                 .find(|facts| {
                     let held = contract_read::held(read, facts);
                     landing::reviewed(doc.as_ref(), facts, &tuning, &held)
@@ -1291,7 +1337,7 @@ impl Handling<'_> {
             // first cause. A dispute waits for its own.
             let mut asked = [&review, &sendback].into_iter().flatten();
             if dispute.is_none() && asked.any(|i| i.waits.is_some()) {
-                spent = rules.spent(&usage, &signed_out, hub.clock().now());
+                spent = rules.spent(&usage, &signed_out, now);
             }
         }
         if j.row.routing.waits_for_account() || !spent.is_empty() {
@@ -1543,7 +1589,7 @@ impl Handling<'_> {
                     j.row.routing.slot(slot).as_mut().unwrap().sent = true;
                     j.row.sent_back(&order);
                     if reviewing && order.intent.action == "review" {
-                        j.row.routing.quota = None;
+                        j.row.routing.retire_review_retry();
                     }
                 }
                 Delivery::Pending => continue,

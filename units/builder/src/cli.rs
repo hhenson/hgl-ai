@@ -1053,7 +1053,13 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
             let mut rows = Vec::new();
             for name in names {
                 let doc = h.doc_get(&name).await?;
-                rows.push(doc.with_context(|| format!("no {name}"))?.value);
+                let mut row = doc.with_context(|| format!("no {name}"))?.value;
+                if let Some(host) = name.strip_prefix(IN_FORCE)
+                    && let Some(load) = crate::service::resources::load(h, host).await
+                {
+                    row["load"] = json!(load);
+                }
+                rows.push(row);
             }
             let text = render::resources(&rows);
             Ok(Done::new(rows.into(), text))
