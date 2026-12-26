@@ -32,7 +32,9 @@ fn parallel_build(names: &[&str]) -> Build {
 #[test]
 fn finish_running_finishes_siblings_and_starts_only_short_steps() {
     use StepStatus::{Fail, NotRun, Pass};
-    let names = ["fail", "running", "long", "boundary", "over", "unknown", "short"];
+    let names = [
+        "fail", "running", "long", "boundary", "over", "unknown", "short",
+    ];
     let mut build = parallel_build(&names);
     build.opts.after_failure = FailureSource::fixed(AfterFailure::FinishRunning, 5);
     build.opts.step_usual_ms = BTreeMap::from([
@@ -75,7 +77,10 @@ fn finish_running_finishes_siblings_and_starts_only_short_steps() {
     let summary = build.run::<2>(&exec, &Cancel::default(), |_| {}).summary;
     assert_eq!(summary.status, BuildStatus::Fail);
     assert_eq!(fail_attempts.into_inner(), 2);
-    assert_eq!(statuses(&summary), [Fail, Pass, NotRun, Pass, NotRun, NotRun, Pass]);
+    assert_eq!(
+        statuses(&summary),
+        [Fail, Pass, NotRun, Pass, NotRun, NotRun, Pass]
+    );
     let why = Some("not run: fail failed before it");
     for index in [2, 4, 5] {
         let name = &summary.steps[index].name;
@@ -95,8 +100,8 @@ fn finish_running_with_zero_minutes_starts_no_waiting_steps() {
     let started = Gate::new();
     let release = Gate::new();
     let fail_attempts = AtomicUsize::new(0);
-    let exec = Script(|step: &StepSpec, _: &Path, cancel: &Cancel| {
-        match step.name.as_str() {
+    let exec = Script(
+        |step: &StepSpec, _: &Path, cancel: &Cancel| match step.name.as_str() {
             "running" => {
                 started.open();
                 release.wait();
@@ -110,8 +115,8 @@ fn finish_running_with_zero_minutes_starts_no_waiting_steps() {
                 fail()
             }
             other => panic!("step {other} should not start when after_failure_minutes = 0"),
-        }
-    });
+        },
+    );
     let summary = build
         .run::<2>(&exec, &Cancel::default(), |s| {
             if s.steps
@@ -136,12 +141,12 @@ fn flaky_step_that_passes_on_retry_does_not_skip_long_steps() {
     build.opts.step_usual_ms = BTreeMap::from([("long".into(), 30 * MIN_MS)]);
 
     let attempts = AtomicUsize::new(0);
-    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
-        match step.name.as_str() {
+    let exec = Script(
+        |step: &StepSpec, _: &Path, _: &Cancel| match step.name.as_str() {
             "flaky" if attempts.fetch_add(1, Ordering::SeqCst) == 0 => fail(),
             _ => pass(),
-        }
-    });
+        },
+    );
     let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
     assert_eq!(summary.status, BuildStatus::Pass);
     assert!(summary.steps[0].flaky);
@@ -155,13 +160,11 @@ fn go_on_starts_long_and_unknown_steps_after_failure() {
     build.opts.after_failure = FailureSource::fixed(AfterFailure::GoOn, 5);
     build.opts.step_usual_ms = BTreeMap::from([("long".into(), 30 * MIN_MS)]);
 
-    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
-        if step.name == "fail" {
-            fail()
-        } else {
-            pass()
-        }
-    });
+    let exec = Script(
+        |step: &StepSpec, _: &Path, _: &Cancel| {
+            if step.name == "fail" { fail() } else { pass() }
+        },
+    );
     let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
     assert_eq!(summary.status, BuildStatus::Fail);
     assert_eq!(statuses(&summary), [Fail, Pass, Pass]);
@@ -176,8 +179,8 @@ fn stop_cancels_running_siblings_and_leaves_out_even_short_steps() {
 
     let started = Gate::new();
     let attempts = AtomicUsize::new(0);
-    let exec = Script(|step: &StepSpec, _: &Path, cancel: &Cancel| {
-        match step.name.as_str() {
+    let exec = Script(
+        |step: &StepSpec, _: &Path, cancel: &Cancel| match step.name.as_str() {
             "busy" => {
                 let stop = Gate::new();
                 let tx = stop.tx.clone();
@@ -196,8 +199,8 @@ fn stop_cancels_running_siblings_and_leaves_out_even_short_steps() {
                 fail()
             }
             other => panic!("step {other} should not start under after_failure = stop"),
-        }
-    });
+        },
+    );
     let summary = build.run::<2>(&exec, &Cancel::default(), |_| {}).summary;
     assert_eq!(summary.status, BuildStatus::Fail);
     assert_eq!(attempts.into_inner(), 2);
@@ -216,8 +219,8 @@ fn stop_during_sibling_retry_keeps_first_attempt_failure() {
     let in_retry = Gate::new();
     let busy_attempts = AtomicUsize::new(0);
     let fail_attempts = AtomicUsize::new(0);
-    let exec = Script(|step: &StepSpec, _: &Path, cancel: &Cancel| {
-        match step.name.as_str() {
+    let exec = Script(
+        |step: &StepSpec, _: &Path, cancel: &Cancel| match step.name.as_str() {
             "busy" => {
                 if busy_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                     fail()
@@ -240,8 +243,8 @@ fn stop_during_sibling_retry_keeps_first_attempt_failure() {
                 fail()
             }
             other => panic!("step {other} should not start under after_failure = stop"),
-        }
-    });
+        },
+    );
     let summary = build.run::<2>(&exec, &Cancel::default(), |_| {}).summary;
     assert_eq!(summary.status, BuildStatus::Fail);
     assert_eq!(statuses(&summary), [Fail, Fail, NotRun]);

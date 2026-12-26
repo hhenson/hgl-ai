@@ -1079,7 +1079,11 @@ fn nightly_release_and_fresh_runs_always_go_on_while_others_follow_the_hosts_fig
             "asked":{"request":{"body":{"keep_going":true}}}
         }),
     ] {
-        assert_eq!(lane.after_failure(&run).get().mode, AfterFailure::GoOn, "{run}");
+        assert_eq!(
+            lane.after_failure(&run).get().mode,
+            AfterFailure::GoOn,
+            "{run}"
+        );
     }
 
     // Learned step durations from prior hub runs and live completions populate `step_usual_ms`.

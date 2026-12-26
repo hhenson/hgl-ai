@@ -434,7 +434,10 @@ mod tests {
             });
             let (set, unknown) = of_host(Some(&section), "host-a").unwrap();
             assert!(unknown.is_empty());
-            assert_eq!(set, json!({"after_failure": mode, "after_failure_minutes": 10}));
+            assert_eq!(
+                set,
+                json!({"after_failure": mode, "after_failure_minutes": 10})
+            );
             let merged = over_figures(&Figures::default(), &set).unwrap();
             assert_eq!(merged.after_failure.as_str(), mode);
             assert_eq!(merged.after_failure_minutes, 10);
@@ -461,7 +464,10 @@ mod tests {
                 "{why}"
             );
         }
-        for bad in [json!({"after_failure": "stop"}), json!({"after_failure_minutes": 5})] {
+        for bad in [
+            json!({"after_failure": "stop"}),
+            json!({"after_failure_minutes": 5}),
+        ] {
             assert!(of_host(Some(&bad), "h").is_err(), "{bad}");
         }
     }

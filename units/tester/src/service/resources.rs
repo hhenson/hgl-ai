@@ -1105,7 +1105,10 @@ mod tests {
         let mut next = async || rows.next().await.unwrap().unwrap().value;
 
         let start = next().await;
-        assert_eq!(start["in_force"]["figures"]["after_failure"], "finish-running");
+        assert_eq!(
+            start["in_force"]["figures"]["after_failure"],
+            "finish-running"
+        );
         assert_eq!(start["in_force"]["figures"]["after_failure_minutes"], 5);
 
         // Rules document overrides the host file for this host only.
@@ -1151,7 +1154,10 @@ mod tests {
         );
         std::fs::write(dir.join("host.toml"), text).unwrap();
         // While rules still override, reading the host file leaves rules in force.
-        assert_eq!(w.lane.figures().after_failure, crate::config::AfterFailure::Stop);
+        assert_eq!(
+            w.lane.figures().after_failure,
+            crate::config::AfterFailure::Stop
+        );
         site.set(json!({})).await;
         let reverted = next().await;
         assert_eq!(reverted["in_force"]["figures"]["after_failure"], "go-on");
@@ -1167,7 +1173,10 @@ mod tests {
         std::fs::write(dir.join("host.toml"), text).unwrap();
         let _ = w.lane.figures();
         let updated = next().await;
-        assert_eq!(updated["in_force"]["figures"]["after_failure"], "finish-running");
+        assert_eq!(
+            updated["in_force"]["figures"]["after_failure"],
+            "finish-running"
+        );
         assert_eq!(updated["in_force"]["figures"]["after_failure_minutes"], 0);
         w.shutdown().await;
     }

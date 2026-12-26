@@ -138,7 +138,9 @@ mod tests {
                 r["status"] = "fail".into();
             }),
             // Excluded: another host, reused, replaced, repeated, flaky, failed, stripped.
-            base("20261226-040000-000004", 10, &|r| r["host"] = "test-b".into()),
+            base("20261226-040000-000004", 10, &|r| {
+                r["host"] = "test-b".into()
+            }),
             base("20261226-050000-000005", 10, &|r| {
                 r["reused"] = json!({"from": "20261226-010000-000001"});
             }),

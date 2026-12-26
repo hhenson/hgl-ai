@@ -699,7 +699,9 @@ pub(super) fn run(
                     }));
                     // Only reuse this worker's capacity after the coordinator
                     // has observed its verdict, including any fail-fast stop.
-                    let failed = done.as_ref().is_ok_and(|d| d.summary.status == StepStatus::Fail);
+                    let failed = done
+                        .as_ref()
+                        .is_ok_and(|d| d.summary.status == StepStatus::Fail);
                     let stop = done.as_ref().map_or(true, |d| {
                         d.unreachable
                             || d.stop_reason(ctx.opts).is_some()
