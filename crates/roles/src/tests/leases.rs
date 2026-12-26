@@ -425,3 +425,180 @@ async fn hanging_refreshes_stop_three_seats_before_their_leases_can_expire() {
 async fn hanging_refreshes_stop_twenty_seats_before_their_leases_can_expire() {
     hanging_refreshes_stop_every_seat_before_its_lease_can_expire(20).await;
 }
+
+const AGE: Duration = Duration::from_secs(3);
+
+fn short_leases() -> (H, tokio::sync::mpsc::UnboundedReceiver<ScriptedTurn>) {
+    let mut h = harness();
+    h.bus.set_lease_max_age(AGE);
+    let defaults = Options::from_config(&h.cfg);
+    h.opts.heartbeat_every = defaults.heartbeat_every;
+    h.opts.in_progress_every = defaults.in_progress_every;
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    h.turns = Some(tx);
+    (h, rx)
+}
+
+fn taskless(h: &H) -> u64 {
+    h.bus.push(
+        "w1",
+        Note::new(seat("claude"), seat("w1"), Kind::Note, "hello"),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stale_host_lookup_cannot_admit_a_displaced_seat() {
+    for fail in [false, true] {
+        let (h, mut turns) = short_leases();
+        let lookup = h.bus.pause_host_lookup(fail);
+        let (tx, j) = h.start(&["w1"]);
+        lookup.entered().await;
+        tokio::time::advance(AGE).await;
+        let other = "build-2 pid 9 (bridge)";
+        h.bus.steal_lease("seat.w1", other);
+        let seq = taskless(&h);
+        lookup.resume();
+        tokio::select! {
+            _ = turns.recv() => panic!("started a turn after takeover"),
+            _ = h.bus.until("successor refused our retry", || h.bus.held_takes() > 0) => {}
+        }
+        stop_after_fetch(tx, j).await;
+        assert!(h.bus.host_records().iter().all(|r| r.seats.is_empty()));
+        assert!(h.bus.events(seq).is_empty());
+        assert_eq!(h.bus.lease_holder("seat.w1").as_deref(), Some(other));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_lifetime_read_defers_service_then_renews_at_bucket_speed() {
+    let (h, mut turns) = short_leases();
+    h.bus.fail_next_age_read();
+    let (tx, j) = h.start(&["w1"]);
+    let seq = taskless(&h);
+    let (_, finish) = turns.recv().await.unwrap();
+    assert_eq!(h.bus.age_reads(), 2);
+    let first = h.bus.lease_confirmed_at("seat.w1").unwrap();
+    h.bus
+        .until("worker renewed", || {
+            h.bus.lease_confirmed_at("seat.w1").unwrap() > first
+        })
+        .await;
+    assert!(first.elapsed() < AGE);
+    finish.send(hgl_ai_bridge::turn::Outcome::Clean).unwrap();
+    assert_eq!(h.bus.wait_settled(seq).await, [Ev::Ack]);
+    stop_after_fetch(tx, j).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_known_loss_stops_dispatch_before_a_peers_refresh_completes() {
+    let (mut h, mut turns) = short_leases();
+    let mut peer = h.cfg.seats[0].clone();
+    peer.name = seat("w2");
+    h.cfg.seats.push(peer);
+    let (tx, j) = h.start(&["w1", "w2"]);
+    h.bus
+        .until("both served", || {
+            h.bus.last_host().is_some_and(|r| r.seats.len() == 2)
+        })
+        .await;
+    let peer = h.bus.pause_refresh("seat.w2");
+    h.bus.steal_lease("seat.w1", "build-2 pid 9 (bridge)");
+    peer.entered().await;
+    let stalled = tokio::time::Instant::now();
+    let seq = taskless(&h);
+    tokio::select! {
+        _ = turns.recv() => panic!("dispatched after LeaseLost"),
+        _ = h.bus.until("w1 stopped", || h.bus.lease_stops().contains_key(&seat("w1"))) => {}
+    }
+    assert!(h.bus.lease_stops()[&seat("w1")].0 < stalled + AGE / 6);
+    peer.resume();
+    stop_after_fetch(tx, j).await;
+    assert!(!h.bus.events(seq).contains(&Ev::Ack));
+}
+
+async fn stopped_and_returned(h: &H, seq: u64, (mut job, finish): ScriptedTurn) -> Duration {
+    use hgl_ai_bridge::{proc::Stop, turn::Outcome};
+    let last = h.bus.lease_confirmed_at("seat.w1").unwrap();
+    job.stop.changed().await.unwrap();
+    assert_eq!(*job.stop.borrow(), Stop::Graceful(Duration::ZERO));
+    let stopped = last.elapsed();
+    assert!(stopped < AGE, "turn outlived its lease");
+    finish.send(Outcome::Shutdown).unwrap();
+    h.bus
+        .until("running delivery returned", || {
+            h.bus.events(seq).contains(&Ev::Nak(h.opts.nak_delay))
+        })
+        .await;
+    assert!(last.elapsed() < AGE, "return outlived its lease");
+    stopped
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_adoption_does_not_block_worker_renewal_or_partition_stop() {
+    for partition in [false, true] {
+        let (mut h, mut turns) = short_leases();
+        let mut controller = h.cfg.seats[0].clone();
+        controller.name = seat("claude");
+        controller.role = Role::Controller;
+        controller.headless = true;
+        h.cfg.seats.push(controller);
+        h.bus.hold_release_gets();
+        let (tx, j) = h.start(&["w1", "claude"]);
+        let seq = taskless(&h);
+        let running = turns.recv().await.unwrap();
+        h.bus
+            .until("adoption read", || h.bus.release_gets_held() == 1)
+            .await;
+        let adoption = h.bus.pause_refresh("seat.claude");
+        h.bus.release_release_gets();
+        adoption.entered().await;
+        if partition {
+            h.bus.refresh_down(true);
+            h.bus.refresh_hangs(true);
+            assert!(stopped_and_returned(&h, seq, running).await >= AGE / 2);
+        } else {
+            let first = h.bus.lease_confirmed_at("seat.w1").unwrap();
+            h.bus
+                .until("first independent renewal", || {
+                    h.bus.lease_confirmed_at("seat.w1").unwrap() > first
+                })
+                .await;
+            assert!(first.elapsed() < AGE);
+            h.bus
+                .until("renewed across expiry", || {
+                    h.bus.lease_confirmed_at("seat.w1").unwrap() >= first + AGE
+                })
+                .await;
+            assert!(!running.0.stop.has_changed().unwrap());
+            running.1.send(hgl_ai_bridge::turn::Outcome::Clean).unwrap();
+            assert_eq!(h.bus.wait_settled(seq).await, [Ev::Ack]);
+        }
+        adoption.resume();
+        stop_after_fetch(tx, j).await;
+        if partition {
+            assert_eq!(h.bus.events(seq), [Ev::Nak(h.opts.nak_delay)]);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_progress_flush_cannot_delay_lease_shutdown() {
+    for takeover in [true, false] {
+        let (h, mut turns) = short_leases();
+        let progress = h.bus.pause_progress();
+        let (tx, j) = h.start(&["w1"]);
+        let seq = taskless(&h);
+        let running = turns.recv().await.unwrap();
+        progress.entered().await;
+        if takeover {
+            h.bus.steal_lease("seat.w1", "build-2 pid 9 (bridge)");
+            assert!(stopped_and_returned(&h, seq, running).await < AGE / 2);
+        } else {
+            h.bus.refresh_down(true);
+            assert!(stopped_and_returned(&h, seq, running).await >= AGE / 2);
+        }
+        progress.resume();
+        stop_after_fetch(tx, j).await;
+        assert_eq!(h.bus.events(seq), [Ev::Nak(h.opts.nak_delay)]);
+    }
+}

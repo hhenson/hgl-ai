@@ -10,7 +10,7 @@ use hgl_ai_proto::task_tree::Removed;
 use hgl_ai_proto::{BridgeInstance, HostRecord, Kind, Note, Seat, SeatRecord, TaskKey};
 use tokio::sync::watch;
 
-use crate::bus::{BusApi, LeaseApi};
+use crate::bus::BusApi;
 use crate::disk::GB;
 use crate::{Bridge, FETCH_STOP_TIMEOUT, Gate, RunState, down, lock};
 use hgl_ai_bus::power::{PowerEvent, Presence, ServiceRecord};
@@ -115,6 +115,7 @@ impl<B: BusApi> Bridge<B> {
             let served = lock(&self.served);
             served
                 .values()
+                .filter(|s| !*s.lost.borrow())
                 .filter_map(|s| {
                     let r = self.cfg.resolve(&s.current().1).ok()?;
                     Some(SeatRecord {
@@ -174,18 +175,19 @@ impl<B: BusApi> Bridge<B> {
                     name: "bridge power".into(),
                 });
             }
-            let leases = self.leases.lock().await;
-            let claims = rec
-                .seats
-                .iter()
-                .map(|s| {
-                    leases.get(&s.seat).map(|l| l.lease.claim()).ok_or_else(|| {
-                        hgl_ai_bus::BusError::LeaseLost {
-                            name: hgl_ai_proto::seat_lock_key(&s.seat),
-                        }
+            let claims = {
+                let leases = lock(&self.leases);
+                rec.seats
+                    .iter()
+                    .map(|s| {
+                        leases.get(&s.seat).map(|l| l.claim.clone()).ok_or_else(|| {
+                            hgl_ai_bus::BusError::LeaseLost {
+                                name: hgl_ai_proto::seat_lock_key(&s.seat),
+                            }
+                        })
                     })
-                })
-                .collect::<hgl_ai_bus::Result<_>>()?;
+                    .collect::<hgl_ai_bus::Result<_>>()?
+            };
             let next = Presence {
                 member: ServiceRecord::Bridge(Box::new(rec)),
                 claims,
@@ -200,7 +202,7 @@ impl<B: BusApi> Bridge<B> {
                 .send_replace(result.as_ref().is_ok_and(|p| p.awake()));
             if matches!(result, Err(hgl_ai_bus::BusError::LeaseLost { .. })) {
                 self.power_lost.send_replace(true);
-                for held in leases.values() {
+                for held in lock(&self.leases).values() {
                     held.seat.lost.send_replace(true);
                 }
             }
@@ -264,9 +266,11 @@ impl<B: BusApi> Bridge<B> {
     /// not delay it past its deadline (PROTO-6).
     pub(crate) async fn lease_loop(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         loop {
+            // A slow round has already spent part or all of the interval.
+            let next = tokio::time::Instant::now() + self.lease_timing().every;
             self.refresh_leases().await;
             tokio::select! {
-                _ = tokio::time::sleep(self.lease_every()) => {}
+                _ = tokio::time::sleep_until(next) => {}
                 _ = down(&mut shutdown) => return,
             }
         }
