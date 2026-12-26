@@ -392,6 +392,9 @@ mod tests {
                 _ => assert_eq!(row["maximum"], high, "{name}"),
             }
         }
+        // Companion `unit:contracts` issue hgl-ai#5714 adds `after_failure` and
+        // `after_failure_minutes` to `doc.rules.v2.schema.json` (kept separate under `one-area`);
+        // validate both once present without breaking either PR.
         for (name, prop) in rows {
             if FIGURES.iter().any(|(known, ..)| known == name) {
                 continue;

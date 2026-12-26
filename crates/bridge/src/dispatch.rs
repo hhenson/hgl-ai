@@ -184,6 +184,20 @@ impl<B: BusApi> Bridge<B> {
                 return;
             }
         }
+        // A child command concerns an existing turn, even under a dispatch hold.
+        // Never deliver malformed or unauthenticated controls to the model.
+        if children::Request::envelope(d.note()) {
+            if let Err(e) = self
+                .child_request(seat.name(), &*d, st.running.as_mut())
+                .await
+            {
+                tracing::warn!(seq, "turn child request failed: {e}");
+                st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+            } else {
+                self.ack_direct(seat, st, &d).await;
+            }
+            return;
+        }
         // The dispatch hold (hgl-ai#1154): looked at once it clears, in order.
         if self.hold_back(seat, st, &d).await {
             return;

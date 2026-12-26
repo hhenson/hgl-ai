@@ -962,6 +962,33 @@ impl Launch {
         r
     }
 
+    /// What `cap` is told before `--`: the memory, the times and the writable and readable paths.
+    fn cap_options(&self, spec: &CapSpec) -> Vec<std::ffi::OsString> {
+        let mut options: Vec<std::ffi::OsString> = vec![
+            format!("{}B", spec.mem_bytes).into(),
+            "--profile".into(),
+            self.profile.name().into(),
+        ];
+        if let Some(time) = spec.time {
+            options.push("--time".into());
+            options.push(format!("{}s", time.as_secs().max(1)).into());
+        }
+        options.push("--kill-after".into());
+        options.push(format!("{}s", spec.kill_after.as_secs()).into());
+        if !spec.address_limit {
+            options.push("--no-address-limit".into());
+        }
+        for root in &self.roots {
+            options.push("--writable".into());
+            options.push(root.into());
+        }
+        for root in &self.readable {
+            options.push("--readable".into());
+            options.push(root.into());
+        }
+        options
+    }
+
     fn capped(
         mut self,
         cmd: &Command,
@@ -982,27 +1009,8 @@ impl Launch {
         #[cfg(not(all(test, feature = "integration")))]
         let mut command =
             Command::new(std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into()));
-        command
-            .arg(format!("{}B", spec.mem_bytes))
-            .args(["--profile", self.profile.name()]);
-        if let Some(time) = spec.time {
-            command
-                .arg("--time")
-                .arg(format!("{}s", time.as_secs().max(1)));
-        }
-        command
-            .arg("--kill-after")
-            .arg(format!("{}s", spec.kill_after.as_secs()));
-        if !spec.address_limit {
-            command.arg("--no-address-limit");
-        }
+        command.args(self.cap_options(&spec));
         mark_pooled(&mut command, spec.pooled);
-        for root in &self.roots {
-            command.arg("--writable").arg(root);
-        }
-        for root in &self.readable {
-            command.arg("--readable").arg(root);
-        }
         // Only cap writes its result stream. Redirect in a trusted shell
         // before exec, so even a detached child cannot inherit this pipe.
         command.args(["--", "/bin/sh", "-c"]);

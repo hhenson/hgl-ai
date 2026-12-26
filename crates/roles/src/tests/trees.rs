@@ -1160,7 +1160,7 @@ async fn turn_does_not_adopt_other_task_or_unrelated_pushed_branches() {
         head: String,
     }
     impl crate::TaskPulls for Proof {
-        fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
+        fn branch_merged(&self, _: &Trees, _: &str, _: &str, _: &str) -> Result<bool, String> {
             Ok(true)
         }
         fn open_branch_head(&self, _: &str, branch: &str) -> Result<Option<String>, String> {
@@ -1222,7 +1222,7 @@ async fn adopts_open_task_pr_even_when_old_branch_is_not_merged() {
         head: Option<String>,
     }
     impl crate::TaskPulls for Proof {
-        fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
+        fn branch_merged(&self, _: &Trees, _: &str, _: &str, _: &str) -> Result<bool, String> {
             Ok(self.merged)
         }
         fn task_branch_head(
@@ -1278,7 +1278,7 @@ async fn follows_the_checkout_to_its_task_branch_once_the_registered_branch_merg
         merged: bool,
     }
     impl crate::TaskPulls for Proof {
-        fn branch_merged(&self, _: &str, branch: &str) -> Result<bool, String> {
+        fn branch_merged(&self, _: &Trees, _: &str, _: &str, branch: &str) -> Result<bool, String> {
             Ok(self.merged && branch == self.old)
         }
     }
@@ -1345,7 +1345,7 @@ async fn refuses_adoption_without_task_pr_proof() {
         open: bool,
     }
     impl crate::TaskPulls for Proof {
-        fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
+        fn branch_merged(&self, _: &Trees, _: &str, _: &str, _: &str) -> Result<bool, String> {
             Ok(self.merged)
         }
         fn open_branch_head(&self, _: &str, _: &str) -> Result<Option<String>, String> {
@@ -1386,9 +1386,9 @@ async fn adoption_lookup_errors_and_hold_keep_tree_blocked() {
         fail_merged: bool,
     }
     impl crate::TaskPulls for Proof {
-        fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
+        fn branch_merged(&self, _: &Trees, _: &str, _: &str, _: &str) -> Result<bool, String> {
             if self.fail_merged {
-                Err("unavailable".into())
+                Err("HTTP 503 token=private".into())
             } else {
                 Ok(true)
             }
@@ -1425,6 +1425,11 @@ async fn adoption_lookup_errors_and_hold_keep_tree_blocked() {
                 .is_empty()
         })
         .await;
+        if case == 0 {
+            let notices = h.bus.sent_containing("merged PR: HTTP 503");
+            assert_eq!(notices.len(), 1);
+            assert!(!notices[0].body.contains("private"));
+        }
         assert!(!h.bus.events(n).contains(&Ev::Ack));
         assert_eq!(hgl_ai_tree::read_task(&dir).unwrap().branch, before.branch);
         assert_eq!(h.bus.trees()["build-1.w1.demo-231"].branch, before.branch);
@@ -1444,7 +1449,7 @@ async fn unproven_task_branch_is_registered_only_by_the_turn_that_pushed_it() {
         old_open: bool,
     }
     impl crate::TaskPulls for Proof {
-        fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
+        fn branch_merged(&self, _: &Trees, _: &str, _: &str, _: &str) -> Result<bool, String> {
             Ok(true)
         }
         fn open_branch_head(&self, _: &str, branch: &str) -> Result<Option<String>, String> {
@@ -1538,7 +1543,7 @@ async fn turn_end_adoption_publishes_measured_size() {
         head: String,
     }
     impl crate::TaskPulls for Proof {
-        fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
+        fn branch_merged(&self, _: &Trees, _: &str, _: &str, _: &str) -> Result<bool, String> {
             Ok(true)
         }
         fn task_branch_head(
@@ -1589,7 +1594,7 @@ async fn stale_open_pr_head_is_refused_before_and_after_turn() {
         observed: String,
     }
     impl crate::TaskPulls for Proof {
-        fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
+        fn branch_merged(&self, _: &Trees, _: &str, _: &str, _: &str) -> Result<bool, String> {
             Ok(true)
         }
         fn task_branch_head(

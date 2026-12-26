@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     os::unix::fs::PermissionsExt,
@@ -506,27 +506,11 @@ impl Lane {
                 &self.here,
             ));
     }
-    /// Record passing steps of a single-execution run so later runs know their usual time.
-    pub(crate) fn record_step_times(
-        &self,
-        scope: &str,
-        run: &str,
-        times: u32,
-        steps: &[crate::build::StepSummary],
-    ) {
-        if times != 1 {
-            return;
-        }
-        let mut known = self.step_times.lock().unwrap();
-        for step in steps {
-            known.record(scope, run, step);
-        }
-    }
     /// Whether `r` always goes on after a failure, whatever the host's `after_failure` says:
-    /// a night's run, a release's run, `test override fresh` (and its retries), and an
-    /// explicit `--keep-going` custom request.
+    /// a whole night's or release's run (`kind == "release"`), `test override fresh` (and
+    /// its retries), and an explicit `--keep-going` custom request.
     fn always_go_on(r: &Value) -> bool {
-        matches!(r["purpose"].as_str(), Some("nightly" | "release"))
+        (r["kind"] == "release" && matches!(r["purpose"].as_str(), Some("nightly" | "release")))
             || r["replaces"].is_string()
             || r["asked"]["request"]["body"]["keep_going"] == true
     }
@@ -540,12 +524,17 @@ impl Lane {
         }
     }
     /// Usual step durations for `recipe` on this host, scaled by `times`.
-    fn step_usual_ms(&self, r: &Value, recipe: &Recipe, times: u32) -> BTreeMap<String, u64> {
-        let time_scope = driver::times::scope(r);
+    fn step_usual_ms(
+        &self,
+        r: &Value,
+        recipe: &Recipe,
+        build_only: &BTreeSet<String>,
+        times: u32,
+    ) -> BTreeMap<String, u64> {
         self.step_times
             .lock()
             .unwrap()
-            .for_recipe(&time_scope, recipe, times)
+            .for_recipe(r, recipe, build_only, times)
     }
     pub(crate) fn rustup_check(&self) -> hgl_ai_kit::Check {
         self.figures().rustup_check(|name| std::env::var(name).ok())
@@ -872,6 +861,7 @@ impl Lane {
         let mut recipe = Recipe::parse(&text)?;
         check_owner(&recipe, r)?;
         let only = crate::plan::selectors(r)?;
+        let mut build_only = BTreeSet::new();
         if let Some(names) = &only {
             for name in names {
                 if !recipe.steps.iter().any(|s| &s.name == name) {
@@ -882,6 +872,7 @@ impl Lane {
                     recipe.steps.push(serde_json::from_value(
                         json!({"name":name,"run":format!("tests/{name}")}),
                     )?);
+                    build_only.insert(name.clone());
                 }
             }
         }
@@ -907,8 +898,8 @@ impl Lane {
             ..Default::default()
         };
         let times = crate::plan::times(&r["times"])?;
-        let after_failure = self.after_failure(r);
-        let step_usual_ms = self.step_usual_ms(r, &recipe, times);
+        let after_failure = Some(self.after_failure(r));
+        let step_usual_ms = self.step_usual_ms(r, &recipe, &build_only, times);
         let opts = driver::Options {
             admission: self.admission.as_ref().map(|h| h.build()),
             measured_as: peaks::scope(r),
@@ -929,6 +920,8 @@ impl Lane {
                 || r["asked"]["request"]["body"]["keep_going"] == true,
             after_failure,
             step_usual_ms,
+            step_times: Some(self.step_times.clone()),
+            time_scope: driver::times::scope(r),
             env,
             artifact_limit: figures.step_artifacts(),
             failed: figures.failed,
@@ -1036,9 +1029,16 @@ fn nightly_release_and_fresh_runs_always_go_on_while_others_follow_the_hosts_fig
     cfg.host_file = Some(path);
     let lane = Lane::with_method(cfg, Method::Rlimit).unwrap();
 
-    // Regular release-kind runs follow the host's figure (and live rules overrides).
-    for purpose in ["ready", "gate", "artifact"] {
-        let run = json!({"repo":"demo","unit":"compiler","kind":"release","purpose":purpose});
+    // Regular release-kind runs and custom requests (even on release/nightly builds without
+    // `--keep-going`) follow the host's figure and live rules overrides.
+    for run in [
+        json!({"repo":"demo","unit":"compiler","kind":"release","purpose":"ready"}),
+        json!({"repo":"demo","unit":"compiler","kind":"release","purpose":"gate"}),
+        json!({"repo":"demo","unit":"compiler","kind":"release","purpose":"artifact"}),
+        json!({"repo":"demo","unit":"compiler","kind":"custom","purpose":"release"}),
+        json!({"repo":"demo","unit":"compiler","kind":"custom","purpose":"nightly"}),
+        json!({"repo":"demo","unit":"compiler","kind":"custom","purpose":"iterate"}),
+    ] {
         let source = lane.after_failure(&run);
         assert_eq!(
             source.get(),
@@ -1046,7 +1046,7 @@ fn nightly_release_and_fresh_runs_always_go_on_while_others_follow_the_hosts_fig
                 mode: AfterFailure::Stop,
                 minutes: 7,
             },
-            "{purpose}"
+            "{run}"
         );
         // Live rules update reaches the source immediately.
         lane.set_step_figures(json!({"after_failure":"finish-running","after_failure_minutes":3}))
@@ -1057,12 +1057,13 @@ fn nightly_release_and_fresh_runs_always_go_on_while_others_follow_the_hosts_fig
                 mode: AfterFailure::FinishRunning,
                 minutes: 3,
             },
-            "{purpose}"
+            "{run}"
         );
         lane.set_step_figures(json!({})).unwrap();
     }
 
-    // Nightly, release, `test override fresh` (and its retry), and `--keep-going` always go on.
+    // Whole nightly/release runs, `test override fresh` (and its retry), and `--keep-going`
+    // always go on.
     for run in [
         json!({"repo":"demo","unit":"compiler","kind":"release","purpose":"nightly"}),
         json!({"repo":"demo","unit":"compiler","kind":"release","purpose":"release"}),
@@ -1086,32 +1087,57 @@ fn nightly_release_and_fresh_runs_always_go_on_while_others_follow_the_hosts_fig
         );
     }
 
-    // Learned step durations from prior hub runs and live completions populate `step_usual_ms`.
+    // Learned step durations from prior hub runs populate `step_usual_ms`; build-only
+    // packed tests stay scoped to their own build.
     let here = Peer::here();
-    let history = [json!({
-        "id": "20261226-050000-000001",
-        "host": "test-a",
-        "repo": "demo",
-        "unit": "compiler",
-        "purpose": "artifact",
-        "platform": here.platform,
-        "arch": here.arch,
-        "steps": [{"name": "sdk-plain", "status": "pass", "wall_ms": 1_560_000}],
-    })];
+    let history = [
+        json!({
+            "id": "20261226-050000-000001",
+            "host": "test-a",
+            "repo": "demo",
+            "unit": "compiler",
+            "kind": "release",
+            "purpose": "artifact",
+            "build": "20261226-050000-aaaaaa",
+            "platform": here.platform,
+            "arch": here.arch,
+            "steps": [{"name": "sdk-plain", "status": "pass", "wall_ms": 1_560_000}],
+        }),
+        json!({
+            "id": "20261226-051000-000002",
+            "host": "test-a",
+            "repo": "demo",
+            "unit": "compiler",
+            "kind": "custom",
+            "purpose": "gate",
+            "build": "20261226-051000-bbbbbb",
+            "platform": here.platform,
+            "arch": here.arch,
+            "steps": [{"name": "probe", "status": "pass", "wall_ms": 5_000}],
+        }),
+    ];
     lane.learn(&history);
-    let mut quick = crate::build::StepSummary::new("quick", crate::build::StepStatus::Pass);
-    quick.wall_ms = 90_000;
-    let run = json!({"repo":"demo","unit":"compiler","kind":"release","purpose":"gate"});
-    let scope = driver::times::scope(&run);
-    lane.record_step_times(&scope, "20261226-051000-000002", 1, &[quick]);
     let recipe = Recipe::parse(
         "repo='demo'\n[[step]]\nname='sdk-plain'\nrun='a'\n\
-         [[step]]\nname='quick'\nrun='b'\n[[step]]\nname='unknown'\nrun='c'\n",
+         [[step]]\nname='probe'\nrun='tests/probe'\n[[step]]\nname='unknown'\nrun='c'\n",
     )
     .unwrap();
+    let build_only = BTreeSet::from(["probe".into()]);
+    let same_build = json!({
+        "repo":"demo","unit":"compiler","kind":"custom","purpose":"gate",
+        "build":"20261226-051000-bbbbbb"
+    });
     assert_eq!(
-        lane.step_usual_ms(&run, &recipe, 1),
-        BTreeMap::from([("quick".into(), 90_000), ("sdk-plain".into(), 1_560_000)])
+        lane.step_usual_ms(&same_build, &recipe, &build_only, 1),
+        BTreeMap::from([("probe".into(), 5_000), ("sdk-plain".into(), 1_560_000)])
+    );
+    let other_build = json!({
+        "repo":"demo","unit":"compiler","kind":"custom","purpose":"gate",
+        "build":"20261226-052000-cccccc"
+    });
+    assert_eq!(
+        lane.step_usual_ms(&other_build, &recipe, &build_only, 1),
+        BTreeMap::from([("sdk-plain".into(), 1_560_000)])
     );
 }
 

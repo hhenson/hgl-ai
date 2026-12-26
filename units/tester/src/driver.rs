@@ -102,12 +102,6 @@ impl FailureSource {
     }
 }
 
-impl Default for FailureSource {
-    fn default() -> Self {
-        Self::fixed(AfterFailure::GoOn, DEFAULT_AFTER_FAILURE_MINUTES)
-    }
-}
-
 impl std::fmt::Debug for FailureSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("FailureSource").field(&self.get()).finish()
@@ -131,10 +125,15 @@ pub struct Options {
     pub keep_going: bool,
     pub trigger: Trigger,
     pub gate: bool,
-    /// What to do after a step fails for good (hgl-ai#5711).
-    pub after_failure: FailureSource,
+    /// What to do after a step fails for good (hgl-ai#5711). `None` leaves legacy
+    /// `keep_going` / `gate` rules in charge.
+    pub after_failure: Option<FailureSource>,
     /// Usual duration of each step in ms, from prior passes on this host.
     pub step_usual_ms: BTreeMap<String, u64>,
+    /// Shared step-duration table updated as passing single-execution steps complete.
+    pub step_times: Option<Arc<std::sync::Mutex<times::StepTimes>>>,
+    /// Scope key under which this run records completed passing step durations.
+    pub time_scope: String,
     /// Environment of every step, before the recipe's (the caller's build variables).
     pub env: Vec<(String, String)>,
     /// What the files that each step leaves may take.

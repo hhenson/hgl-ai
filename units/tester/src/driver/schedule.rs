@@ -8,9 +8,9 @@ use crate::build::{BuildStatus, HOST_OOM, StepStatus, StepSummary, Summary};
 use crate::config::AfterFailure;
 use crate::utc_now_stamp;
 
-use super::Driven;
 use super::admission::{BuildAdmission, Client, Permit};
 use super::step::{Completion, StepContext};
+use super::{Driven, FailurePolicy, FailureSource};
 use crate::exec::{Cancel, HostError, StepSpec};
 
 use crate::recipe::{Need, Step};
@@ -121,9 +121,15 @@ impl<'a> Schedule<'a> {
     }
 
     /// Why step `index` is left out after an earlier failure, if it should not start.
-    fn after_failure_reason(&self, index: usize, ctx: &StepContext<'_>) -> Option<String> {
+    /// Callers pass one snapshot of `policy` through readiness, barriers, and preparation.
+    fn after_failure_reason(
+        &self,
+        index: usize,
+        ctx: &StepContext<'_>,
+        policy: Option<FailurePolicy>,
+    ) -> Option<String> {
         let failed = self.failed_step.as_deref()?;
-        let policy = ctx.opts.after_failure.get();
+        let policy = policy?;
         let name = &self.slots[index].step.name;
         if self.stopped_by_failure || !ctx.opts.runs_after_failure(name, policy) {
             Some(format!("not run: {failed} failed before it"))
@@ -172,6 +178,7 @@ impl<'a> Schedule<'a> {
         ctx: &StepContext<'_>,
         external: &Cancel,
         child: &Cancel,
+        policy: Option<FailurePolicy>,
     ) -> bool {
         let slot = &self.slots[index];
         let step = slot.step;
@@ -203,7 +210,7 @@ impl<'a> Schedule<'a> {
             // hide it. Like a blocked tool, it stops none of them.
             st.status = StepStatus::NotRun;
             st.reason = Some(why.clone());
-        } else if let Some(why) = self.after_failure_reason(index, ctx) {
+        } else if let Some(why) = self.after_failure_reason(index, ctx, policy) {
             st.status = StepStatus::NotRun;
             st.reason = Some(why);
         } else if slot.prepared.is_some() {
@@ -302,10 +309,13 @@ impl<'a> Schedule<'a> {
         if self.unreachable || running >= width {
             return Err(if running == 0 { Idle::Done } else { Idle::Wait });
         }
+        // Snapshot the live failure policy once so readiness, barriers, and preparation
+        // all follow the same decision.
+        let policy = ctx.opts.after_failure.as_ref().map(FailureSource::get);
         if self.failed_step.is_some()
             && !self.stopped_by_failure
             && self.stop_rest.is_none()
-            && ctx.opts.after_failure.get().mode == AfterFailure::Stop
+            && policy.is_some_and(|p| p.mode == AfterFailure::Stop)
         {
             self.stopped_by_failure = true;
             child.cancel();
@@ -332,7 +342,7 @@ impl<'a> Schedule<'a> {
                 s.summary.is_none()
                     && !s.plan.is_skipped()
                     && s.missing.is_none()
-                    && self.after_failure_reason(*i, ctx).is_none()
+                    && self.after_failure_reason(*i, ctx, policy).is_none()
             })
             .take_while(|(_, s)| s.step.parallel_safe)
             .filter(|(_, s)| {
@@ -359,7 +369,7 @@ impl<'a> Schedule<'a> {
                 continue;
             }
             let stopping = external.is_cancelled() || self.stop_rest.is_some();
-            let leave_out = !stopping && self.after_failure_reason(i, ctx).is_some();
+            let leave_out = !stopping && self.after_failure_reason(i, ctx, policy).is_some();
             let step = slot.step;
             // An unaudited step is a barrier in both directions. Never pass
             // it just because it is waiting on a dependency or on memory.
@@ -375,7 +385,7 @@ impl<'a> Schedule<'a> {
             if !self.ready(i, stopping, leave_out) {
                 continue;
             }
-            if !self.prepare(i, ctx, external, child) {
+            if !self.prepare(i, ctx, external, child, policy) {
                 if let Some((_, client)) = admission
                     && self.slots[i].prepared.take().is_some()
                     && let Some(st) = self.slots[i].summary.as_mut()
@@ -465,6 +475,12 @@ impl<'a> Schedule<'a> {
             let run = &self.summary.id;
             policy.host.record(&opts.measured_as, run, &done.summary);
         }
+        if opts.times == 1
+            && let Some(times) = &opts.step_times
+        {
+            let mut times = times.lock().unwrap();
+            times.record(&opts.time_scope, &self.summary.id, &done.summary);
+        }
         let stop = done.stop_reason(opts);
         let mut st = done.summary;
         if let Some(reason) = opts.admission.as_ref().and_then(|a| a.host.fence.get()) {
@@ -481,9 +497,11 @@ impl<'a> Schedule<'a> {
                 self.summary.reason = Some(reason.clone());
             }
             self.stop_after(reason, cancel);
-        } else if st.status == StepStatus::Fail {
+        } else if st.status == StepStatus::Fail
+            && let Some(source) = &opts.after_failure
+        {
             self.failed_step.get_or_insert_with(|| st.name.clone());
-            if opts.after_failure.get().mode == AfterFailure::Stop
+            if source.get().mode == AfterFailure::Stop
                 || (cancel.is_cancelled() && !external.is_cancelled())
             {
                 self.stopped_by_failure = true;
@@ -504,6 +522,8 @@ impl Completion {
             Some(HOST_OOM.into())
         } else if opts.gate && st.status == StepStatus::Fail {
             Some("earlier failure".into())
+        } else if opts.after_failure.is_some() && st.status == StepStatus::Fail {
+            None
         } else if (!opts.keep_going || opts.gate) && st.status != StepStatus::Pass {
             Some(format!("{} did not pass", st.name))
         } else {
@@ -566,7 +586,7 @@ pub(super) fn run(
     // progress counts it as work that remains.
     for index in 0..state.slots.len() {
         if state.slots[index].plan.is_skipped() {
-            state.prepare(index, ctx, external, &child);
+            state.prepare(index, ctx, external, &child, None);
         }
     }
     state.stated = state.ended();
@@ -658,8 +678,10 @@ pub(super) fn run(
             }
             let step = state.slots[index].step;
             let skip = |guard: &Closing| {
-                let policy = ctx.opts.after_failure.get();
-                guard.stop_all || (guard.failed && !ctx.opts.runs_after_failure(&step.name, policy))
+                let policy = ctx.opts.after_failure.as_ref().map(FailureSource::get);
+                guard.stop_all
+                    || (guard.failed
+                        && policy.is_some_and(|p| !ctx.opts.runs_after_failure(&step.name, p)))
             };
             if !skip(&closing.lock().unwrap()) {
                 state.publish(progress);
@@ -702,12 +724,18 @@ pub(super) fn run(
                     let failed = done
                         .as_ref()
                         .is_ok_and(|d| d.summary.status == StepStatus::Fail);
-                    let stop = done.as_ref().map_or(true, |d| {
-                        d.unreachable
-                            || d.stop_reason(ctx.opts).is_some()
-                            || (d.summary.status == StepStatus::Fail
-                                && ctx.opts.after_failure.get().mode == AfterFailure::Stop)
+                    let stop_failure = done.as_ref().is_ok_and(|d| {
+                        d.summary.status == StepStatus::Fail
+                            && ctx
+                                .opts
+                                .after_failure
+                                .as_ref()
+                                .is_some_and(|s| s.get().mode == AfterFailure::Stop)
                     });
+                    let stop = done
+                        .as_ref()
+                        .map_or(true, |d| d.unreachable || d.stop_reason(ctx.opts).is_some())
+                        || stop_failure;
                     let hooks = {
                         let mut guard = closing.lock().unwrap();
                         guard.stop_all |= stop;

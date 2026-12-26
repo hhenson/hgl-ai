@@ -117,7 +117,6 @@ impl Worker {
         let record = h.clone();
         let telling = tokio::spawn(tell(h, r.clone(), queued, stop, self.lane.clone()));
         let recipe = job.meta.recipe_rev;
-        let time_scope = crate::driver::times::scope(r);
         let (rows, stated) = tokio::sync::watch::channel(None);
         let own = self.lane.clone();
         let running = tokio::task::spawn_blocking(move || {
@@ -173,7 +172,6 @@ impl Worker {
                 &cancel,
                 &mut progress,
             );
-            own.record_step_times(&time_scope, &d.summary.id, job.opts.times, &d.summary.steps);
             if d.unreachable {
                 // The scheduler stops publishing progress on supervision
                 // loss. Index its last snapshot locally, without creating

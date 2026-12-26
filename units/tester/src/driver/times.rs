@@ -1,26 +1,37 @@
 //! Usual duration of each step on this host (hgl-ai#5711). Learned from the hub's
-//! records at start and updated as passing steps end, so neither a restart nor a closed
-//! task loses the timings.
+//! records at start and updated as passing steps complete, so neither a restart nor a
+//! closed task loses the timings.
 use crate::build::{StepStatus, StepSummary};
 use crate::config::Peer;
 use crate::recipe::Recipe;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Recent passing runs kept per step.
 const MAX_RUNS: usize = 1000;
 
 /// By scope and step, the `wall_ms` of each passing non-flaky single-execution run.
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub(crate) struct StepTimes(BTreeMap<String, BTreeMap<String, BTreeMap<String, u64>>>);
 
-/// The runs that `run` shares step timings with. A role's own `custom` tests can reuse a
-/// step name across unrelated builds, so those stay within one build.
+/// Scope for steps declared in a unit's `tests.toml`.
+pub(crate) fn unit_scope(run: &Value) -> String {
+    json!([run["repo"], run["unit"]]).to_string()
+}
+
+/// Scope for build-specific tests (custom builds or named custom runs).
+pub(crate) fn build_scope(run: &Value) -> String {
+    json!([run["repo"], run["unit"], run["build"]]).to_string()
+}
+
+/// Scope under which `run` records completed passing steps. Only whole release-kind runs
+/// (`tests.toml` steps alone) feed the unit-wide scope; custom runs may execute ad-hoc
+/// packed scripts by name and stay scoped to their build.
 pub(crate) fn scope(run: &Value) -> String {
-    if run["purpose"] == "custom" {
-        json!([run["repo"], run["unit"], run["build"]]).to_string()
+    if run["kind"] == "release" {
+        unit_scope(run)
     } else {
-        json!([run["repo"], run["unit"]]).to_string()
+        build_scope(run)
     }
 }
 
@@ -90,15 +101,31 @@ impl StepTimes {
     }
 
     /// Usual durations for every step in `recipe` that has a recorded pass, scaled by
-    /// `times` for repeated runs.
-    pub fn for_recipe(&self, scope: &str, recipe: &Recipe, times: u32) -> BTreeMap<String, u64> {
+    /// `times` for repeated runs. Steps synthesized from `pack/tests/` (`build_only`) and
+    /// `purpose == "custom"` builds stay scoped to their own build so unrelated scripts
+    /// sharing a name on different builds never share timings.
+    pub fn for_recipe(
+        &self,
+        run: &Value,
+        recipe: &Recipe,
+        build_only: &BTreeSet<String>,
+        times: u32,
+    ) -> BTreeMap<String, u64> {
         let factor = u64::from(times.max(1));
+        let unit = unit_scope(run);
+        let build = build_scope(run);
+        let custom_build = run["purpose"] == "custom";
         recipe
             .steps
             .iter()
             .filter_map(|step| {
-                self.usual_ms(scope, &step.name)
-                    .map(|ms| (step.name.clone(), ms.saturating_mul(factor)))
+                let ms = if custom_build || build_only.contains(&step.name) {
+                    self.usual_ms(&build, &step.name)
+                } else {
+                    self.usual_ms(&unit, &step.name)
+                        .or_else(|| self.usual_ms(&build, &step.name))
+                };
+                ms.map(|ms| (step.name.clone(), ms.saturating_mul(factor)))
             })
             .collect()
     }
@@ -117,7 +144,9 @@ mod tests {
                 "host": "test-a",
                 "repo": "demo",
                 "unit": "compiler",
+                "kind": "release",
                 "purpose": "gate",
+                "build": "20261226-010000-aaaaaa",
                 "platform": here.platform,
                 "arch": here.arch,
                 "steps": [
@@ -157,15 +186,19 @@ mod tests {
             base("20261226-100000-000010", 10, &|r| {
                 r["steps"][0].as_object_mut().unwrap().remove("wall_ms");
             }),
+            // Named custom run on a gate build stays scoped to its build, even with purpose=gate.
             base("20261226-110000-000011", 10, &|r| {
-                r["purpose"] = "custom".into();
+                r["kind"] = "custom".into();
+                r["purpose"] = "gate".into();
                 r["build"] = "20261226-110000-abcdef".into();
+                r["steps"] = json!([{"name": "probe", "status": "pass", "wall_ms": 10}]);
             }),
         ];
         let mut times = StepTimes::of(&runs, "test-a", &here);
         let s = scope(&runs[0]);
         assert_eq!(times.usual_ms(&s, "sdk-plain"), Some(1_500_000));
         assert_eq!(times.usual_ms(&s, "quick"), Some(60_000));
+        assert_eq!(times.usual_ms(&s, "probe"), None);
         assert_eq!(times.usual_ms(&s, "unmeasured"), None);
 
         // Live recording updates future lookups; failed and flaky steps are ignored.
@@ -185,27 +218,51 @@ mod tests {
 
         let recipe = Recipe::parse(
             "repo='demo'\n[[step]]\nname='sdk-plain'\nrun='a'\n\
-             [[step]]\nname='quick'\nrun='b'\n[[step]]\nname='new'\nrun='c'\n",
+             [[step]]\nname='quick'\nrun='b'\n[[step]]\nname='probe'\nrun='tests/probe'\n",
         )
         .unwrap();
+        let none = BTreeSet::new();
         assert_eq!(
-            times.for_recipe(&s, &recipe, 1),
+            times.for_recipe(&runs[0], &recipe, &none, 1),
             BTreeMap::from([("quick".into(), 60_000), ("sdk-plain".into(), 1_500_000)])
         );
         assert_eq!(
-            times.for_recipe(&s, &recipe, 3),
+            times.for_recipe(&runs[0], &recipe, &none, 3),
             BTreeMap::from([("quick".into(), 180_000), ("sdk-plain".into(), 4_500_000)])
         );
 
-        // Custom runs stay scoped to their build.
-        let custom = scope(&runs[10]);
-        assert_eq!(times.usual_ms(&custom, "sdk-plain"), Some(10));
-        let other_custom = scope(&json!({
+        // A synthesized build-only packed test uses timings from the same build only, while a
+        // recipe step on another gate build still sees the unit-wide timing.
+        let build_only = BTreeSet::from(["probe".into()]);
+        assert_eq!(
+            times.for_recipe(&runs[10], &recipe, &build_only, 1),
+            BTreeMap::from([
+                ("probe".into(), 10),
+                ("quick".into(), 60_000),
+                ("sdk-plain".into(), 1_500_000),
+            ])
+        );
+        let other_gate_custom = json!({
             "repo": "demo",
             "unit": "compiler",
+            "kind": "custom",
+            "purpose": "gate",
+            "build": "20261226-110001-bbbbbb",
+        });
+        assert_eq!(
+            times.for_recipe(&other_gate_custom, &recipe, &build_only, 1),
+            BTreeMap::from([("quick".into(), 60_000), ("sdk-plain".into(), 1_500_000)])
+        );
+        let custom_build = json!({
+            "repo": "demo",
+            "unit": "compiler",
+            "kind": "custom",
             "purpose": "custom",
-            "build": "20261226-110001-abcdef",
-        }));
-        assert_eq!(times.usual_ms(&other_custom, "sdk-plain"), None);
+            "build": "20261226-110001-bbbbbb",
+        });
+        assert_eq!(
+            times.for_recipe(&custom_build, &recipe, &none, 1),
+            BTreeMap::new()
+        );
     }
 }
