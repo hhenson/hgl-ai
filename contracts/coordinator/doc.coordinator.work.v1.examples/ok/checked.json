@@ -14,7 +14,7 @@
     },
     {
       "repo": "demo",
-      "schedule": "nightly",
+      "schedule": "counts",
       "due": "20261226T060000Z",
       "state": "never_started",
       "missing_tick": true,
@@ -22,7 +22,7 @@
     },
     {
       "repo": "demo",
-      "schedule": "integration",
+      "schedule": "digest",
       "due": "20261226T060000Z",
       "state": "off",
       "missing_tick": false

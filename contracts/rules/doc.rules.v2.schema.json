@@ -3181,13 +3181,8 @@
               },
               "source": {
                 "type": "string",
-                "enum": ["triage", "nightly", "integration", "daily"],
-                "description": "Triage uses the coordinator's daily pass. Nightly requires doc.tester.coverage and matching runs on every listed platform. Integration uses work-pass.v1 from integration for the exact automatic tick, with count 1 for a completed run. The source name or start time alone cannot identify the tick. Daily uses work-pass.v1 from unit."
-              },
-              "platforms": {
-                "type": "array",
-                "items": {"type": "string", "pattern": "^(linux|macos|windows)-(x86_64|arm64)$"},
-                "description": "Required, nonempty and distinct for nightly. Report an empty or repeated platform list as a rule error. Missing coverage for any listed platform prevents completion, including zero."
+                "enum": ["triage", "daily"],
+                "description": "Triage uses the coordinator's daily pass. A daily job uses work-pass.v1 from unit for the originating automatic tick."
               },
               "unit": {
                 "type": "string",
@@ -3211,9 +3206,8 @@
               }
             },
             "oneOf": [
-              {"properties": {"source": {"const": "daily"}, "platforms": {"enum": []}}, "required": ["unit"]},
-              {"properties": {"source": {"const": "nightly"}, "unit": {"enum": []}}, "required": ["platforms"]},
-              {"properties": {"source": {"enum": ["triage", "integration"]}, "unit": {"enum": []}, "platforms": {"enum": []}}}
+              {"properties": {"source": {"const": "daily"}}, "required": ["unit"]},
+              {"properties": {"source": {"const": "triage"}, "unit": {"enum": []}}}
             ]
           }
         }
