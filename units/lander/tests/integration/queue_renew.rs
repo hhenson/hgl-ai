@@ -6,6 +6,7 @@ use super::renew::{aside, ask_35, attempt_of, left_open, record, refusal, second
 use super::skip::shown;
 use super::unread::{rebuilt, spoil};
 use super::*;
+use futures::StreamExt;
 use hgl_ai_kit::LockRecord;
 use hgl_ai_lander::journal::UnreadDrop;
 use std::pin::Pin;
@@ -578,6 +579,57 @@ async fn a_renewal_goes_on_in_the_next_lander_wherever_the_last_one_was() -> Res
         // One that the landing ended stays, and says so.
         let fence = own.doc_get(&fence_key).await?.unwrap();
         assert_eq!(fence.value["ended"] != true, later, "{n}");
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_saved_renewal_replays_before_or_after_the_next_repair() -> Result<()> {
+    for repair_first in [false, true] {
+        let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+        left_queued(&fleet).await?;
+        let (at, _) = edit(&fleet, |value| value["_lease"] = json!(7)).await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        let ask = renewal(&fleet, at);
+        tokio::pin!(ask);
+        held_at(&hub, ask.as_mut(), &format!("wrote:{KEY}"), is_renewed).await;
+        let ended = running.stop_unless(async {}).await;
+        assert!(ended.is_none(), "{ended:?}");
+        drop(lander);
+
+        let own = fleet.hub("lander");
+        let before = own.doc_get(COPY).await?.unwrap().value;
+        let set_aside = last_of(&hub, KEY)["renewed"]["renew-1"].clone();
+        assert!(set_aside.is_array());
+        let (damaged_at, _) = edit(&fleet, |value| value["_lease"] = json!(7)).await?;
+
+        // Hold the redelivery so the next repair can go first in that case.
+        let mut requests = own.requests("lander").await?;
+        let replay = requests.next().await.unwrap()?;
+        assert_eq!(replay.message.as_ref().unwrap().env.id, "renew-1");
+        let (_lander, mut running) = fleet.start(fleet.site()).await?;
+        let receiver = receiver(&fleet)?;
+        let repair = renewal_by(&fleet, "renew-2", damaged_at, &receiver);
+        if repair_first {
+            done(repair.await?);
+            drop(replay);
+        } else {
+            drop(replay);
+            tokio::select! {
+                biased;
+                reply = ask.as_mut() => panic!("answered before repair: {reply:?}"),
+                _ = running.wait(|s| s.deferred.iter().any(|id| id == "renew-1")) => {}
+            }
+            assert_eq!(own.doc_get(KEY).await?.unwrap().revision.0, damaged_at);
+            done(repair.await?);
+        }
+        let (reply, _) = reply_of(&fleet, &mut running, ask).await?;
+        done(reply);
+        let answer = record(&hub, "renew-1");
+        assert_eq!(answer["before"], before);
+        assert_eq!(answer["set_aside"], set_aside);
+        assert_eq!(writes_of(&hub, COPY), 1);
         running.stop().await?;
     }
     Ok(())
