@@ -3,6 +3,13 @@
 //! failures and recoveries between observations.
 use super::*;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Scan {
+    All,
+    Ticks,
+    Isolated,
+}
+
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Cursor {
     through: Option<u64>,
@@ -108,11 +115,19 @@ impl Job {
         first: Time,
         start: u64,
         end: u64,
+        pauses: &[(u64, u64)],
     ) -> Result<BTreeSet<u64>> {
         if end.saturating_sub(start) < 2 {
             return Ok((start..=end).collect());
         }
         let mut slots = BTreeSet::from([start, end]);
+        // A gap that crosses a suspension needs a representative after
+        // it, even when there was no tick on either side.
+        for &(_, last) in pauses {
+            if (start..end).contains(&last) {
+                slots.insert(last + 1);
+            }
+        }
         let prefix = format!("{}.", observed(&self.schedule)?);
         for key in hub.doc_keys(&prefix).await? {
             let Some(due) = key.strip_prefix(&prefix).and_then(parse_stamp) else {
@@ -191,41 +206,32 @@ impl Job {
         }
         // Stage each scan from the last durable cursor. If pass evidence
         // fails, still check tick deadlines. If even an older tick is
-        // unreadable, check the latest slot without consuming history.
-        enum Scan {
-            All,
-            Ticks,
-            Latest,
-        }
-        for scan in [Scan::All, Scan::Ticks, Scan::Latest] {
+        // unreadable, journal the latest deadline without consuming history.
+        for scan in [Scan::All, Scan::Ticks, Scan::Isolated] {
             let mut cursor = before.clone();
-            let mut staged = history
-                .as_ref()
-                .filter(|_| !matches!(scan, Scan::Latest))
-                .map(|_| History::default());
+            let mut staged = History::default();
+            let recording = history.as_ref().map(|_| (scan, &mut staged));
             match self
-                .inspect(hub, row.clone(), first, now, &mut cursor, staged.as_mut())
+                .inspect(hub, row.clone(), first, now, &mut cursor, recording)
                 .await
             {
                 Ok(report) => {
                     if let Some(h) = history {
                         h.checked.insert(key, cursor);
-                        if let Some(staged) = staged {
-                            for (slot, rows) in staged.past {
-                                h.past.entry(slot).or_default().extend(rows);
-                            }
+                        for (slot, rows) in staged.past {
+                            h.past.entry(slot).or_default().extend(rows);
                         }
                     }
                     return Ok(report);
                 }
                 Err(e) if e.is::<HubError>() => {
-                    if matches!(scan, Scan::All) {
+                    if scan == Scan::All {
                         row["problem"] = json!("evidence");
                         if let Some(h) = &mut history {
                             h.unreadable
                                 .insert((self.repo.clone(), self.schedule.clone()));
                         }
-                    } else if staged.is_none() {
+                    } else if history.is_none() {
                         break;
                     }
                 }
@@ -247,7 +253,7 @@ impl Job {
         first: Time,
         now: Time,
         cursor: &mut Cursor,
-        history: Option<&mut History>,
+        recording: Option<(Scan, &mut History)>,
     ) -> Result<Value> {
         let elapsed = (now - first).num_seconds() as u64;
         let period = self.every_seconds.max(1);
@@ -259,9 +265,9 @@ impl Job {
             .max(cursor.through)
             .max(cursor.ticks_through)
             .max(cursor.isolated_gaps.last().copied());
-        let ticks_only = row["problem"] == "evidence";
         let mut latest = None;
-        if let Some(history) = history {
+        if let Some((scan, history)) = recording {
+            let ticks_only = scan != Scan::All;
             // A deadline can pass while the worker is still running. Its
             // eventual failure is separate evidence, even if a newer pass
             // already succeeded. Never replay the deadline itself.
@@ -294,35 +300,58 @@ impl Job {
             };
             if let Some(end) = expired.filter(|end| Some(*end) > checked) {
                 let start = checked.map_or(0, |n| n + 1);
-                let mut slots = self.outstanding(hub, first, start, end).await?;
-                // The previous gap may have closed since its deadline.
-                // Observe that tick before opening a gap at the next slot.
-                if ticks_only && cursor.awaiting_tick == cursor.ticks_through {
-                    slots.extend(cursor.ticks_through);
-                }
-                // A gap that crosses a suspension needs a representative
-                // after it, even when there was no tick on either side.
-                for &(_, last) in &cursor.pauses {
-                    if (start..end).contains(&last) {
-                        slots.insert(last + 1);
-                    }
+                let mut slots = if scan == Scan::Isolated {
+                    // Reconcile the previous gap before a newer deadline
+                    // moves the opening past its possible recovery.
+                    let mut slots = BTreeSet::from([end]);
+                    slots.extend(cursor.isolated_gaps.last().copied());
+                    slots
+                } else {
+                    self.outstanding(hub, first, start, end, &cursor.pauses)
+                        .await?
+                };
+                // The previous deadline was checked, but a late tick may
+                // have brought a pass that neither scan has seen yet.
+                if cursor.awaiting_tick == checked {
+                    slots.extend(checked);
                 }
                 for i in slots {
                     if cursor.skips(i) {
                         continue;
                     }
                     let due = slot(i);
-                    let (mut past, tick) = self.at(hub, row.clone(), due, now, true).await?;
-                    if Some(i) == checked && tick.is_none() {
-                        continue;
+                    let (mut past, tick) = match self.at(hub, row.clone(), due, now, true).await {
+                        Err(e) if scan == Scan::Isolated && i < end && e.is::<HubError>() => {
+                            continue;
+                        }
+                        result => result?,
+                    };
+                    let revisiting = Some(i) == checked;
+                    let tick_checked = revisiting
+                        || Some(i) <= cursor.ticks_through
+                        || cursor.isolated_gaps.contains(&i);
+                    if scan == Scan::Isolated && !revisiting {
+                        if tick
+                            .is_none_or(|at| (at - due).num_seconds() > self.grace_seconds as i64)
+                        {
+                            cursor.isolated_gaps.insert(i);
+                        }
+                        cursor.observe(&mut past);
+                    } else {
+                        cursor.track(i, tick, &mut past);
                     }
-                    cursor.track(i, tick, &mut past);
-                    let tick_checked =
-                        Some(i) <= cursor.ticks_through || cursor.isolated_gaps.contains(&i);
-                    let scope = if ticks_only {
-                        Scope::Tick
-                    } else if tick_checked && tick.is_none() {
+                    if i == end {
+                        latest = Some(past.clone());
+                    }
+                    // A known gap with no tick has no new tick evidence.
+                    // Only a pass scan catching up can have work left here.
+                    let scope = if tick_checked && tick.is_none() {
+                        if ticks_only || revisiting {
+                            continue;
+                        }
                         Scope::Pass
+                    } else if ticks_only {
+                        Scope::Tick
                     } else {
                         Scope::Both
                     };
@@ -331,21 +360,10 @@ impl Job {
                         self.grace_seconds,
                         tick,
                         tick_checked,
-                        Observation {
-                            row: past.clone(),
-                            scope,
-                        },
+                        Observation { row: past, scope },
                     );
-                    latest = Some(past);
                 }
-                cursor.isolated_gaps.retain(|&i| i > end);
-                if ticks_only {
-                    cursor.ticks_through = Some(end);
-                } else {
-                    cursor.through = Some(end);
-                    cursor.ticks_through = None;
-                    cursor.pauses.retain(|&(_, last)| last >= end);
-                }
+                cursor.advance(scan, end);
             }
         }
         // Continue checking the last expired slot for recovery until a new
@@ -369,14 +387,7 @@ impl Job {
         }
         let index = fallback.unwrap_or(current);
         let (mut latest, tick) = self.at(hub, row, slot(index), now, true).await?;
-        if ticks_only && Some(index) > cursor.ticks_through.max(cursor.through) {
-            if tick.is_none() {
-                cursor.isolated_gaps.insert(index);
-            }
-            cursor.observe(&mut latest);
-        } else {
-            cursor.track(index, tick, &mut latest);
-        }
+        cursor.track(index, tick, &mut latest);
         Ok(latest)
     }
 
@@ -451,6 +462,19 @@ impl Job {
 }
 
 impl Cursor {
+    fn advance(&mut self, scan: Scan, end: u64) {
+        match scan {
+            Scan::Isolated => return,
+            Scan::Ticks => self.ticks_through = Some(end),
+            Scan::All => {
+                self.through = Some(end);
+                self.ticks_through = None;
+                self.pauses.retain(|&(_, last)| last >= end);
+            }
+        }
+        self.isolated_gaps.retain(|&i| i > end);
+    }
+
     fn resume(&mut self, first: Time, now: Time, period: u64) {
         if !std::mem::take(&mut self.suspended) {
             return;

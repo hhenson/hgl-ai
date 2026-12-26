@@ -1204,13 +1204,21 @@ async fn expected_slots_keep_an_overdue_start_until_its_terminal_result() {
     }
 }
 
-#[tokio::test]
-async fn expected_slots_follow_a_tick_first_seen_after_expiry() {
-    late_tick(false).await;
-    late_tick(true).await;
+enum InterimCheck {
+    Overdue,
+    Denied,
+    Skipped,
 }
 
-async fn late_tick(deny_pass: bool) {
+#[tokio::test]
+async fn expected_slots_follow_a_tick_first_seen_after_expiry() {
+    use InterimCheck::*;
+    for check in [Overdue, Denied, Skipped] {
+        late_tick(check).await;
+    }
+}
+
+async fn late_tick(check: InterimCheck) {
     let r = Rig::new().await;
     r.counts().await;
     let mut tick = r.tick("unfinished");
@@ -1219,17 +1227,20 @@ async fn late_tick(deny_pass: bool) {
     assert_eq!(r.check_job().await["missing_tick"], true);
     r.play(&mut tick).await;
     let key = r.start_pass().await;
-    if deny_pass {
-        assert_eq!(r.check_without(key).await["problem"], "evidence");
-    } else {
-        assert_eq!(r.check_job().await["state"], "overdue");
+    match check {
+        InterimCheck::Denied => assert_eq!(r.check_without(key).await["problem"], "evidence"),
+        InterimCheck::Overdue => assert_eq!(r.check_job().await["state"], "overdue"),
+        InterimCheck::Skipped => (), // The next check sees both terminal results.
     }
     r.finish_pass(key, "failed").await;
     r.p.clock.advance(chrono::Duration::seconds(3360));
     r.counted("later", "passed", 1).await;
     r.p.clock.advance(chrono::Duration::seconds(120));
-    assert_eq!(r.check_job().await["state"], "completed");
-    assert_eq!(r.transitions("failed"), ["open", "recovered"]);
+    for _ in 0..2 {
+        assert_eq!(r.check_job().await["state"], "completed");
+        assert_eq!(r.transitions("failed"), ["open", "recovered"]);
+        assert_eq!(r.transitions("missing_tick"), ["open", "recovered"]);
+    }
 }
 
 #[tokio::test]
@@ -1289,13 +1300,18 @@ async fn expected_slots_do_not_retry_a_settled_pass_after_a_read_error() {
     }
 }
 
-async fn unreadable_first_tick() -> (Rig, String, Message) {
+async fn first_tick() -> (Rig, String) {
     let r = Rig::new().await;
     r.counts().await;
     let first = r.ctx.hub.clock().now();
     let key = format!("doc.coordinator.tick.counts.{}", utc_stamp(first));
     r.counted("hidden", "failed", 1).await;
     r.p.clock.advance(chrono::Duration::seconds(3540));
+    (r, key)
+}
+
+async fn unreadable_first_tick() -> (Rig, String, Message) {
+    let (r, key) = first_tick().await;
     let mut tick = r.tick("late");
     tick.body["schedule"] = json!("counts");
     r.p.clock.advance(chrono::Duration::seconds(180));
@@ -1307,6 +1323,37 @@ async fn unreadable_first_tick() -> (Rig, String, Message) {
         assert_eq!(r.transitions("missing_tick"), ["open"]);
     }
     (r, key, tick)
+}
+
+#[tokio::test]
+async fn expected_slots_recover_an_isolated_gap_before_the_next_deadline() {
+    let (r, key, mut tick) = unreadable_first_tick().await;
+    r.play(&mut tick).await;
+    r.p.clock.advance(chrono::Duration::seconds(3540));
+    for _ in 0..2 {
+        assert_eq!(r.check_without(&key).await["missing_tick"], true);
+        assert_eq!(r.transitions("missing_tick"), ["open", "recovered", "open"]);
+    }
+    assert_eq!(r.check_job().await["missing_tick"], true);
+    assert_eq!(r.transitions("missing_tick"), ["open", "recovered", "open"]);
+    assert_eq!(r.transitions("failed"), ["open", "recovered"]);
+}
+
+#[tokio::test]
+async fn expected_slots_check_an_isolated_deadline_during_the_next_grace() {
+    let (r, key) = first_tick().await;
+    r.p.clock.advance(chrono::Duration::hours(1));
+    let due = utc_stamp(r.ctx.hub.clock().now());
+    r.counted("current", "passed", 0).await;
+    for _ in 0..2 {
+        let row = r.check_without(&key).await;
+        assert_eq!(row["due"], due);
+        assert_eq!(row["missing_tick"], false);
+        assert_eq!(r.transitions("missing_tick"), ["open", "recovered"]);
+    }
+    assert_eq!(r.check_job().await["state"], "completed");
+    assert_eq!(r.transitions("missing_tick"), ["open", "recovered"]);
+    assert_eq!(r.transitions("failed"), ["open", "recovered"]);
 }
 
 #[tokio::test]

@@ -631,7 +631,16 @@ async fn capacity(p: &Player, n: u64) {
 
 #[tokio::test]
 async fn a_task_opened_again_gets_one_bind_with_again_and_the_next_number() {
-    for (cleared_first, pause) in [(true, false), (false, false), (false, true)] {
+    #[derive(PartialEq)]
+    enum Clear {
+        BeforeLabel,
+        AfterLabel,
+        CutNote,
+        Paused,
+    }
+    use Clear::*;
+    for order in [BeforeLabel, AfterLabel, CutNote, Paused] {
+        let cleared_first = order == BeforeLabel;
         let (p, unit, ctx, labelled) = setup().await;
         let answering = p.answer_requests(&unit).await;
         let (impl_, at) = taken_back(&p, &ctx, &labelled).await;
@@ -653,7 +662,7 @@ async fn a_task_opened_again_gets_one_bind_with_again_and_the_next_number() {
             play(&ctx, &rules).await;
             assert_eq!(binds().len(), 1);
             let cleared = clear(&p, 25, &impl_).await;
-            if pause {
+            if order == Paused {
                 capacity(&p, 0).await;
                 play(&ctx, &cleared).await;
                 let park = decisions(&p, "park").pop().unwrap();
@@ -665,7 +674,7 @@ async fn a_task_opened_again_gets_one_bind_with_again_and_the_next_number() {
                 assert_eq!(binds().len(), 1);
                 let resume = event("rules/evt.rules.changed.v1.examples/ok/set", 26);
                 play(&ctx, &resume).await;
-            } else {
+            } else if order == CutNote {
                 // A published assignment still owes its note after a cut.
                 let mut interrupted = service();
                 interrupted.notes = Arc::new(CutDelivery);
@@ -674,6 +683,8 @@ async fn a_task_opened_again_gets_one_bind_with_again_and_the_next_number() {
                 assert_eq!(binds().len(), 2);
                 assert_eq!(all(&p, "note.assign").len(), 1);
                 play(&ctx, &cleared).await;
+                play(&ctx, &cleared).await;
+            } else {
                 play(&ctx, &cleared).await;
             }
         }
@@ -691,24 +702,39 @@ async fn a_task_opened_again_gets_one_bind_with_again_and_the_next_number() {
 
 #[tokio::test]
 async fn a_cleared_worker_is_not_bound_twice_when_reporting_a_refusal_is_cut() {
+    for paused in [true, false] {
+        for replay_first in [true, false] {
+            refused_clear(paused, replay_first).await;
+        }
+    }
+}
+
+async fn refused_clear(paused: bool, replay_first: bool) {
     use crate::room::refused_offers;
 
     let (mut p, unit, ctx, labelled) = setup().await;
     let answering = p.answer_requests(&unit).await;
     let (worker, at) = taken_back(&p, &ctx, &labelled).await;
     play(&ctx, &at(22, "issue-opened")).await;
-    // The document is ahead of the cleared event when the label parks.
-    let cleared = clear(&p, 25, &worker).await;
-    capacity(&p, 0).await;
     let label = at(23, "labelled");
     drop(at);
     fold(&p, &label).await;
-    play(&ctx, &label).await;
-    assert_eq!(decisions(&p, "park").pop().unwrap().body["paused"], true);
+    let cleared = if paused {
+        // The document is ahead of the cleared event when the label parks.
+        let cleared = clear(&p, 25, &worker).await;
+        capacity(&p, 0).await;
+        play(&ctx, &label).await;
+        assert_eq!(decisions(&p, "park").pop().unwrap().body["paused"], true);
+        capacity(&p, 1).await;
+        cleared
+    } else {
+        play(&ctx, &label).await;
+        assert!(wait(&p).contains("yet to clear"));
+        clear(&p, 25, &worker).await
+    };
     assert!(answering.findings().is_empty());
     drop(answering);
 
-    capacity(&p, 1).await;
     let refused = Reply::refused("tree in use");
     p.fixtures = p.fixtures.reply("req.bridge.bind.v1", refused);
     let answering = p.answer_requests(&unit).await;
@@ -718,11 +744,12 @@ async fn a_cleared_worker_is_not_bound_twice_when_reporting_a_refusal_is_cut() {
     assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
     assert_eq!(binds(), 2);
     assert!(refused_offers(&p).is_empty());
-    for _ in 0..2 {
-        let replay = service().handle(&ctx, &cleared).await;
-        assert_eq!(binds(), 2, "{replay:?}");
-        assert_eq!(replay, Handled::Done);
-        assert_eq!(refused_offers(&p), [25]);
+    if replay_first {
+        for _ in 0..2 {
+            play(&ctx, &cleared).await;
+            assert_eq!(binds(), 2);
+            assert_eq!(refused_offers(&p), [25]);
+        }
     }
 
     let room = event("rules/evt.rules.changed.v1.examples/ok/set", 26);
@@ -731,7 +758,9 @@ async fn a_cleared_worker_is_not_bound_twice_when_reporting_a_refusal_is_cut() {
     assert_eq!(refused_offers(&p), [25, 26]);
     // The row now remembers 26. The published decision still covers 25.
     play(&ctx, &cleared).await;
+    play(&ctx, &room).await;
     assert_eq!(binds(), 3);
+    assert_eq!(refused_offers(&p), [25, 26]);
     assert!(answering.findings().is_empty());
 }
 

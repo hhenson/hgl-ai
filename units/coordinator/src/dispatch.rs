@@ -1128,7 +1128,9 @@ impl Handling<'_> {
         let replay = step.delivery();
         let scope = step.scope.clone();
         let mut admission = step.admission();
-        let parked = journal.row.parked.is_some();
+        // Scoped wakes can be offered again on redelivery, even when the
+        // preceding refusal ("yet to clear", for example) had no park word.
+        let record_admission = scope.is_some() || journal.row.parked.is_some();
         // Both labels and turn ends can arrive while the delivery is
         // skipped. Recheck the queue through the newest such trigger.
         let labels = journal.row.work.labels_at;
@@ -1156,10 +1158,10 @@ impl Handling<'_> {
                 Handled::Done
             };
         }
-        // A task's own event reports a refusal directly to its caller.
-        // State also needs the result when it supersedes a queue park.
+        // Save the decision with the removal of the pending step. State
+        // also needs a direct refusal when it supersedes a queue park.
         if let Handled::Refused(why) = &outcome
-            && let Some(at) = offer.or(admission.filter(|_| parked))
+            && let Some(at) = offer.or(admission.filter(|_| record_admission))
         {
             journal.row.unassigned = Some(Unassigned {
                 admission,
