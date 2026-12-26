@@ -289,6 +289,10 @@ impl Lane {
         args: &[&str],
         input: Option<Value>,
     ) -> Result<(Option<i32>, Value)> {
+        #[cfg(test)]
+        if let Some(script) = &self.cfg.script {
+            return script.command(cmd, args, input);
+        }
         if let Some(ssh) = &self.ssh {
             let remote = self
                 .cfg
@@ -334,6 +338,11 @@ impl Lane {
         checks: &str,
         request: &Value,
     ) -> Result<(Option<i32>, Value)> {
+        #[cfg(test)]
+        if self.cfg.script.is_some() {
+            assert_eq!(request["tree"]["units/demo/change"], "after");
+            return Ok((Some(0), json!({"areas":["units/demo"],"findings":[]})));
+        }
         const FILE: &str = "change.json";
         let staged = tempfile::tempdir_in(&self.cfg.root)?;
         let file = staged.path().join(FILE);
@@ -395,7 +404,7 @@ mod tests {
 
         let blocked = dir.join("build/unreadable");
         fs::create_dir(&blocked).unwrap();
-        fs::set_permissions(&blocked, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o0)).unwrap();
         fs::write(builder.join("generation"), "2\n").unwrap();
         let second = serial_lane(&builder).await;
         let (build, slot, reason) = second.select_build_slot(checkout, "id", false).unwrap();

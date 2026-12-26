@@ -8,6 +8,8 @@ pub(crate) mod pins;
 mod placement;
 mod releases;
 mod reviewed;
+#[cfg(test)]
+pub(crate) mod scripted;
 mod site;
 mod whole;
 use crate::{
@@ -44,6 +46,9 @@ const READY_POLICY: &str = "ready.v4";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) script: Option<Arc<scripted::Script>>,
     pub host: String,
     #[serde(default)]
     pub peers: BTreeMap<String, Peer>,
@@ -291,6 +296,46 @@ impl Lane {
     pub async fn for_shell(cfg: Settings) -> Result<Self> {
         Self::open(cfg, true).await
     }
+    fn local(
+        cfg: &Settings,
+        shell: bool,
+        admission: &mut Option<Arc<driver::admission::Host>>,
+    ) -> Result<Arc<dyn Executor>> {
+        #[cfg(test)]
+        if let Some(script) = &cfg.script {
+            if cfg.resources.concurrency > 0 {
+                *admission = Some(driver::admission::Host::scripted(
+                    &cfg.resources,
+                    &cfg.root.join("ledger"),
+                )?);
+            }
+            return Ok(script.clone());
+        }
+        let local = Local::new(cfg.root.clone(), cfg.sdk.clone(), Default::default())
+            .cxx_cache_gib(8)
+            .with_waits(cfg.waits.clone())
+            .on_host(&cfg.host)
+            .rust_default(cfg.rust_default.clone())
+            .programs([cfg.checks.clone()])
+            .require_seatbelt(cfg!(target_os = "macos"));
+        let local = if shell {
+            local.beside_service()
+        } else {
+            local.recorded()?
+        };
+        if cfg.resources.concurrency > 0 {
+            let pool = driver::admission::Host::native(
+                cfg!(target_os = "macos"),
+                #[cfg(target_os = "macos")]
+                crate::exec::record::Records::new(cfg.root.join("records")),
+                &cfg.resources,
+                &cfg.root.join("ledger"),
+            )?;
+            tracing::info!(host = %cfg.host, "steps: {}", pool.mode());
+            *admission = Some(pool);
+        }
+        Ok(Arc::new(local))
+    }
     async fn open(cfg: Settings, shell: bool) -> Result<Self> {
         let mut ssh = None;
         let mut connection = None;
@@ -381,30 +426,7 @@ impl Lane {
             ssh = Some(lane.clone());
             lane
         } else {
-            let local = Local::new(cfg.root.clone(), cfg.sdk.clone(), Default::default())
-                .cxx_cache_gib(8)
-                .with_waits(cfg.waits.clone())
-                .on_host(&cfg.host)
-                .rust_default(cfg.rust_default.clone())
-                .programs([cfg.checks.clone()])
-                .require_seatbelt(cfg!(target_os = "macos"));
-            let local = if shell {
-                local.beside_service()
-            } else {
-                local.recorded()?
-            };
-            if cfg.resources.concurrency > 0 {
-                let pool = driver::admission::Host::native(
-                    cfg!(target_os = "macos"),
-                    #[cfg(target_os = "macos")]
-                    crate::exec::record::Records::new(cfg.root.join("records")),
-                    &cfg.resources,
-                    &cfg.root.join("ledger"),
-                )?;
-                tracing::info!(host = %cfg.host, "steps: {}", pool.mode());
-                admission = Some(pool);
-            }
-            Arc::new(local)
+            Self::local(&cfg, shell, &mut admission)?
         };
         let mut lane = Self {
             workspaces: Default::default(),
