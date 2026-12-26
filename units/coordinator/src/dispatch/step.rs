@@ -39,24 +39,6 @@ pub(super) struct Voided {
     what: String,
 }
 
-/// The bridge's last refusal of an operator bind. The reply to the operator
-/// can still be outstanding after the bind is closed.
-#[derive(Serialize, Deserialize)]
-pub(super) struct RefusedBind {
-    request: String,
-    why: String,
-}
-
-impl RefusedBind {
-    pub(super) fn new(request: &str, why: &str, limit: usize) -> Self {
-        Self {
-            request: request.into(),
-            // take_step escapes the answer, including on replay.
-            why: crate::redact::bound(hgl_ai_kit::redact::redact(why), limit),
-        }
-    }
-}
-
 impl Stepped {
     /// The repeated review request that is not on record yet.
     pub(super) fn open_review(&self) -> Option<&routing::Order> {
@@ -199,6 +181,17 @@ pub(super) fn noted(note: &Message) -> Value {
 }
 
 impl Row {
+    /// Once the kit has recorded an answer it handles repeats itself. A
+    /// missing or unreadable record leaves the refusal in the next save.
+    async fn keep_unanswered(&mut self, hub: &dyn Hub) {
+        for (id, why) in std::mem::take(&mut self.refused_binds) {
+            let key = format!("doc.coordinator.override.{id}");
+            if !matches!(hub.doc_get(&key).await, Ok(Some(_))) {
+                self.refused_binds.insert(id, why);
+            }
+        }
+    }
+
     /// The next save clears the obligation. Until then the step ID makes
     /// publishing it again harmless.
     pub(super) async fn renew_wait(&mut self, hub: &dyn Hub) -> Result<()> {
@@ -339,6 +332,13 @@ impl Handling<'_> {
                 tuning.step_tries,
                 single_line(&last, tuning.escalation_bytes),
             ));
+        }
+        // Even the last try can save a refusal and then fail to publish
+        // its wake. Read without taking up the timer's work.
+        if let Ok(row) = Box::pin(Row::newest(hub, &ask.task)).await
+            && let Some(why) = row.refused_binds.get(&req.env.id)
+        {
+            return refused(single_line(why, tuning.escalation_bytes), voided);
         }
         refused(self.no_outcome(hub, &ask.task, last).await, voided)
     }
@@ -522,13 +522,16 @@ impl Handling<'_> {
         if let Some(v) = j.row.voided.as_ref().filter(|v| v.request == request) {
             *voided = Some(v.what.clone());
         }
-        if let Some(b) = j.row.refused_bind.as_ref().filter(|b| b.request == request) {
+        // A timer may have saved a refusal but stopped before its park.
+        rev = self.park(hub, &mut j, rev).await?;
+        if let Some(why) = j.row.refused_binds.get(request) {
             // Loading recovered any missing wake. A later step owns its own timer.
             if j.row.stepped.is_none() {
                 again::set(&STEP, hub, task, 0, None).await?;
             }
-            return refused(b.why.clone());
+            return refused(why.clone());
         }
+        j.row.keep_unanswered(hub).await;
         if ask.over && mine.is_none() {
             let done = self.void_elsewhere(hub, &mut j, &mut rev, (request, ask), voided);
             if let Err(why) = Box::pin(done).await? {

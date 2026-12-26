@@ -216,9 +216,9 @@ struct Row {
     // The operator's last step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stepped: Option<step::Stepped>,
-    // A definite refusal survives clearing the open step and publishing its wake.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    refused_bind: Option<Box<step::RefusedBind>>,
+    // More than one request may still be waiting for its kit record.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    refused_binds: BTreeMap<String, String>,
     // The last open bind that a step's `--over` made void (#4435).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     voided: Option<Box<step::Voided>>,
@@ -344,7 +344,7 @@ impl Row {
             parked: None,
             last_note: None,
             stepped: None,
-            refused_bind: None,
+            refused_binds: BTreeMap::new(),
             voided: None,
             one_more: Default::default(),
             unserved: Vec::new(),
@@ -1523,11 +1523,11 @@ impl Handling<'_> {
                         // operator's step it waits as it did before, and a
                         // worker that is bound has its place.
                         if let Some(asked) = &step.asked {
-                            journal.row.refused_bind = Some(Box::new(step::RefusedBind::new(
-                                &asked.request,
-                                &reason,
-                                self.tuning.get().escalation_bytes,
-                            )));
+                            // take_step escapes the answer, including on replay.
+                            let limit = self.tuning.get().escalation_bytes;
+                            let why =
+                                crate::redact::bound(hgl_ai_kit::redact::redact(&reason), limit);
+                            journal.row.refused_binds.insert(asked.request.clone(), why);
                         } else if step.resent.is_none() {
                             journal.row.wants_room = journal.row.deferred.is_none();
                         }
