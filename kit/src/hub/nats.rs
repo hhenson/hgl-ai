@@ -669,7 +669,9 @@ impl NatsHub {
         msg: &Message,
         headers: Option<async_nats::HeaderMap>,
     ) -> Result<SendReceipt> {
-        let sent = self.put_where(subject, msg_id, msg, headers, false).await?;
+        let sent = self
+            .put_where(subject, msg_id, msg, headers, false, None)
+            .await?;
         Ok(sent.expect("a put on no condition is stored"))
     }
 
@@ -683,6 +685,7 @@ impl NatsHub {
         msg: &Message,
         headers: Option<async_nats::HeaderMap>,
         first: bool,
+        expected_events_tail: Option<u64>,
     ) -> Result<Option<SendReceipt>> {
         msg.env
             .check()
@@ -700,6 +703,10 @@ impl NatsHub {
             None => Publish::build(),
         };
         let publish = publish.message_id(msg_id).payload(bytes.into());
+        let publish = match expected_events_tail {
+            Some(seq) => publish.expected_last_sequence(seq),
+            None => publish,
+        };
         let publish = match first {
             true => publish.expected_last_subject_sequence(0),
             false => publish,
@@ -710,8 +717,12 @@ impl NatsHub {
             .guarded(subject, async {
                 let ack = conn.js.send_publish(subject.to_owned(), publish).await;
                 let ack = ack.map_err(|e| conn.failed(&what, e))?.await;
+                if let Some(expected) = expected_events_tail
+                    && matches!(&ack, Err(e) if e.kind() == jetstream::context::PublishErrorKind::WrongLastSequence)
+                {
+                    return self.duplicate_event_ack(subject, msg_id, expected).await;
+                }
                 ack.map_err(|e| match e.kind() {
-                    // Not a fault: the subject holds a message.
                     jetstream::context::PublishErrorKind::WrongLastSequence if first => {
                         HubError::Conflict {
                             key: subject.to_owned(),
@@ -731,6 +742,47 @@ impl NatsHub {
             place: Place::new(&ack.stream, ack.sequence),
             duplicate: ack.duplicate,
         }))
+    }
+
+    /// Some JetStream versions check the expected sequence before looking up the id.
+    /// An invalid rollup is rejected after that lookup, so this publish can recover
+    /// a live duplicate receipt without storing an event if the id has expired.
+    async fn duplicate_event_ack(
+        &self,
+        subject: &str,
+        id: &str,
+        expected: u64,
+    ) -> Result<jetstream::publish::PublishAck> {
+        use std::error::Error as _;
+
+        let probe = Publish::build()
+            .message_id(id)
+            .header("Nats-Rollup", "invalid");
+        let conn = &self.conn;
+        let what = format!("checking the duplicate receipt for {subject}");
+        let ack = conn
+            .js
+            .send_publish(subject.to_owned(), probe)
+            .await
+            .map_err(|e| conn.failed(&what, e))?
+            .await;
+        match ack {
+            Ok(ack) if ack.duplicate => Ok(ack),
+            Err(e)
+                if e.source()
+                    .and_then(|source| source.downcast_ref::<jetstream::Error>())
+                    .is_some_and(|error| error.error_code() == ErrorCode::STREAM_ROLLUP_FAILED) =>
+            {
+                Err(HubError::Conflict {
+                    key: subject.to_owned(),
+                    expected,
+                })
+            }
+            Err(e) => Err(conn.failed(&what, e)),
+            Ok(_) => Err(HubError::Invalid(format!(
+                "{what}: the hub stored the probe"
+            ))),
+        }
     }
 
     /// [`Hub::answer`].
@@ -765,7 +817,7 @@ impl NatsHub {
         let reply = self.message(draft);
         let mut headers = async_nats::HeaderMap::new();
         headers.insert(REQUEST_HEADER, binding(request).as_str());
-        self.put_where(&subject, &reply.env.id, &reply, Some(headers), first)
+        self.put_where(&subject, &reply.env.id, &reply, Some(headers), first, None)
             .await
             .map(drop)
     }
@@ -1839,8 +1891,15 @@ impl Hub for NatsHub {
     async fn publish(&self, event: Draft) -> Result<SendReceipt> {
         check_name("evt", &event.kind)?;
         let subject = event.kind.clone();
+        let expected = event.expected_events_tail;
         let msg = self.message(event);
-        self.put_once(&subject, &msg.env.id, &msg).await
+        if expected.is_none() {
+            return self.put_once(&subject, &msg.env.id, &msg).await;
+        }
+        let sent = self
+            .put_where(&subject, &msg.env.id, &msg, None, false, expected)
+            .await?;
+        Ok(sent.expect("an event publish returns a receipt or a conflict"))
     }
 
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
