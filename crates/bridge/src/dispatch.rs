@@ -1,5 +1,5 @@
 use super::*;
-use crate::cleanup::{CheckoutGeneration, Owed, Receipt, cleanup_id};
+use crate::cleanup::{CheckoutGeneration, FailedStep, Owed, Receipt, cleanup_id};
 use hgl_ai_bus::{DeliveryStamp, power::DisplacedTree};
 use hgl_ai_proto::task_tree::Removed;
 
@@ -1205,13 +1205,14 @@ impl<B: BusApi> Bridge<B> {
             };
             removed.extend(local);
             match result {
-                Err(e) => {
+                Err((step, e)) => {
                     let e = cleanup_diagnostic(&e);
                     errors.push(format!(
                         "{e} (the removal is tried again every {:?} until it works)",
                         self.opts.cleanup_retry
                     ));
-                    if let Err(error) = lock(&seat.cleanup).first_failure(&task, review, stamp, &e)
+                    if let Err(error) =
+                        lock(&seat.cleanup).first_failure(&task, review, stamp, step, &e)
                     {
                         tracing::warn!(%task, "saving cleanup failure: {error}");
                         st.deferred.push((d, Instant::now() + self.opts.hub_retry));
@@ -1512,7 +1513,10 @@ impl<B: BusApi> Bridge<B> {
         dir: &std::path::Path,
         stamp: DeliveryStamp,
         generation: Option<&CheckoutGeneration>,
-    ) -> (Option<Removed>, std::result::Result<(), String>) {
+    ) -> (
+        Option<Removed>,
+        std::result::Result<(), (FailedStep, String)>,
+    ) {
         let removed = match self
             .roles
             .remove(self, seat.name().clone(), task.clone(), review)
@@ -1520,7 +1524,7 @@ impl<B: BusApi> Bridge<B> {
             .and_then(|removed| checked_removal(dir, removed))
         {
             Ok(removed) => removed,
-            Err(e) => return (None, Err(e)),
+            Err(e) => return (None, Err((FailedStep::Removal, e))),
         };
         if let Some(rm) = &removed
             && let Err(error) = lock(&seat.cleanup).record_local(
@@ -1534,14 +1538,16 @@ impl<B: BusApi> Bridge<B> {
             self.opts.local_removal_save_failed.notify_one();
             return (
                 removed,
-                Err(format!(
-                    "saving local removal before deregistration: {error}"
+                Err((
+                    FailedStep::Save,
+                    format!("saving local removal before deregistration: {error}"),
                 )),
             );
         }
         let result = self
             .deregister_checkout(seat, task, review, generation)
-            .await;
+            .await
+            .map_err(|e| (FailedStep::Deregister, e));
         (removed, result)
     }
 
@@ -1552,13 +1558,18 @@ impl<B: BusApi> Bridge<B> {
         let pending = lock(&seat.cleanup).pending_deregistrations();
         for item in pending {
             let task = item.task();
-            // A crash can leave just the intent, and even a recorded
-            // deletion can have a new occupant. Only NotFound is proof.
+            // The final rmdir can be interrupted after the last marker
+            // disappears. Never touch the directory under another lease.
             let Some(dir) = self.roles.task_dir(seat.name(), &task, item.review) else {
                 continue;
             };
-            if !matches!(checkout_present(&dir), Ok(false)) {
-                continue;
+            match checkout_present(&dir) {
+                Ok(false) => {}
+                Ok(true)
+                    if self.roles.removal_remainder(&dir)
+                        && std::fs::read_dir(&dir)
+                            .is_ok_and(|mut entries| entries.next().is_none()) => {}
+                _ => continue,
             }
             if let Err(error) = self
                 .deregister_checkout(seat, &task, item.review, item.generation.as_ref())
@@ -1616,7 +1627,8 @@ impl<B: BusApi> Bridge<B> {
                     item.generation.as_ref(),
                 )
                 .await
-                .1?;
+                .1
+                .map_err(|(_, message)| message)?;
             } else {
                 self.deregister_checkout(seat, task, item.review, item.generation.as_ref())
                     .await?;
@@ -1755,7 +1767,8 @@ impl<B: BusApi> Bridge<B> {
                 (
                     None,
                     self.deregister_checkout(seat, &task, o.review, o.generation.as_ref())
-                        .await,
+                        .await
+                        .map_err(|e| (FailedStep::Deregister, e)),
                 )
             } else {
                 self.remove_checkout(
@@ -1821,10 +1834,10 @@ impl<B: BusApi> Bridge<B> {
                     }
                     self.flush_cleanup_reports(seat).await;
                 }
-                Err(e) => {
+                Err((step, e)) => {
                     let e = cleanup_diagnostic(&e);
                     tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), %task, "the owed removal failed again: {e}");
-                    if let Err(e) = lock(&seat.cleanup).retry_failed(&o, &e) {
+                    if let Err(e) = lock(&seat.cleanup).retry_failed(&o, step, &e) {
                         tracing::warn!(%task, "saving retry failure: {e}");
                         continue;
                     }
@@ -1862,11 +1875,21 @@ impl<B: BusApi> Bridge<B> {
         for item in failures {
             let task = item.task();
             let name = self.roles.task_dir_name(&task, item.review);
-            let failure = match &item.local {
-                Some(details) if item.failed_after_removal => {
-                    format!("removed {name}, {details}. Deregistration failed")
+            let failure = match item.failed_step {
+                FailedStep::Removal => format!("removal of {name} failed"),
+                step => {
+                    let details = item
+                        .local
+                        .as_ref()
+                        .map(|s| format!(", {s}"))
+                        .unwrap_or_default();
+                    let action = if step == FailedStep::Save {
+                        "Saving the local result"
+                    } else {
+                        "Deregistration"
+                    };
+                    format!("removed {name}{details}. {action} failed")
                 }
-                _ => format!("removal of {name} failed"),
             };
             let body = format!(
                 "[bridge] {}/{}: Cleanup: {}#{}: {failure}. It will be tried again unless reassigned. {}",

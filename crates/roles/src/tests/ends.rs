@@ -1913,6 +1913,66 @@ async fn unreadable_end_targets_are_held_until_age_and_scope_can_be_verified() {
     }
 }
 
+async fn run_until_send_attempt(h: &H, text: &str) {
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .wait_until(|| {
+            h.bus
+                .sent_id_calls()
+                .iter()
+                .any(|(_, n)| n.body.contains(text))
+        })
+        .await;
+    stop_after_fetch(tx, j).await;
+}
+
+async fn interrupted_step(save: bool) -> String {
+    let mut h = harness();
+    h.opts.cleanup_retry = Duration::from_millis(300);
+    let dir = legacy_checkout(&h);
+    let file = hgl_ai_tree::read_task(&dir).unwrap();
+    let path = h.root.join("data/bridge/cleanup/w1.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let intent = serde_json::json!([{
+        "repo":"demo", "issue":90, "review":false, "end":42, "end_stream":10,
+        "generation":file, "error":"interrupted before the result was recorded"
+    }]);
+    std::fs::write(&path, intent.to_string()).unwrap();
+    let tmp = path.with_extension("json.tmp");
+    if save {
+        std::fs::create_dir(&tmp).unwrap();
+    } else {
+        std::fs::remove_dir_all(&dir).unwrap();
+        h.bus.set_tree_del_down(true);
+    }
+    let (tx, j) = h.start(&["w1"]);
+    if save {
+        h.opts.local_removal_save_failed.notified().await;
+        std::fs::remove_dir(tmp).unwrap();
+    }
+    h.bus
+        .wait_until(|| !h.bus.sent_containing("will be tried again").is_empty())
+        .await;
+    stop_after_fetch(tx, j).await;
+    assert!(!dir.exists());
+    h.bus.sent_containing("will be tried again")[0].body.clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_absent_checkout_can_still_fail_deregistration() {
+    let report = interrupted_step(false).await;
+    assert!(report.contains("Deregistration failed"), "{report}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_local_save_does_not_blame_deregistration() {
+    let report = interrupted_step(true).await;
+    assert!(
+        report.contains("saving local removal") && !report.contains("Deregistration failed"),
+        "{report}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_interrupted_failure_is_reported_before_recovery() {
     for reject_through_removal in [true, false] {
@@ -1934,16 +1994,7 @@ async fn an_interrupted_failure_is_reported_before_recovery() {
             Kind::Done,
             if reject_through_removal { u64::MAX } else { 1 },
         );
-        let (tx, j) = h.start(&["w1"]);
-        h.bus
-            .wait_until(|| {
-                h.bus
-                    .sent_id_calls()
-                    .iter()
-                    .any(|(_, n)| n.body.contains("will be tried again"))
-            })
-            .await;
-        stop_after_fetch(tx, j).await;
+        run_until_send_attempt(&h, "will be tried again").await;
         assert!(owed(&h, 90).unwrap()["failure"].is_string());
         let first = h
             .bus
@@ -2166,7 +2217,7 @@ async fn land_with_surviving_review(
 async fn missing_retry_reconciles_the_registration_before_reassignment() {
     use Registration::*;
     use hgl_ai_bus::Registry;
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum Registration {
         Same,
         Remnant,
@@ -2178,9 +2229,14 @@ async fn missing_retry_reconciles_the_registration_before_reassignment() {
         NewCompletion,
         EarlierCreationStamp,
         BothWritesLost,
+        BeforeAssignField,
+        LostCompletion,
+        LostCompletionAndBothWrites,
+        ConflictingLegacyCompletion,
         DifferentLegacyHandoff,
         RegistryCompletion,
     }
+    let mut skipped = Vec::new();
     for case in [
         Same,
         Remnant,
@@ -2193,6 +2249,10 @@ async fn missing_retry_reconciles_the_registration_before_reassignment() {
         RegistryCompletion,
         EarlierCreationStamp,
         BothWritesLost,
+        BeforeAssignField,
+        LostCompletion,
+        LostCompletionAndBothWrites,
+        ConflictingLegacyCompletion,
         DifferentLegacyHandoff,
     ] {
         let h = harness();
@@ -2205,13 +2265,16 @@ async fn missing_retry_reconciles_the_registration_before_reassignment() {
                 | NewCompletion
                 | EarlierCreationStamp
                 | BothWritesLost
+                | BeforeAssignField
+                | LostCompletionAndBothWrites
+                | ConflictingLegacyCompletion
                 | DifferentLegacyHandoff
         ) {
             (20, 6, 7)
         } else {
             (10, 42, 45)
         };
-        if stream == 20 || matches!(case, ClearedAssign) {
+        if stream == 20 || matches!(case, ClearedAssign | LostCompletion) {
             // The first stamped Sendback clears a completed legacy
             // assignment. Later handoffs carry the same completion.
             file.assign_done_seq = Some(40);
@@ -2236,7 +2299,13 @@ async fn missing_retry_reconciles_the_registration_before_reassignment() {
                 record.notes_stream = Some(20);
                 record.created_stream = Some(20);
             }
-            ClearedAssign | BothWritesLost | DifferentLegacyHandoff => {
+            ClearedAssign
+            | BothWritesLost
+            | BeforeAssignField
+            | LostCompletion
+            | LostCompletionAndBothWrites
+            | ConflictingLegacyCompletion
+            | DifferentLegacyHandoff => {
                 // Even the first stamped handoff may have missed tree_put.
                 record.created_stream = None;
                 record.notes_stream = None;
@@ -2245,7 +2314,12 @@ async fn missing_retry_reconciles_the_registration_before_reassignment() {
                 } else {
                     40
                 });
-                record.assign_seq = Some(40);
+                record.assign_seq = (!matches!(case, BeforeAssignField)).then_some(40);
+                record.assign_done_seq = match case {
+                    LostCompletion | LostCompletionAndBothWrites => None,
+                    ConflictingLegacyCompletion => Some(41),
+                    _ => Some(40),
+                };
             }
             EarlierCreationStamp => {
                 record.created_stream = None;
@@ -2277,15 +2351,22 @@ async fn missing_retry_reconciles_the_registration_before_reassignment() {
         assert!(review.exists());
         if matches!(
             case,
-            NewCreation | NewHandoff | NewCompletion | DifferentLegacyHandoff
+            NewCreation
+                | NewHandoff
+                | NewCompletion
+                | DifferentLegacyHandoff
+                | ConflictingLegacyCompletion
         ) {
             assert_eq!(h.bus.trees()[&record.key()], record);
             assert!(h.calls("codex").is_empty());
+        } else if h.calls("codex").is_empty() {
+            skipped.push(case);
         } else {
             assert_eq!(h.calls("codex").len(), 1);
             assert_eq!(hgl_ai_tree::read_task(&dir).unwrap().seq, Some(assign));
         }
     }
+    assert!(skipped.is_empty(), "reassignments dropped for {skipped:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -2298,10 +2379,14 @@ async fn returning_host_reconciles_removed_generations_while_successor_serves() 
         Live,
         FailedSave,
         FailedSaveReplacement,
+        Remnant,
+        Nonempty,
         Uncertain,
     }
     use Worker::*;
     for worker in [
+        Remnant,
+        Nonempty,
         FailedSave,
         FailedSaveReplacement,
         Uncertain,
@@ -2313,7 +2398,10 @@ async fn returning_host_reconciles_removed_generations_while_successor_serves() 
         h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
         let dir = legacy_checkout(&h);
         let obstruction = dir.join(hgl_ai_tree::REMOVING_FILE);
-        let retry = matches!(worker, FailedSave | FailedSaveReplacement | Uncertain);
+        let retry = matches!(
+            worker,
+            FailedSave | FailedSaveReplacement | Remnant | Nonempty | Uncertain
+        );
         if retry || worker == Live {
             std::fs::create_dir_all(obstruction.join("x")).unwrap();
         }
@@ -2334,6 +2422,12 @@ async fn returning_host_reconciles_removed_generations_while_successor_serves() 
             let saved = owed(&h, 90).unwrap();
             assert!(saved["generation"].is_object() && saved["local"].is_null());
             assert!(!dir.exists());
+        }
+        if matches!(worker, Remnant | Nonempty) {
+            std::fs::create_dir(&dir).unwrap();
+            if worker == Nonempty {
+                std::fs::write(dir.join("preserve"), "keep").unwrap();
+            }
         }
         if worker == Uncertain {
             std::os::unix::fs::symlink("missing", &dir).unwrap();
@@ -2360,7 +2454,7 @@ async fn returning_host_reconciles_removed_generations_while_successor_serves() 
         assert_eq!(h.bus.lease_holder("seat.w1"), Some(holder));
         assert!(review.join("task.json").is_file());
         assert!(h.calls("codex").is_empty());
-        if matches!(worker, Removed | FailedSave) {
+        if matches!(worker, Removed | FailedSave | Remnant) {
             h.bus
                 .deliver_in_stream("w1", 10, 45, 1, note(Kind::Assign, "w1", 90, "Again"));
             assert_eq!(h.bus.wait_settled(45).await, [Ev::Ack]);
@@ -2374,7 +2468,8 @@ async fn returning_host_reconciles_removed_generations_while_successor_serves() 
             assert_eq!(held.seq, record.seq);
         }
         stop_after_fetch(tx_b, j_b).await;
-        let pending = matches!(worker, Live | Uncertain);
+        let pending = matches!(worker, Live | Uncertain | Nonempty);
+        assert_eq!(dir.join("preserve").exists(), worker == Nonempty);
         assert_eq!(dir.join("src/.git").exists(), worker == Live);
         assert_eq!(dir.is_symlink(), worker == Uncertain);
         assert_eq!(owed(&h, 90).is_some(), pending);
@@ -2430,16 +2525,7 @@ async fn rejected_cleanup_results_survive_restart_in_order() {
         std::fs::remove_dir_all(dir.join(hgl_ai_tree::REMOVING_FILE)).unwrap();
         if !reject_initial {
             h.bus.fail_sends(Kind::Done, 1);
-            let (tx, j) = h.start(&["w1"]);
-            h.bus
-                .wait_until(|| {
-                    h.bus
-                        .sent_id_calls()
-                        .iter()
-                        .any(|(_, n)| n.body.contains("Cleanup: demo#90: removed"))
-                })
-                .await;
-            stop_after_fetch(tx, j).await;
+            run_until_send_attempt(&h, "Cleanup: demo#90: removed").await;
             assert!(!dir.exists());
             assert_eq!(h.bus.sent_containing("Cleanup: demo#90").len(), 1);
         }

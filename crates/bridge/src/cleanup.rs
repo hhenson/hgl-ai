@@ -88,21 +88,23 @@ impl CheckoutGeneration {
         &repaired == current
     }
 
-    // Both stamped handoffs can miss tree_put. The registry may still
-    // describe the original unstamped assignment. Compare its completion
-    // with the one retained across both handoffs, never with the new seq.
+    // An unstamped assignment can predate the registry's assign_seq, or
+    // tree_put may have missed its completion and both stamped handoffs.
+    // The file retains that completion when the handoff clears assign_seq.
     fn completed_legacy_creation(&self, record: &TreeRecord) -> bool {
         let Some(seq) = self.seq else { return false };
-        self.created_stream
-            .zip(self.notes_stream)
-            .is_some_and(|(created, current)| created < current)
+        let Some(current) = self.notes_stream else {
+            return false;
+        };
+        self.created_stream.is_none_or(|created| created < current)
             && self.created_at == record.created_at
             && record.seq == Some(seq)
             && record.created_stream.is_none()
             && record.handoff_position() == (None, Some(seq))
-            && record.assign_seq == Some(seq)
-            && (record.assign_done_stream, record.assign_done_seq) == (None, Some(seq))
             && (self.assign_done_stream, self.assign_done_seq) == (None, Some(seq))
+            && record.assign_done_stream.is_none()
+            && record.assign_seq.or(record.assign_done_seq) == Some(seq)
+            && record.assign_done_seq.is_none_or(|done| done == seq)
     }
 
     pub fn matches(&self, record: &TreeRecord) -> bool {
@@ -148,6 +150,36 @@ enum Failure {
     Retired,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FailedStep {
+    #[default]
+    Removal,
+    Save,
+    #[serde(rename = "CAS")]
+    Deregister,
+}
+
+impl FailedStep {
+    fn is_removal(&self) -> bool {
+        *self == Self::Removal
+    }
+
+    // Earlier journals recorded only whether the failure followed removal.
+    fn read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Step(FailedStep),
+            After(bool),
+        }
+        Ok(match Stored::deserialize(d)? {
+            Stored::Step(step) => step,
+            Stored::After(true) => Self::Deregister,
+            Stored::After(false) => Self::Removal,
+        })
+    }
+}
+
 /// One removal owed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Owed {
@@ -175,8 +207,14 @@ pub struct Owed {
     failure: Option<Failure>,
     /// A later successful removal must not change the stage or diagnostic
     /// of the first failure while its report is still awaiting publication.
-    #[serde(default, rename = "after", skip_serializing_if = "std::ops::Not::not")]
-    pub failed_after_removal: bool,
+    #[serde(
+        default,
+        rename = "step",
+        alias = "after",
+        deserialize_with = "FailedStep::read",
+        skip_serializing_if = "FailedStep::is_removal"
+    )]
+    pub failed_step: FailedStep,
     /// The pending failure's diagnostic, otherwise the last retry error.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
@@ -221,7 +259,7 @@ impl Owed {
             generation: None,
             local: None,
             failure: None,
-            failed_after_removal: false,
+            failed_step: FailedStep::Removal,
             error,
             tries,
             done: false,
@@ -339,14 +377,11 @@ impl Cleanup {
         generation: Option<CheckoutGeneration>,
     ) -> std::io::Result<()> {
         // A later end may replace an older retry, never its unsent report.
-        if self
-            .owed
-            .iter()
-            .any(|o| o.targets(task, review) && o.failure.is_some())
-        {
-            self.settle(task, review);
+        if self.retire_failure(task, review) {
+            self.save()?;
+        } else {
+            self.flush()?;
         }
-        self.flush()?;
         let mut intent = Owed::removal(
             task,
             review,
@@ -454,12 +489,17 @@ impl Cleanup {
         Ok(())
     }
 
-    pub fn retry_failed(&mut self, item: &Owed, error: &str) -> std::io::Result<()> {
+    pub fn retry_failed(
+        &mut self,
+        item: &Owed,
+        step: FailedStep,
+        error: &str,
+    ) -> std::io::Result<()> {
         if item.tries > 0 {
             self.owe_scoped(&item.task(), item.review, item.stamp(), error, None);
             return self.save();
         }
-        self.first_failure(&item.task(), item.review, item.stamp(), error)
+        self.first_failure(&item.task(), item.review, item.stamp(), step, error)
     }
 
     // Commit the first failure before another target can defer the end.
@@ -469,6 +509,7 @@ impl Cleanup {
         task: &TaskKey,
         review: bool,
         stamp: DeliveryStamp,
+        step: FailedStep,
         error: &str,
     ) -> std::io::Result<()> {
         // Even a full journal can replace the interruption diagnostic with
@@ -478,7 +519,7 @@ impl Cleanup {
                 return Err(std::io::Error::other("cleanup entry changed"));
             };
             o.failure = Some(Failure::Retry);
-            o.failed_after_removal = o.local.is_some();
+            o.failed_step = step;
             o.tries = 1;
             o.error = diagnostic.into();
             journal.save()
@@ -502,7 +543,7 @@ impl Cleanup {
         for review in failures {
             if let Some(o) = self.entry(&receipt.task, review, stamp) {
                 o.failure = None;
-                o.failed_after_removal = false;
+                o.failed_step = FailedStep::Removal;
             }
         }
         self.record(receipt)
@@ -556,7 +597,7 @@ impl Cleanup {
         self.receipts.retain(|r| r.id != id);
         self.owed.retain_mut(|o| {
             if o.failure.is_some() && o.failure_id(host, seat) == id {
-                o.failed_after_removal = false;
+                o.failed_step = FailedStep::Removal;
                 return o.failure.take() != Some(Failure::Retired);
             }
             !o.done || o.recovery_id(host, seat) != id
@@ -623,7 +664,7 @@ impl Cleanup {
             generation: None,
             local: None,
             failure: None,
-            failed_after_removal: false,
+            failed_step: FailedStep::Removal,
             error: String::new(),
             tries: 0,
             done: false,
@@ -684,18 +725,26 @@ impl Cleanup {
         self.dirty = true;
     }
 
-    /// The removal of `task`'s tree is done, or no longer owed.
-    pub fn settle(&mut self, task: &TaskKey, review: bool) {
-        if let Some(o) = self
+    fn retire_failure(&mut self, task: &TaskKey, review: bool) -> bool {
+        let Some(o) = self
             .owed
             .iter_mut()
             .find(|o| o.targets(task, review) && o.failure.is_some())
-        {
-            o.failure = Some(Failure::Retired);
-            o.generation = None;
-            o.expected = None;
-            self.save_logged();
-        } else if self.forget(task, review) {
+        else {
+            return false;
+        };
+        // Retired is longer than Retry. Drop the now-unused attempt
+        // counter so retirement fits even with no free payload bytes.
+        o.failure = Some(Failure::Retired);
+        o.tries = 0;
+        o.generation = None;
+        o.expected = None;
+        true
+    }
+
+    /// The removal of `task`'s tree is done, or no longer owed.
+    pub fn settle(&mut self, task: &TaskKey, review: bool) {
+        if self.retire_failure(task, review) || self.forget(task, review) {
             self.save_logged();
         }
     }
@@ -956,7 +1005,9 @@ mod tests {
             .push_str(&"x".repeat(free as usize));
         journal.save().unwrap();
         let intent = journal.list().pop().unwrap();
-        journal.retry_failed(&intent, &"y".repeat(1024)).unwrap();
+        journal
+            .retry_failed(&intent, FailedStep::Removal, &"y".repeat(1024))
+            .unwrap();
         let mut journal = Cleanup::load(path.clone()).unwrap();
         assert_eq!(journal.failures().len(), 1);
         journal.settle(&task, false);
@@ -972,21 +1023,74 @@ mod tests {
     }
 
     #[test]
+    fn a_full_journal_keeps_the_rejected_failure_before_a_later_closed() {
+        let (_dir, task, stamp, mut journal) = scoped_intent();
+        let path = journal.path.clone().unwrap();
+        journal.owed[0].expected = None;
+        let diagnostic = "x".repeat(100);
+        journal
+            .first_failure(&task, false, stamp, FailedStep::Removal, &diagnostic)
+            .unwrap();
+        let sibling = TaskKey {
+            repo: task.repo.clone(),
+            issue: 91,
+        };
+        journal.owe_scoped(&sibling, false, stamp, "retry", Some(""));
+        let padding = MAX_FILE as usize - journal.encode().unwrap().len();
+        journal.owed[1].expected = Some("x".repeat(padding));
+        let proof = CheckoutGeneration {
+            created_at: "20261215T000000Z".into(),
+            created_stream: None,
+            seq: Some(40),
+            notes_stream: None,
+            handoff_seq: Some(40),
+            assign_seq: Some(40),
+            assign_done_stream: None,
+            assign_done_seq: None,
+        };
+        journal.owed[0].generation = Some(proof.clone());
+        journal.save().unwrap();
+
+        let next = DeliveryStamp { seq: 43, ..stamp };
+        let result = journal.begin_removal(&task, false, next, None, Some(proof.clone()));
+        let mut saved = Cleanup::load(path.clone()).unwrap();
+        let failures = saved.failures();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].stamp(), stamp);
+        assert_eq!(failures[0].error, diagnostic);
+        assert!(!failures[0].needs_removal());
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::FileTooLarge);
+
+        let seat = Seat::new("w1").unwrap();
+        saved.reported("test", &seat, &failures[0].failure_id("test", &seat));
+        saved
+            .begin_removal(&task, false, next, None, Some(proof))
+            .unwrap();
+        assert!(Cleanup::load(path).unwrap().pending(&task, false, next));
+    }
+
+    #[test]
     fn unsent_failure_keeps_its_stage_and_error_across_later_retries() {
-        for deregister in [false, true] {
+        for step in [
+            FailedStep::Removal,
+            FailedStep::Save,
+            FailedStep::Deregister,
+        ] {
             let (_dir, task, stamp, mut journal) = scoped_intent();
             let path = journal.path.clone().unwrap();
-            if deregister {
+            if step != FailedStep::Removal {
                 journal
                     .record_local(&task, false, stamp, "removed".into())
                     .unwrap();
             }
             journal
-                .first_failure(&task, false, stamp, "original")
+                .first_failure(&task, false, stamp, step, "original")
                 .unwrap();
             let item = journal.failures().pop().unwrap();
-            journal.retry_failed(&item, "later").unwrap();
-            if !deregister {
+            journal
+                .retry_failed(&item, FailedStep::Deregister, "later")
+                .unwrap();
+            if step == FailedStep::Removal {
                 journal
                     .record_local(&task, false, stamp, "removed".into())
                     .unwrap();
@@ -995,7 +1099,7 @@ mod tests {
             let saved = Cleanup::load(path).unwrap();
             let pending = &saved.failures()[0];
             assert_eq!(pending.error, "original");
-            assert_eq!(pending.failed_after_removal, deregister);
+            assert_eq!(pending.failed_step, step);
             assert!(pending.done);
         }
     }
@@ -1026,7 +1130,7 @@ mod tests {
     fn binding_reclaims_only_reported_diagnostics_until_the_proof_fits() {
         let (_dir, task, stamp, mut journal) = scoped_intent();
         journal
-            .first_failure(&task, false, stamp, "pending")
+            .first_failure(&task, false, stamp, FailedStep::Removal, "pending")
             .unwrap();
         for issue in 91..=93 {
             journal.owe(
