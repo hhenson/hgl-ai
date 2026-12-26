@@ -959,14 +959,7 @@ impl Sorter<'_> {
                 unread::mend(hub, self.r.mended, &old, Some(new), how).await?;
             }
             // Whatever that document says, a later renewal finds the row too.
-            match unread::keep_value(hub, &key, row).await {
-                // Its own copy is damaged too. The renewal's copy still has the row.
-                Err(e) if !lost_hub(&e) => {
-                    let why = redact(&format!("{e:#}"));
-                    tracing::warn!(repo = self.repo, document = key, %why, "damaged drop not kept");
-                }
-                kept => _ = kept?,
-            }
+            unread::keep_value(hub, &key, row).await?;
         }
         Ok(())
     }
@@ -1487,14 +1480,13 @@ impl Sorter<'_> {
         let under = format!("{}dropped.{}.", unread::KEPT, queue::token(self.repo)?);
         for key in self.hub.doc_keys(&under).await? {
             let name = key.strip_prefix(&under).unwrap_or_default();
-            let by = name.rsplit_once('.').map_or("", |(by, _)| by);
+            let by = name.split_once('.').map_or("", |(by, _)| by);
             let why = match self.hub.doc_get(&key).await {
                 Ok(None) => continue,
                 Ok(Some(doc)) => {
                     // The name shows that the value is still the one that was kept.
                     let of = Dropped::key(self.repo, by);
-                    let name = of.and_then(|of| unread::kept_name(&of, &doc.value));
-                    if name.is_ok_and(|name| name == key) {
+                    if of.is_ok_and(|of| unread::is_kept(&key, &of, &doc.value)) {
                         let own = doc.value["by"] == by;
                         asides.extend(own.then(|| doc.value["aside"].clone()));
                         continue;

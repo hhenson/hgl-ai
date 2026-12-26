@@ -1,7 +1,7 @@
 //! The lander's own saved documents that cannot be read (hgl-ai#4478). It rebuilds
 //! them itself. The value as it was is kept in a private document before that.
 use crate::redact::redact;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail};
 use hgl_ai_kit::{Doc, Hub, HubError};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -17,14 +17,29 @@ pub(crate) fn is_unreadable(e: &anyhow::Error) -> bool {
     !e.is::<HubError>()
 }
 
+/// How many more names a kept value can have, `.1` and on, where another has its own.
+const SPARES: usize = 99;
+
 /// Keep the value whole, under a name of its own content: a repair that was interrupted
-/// finds it there. Returns that name.
+/// finds it there. Where that document was damaged itself, it stays, and the value gets the
+/// next name that is free. Returns the name.
 pub(crate) async fn keep(hub: &dyn Hub, doc: &Doc) -> Result<String> {
     keep_value(hub, &doc.name, &doc.value).await
 }
 
-/// Where [keep] has this value of the own document `name`.
-pub(crate) fn kept_name(name: &str, value: &Value) -> Result<String> {
+/// Whether [keep] has this value of the own document `name` under `key`.
+pub(crate) fn is_kept(key: &str, name: &str, value: &Value) -> bool {
+    kept_name(name, value).is_ok_and(|first| (0..=SPARES).any(|n| spare(&first, n) == key))
+}
+
+fn spare(first: &str, n: usize) -> String {
+    match n {
+        0 => first.to_owned(),
+        n => format!("{first}.{n}"),
+    }
+}
+
+fn kept_name(name: &str, value: &Value) -> Result<String> {
     let of = name.strip_prefix(OWN).context("not an own document")?;
     let digest = format!("{:x}", Sha256::digest(value.to_string()));
     Ok(format!("{KEPT}{of}.{}", &digest[..16]))
@@ -32,15 +47,25 @@ pub(crate) fn kept_name(name: &str, value: &Value) -> Result<String> {
 
 /// [keep] of a value that was to be in the own document of this name.
 pub(crate) async fn keep_value(hub: &dyn Hub, name: &str, value: &Value) -> Result<String> {
-    let name = kept_name(name, value)?;
-    match hub.doc_create(&name, value.clone()).await {
-        Err(HubError::Conflict { .. }) => {
-            let kept = hub.doc_get(&name).await?.context("lost kept value")?;
-            ensure!(kept.value == *value, "{name} holds another value");
+    let first = kept_name(name, value)?;
+    for n in 0..=SPARES {
+        let name = spare(&first, n);
+        match hub.doc_create(&name, value.clone()).await {
+            Err(HubError::Conflict { .. }) => {}
+            created => return Ok(created.map(|_| name)?),
         }
-        created => _ = created?,
+        match hub.doc_get(&name).await {
+            Ok(kept) => {
+                if kept.context("lost kept value")?.value == *value {
+                    return Ok(name);
+                }
+            }
+            // It is not JSON, so it is another value too.
+            Err(HubError::Invalid(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
     }
-    Ok(name)
+    bail!("no name is left to keep the old value as {first}")
 }
 
 /// Put `new` in the place of an own document that does not read, or nothing. The old value is

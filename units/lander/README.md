@@ -491,7 +491,8 @@ is the document's, and `ID` the identity that the forge's receiver has now.
 ### A saved document that cannot be read
 
 The lander rebuilds its own document (#4370, #4478). Before that it keeps the old value whole
-as `doc.lander.unread.<name>.<digest>`. The health check `documents` is a warning that names
+as `doc.lander.unread.<name>.<digest>`, with `.1` to `.99` after it where a damaged document has
+that name. The health check `documents` is a warning that names
 both, until the lander starts again. An unreadable page is never written over, so it has no
 such copy.
 

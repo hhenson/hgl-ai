@@ -918,10 +918,28 @@ async fn a_saved_drop_is_not_refused_while_the_queue_cannot_be_read() -> Result<
 /// and the state of a push that landed).
 #[tokio::test]
 async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> Result<()> {
-    for left in [
-        "attempt", "stale", "pair", "whole", "quiet", "ask", "staged", "aside", "revision", "row",
-        "thin", "bare", "undone",
+    for case in [
+        "attempt",
+        "stale",
+        "pair",
+        "whole",
+        "quiet",
+        "ask",
+        "staged",
+        "aside",
+        "revision",
+        "row",
+        "thin",
+        "bare",
+        "undone",
+        "thin taken",
+        "undone taken",
     ] {
+        // The name for the copy of one of the two values holds another.
+        let (left, taken) = match case.strip_suffix(" taken") {
+            Some(left) => (left, true),
+            None => (case, false),
+        };
         let by_record = ["aside", "revision", "row", "thin", "bare", "undone"].contains(&left);
         let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
         left_open(&fleet, &hub, true).await?;
@@ -956,6 +974,18 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
             archived.as_object_mut().unwrap().remove("aside");
         } else if left == "undone" {
             archived["aside"].as_object_mut().unwrap().remove("outcome");
+        }
+        let copied = match left {
+            "thin" => damaged.clone(),
+            _ => archived.clone(),
+        };
+        let copy = {
+            use sha2::{Digest, Sha256};
+            let digest = format!("{:x}", Sha256::digest(copied.to_string()));
+            format!("doc.lander.unread.dropped.demo.aside.{}", &digest[..16])
+        };
+        if taken {
+            own.doc_create(&copy, json!(7)).await?;
         }
         if ["revision", "thin", "bare", "undone"].contains(&left) {
             own.doc_update(archive, archived, saved.revision).await?;
@@ -1010,9 +1040,9 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
         }
         let (lander, running) = fleet.start(fleet.site()).await?;
         done(renewal(&fleet, at).await?);
-        assert!(stated(&hub, LANDED).is_empty(), "{left}");
+        assert!(stated(&hub, LANDED).is_empty(), "{case}");
         if left != "quiet" {
-            assert!(refused(&hub).is_empty(), "{left}");
+            assert!(refused(&hub).is_empty(), "{case}");
         }
         let said = set_aside(&hub);
         assert!(said.contains("the attempt did not land"), "{said}");
@@ -1031,13 +1061,18 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
         if left == "bare" || left == "undone" {
             assert_eq!(own.doc_get(archive).await?.unwrap().value, sound);
         }
+        if taken {
+            let spare = own.doc_get(&format!("{copy}.1")).await?.unwrap();
+            assert_eq!(spare.value, copied, "{case}");
+            assert_eq!(own.doc_get(&copy).await?.unwrap().value, 7);
+        }
         // The decision outlives the renewal.
         fleet.clock.advance(seconds(600));
         let (at, _) = edit(&fleet, |value| value["attempt"] = json!(7)).await?;
         let (_lander, running) = fleet.start(fleet.site()).await?;
         done(renewal_by(&fleet, "renew-2", at, &receiver(&fleet)?).await?);
-        assert!(stated(&hub, LANDED).is_empty(), "{left}");
-        assert!(refused(&hub).is_empty(), "{left}");
+        assert!(stated(&hub, LANDED).is_empty(), "{case}");
+        assert!(refused(&hub).is_empty(), "{case}");
         running.stop().await?;
     }
     Ok(())
