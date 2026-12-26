@@ -1632,6 +1632,16 @@ impl From<std::process::Output> for Out {
 }
 
 impl Executor for Local {
+    fn unit_launcher(&self) -> Option<&Launcher> {
+        Some(&self.launcher)
+    }
+
+    fn settle_tree(&self) -> Result<(), HostError> {
+        self.launcher
+            .settle_tree()
+            .map_err(|e| HostError::Failed(e.to_string()))
+    }
+
     fn kind(&self) -> &'static str {
         "local"
     }

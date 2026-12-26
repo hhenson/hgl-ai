@@ -1086,6 +1086,7 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                     row["way_out_if_builder_gone"] = way.into();
                 }
             }
+            render::progress_age(&mut row, h.clock().now());
             let text = render::status(&row);
             Ok(Done::new(row, text))
         }
