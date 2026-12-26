@@ -2110,7 +2110,10 @@ mod tests {
             let lfd = held.login.as_fd();
             let id = Some(target_id.as_str());
             let update = begin_binding_update(lfd, dir_fd.as_fd(), &login, t18, id).unwrap();
-            let BindingUpdate::Commit { mut staged_auth, .. } = update else {
+            let BindingUpdate::Commit {
+                mut staged_auth, ..
+            } = update
+            else {
                 panic!("expected binding commit");
             };
             staged_auth.commit_to(dir_fd.as_fd(), FILE).unwrap();
@@ -2148,7 +2151,10 @@ mod tests {
             let lfd = held.login.as_fd();
             let id = Some(target_id.as_str());
             let update = begin_binding_update(lfd, dir_fd.as_fd(), &login, t18, id).unwrap();
-            let BindingUpdate::Commit { mut staged_auth, .. } = update else {
+            let BindingUpdate::Commit {
+                mut staged_auth, ..
+            } = update
+            else {
                 panic!("expected binding commit");
             };
             let ino = staged_auth.ino;
