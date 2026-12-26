@@ -354,7 +354,7 @@ impl Notify {
                     Err(e) => Handled::Stuck(e.to_string()),
                 }
             }
-            digest::TickPlan::Create { after, summary } => {
+            digest::TickPlan::Create(meta) => {
                 let waits = rules.as_ref().is_some_and(|r| wake::may_wait(r, msg));
                 if waits {
                     let rules = rules.as_ref().expect("waits needs rules");
@@ -363,7 +363,7 @@ impl Notify {
                     let taken = self.waker.take(rules, msg, true, true).await;
                     let hold = taken.as_ref().ok().cloned().flatten();
                     let h = hold.as_ref();
-                    let created = digest::create_tick(hub, msg, after, summary, &s, q, h).await;
+                    let created = digest::create_tick(hub, msg, meta, &s, q, h).await;
                     if let Err(e) = created {
                         return Handled::Stuck(e.to_string());
                     }
@@ -375,7 +375,7 @@ impl Notify {
                         Err(e) => Handled::Stuck(e.to_string()),
                     }
                 } else {
-                    let created = digest::create_tick(hub, msg, after, summary, &s, q, None).await;
+                    let created = digest::create_tick(hub, msg, meta, &s, q, None).await;
                     let has_item = match created {
                         Ok(has_item) => has_item,
                         Err(e) => return Handled::Stuck(e.to_string()),

@@ -5,7 +5,7 @@
 //! `doc.state.unit.*` holds set aside, writes one `doc.notifier.item.<tick id>`, and advances
 //! [`RECORD`] only once a channel has taken that item.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use hgl_ai_kit::{
     Check, EventStep, Hub, HubError, Message, Place, Revision, Time,
@@ -51,6 +51,9 @@ const LINK_BYTES: usize = 1000;
 /// Cap on the serialized `Summary` kept inside a digest `doc.notifier.item.<tick id>`,
 /// leaving ample headroom below the hub's 1 MiB document limit (`kit/src/hub/nats.rs`).
 const SUMMARY_BYTES: usize = 512 * 1024;
+/// Cap on the serialized `pruned` ID set kept alongside a compacted `Summary`
+/// (`SUMMARY_BYTES + PRUNED_BYTES = 768 KiB`, still safely under the 1 MiB hub limit).
+const PRUNED_BYTES: usize = 256 * 1024;
 
 const SCAN_FILTERS: [&str; 4] = [QUESTION, ANSWER, LANDED, OVERRIDES];
 
@@ -98,6 +101,10 @@ pub struct DigestItem {
     pub after: u64,
     pub through: u64,
     pub summary: Summary,
+    /// Resolved question IDs already accounted for while `summary.extra_questions > 0`, so
+    /// repeated `prepare_send` passes across a partial `EVT` gap never subtract them twice.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pruned: BTreeSet<String>,
 }
 
 /// One open `p2` question in the digest (v2's `crates/owner/src/digest.rs::Question`).
@@ -226,6 +233,10 @@ fn json_bytes(summary: &Summary) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+fn pruned_bytes(pruned: &BTreeSet<String>) -> usize {
+    pruned.iter().map(|id| id.len() + 3).sum::<usize>() + 2
+}
+
 /// Outcome of refreshing a pending digest item right before a send attempt.
 pub(crate) enum DigestSend {
     /// Unchanged: send as-is.
@@ -242,8 +253,8 @@ pub(crate) enum TickPlan {
     Done { has_item: bool },
     /// Recorded in `deferred`; wake and hold are applied when it materializes on settlement.
     Deferred,
-    /// Ready to create a fresh digest item for `(after, msg.place.seq]`.
-    Create { after: u64, summary: Summary },
+    /// Ready to create a fresh digest item for `(meta.after, meta.through]`.
+    Create(DigestItem),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -658,7 +669,8 @@ pub(crate) async fn prepare_tick(
         if stale {
             return Ok(TickPlan::Done { has_item: false });
         }
-        let mut summary = assemble(hub, cursor.through, msg.place.seq, from).await?;
+        let (mut summary, mut pruned) =
+            assemble_window(hub, cursor.through, msg.place.seq, from).await?;
         if summary.is_empty() {
             if advance_empty(hub, cursor.through, msg.place.seq).await? {
                 return Ok(TickPlan::Done { has_item: false });
@@ -667,36 +679,29 @@ pub(crate) async fn prepare_tick(
         }
         let chars = settings.tuning.title_chars as usize;
         summary.compact(chars, SUMMARY_BYTES);
-        return Ok(TickPlan::Create {
+        if summary.extra_questions == 0 {
+            pruned.clear();
+        }
+        return Ok(TickPlan::Create(DigestItem {
             after: cursor.through,
+            through: msg.place.seq,
             summary,
-        });
+            pruned,
+        }));
     }
 }
 
 /// Create the digest item planned by [`prepare_tick`], applying `hold` when a `wakes` row at
 /// stage `instead` holds the digest for the deputy.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn create_tick(
     hub: &dyn Hub,
     msg: &Message,
-    after: u64,
-    summary: Summary,
+    meta: DigestItem,
     settings: &Settings,
     queue: &Queue,
     hold: Option<&Hold>,
 ) -> hub::Result<bool> {
-    create_item(
-        hub,
-        &msg.env.id,
-        after,
-        msg.place.seq,
-        summary,
-        settings,
-        queue,
-        hold,
-    )
-    .await
+    create_item(hub, &msg.env.id, meta, settings, queue, hold).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -716,7 +721,7 @@ async fn materialize(
         .read_at(&Place::new(EVENTS, through_seq))
         .await?
         .filter(|m| m.env.id == tick_id);
-    let mut summary = assemble(hub, after_seq, through_seq, from).await?;
+    let (mut summary, mut pruned) = assemble_window(hub, after_seq, through_seq, from).await?;
     if summary.is_empty() {
         if let (Some(rules), Some(msg)) = (rules.as_ref(), tick_msg.as_ref()) {
             waker.take(rules, msg, false, false).await?;
@@ -729,6 +734,15 @@ async fn materialize(
     }
     let chars = settings.tuning.title_chars as usize;
     summary.compact(chars, SUMMARY_BYTES);
+    if summary.extra_questions == 0 {
+        pruned.clear();
+    }
+    let meta = DigestItem {
+        after: after_seq,
+        through: through_seq,
+        summary,
+        pruned,
+    };
     let waits = match (rules.as_ref(), tick_msg.as_ref()) {
         (Some(r), Some(m)) => wake::may_wait(r, m),
         _ => false,
@@ -739,17 +753,7 @@ async fn materialize(
         let guard = waker.hold_lock.lock().await;
         waker.defer_hold(tick_id);
         let hold = waker.take(rules, msg, true, true).await?;
-        let created = create_item(
-            hub,
-            tick_id,
-            after_seq,
-            through_seq,
-            summary,
-            settings,
-            queue,
-            hold.as_ref(),
-        )
-        .await?;
+        let created = create_item(hub, tick_id, meta, settings, queue, hold.as_ref()).await?;
         waker.finish_hold(tick_id);
         drop(guard);
         waker.stir.notify_one();
@@ -758,41 +762,24 @@ async fn materialize(
     if let (Some(rules), Some(msg)) = (rules.as_ref(), tick_msg.as_ref()) {
         waker.take(rules, msg, true, false).await?;
     }
-    let created = create_item(
-        hub,
-        tick_id,
-        after_seq,
-        through_seq,
-        summary,
-        settings,
-        queue,
-        None,
-    )
-    .await?;
+    let created = create_item(hub, tick_id, meta, settings, queue, None).await?;
     waker.finish_hold(tick_id);
     waker.stir.notify_one();
     Ok(created)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn create_item(
     hub: &dyn Hub,
     tick_id: &str,
-    after_seq: u64,
-    through_seq: u64,
-    summary: Summary,
+    meta: DigestItem,
     settings: &Settings,
     queue: &Queue,
     hold: Option<&Hold>,
 ) -> hub::Result<bool> {
     let now = hub.clock().now();
     let item_name = format!("{PREFIX}{tick_id}");
-    let (title, priority, link) = render(&summary, settings);
-    let meta = DigestItem {
-        after: after_seq,
-        through: through_seq,
-        summary,
-    };
+    let (after_seq, through_seq) = (meta.after, meta.through);
+    let (title, priority, link) = render(&meta.summary, settings);
     let mut item = Item::digest_at(tick_id, meta, title, priority, link, now);
     if let Some(hold) = hold.filter(|h| h.until > now) {
         item.next_at = Some(hold.until);
@@ -844,31 +831,43 @@ pub(crate) async fn prepare_send(
         return Ok(DigestSend::Send);
     }
     let mut updated = meta.summary.clone();
-    let retained_orig: HashSet<String> = updated.questions.iter().map(|q| q.id.clone()).collect();
-    let qs = &mut updated.questions;
-    prune_questions(hub, qs, meta.through).await?;
+    let mut pruned = meta.pruned.clone();
+    let retained_before: Vec<String> = updated.questions.iter().map(|q| q.id.clone()).collect();
+    prune_questions(hub, &mut updated.questions, meta.through).await?;
+    let still_open: HashSet<&str> = updated.questions.iter().map(|q| q.id.as_str()).collect();
+    for id in retained_before {
+        if !still_open.contains(id.as_str()) {
+            pruned.insert(id);
+        }
+    }
     if updated.extra_questions > 0 {
         // IDs were truncated to stay under `SUMMARY_BYTES`: re-scan the window when complete
         // so answered omitted questions are not counted; across an `EVT` gap preserve the
-        // durable stored questions and account for both open and resolved readable omitted IDs.
+        // durable stored questions and record resolved IDs in `pruned` so repeated passes
+        // never subtract the same resolved question twice.
         let scan = assemble_questions(hub, meta.after, meta.through, from).await?;
         if !scan.gapped {
             updated.questions = scan.open;
             updated.extra_questions = 0;
+            pruned.clear();
         } else {
             let ids = updated.questions.iter().map(|q| q.id.clone());
             let mut have: HashSet<String> = ids.collect();
             let mut accounted = 0;
             for q in scan.open {
-                if !retained_orig.contains(&q.id) {
+                if !pruned.contains(&q.id) && have.insert(q.id.clone()) {
+                    updated.questions.push(q);
                     accounted += 1;
                 }
-                if have.insert(q.id.clone()) {
-                    updated.questions.push(q);
-                }
             }
+            let mut bytes = pruned_bytes(&pruned);
             for id in scan.resolved {
-                if !retained_orig.contains(&id) {
+                if !have.contains(&id)
+                    && !pruned.contains(&id)
+                    && bytes + id.len() + 3 <= PRUNED_BYTES
+                {
+                    bytes += id.len() + 3;
+                    pruned.insert(id);
                     accounted += 1;
                 }
             }
@@ -877,11 +876,15 @@ pub(crate) async fn prepare_send(
         let chars = settings.tuning.title_chars as usize;
         updated.compact(chars, SUMMARY_BYTES);
     }
+    if updated.extra_questions == 0 {
+        pruned.clear();
+    }
     if updated.is_empty() {
         return Ok(DigestSend::Drop);
     }
     let (title, priority, link) = render(&updated, settings);
     let changed = updated != meta.summary
+        || pruned != meta.pruned
         || item.title != title
         || item.priority != priority
         || item.link != link;
@@ -893,6 +896,7 @@ pub(crate) async fn prepare_send(
     item.link = link;
     if let Some(meta) = item.digest.as_mut() {
         meta.summary = updated;
+        meta.pruned = pruned;
     }
     Ok(DigestSend::Updated)
 }
@@ -1074,12 +1078,24 @@ async fn assemble_questions(
 /// Scan `EVT` by place from `(after_seq, through_seq]`, skip events that already had their
 /// own immediate `doc.notifier.item.<id>` when handled, and read set-aside items from
 /// `doc.state.unit.*`.
+#[cfg(test)]
 pub(crate) async fn assemble(
     hub: &dyn Hub,
     after_seq: u64,
     through_seq: u64,
     from: Time,
 ) -> hub::Result<Summary> {
+    assemble_window(hub, after_seq, through_seq, from)
+        .await
+        .map(|(summary, _)| summary)
+}
+
+async fn assemble_window(
+    hub: &dyn Hub,
+    after_seq: u64,
+    through_seq: u64,
+    from: Time,
+) -> hub::Result<(Summary, BTreeSet<String>)> {
     let filters: Vec<String> = SCAN_FILTERS.iter().map(|s| (*s).to_owned()).collect();
     let mut at = Place::new(EVENTS, after_seq);
     let through = Place::new(EVENTS, through_seq);
@@ -1104,6 +1120,7 @@ pub(crate) async fn assemble(
     // delivered urgently already has `doc.notifier.item.<id>` on the hub, regardless of
     // later rule changes.
     let mut questions = Vec::new();
+    let mut candidates = Vec::new();
     for id in scan.p2_order {
         let Some((event_id, seat, title)) = scan.p2_map.remove(&id) else {
             continue;
@@ -1111,9 +1128,19 @@ pub(crate) async fn assemble(
         if has_item(hub, &event_id).await? {
             continue;
         }
+        candidates.push(id.clone());
         questions.push(Question { id, seat, title });
     }
     prune_questions(hub, &mut questions, through_seq).await?;
+    let still_open: HashSet<&str> = questions.iter().map(|q| q.id.as_str()).collect();
+    let mut pruned = BTreeSet::new();
+    let mut bytes = pruned_bytes(&pruned);
+    for id in candidates {
+        if !still_open.contains(id.as_str()) && bytes + id.len() + 3 <= PRUNED_BYTES {
+            bytes += id.len() + 3;
+            pruned.insert(id);
+        }
+    }
 
     let mut landings = Vec::new();
     for (event_id, line) in scan.landings {
@@ -1143,13 +1170,16 @@ pub(crate) async fn assemble(
         })
         .collect();
     let aside = read_asides(hub).await?;
-    Ok(Summary {
-        questions,
-        landings,
-        overrides,
-        aside,
-        ..Summary::default()
-    })
+    Ok((
+        Summary {
+            questions,
+            landings,
+            overrides,
+            aside,
+            ..Summary::default()
+        },
+        pruned,
+    ))
 }
 
 async fn has_item(hub: &dyn Hub, event_id: &str) -> hub::Result<bool> {
@@ -1735,6 +1765,7 @@ mod tests {
             after: 0,
             through: last_seq,
             summary,
+            pruned: BTreeSet::new(),
         };
         let mut item = Item::digest_at("tick-1", meta, title, priority, link, clock.now());
 
@@ -1755,9 +1786,12 @@ mod tests {
         assert!(matches!(res, DigestSend::Updated));
         let meta = item.digest.as_ref().unwrap();
         assert_eq!(meta.summary.extra_questions, 0);
+        assert!(meta.pruned.is_empty());
         assert_eq!(meta.summary.questions.len(), 1);
         assert_eq!(item.title, "p2 question: Question 1");
         assert_eq!(item.link, "https://console.example/#thread/q-00000001");
+        let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
+        assert!(matches!(res, DigestSend::Send));
     }
 
     #[tokio::test]
@@ -1803,6 +1837,7 @@ mod tests {
             after: 0,
             through: last_seq,
             summary,
+            pruned: BTreeSet::new(),
         };
         let mut item = Item::digest_at("tick-1", meta, title, priority, link, clock.now());
 
@@ -1881,6 +1916,7 @@ mod tests {
             after: 0,
             through: last_seq,
             summary,
+            pruned: BTreeSet::new(),
         };
         let mut item = Item::digest_at("tick-1", meta, title, priority, link, clock.now());
         let mut item_all = item.clone();
@@ -1903,9 +1939,12 @@ mod tests {
         assert!(matches!(res, DigestSend::Updated));
         let meta = item.digest.as_ref().unwrap();
         assert_eq!(meta.summary.extra_questions, 0);
+        assert!(meta.pruned.is_empty());
         assert_eq!(meta.summary.questions.len(), 1);
         assert_eq!(item.title, "p2 question: Question 1");
         assert_eq!(item.link, "https://console.example/#thread/q-00000001");
+        let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
+        assert!(matches!(res, DigestSend::Send));
 
         // Answering the retained question too drops the digest instead of sending phantom extras.
         let doc = json!({
@@ -1962,6 +2001,7 @@ mod tests {
             after: 0,
             through: last_seq,
             summary,
+            pruned: BTreeSet::new(),
         };
         let mut item = Item::digest_at("tick-2", meta, title, priority, link, clock.now());
 
@@ -1980,6 +2020,21 @@ mod tests {
         let now = clock.now();
         let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
         assert!(matches!(res, DigestSend::Updated));
+        let meta = item.digest.as_ref().unwrap();
+        assert!(meta.summary.questions.is_empty());
+        assert_eq!(meta.summary.extra_questions, 1);
+
+        // A second pass with identical EVT and thread state must not double-subtract resolved IDs.
+        let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
+        assert!(matches!(res, DigestSend::Send));
+        let meta = item.digest.as_ref().unwrap();
+        assert!(meta.summary.questions.is_empty());
+        assert_eq!(meta.summary.extra_questions, 1);
+
+        // Expiring q-00000011 too still leaves q-00000013 accounted for and extra_questions at 1.
+        bus.remove(&places[0]);
+        let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
+        assert!(matches!(res, DigestSend::Send));
         let meta = item.digest.as_ref().unwrap();
         assert!(meta.summary.questions.is_empty());
         assert_eq!(meta.summary.extra_questions, 1);
