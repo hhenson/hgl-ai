@@ -224,7 +224,7 @@ pub fn parse(
     p
 }
 
-fn shift_offsets(p: &mut Parsed, offset: u64) {
+pub(crate) fn shift_offsets(p: &mut Parsed, offset: u64) {
     if offset == 0 {
         return;
     }

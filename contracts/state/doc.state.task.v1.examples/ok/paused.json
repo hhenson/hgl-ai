@@ -1,0 +1,19 @@
+{
+  "repo": "demo",
+  "issue": 55,
+  "folded": {
+    "place": 101,
+    "id": "coord-pause-55"
+  },
+  "queue": {
+    "priority": false,
+    "created_at": "2026-12-25T08:00:00Z"
+  },
+  "state": {
+    "name": "WAITING",
+    "since": "20261226T060000Z",
+    "place": 101,
+    "for": "hold",
+    "paused": true
+  }
+}

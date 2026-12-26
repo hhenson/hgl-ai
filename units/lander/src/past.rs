@@ -33,7 +33,7 @@ impl Base {
     }
 }
 
-/// The main that a gate is asked for on. It is saved before the request leaves.
+/// The main that a gate is asked for on. Gates with live admission are saved after dispatch.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct AskedOn {
     /// The request of the ask.
@@ -44,7 +44,7 @@ pub struct AskedOn {
     /// The requests of the asks under it, if `main` is a staged merge of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub on: Vec<String>,
-    /// True only while a dispatched fresh wide request timed out without a reply or build
+    /// True only while a dispatched fresh request timed out without a reply or build
     /// record yet (e.g. still in builder admission). Inactive for ordering until promoted
     /// once a build record appears, preserving its original dispatch position ahead of later
     /// asks.

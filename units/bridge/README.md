@@ -1027,7 +1027,7 @@ under manifest read limits. `tests/contracts/workers.rs` runs one or two
 bridges with a scripted `roles` and seat adaptor. Live delivery order is
 tracked in #2538.
 
-The `integration` feature adds the contract tests that start the player's program, a
+The `integration.toml` recipe runs the contract tests that start the player's program, a
 shell or a scripted adaptor (hgl-ai#3362). The live hub test is there too.
 
 ## Replies to asks

@@ -1,6 +1,3 @@
-//! A bridge serves the control seats assigned to one host and the workers bound
-//! to it. The host loop owns admission, binding and drain decisions. Only the
-//! roles and adaptor commands run concurrently.
 mod accounts;
 mod activity;
 mod aside;
@@ -219,17 +216,26 @@ impl Bus {
         if let Some(about) = about {
             about.check().map_err(anyhow::Error::msg)?;
         }
-        let checking = self.hub.clock().now();
-        if let Some(stored) = self.hub.fetch(id).await? {
-            let kept = stored.env.about.as_ref().filter(|a| **a != empty);
-            ensure!(
-                stored.env.kind == kind
-                    && same_version(kind, stored.env.v, v)
-                    && stored.body == *body
-                    && kept == about,
-                "event id already used"
-            );
-        } else {
+        // Capture the stream position before checking absence. A send
+        // paused past the duplicate window must still lose to a takeover.
+        loop {
+            let tail = if seat.is_some() {
+                Some(self.hub.events_tail().await?.seq)
+            } else {
+                None
+            };
+            let checking = self.hub.clock().now();
+            if let Some(stored) = self.hub.fetch(id).await? {
+                let kept = stored.env.about.as_ref().filter(|a| **a != empty);
+                ensure!(
+                    stored.env.kind == kind
+                        && same_version(kind, stored.env.v, v)
+                        && stored.body == *body
+                        && kept == about,
+                    "event id already used"
+                );
+                return Ok(());
+            }
             if let Some(seat) = seat {
                 // Startup has no beat deadline. An absent event can be a day
                 // out of date by the time this host resumes after takeover.
@@ -244,9 +250,16 @@ impl Bus {
             if let Some(about) = about {
                 draft = draft.about(about.clone());
             }
-            self.hub.publish(draft).await?;
+            if let Some(seq) = tail {
+                draft = draft.expected_events_tail(seq);
+            }
+            match self.hub.publish(draft).await {
+                // Another event advanced the stream. Recheck both the
+                // retained end and the seat before trying a fresh sequence.
+                Err(kit::HubError::Conflict { .. }) if tail.is_some() => continue,
+                result => return result.map(drop).map_err(Into::into),
+            }
         }
-        Ok(())
     }
     // The kit's schema reader also checks referenced parts. Keep errors
     // independent of the contents of a role's message or a rules document.
@@ -918,3 +931,5 @@ async fn next_delivery(seats: &mut BTreeMap<String, SeatRt>) -> (String, Result<
         None => futures::future::pending().await,
     }
 }
+
+include!("../../../ci/v3-unit.rs");

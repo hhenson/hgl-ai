@@ -7,6 +7,9 @@ rust-version = "1.89"
 license = "MIT"
 publish = false
 
+[lib]
+path = "src/root.rs"
+
 [workspace]
 
 [features]
@@ -31,3 +34,18 @@ tracing = "0.1"
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 tracing-subscriber = "0.3"
+
+[[test]]
+name = "integration"
+path = "integration/integration.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "integration_contracts"
+path = "integration/contracts.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "integration_engine"
+path = "integration/engine.rs"
+required-features = ["integration"]

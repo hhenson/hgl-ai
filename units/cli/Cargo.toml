@@ -30,4 +30,5 @@ tempfile = "3"
 
 [[test]]
 name = "integration"
+path = "integration/main.rs"
 required-features = ["integration"]

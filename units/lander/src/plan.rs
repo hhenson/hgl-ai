@@ -257,8 +257,7 @@ pub struct Gate<'a> {
     pub asked: &'a Asked,
     /// The gates on earlier `main`s. `None`: only one on the staged main counts.
     pub past: Option<&'a Past<'a>>,
-    /// Pre-fetched recorded build IDs for `ask`'s `asked_at` stamp (shared across targets
-    /// of a wide ask so the builder bucket is not scanned per target or for ordinary gates).
+    /// Pre-fetched recorded build IDs for a gate with live admission, shared across targets.
     pub recorded: Option<&'a BTreeSet<String>>,
 }
 
@@ -817,7 +816,7 @@ async fn find_recorded_retry(
 
 /// Whether the builder already recorded or stated non-replaced work attributable to `ask`'s
 /// own gate request (including retries after late or refused replies) for `(unit, platform)`
-/// on `main` in this visit (`visit_after`). Used to reconcile accepted wide gates before
+/// on `main` in this visit (`visit_after`). Used to reconcile accepted gates before
 /// ordering after a crash between acceptance and journal persistence.
 pub(crate) async fn started_on(
     hub: &dyn Hub,

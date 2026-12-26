@@ -149,7 +149,7 @@ to the resolver file even when the system keeps it outside `/etc`.
 
 On Linux a sandboxed run, in every profile, can signal only its own processes and those
 of a sandbox inside it (hgl-ai#3067). A signal to any other process of the account, cap
-and the shell of its scope included, fails with `EPERM`, so a `pkill` by pattern in one
+and its scope reporter included, fails with `EPERM`, so a `pkill` by pattern in one
 turn leaves the other turns alone. Cap itself still signals the whole tree. The macOS
 profiles allow a signal to the same sandbox only. A run with no sandbox has no such limit.
 
@@ -272,10 +272,6 @@ user systemd. Set `HGL_AI_OOM_TESTS=1` for v2's optional over-limit cases.
 Inside a macOS builder the tests check the generated grants and refusal of
 nested launches. The same tests exercise live grants on an unconfined Mac.
 
-`tests.toml` runs `tests/hgl_ai_cap`, `tests/contracts`, `tests/cap` and
-`tests/integration` from an extracted pack, with `bin/hgl-ai` beside `tests/`.
-The test programs embed the contracts (`build.rs`) and `unit.toml`, so they need
-no checkout or compiler. Library cases that start a process or read live OS state
-(the process table, sessions, cgroups or this process's limits) are behind the
-integration feature in a module named `integration`: the unit and integration
-steps select them by it.
+`tests.toml` runs `tests/hgl_ai_cap` and `tests/contracts` from the normal pack.
+`integration.toml` builds the command tests and the cases that start a process
+or read live OS state. Run them with `sh ci/v3-gate.sh --integration cap`.

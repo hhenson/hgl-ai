@@ -55,6 +55,7 @@ it, and why its table was refused, or the full JSON document with
 | `reread` | `30s` | 1 s to 1 h | between two reads of this table |
 | `kept_retry` | `30s` | 1 s to 1 h | between two tries to free a checkout that a remote command may still write |
 | `owner_retry` | `30s` | 1 s to 1 h | between two tries to take a queued build, or to state what it waits for, after the hub did not answer |
+| `build_limit` | `0s` | 0 s to 7 days | from taking a slot to the result, including preparation, steps, packing and cleanup. Zero uses ten times the usual duration, with a 15 minute minimum. A change counts from the original start. |
 | `fetch_main` | `10m` | 10 s to 1 h | for one fetch of main, which other builds of the repository wait for, and of main of a pinned repository; a running fetch keeps the one it started with |
 | `remote_grace` | `10s` | 6 s to 20 s | between TERM and KILL for what a remote command left; a running command keeps the one it started with |
 | `step_output` | `5s` | 1 s to 60 s | for the rest of a remote step's output once its session has ended; an error about a missing cap result names it if it ran out |
@@ -146,6 +147,16 @@ except its steps, in `remote-commands` until their end is proven. So the
 builder and the shells end what any of them has lost. A shell needs a
 builder that has started on the remote, and is refused while one is still
 ending the commands of its predecessor.
+Local tree and checks requests also wait for a recorded launch permit.
+They run outside cap and synchronously wait for their helpers. A normal
+return and an empty process group release their record. If a request is
+interrupted, the builder keeps the record through restart. A bounded sweep
+cannot establish that a Git writer has exited. For checks the record covers
+its checkout. A tree mutation may have created a checkout whose path the
+builder never received, so it fences all checkouts on that host until
+the command is verified gone and the record settled (see [Past a stall](#past-a-stall))
+or the host restarts.
+
 A restart applies the same rule to the records of the former builder. It
 stops each cap that still runs and, on Linux, all that it finds of the
 command. A checkout is free again once cap has reported its result
@@ -189,10 +200,12 @@ becomes the exact count. Use only one spelling. Remove `step_min_jobs` from
 host files and live rules. The builder ignores it. Upgrade all recipe readers
 to schema 10 before switching recipes to `jobs`.
 
-The host's `jobs_by_step` map overrides the recipe by step name. Otherwise
-`step_jobs` supplies the count for steps without one. Its built-in default is
-two, or one on a single processor or with a one-job memory budget. An explicit
-count must fit. To replace the map for a host while the service runs, use
+The host's `jobs_by_step` map overrides the recipe by step name. For steps
+without an explicit count, the builder uses the smallest of `step_jobs`, the
+host's processor count, and the number of jobs that fit the step's memory
+budget. If `step_jobs` is unset, it defaults to two. Counts set by
+`jobs_by_step`, `jobs`, or `min_jobs` are exact and must fit. To replace the
+map for a host while the service runs, use
 
     hgl-ai rules set builder.jobs_by_step.HOST '{"test":12,"fmt":1}' --reason TEXT
 
@@ -226,7 +239,7 @@ the times in milliseconds and the positive job count.
 | `step_unmeasured_gib` | 32 | What a step without a measured run reserves if its recipe sets no `memcap_gb`: 1 to 32. |
 | `step_peak_runs` | 10 | The measured runs that count as recent, at most 1000. A very high peak drops out after that many. 0: each step reserves as before its first run. |
 | `step_peaks_kept` | 50 | The measured runs kept for each step, at most 1000 and never fewer than `step_peak_runs`. A higher value keeps more from then on; a lower one drops the oldest at the next run. |
-| `step_jobs` | 2 | Default processor count for a step. |
+| `step_jobs` | 2 | Default job count, capped by processors and the step's memory budget. |
 | `step_sdk_jobs` | 4 | The most jobs of an SDK installation. |
 | `step_max_parallel` | 8 | The steps that one build runs at a time. |
 | `step_cpu_sample_ms` | 2000, on macOS 1000 | The shortest interval of the average reading of idle cores. |
@@ -366,12 +379,29 @@ and the next one makes it good.
   out, with its `selection`, `trigger_skip` or `reason`. `total_steps` counts
   only the steps that this build runs, with the packing. `usual_ms` is the
   median time of the passes of this unit on this host with the same recipe,
-  stated before the first step. It is absent where there is none.
+  stated before the first step. It is absent where there is none. Until the
+  recipe is known the limit uses passes across recipes, or 15 minutes without
+  history. `phase` and `progress_at` track preparation and step transitions
+  through cleanup. After a minute `build status` shows `no progress for N min`.
+  Host beats and repeated admission readings do not count as progress.
 - **Ended:** `total_steps` counts all rows, those left out too, as the lander
   and deploy check. A build that a restart stopped states no total, and its
   running steps are `stopped`.
 
-A running build that waits for the same work of another build has no steps yet.
+Expiry ends the build as a host fault (`evt.builder.not_run`), eligible for
+the coordinator's automatic retry. The slot is free. The checkout stays
+reserved until its writer returns and the executor proves its commands gone.
+A stopped cap gets TERM and CONT, then KILL after `cap_grace` if still there.
+The writer keeps the live build lock through shutdown. Each cleanup attempt
+outside the build gets its own `build_limit` (15 minutes at zero). An expired
+attempt leaves the checkout for a later sweep. Remote uploads use a unique
+staging file outside the checkout. Only a recorded move after a successful
+transfer writes to the checkout. An interrupted transfer can leave its
+private `upload-<nonce>` file on the remote.
+
+A follower that gives back its checkout and place waits for its leader with
+the limit paused. It resumes with the time already spent still counted. A
+new recipe uses the unit's earlier passes until it has history of its own.
 
 ## Grants
 
@@ -669,16 +699,17 @@ has the main that it was built against.
 
 Registered plans for first units (each unit's author copies the four files unchanged):
 
-- `scheduler` (hgl-ai#5242): `tests.toml` names the library's (`hgl_ai_scheduler`),
-  `contracts` and `integration`.
-- `slack` (hgl-ai#5317): `tests.toml` names the library's (`hgl_ai_slack`),
-  `contracts` and `integration`.
-- `seat-kimi` (hgl-ai#5346): `tests.toml` names the library's (`hgl_ai_seat_kimi`)
-  and `seat`.
+- `scheduler` (hgl-ai#5242): `tests.toml` names the library's (`hgl_ai_scheduler`)
+  and `contracts`.
+- `slack` (hgl-ai#5317): `tests.toml` names the library's (`hgl_ai_slack`)
+  and `contracts`.
+- `seat-kimi` (hgl-ai#5346): `tests.toml` names the library's (`hgl_ai_seat_kimi`).
 - `watcher` (hgl-ai#5243, for #2399): `tests.toml` names the library's
-  (`hgl_ai_watcher`), `unit`, `contracts` and `integration`; `unit.toml` lists the
+  (`hgl_ai_watcher`), `unit` and `contracts`. `unit.toml` lists the
   documents that a stall comes from, with `doc.scheduler.heartbeat` for
   `scheduler_stale`.
+
+Each unit names its integration programs in its separate `integration.toml`.
 
 The rules come from v2 at `9fb8f993` (`crates/build-client/src/recipe.rs`, and the
 prepare steps in `crates/build/src/driver.rs`), where a recipe is read from main
@@ -810,7 +841,13 @@ a step.
 
 A C++ step can opt into ccache. Each call is keyed on its preprocessed source, so a hit
 still runs the preprocessor. A build never waits for a lock of the store of seeds: while
-another build has it, this one goes on without a seed, or keeps no candidate.
+another build has it, this one goes on without a seed, or keeps no candidate. A passing
+`gate`, `ready`, `artifact` or `release` build on the unmodified landed recipe publishes
+its cache as a candidate; the next build whose fetched `main` first-parent history holds
+that tree promotes it to the lane's seed (#5707). Each seed lives sealed read-only under
+`<root>/cxx-store/entry-<nonce>/cache`, outside every job and checkout, and `cap` grants
+later steps read-only access to that directory alone (`--readable`, never `--writable`,
+under Landlock on Linux and Seatbelt on macOS).
 
 Operator rule (#3101, #3894): on a builder host, or anywhere its steps can
 reach, run no server that starts programs for a client it does not
@@ -966,10 +1003,10 @@ and child programs with the kit's hub in memory. The cap,
 checks and tree programs are fixtures. On Linux some tests build
 `units/cap` from this tree and run under it. One of them, the dependency fetch, runs on
 macOS too. In a builder step there, which is under a Seatbelt profile already, it only
-checks that cap refuses a second one (hgl-ai#5198). GitHub's macOS `test` job in
+checks that cap refuses a second one (hgl-ai#5198). A manual run of GitHub's macOS `test` job in
 `.github/workflows/ci.yml` runs it whole outside any profile (hgl-ai#5212). By hand on a
 Mac, outside any profile, in `units/builder`:
-`cargo test --locked --features integration --lib real_cap_`.
+`cargo test --locked --features integration --test integration_engine real_cap_`.
 One test needs live JetStream.
 The two-instance tests use independent roots and simulated Linux and
 macOS execution platforms. They exercise both delivery orders, recovery
@@ -987,7 +1024,7 @@ landings whose version is not the head, with a gate and a repeated
 request for each. It starts the packed programs on a live hub, puts the
 first back after the second, and reads each `up` and health. It runs on
 Linux only, as `usage` has no macOS build. It needs
-`nats-server` and the checkout, so it is a target of its own (`stamp`)
+`nats-server` and the checkout, so it is a target of its own (`integration_stamp`)
 that `tests.toml` does not name. The same target builds the kit and the
 contracts of this tree by their plans and runs each suite from its pack, with
 the checkout gone.

@@ -1,0 +1,9 @@
+{
+  "repo": "demo",
+  "started_at": "20261226T060000Z",
+  "ended": {
+    "at": "20261226T060500Z",
+    "result": "passed",
+    "count": 1
+  }
+}

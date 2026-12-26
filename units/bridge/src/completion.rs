@@ -1063,6 +1063,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_suspended_publisher_cannot_repeat_an_end_after_takeover() {
+        for at_send in [false, true] {
+            suspended_publisher(at_send).await;
+        }
+    }
+
+    async fn suspended_publisher(at_send: bool) {
         let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
         let first = Bus {
             hub: p.connect("bridge.first"),
@@ -1098,8 +1104,12 @@ mod tests {
             value: value.clone(),
             writing: None,
         };
-        // The event lookup and the seat read have both observed the old state.
-        let gate = p.hub.gate(&format!("get:{name}"));
+        let gate = if at_send {
+            // Both checks have passed. Only the storage condition remains.
+            p.hub.gate("publish:evt.bridge.turn")
+        } else {
+            p.hub.gate(&format!("get:{name}"))
+        };
         let pending = tokio::spawn(async move { publish_owed(&first, &mut old).await });
         gate.reached().await;
         p.clock.advance(chrono::Duration::minutes(2));
@@ -1116,7 +1126,22 @@ mod tests {
             value,
             writing: None,
         };
-        publish_owed(&second, &mut live).await.unwrap();
+        // A different event can also advance the tail. The current
+        // holder must retry that conflict and finish marking its end.
+        let sending = p.hub.gate("publish:evt.bridge.turn");
+        let advance_tail = async {
+            sending.reached().await;
+            let body = json!({"seat":seat,"note":"other","state":"taken",
+                "kind":"note.distil","sender":"coordinator"});
+            second
+                .hub
+                .publish(Draft::new("evt.bridge.note", body).id("other-taken"))
+                .await
+                .unwrap();
+            sending.open();
+        };
+        let (published, ()) = tokio::join!(publish_owed(&second, &mut live), advance_tail);
+        published.unwrap();
         p.clock.advance(chrono::Duration::hours(25));
         gate.open();
         assert!(pending.await.unwrap().is_err());

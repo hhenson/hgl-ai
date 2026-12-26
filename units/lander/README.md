@@ -48,13 +48,10 @@ One loop for each repository of the landing settings, beside the kit's service:
 4. **Gate.** The asks that lack only their gate, and whose gate can be
    planned, get a `req.builder.run` for each target on each platform
    ([below](#what-is-proved)), in queue order, up to `figures.gates_ahead` asks at once
-   ([below](#gates-ahead)). Where no fresh wide gate is in the round, the requests leave
-   together once each gate's `main` is saved. Where a fresh wide gate is in the round,
-   the asks leave in segments ending after each run of fresh wide asks: non-wide and
-   already-begun gates in a segment are saved first, the segment's requests leave
-   together, and any accepted or recorded fresh wide gates are saved before the next
-   segment is saved or sent (and reconciled from recorded builds of that request after a
-   stop). The
+   ([below](#gates-ahead)). Requests leave together in segments ending after each run of
+   fresh wide or repository-only gates. For those the lander rechecks live admission just
+   before sending. Other gates in the segment have their `main` saved first. Accepted fresh
+   gates are saved before the next segment and recovered from recorded builds after a stop. The
    request ID follows from the ask, head, visit to that head, `main`, unit,
    platform and any replaced build, so a restart repeats the request instead
    of adding one. Work is replaced when its own record or that of the work it
@@ -966,6 +963,7 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `figures.retry_seconds` | 30 | wait after an error |
 | `figures.ask_seconds` | 30 | wait for a gate request or cancellation reply |
 | `figures.gates_ahead` | 6 | how many asks have a gate under way [at once](#gates-ahead), at least 1. With 1 only the first in line, and those that no builder took before. The builder's own limits say what runs |
+| `figures.batch` | 1 | set to 0 to hold new gates in repositories whose only unit is `repository`. Asks wait and line 5 names the setting. Gates under way can finish |
 | `figures.stack_ahead` | 0 | on how many changes ahead of it a gate [may stand](#a-gate-on-top-of-those-ahead). With 0 on none |
 | `figures.risk_seconds` | 60 | wait for the forge to read the risk again, never past the lease |
 | `figures.git_seconds` | 60 | limit of one Git command |
