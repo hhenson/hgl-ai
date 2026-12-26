@@ -30,18 +30,6 @@ fn sol_then(
     Ok(())
 }
 
-async fn dispatch(journal: &mut Journal, r: &Rig, peers: &Peers, through: u64) -> Result<()> {
-    journal
-        .attempt(
-            &r.remote,
-            r.staged.clone(),
-            r.mark.clone(),
-            &peers.gate(),
-            async || Ok(through),
-        )
-        .await
-}
-
 async fn landed_review(journal: &mut Journal, r: &Rig, hub: &dyn Hub) -> Result<Value> {
     let id = journal.record().unwrap().landed_id();
     journal.finish(&r.remote).await?;

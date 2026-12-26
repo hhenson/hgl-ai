@@ -113,7 +113,14 @@ impl Remotes {
         self.empty_commit(&attempt.message()?, parents).await
     }
 
-    async fn current_mark(&self) -> Result<Option<String>> {
+    pub(crate) async fn required_main(&self) -> Result<String> {
+        self.ws
+            .fetch_ref_history(&self.forge, MAIN, "refs/hgl/main")
+            .await?
+            .context("main is absent")
+    }
+
+    pub(crate) async fn current_mark(&self) -> Result<Option<String>> {
         self.ws
             .fetch_ref_history(&self.forge, MARK, "refs/hgl/mark")
             .await
@@ -499,11 +506,7 @@ impl Remotes {
     }
 
     pub(crate) async fn on_primary(&self, staged: &Staged) -> Result<bool> {
-        let main = self
-            .ws
-            .fetch_ref_history(&self.forge, MAIN, "refs/hgl/main")
-            .await?
-            .context("main is absent")?;
+        let main = self.required_main().await?;
         ensure!(full_head(&staged.merge), "invalid staged merge");
         if !self.ws.is_ancestor(&staged.merge, &main).await? {
             return Ok(false);
@@ -520,11 +523,7 @@ impl Remotes {
         if self.identity().await? != primary {
             return Ok(());
         }
-        let main = self
-            .ws
-            .fetch_ref_history(&self.forge, MAIN, "refs/hgl/main")
-            .await?
-            .context("main is absent")?;
+        let main = self.required_main().await?;
         if !self.ws.is_ancestor(merge, &main).await? {
             return Ok(());
         }

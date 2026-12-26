@@ -468,7 +468,7 @@ async fn a_place_that_another_instance_gave_is_not_given_twice() {
     let other = {
         let (p, ctx) = (p.clone(), ctx.clone());
         async move {
-            let m = serde_json::to_vec(&labelled()).unwrap();
+            let m = serde_json::to_vec(&*LABELLED).unwrap();
             let m = Message::decode(&m, Place::new("EVT", 1)).unwrap();
             let known = bind_requests(&p).len();
             for (seq, issue) in [(12, 88), (13, 99)] {
