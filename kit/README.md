@@ -275,8 +275,8 @@ ready_every = "5s"   # the default; from 1s to 60s
   until someone mends it does not stay up under `Type=notify`, and its own way out is not
   served for longer than that.
 - `command::main` takes `NOTIFY_SOCKET` out of the environment, so no program that the
-  service starts has it. A program with a `main` of its own passes it on; systemd drops what
-  such a child sends (`NotifyAccess=main`, the default of `Type=notify`).
+  service starts has it. A custom `main` can call `unsafe { service::take_socket() }`
+  before starting any other thread.
 - `Service::notify_socket` gives a test its own socket.
 - A program that runs without a `Service`, such as deploy's agent, awaits
   `service::tell_ready` beside its work, once it does that work. It asks no health. A notice
@@ -458,7 +458,8 @@ For a command that supplies its own streams or maps parse errors by verb, call
 `command::parse_process(args, stdin)`, map the result and pass it along with
 the arguments and streams to `command::run_parsed`. Wrapping a parse error in
 `WithValue` gives exit 1 and a result, even for a missing flag value.
-`parse_process` fills `ctx.env` as `command::main` does. For tests,
+`parse_process` omits `NOTIFY_SOCKET` from `ctx.env` and leaves the process environment
+unchanged. Give a child `env_clear().envs(&ctx.env)`. For tests,
 `command::parse` leaves `ctx.env` empty.
 
 Give `parse_process` the full request stream. It checks `--request -` against
