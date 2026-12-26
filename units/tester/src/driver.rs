@@ -131,7 +131,7 @@ pub struct Options {
     /// Usual duration of each step in ms, from prior passes on this host.
     pub step_usual_ms: BTreeMap<String, u64>,
     /// Shared step-duration table updated as passing single-execution steps complete.
-    pub step_times: Option<Arc<std::sync::Mutex<times::StepTimes>>>,
+    pub(crate) step_times: Option<Arc<std::sync::Mutex<times::StepTimes>>>,
     /// Scope key under which this run records completed passing step durations.
     pub time_scope: String,
     /// Environment of every step, before the recipe's (the caller's build variables).
