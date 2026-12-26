@@ -723,6 +723,11 @@ async fn a_record_states_how_long_such_a_build_usually_takes() {
         };
         assert_eq!(last["status"], "pass", "{last}");
         assert!(last["reused"].is_null(), "{last}");
+        assert!(
+            last["wall_ms"].is_u64(),
+            "completed build {id} expected numeric wall_ms, got {}",
+            last["wall_ms"]
+        );
         assert_eq!(early, !usual.is_null() && !lost, "{id}");
         site.worker.drained().await;
         if let Some(ms) = sample {

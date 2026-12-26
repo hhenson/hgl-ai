@@ -55,35 +55,53 @@ fn starts_process(body: &str, base: usize, imports: &Imports) -> bool {
     if constructors.is_empty() {
         return false;
     }
-    // Track simple local bindings through nested blocks. A new binding hides
-    // the outer receiver until its block ends. Assignment updates it in place.
-    let token = re!(r"[{}]|\b(let\s+(?:mut\s+)?)?(\w+)\s*([=.])");
-    let mut scopes = vec![BTreeMap::new()];
+    // The old receiver is still in scope in the initializer. Publish a
+    // binding at its semicolon, not at a semicolon in a nested block.
+    #[derive(Default)]
+    struct Scope<'a> {
+        bindings: BTreeMap<&'a str, bool>,
+        pending: Option<(&'a str, bool)>,
+    }
+    let token = re!(r"(?x)
+        [{};]
+        | \blet\s+(?:mut\s+)?(\w+)(?:\s*:\s*(?:\w+\s*::\s*)*\w+)?\s*=
+        | \b(\w+)\s*([=.])
+    ");
+    let mut scopes = vec![Scope::default()];
     for item in token.captures_iter(body) {
         let whole = item.get(0).unwrap();
         match whole.as_str() {
-            "{" => scopes.push(BTreeMap::new()),
+            "{" => scopes.push(Scope::default()),
             "}" => {
                 scopes.pop();
             }
+            ";" => {
+                let scope = scopes.last_mut().unwrap();
+                if let Some((name, command)) = scope.pending.take() {
+                    scope.bindings.insert(name, command);
+                }
+            }
             _ => {
-                let name = item.get(2).unwrap().as_str();
                 let rest = &body[whole.end()..];
+                let is_command = || constructors.contains(&(body.len() - rest.trim_start().len()));
+                if let Some(name) = item.get(1) {
+                    scopes.last_mut().unwrap().pending = Some((name.as_str(), is_command()));
+                    continue;
+                }
+                let name = item.get(2).unwrap().as_str();
                 if &item[3] == "." {
-                    if scopes.iter().rev().find_map(|s| s.get(name)) == Some(&true)
+                    if scopes.iter().rev().find_map(|s| s.bindings.get(name)) == Some(&true)
                         && launches(&body[whole.end() - 1..])
                     {
                         return true;
                     }
-                } else if !rest.starts_with(['=', '>']) {
-                    let is_command = constructors.contains(&(body.len() - rest.trim_start().len()));
-                    if item.get(1).is_some() {
-                        scopes.last_mut().unwrap().insert(name, is_command);
-                    } else if let Some(value) =
-                        scopes.iter_mut().rev().find_map(|s| s.get_mut(name))
-                    {
-                        *value = is_command;
-                    }
+                } else if !rest.starts_with(['=', '>'])
+                    && let Some(value) = scopes
+                        .iter_mut()
+                        .rev()
+                        .find_map(|s| s.bindings.get_mut(name))
+                {
+                    *value = is_command();
                 }
             }
         }
@@ -179,20 +197,61 @@ pub(super) fn check(unit: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn paused(code: &str) -> Option<usize> {
+        violation(&format!(
+            "#[tokio::test(start_paused = true)] async fn case() {{ {code} }}"
+        ))
+    }
+
+    #[test]
+    fn a_shadowing_initializer_still_uses_the_command() {
+        assert_eq!(
+            paused(r#"let mut c = Command::new("git"); let c = c.output().unwrap();"#),
+            Some(1)
+        );
+        assert_eq!(
+            paused(
+                "let c = Command::new(tool); let c = { let arg = name(); c.arg(arg).status() };"
+            ),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_typed_binding_keeps_the_command() {
+        assert_eq!(
+            paused(r#"let mut c: Command = Command::new("git"); c.spawn();"#),
+            Some(1)
+        );
+        assert_eq!(
+            paused(
+                "use std::process::Command as Cmd; let mut c: std::process::Command = Cmd::new(tool); c.output();"
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            paused(
+                "let mut c: Command = Command::new(tool); let c: Response = response; c.status();"
+            ),
+            None
+        );
+    }
+
     #[test]
     fn only_the_current_binding_can_start_a_command() {
-        let run = |code: &str| {
-            violation(&format!(
-                "#[tokio::test(start_paused = true)] async fn case() {{ {code} }}"
-            ))
-        };
         let bind = r#"let mut c = Command::new("git");"#;
-        assert_eq!(run(&format!("{bind} c.arg(\"status\").output();")), Some(1));
-        assert_eq!(run(&format!("{bind} let c = response; c.status();")), None);
-        assert_eq!(run(&format!("{bind} c = response; c.status();")), None);
-        assert_eq!(run(&format!("{{ {bind} }} c.status();")), None);
         assert_eq!(
-            run(&format!(
+            paused(&format!("{bind} c.arg(\"status\").output();")),
+            Some(1)
+        );
+        assert_eq!(
+            paused(&format!("{bind} let c = response; c.status();")),
+            None
+        );
+        assert_eq!(paused(&format!("{bind} c = response; c.status();")), None);
+        assert_eq!(paused(&format!("{{ {bind} }} c.status();")), None);
+        assert_eq!(
+            paused(&format!(
                 "{bind} {{ let c = response; c.status(); }} c.spawn();"
             )),
             Some(1)
