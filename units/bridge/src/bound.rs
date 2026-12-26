@@ -1715,7 +1715,7 @@ pub(super) async fn fence_ready(bus: &Bus, turn: &str, tail: u64) -> Result<()> 
         Err(kit::HubError::Conflict { .. }) => bus.hub.events_tail().await?.seq,
         Err(error) => return Err(error.into()),
     };
-    ensure!(through > tail, "EVT has not passed Ready reservation {tail}");
+    ensure!(through > tail, "Ready slot still open after {tail}");
     Ok(())
 }
 

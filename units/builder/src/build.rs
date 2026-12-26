@@ -586,8 +586,7 @@ impl AdmissionBlock {
 
 /// A step waiting at the builder's step pool and the pool it last saw (hgl-ai#2904).
 /// A figure the check did not measure is absent: its gate or sample failed, the
-/// host has no MemAvailable reading or measured idle cores (macOS gives the pool
-/// limit and may give a fixed CPU share), or no running step's RSS could be read.
+/// host has no MemAvailable reading, or no running step's RSS could be read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdmissionWait {
     /// Other ready steps in this build waiting for admission, by name.
@@ -596,9 +595,6 @@ pub struct AdmissionWait {
     /// Jobs held at admission, keyed by run ID and step name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub held_jobs: BTreeMap<String, usize>,
-    /// Unassigned processors when a shortage of jobs pauses admission.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub free_jobs: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jobs: Option<usize>,
     pub step: String,
@@ -623,8 +619,6 @@ pub struct AdmissionWait {
     /// MemAvailable less the host reserve and the share of expected growth held back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub idle_cores: Option<u32>,
 }
 
 fn is_zero(n: &u32) -> bool {

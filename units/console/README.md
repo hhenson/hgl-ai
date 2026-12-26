@@ -37,7 +37,9 @@ a search of the threads, which changes nothing.
   - Each machine in short, from `doc.bridge.load`: CPU, memory and disk in use, with a bar for
     each volume that the bridge names (`now.volumes`), else one for the work root's. The hub's
     machine has the hub's store too (`hub_store`): used, limit, and the level as the bridge
-    states it, which is `doctor`'s.
+    states it, which is `doctor`'s. The machine also shows load and the builder and tester
+    queues, with slots in use, total slots, work waiting and CPUs per step from
+    `doc.builder.resources` and `doc.tester.resources`.
 - **The chat**, on the first screen and at the end of each thread (below).
 - **Questions**, from `doc.owner.thread`: a card for each, with the options, what follows
   from each, which is recommended and why. Those that hold up a task come first, then the

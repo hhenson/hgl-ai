@@ -1742,7 +1742,11 @@ mod tests {
         r.state(T1, start).await;
         let gone = r.decide(1).await;
         // Takeover stopped between closing the slot and saving the binding.
-        bound::fence_ready(&r.ways.bus, T1, gone.seq).await.unwrap();
+        let successor = Bus {
+            hub: r.p.connect("bridge.second"),
+            ..r.ways.bus.clone()
+        };
+        bound::fence_ready(&successor, T1, gone.seq).await.unwrap();
         r.p.hub.remove(&gone);
         let mut raw = bad();
         raw["turn"] = json!({"id":T1});

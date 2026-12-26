@@ -393,7 +393,7 @@ impl Handler {
 
     /// Reserve the next EVT place under the same revision that a bind must
     /// replace. If the bind wins, the reservation fails. If we win, the bind
-    /// waits for EVT to pass this tail (see bound::save_binding). Even a
+    /// closes any open slot first (see bound::save_binding). Even a
     /// publish delayed in transit then cannot first append after displacement.
     async fn publish_ready(&self, draft: Draft) -> Result<()> {
         for _ in 0..READY_ATTEMPTS {

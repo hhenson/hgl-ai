@@ -3,15 +3,17 @@
 //! Its builds are frozen in the delivery. Their recipes come from builders
 //! that can be slow or away, so the worker reads those after it.
 //! Where each host has its own tester, each platform has its own plan. It is
-//! the tester's that saved it first, and is nothing to the others.
+//! claimed by a compatible tester, which keeps it through replay.
 use super::*;
 
 const PLANS: &str = "doc.tester.nightly.";
 // Where a plan stands. One of an older tester has no state, and its runs are
 // final.
+const SELECTING: &str = "selecting";
 const CHOOSING: &str = "choosing";
 const QUEUING: &str = "queuing";
 const QUEUED: &str = "queued";
+const REFUSED: &str = "refused";
 
 impl Worker {
     pub(super) async fn plan_night(&self, h: &dyn Hub, m: &Message) -> Result<()> {
@@ -29,15 +31,20 @@ impl Worker {
         let tick = json!({"env":m.env.fixed(),"body":m.body});
         // Nothing here waits for a hub that is away. The kit gives the tick
         // again, and takes requests until then.
-        let saved = match h.doc_get(&name).await? {
+        let platform = json!({"platform":self.lane.here.platform,"arch":self.lane.here.arch});
+        let saved = match self.existing_or_peer_claim(h, &name, &platform).await? {
             Some(doc) => doc.value,
             None => {
-                let runs = select(h, &self.lane, m).await?;
-                let plan = json!({"tick":tick,"host":host,"runs":runs,"state":CHOOSING});
-                if serde_json::to_vec(&plan)?.len() > hgl_ai_kit::hub::nats::MAX_DOC_BYTES {
-                    let why = "nightly plan exceeds hub document limit";
-                    return Err(Refusal(why.into()).into());
-                }
+                // Claim the platform before reading any build. A single shared
+                // identity still commits its selection in the original create.
+                let plan = if h.host().is_some() {
+                    // The fixed envelope omits time, which next_id needs on recovery.
+                    json!({"tick":tick,"host":host,"state":SELECTING,
+                        "time":utc_stamp(m.env.time),"place":m.place})
+                } else {
+                    select(h, &self.lane, m, &tick).await?
+                };
+                let plan = checked(plan)?;
                 match h.doc_create(&name, plan.clone()).await {
                     Ok(_) => plan,
                     Err(e @ (HubError::Conflict { .. } | HubError::Unreachable { .. })) => {
@@ -49,9 +56,51 @@ impl Worker {
         };
         ensure!(saved["tick"] == tick, "tick id names another nightly");
         if self.owns(&saved) && saved["state"] != QUEUED {
+            if saved["state"] == REFUSED {
+                return Err(Refusal(field(&saved, "reason")?.into()).into());
+            }
+            if saved["state"] == SELECTING {
+                self.freeze_night(h, &name).await?;
+            }
             self.queue_night(name);
         }
         Ok(())
+    }
+
+    /// Delivery and startup recovery can meet on the same claim. Only the
+    /// owner scans, and after the revision changes neither path scans again.
+    async fn freeze_night(&self, h: &dyn Hub, name: &str) -> Result<()> {
+        let _guard = self.queues.get(name.to_owned()).acquire_owned().await?;
+        let doc = h.doc_get(name).await?.context("missing nightly claim")?;
+        ensure!(self.owns(&doc.value), "nightly owner changed");
+        if doc.value["state"] == REFUSED {
+            return Err(Refusal(field(&doc.value, "reason")?.into()).into());
+        }
+        if doc.value["state"] != SELECTING {
+            return Ok(());
+        }
+        let tick = &doc.value["tick"];
+        let mut env = tick["env"].clone();
+        env["time"] = doc.value["time"].clone();
+        let m = Message {
+            env: serde_json::from_value(env)?,
+            body: tick["body"].clone(),
+            place: serde_json::from_value(doc.value["place"].clone())?,
+        };
+        match select(h, &self.lane, &m, tick).await.and_then(checked) {
+            Ok(plan) => {
+                h.doc_update(name, plan, doc.revision).await?;
+                Ok(())
+            }
+            // An oversized selection must not become an endless recovery job.
+            Err(e) if e.is::<Refusal>() => {
+                let refused = json!({"tick":tick,"host":self.lane.cfg.host,
+                    "state":REFUSED,"reason":e.to_string()});
+                h.doc_update(name, refused, doc.revision).await?;
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Finish a saved plan beside the service. Like a run it is active until
@@ -83,6 +132,20 @@ impl Worker {
     async fn finish_night(&self, h: &dyn Hub, name: &str, cancel: &Cancel) -> Result<()> {
         loop {
             let mut doc = h.doc_get(name).await?.context("missing nightly plan")?;
+            if doc.value["state"] == REFUSED {
+                return Ok(());
+            }
+            if doc.value["state"] == SELECTING {
+                tokio::select! {
+                    biased;
+                    _ = cancelled(cancel) => return Ok(()),
+                    result = self.freeze_night(h, name) => match result {
+                        Err(e) if e.is::<Refusal>() => return Ok(()),
+                        other => other?,
+                    },
+                }
+                continue;
+            }
             let runs: Vec<Value> = serde_json::from_value(doc.value["runs"].clone())?;
             let next = match doc.value["state"].as_str() {
                 Some(QUEUED) => return Ok(()),
@@ -126,7 +189,10 @@ impl Worker {
             let Some(doc) = h.doc_get(&name).await? else {
                 continue;
             };
-            let open = matches!(doc.value["state"].as_str(), Some(CHOOSING | QUEUING));
+            let open = matches!(
+                doc.value["state"].as_str(),
+                Some(SELECTING | CHOOSING | QUEUING)
+            );
             if open && self.owns(&doc.value) {
                 self.queue_night(name);
             }
@@ -140,8 +206,15 @@ fn why(e: &anyhow::Error) -> String {
     crate::redact::single_line(&crate::recipe::told(e), HUB_MESSAGE)
 }
 
+fn checked(plan: Value) -> Result<Value> {
+    if serde_json::to_vec(&plan)?.len() > hgl_ai_kit::hub::nats::MAX_DOC_BYTES {
+        return Err(Refusal("nightly plan exceeds hub document limit".into()).into());
+    }
+    Ok(plan)
+}
+
 /// A run for the newest whole artifact of each unit.
-async fn select(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Vec<Value>> {
+async fn select(h: &dyn Hub, lane: &Lane, m: &Message, tick: &Value) -> Result<Value> {
     let mut newest = std::collections::BTreeMap::new();
     for name in h.doc_keys(lane::BUILDS).await? {
         let Some(doc) = h.doc_get(&name).await? else {
@@ -188,7 +261,7 @@ async fn select(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Vec<Value>> {
         Worker::check_submission(&run).map_err(refusal)?;
         runs.push(run);
     }
-    Ok(runs)
+    Ok(json!({"tick":tick,"host":lane.cfg.host,"runs":runs,"state":CHOOSING}))
 }
 
 /// Keep the runs whose artifact has a test for the night.
