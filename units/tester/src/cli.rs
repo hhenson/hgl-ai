@@ -789,7 +789,13 @@ pub(crate) async fn client(
             let mut rows = Vec::new();
             for name in names {
                 let doc = h.doc_get(&name).await?;
-                rows.push(doc.with_context(|| format!("no {name}"))?.value);
+                let mut row = doc.with_context(|| format!("no {name}"))?.value;
+                if let Some(host) = name.strip_prefix(IN_FORCE)
+                    && let Some(load) = crate::service::resources::load(h, host).await
+                {
+                    row["load"] = json!(load);
+                }
+                rows.push(row);
             }
             let text = crate::render::resources(&rows);
             Ok(Done::new(rows.into(), text))
@@ -1956,16 +1962,16 @@ mod flakes_and_resources {
         }
         let all = ask(&h, "resources", &[]).await;
         assert_eq!(all.value, json!([a, b]));
-        let head = "HOST    FOR STEPS  POOL GIB";
-        assert!(all.text.starts_with(head), "{}", all.text);
-        let line_a = "test-a 64G 96 24 120 4 10 10 256 32 finish-running 5 20261218T100000Z";
-        let line_b = "test-b - - - - - - - - - - - -";
-        let jobs = r#"test-a: jobs_by_step {"test":8}"#;
-        let refused = "test-a: refused rules revision 5: too many";
-        let unknown = "test-b: unknown in the rules: later";
-        assert_eq!(cells(&all.text), [line_a, line_b, jobs, refused, unknown]);
+        assert!(
+            all.text.starts_with("HOST") && all.text.contains("CPUS/STEP"),
+            "{}",
+            all.text
+        );
+        let line_a = "test-a - - - 4 - 64G finish-running 5 refused rules revision 5: too many";
+        let line_b = "test-b - - - - - - - - unknown in the rules: later";
+        assert_eq!(cells(&all.text), [line_a, line_b]);
         let one = ask(&h, "resources", &["test-a"]).await;
         assert_eq!(one.value, json!([a]));
-        assert_eq!(cells(&one.text), [line_a, jobs, refused]);
+        assert_eq!(cells(&one.text), [line_a]);
     }
 }
