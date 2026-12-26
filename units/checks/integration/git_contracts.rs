@@ -462,6 +462,7 @@ fn check_payload_removal(suffix: &str, setup: impl FnOnce(&Fixture)) {
         repo.git(&args);
     };
     remove(&unused, "contracts/demo/unused.v1.examples");
+    assert!(validate().is_empty());
     run(&repo, 0, &["contracts: pass"]);
     remove(&payload, "contracts/demo/payload.v1.examples");
     let errors = validate();
