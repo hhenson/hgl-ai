@@ -509,12 +509,16 @@ impl TreeGit {
     }
 
     /// [`Git::read_env`] in the checkout at `cwd`.
-    pub(crate) fn read<T>(
+    pub(crate) fn read<I, S, T>(
         &self,
         cwd: &Path,
-        args: &[String],
+        args: I,
         read: impl FnOnce(&mut dyn BufRead) -> std::io::Result<T>,
-    ) -> Result<T> {
+    ) -> Result<T>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let (args, vars) = self.args_env(cwd, args, &[])?;
         let vars: Vec<_> = vars
             .iter()

@@ -349,6 +349,7 @@ async fn a_note_moved_away_and_back_has_one_turn() {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_moved_reply_with_an_end_ends_its_wait_at_the_seat_whose_hold_ends() {
+    let _tree = scope::shared(&contracts(), false);
     let task = || Some(json!({"repo":"demo","issue":12}));
     for (task, end) in [
         (None, "turn"),
