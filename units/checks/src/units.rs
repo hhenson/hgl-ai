@@ -1425,6 +1425,25 @@ fn submodule_stem(rel: &str) -> Option<&str> {
     file.strip_suffix(".rs")
 }
 
+/// Decode a Rust string literal (plain or raw, e.g. `"linux"` or `r"linux"`) used as a
+/// `cfg(key = value)` operand. Returns `None` for non-literals or malformed spellings.
+fn decode_cfg_str(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if !(raw.starts_with('"') || raw.starts_with("r\"") || raw.starts_with("r#")) {
+        return None;
+    }
+    let (_, masked) = rust_source::strip_comments(raw);
+    if !masked.trim().is_empty() {
+        return None;
+    }
+    let mut lits = rust_source::string_literals(raw);
+    if lits.len() == 1 {
+        Some(lits.remove(0).1)
+    } else {
+        None
+    }
+}
+
 /// Whether a `cfg(...)` predicate excludes Windows (so backslashes are literal Unix chars).
 fn cfg_excludes_windows(pred: &str) -> bool {
     let pred = pred.trim();
@@ -1438,9 +1457,10 @@ fn cfg_excludes_windows(pred: &str) -> bool {
         if inner == "windows" {
             return true;
         }
-        if let Some((key, val)) = inner.split_once('=') {
-            let (k, v) = (key.trim(), val.trim().trim_matches('"'));
-            return matches!(k, "target_os" | "target_family") && v == "windows";
+        if let Some((key, val)) = inner.split_once('=')
+            && let Some(v) = decode_cfg_str(val)
+        {
+            return matches!(key.trim(), "target_os" | "target_family") && v == "windows";
         }
         return false;
     }
@@ -1457,9 +1477,14 @@ fn cfg_excludes_windows(pred: &str) -> bool {
         let parts = rust_source::split_predicates(args);
         return !parts.is_empty() && parts.into_iter().all(cfg_excludes_windows);
     }
-    if let Some((key, val)) = pred.split_once('=') {
-        let (k, v) = (key.trim(), val.trim().trim_matches('"'));
-        let unix_os = matches!(v, "linux" | "macos" | "freebsd" | "netbsd" | "openbsd");
+    if let Some((key, val)) = pred.split_once('=')
+        && let Some(v) = decode_cfg_str(val)
+    {
+        let k = key.trim();
+        let unix_os = matches!(
+            v.as_str(),
+            "linux" | "macos" | "freebsd" | "netbsd" | "openbsd"
+        );
         return (k == "target_family" && v == "unix") || (k == "target_os" && unix_os);
     }
     false
@@ -1507,20 +1532,21 @@ fn cfg_holds_on(pred: &str, os: Platform, arch: Arch) -> Option<bool> {
         return all_false.then_some(false);
     }
     if let Some((key, val)) = pred.split_once('=') {
-        let (k, v) = (key.trim(), val.trim().trim_matches('"'));
+        let k = key.trim();
+        let v = decode_cfg_str(val)?;
         return match k {
-            "target_family" => Some(match v {
+            "target_family" => Some(match v.as_str() {
                 "unix" => matches!(os, Platform::Linux | Platform::Macos),
                 "windows" => os == Platform::Windows,
                 _ => false,
             }),
-            "target_os" => Some(match v {
+            "target_os" => Some(match v.as_str() {
                 "linux" => os == Platform::Linux,
                 "macos" => os == Platform::Macos,
                 "windows" => os == Platform::Windows,
                 _ => false,
             }),
-            "target_arch" => Some(match v {
+            "target_arch" => Some(match v.as_str() {
                 "x86_64" => arch == Arch::X86_64,
                 "aarch64" => arch == Arch::Aarch64,
                 _ => false,
@@ -2169,18 +2195,21 @@ fn product_groups(
 }
 
 /// Resolve a `Command` or `CmdAlias` chain inside a single correlated world, returning
-/// `(resolved_cmd_key, any_key_in_chain_overflowed)`.
+/// `(resolved_cmd_key, any_key_in_chain_overflowed, visited_chain_keys)`.
 fn resolve_cmd_in_world(
     world: &WorldMap,
     start_key: &VarKey,
     overflowed: &BTreeSet<VarKey>,
-) -> Option<(VarKey, bool)> {
+) -> Option<(VarKey, bool, Vec<VarKey>)> {
     let mut cur = start_key;
     let mut ov = false;
-    for _ in 0..16 {
+    let mut seen = BTreeSet::new();
+    let mut chain = Vec::new();
+    while seen.insert(cur) {
         ov |= overflowed.contains(cur);
+        chain.push(cur.clone());
         match world.get(cur)? {
-            SingleVal::Command { .. } => return Some((cur.clone(), ov)),
+            SingleVal::Command { .. } => return Some((cur.clone(), ov, chain)),
             SingleVal::CmdAlias(next) => cur = next,
             _ => return None,
         }
@@ -2518,6 +2547,40 @@ impl BlockOutcome {
             breaks: Vec::new(),
             continues: Vec::new(),
         }
+    }
+
+    fn absorb(&mut self, other: Self) -> bool {
+        self.breaks.extend(other.breaks);
+        self.continues.extend(other.continues);
+        other.falls_through
+    }
+}
+
+/// Advance past any trailing `else if (...) { ... }` and `else { ... }` blocks starting at `pos`.
+fn skip_else_chain(code: &str, mut pos: usize, end: usize) -> usize {
+    loop {
+        let next = rust_source::skip_space(code, pos);
+        if next >= end || ident_at(code, next, end) != Some("else") {
+            return pos;
+        }
+        let after_else = rust_source::skip_space(code, next + 4);
+        if after_else < end && ident_at(code, after_else, end) == Some("if") {
+            let Some((b'{', open)) = find_expr_end(code, after_else + 2, end) else {
+                return end;
+            };
+            let Some(close) = rust_source::matching_delimiter(code, open, b'{', b'}') else {
+                return end;
+            };
+            pos = close.min(end) + 1;
+            continue;
+        }
+        if after_else < end
+            && code.as_bytes()[after_else] == b'{'
+            && let Some(close) = rust_source::matching_delimiter(code, after_else, b'{', b'}')
+        {
+            return close.min(end) + 1;
+        }
+        return end;
     }
 }
 
@@ -3055,7 +3118,8 @@ impl FlowScanner<'_, '_, '_> {
             }
             self.flush_cmd_val(val);
         }
-        if key_overflowed && let Some(off) = dirty_off.or(dirty_ov_off) {
+        let ov_off = dirty_ov_off.or(if key_overflowed { dirty_off } else { None });
+        if let Some(off) = ov_off {
             self.record_overflow(off, "Command state");
         }
     }
@@ -3267,11 +3331,10 @@ impl FlowScanner<'_, '_, '_> {
         base: &[&str],
         (start, end): (usize, usize),
         state: &mut FlowState,
-    ) {
+    ) -> BlockOutcome {
         let Some((const_val, _, var_info)) = self.classify_path_expr(state, start, end, true)
         else {
-            self.scan_expr(start, end, state);
-            return;
+            return self.scan_expr(start, end, state);
         };
         if let Some((key, after)) = var_info {
             if let Some(idx) = state.group_of(&key) {
@@ -3293,6 +3356,7 @@ impl FlowScanner<'_, '_, '_> {
             let raw = parts.join("/");
             self.record_parts(off, &parts, &raw, dir_ok);
         }
+        BlockOutcome::fallthrough()
     }
 
     fn apply_cmd_cwd_span(
@@ -3300,18 +3364,17 @@ impl FlowScanner<'_, '_, '_> {
         cmd_var: &str,
         (a_start, a_end): (usize, usize),
         state: &mut FlowState,
-    ) {
+    ) -> BlockOutcome {
         let Some(start_key) = state.find_key(cmd_var) else {
-            self.scan_expr(a_start, a_end, state);
-            return;
+            return self.scan_expr(a_start, a_end, state);
         };
         match self.classify_path_expr(state, a_start, a_end, true) {
             Some((_, _, Some((src_key, after)))) => {
                 if state.ensure_alias_group(&start_key).is_none() {
-                    return;
+                    return BlockOutcome::fallthrough();
                 }
                 let Some(idx) = state.ensure_same_group(&start_key, &src_key) else {
-                    return;
+                    return BlockOutcome::fallthrough();
                 };
                 let src_ov = state.overflowed.contains(&src_key);
                 let start_ov = state.overflowed.contains(&start_key);
@@ -3329,7 +3392,7 @@ impl FlowScanner<'_, '_, '_> {
                 for mut w in g.worlds.items {
                     let resolved = self.eval_var_in_world(&w, &src_key, after, a_end);
                     let new_cwd = resolved.and_then(|(val, _)| val.resolve(&self.env.unit_dir));
-                    if let Some((cmd_key, chain_ov)) =
+                    if let Some((cmd_key, chain_ov, _)) =
                         resolve_cmd_in_world(&w, &start_key, &state.overflowed)
                     {
                         if src_ov {
@@ -3352,11 +3415,12 @@ impl FlowScanner<'_, '_, '_> {
                 }
                 state.groups.push(rebuilt);
                 state.groups.sort();
+                BlockOutcome::fallthrough()
             }
             Some((const_val, _, None)) => {
                 let new_cwd = const_val.and_then(|(val, _)| val.resolve(&self.env.unit_dir));
                 let Some(idx) = state.ensure_alias_group(&start_key) else {
-                    return;
+                    return BlockOutcome::fallthrough();
                 };
                 if state.overflowed.contains(&start_key) {
                     state.mark_dirty_cmd_overflow(&start_key, a_start);
@@ -3370,7 +3434,7 @@ impl FlowScanner<'_, '_, '_> {
                     },
                 };
                 for mut w in g.worlds.items {
-                    if let Some((cmd_key, chain_ov)) =
+                    if let Some((cmd_key, chain_ov, _)) =
                         resolve_cmd_in_world(&w, &start_key, &state.overflowed)
                     {
                         if chain_ov {
@@ -3390,11 +3454,15 @@ impl FlowScanner<'_, '_, '_> {
                 }
                 state.groups.push(rebuilt);
                 state.groups.sort();
+                BlockOutcome::fallthrough()
             }
             None => {
-                self.scan_expr(a_start, a_end, state);
+                let arg_out = self.scan_expr(a_start, a_end, state);
+                if !arg_out.falls_through {
+                    return arg_out;
+                }
                 let Some(idx) = state.ensure_alias_group(&start_key) else {
-                    return;
+                    return arg_out;
                 };
                 if state.overflowed.contains(&start_key) {
                     state.mark_dirty_cmd_overflow(&start_key, a_start);
@@ -3408,7 +3476,7 @@ impl FlowScanner<'_, '_, '_> {
                     },
                 };
                 for mut w in g.worlds.items {
-                    if let Some((cmd_key, chain_ov)) =
+                    if let Some((cmd_key, chain_ov, _)) =
                         resolve_cmd_in_world(&w, &start_key, &state.overflowed)
                     {
                         if chain_ov {
@@ -3428,6 +3496,7 @@ impl FlowScanner<'_, '_, '_> {
                 }
                 state.groups.push(rebuilt);
                 state.groups.sort();
+                arg_out
             }
         }
     }
@@ -3437,18 +3506,17 @@ impl FlowScanner<'_, '_, '_> {
         cmd_var: &str,
         (a_start, a_end): (usize, usize),
         state: &mut FlowState,
-    ) {
+    ) -> BlockOutcome {
         let Some(start_key) = state.find_key(cmd_var) else {
-            self.scan_expr(a_start, a_end, state);
-            return;
+            return self.scan_expr(a_start, a_end, state);
         };
         match self.classify_path_expr(state, a_start, a_end, true) {
             Some((_, _, Some((src_key, after)))) => {
                 if state.ensure_alias_group(&start_key).is_none() {
-                    return;
+                    return BlockOutcome::fallthrough();
                 }
                 let Some(idx) = state.ensure_same_group(&start_key, &src_key) else {
-                    return;
+                    return BlockOutcome::fallthrough();
                 };
                 let src_ov = state.overflowed.contains(&src_key);
                 if state.overflowed.contains(&start_key) {
@@ -3464,7 +3532,7 @@ impl FlowScanner<'_, '_, '_> {
                 };
                 for mut w in g.worlds.items {
                     let resolved = self.eval_var_in_world(&w, &src_key, after, a_end);
-                    if let Some((cmd_key, chain_ov)) =
+                    if let Some((cmd_key, chain_ov, _)) =
                         resolve_cmd_in_world(&w, &start_key, &state.overflowed)
                     {
                         if chain_ov {
@@ -3490,13 +3558,14 @@ impl FlowScanner<'_, '_, '_> {
                 }
                 state.groups.push(rebuilt);
                 state.groups.sort();
+                BlockOutcome::fallthrough()
             }
             Some((const_val, _, None)) => {
                 let Some(pair) = const_val else {
-                    return;
+                    return BlockOutcome::fallthrough();
                 };
                 let Some(idx) = state.ensure_alias_group(&start_key) else {
-                    return;
+                    return BlockOutcome::fallthrough();
                 };
                 if state.overflowed.contains(&start_key) {
                     state.mark_dirty_cmd_overflow(&start_key, a_start);
@@ -3510,7 +3579,7 @@ impl FlowScanner<'_, '_, '_> {
                     },
                 };
                 for mut w in g.worlds.items {
-                    if let Some((cmd_key, chain_ov)) =
+                    if let Some((cmd_key, chain_ov, _)) =
                         resolve_cmd_in_world(&w, &start_key, &state.overflowed)
                     {
                         if chain_ov {
@@ -3530,6 +3599,7 @@ impl FlowScanner<'_, '_, '_> {
                 }
                 state.groups.push(rebuilt);
                 state.groups.sort();
+                BlockOutcome::fallthrough()
             }
             None => self.scan_expr(a_start, a_end, state),
         }
@@ -3553,11 +3623,11 @@ impl FlowScanner<'_, '_, '_> {
         let mut any_overflow = state.overflowed.contains(&start_key);
         let mut checked_keys = BTreeSet::new();
         for mut w in g.worlds.items {
-            if let Some((cmd_key, chain_ov)) =
+            if let Some((cmd_key, chain_ov, chain)) =
                 resolve_cmd_in_world(&w, &start_key, &state.overflowed)
             {
                 any_overflow |= chain_ov;
-                checked_keys.insert(cmd_key.clone());
+                checked_keys.extend(chain);
                 if let Some(val) = w.get_mut(&cmd_key) {
                     self.check_command_val(val, off, false);
                 }
@@ -3587,7 +3657,8 @@ impl FlowScanner<'_, '_, '_> {
         open: usize,
         close: usize,
         state: &mut FlowState,
-    ) {
+    ) -> BlockOutcome {
+        let mut out = BlockOutcome::fallthrough();
         let args = split_args(self.env.code, open + 1, close);
         if let Some(&(s, e)) = args.first() {
             if let Some(lit) =
@@ -3602,15 +3673,24 @@ impl FlowScanner<'_, '_, '_> {
                     win,
                 );
             } else {
-                self.check_path_arg(call_pos, &self.env.unit_dir, (s, e), state);
+                let arg_out = self.check_path_arg(call_pos, &self.env.unit_dir, (s, e), state);
+                if !out.absorb(arg_out) {
+                    out.falls_through = false;
+                    return out;
+                }
             }
         }
         for (idx, &(s, e)) in args.iter().enumerate().skip(1) {
             if is_copy && idx == 1 && is_pure_path_dest(self.env, state, (s, e)) {
                 continue;
             }
-            self.scan_expr(s, e, state);
+            let arg_out = self.scan_expr(s, e, state);
+            if !out.absorb(arg_out) {
+                out.falls_through = false;
+                return out;
+            }
         }
+        out
     }
 
     fn eval_and_bind(
@@ -3620,14 +3700,15 @@ impl FlowScanner<'_, '_, '_> {
         start: usize,
         end: usize,
         state: &mut FlowState,
-    ) {
+    ) -> BlockOutcome {
         let pos = rust_source::skip_space(self.env.code, start);
         if pos >= end {
             self.set_singleton(target, is_define, SingleVal::Unknown, state);
-            return;
+            return BlockOutcome::fallthrough();
         }
         let oo_re = re!(r"^(?:(?:(?:::)?std::)?fs::)?OpenOptions::new\s*\(\s*\)");
         if let Some(m) = oo_re.find(&self.env.code[pos..end]) {
+            let mut out = BlockOutcome::fallthrough();
             let calls = method_chain(self.env.code, pos + m.end());
             let mut opened = false;
             let mut chain_end = pos + m.end();
@@ -3636,18 +3717,26 @@ impl FlowScanner<'_, '_, '_> {
                     break;
                 }
                 chain_end = a_end + 1;
-                if name == "open" {
+                let call_out = if name == "open" {
                     opened = true;
-                    self.check_path_arg(off, &self.env.unit_dir, (a_start, a_end), state);
+                    self.check_path_arg(off, &self.env.unit_dir, (a_start, a_end), state)
                 } else {
-                    self.scan_expr(a_start, a_end, state);
+                    self.scan_expr(a_start, a_end, state)
+                };
+                if !out.absorb(call_out) {
+                    out.falls_through = false;
+                    return out;
                 }
             }
             let trailing_empty = self.env.code[chain_end..end]
                 .trim_matches(|c: char| c.is_whitespace() || c == '?')
                 .is_empty();
             if !trailing_empty {
-                self.scan_expr(chain_end, end, state);
+                let tail_out = self.scan_expr(chain_end, end, state);
+                if !out.absorb(tail_out) {
+                    out.falls_through = false;
+                    return out;
+                }
             }
             let val = if !opened && trailing_empty {
                 SingleVal::OpenOptions
@@ -3655,7 +3744,7 @@ impl FlowScanner<'_, '_, '_> {
                 SingleVal::Unknown
             };
             self.set_singleton(target, is_define, val, state);
-            return;
+            return out;
         }
         let cmd_re = re!(r"^(?:(?:(?:::)?std::)?process::)?Command::new\s*\(");
         if let Some(m) = cmd_re.find(&self.env.code[pos..end]) {
@@ -3663,7 +3752,10 @@ impl FlowScanner<'_, '_, '_> {
             if let Some(close) = rust_source::matching_delimiter(self.env.code, open, b'(', b')')
                 && close < end
             {
-                self.scan_expr(open + 1, close, state);
+                let mut out = self.scan_expr(open + 1, close, state);
+                if !out.falls_through {
+                    return out;
+                }
                 let tmp = "$cmd_tmp";
                 state.push_scope();
                 self.set_singleton(
@@ -3672,6 +3764,7 @@ impl FlowScanner<'_, '_, '_> {
                     SingleVal::new_command(pos, self.unit_vec()),
                     state,
                 );
+                let mut tmp_out = BlockOutcome::fallthrough();
                 let calls = method_chain(self.env.code, close + 1);
                 let mut ran = false;
                 let mut chain_end = close + 1;
@@ -3680,22 +3773,37 @@ impl FlowScanner<'_, '_, '_> {
                         break;
                     }
                     chain_end = a_end + 1;
-                    if name == "current_dir" {
-                        self.apply_cmd_cwd_span(tmp, (a_start, a_end), state);
+                    let call_out = if name == "current_dir" {
+                        self.apply_cmd_cwd_span(tmp, (a_start, a_end), state)
                     } else if name == "arg" {
-                        self.apply_cmd_arg_span(tmp, (a_start, a_end), state);
+                        self.apply_cmd_arg_span(tmp, (a_start, a_end), state)
                     } else if matches!(name, "status" | "output" | "spawn") {
                         self.exec_cmd_var(tmp, off, state);
                         ran = true;
+                        BlockOutcome::fallthrough()
                     } else {
-                        self.scan_expr(a_start, a_end, state);
+                        self.scan_expr(a_start, a_end, state)
+                    };
+                    if !tmp_out.absorb(call_out) {
+                        tmp_out.falls_through = false;
+                        break;
                     }
                 }
                 let trailing_empty = self.env.code[chain_end..end]
                     .trim_matches(|c: char| c.is_whitespace() || c == '?')
                     .is_empty();
-                if !trailing_empty {
-                    self.scan_expr(chain_end, end, state);
+                if tmp_out.falls_through && !trailing_empty {
+                    let tail_out = self.scan_expr(chain_end, end, state);
+                    if !tmp_out.absorb(tail_out) {
+                        tmp_out.falls_through = false;
+                    }
+                }
+                self.unwind_outcome(&mut tmp_out);
+                let tmp_falls = out.absorb(tmp_out);
+                if !tmp_falls {
+                    state.drop_top_scope();
+                    out.falls_through = false;
+                    return out;
                 }
                 if !ran && trailing_empty {
                     let outer_depth = state.depth - 1;
@@ -3744,7 +3852,7 @@ impl FlowScanner<'_, '_, '_> {
                     self.pop_scope(state);
                     self.set_singleton(target, is_define, SingleVal::Unknown, state);
                 }
-                return;
+                return out;
             }
         }
         // Chained builder mutation or reference returning `&mut Command` / `&mut OpenOptions`,
@@ -3755,6 +3863,7 @@ impl FlowScanner<'_, '_, '_> {
         if let Some(src) = ident_at(self.env.code, ref_pos, end)
             && (state.has_command(src) || state.has_open_options(src))
         {
+            let mut out = BlockOutcome::fallthrough();
             let calls = method_chain(self.env.code, ref_pos + src.len());
             let chain_end = calls
                 .iter()
@@ -3772,22 +3881,31 @@ impl FlowScanner<'_, '_, '_> {
                         break;
                     }
                     applied_calls = true;
-                    if name == "current_dir" {
-                        self.apply_cmd_cwd_span(src, (a_start, a_end), state);
+                    let call_out = if name == "current_dir" {
+                        self.apply_cmd_cwd_span(src, (a_start, a_end), state)
                     } else if name == "arg" {
-                        self.apply_cmd_arg_span(src, (a_start, a_end), state);
+                        self.apply_cmd_arg_span(src, (a_start, a_end), state)
                     } else if matches!(name, "status" | "output" | "spawn") {
                         self.exec_cmd_var(src, off, state);
                         pure_builder = false;
+                        BlockOutcome::fallthrough()
                     } else {
                         if !is_cmd_builder_method(name) {
                             pure_builder = false;
                         }
-                        self.scan_expr(a_start, a_end, state);
+                        self.scan_expr(a_start, a_end, state)
+                    };
+                    if !out.absorb(call_out) {
+                        out.falls_through = false;
+                        return out;
                     }
                 }
                 if !trailing_empty {
-                    self.scan_expr(chain_end, end, state);
+                    let tail_out = self.scan_expr(chain_end, end, state);
+                    if !out.absorb(tail_out) {
+                        out.falls_through = false;
+                        return out;
+                    }
                 }
                 if pure_builder {
                     if applied_calls || is_ref {
@@ -3802,7 +3920,7 @@ impl FlowScanner<'_, '_, '_> {
                 } else {
                     self.set_singleton(target, is_define, SingleVal::Unknown, state);
                 }
-                return;
+                return out;
             }
             if state.has_open_options(src) {
                 let mut opened = false;
@@ -3810,15 +3928,23 @@ impl FlowScanner<'_, '_, '_> {
                     if a_end >= end {
                         break;
                     }
-                    if name == "open" {
+                    let call_out = if name == "open" {
                         opened = true;
-                        self.check_path_arg(off, &self.env.unit_dir, (a_start, a_end), state);
+                        self.check_path_arg(off, &self.env.unit_dir, (a_start, a_end), state)
                     } else {
-                        self.scan_expr(a_start, a_end, state);
+                        self.scan_expr(a_start, a_end, state)
+                    };
+                    if !out.absorb(call_out) {
+                        out.falls_through = false;
+                        return out;
                     }
                 }
                 if !trailing_empty {
-                    self.scan_expr(chain_end, end, state);
+                    let tail_out = self.scan_expr(chain_end, end, state);
+                    if !out.absorb(tail_out) {
+                        out.falls_through = false;
+                        return out;
+                    }
                 }
                 let val = if !opened && trailing_empty {
                     SingleVal::OpenOptions
@@ -3826,7 +3952,7 @@ impl FlowScanner<'_, '_, '_> {
                     SingleVal::Unknown
                 };
                 self.set_singleton(target, is_define, val, state);
-                return;
+                return out;
             }
         }
         if let Some((const_val, derived, var_info)) =
@@ -3900,22 +4026,33 @@ impl FlowScanner<'_, '_, '_> {
                 };
                 self.set_singleton(target, is_define, sv, state);
             }
-            return;
+            return BlockOutcome::fallthrough();
         }
-        self.scan_expr(pos, end, state);
-        self.set_singleton(target, is_define, SingleVal::Unknown, state);
+        let expr_out = self.scan_expr(pos, end, state);
+        if expr_out.falls_through {
+            self.set_singleton(target, is_define, SingleVal::Unknown, state);
+        }
+        expr_out
     }
 
     /// Evaluate a boolean / `let`-chain condition `env.code[start..end]` with exact `&&`,
     /// `||`, `!`, and parenthesized short-circuiting. Returns
-    /// `(arm_true_state, false_fallthrough_state)` where `arm_true_state` ALREADY has its
-    /// inner scope pushed with any `if let` bindings defined.
-    fn eval_cond(&mut self, start: usize, end: usize, state: &FlowState) -> (FlowState, FlowState) {
+    /// `(arm_true_state, false_fallthrough_state, cond_exits)` where `arm_true_state` ALREADY
+    /// has its inner scope pushed with any `if let` bindings defined.
+    fn eval_cond(
+        &mut self,
+        start: usize,
+        end: usize,
+        state: &FlowState,
+    ) -> (Option<FlowState>, Option<FlowState>, BlockOutcome) {
         let mut scoped = state.clone();
         scoped.push_scope();
-        let (true_state, mut false_state) = self.eval_cond_inner(start, end, &scoped);
-        false_state.drop_top_scope();
-        (true_state, false_state)
+        let (true_state, mut false_state, mut cond_out) = self.eval_cond_inner(start, end, &scoped);
+        self.unwind_outcome(&mut cond_out);
+        if let Some(ref mut fs) = false_state {
+            fs.drop_top_scope();
+        }
+        (true_state, false_state, cond_out)
     }
 
     fn eval_cond_inner(
@@ -3923,43 +4060,67 @@ impl FlowScanner<'_, '_, '_> {
         start: usize,
         end: usize,
         state: &FlowState,
-    ) -> (FlowState, FlowState) {
+    ) -> (Option<FlowState>, Option<FlowState>, BlockOutcome) {
         let (s, e) = strip_outer_parens(self.env.code, start, end);
         if s >= e {
-            return (state.clone(), state.clone());
+            return (
+                Some(state.clone()),
+                Some(state.clone()),
+                BlockOutcome::fallthrough(),
+            );
         }
         let or_parts = split_top_op(self.env.code, s, e, b"||");
         if or_parts.len() > 1 {
             let mut true_exits = Vec::new();
-            let mut cur = state.clone();
+            let mut out = BlockOutcome::fallthrough();
+            let mut cur = Some(state.clone());
             for (os, oe) in or_parts {
-                let (t, f) = self.eval_cond_inner(os, oe, &cur);
-                true_exits.push(t);
+                let Some(c) = cur else {
+                    break;
+                };
+                let (t, f, part_out) = self.eval_cond_inner(os, oe, &c);
+                out.breaks.extend(part_out.breaks);
+                out.continues.extend(part_out.continues);
+                if let Some(ts) = t {
+                    true_exits.push(ts);
+                }
                 cur = f;
             }
-            return (FlowState::merge(true_exits), cur);
+            let t_res = (!true_exits.is_empty()).then(|| FlowState::merge(true_exits));
+            return (t_res, cur, out);
         }
         let and_parts = split_top_op(self.env.code, s, e, b"&&");
         if and_parts.len() > 1 {
             let mut false_exits = Vec::new();
-            let mut cur = state.clone();
+            let mut out = BlockOutcome::fallthrough();
+            let mut cur = Some(state.clone());
             for (as_, ae) in and_parts {
-                let (t, f) = self.eval_cond_inner(as_, ae, &cur);
-                false_exits.push(f);
+                let Some(c) = cur else {
+                    break;
+                };
+                let (t, f, part_out) = self.eval_cond_inner(as_, ae, &c);
+                out.breaks.extend(part_out.breaks);
+                out.continues.extend(part_out.continues);
+                if let Some(fs) = f {
+                    false_exits.push(fs);
+                }
                 cur = t;
             }
-            return (cur, FlowState::merge(false_exits));
+            let f_res = (!false_exits.is_empty()).then(|| FlowState::merge(false_exits));
+            return (cur, f_res, out);
         }
         if self.env.code.as_bytes()[s] == b'!' {
-            let (t, f) = self.eval_cond_inner(s + 1, e, state);
-            return (f, t);
+            let (t, f, out) = self.eval_cond_inner(s + 1, e, state);
+            return (f, t, out);
         }
         let mut next = state.clone();
-        if ident_at(self.env.code, s, e) == Some("let") {
+        let out = if ident_at(self.env.code, s, e) == Some("let") {
             let mut cur = rust_source::skip_space(self.env.code, s + 3);
             if ident_at(self.env.code, cur, e) == Some("mut") {
                 cur = rust_source::skip_space(self.env.code, cur + 3);
             }
+            let mut handled = false;
+            let mut let_out = BlockOutcome::fallthrough();
             if let Some(ident) = ident_at(self.env.code, cur, e) {
                 let after_ident = rust_source::skip_space(self.env.code, cur + ident.len());
                 let simple = self
@@ -3969,21 +4130,26 @@ impl FlowScanner<'_, '_, '_> {
                     .get(after_ident)
                     .is_some_and(|&b| b == b'=' || b == b':');
                 if simple && let Some(eq) = find_assign_eq(self.env.code, after_ident, e) {
-                    if ident == "_" {
-                        self.scan_expr(eq + 1, e, &mut next);
+                    let_out = if ident == "_" {
+                        self.scan_expr(eq + 1, e, &mut next)
                     } else {
-                        self.eval_and_bind(ident, true, eq + 1, e, &mut next);
-                    }
-                    return (next.clone(), next);
+                        self.eval_and_bind(ident, true, eq + 1, e, &mut next)
+                    };
+                    handled = true;
                 }
             }
-            if let Some(eq) = find_assign_eq(self.env.code, s + 3, e) {
-                self.scan_expr(eq + 1, e, &mut next);
+            if !handled && let Some(eq) = find_assign_eq(self.env.code, s + 3, e) {
+                let_out = self.scan_expr(eq + 1, e, &mut next);
             }
-            return (next.clone(), next);
+            let_out
+        } else {
+            self.scan_expr(s, e, &mut next)
+        };
+        if out.falls_through {
+            (Some(next.clone()), Some(next), out)
+        } else {
+            (None, None, out)
         }
-        self.scan_expr(s, e, &mut next);
-        (next.clone(), next)
     }
 
     fn scan_if_chain(
@@ -4003,9 +4169,11 @@ impl FlowScanner<'_, '_, '_> {
         loop {
             let after_if = cur + 2;
             let Some((b'{', open)) = find_expr_end(self.env.code, after_if, end) else {
-                self.scan_expr(after_if, end, &mut fallthrough);
-                *state = fallthrough;
-                combined.falls_through = true;
+                let expr_out = self.scan_expr(after_if, end, &mut fallthrough);
+                if combined.absorb(expr_out) {
+                    *state = fallthrough;
+                    combined.falls_through = true;
+                }
                 return (end, combined);
             };
             let Some(close) = rust_source::matching_delimiter(self.env.code, open, b'{', b'}')
@@ -4014,16 +4182,28 @@ impl FlowScanner<'_, '_, '_> {
                 return (end, combined);
             };
             let close = close.min(end);
-            let (mut arm, next_false) = self.eval_cond(after_if, open, &fallthrough);
-            fallthrough = next_false;
-            let mut arm_out = self.scan_block(open + 1, close, &mut arm);
-            self.unwind_outcome(&mut arm_out);
-            combined.breaks.extend(arm_out.breaks);
-            combined.continues.extend(arm_out.continues);
-            if arm_out.falls_through {
-                self.pop_scope(&mut arm);
-                arm_states.push(arm);
+            let (arm_opt, next_false, cond_out) = self.eval_cond(after_if, open, &fallthrough);
+            combined.breaks.extend(cond_out.breaks);
+            combined.continues.extend(cond_out.continues);
+            if let Some(mut arm) = arm_opt {
+                let mut arm_out = self.scan_block(open + 1, close, &mut arm);
+                self.unwind_outcome(&mut arm_out);
+                combined.breaks.extend(arm_out.breaks);
+                combined.continues.extend(arm_out.continues);
+                if arm_out.falls_through {
+                    self.pop_scope(&mut arm);
+                    arm_states.push(arm);
+                }
             }
+            let Some(next_fall) = next_false else {
+                let end_pos = skip_else_chain(self.env.code, close + 1, end);
+                if !arm_states.is_empty() {
+                    *state = FlowState::merge(arm_states);
+                    combined.falls_through = true;
+                }
+                return (end_pos, combined);
+            };
+            fallthrough = next_fall;
 
             let next = rust_source::skip_space(self.env.code, close + 1);
             if next < end && ident_at(self.env.code, next, end) == Some("else") {
@@ -4115,22 +4295,27 @@ impl FlowScanner<'_, '_, '_> {
             };
             let mut arm = state.clone();
             arm.push_scope();
+            let mut guard_falls = true;
             if let Some(if_pos) = guard_if {
-                self.scan_expr(if_pos + 2, arrow_pos, &mut arm);
+                let mut g_out = self.scan_expr(if_pos + 2, arrow_pos, &mut arm);
+                self.unwind_outcome(&mut g_out);
+                guard_falls = combined.absorb(g_out);
             }
             let body_start = rust_source::skip_space(self.env.code, arrow_pos + 2);
             if body_start >= close {
-                self.pop_scope(&mut arm);
-                arm_states.push(arm);
+                if guard_falls {
+                    self.pop_scope(&mut arm);
+                    arm_states.push(arm);
+                }
                 break;
             }
-            let mut arm_out = if bytes[body_start] == b'{'
+            let (body_s, body_e) = if bytes[body_start] == b'{'
                 && let Some(body_close) =
                     rust_source::matching_delimiter(self.env.code, body_start, b'{', b'}')
             {
                 let body_close = body_close.min(close);
                 cur = body_close + 1;
-                self.scan_block(body_start + 1, body_close, &mut arm)
+                (body_start + 1, body_close)
             } else {
                 let mut d = 0usize;
                 let mut body_end = close;
@@ -4152,8 +4337,12 @@ impl FlowScanner<'_, '_, '_> {
                 } else {
                     close
                 };
-                self.scan_block(body_start, body_end, &mut arm)
+                (body_start, body_end)
             };
+            if !guard_falls {
+                continue;
+            }
+            let mut arm_out = self.scan_block(body_s, body_e, &mut arm);
             self.unwind_outcome(&mut arm_out);
             combined.breaks.extend(arm_out.breaks);
             combined.continues.extend(arm_out.continues);
@@ -4186,33 +4375,48 @@ impl FlowScanner<'_, '_, '_> {
         };
         let close = close.min(end);
         let matches_loop = |t: &Option<String>| t.is_none() || t.as_deref() == label;
+        let mut loop_out = BlockOutcome {
+            falls_through: false,
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        };
         if kw == "for"
             && let Some(m) = re!(r"\bin\b").find(&self.env.code[after_kw..open])
         {
-            self.scan_expr(after_kw + m.end(), open, state);
+            let iter_out = self.scan_expr(after_kw + m.end(), open, state);
+            if !loop_out.absorb(iter_out) {
+                return (close + 1, loop_out);
+            }
         }
         let saved_emit = self.emit;
         self.emit = false;
         let mut head = state.clone();
         for _ in 0..(MAX_PATH_CANDIDATES + 2) {
-            let mut body_state = if kw == "while" {
-                let (arm, _) = self.eval_cond(after_kw, open, &head);
-                arm
+            let (body_opt, cond_out) = if kw == "while" {
+                let (arm, _, out) = self.eval_cond(after_kw, open, &head);
+                (arm, out)
             } else {
                 let mut s = head.clone();
                 s.push_scope();
-                s
+                (Some(s), BlockOutcome::fallthrough())
             };
-            let mut out = self.scan_block(open + 1, close, &mut body_state);
-            self.unwind_outcome(&mut out);
             let mut back_edges = Vec::new();
-            if out.falls_through {
-                self.pop_scope(&mut body_state);
-                back_edges.push(body_state);
-            }
-            for (c_lbl, c_state) in out.continues {
+            for (c_lbl, c_state) in cond_out.continues {
                 if matches_loop(&c_lbl) {
                     back_edges.push(c_state);
+                }
+            }
+            if let Some(mut body_state) = body_opt {
+                let mut out = self.scan_block(open + 1, close, &mut body_state);
+                self.unwind_outcome(&mut out);
+                if out.falls_through {
+                    self.pop_scope(&mut body_state);
+                    back_edges.push(body_state);
+                }
+                for (c_lbl, c_state) in out.continues {
+                    if matches_loop(&c_lbl) {
+                        back_edges.push(c_state);
+                    }
                 }
             }
             if back_edges.is_empty() {
@@ -4229,24 +4433,24 @@ impl FlowScanner<'_, '_, '_> {
         }
         self.emit = saved_emit;
 
-        let (mut body_state, cond_false) = if kw == "while" {
-            let (arm, f) = self.eval_cond(after_kw, open, &head);
-            (arm, Some(f))
+        let (body_opt, cond_false, cond_out) = if kw == "while" {
+            self.eval_cond(after_kw, open, &head)
         } else {
             let mut s = head.clone();
             s.push_scope();
-            (s, None)
+            (Some(s), None, BlockOutcome::fallthrough())
         };
-        let mut out = self.scan_block(open + 1, close, &mut body_state);
-        self.unwind_outcome(&mut out);
-        if out.falls_through {
-            self.pop_scope(&mut body_state);
+        let mut all_breaks = cond_out.breaks;
+        let mut all_continues = cond_out.continues;
+        if let Some(mut body_state) = body_opt {
+            let mut out = self.scan_block(open + 1, close, &mut body_state);
+            self.unwind_outcome(&mut out);
+            if out.falls_through {
+                self.pop_scope(&mut body_state);
+            }
+            all_breaks.extend(out.breaks);
+            all_continues.extend(out.continues);
         }
-        let mut loop_out = BlockOutcome {
-            falls_through: false,
-            breaks: Vec::new(),
-            continues: Vec::new(),
-        };
         let mut exits = Vec::new();
         if kw == "while" {
             if let Some(f) = cond_false {
@@ -4255,14 +4459,14 @@ impl FlowScanner<'_, '_, '_> {
         } else if kw == "for" {
             exits.push(head);
         }
-        for (b_lbl, b_state) in out.breaks {
+        for (b_lbl, b_state) in all_breaks {
             if matches_loop(&b_lbl) {
                 exits.push(b_state);
             } else {
                 loop_out.breaks.push((b_lbl, b_state));
             }
         }
-        for (c_lbl, c_state) in out.continues {
+        for (c_lbl, c_state) in all_continues {
             if !matches_loop(&c_lbl) {
                 loop_out.continues.push((c_lbl, c_state));
             }
@@ -4506,7 +4710,8 @@ impl FlowScanner<'_, '_, '_> {
                         if is_cfg {
                             let mut cfg_state = state.clone();
                             if after < stmt_end {
-                                self.scan_expr(after, stmt_end, &mut cfg_state);
+                                let expr_out = self.scan_expr(after, stmt_end, &mut cfg_state);
+                                outcome.absorb(expr_out);
                             }
                             pos = if stmt_end < end && bytes[stmt_end] == b';' {
                                 stmt_end + 1
@@ -4516,7 +4721,8 @@ impl FlowScanner<'_, '_, '_> {
                             continue;
                         }
                         if after < stmt_end {
-                            self.scan_expr(after, stmt_end, state);
+                            let expr_out = self.scan_expr(after, stmt_end, state);
+                            outcome.absorb(expr_out);
                         }
                         outcome.falls_through = false;
                         break;
@@ -4528,10 +4734,15 @@ impl FlowScanner<'_, '_, '_> {
                         let stmt_end = find_stmt_end(self.env.code, cur, end);
                         if is_cfg {
                             let mut cfg_state = state.clone();
-                            if cur < stmt_end {
-                                self.scan_expr(cur, stmt_end, &mut cfg_state);
+                            let falls = if cur < stmt_end {
+                                let expr_out = self.scan_expr(cur, stmt_end, &mut cfg_state);
+                                outcome.absorb(expr_out)
+                            } else {
+                                true
+                            };
+                            if falls {
+                                outcome.breaks.push((target_label, cfg_state));
                             }
-                            outcome.breaks.push((target_label, cfg_state));
                             pos = if stmt_end < end && bytes[stmt_end] == b';' {
                                 stmt_end + 1
                             } else {
@@ -4539,10 +4750,15 @@ impl FlowScanner<'_, '_, '_> {
                             };
                             continue;
                         }
-                        if cur < stmt_end {
-                            self.scan_expr(cur, stmt_end, state);
+                        let falls = if cur < stmt_end {
+                            let expr_out = self.scan_expr(cur, stmt_end, state);
+                            outcome.absorb(expr_out)
+                        } else {
+                            true
+                        };
+                        if falls {
+                            outcome.breaks.push((target_label, state.clone()));
                         }
-                        outcome.breaks.push((target_label, state.clone()));
                         outcome.falls_through = false;
                         break;
                     }
@@ -4571,7 +4787,8 @@ impl FlowScanner<'_, '_, '_> {
                         let stmt_end = find_stmt_end(self.env.code, pos, end);
                         if is_cfg {
                             let mut cfg_state = state.clone();
-                            self.scan_expr(pos, stmt_end, &mut cfg_state);
+                            let expr_out = self.scan_expr(pos, stmt_end, &mut cfg_state);
+                            outcome.absorb(expr_out);
                             pos = if stmt_end < end && bytes[stmt_end] == b';' {
                                 stmt_end + 1
                             } else {
@@ -4579,7 +4796,8 @@ impl FlowScanner<'_, '_, '_> {
                             };
                             continue;
                         }
-                        self.scan_expr(pos, stmt_end, state);
+                        let expr_out = self.scan_expr(pos, stmt_end, state);
+                        outcome.absorb(expr_out);
                         outcome.falls_through = false;
                         break;
                     }
@@ -4594,6 +4812,7 @@ impl FlowScanner<'_, '_, '_> {
                         let mut cfg_state = is_cfg.then(|| state.clone());
                         let dst = cfg_state.as_mut().unwrap_or(state);
                         let mut bound = false;
+                        let mut expr_out = BlockOutcome::fallthrough();
                         if let Some(ident) = ident_at(self.env.code, cur, semi) {
                             let after_ident =
                                 rust_source::skip_space(self.env.code, cur + ident.len());
@@ -4601,11 +4820,11 @@ impl FlowScanner<'_, '_, '_> {
                                 || matches!(bytes[after_ident], b';' | b':' | b'=');
                             if simple {
                                 if let Some(eq) = find_assign_eq(self.env.code, after_ident, semi) {
-                                    if ident == "_" {
-                                        self.scan_expr(eq + 1, semi, dst);
+                                    expr_out = if ident == "_" {
+                                        self.scan_expr(eq + 1, semi, dst)
                                     } else {
-                                        self.eval_and_bind(ident, true, eq + 1, semi, dst);
-                                    }
+                                        self.eval_and_bind(ident, true, eq + 1, semi, dst)
+                                    };
                                 } else if ident != "_" {
                                     self.set_singleton(ident, true, SingleVal::Uninit, dst);
                                 }
@@ -4613,10 +4832,16 @@ impl FlowScanner<'_, '_, '_> {
                             }
                         }
                         if !bound && let Some(eq) = find_assign_eq(self.env.code, after, semi) {
-                            self.scan_expr(eq + 1, semi, dst);
+                            expr_out = self.scan_expr(eq + 1, semi, dst);
                         }
+                        let falls = outcome.absorb(expr_out);
                         if let Some(cs) = cfg_state {
-                            state.merge_from(&cs);
+                            if falls {
+                                state.merge_from(&cs);
+                            }
+                        } else if !falls {
+                            outcome.falls_through = false;
+                            break;
                         }
                         pos = (semi + 1).min(end);
                         continue;
@@ -4688,15 +4913,18 @@ impl FlowScanner<'_, '_, '_> {
                             } else {
                                 std::mem::replace(state, FlowState::new())
                             };
-                            self.scan_expr(after, open, &mut target_state);
-                            let m_out = self.scan_match(open, close, &mut target_state);
-                            outcome.breaks.extend(m_out.breaks);
-                            outcome.continues.extend(m_out.continues);
+                            let scr_out = self.scan_expr(after, open, &mut target_state);
+                            let falls = if outcome.absorb(scr_out) {
+                                let m_out = self.scan_match(open, close, &mut target_state);
+                                outcome.absorb(m_out)
+                            } else {
+                                false
+                            };
                             if is_cfg {
-                                if m_out.falls_through {
+                                if falls {
                                     state.merge_from(&target_state);
                                 }
-                            } else if !m_out.falls_through {
+                            } else if !falls {
                                 outcome.falls_through = false;
                                 break;
                             } else {
@@ -4717,16 +4945,23 @@ impl FlowScanner<'_, '_, '_> {
                                 find_stmt_semi(self.env.code, after + 1, end).unwrap_or(end);
                             if is_cfg {
                                 let mut cfg_state = state.clone();
-                                self.eval_and_bind(
+                                let expr_out = self.eval_and_bind(
                                     word,
                                     false,
                                     after + 1,
                                     stmt_end,
                                     &mut cfg_state,
                                 );
-                                state.merge_from(&cfg_state);
+                                if outcome.absorb(expr_out) {
+                                    state.merge_from(&cfg_state);
+                                }
                             } else {
-                                self.eval_and_bind(word, false, after + 1, stmt_end, state);
+                                let expr_out =
+                                    self.eval_and_bind(word, false, after + 1, stmt_end, state);
+                                if !outcome.absorb(expr_out) {
+                                    outcome.falls_through = false;
+                                    break;
+                                }
                             }
                             pos = (stmt_end + 1).min(end);
                             continue;
@@ -4739,10 +4974,16 @@ impl FlowScanner<'_, '_, '_> {
             let stmt_end = find_stmt_end(self.env.code, pos, end);
             if is_cfg {
                 let mut cfg_state = state.clone();
-                self.scan_expr(pos, stmt_end, &mut cfg_state);
-                state.merge_from(&cfg_state);
+                let expr_out = self.scan_expr(pos, stmt_end, &mut cfg_state);
+                if outcome.absorb(expr_out) {
+                    state.merge_from(&cfg_state);
+                }
             } else {
-                self.scan_expr(pos, stmt_end, state);
+                let expr_out = self.scan_expr(pos, stmt_end, state);
+                if !outcome.absorb(expr_out) {
+                    outcome.falls_through = false;
+                    break;
+                }
             }
             pos = if stmt_end < end && bytes[stmt_end] == b';' {
                 stmt_end + 1
@@ -4756,7 +4997,7 @@ impl FlowScanner<'_, '_, '_> {
         outcome
     }
 
-    fn scan_expr(&mut self, start: usize, end: usize, state: &mut FlowState) {
+    fn scan_expr(&mut self, start: usize, end: usize, state: &mut FlowState) -> BlockOutcome {
         let bytes = self.env.code.as_bytes();
         let oo_re = re!(r"^(?:(?:std::)?fs::)?OpenOptions::new\s*\(\s*\)");
         let cmd_re = re!(r"^(?:(?:std::)?process::)?Command::new\s*\(");
@@ -4764,6 +5005,7 @@ impl FlowScanner<'_, '_, '_> {
             "^(?:(?:std::)?fs::(?:File::open|(read|read_to_string|read_dir\
              |canonicalize|metadata|symlink_metadata|copy))|File::open)\\s*\\("
         );
+        let mut expr_out = BlockOutcome::fallthrough();
         let mut pending_label: Option<String> = None;
         let mut pos = start;
         while pos < end {
@@ -4813,11 +5055,16 @@ impl FlowScanner<'_, '_, '_> {
                         for (b_lbl, b_state) in inner.breaks {
                             if label.is_some() && b_lbl == label {
                                 exits.push(b_state);
+                            } else {
+                                expr_out.breaks.push((b_lbl, b_state));
                             }
                         }
-                        if !exits.is_empty() {
-                            *state = FlowState::merge(exits);
+                        expr_out.continues.extend(inner.continues);
+                        if exits.is_empty() {
+                            expr_out.falls_through = false;
+                            break;
                         }
+                        *state = FlowState::merge(exits);
                     }
                     pos = close + 1;
                     continue;
@@ -4831,16 +5078,25 @@ impl FlowScanner<'_, '_, '_> {
                 if let Some(m) = oo_re.find(slice) {
                     let calls = method_chain(self.env.code, pos + m.end());
                     let mut chain_end = pos + m.end();
+                    let mut diverged = false;
                     for (name, a_start, a_end, off) in calls {
                         if a_end >= end {
                             break;
                         }
                         chain_end = a_end + 1;
-                        if name == "open" {
-                            self.check_path_arg(off, &self.env.unit_dir, (a_start, a_end), state);
+                        let call_out = if name == "open" {
+                            self.check_path_arg(off, &self.env.unit_dir, (a_start, a_end), state)
                         } else {
-                            self.scan_expr(a_start, a_end, state);
+                            self.scan_expr(a_start, a_end, state)
+                        };
+                        if !expr_out.absorb(call_out) {
+                            diverged = true;
+                            break;
                         }
+                    }
+                    if diverged {
+                        expr_out.falls_through = false;
+                        break;
                     }
                     pos = chain_end;
                     continue;
@@ -4851,7 +5107,11 @@ impl FlowScanner<'_, '_, '_> {
                         rust_source::matching_delimiter(self.env.code, open, b'(', b')')
                         && close < end
                     {
-                        self.scan_expr(open + 1, close, state);
+                        let new_out = self.scan_expr(open + 1, close, state);
+                        if !expr_out.absorb(new_out) {
+                            expr_out.falls_through = false;
+                            break;
+                        }
                         let tmp = "$cmd_tmp";
                         state.push_scope();
                         self.set_singleton(
@@ -4860,6 +5120,7 @@ impl FlowScanner<'_, '_, '_> {
                             SingleVal::new_command(pos, self.unit_vec()),
                             state,
                         );
+                        let mut tmp_out = BlockOutcome::fallthrough();
                         let calls = method_chain(self.env.code, close + 1);
                         let mut chain_end = close + 1;
                         for (name, a_start, a_end, off) in calls {
@@ -4867,15 +5128,26 @@ impl FlowScanner<'_, '_, '_> {
                                 break;
                             }
                             chain_end = a_end + 1;
-                            if name == "current_dir" {
-                                self.apply_cmd_cwd_span(tmp, (a_start, a_end), state);
+                            let call_out = if name == "current_dir" {
+                                self.apply_cmd_cwd_span(tmp, (a_start, a_end), state)
                             } else if name == "arg" {
-                                self.apply_cmd_arg_span(tmp, (a_start, a_end), state);
+                                self.apply_cmd_arg_span(tmp, (a_start, a_end), state)
                             } else if matches!(name, "status" | "output" | "spawn") {
                                 self.exec_cmd_var(tmp, off, state);
+                                BlockOutcome::fallthrough()
                             } else {
-                                self.scan_expr(a_start, a_end, state);
+                                self.scan_expr(a_start, a_end, state)
+                            };
+                            if !tmp_out.absorb(call_out) {
+                                tmp_out.falls_through = false;
+                                break;
                             }
+                        }
+                        self.unwind_outcome(&mut tmp_out);
+                        if !expr_out.absorb(tmp_out) {
+                            state.drop_top_scope();
+                            expr_out.falls_through = false;
+                            break;
                         }
                         self.pop_scope(state);
                         pos = chain_end;
@@ -4891,7 +5163,11 @@ impl FlowScanner<'_, '_, '_> {
                         && close < end
                     {
                         let is_copy = cap.get(1).is_some_and(|m| m.as_str() == "copy");
-                        self.handle_fs_call(pos, is_copy, open, close, state);
+                        let fs_out = self.handle_fs_call(pos, is_copy, open, close, state);
+                        if !expr_out.absorb(fs_out) {
+                            expr_out.falls_through = false;
+                            break;
+                        }
                         pos = close + 1;
                         continue;
                     }
@@ -4913,15 +5189,24 @@ impl FlowScanner<'_, '_, '_> {
             if let Some(word) = ident_at(self.env.code, pos, end) {
                 let word_end = pos + word.len();
                 if !preceded_by_dot_or_colon(self.env.code, pos) {
+                    let next = rust_source::skip_space(self.env.code, word_end);
                     match word {
                         "if" => {
-                            let (next_pos, _) = self.scan_if_chain(pos, end, state);
+                            let (next_pos, if_out) = self.scan_if_chain(pos, end, state);
+                            if !expr_out.absorb(if_out) {
+                                expr_out.falls_through = false;
+                                break;
+                            }
                             pos = next_pos;
                             continue;
                         }
                         "while" | "for" | "loop" => {
-                            let (next_pos, _) =
+                            let (next_pos, loop_out) =
                                 self.scan_loop_like(word, expr_label.as_deref(), pos, end, state);
+                            if !expr_out.absorb(loop_out) {
+                                expr_out.falls_through = false;
+                                break;
+                            }
                             pos = next_pos;
                             continue;
                         }
@@ -4931,15 +5216,52 @@ impl FlowScanner<'_, '_, '_> {
                                     rust_source::matching_delimiter(self.env.code, open, b'{', b'}')
                             {
                                 let close = close.min(end);
-                                self.scan_expr(word_end, open, state);
-                                self.scan_match(open, close, state);
+                                let scr_out = self.scan_expr(word_end, open, state);
+                                if !expr_out.absorb(scr_out) {
+                                    expr_out.falls_through = false;
+                                    break;
+                                }
+                                let m_out = self.scan_match(open, close, state);
+                                if !expr_out.absorb(m_out) {
+                                    expr_out.falls_through = false;
+                                    break;
+                                }
                                 pos = close + 1;
                                 continue;
                             }
                         }
+                        "return" => {
+                            let val_end = find_stmt_end(self.env.code, next, end);
+                            if next < val_end {
+                                let val_out = self.scan_expr(next, val_end, state);
+                                expr_out.absorb(val_out);
+                            }
+                            expr_out.falls_through = false;
+                            break;
+                        }
+                        "break" => {
+                            let (target_label, cur) = parse_opt_label(self.env.code, next, end);
+                            let val_end = find_stmt_end(self.env.code, cur, end);
+                            let falls = if cur < val_end {
+                                let val_out = self.scan_expr(cur, val_end, state);
+                                expr_out.absorb(val_out)
+                            } else {
+                                true
+                            };
+                            if falls {
+                                expr_out.breaks.push((target_label, state.clone()));
+                            }
+                            expr_out.falls_through = false;
+                            break;
+                        }
+                        "continue" => {
+                            let (target_label, _) = parse_opt_label(self.env.code, next, end);
+                            expr_out.continues.push((target_label, state.clone()));
+                            expr_out.falls_through = false;
+                            break;
+                        }
                         _ => {}
                     }
-                    let next = rust_source::skip_space(self.env.code, word_end);
                     if next < end
                         && bytes[next] == b'('
                         && !self.imported_fs.is_empty()
@@ -4954,7 +5276,11 @@ impl FlowScanner<'_, '_, '_> {
                             rust_source::matching_delimiter(self.env.code, next, b'(', b')')
                         && close < end
                     {
-                        self.handle_fs_call(pos, orig == "copy", next, close, state);
+                        let fs_out = self.handle_fs_call(pos, orig == "copy", next, close, state);
+                        if !expr_out.absorb(fs_out) {
+                            expr_out.falls_through = false;
+                            break;
+                        }
                         pos = close + 1;
                         continue;
                     }
@@ -4962,21 +5288,30 @@ impl FlowScanner<'_, '_, '_> {
                         if state.has_open_options(word) {
                             let calls = method_chain(self.env.code, word_end);
                             let mut chain_end = word_end;
+                            let mut diverged = false;
                             for (name, a_start, a_end, off) in calls {
                                 if a_end >= end {
                                     break;
                                 }
                                 chain_end = a_end + 1;
-                                if name == "open" {
+                                let call_out = if name == "open" {
                                     self.check_path_arg(
                                         off,
                                         &self.env.unit_dir,
                                         (a_start, a_end),
                                         state,
-                                    );
+                                    )
                                 } else {
-                                    self.scan_expr(a_start, a_end, state);
+                                    self.scan_expr(a_start, a_end, state)
+                                };
+                                if !expr_out.absorb(call_out) {
+                                    diverged = true;
+                                    break;
                                 }
+                            }
+                            if diverged {
+                                expr_out.falls_through = false;
+                                break;
                             }
                             pos = chain_end;
                             continue;
@@ -4984,20 +5319,30 @@ impl FlowScanner<'_, '_, '_> {
                         if state.has_command(word) {
                             let calls = method_chain(self.env.code, word_end);
                             let mut chain_end = word_end;
+                            let mut diverged = false;
                             for (name, a_start, a_end, off) in calls {
                                 if a_end >= end {
                                     break;
                                 }
                                 chain_end = a_end + 1;
-                                if name == "current_dir" {
-                                    self.apply_cmd_cwd_span(word, (a_start, a_end), state);
+                                let call_out = if name == "current_dir" {
+                                    self.apply_cmd_cwd_span(word, (a_start, a_end), state)
                                 } else if name == "arg" {
-                                    self.apply_cmd_arg_span(word, (a_start, a_end), state);
+                                    self.apply_cmd_arg_span(word, (a_start, a_end), state)
                                 } else if matches!(name, "status" | "output" | "spawn") {
                                     self.exec_cmd_var(word, off, state);
+                                    BlockOutcome::fallthrough()
                                 } else {
-                                    self.scan_expr(a_start, a_end, state);
+                                    self.scan_expr(a_start, a_end, state)
+                                };
+                                if !expr_out.absorb(call_out) {
+                                    diverged = true;
+                                    break;
                                 }
+                            }
+                            if diverged {
+                                expr_out.falls_through = false;
+                                break;
                             }
                             pos = chain_end;
                             continue;
@@ -5057,6 +5402,7 @@ impl FlowScanner<'_, '_, '_> {
                 pos = next_char_pos(self.env.code, prev_pos);
             }
         }
+        expr_out
     }
 }
 
@@ -6574,6 +6920,11 @@ mod tests {
             ),
             (
                 "units/tree/build.rs",
+                "fn main() { #[cfg(not(target_os = r\"linux\"))] return; let _ = std::fs::read(\"../cap/unit.toml\"); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/build.rs",
                 "fn main() { #[cfg(windows)] panic!(\"win\"); let _ = std::fs::read(\"../cap/unit.toml\"); }\n",
                 "`cap`",
             ),
@@ -6585,6 +6936,16 @@ mod tests {
             (
                 "units/tree/build.rs",
                 "fn main() { let mut p = std::path::PathBuf::from(\"src\"); let _ = 'done: { p = std::path::PathBuf::from(\"..\"); break 'done; }; let _ = std::fs::read(p.join(\"cap/unit.toml\")); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/build.rs",
+                "fn main() { let mut p = std::path::PathBuf::from(\"src\"); let _ = 'done: { let _ = { p = std::path::PathBuf::from(\"..\"); break 'done; }; }; let _ = std::fs::read(p.join(\"cap/unit.toml\")); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/build.rs",
+                "fn main() { let mut p = std::path::PathBuf::from(\"src\"); let _ = 'done: { let _ = loop { p = std::path::PathBuf::from(\"..\"); break 'done; }; }; let _ = std::fs::read(p.join(\"cap/unit.toml\")); }\n",
                 "`cap`",
             ),
             (
@@ -6732,18 +7093,31 @@ mod tests {
         cmd_overflow_scope.push_str("    if flag { c.current_dir(\"..\"); }\n");
         cmd_overflow_scope.push_str("    c.arg(\"cap/unit.toml\");\n}\n");
         let mut alias_overflow = String::from("fn t(flag: bool) {\n");
+        let mut alias_overflow_scope = String::from("fn t(f: &[bool]) {\n");
         for i in 0..33 {
-            alias_overflow.push_str(&format!(
-                "    let mut c{i} = std::process::Command::new(\"cat\");\n"
-            ));
+            let decl = format!("    let mut c{i} = std::process::Command::new(\"cat\");\n");
+            alias_overflow.push_str(&decl);
+            alias_overflow_scope.push_str(&decl);
         }
         alias_overflow.push_str("    c32.current_dir(\"..\");\n    let r;\n");
+        alias_overflow_scope.push_str("    c32.current_dir(\"..\");\n    let r;\n");
         for i in 0..32 {
             let kw = if i == 0 { "if" } else { "else if" };
             alias_overflow.push_str(&format!("    {kw} flag {{ r = &mut c{i}; }}\n"));
+            alias_overflow_scope.push_str(&format!("    {kw} f[{i}] {{ r = &mut c{i}; }}\n"));
         }
         alias_overflow.push_str("    else { r = &mut c32; }\n");
         alias_overflow.push_str("    let _ = r.arg(\"cap/unit.toml\").status();\n}\n");
+        alias_overflow_scope.push_str("    else { r = &mut c32; }\n");
+        alias_overflow_scope.push_str("    let alias = &mut r;\n");
+        alias_overflow_scope.push_str("    alias.arg(\"cap/unit.toml\");\n}\n");
+        let mut long_alias_chain = String::from(
+            "fn t() {\n    let mut c = std::process::Command::new(\"cat\");\n    let a0 = &mut c;\n",
+        );
+        for i in 1..=15 {
+            long_alias_chain.push_str(&format!("    let a{i} = a{}.arg(\"local\");\n", i - 1));
+        }
+        long_alias_chain.push_str("    let _ = a15.arg(\"../cap/unit.toml\").status();\n}\n");
         for (file, body, needle) in [
             ("units/tree/build.rs", overflow_first.as_str(), "`cap`"),
             ("units/tree/build.rs", overflow_last.as_str(), "limit"),
@@ -6761,6 +7135,16 @@ mod tests {
                 "units/tree/tests/integration.rs",
                 alias_overflow.as_str(),
                 "limit",
+            ),
+            (
+                "units/tree/tests/integration.rs",
+                alias_overflow_scope.as_str(),
+                "limit",
+            ),
+            (
+                "units/tree/tests/integration.rs",
+                long_alias_chain.as_str(),
+                "`cap`",
             ),
         ] {
             let mut mem = with_unit_reads(None);
