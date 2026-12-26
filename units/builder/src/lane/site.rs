@@ -8,41 +8,46 @@ use std::process::{Command, Stdio};
 /// a `.crate` against the lock only when it unpacks it, so it unpacks each again.
 const CARGO_LEFT: [&str; 4] = ["config.toml", "config", "bin", "registry/src"];
 
-/// Select the checkout's reusable build directory after tree has granted ownership
-/// and the executor has settled former commands. Tree seeds some checkouts by
-/// copying `build/`, so keep the generation record beside it.
-fn warm_build(dir: &Path, generation: u64) -> Result<(crate::build::SlotUse, Option<String>)> {
-    use crate::build::SlotUse;
-    use std::io::ErrorKind::NotFound;
-
-    let record = dir.join("build-generation");
-    let previous = match fs::read_to_string(&record) {
-        Ok(value) => value.trim().parse::<u64>().ok(),
-        Err(e) if matches!(e.kind(), NotFound | std::io::ErrorKind::InvalidData) => None,
-        Err(e) => return Err(e).context("reading the build slot's roots generation"),
-    };
+/// Select the reusable build directory after tree has granted ownership and the
+/// executor has settled former commands. Only a launched step records its roots.
+fn warm_build(dir: &Path, roots: &crate::exec::BuildRoots) -> Result<(SlotUse, Option<String>)> {
+    let previous = crate::exec::BuildRoots::read(dir).context("reading the build slot's roots")?;
     let build = dir.join("build");
-    if previous == Some(generation) && build.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+    if previous.as_ref() == Some(roots) && build.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return Ok((SlotUse::Warm, None));
     }
 
+    let generation = roots.generation;
     let reason = match previous {
-        Some(old) if old != generation => {
-            format!("builder roots changed from generation {old} to {generation}")
-        }
+        Some(old) if old.root != roots.root => "the builder's roots directory changed".into(),
+        Some(old) if old.generation != generation => format!(
+            "builder roots changed from generation {} to {generation}",
+            old.generation
+        ),
         Some(_) => "the build slot's output directory is missing or unusable".into(),
         None => format!("the build slot has no recorded roots generation (current: {generation})"),
     };
-    let parent = crate::cache::at::open_pinned(dir)?;
-    remove_left(&parent, "build").context("clearing the build slot")?;
+    crate::exec::BuildRoots::forget(dir).context("invalidating the build slot's roots")?;
+    match build.symlink_metadata() {
+        Ok(_) if fs::remove_dir(&build).is_ok() => {}
+        Ok(_) => {
+            // Rename without traversing old outputs, which can contain unreadable files.
+            let tmp = dir.join("tmp");
+            fs::create_dir_all(&tmp)?;
+            ensure!(
+                tmp.symlink_metadata()?.is_dir(),
+                "invalid checkout scratch directory"
+            );
+            let stale = tempfile::Builder::new()
+                .prefix("stale-build-")
+                .tempdir_in(tmp)?;
+            fs::rename(&build, stale.path().join("build")).context("retiring the build slot")?;
+            let _ = stale.keep();
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("checking the build slot"),
+    }
     fs::create_dir(&build)?;
-    // Publish only after the old outputs are gone. An interrupted reset with
-    // a stale record will start cold again.
-    let mut stamp = tempfile::NamedTempFile::new_in(dir)?;
-    writeln!(stamp, "{generation}")?;
-    stamp
-        .persist(&record)
-        .context("recording the build slot's roots generation")?;
     Ok((SlotUse::Cold, Some(reason)))
 }
 
@@ -114,8 +119,8 @@ impl Lane {
         if cold {
             return Ok((format!("{dir}/build/{id}"), SlotUse::Cold, None));
         }
-        let (slot, reason) = match self.exec.roots_generation() {
-            Some(n) => warm_build(Path::new(dir), n)?,
+        let (slot, reason) = match self.exec.build_roots() {
+            Some(roots) => warm_build(Path::new(dir), &roots)?,
             None => (SlotUse::Warm, None),
         };
         Ok((format!("{dir}/build"), slot, reason))
@@ -359,34 +364,71 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
-    #[test]
-    fn a_warm_build_slot_only_keeps_outputs_from_the_current_generation() {
-        use crate::build::SlotUse;
-
+    #[tokio::test]
+    async fn a_warm_build_slot_only_keeps_outputs_from_the_current_roots() {
         let place = tempfile::tempdir().unwrap();
-        let dir = place.path().canonicalize().unwrap();
+        let root = place.path().canonicalize().unwrap();
+        let builder = root.join("builder");
+        let dir = root.join("checkout");
+        let checkout = dir.to_str().unwrap();
         let output = dir.join("build/configured");
-        fs::create_dir(dir.join("build")).unwrap();
+        fs::create_dir_all(dir.join("build")).unwrap();
         fs::write(&output, "legacy").unwrap();
-        let (slot, reason) = warm_build(&dir, 1).unwrap();
+        let first = serial_lane(&builder).await;
+        let (_, slot, reason) = first.select_build_slot(checkout, "id", false).unwrap();
         assert_eq!(slot, SlotUse::Cold);
         assert!(reason.unwrap().contains("no recorded roots generation"));
         assert!(!output.exists());
+        // Selection alone does not mark the build directory as used.
+        assert_eq!(
+            first.select_build_slot(checkout, "id", false).unwrap().1,
+            SlotUse::Cold
+        );
 
         fs::write(&output, "generation one").unwrap();
-        assert_eq!(warm_build(&dir, 1).unwrap(), (SlotUse::Warm, None));
+        let roots = first.exec.build_roots().unwrap();
+        assert_eq!(roots.generation, 1);
+        roots.record(&dir).unwrap();
+        let selection = first.select_build_slot(checkout, "id", false).unwrap();
+        assert_eq!((selection.1, selection.2), (SlotUse::Warm, None));
         assert_eq!(fs::read_to_string(&output).unwrap(), "generation one");
 
-        let (slot, reason) = warm_build(&dir, 2).unwrap();
+        let blocked = dir.join("build/unreadable");
+        fs::create_dir(&blocked).unwrap();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0)).unwrap();
+        fs::write(builder.join("generation"), "2\n").unwrap();
+        let second = serial_lane(&builder).await;
+        let (build, slot, reason) = second.select_build_slot(checkout, "id", false).unwrap();
+        assert_eq!(Path::new(&build), dir.join("build").as_path());
         assert_eq!(slot, SlotUse::Cold);
         assert_eq!(
             reason.as_deref(),
             Some("builder roots changed from generation 1 to 2")
         );
         assert!(!output.exists());
+        let retired = fs::read_dir(dir.join("tmp"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path().join("build/unreadable"))
+            .find(|path| path.exists())
+            .unwrap();
+        fs::set_permissions(retired, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(&output, "generation two").unwrap();
-        assert_eq!(warm_build(&dir, 2).unwrap(), (SlotUse::Warm, None));
+        second.exec.build_roots().unwrap().record(&dir).unwrap();
+        let selection = second.select_build_slot(checkout, "id", false).unwrap();
+        assert_eq!((selection.1, selection.2), (SlotUse::Warm, None));
         assert_eq!(fs::read_to_string(&output).unwrap(), "generation two");
+
+        let other_root = root.join("other-builder");
+        fs::create_dir(&other_root).unwrap();
+        fs::write(other_root.join("generation"), "2\n").unwrap();
+        let other = serial_lane(&other_root).await;
+        let (_, slot, reason) = other.select_build_slot(checkout, "id", false).unwrap();
+        assert_eq!(slot, SlotUse::Cold);
+        assert_eq!(
+            reason.as_deref(),
+            Some("the builder's roots directory changed")
+        );
+        assert!(!output.exists());
     }
 
     async fn serial_lane(root: &Path) -> Lane {

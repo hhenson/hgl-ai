@@ -704,11 +704,20 @@ impl Local {
             .start("step", &paths(&roots), &paths(&readable))?;
         launch.registration = step.slice.clone();
         let cmd = cmd(&mut launch)?;
-        Ok(if self.platform == Platform::Macos {
+        let run = if self.platform == Platform::Macos {
             launch.run_whole(&cmd, spec, log, cancel)
         } else {
             launch.run(&cmd, spec, log, cancel)
-        })
+        };
+        if run.launched.is_some()
+            && let Some(dir) = ws.job.as_deref().map(Path::new)
+            && Path::new(&ws.build) == dir.join("build").as_path()
+            && let Some(roots) = self.build_roots()
+            && let Err(e) = roots.record(dir)
+        {
+            tracing::warn!(%e, "could not record the build slot's roots");
+        }
+        Ok(run)
     }
 
     fn profiled_step(
@@ -1604,8 +1613,15 @@ impl Executor for Local {
         "local"
     }
 
-    fn roots_generation(&self) -> Option<u64> {
-        self.generation()
+    fn build_roots(&self) -> Option<super::BuildRoots> {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let generation = self.generation()?;
+        Some(super::BuildRoots {
+            root: hex::encode(Sha256::digest(self.root.as_os_str().as_bytes())),
+            generation,
+        })
     }
 
     fn platform(&self) -> Platform {

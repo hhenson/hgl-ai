@@ -780,17 +780,18 @@ impl Trees {
             {
                 return Err(owner.busy(&primary.key));
             }
-            Some(primary.dir.join("build"))
+            Some(primary.dir)
         } else {
             None
         };
         mkdir(&dir.join("tmp"))?;
         let prepare = || {
             let build = dir.join("build");
-            if let Some(source) = seed.as_deref()
-                && real_dir(source)?
+            if let Some(primary) = seed.as_deref()
+                && real_dir(&primary.join("build"))?
             {
-                seed_output(source, &build)?;
+                seed_output(&primary.join("build"), &build)?;
+                seed_build_generation(primary, dir)?;
             } else {
                 mkdir(&build)?
             }
@@ -895,6 +896,24 @@ fn seed_output(source: &Path, target: &Path) -> Result<()> {
         .map_err(|e| TreeError::io(source, e))?;
     if !status.success() {
         return Err(invalid("copying build output failed"));
+    }
+    Ok(())
+}
+
+/// The primary is idle and the checkout lock covers both places. Copy the
+/// supervisor's record beside the output, where recipe steps cannot write it.
+fn seed_build_generation(primary: &Path, target: &Path) -> Result<()> {
+    let name = "build-generation";
+    let source = primary.join(name);
+    match std::fs::symlink_metadata(&source) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(TreeError::io(&source, e)),
+    }
+    let bytes = std::fs::read(&source).map_err(|e| TreeError::io(&source, e))?;
+    if let Ok(record) = serde_json::from_slice::<Value>(&bytes) {
+        crate::clean::write_fresh(target, name, &record)?;
     }
     Ok(())
 }
