@@ -189,6 +189,31 @@ async fn an_issue_that_somebody_opened_again_since_is_not_closed_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_lost_close_reply_then_a_writer_change_preserves_the_reopen() {
+    let mut rig = Rig::new();
+    rig.board(|b| b.faults.extend([Fault::Fine, Fault::Done]));
+    let msg = rig.v3("a", &close("k"));
+    let mut asked = rig.begin(msg.clone());
+    assert!(poll(&mut asked).is_none());
+    drop(asked);
+    assert_eq!(rig.state(), "closed");
+
+    rig.set_state("open");
+    rig.board(|b| {
+        b.record(12, json!({"type":"reopen"}));
+        b.writer = 8;
+    });
+    rig.restart();
+    Arc::get_mut(&mut rig.ingress).unwrap().rows =
+        binding::table(vec![json!({"repo":"demo","writer_id":8})]);
+    rig.clock.advance(chrono::Duration::seconds(121));
+
+    assert!(is_closed(&rig.end(rig.begin(msg))));
+    assert_eq!(rig.writes(), BOTH);
+    assert_eq!(rig.state(), "open");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_close_reads_only_the_recent_timeline_and_in_one_answer() {
     const OLD: &str = "2020-01-01T00:00:00Z";
     // With recent rows before the close, and with none.

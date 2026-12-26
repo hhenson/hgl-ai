@@ -575,8 +575,8 @@ impl Target<'_> {
         self.repo.timeline(&issue).await.map_err(unread)
     }
 
-    /// The last record in the issue's timeline, and whether it has this account's own of
-    /// the change since the write was sent.
+    /// The last record in the issue's timeline, and whether the account that sent the
+    /// write made the change.
     ///
     /// Only the records from a little before the write on are read: the whole timeline has no
     /// greatest size, and one too large for an answer would hold the write back for good.
@@ -593,6 +593,7 @@ impl Target<'_> {
     ) -> std::result::Result<(u64, bool), Stop> {
         let issue = format!("{}/issues/{number}", self.api()?);
         let mut from = self.before(sent.map_or(self.begun, |sent| sent.at));
+        let writer = sent.and_then(|sent| sent.writer).unwrap_or(self.writer);
         // In seconds. None: up to the end.
         let mut span: Option<i64> = None;
         let mut last = 0;
@@ -619,7 +620,7 @@ impl Target<'_> {
                 };
                 last = last.max(id);
                 let later = sent.is_some_and(|sent| id > sent.after);
-                if later && self.mine(row) && self.is_change(row) {
+                if later && row["user"]["id"] == writer && self.is_change(row) {
                     return Ok((last, true));
                 }
             }
