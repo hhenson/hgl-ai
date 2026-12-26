@@ -1465,6 +1465,79 @@ fn cfg_excludes_windows(pred: &str) -> bool {
     false
 }
 
+/// Three-valued evaluation of a `cfg(...)` predicate on one `(Platform, Arch)`:
+/// `Some(true)` if always enabled, `Some(false)` if always disabled, `None` if unknown
+/// (e.g. `feature = "..."` or `test`).
+fn cfg_holds_on(pred: &str, os: Platform, arch: Arch) -> Option<bool> {
+    let pred = pred.trim();
+    match pred {
+        "unix" => return Some(matches!(os, Platform::Linux | Platform::Macos)),
+        "windows" => return Some(os == Platform::Windows),
+        _ => {}
+    }
+    if let Some(call) = re!(r"^not\s*\(").captures(pred)
+        && let Some(inner) = rust_source::predicate_args(pred, &call)
+    {
+        return cfg_holds_on(rust_source::cfg_predicate(inner), os, arch).map(|b| !b);
+    }
+    if let Some(call) = re!(r"^all\s*\(").captures(pred)
+        && let Some(args) = rust_source::predicate_args(pred, &call)
+    {
+        let mut all_true = true;
+        for part in rust_source::split_predicates(args) {
+            match cfg_holds_on(part, os, arch) {
+                Some(false) => return Some(false),
+                Some(true) => {}
+                None => all_true = false,
+            }
+        }
+        return all_true.then_some(true);
+    }
+    if let Some(call) = re!(r"^any\s*\(").captures(pred)
+        && let Some(args) = rust_source::predicate_args(pred, &call)
+    {
+        let mut all_false = true;
+        for part in rust_source::split_predicates(args) {
+            match cfg_holds_on(part, os, arch) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => all_false = false,
+            }
+        }
+        return all_false.then_some(false);
+    }
+    if let Some((key, val)) = pred.split_once('=') {
+        let (k, v) = (key.trim(), val.trim().trim_matches('"'));
+        return match k {
+            "target_family" => Some(match v {
+                "unix" => matches!(os, Platform::Linux | Platform::Macos),
+                "windows" => os == Platform::Windows,
+                _ => false,
+            }),
+            "target_os" => Some(match v {
+                "linux" => os == Platform::Linux,
+                "macos" => os == Platform::Macos,
+                "windows" => os == Platform::Windows,
+                _ => false,
+            }),
+            "target_arch" => Some(match v {
+                "x86_64" => arch == Arch::X86_64,
+                "aarch64" => arch == Arch::Aarch64,
+                _ => false,
+            }),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn cfg_always_true(pred: &str, platforms: &[(Platform, Arch)]) -> bool {
+    !platforms.is_empty()
+        && platforms
+            .iter()
+            .all(|&(os, arch)| cfg_holds_on(pred, os, arch) == Some(true))
+}
+
 /// Spans gated by `#[cfg(...)]` or `#![cfg(...)]` predicates that exclude Windows.
 /// An inner `#![cfg(...)]` inside an inline module scopes only to that module's block.
 fn unix_only_spans(code: &str, no_comments: &str) -> Vec<(usize, usize)> {
@@ -1592,6 +1665,7 @@ struct ScanEnv<'a> {
     no_comments: &'a str,
     literals: &'a BTreeMap<usize, String>,
     unit_dir: [&'a str; 2],
+    platforms: &'a [(Platform, Arch)],
     windows: bool,
     unix_only: Vec<(usize, usize)>,
 }
@@ -2012,7 +2086,7 @@ impl SingleVal {
     }
 }
 
-type VarKey = (usize, String);
+type VarKey = (usize, usize, String);
 type WorldMap = BTreeMap<VarKey, SingleVal>;
 
 /// One connected component of correlated variables (`<= MAX_PATH_CANDIDATES` joint worlds).
@@ -2042,7 +2116,7 @@ fn insert_world_into(
     group: &mut Group,
     world: WorldMap,
     overflowed: &mut BTreeSet<VarKey>,
-    dirty_cmd_overflow: &mut BTreeSet<VarKey>,
+    dirty_cmd_overflow: &mut BTreeMap<VarKey, usize>,
 ) {
     if group.worlds.items.contains(&world) {
         return;
@@ -2056,8 +2130,13 @@ fn insert_world_into(
         for k in &group.keys {
             if first.get(k) != world.get(k) {
                 overflowed.insert(k.clone());
-                if matches!(world.get(k), Some(SingleVal::Command { dirty: true, .. })) {
-                    dirty_cmd_overflow.insert(k.clone());
+                if let Some(SingleVal::Command {
+                    decl_off,
+                    dirty: true,
+                    ..
+                }) = world.get(k)
+                {
+                    dirty_cmd_overflow.entry(k.clone()).or_insert(*decl_off);
                 }
             }
         }
@@ -2068,7 +2147,7 @@ fn product_groups(
     a: Group,
     b: Group,
     overflowed: &mut BTreeSet<VarKey>,
-    dirty_cmd_overflow: &mut BTreeSet<VarKey>,
+    dirty_cmd_overflow: &mut BTreeMap<VarKey, usize>,
 ) -> Group {
     let mut keys = a.keys;
     keys.extend(b.keys);
@@ -2089,14 +2168,34 @@ fn product_groups(
     out
 }
 
+/// Resolve a `Command` or `CmdAlias` chain inside a single correlated world, returning
+/// `(resolved_cmd_key, any_key_in_chain_overflowed)`.
+fn resolve_cmd_in_world(
+    world: &WorldMap,
+    start_key: &VarKey,
+    overflowed: &BTreeSet<VarKey>,
+) -> Option<(VarKey, bool)> {
+    let mut cur = start_key;
+    let mut ov = false;
+    for _ in 0..16 {
+        ov |= overflowed.contains(cur);
+        match world.get(cur)? {
+            SingleVal::Command { .. } => return Some((cur.clone(), ov)),
+            SingleVal::CmdAlias(next) => cur = next,
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Factored relational state: lexical scope `depth`, independent correlated variable
-/// `groups`, and the exact `(depth, name)` bindings that hit `MAX_PATH_CANDIDATES`.
+/// `groups`, and the exact `(depth, slot, name)` bindings that hit `MAX_PATH_CANDIDATES`.
 #[derive(Clone, PartialEq, Eq)]
 struct FlowState {
     depth: usize,
     groups: Vec<Group>,
     overflowed: BTreeSet<VarKey>,
-    dirty_cmd_overflow: BTreeSet<VarKey>,
+    dirty_cmd_overflow: BTreeMap<VarKey, usize>,
 }
 
 impl FlowState {
@@ -2105,7 +2204,7 @@ impl FlowState {
             depth: 0,
             groups: Vec::new(),
             overflowed: BTreeSet::new(),
-            dirty_cmd_overflow: BTreeSet::new(),
+            dirty_cmd_overflow: BTreeMap::new(),
         }
     }
 
@@ -2114,23 +2213,57 @@ impl FlowState {
     }
 
     fn find_key(&self, name: &str) -> Option<VarKey> {
-        let mut best: Option<usize> = None;
+        let mut best: Option<(usize, usize)> = None;
         for g in &self.groups {
-            for (d, n) in &g.keys {
-                if n == name && *d <= self.depth && best.is_none_or(|b| *d > b) {
-                    best = Some(*d);
+            for (d, slot, n) in &g.keys {
+                if n == name && *d <= self.depth && best.is_none_or(|b| (*d, *slot) > b) {
+                    best = Some((*d, *slot));
                 }
             }
         }
-        best.map(|d| (d, name.to_owned()))
+        best.map(|(d, slot)| (d, slot, name.to_owned()))
+    }
+
+    fn mark_dirty_cmd_overflow(&mut self, key: &VarKey, off: usize) {
+        self.dirty_cmd_overflow.entry(key.clone()).or_insert(off);
+    }
+
+    fn is_aliased(&self, key: &VarKey) -> bool {
+        for g in &self.groups {
+            for w in &g.worlds.items {
+                for v in w.values() {
+                    if matches!(v, SingleVal::CmdAlias(t) if t == key) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn target_key_at(&self, depth: usize, name: &str, is_define: bool) -> VarKey {
+        if is_define {
+            let max_slot = self
+                .groups
+                .iter()
+                .flat_map(|g| g.keys.iter())
+                .filter(|(d, _, n)| *d == depth && n == name)
+                .map(|(_, slot, _)| *slot)
+                .max();
+            let next_slot = match max_slot {
+                Some(slot) if self.is_aliased(&(depth, slot, name.to_owned())) => slot + 1,
+                Some(slot) => slot,
+                None => 0,
+            };
+            (depth, next_slot, name.to_owned())
+        } else {
+            self.find_key(name)
+                .unwrap_or_else(|| (0, 0, name.to_owned()))
+        }
     }
 
     fn target_key(&self, name: &str, is_define: bool) -> VarKey {
-        if is_define {
-            (self.depth, name.to_owned())
-        } else {
-            self.find_key(name).unwrap_or_else(|| (0, name.to_owned()))
-        }
+        self.target_key_at(self.depth, name, is_define)
     }
 
     fn group_of(&self, key: &VarKey) -> Option<usize> {
@@ -2199,7 +2332,7 @@ impl FlowState {
         let to_drop: Vec<VarKey> = self
             .groups
             .iter()
-            .flat_map(|g| g.keys.iter().filter(|(kd, _)| *kd == d).cloned())
+            .flat_map(|g| g.keys.iter().filter(|(kd, _, _)| *kd == d).cloned())
             .collect();
         for key in to_drop {
             self.detach_key(&key);
@@ -2223,10 +2356,12 @@ impl FlowState {
         }
         let depth = branches[0].depth;
         let mut overflowed = BTreeSet::new();
-        let mut dirty_cmd_overflow = BTreeSet::new();
+        let mut dirty_cmd_overflow = BTreeMap::new();
         for b in &branches {
             overflowed.extend(b.overflowed.iter().cloned());
-            dirty_cmd_overflow.extend(b.dirty_cmd_overflow.iter().cloned());
+            for (k, off) in &b.dirty_cmd_overflow {
+                dirty_cmd_overflow.entry(k.clone()).or_insert(*off);
+            }
         }
         let mut result_groups = Vec::new();
         let mut unchanged_keys = BTreeSet::new();
@@ -2324,37 +2459,49 @@ impl FlowState {
             .any(|w| matches!(w.get(&key), Some(SingleVal::OpenOptions)))
     }
 
-    fn resolve_cmd_keys(&self, name: &str) -> Vec<VarKey> {
-        let Some(start_key) = self.find_key(name) else {
-            return Vec::new();
-        };
-        let mut out = BTreeSet::new();
-        let mut seen = BTreeSet::new();
-        let mut stack = vec![start_key];
+    fn alias_reachable_keys(&self, start_key: &VarKey) -> Vec<VarKey> {
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![start_key.clone()];
         while let Some(key) = stack.pop() {
-            if !seen.insert(key.clone()) {
+            if !visited.insert(key.clone()) {
                 continue;
             }
             let Some(idx) = self.group_of(&key) else {
                 continue;
             };
             for w in &self.groups[idx].worlds.items {
-                match w.get(&key) {
-                    Some(SingleVal::Command { .. }) => {
-                        out.insert(key.clone());
-                    }
-                    Some(SingleVal::CmdAlias(target)) => {
-                        stack.push(target.clone());
-                    }
-                    _ => {}
+                if let Some(SingleVal::CmdAlias(target)) = w.get(&key) {
+                    stack.push(target.clone());
                 }
             }
         }
-        out.into_iter().collect()
+        visited.into_iter().collect()
+    }
+
+    fn ensure_alias_group(&mut self, start_key: &VarKey) -> Option<usize> {
+        let keys = self.alias_reachable_keys(start_key);
+        for k in &keys {
+            if k != start_key {
+                self.ensure_same_group(start_key, k);
+            }
+        }
+        self.group_of(start_key)
     }
 
     fn has_command(&self, name: &str) -> bool {
-        !self.resolve_cmd_keys(name).is_empty()
+        let Some(start_key) = self.find_key(name) else {
+            return false;
+        };
+        for k in self.alias_reachable_keys(&start_key) {
+            if let Some(idx) = self.group_of(&k) {
+                for w in &self.groups[idx].worlds.items {
+                    if matches!(w.get(&k), Some(SingleVal::Command { .. })) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 }
 
@@ -2894,26 +3041,21 @@ impl FlowScanner<'_, '_, '_> {
         &mut self,
         removed: Vec<SingleVal>,
         key_overflowed: bool,
-        dirty_cmd_ov: bool,
+        dirty_ov_off: Option<usize>,
     ) {
         let mut dirty_off = None;
-        let mut any_off = None;
         for val in removed {
             if let SingleVal::Command {
                 decl_off, dirty, ..
             } = &val
+                && *dirty
+                && dirty_off.is_none()
             {
-                if any_off.is_none() {
-                    any_off = Some(*decl_off);
-                }
-                if *dirty && dirty_off.is_none() {
-                    dirty_off = Some(*decl_off);
-                }
+                dirty_off = Some(*decl_off);
             }
             self.flush_cmd_val(val);
         }
-        let ov_off = dirty_off.or(if dirty_cmd_ov { any_off } else { None });
-        if key_overflowed && let Some(off) = ov_off {
+        if key_overflowed && let Some(off) = dirty_off.or(dirty_ov_off) {
             self.record_overflow(off, "Command state");
         }
     }
@@ -2923,7 +3065,7 @@ impl FlowScanner<'_, '_, '_> {
         let to_drop: Vec<VarKey> = state
             .groups
             .iter()
-            .flat_map(|g| g.keys.iter().filter(|(kd, _)| *kd == d).cloned())
+            .flat_map(|g| g.keys.iter().filter(|(kd, _, _)| *kd == d).cloned())
             .collect();
         for key in to_drop {
             let ov = state.overflowed.remove(&key);
@@ -2976,37 +3118,14 @@ impl FlowScanner<'_, '_, '_> {
         &mut self,
         target: &str,
         is_define: bool,
-        targets: Vec<VarKey>,
+        src_key: VarKey,
         state: &mut FlowState,
     ) {
         let target_key = state.target_key(target, is_define);
-        if targets.len() == 1 && targets[0] == target_key {
+        if src_key == target_key {
             return;
         }
-        let ov = state.overflowed.remove(&target_key);
-        let dirty_ov = state.dirty_cmd_overflow.remove(&target_key);
-        let removed = state.detach_key(&target_key);
-        if is_define {
-            self.flush_detached(removed, ov, dirty_ov);
-        }
-        let mut keys = BTreeSet::new();
-        keys.insert(target_key.clone());
-        let mut group = Group {
-            keys,
-            worlds: CandidateSet::default(),
-        };
-        for orig in targets {
-            let mut w = BTreeMap::new();
-            w.insert(target_key.clone(), SingleVal::CmdAlias(orig));
-            insert_world_into(
-                &mut group,
-                w,
-                &mut state.overflowed,
-                &mut state.dirty_cmd_overflow,
-            );
-        }
-        state.groups.push(group);
-        state.groups.sort();
+        self.set_singleton(target, is_define, SingleVal::CmdAlias(src_key), state);
     }
 
     fn move_key_to(
@@ -3033,8 +3152,8 @@ impl FlowScanner<'_, '_, '_> {
         if state.overflowed.remove(&src_key) {
             state.overflowed.insert(target_key.clone());
         }
-        if state.dirty_cmd_overflow.remove(&src_key) {
-            state.dirty_cmd_overflow.insert(target_key.clone());
+        if let Some(off) = state.dirty_cmd_overflow.remove(&src_key) {
+            state.dirty_cmd_overflow.insert(target_key.clone(), off);
         }
         let Some(idx) = state.group_of(&src_key) else {
             self.set_singleton(target, is_define, SingleVal::Unknown, state);
@@ -3182,105 +3301,133 @@ impl FlowScanner<'_, '_, '_> {
         (a_start, a_end): (usize, usize),
         state: &mut FlowState,
     ) {
-        let cmd_keys = state.resolve_cmd_keys(cmd_var);
-        if cmd_keys.is_empty() {
+        let Some(start_key) = state.find_key(cmd_var) else {
             self.scan_expr(a_start, a_end, state);
             return;
-        }
+        };
         match self.classify_path_expr(state, a_start, a_end, true) {
             Some((_, _, Some((src_key, after)))) => {
-                for cmd_key in cmd_keys {
-                    let Some(idx) = state.ensure_same_group(&cmd_key, &src_key) else {
-                        continue;
-                    };
-                    if state.overflowed.contains(&src_key) {
-                        state.overflowed.insert(cmd_key.clone());
-                    }
-                    let g = state.groups.remove(idx);
-                    let mut rebuilt = Group {
-                        keys: g.keys,
-                        worlds: CandidateSet {
-                            items: BTreeSet::new(),
-                            overflow: g.worlds.overflow,
-                        },
-                    };
-                    for mut w in g.worlds.items {
-                        let resolved = self.eval_var_in_world(&w, &src_key, after, a_end);
-                        let new_cwd = resolved.and_then(|(val, _)| val.resolve(&self.env.unit_dir));
+                if state.ensure_alias_group(&start_key).is_none() {
+                    return;
+                }
+                let Some(idx) = state.ensure_same_group(&start_key, &src_key) else {
+                    return;
+                };
+                let src_ov = state.overflowed.contains(&src_key);
+                let start_ov = state.overflowed.contains(&start_key);
+                if start_ov {
+                    state.mark_dirty_cmd_overflow(&start_key, a_start);
+                }
+                let g = state.groups.remove(idx);
+                let mut rebuilt = Group {
+                    keys: g.keys,
+                    worlds: CandidateSet {
+                        items: BTreeSet::new(),
+                        overflow: g.worlds.overflow,
+                    },
+                };
+                for mut w in g.worlds.items {
+                    let resolved = self.eval_var_in_world(&w, &src_key, after, a_end);
+                    let new_cwd = resolved.and_then(|(val, _)| val.resolve(&self.env.unit_dir));
+                    if let Some((cmd_key, chain_ov)) =
+                        resolve_cmd_in_world(&w, &start_key, &state.overflowed)
+                    {
+                        if src_ov {
+                            state.overflowed.insert(cmd_key.clone());
+                        }
+                        if chain_ov {
+                            state.mark_dirty_cmd_overflow(&start_key, a_start);
+                        }
                         if let Some(SingleVal::Command { cwd, dirty, .. }) = w.get_mut(&cmd_key) {
                             *cwd = new_cwd;
                             *dirty = true;
                         }
-                        insert_world_into(
-                            &mut rebuilt,
-                            w,
-                            &mut state.overflowed,
-                            &mut state.dirty_cmd_overflow,
-                        );
                     }
-                    state.groups.push(rebuilt);
-                    state.groups.sort();
+                    insert_world_into(
+                        &mut rebuilt,
+                        w,
+                        &mut state.overflowed,
+                        &mut state.dirty_cmd_overflow,
+                    );
                 }
+                state.groups.push(rebuilt);
+                state.groups.sort();
             }
             Some((const_val, _, None)) => {
                 let new_cwd = const_val.and_then(|(val, _)| val.resolve(&self.env.unit_dir));
-                for cmd_key in cmd_keys {
-                    let Some(idx) = state.group_of(&cmd_key) else {
-                        continue;
-                    };
-                    let g = state.groups.remove(idx);
-                    let mut rebuilt = Group {
-                        keys: g.keys,
-                        worlds: CandidateSet {
-                            items: BTreeSet::new(),
-                            overflow: g.worlds.overflow,
-                        },
-                    };
-                    for mut w in g.worlds.items {
+                let Some(idx) = state.ensure_alias_group(&start_key) else {
+                    return;
+                };
+                if state.overflowed.contains(&start_key) {
+                    state.mark_dirty_cmd_overflow(&start_key, a_start);
+                }
+                let g = state.groups.remove(idx);
+                let mut rebuilt = Group {
+                    keys: g.keys,
+                    worlds: CandidateSet {
+                        items: BTreeSet::new(),
+                        overflow: g.worlds.overflow,
+                    },
+                };
+                for mut w in g.worlds.items {
+                    if let Some((cmd_key, chain_ov)) =
+                        resolve_cmd_in_world(&w, &start_key, &state.overflowed)
+                    {
+                        if chain_ov {
+                            state.mark_dirty_cmd_overflow(&start_key, a_start);
+                        }
                         if let Some(SingleVal::Command { cwd, dirty, .. }) = w.get_mut(&cmd_key) {
                             *cwd = new_cwd.clone();
                             *dirty = true;
                         }
-                        insert_world_into(
-                            &mut rebuilt,
-                            w,
-                            &mut state.overflowed,
-                            &mut state.dirty_cmd_overflow,
-                        );
                     }
-                    state.groups.push(rebuilt);
-                    state.groups.sort();
+                    insert_world_into(
+                        &mut rebuilt,
+                        w,
+                        &mut state.overflowed,
+                        &mut state.dirty_cmd_overflow,
+                    );
                 }
+                state.groups.push(rebuilt);
+                state.groups.sort();
             }
             None => {
                 self.scan_expr(a_start, a_end, state);
-                for cmd_key in cmd_keys {
-                    let Some(idx) = state.group_of(&cmd_key) else {
-                        continue;
-                    };
-                    let g = state.groups.remove(idx);
-                    let mut rebuilt = Group {
-                        keys: g.keys,
-                        worlds: CandidateSet {
-                            items: BTreeSet::new(),
-                            overflow: g.worlds.overflow,
-                        },
-                    };
-                    for mut w in g.worlds.items {
+                let Some(idx) = state.ensure_alias_group(&start_key) else {
+                    return;
+                };
+                if state.overflowed.contains(&start_key) {
+                    state.mark_dirty_cmd_overflow(&start_key, a_start);
+                }
+                let g = state.groups.remove(idx);
+                let mut rebuilt = Group {
+                    keys: g.keys,
+                    worlds: CandidateSet {
+                        items: BTreeSet::new(),
+                        overflow: g.worlds.overflow,
+                    },
+                };
+                for mut w in g.worlds.items {
+                    if let Some((cmd_key, chain_ov)) =
+                        resolve_cmd_in_world(&w, &start_key, &state.overflowed)
+                    {
+                        if chain_ov {
+                            state.mark_dirty_cmd_overflow(&start_key, a_start);
+                        }
                         if let Some(SingleVal::Command { cwd, dirty, .. }) = w.get_mut(&cmd_key) {
                             *cwd = None;
                             *dirty = true;
                         }
-                        insert_world_into(
-                            &mut rebuilt,
-                            w,
-                            &mut state.overflowed,
-                            &mut state.dirty_cmd_overflow,
-                        );
                     }
-                    state.groups.push(rebuilt);
-                    state.groups.sort();
+                    insert_world_into(
+                        &mut rebuilt,
+                        w,
+                        &mut state.overflowed,
+                        &mut state.dirty_cmd_overflow,
+                    );
                 }
+                state.groups.push(rebuilt);
+                state.groups.sort();
             }
         }
     }
@@ -3291,28 +3438,38 @@ impl FlowScanner<'_, '_, '_> {
         (a_start, a_end): (usize, usize),
         state: &mut FlowState,
     ) {
-        let cmd_keys = state.resolve_cmd_keys(cmd_var);
-        if cmd_keys.is_empty() {
+        let Some(start_key) = state.find_key(cmd_var) else {
             self.scan_expr(a_start, a_end, state);
             return;
-        }
+        };
         match self.classify_path_expr(state, a_start, a_end, true) {
             Some((_, _, Some((src_key, after)))) => {
+                if state.ensure_alias_group(&start_key).is_none() {
+                    return;
+                }
+                let Some(idx) = state.ensure_same_group(&start_key, &src_key) else {
+                    return;
+                };
                 let src_ov = state.overflowed.contains(&src_key);
-                for cmd_key in cmd_keys {
-                    let Some(idx) = state.ensure_same_group(&cmd_key, &src_key) else {
-                        continue;
-                    };
-                    let g = state.groups.remove(idx);
-                    let mut rebuilt = Group {
-                        keys: g.keys,
-                        worlds: CandidateSet {
-                            items: BTreeSet::new(),
-                            overflow: g.worlds.overflow,
-                        },
-                    };
-                    for mut w in g.worlds.items {
-                        let resolved = self.eval_var_in_world(&w, &src_key, after, a_end);
+                if state.overflowed.contains(&start_key) {
+                    state.mark_dirty_cmd_overflow(&start_key, a_start);
+                }
+                let g = state.groups.remove(idx);
+                let mut rebuilt = Group {
+                    keys: g.keys,
+                    worlds: CandidateSet {
+                        items: BTreeSet::new(),
+                        overflow: g.worlds.overflow,
+                    },
+                };
+                for mut w in g.worlds.items {
+                    let resolved = self.eval_var_in_world(&w, &src_key, after, a_end);
+                    if let Some((cmd_key, chain_ov)) =
+                        resolve_cmd_in_world(&w, &start_key, &state.overflowed)
+                    {
+                        if chain_ov {
+                            state.mark_dirty_cmd_overflow(&start_key, a_start);
+                        }
                         if let Some(SingleVal::Command { args, dirty, .. }) = w.get_mut(&cmd_key) {
                             if let Some(pair) = resolved {
                                 args.insert(pair);
@@ -3323,84 +3480,104 @@ impl FlowScanner<'_, '_, '_> {
                                 *dirty = true;
                             }
                         }
-                        insert_world_into(
-                            &mut rebuilt,
-                            w,
-                            &mut state.overflowed,
-                            &mut state.dirty_cmd_overflow,
-                        );
                     }
-                    state.groups.push(rebuilt);
-                    state.groups.sort();
+                    insert_world_into(
+                        &mut rebuilt,
+                        w,
+                        &mut state.overflowed,
+                        &mut state.dirty_cmd_overflow,
+                    );
                 }
+                state.groups.push(rebuilt);
+                state.groups.sort();
             }
             Some((const_val, _, None)) => {
                 let Some(pair) = const_val else {
                     return;
                 };
-                for cmd_key in cmd_keys {
-                    let Some(idx) = state.group_of(&cmd_key) else {
-                        continue;
-                    };
-                    let g = state.groups.remove(idx);
-                    let mut rebuilt = Group {
-                        keys: g.keys,
-                        worlds: CandidateSet {
-                            items: BTreeSet::new(),
-                            overflow: g.worlds.overflow,
-                        },
-                    };
-                    for mut w in g.worlds.items {
+                let Some(idx) = state.ensure_alias_group(&start_key) else {
+                    return;
+                };
+                if state.overflowed.contains(&start_key) {
+                    state.mark_dirty_cmd_overflow(&start_key, a_start);
+                }
+                let g = state.groups.remove(idx);
+                let mut rebuilt = Group {
+                    keys: g.keys,
+                    worlds: CandidateSet {
+                        items: BTreeSet::new(),
+                        overflow: g.worlds.overflow,
+                    },
+                };
+                for mut w in g.worlds.items {
+                    if let Some((cmd_key, chain_ov)) =
+                        resolve_cmd_in_world(&w, &start_key, &state.overflowed)
+                    {
+                        if chain_ov {
+                            state.mark_dirty_cmd_overflow(&start_key, a_start);
+                        }
                         if let Some(SingleVal::Command { args, dirty, .. }) = w.get_mut(&cmd_key) {
                             args.insert(pair.clone());
                             *dirty = true;
                         }
-                        insert_world_into(
-                            &mut rebuilt,
-                            w,
-                            &mut state.overflowed,
-                            &mut state.dirty_cmd_overflow,
-                        );
                     }
-                    state.groups.push(rebuilt);
-                    state.groups.sort();
+                    insert_world_into(
+                        &mut rebuilt,
+                        w,
+                        &mut state.overflowed,
+                        &mut state.dirty_cmd_overflow,
+                    );
                 }
+                state.groups.push(rebuilt);
+                state.groups.sort();
             }
             None => self.scan_expr(a_start, a_end, state),
         }
     }
 
     fn exec_cmd_var(&mut self, cmd_var: &str, off: usize, state: &mut FlowState) {
-        for cmd_key in state.resolve_cmd_keys(cmd_var) {
-            let Some(idx) = state.group_of(&cmd_key) else {
-                continue;
-            };
-            let g = state.groups.remove(idx);
-            let mut rebuilt = Group {
-                keys: g.keys,
-                worlds: CandidateSet {
-                    items: BTreeSet::new(),
-                    overflow: g.worlds.overflow,
-                },
-            };
-            for mut w in g.worlds.items {
+        let Some(start_key) = state.find_key(cmd_var) else {
+            return;
+        };
+        let Some(idx) = state.ensure_alias_group(&start_key) else {
+            return;
+        };
+        let g = state.groups.remove(idx);
+        let mut rebuilt = Group {
+            keys: g.keys,
+            worlds: CandidateSet {
+                items: BTreeSet::new(),
+                overflow: g.worlds.overflow,
+            },
+        };
+        let mut any_overflow = state.overflowed.contains(&start_key);
+        let mut checked_keys = BTreeSet::new();
+        for mut w in g.worlds.items {
+            if let Some((cmd_key, chain_ov)) =
+                resolve_cmd_in_world(&w, &start_key, &state.overflowed)
+            {
+                any_overflow |= chain_ov;
+                checked_keys.insert(cmd_key.clone());
                 if let Some(val) = w.get_mut(&cmd_key) {
                     self.check_command_val(val, off, false);
                 }
-                insert_world_into(
-                    &mut rebuilt,
-                    w,
-                    &mut state.overflowed,
-                    &mut state.dirty_cmd_overflow,
-                );
             }
-            if state.overflowed.contains(&cmd_key) {
-                self.record_overflow(off, "Command state");
-                state.dirty_cmd_overflow.remove(&cmd_key);
-            }
-            state.groups.push(rebuilt);
-            state.groups.sort();
+            insert_world_into(
+                &mut rebuilt,
+                w,
+                &mut state.overflowed,
+                &mut state.dirty_cmd_overflow,
+            );
         }
+        if any_overflow {
+            self.record_overflow(off, "Command state");
+            state.dirty_cmd_overflow.remove(&start_key);
+            for key in checked_keys {
+                state.dirty_cmd_overflow.remove(&key);
+            }
+        }
+        state.groups.push(rebuilt);
+        state.groups.sort();
     }
 
     fn handle_fs_call(
@@ -3522,13 +3699,7 @@ impl FlowScanner<'_, '_, '_> {
                 }
                 if !ran && trailing_empty {
                     let outer_depth = state.depth - 1;
-                    let target_key = if is_define {
-                        (outer_depth, target.to_owned())
-                    } else {
-                        state
-                            .find_key(target)
-                            .unwrap_or_else(|| (0, target.to_owned()))
-                    };
+                    let target_key = state.target_key_at(outer_depth, target, is_define);
                     if let Some(tmp_key) = state.find_key(tmp) {
                         let ov = state.overflowed.remove(&target_key);
                         let dirty_ov = state.dirty_cmd_overflow.remove(&target_key);
@@ -3539,8 +3710,8 @@ impl FlowScanner<'_, '_, '_> {
                         if state.overflowed.remove(&tmp_key) {
                             state.overflowed.insert(target_key.clone());
                         }
-                        if state.dirty_cmd_overflow.remove(&tmp_key) {
-                            state.dirty_cmd_overflow.insert(target_key.clone());
+                        if let Some(off) = state.dirty_cmd_overflow.remove(&tmp_key) {
+                            state.dirty_cmd_overflow.insert(target_key.clone(), off);
                         }
                         if let Some(idx) = state.group_of(&tmp_key) {
                             let mut g = state.groups.remove(idx);
@@ -3620,11 +3791,10 @@ impl FlowScanner<'_, '_, '_> {
                 }
                 if pure_builder {
                     if applied_calls || is_ref {
-                        let targets = state.resolve_cmd_keys(src);
-                        if targets.is_empty() {
-                            self.set_singleton(target, is_define, SingleVal::Unknown, state);
+                        if let Some(src_key) = state.find_key(src) {
+                            self.set_cmd_alias(target, is_define, src_key, state);
                         } else {
-                            self.set_cmd_alias(target, is_define, targets, state);
+                            self.set_singleton(target, is_define, SingleVal::Unknown, state);
                         }
                     } else {
                         self.move_key_to(src, target, is_define, state);
@@ -4134,9 +4304,17 @@ impl FlowScanner<'_, '_, '_> {
                     && let Some(close) =
                         rust_source::matching_delimiter(self.env.code, cur, b'[', b']')
                 {
-                    let attr = self.env.code[cur + 1..close].trim_start();
-                    if !is_inner && re!(r"^cfg\s*\(").is_match(attr) {
-                        pending_cfg = true;
+                    if !is_inner {
+                        let attr = self.env.no_comments[cur + 1..close].trim();
+                        if let Some(cap) = re!(r"^cfg\s*\(").captures(attr)
+                            && let Some(inner) = rust_source::predicate_args(attr, &cap)
+                            && !cfg_always_true(
+                                rust_source::cfg_predicate(inner),
+                                self.env.platforms,
+                            )
+                        {
+                            pending_cfg = true;
+                        }
                     }
                     pos = (close + 1).min(end);
                     continue;
@@ -4586,6 +4764,7 @@ impl FlowScanner<'_, '_, '_> {
             "^(?:(?:std::)?fs::(?:File::open|(read|read_to_string|read_dir\
              |canonicalize|metadata|symlink_metadata|copy))|File::open)\\s*\\("
         );
+        let mut pending_label: Option<String> = None;
         let mut pos = start;
         while pos < end {
             pos = rust_source::skip_space(self.env.code, pos);
@@ -4593,11 +4772,26 @@ impl FlowScanner<'_, '_, '_> {
                 break;
             }
             let prev_pos = pos;
+            if bytes[pos] == b'\'' {
+                let mut cur = pos + 1;
+                while cur < end && (bytes[cur].is_ascii_alphanumeric() || bytes[cur] == b'_') {
+                    cur += 1;
+                }
+                let name_end = cur;
+                cur = rust_source::skip_space(self.env.code, cur);
+                if name_end > pos + 1 && cur < end && bytes[cur] == b':' {
+                    pending_label = Some(self.env.code[pos + 1..name_end].to_owned());
+                    pos = cur + 1;
+                    continue;
+                }
+            }
             if bytes[pos] == b'{' {
+                let label = pending_label.take();
                 if let Some(close) = rust_source::matching_delimiter(self.env.code, pos, b'{', b'}')
                 {
                     let close = close.min(end);
-                    let is_closure = self.env.code[start..pos].trim_end().ends_with('|');
+                    let is_closure =
+                        label.is_none() && self.env.code[start..pos].trim_end().ends_with('|');
                     if is_closure {
                         let mut body_state = state.clone();
                         body_state.push_scope();
@@ -4609,10 +4803,20 @@ impl FlowScanner<'_, '_, '_> {
                     } else {
                         let mut block_state = state.clone();
                         block_state.push_scope();
-                        let inner = self.scan_block(pos + 1, close, &mut block_state);
+                        let mut inner = self.scan_block(pos + 1, close, &mut block_state);
+                        self.unwind_outcome(&mut inner);
+                        let mut exits = Vec::new();
                         if inner.falls_through {
                             self.pop_scope(&mut block_state);
-                            *state = block_state;
+                            exits.push(block_state);
+                        }
+                        for (b_lbl, b_state) in inner.breaks {
+                            if label.is_some() && b_lbl == label {
+                                exits.push(b_state);
+                            }
+                        }
+                        if !exits.is_empty() {
+                            *state = FlowState::merge(exits);
                         }
                     }
                     pos = close + 1;
@@ -4621,6 +4825,7 @@ impl FlowScanner<'_, '_, '_> {
                 pos = next_char_pos(self.env.code, pos);
                 continue;
             }
+            let expr_label = pending_label.take();
             if !preceded_by_dot(self.env.code, pos) {
                 let slice = &self.env.code[pos..end];
                 if let Some(m) = oo_re.find(slice) {
@@ -4715,7 +4920,8 @@ impl FlowScanner<'_, '_, '_> {
                             continue;
                         }
                         "while" | "for" | "loop" => {
-                            let (next_pos, _) = self.scan_loop_like(word, None, pos, end, state);
+                            let (next_pos, _) =
+                                self.scan_loop_like(word, expr_label.as_deref(), pos, end, state);
                             pos = next_pos;
                             continue;
                         }
@@ -4861,8 +5067,9 @@ fn rust_unit_reads(
     rel: &str,
     text: &str,
     units: &BTreeSet<&str>,
-    windows: bool,
+    platforms: &[(Platform, Arch)],
 ) -> Vec<UnitReadHit> {
+    let windows = platforms.iter().any(|&(os, _)| os == Platform::Windows);
     let (no_comments, code) = rust_source::strip_comments(text);
     let literals: BTreeMap<_, _> = rust_source::string_literals(text).into_iter().collect();
     let unix_only = if windows {
@@ -4875,6 +5082,7 @@ fn rust_unit_reads(
         no_comments: &no_comments,
         literals: &literals,
         unit_dir: ["units", own_unit],
+        platforms,
         windows,
         unix_only,
     };
@@ -5302,9 +5510,25 @@ pub fn check(input: &Input) -> Result<Report> {
         let Some(text) = head.read(path)? else {
             continue;
         };
-        let windows = parsed
-            .get(unit)
-            .is_some_and(|u| u.platforms.iter().any(|p| p.starts_with("windows-")));
+        let mut unit_platforms: Vec<(Platform, Arch)> = Vec::new();
+        if let Some(toml) = parsed.get(unit) {
+            for p in &toml.platforms {
+                if let Some(pa) = platform(p)
+                    && !unit_platforms.contains(&pa)
+                {
+                    unit_platforms.push(pa);
+                }
+            }
+        }
+        if let Some(rows) = carried.get(unit) {
+            for rp in rows {
+                let pa = (rp.os, rp.arch);
+                if !unit_platforms.contains(&pa) {
+                    unit_platforms.push(pa);
+                }
+            }
+        }
+        let windows = unit_platforms.iter().any(|p| p.0 == Platform::Windows);
         if rel == "Cargo.toml" {
             let unit_dir = ["units", unit];
             for raw in cargo_manifest_paths(&text) {
@@ -5317,7 +5541,7 @@ pub fn check(input: &Input) -> Result<Report> {
                 }
             }
         } else {
-            let file_hits = rust_unit_reads(path, unit, rel, &text, &units, windows);
+            let file_hits = rust_unit_reads(path, unit, rel, &text, &units, &unit_platforms);
             let mut reported_reads: BTreeSet<(usize, String)> = BTreeSet::new();
             let mut reported_offsets: BTreeSet<usize> = BTreeSet::new();
             for hit in &file_hits {
@@ -6325,6 +6549,11 @@ mod tests {
             ),
             (
                 "units/tree/tests/integration.rs",
+                "fn t() { let mut c = std::process::Command::new(\"cat\"); let alias = c.arg(\"local\"); let c = 0; let _ = c; let _ = alias.arg(\"../cap/unit.toml\").status(); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/tests/integration.rs",
                 "fn t(flag: bool) { let mut c = std::process::Command::new(\"cat\"); if flag && c.current_dir(\"src\").status().is_ok() {} let _ = c.arg(\"../cap/unit.toml\").status(); }\n",
                 "`cap`",
             ),
@@ -6351,6 +6580,11 @@ mod tests {
             (
                 "units/tree/build.rs",
                 "fn main() { 'done: { break 'done; } let _ = std::fs::read(\"../cap/unit.toml\"); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/build.rs",
+                "fn main() { let mut p = std::path::PathBuf::from(\"src\"); let _ = 'done: { p = std::path::PathBuf::from(\"..\"); break 'done; }; let _ = std::fs::read(p.join(\"cap/unit.toml\")); }\n",
                 "`cap`",
             ),
             (
@@ -6497,6 +6731,19 @@ mod tests {
         cmd_overflow.push_str("    let _ = c.arg(\"cap/unit.toml\").status();\n}\n");
         cmd_overflow_scope.push_str("    if flag { c.current_dir(\"..\"); }\n");
         cmd_overflow_scope.push_str("    c.arg(\"cap/unit.toml\");\n}\n");
+        let mut alias_overflow = String::from("fn t(flag: bool) {\n");
+        for i in 0..33 {
+            alias_overflow.push_str(&format!(
+                "    let mut c{i} = std::process::Command::new(\"cat\");\n"
+            ));
+        }
+        alias_overflow.push_str("    c32.current_dir(\"..\");\n    let r;\n");
+        for i in 0..32 {
+            let kw = if i == 0 { "if" } else { "else if" };
+            alias_overflow.push_str(&format!("    {kw} flag {{ r = &mut c{i}; }}\n"));
+        }
+        alias_overflow.push_str("    else { r = &mut c32; }\n");
+        alias_overflow.push_str("    let _ = r.arg(\"cap/unit.toml\").status();\n}\n");
         for (file, body, needle) in [
             ("units/tree/build.rs", overflow_first.as_str(), "`cap`"),
             ("units/tree/build.rs", overflow_last.as_str(), "limit"),
@@ -6508,6 +6755,11 @@ mod tests {
             (
                 "units/tree/tests/integration.rs",
                 cmd_overflow_scope.as_str(),
+                "limit",
+            ),
+            (
+                "units/tree/tests/integration.rs",
+                alias_overflow.as_str(),
                 "limit",
             ),
         ] {
@@ -6651,6 +6903,15 @@ mod tests {
                  let corr;\n\
                  if flag { c3.current_dir(\"..\"); corr = std::path::PathBuf::from(\"tree/unit.toml\"); } else { c3.current_dir(\"src\"); corr = std::path::PathBuf::from(\"cap/unit.toml\"); }\n\
                  let _ = c3.arg(corr).status();\n\
+                 let mut ca = std::process::Command::new(\"cat\");\n\
+                 let mut cb = std::process::Command::new(\"cat\");\n\
+                 let alias_r;\n\
+                 if flag { ca.current_dir(\"..\"); alias_r = &mut cb; } else { cb.current_dir(\"..\"); alias_r = &mut ca; }\n\
+                 let _ = alias_r.arg(\"cap/unit.toml\").status();\n\
+                 let mut cfg_p = std::path::PathBuf::from(\"..\");\n\
+                 #[cfg(unix)]\n\
+                 cfg_p = std::path::PathBuf::from(\"src\");\n\
+                 let _ = std::fs::read(cfg_p.join(\"cap/unit.toml\"));\n\
                  let mut two = std::path::PathBuf::from(\"src\");\n\
                  if flag { two = std::path::PathBuf::from(\"..\"); two = std::path::PathBuf::from(\"tests\"); }\n\
                  let _ = std::fs::read(two.join(\"cap/unit.toml\"));\n\
