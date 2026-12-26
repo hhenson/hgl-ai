@@ -260,7 +260,7 @@ fn stop_during_sibling_retry_keeps_first_attempt_failure() {
 #[test]
 fn pooled_finish_running_withdraws_waiting_long_step_and_skips_long_barrier() {
     use StepStatus::{Fail, NotRun, Pass};
-    let host = super::admission::Host::new(2 << 30, 32, true);
+    let host = crate::driver::admission::Host::new(2 << 30, 32, true);
     let mut build = pooled_build(
         &host,
         &[
