@@ -957,10 +957,21 @@ impl IssueTitle for GhTitle {
 }
 
 impl hgl_ai_roles::TaskPulls for GhTitle {
-    fn branch_merged(&self, repo: &str, branch: &str) -> std::result::Result<bool, String> {
-        self.lookup(repo, async |forge, owner| {
-            merged_branch(forge, owner, repo, branch).await
-        })
+    fn branch_merged(
+        &self,
+        trees: &Trees,
+        repo: &str,
+        base: &str,
+        branch: &str,
+    ) -> std::result::Result<bool, String> {
+        trees
+            .branch_merged(repo, base, branch, || {
+                self.lookup(repo, async |forge, owner| {
+                    merged_branch(forge, owner, repo, base, branch).await
+                })
+                .map_err(hgl_ai_tree::TreeError::Invalid)
+            })
+            .map_err(|e| e.to_string())
     }
 
     fn task_branch_head(
@@ -1330,7 +1341,7 @@ mod tests {
             r#"echo '[{"number":5,"merged_at":"2026-01-01T00:00:00Z","head":{"ref":"codex/q328-old","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"o/r"}}}]'"#,
         );
         assert!(
-            merged_branch(&forge_of(&gh, "o", "r"), "o", "r", "codex/q328-old")
+            merged_branch(&forge_of(&gh, "o", "r"), "o", "r", "main", "codex/q328-old")
                 .await
                 .unwrap()
         );
@@ -1341,26 +1352,38 @@ mod tests {
         assert!(!args.contains("-X"));
         let closed = fake_gh(d.path(), r#"echo '[{"number":5,"merged_at":null}]'"#);
         assert!(
-            !merged_branch(&forge_of(&closed, "o", "r"), "o", "r", "codex/q328-old")
-                .await
-                .unwrap()
+            !merged_branch(
+                &forge_of(&closed, "o", "r"),
+                "o",
+                "r",
+                "main",
+                "codex/q328-old"
+            )
+            .await
+            .unwrap()
         );
         let missing = fake_gh(d.path(), r#"echo '[{}]'"#);
         assert!(
-            merged_branch(&forge_of(&missing, "o", "r"), "o", "r", "codex/q328-old")
-                .await
-                .is_err()
+            merged_branch(
+                &forge_of(&missing, "o", "r"),
+                "o",
+                "r",
+                "main",
+                "codex/q328-old"
+            )
+            .await
+            .is_err()
         );
         let gh = fake_gh(d.path(), "echo secret-token >&2; exit 1");
         assert!(
-            !merged_branch(&forge_of(&gh, "o", "r"), "o", "r", "codex/q328-old")
+            !merged_branch(&forge_of(&gh, "o", "r"), "o", "r", "main", "codex/q328-old")
                 .await
                 .unwrap_err()
                 .contains("secret-token")
         );
         let gh = fake_gh(d.path(), "echo invalid");
         assert!(
-            merged_branch(&forge_of(&gh, "o", "r"), "o", "r", "codex/q328-old")
+            merged_branch(&forge_of(&gh, "o", "r"), "o", "r", "main", "codex/q328-old")
                 .await
                 .is_err()
         );
@@ -1375,7 +1398,7 @@ mod tests {
             r#"echo '[{"number":5,"merged_at":"2026-01-01T00:00:00Z","head":{"ref":"codex/q328-old","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"o/r"}}},{"number":6,"merged_at":"2026-01-01T00:00:00Z","head":{"ref":"codex/q328-old","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","repo":{"full_name":"o/r"}}}]'"#,
         );
         assert!(
-            merged_branch(&forge_of(&gh, "o", "r"), "o", "r", "codex/q328-old")
+            merged_branch(&forge_of(&gh, "o", "r"), "o", "r", "main", "codex/q328-old")
                 .await
                 .unwrap()
         );
@@ -1832,6 +1855,8 @@ mod tests {
                         r#"[{"number":8,"head":{"ref":"codex/q7-ready","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"o/alpha"}}}]"#
                     } else if head.contains("/issues/8/comments") {
                         r#"[{"id":1,"user":{"login":"bot"},"created_at":"2026-12-13T01:00:00Z","body":"[codex] (w1) Ready: alpha#8 at aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]"#
+                    } else if head.contains("/pulls/main/codex%2Fq7-fix") {
+                        r#"{"state":"closed","merged":false,"base":{"ref":"main","repo":{"full_name":"o/alpha"}},"head":{"ref":"codex/q7-fix","repo":{"full_name":"o/alpha"}}}"#
                     } else if head.contains("/pulls") {
                         "[]"
                     } else {
@@ -1922,7 +1947,9 @@ mod tests {
             use hgl_ai_roles::TaskPulls as _;
             (
                 (
-                    forge_side.branch_merged("alpha", "codex/q7-fix"),
+                    forge_side.lookup("alpha", async |forge, owner| {
+                        merged_branch(forge, owner, "alpha", "main", "codex/q7-fix").await
+                    }),
                     forge_side.open_branch_head("alpha", "codex/q7-fix"),
                     forge_side.task_pr("alpha", 7),
                 ),

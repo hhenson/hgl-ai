@@ -59,6 +59,13 @@ fn task_pr_error(why: &str) -> String {
     format!("could not check whether the task is a PR: {why}")
 }
 
+fn branch_error(why: String) -> String {
+    format!(
+        "could not check whether the branch has a merged PR: {}",
+        single_line(&why, 512)
+    )
+}
+
 fn candidate_head(
     lookup: &dyn crate::TaskPulls,
     repo: &str,
@@ -93,20 +100,27 @@ enum Adoption {
 /// recorded `registered` branch. A failed lookup is no proof.
 fn adoption_proof(
     lookup: &dyn crate::TaskPulls,
-    repo: &str,
-    issue: u64,
+    trees: &hgl_ai_tree::Trees,
+    task: &TaskKey,
+    base: &str,
     candidate: &str,
     prs: &[u64],
     registered: Option<&str>,
-) -> Option<Adoption> {
-    if let Ok(Some(head)) = candidate_head(lookup, repo, issue, candidate, prs) {
-        return Some(Adoption::Pr(head));
+) -> Result<Option<Adoption>, String> {
+    let repo = &task.repo;
+    if let Ok(Some(head)) = candidate_head(lookup, repo, task.issue, candidate, prs) {
+        return Ok(Some(Adoption::Pr(head)));
     }
-    let registered = registered.filter(|b| *b != candidate)?;
+    let Some(registered) = registered.filter(|b| *b != candidate) else {
+        return Ok(None);
+    };
+    let base = base.strip_prefix("origin/").unwrap_or(base);
     // Done: a merged PR, and none open on the branch since.
-    (matches!(lookup.branch_merged(repo, registered), Ok(true))
+    Ok((lookup
+        .branch_merged(trees, repo, base, registered)
+        .map_err(branch_error)?
         && matches!(lookup.open_branch_head(repo, registered), Ok(None)))
-    .then_some(Adoption::Merged)
+    .then_some(Adoption::Merged))
 }
 
 /// Of a group's creates, by the delivery position of the note asking, whatever order they
@@ -530,28 +544,30 @@ impl<B, H> Execution<'_, B, H> {
         task: &TaskKey,
         file: &TaskFile,
         branch: &str,
-    ) -> Option<Adoption> {
+    ) -> Result<Option<Adoption>, String> {
         if job.hold.is_some() {
-            return None;
+            return Ok(None);
         }
         let lookup = self.deps.pulls.clone();
+        let trees = self.trees.clone();
         let task = task.clone();
         let branch = branch.to_owned();
         let prs = named_prs(&job.notes, &task.repo);
         let registered = file.branch.clone();
+        let base = file.base.clone();
         tokio::task::spawn_blocking(move || {
             adoption_proof(
                 lookup.as_ref(),
-                &task.repo,
-                task.issue,
+                &trees,
+                &task,
+                &base,
                 &branch,
                 &prs,
                 registered.as_deref(),
             )
         })
         .await
-        .ok()
-        .flatten()
+        .map_err(|_| "branch lookup worker failed".to_string())?
     }
 }
 
@@ -707,18 +723,50 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                         let title = job.hold.is_none().then(|| self.deps.title.clone());
                         let lookup = job.hold.is_none().then(|| self.deps.pulls.clone());
                         match tokio::task::spawn_blocking(move || {
-                            let c = if let (Create::Implement { base, .. }, Some(lookup)) = (&c, lookup.as_ref()) {
-                                match lookup.task_pr(&t.repo, t.issue).map_err(|e| hgl_ai_tree::TreeError::Invalid(task_pr_error(&e)))? {
-                                    Some((branch, head)) => Create::PullRequest { branch, verdict_heads: vec![head], base: base.clone() },
+                            let c = if let (Create::Implement { base, .. }, Some(lookup)) =
+                                (&c, lookup.as_ref())
+                            {
+                                match lookup.task_pr(&t.repo, t.issue).map_err(|e| {
+                                    hgl_ai_tree::TreeError::Invalid(task_pr_error(&e))
+                                })? {
+                                    Some((branch, head)) => Create::PullRequest {
+                                        branch,
+                                        verdict_heads: vec![head],
+                                        base: base.clone(),
+                                    },
                                     None => c,
                                 }
-                            } else { c };
-                            trees.create_for_checked(&s, &t, &c, (stream, seq), &|| new_title(title.as_deref(), &t), &|branch| {
-                                let lookup = lookup.as_ref().ok_or_else(|| hgl_ai_tree::TreeError::Invalid("cannot check merged branches during a hold".into()))?;
-                                lookup.branch_merged(&t.repo, branch)
-                                    .map(|merged| !merged)
-                                    .map_err(|_| hgl_ai_tree::TreeError::Invalid("could not check whether the branch has a merged PR".into()))
-                            })
+                            } else {
+                                c
+                            };
+                            trees.create_for_checked(
+                                &s,
+                                &t,
+                                &c,
+                                (stream, seq),
+                                &|| new_title(title.as_deref(), &t),
+                                &|branch| {
+                                    let lookup = lookup.as_ref().ok_or_else(|| {
+                                        hgl_ai_tree::TreeError::Invalid(
+                                            "cannot check merged branches during a hold".into(),
+                                        )
+                                    })?;
+                                    let Create::Implement { base, .. } = &c else {
+                                        unreachable!()
+                                    };
+                                    lookup
+                                        .branch_merged(
+                                            &trees,
+                                            &t.repo,
+                                            base.as_deref().unwrap_or("main"),
+                                            branch,
+                                        )
+                                        .map(|merged| !merged)
+                                        .map_err(|e| {
+                                            hgl_ai_tree::TreeError::Invalid(branch_error(e))
+                                        })
+                                },
+                            )
                         })
                         .await
                         {
@@ -818,7 +866,14 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                     // A different checkout needs an open task PR and an exact origin head.
                     if job.hold.is_none()
                         && let Ok(Some(branch)) = self.trees.adoption_candidate(&dir, &file)
-                        && let Some(proof) = self.prove_branch(job, task, &file, &branch).await
+                        && let Some(proof) = self
+                            .prove_branch(job, task, &file, &branch)
+                            .await
+                            .map_err(|why| {
+                                Outcome::Blocked(format!(
+                                    "cannot be brought to its pushed branch: {why}"
+                                ))
+                            })?
                     {
                         let key = self.trees.record(&dir, &file, 0).key();
                         let size_dir = dir.clone();
@@ -1657,7 +1712,12 @@ impl<B: CompletionBus, H: TreeLocks> Execution<'_, B, H> {
             && let Ok(Some(branch)) = self.trees.adoption_candidate(&dir, f)
         {
             // The dispatch hold defers forge lookups; the pushed branch needs none.
-            let proof = self.prove_branch(job, task, f, &branch).await;
+            // A failed lookup is no proof. Do not replay a completed turn.
+            let proof = self
+                .prove_branch(job, task, f, &branch)
+                .await
+                .ok()
+                .flatten();
             let key = self.trees.record(&dir, f, 0).key();
             let size_dir = dir.clone();
             let size = tokio::task::spawn_blocking(move || hgl_ai_tree::dir_size(&size_dir))
@@ -2272,6 +2332,19 @@ mod tests {
             "could not check whether the task is a PR: PR lookup: unexpected response from \
              pull request: no head.sha"
         );
+    }
+
+    #[test]
+    fn merge_check_preserves_the_cause_in_the_prep_failure() {
+        for cause in [
+            "git fetch failed (128)",
+            "HTTP 503",
+            "timed out",
+            "cannot connect",
+        ] {
+            let message = branch_error(format!("{cause} token=private"));
+            assert!(message.contains(cause) && !message.contains("private"));
+        }
     }
 
     #[test]
