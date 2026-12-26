@@ -7,12 +7,12 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::adaptor::proc::NOTE_TOKEN_ENV;
-use crate::hub::relay::RELAY_ENV;
+use crate::hub::relay::{RELAY_ENV, read_line};
 use crate::hub::{About, Answer, Draft, Hub, HubError, Revision, new_id};
 
 /// The token of a played turn.
@@ -94,15 +94,11 @@ impl Drop for PlayedRelay {
 
 async fn serve(stream: TcpStream, turn: Arc<Turn>) {
     let (read, mut write) = stream.into_split();
-    let mut line = Vec::new();
-    if BufReader::new(read)
-        .read_until(b'\n', &mut line)
-        .await
-        .is_err()
-    {
-        return;
-    }
-    let request = serde_json::from_slice(&line).unwrap_or(Value::Null);
+    let request = match read_line(read).await {
+        Ok(line) => serde_json::from_slice(&line).unwrap_or(Value::Null),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Value::Null,
+        Err(_) => return,
+    };
     let reply = turn.reply(&request).await;
     let line = format!("{reply}\n");
     let exchange = json!({ "request": request, "reply": reply });

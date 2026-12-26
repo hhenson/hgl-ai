@@ -183,6 +183,10 @@ never calls this.
 | A request to one host, and any other call | Refused, with nothing sent. |
 | No endpoint | `Unreachable`, exit code 10. |
 
+The command checks the request deadline before connecting and again before sending.
+It reads at most 7 MiB plus 64 KiB per reply line, the bridge's request limit. An
+oversized reply leaves the outcome of a send unknown.
+
 `testing::relay::PlayedRelay` is that endpoint in front of a hub in memory. Give a command
 its `env()` as `ctx.env`; `exchanges()` has the lines, in the contract's form.
 
@@ -208,11 +212,11 @@ note. So a unit that writes notes and asks for an event that may not be out yet,
 note that it sent, needs the read of the notes. If it consumes none, a row gives it:
 `target = { kind = "stream", stream = "NOTE" }`, `access = "r"`.
 
-The hub in memory holds a unit to the same reads once `Player::limit_reads` gives it a
-`unit.toml`. Of the rows that `MemoryHub::rights` took it counts those that give each read of
-what they name: a `stream` of `EVT` or `NOTE`, and `keys` with `>`. Any other read row, as
-`by-sequence`, gives some reads on NATS and none in memory. One of `stream-info` or `canary`
-gives the hub's right, but no mark: the kit's client still refuses it.
+Once `Player::limit_reads` gives a unit a `unit.toml`, the hub in memory adds the
+reads from `MemoryHub::rights`. A `stream` of `EVT` or `NOTE` and `keys` with `>`
+give all reads of those names. Narrower rows count by operation. On both hubs
+`stream-info` gives the stream's state alone. A `canary` gives the bucket's state,
+the current value of a key and its value at a revision, without a reader.
 
 ## The contracts in the program
 
@@ -323,7 +327,9 @@ stop_for = "60s"   # the default; from 1s to 3600s
 - What the program runs beside `join` goes on until `join` returns.
 - A program that listens for SIGTERM itself, since it also stops for another reason, calls
   `stop_in_time` at the signal: the same stop, with `stop_for` (hgl-ai#5062). `stop` has no
-  limit, and `stop_unless` has the program's own. None of the three listens. One that only
+  limit, and `stop_unless` has the program's own. To begin a stop without a limit and
+  start `stop_for` if SIGTERM arrives during it, pass the signal future to
+  `stop_in_time_on`. Only `join` installs a listener. One that only
   awaits `Running::wait` is ended by the signal at once.
 - Where a former process still holds a message, as where it was killed, or the hub gave one
   to its last pull after its end, the check `messages` of health warns: `waits for a message

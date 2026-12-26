@@ -34,12 +34,12 @@ use tokio::sync::watch;
 
 use crate::clock::{Clock, ScriptedClock, Time, whole_second_up};
 use crate::hub::held::{HeldCopy, Source};
-use crate::hub::nats::{bucket, check_under};
+use crate::hub::nats::{bucket, check_doc, check_under};
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
     Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision,
     Revisions, Seat, SendReceipt, StreamState, bucket_made_again, check_durable,
-    check_event_filters, check_inbox_filters, check_kv_key, check_message_stream, check_name,
+    check_event_filters, check_inbox_filters, check_message_stream, check_name,
     control_inbox_filters, covers, event_step, first_after, gap_before, is_host, is_token, matches,
     reply_kind, stream_and_subject, unit_of,
 };
@@ -177,6 +177,8 @@ struct State {
     /// The filter that an `access` row of a unit adds to such a limit. It limits nothing by
     /// itself.
     row_reads: Vec<(String, String)>,
+    /// Per-unit operation grants, kept out of the general subject filters.
+    row_services: HashMap<String, Vec<String>>,
     /// Each read refused: the identity and the name or filter.
     refused: Vec<(String, String)>,
     /// The units that take their requests here, where they are limited.
@@ -511,12 +513,10 @@ impl MemoryHub {
 
     /// The rights of one `hub.toml` read as JSON (`file.hub.v1`): its unit's identity, or
     /// the operator's, each `request` row, and each `access` row that writes a subject.
-    /// A row that reads all of [`EVENTS`] or [`NOTES`] as a `stream`, or every key of a
-    /// unit's bucket as `keys`, is added to the unit's limit, where it has one
-    /// ([`Self::reads`]): on NATS each read of the trait goes through with these two. Every
-    /// other target gives some reads only, as `by-sequence` no consumer, and adds none here.
+    /// Whole streams and buckets add subject filters to [`Self::reads`]. Keep
+    /// narrower rights by operation: a get or a stream's state grants no consumer.
     pub fn rights(&self, hub_toml: &Value) {
-        use crate::testing::layout::Target;
+        use crate::testing::layout::{Access, Target};
 
         let who = hub_toml["unit"].as_str();
         if let (Some(unit), Some(identity)) = (who, hub_toml["identity"].as_str()) {
@@ -544,16 +544,27 @@ impl MemoryHub {
                 self.grant(who, subject);
             }
             let reads = row["access"].as_str().is_some_and(|a| a.contains('r'));
-            let filter = match Target::deserialize(&row["target"]) {
-                Ok(Target::Stream { stream }) if stream == EVENTS => Some("evt.>".to_owned()),
-                Ok(Target::Stream { stream }) if stream == NOTES => Some("note.>".to_owned()),
-                Ok(Target::Keys { bucket, keys }) if keys == ">" => {
+            let (Some(who), true, Ok(target)) = (who, reads, Target::deserialize(&row["target"]))
+            else {
+                continue;
+            };
+            let filter = match &target {
+                Target::Stream { stream } if stream == EVENTS => Some("evt.>".to_owned()),
+                Target::Stream { stream } if stream == NOTES => Some("note.>".to_owned()),
+                Target::Keys { bucket, keys } if keys == ">" => {
                     bucket.strip_prefix("doc_").map(|u| format!("doc.{u}.>"))
                 }
                 _ => None,
             };
-            if let (Some(who), true, Some(filter)) = (who, reads, filter) {
-                self.lock().row_reads.push((who.to_owned(), filter));
+            let mut state = self.lock();
+            if let Some(filter) = filter {
+                state.row_reads.push((who.to_owned(), filter));
+            } else {
+                let grants = state.row_services.entry(who.to_owned()).or_default();
+                grants.extend(target.services(Access::R).into_iter().map(|s| s.subject));
+                if let Target::Canary { bucket } = target {
+                    grants.push(format!("canary.{bucket}"));
+                }
             }
         }
     }
@@ -1014,6 +1025,20 @@ pub struct MemoryClient {
 }
 
 impl MemoryClient {
+    /// A narrow row can add one operation without adding the subject to every
+    /// read. Check all the services that operation needs, including opening a bucket.
+    fn row_allows(&self, services: &[&str]) -> bool {
+        let state = self.hub.lock();
+        let Some(unit) = state.unit(&self.identity) else {
+            return false;
+        };
+        state.row_services.get(&unit).is_some_and(|rows| {
+            services
+                .iter()
+                .all(|service| rows.iter().any(|f| covers(f, service)))
+        })
+    }
+
     pub(crate) fn playing(mut self) -> Self {
         self.playing = true;
         self
@@ -1158,7 +1183,7 @@ impl MemoryClient {
     }
 
     fn write(&self, name: &str, change: DocWrite) -> Result<Revision> {
-        let unit = check_doc(name)?.to_owned();
+        let unit = check_doc(name)?.0.to_owned();
         let expected = change.expected();
         self.hub.take_cut(name)?;
         let revision = {
@@ -1206,23 +1231,6 @@ impl MemoryClient {
 /// The one consumer of a unit's requests, whoever takes them.
 fn request_consumer(subject: &str) -> String {
     format!("\0req.{}", unit_of(subject).unwrap_or_default())
-}
-
-/// `doc.<unit>.<key>`: the unit a token, and the key a bucket key, `a/b=c` too.
-fn check_doc(name: &str) -> Result<&str> {
-    let invalid = || HubError::Invalid(format!("{name:?} is not a doc.<unit>.<key>"));
-    let rest = name.strip_prefix("doc.").ok_or_else(invalid)?;
-    let (unit, key) = rest.split_once('.').ok_or_else(invalid)?;
-    let token = |t: &str| {
-        !t.is_empty()
-            && t.chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    };
-    if !token(unit) {
-        return Err(invalid());
-    }
-    check_kv_key(key)?;
-    Ok(unit)
 }
 
 /// A subscription filter: tokens of letters, digits, `-` and `_`, or `*`, and `>` last.
@@ -1643,7 +1651,9 @@ impl Hub for MemoryClient {
         let Some((subject, message)) = found else {
             return Ok(None);
         };
-        self.check_read(&subject)?;
+        if !self.row_allows(&[&format!("$JS.API.STREAM.MSG.GET.{}", place.stream)]) {
+            self.check_read(&subject)?;
+        }
         Ok(message)
     }
 
@@ -1657,7 +1667,9 @@ impl Hub for MemoryClient {
     /// an identity, and no unit with a bucket.
     async fn stream_state(&self, of: &str) -> Result<StreamState> {
         let (stream, subject) = stream_and_subject(of)?;
-        self.check_read(of)?;
+        if !self.row_allows(&[&format!("$JS.API.STREAM.INFO.{stream}")]) {
+            self.check_read(of)?;
+        }
         self.hub.take_cut(&format!("stream:{stream}"))?;
         let state = self.hub.lock();
         let last = match stream.strip_prefix("KV_doc_") {
@@ -1687,8 +1699,10 @@ impl Hub for MemoryClient {
         through: &Place,
     ) -> Result<EventStep> {
         check_event_filters(filters)?;
-        for f in filters {
-            self.check_read(f)?;
+        if !self.row_allows(&["$JS.API.STREAM.MSG.GET.EVT"]) {
+            for f in filters {
+                self.check_read(f)?;
+            }
         }
         let Some(first) = first_after(after, through)? else {
             return Ok(EventStep::End);
@@ -1710,8 +1724,14 @@ impl Hub for MemoryClient {
     }
 
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
-        check_doc(name)?;
-        self.check_read(name)?;
+        let (unit, key) = check_doc(name)?;
+        let bucket = bucket(unit);
+        if !self.row_allows(&[
+            &format!("$JS.API.STREAM.INFO.KV_{bucket}"),
+            &format!("$JS.API.DIRECT.GET.KV_{bucket}.$KV.{bucket}.{key}"),
+        ]) {
+            self.check_read(name)?;
+        }
         let doc = {
             let state = self.hub.lock();
             state.docs.get(name).map(|&i| doc_of(&state.writes[i]))
@@ -1721,8 +1741,10 @@ impl Hub for MemoryClient {
     }
 
     async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
-        check_doc(name)?;
-        self.check_read(name)?;
+        let (unit, _) = check_doc(name)?;
+        if !self.row_allows(&[&format!("canary.{}", bucket(unit))]) {
+            self.check_read(name)?;
+        }
         let state = self.hub.lock();
         let start = state.purged.get(name).map_or(0, |i| i + 1);
         Ok(state.writes[start..]
@@ -1749,7 +1771,7 @@ impl Hub for MemoryClient {
     }
 
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
-        let unit = check_doc(name)?;
+        let (unit, _) = check_doc(name)?;
         self.check_read(name)?;
         let of = name.to_owned();
         Ok(self.watch(unit, name, move |n| n == of))
@@ -2452,12 +2474,13 @@ mod tests {
                 refused("sender", "note.>"),
                 refused("reader", "evt.teller.other"),
                 refused("sender", "doc.teller.a.x"),
+                refused("reader", "doc.teller.>"),
             ]
         );
     }
 
     /// A row adds its read to its own unit's limit, and limits no unit that has none. One
-    /// that writes adds no read, nor does one with which NATS gives some reads and not others.
+    /// that writes adds no read. A row for a single operation adds only that operation.
     #[tokio::test]
     async fn a_row_adds_a_read_that_is_whole_on_nats() {
         let (hub, _clock) = MemoryHub::scripted();
@@ -2479,7 +2502,7 @@ mod tests {
             (keys("keys", ">"), "rw", true, false),
             (keys("keys", ">"), "w", false, false),
             (keys("keys", "a.>"), "r", false, false),
-            (keys("direct-keys", ">"), "r", false, false),
+            (keys("direct-keys", ">"), "r", true, false),
             (of("stream", "EVT"), "r", false, true),
             (of("stream", "KV_doc_keeper"), "r", false, false),
             (of("by-sequence", "EVT"), "r", false, false),
@@ -2500,9 +2523,16 @@ mod tests {
             hub.reads(&unit, &[]);
             assert_eq!(denied(&reader.doc_get(doc).await), !reads_doc, "{what}");
             assert_eq!(denied(&reader.fetch("x").await), !reads_event, "{what}");
+            let by_sequence = target == of("by-sequence", "EVT");
             assert_eq!(
                 denied(&reader.read_at(&event).await),
-                !reads_event,
+                !(reads_event || by_sequence),
+                "{what}"
+            );
+            let every_key = reads_doc && target["kind"] == "keys";
+            assert_eq!(
+                denied(&reader.doc_get_at(doc, Revision(1)).await),
+                !every_key,
                 "{what}"
             );
         }

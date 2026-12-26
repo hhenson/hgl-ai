@@ -530,8 +530,9 @@ impl Layout {
         Ok(self)
     }
 
-    /// What `account` reads, as filters of `evt.`, `note.` and `doc.`: its own names, what
-    /// it consumes, and what its `access` rows add. `None`: every read is open to it.
+    /// What `account` reads: its own names, what it consumes, and what its `access`
+    /// rows add. Keep metadata and canary marks separate from subject filters.
+    /// `None`: every read is open to it.
     pub fn reads_of(&self, account: &str) -> Option<Vec<String>> {
         let consumed = self.consumed.as_ref()?;
         let unit = self.units.iter().find(|u| u.unit == account)?;
@@ -553,10 +554,12 @@ impl Layout {
                     out.extend(of.flat_map(|s| s.subjects.iter().cloned()));
                 }
                 Target::LastForSubject { subject, .. } => out.push(subject.clone()),
-                Target::AccountInfo {}
-                | Target::StreamInfo { .. }
-                | Target::Subjects { .. }
-                | Target::Canary { .. } => {}
+                Target::StreamInfo { stream } => out.push(format!("info.{stream}")),
+                Target::Canary { bucket } => {
+                    out.push(format!("info.KV_{bucket}"));
+                    out.push(format!("canary.{bucket}"));
+                }
+                Target::AccountInfo {} | Target::Subjects { .. } => {}
             }
         }
         out.sort();

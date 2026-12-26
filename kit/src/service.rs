@@ -417,7 +417,7 @@ impl Service {
             gate: gate.clone(),
             alive: trouble,
             not_ready,
-            former,
+            former: former.clone(),
             stop_for: stop_for.clone(),
         };
         let task = tokio::spawn(async move {
@@ -459,7 +459,8 @@ impl Service {
                     ended = until_stopped(&gate, work, sent(stopped)) => ended,
                 }
             };
-            let ended = returns.of(work).await;
+            // A standby may open its consumer on the first pull, after start returns.
+            let ended = returns.of(former.of(work)).await;
             // The readers are dropped, and the process may end once this task has. Each
             // return bounds its own waits.
             returns.done().await;
@@ -541,25 +542,39 @@ impl Running {
     /// Stop as [`stop`](Self::stop) does, but the running unit of work has only
     /// `[kit] stop_for` to finish: then it is ended where it is, and the hub has its message
     /// back at once. For a program that listens for SIGTERM itself (hgl-ai#5062).
-    pub async fn stop_in_time(mut self) -> Result<()> {
+    pub async fn stop_in_time(self) -> Result<()> {
+        self.stop_in_time_on(std::future::ready(())).await
+    }
+
+    /// Stop now as [`stop`](Self::stop) does, with no limit until `signal` arrives.
+    /// From that signal the running work has `[kit] stop_for` to finish. A program
+    /// replacing its binary can keep listening for SIGTERM during the stop.
+    pub async fn stop_in_time_on(mut self, signal: impl Future<Output = ()>) -> Result<()> {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
+        let mut cut = self.cut.take().expect("one stop");
+        tokio::select! {
+            biased;
+            () = cut.closed() => return self.ended().await,
+            () = signal => {}
+        }
+        let asked = self.clock.now();
         let (secs, refused) = self.stop_for.now();
         if let Some(why) = refused {
             tracing::warn!(%why, "stopping");
         }
         tracing::info!("asked to stop: [kit] stop_for gives the running work {secs}s");
-        let end = self.clock.now() + std::time::Duration::from_secs(secs);
-        let clock = self.clock.clone();
+        let end = asked + std::time::Duration::from_secs(secs);
+        // The runner drops the receiver before it waits for readers and heartbeats.
         tokio::select! {
             biased;
-            ended = self.ended() => return ended,
-            () = clock.until(end) => {}
-        }
-        tracing::warn!("the running work is not done in {secs}s: its message is given back");
-        if let Some(cut) = self.cut.take() {
-            let _ = cut.send(());
+            () = cut.closed() => {}
+            () = self.clock.until(end) => {
+                if cut.send(()).is_ok() {
+                    tracing::warn!("the running work is not done in {secs}s: its message is given back");
+                }
+            }
         }
         self.ended().await
     }
@@ -2621,6 +2636,52 @@ mod tests {
 
     fn done(s: &Status) -> Vec<Place> {
         s.handled.iter().map(|h| h.0.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_stop_has_no_limit_until_the_signal_then_takes_the_current_stop_for() {
+        let bench = Bench::new();
+        let slow = Slow::default();
+        let running = bench.start(&slow).await;
+        let first = bench.publish().await;
+        slow.began.notified().await;
+        let (signal, asked) = oneshot::channel();
+        let mut stop = std::pin::pin!(running.stop_in_time_on(async { asked.await.unwrap() }));
+        assert!(futures::poll!(&mut stop).is_pending());
+        bench.clock.advance(chrono::Duration::hours(2));
+        assert!(futures::poll!(&mut stop).is_pending());
+        std::fs::write(
+            bench.dir.path().join("host.toml"),
+            "[kit]\nstop_for = \"2s\"\n",
+        )
+        .unwrap();
+        signal.send(()).unwrap();
+        assert!(futures::poll!(&mut stop).is_pending());
+        bench.clock.advance(chrono::Duration::seconds(1));
+        assert!(futures::poll!(&mut stop).is_pending());
+        bench.clock.advance(chrono::Duration::seconds(1));
+        stop.await.unwrap();
+        assert!(!bench.hub.settled("worker", "worker", &first).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_stop_waits_for_the_readers_without_timing_them() {
+        let bench = Bench::new();
+        let mut running = bench.start(&Slow::default()).await;
+        let (release, drain) = oneshot::channel();
+        let work = running.task;
+        running.task = tokio::spawn(async move {
+            let ended = work.await.unwrap();
+            drain.await.unwrap();
+            ended
+        });
+        running.stop.take().unwrap().send(()).unwrap();
+        running.cut.as_mut().unwrap().closed().await;
+        let mut stop =
+            std::pin::pin!(running.stop_in_time_on(async { panic!("work already ended") }));
+        assert!(futures::poll!(&mut stop).is_pending());
+        release.send(()).unwrap();
+        stop.await.unwrap();
     }
 
     /// A service asked to stop in the middle of a message, by what stands for SIGTERM or by

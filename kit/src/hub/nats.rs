@@ -98,7 +98,8 @@ pub const IDENTITY_MARK: &str = "_identity";
 /// The layout marks per-host keys separately. A fixed identity may also contain dots.
 pub(crate) const HOST_MARK: &str = "_host";
 /// The marks of what a key reads, `_read.<filter>` for each event, note and document
-/// filter, as [`IDENTITY_MARK`] grants nothing. A key with none is of a layout that was
+/// filter or a narrow `info.<stream>` or `canary.<bucket>` grant. Like [`IDENTITY_MARK`]
+/// the marks grant nothing on the server. A key with none is of a layout that was
 /// given no `unit.toml`: it reads all that the hub lets it.
 pub(crate) const READ_MARK: &str = "_read";
 /// Where an identity asks the hub what it knows of its own key: account and rights.
@@ -185,6 +186,8 @@ struct Ids {
     from: u64,
     /// The first and the last place of each id.
     places: HashMap<String, (u64, u64)>,
+    /// Only repeated ids need links from one copy to the next.
+    next: HashMap<u64, u64>,
 }
 
 impl Ids {
@@ -194,17 +197,37 @@ impl Ids {
 
     fn add(&mut self, id: Option<&str>, seq: u64) {
         if let Some(id) = id {
-            let place = self.places.entry(id.to_owned()).or_insert((seq, seq));
-            place.1 = seq;
+            if let Some((_, last)) = self.places.get_mut(id) {
+                self.next.insert(*last, seq);
+                *last = seq;
+            } else {
+                self.places.insert(id.to_owned(), (seq, seq));
+            }
         }
         self.through = seq;
     }
 
-    /// Drop the ids whose messages are all below `from`. One with a later message stays,
-    /// and [`NatsHub::find`] reads all again when it finds the first one gone.
+    /// The first copy was deleted, possibly from the middle of the stream.
+    fn lost_first(&mut self, id: &str, seq: u64) {
+        if let Some(next) = self.next.remove(&seq) {
+            self.places.get_mut(id).unwrap().0 = next;
+        } else {
+            self.places.remove(id);
+        }
+    }
+
+    /// Advance to the first surviving copy without rereading unrelated headers.
     fn drop_below(&mut self, from: u64) {
         if self.from < from {
-            self.places.retain(|_, (_, last)| *last >= from);
+            self.places.retain(|_, (first, _)| {
+                while *first < from {
+                    let Some(next) = self.next.remove(first) else {
+                        return false;
+                    };
+                    *first = next;
+                }
+                true
+            });
             self.from = from;
         }
     }
@@ -902,26 +925,35 @@ impl NatsHub {
     /// does not read is refused.
     async fn find(&self, stream: &str, id: &str) -> Result<Option<Message>> {
         let mut ids = self.ids[usize::from(stream == NOTES)].lock().await;
-        // An id that is known has its first place, whatever came later.
-        if let Some(seq) = ids.first(id) {
-            if let Some(raw) = self.raw(stream, seq).await?
-                && msg_id(&raw.headers) == Some(id)
-            {
-                return self.found(stream, raw);
+        for _ in 0..=REOPENS {
+            // Check the stream's lifetime even for a hit: the same id may be at
+            // the same sequence in a new stream, with an earlier copy there too.
+            let info = self.conn.stream_info(stream).await?;
+            let last = info.state.last_sequence;
+            if ids.made != Some(info.created) || last < ids.through {
+                *ids = Ids {
+                    made: Some(info.created),
+                    ..Ids::default()
+                };
             }
-            // It was deleted, or the stream was made again: read all again.
-            *ids = Ids::default();
+            ids.drop_below(info.state.first_sequence);
+            if ids.first(id).is_none() {
+                self.read_ids(stream, last, &mut ids).await?;
+            }
+            let Some(seq) = ids.first(id) else {
+                return Ok(None);
+            };
+            match self.raw(stream, seq).await? {
+                Some(raw) if msg_id(&raw.headers) == Some(id) => return self.found(stream, raw),
+                // It expired between the header and body reads. Check for a
+                // later copy, including any appended since the last read.
+                None => ids.lost_first(id, seq),
+                Some(_) => *ids = Ids::default(),
+            }
         }
-        self.read_ids(stream, &mut ids).await?;
-        let Some(seq) = ids.first(id) else {
-            return Ok(None);
-        };
-        match self.raw(stream, seq).await? {
-            Some(raw) if msg_id(&raw.headers) == Some(id) => self.found(stream, raw),
-            _ => Err(HubError::Invalid(format!(
-                "reading {stream}/{seq}: it went while it was read"
-            ))),
-        }
+        Err(self
+            .conn
+            .away(format!("reading {stream}: the message kept changing")))
     }
 
     fn found(&self, stream: &str, raw: StreamMessage) -> Result<Option<Message>> {
@@ -951,16 +983,7 @@ impl NatsHub {
     /// from it. One that ends early, with a message deleted meanwhile or the last ones lost,
     /// is read on by a new reader, whose count is of what the hub still holds: only that
     /// tells the two apart.
-    async fn read_ids(&self, stream: &str, ids: &mut Ids) -> Result<()> {
-        let info = self.conn.stream_info(stream).await?;
-        let last = info.state.last_sequence;
-        if ids.made != Some(info.created) || last < ids.through {
-            *ids = Ids {
-                made: Some(info.created),
-                ..Ids::default()
-            };
-        }
-        ids.drop_below(info.state.first_sequence);
+    async fn read_ids(&self, stream: &str, last: u64, ids: &mut Ids) -> Result<()> {
         for _ in 0..=REOPENS {
             // No reader where nothing is new: the hub keeps each one a while.
             if last <= ids.through || self.read_ids_on(stream, last, ids).await? {
@@ -2071,7 +2094,9 @@ impl Hub for NatsHub {
 
     async fn stream_state(&self, of: &str) -> Result<StreamState> {
         let (stream, subject) = stream_and_subject(of)?;
-        self.conn.check_read(of)?;
+        if self.conn.check_read(&format!("info.{stream}")).is_err() {
+            self.conn.check_read(of)?;
+        }
         let info = self.conn.stream_info(&stream).await?;
         let created = hub_time(info.created).ok_or_else(|| {
             HubError::Invalid(format!(
@@ -2163,9 +2188,15 @@ impl Hub for NatsHub {
         }
         let (conn, stream) = (&self.conn, format!("KV_{bucket}"));
         let what = format!("reading {name} at {revision}");
+        // A canary grants STREAM.MSG.GET, not a consumer or DIRECT.GET by
+        // sequence. The sequence belongs to the bucket, so check the key too.
+        let canary = conn
+            .reads
+            .as_ref()
+            .is_some_and(|r| r.contains(&format!("canary.{bucket}")));
         // A get by sequence is of any key. An identity that reads some keys only has a
         // reader of this one, from that sequence, in its place.
-        if conn.check_read(&format!("doc.{unit}.>")).is_err() {
+        if !canary && conn.check_read(&format!("doc.{unit}.>")).is_err() {
             let config = pull::Config {
                 deliver_policy: DeliverPolicy::ByStartSequence {
                     start_sequence: revision.0,
@@ -2196,7 +2227,12 @@ impl Hub for NatsHub {
                 Err(e) => Err(conn.failed(&what, e)),
             }
         });
-        match got.await? {
+        let message = if canary {
+            self.raw(&stream, revision.0).await?
+        } else {
+            got.await?
+        };
+        match message {
             Some(m)
                 if m.subject.as_str() == format!("$KV.{bucket}.{key}")
                     && is_put(Some(&m.headers)) =>
@@ -2321,10 +2357,30 @@ mod tests {
         assert_eq!((ids.first("a"), ids.through), (Some(1), 5));
         ids.drop_below(3);
         assert_eq!(ids.first("b"), None);
-        assert_eq!((ids.first("a"), ids.first("c")), (Some(1), Some(4)));
+        assert_eq!((ids.first("a"), ids.first("c")), (Some(3), Some(4)));
+        assert!(ids.next.is_empty());
         ids.drop_below(6);
         assert!(ids.places.is_empty());
         assert_eq!(ids.through, 5);
+    }
+
+    #[test]
+    fn a_deleted_copy_exposes_the_next_even_after_more_headers_arrive() {
+        let mut ids = Ids::default();
+        ids.add(Some("other"), 1);
+        ids.add(Some("a"), 2);
+        assert_eq!(ids.first("a"), Some(2));
+        ids.add(Some("a"), 3);
+        ids.add(Some("a"), 4);
+        assert_eq!(ids.first("a"), Some(2));
+        ids.lost_first("a", 2);
+        assert_eq!(ids.first("a"), Some(3));
+        assert_eq!(ids.first("other"), Some(1));
+        ids.drop_below(4);
+        assert_eq!(ids.first("a"), Some(4));
+        ids.lost_first("a", 4);
+        assert_eq!(ids.first("a"), None);
+        assert_eq!(ids.through, 4);
     }
 
     #[cfg(feature = "integration")]
