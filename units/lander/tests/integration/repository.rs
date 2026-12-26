@@ -119,6 +119,69 @@ async fn a_repository_without_units_lands_through_the_gate_of_its_root() -> Resu
 }
 
 #[tokio::test]
+async fn batch_zero_holds_a_repository_gate_until_reenabled() -> Result<()> {
+    let rig = change("", None, &["src/b"]).await?;
+    let (fleet, hub) = set_up(rig, ONLY, Work::Pass).await?;
+    fleet.figures("batch=0")?;
+    let (lander, running) = begin(&fleet).await?;
+    until(&lander, &hub, |hub| {
+        landed(hub) || ended(hub) || !stated(hub, STATUS).is_empty()
+    })
+    .await;
+    let status = stated(&hub, STATUS).pop().unwrap();
+    assert_eq!(
+        row(&status, 5),
+        (
+            "missing",
+            "no build yet: new repository gates are held (figures.batch is 0)"
+        )
+    );
+    assert!(stated(&hub, GATE).is_empty());
+    assert!(stated(&hub, REFUSED).is_empty());
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+
+    fleet.figures("batch=1")?;
+    // Joining the same ask wakes the lander. The original ask keeps its place.
+    let reply = fleet
+        .ask("coordinator", fleet.landing().id("join-34"))
+        .await?;
+    assert_eq!(reply.state, Said::Accepted);
+    assert_eq!(
+        reply.value,
+        Some(json!({"request":"land-34","place":1,"of":1}))
+    );
+    until(&lander, &hub, |hub| landed(hub) || ended(hub)).await;
+    assert!(landed(&hub));
+    let ready = stated(&hub, STATUS).pop().unwrap();
+    assert_eq!(ready.body["outcome"], "ready");
+    assert_eq!(ready.body["request"], "land-34");
+    assert_eq!(stated(&hub, GATE).len(), 1);
+    running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch_zero_allows_gates_in_a_repository_with_named_units() -> Result<()> {
+    let rig = change("", Some("units/demo/unit.toml"), &["docs/a"]).await?;
+    let units = format!("{DEMO}{ONLY}paths=['docs/']\n");
+    let (fleet, hub) = set_up(rig, &units, Work::Pass).await?;
+    fleet.figures("batch=0")?;
+    let (lander, running) = begin(&fleet).await?;
+    until(&lander, &hub, |hub| {
+        landed(hub)
+            || ended(hub)
+            || stated(hub, STATUS)
+                .iter()
+                .any(|m| row(m, 5).1.contains("figures.batch"))
+    })
+    .await;
+    assert!(landed(&hub));
+    assert_eq!(fleet.gates.lock().unwrap()[0].body["unit"], "repository");
+    running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_path_that_no_row_covers_ends_the_ask_without_a_gate() -> Result<()> {
     let some = format!("{DEMO}{ONLY}paths=['docs/']\n");
     for (files, said) in [

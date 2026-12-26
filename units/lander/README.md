@@ -966,6 +966,7 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `figures.retry_seconds` | 30 | wait after an error |
 | `figures.ask_seconds` | 30 | wait for a gate request or cancellation reply |
 | `figures.gates_ahead` | 6 | how many asks have a gate under way [at once](#gates-ahead), at least 1. With 1 only the first in line, and those that no builder took before. The builder's own limits say what runs |
+| `figures.batch` | 1 | set to 0 to hold new gates in repositories whose only unit is `repository`. Asks wait and line 5 names the setting. Gates under way can finish |
 | `figures.stack_ahead` | 0 | on how many changes ahead of it a gate [may stand](#a-gate-on-top-of-those-ahead). With 0 on none |
 | `figures.risk_seconds` | 60 | wait for the forge to read the risk again, never past the lease |
 | `figures.git_seconds` | 60 | limit of one Git command |

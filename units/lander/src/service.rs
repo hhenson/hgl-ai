@@ -226,6 +226,7 @@ const UNFENCED: &str = "the forge holds no unused mark, so no attempt can start.
                         end, the way past it is the receiver's renew (units/forge/README.md)";
 /// Line 5 while `wide.at_once` is 0.
 const WIDE_HELD: &str = "no build yet: kit/ and contracts/ landings are held (wide.at_once is 0)";
+const BATCH_HELD: &str = "no build yet: new repository gates are held (figures.batch is 0)";
 
 #[derive(Default)]
 struct Judged {
@@ -292,6 +293,8 @@ struct Asking {
     /// Wide (`kit` or `contracts`) ask whose gate has not begun yet: rechecked against live
     /// `[lander.wide]`, the clock and begun wide asks before saving and sending.
     fresh_wide: bool,
+    /// An ask from a repository with only the `repository` unit, whose gate has not begun.
+    fresh_repository: bool,
 }
 
 impl Asking {
@@ -2263,6 +2266,16 @@ impl Lander {
         // A wide ask whose gate has already begun (work running or a proof passed on this main)
         // may finish even after `wide.hours` ends or `wide.at_once` falls.
         let begun = judged.running || !judged.work.is_empty();
+        let fresh_repository = plan::whole(&judged.rows) && !begun;
+        if fresh_repository
+            && judged.standing.end().is_none()
+            && judged.gating
+            && self.settings.current().figures.batch == 0
+        {
+            judged.standing.replace(5, on(5, BATCH_HELD));
+            judged.unplanned();
+            judged.stands = false;
+        }
         if wide && judged.standing.end().is_none() && !begun && judged.gating {
             let wide_cfg = self.settings.current().wide;
             let now = self.now();
@@ -2378,6 +2391,7 @@ impl Lander {
                     base: judged.base,
                     held: judged.held.is_some(),
                     fresh_wide: wide && !begun,
+                    fresh_repository,
                 });
                 return Ok(Next::Waits);
             }
@@ -3098,6 +3112,17 @@ impl Lander {
         dropped
     }
 
+    /// `batch = 0` holds fresh gates while allowing work of begun gates to finish.
+    fn filter_paused_batches(&self, open: &mut Vec<Asking>) -> bool {
+        if !open.iter().any(|asking| asking.fresh_repository)
+            || self.settings.current().figures.batch != 0
+        {
+            return false;
+        }
+        open.retain(|asking| !asking.fresh_repository);
+        true
+    }
+
     /// Send the gate requests of a round together, once the main of each non-wide or
     /// already-begun gate is saved. Fresh wide asks are rechecked synchronously right before
     /// sending (with no journal write in between) and persisted only once a builder accepts
@@ -3115,6 +3140,7 @@ impl Lander {
     ) -> Result<bool> {
         let mut unkept = self.keep_bases(lane, &mut open).await;
         let mut dropped = self.filter_fresh_wide(lane, &mut open, wide_begun);
+        dropped |= self.filter_paused_batches(&mut open);
         if open.is_empty() {
             return unkept.map_or(Ok(dropped), Err);
         }
@@ -3148,6 +3174,7 @@ impl Lander {
             // Final synchronous recheck right before dispatch: fresh wide asks were not saved in
             // `save_gates`, so dropping any here needs no journal write and cannot be outraced.
             dropped |= self.filter_fresh_wide(lane, &mut batch, wide_begun);
+            dropped |= self.filter_paused_batches(&mut batch);
             if batch.is_empty() {
                 continue;
             }
