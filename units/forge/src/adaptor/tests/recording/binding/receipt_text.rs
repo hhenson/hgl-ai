@@ -283,7 +283,7 @@ async fn a_marker_that_a_review_quotes_hides_no_comment() {
 
 #[tokio::test(start_paused = true)]
 async fn only_a_bridges_receipt_for_a_repository_of_ours_is_shown() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let mut foreign = example("evt-1", 5);
     foreign.env.sender = "lander".into();
     let mut other = example("evt-2", 6);
@@ -298,6 +298,15 @@ async fn only_a_bridges_receipt_for_a_repository_of_ours_is_shown() {
     followed.env.about.as_mut().unwrap().repo = Some("other".into());
     followed.body["repo"] = json!("other");
     assert_eq!(rig.hear(&followed).await, Handled::Done);
+    // A configured row without a matching repository writes nothing either.
+    rig.work.abort();
+    rig.ingress = start(&rig.bus, &rig.state);
+    Arc::get_mut(&mut rig.ingress).unwrap().rows = rows(&["demo", "missing"]);
+    rig.work = working(&rig.ingress);
+    let mut missing = example("evt-5", 9);
+    missing.env.about.as_mut().unwrap().repo = Some("missing".into());
+    missing.body["repo"] = json!("missing");
+    assert_eq!(rig.hear(&missing).await, Handled::Done);
     assert_eq!(rig.comments().len(), 0);
 }
 

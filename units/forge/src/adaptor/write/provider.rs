@@ -119,12 +119,11 @@ impl Target<'_> {
         row["user"]["id"] == self.writer
     }
 
-    /// The marker is the last line: anyone can quote it, and only this account writes it.
-    fn marked(&self, row: &Value, marker: &str) -> bool {
+    fn marked(row: &Value, marker: &str) -> bool {
         let last = row["body"]
             .as_str()
             .and_then(|b| b.trim_end().lines().next_back());
-        self.mine(row) && last.is_some_and(|l| l.trim_end() == marker)
+        last.is_some_and(|l| l.trim_end() == marker)
     }
 
     fn with_marker(&self, body: &str) -> String {
@@ -138,13 +137,16 @@ impl Target<'_> {
         &self,
         mut rows: Vec<Value>,
         id: &str,
+        writer: u64,
     ) -> std::result::Result<Option<Value>, Stop> {
+        // Anyone can quote the marker, so check the account as well.
+        rows.retain(|row| row["user"]["id"] == writer);
         let marker = self.asked.marker();
-        if let Some(row) = rows.iter().find(|row| self.marked(row, &marker)) {
+        if let Some(row) = rows.iter().find(|row| Self::marked(row, &marker)) {
             return Ok(Some(row.clone()));
         }
         let marker = self.asked.old_marker();
-        rows.retain(|row| self.marked(row, &marker));
+        rows.retain(|row| Self::marked(row, &marker));
         let Some(clash) = self.asked.clash().filter(|_| !rows.is_empty()) else {
             return Ok(rows.into_iter().next());
         };
@@ -254,7 +256,7 @@ impl Target<'_> {
         let mut rows = self.repo.list("issues", &path).await.map_err(unread)?;
         rows.retain(|row| row["pull_request"].is_null());
         rows.sort_by_key(|row| row["number"].as_u64());
-        self.own(rows, "number").await
+        self.own(rows, "number", self.writer).await
     }
 
     /// The labels that the new issue never got. One that it had and lost since has its
@@ -286,17 +288,39 @@ impl Target<'_> {
         record: &Record,
     ) -> std::result::Result<Option<Value>, Stop> {
         let issues = format!("{}/issues", self.api()?);
-        if let Some(made) = record.sent.as_ref().and_then(|s| s.made) {
+        let sent = record.sent.as_ref();
+        let writer = sent.and_then(|sent| sent.writer).unwrap_or(self.writer);
+        let legacy_close = self.legacy_close(sent);
+        if let Some(made) = sent.and_then(|sent| sent.made) {
             let path = format!("{issues}/comments/{made}");
             let row = self.repo.get_opt("issue comment", &path, MAX_JSON).await;
             let row = row.map_err(unread)?;
-            return Ok(row.filter(|row| row["id"] == made && self.mine(row)));
+            return Ok(row.filter(|row| {
+                row["id"] == made && (legacy_close || row["user"]["id"] == writer)
+            }));
         }
         let path = format!("{issues}/{number}/comments?since={}", self.since(record.at));
         // With no such issue the write itself is declined.
         let rows = self.repo.list_opt("issue comments", &path).await;
         let rows = rows.map_err(unread)?.unwrap_or_default();
-        self.own(rows, "id").await
+        if legacy_close {
+            let marker = self.asked.marker();
+            let old_marker = self.asked.old_marker();
+            if rows.iter().any(|row| {
+                row["user"]["id"] != writer
+                    && (Self::marked(row, &marker) || Self::marked(row, &old_marker))
+            }) {
+                return Err(Stop::Refused(
+                    "the close reason may already be on the forge, and its writer was not saved"
+                        .into(),
+                ));
+            }
+        }
+        self.own(rows, "id", writer).await
+    }
+
+    fn legacy_close(&self, sent: Option<&Sent>) -> bool {
+        matches!(self.asked.op, Op::Close { .. }) && sent.is_some_and(|sent| sent.writer.is_none())
     }
 
     fn new_comment(&self, number: u64, body: &str) -> std::result::Result<Plan, Stop> {
@@ -594,6 +618,7 @@ impl Target<'_> {
         let issue = format!("{}/issues/{number}", self.api()?);
         let mut from = self.before(sent.map_or(self.begun, |sent| sent.at));
         let writer = sent.and_then(|sent| sent.writer).unwrap_or(self.writer);
+        let legacy_close = self.legacy_close(sent);
         // In seconds. None: up to the end.
         let mut span: Option<i64> = None;
         let mut last = 0;
@@ -620,8 +645,18 @@ impl Target<'_> {
                 };
                 last = last.max(id);
                 let later = sent.is_some_and(|sent| id > sent.after);
-                if later && row["user"]["id"] == writer && self.is_change(row) {
-                    return Ok((last, true));
+                if later && self.is_change(row) {
+                    if row["user"]["id"] == writer
+                        || legacy_close && sent.is_some_and(|s| s.answered)
+                    {
+                        return Ok((last, true));
+                    }
+                    if legacy_close {
+                        return Err(Stop::Refused(
+                            "the issue may have been closed by this key, and its writer was not saved"
+                                .into(),
+                        ));
+                    }
                 }
             }
             let Some(to) = to else {

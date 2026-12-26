@@ -34,6 +34,26 @@ impl Rig {
     fn state(&self) -> Value {
         self.board(|b| b.issues[&12]["state"].clone())
     }
+
+    fn restart_with_new_writer(&mut self) {
+        self.board(|b| b.writer = 8);
+        self.restart();
+        Arc::get_mut(&mut self.ingress).unwrap().rows =
+            binding::table(vec![json!({"repo":"demo","writer_id":8})]);
+    }
+
+    async fn remove_saved_writer(&self) {
+        let name = format!("doc.forge.write.{}", crate::fact::digest("k"));
+        let hub = &self.ingress.hub;
+        let mut doc = hub.doc_get(&name).await.unwrap().unwrap();
+        assert_eq!(
+            doc.value["sent"].as_object_mut().unwrap().remove("writer"),
+            Some(json!(WRITER))
+        );
+        hub.doc_update(&name, doc.value, doc.revision)
+            .await
+            .unwrap();
+    }
 }
 
 /// What a `done` reply says, which is as the contract has it.
@@ -190,27 +210,63 @@ async fn an_issue_that_somebody_opened_again_since_is_not_closed_again() {
 
 #[tokio::test(start_paused = true)]
 async fn a_lost_close_reply_then_a_writer_change_preserves_the_reopen() {
-    let mut rig = Rig::new();
-    rig.board(|b| b.faults.extend([Fault::Fine, Fault::Done]));
-    let msg = rig.v3("a", &close("k"));
-    let mut asked = rig.begin(msg.clone());
-    assert!(poll(&mut asked).is_none());
-    drop(asked);
-    assert_eq!(rig.state(), "closed");
+    for legacy in [false, true] {
+        let mut rig = Rig::new();
+        rig.board(|b| b.faults.extend([Fault::Fine, Fault::Done]));
+        let msg = rig.v3("a", &close("k"));
+        let mut asked = rig.begin(msg.clone());
+        assert!(poll(&mut asked).is_none());
+        drop(asked);
+        assert_eq!(rig.state(), "closed");
+        if legacy {
+            rig.remove_saved_writer().await;
+        }
 
-    rig.set_state("open");
-    rig.board(|b| {
-        b.record(12, json!({"type":"reopen"}));
-        b.writer = 8;
-    });
-    rig.restart();
-    Arc::get_mut(&mut rig.ingress).unwrap().rows =
-        binding::table(vec![json!({"repo":"demo","writer_id":8})]);
-    rig.clock.advance(chrono::Duration::seconds(121));
+        rig.set_state("open");
+        rig.board(|b| b.record(12, json!({"type":"reopen"})));
+        rig.restart_with_new_writer();
+        rig.clock.advance(chrono::Duration::seconds(121));
 
-    assert!(is_closed(&rig.end(rig.begin(msg))));
-    assert_eq!(rig.writes(), BOTH);
-    assert_eq!(rig.state(), "open");
+        let reply = rig.end(rig.begin(msg));
+        if legacy {
+            assert_eq!(reply.state, State::Refused);
+            assert!(reply.reason.unwrap().contains("its writer was not saved"));
+        } else {
+            assert!(is_closed(&reply));
+        }
+        assert_eq!(rig.writes(), BOTH);
+        assert_eq!(rig.state(), "open");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_reason_reply_then_a_writer_change_does_not_repeat_the_comment() {
+    for legacy in [false, true] {
+        let mut rig = Rig::new();
+        rig.board(|b| b.faults.push_back(Fault::Done));
+        let msg = rig.v3("a", &close("k"));
+        let mut asked = rig.begin(msg.clone());
+        assert!(poll(&mut asked).is_none());
+        drop(asked);
+        assert_eq!(rig.writes(), BOTH[..1]);
+        if legacy {
+            rig.remove_saved_writer().await;
+        }
+        rig.restart_with_new_writer();
+        rig.clock.advance(chrono::Duration::seconds(121));
+
+        let reply = rig.end(rig.begin(msg));
+        if legacy {
+            assert_eq!(reply.state, State::Refused);
+            assert!(reply.reason.unwrap().contains("its writer was not saved"));
+            assert_eq!(rig.writes(), BOTH[..1]);
+            assert_eq!(rig.state(), "open");
+        } else {
+            assert!(is_closed(&reply));
+            assert_eq!(rig.writes(), BOTH);
+            assert_eq!(rig.state(), "closed");
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
