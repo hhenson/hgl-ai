@@ -26,6 +26,7 @@ mod admin;
 mod alive;
 pub use admin::Admin;
 mod beside;
+mod cancel;
 pub(crate) use alive::stand_in;
 mod fault;
 mod gone;
@@ -806,6 +807,9 @@ impl Worker {
         let Some(mut d) = self.take_queued(h.as_ref(), id, cancel).await? else {
             return Ok(());
         };
+        if let Some(reason) = cancel::reason(h.as_ref(), &d.value).await? {
+            return self.conclude(h.as_ref(), d, Some(&reason)).await;
+        }
         let (tree, turn) = (queue::tree(&d.value), turn(&d.value));
         let claimed = self.claim_as(h.as_ref(), &mut d, cancel, asked).await?;
         let Some((mut main_guard, slot)) = claimed else {
@@ -1346,12 +1350,13 @@ impl Worker {
         }
     }
     async fn finish(&self, h: &dyn Hub, mut d: Doc, why: Option<&str>) -> Result<()> {
-        if let Some(reason) = why {
+        let stop = cancel::reason(h, &d.value).await?;
+        if let Some(reason) = stop.as_deref().or(why) {
             let r = &mut d.value;
             r["status"] = "not-run".into();
             r["reason"] = crate::redact::single_line(reason, 240).into();
             r["ended_at"] = utc_stamp(h.clock().now()).into();
-            if matches!(reason, "ended" | "builder restarted") {
+            if stop.is_some() || matches!(reason, "ended" | "builder restarted") {
                 r["not_run_cause"] = "ended".into();
             }
         }
@@ -1626,6 +1631,7 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
         "gate_place",
         "planned",
         "retry_of",
+        "automatic_retry",
         "asked",
         "published",
         "artifact_source",
@@ -1905,6 +1911,12 @@ impl Worker {
             r["without"] = old["without"].clone();
         }
         if way == "again" {
+            if m.env.sender == "coordinator" {
+                if let Some(reason) = cancel::reason(h.as_ref(), old).await? {
+                    bail!(reason);
+                }
+                r["automatic_retry"] = true.into();
+            }
             if old["replaces"].is_string() {
                 r["replaces"] = old["replaces"].clone();
             }
@@ -2101,6 +2113,7 @@ impl Worker {
     async fn request(&self, h: Bus, m: &Message) -> Result<Reply> {
         self.check_identity(h.as_ref())?;
         match m.env.kind.as_str() {
+            "req.builder.cancel" => self.cancel_work(h.as_ref(), m).await,
             "req.builder.run" => {
                 let id = field(&m.body, "id")?;
                 let mut r = self.initial(h.as_ref(), id, json!({"request":m.to_json()}));

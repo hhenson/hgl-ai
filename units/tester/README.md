@@ -154,8 +154,11 @@ request, unit, platform and processor ends as not run (hgl-ai#4606). Its reason 
 with `replaced` and names that build. Newer is the one that the same sender asked for
 later, also if the older one finishes last or the tester restarts in between: the newest
 build of each gate is kept in `doc.tester.gate.*`. A run that has begun goes on, and so
-does one asked for by hand (`again`, `fresh`). A Ready's run is not dropped: the
-coordinator would ask for it again.
+does one asked for by hand (`again`, `fresh`). This queue rule leaves Ready runs alone.
+
+The lander can also stop queued and running tests of a failed gate or an older PR head,
+including Ready tests of that head. A saved `doc.lander.cancel.<build>` stops a late
+handoff and a coordinator retry. A manual retry can still run.
 
 While it runs, `steps` has a row for each step that runs or has ended, and from
 the first row on each one that the plan leaves out, `skipped` with its word.
