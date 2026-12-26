@@ -925,6 +925,7 @@ mod tests {
             ("designer", "note"),
         ] {
             let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+            let tester = p.connect(&p.identity("tester"));
             let bus = Bus {
                 hub: p.connect("bridge.first"),
                 contracts: Arc::new(Mutex::new(p.contracts)),
@@ -950,7 +951,7 @@ mod tests {
             };
             if role == "designer" {
                 taken["kind"] = json!("note.test");
-                taken["sender"] = json!("tester");
+                taken["sender"] = json!(tester.identity());
                 taken["task"] = json!({"repo":"demo","issue":12});
                 start["task"] = taken["task"].clone();
                 turn["matched"] = json!({"one":{"id":"ask-a","kind":"test"}});
@@ -1023,11 +1024,7 @@ mod tests {
                                     issue: Some(12),
                                     ..wrong
                                 });
-                        p.hub
-                            .connect("tester")
-                            .send_note("desk", draft)
-                            .await
-                            .unwrap();
+                        tester.send_note("desk", draft).await.unwrap();
                     }
                 }
                 if conflict != "note" {
@@ -1035,7 +1032,13 @@ mod tests {
                     assert!(plan.publish(&bus, &mut turn, None).await.is_err());
                 }
                 // The same evidence is retained on the next takeover.
-                assert!(MissingStart::read(&bus, &value, &admission).await.is_err());
+                let error = MissingStart::read(&bus, &value, &admission)
+                    .await
+                    .err()
+                    .expect("conflicting evidence was accepted");
+                if conflict == "note" {
+                    assert_eq!(error.to_string(), "wrong admitted ask");
+                }
                 continue;
             }
             bus.hub
