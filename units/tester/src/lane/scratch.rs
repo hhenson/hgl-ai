@@ -178,6 +178,11 @@ impl Scratch {
 }
 
 impl Place {
+    #[cfg(all(test, feature = "integration"))]
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// Why a failure of a step with the output `log` shows nothing about the change.
     pub(crate) fn spoiled(&self, log: &[u8]) -> Option<String> {
         // What the system says for ENOSPC on Linux and macOS. A test that failed can have

@@ -218,7 +218,7 @@ async fn a_stop_keeps_the_lock_until_startup_scratch_cleanup_has_ended() {
     assert!(scratch.path().read_dir().unwrap().next().is_none());
     let successor = Lane::new(serde_json::from_value(cfg).unwrap()).unwrap();
     let fresh = successor.place(GATE_RUN).unwrap().unwrap();
-    assert!(fresh.spoiled(b"").is_none());
+    assert!(fresh.dir().is_dir());
 }
 
 /// What the kit is given while another tester has the lock, and after it.
