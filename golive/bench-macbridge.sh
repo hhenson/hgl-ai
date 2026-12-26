@@ -127,7 +127,7 @@ mac add "$first" codex >"$b/add-codex"
 grep -q "install login codex-h-hn-mac192 --runtime codex --user $(id -un)$" "$b/add-codex"
 grep -q 'bridge unchanged' "$b/add-codex"
 sign codex-h-hn-mac192 codex
-cat >"$seat/logins/codex-h-hn-mac192/limits.json" <<'EOF'
+jq -c . >"$seat/logins/codex-h-hn-mac192/limits.json" <<'EOF'
 {"rateLimits":{"primary":{"usedPercent":12,"windowDurationMins":300},
                "secondary":{"usedPercent":34,"windowDurationMins":10080}}}
 EOF
