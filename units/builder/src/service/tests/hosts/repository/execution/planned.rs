@@ -159,7 +159,7 @@ impl Repo {
         write(&origin, "README.md", "a\n");
         git(&origin, &["init", "-b", "main"]);
         commit(&origin, "first");
-        let contracts = Contracts::open(&site.examples.roots()).unwrap();
+        let contracts = Contracts::built().unwrap();
         Self {
             _place: place,
             memory,

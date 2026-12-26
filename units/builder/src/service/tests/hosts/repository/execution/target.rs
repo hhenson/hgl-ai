@@ -335,7 +335,7 @@ async fn the_change_is_the_merged_tree_on_its_base_and_ready_starts_where_it_lef
     let expected = json!({
         "base":{"units/demo/src/lib.rs":"before"},
         "tree":{"units/demo/src/new \"é\".rs":"after"}});
-    let mut contracts = Contracts::open(&home.site.examples.roots()).unwrap();
+    let mut contracts = Contracts::built().unwrap();
     for purpose in ["gate", "ready"] {
         let sent = home.site.root.path().join("change-request.json");
         let _ = fs::remove_file(&sent);
