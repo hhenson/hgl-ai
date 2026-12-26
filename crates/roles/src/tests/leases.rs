@@ -469,14 +469,21 @@ async fn a_stale_host_lookup_cannot_admit_a_displaced_seat() {
     }
 }
 
-async fn assert_worker_renews(h: &H, first: tokio::time::Instant) {
+async fn assert_worker_renews(h: &H, span: Duration) {
+    let first = h.bus.lease_confirmed_at("seat.w1").unwrap();
     h.bus
         .until("worker renewed", || {
-            h.bus.lease_confirmed_at("seat.w1").unwrap() > first
+            h.bus.lease_confirmed_at("seat.w1").unwrap() >= first + span
         })
         .await;
-    let renewed = h.bus.lease_confirmed_at("seat.w1").unwrap();
-    assert!(renewed.duration_since(first) < AGE);
+    let confirmations = h.bus.confirmations("seat.w1");
+    for pair in confirmations.windows(2) {
+        let gap = pair[1].duration_since(pair[0]);
+        assert!(
+            gap < AGE,
+            "worker lease expired between confirmations: {gap:?}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -487,7 +494,7 @@ async fn a_failed_lifetime_read_defers_service_then_renews_at_bucket_speed() {
     let seq = taskless(&h);
     let (_, finish) = turns.recv().await.unwrap();
     assert_eq!(h.bus.age_reads(), 2);
-    assert_worker_renews(&h, h.bus.lease_confirmed_at("seat.w1").unwrap()).await;
+    assert_worker_renews(&h, AGE / 6).await;
     finish.send(hgl_ai_bridge::turn::Outcome::Clean).unwrap();
     assert_eq!(h.bus.wait_settled(seq).await, [Ev::Ack]);
     stop_after_fetch(tx, j).await;
@@ -520,11 +527,86 @@ async fn a_known_loss_stops_dispatch_before_a_peers_refresh_completes() {
     assert!(!h.bus.events(seq).contains(&Ev::Ack));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_stopping_turn_fences_another_host_until_exit() {
+    use hgl_ai_bridge::{proc::Stop, turn::Outcome};
+
+    let (mut h, mut turns) = short_leases();
+    h.opts.heartbeat_every = AGE / 6;
+    let (tx_a, a) = h.start(&["w1"]);
+    let seq = taskless(&h);
+    let (mut job, finish) = turns.recv().await.unwrap();
+    let refresh = h.bus.pause_refresh("seat.w1");
+    let last = h.bus.lease_confirmed_at("seat.w1").unwrap();
+    job.stop.changed().await.unwrap();
+    assert_eq!(*job.stop.borrow(), Stop::Graceful(Duration::ZERO));
+
+    // A is still reaping the turn. Publish another heartbeat before B
+    // acquires the expired lease and checks the host record.
+    next_heartbeat(&h).await;
+    let heartbeat = h.bus.last_host().unwrap();
+    tokio::time::advance((last + AGE).duration_since(tokio::time::Instant::now())).await;
+    h.bus.drop_lease("seat.w1");
+    refresh.resume();
+    let lookup = h.bus.pause_host_lookup(false);
+    let other = h.other_host("build-2");
+    let (tx_b, b) = h.start_with(&other, &["w1"]);
+    lookup.entered().await;
+    assert!(
+        h.bus
+            .lease_holder("seat.w1")
+            .unwrap()
+            .starts_with("build-2 ")
+    );
+    lookup.resume();
+    h.bus
+        .until("B released the lease or advertised w1", || {
+            h.bus.lease_holder("seat.w1").is_none()
+                || h.bus
+                    .last_host()
+                    .is_some_and(|r| r.host == other.host && !r.seats.is_empty())
+        })
+        .await;
+    assert!(
+        h.bus.lease_holder("seat.w1").is_none(),
+        "B admitted w1 while A was stopping"
+    );
+    assert!(heartbeat.seats.iter().any(|s| s.seat == seat("w1")));
+    assert!(h.bus.events(seq).is_empty());
+
+    // Prevent A from racing B for the next acquisition.
+    tx_a.send(RunState::Shutdown).unwrap();
+    finish.send(Outcome::Shutdown).unwrap();
+    a.await.unwrap().unwrap();
+    let (next, finish) = turns.recv().await.unwrap();
+    assert_eq!(next.notes[0].0, seq);
+    assert!(
+        h.bus
+            .lease_holder("seat.w1")
+            .unwrap()
+            .starts_with("build-2 ")
+    );
+    finish.send(Outcome::Clean).unwrap();
+    h.bus
+        .until("B acknowledged redelivery", || {
+            h.bus.events(seq).contains(&Ev::Ack)
+        })
+        .await;
+    stop_after_fetch(tx_b, b).await;
+    assert_eq!(h.bus.events(seq), [Ev::Nak(h.opts.nak_delay), Ev::Ack]);
+}
+
 async fn stopped_and_returned(h: &H, seq: u64, (mut job, finish): ScriptedTurn) -> Duration {
+    use crate::fake::ShutdownEvent::{Finished, Nak, TurnExited};
     use hgl_ai_bridge::{proc::Stop, turn::Outcome};
     let last = h.bus.lease_confirmed_at("seat.w1").unwrap();
     job.stop.changed().await.unwrap();
     assert_eq!(*job.stop.borrow(), Stop::Graceful(Duration::ZERO));
+    assert!(
+        h.bus.events(seq).is_empty(),
+        "settled before the turn exited"
+    );
+    assert!(h.bus.shutdown_events(&seat("w1")).is_empty());
     finish.send(Outcome::Shutdown).unwrap();
     h.bus
         .until("lease shutdown finished", || {
@@ -532,6 +614,10 @@ async fn stopped_and_returned(h: &H, seq: u64, (mut job, finish): ScriptedTurn) 
         })
         .await;
     let (stopped, finished) = h.bus.lease_stops()[&seat("w1")];
+    assert_eq!(
+        h.bus.shutdown_events(&seat("w1")),
+        [TurnExited, Nak(seq), Finished]
+    );
     assert_eq!(h.bus.events(seq), [Ev::Nak(h.opts.nak_delay)]);
     assert!(
         finished.unwrap().duration_since(last) < AGE,
@@ -564,13 +650,7 @@ async fn stalled_adoption_does_not_block_worker_renewal_or_partition_stop() {
             h.bus.refresh_hangs(true);
             assert!(stopped_and_returned(&h, seq, running).await >= AGE / 2);
         } else {
-            let first = h.bus.lease_confirmed_at("seat.w1").unwrap();
-            assert_worker_renews(&h, first).await;
-            h.bus
-                .until("renewed across expiry", || {
-                    h.bus.lease_confirmed_at("seat.w1").unwrap() >= first + AGE
-                })
-                .await;
+            assert_worker_renews(&h, AGE).await;
             assert!(!running.0.stop.has_changed().unwrap());
             running.1.send(hgl_ai_bridge::turn::Outcome::Clean).unwrap();
             assert_eq!(h.bus.wait_settled(seq).await, [Ev::Ack]);

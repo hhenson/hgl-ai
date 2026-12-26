@@ -112,10 +112,11 @@ impl<B: BusApi> Bridge<B> {
             None => {}
         }
         let seats: Vec<SeatRecord> = {
+            // Loss requests a stop. Keep fencing other hosts until seat_main
+            // removes the seat after the turn exits and its notes are returned.
             let served = lock(&self.served);
             served
                 .values()
-                .filter(|s| !*s.lost.borrow())
                 .filter_map(|s| {
                     let r = self.cfg.resolve(&s.current().1).ok()?;
                     Some(SeatRecord {

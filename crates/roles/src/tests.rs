@@ -476,7 +476,6 @@ esac"#,
 
     /// The configuration of another host, `host`, on the same hub: its own work root and
     /// data directory.
-    #[cfg(feature = "integration-tests")]
     fn other_host(&self, host: &str) -> Config {
         let mut cfg = self.cfg.clone();
         cfg.host = host.into();
@@ -516,7 +515,7 @@ esac"#,
         };
         let mut service = Service::new(trees, deps);
         let hooks = Arc::get_mut(&mut service).unwrap();
-        hooks.turns = self.turns.clone();
+        hooks.turns = self.turns.clone().map(|tx| (tx, self.bus.clone()));
         hooks.launcher = self.launcher.clone();
         Bridge::new(
             cfg.clone(),

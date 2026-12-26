@@ -56,6 +56,14 @@ pub enum Ev {
     Progress,
 }
 
+/// Ordered independently of clock resolution, including events on one tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownEvent {
+    TurnExited,
+    Nak(u64),
+    Finished,
+}
+
 /// (seq, delivery count, subject, msg_id, note, stream creation time)
 type Queued = (u64, u64, String, Option<String>, Note, i128);
 
@@ -244,9 +252,9 @@ struct Inner {
     seq: AtomicU64,
     /// name -> (holder, revision)
     leases: Mutex<HashMap<String, (String, u64)>>,
-    /// name -> when its holder's last write (take or refresh) was confirmed, on the
-    /// runtime's clock: paused Tokio time in virtual-time tests (hgl-ai#309).
-    confirmed: Mutex<HashMap<String, tokio::time::Instant>>,
+    /// All confirmed takes and refreshes on the runtime's clock.
+    confirmed: Mutex<HashMap<String, Vec<Instant>>>,
+    shutdown_events: Mutex<HashMap<Seat, Vec<ShutdownEvent>>>,
     /// First observed start and completion of each seat's lease-loss shutdown.
     lease_stops: Mutex<HashMap<Seat, (tokio::time::Instant, Option<tokio::time::Instant>)>>,
     revision: AtomicU64,
@@ -849,7 +857,33 @@ impl FakeBus {
     /// When the last write of the lease `name` by its holder was confirmed: the lease expires
     /// `max_age` after it unless refreshed.
     pub fn lease_confirmed_at(&self, name: &str) -> Option<tokio::time::Instant> {
-        g(&self.0.confirmed).get(name).copied()
+        g(&self.0.confirmed).get(name)?.last().copied()
+    }
+
+    pub fn confirmations(&self, name: &str) -> Vec<Instant> {
+        g(&self.0.confirmed)[name].clone()
+    }
+
+    fn confirm(&self, name: &str) {
+        g(&self.0.confirmed)
+            .entry(name.into())
+            .or_default()
+            .push(Instant::now());
+        self.0.changed.notify_waiters();
+    }
+
+    pub fn record_shutdown(&self, seat: &Seat, event: ShutdownEvent) {
+        g(&self.0.shutdown_events)
+            .entry(seat.clone())
+            .or_default()
+            .push(event);
+    }
+
+    pub fn shutdown_events(&self, seat: &Seat) -> Vec<ShutdownEvent> {
+        g(&self.0.shutdown_events)
+            .get(seat)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// The lease `name` goes (its holder released it, or it expired).
@@ -885,7 +919,7 @@ impl FakeBus {
         }
         let rev = self.0.revision.fetch_add(1, Ordering::SeqCst) + 1;
         leases.insert(name.into(), (holder.into(), rev));
-        g(&self.0.confirmed).insert(name.into(), tokio::time::Instant::now());
+        self.confirm(name);
         Ok(FakeLease {
             bus: self.clone(),
             name: name.into(),
@@ -1159,7 +1193,10 @@ impl FakeBus {
         if !hang {
             self.0.resumed.notify_waiters();
         }
-        g(&self.0.confirmed).clone()
+        g(&self.0.confirmed)
+            .iter()
+            .map(|(name, times)| (name.clone(), *times.last().unwrap()))
+            .collect()
     }
 
     pub fn lease_stops(
@@ -1665,6 +1702,7 @@ impl LeaseBus for FakeBus {
     fn seat_lease_stop(&self, seat: &Seat, finished: bool) {
         let mut stops = g(&self.0.lease_stops);
         if finished {
+            self.record_shutdown(seat, ShutdownEvent::Finished);
             if let Some((_, end)) = stops.get_mut(seat) {
                 end.get_or_insert_with(tokio::time::Instant::now);
             }
@@ -2093,8 +2131,7 @@ impl FakeLease {
             Some((_, rev)) if *rev == self.rev => {
                 *rev = self.bus.0.revision.fetch_add(1, Ordering::SeqCst) + 1;
                 self.rev = *rev;
-                g(&self.bus.0.confirmed).insert(self.name.clone(), tokio::time::Instant::now());
-                self.bus.0.changed.notify_waiters();
+                self.bus.confirm(&self.name);
                 Ok(())
             }
             _ => Err(BusError::LeaseLost {
@@ -2138,6 +2175,7 @@ impl LeaseApi for FakeLease {
             .is_some_and(|(_, rev)| *rev == self.rev)
         {
             leases.remove(&self.name);
+            self.bus.0.changed.notify_waiters();
             return Ok(true);
         }
         Ok(false)
@@ -2255,6 +2293,8 @@ impl DeliveryApi for FakeDelivery {
         Ok(())
     }
     async fn nak(&self, delay: Duration) -> Result<()> {
+        self.bus
+            .record_shutdown(&self.seat, ShutdownEvent::Nak(self.seq));
         self.record(Ev::Nak(delay));
         if self.delivered < MAX_DELIVER {
             self.bus.schedule(
