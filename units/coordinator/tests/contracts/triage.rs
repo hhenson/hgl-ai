@@ -1134,19 +1134,20 @@ impl Rig {
     }
 
     async fn check_without(&self, key: &str) -> Value {
+        self.check_with_faults(&[key]).await
+    }
+
+    async fn check_with_faults(&self, keys: &[&str]) -> Value {
         use super::faulty_read_hub::FaultyReadHub;
+        let denied = |key: &str| hgl_ai_kit::HubError::Denied {
+            subject: key.into(),
+            who: "coordinator".into(),
+        };
         let faulty = FaultyReadHub {
             inner: self.ctx.hub.clone(),
             list_error: None,
             extra_keys: Vec::new(),
-            faults: [(
-                key.into(),
-                hgl_ai_kit::HubError::Denied {
-                    subject: key.into(),
-                    who: "coordinator".into(),
-                },
-            )]
-            .into(),
+            faults: keys.iter().map(|&k| (k.to_owned(), denied(k))).collect(),
         };
         Monitor::default()
             .check(&faulty, &Default::default(), Default::default())
@@ -1553,13 +1554,13 @@ async fn expected_slots_restore_a_late_tick_before_an_open_isolated_gap() {
             assert_eq!(r.check_job().await["missing_tick"], true);
             assert_eq!(r.transitions("missing_tick"), ["open", "recovered", "open"]);
         }
-        recover_isolated_gap(&r).await;
+        recover_isolated_gap(&r, "c").await;
     }
 }
 
 #[tokio::test]
 async fn expected_slots_restore_a_late_tick_after_the_next_timely_tick() {
-    recover_isolated_gap(&unseen_late_tick().await).await;
+    recover_isolated_gap(&unseen_late_tick().await, "c").await;
 }
 
 async fn unseen_late_tick() -> Rig {
@@ -1576,9 +1577,91 @@ async fn unseen_late_tick() -> Rig {
     r
 }
 
-async fn recover_isolated_gap(r: &Rig) {
+#[tokio::test]
+async fn expected_slots_backfill_a_new_repository_without_replaying_the_schedule() {
+    let r = unseen_late_tick().await;
+    assert_eq!(r.check_job().await["missing_tick"], true);
+    assert_eq!(r.transitions("missing_tick"), ["open", "recovered", "open"]);
+    let at = utc_stamp(r.ctx.hub.clock().now() - chrono::Duration::seconds(3540));
+    let pass = json!({"repo":"other","tick":"a","started_at":at,
+        "ended":{"at":at,"result":"failed","count":0}});
+    r.ctx
+        .hub
+        .doc_create("doc.coordinator.pass.counts.other.a", pass)
+        .await
+        .unwrap();
+    r.rules(|rules| {
+        rules["repos"] = json!(["demo", "other"]);
+        let jobs = rules["expected_work"]["jobs"].as_array_mut().unwrap();
+        let mut job = jobs[0].clone();
+        job["repo"] = json!("other");
+        jobs.push(job);
+    })
+    .await;
+    for _ in 0..2 {
+        assert_eq!(r.check_job().await["missing_tick"], true);
+        assert_eq!(r.transitions("missing_tick"), ["open", "recovered", "open"]);
+        assert_eq!(r.transitions("failed"), ["open", "recovered"]);
+    }
+    recover_isolated_gap(&r, "c").await;
+}
+
+#[tokio::test]
+async fn expected_slots_recover_a_run_ending_in_an_unreadable_late_tick() {
+    for restore_at_c in [true, false] {
+        late_tick_between_misses(TickFault::BothTicks, restore_at_c).await;
+    }
+    late_tick_between_misses(TickFault::RestoreFirst, true).await;
+}
+
+#[tokio::test]
+async fn expected_slots_recover_a_run_after_a_failed_tick_listing() {
+    for fault in [TickFault::ListingAndFirst, TickFault::Listing] {
+        late_tick_between_misses(fault, true).await;
+    }
+}
+
+enum TickFault {
+    BothTicks,
+    RestoreFirst,
+    ListingAndFirst,
+    Listing,
+}
+
+async fn late_tick_between_misses(fault: TickFault, restore_at_c: bool) {
+    let r = Rig::new().await;
+    r.counts().await;
+    let a = tick_key(&r.tick("a"));
+    r.p.clock.advance(chrono::Duration::hours(1));
+    let mut b = r.tick("b");
+    b.body["schedule"] = json!("counts");
+    r.p.clock.advance(chrono::Duration::seconds(180));
+    r.play(&mut b).await;
+    r.p.clock.advance(chrono::Duration::seconds(3540));
+    let prefix = "doc.coordinator.tick.counts.";
+    let row = match fault {
+        TickFault::BothTicks | TickFault::RestoreFirst => {
+            r.check_with_faults(&[&a, &tick_key(&b)]).await
+        }
+        TickFault::ListingAndFirst => r.check_with_faults(&[&a, prefix]).await,
+        TickFault::Listing => r.check_without(prefix).await,
+    };
+    assert_eq!(row["missing_tick"], true);
+    assert_eq!(r.transitions("missing_tick"), ["open"]);
+    if matches!(fault, TickFault::RestoreFirst) {
+        assert_eq!(r.check_without(&tick_key(&b)).await["missing_tick"], true);
+        assert_eq!(r.transitions("missing_tick"), ["open"]);
+    }
+    if restore_at_c {
+        assert_eq!(r.check_job().await["missing_tick"], true);
+        assert_eq!(r.transitions("missing_tick"), ["open", "recovered", "open"]);
+    }
+    recover_isolated_gap(&r, "d").await;
+}
+
+async fn recover_isolated_gap(r: &Rig, id: &str) {
     r.p.clock.advance(chrono::Duration::seconds(3420));
-    r.counted("c", "passed", 0).await;
+    r.counted(id, "passed", 0).await;
     two_recovered_gaps(r, "completed").await;
     let ids: Vec<_> = r
         .alerts()

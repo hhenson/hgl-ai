@@ -150,7 +150,7 @@ impl Ledger {
         id
     }
 
-    fn update(&mut self, current: Causes, phase: Phase) -> bool {
+    fn update(&mut self, current: Causes, split: &BTreeSet<Alert>) -> bool {
         let mut changed = false;
         let mut before: BTreeMap<_, _> = std::mem::take(&mut self.open)
             .into_iter()
@@ -158,15 +158,8 @@ impl Ledger {
             .collect();
         for (cause, due) in current {
             let (opening, previous) = match before.remove(&cause) {
-                Some((id, at))
-                    if phase == Phase::Deadline
-                        && matches!(cause, Alert::MissingTick { .. })
-                        && due.is_some()
-                        && due < at =>
-                {
-                    // A newly discovered late tick splits the outage. Pair
-                    // the first notification with that recovery and keep
-                    // the newer miss open at its own date under a fresh ID.
+                Some((id, at)) if split.contains(&cause) => {
+                    // Keep the newer miss at its own date under a fresh ID.
                     self.change(&cause, &id, true);
                     (self.start(&cause), at)
                 }
@@ -192,6 +185,7 @@ impl Ledger {
         // Replay each deadline in order. Only the jobs in that observation
         // can close earlier causes. Other jobs and queue alerts stand.
         let mut advanced = false;
+        let mut earlier_misses = BTreeSet::new();
         for ((due, phase), rows) in history.past {
             let mut then: Causes = self
                 .open
@@ -213,10 +207,28 @@ impl Ledger {
                         _ => false,
                     })
             });
+            let mut split = BTreeSet::new();
             for observation in rows {
-                observe(&observation.row, &mut then, observation.scope);
+                let row = &observation.row;
+                observe(row, &mut then, observation.scope);
+                // A recovery before the open slot splits the outage only
+                // if this replay found a new miss. The run can start and
+                // end on different slots, or on one late tick.
+                let schedule = row["schedule"].as_str().unwrap();
+                if observation.scope != Scope::Pass
+                    && row["problem"] != "schedule"
+                    && history.open_ticks.get(schedule).is_some_and(|at| due < *at)
+                {
+                    if row["missing_tick"] == true {
+                        earlier_misses.insert(schedule.to_owned());
+                    } else if phase == Phase::Observed && earlier_misses.remove(schedule) {
+                        split.insert(Alert::MissingTick {
+                            schedule: schedule.to_owned(),
+                        });
+                    }
+                }
             }
-            advanced |= self.update(then, phase);
+            advanced |= self.update(then, &split);
         }
         // A read failure is an additional cause, never proof of recovery.
         // Schedule evidence can still be available when a pass is not.
@@ -241,7 +253,7 @@ impl Ledger {
                 current.entry(cause.clone()).or_insert(*at);
             }
         }
-        advanced |= self.update(current, Phase::Observed);
+        advanced |= self.update(current, &BTreeSet::new());
         if !advanced && self.pending.is_empty() && self.checked == history.checked {
             return Ok(());
         }
@@ -278,7 +290,7 @@ async fn a_large_backlog_saves_all_alerts_before_publishing() {
                 );
             }
         }
-        ledger.update(causes, Phase::Observed);
+        ledger.update(causes, &BTreeSet::new());
     }
     memory.cut("evt.coordinator.alert", 0);
     assert!(

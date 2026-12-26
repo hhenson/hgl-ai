@@ -73,18 +73,26 @@ pub(super) struct Observation {
     pub(super) scope: Scope,
 }
 
-// A synthetic deadline always has a matching observation in the same
-// scan. A missing tick in this phase therefore already has a recovery.
+// Replay a synthetic deadline before the observation that ended it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Phase {
     Deadline,
     Observed,
 }
 
+// Repositories on the same schedule share tick deadlines. Their passes,
+// running work and suspensions still belong to the individual jobs.
+#[derive(Default)]
+struct TickProgress {
+    through: Option<u64>,
+    isolated: BTreeSet<u64>,
+}
+
 #[derive(Default)]
 pub(super) struct History {
     previous: BTreeMap<String, Cursor>,
-    open_ticks: BTreeMap<String, Time>,
+    schedules: BTreeMap<String, TickProgress>,
+    pub(super) open_ticks: BTreeMap<String, Time>,
     pub(super) checked: BTreeMap<String, Cursor>,
     pub(super) past: BTreeMap<(Time, Phase), Vec<Observation>>,
     pub(super) unreadable: BTreeSet<(String, String)>,
@@ -93,26 +101,30 @@ pub(super) struct History {
 
 impl History {
     pub(super) fn new(ledger: &alerts::Ledger) -> Self {
-        Self {
+        let mut history = Self {
             open_ticks: ledger.open_ticks(),
-            previous: ledger
-                .checked
-                .iter()
-                .map(|(key, cursor)| {
-                    // Earlier cursors included grace, which changes the deadline
-                    // but does not give a slot a new identity.
-                    let mut fields = serde_json::from_str::<Vec<Value>>(key).unwrap_or_default();
-                    let key = if fields.len() == 7 {
-                        fields.pop();
-                        Value::Array(fields).to_string()
-                    } else {
-                        key.clone()
-                    };
-                    (key, cursor.clone())
-                })
-                .collect(),
             ..Self::default()
+        };
+        for (key, cursor) in &ledger.checked {
+            // Earlier cursors included grace, which changes the deadline
+            // but does not give a slot a new identity.
+            let mut fields = serde_json::from_str::<Vec<Value>>(key).unwrap_or_default();
+            if fields.len() == 7 {
+                fields.pop();
+            }
+            if let [_, schedule, _, _, first, period] = fields.as_slice() {
+                let ticks = history
+                    .schedules
+                    .entry(json!([schedule, first, period]).to_string())
+                    .or_default();
+                ticks.through = ticks.through.max(cursor.through).max(cursor.ticks_through);
+                ticks.isolated.extend(&cursor.isolated_gaps);
+            }
+            history
+                .previous
+                .insert(Value::Array(fields).to_string(), cursor.clone());
         }
+        history
     }
 
     fn replay(&mut self, due: Time, row: Value, scope: Scope) {
@@ -245,6 +257,15 @@ impl Job {
             return Ok(row);
         };
         before.resume(first, now, self.every_seconds.max(1));
+        let schedule = json!([self.schedule, self.first_due, self.every_seconds]).to_string();
+        if let Some(ticks) = history.as_ref().and_then(|h| h.schedules.get(&schedule)) {
+            if ticks.through > before.through {
+                before.ticks_through = ticks.through;
+            }
+            before
+                .isolated_gaps
+                .extend(ticks.isolated.iter().filter(|&&i| Some(i) > ticks.through));
+        }
         if now < first {
             // A later disable must only skip slots due after that change.
             if let Some(h) = history {
@@ -350,9 +371,11 @@ impl Job {
                 let start = checked.map_or(0, |n| n + 1);
                 // A readable tick between two gaps separates the openings,
                 // even if the previous gap itself cannot yet be read.
-                let mut slots = match self.outstanding(hub, first, start, end).await {
-                    Err(e) if isolated && e.is::<HubError>() => BTreeSet::from([start, end]),
-                    result => result?,
+                let (mut slots, listed) = match self.outstanding(hub, first, start, end).await {
+                    Err(e) if isolated && e.is::<HubError>() => {
+                        (BTreeSet::from([start, end]), false)
+                    }
+                    result => (result?, true),
                 };
                 slots.extend(&cursor.isolated_gaps);
                 // Sample both sides of the resume even in a long gap
@@ -369,10 +392,18 @@ impl Job {
                 }
                 let mut gap = Gap::Clear;
                 let mut deferred = false;
+                let mut next = start;
                 for i in slots {
                     if deferred && i != end {
                         continue;
                     }
+                    // Without a listing, two sampled misses can hide a
+                    // recovery between them. Don't advance the first alert
+                    // to the second slot until that interval is readable.
+                    if !listed && i > next && gap.has_miss() {
+                        gap = Gap::Unresolved;
+                    }
+                    next = i + 1;
                     let due = slot(i);
                     if cursor.skips(i) {
                         // A sparse scan can discover both outages together.
@@ -436,6 +467,12 @@ impl Job {
                         // a timely tick or suspension separates them.
                         deferred |= gap == Gap::Unresolved && missed && !known
                             || gap == Gap::Unseen && !missed;
+                        // If only the start of an older run is readable,
+                        // don't consume it before finding out whether a
+                        // tick separates it from the open miss.
+                        if let Scan::Isolated(Some(open)) = scan {
+                            deferred |= due < open && tick.is_none() && !known;
+                        }
                         if deferred {
                             if i == end {
                                 gap = if tick.is_some() {
