@@ -681,7 +681,6 @@ pub(crate) fn verify_input(
     exec: &dyn Executor,
     ws: &Workspace,
     meta: &Meta,
-    ready: bool,
     sha: &str,
     tree: &str,
 ) -> Result<Option<String>, HostError> {
@@ -693,8 +692,6 @@ pub(crate) fn verify_input(
     };
     let read = |args: &[&str]| value(exec.git(&ws.src, args)?);
     let head = meta.head.as_deref().ok_or_else(fail)?;
-    // Ready adds a comparison SHA after checkout, without merging onto it.
-    let unexpected_base = !ready && ws.base_sha.is_some();
     if let Some(base) = &meta.base {
         let start = ws.base_sha.as_deref().ok_or_else(fail)?;
         if crate::check_head(base).is_ok() && base != start {
@@ -708,7 +705,7 @@ pub(crate) fn verify_input(
         if !ok {
             return Err(fail());
         }
-    } else if sha != head || unexpected_base {
+    } else if sha != head || ws.base_sha.is_some() {
         return Err(fail());
     }
     if !read(&[
@@ -900,7 +897,7 @@ fn drive_inner<const WIDTH: usize>(
             };
         };
         if meta.builder_job && !opts.gate {
-            match verify_input(exec, ws, meta, opts.ready, sha, tree) {
+            match verify_input(exec, ws, meta, sha, tree) {
                 Ok(source) => s.source_head = source,
                 Err(err) => {
                     return Driven {

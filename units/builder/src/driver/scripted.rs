@@ -3465,7 +3465,7 @@ fn checks_compile_receives_only_the_prepared_proof_base() {
             "artifact" | "release" => Some(HEAD.into()),
             _ => None,
         };
-        meta.base = if purpose == "gate" {
+        meta.base = if matches!(purpose, "gate" | "ready") {
             ws.base_sha.clone()
         } else {
             None

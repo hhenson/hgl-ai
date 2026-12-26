@@ -349,9 +349,10 @@ impl Lane {
         request: &Value,
     ) -> Result<(Option<i32>, Value)> {
         #[cfg(test)]
-        if self.cfg.script.is_some() {
-            assert_eq!(request["tree"]["units/demo/change"], "after");
-            return Ok((Some(0), json!({"areas":["units/demo"],"findings":[]})));
+        if let Some(script) = &self.cfg.script {
+            assert_eq!(request["tree"][script.changed_path()], "after");
+            let area = crate::unit::dir(script.unit());
+            return Ok((Some(0), json!({"areas":[area],"findings":[]})));
         }
         const FILE: &str = "change.json";
         let staged = tempfile::tempdir_in(&self.cfg.root)?;

@@ -1101,7 +1101,7 @@ impl Lane {
         };
         let sha = self.git(&ws.src, &["rev-parse", "HEAD"])?;
         let tree = self.git(&ws.src, &["rev-parse", "HEAD^{tree}"])?;
-        driver::verify_input(self.exec.as_ref(), &ws, &meta, false, &sha, &tree)
+        driver::verify_input(self.exec.as_ref(), &ws, &meta, &sha, &tree)
             .map_err(|_| anyhow::anyhow!("tree failed checkout proof"))?;
         if matches!(purpose, "artifact" | "release") {
             meta.base_sha = Some(head.into());
