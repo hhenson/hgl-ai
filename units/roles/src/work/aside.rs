@@ -171,6 +171,33 @@ pub(super) fn try_exclusive_lease(file: &std::fs::File, path: &Path) -> Result<E
     }
 }
 
+/// Whether `name` is a single valid generated archive basename (`orig.<64-hex>` or
+/// `orig.<64-hex>.<positive-decimal>`), preventing any path traversal outside `undo/`.
+pub(super) fn is_valid_archive_name(name: &str) -> bool {
+    archive_base_hash(name).is_some()
+}
+
+/// The 64-hex hash component of a valid generated archive basename, or `None` if invalid.
+pub(super) fn archive_base_hash(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix("orig.")?;
+    let (hash, suffix) = match rest.split_once('.') {
+        Some((h, s)) => (h, Some(s)),
+        None => (rest, None),
+    };
+    if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    if let Some(s) = suffix
+        && (s.is_empty()
+            || s.starts_with('0')
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || s.parse::<usize>().is_err())
+    {
+        return None;
+    }
+    Some(hash)
+}
+
 /// Unlink `name` in `dir_fd` only if `name` still refers to the exact `(st_dev, st_ino)` of
 /// `expected_st` and `file` still has the expected link count (`2` when archiving after
 /// `linkat`, else `1`). Returns `Ok(false)` without unlinking if `name` was replaced.
@@ -266,8 +293,12 @@ pub(super) fn archive_in_undo(
         return Ok(None);
     }
     if !unlink_if_same_inode(held_fd, held_name, held_path, held_file, pre_st, true)? {
-        let _ = unlinkat(held_fd, archive_name.as_str(), AtFlags::empty());
-        let _ = on_record(&archive_name, None);
+        // Keep `archive_name` when `held_file` is down to 1 link (`archive_name` is now the
+        // verified original's only remaining name alongside the replacement at `held_name`).
+        if fstat(held_file).is_ok_and(|st| st.st_nlink > 1) {
+            let _ = unlinkat(held_fd, archive_name.as_str(), AtFlags::empty());
+            let _ = on_record(&archive_name, None);
+        }
         return Ok(None);
     }
     Ok(Some(archive_path))
@@ -420,6 +451,14 @@ impl<'a> Aside<'a> {
         begun: Option<Prints>,
         archived: &BTreeMap<String, Archived>,
     ) -> Result<Aside<'a>> {
+        for name in archived.keys() {
+            if !is_valid_archive_name(name) {
+                return Err(TreeError::Invalid(format!(
+                    "invalid archived filename in work record: {}",
+                    single_line(name, MAX_LABEL)
+                )));
+            }
+        }
         let opened = |path: &Path| {
             open(path, dir_flags(), Mode::empty()).map_err(|e| TreeError::io(path, e.into()))
         };

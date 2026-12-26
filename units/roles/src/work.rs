@@ -136,6 +136,10 @@ pub struct WorkRecord {
     /// The comments on the task that each session was given, by the session's name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub given: BTreeMap<String, Given>,
+    /// Originals kept in `undo/orig.<hash>*` on platforms without kernel lease exclusivity,
+    /// keyed by filename in `undo/` and retained independently of `merging` (hgl-ai#5681).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub archived: BTreeMap<String, Archived>,
 }
 
 /// The SHA-256 of what each comment said, by the comment's ID.
@@ -223,10 +227,6 @@ pub struct Merging {
     /// their bytes or ignores their mode bits (hgl-ai#5681).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub dirty: BTreeSet<String>,
-    /// Originals kept in `undo/orig.<hash>*` while this merge lives on platforms without
-    /// kernel lease exclusivity, keyed by filename in `undo/` (hgl-ai#5681).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub archived: BTreeMap<String, Archived>,
     /// Where it conflicts: the local files and directories that were ignored before it.
     /// What settles a `.gitignore` can bare them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1036,6 +1036,10 @@ impl Trees {
             let _ = std::fs::remove_file(&staged);
             return Ok(Err(why));
         }
+        if let Err(e) = check_archived(dir, rec) {
+            let _ = std::fs::remove_file(&staged);
+            return Ok(Err(Refused::Blocked(e.to_string())));
+        }
         let commit = journal.as_ref().map(|j| j.commit.clone());
         let head = match &journal {
             None => {
@@ -1117,13 +1121,11 @@ impl Trees {
         rec.committing = None;
         let mut archived_err = None;
         if merge_heads(&git_dir)?.is_none() {
-            match cleanup_archived(dir, rec) {
-                Ok(()) => {
-                    if let Some(m) = rec.merging.take() {
-                        rec.main = Some(m.base);
-                    }
-                }
-                Err(e) => archived_err = Some(e),
+            if let Some(m) = rec.merging.take() {
+                rec.main = Some(m.base);
+            }
+            if let Err(e) = cleanup_archived(dir, rec) {
+                archived_err = Some(e);
             }
         }
         write_work(dir, rec)?;
@@ -2634,7 +2636,6 @@ impl Trees {
             head: Some(head),
             labeled: None,
             dirty: BTreeSet::new(),
-            archived: BTreeMap::new(),
             ignored: vec![],
             sizes: None,
         });
@@ -2974,11 +2975,8 @@ impl Trees {
             }
         }
 
-        let archived_init = rec
-            .merging
-            .as_ref()
-            .map(|m| m.archived.clone())
-            .unwrap_or_default();
+        reconcile_archived_links(dir, rec)?;
+        let archived_init = rec.archived.clone();
         let mut aside = Aside::new_with_archived(src, dir, restoring, &archived_init)?;
         if rec.merging.as_ref().is_some_and(|m| m.restoring.is_some()) {
             let pre_dirty = aside.mismatched_restoring(&touched)?;
@@ -4220,20 +4218,30 @@ fn clear_restoring(
     write_work(dir, rec)
 }
 
+fn validate_archived(archived: &BTreeMap<String, Archived>) -> Result<()> {
+    for name in archived.keys() {
+        if !aside::is_valid_archive_name(name) {
+            return Err(TreeError::Invalid(format!(
+                "invalid archived filename in work record: {}",
+                single_line(name, MAX_LABEL)
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn set_archived_entry(
     dir: &Path,
     rec: &mut WorkRecord,
     name: &str,
     entry: Option<Archived>,
 ) -> Result<()> {
-    if let Some(m) = &mut rec.merging {
-        match entry {
-            Some(entry) => {
-                m.archived.insert(name.to_owned(), entry);
-            }
-            None => {
-                m.archived.remove(name);
-            }
+    match entry {
+        Some(entry) => {
+            rec.archived.insert(name.to_owned(), entry);
+        }
+        None => {
+            rec.archived.remove(name);
         }
     }
     write_work(dir, rec)
@@ -4246,26 +4254,75 @@ fn give_back_recorded(
     paths: &BTreeSet<Vec<u8>>,
     mismatched: &mut BTreeSet<Vec<u8>>,
 ) -> Result<()> {
-    let taken: BTreeSet<String> = rec
-        .merging
-        .as_ref()
-        .map(|m| m.archived.keys().cloned().collect())
-        .unwrap_or_default();
+    let taken: BTreeSet<String> = rec.archived.keys().cloned().collect();
     let is_taken = |name: &str| taken.contains(name);
     let mut on_record =
         |name: &str, entry: Option<Archived>| set_archived_entry(dir, rec, name, entry);
     aside.give_back_with(paths, mismatched, &is_taken, &mut on_record)
 }
 
-/// Fail if any archived original recorded in `Merging.archived` was modified on disk.
+/// Reconcile any interrupted `linkat` + `unlinkat` archive pair where both `<hash>` and
+/// `orig.<hash>*` in `<dir>/undo` still refer to the exact same inode (`st_nlink == 2`),
+/// removing the duplicate `<hash>` link so recovery can finish cleanly (hgl-ai#5681).
+fn reconcile_archived_links(dir: &Path, rec: &WorkRecord) -> Result<()> {
+    use rustix::{
+        fs::{AtFlags, Mode, OFlags, fstat, open, openat, statat},
+        io::Errno,
+    };
+    if rec.archived.is_empty() {
+        return Ok(());
+    }
+    validate_archived(&rec.archived)?;
+    let undo = dir.join(aside::HELD);
+    let dflags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let held_fd = match open(&undo, dflags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(TreeError::io(&undo, e.into())),
+    };
+    let rflags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    for name in rec.archived.keys() {
+        let Some(hash) = aside::archive_base_hash(name) else {
+            continue;
+        };
+        let arch_path = undo.join(name);
+        let arch_st = match statat(&held_fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(Errno::NOENT) => continue,
+            Err(e) => return Err(TreeError::io(&arch_path, e.into())),
+        };
+        let held_path = undo.join(hash);
+        let fd = match openat(&held_fd, hash, rflags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT | Errno::LOOP | Errno::ISDIR | Errno::NXIO | Errno::OPNOTSUPP) => {
+                continue;
+            }
+            Err(e) => return Err(TreeError::io(&held_path, e.into())),
+        };
+        let file = std::fs::File::from(fd);
+        let held_st = fstat(&file).map_err(|e| TreeError::io(&held_path, e.into()))?;
+        if held_st.st_dev == arch_st.st_dev
+            && held_st.st_ino == arch_st.st_ino
+            && held_st.st_nlink == 2
+        {
+            let p = &held_path;
+            let _ = aside::unlink_if_same_inode(&held_fd, hash, p, &file, &held_st, true)?;
+        }
+    }
+    Ok(())
+}
+
+/// Fail if any archived original recorded in `WorkRecord.archived` has an invalid name or was
+/// modified on disk.
 fn check_archived(dir: &Path, rec: &WorkRecord) -> Result<()> {
     use rustix::{
         fs::{Mode, OFlags, open},
         io::Errno,
     };
-    let Some(m) = rec.merging.as_ref().filter(|m| !m.archived.is_empty()) else {
+    if rec.archived.is_empty() {
         return Ok(());
-    };
+    }
+    validate_archived(&rec.archived)?;
     let undo = dir.join(aside::HELD);
     let dflags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let held_fd = match open(&undo, dflags, Mode::empty()) {
@@ -4274,7 +4331,7 @@ fn check_archived(dir: &Path, rec: &WorkRecord) -> Result<()> {
         Err(e) => return Err(TreeError::io(&undo, e.into())),
     };
     let mut changed = Vec::new();
-    for (name, entry) in &m.archived {
+    for (name, entry) in &rec.archived {
         let path = undo.join(name);
         if let Some(found) = aside::print_of_entry(&held_fd, name, &path)?
             && found != entry.print
@@ -4299,23 +4356,18 @@ fn cleanup_archived(dir: &Path, rec: &mut WorkRecord) -> Result<()> {
         fs::{AtFlags, Mode, OFlags, open, unlinkat},
         io::Errno,
     };
-    let Some(entries) = rec
-        .merging
-        .as_ref()
-        .filter(|m| !m.archived.is_empty())
-        .map(|m| m.archived.clone())
-    else {
+    if rec.archived.is_empty() {
         return Ok(());
-    };
+    }
+    validate_archived(&rec.archived)?;
+    let entries = rec.archived.clone();
     let dflags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let dir_fd = open(dir, dflags, Mode::empty()).map_err(|e| TreeError::io(dir, e.into()))?;
     let undo = dir.join(aside::HELD);
     let held_fd = match open(&undo, dflags, Mode::empty()) {
         Ok(fd) => fd,
         Err(Errno::NOENT) => {
-            if let Some(m) = &mut rec.merging {
-                m.archived.clear();
-            }
+            rec.archived.clear();
             return Ok(());
         }
         Err(e) => return Err(TreeError::io(&undo, e.into())),
@@ -4324,9 +4376,7 @@ fn cleanup_archived(dir: &Path, rec: &mut WorkRecord) -> Result<()> {
     for (name, entry) in entries {
         let path = undo.join(&name);
         if aside::unlink_regular_if_idle(&held_fd, &name, &path, &entry.print)? {
-            if let Some(m) = &mut rec.merging {
-                m.archived.remove(&name);
-            }
+            rec.archived.remove(&name);
         } else {
             kept.push(format!("{} is in {}", entry.path, path.display()));
         }
@@ -4443,11 +4493,7 @@ fn discard_if_untouched(
     }
     #[cfg(test)]
     swap_point(SwapPoint::BeforeUnlink(path));
-    let taken: BTreeSet<String> = rec
-        .merging
-        .as_ref()
-        .map(|m| m.archived.keys().cloned().collect())
-        .unwrap_or_default();
+    let taken: BTreeSet<String> = rec.archived.keys().cloned().collect();
     let is_taken = |name: &str| taken.contains(name);
     let mut on_record =
         |name: &str, entry: Option<Archived>| set_archived_entry(dir, rec, name, entry);
@@ -4590,11 +4636,8 @@ fn replace_labeled_files(
         .map_err(|e| TreeError::io(src, std::io::Error::from(e)))?;
     let dir_fd = open(dir, dir_flags, Mode::empty())
         .map_err(|e| TreeError::io(dir, std::io::Error::from(e)))?;
-    let archived_names: BTreeSet<String> = rec
-        .merging
-        .as_ref()
-        .map(|m| m.archived.keys().cloned().collect())
-        .unwrap_or_default();
+    validate_archived(&rec.archived)?;
+    let archived_names: BTreeSet<String> = rec.archived.keys().cloned().collect();
     if !aside::undo_is_clean(dir, &dir_fd, &archived_names)? {
         return Err(TreeError::Invalid(format!(
             "{} keeps files of an earlier undo of a merge, and conflict separators were not labeled",

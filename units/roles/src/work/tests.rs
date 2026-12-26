@@ -3424,7 +3424,6 @@ fn merging_record() -> WorkRecord {
             head: None,
             labeled: None,
             dirty: BTreeSet::new(),
-            archived: BTreeMap::new(),
             ignored: vec![],
             sizes: None,
         }),
@@ -3901,7 +3900,7 @@ fn replace_labeled_files_preserves_mid_swap_races_and_recovers() {
         let paths = [b"a.txt".as_slice()];
         let res = aside::run_without_lease(|| swap(&src, dir.path(), &mut rec, &stage, &paths));
         assert_eq!(res.unwrap(), Labeled::Done);
-        let archived = &rec.merging.as_ref().unwrap().archived;
+        let archived = &rec.archived;
         assert_eq!(archived.len(), 1);
         let (arch_name, _) = archived.iter().next().unwrap();
         let arch_path = dir.path().join(aside::HELD).join(arch_name);
@@ -3919,6 +3918,26 @@ fn replace_labeled_files_preserves_mid_swap_races_and_recovers() {
             .to_string();
         assert!(err.contains(&arch_path.display().to_string()), "{err}");
         assert_eq!(std::fs::read(&arch_path).unwrap(), b"after-swap-fallback\n");
+    }
+
+    // 5f. Malformed archive names in `work.json` are rejected without touching outside `undo`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = dir.path().join("outside-sentinel");
+        std::fs::write(&sentinel, b"precious\n").unwrap();
+        std::fs::create_dir_all(dir.path().join(aside::HELD)).unwrap();
+        let mut rec = merging_record();
+        rec.archived.insert(
+            "../outside-sentinel".into(),
+            Archived {
+                path: "both.txt".into(),
+                print: "file deadbeef".into(),
+            },
+        );
+        assert!(check_archived(dir.path(), &rec).is_err());
+        assert!(cleanup_archived(dir.path(), &mut rec).is_err());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"precious\n");
+        assert!(rec.archived.contains_key("../outside-sentinel"));
     }
 
     // 5c. Exact executable mask (0755 -> 0744) preserved across crash + slot collision.
@@ -4450,12 +4469,40 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
                 .unwrap()
         });
         assert_eq!(merged, Merged::Yes);
-        assert!(!e.record().merging.unwrap().archived.is_empty());
+        assert!(!e.record().archived.is_empty());
         aside::run_without_lease(|| e.trees.drop_merge(&e.dir).unwrap());
         assert_eq!(e.record().merging, None);
+        assert!(e.record().archived.is_empty());
         assert!(!e.dir.join(aside::HELD).exists());
 
-        // (b) Post-swap open-fd write is detected and preserved by `drop_merge`.
+        // (b) Interrupted `linkat` + `unlinkat` pair (two hard links for the same inode)
+        // reconciles cleanly on `drop_merge` and removes `<dir>/undo`.
+        let e = env();
+        commit(&e.git, &e.src(), "both.txt", "ours\n", "ours");
+        commit(&e.git, &e.seed, "both.txt", "theirs\n", "theirs");
+        let base = e.land(&[]);
+        let merged = aside::run_without_lease(|| {
+            e.trees
+                .merge_main(&e.dir, &base, MergeFor::SentBack)
+                .unwrap()
+        });
+        assert_eq!(merged, Merged::Yes);
+        let mut rec = e.record();
+        let (arch_name, arch_entry) = rec.archived.iter().next().unwrap();
+        let arch_path = e.dir.join(aside::HELD).join(arch_name);
+        let held_path = e.dir.join(aside::HELD).join(aside::name_of(b"both.txt"));
+        std::fs::hard_link(&arch_path, &held_path).unwrap();
+        let mut restoring = Prints::new();
+        restoring.insert(path_key(b"both.txt"), arch_entry.print.clone());
+        rec.merging.as_mut().unwrap().restoring = Some(restoring);
+        write_work(&e.dir, &rec).unwrap();
+        aside::run_without_lease(|| e.trees.drop_merge(&e.dir).unwrap());
+        assert_eq!(e.record().merging, None);
+        assert!(e.record().archived.is_empty());
+        assert!(!e.dir.join(aside::HELD).exists());
+
+        // (c) Post-swap open-fd write is detected and preserved by `drop_merge`, and
+        // `round_end` rejects modified archives BEFORE moving HEAD or owing a commit.
         let e = env();
         commit(&e.git, &e.src(), "both.txt", "ours\n", "ours");
         commit(&e.git, &e.seed, "both.txt", "theirs\n", "theirs");
@@ -4483,7 +4530,7 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
             )
         });
         assert_eq!(merged, Merged::Yes);
-        let archived = e.record().merging.unwrap().archived;
+        let archived = e.record().archived;
         assert_eq!(archived.len(), 1);
         let (arch_name, _) = archived.iter().next().unwrap();
         let arch_path = e.dir.join(aside::HELD).join(arch_name);
@@ -4496,5 +4543,15 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
         let err = aside::run_without_lease(|| e.trees.drop_merge(&e.dir).unwrap_err().to_string());
         assert!(err.contains(&arch_path.display().to_string()), "{err}");
         assert_eq!(std::fs::read(&arch_path).unwrap(), b"late-fallback-edit\n");
+        // Resolving checkout and running `round_end` fails BEFORE moving HEAD or owing a commit.
+        let head_before = e.head();
+        std::fs::write(&target, b"resolved\n").unwrap();
+        let err = aside::run_without_lease(|| e.turn_end().unwrap_err());
+        let msg = format!("{err:?}");
+        assert!(msg.contains(&arch_path.display().to_string()), "{msg}");
+        assert_eq!(e.head(), head_before);
+        let after = e.record();
+        assert!(after.committing.is_none() && after.pending.is_none());
+        assert!(after.archived.contains_key(arch_name));
     }
 }
