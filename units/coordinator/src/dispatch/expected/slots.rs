@@ -20,6 +20,10 @@ pub(super) struct Cursor {
     // The last expired slot can still receive its first tick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     awaiting_tick: Option<u64>,
+    // A tick seen during grace settles earlier deadlines even if its
+    // document is temporarily unreadable on the next check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_tick: Option<u64>,
     // Gaps reported independently while older ticks were unreadable.
     // They do not advance either cursor past the unread history.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -324,6 +328,9 @@ impl Job {
                 if cursor.awaiting_tick == checked {
                     slots.extend(checked);
                 }
+                // One opening covers consecutive missed deadlines. An
+                // unread tick inside that run may yet separate two outages.
+                let mut in_gap = false;
                 let mut unresolved = false;
                 for i in slots {
                     if cursor.skips(i) {
@@ -332,7 +339,7 @@ impl Job {
                     let due = slot(i);
                     let (mut past, tick) = match self.at(hub, row.clone(), due, now, true).await {
                         Err(e) if isolated && e.is::<HubError>() => {
-                            unresolved |= scan == Scan::Isolated(Some(due));
+                            unresolved |= in_gap || scan == Scan::Isolated(Some(due));
                             if i == end {
                                 // A readable current tick can still supersede
                                 // this report during grace.
@@ -347,10 +354,12 @@ impl Job {
                         result => result?,
                     };
                     let revisiting = Some(i) == checked;
-                    let tick_checked = revisiting
+                    let tick_checked = in_gap
+                        || revisiting
                         || Some(i) <= cursor.ticks_through
                         || cursor.isolated_gaps.contains(&i);
-                    unresolved &= tick.is_none();
+                    in_gap = tick.is_none();
+                    unresolved &= in_gap;
                     if isolated && !revisiting {
                         cursor.observe(&mut past);
                         if !unresolved
@@ -410,10 +419,21 @@ impl Job {
             // On the last scan a denied read must not discard the other
             // slot's evidence, regardless of which one is readable.
             match self.at(hub, row.clone(), slot(current), now, false).await {
+                Err(e)
+                    if isolated && e.is::<HubError>() && cursor.current_tick == Some(current) =>
+                {
+                    let mut known = row;
+                    known["due"] = json!(utc_stamp(slot(current)));
+                    known["state"] = json!("overdue");
+                    return Ok(known);
+                }
                 Err(e) if isolated && fallback.is_some() && e.is::<HubError>() => (),
                 result => {
                     let (mut present, tick) = result?;
                     if tick.is_some() || fallback.is_none() {
+                        if tick.is_some() {
+                            cursor.current_tick = Some(current);
+                        }
                         if let Some((_, history)) = recording {
                             history.unreadable_ticks.remove(&self.schedule);
                         }
