@@ -390,10 +390,7 @@ impl Handling<'_> {
                 // A timer may have saved a refusal but stopped before its park.
                 let rev = self.park(hub, &mut j, rev).await?;
                 if let Some(why) = j.row.refused_binds.get(request) {
-                    // Loading recovered the wake. A later step owns its own timer.
-                    if j.row.stepped.is_none() {
-                        again::set(&STEP, hub, task, 0, None).await?;
-                    }
+                    // Loading recovered the wake. Leave any timer to its owner.
                     return Ok(WayOutcome::Refused(why.clone()));
                 }
                 Box::pin(self.step(hub, request, ask, voided, j, rev)).await?
@@ -522,17 +519,23 @@ impl Handling<'_> {
         let open = !j.row.work.ended
             && (j.row.pending.as_ref().is_some_and(|p| p.asked.is_some())
                 || j.row.stepped.as_ref().is_some_and(|s| !s.done));
-        match rev.filter(|_| open) {
-            Some(rev) => match self.resume(hub, &mut j, rev, Some(trigger)).await {
+        match rev {
+            Some(rev) if open => match self.resume(hub, &mut j, rev, Some(trigger)).await {
                 Ok((_, rev)) => {
                     self.park(hub, &mut j, rev).await?;
                 }
                 Err(_) => {
                     let later = Later::Unanswered(self.step_due(hub));
-                    return again::set(&STEP, hub, task, trigger, Some(later)).await;
+                    return again::step(hub, task, rev, trigger, Some(later)).await;
                 }
             },
-            None => again::set(&STEP, hub, task, trigger, None).await?,
+            Some(rev) if again::lists(&STEP, hub, task).await? => {
+                // A stop between listing and saving can leave just the timer.
+                // Fence that save before removing its entry.
+                let saved = j.save(hub, Some(rev)).await?;
+                again::step(hub, task, saved, trigger, None).await?;
+            }
+            _ => (),
         }
         Box::pin(self.fill_room(hub, trigger, false)).await
     }
@@ -861,7 +864,7 @@ impl Handling<'_> {
         }
         *rev = j.save(hub, Some(*rev)).await?;
         let task = &j.row.task;
-        again::set(&STEP, hub, task, 0, None).await?;
+        again::step(hub, task, *rev, 0, None).await?;
         self.bind_over(hub, task).await?;
         Ok(Ok(()))
     }
@@ -879,7 +882,7 @@ impl Handling<'_> {
         // Listed before anything goes out, so that no stop leaves it open for good.
         let tail = hub.events_tail().await?.seq;
         let later = Later::Record(self.step_due(hub));
-        again::set(&STEP, hub, &j.row.task, tail, Some(later)).await?;
+        again::step(hub, &j.row.task, rev, tail, Some(later)).await?;
         let rev = j.save(hub, Some(rev)).await?;
         let (outcome, _) = self.carry_out(hub, &mut j, rev, false, None).await?;
         Ok(match outcome {
@@ -946,7 +949,7 @@ impl Handling<'_> {
         // An earlier publication could be consumed with the bind still open.
         // Keep the timer until the saved refusal's wake is out.
         j.row.renew_wait(hub).await?;
-        again::set(&STEP, hub, &j.row.task, 0, None).await?;
+        again::step(hub, &j.row.task, rev, 0, None).await?;
         self.bind_over(hub, &j.row.task).await?;
         Ok((outcome, rev))
     }

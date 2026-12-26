@@ -363,6 +363,95 @@ async fn refuse(p: &Player, bind: &Message) {
         .unwrap();
 }
 
+async fn listed_steps(ctx: &Ctx) -> Value {
+    let doc = ctx
+        .hub
+        .doc_get("doc.coordinator.steps")
+        .await
+        .unwrap()
+        .unwrap();
+    doc.value["asks"].clone()
+}
+
+#[tokio::test]
+async fn a_timer_left_before_the_step_was_saved_can_still_be_retired() {
+    let (p, _, ctx, _) = behind().await;
+    let first = request("ov-1", 2385, assign());
+    let saving = p.hub.gate("put:doc.coordinator.pool");
+    tokio::select! {
+        _ = saving.reached() => (),
+        _ = take(&ctx, &first) => panic!("step completed before the save"),
+    }
+    assert_eq!(listed_steps(&ctx).await[0]["issue"], 2385);
+    p.clock.advance(RETRY);
+    let timer = watched(&p, &ctx, 1).await.remove(0);
+    assert_eq!(dispatch().handle(&ctx, &timer).await, Handled::Done);
+    assert_eq!(listed_steps(&ctx).await, json!([]));
+    assert!(bind_requests(&p).is_empty());
+}
+
+#[tokio::test]
+async fn a_stale_refusal_cannot_cancel_the_next_steps_only_retry() {
+    // Hold ov-1 on replay, just after saving completion, or during the
+    // list write itself so that cleanup has to retry a conflicting write.
+    for (point, replay) in [
+        ("get:doc.coordinator.override.ov-1", true),
+        ("wrote:doc.coordinator.pool", false),
+        ("put:doc.coordinator.steps", false),
+    ] {
+        let (p, unit, ctx, folded) = behind().await;
+        let first = request("ov-1", 2385, assign());
+        let bind = unanswered(&p, &ctx, &first).await;
+        catch_up(&p, &ctx, folded).await;
+        voided(&p, &bind).await;
+        let complete = async || {
+            let (outcome, ()) = tokio::join!(take(&ctx, &first), async {
+                p.hub.until(|_| bind_requests(&p).len() == 4).await;
+                refuse(&p, &bind_requests(&p)[3]).await;
+            });
+            outcome
+        };
+        if replay {
+            assert_eq!(refusal(complete().await), "tree in use");
+        }
+        let gate = p.hub.gate(point);
+        let slow = async {
+            if replay {
+                take(&ctx, &first).await
+            } else {
+                complete().await
+            }
+        };
+        let (outcome, next) = tokio::join!(slow, async {
+            gate.reached().await;
+            let next = unanswered(&p, &ctx, &request("ov-2", 2385, assign())).await;
+            gate.open();
+            next
+        });
+        assert_eq!(refusal(outcome), "tree in use", "{point}");
+        assert_eq!(next["number"], 2);
+        let listed = listed_steps(&ctx).await;
+        assert_eq!(listed.as_array().unwrap().len(), 1, "{point}");
+        assert_eq!(listed[0]["issue"], 2385);
+        assert_eq!(listed[0]["unanswered"], true);
+        assert!(assigned(&p).is_empty());
+        assert_eq!(bind_requests(&p).len(), 7);
+
+        // No other event comes to the task. Its timer alone retries ov-2.
+        let ready = p.answer_requests(&unit).await;
+        p.clock.advance(RETRY);
+        let timer = watched(&p, &ctx, 1).await.remove(0);
+        assert_eq!(dispatch().handle(&ctx, &timer).await, Handled::Done);
+        let binds = bind_requests(&p);
+        assert_eq!(binds.len(), 8, "{point}");
+        assert_eq!(binds[7].body["step"], next["step"]);
+        assert_eq!(binds[7].body["number"], next["number"]);
+        assert_eq!(assigned(&p), [2385]);
+        assert_eq!(listed_steps(&ctx).await, json!([]));
+        assert!(ready.findings().is_empty());
+    }
+}
+
 async fn second_timer(p: &Player, unit: &UnitToml, ctx: &Ctx, first: Message) {
     let next = unanswered(p, ctx, &request("ov-2", 2385, assign())).await;
     assert_eq!(next["number"], 2);
