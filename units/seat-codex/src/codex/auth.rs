@@ -275,8 +275,12 @@ fn install_with(login: &Path, bytes: &[u8], on_locked: impl FnOnce()) -> io::Res
     drop(pending.staged_old_gen);
     let report = sync_bindings(login_fd, login, bytes, Some(pending.id.as_str()));
     if report.failures == 0 {
+        if let Err(e) = cleanup_staging_dir_at(login_fd) {
+            return Err(io::Error::other(format!(
+                "saved login auth.json, but incomplete staging cleanup: {e}"
+            )));
+        }
         clear_pending_at(login_fd);
-        cleanup_staging_dir_at(login_fd);
         Ok(())
     } else {
         let summary = report.summary();
@@ -294,9 +298,12 @@ pub(crate) fn sync_refreshed(login: &Path) -> io::Result<()> {
     let held = lock(login)?;
     let login_fd = held.login.as_fd();
     let Some(bytes) = read_login_at(login_fd)? else {
-        clear_pending_at(login_fd);
         clear_gen_at(login_fd);
-        cleanup_staging_dir_at(login_fd);
+        if let Err(e) = cleanup_staging_dir_at(login_fd) {
+            mark_pending_for_cleanup_at(login_fd);
+            return Err(e);
+        }
+        clear_pending_at(login_fd);
         return Ok(());
     };
     if !has_token(&bytes) {
@@ -306,8 +313,11 @@ pub(crate) fn sync_refreshed(login: &Path) -> io::Result<()> {
     let target_id = active_gen_id_at(login_fd, &digest)?;
     let report = sync_bindings(login_fd, login, &bytes, target_id.as_deref());
     if report.failures == 0 {
+        if let Err(e) = cleanup_staging_dir_at(login_fd) {
+            write_pending_at(login_fd, &digest);
+            return Err(e);
+        }
         clear_pending_at(login_fd);
-        cleanup_staging_dir_at(login_fd);
         Ok(())
     } else {
         write_pending_at(login_fd, &digest);
@@ -326,9 +336,12 @@ pub(crate) fn retry_pending(login: &Path) -> io::Result<()> {
         return Ok(());
     }
     let Some(bytes) = read_login_at(login_fd)? else {
-        clear_pending_at(login_fd);
         clear_gen_at(login_fd);
-        cleanup_staging_dir_at(login_fd);
+        if let Err(e) = cleanup_staging_dir_at(login_fd) {
+            mark_pending_for_cleanup_at(login_fd);
+            return Err(e);
+        }
+        clear_pending_at(login_fd);
         return Ok(());
     };
     if !has_token(&bytes) {
@@ -338,8 +351,11 @@ pub(crate) fn retry_pending(login: &Path) -> io::Result<()> {
     let target_id = active_gen_id_at(login_fd, &digest)?;
     let report = sync_bindings(login_fd, login, &bytes, target_id.as_deref());
     if report.failures == 0 {
+        if let Err(e) = cleanup_staging_dir_at(login_fd) {
+            write_pending_at(login_fd, &digest);
+            return Err(e);
+        }
         clear_pending_at(login_fd);
-        cleanup_staging_dir_at(login_fd);
         Ok(())
     } else {
         write_pending_at(login_fd, &digest);
@@ -590,18 +606,55 @@ fn unlink_staged_if_matching(
     Ok(())
 }
 
-/// Retire any staged credential in `<login>/.auth.staging` referenced by a binding
-/// being removed by `forget`, verifying `(dev, ino)` before unlinking.
-pub(crate) fn discard_binding_staging(held: &Lock, dir: BorrowedFd<'_>) {
-    let Ok(Some(BindingGen::Pending(p))) = read_binding_gen_at(dir) else {
+fn mark_pending_for_cleanup_at(login_fd: BorrowedFd<'_>) {
+    if matches!(pending_at(login_fd), Ok(true)) {
         return;
+    }
+    let digest = match read_login_at(login_fd) {
+        Ok(Some(bytes)) => sha256_hex(&bytes),
+        _ => sha256_hex(b""),
     };
-    let Ok(Some(staging)) = open_staging_dir_at(held.login.as_fd(), false) else {
-        return;
+    write_pending_at(login_fd, &digest);
+}
+
+/// Retire any staged credential in `<login>/.auth.staging` referenced by a binding
+/// being removed by `forget`, verifying `(dev, ino)` before unlinking. Never blocks
+/// removal of a damaged binding; records `.auth.pending` if cleanup fails so a later
+/// `where`, `usage`, or `forget` retries it once access is restored.
+pub(crate) fn discard_binding_staging(held: &Lock, dir: BorrowedFd<'_>) {
+    let login_fd = held.login.as_fd();
+    let pending = match read_binding_gen_at(dir) {
+        Ok(Some(BindingGen::Pending(p))) => p,
+        Ok(_) => return,
+        Err(e) => {
+            tracing::warn!("reading binding stamp before forget: {e}");
+            if !matches!(
+                statat(login_fd, STAGING_DIR, AtFlags::SYMLINK_NOFOLLOW),
+                Err(Errno::NOENT)
+            ) {
+                mark_pending_for_cleanup_at(login_fd);
+            }
+            return;
+        }
+    };
+    let staging = match open_staging_dir_at(login_fd, false) {
+        Ok(Some(s)) => s,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!("opening staging directory for forgotten binding: {e}");
+            mark_pending_for_cleanup_at(login_fd);
+            return;
+        }
     };
     let sfd = staging.as_fd();
-    if let Err(e) = unlink_staged_if_matching(sfd, &p.staged_tmp, p.target_dev, p.target_ino) {
+    if let Err(e) = unlink_staged_if_matching(
+        sfd,
+        &pending.staged_tmp,
+        pending.target_dev,
+        pending.target_ino,
+    ) {
         tracing::warn!("retiring staged credential for forgotten binding: {e}");
+        mark_pending_for_cleanup_at(login_fd);
     }
 }
 
@@ -609,27 +662,34 @@ pub(crate) fn discard_binding_staging(held: &Lock, dir: BorrowedFd<'_>) {
 /// `<login>/.auth.staging` directory (e.g., after a process exit before writing a stamp
 /// or after a binding was forgotten). Only called under `.auth.lock` after a zero-failure
 /// full sweep (or sign-out), when no binding holds an active `Pending` stamp.
-fn cleanup_staging_dir_at(login_fd: BorrowedFd<'_>) {
-    let Ok(Some(staging)) = open_staging_dir_at(login_fd, false) else {
-        return;
+/// Propagates directory, enumeration, stat, and unlink errors so callers retain
+/// `.auth.pending` until cleanup completes.
+fn cleanup_staging_dir_at(login_fd: BorrowedFd<'_>) -> io::Result<()> {
+    let Some(staging) = open_staging_dir_at(login_fd, false)? else {
+        return Ok(());
     };
-    let Ok(entries) = Dir::read_from(&staging) else {
-        return;
-    };
-    for entry in entries.flatten() {
+    let entries = Dir::read_from(&staging)?;
+    for entry in entries {
+        let entry = entry?;
         let Ok(name) = entry.file_name().to_str() else {
             continue;
         };
         if !valid_tmp_name(name) {
             continue;
         }
-        let Ok(st) = statat(&staging, name, AtFlags::SYMLINK_NOFOLLOW) else {
-            continue;
+        let st = match statat(&staging, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(Errno::NOENT) => continue,
+            Err(e) => return Err(e.into()),
         };
         if FileType::from_raw_mode(st.st_mode as _) == FileType::RegularFile {
-            let _ = unlinkat(&staging, name, AtFlags::empty());
+            match unlinkat(&staging, name, AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
     }
+    Ok(())
 }
 
 fn clear_gen_at(login: BorrowedFd<'_>) {
@@ -2443,5 +2503,52 @@ mod tests {
         assert!(orphan_path.is_file());
         sync_refreshed(&login).unwrap();
         assert!(!orphan_path.exists());
+
+        // 5. If `.auth.staging` is mode 000 during `forget` (with `b1` as the only remaining
+        // binding), `forget` still removes `b1` and retains `.auth.pending`; `retry_pending`
+        // keeps `.auth.pending` while cleanup fails, then removes the orphan and clears
+        // `.auth.pending` once `.auth.staging` permissions are restored.
+        fs::write(&b1_auth, t20).unwrap();
+        fs::set_permissions(&b1_auth, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&b1, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(install(&login, t18).is_err());
+        fs::set_permissions(&b1, fs::Permissions::from_mode(0o700)).unwrap();
+        let target_id = {
+            let held = lock(&login).unwrap();
+            let digest = sha256_hex(t18);
+            active_gen_id_at(held.login.as_fd(), &digest)
+                .unwrap()
+                .unwrap()
+        };
+        let staged_tmp_path = {
+            let held = lock(&login).unwrap();
+            let dir_fd = openat(CWD, &b1, DIR, Mode::empty()).unwrap();
+            let lfd = held.login.as_fd();
+            let staging = open_staging_dir_at(lfd, true).unwrap().unwrap();
+            let sfd = Some(staging.as_fd());
+            let id = Some(target_id.as_str());
+            let update = begin_binding_update(lfd, sfd, dir_fd.as_fd(), &login, t18, id).unwrap();
+            let BindingUpdate::Commit { staged_auth, .. } = update else {
+                panic!("expected binding commit");
+            };
+            login.join(STAGING_DIR).join(&staged_auth.tmp)
+        };
+        let staging_dir = login.join(STAGING_DIR);
+        fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let b1_binding = Binding::from_value(&json!({
+            "seat": { "kind": "worker", "role": "impl", "repo": "demo", "issue": 12 },
+            "number": 1,
+        }))
+        .unwrap();
+        assert!(super::super::session::forget(&login, &b1_binding, false, fixed_now).unwrap());
+        assert!(!b1.exists());
+        assert!(login.join(PENDING).is_file());
+        assert!(retry_pending(&login).is_err());
+        assert!(login.join(PENDING).is_file());
+        fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(staged_tmp_path.is_file());
+        retry_pending(&login).unwrap();
+        assert!(!staged_tmp_path.exists());
+        assert!(!login.join(PENDING).exists());
     }
 }
