@@ -662,8 +662,7 @@ async fn record(
         ))));
     }
     let ws = &remotes.ws;
-    let now = ws.fetch_ref_history(&remotes.forge, MAIN, "refs/hgl/main");
-    let now = now.await?.context("main is absent")?;
+    let now = remotes.required_main().await?;
     ensure!(
         ws.is_ancestor(main, &now).await?,
         Unrecordable(format!("the merge of #{pr} is not on main: {main}"))
