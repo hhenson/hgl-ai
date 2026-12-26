@@ -635,8 +635,7 @@ struct Picture {
     dirty: BTreeSet<String>,
     // The last event that a full read left out.
     last_excluded: Option<Value>,
-    // The picture as it was before the first event of each pull request that
-    // had no owner then, by place.
+    // Pictures from before events missing a PR owner or build source, by place.
     #[serde(skip)]
     points: Vec<late::Point>,
     // Too far back in a full read for such a copy.
@@ -1283,9 +1282,9 @@ async fn replay(
             reading.step("events searched for links", n, total).await;
             // The fold takes an ID once.
             if ids.insert(msg.env.id.as_str()) && *applied {
-                picture
-                    .table
-                    .discover(&Event::new(msg, at.clone()), &mut heads);
+                let event = Event::new(msg, at.clone());
+                picture.fleet.requests.discover(&event);
+                picture.table.discover(&event, &mut heads);
             }
         }
         let mut rediscover = false;
@@ -1527,9 +1526,11 @@ impl Projector {
     // Whether the event is folded onto the picture as it is, with no more read.
     fn follows(slot: Option<&Picture>, msg: &Message) -> bool {
         slot.is_some_and(|p| {
+            let event = Event::new(msg, String::new());
             msg.place.seq > p.through
                 && disposition(msg).is_none()
-                && !p.table.needs_discovery(&Event::new(msg, String::new()))
+                && p.fleet.requests.late_source(&event).is_none()
+                && !p.table.needs_discovery(&event)
         })
     }
 

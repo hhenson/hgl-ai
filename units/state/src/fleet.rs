@@ -615,6 +615,8 @@ impl Fleet {
         self.logins.insert(login, reading);
     }
     fn result(&mut self, e: &Event, out: &mut BTreeMap<String, Value>) {
+        // Other seats can reuse the work even after this seat cleared.
+        self.requests.discover(e);
         let Ok(Some(request)) = &e.request else {
             return;
         };

@@ -290,16 +290,10 @@ impl Attempts {
         if e.unit == "builder" {
             return match &self.build {
                 Some(build) => {
-                    // Again on a copied failure answers its own ask with a copy
-                    // of the fresh build. Only the source carries replaces.
+                    // Again can answer either the original or a follower.
+                    // A copied failure advances the work just like a pass.
                     b["replaces"] == build.work
-                        || (build.id != build.work
-                            && e.kind == "evt.builder.built"
-                            && b["purpose"] == "ready"
-                            && b["status"] == "pass"
-                            && b.get("replaces").is_none()
-                            && b["reused"]["from"].as_str().and_then(|id| fresh.get(id))
-                                == Some(&build.work))
+                        || copied_source(e).and_then(|id| fresh.get(id)) == Some(&build.work)
                 }
                 None => pending.is_some_and(|p| p.wait["on"] == "build"),
             };
@@ -410,7 +404,9 @@ pub(super) struct Requests {
     by_seat: BTreeMap<String, Vec<Pending>>,
     #[serde(with = "saved::pairs")]
     attempts: BTreeMap<Request, Attempts>,
+    // Judged Ready sources and the copies still missing their source.
     fresh: BTreeMap<String, String>,
+    unresolved: BTreeSet<String>,
     test_notes: BTreeMap<String, TestRun>,
     admissions: BTreeMap<String, TestAdmission>,
     // The workers that had a turn that an `assign` began.
@@ -425,7 +421,57 @@ struct Assigned {
     idle: bool,
 }
 
+fn copied_source<'a>(e: &Event<'a>) -> Option<&'a str> {
+    let b = e.b;
+    if e.kind == "evt.builder.built" && b["purpose"] == "ready" && b.get("replaces").is_none() {
+        b["reused"]["from"].as_str()
+    } else {
+        None
+    }
+}
+
+fn replacement<'a>(e: &Event<'a>) -> Option<(&'a str, &'a str)> {
+    let b = e.b;
+    if e.kind == "evt.builder.built" && b["purpose"] == "ready" {
+        Some((b["id"].as_str()?, b["replaces"].as_str()?))
+    } else {
+        None
+    }
+}
+
 impl Requests {
+    // Only an ask already judged needs evidence that the copy replaces
+    // its work. An ordinary first answer can be used immediately.
+    pub fn missing_source<'a>(&self, e: &Event<'a>) -> Option<&'a str> {
+        let id = copied_source(e)?;
+        let request = e.request.as_ref().ok()?.as_ref()?;
+        let attempts = self.attempts.get(request)?;
+        let build = attempts.build.as_ref()?;
+        (!attempts.over
+            && id != build.work
+            && !attempts.replaced.contains(id)
+            && !self.fresh.contains_key(id)
+            && !self.unresolved.contains(id))
+        .then_some(id)
+    }
+
+    pub fn defer(&mut self, id: &str) {
+        self.unresolved.insert(id.into());
+    }
+
+    pub fn late_source<'a>(&self, e: &Event<'a>) -> Option<&'a str> {
+        let (id, _) = replacement(e)?;
+        self.unresolved.contains(id).then_some(id)
+    }
+
+    // A source can be published after its copy. Discover the link before
+    // folding so the copy and its tests take effect at their own places.
+    pub fn discover(&mut self, e: &Event) {
+        if let Some((id, old)) = replacement(e) {
+            self.fresh.insert(id.into(), old.into());
+        }
+    }
+
     pub fn get(&self, request: &Request) -> Option<(u64, &Value)> {
         self.by_seat
             .get(&request.seat)?
@@ -608,13 +654,6 @@ impl Requests {
 
     pub fn result(&mut self, request: Request, e: &Event) -> bool {
         let b = e.b;
-        if e.kind == "evt.builder.built"
-            && b["purpose"] == "ready"
-            && b["status"] == "pass"
-            && let Some(old) = b["replaces"].as_str()
-        {
-            self.fresh.insert(text(&b["id"]).into(), old.into());
-        }
         if self.assigned.get(&request.seat).is_some_and(|a| a.idle) {
             self.attempts.entry(request.clone()).or_default().over = true;
         }

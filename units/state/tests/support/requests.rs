@@ -1420,8 +1420,8 @@ async fn a_late_attempt_of_a_custom_test_does_not_move_its_retry_over_a_newer_st
     }
 }
 
-#[tokio::test]
-async fn fresh_also_hands_off_tests_for_the_second_ask_that_copied_the_failure() {
+// A fails, B copies the failure, C replaces A and D copies C.
+fn ready_copies() -> [Value; 4] {
     let a = built("ready-failed");
     let mut b = a.clone();
     b["env"]["about"]["ask"] = json!("second");
@@ -1434,6 +1434,12 @@ async fn fresh_also_hands_off_tests_for_the_second_ask_that_copied_the_failure()
     d["env"]["about"] = b["env"]["about"].clone();
     d["body"]["id"] = json!("20261220-083000-ab0009");
     d["body"]["reused"] = json!({"from":c["body"]["id"],"host":"build-a","how":"pass"});
+    [a, b, c, d]
+}
+
+#[tokio::test]
+async fn fresh_also_hands_off_tests_for_the_second_ask_that_copied_the_failure() {
+    let [a, b, c, d] = ready_copies();
     let stop = test_retry(&d);
     let mut first = example("evt.tester.verdict.v1", "ready-worker");
     first["env"]["about"] = c["env"]["about"].clone();
@@ -1459,4 +1465,117 @@ async fn fresh_also_hands_off_tests_for_the_second_ask_that_copied_the_failure()
         states[7]["doc.state.task.demo.7"]["state"]["name"],
         "QUEUED"
     );
+}
+
+#[tokio::test]
+async fn a_late_source_recovers_the_copy_and_its_early_test_results() {
+    let [a, b, c, d] = ready_copies();
+    let stop = test_retry(&d);
+    let mut first = example("evt.tester.verdict.v1", "ready-worker");
+    first["env"]["about"] = c["env"]["about"].clone();
+    let key = "doc.state.seat.worker.impl.demo.7";
+    for stop_first in [false, true] {
+        let mut events = vec![seat(&a), a.clone(), b.clone(), d.clone()];
+        if stop_first {
+            events.extend([stop.clone(), c.clone(), first.clone()]);
+        } else {
+            events.extend([c.clone(), first.clone(), stop.clone()]);
+        }
+        let states = replay_steps(&events).await;
+        // Until C proves the replacement, an unrelated copy cannot reopen B.
+        assert!(states[3][key].get("waits").is_none());
+        if stop_first {
+            assert!(states[4][key].get("waits").is_none());
+            assert_eq!(states[5][key]["waits"]["run_id"], stop["body"]["id"]);
+        } else {
+            assert_eq!(states[5][key]["waits"]["ask"], "second");
+            assert_eq!(states[5][key]["waits"]["result"], "running");
+        }
+        assert_eq!(states[6][key]["waits"]["run_id"], stop["body"]["id"]);
+        assert_eq!(states[6][key]["waits"]["reason"], stop["body"]["reason"]);
+        assert_eq!(states[6]["doc.state.task.demo.7"]["state"]["for"], "test");
+    }
+}
+
+#[tokio::test]
+async fn a_copy_of_a_replacement_for_other_work_cannot_reopen_an_ask() {
+    let [a, b, mut c, d] = ready_copies();
+    c["body"]["replaces"] = json!("20261220-080000-ab0005");
+    let stop = test_retry(&d);
+    let states = replay_steps(&[seat(&a), a, b, d, c, stop]).await;
+    for state in &states[3..] {
+        assert!(
+            state["doc.state.seat.worker.impl.demo.7"]
+                .get("waits")
+                .is_none()
+        );
+        assert_eq!(state["doc.state.task.demo.7"]["state"]["name"], "QUEUED");
+    }
+}
+
+#[tokio::test]
+async fn a_copied_fresh_failure_advances_the_work_for_the_next_replacement() {
+    let [a, b, mut e, f] = ready_copies();
+    let mut c = a.clone();
+    c["body"]["id"] = json!("20261220-081500-ab0010");
+    c["body"]["replaces"] = a["body"]["id"].clone();
+    let mut d = b.clone();
+    d["body"]["id"] = json!("20261220-081600-ab0011");
+    d["body"]["reused"]["from"] = c["body"]["id"].clone();
+    e["body"]["replaces"] = c["body"]["id"].clone();
+    let stop = test_retry(&f);
+    let states = replay_steps(&[seat(&a), a, b, c, d, e, f, stop.clone()]).await;
+    let key = "doc.state.seat.worker.impl.demo.7";
+    assert!(states[4][key].get("waits").is_none());
+    assert_eq!(states[6][key]["waits"]["ask"], "second");
+    assert_eq!(states[7][key]["waits"]["run_id"], stop["body"]["id"]);
+    assert_eq!(states[7][key]["waits"]["reason"], stop["body"]["reason"]);
+}
+
+#[tokio::test]
+async fn either_worker_can_receive_the_copy_even_after_the_source_seat_clears() {
+    for fresh_on_b in [false, true] {
+        let [mut a, mut b, c, d] = ready_copies();
+        // Give the worker receiving D task 8. Fresh on B still replaces A.
+        let follower = if fresh_on_b { &mut a } else { &mut b };
+        follower["env"]["about"]["issue"] = json!(8);
+        follower["body"]["notify_parts"]["issue"] = json!(8);
+        let (source, copy) = if fresh_on_b { (&b, &a) } else { (&a, &b) };
+        let answer = |mut result: Value, ask: &Value| {
+            result["env"]["about"] = ask["env"]["about"].clone();
+            result["body"]["notify_parts"] = ask["body"]["notify_parts"].clone();
+            result
+        };
+        let c = answer(c, source);
+        let d = answer(d, copy);
+        let stop = test_retry(&d);
+        for clear in [false, true] {
+            let mut events = vec![seat(&a), seat(&b), a.clone(), b.clone()];
+            if clear {
+                let mut cleared = seat(source);
+                cleared["body"]["state"] = json!("cleared");
+                cleared["body"]["pending"] = json!([]);
+                events.push(cleared);
+            }
+            events.extend([c.clone(), d.clone(), stop.clone()]);
+            let states = replay_steps(&events).await;
+            let last = states.len() - 1;
+            let key = "doc.state.seat.worker.impl.demo.8";
+            assert_eq!(states[last - 1][key]["waits"]["result"], "running");
+            let wait = &states[last][key]["waits"];
+            assert_eq!(wait["ask"], copy["env"]["about"]["ask"]);
+            assert_eq!(wait["run_id"], stop["body"]["id"]);
+            assert_eq!(
+                states[last]["doc.state.task.demo.8"]["state"]["for"],
+                "test"
+            );
+            let original = &states[last]["doc.state.seat.worker.impl.demo.7"];
+            if clear {
+                assert_eq!(original["state"], "cleared");
+                assert!(original.get("waits").is_none());
+            } else {
+                assert_eq!(original["waits"]["ask"], source["env"]["about"]["ask"]);
+            }
+        }
+    }
 }
