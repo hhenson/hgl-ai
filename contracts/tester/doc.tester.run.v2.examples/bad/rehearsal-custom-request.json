@@ -1,0 +1,71 @@
+{
+  "v": 1,
+  "id": "20261218-180001-a17f3b",
+  "repo": "hgl-ai",
+  "host": "test-a",
+  "platform": "linux",
+  "arch": "x86_64",
+  "executor": "local",
+  "started_at": "20261218T180001Z",
+  "log_dir": "",
+  "steps": [],
+  "status": "queued",
+  "kind": "rehearsal",
+  "set": {
+    "units": [
+      {
+        "unit": "builder",
+        "version": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
+        "builds": [
+          {
+            "platform": "linux",
+            "arch": "x86_64",
+            "build": "20261218-160500-4c5d6e"
+          }
+        ]
+      },
+      {
+        "unit": "deploy",
+        "version": "dd89230b3cad6c215c3fa63ace259db25906413a",
+        "builds": [
+          {
+            "platform": "linux",
+            "arch": "x86_64",
+            "build": "20261218-150101-0a0b0c"
+          }
+        ]
+      }
+    ],
+    "deploy": "20261218-150101-0a0b0c"
+  },
+  "queue_position": 1,
+  "asked": {
+    "request": {
+      "env": {
+        "id": "01JFH000000000000000000081",
+        "kind": "req.tester.run",
+        "v": 1,
+        "time": "20261218T181400Z",
+        "sender": "bridge.host-a",
+        "seat": "seat-a",
+        "role": "implementor",
+        "about": {
+          "repo": "hgl-ai",
+          "issue": 2405
+        },
+        "until": "20261218T181900Z",
+        "reply": "_INBOX.bridge.host-a.81"
+      },
+      "body": {
+        "id": "20261218-181500-6e7f80",
+        "repo": "hgl-ai",
+        "kind": "custom",
+        "build": "20261127-083000-3fa9c1",
+        "steps": [
+          "integration"
+        ],
+        "times": 20
+      }
+    }
+  }
+}

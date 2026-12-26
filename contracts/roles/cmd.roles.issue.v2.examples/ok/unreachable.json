@@ -1,0 +1,13 @@
+{
+  "args": [
+    "--title",
+    "Lost log",
+    "--body",
+    "A restart lost the build log.",
+    "--json"
+  ],
+  "exit": 10,
+  "result": {
+    "error": "No answer from the forge adaptor."
+  }
+}
