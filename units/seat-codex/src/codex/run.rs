@@ -509,7 +509,10 @@ mod tests {
         assert!(signed_in_with(Ok(true), &dir).unwrap());
         assert!(!signed_in_with(Ok(false), &dir).unwrap());
         let invalid = Err(Error::new(ErrorKind::InvalidData, "bad"));
-        assert_eq!(signed_in_with(invalid, &dir).unwrap_err().kind(), ErrorKind::InvalidData);
+        assert_eq!(
+            signed_in_with(invalid, &dir).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
     }
 
     /// A refusal is a result line of its own, the contract's `cannot-start`.

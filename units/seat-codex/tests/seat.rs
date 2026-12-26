@@ -1507,7 +1507,12 @@ fn renewing_a_login_updates_bindings_while_a_turn_runs() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(b"wait-renew").unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"wait-renew")
+        .unwrap();
     let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
     let mut first = String::new();
     stdout.read_line(&mut first).unwrap();
