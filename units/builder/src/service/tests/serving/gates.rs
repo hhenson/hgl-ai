@@ -72,10 +72,7 @@ async fn kit_units_read_one_checkout_and_the_last_returns_it() {
             _ => r[change] = "ffffffffffffffffffffffffffffffffffffffff".into(),
         }
         let end = Cancel::default();
-        let both = site
-            .worker
-            .slots
-            .again(site.worker.slots.number(), Turn::Gate, &r, &end);
+        let both = site.worker.slots.for_build(&r, &end);
         assert!(both.now_or_never().is_none(), "{change}");
     }
     finish_one.send(()).unwrap();
@@ -231,7 +228,7 @@ async fn a_failed_settle_withdraws_the_offer_until_the_checkout_is_released() {
     let slots = &site.worker.slots;
     assert!(
         slots
-            .again(slots.number(), Turn::Gate, &late, &Cancel::default())
+            .for_build(&late, &Cancel::default())
             .now_or_never()
             .is_none()
     );
@@ -276,10 +273,7 @@ async fn prepare_pair(site: &Site) {
     let cancel = Cancel::default();
     for (id, unit, reader) in [(FIRST, "demo", false), (SECOND, "second", true)] {
         let r = gate(site, id, unit);
-        let (tree, _slot) = slots
-            .again(slots.number(), Turn::Gate, &r, &cancel)
-            .await
-            .unwrap();
+        let (tree, _slot) = slots.for_build(&r, &cancel).await.unwrap();
         assert_eq!(tree.as_ref().unwrap().reader(), reader);
         worker.reserve_checkout(id, tree);
         let job = worker

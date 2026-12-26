@@ -816,7 +816,6 @@ impl Worker {
         if let Some(reason) = cancel::reason(h.as_ref(), &d.value).await? {
             return self.conclude(h.as_ref(), d, Some(&reason)).await;
         }
-        let turn = turn(&d.value);
         let claimed = self.claim_as(h.as_ref(), &mut d, cancel, asked).await?;
         let Some((main_guard, slot)) = claimed else {
             return Ok(());
@@ -1005,12 +1004,15 @@ impl Worker {
             let _slot = match slot.take() {
                 Some(slot) => slot,
                 None => {
-                    let both = self.slots.again(asked, turn, r, cancel);
-                    let both = tokio::select! {
-                        biased;
-                        both = both => Some(both?),
-                        () = self.slots.closed() => None,
-                    };
+                    let mut row = Row::of(&mut d);
+                    let both = self
+                        .wait_for_build(h.as_ref(), &mut row, asked, cancel, self.slots.closed())
+                        .await?;
+                    if both.is_some() {
+                        deadline::resume(h.as_ref(), suspended.take());
+                    }
+                    self.settle(h.as_ref(), &mut row).await?;
+                    waits_no_more(&mut d.value);
                     let Some(both) = both else {
                         // No place is given here any more. The next start takes it from the
                         // queue. What closed the places can be a hub that is away. The
@@ -1027,7 +1029,6 @@ impl Worker {
                         });
                         return again.await;
                     };
-                    deadline::resume(h.as_ref(), suspended.take());
                     self.reserve_checkout(id, both.0);
                     both.1
                 }

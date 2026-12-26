@@ -357,7 +357,7 @@ async fn follower_behind_a_failed_leader(site: &Site) -> (String, queue::Hold) {
     started.await.unwrap();
     assert_eq!(site.saved(SECOND).await["phase"], "cleanup");
     drop(go);
-    let busy = slots.acquire().await.unwrap();
+    let busy = slots.beside_build(Some(queue::tree(&site.ask(FIRST))), FIRST);
     leader["status"] = "not-run".into();
     leader["published"] = true.into();
     h.doc_update(&key(THIRD), leader, revision).await.unwrap();
@@ -369,18 +369,25 @@ async fn follower_behind_a_failed_leader(site: &Site) -> (String, queue::Hold) {
 async fn a_follower_shows_the_second_preparation_after_a_failed_leader() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
     let (_, busy) = follower_behind_a_failed_leader(&site).await;
-    let (entered, started) = oneshot::channel();
-    let (go, wait) = mpsc::channel::<()>();
-    *site.script.make.lock().unwrap() = Some(Box::new(move || {
-        let _ = entered.send(());
-        let _ = wait.recv();
-    }));
-    drop(busy);
-    tokio::select! {
-        result = started => result.unwrap(),
-        row = site.ended(SECOND) => panic!("ended before preparation: {row}"),
-    }
-    assert_eq!(site.saved(SECOND).await["phase"], "prepare");
+    let rows = site.h.doc_watch(&key(SECOND)).await.unwrap();
+    let waiting = rows
+        .filter(|row| std::future::ready(row.as_ref().unwrap().value["reason"].is_string()))
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    assert_eq!(
+        waiting["reason"],
+        format!("waits for the checkout of {FIRST}")
+    );
+    assert_eq!(waiting["queue_position"], 1);
+    let go = site
+        .hold_phase(&site.script.make, SECOND, async { drop(busy) })
+        .await;
+    let preparing = site.saved(SECOND).await;
+    assert_eq!(preparing["phase"], "prepare");
+    assert!(preparing["reason"].is_null() && preparing["queue_position"].is_null());
     drop(go);
     assert_eq!(site.ended(SECOND).await["status"], "pass");
     site.worker.drained().await;

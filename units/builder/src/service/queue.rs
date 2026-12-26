@@ -410,20 +410,21 @@ impl Places {
             .await
     }
 
-    pub(super) async fn again(
+    fn build(&self, asked: u64, r: &Value) -> Result<Asker<'_>> {
+        Ok(self.ask(
+            asked,
+            turn(r),
+            Ask::Build(tree(r), field(r, "id")?.into(), Gate::of(r)),
+        ))
+    }
+
+    #[cfg(test)]
+    pub(super) async fn for_build(
         &self,
-        asked: u64,
-        turn: Turn,
         r: &Value,
         cancel: &Cancel,
     ) -> Result<(Option<Hold>, Hold)> {
-        self.ask(
-            asked,
-            turn,
-            Ask::Build(tree(r), field(r, "id")?.into(), Gate::of(r)),
-        )
-        .taken(cancel)
-        .await
+        self.build(self.number(), r)?.taken(cancel).await
     }
 
     pub(super) fn share(&self, r: &Value, offer: Weak<Gate>) {
@@ -518,14 +519,62 @@ pub(super) fn tree(r: &Value) -> Tree {
 }
 
 impl Worker {
-    /// Wait for `end`, and meanwhile state in the queued record what the build waits for
+    fn wait_reason(&self, what: For, r: &Value, input: &str) -> String {
+        let host = self.lane.cfg.host.clone();
+        let tree = tree(r);
+        let in_tree = match &tree {
+            Some((repo, n)) => format!("{repo}#{n}"),
+            None => "main".into(),
+        };
+        // `input` is the build that replaces an input, if it waits for that.
+        match (what, self.lane.cfg.resources.concurrency.max(1)) {
+            (For::Resume, _) => format!(
+                "waits until {host} starts builds again: it is drained, and \
+                 `hgl-ai build override resume {host} --reason TEXT` ends that"
+            ),
+            (For::Inputs, _) => format!(
+                "waits for build {input}, which replaces one of its inputs: \
+                 `hgl-ai build list` shows it"
+            ),
+            (For::Tree(id), _) if id.is_empty() => format!("waits for the checkout of {in_tree}"),
+            (For::Tree(id), _) => format!("waits for the checkout of {id}"),
+            (For::Slot, 1) => {
+                format!("waits for its turn on {host}, which runs one build at a time")
+            }
+            (For::Slot, n) => {
+                format!("waits for one of the {n} places on {host}: other builds have them")
+            }
+        }
+    }
+
+    /// A promoted follower competes for the same checkout and slot again.
+    pub(super) async fn wait_for_build(
+        &self,
+        h: &dyn Hub,
+        row: &mut Row<'_>,
+        asked: u64,
+        cancel: &Cancel,
+        stop: impl Future<Output = ()>,
+    ) -> Result<Option<(Option<Hold>, Hold)>> {
+        let asker = self.slots.build(asked, &row.doc.value)?;
+        let taken = async {
+            tokio::select! {
+                biased;
+                taken = asker.taken(cancel) => taken.map(Some),
+                () = stop => Ok(None),
+            }
+        };
+        self.wait_for(h, row, &asker, "", taken).await
+    }
+
+    /// Wait for `end`, and meanwhile state in the build record what the build waits for
     /// and its place in the line. A build that need not wait writes nothing.
     async fn wait_for<T>(
         &self,
         h: &dyn Hub,
         row: &mut Row<'_>,
         asker: &Asker<'_>,
-        why: impl Fn(For) -> String,
+        input: &str,
         end: impl Future<Output = Result<T>>,
     ) -> Result<T> {
         let mut end = pin!(end);
@@ -541,7 +590,7 @@ impl Worker {
             let stated = self
                 .state(h, row, |r| {
                     r["queue_position"] = position.into();
-                    r["reason"] = why(what).into();
+                    r["reason"] = self.wait_reason(what, r, input).into();
                 })
                 .await;
             tokio::select! {
@@ -623,31 +672,7 @@ impl Worker {
         let _end = cancel.hook(move || wake.notify_one());
         let wake = stop.clone();
         let _closing = self.closing.hook(move || wake.notify_one());
-        let host = self.lane.cfg.host.clone();
-        let (tree, turn) = (tree(&d.value), turn(&d.value));
-        let in_tree = match &tree {
-            Some((repo, n)) => format!("{repo}#{n}"),
-            None => "main".into(),
-        };
-        // `input` is the build that replaces an input, if it waits for that.
-        let why = |what, input: &str| match (what, self.lane.cfg.resources.concurrency.max(1)) {
-            (For::Resume, _) => format!(
-                "waits until {host} starts builds again: it is drained, and \
-                 `hgl-ai build override resume {host} --reason TEXT` ends that"
-            ),
-            (For::Inputs, _) => format!(
-                "waits for build {input}, which replaces one of its inputs: \
-                 `hgl-ai build list` shows it"
-            ),
-            (For::Tree(id), _) if id.is_empty() => format!("waits for the checkout of {in_tree}"),
-            (For::Tree(id), _) => format!("waits for the checkout of {id}"),
-            (For::Slot, 1) => {
-                format!("waits for its turn on {host}, which runs one build at a time")
-            }
-            (For::Slot, n) => {
-                format!("waits for one of the {n} places on {host}: other builds have them")
-            }
-        };
+        let turn = turn(&d.value);
         let mut row = Row::of(d);
         loop {
             ensure!(!cancel.is_cancelled(), "ended");
@@ -673,8 +698,7 @@ impl Worker {
                             }
                         };
                         let asker = self.slots.ask(asked, turn, Ask::Resume);
-                        self.wait_for(h, &mut row, &asker, |what| why(what, ""), resumed)
-                            .await?;
+                        self.wait_for(h, &mut row, &asker, "", resumed).await?;
                         continue;
                     }
                     Some("handover" | "retired") => return Ok(None),
@@ -692,31 +716,12 @@ impl Worker {
                     }
                 };
                 let asker = self.slots.ask(asked, turn, Ask::Inputs);
-                let why = |what| why(what, &input.id);
-                self.wait_for(h, &mut row, &asker, why, ended).await?;
+                self.wait_for(h, &mut row, &asker, &input.id, ended).await?;
                 continue;
             }
             // All the units of a landing use the same main tree. A build that waits for
             // it takes no place on the host.
-            let asker = self.slots.ask(
-                asked,
-                turn,
-                Ask::Build(
-                    tree.clone(),
-                    field(&row.doc.value, "id")?.into(),
-                    Gate::of(&row.doc.value),
-                ),
-            );
-            // A stop does not wait for the builds that have the places, which can be another
-            // builder's.
-            let taken = async {
-                tokio::select! {
-                    biased;
-                    taken = asker.taken(cancel) => taken.map(Some),
-                    () = self.none_starts() => Ok(None),
-                }
-            };
-            let taken = self.wait_for(h, &mut row, &asker, |what| why(what, ""), taken);
+            let taken = self.wait_for_build(h, &mut row, asked, cancel, self.none_starts());
             let Some((tree, slot)) = taken.await? else {
                 return Ok(None);
             };
