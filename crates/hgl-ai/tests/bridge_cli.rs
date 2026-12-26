@@ -1626,12 +1626,21 @@ fn a_cap_inside_a_turn_is_held_to_the_turn_cap() {
     cfg.save(&d.0.join("cap.toml")).unwrap();
     let tmp = d.0.join("tmp");
     std::fs::create_dir_all(&tmp).unwrap();
-    // A working user scope need not have the memory controller. Check in
-    // the turn itself, before running cap. Even an unlimited memory.max
-    // must reach the kill assertion.
+    // The turn slice can have a limit even when its child scope has no
+    // memory controller. A memory.max of "max" must still test the kill.
     let script = r#"
 cg=$(sed -n 's/^0:://p' /proc/self/cgroup) || exit 1
-if [ -z "$cg" ] || [ ! -e "/sys/fs/cgroup$cg/memory.max" ]; then
+case "$cg" in
+    /*.slice/*.scope) ;;
+    *) echo "cannot identify the turn's cgroup v2 scope: $cg" >&2; exit 1 ;;
+esac
+scope=/sys/fs/cgroup$cg
+slice=${scope%/*}
+if [ ! -r "$scope/cgroup.controllers" ] || [ ! -r "$slice/cgroup.controllers" ]; then
+    echo "cannot resolve the turn's cgroup v2 scope and slice: $cg" >&2
+    exit 1
+fi
+if [ ! -e "$slice/memory.max" ] && [ ! -e "$scope/memory.max" ]; then
     exit 77
 fi
 "$HGL" --config cap.toml cap 512M -- sh -c 'ls "$TMPDIR"; exec dd if=/dev/zero of=/dev/null bs=250M count=1 iflag=fullblock' > out.ls
@@ -1671,7 +1680,7 @@ echo $? > out
     ));
     assert!(r.reaped);
     if r.ended == Ended::Exited(77) {
-        eprintln!("skipped: the turn's systemd scope has no delegated cgroup v2 memory.max");
+        eprintln!("skipped: neither the turn slice nor its scope has cgroup v2 memory.max");
         return;
     }
     assert_eq!(r.ended, Ended::Exited(0), "{}", r.stderr_tail);
