@@ -425,6 +425,7 @@ mod tests {
     use futures::StreamExt;
     use hgl_ai_kit::hub::memory::MemoryHub;
     use hgl_ai_kit::{Answer, Clock, Draft, Reply, State};
+    use serde::Deserialize;
     use serde_json::{Value, json};
 
     use super::*;
@@ -489,7 +490,7 @@ mod tests {
         // Advance to 00:05:00Z -> `watch` fires.
         clock.advance(Duration::minutes(5));
         let d1 = ticks.next().await.unwrap().unwrap();
-        let ev1: TickEvent = serde_json::from_value(d1.message.unwrap().body).unwrap();
+        let ev1: TickEvent = TickEvent::deserialize(&d1.message.as_ref().unwrap().body).unwrap();
         d1.ack().await.unwrap();
         assert_eq!(ev1.schedule, "watch");
         assert_eq!(ev1.seq, 1);
@@ -501,7 +502,7 @@ mod tests {
         let mut fired = BTreeSet::new();
         for _ in 0..2 {
             let d = ticks.next().await.unwrap().unwrap();
-            let ev: TickEvent = serde_json::from_value(d.message.unwrap().body).unwrap();
+            let ev: TickEvent = TickEvent::deserialize(&d.message.as_ref().unwrap().body).unwrap();
             d.ack().await.unwrap();
             let val = serde_json::to_value(&ev).unwrap();
             assert!(schema::accepts("evt.scheduler.tick.v1", &val));
@@ -521,7 +522,7 @@ mod tests {
 
         // Missed `watch` fires ONCE for the newest missed slot (02:15:00Z), counting 2 misses.
         let d = ticks.next().await.unwrap().unwrap();
-        let catchup: TickEvent = serde_json::from_value(d.message.unwrap().body).unwrap();
+        let catchup: TickEvent = TickEvent::deserialize(&d.message.as_ref().unwrap().body).unwrap();
         d.ack().await.unwrap();
         assert_eq!(catchup.schedule, "watch");
         assert_eq!(catchup.due, "20261218T021500Z");
@@ -579,7 +580,7 @@ mod tests {
         }
 
         let d1 = ticks.next().await.unwrap().unwrap();
-        let ev1: TickEvent = serde_json::from_value(d1.message.unwrap().body).unwrap();
+        let ev1: TickEvent = TickEvent::deserialize(&d1.message.as_ref().unwrap().body).unwrap();
         d1.ack().await.unwrap();
         assert_eq!(ev1.schedule, "watch");
         assert!(ev1.manual);
@@ -615,7 +616,7 @@ mod tests {
         };
         assert_eq!(Reply::of(&m.body).unwrap().1.state, State::Accepted);
         let d2 = ticks.next().await.unwrap().unwrap();
-        let ev2: TickEvent = serde_json::from_value(d2.message.unwrap().body).unwrap();
+        let ev2: TickEvent = TickEvent::deserialize(&d2.message.as_ref().unwrap().body).unwrap();
         d2.ack().await.unwrap();
         assert_eq!(ev2.seq, 2);
         assert!(ev2.manual);
