@@ -169,15 +169,10 @@ pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> H
 
 async fn take(ingress: &Ingress, hub: &dyn Hub, wanted: &Wanted) -> Result<(), HubError> {
     // Without a row here the repository is another's to write, as for a Ready.
-    if ours(ingress, wanted).is_some() && save(hub, wanted).await? {
+    if ready::ours(ingress, &wanted.repo).is_some() && save(hub, wanted).await? {
         ingress.tiers.due.add(wanted.key(), hub.clock().now());
     }
     Ok(())
-}
-
-fn ours<'a>(ingress: &'a Ingress, wanted: &Wanted) -> Option<&'a ForgejoForge> {
-    ingress.rows.of(&wanted.repo)?;
-    ingress.repos.values().find(|r| r.repo == wanted.repo)
 }
 
 // Whether there is something to do. A decision that comes again, or after a
@@ -253,7 +248,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     }
     let failed = |why: String| (wanted.name(), why);
     // The row can have left the settings since.
-    if let Some(repo) = ours(ingress, &wanted) {
+    if let Some((repo, _)) = ready::ours(ingress, &wanted.repo) {
         let bound = ready::is_bound(hub, repo, wanted.pr, wanted.issue).await;
         if bound.map_err(|_| failed(HUB.into()))? {
             label(repo, &wanted).await.map_err(failed)?;
