@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 use hgl_ai_kit::testing::player::Contracts;
 use serde_json::{Value, json};
 
+#[path = "examples/mod.rs"]
 mod examples;
 use hgl_ai_kit::adaptor::login::private_dir;
 use hgl_ai_seat_agy::agy::auth::{AGY_TOKEN_FILES, LEGACY, NATIVE, SIDECAR, UNIFIED};
@@ -43,7 +44,7 @@ fn install(root: &Path) -> PathBuf {
     if hgl_ai_seat_agy::agy::command::seatbelt() {
         fs::write(root.join("seatbelt"), "").unwrap();
     }
-    fs::write(&cli, include_bytes!("stand-in/agy")).unwrap();
+    fs::write(&cli, include_bytes!("../tests/stand-in/agy")).unwrap();
     fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
     cli
 }
