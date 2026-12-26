@@ -169,6 +169,30 @@ pub(crate) fn comparison_base<'a>(
     base.filter(|s| crate::check_head(s).is_ok())
 }
 
+pub(crate) fn checks_unit(repo: &str, unit: Option<&str>) -> bool {
+    repo == crate::unit::HOME && unit == Some("checks")
+}
+
+pub(crate) fn checks_proof_base<'a>(
+    recipe: &Recipe,
+    ws: &'a Workspace,
+    opts: &Options,
+    builder_job: bool,
+) -> Result<Option<&'a str>, &'static str> {
+    if builder_job
+        && (opts.gate || opts.ready || opts.gate_rerun)
+        && checks_unit(&recipe.repo, recipe.unit.as_deref())
+    {
+        ws.base_sha
+            .as_deref()
+            .filter(|sha| crate::check_head(sha).is_ok())
+            .map(Some)
+            .ok_or("checks proof has no prepared comparison base")
+    } else {
+        Ok(None)
+    }
+}
+
 /// Resolve each declared repository through the builder's checkout configuration.
 pub fn git_urls(recipe: &Recipe, resolve: impl Fn(&str) -> String) -> BTreeMap<String, String> {
     recipe
@@ -657,6 +681,7 @@ pub(crate) fn verify_input(
     exec: &dyn Executor,
     ws: &Workspace,
     meta: &Meta,
+    ready: bool,
     sha: &str,
     tree: &str,
 ) -> Result<Option<String>, HostError> {
@@ -668,6 +693,8 @@ pub(crate) fn verify_input(
     };
     let read = |args: &[&str]| value(exec.git(&ws.src, args)?);
     let head = meta.head.as_deref().ok_or_else(fail)?;
+    // Ready adds a comparison SHA after checkout, without merging onto it.
+    let unexpected_base = !ready && ws.base_sha.is_some();
     if let Some(base) = &meta.base {
         let start = ws.base_sha.as_deref().ok_or_else(fail)?;
         if crate::check_head(base).is_ok() && base != start {
@@ -681,7 +708,7 @@ pub(crate) fn verify_input(
         if !ok {
             return Err(fail());
         }
-    } else if sha != head || ws.base_sha.is_some() {
+    } else if sha != head || unexpected_base {
         return Err(fail());
     }
     if !read(&[
@@ -798,6 +825,15 @@ fn drive_inner<const WIDTH: usize>(
     let started = Instant::now();
     let log_dir = opts.log_dir.as_path();
     let mut s = start(meta, exec, log_dir, BuildStatus::Running);
+    let checks_proof_base = match checks_proof_base(recipe, ws, opts, meta.builder_job) {
+        Ok(base) => base,
+        Err(why) => {
+            return Driven {
+                summary: not_run(s, why),
+                unreachable: false,
+            };
+        }
+    };
     let mut serial;
     let mut recipe = recipe;
     let checked = match &opts.admission {
@@ -864,7 +900,7 @@ fn drive_inner<const WIDTH: usize>(
             };
         };
         if meta.builder_job && !opts.gate {
-            match verify_input(exec, ws, meta, sha, tree) {
+            match verify_input(exec, ws, meta, opts.ready, sha, tree) {
                 Ok(source) => s.source_head = source,
                 Err(err) => {
                     return Driven {
@@ -1185,6 +1221,7 @@ fn drive_inner<const WIDTH: usize>(
         changed,
         cargo_root,
         scratch_root,
+        checks_proof_base,
     };
     let driven = schedule::run(&context, planned, s, started, cancel, progress, WIDTH);
     let tree = context.tree;

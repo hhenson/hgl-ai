@@ -856,6 +856,7 @@ async fn deps_only_steps_recheck_the_selected_sdk() {
         tree: None,
         selected_sdk: Some(("1.2.3".into(), "a".repeat(40))),
         builder_job: false,
+        checks_proof_base: None,
         exec: &ex,
         ws: &Workspace {
             src: String::new(),
@@ -3402,5 +3403,117 @@ fn a_backfill_shows_the_wait_that_it_passes() {
         assert_eq!(statuses(&result.summary), [StepStatus::Pass; 2]);
         assert_eq!(seen[0].as_deref(), shown, "{group:?}: {seen:?}");
         assert_eq!(seen.last(), Some(&None), "{group:?}");
+    }
+}
+
+#[test]
+fn checks_compile_receives_only_the_prepared_proof_base() {
+    use crate::lane::scripted::{HEAD, Script as LaneScript};
+
+    const VAR: &str = "HGL_AI_CHECKS_PROOF_BASE";
+    let staged = "d".repeat(40);
+    let mut build = Build::from_recipe(
+        Recipe::parse(
+            "repo = 'hgl-ai'\nunit = 'checks'\n\
+             [[step]]\nname = 'compile'\nrun = 'sh pack.sh'\n\
+             [[step]]\nname = 'other'\nrun = 'true'\nneeds = ['step:compile']\n",
+        )
+        .unwrap(),
+    );
+    build.recipe.env.insert(VAR.into(), "recipe".into());
+    build.recipe.steps[0].env.insert(VAR.into(), "step".into());
+    build
+        .opts
+        .env
+        .push((VAR.to_ascii_lowercase(), "caller".into()));
+    let path = build.tmp.path().display().to_string();
+    let mut ws = Workspace {
+        src: path.clone(),
+        build: path.clone(),
+        tmp: path.clone(),
+        job: Some(path),
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    let mut meta = Meta {
+        builder_job: true,
+        repo: "hgl-ai".into(),
+        head: Some(HEAD.into()),
+        ..Default::default()
+    };
+    let exec = LaneScript::default();
+    let fetched = exec
+        .git(&ws.src, &["rev-parse", "origin/main"])
+        .unwrap()
+        .stdout;
+    assert_ne!(fetched, staged);
+    for (purpose, base, expected) in [
+        ("gate", Some(staged.as_str()), Some(staged.as_str())),
+        ("ready", Some(fetched.as_str()), Some(fetched.as_str())),
+        ("artifact", None, Some("")),
+        ("release", None, Some("")),
+        ("iterate", None, Some("")),
+        ("gate", None, None),
+        ("ready", None, None),
+        ("gate", Some("origin/main"), None),
+    ] {
+        ws.base_sha = base.map(String::from);
+        meta.base_sha = match purpose {
+            "gate" => ws.base_sha.clone(),
+            "artifact" | "release" => Some(HEAD.into()),
+            _ => None,
+        };
+        meta.base = if purpose == "gate" {
+            ws.base_sha.clone()
+        } else {
+            None
+        };
+        let request = serde_json::json!({"purpose": purpose});
+        build.opts.trigger = crate::request::trigger(&request);
+        build.opts.gate = purpose == "gate";
+        build.opts.ready = purpose == "ready";
+        let ran = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = ran.clone();
+        let expected_base = expected.map(String::from);
+        *exec.run.lock().unwrap() = Some(std::sync::Arc::new(move |_, step, _, _| {
+            let values: Vec<_> = step
+                .env
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case(VAR))
+                .map(|(_, value)| value.as_str())
+                .collect();
+            let want = if step.name == "compile" {
+                expected_base
+                    .as_deref()
+                    .expect("a baseless proof must not run")
+            } else {
+                ""
+            };
+            assert_eq!(values, [want]);
+            observed.lock().unwrap().push(step.name.clone());
+            LaneScript::pass()
+        }));
+        let driven = super::drive(
+            &exec,
+            &ws,
+            &build.recipe,
+            &meta,
+            &build.opts,
+            &Cancel::default(),
+            &mut |_| {},
+        );
+        let ran = ran.lock().unwrap();
+        if expected.is_some() {
+            assert_eq!(driven.summary.status, BuildStatus::Pass, "{purpose}");
+            assert_eq!(ran.as_slice(), ["compile", "other"]);
+        } else {
+            assert_eq!(driven.summary.status, BuildStatus::NotRun, "{purpose}");
+            assert_eq!(
+                driven.summary.reason.as_deref(),
+                Some("checks proof has no prepared comparison base")
+            );
+            assert!(ran.is_empty());
+        }
     }
 }
