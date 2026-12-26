@@ -24,9 +24,9 @@ sync, and on GitHub the branch of a rehearsal, whose workflows it starts.
   `doc.builder.build.v2` and `doc.tester.run.v1` and `v2`; asks `req.forge.write.v2`,
   `req.forge.read.v1`, `req.builder.run.v2` and `req.coordinator.review.v1`; reads
   `landing.revoked` of `file.lander.landing.v1`.
-- Commands: `hgl-ai release serve`, `status`, `plan REPO`, `prepare REPO [VERSION]`,
-  `sync REPO`, `again REPO`, `withdraw REPO`, `abandon REPO VERSION`, `override`,
-  `github-proof SCRATCH_REPO`.
+- Commands: `hgl-ai release serve`, `status [REPO]`, `intake [REPO]`, `plan REPO`,
+  `prepare REPO [VERSION]`, `sync REPO`, `again REPO`, `withdraw REPO`,
+  `abandon REPO VERSION`, `override`, `github-proof SCRATCH_REPO`.
 
 **Requests.** `req.release.run.v1` is served whole. `override.release.v3` is served in part:
 `publish` and `settle` come with hgl-ai#4357. Neither is in `provides` yet: a unit's contract
@@ -362,6 +362,11 @@ list of its own.
 - **One that fails** is tried again every `retry_every` for `retry_for`. Then it stops, with its
   reason and `hgl-ai release sync REPO` in `status`, and the next tick tries it again. There is no
   `evt.release.stopped` for it. If the document cannot be read, nothing is filed.
+- **What came in** is shown by `hgl-ai release intake [REPO]`, from that document alone: each that
+  is begun and not filed (`pending`), and the forge issue of each that was filed (`filed`), by the
+  number on GitHub. Without `REPO` it is every repository that has the document. With `--json` that
+  is `intake`, a row for each. A document that cannot be read is named, the others are shown, and
+  the command exits 1. Why one is still pending is in `hgl-ai release status REPO`.
 
 `[release.intake]` is read again at each use, as `[release.prepare]` is.
 
@@ -504,6 +509,9 @@ demo: publishing 0.9.42 at 89abcdef0123, since 20261224T050000Z
     hgl-ai release again demo
   sync: in sync with 89abcdef0123456789abcdef0123456789abcdef, seen 20261224T050200Z
 ```
+
+`hgl-ai release status REPO` shows that one alone. It fails where `REPO` is neither in the list nor
+has a run.
 
 | Stop | Command shown |
 | --- | --- |

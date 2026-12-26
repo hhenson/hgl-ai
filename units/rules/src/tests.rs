@@ -2,12 +2,15 @@
 mod deputy;
 #[path = "../tests/support/fault.rs"]
 mod fault;
+mod health;
 #[path = "../tests/support/inputs.rs"]
 mod inputs;
 mod lifecycle;
+mod log;
 mod relay;
 mod repos;
 mod review;
+mod show_diff;
 mod tap;
 mod ways;
 

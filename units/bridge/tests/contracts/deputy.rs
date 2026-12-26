@@ -571,6 +571,11 @@ async fn a_turn_that_dies_in_silence_runs_once_more() {
     // The note has the one end that its first turn wrote.
     let note = w.h.doc("doc.bridge.note.first").await;
     assert_eq!(note["end"]["turn"], runs[0]["turn_id"]);
+    // And is stated to have it once.
+    let mut stated = w.h.events("evt.bridge.note");
+    stated.retain(|m| m.body["state"] == "ended");
+    assert_eq!(stated.len(), 1);
+    assert_eq!(stated[0].body["turn"], runs[0]["turn_id"]);
     let doc = w.h.doc(DEPUTY).await;
     assert!(doc.get("again").is_none() && w.unanswered().is_empty());
     running.stop().await.unwrap();
@@ -596,11 +601,17 @@ async fn a_turn_that_dies_twice_or_after_it_spoke_is_stated() {
         let running = w.start().await;
         let first = w.said("first", CHAT, None).await;
         w.h.ack(&first).await;
-        assert_eq!(w.roles.runs().len(), runs, "{why}");
+        let ran = w.roles.runs();
+        assert_eq!(ran.len(), runs, "{why}");
         let stated = w.unanswered();
         assert_eq!(stated.len(), 1, "{why}");
         assert_eq!(stated[0]["note"], "first");
         assert!(stated[0]["reason"].as_str().unwrap().contains(why));
+        // The second turn's start states no second note end beside the #3959 `died` notice.
+        let mut ended = w.h.events("evt.bridge.note");
+        ended.retain(|m| m.body["state"] == "ended" && m.body.get("reason").is_none());
+        assert_eq!(ended.len(), 1, "{why}");
+        assert_eq!(ended[0].body["turn"], ran[0]["turn_id"], "{why}");
         let doc = w.h.doc(DEPUTY).await;
         // A control seat keeps its newest end alone.
         assert_eq!(doc["turns"][0]["died"], stated[0]);
@@ -657,8 +668,44 @@ async fn a_restart_before_the_turn_spoke_runs_it_again() {
     assert_eq!(ended.len(), 1);
     assert_eq!(ended[0].body["notes"][0]["id"], "first");
     assert!(w.unanswered().is_empty());
+    let mut stated = w.h.events("evt.bridge.note");
+    stated.retain(|m| m.body["state"] == "ended");
+    assert_eq!(stated.len(), 1);
+    assert_eq!(stated[0].body["turn"], failed[0].body["id"]);
     // The session of the turn that was cut is forgotten before the next one.
     assert!(!w.adaptor.runs().is_empty());
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The bridge stops after a person ended the turn, and before its command did.
+#[tokio::test(start_paused = true)]
+async fn a_restart_runs_no_turn_again_that_a_person_ended() {
+    let mut w = chat(chat_rules()).await;
+    w.roles.gate(1);
+    let running = w.start().await;
+    let first = w.said("first", CHAT, None).await;
+    w.h.p
+        .hub
+        .until(|hub| !messages(hub, "evt.bridge.turn").is_empty())
+        .await;
+    let turn = w.h.doc(DEPUTY).await["turn"]["id"].clone();
+    w.end_turn(&turn).await;
+    assert_eq!(w.h.doc(DEPUTY).await["turn"]["ended_by"], "operator");
+    running.stop().await.unwrap();
+    // The command may not have taken its slot before the stop.
+    std::fs::write(w.roles.0.join("run.1"), "{}").unwrap();
+    std::fs::remove_file(w.roles.0.join("gate.1")).unwrap();
+    let running = w.start().await;
+    w.h.ack(&first).await;
+    w.beats(3).await;
+    assert_eq!(w.roles.runs().len(), 1);
+    let failed = w.turns("failed");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].body["ending"], json!({"kind":"restart"}));
+    assert!(w.turns("ended").is_empty());
+    let doc = w.h.doc(DEPUTY).await;
+    assert!(doc.get("again").is_none() && w.unanswered().is_empty());
     running.stop().await.unwrap();
     w.check();
 }
@@ -698,9 +745,7 @@ async fn a_restart_after_the_turn_spoke_ends_its_note() {
     w.roles.sends(1, message("Yes."));
     let running = w.start().await;
     let first = w.said("first", CHAT, None).await;
-    w.h.p
-        .hub
-        .until(|hub| !messages(hub, "evt.roles.question").is_empty())
+    w.h.until_without_crash(|hub| !messages(hub, "evt.roles.question").is_empty())
         .await;
     let running = w.cut(running).await;
     w.h.ack(&first).await;

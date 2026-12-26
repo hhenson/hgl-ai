@@ -176,3 +176,88 @@ async fn deliveries_refused_during_an_unskip_are_read_once_after_it() {
     let reads = script.calls().iter().filter(|c| *c == PR_ISSUE).count();
     assert_eq!(reads, 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_deferred_read_of_a_deleted_item_untracks_it_and_ends() {
+    let (bus, clock) = MemoryHub::scripted();
+    seen_open(&bus).await;
+    let before = bus.stored().len();
+    let script = Arc::new(Scripted::new(API).status(ISSUE, 404).status(PR_ISSUE, 404));
+    let ingress = fixture(Arc::new(bus.connect(ROLE)), provider(script.clone()));
+    let repo = &ingress.repos["owner/alpha"];
+
+    // Deleted PR: untracked on the first try and never retried.
+    ingress.defer(repo, 40);
+    ingress.refresh(repo, 40).await;
+    assert_eq!(script.calls(), [PR_ISSUE]);
+    assert!(ingress.deferred.items().is_empty());
+    let left = ingress.hub.doc_keys("doc.forge.open.").await.unwrap();
+    assert_eq!(left.len(), 1);
+
+    // Deleted issue with a transient hub failure on untrack: retries once, then ends.
+    let open_12 = left[0].clone();
+    bus.cut(&open_12, 0);
+    ingress.defer(repo, 12);
+    let mut refresh = std::pin::pin!(ingress.refresh(repo, 12));
+    assert!(futures::poll!(refresh.as_mut()).is_pending());
+    assert_eq!(script.calls(), [PR_ISSUE, ISSUE]);
+    assert_eq!(ingress.hub.doc_keys("doc.forge.open.").await.unwrap(), left);
+    clock.advance(chrono::Duration::seconds(1));
+    refresh.await;
+    assert_eq!(script.calls(), [PR_ISSUE, ISSUE, ISSUE]);
+    assert!(ingress.deferred.items().is_empty());
+    let left = ingress.hub.doc_keys("doc.forge.open.").await.unwrap();
+    assert!(left.is_empty());
+    assert_eq!(bus.stored().len(), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_listed_item_deleted_before_reconcile_reads_it_is_dropped() {
+    let (bus, _) = MemoryHub::scripted();
+    seen_open(&bus).await;
+    let before = bus.stored().len();
+    let ingress = scripted(
+        &bus,
+        Scripted::new(API)
+            .page(OPEN, r#"[{"number":12}]"#, 1, None)
+            .status(ISSUE, 404)
+            .status(PR_ISSUE, 404),
+    );
+    assert!(ingress.reconcile().await.unwrap().is_empty());
+    assert_eq!(bus.stored().len(), before);
+    let left = ingress.hub.doc_keys("doc.forge.open.").await.unwrap();
+    assert!(left.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_explicit_read_of_a_deleted_item_is_refused() {
+    let (bus, _) = MemoryHub::scripted();
+    bus.only("req.forge.override", &["operator"]);
+    let ingress = scripted(&bus, Scripted::new(API).status(ISSUE, 404));
+    let hub = ingress.hub.clone();
+    let now = hub.clock().now();
+    let running = Service::new(ROLE, "test", hub)
+        .boot(now, None)
+        .started(now)
+        .ways(&["read"])
+        .start(read::Reader(ingress))
+        .await
+        .unwrap();
+    let operator = bus.connect("operator");
+    let ask = hgl_ai_kit::Draft::new(
+        "req.forge.override",
+        json!({"way":"read","item":{"repo":"alpha","number":12},"reason":"missing update"}),
+    )
+    .id("read-gone");
+    let hgl_ai_kit::Answer::Reply(reply) = operator
+        .request(ask, now + chrono::Duration::minutes(1))
+        .await
+        .unwrap()
+    else {
+        panic!("missing reply")
+    };
+    assert_eq!(reply.body["state"], "refused", "{:?}", reply.body);
+    let reason = reply.body["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("it is not on the forge"), "{reason}");
+    running.stop().await.unwrap();
+}

@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     cmp::Reverse,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
@@ -79,6 +79,9 @@ struct Held {
     items: BTreeMap<u64, Arc<Entry>>,
     /// How often a label got another name: what was read before one can have the old name.
     renames: u64,
+    /// What was gone from the forge when it was read, since the last page of a full read was
+    /// asked for: that page can still show it.
+    removed: BTreeSet<u64>,
     mark: Option<Mark>,
     /// The start of a full read of which something is still to be copied.
     listed: Option<Time>,

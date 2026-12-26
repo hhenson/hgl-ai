@@ -998,6 +998,212 @@ fn a_readable_directory_is_never_writable_and_can_hold_a_writable_one() {
     }
 }
 
+/// A HOME as the single-user install makes it, with a credential, and the person's own.
+#[cfg(target_os = "macos")]
+fn single_user_home(root: &std::path::Path) -> PathBuf {
+    let home = root.join("stack");
+    for dir in [home.join("single-user"), root.join("person")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for file in [
+        home.join("single-user/credential"),
+        root.join("person/file"),
+    ] {
+        std::fs::write(file, "private").unwrap();
+    }
+    home
+}
+
+// What the single-user install asks of cap before it starts a service (hgl-ai#5423).
+#[cfg(target_os = "macos")]
+#[test]
+fn a_single_user_stack_hides_its_credential_the_person_and_launchctl() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = single_user_home(&root);
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let script = r#"for file do
+    if (cat "$file") >/dev/null 2>&1; then exit 11; fi
+done
+code=0
+/bin/launchctl version >/dev/null 2>&1 || code=$?
+test "$code" = 126 || exit 12
+echo ok > "$WORK/out""#;
+    let script = format!("WORK=$1; shift; {script}");
+    for profile in [
+        "seat",
+        "implementor",
+        "reviewer",
+        "build",
+        "test",
+        "fetch",
+        "source",
+    ] {
+        let (credential, person) = (
+            home.join("single-user/credential"),
+            root.join("person/file"),
+        );
+        let args = [
+            "1G",
+            "--profile",
+            profile,
+            "--writable",
+            work.to_str().unwrap(),
+            "--",
+            "/bin/sh",
+            "-ceu",
+            &script,
+            "sh",
+            work.to_str().unwrap(),
+            credential.to_str().unwrap(),
+            person.to_str().unwrap(),
+        ];
+        let out = cap(&args)
+            .env("HOME", &home)
+            .current_dir(&work)
+            .output()
+            .unwrap();
+        if checked_sandbox_run(&args, &out) {
+            std::fs::remove_file(work.join("out")).unwrap();
+        }
+    }
+}
+
+// A plain cap in the run is under the rules itself and can read no process.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_plain_cap_works_inside_a_single_user_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = single_user_home(&root);
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let bin = binary();
+    // The worker holds the output open, so the substitution ends only once it is gone.
+    // Nobody writes to the fifo: a reader of it ends by a signal alone.
+    let script = r#"mkfifo hold
+"$1" cap 64M -- /bin/sh -c 'exit 0' 2>clean || exit 11
+code=0
+"$1" cap 64M -- /bin/sh -c 'exit 7' 2>failed || code=$?
+test "$code" = 7 || exit 12
+out=$("$1" cap 64M -- /bin/sh -c '/bin/cat hold & echo started' 2>left) || exit 13
+test "$out" = started || exit 14
+code=0
+"$1" cap 64M -- /bin/sh -c 'kill -TERM $PPID; exec /bin/cat hold' 2>stopped || code=$?
+test "$code" = 143 || exit 15"#;
+    let args = [
+        "1G",
+        // Only a guard against a worker that is never stopped.
+        "--time",
+        "120s",
+        "--profile",
+        "implementor",
+        "--writable",
+        work.to_str().unwrap(),
+        "--",
+        "/bin/sh",
+        "-c",
+        script,
+        "sh",
+        bin.to_str().unwrap(),
+    ];
+    let out = cap(&args)
+        .env("HOME", &home)
+        .current_dir(&work)
+        .output()
+        .unwrap();
+    if !checked_sandbox_run(&args, &out) {
+        return;
+    }
+    for (name, status, stopped) in [
+        ("clean", 0, false),
+        ("failed", 7, false),
+        ("left", 0, false),
+        ("stopped", 143, true),
+    ] {
+        let text = std::fs::read_to_string(work.join(name)).unwrap();
+        let result: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(result["cap"], "result", "{name}: {text}");
+        assert_eq!(result["status"], status, "{name}: {text}");
+        assert_eq!(result["stopped"], stopped, "{name}: {text}");
+    }
+}
+
+// The rules deny process information to the run, not to cap, which is outside them.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_memory_limit_holds_under_the_single_user_rules() {
+    if hgl_ai_cap::seatbelt::probe::is_confined().unwrap() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let home = single_user_home(&dir.path().canonicalize().unwrap());
+    let exe = std::env::current_exe().unwrap();
+    // The process over the limit is a child of the command.
+    let args = [
+        "16M",
+        "--no-address-limit",
+        "--profile",
+        "build",
+        "--readable",
+        exe.parent().unwrap().to_str().unwrap(),
+        "--",
+        "/bin/sh",
+        "-c",
+        r#"exec 2>/dev/null; "$1" --exact resident_helper; exit 3"#,
+        "sh",
+        exe.to_str().unwrap(),
+    ];
+    let out = cap(&args)
+        .env("HOME", &home)
+        .env("CAP_RESIDENT_HELPER", "1")
+        .current_dir(exe.parent().unwrap())
+        .output()
+        .unwrap();
+    let record = check(&args, &out);
+    assert_eq!(record["exit"], 137, "{record}");
+    assert_eq!(record["result"]["memory_limit"], true, "{record}");
+}
+
+// A seat reaches its turn's bridge on loopback, and no other service of the person.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_single_user_seat_reaches_only_its_endpoint_on_loopback() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = single_user_home(&root);
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let listen = || std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let (bridge, other) = (listen(), listen());
+    let port = |l: &std::net::TcpListener| l.local_addr().unwrap().port().to_string();
+    let (reached, refused) = (port(&bridge), port(&other));
+    let script = r#"(exec 3<>"/dev/tcp/127.0.0.1/$1") || exit 11
+if (exec 3<>"/dev/tcp/127.0.0.1/$2") 2>/dev/null; then exit 12; fi"#;
+    let args = [
+        "1G",
+        "--profile",
+        "implementor",
+        "--writable",
+        work.to_str().unwrap(),
+        "--",
+        "/bin/bash",
+        "-c",
+        script,
+        "bash",
+        &reached,
+        &refused,
+    ];
+    let out = cap(&args)
+        .env("HOME", &home)
+        .env("HGL_AI_NOTE_ENDPOINT", format!("127.0.0.1:{reached}"))
+        .current_dir(&work)
+        .output()
+        .unwrap();
+    checked_sandbox_run(&args, &out);
+}
+
 // The Rust of a Mac build home (hgl-ai#4540): `$HOME/toolchain` runs under build and
 // test, cannot be changed there, and is refused under fetch and source. A link
 // grants nothing.
@@ -3338,4 +3544,773 @@ fn a_sandboxed_command_that_cannot_start_is_an_error() {
         [126, 127].contains(&record["exit"].as_i64().unwrap()),
         "{record}"
     );
+}
+
+#[test]
+fn cap_health_cli_matches_health_v1_contract() {
+    let inputs = inputs::Inputs::new();
+    let mut schemas = Contracts::open(&[inputs.contracts()]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let valid_file = dir.path().join("valid-host.toml");
+    let invalid_file = dir.path().join("invalid-host.toml");
+
+    std::fs::write(
+        &valid_file,
+        "[cap]\n\
+         total_gib = 256\n\
+         count_percent = 50\n\
+         reserve_gib = 16\n\
+         start_percent = 20\n\
+         block_for = \"120s\"\n\
+         recheck = \"3s\"\n\
+         report_every = \"2m\"\n\
+         slice_wait = \"2s\"\n\
+         socket_calls = 64\n\
+         census_limit = \"45s\"\n\
+         census_retries = 4\n",
+    )
+    .unwrap();
+    std::fs::write(&invalid_file, "[cap]\ntotal_gib = 0\n").unwrap();
+
+    // Valid settings with `--json` and explicit `--host-file`.
+    // Derive the expected exit status from reported checks so settings and schema
+    // validation still run if the live platform sandbox is degraded (e.g. Landlock ABI < 6).
+    let out = Command::new(binary())
+        .args(["cap", "health", "--json", "--host-file"])
+        .arg(&valid_file)
+        .output()
+        .unwrap();
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let errors = schemas.check("health.v1", &value);
+    assert!(errors.is_empty(), "{errors:?}: {value}");
+    assert_eq!(value["unit"], "cap");
+    assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
+    let checks = value["checks"].as_array().unwrap();
+    let live_any_fail = checks.iter().any(|c| c["level"] == "fail");
+    assert_eq!(
+        out.status.code(),
+        Some(if live_any_fail { 1 } else { 0 }),
+        "stdout={value} stderr={}",
+        err(&out)
+    );
+    assert_eq!(out.stderr.is_empty(), !live_any_fail, "{}", err(&out));
+    let find = |name: &str| checks.iter().find(|c| c["name"] == name).unwrap();
+    let settings = find("settings");
+    assert_eq!(settings["level"], "ok");
+    let detail = settings["detail"].as_str().unwrap();
+    for expected in [
+        "total_gib=256",
+        "count_percent=50",
+        "reserve_gib=16",
+        "start_percent=20",
+        "block_for=2m",
+        "recheck=3s",
+        "report_every=2m",
+        "slice_wait=2s",
+        "socket_calls=64",
+        "census_limit=45s",
+        "census_retries=4",
+    ] {
+        assert!(detail.contains(expected), "{expected}: {detail}");
+    }
+    assert!(checks.iter().any(|c| c["name"] == "method"));
+    #[cfg(target_os = "linux")]
+    for name in ["landlock", "seccomp", "sockets"] {
+        assert!(checks.iter().any(|c| c["name"] == name), "missing {name}");
+    }
+    #[cfg(target_os = "macos")]
+    assert!(checks.iter().any(|c| c["name"] == "seatbelt"));
+
+    // Human-readable output without `--json`.
+    let human = Command::new(binary())
+        .args(["cap", "health", "--host-file"])
+        .arg(&valid_file)
+        .output()
+        .unwrap();
+    assert_eq!(
+        human.status.code(),
+        Some(if live_any_fail { 1 } else { 0 }),
+        "{}",
+        err(&human)
+    );
+    assert_eq!(human.stderr.is_empty(), !live_any_fail, "{}", err(&human));
+    let text = String::from_utf8(human.stdout).unwrap();
+    assert!(text.starts_with("cap "), "{text}");
+    assert!(text.contains("\nok   settings: "), "{text}");
+
+    // Fallback to HGL_AI_HOST_FILE when --host-file is omitted.
+    let via_env = Command::new(binary())
+        .args(["cap", "health", "--json"])
+        .env(hgl_ai_kit::settings::HOST_FILE_ENV, &valid_file)
+        .output()
+        .unwrap();
+    let env_val: Value = serde_json::from_slice(&via_env.stdout).unwrap();
+    assert!(schemas.check("health.v1", &env_val).is_empty());
+    let env_fail = env_val["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["level"] == "fail");
+    assert_eq!(
+        via_env.status.code(),
+        Some(if env_fail { 1 } else { 0 }),
+        "{}",
+        err(&via_env)
+    );
+    let env_detail = env_val["checks"][0]["detail"].as_str().unwrap();
+    assert!(env_detail.contains("total_gib=256"));
+
+    // Leading `--json` forms (CLI front and deploy command_health).
+    for argv in [&["--json", "cap", "health"][..], &["--json", "health"][..]] {
+        let out = Command::new(binary())
+            .args(argv)
+            .arg("--host-file")
+            .arg(&valid_file)
+            .output()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(schemas.check("health.v1", &v).is_empty(), "{argv:?}: {v}");
+        let any_fail = v["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["level"] == "fail");
+        assert_eq!(
+            out.status.code(),
+            Some(if any_fail { 1 } else { 0 }),
+            "{argv:?}: {}",
+            err(&out)
+        );
+    }
+
+    // Invalid [cap] settings: exit 1, valid health.v1 JSON with failing settings check.
+    let bad_json = Command::new(binary())
+        .args(["cap", "health", "--json", "--host-file"])
+        .arg(&invalid_file)
+        .output()
+        .unwrap();
+    assert_eq!(bad_json.status.code(), Some(1));
+    assert!(!bad_json.stderr.is_empty());
+    let bad_val: Value = serde_json::from_slice(&bad_json.stdout).unwrap();
+    let errors = schemas.check("health.v1", &bad_val);
+    assert!(errors.is_empty(), "{errors:?}: {bad_val}");
+    assert_eq!(bad_val["checks"][0]["name"], "settings");
+    assert_eq!(bad_val["checks"][0]["level"], "fail");
+    assert!(bad_val["checks"][0]["fix"].is_string());
+
+    // Invalid [cap] settings without `--json`: exit 1, shows FAIL line and fix.
+    let bad_human = Command::new(binary())
+        .args(["cap", "health", "--host-file"])
+        .arg(&invalid_file)
+        .output()
+        .unwrap();
+    assert_eq!(bad_human.status.code(), Some(1));
+    let bad_text = String::from_utf8(bad_human.stdout).unwrap();
+    assert!(bad_text.contains("\nFAIL settings: "), "{bad_text}");
+    assert!(bad_text.contains("; fix: "), "{bad_text}");
+
+    // Unknown flag to `cap health` returns usage exit 2.
+    let usage = Command::new(binary())
+        .args(["cap", "health", "--no-such-flag"])
+        .output()
+        .unwrap();
+    assert_eq!(usage.status.code(), Some(2));
+    assert!(usage.stdout.is_empty());
+    let usage_err = err(&usage);
+    assert!(usage_err.starts_with("hgl-ai cap: "), "{usage_err}");
+
+    // Without `--profile`, no `profile` check is emitted.
+    assert!(checks.iter().all(|c| c["name"] != "profile"));
+
+    // `--profile NAME` (before or after `health`) adds a `profile` check in health.v1.
+    for (argv, expected_name) in [
+        (
+            &["cap", "health", "--json", "--profile", "build"][..],
+            "build",
+        ),
+        (
+            &["cap", "--profile=source", "health", "--json"][..],
+            "source",
+        ),
+    ] {
+        let out = Command::new(binary())
+            .args(argv)
+            .arg("--host-file")
+            .arg(&valid_file)
+            .output()
+            .unwrap();
+        let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let errors = schemas.check("health.v1", &val);
+        assert!(errors.is_empty(), "{argv:?}: {errors:?}: {val}");
+        let list = val["checks"].as_array().unwrap();
+        let any_fail = list.iter().any(|c| c["level"] == "fail");
+        assert_eq!(
+            out.status.code(),
+            Some(if any_fail { 1 } else { 0 }),
+            "{argv:?}: stdout={val} stderr={}",
+            err(&out)
+        );
+        let profile_check = list.iter().find(|c| c["name"] == "profile").unwrap();
+        let detail = profile_check["detail"].as_str().unwrap();
+        assert!(detail.contains(expected_name), "{profile_check}");
+        #[cfg(target_os = "macos")]
+        if hgl_ai_cap::seatbelt::probe::is_confined().unwrap_or(false) {
+            assert_eq!(profile_check["level"], "fail", "{profile_check}");
+            assert_eq!(out.status.code(), Some(1));
+        }
+    }
+
+    // Invalid `--profile` name returns usage exit 2.
+    for argv in [
+        &["cap", "health", "--profile", "no-such-profile"][..],
+        &["cap", "--profile=no-such-profile", "health"][..],
+    ] {
+        let bad = Command::new(binary()).args(argv).output().unwrap();
+        assert_eq!(bad.status.code(), Some(2), "{argv:?}: {}", err(&bad));
+        assert!(bad.stdout.is_empty(), "{argv:?}");
+        assert!(err(&bad).starts_with("hgl-ai cap: "), "{argv:?}");
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn cap_health_detects_outer_seccomp_and_nonblocking_bus_and_nonexec_systemd_run() {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::process::CommandExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let host_file = dir.path().join("host.toml");
+    std::fs::write(&host_file, "[cap]\n").unwrap();
+
+    // 1. An outer seccomp filter returning EINVAL on SYS_seccomp fails the seccomp check
+    // even though /proc/self/status still shows Seccomp: 2 and a positive filter count.
+    let op = |code: u32, k: u32, jf: u8| libc::sock_filter {
+        code: code as u16,
+        jt: 0,
+        jf,
+        k,
+    };
+    let block_seccomp = [
+        op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+        op(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            libc::SYS_seccomp as u32,
+            1,
+        ),
+        op(
+            libc::BPF_RET | libc::BPF_K,
+            libc::SECCOMP_RET_ERRNO | libc::EINVAL as u32,
+            0,
+        ),
+        op(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0),
+    ];
+    let mut cmd = Command::new(binary());
+    cmd.args(["cap", "health", "--json", "--host-file"])
+        .arg(&host_file);
+    // SAFETY: only prctl in the child on a filter owned by the closure.
+    unsafe {
+        cmd.pre_exec(move || {
+            let program = libc::sock_fprog {
+                len: block_seccomp.len() as u16,
+                filter: block_seccomp.as_ptr().cast_mut(),
+            };
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0
+                || libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", err(&out));
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let checks = val["checks"].as_array().unwrap();
+    let seccomp = checks.iter().find(|c| c["name"] == "seccomp").unwrap();
+    assert_eq!(seccomp["level"], "fail", "{seccomp}");
+    assert!(seccomp["detail"].as_str().unwrap().contains("SYS_seccomp"));
+    let sockets = checks.iter().find(|c| c["name"] == "sockets").unwrap();
+    assert_eq!(sockets["level"], "warn", "{sockets}");
+    let d = sockets["detail"].as_str().unwrap();
+    if d.contains("PIDFD_THREAD supported") {
+        assert!(d.contains("listener"), "{sockets}");
+    } else {
+        assert!(d.contains("PIDFD_THREAD unavailable"), "{sockets}");
+    }
+
+    // 2. Non-executable `systemd-run` on PATH reports rlimit (not scope).
+    let bin_dir = dir.path().join("bin");
+    std::fs::create_dir(&bin_dir).unwrap();
+    let fake_sr = bin_dir.join("systemd-run");
+    std::fs::write(&fake_sr, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&fake_sr, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let out = Command::new(binary())
+        .args(["cap", "health", "--json", "--host-file"])
+        .arg(&host_file)
+        .env("PATH", &bin_dir)
+        .output()
+        .unwrap();
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let method = val["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "method")
+        .unwrap();
+    assert_eq!(method["level"], "warn", "{method}");
+    let method_detail = method["detail"].as_str().unwrap();
+    assert!(method_detail.contains("not executable"), "{method}");
+
+    // 3. A listening bus socket with a full accept queue must not hang `cap health`.
+    if confined() {
+        return;
+    }
+    std::fs::set_permissions(&fake_sr, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bus_path = dir.path().join("bus");
+    if bus_path.as_os_str().as_bytes().len() >= 107 {
+        return;
+    }
+    let make_addr = |p: &Path| {
+        // SAFETY: zeroed sockaddr_un is valid.
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let bytes = p.as_os_str().as_bytes();
+        for (dst, &src) in addr.sun_path.iter_mut().zip(bytes) {
+            *dst = src as libc::c_char;
+        }
+        let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+        (addr, len as libc::socklen_t)
+    };
+    // SAFETY: creating a local Unix listener for this test.
+    let listen_fd =
+        unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    assert!(listen_fd >= 0);
+    // SAFETY: listen_fd is a fresh descriptor.
+    let listener = unsafe { OwnedFd::from_raw_fd(listen_fd) };
+    let (addr, len) = make_addr(&bus_path);
+    // SAFETY: valid sockaddr_un and open socket.
+    assert_eq!(
+        unsafe {
+            libc::bind(
+                listener.as_raw_fd(),
+                (&raw const addr).cast::<libc::sockaddr>(),
+                len,
+            )
+        },
+        0
+    );
+    // SAFETY: open bound socket with backlog 1.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
+    let mut clients = Vec::new();
+    for _ in 0..8 {
+        // SAFETY: nonblocking client socket to fill the accept queue.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        assert!(fd >= 0);
+        // SAFETY: fd is a fresh descriptor.
+        let client = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: valid sockaddr_un and open socket.
+        let rc = unsafe {
+            libc::connect(
+                client.as_raw_fd(),
+                (&raw const addr).cast::<libc::sockaddr>(),
+                len,
+            )
+        };
+        if rc == 0 {
+            clients.push(client);
+        } else {
+            break;
+        }
+    }
+    let out = Command::new(binary())
+        .args(["cap", "health", "--json", "--host-file"])
+        .arg(&host_file)
+        .env("PATH", &bin_dir)
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .output()
+        .unwrap();
+    drop(clients);
+    drop(listener);
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let method = val["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "method")
+        .unwrap();
+    assert_eq!(method["level"], "warn", "{method}");
+    let detail = method["detail"].as_str().unwrap();
+    assert!(detail.contains("unconfirmed"), "{method}");
+    assert!(detail.contains("busy"), "{method}");
+    assert!(!detail.starts_with("rlimit"), "{method}");
+}
+
+#[test]
+fn cap_dry_run_prints_plan_and_never_executes_command() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let work = root.join("work");
+    let src = root.join("src");
+    let sock = work.join("sock");
+    let marker = root.join("ran");
+    for path in [&work, &src, &sock] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let work_s = work.to_str().unwrap();
+    let src_s = src.to_str().unwrap();
+    let sock_s = sock.to_str().unwrap();
+    let marker_s = marker.to_str().unwrap();
+    let confined_macos =
+        cfg!(target_os = "macos") && hgl_ai_cap::seatbelt::probe::is_confined().unwrap();
+
+    // Unsandboxed --dry-run --json works everywhere (even with a missing TMPDIR) and never runs CMD.
+    let missing_tmp = root.join("no-such-tmpdir");
+    let plain = cap(&[
+        "1G",
+        "--dry-run",
+        "--json",
+        "--",
+        "sh",
+        "-c",
+        r#"touch "$1""#,
+        "sh",
+        marker_s,
+    ])
+    .env("TMPDIR", &missing_tmp)
+    .output()
+    .unwrap();
+    assert!(plain.status.success(), "{}", err(&plain));
+    assert!(plain.stderr.is_empty(), "{}", err(&plain));
+    assert!(!marker.exists(), "dry-run must never execute CMD");
+    let plain_val: Value = serde_json::from_slice(&plain.stdout).unwrap();
+    assert!(plain_val["sandbox"].is_null());
+    let plain_method = plain_val["method"].as_str().unwrap();
+    assert!(matches!(plain_method, "scope" | "rlimit"));
+    assert_eq!(plain_val["limits"]["rlimit_address_limit"], true);
+    assert_eq!(
+        plain_val["limits"]["address_limit"],
+        plain_method == "rlimit"
+    );
+
+    // Non-UTF-8 argv bytes stay distinct from literal U+FFFD in both JSON and human output.
+    let raw_arg = std::ffi::OsStr::from_bytes(b"a\xffb");
+    let rep_arg = "a\u{FFFD}b";
+    let non_utf8_json = cap(&["1G", "--dry-run", "--json", "--", "/bin/echo"])
+        .arg(raw_arg)
+        .arg(rep_arg)
+        .output()
+        .unwrap();
+    assert!(non_utf8_json.status.success(), "{}", err(&non_utf8_json));
+    let nu_val: Value = serde_json::from_slice(&non_utf8_json.stdout).unwrap();
+    assert_eq!(nu_val["command"]["argv"][1]["bytes_hex"], "61ff62");
+    assert_eq!(nu_val["command"]["argv"][2], rep_arg);
+    let non_utf8_human = cap(&["1G", "--dry-run", "--", "/bin/echo"])
+        .arg(raw_arg)
+        .arg(rep_arg)
+        .output()
+        .unwrap();
+    assert!(non_utf8_human.status.success(), "{}", err(&non_utf8_human));
+    let nu_text = String::from_utf8(non_utf8_human.stdout).unwrap();
+    assert!(nu_text.contains(r#"b"a\xffb""#), "{nu_text}");
+    assert!(nu_text.contains("\"a\u{FFFD}b\""), "{nu_text}");
+
+    // Human-readable and JSON sandboxed --dry-run (or nested Seatbelt refusal on confined macOS).
+    let mut human_args = vec![
+        "2G",
+        "--time",
+        "2m",
+        "--kill-after",
+        "15s",
+        "--no-address-limit",
+        "--soft",
+        "1G",
+        "--soft-time",
+        "30s",
+        "--profile",
+        "build",
+        "--writable",
+        work_s,
+        "--readable",
+        src_s,
+        "--terminal",
+        "--dry-run",
+    ];
+    #[cfg(target_os = "linux")]
+    let mut sockets_active = true;
+    #[cfg(not(target_os = "linux"))]
+    let sockets_active = false;
+    #[cfg(target_os = "linux")]
+    human_args.extend(["--sockets", sock_s]);
+    human_args.extend(["--", "sh", "-c", r#"touch "$1""#, "sh", marker_s]);
+    #[cfg(target_os = "linux")]
+    let mut human_out = cap(&human_args).output().unwrap();
+    #[cfg(not(target_os = "linux"))]
+    let human_out = cap(&human_args).output().unwrap();
+    assert!(!marker.exists(), "dry-run must never execute CMD");
+    #[cfg(target_os = "linux")]
+    if refused_by_an_old_kernel(&human_args, &human_out) {
+        sockets_active = false;
+        let idx = human_args.iter().position(|a| *a == "--sockets").unwrap();
+        human_args.drain(idx..idx + 2);
+        human_out = cap(&human_args).output().unwrap();
+        assert!(!marker.exists(), "dry-run must never execute CMD");
+    }
+    if confined_macos {
+        assert_eq!(human_out.status.code(), Some(1));
+        assert!(human_out.stdout.is_empty());
+        assert!(
+            err(&human_out).contains("cannot apply a nested Seatbelt profile"),
+            "{}",
+            err(&human_out)
+        );
+        return;
+    }
+    assert!(human_out.status.success(), "{}", err(&human_out));
+    assert!(human_out.stderr.is_empty(), "{}", err(&human_out));
+    let human = String::from_utf8(human_out.stdout).unwrap();
+    assert!(human.contains("dry-run: hgl-ai cap"), "{human}");
+    assert!(human.contains("memory: 2G (2147483648 bytes,"), "{human}");
+    assert!(human.contains("time: 2m (kill-after: 15s)"), "{human}");
+    assert!(human.contains("soft: memory=1G, time=30s"), "{human}");
+    assert!(
+        human.contains("sandbox: profile=build role=builder-step"),
+        "{human}"
+    );
+    assert!(human.contains(&format!("{work_s:?}")), "{human}");
+    assert!(human.contains(&format!("{src_s:?}")), "{human}");
+    if sockets_active {
+        assert!(human.contains(&format!("{sock_s:?}")), "{human}");
+    }
+
+    // Structured --dry-run --json prints valid JSON and never runs CMD.
+    let mut json_args = vec!["--json"];
+    json_args.extend(human_args);
+    let json_out = cap(&json_args).output().unwrap();
+    assert!(json_out.status.success(), "{}", err(&json_out));
+    assert!(json_out.stderr.is_empty(), "{}", err(&json_out));
+    assert!(!marker.exists(), "dry-run --json must never execute CMD");
+    let val: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(val["dry_run"], true);
+    assert!(matches!(val["method"].as_str(), Some("scope" | "rlimit")));
+    assert_eq!(val["limits"]["mem_bytes"], 2u64 << 30);
+    assert_eq!(val["limits"]["mem"], "2G");
+    assert_eq!(val["limits"]["time_secs"], 120);
+    assert_eq!(val["limits"]["kill_after_secs"], 15);
+    assert_eq!(val["limits"]["address_limit"], false);
+    assert_eq!(val["limits"]["rlimit_address_limit"], false);
+    assert_eq!(val["limits"]["soft"]["memory_bytes"], 1u64 << 30);
+    assert_eq!(val["limits"]["soft"]["memory"], "1G");
+    assert_eq!(val["limits"]["soft"]["time_secs"], 30);
+    assert_eq!(val["limits"]["soft"]["time"], "30s");
+    assert!(val["admission"]["mode"].is_string());
+    assert_eq!(val["sandbox"]["profile"], "build");
+    assert_eq!(val["sandbox"]["role"], "builder-step");
+    assert_eq!(val["sandbox"]["writable"], json!([work_s]));
+    assert_eq!(val["sandbox"]["readable"], json!([src_s]));
+    assert_eq!(val["sandbox"]["terminal_flag"], true);
+    assert_eq!(val["sandbox"]["terminal"], true);
+    if sockets_active {
+        assert_eq!(val["sandbox"]["sockets"], sock_s);
+    } else {
+        assert!(val["sandbox"]["sockets"].is_null());
+    }
+    let want_argv = json!(["sh", "-c", r#"touch "$1""#, "sh", marker_s]);
+    assert_eq!(val["command"]["argv"], want_argv);
+
+    // --terminal alone selects the seat sandbox profile.
+    let term = cap(&["1G", "--dry-run", "--json", "--terminal", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(term.status.success(), "{}", err(&term));
+    let term_val: Value = serde_json::from_slice(&term.stdout).unwrap();
+    assert_eq!(term_val["sandbox"]["profile"], "seat");
+    assert_eq!(term_val["sandbox"]["terminal_flag"], true);
+    assert_eq!(term_val["sandbox"]["terminal"], true);
+}
+
+#[test]
+fn cap_dry_run_rejects_invalid_flags_and_refused_sandbox_combinations() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let work = root.join("work");
+    let inside = work.join("inside");
+    let outside = root.join("outside");
+    let link = root.join("link");
+    for path in [&inside, &outside] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    std::os::unix::fs::symlink(&work, &link).unwrap();
+    let work_s = work.to_str().unwrap();
+    let inside_s = inside.to_str().unwrap();
+    let outside_s = outside.to_str().unwrap();
+    let link_s = link.to_str().unwrap();
+    let confined_macos =
+        cfg!(target_os = "macos") && hgl_ai_cap::seatbelt::probe::is_confined().unwrap();
+
+    let assert_refused = |args: &[&str], expected: &str| {
+        let out = cap(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", err(&out));
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let stderr = err(&out);
+        assert!(stderr.starts_with("hgl-ai cap: "), "{args:?}: {stderr}");
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+    };
+    let sock_outside_err = if cfg!(target_os = "linux") {
+        "not inside a writable"
+    } else {
+        "Linux only"
+    };
+    let sock_source_err = if cfg!(target_os = "linux") {
+        "source profile has no sockets"
+    } else {
+        "Linux only"
+    };
+    let overlap_read_err = if confined_macos {
+        "cannot apply a nested Seatbelt profile"
+    } else {
+        "readable directory is inside a writable one"
+    };
+    let overlap_fetch_err = if confined_macos {
+        "cannot apply a nested Seatbelt profile"
+    } else {
+        "fetch writes overlap the checkout"
+    };
+
+    // Refused sandbox profile/path combinations exit 1 with an error on stderr.
+    assert_refused(
+        &[
+            "1G",
+            "--dry-run",
+            "--profile",
+            "fetch",
+            "--terminal",
+            "--",
+            "true",
+        ],
+        "fetch profile has no terminals",
+    );
+    assert_refused(
+        &[
+            "1G",
+            "--dry-run",
+            "--profile",
+            "source",
+            "--terminal",
+            "--",
+            "true",
+        ],
+        "source profile has no terminals",
+    );
+    assert_refused(
+        &[
+            "1G",
+            "--dry-run",
+            "--writable",
+            work_s,
+            "--readable",
+            inside_s,
+            "--",
+            "true",
+        ],
+        overlap_read_err,
+    );
+    assert_refused(
+        &[
+            "1G",
+            "--dry-run",
+            "--profile",
+            "fetch",
+            "--readable",
+            work_s,
+            "--writable",
+            inside_s,
+            "--",
+            "true",
+        ],
+        overlap_fetch_err,
+    );
+    assert_refused(
+        &[
+            "1G",
+            "--dry-run",
+            "--writable",
+            work_s,
+            "--sockets",
+            outside_s,
+            "--",
+            "true",
+        ],
+        sock_outside_err,
+    );
+    assert_refused(
+        &[
+            "1G",
+            "--dry-run",
+            "--profile",
+            "source",
+            "--writable",
+            work_s,
+            "--sockets",
+            inside_s,
+            "--",
+            "true",
+        ],
+        sock_source_err,
+    );
+    assert_refused(
+        &["1G", "--dry-run", "--writable", link_s, "--", "true"],
+        "expected a real Seatbelt grant directory",
+    );
+
+    // Fetch refuses TMPDIR set inside a readable checkout without creating any directory.
+    let tmp_overlap = cap(&[
+        "1G",
+        "--dry-run",
+        "--profile",
+        "fetch",
+        "--readable",
+        work_s,
+        "--",
+        "true",
+    ])
+    .env("TMPDIR", &inside)
+    .output()
+    .unwrap();
+    assert_eq!(tmp_overlap.status.code(), Some(1), "{}", err(&tmp_overlap));
+    assert!(tmp_overlap.stdout.is_empty());
+    assert!(
+        err(&tmp_overlap).contains(overlap_fetch_err),
+        "{}",
+        err(&tmp_overlap)
+    );
+    assert_eq!(std::fs::read_dir(&inside).unwrap().count(), 0);
+
+    // Usage errors exit 2, including --json without --dry-run.
+    let assert_usage = |args: &[&str]| {
+        let out = cap(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", err(&out));
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(err(&out).starts_with("hgl-ai cap: "), "{args:?}");
+    };
+    assert_usage(&["1G", "--json", "--", "true"]);
+    assert_usage(&["lots", "--dry-run", "--", "true"]);
+    assert_usage(&["1G", "--dry-run", "--profile", "unknown", "--", "true"]);
+
+    // Nonexistent target command exits 127.
+    let missing = cap(&["1G", "--dry-run", "--", "hgl-ai-no-such-command"])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(127));
+    assert!(missing.stdout.is_empty());
+    assert!(err(&missing).contains("command not found"));
 }

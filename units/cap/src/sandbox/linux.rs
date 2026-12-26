@@ -39,6 +39,24 @@ pub(super) struct Rules {
     network: bool,
 }
 
+/// Query the kernel's Landlock ABI version without creating a ruleset.
+pub(crate) fn landlock_abi() -> io::Result<u32> {
+    // SAFETY: NULL attr with size 0 and LANDLOCK_CREATE_RULESET_VERSION queries
+    // the highest supported ABI version without modifying process state.
+    let abi = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<landlock_ruleset_attr>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION as libc::c_uint,
+        )
+    };
+    if abi < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    u32::try_from(abi).map_err(|_| io::Error::other("invalid Landlock ABI version"))
+}
+
 // Pin the regular file itself. A replacement link must not redirect the grant.
 pub(super) fn open_login_file(path: &Path) -> io::Result<File> {
     let file = File::options()

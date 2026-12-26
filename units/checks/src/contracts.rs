@@ -38,7 +38,9 @@ const SCHEMA: &str = ".schema.json";
 
 pub fn run(ctx: &Ctx) -> Result<Done> {
     let options = Options::parse(ctx, true)?;
-    check(&Input::read(ctx, &options, false)?)?.finish()
+    check(&Input::read(ctx, &options, false)?)?
+        .only(&options.rules)
+        .finish()
 }
 
 /// The contract's id and the kind of file, from a path under `contracts/`:

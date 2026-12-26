@@ -349,8 +349,17 @@ A later debugger or test-writer ask reserves its current binding by ask ID.
 Opening the ask transfers the slot to the task row in one pool revision.
 Completion or cancellation releases only the matching ask. The task row
 keeps ended IDs per helper until closure so replay cannot take the slot
-again. Tests exercise the reservation methods directly until ask routing
-is wired.
+again. If the mix has no row with an account for the helper's role, or none for
+the task's class, the reservation fails with `NotInMix` before any limit is looked at
+(#4333), since no wait ends with that ask served. Tests exercise the
+reservation methods directly until ask routing is wired.
+
+The coordinator reads each `evt.roles.asked`. If the mix lacks the role in that
+sense, it publishes one decision, rule `helper-not-in-mix`, and sends the asker
+one `note.report.v3` with the reason. That ends the wait and starts the asker's
+turn, with no time limit. An ask that the mix can serve is not routed yet: the
+bridge ends its wait after `helper_report_s`. An ask in a repository that is only
+followed is left alone.
 
 Run `sh ci/v3-gate.sh --hub coordinator` on Linux. Tests use the kit in
 memory with kit seat parts for worker messages. The integration tier runs
@@ -423,6 +432,26 @@ does not end, the way past it depends on its note (Ways out in the bridge's READ
   bridge has taken in yet, as one sent while the seat's bridge was away: start that
   bridge, or `drop` the note by the ID that `triage` shows, with `--at none`.
 
+`hgl-ai coordinator triage [--repo REPO] [--json]` inspects per-repository triage
+state from `doc.coordinator.triage.*` (also accepting `triage` without the leading
+`coordinator` group word, #5575). It reads `doc.coordinator.triage.*` via
+`doc_keys` and `doc_get`, skips deleted or absent keys, filters by `--repo REPO`
+when supplied, and sorts deterministically by repository name. Unreadable or
+invalid documents are surfaced clearly without hiding other repositories.
+
+Plain text prints a table of repository, state (`idle`, `in-flight`, or
+`ended (<how>)`), seat, trigger, last pass timestamp, end timestamp, open-issue
+count since the last pass, and note ID, sanitized via `redact::line`, or
+`no triage state` when none match. Unfamiliar `cause` and `ended.how` labels are
+normalized to `other` per `doc.coordinator.triage.v1`. `--json` returns
+`{"triage": [...], "errors": [...]}` with each record's `revision`, `state`,
+`in_flight`, `opened_count`, `opened`, and `pass`. It connects through the turn's
+relay where set, else `[coordinator.hub]` or `[hub]` of the host file (live
+turn-relay reads of `doc.coordinator.triage.*` also require bridge relay access;
+tracked separately in #5587). `--request`, duplicate global flags (`--json`,
+`--host-file`), duplicate or invalid `--repo`, and unknown arguments fail with a
+usage error before reading files, standard input, or the hub.
+
 ## The state of each account
 
 `doc.coordinator.accounts` says for each account of the rules, and each model
@@ -453,6 +482,18 @@ up a decision.
   ask it again.
 - `signed-out` is a login whose newest `evt.bridge.account` says so (#3917). It
   has no `until`: a person must sign in.
+
+`hgl-ai coordinator accounts [--family FAMILY] [--available|--blocked] [--json]`
+reads `doc.coordinator.accounts` (and `doc.rules.rules` for each offered model's
+family) and prints a table of each account's family, host, state (`available` or
+`blocked`), seats (`used/limit` or `used`), and reason, or structured JSON under
+`--json` (#5495). It connects through the turn's relay where set, else `[coordinator.hub]`
+or `[hub]` of the host file. Duplicate flags (including `--json` and `--host-file`)
+and `--request` are rejected as usage errors before reading files, standard input, or
+the hub. When `doc.coordinator.accounts` has not been published yet, it reports that
+clearly and returns `{"at": null, "accounts": []}` under `--json`. `--family` reports
+an error when `doc.rules.rules` cannot be read. Untrusted text and decode errors are
+redacted and escaped with `redact::line`.
 
 ## Live figures
 
@@ -734,7 +775,9 @@ reserved name under `units/`, or a target without a row that has platforms. The
 unit `release` is judged by its row, as each other unit. One
 `escalate` with the rule `area-unserved` gives the reason once the change could
 land. `kit/` and `contracts/` are targets of their own, each served only by a row
-of its name. Nothing else here forbids them. Add the row for `kit` or for
+of its name. A change of `kit/Cargo.toml` or `kit/Cargo.lock` with only
+`units/*/Cargo.lock` is also served by `kit`, as the lander serves it. Nothing
+else here forbids them. Add the row for `kit` or for
 `contracts` only when the builder can pack it (#2689), and for `contracts` also
 when roles can send the designer's read (#2692): with an earlier row an ask ends
 or waits for good (`units/lander/README.md`).
@@ -1632,3 +1675,41 @@ sources at `564092aba6cbcb1e934fbae7079941e4eb86914e`. Differences: one task in
 place of a repository or an ID, EVT in place of the routing stream, no
 `--exceptions`, and no publishing. V2's sidecar test stays behind with the
 sidecar.
+
+## Health check
+
+`hgl-ai coordinator health [--json]` (and `hgl-ai-coordinator health [--json]`)
+checks what `serve` needs offline without connecting to the hub (#5532):
+
+- `settings`: `[coordinator]` of the host file loads cleanly and `bind_seconds > 0`;
+- `credential`: `[coordinator.hub]` credential file exists and is readable;
+- `landing`: `coordinator.landing` exists and parses as `LandingSettings`;
+- `tuning`: `[coordinator.tuning]` validated with the same rules as
+  `Tuning::of_command`, warning when invalid or unknown keys fall back to
+  defaults.
+
+With `--json` it prints `health.v1`; without `--json` it prints
+`coordinator <version>` and one line per check. It exits `0` when no check fails
+(`ok` or `warn`), `1` when any check fails, and `2` on extra arguments,
+`--request`, or duplicate global flags (`--json`, `--host-file`).
+
+## Blocked tasks
+
+`hgl-ai coordinator blocked [--repo REPO] [--json]` lists all currently blocked
+tasks from `doc.coordinator.blocked.*` (also accepting `blocked` without the
+leading `coordinator` group word, #5533). It reads `doc.coordinator.blocked.*`
+via `doc_keys` and `doc_get`, skips withdrawn or absent keys, filters by
+`--repo REPO` when supplied, and sorts deterministically by `(repo, issue)`.
+Unreadable or invalid documents are surfaced clearly without hiding other
+blocked tasks.
+
+Plain text shows each task's `REPO#ISSUE`, revision (`rev N`, for
+`coordinator override unblock --at REV`), item/host/seat/waiver when set, and
+each reason (`code`, `reference`, `since`, `detail`, `clears`), single-line
+sanitized via `redact::line`, or `no blocked tasks` when none match. `--json`
+returns `{"blocked": [...], "errors": [...]}` with each record's `revision`. It
+connects through the turn's relay where set, else `[coordinator.hub]` or
+`[hub]` of the host file (live turn-relay reads of `doc.coordinator.blocked.*`
+also require bridge relay access; tracked separately in #5569). `--request`,
+duplicate global flags (`--json`, `--host-file`), and unknown arguments fail
+with a usage error before reading files, standard input, or the hub.

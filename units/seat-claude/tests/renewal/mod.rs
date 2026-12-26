@@ -27,10 +27,13 @@ fn renewed(n: i64) -> Value {
     sign_in(&format!("access-{n}"), &format!("refresh-{n}"), FAR + n)
 }
 
+fn write_private(path: &Path, text: impl AsRef<[u8]>) {
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
 fn write(dir: &Path, value: &Value) {
-    let file = dir.join(".credentials.json");
-    std::fs::write(&file, value.to_string()).unwrap();
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    write_private(&dir.join(".credentials.json"), value.to_string());
 }
 
 /// The copy in `dir`: a file of its own, for this user alone.
@@ -46,7 +49,7 @@ fn copy(dir: &Path) -> Value {
 fn name(dir: &Path, account: &str) {
     let ids = json!({"accountUuid": account, "organizationUuid": "org"});
     let notes = json!({"oauthAccount": ids}).to_string();
-    std::fs::write(dir.join(".claude.json"), notes).unwrap();
+    write_private(&dir.join(".claude.json"), notes);
 }
 
 /// The account that the vendor names from now on.
@@ -175,7 +178,7 @@ fn a_sign_in_that_a_worker_made_up_never_becomes_the_logins() {
     .enumerate()
     {
         write(&one, made_up);
-        std::fs::write(two.join(".credentials.json.hgl"), made_up.to_string()).unwrap();
+        write_private(&two.join(".credentials.json.hgl"), made_up.to_string());
         h.where_("claude-a", 3);
         for dir in [&login, &one, &two] {
             assert_eq!(copy(dir), real, "{made_up}: {}", dir.display());
@@ -341,11 +344,8 @@ fn a_new_sign_in_goes_to_every_binding() {
     let (one, two) = (h.where_("claude-a", 1), h.where_("claude-a", 2));
     write(&login, &cleared());
     write(&one, &sign_in("x", "y", i64::MAX));
-    std::fs::write(
-        two.join(".credentials.json.hgl"),
-        sign_in("x", "z", i64::MAX).to_string(),
-    )
-    .unwrap();
+    let stale = sign_in("x", "z", i64::MAX).to_string();
+    write_private(&two.join(".credentials.json.hgl"), stale);
     // The person signs in as another account, on purpose (hgl-ai#3835).
     let before = account(&login);
     vendor_names(&h, "another");
@@ -356,27 +356,6 @@ fn a_new_sign_in_goes_to_every_binding() {
     std::fs::write(&file, request.to_string()).unwrap();
     let args = ["login", "--request", file.to_str().unwrap(), "--json"];
     let out = h.call(&args, b"good-code\n");
-    // A login directory of its own needs Linux: elsewhere the sign-in is refused and
-    // nothing is bound or written (hgl-ai#4557; tests/seat.rs tells the two apart too).
-    if !cfg!(target_os = "linux") {
-        assert_eq!(
-            (out.code, &out.result()["code"]),
-            (1, &json!("not-available")),
-            "{}{}",
-            out.stdout,
-            out.stderr
-        );
-        assert_eq!(copy(&login), cleared());
-        assert_eq!(account(&login), before);
-        assert!(login.join("renewal.offer").exists());
-        // Both bindings are as set up above.
-        assert_eq!(copy(&one), sign_in("x", "y", i64::MAX));
-        assert!(!one.join(".credentials.json.hgl").exists());
-        assert_eq!(copy(&two), sign_in("access-0", "refresh-0", FAR));
-        let part = std::fs::read_to_string(two.join(".credentials.json.hgl")).unwrap();
-        assert_eq!(part, sign_in("x", "z", i64::MAX).to_string());
-        return;
-    }
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     for dir in [&login, &one, &two] {
         assert_eq!(copy(dir)["claudeAiOauth"]["accessToken"], "stand-in-access");
@@ -611,7 +590,7 @@ fn a_login_file_that_cannot_be_read_comes_back_from_a_binding() {
         let h = Host::new();
         let login = login(&h, FAR, "refresh-0");
         let (one, two) = (h.where_("claude-a", 1), h.where_("claude-a", 2));
-        std::fs::write(login.join(".credentials.json"), text).unwrap();
+        write_private(&login.join(".credentials.json"), text);
         if forgets {
             assert_eq!(forget(&h, 1).code, 0);
         } else {
@@ -732,7 +711,7 @@ fn a_binding_gets_its_copy_whatever_is_in_its_place() {
     // Stopped after the exchange: the renewed sign-in has the other name.
     std::fs::write(h.root.join("vendor/log"), "renewed\n").unwrap();
     vendor_takes(&h, "refresh-1");
-    std::fs::write(two.join(".credentials.json.hgl"), renewed(1).to_string()).unwrap();
+    write_private(&two.join(".credentials.json.hgl"), renewed(1).to_string());
     // A link to a file that a worker cannot read itself.
     let secret = h.root.join("secret");
     std::fs::write(&secret, renewed(7).to_string()).unwrap();
@@ -766,4 +745,82 @@ fn a_login_without_its_file_stays_signed_out() {
     let out = h.run("claude-a", 1, OPUS, None, "go on");
     let why = out.result()["ended"]["why"].as_str().unwrap();
     assert!(why.contains("not signed in"), "{why}");
+}
+
+/// As on macOS, where the CLI's own renewal wants the keychain (hgl-ai#5426): settle `login`
+/// by the refresh token, on every platform of the tests.
+async fn settle_by_exchange(h: &Host, login: &Path) {
+    use hgl_ai_seat_claude::claude::{Config, renewal};
+    let mut ctx = hgl_ai_kit::command::Ctx::default();
+    ctx.env.insert("HOME".into(), h.root.clone().into());
+    ctx.env.insert("PATH".into(), "/usr/bin:/bin".into());
+    let mut cfg = Config::load(&h.host_file, &ctx).unwrap();
+    cfg.keychain = true;
+    drop(renewal::settle(&cfg, login, renewal::now()).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_renewal_by_the_refresh_token_reaches_the_login_and_its_bindings() {
+    let h = Host::new();
+    let login = login(&h, FAR, "refresh-0");
+    let (one, two) = (h.where_("claude-a", 1), h.where_("claude-a", 2));
+    write(&login, &sign_in("access-0", "refresh-0", ENDED));
+    settle_by_exchange(&h, &login).await;
+    for dir in [&login, &one, &two] {
+        assert_eq!(copy(dir), renewed(1), "{}", dir.display());
+    }
+    assert!(!login.join("renewal").exists());
+    // What a worker's CLI renewed is renewed by the vendor first, here too.
+    vendor_takes(&h, "refresh-w");
+    write(&one, &sign_in("access-w", "refresh-w", FAR + 9));
+    settle_by_exchange(&h, &login).await;
+    assert_eq!(vendor(&h), ["renewed"; 2]);
+    assert!(!login.join("renewal.offer").exists());
+}
+
+/// A refused token is not tried again, and one without an answer is.
+#[tokio::test]
+async fn a_renewal_by_the_refresh_token_tells_a_refusal_from_no_answer() {
+    let h = Host::new();
+    let login = login(&h, ENDED, "refresh-0");
+    let old = copy(&login);
+    let down = h.root.join("vendor/down");
+    std::fs::write(&down, "").unwrap();
+    settle_by_exchange(&h, &login).await;
+    assert_eq!(copy(&login), old);
+    assert_eq!(vendor(&h), Vec::<String>::new());
+    std::fs::remove_file(&down).unwrap();
+    settle_by_exchange(&h, &login).await;
+    assert_eq!(copy(&login), renewed(1));
+
+    let gone = sign_in("access-x", "refresh-x", ENDED);
+    write(&login, &gone);
+    for _ in 0..2 {
+        settle_by_exchange(&h, &login).await;
+        assert_eq!(copy(&login), gone);
+    }
+    assert_eq!(vendor(&h), ["renewed", "refused"]);
+}
+
+/// A worker can write anything as its sign-in: a token that no environment can hold is
+/// refused and holds up no `forget`, and scopes that are none are not asked for.
+#[tokio::test]
+async fn an_odd_offer_is_refused_or_put_right_before_the_exchange() {
+    let h = Host::new();
+    let login = login(&h, FAR, "refresh-w");
+    let real = copy(&login);
+    let one = h.where_("claude-a", 1);
+    for odd in ["x\0y".to_owned(), "x y".to_owned(), "x".repeat(200_000)] {
+        write(&one, &sign_in("access-x", &odd, FAR + 5));
+        settle_by_exchange(&h, &login).await;
+        assert_eq!(copy(&one), real);
+    }
+    assert_eq!(vendor(&h), Vec::<String>::new());
+    let mut offer = sign_in("access-w", "refresh-w", FAR + 1);
+    offer["claudeAiOauth"]["scopes"] = json!(["   ", "a\0b", ""]);
+    write(&one, &offer);
+    settle_by_exchange(&h, &login).await;
+    assert_eq!(copy(&login), renewed(1));
+    assert_eq!(copy(&one), renewed(1));
+    assert_eq!(vendor(&h), ["renewed"]);
 }

@@ -21,13 +21,22 @@ mod linux;
 #[cfg(target_os = "linux")]
 mod metadata;
 #[cfg(target_os = "linux")]
-pub(crate) use linux::Refusal;
+pub(crate) use broker::supported as sockets_supported;
+#[cfg(target_os = "linux")]
+pub(crate) use filter::{
+    SeccompProbe, arch_supported as seccomp_arch_supported,
+    probe_filter_install as seccomp_filter_installable,
+    probe_listener_install as seccomp_listener_installable,
+};
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{Refusal, landlock_abi};
 #[cfg(target_os = "linux")]
 pub use linux::{STEP, confine_and_exec};
 mod root;
 use root::Root;
 
-#[derive(Clone, Copy, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Profile {
     Seat,
     Implementor,
@@ -44,6 +53,20 @@ pub enum Profile {
 }
 
 impl Profile {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Seat => "seat",
+            Self::Implementor => "implementor",
+            Self::Reviewer => "reviewer",
+            Self::TestWriter => "test-writer",
+            Self::Debugger => "debugger",
+            Self::Build => "build",
+            Self::Test => "test",
+            Self::Fetch => "fetch",
+            Self::Source => "source",
+        }
+    }
+
     fn role(self) -> Role {
         match self {
             Self::Build | Self::Test => Role::BuilderStep,
@@ -174,9 +197,13 @@ impl LaunchOptions {
     // A step may write a build directory inside its source. A fetch may not
     // write any part of a checkout, the per-run scratch directory included.
     fn check_readable(&self, scratch: &Root) -> io::Result<()> {
+        self.check_readable_with(Some(scratch))
+    }
+
+    fn check_readable_with(&self, scratch: Option<&Root>) -> io::Result<()> {
         let fetch = self.role == Role::Fetch;
         for read in &self.readable {
-            for write in self.writable.iter().chain([scratch]) {
+            for write in self.writable.iter().chain(scratch) {
                 let inside = read.within(write);
                 if fetch && (inside || write.within(read)) {
                     return Err(io::Error::other("fetch writes overlap the checkout"));
@@ -189,12 +216,35 @@ impl LaunchOptions {
             }
         }
         for git in &self.git {
-            for write in self.writable.iter().chain([scratch]) {
+            for write in self.writable.iter().chain(scratch) {
                 if git.boundary.overlaps(write) {
                     return Err(io::Error::other(
                         "a writable directory overlaps the reviewer Git store",
                     ));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check whether creating a private scratch directory inside `parent` would overlap
+    /// a fetch checkout or a reviewer Git store, without creating any directory.
+    fn check_scratch_parent(&self, parent: Option<&Root>) -> io::Result<()> {
+        let Some(parent) = parent else {
+            return Ok(());
+        };
+        if self.role == Role::Fetch {
+            for read in &self.readable {
+                if parent.within(read) {
+                    return Err(io::Error::other("fetch writes overlap the checkout"));
+                }
+            }
+        }
+        for git in &self.git {
+            if git.boundary.overlaps_child_in(parent) {
+                return Err(io::Error::other(
+                    "a writable directory overlaps the reviewer Git store",
+                ));
             }
         }
         Ok(())
@@ -403,6 +453,230 @@ impl LaunchOptions {
     }
 }
 
+/// Lossless representation of a Unix path or argument.
+///
+/// Valid UTF-8 serializes as a plain JSON string. Non-UTF-8 byte sequences serialize as
+/// `{"utf8_lossy": "...", "bytes_hex": "..."}` so arbitrary Unix bytes remain distinct
+/// from literal `U+FFFD` replacement characters.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(untagged)]
+pub enum UnixString {
+    Utf8(String),
+    NonUtf8 {
+        utf8_lossy: String,
+        bytes_hex: String,
+    },
+}
+
+impl UnixString {
+    pub fn from_os_str(os: &OsStr) -> Self {
+        use std::fmt::Write as _;
+        match os.to_str() {
+            Some(s) => Self::Utf8(s.to_owned()),
+            None => {
+                let bytes = os.as_bytes();
+                let mut bytes_hex = String::with_capacity(bytes.len() * 2);
+                for &b in bytes {
+                    let _ = write!(bytes_hex, "{b:02x}");
+                }
+                Self::NonUtf8 {
+                    utf8_lossy: os.to_string_lossy().into_owned(),
+                    bytes_hex,
+                }
+            }
+        }
+    }
+
+    pub fn from_path(path: &Path) -> Self {
+        Self::from_os_str(path.as_os_str())
+    }
+
+    /// Format a resolved path for human-readable output with unambiguous quoting and escaping.
+    /// UTF-8 paths render as `"..."`; non-UTF-8 paths render as `b"..."`.
+    pub fn format_path(&self) -> String {
+        self.format_arg()
+    }
+
+    /// Format an argv element for human-readable output with unambiguous quoting and escaping.
+    /// UTF-8 strings render as `"..."`; non-UTF-8 strings render as `b"..."`.
+    pub fn format_arg(&self) -> String {
+        match self {
+            Self::Utf8(s) => format!("{s:?}"),
+            Self::NonUtf8 { bytes_hex, .. } => format_hex_bytes_literal(bytes_hex),
+        }
+    }
+}
+
+fn format_hex_bytes_literal(hex: &str) -> String {
+    let mut out = String::from("b\"");
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
+        if let Ok(text) = std::str::from_utf8(pair)
+            && let Ok(byte) = u8::from_str_radix(text, 16)
+        {
+            for escaped in std::ascii::escape_default(byte) {
+                out.push(escaped as char);
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Resolved sandbox plan produced without creating tempdirs or OS sandbox state.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SandboxPlan {
+    pub profile: Profile,
+    pub role: &'static str,
+    pub writable: Vec<UnixString>,
+    pub readable: Vec<UnixString>,
+    pub sockets: Option<UnixString>,
+    /// Whether `--terminal` was passed.
+    pub terminal_flag: bool,
+    /// Whether the effective sandbox policy allows terminal access.
+    pub terminal: bool,
+    pub network: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_file: Option<UnixString>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_read: Vec<UnixString>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub git_worktrees: Vec<UnixString>,
+}
+
+fn unix_path(path: impl AsRef<Path>) -> UnixString {
+    UnixString::from_path(path.as_ref())
+}
+
+pub(crate) fn effective_terminal(role: Role, flag: bool, is_macos: bool) -> bool {
+    if is_macos {
+        matches!(role, Role::Seat | Role::BuilderStep)
+    } else {
+        flag
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn check_macos_fetch_paths(role: Role, readable: &[&Path]) -> io::Result<()> {
+    if role == Role::Fetch {
+        for path in readable {
+            seatbelt::git_entries(path)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_preflight(opts: &LaunchOptions) -> io::Result<seatbelt::Stack> {
+    if seatbelt::probe::is_confined()? {
+        return Err(io::Error::other("cannot apply a nested Seatbelt profile"));
+    }
+    let endpoint = std::env::var_os(seatbelt::ENDPOINT_ENV);
+    let stack = seatbelt::Stack::detect(&seatbelt::service_home()?, endpoint.as_deref())?;
+    let readable: Vec<&Path> = opts.readable.iter().map(|r| r.path.as_path()).collect();
+    check_macos_fetch_paths(opts.role, &readable)?;
+    Ok(stack)
+}
+
+/// Validate sandbox options with the same rules as [`Launch::prepare`] and return the
+/// resolved plan without creating tempdirs or OS sandbox state.
+pub fn plan(
+    profile: Option<Profile>,
+    writable: &[PathBuf],
+    readable: &[PathBuf],
+    sockets: Option<&Path>,
+    terminal: bool,
+    program: &Path,
+    args: &[OsString],
+) -> io::Result<Option<SandboxPlan>> {
+    plan_with(
+        profile, writable, readable, sockets, terminal, program, args, None, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_with(
+    profile: Option<Profile>,
+    writable: &[PathBuf],
+    readable: &[PathBuf],
+    sockets: Option<&Path>,
+    terminal: bool,
+    program: &Path,
+    args: &[OsString],
+    scratch_parent: Option<&Path>,
+    check_live_platform: bool,
+) -> io::Result<Option<SandboxPlan>> {
+    if profile.is_none()
+        && writable.is_empty()
+        && readable.is_empty()
+        && sockets.is_none()
+        && !terminal
+    {
+        return Ok(None);
+    }
+    let profile = profile.unwrap_or(Profile::Seat);
+    let opts = LaunchOptions::new(profile, writable, program, args)?
+        .readable(readable)?
+        .sockets(sockets)?
+        .terminal(terminal)?;
+    let _ = check_live_platform;
+    #[cfg(target_os = "macos")]
+    if check_live_platform {
+        macos_preflight(&opts)?;
+    } else {
+        let readable: Vec<&Path> = opts.readable.iter().map(|r| r.path.as_path()).collect();
+        check_macos_fetch_paths(opts.role, &readable)?;
+    }
+    #[cfg(target_os = "linux")]
+    if check_live_platform && opts.sockets.is_some() {
+        broker::supported()?;
+    }
+    opts.check_readable_with(None)?;
+    let owned_temp;
+    let parent_path = match scratch_parent {
+        Some(dir) => dir,
+        None => {
+            owned_temp = std::env::temp_dir().canonicalize()?;
+            owned_temp.as_path()
+        }
+    };
+    let parent_root = if parent_path.parent().is_some() {
+        Some(Root::open(parent_path)?)
+    } else {
+        None
+    };
+    opts.check_scratch_parent(parent_root.as_ref())?;
+    let network = if opts.role == Role::Source {
+        "none"
+    } else if cfg!(target_os = "macos") {
+        match opts.role {
+            Role::Seat => "seat",
+            Role::BuilderStep => "local",
+            Role::Fetch => "fetch",
+            Role::Source => "none",
+        }
+    } else {
+        "allowed"
+    };
+    let terminal = effective_terminal(opts.role, opts.terminal, cfg!(target_os = "macos"));
+    Ok(Some(SandboxPlan {
+        profile,
+        role: opts.role.name(),
+        writable: opts.writable.iter().map(|r| unix_path(&r.path)).collect(),
+        readable: opts.readable.iter().map(|r| unix_path(&r.path)).collect(),
+        sockets: opts.sockets.as_ref().map(|r| unix_path(&r.path)),
+        terminal_flag: opts.terminal,
+        terminal,
+        network,
+        host_file: opts.host.as_ref().map(unix_path),
+        extra_read: opts.read.iter().skip(1).map(unix_path).collect(),
+        git_worktrees: opts
+            .git
+            .iter()
+            .map(|g| unix_path(g.boundary.worktree_dir()))
+            .collect(),
+    }))
+}
+
 pub struct Launch {
     #[cfg(target_os = "linux")]
     rules: linux::Rules,
@@ -442,16 +716,15 @@ impl Launch {
             .terminal(terminal)?;
         // A parent Seatbelt profile can grant the whole checkout. It cannot
         // stand in for the requested narrower grants, and profiles cannot nest.
-        #[cfg(target_os = "macos")]
-        if seatbelt::probe::is_confined()? {
-            return Err(io::Error::other("cannot apply a nested Seatbelt profile"));
-        }
         #[cfg(target_os = "linux")]
         let launch = Self {
             rules: linux::Rules::new(&opts, program)?,
         };
         #[cfg(target_os = "macos")]
-        let launch = Self::seat(&opts, program)?;
+        let launch = {
+            let stack = macos_preflight(&opts)?;
+            Self::seat(&opts, program, stack)?
+        };
         Ok(Some(launch))
     }
 
@@ -483,8 +756,8 @@ impl Launch {
     }
 
     #[cfg(target_os = "macos")]
-    fn seat(opts: &LaunchOptions, program: &Path) -> io::Result<Self> {
-        use seatbelt::{Mode, Network};
+    fn seat(opts: &LaunchOptions, program: &Path, stack: seatbelt::Stack) -> io::Result<Self> {
+        use seatbelt::Network;
         let control = tempfile::tempdir()?;
         let root = control.path().canonicalize()?;
         let marker = root.join("marker");
@@ -511,22 +784,14 @@ impl Launch {
         opts.check_readable(&Root::open(&scratch)?)?;
         let cache: &Path = if fetch { &scratch } else { work };
         let network = match opts.role {
-            Role::Seat => Network::LoopbackSeat(443),
+            Role::Seat => Network::LoopbackSeat(stack.seat_port),
             // net-local excludes SSH and v2's default egress proxy port.
             Role::BuilderStep => Network::Local(3128),
             Role::Fetch => Network::Fetch,
             Role::Source => Network::None,
         };
         let mut run = seatbelt::Launch::prepare(
-            opts.role,
-            network,
-            Mode::MultiUser,
-            work,
-            cache,
-            &scratch,
-            state,
-            &scratch,
-            &scratch,
+            opts.role, network, stack.mode, work, cache, &scratch, state, &scratch, &scratch,
         )?;
         run.check_roots(work, cache, state)?;
         if opts.role == Role::BuilderStep {
@@ -694,7 +959,7 @@ fn seatbelt_grants_reviewer_linked_git_read_only_and_denies_locks_and_credential
         Some(root.clone()),
     )
     .unwrap();
-    let launch = Launch::seat(&opts, &program).unwrap();
+    let launch = Launch::seat(&opts, &program, seatbelt::Stack::MULTI_USER).unwrap();
     let command = launch.command(&program).unwrap();
     let view_root = launch._control.path().canonicalize().unwrap().join("git");
     let projected = std::fs::read_to_string(view_root.join("repos/0/common/config")).unwrap();
@@ -796,7 +1061,8 @@ fn seatbelt_grants_reviewer_linked_git_read_only_and_denies_locks_and_credential
     .unwrap()
     .readable(std::slice::from_ref(&src))
     .unwrap();
-    let direct_launch = Launch::seat(&direct_opts, &custom_git).unwrap();
+    let direct_launch =
+        Launch::seat(&direct_opts, &custom_git, seatbelt::Stack::MULTI_USER).unwrap();
     let direct_view = direct_launch._control.path().canonicalize().unwrap();
     let direct_shim = direct_view.join("git/direct-git");
     let direct_cmd = direct_launch.command(&custom_git).unwrap();
@@ -1184,7 +1450,7 @@ fn check_seatbelt(adaptor: &str, name: &str, role: Profile, with_tree: bool) {
     std::fs::write(&sibling, "other").unwrap();
     std::fs::remove_file(&credential).unwrap();
     std::os::unix::fs::symlink(&sibling, &credential).unwrap();
-    let launch = Launch::seat(&opts, &program).unwrap();
+    let launch = Launch::seat(&opts, &program, seatbelt::Stack::MULTI_USER).unwrap();
     let command = launch.command(&program).unwrap();
     let original_home = command
         .get_envs()
@@ -1249,7 +1515,7 @@ fn check_seatbelt(adaptor: &str, name: &str, role: Profile, with_tree: bool) {
     std::os::unix::fs::symlink(&sibling, link).unwrap();
     let mut opts = options();
     opts.host = Some(host);
-    let launch = Launch::seat(&opts, &program).unwrap();
+    let launch = Launch::seat(&opts, &program, seatbelt::Stack::MULTI_USER).unwrap();
     let command = launch.command(&program).unwrap();
     for arg in command.get_args().filter_map(OsStr::to_str) {
         assert!(!arg.contains("LOGIN_FILE"));
@@ -1299,7 +1565,7 @@ fn seatbelt_grants_and_names_an_explicit_host_file() {
                 continue;
             }
             assert_eq!(opts.host.as_ref(), Some(&host), "{adaptor} {args:?}");
-            let launch = Launch::seat(&opts, &program).unwrap();
+            let launch = Launch::seat(&opts, &program, seatbelt::Stack::MULTI_USER).unwrap();
             let command = launch.command(&program).unwrap();
             assert!(
                 command.get_envs().any(|(k, v)| {
@@ -1342,7 +1608,7 @@ fn seatbelt_reads_but_never_writes_a_readable_directory() {
             .unwrap()
             .readable(&[src.clone(), clone.clone()])
             .unwrap();
-        let launch = Launch::seat(&opts, program).unwrap();
+        let launch = Launch::seat(&opts, program, seatbelt::Stack::MULTI_USER).unwrap();
         let command = launch.command(program).unwrap();
         let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
         let rules = args[args.iter().position(|a| *a == "-p").unwrap() + 1];
@@ -1402,10 +1668,52 @@ fn a_parent_changed_after_the_check_never_reaches_the_profile() {
             .unwrap();
         std::fs::rename(root.join("checked"), root.join("moved")).unwrap();
         std::os::unix::fs::symlink(root.join("other"), root.join("checked")).unwrap();
-        let error = Launch::seat(&opts, program).err().unwrap();
+        let error = Launch::seat(&opts, program, seatbelt::Stack::MULTI_USER)
+            .err()
+            .unwrap();
         assert_eq!(error.to_string(), "redirected grant directory");
         std::fs::remove_file(root.join("checked")).unwrap();
         std::fs::remove_dir_all(root.join("moved")).unwrap();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn every_profile_takes_the_single_user_rules_after_its_grants() {
+    use clap::ValueEnum;
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().canonicalize().unwrap();
+    let program = Path::new("/bin/sh");
+    let single = seatbelt::Stack {
+        mode: seatbelt::Mode::SingleUser,
+        seat_port: 4711,
+    };
+    for profile in Profile::value_variants() {
+        let opts = LaunchOptions::new(*profile, std::slice::from_ref(&tree), program, &[]).unwrap();
+        let rules = |stack| {
+            let launch = Launch::seat(&opts, program, stack).unwrap();
+            let command = launch.command(program).unwrap();
+            let args: Vec<_> = command
+                .get_args()
+                .map(|a| a.to_str().unwrap().to_owned())
+                .collect();
+            let at = args.iter().position(|a| a == "-p").unwrap();
+            (args[at + 1].clone(), args[..at].to_vec())
+        };
+        let seat = opts.role == Role::Seat;
+        let (text, params) = rules(single);
+        for rule in [
+            r#"(deny process-exec* (literal "/bin/launchctl"))"#,
+            "(deny process-info-pidinfo)",
+            "(deny user-preference-read)",
+        ] {
+            assert!(text.rfind(rule).unwrap() > text.rfind("(allow process-info*").unwrap());
+        }
+        let loopback = r#"(deny network-outbound (remote tcp "localhost:*"))"#;
+        assert_eq!(text.contains(loopback), seat);
+        assert_eq!(params.contains(&"HUB_PORT=4711".to_owned()), seat);
+        let (text, _) = rules(seatbelt::Stack::MULTI_USER);
+        assert!(!text.contains("/bin/launchctl") && !text.contains(loopback));
     }
 }
 
@@ -1437,7 +1745,7 @@ fn private_scratch_is_outside_work_and_builder_loopback_is_local() {
             .unwrap()
             .readable(readable)
             .unwrap();
-        let launch = Launch::seat(&opts, program).unwrap();
+        let launch = Launch::seat(&opts, program, seatbelt::Stack::MULTI_USER).unwrap();
         let command = launch.command(program).unwrap();
         let mut args = command.get_args().map(|arg| arg.to_str().unwrap());
         let mut params = std::collections::HashMap::new();
