@@ -178,6 +178,7 @@ fn install_with(login: &Path, bytes: &[u8], on_locked: impl FnOnce()) -> io::Res
         clear_pending_at(login_fd);
         Ok(())
     } else {
+        let summary = report.summary();
         let pending = Pending {
             digest: sha256_hex(bytes),
             scan_all: report.scan_failed,
@@ -185,7 +186,6 @@ fn install_with(login: &Path, bytes: &[u8], on_locked: impl FnOnce()) -> io::Res
             force: true,
         };
         write_pending_at(login_fd, &pending);
-        let summary = report.summary();
         Err(io::Error::other(format!(
             "saved login auth.json, but incomplete binding update: {summary}"
         )))
@@ -218,6 +218,7 @@ pub(crate) fn sync_refreshed(login: &Path) -> io::Result<()> {
         clear_pending_at(login_fd);
         Ok(())
     } else {
+        let summary = report.summary();
         let pending = Pending {
             digest: sha256_hex(&bytes),
             scan_all: report.scan_failed,
@@ -225,7 +226,7 @@ pub(crate) fn sync_refreshed(login: &Path) -> io::Result<()> {
             force: forced_all,
         };
         write_pending_at(login_fd, &pending);
-        Err(io::Error::other(report.summary()))
+        Err(io::Error::other(summary))
     }
 }
 
@@ -257,6 +258,7 @@ pub(crate) fn retry_pending(login: &Path) -> io::Result<()> {
         clear_pending_at(login_fd);
         Ok(())
     } else {
+        let summary = report.summary();
         let updated = Pending {
             digest,
             scan_all: report.scan_failed,
@@ -264,7 +266,7 @@ pub(crate) fn retry_pending(login: &Path) -> io::Result<()> {
             force: !preserve,
         };
         write_pending_at(login_fd, &updated);
-        Err(io::Error::other(report.summary()))
+        Err(io::Error::other(summary))
     }
 }
 
