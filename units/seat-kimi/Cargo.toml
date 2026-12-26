@@ -1,0 +1,43 @@
+[package]
+name = "hgl-ai-seat-kimi"
+description = "The v3 seat adaptor for Kimi (design/v3/3-contracts.md, seat adaptors)"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+
+# A package of its own: the root workspace is crates/* and does not see it.
+[workspace]
+
+[[bin]]
+name = "seat-kimi"
+path = "src/main.rs"
+
+[features]
+# The integration tier: the built program with a stand-in for the `kimi` CLI.
+integration = []
+
+[dependencies]
+hgl-ai-kit = { path = "../../kit" }
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+libc = "0.2"
+regex = "1"
+rustix = { version = "1", features = ["fs", "process"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros", "net", "process", "io-util", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+toml = "0.8"
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
+[lints.clippy]
+large_futures = "deny"

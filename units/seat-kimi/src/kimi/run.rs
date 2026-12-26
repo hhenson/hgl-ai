@@ -1,0 +1,443 @@
+//! `run` (cmd.seat.run.v1): one headless Kimi print-mode run under an account's
+//! login, in a binding's own directory. Every call that gets past usage writes
+//! exactly one result line, last; one that lacks what it needs (item 23 of the
+//! #2416 ruling: `--account`, `--serves` or the binding) is refused as
+//! `cannot-start`, exit 1, before any process starts.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value, json};
+
+use super::command::{TurnInput, check_prompt, command};
+use super::kept::{self, Kept};
+use super::parser::{Parser, limit_line};
+use super::session::{self, Tag};
+use super::{Config, KIMI_CODE_HOME, SECRET_KEYS, UNATTENDED, auth};
+use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
+use hgl_ai_kit::adaptor::capture::Capture;
+use hgl_ai_kit::adaptor::login::LoginError;
+use hgl_ai_kit::adaptor::proc::{self, Ended};
+use hgl_ai_kit::adaptor::turn::{Parsed, ended};
+
+/// The longest prompt read from stdin before [`check_prompt`] enforces Kimi's 100 KiB limit.
+pub const MAX_PROMPT: usize = super::command::MAX_PROMPT;
+
+/// The arguments, as given; what is missing is the refusal's, not a usage error.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Args {
+    pub account: Option<String>,
+    pub serves: Option<String>,
+    pub binding: Option<PathBuf>,
+    pub cwd: Option<PathBuf>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub resume: Option<String>,
+    pub writable: Vec<PathBuf>,
+    pub capture: bool,
+}
+
+/// The arguments are not a run's: a result that cannot start (cmd.seat.run.v1 has no
+/// exit 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Usage(pub String);
+
+pub const USAGE: &str = "usage: seat-kimi run --account NAME --serves NAME --binding FILE \
+--cwd DIR --model MODEL [--effort E] [--resume SESSION] [--writable DIR]... [--capture] < PROMPT";
+
+impl Args {
+    pub fn parse(args: &[String]) -> Result<Self, Usage> {
+        let mut a = Args::default();
+        let mut it = args.iter();
+        while let Some(arg) = it.next() {
+            let (flag, inline) = match arg.split_once('=') {
+                Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+                _ => (arg.as_str(), None),
+            };
+            if flag == "--capture" && inline.is_none() {
+                a.capture = true;
+                continue;
+            }
+            let mut value = || {
+                inline
+                    .clone()
+                    .or_else(|| it.next().cloned())
+                    .ok_or_else(|| Usage(format!("{flag} needs a value")))
+            };
+            match flag {
+                "--account" => a.account = Some(value()?),
+                "--serves" => a.serves = Some(value()?),
+                "--binding" => a.binding = Some(value()?.into()),
+                "--cwd" => a.cwd = Some(value()?.into()),
+                "--model" => a.model = Some(value()?),
+                "--effort" => a.effort = Some(value()?),
+                "--resume" => a.resume = Some(value()?),
+                "--writable" => a.writable.push(value()?.into()),
+                // The kit's global options mean nothing here, and are no usage error.
+                "--json" if inline.is_none() => {}
+                _ => return Err(Usage(format!("unknown argument {arg}"))),
+            }
+        }
+        Ok(a)
+    }
+}
+
+/// What a run needs, checked.
+#[derive(Debug, Clone)]
+pub struct Ready {
+    pub login: PathBuf,
+    pub cred_file: String,
+    pub kept: Kept,
+    pub binding: Binding,
+    pub cwd: PathBuf,
+    pub model: String,
+    pub effort: Option<String>,
+    pub resume: Option<String>,
+    pub writable: Vec<PathBuf>,
+    pub capture: bool,
+}
+
+/// Validate all arguments and the native Kimi login before starting a run.
+pub fn check(cfg: &Config, a: &Args) -> Result<Ready, String> {
+    let account = a
+        .account
+        .as_deref()
+        .ok_or("run needs --account: the login it runs under")?;
+    if !account_ok(account) {
+        return Err(format!("--account {account}: not an account's name"));
+    }
+    let serves = a
+        .serves
+        .as_deref()
+        .ok_or("run needs --serves: the worker or topic its session serves")?;
+    let file = a
+        .binding
+        .as_deref()
+        .ok_or("run needs --binding: the binding whose directory keeps the session")?;
+    let binding = read_binding(file)?;
+    if serves != binding.written() {
+        return Err(format!(
+            "--serves {serves} is not the binding's {}",
+            binding.written()
+        ));
+    }
+    let model = a.model.as_deref().ok_or("run needs --model")?;
+    if !model_ok(model) {
+        return Err(format!("--model {model}: not a model's name"));
+    }
+    if let Some(effort) = a.effort.as_deref()
+        && !super::command::EFFORTS.contains(&effort)
+    {
+        return Err(format!(
+            "--effort {effort}: expected one of {}",
+            super::command::EFFORTS.join(", ")
+        ));
+    }
+    let cwd = a.cwd.as_deref().ok_or("run needs --cwd")?;
+    let cwd = cwd
+        .canonicalize()
+        .ok()
+        .filter(|d| d.is_dir())
+        .ok_or_else(|| format!("--cwd {}: no such directory", cwd.display()))?;
+    let login_error = |e| match e {
+        LoginError::Missing(_) => format!("no login for the account {account}"),
+        e => format!("the login of {account}: {e}"),
+    };
+    let native = cfg.native(account).map_err(login_error)?;
+    let login = match cfg.logins.checked(account) {
+        Err(LoginError::Missing(_)) => cfg.checked(account),
+        result => result,
+    }
+    .map_err(login_error)?;
+    let dir = session::directory(&login, &binding).map_err(|e| e.to_string())?;
+    let _held = session::claim(&login, &binding).map_err(|e| e.to_string())?;
+    let mut cfg = cfg.clone();
+    if let Ok(last) = kept::read(&dir.join(kept::FILE)) {
+        cfg.kept.fall_back(last);
+    }
+    let cred_file = auth::active(&native, cfg.managed())
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("the login of {account} is not signed in"))?;
+    Ok(Ready {
+        login,
+        cred_file,
+        kept: cfg.kept,
+        binding,
+        cwd,
+        model: model.into(),
+        effort: a.effort.clone(),
+        resume: a.resume.clone(),
+        writable: a.writable.clone(),
+        capture: a.capture,
+    })
+}
+
+/// The binding of `--binding FILE`, as `where` and `forget` take it.
+pub fn read_binding(file: &Path) -> Result<Binding, String> {
+    let text = std::fs::File::open(file)
+        .map_err(|e| e.to_string())
+        .and_then(|f| {
+            hgl_ai_kit::command::read_bounded(f, "the binding", 1 << 16).map_err(|e| e.to_string())
+        })
+        .map_err(|e| format!("--binding {}: {e}", file.display()))?;
+    let v: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("--binding {}: not JSON: {e}", file.display()))?;
+    Binding::from_value(&v).map_err(|e| format!("--binding {}: {e}", file.display()))
+}
+
+/// The result line of a run that cannot start.
+pub fn cannot_start(why: &str) -> Value {
+    not_started(&Ended::CannotStart(why.into()))
+}
+
+fn not_started(end: &Ended) -> Value {
+    let mut m = Map::new();
+    m.insert("line".into(), "result".into());
+    m.insert("result_ok".into(), Value::Null);
+    m.insert("ended".into(), ended(end));
+    Value::Object(m)
+}
+
+/// Send progress as it arrives and return the success flag and final result to the kit.
+pub async fn run(
+    cfg: &Config,
+    r: &Ready,
+    prompt: &[u8],
+    mut out: impl FnMut(&Value),
+) -> (bool, Value) {
+    if let Err(why) = check_prompt(prompt) {
+        return (false, cannot_start(why));
+    }
+    let cfg = &Config {
+        kept: r.kept.clone(),
+        ..cfg.clone()
+    };
+    let (held, resume) = match &r.resume {
+        Some(s) => match session::resume(&r.login, &r.binding, s, &r.model) {
+            Ok((held, id)) => (session::ready(held), Some(id)),
+            Err(refusal) => {
+                return (
+                    false,
+                    cannot_start(&format!("--resume {s}: {}", refusal.error)),
+                );
+            }
+        },
+        None => (session::prepare(&r.login, &r.binding), None),
+    };
+    let dir = match held {
+        Ok(held) => held,
+        Err(e) => {
+            return (
+                false,
+                cannot_start(&format!("the binding's directory: {e}")),
+            );
+        }
+    };
+    if let Err(e) = session::link_login(&cfg.home, &dir, Some(&r.cred_file)) {
+        return (false, cannot_start(&format!("binding login: {e}")));
+    }
+    let input = TurnInput {
+        prompt,
+        model: &r.model,
+        effort: r.effort.as_deref(),
+        resume: resume.as_deref(),
+        cwd: &r.cwd,
+        writable: &r.writable,
+    };
+    let mut spec = command(&cfg.program, &input, &cfg.env, cfg.cargo_home.as_deref());
+    if !spec.env.iter().any(|(k, _)| k == "RUSTUP_HOME") {
+        spec.env
+            .push(("RUSTUP_HOME".into(), cfg.home.join(".rustup").into()));
+    }
+    spec.env.retain(|(key, _)| key != "HOME" && key != KIMI_CODE_HOME);
+    spec.env.push(("HOME".into(), dir.to_path_buf().into()));
+    spec.env
+        .push((KIMI_CODE_HOME.into(), dir.join(auth::NATIVE).into()));
+
+    let masker = proc::launch_masker(&spec, SECRET_KEYS);
+    let marker = format!("seat-kimi-{}", uuid::Uuid::new_v4());
+
+    let mut started = false;
+    let mut saved = Ok(());
+    let mut parser = Parser::new();
+    let mut capture = Capture::new(r.capture);
+    let mut usage = false;
+
+    let ran = proc::run(&spec, UNATTENDED, &masker, cfg.limits, &marker, |line| {
+        parser.line(line);
+        super::capture::line(&mut capture, line);
+        if !started
+            && saved.is_ok()
+            && let Some(id) = parser.session_id()
+        {
+            let tag = Tag {
+                name: r.binding.session_name(&r.model),
+                id: id.to_owned(),
+                model: r.model.clone(),
+                runtime_version: parser.stream_version().map(str::to_owned),
+            };
+            saved = session::save(&r.login, &r.binding, &dir, &tag);
+            if saved.is_ok() {
+                started = true;
+                out(&json!({"line": "started", "session_id": id}));
+            }
+        }
+        if !usage && let Some((i, o)) = parser.tokens() {
+            usage = true;
+            let mut m = Map::new();
+            m.insert("line".into(), "usage".into());
+            if let Some(i) = i {
+                m.insert("input_tokens".into(), i.into());
+            }
+            if let Some(o) = o {
+                m.insert("output_tokens".into(), o.into());
+            }
+            out(&Value::Object(m));
+        }
+    })
+    .await;
+
+    let stream_version = parser.stream_version().map(str::to_owned);
+    let mut parsed = parser.finish(ran.ended.success(), &ran.stderr_tail);
+    if parsed.quota || parsed.rate_limit {
+        out(&Value::Object(limit_line(
+            parsed.quota,
+            parsed.rate_limit,
+            parsed.resets.as_deref(),
+        )));
+    }
+    if saved.is_ok()
+        && let Some(id) = &parsed.session_id
+    {
+        let tag = Tag {
+            name: r.binding.session_name(&r.model),
+            id: id.clone(),
+            model: r.model.clone(),
+            runtime_version: stream_version,
+        };
+        saved = session::save(&r.login, &r.binding, &dir, &tag);
+    }
+    if let Err(e) = saved {
+        parsed.session_id = None;
+        parsed.result_ok = Some(false);
+        let mut why = format!("saving the session tag: {e}");
+        if let Some(error) = parsed.error {
+            why.push_str(". ");
+            why.push_str(&error);
+        }
+        parsed.error = Some(super::run_error(&why));
+    }
+    settle(&mut parsed, ran.reaped);
+    let success = parsed.success(ran.ended.success());
+    let mut result = parsed.fields();
+    result.insert("line".into(), "result".into());
+    result.insert("ended".into(), ended(&ran.ended));
+    if r.capture {
+        let written = serde_json::to_vec(&capture.finish())
+            .map_err(std::io::Error::from)
+            .and_then(|bytes| dir.write_capture(&bytes));
+        match written {
+            Ok(file) => {
+                result.insert("capture".into(), file.to_string_lossy().into_owned().into());
+            }
+            Err(e) => tracing::warn!("writing the capture: {e}"),
+        }
+    }
+    (success, Value::Object(result))
+}
+
+/// A run whose processes could not be verified to have ended is no success, whatever
+/// the CLI said (#3020).
+fn settle(parsed: &mut Parsed, reaped: bool) {
+    if reaped {
+        return;
+    }
+    let mut why = String::from("a process of the run may still be running");
+    if let Some(error) = parsed.error.take() {
+        why.push_str(". ");
+        why.push_str(&error);
+    }
+    parsed.result_ok = Some(false);
+    parsed.error = Some(super::run_error(&why));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn setup(root: &Path) -> (Config, PathBuf, PathBuf) {
+        let root = root.canonicalize().unwrap();
+        let kimi = root.join(auth::NATIVE);
+        let creds = kimi.join(auth::CREDENTIALS_DIR);
+        hgl_ai_kit::adaptor::login::private_dir(&creds).unwrap();
+        let cfg_file = kimi.join(auth::CONFIG_FILE);
+        std::fs::write(
+            &cfg_file,
+            "[providers.\"managed:kimi-code\".oauth]\nstorage = \"file\"\nkey = \"oauth/kimi-code\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&cfg_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let cred = creds.join("kimi-code.json");
+        std::fs::write(&cred, r#"{"access_token":"fixture"}"#).unwrap();
+        std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let cwd = root.join("src");
+        std::fs::create_dir(&cwd).unwrap();
+        let binding = root.join("binding.json");
+        std::fs::write(
+            &binding,
+            r#"{"seat":{"kind":"worker","role":"impl","repo":"demo","issue":12},"number":1}"#,
+        )
+        .unwrap();
+        let cfg = Config::resolve(
+            &super::super::Settings {
+                account: Some("kimi-a".into()),
+                logins: Some(root.join("logins").to_string_lossy().into_owned()),
+                program: Some("/nonexistent/kimi".into()),
+                ..Default::default()
+            },
+            &hgl_ai_kit::command::Ctx {
+                env: [("HOME".into(), root.into())].into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (cfg, binding, cwd)
+    }
+
+    /// Item 23 of comment 87457 on #2395: `run` refuses calls lacking `--account`,
+    /// `--serves` or `--binding`, and unknown `--effort` (#2815).
+    #[test]
+    fn run_refuses_missing_account_serves_binding_or_bad_effort() {
+        let d = tempfile::tempdir().unwrap();
+        let (cfg, binding, cwd) = setup(d.path());
+        let base = Args {
+            account: Some("kimi-a".into()),
+            serves: Some("impl-demo#12".into()),
+            binding: Some(binding),
+            cwd: Some(cwd),
+            model: Some("kimi-code/k3.1-pro".into()),
+            effort: Some("high".into()),
+            resume: None,
+            writable: Vec::new(),
+            capture: false,
+        };
+        assert!(check(&cfg, &base).is_ok());
+
+        let mut no_account = base.clone();
+        no_account.account = None;
+        assert!(check(&cfg, &no_account).unwrap_err().contains("--account"));
+
+        let mut no_serves = base.clone();
+        no_serves.serves = None;
+        assert!(check(&cfg, &no_serves).unwrap_err().contains("--serves"));
+
+        let mut no_binding = base.clone();
+        no_binding.binding = None;
+        assert!(check(&cfg, &no_binding).unwrap_err().contains("--binding"));
+
+        let mut bad_effort = base;
+        bad_effort.effort = Some("extreme".into());
+        assert!(check(&cfg, &bad_effort).unwrap_err().contains("--effort"));
+    }
+}
