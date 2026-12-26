@@ -1677,6 +1677,49 @@ async fn a_kept_answer_counts_beside_a_kept_value_that_does_not_read() -> anyhow
     Ok(())
 }
 
+/// hgl-ai#5258: one record has a part of the answer with the attempt, one a part without it, and
+/// a kept value the whole answer of another attempt. The override waits, before the row moves
+/// and after.
+#[tokio::test]
+async fn a_record_that_says_less_hides_no_conflict_of_two_attempts() -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    let named = json!({"attempt":"nonce-2","state":"Dispatched"});
+    let unnamed = json!({"state":"Dispatched"});
+    let whole = json!({"attempt":"nonce-1","state":"Dispatched","outcome":"missed"});
+    for (row, saved) in [(&named, &unnamed), (&unnamed, &named)] {
+        let mut old = Queue::new("hgl-ai")?;
+        old.apply(&ask(1, "ask-1", 1, "a"), intake())?;
+        let entry = old.asks()[0].clone();
+        old.refuse(&entry)?;
+        let drop = |aside: &Value| json!({"by":"aside","ask":entry,"aside":aside});
+        let mut value = json!(old);
+        value["attempt"] = Value::Null;
+        value["drops"] = json!([drop(row)]);
+        let (hub, _) = MemoryHub::scripted();
+        let h = std::sync::Arc::new(hub.connect("lander"));
+        h.doc_create(DISPATCH, value).await?;
+        let name = "doc.lander.dropped.hgl-ai.aside";
+        h.doc_create(name, drop(saved)).await?;
+        let kept = drop(&whole);
+        let digest = format!("{:x}", Sha256::digest(kept.to_string()));
+        let copy = format!("doc.lander.unread.dropped.hgl-ai.aside.{}", &digest[..16]);
+        h.doc_create(&copy, kept).await?;
+        let waits = async || {
+            let read = Journal::dropped(h.as_ref(), "hgl-ai", "aside").await;
+            let e = read.unwrap_err();
+            assert!(e.is::<hgl_ai_lander::journal::UnreadDrop>(), "{row}: {e:#}");
+        };
+        waits().await;
+        let ttl = chrono::Duration::seconds(60);
+        let mut journal = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+        journal.enqueue(&ask(2, "ask-2", 2, "a"), intake()).await?;
+        let left = h.doc_get(DISPATCH).await?.unwrap().value;
+        assert!(left["drops"].as_array().is_none_or(Vec::is_empty), "{left}");
+        waits().await;
+    }
+    Ok(())
+}
+
 /// hgl-ai#5255: a document beside the queue that does not read holds up no save. Its old
 /// value is kept.
 #[tokio::test]

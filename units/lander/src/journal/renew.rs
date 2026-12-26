@@ -955,7 +955,7 @@ impl Sorter<'_> {
                     let drop = Dropped::known(&old.value, self.repo, by);
                     let less = |d: &Dropped| {
                         says(&row["aside"]) > d.says()
-                            && !names_another(&row["ask"], &d.ask)
+                            && !names_another(&row["ask"], &json!(d.ask))
                             && !d
                                 .aside
                                 .as_ref()

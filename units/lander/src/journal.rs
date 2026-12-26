@@ -265,7 +265,7 @@ impl Dropped {
             // still shows that this was a `set-aside`.
             if old["by"] == self.by
                 && says(&old["aside"]) > self.says()
-                && !names_another(&old["ask"], &self.ask)
+                && !names_another(&old["ask"], &json!(self.ask))
                 && !self
                     .aside
                     .as_ref()
@@ -292,59 +292,60 @@ impl Dropped {
         }
     }
 
-    /// With what another record of the same override says. An error: that is of another ask, or
-    /// decided something else.
-    fn with(mut self, other: &Value, repo: &str) -> Result<Self, String> {
-        let conflict = || format!("another record of {} says something else", self.by);
-        let more = match Self::known(other, repo, &self.by) {
-            Some(known) => match known.beside(&json!(self), repo) {
-                Beside::Enough => false,
-                Beside::Other => return Err(conflict()),
-                Beside::Less(_) => true,
-            },
-            None if other["by"] != self.by => false,
-            // Its ask is damaged. What still reads can be of another one all the same, also
-            // where it adds nothing.
-            None => {
-                let own = self.aside.as_ref().unwrap_or(&Value::Null);
-                if names_another(&other["ask"], &self.ask) || contradicts(&other["aside"], own) {
-                    return Err(conflict());
-                }
-                says(&other["aside"]) > self.says()
-            }
+    /// Whether two records of the override `by` are of two asks, or answer two things. What still
+    /// reads of a damaged one counts.
+    fn conflict(one: &Value, other: &Value, repo: &str, by: &str) -> bool {
+        let known = |value: &Value| Self::known(value, repo, by);
+        let two = match (known(one), known(other)) {
+            (Some(one), Some(other)) => one.ask != other.ask,
+            _ => names_another(&one["ask"], &other["ask"]),
         };
-        if more {
-            self.aside = Some(other["aside"].clone());
-        }
-        Ok(self)
+        two || contradicts(&one["aside"], &other["aside"])
     }
 
-    /// The answer, with what was kept beside the document of this override: a `queue-renew`
-    /// keeps a row there that says something else. Where that is not settled, the override
-    /// waits.
-    async fn settled(mut self, hub: &dyn Hub, repo: &str) -> Result<Self> {
-        let key = Self::key(repo, &self.by)?;
-        let mut unread = None;
+    /// The answer of the override `by`: of the records `found` by their names, and of what was
+    /// kept beside its document. A `queue-renew` keeps a row there that says something else.
+    /// Each is held against each other one, as a record that says more can lack what tells
+    /// another apart. Where they do not agree, the override waits. `unread` is one that does
+    /// not read.
+    async fn settled(
+        hub: &dyn Hub,
+        repo: &str,
+        by: &str,
+        mut found: Vec<(String, Value)>,
+        mut unread: Option<String>,
+    ) -> Result<Self> {
+        let key = Self::key(repo, by)?;
         for name in hub.doc_keys(&unread::kept_under(&key)?).await? {
-            let copy = match hub.doc_get(&name).await {
-                Ok(None) => continue,
-                Ok(Some(doc)) => Some(doc.value).filter(|v| unread::is_kept(&name, &key, v)),
-                Err(HubError::Invalid(_)) => None,
-                Err(e) => return Err(e.into()),
-            };
-            match copy {
-                Some(copy) => {
-                    let with = self.with(&copy, repo);
-                    self = with.map_err(|why| UnreadDrop(format!("{key}: {why}: {name}")))?;
+            match hub.doc_get(&name).await {
+                Ok(None) => {}
+                Ok(Some(doc)) if unread::is_kept(&name, &key, &doc.value) => {
+                    found.push((name, doc.value));
                 }
-                None => unread = Some(name),
+                Ok(Some(_)) | Err(HubError::Invalid(_)) => unread = Some(name),
+                Err(e) => return Err(e.into()),
             }
         }
+        // Only the override itself can have written it.
+        found.retain(|(_, value)| value["by"] == by);
+        for (i, (name, one)) in found.iter().enumerate() {
+            let mut others = found[i + 1..].iter();
+            if let Some((other, _)) = others.find(|(_, v)| Self::conflict(one, v, repo, by)) {
+                let why = format!("{name} and {other} say two things of what {by} dropped");
+                return Err(UnreadDrop(why).into());
+            }
+        }
+        let known = found.iter().find_map(|(_, v)| Self::known(v, repo, by));
+        let none = || UnreadDrop(format!("{key} names no ask that {by} dropped"));
+        let mut drop = known.ok_or_else(none)?;
+        let asides = found.iter().map(|(_, value)| &value["aside"]);
+        let most = asides.max_by_key(|aside| says(aside));
+        drop.aside = most.filter(|aside| says(aside) > 0).cloned();
         // It can have had the answer, where no other has it.
-        if let Some(name) = unread.filter(|_| self.says() < 2) {
+        if let Some(name) = unread.filter(|_| drop.says() < 2) {
             return Err(UnreadDrop(format!("{name} cannot be read")).into());
         }
-        let read = Self::read(&json!(self), repo, &self.by);
+        let read = Self::read(&json!(drop), repo, by);
         Ok(read.map_err(|why| UnreadDrop(format!("{key} {why}")))?)
     }
 
@@ -357,8 +358,9 @@ impl Dropped {
             Err(HubError::Invalid(why)) => return Err(UnreadDrop(why).into()),
             Err(e) => return Err(e.into()),
         };
-        if let Some(known) = Self::known(&doc.value, repo, by) {
-            return Ok(Some(known.settled(hub, repo).await?));
+        if Self::known(&doc.value, repo, by).is_some() {
+            let found = vec![(key, doc.value)];
+            return Ok(Some(Self::settled(hub, repo, by, found, None).await?));
         }
         let read = Self::read(&doc.value, repo, by);
         Ok(Some(
@@ -409,12 +411,14 @@ fn says(aside: &Value) -> u8 {
 
 /// Whether two of these answers are of two attempts, or say two things of one.
 fn contradicts(one: &Value, other: &Value) -> bool {
-    let attempt = |aside: &Value| {
-        let id = aside["attempt"].as_str().filter(|id| hub::is_id(id));
-        id.map(str::to_owned)
+    let differ = |part: &str, reads: fn(&Value) -> bool| {
+        let (one, other) = (&one[part], &other[part]);
+        reads(one) && reads(other) && one != other
     };
-    let two = attempt(one).zip(attempt(other));
-    two.is_some_and(|(one, other)| one != other) || decides(one) && decides(other) && one != other
+    let is_word = |v: &Value| [Said::Landed, Said::Missed].iter().any(|s| *v == s.word());
+    differ("attempt", |v| v.as_str().is_some_and(hub::is_id))
+        || differ("outcome", is_word)
+        || decides(one) && decides(other) && one != other
 }
 
 /// What the document has that a row of the queue moves to.
@@ -427,18 +431,16 @@ enum Beside {
     Less(Value),
 }
 
-/// Whether what still reads of a damaged ask is of another one than `ask`.
-fn names_another(damaged: &Value, ask: &LandAsk) -> bool {
-    let request = damaged["request"].as_str().filter(|id| hub::is_id(id));
-    let head = damaged["head"]
-        .as_str()
-        .filter(|h| crate::git::full_head(h));
-    let pr = damaged["pr"].as_u64().filter(|pr| *pr > 0);
-    let repo = damaged["repo"].as_str().filter(|repo| hub::is_repo(repo));
-    request.is_some_and(|id| id != ask.request)
-        || head.is_some_and(|head| head != ask.head)
-        || pr.is_some_and(|pr| pr != ask.pr)
-        || repo.is_some_and(|repo| repo != ask.repo)
+/// Whether what still reads of both, where one is damaged, is of two asks.
+fn names_another(one: &Value, other: &Value) -> bool {
+    let differ = |part: &str, reads: fn(&Value) -> bool| {
+        let (one, other) = (&one[part], &other[part]);
+        reads(one) && reads(other) && one != other
+    };
+    differ("request", |v| v.as_str().is_some_and(hub::is_id))
+        || differ("head", |v| v.as_str().is_some_and(crate::git::full_head))
+        || differ("pr", |v| v.as_u64().is_some_and(|pr| pr > 0))
+        || differ("repo", |v| v.as_str().is_some_and(hub::is_repo))
 }
 
 /// The document of an override's own drop is there and cannot be read. So the drop was saved,
@@ -669,19 +671,16 @@ impl Kept {
             return Dropped::archived(hub, repo, by).await;
         };
         let key = Dropped::key(repo, by)?;
-        let mut row = row.clone();
+        let mut found = vec![("the row in the dispatch document".to_owned(), json!(row))];
+        let mut unread = None;
         match hub.doc_get(&key).await {
             Ok(None) => {}
-            Ok(Some(old)) => {
-                let with = row.with(&old.value, repo);
-                row = with.map_err(|why| UnreadDrop(format!("{key}: {why}")))?;
-            }
-            // The row has the whole answer without it.
-            Err(HubError::Invalid(_)) if row.says() == 2 => {}
-            Err(HubError::Invalid(why)) => return Err(UnreadDrop(why).into()),
+            Ok(Some(old)) => found.push((key, old.value)),
+            Err(HubError::Invalid(_)) => unread = Some(key),
             Err(e) => return Err(e.into()),
         }
-        Ok(Some(row.settled(hub, repo).await?))
+        let drop = Dropped::settled(hub, repo, by, found, unread).await?;
+        Ok(Some(drop))
     }
 }
 
