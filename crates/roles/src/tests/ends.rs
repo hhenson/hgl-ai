@@ -1834,6 +1834,66 @@ async fn a_full_legacy_journal_binds_the_generation_before_removing_a_live_check
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_successor_acking_closed_cannot_strand_the_original_hosts_retry() {
+    let h = harness();
+    let dir = legacy_checkout(&h);
+    let file = hgl_ai_tree::read_task(&dir).unwrap();
+    let obstruction = dir.join(hgl_ai_tree::REMOVING_FILE);
+    std::fs::create_dir_all(obstruction.join("x")).unwrap();
+    let sibling = h.work().join("w1/demo-91");
+    std::fs::create_dir_all(sibling.join("src")).unwrap();
+    let path = h.root.join("data/bridge/cleanup/w1.json");
+    let mut entries = [
+        serde_json::json!({
+            "repo":"demo","issue":90,"review":false,"end":42,"end_stream":10,
+            "failure":"Retry","tries":1,"error":"x".repeat(100)
+        }),
+        serde_json::json!({"repo":"demo","issue":91,"review":false,"end":40,"tries":1}),
+    ];
+    fill_cleanup_scope(&path, &mut entries);
+    // Generation proof has a separate allowance above the full payload.
+    entries[0]["generation"] = serde_json::json!({
+        "created_at":file.created_at,"seq":40,"handoff_seq":40,"assign_seq":40,
+        "created_stream":null,"notes_stream":null
+    });
+    std::fs::write(&path, serde_json::to_vec(&entries).unwrap()).unwrap();
+
+    h.bus.fail_sends(Kind::Done, u64::MAX);
+    let closed = note(Kind::Closed, "w1", 90, "closed");
+    h.bus.deliver_in_stream("w1", 10, 43, 1, closed.clone());
+    h.bus
+        .deliver_in_stream("w1", 10, 44, 1, note(Kind::Closed, "w1", 92, "barrier"));
+    let (tx, j) = h.start(&["w1"]);
+    assert_eq!(h.bus.wait_settled(44).await, [Ev::Ack]);
+    stop_after_fetch(tx, j).await;
+    assert!(!h.bus.events(43).contains(&Ev::Ack));
+    assert!(dir.exists());
+
+    h.bus.deliver_in_stream("w1", 10, 43, 2, closed);
+    let (tx, j) = h.start_with(&h.other_host("build-2"), &["w1"]);
+    h.bus
+        .until("successor settled end", || {
+            h.bus.events(43).contains(&Ev::Ack)
+        })
+        .await;
+    stop_after_fetch(tx, j).await;
+    assert_eq!(h.bus.ended("w1", "demo", 90), Some(43));
+
+    // The sibling's recovery signals the end of A's retry pass.
+    std::fs::remove_dir_all(obstruction).unwrap();
+    std::fs::remove_dir_all(sibling).unwrap();
+    h.bus.fail_sends(Kind::Done, 0);
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .wait_until(|| !h.bus.sent_containing("Cleanup: demo#91").is_empty())
+        .await;
+    stop_after_fetch(tx, j).await;
+    assert!(!dir.exists());
+    assert_eq!(h.bus.sent_containing("Cleanup: demo#90").len(), 2);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
+}
+
+#[tokio::test(start_paused = true)]
 async fn full_journal_reserves_proof_even_when_a_sibling_owns_the_space() {
     let h = harness();
     let dir = legacy_checkout(&h);
@@ -2232,6 +2292,8 @@ async fn missing_retry_reconciles_the_registration_before_reassignment() {
         BeforeAssignField,
         LostCompletion,
         LostCompletionAndBothWrites,
+        BeforeAssignFieldAndLostCompletion,
+        ConflictingLegacyAssignment,
         ConflictingLegacyCompletion,
         DifferentLegacyHandoff,
         RegistryCompletion,
@@ -2252,6 +2314,8 @@ async fn missing_retry_reconciles_the_registration_before_reassignment() {
         BeforeAssignField,
         LostCompletion,
         LostCompletionAndBothWrites,
+        BeforeAssignFieldAndLostCompletion,
+        ConflictingLegacyAssignment,
         ConflictingLegacyCompletion,
         DifferentLegacyHandoff,
     ] {
@@ -2267,6 +2331,8 @@ async fn missing_retry_reconciles_the_registration_before_reassignment() {
                 | BothWritesLost
                 | BeforeAssignField
                 | LostCompletionAndBothWrites
+                | BeforeAssignFieldAndLostCompletion
+                | ConflictingLegacyAssignment
                 | ConflictingLegacyCompletion
                 | DifferentLegacyHandoff
         ) {
@@ -2304,6 +2370,8 @@ async fn missing_retry_reconciles_the_registration_before_reassignment() {
             | BeforeAssignField
             | LostCompletion
             | LostCompletionAndBothWrites
+            | BeforeAssignFieldAndLostCompletion
+            | ConflictingLegacyAssignment
             | ConflictingLegacyCompletion
             | DifferentLegacyHandoff => {
                 // Even the first stamped handoff may have missed tree_put.
@@ -2314,9 +2382,15 @@ async fn missing_retry_reconciles_the_registration_before_reassignment() {
                 } else {
                     40
                 });
-                record.assign_seq = (!matches!(case, BeforeAssignField)).then_some(40);
+                record.assign_seq = match case {
+                    BeforeAssignField | BeforeAssignFieldAndLostCompletion => None,
+                    ConflictingLegacyAssignment => Some(41),
+                    _ => Some(40),
+                };
                 record.assign_done_seq = match case {
-                    LostCompletion | LostCompletionAndBothWrites => None,
+                    LostCompletion
+                    | LostCompletionAndBothWrites
+                    | BeforeAssignFieldAndLostCompletion => None,
                     ConflictingLegacyCompletion => Some(41),
                     _ => Some(40),
                 };
@@ -2355,6 +2429,7 @@ async fn missing_retry_reconciles_the_registration_before_reassignment() {
                 | NewHandoff
                 | NewCompletion
                 | DifferentLegacyHandoff
+                | ConflictingLegacyAssignment
                 | ConflictingLegacyCompletion
         ) {
             assert_eq!(h.bus.trees()[&record.key()], record);
@@ -2380,12 +2455,14 @@ async fn returning_host_reconciles_removed_generations_while_successor_serves() 
         FailedSave,
         FailedSaveReplacement,
         Remnant,
+        RemnantLanded,
         Nonempty,
         Uncertain,
     }
     use Worker::*;
     for worker in [
         Remnant,
+        RemnantLanded,
         Nonempty,
         FailedSave,
         FailedSaveReplacement,
@@ -2398,10 +2475,12 @@ async fn returning_host_reconciles_removed_generations_while_successor_serves() 
         h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
         let dir = legacy_checkout(&h);
         let obstruction = dir.join(hgl_ai_tree::REMOVING_FILE);
-        let retry = matches!(
-            worker,
-            FailedSave | FailedSaveReplacement | Remnant | Nonempty | Uncertain
-        );
+        let remnant = matches!(worker, Remnant | RemnantLanded);
+        let retry = remnant
+            || matches!(
+                worker,
+                FailedSave | FailedSaveReplacement | Nonempty | Uncertain
+            );
         if retry || worker == Live {
             std::fs::create_dir_all(obstruction.join("x")).unwrap();
         }
@@ -2423,7 +2502,7 @@ async fn returning_host_reconciles_removed_generations_while_successor_serves() 
             assert!(saved["generation"].is_object() && saved["local"].is_null());
             assert!(!dir.exists());
         }
-        if matches!(worker, Remnant | Nonempty) {
+        if remnant || worker == Nonempty {
             std::fs::create_dir(&dir).unwrap();
             if worker == Nonempty {
                 std::fs::write(dir.join("preserve"), "keep").unwrap();
@@ -2454,7 +2533,7 @@ async fn returning_host_reconciles_removed_generations_while_successor_serves() 
         assert_eq!(h.bus.lease_holder("seat.w1"), Some(holder));
         assert!(review.join("task.json").is_file());
         assert!(h.calls("codex").is_empty());
-        if matches!(worker, Removed | FailedSave | Remnant) {
+        if remnant || matches!(worker, Removed | FailedSave) {
             h.bus
                 .deliver_in_stream("w1", 10, 45, 1, note(Kind::Assign, "w1", 90, "Again"));
             assert_eq!(h.bus.wait_settled(45).await, [Ev::Ack]);
@@ -2477,6 +2556,25 @@ async fn returning_host_reconciles_removed_generations_while_successor_serves() 
             h.bus.sent_containing("Cleanup: demo#90").len(),
             if pending { 1 } else { 2 }
         );
+        if remnant {
+            // A has published recovery and forgotten the intent. A new end
+            // must still reach the surviving review once B releases the lease.
+            assert!(dir.is_dir());
+            let end = if worker == Remnant {
+                note(Kind::Closed, "w1", 90, "closed")
+            } else {
+                landed_for(&h, "w1", 90, true)
+            };
+            h.bus.deliver_in_stream("w1", 10, 46, 1, end);
+            h.bus
+                .deliver_in_stream("w1", 10, 47, 1, note(Kind::Closed, "w1", 91, "barrier"));
+            let (tx, j) = h.start(&["w1"]);
+            assert_eq!(h.bus.wait_settled(47).await, [Ev::Ack]);
+            stop_after_fetch(tx, j).await;
+            assert_eq!(h.bus.events(46), [Ev::Ack]);
+            assert!(!review.exists());
+            assert_eq!(h.bus.ended("w1", "demo", 90), Some(46));
+        }
     }
 }
 

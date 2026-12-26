@@ -13,6 +13,18 @@ fn checkout_present(dir: &std::path::Path) -> std::io::Result<bool> {
     }
 }
 
+// After a handover the final rmdir can still be outstanding even
+// though the generation has been deregistered and its receipt sent.
+// A later end can ignore an empty directory without touching it.
+fn end_target_present(dir: &std::path::Path) -> std::io::Result<bool> {
+    match dir.symlink_metadata() {
+        Ok(m) if m.is_dir() => Ok(std::fs::read_dir(dir)?.next().transpose()?.is_some()),
+        Ok(_) => Err(std::io::Error::other("expected a checkout directory")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 // The tree service can also return None on a failed metadata read.
 fn checked_removal(
     dir: &std::path::Path,
@@ -974,7 +986,7 @@ impl<B: BusApi> Bridge<B> {
                         note.branch.is_some()
                     };
                     if possible
-                        && !matches!(checkout_present(&dir), Ok(false))
+                        && !matches!(end_target_present(&dir), Ok(false))
                         && !lock(&seat.cleanup).pending(&task, review, d.stamp())
                     {
                         st.deferred.push((d, Instant::now() + self.opts.hub_retry));
@@ -1028,7 +1040,7 @@ impl<B: BusApi> Bridge<B> {
                 .task_dir(seat.name(), &task, review)
                 .is_some_and(|dir| {
                     if !matching[review as usize] {
-                        dir.exists()
+                        end_target_present(&dir).unwrap_or(true)
                     } else {
                         self.roles
                             .read_removal(&dir)
@@ -1154,7 +1166,7 @@ impl<B: BusApi> Bridge<B> {
             let Some(dir) = self.roles.task_dir(seat.name(), &task, review) else {
                 continue;
             };
-            let exists = match checkout_present(&dir) {
+            let exists = match end_target_present(&dir) {
                 Ok(exists) => exists,
                 Err(_) => {
                     st.deferred.push((d, Instant::now() + self.opts.hub_retry));
@@ -1558,18 +1570,11 @@ impl<B: BusApi> Bridge<B> {
         let pending = lock(&seat.cleanup).pending_deregistrations();
         for item in pending {
             let task = item.task();
-            // The final rmdir can be interrupted after the last marker
-            // disappears. Never touch the directory under another lease.
             let Some(dir) = self.roles.task_dir(seat.name(), &task, item.review) else {
                 continue;
             };
-            match checkout_present(&dir) {
-                Ok(false) => {}
-                Ok(true)
-                    if self.roles.removal_remainder(&dir)
-                        && std::fs::read_dir(&dir)
-                            .is_ok_and(|mut entries| entries.next().is_none()) => {}
-                _ => continue,
+            if !matches!(end_target_present(&dir), Ok(false)) {
+                continue;
             }
             if let Err(error) = self
                 .deregister_checkout(seat, &task, item.review, item.generation.as_ref())
@@ -2124,6 +2129,25 @@ mod tests {
         let child = path.join("child");
         assert!(checkout_present(&child).is_err());
         assert!(checked_removal(&child, None).is_err());
+    }
+
+    #[test]
+    fn only_a_missing_or_empty_directory_can_be_ignored_by_an_end() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("checkout");
+        assert!(!end_target_present(&dir).unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        assert!(!end_target_present(&dir).unwrap());
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("link");
+            std::os::unix::fs::symlink(&dir, &link).unwrap();
+            assert!(end_target_present(&link).is_err());
+        }
+        let marker = dir.join("task.json");
+        std::fs::write(&marker, "unreadable").unwrap();
+        assert!(end_target_present(&dir).unwrap());
+        assert!(end_target_present(&marker.join("child")).is_err());
     }
 
     #[test]

@@ -103,7 +103,7 @@ impl CheckoutGeneration {
             && record.handoff_position() == (None, Some(seq))
             && (self.assign_done_stream, self.assign_done_seq) == (None, Some(seq))
             && record.assign_done_stream.is_none()
-            && record.assign_seq.or(record.assign_done_seq) == Some(seq)
+            && record.assign_seq.is_none_or(|assigned| assigned == seq)
             && record.assign_done_seq.is_none_or(|done| done == seq)
     }
 
@@ -279,6 +279,14 @@ impl Owed {
             && self.repo == task.repo
     }
 
+    fn retire_failure(&mut self) {
+        // Omitting tries pays for the longer Retired tag at capacity.
+        self.failure = Some(Failure::Retired);
+        self.tries = 0;
+        self.generation = None;
+        self.expected = None;
+    }
+
     // Even with an empty error, "ok":true fits in the space of "tries":1.
     fn mark_done(&mut self) {
         if self.failure.is_none() {
@@ -376,12 +384,7 @@ impl Cleanup {
         expected: Option<&str>,
         generation: Option<CheckoutGeneration>,
     ) -> std::io::Result<()> {
-        // A later end may replace an older retry, never its unsent report.
-        if self.retire_failure(task, review) {
-            self.save()?;
-        } else {
-            self.flush()?;
-        }
+        self.flush()?;
         let mut intent = Owed::removal(
             task,
             review,
@@ -396,11 +399,24 @@ impl Cleanup {
             .iter()
             .position(|o| o.targets(task, review))
             .map(|i| (i, self.owed.remove(i)));
+        // A successor may acknowledge this end elsewhere. Keep the old
+        // retry until its replacement and any unsent report commit together.
+        if let Some((i, old)) = &previous
+            && old.failure.is_some()
+        {
+            let mut report = old.clone();
+            report.retire_failure();
+            self.owed.insert(*i, report);
+        }
         self.owed.push(intent);
         if let Err(error) = self.encode().and_then(|bytes| self.write(&bytes)) {
             self.owed.pop();
             if let Some((i, old)) = previous {
-                self.owed.insert(i, old);
+                if old.failure.is_some() {
+                    self.owed[i] = old;
+                } else {
+                    self.owed.insert(i, old);
+                }
             }
             return Err(error);
         }
@@ -725,28 +741,18 @@ impl Cleanup {
         self.dirty = true;
     }
 
-    fn retire_failure(&mut self, task: &TaskKey, review: bool) -> bool {
-        let Some(o) = self
+    /// The removal of `task`'s tree is done, or no longer owed.
+    pub fn settle(&mut self, task: &TaskKey, review: bool) {
+        if let Some(o) = self
             .owed
             .iter_mut()
             .find(|o| o.targets(task, review) && o.failure.is_some())
-        else {
-            return false;
-        };
-        // Retired is longer than Retry. Drop the now-unused attempt
-        // counter so retirement fits even with no free payload bytes.
-        o.failure = Some(Failure::Retired);
-        o.tries = 0;
-        o.generation = None;
-        o.expected = None;
-        true
-    }
-
-    /// The removal of `task`'s tree is done, or no longer owed.
-    pub fn settle(&mut self, task: &TaskKey, review: bool) {
-        if self.retire_failure(task, review) || self.forget(task, review) {
-            self.save_logged();
+        {
+            o.retire_failure();
+        } else if !self.forget(task, review) {
+            return;
         }
+        self.save_logged();
     }
 
     /// Stage a completed removal for the same commit as its recovery receipt.
@@ -1058,15 +1064,59 @@ mod tests {
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].stamp(), stamp);
         assert_eq!(failures[0].error, diagnostic);
-        assert!(!failures[0].needs_removal());
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::FileTooLarge);
+        assert!(failures[0].needs_removal());
+        assert_eq!(failures[0].generation.as_ref(), Some(&proof));
+        assert_eq!(journal.for_task(&task), failures);
 
         let seat = Seat::new("w1").unwrap();
+        // If a successor has already acknowledged 43, publishing the
+        // failure on this host must still leave a retry for 42.
         saved.reported("test", &seat, &failures[0].failure_id("test", &seat));
+        let mut saved = Cleanup::load(path.clone()).unwrap();
+        let retry = saved.for_task(&task).pop().unwrap();
+        assert_eq!(retry.stamp(), stamp);
+        assert_eq!(retry.generation.as_ref(), Some(&proof));
+        assert!(retry.needs_removal());
+        assert!(saved.failures().is_empty());
         saved
             .begin_removal(&task, false, next, None, Some(proof))
             .unwrap();
         assert!(Cleanup::load(path).unwrap().pending(&task, false, next));
+    }
+
+    #[test]
+    fn replacing_a_retry_commits_its_report_and_the_new_intent_together() {
+        let (_dir, task, stamp, mut journal) = scoped_intent();
+        let path = journal.path.clone().unwrap();
+        journal
+            .first_failure(&task, false, stamp, FailedStep::Removal, "blocked")
+            .unwrap();
+        let original = journal.list();
+        let next = DeliveryStamp { seq: 43, ..stamp };
+        let tmp = path.with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(
+            journal
+                .begin_removal(&task, false, next, None, None)
+                .is_err()
+        );
+        assert_eq!(journal.list(), original);
+        assert_eq!(Cleanup::load(path.clone()).unwrap().list(), original);
+        std::fs::remove_dir(tmp).unwrap();
+
+        journal
+            .begin_removal(&task, false, next, None, None)
+            .unwrap();
+        let saved = Cleanup::load(path).unwrap();
+        let failures = saved.failures();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].stamp(), stamp);
+        assert_eq!(failures[0].error, "blocked");
+        assert!(!failures[0].needs_removal());
+        let active = saved.for_task(&task);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].stamp(), next);
     }
 
     #[test]
