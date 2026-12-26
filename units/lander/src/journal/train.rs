@@ -11,6 +11,10 @@ pub(super) struct SavedTrain {
     /// Keep any pre-upgrade decision's event bodies unchanged on replay.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remaining: bool,
+    /// Explicit operator decision on a replacement primary, whose mark
+    /// need not descend from the original dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aside: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -27,7 +31,9 @@ impl SavedTrain {
         let train = &self.attempt;
         attempt::Train::read(json!(train))?;
         ensure!(
-            train.nonce == record.nonce
+            self.aside.as_ref().is_none_or(
+                |by| hub::is_id(by) && matches!(record.state, State::Landed | State::Finished)
+            ) && train.nonce == record.nonce
                 && (train.receiver == record.primary || record.state != State::Dispatched)
                 && record.over.is_none()
                 && record.unit.unit == crate::plan::REPOSITORY
@@ -121,6 +127,34 @@ pub(super) fn ownership(raw: &Value) -> Result<(Option<TrainGate>, TrainJobs)> {
     Ok((gate, jobs))
 }
 
+/// Either copy may be shorter after damage. The gate digest in each
+/// request binds all its members and platforms. Never retire a job that
+/// appears in only one copy or choose between incompatible owners.
+pub(super) fn repair_ownership(raw: &Value) -> Result<(Option<TrainGate>, TrainJobs)> {
+    let sent = raw
+        .get("train_sent")
+        .context("cannot release unverified train work")?;
+    let mut jobs = TrainJobs::new();
+    for copy in [raw, sent] {
+        let rows: TrainJobs = part(copy, "train_jobs")?.unwrap_or_default();
+        for (id, job) in rows {
+            if let Some(other) = jobs.get(&id) {
+                ensure!(*other == job, "conflicting train job {id}");
+            } else {
+                jobs.insert(id, job);
+            }
+        }
+    }
+    ensure!(!jobs.is_empty(), "missing saved train work");
+    let mut gates = [raw, sent]
+        .into_iter()
+        .filter_map(|copy| TrainGate::read(copy).ok().flatten())
+        .filter(|gate| gate.check_jobs(&jobs).is_ok());
+    let gate = gates.next().context("no gate owns all train jobs")?;
+    ensure!(gates.all(|other| other == gate), "conflicting train gates");
+    Ok((Some(gate), jobs))
+}
+
 pub(super) fn check_answers(
     gate: Option<&TrainGate>,
     jobs: &TrainJobs,
@@ -136,33 +170,57 @@ pub(super) fn check_answers(
     Ok(())
 }
 
+/// A later dispatch replaces the record. Keep the exact pairs beside
+/// the queue, keyed by the landed tip, before retiring the decision.
+pub(super) async fn archive_overlaps(
+    h: &dyn Hub,
+    repo: &str,
+    train: &attempt::Train,
+    pairs: &[[u64; 2]],
+) -> Result<()> {
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    let land = &train.land;
+    let key = format!("doc.lander.overlaps.{}.{}", queue::token(repo)?, land.tip);
+    let members: Vec<_> = land
+        .members
+        .iter()
+        .map(|m| json!({"pr":m.pr,"head":m.head,"visit":m.visit,"merge":m.merge}))
+        .collect();
+    write_once(
+        h,
+        &key,
+        json!({"repo":repo,"tip":land.tip,"members":members,"pairs":pairs}),
+    )
+    .await
+}
+
+impl TrainGate {
+    pub(super) fn matches_mark(&self, train: &attempt::Train) -> bool {
+        self.search.is_none()
+            && self.members.len() == train.land.members.len()
+            && self.tip().tree == train.land.tree
+            && self
+                .members
+                .iter()
+                .zip(train.steps())
+                .all(|(pin, (base, m))| {
+                    pin.visit == m.visit
+                        && pin.staged.pr == m.pr
+                        && pin.staged.head == m.head
+                        && pin.staged.main == base
+                        && pin.staged.merge == m.merge
+                })
+    }
+}
+
 impl Record {
-    /// A later dispatch replaces this record. Keep the exact pairs beside
-    /// the queue, keyed by the landed tip, before retiring the decision.
     pub(super) async fn archive_overlaps(&self, h: &dyn Hub) -> Result<()> {
-        let Some(saved) = &self.train else {
-            return Ok(());
-        };
-        if saved.overlaps.is_empty() {
-            return Ok(());
+        if let Some(saved) = &self.train {
+            archive_overlaps(h, &self.ask.repo, &saved.attempt, &saved.overlaps).await?;
         }
-        let land = &saved.attempt.land;
-        let key = format!(
-            "doc.lander.overlaps.{}.{}",
-            queue::token(&self.ask.repo)?,
-            land.tip
-        );
-        let members: Vec<_> = land
-            .members
-            .iter()
-            .map(|m| json!({"pr":m.pr,"head":m.head,"visit":m.visit,"merge":m.merge}))
-            .collect();
-        write_once(
-            h,
-            &key,
-            json!({"repo":self.ask.repo,"tip":land.tip,"members":members,"pairs":saved.overlaps}),
-        )
-        .await
+        Ok(())
     }
 
     /// Keep the gate through publication, even after a confirmed push.
@@ -190,18 +248,12 @@ impl Record {
             .prefix()
             .map(|m| (&m.ask, &m.staged))
             .chain([(&self.ask, &self.staged)]);
-        let members = &saved.attempt.land.members;
         ensure!(
-            gate.search.is_none()
+            gate.matches_mark(&saved.attempt)
                 && gate.platforms == self.unit.platforms
-                && gate.members.len() == members.len()
-                && gate.members.iter().zip(stages).zip(members).all(
-                    |((pin, (ask, staged)), member)| {
-                        pin.request == ask.request
-                            && pin.staged == *staged
-                            && pin.visit == member.visit
-                    }
-                ),
+                && gate.members.iter().zip(stages).all(|(pin, (ask, staged))| {
+                    pin.request == ask.request && pin.staged == *staged
+                }),
             "saved train does not match its train gate"
         );
         Ok(())
@@ -460,6 +512,7 @@ impl Journal {
                 prefix: reviewed,
                 overlaps,
                 remaining: true,
+                aside: None,
             };
             (Some(Box::new(saved)), message)
         };
@@ -530,6 +583,19 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_conflict_on_a_saved_job_blocks_retirement() {
+        let job = TrainJob {
+            build: "20261218-010000-000003".into(),
+            platform: "linux-x86_64".into(),
+            until: Time::UNIX_EPOCH,
+        };
+        let mut raw = json!({"train_jobs":{"id":job},"train_sent":{"train_jobs":{"id":job}}});
+        raw["train_sent"]["train_jobs"]["id"]["platform"] = json!("macos-arm64");
+        let err = repair_ownership(&raw).unwrap_err();
+        assert!(err.to_string().contains("conflicting train job"), "{err:#}");
+    }
 
     #[test]
     fn shared_bounds_keep_the_earliest_place_and_one_stream_creation() -> Result<()> {

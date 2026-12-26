@@ -131,14 +131,15 @@ impl Work {
         let mut pending = false;
         // Documents can precede the events. Return every failed ID so
         // isolation cannot attribute the gate from only the first event.
-        let mut failed = BTreeSet::new();
+        let mut failed_builds = BTreeSet::new();
         let mut observe = |b: &Value| -> Result<bool> {
             Ok(match b["status"].as_str() {
-                Some("fail") if b["replaced"].is_null() => {
-                    failed.insert(b["id"].as_str().context("missing failed build")?.to_owned());
+                Some("fail") => {
+                    failed_builds
+                        .insert(b["id"].as_str().context("missing failed build")?.to_owned());
                     false
                 }
-                Some("fail" | "stopped" | "not-run") => false,
+                Some("stopped" | "not-run") => false,
                 Some("pass") => {
                     if b["test"].is_object() {
                         tests.insert(b["id"].as_str().context("missing build id")?.to_owned());
@@ -193,6 +194,14 @@ impl Work {
         if let Some((reason, wait)) = stop {
             self.stop(h, reason, owns, wait).await?;
         }
+        // Drain even superseded physical jobs. Only failures the gate
+        // still judges (including their producers) can name a culprit.
+        let mut failed = BTreeSet::new();
+        for id in failed_builds {
+            if !plan::build_replaced(h, &id).await? {
+                failed.insert(id);
+            }
+        }
         if tests.is_empty() {
             return Ok((!pending).then_some(failed));
         }
@@ -226,8 +235,11 @@ impl Work {
             );
             match r["status"].as_str() {
                 Some("pass" | "fail" | "stopped" | "not-run") => {
-                    if r["status"] == "fail" && r["replaced"].is_null() {
-                        failed.insert(r["id"].as_str().context("missing failed run")?.to_owned());
+                    if r["status"] == "fail" {
+                        let id = r["id"].as_str().context("missing failed run")?;
+                        if !plan::run_replaced(h, id).await? {
+                            failed.insert(id.to_owned());
+                        }
                     }
                     finished.insert(build.to_owned());
                 }

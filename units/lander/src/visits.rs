@@ -322,6 +322,18 @@ impl Pull {
         self.task.map(|(_, task)| task)
     }
 
+    /// A head read alone does not bind a task, and a binding from before
+    /// the most recent opening or push belongs to an earlier visit.
+    pub(crate) fn visit_task(&self) -> Option<u64> {
+        let (at, task) = self.task?;
+        let start = match self.head {
+            Some((_, false)) => return None,
+            Some((seq, true)) => seq,
+            None => self.read?,
+        };
+        (at >= start && task > 0).then_some(task)
+    }
+
     /// The newest place that told of its head or its base, `Some(None)` if it is over. An
     /// edit alone does not say that it is open.
     pub fn told(&self) -> Option<Option<u64>> {

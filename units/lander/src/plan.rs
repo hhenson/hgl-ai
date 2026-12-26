@@ -616,7 +616,7 @@ impl Gate<'_> {
                 tree.is_none_or(|tree| b["base_sha"] == *main && b["tree"] == *tree),
                 "the build {id} states another main or tree"
             );
-            if any_replaced(&records(hub, BUILD, &id).await?) {
+            if build_replaced(hub, &id).await? {
                 after = id;
                 continue;
             }
@@ -954,16 +954,20 @@ fn any_replaced(records: &[Value]) -> bool {
     records.iter().any(|r| !r["replaced"].is_null())
 }
 
+pub(crate) async fn build_replaced(hub: &dyn Hub, id: &str) -> Result<bool> {
+    Ok(any_replaced(&records(hub, BUILD, id).await?))
+}
+
 /// As the judge follows it (builds.rs `verdict_state`): reused tests also
 /// rest on the build that they ran on.
-async fn run_replaced(hub: &dyn Hub, id: &str) -> Result<bool> {
+pub(crate) async fn run_replaced(hub: &dyn Hub, id: &str) -> Result<bool> {
     let runs = records(hub, RUN, id).await?;
     if any_replaced(&runs) {
         return Ok(true);
     }
     for run in &runs {
         let build = run["build"].as_str().context("a run names no build")?;
-        if any_replaced(&records(hub, BUILD, build).await?) {
+        if build_replaced(hub, build).await? {
             return Ok(true);
         }
     }

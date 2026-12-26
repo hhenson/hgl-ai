@@ -577,6 +577,17 @@ impl Remotes {
         let fence = self
             .advance_from(&train.receiver, &current, &|| Ok(()))
             .await?;
+        self.accepted_train(previous, &fence, train).await
+    }
+
+    /// Read the direct successor without advancing the mark again when
+    /// replaying a confirmed landing.
+    pub(crate) async fn accepted_train(
+        &self,
+        previous: &str,
+        fence: &str,
+        train: &Train,
+    ) -> Result<bool> {
         let range = format!("{previous}..{fence}");
         let args = ["log", "--first-parent", "--reverse", "--format=%H", &range];
         let commits = self.ws.run_checked(&args, None, None).await?;

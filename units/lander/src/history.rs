@@ -381,11 +381,25 @@ pub(crate) async fn pulls_now(
     pr: u64,
 ) -> Result<Vec<Message>> {
     let made = history.lock().await.made();
-    let read = pulls_read(hub, history, repo, pr).await;
+    let read = pulls_read(hub, history, repo, pr, None).await;
     // Asked last: then all that was read is of that EVT.
     let other = NotNow("the evidence is not known to be of this EVT");
     same_evt(hub, made).await.context(other)?;
     read
+}
+
+/// Mark-only recovery cannot fill a missing task binding from today's
+/// queue. Require a complete read through the saved pre-push cutoff.
+pub(crate) async fn train_pulls(
+    hub: &dyn Hub,
+    history: &Mutex<History>,
+    repo: &str,
+    pr: u64,
+    bound: &crate::attempt::Bound,
+) -> Result<Vec<Message>> {
+    let facts = pulls_read(hub, history, repo, pr, Some(bound)).await?;
+    same_evt(hub, bound.created).await?;
+    Ok(facts)
 }
 
 async fn pulls_read(
@@ -393,18 +407,40 @@ async fn pulls_read(
     history: &Mutex<History>,
     repo: &str,
     pr: u64,
+    bound: Option<&crate::attempt::Bound>,
 ) -> Result<Vec<Message>> {
     let (mut facts, through) = {
         let mut history = history.lock().await;
+        if let Some(bound) = bound {
+            ensure!(
+                history.made() == bound.created
+                    && history
+                        .missing()
+                        .iter()
+                        .all(|(first, _)| *first > bound.after),
+                "incomplete task history for train member #{pr}"
+            );
+        }
         let facts = history.of_pull(repo, pr).await;
         let facts = facts.context(NotNow("the lander cannot read its evidence"))?;
         (facts, history.through())
     };
-    let tail = hub.events_tail().await?;
+    let mut tail = hub.events_tail().await?;
+    if let Some(bound) = bound {
+        ensure!(bound.after <= tail.seq, "missing train event bound");
+        tail.seq = bound.after;
+        facts.retain(|m| m.place.seq <= tail.seq);
+    }
     let pulls = ["evt.forge.pr".to_owned()];
     let mut at = Place::new(hub::EVENTS, through);
-    loop {
+    while at.seq < tail.seq {
         let step = hub.event_next(&pulls, &at, &tail).await?;
+        if bound.is_some() {
+            ensure!(
+                matches!(step, EventStep::Event(_) | EventStep::Passed(_)),
+                "incomplete task history for train member #{pr}"
+            );
+        }
         let Some(place) = step.place() else { break };
         at = place.clone();
         if let EventStep::Event(m) = step {

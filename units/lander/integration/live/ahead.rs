@@ -998,6 +998,15 @@ mod train {
 
     #[tokio::test]
     async fn overlaps_survive_a_later_dispatch() -> Result<()> {
+        overlap_dispatch(false).await
+    }
+
+    #[tokio::test]
+    async fn repaired_overlaps_survive_a_later_dispatch() -> Result<()> {
+        overlap_dispatch(true).await
+    }
+
+    async fn overlap_dispatch(repair: bool) -> Result<()> {
         let (run, later) = repository(&["src/a", "src/a", "src/c"], 2).await?;
         let rig = &run.fleet.rig;
         let main = with_text(
@@ -1013,7 +1022,27 @@ mod train {
         let (all, _) = run.lander.preview_train_gate("demo").await?;
         assert_eq!(all.len(), 2);
         pass_tip(&run, &all[1]).await?;
-        assert!(run.lander.exercise_train("demo").await?);
+        let run = if repair {
+            use super::super::queue_renew::{done, edit, renewal};
+            run.hub.cut(LANDED, 0);
+            assert!(run.lander.exercise_train("demo").await.is_err());
+            assert!(landings(&run.hub).is_empty());
+            let (at, _) = edit(&run.fleet, |raw| {
+                raw["attempt"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("train")
+                    .unwrap();
+            })
+            .await?;
+            let run = run.restarted().await?;
+            done(renewal(&run.fleet, at).await?);
+            assert_eq!(landings(&run.hub), [34, 35]);
+            run
+        } else {
+            assert!(run.lander.exercise_train("demo").await?);
+            run
+        };
         for ask in later {
             assert_eq!(
                 run.fleet.ask("coordinator", ask).await?.state,
@@ -1052,6 +1081,34 @@ mod train {
             assert!(stated(&run.hub, GATE).is_empty());
             run.running.stop().await?;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replacing_the_build_also_retires_its_failed_test() -> Result<()> {
+        let (run, _) = repository(&["crates/compile/src/a", "src/b"], 2).await?;
+        let (all, _) = run.lander.preview_train_gate("demo").await?;
+        let jobs = stated(&run.hub, GATE);
+        let builder = run.fleet.hub("builder");
+        let tester = run.fleet.hub("tester");
+        for (m, work) in jobs.iter().zip([Work::TestsFail, Work::BuildFails]) {
+            let id = m.body["id"].as_str().unwrap();
+            answer_gate(builder.as_ref(), tester.as_ref(), work, m, id, &all[1].tree).await?;
+            if work == Work::TestsFail {
+                let key = format!("doc.builder.build.{id}");
+                let mut doc = builder.doc_get(&key).await?.unwrap();
+                doc.value["replaced"] = json!("20261218-010000-000004");
+                builder.doc_update(&key, doc.value, doc.revision).await?;
+            }
+        }
+        let run = run.restarted().await?;
+        caught_up(&run).await?;
+        assert!(!run.lander.exercise_train("demo").await?);
+        let refusals = stated(&run.hub, REFUSED);
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(refusals[0].body["failure"], "build_failed");
+        assert_eq!(refusals[0].body["request"], "land-34");
+        run.running.stop().await?;
         Ok(())
     }
 
@@ -1745,6 +1802,57 @@ mod train {
     }
 
     #[tokio::test]
+    async fn a_partial_saved_send_keeps_both_jobs_until_settlement() -> Result<()> {
+        use super::super::queue_renew::{done, edit, renewal};
+        let (run, _) = repository(&["src/a", "src/b"], 2).await?;
+        let (first, _) = run.lander.preview_train_gate("demo").await?;
+        let (at, _) = edit(&run.fleet, |raw| {
+            let sent = raw["train_sent"]["train_jobs"].as_object_mut().unwrap();
+            sent.retain(|_, job| job["platform"] != "linux-x86_64");
+            assert_eq!(sent.len(), 1);
+        })
+        .await?;
+        let run = run.restarted().await?;
+        done(renewal(&run.fleet, at).await?);
+        let doc = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+        for key in ["train_jobs", "train_answers"] {
+            assert_eq!(doc[key].as_object().unwrap().len(), 2);
+        }
+        assert_eq!(doc["train_jobs"], doc["train_sent"]["train_jobs"]);
+        let ws = &run.fleet.rig.primary;
+        let main = with_text(ws, &first[0].main, "manual", "hand\n").await?;
+        ws.run_checked(&["update-ref", MAIN, &main], None, None)
+            .await?;
+        let builder = run.fleet.hub("builder");
+        for platform in ["macos-arm64", "linux-x86_64"] {
+            let job = doc["train_jobs"]
+                .as_object()
+                .unwrap()
+                .values()
+                .find(|j| j["platform"] == platform)
+                .unwrap();
+            let key = format!("doc.builder.build.{}", job["build"].as_str().unwrap());
+            let mut build = builder.doc_get(&key).await?.unwrap();
+            build.value["status"] = json!("stopped");
+            builder
+                .doc_update(&key, build.value, build.revision)
+                .await?;
+            caught_up(&run).await?;
+            run.lander.preview_train_gate("demo").await?;
+            if platform == "macos-arm64" {
+                assert_eq!(stated(&run.hub, GATE).len(), 2);
+                assert_eq!(
+                    stack::kept(&run).await?,
+                    std::slice::from_ref(&first[1].merge)
+                );
+            }
+        }
+        assert_eq!(stated(&run.hub, GATE).len(), 4);
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn queue_repair_keeps_the_running_gate_apart_from_later_asks() -> Result<()> {
         use super::super::queue_renew::{done, edit, renewal};
         let (run, later) = repository(&["native/a", "src/b", "docs/c"], 2).await?;
@@ -1961,27 +2069,108 @@ mod train {
         Ok(())
     }
 
+    // Restore the pre-cleanup document after the final event to model the
+    // cut between publication and the queue write.
+    async fn cut_train(count: usize) -> Result<Run> {
+        use super::super::queue_renew::edit;
+        let (run, _) = dispatched(true).await?;
+        let h = run.fleet.hub("lander");
+        let mut journal = Journal::acquire(h.clone(), "demo", "restart", TTL).await?;
+        let remote = run.fleet.rig.restart().await?;
+        assert!(journal.recover(&remote).await?.is_some());
+        if count == 3 {
+            let mut before = h.doc_get(KEY).await?.unwrap().value;
+            before.as_object_mut().unwrap().remove("_lease");
+            journal.finish(&remote).await?;
+            edit(&run.fleet, |raw| *raw = before).await?;
+        } else {
+            run.hub.cut(LANDED, count);
+            assert!(journal.finish(&remote).await.is_err());
+        }
+        assert_eq!(landings(&run.hub), &[34, 35, 36][..count]);
+        run.fleet.clock.advance(TTL);
+        Ok(run)
+    }
+
     #[tokio::test]
     async fn a_published_suffix_preserves_original_requests_when_the_record_is_lost() -> Result<()>
     {
         use super::super::queue_renew::{done, edit, renewal};
-        let (run, _) = dispatched(true).await?;
-        let mut journal = Journal::acquire(run.fleet.hub("lander"), "demo", "restart", TTL).await?;
-        run.hub.cut(LANDED, 1);
-        assert!(
-            journal
-                .finish(&run.fleet.rig.restart().await?)
-                .await
-                .is_err()
-        );
-        assert_eq!(landings(&run.hub), [34]);
-        run.fleet.clock.advance(TTL);
-        let (at, _) = edit(&run.fleet, |raw| raw["attempt"] = Value::Null).await?;
-        let run = run.restarted().await?;
-        done(renewal(&run.fleet, at).await?);
-        assert_eq!(landings(&run.hub), [34, 35, 36]);
-        suffixes(&run, true);
-        assert!(attempts(&run.fleet.rig.primary).is_empty());
+        for count in 1..=3 {
+            let run = cut_train(count).await?;
+            let (at, _) = edit(&run.fleet, |raw| raw["attempt"] = Value::Null).await?;
+            let run = run.restarted().await?;
+            done(renewal(&run.fleet, at).await?);
+            assert_eq!(landings(&run.hub), [34, 35, 36]);
+            suffixes(&run, true);
+            assert_eq!(run.fleet.asks().await?, json!([]));
+            let doc = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+            for key in [
+                "train_gate",
+                "train_jobs",
+                "train_sent",
+                "train_answers",
+                "train",
+                "fences",
+            ] {
+                assert!(doc.get(key).is_none(), "{key}");
+            }
+            assert!(attempts(&run.fleet.rig.primary).is_empty());
+            run.running.stop().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_prefix_request_cannot_change_the_suffix_or_cost_reviews() -> Result<()> {
+        use super::super::queue_renew::{done, edit, renewal};
+        for (count, lost_acceptance) in [(0, false), (1, false), (1, true)] {
+            let run = cut_train(count).await?;
+            let (at, _) = edit(&run.fleet, |raw| {
+                raw["attempt"]["train"]["prefix"][1]["ask"]["request"] = json!("land-other");
+                if lost_acceptance {
+                    raw["accepted"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("land-35")
+                        .unwrap();
+                }
+            })
+            .await?;
+            let run = run.restarted().await?;
+            done(renewal(&run.fleet, at).await?);
+            assert_eq!(landings(&run.hub), [34, 35, 36]);
+            suffixes(&run, true);
+            for event in stated(&run.hub, LANDED) {
+                assert_eq!(event.body["review"]["revision"], 31);
+            }
+            run.running.stop().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn landed_replay_rechecks_the_accepted_visit_bound() -> Result<()> {
+        use super::super::queue_renew::edit;
+        let run = cut_train(0).await?;
+        edit(&run.fleet, |raw| {
+            let evidence = &mut raw["attempt"]["train"]["attempt"]["land"]["evidence"];
+            let bound = evidence["hub"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|row| row["subject"] == "evt.forge.pr")
+                .unwrap();
+            bound["after"] = json!(bound["after"].as_u64().unwrap() - 1);
+        })
+        .await?;
+        let mut journal = Journal::acquire(run.fleet.hub("lander"), "demo", "again", TTL).await?;
+        let err = journal
+            .finish(&run.fleet.rig.restart().await?)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("accepted train"), "{err:#}");
+        assert!(landings(&run.hub).is_empty());
         run.running.stop().await?;
         Ok(())
     }

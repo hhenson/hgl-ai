@@ -795,6 +795,40 @@ fn drop_rows(raw: &Value) -> Vec<(&str, &Value)> {
     named.filter(|(by, _)| hub::is_id(by)).collect()
 }
 
+/// Reviews identify the subject but the mark has no request IDs. A
+/// published suffix is independent proof even after losing an acceptance.
+/// Its identity and bound are checked against the whole mark before use.
+fn saved_entry(
+    original: &LandAsk,
+    pinned: Option<&str>,
+    published: Option<&Value>,
+    read: &Readable,
+) -> Result<(LandAsk, Option<String>)> {
+    let stated = published.and_then(|row| row["request"].as_str());
+    let id = pinned.or(stated).unwrap_or(&original.request);
+    let accepted = read.accepted.get(id);
+    let proved = match accepted {
+        Some(a) => {
+            a.opened()
+                && a.asked(&original.repo, id).is_some_and(|sent| {
+                    sent.about() == original.about()
+                        && sent.asked_at.timestamp() == original.asked_at.timestamp()
+                })
+        }
+        None => pinned == Some(&original.request) || stated == Some(id),
+    };
+    ensure!(
+        proved && stated.is_none_or(|prior| prior == id),
+        "unproved saved train request for #{}",
+        original.pr
+    );
+    let mut ask = original.clone();
+    ask.request = id.to_owned();
+    // Replaying a suffix must not add an optional request that it omitted.
+    let request = (published.is_none() || stated.is_some()).then(|| id.to_owned());
+    Ok((ask, request))
+}
+
 impl Sorter<'_> {
     async fn plan(&self, raw: &Value) -> Result<Plan> {
         let hub = self.hub.as_ref();
@@ -1107,7 +1141,10 @@ impl Sorter<'_> {
         let settled = record.is_some() || none || is_over(raw);
         let landed = match settled {
             true => None,
-            false => self.landed_last(raw, known, &asides).await?,
+            false => {
+                self.landed_last(raw, known, &asides, read, kept.train_gate.as_ref())
+                    .await?
+            }
         };
         let mut lines = vec![match Journal::restore(repo, raw) {
             Ok(_) => LEASE.into(),
@@ -1323,12 +1360,7 @@ impl Sorter<'_> {
             Ok(pair) => pair,
             Err(e) => {
                 dropped.push(format!("train_gate: {e:#}"));
-                let sent = raw
-                    .get("train_sent")
-                    .context("cannot release unverified train work")?;
-                let pair = train::ownership(sent)?;
-                ensure!(!pair.1.is_empty(), "missing saved train work");
-                pair
+                train::repair_ownership(raw)?
             }
         };
         match part::<crate::plan::Asked>(raw, "train_answers") {
@@ -1646,6 +1678,8 @@ impl Sorter<'_> {
         raw: &Value,
         known: &BTreeMap<String, Known>,
         asides: &[Value],
+        read: &Readable,
+        gate: Option<&TrainGate>,
         train: attempt::Train,
     ) -> Result<Option<Landed>> {
         let (repo, r) = (self.repo, self.r);
@@ -1679,6 +1713,15 @@ impl Sorter<'_> {
                 return Ok(None);
             }
         }
+        let pin = gate.filter(|gate| gate.matches_mark(&train));
+        let active = pin.and_then(|p| p.members.last()).is_some_and(|last| {
+            known.get(&last.request).is_some_and(|k| {
+                k.own
+                    && k.ask
+                        .as_ref()
+                        .is_some_and(|a| a.pr == last.staged.pr && a.head == last.staged.head)
+            })
+        });
         // Losing a queue row does not invalidate the saved judgements.
         // Use them only for the exact accepted mark, including its evidence.
         let saved = self.attempt(attempt).ok().filter(|record| {
@@ -1700,15 +1743,19 @@ impl Sorter<'_> {
             .first()
             .and_then(Option::as_ref)
             .is_some_and(|m| m.body.get("train_remaining").is_none());
+        let remaining = saved
+            .as_ref()
+            .and_then(|r| r.train.as_ref())
+            .map_or(!legacy, |s| s.remaining);
         let mut entries = Vec::new();
         for (i, member) in train.land.members.iter().enumerate() {
+            let row = published
+                .filter(|(start, _)| i > *start)
+                .map(|(start, suffix)| &suffix["members"][i - start - 1]);
             if let Some(record) = &saved {
-                let ask = record
-                    .asks()
-                    .nth(i)
-                    .context("missing saved member")?
-                    .clone();
-                entries.push((ask.clone(), Some(ask.request)));
+                let ask = record.asks().nth(i).context("missing saved member")?;
+                let pinned = pin.map(|p| p.members[i].request.as_str());
+                entries.push(saved_entry(ask, pinned, row, read)?);
                 continue;
             }
             let pr = member.pr;
@@ -1716,8 +1763,7 @@ impl Sorter<'_> {
             let mut ask = LandAsk::named(repo, &id, &json!({"pr":pr,"head":member.head}))
                 .context("invalid train member")?;
             let mut request = None;
-            if let Some((start, suffix)) = published.filter(|(start, _)| i > *start) {
-                let row = &suffix["members"][i - start - 1];
+            if let Some(row) = row {
                 ask.issue = row["issue"].as_u64();
                 request = row["request"].as_str().map(str::to_owned);
             } else if let Some(event) = &prior[i] {
@@ -1726,12 +1772,11 @@ impl Sorter<'_> {
                 // Never take the current queue's task or request. Even the
                 // same head may have returned in another task lifetime.
                 let bound = landed::visit_bound(&train)?;
-                history::same_evt(self.hub.as_ref(), bound.created).await?;
                 r.history.lock().await.configure(r.figures);
-                let facts = history::pulls_now(self.hub.as_ref(), r.history, repo, pr).await?;
+                let facts =
+                    history::train_pulls(self.hub.as_ref(), r.history, repo, pr, bound).await?;
                 let heads: Vec<_> = facts
                     .iter()
-                    .filter(|m| m.place.seq <= bound.after)
                     .filter_map(|m| Told::of(m, repo))
                     .filter_map(|(n, told)| (n == pr).then_some(told))
                     .collect();
@@ -1740,11 +1785,10 @@ impl Sorter<'_> {
                     "unproved head for train member #{pr}"
                 );
                 let pull = history::task_through(&facts, repo, pr, bound.after);
-                ensure!(
-                    pull.task().is_some() || pull.told().flatten().is_some(),
-                    "unproved task for train member #{pr}"
-                );
-                ask.issue = pull.task().filter(|task| *task != pr);
+                let task = pull
+                    .visit_task()
+                    .with_context(|| format!("unproved task for train member #{pr}"))?;
+                ask.issue = (task != pr).then_some(task);
             }
             entries.push((ask, request));
         }
@@ -1755,31 +1799,27 @@ impl Sorter<'_> {
             let id = landed_id(repo, pr, merge);
             let ask = &entries[i].0;
             let moved = json!({"previous_main":base,"merge_commit":merge,"resulting_main":tip});
-            let body = if let Some(events) = &events {
+            let mut body = if let Some(events) = &events {
                 events[i].body.clone()
+            } else if let Some(m) = &prior[i] {
+                m.body.clone()
             } else {
-                let mut body = if let Some(m) = &prior[i] {
-                    m.body.clone()
+                let units = if merge == tip {
+                    follow::touched(&r.remotes.ws, r.file, repo, (&train.land.base, tip)).await?
                 } else {
-                    let units = if merge == tip {
-                        follow::touched(&r.remotes.ws, r.file, repo, (&train.land.base, tip))
-                            .await?
-                    } else {
-                        Vec::new()
-                    };
-                    json!({"merge":moved,"units":units,"mark":"rules"})
+                    Vec::new()
                 };
-                body.as_object_mut()
-                    .context("invalid train event")?
-                    .remove("train_remaining");
-                if !legacy && merge != tip {
-                    let later = entries[i + 1..]
-                        .iter()
-                        .map(|(a, request)| (a.issue, request.as_deref()));
-                    body["train_remaining"] = landed::remaining(&train, i, later)?;
-                }
-                body
+                json!({"merge":moved,"units":units,"mark":"rules"})
             };
+            body.as_object_mut()
+                .context("invalid train event")?
+                .remove("train_remaining");
+            if remaining && merge != tip {
+                let later = entries[i + 1..]
+                    .iter()
+                    .map(|(a, request)| (a.issue, request.as_deref()));
+                body["train_remaining"] = landed::remaining(&train, i, later)?;
+            }
             ensure!(
                 body["merge"] == moved
                     && body["mark"] == "rules"
@@ -1806,16 +1846,32 @@ impl Sorter<'_> {
                 event,
             });
         }
-        if !exact && prefix.iter().all(|m| m.event.is_none()) {
+        if !exact && !active && prefix.iter().all(|m| m.event.is_none()) {
             return Ok(None);
         }
         ensure!(
             train.receiver == r.receiver,
             "train mark is from another receiver"
         );
-        if let Some(record) = saved {
-            record.archive_overlaps(self.hub.as_ref()).await?;
+        ensure!(
+            gate.is_none() || pin.is_some(),
+            "another gate owns the train work"
+        );
+        // The mark proves the exact ordered Git comparisons. Recompute the
+        // pairs even when both copies of the decision have been lost.
+        let mut paths: Vec<(u64, BTreeSet<String>)> = Vec::new();
+        let mut pairs = Vec::new();
+        for (base, m) in train.steps() {
+            let files = crate::evidence::carry::files(&r.remotes.ws, base, &m.merge, false).await?;
+            pairs.extend(
+                paths
+                    .iter()
+                    .filter(|(_, earlier)| !earlier.is_disjoint(&files))
+                    .map(|(pr, _)| [*pr, m.pr]),
+            );
+            paths.push((m.pr, files));
         }
+        train::archive_overlaps(self.hub.as_ref(), repo, &train, &pairs).await?;
         let settled = prefix.pop().context("empty train")?;
         Ok(Some(Landed {
             prefix,
@@ -1833,6 +1889,8 @@ impl Sorter<'_> {
         raw: &Value,
         known: &BTreeMap<String, Known>,
         asides: &[Value],
+        read: &Readable,
+        gate: Option<&TrainGate>,
     ) -> Result<Option<Landed>> {
         let r = self.r;
         let Some((made, merge)) = r.remotes.last_landing().await? else {
@@ -1841,7 +1899,9 @@ impl Sorter<'_> {
         let made = match made {
             attempt::Mark::Single(made) => made,
             attempt::Mark::Train(train) => {
-                return self.landed_train(raw, known, asides, train).await;
+                return self
+                    .landed_train(raw, known, asides, read, gate, train)
+                    .await;
             }
         };
         let Some(land) = made.land else {
