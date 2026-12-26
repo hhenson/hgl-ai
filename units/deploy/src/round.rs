@@ -1447,13 +1447,18 @@ impl Deployer<'_, '_> {
     // Without an answer the ID stays, as rules may still act on it. After a
     // refusal it is spent. Rules can have set the pin all the same, and an
     // owner can have changed it since, so read it first.
-    async fn pin(&self, pin: Value, why: &str) -> Result<()> {
+    async fn pin(&self, pin: Value, why: &str) -> Result<bool> {
         let unit = &self.flight.op().unit;
         let h = self.proof.hub;
         let rules = self.proof.schemas.doc(h, RULES, "doc.rules.v2").await?;
-        let now = &rules.value["pins"][unit];
-        if *now == pin || (now["by"] != "deploy" && string(&now["at"]) >= string(&pin["at"])) {
-            return Ok(());
+        let now = service::pin(&rules.value, unit, &stamp(h)).unwrap_or(&Value::Null);
+        if *now == pin {
+            return Ok(true);
+        }
+        if now["by"] != "deploy" && string(&now["at"]) >= string(&pin["at"]) {
+            // Never replace a newer manual decision. Only a pin of the
+            // restored image can complete this rollback.
+            return Ok(now["version"] == pin["version"] && now["build"] == pin["build"]);
         }
         let id = match self.record.refused_pins {
             0 => digest(("pin", self.flight.id())),
@@ -1461,8 +1466,19 @@ impl Deployer<'_, '_> {
         };
         let body = json!({"key":format!("pins.{unit}"),"value":pin,"by":"deploy","reason":why,"if_revision":rules.revision.0});
         let draft = Draft::new("req.rules.set", body).id(id);
-        ask(h, self.ask_wait(), draft).await?;
-        Ok(())
+        let answer = ask(h, self.ask_wait(), draft).await?;
+        // An old rules reader can replay a refusal as Done(null). A real
+        // success can also have been superseded before we see its reply.
+        if matches!(answer["state"].as_str(), Some("changed" | "unchanged"))
+            && let Some(rev) = answer["revision"].as_u64()
+            && rev > 0
+        {
+            let current = self.proof.schemas.doc(h, RULES, "doc.rules.v2").await?;
+            if current.revision.0 >= rev && current.value["pins"][unit] == pin {
+                return Ok(true);
+            }
+        }
+        Err(Refusal("req.rules.set".into(), "unconfirmed rollback pin".into()).into())
     }
 
     async fn notify(&mut self) -> Result<()> {
@@ -1494,14 +1510,16 @@ impl Deployer<'_, '_> {
             let pin = json!({"version":op.prior,"build":f.prior_build,"reason":why,"by":"deploy","at":utc_stamp(hgl_ai_kit::Time::from_timestamp_micros(self.record.since_us).context("invalid time")?)});
             let why = why.to_owned();
             self.before_wait().await?;
-            if let Err(e) = self.pin(pin, &why).await {
-                if !e.is::<Refusal>() {
-                    return Err(e);
+            match self.pin(pin, &why).await {
+                Ok(true) => (),
+                Ok(false) => return Ok(()),
+                Err(e) if e.is::<Refusal>() => {
+                    tracing::warn!(unit = op.unit, error = %e, "cannot pin after the roll-back");
+                    // Save the count before the next round asks by it.
+                    self.record.refused_pins += 1;
+                    return self.save().await;
                 }
-                tracing::warn!(unit = op.unit, error = %e, "cannot pin after the roll-back");
-                // Save the count before the next round asks by it.
-                self.record.refused_pins += 1;
-                return self.save().await;
+                Err(e) => return Err(e),
             }
             "evt.deploy.rolled_back"
         };
