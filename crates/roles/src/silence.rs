@@ -7,7 +7,8 @@ use hgl_ai_bridge::{
     proc::{TreeSlot, children},
 };
 use hgl_ai_proto::{Kind, Note, Role, Seat};
-use tokio::{sync::watch, time::Instant};
+use tokio::sync::watch;
+use tokio::time::Instant;
 
 pub(crate) fn monitored(role: Role) -> bool {
     matches!(role, Role::Controller | Role::Triage)

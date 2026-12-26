@@ -46,7 +46,7 @@ impl KillChild {
             "{} operator requested kill-child seat {} {target} note {seq} reason {}",
             note.created_at,
             note.recipient,
-            turns::sanitize_field(&self.reason, None, SOFT_LIMIT_REASON_MAX)
+            turns::sanitize_field(self.reason.trim(), None, SOFT_LIMIT_REASON_MAX)
         ))
         .await?;
         if signal() {
@@ -132,10 +132,11 @@ impl<B: BusApi> Bridge<B> {
             return Ok(());
         };
         let trusted = &self.cfg.bridge.turn_operator_keys;
-        if trusted.is_empty()
-            || delivery.note().sender != operator()
-            || hub.nkey_public().is_some_and(|key| trusted.contains(&key))
-        {
+        if trusted.is_empty() || delivery.note().sender != operator() {
+            return Ok(());
+        }
+        if hub.nkey_public().is_some_and(|key| trusted.contains(&key)) {
+            tracing::warn!(%seat, "refusing child request because bridge.turn_operator_keys includes the bridge's own key");
             return Ok(());
         }
         let seq = delivery.seq();
@@ -198,7 +199,7 @@ mod tests {
             turn: "20261226T051100Z-test-controller-3-1".into(),
             pid: 42,
             start: 73,
-            reason: "waiting for login".into(),
+            reason: "  waiting for login  ".into(),
         })
     }
 
@@ -250,7 +251,7 @@ mod tests {
         let record = |line: String| {
             assert!(line.contains("operator requested kill-child seat controller PID 42 start 73"));
             assert!(line.contains(&command.turn));
-            assert!(line.contains("note 9 reason waiting for login"));
+            assert!(line.ends_with("note 9 reason waiting for login"));
             assert!(!recorded.replace(true));
             std::future::ready(Ok::<_, ()>(()))
         };
