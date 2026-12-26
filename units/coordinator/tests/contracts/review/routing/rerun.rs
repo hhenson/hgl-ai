@@ -343,7 +343,7 @@ async fn an_older_ask_is_asked_again_while_state_shows_a_newer_one() {
 #[tokio::test]
 async fn an_assign_ends_the_saved_retry_while_the_worker_waits_on_a_new_ask() {
     for work in WORKS {
-        let (p, unit, ctx, a) = answered(&work, runs(&work, 2)).await;
+        let (mut p, unit, ctx, a) = answered(&work, runs(&work, 2)).await;
         let card = "doc.bridge.seat.worker.impl.demo.12";
         revise(&p, "bridge.host-a", card, |r| {
             r["asks"] = json!([{"id":"ask-1","kind":if work.test {"test"} else {"build"},
