@@ -1502,8 +1502,8 @@ impl<B: BusApi> Bridge<B> {
         Ok(())
     }
 
-    // Local deletion and registry CAS have separate outcomes. Preserve the
-    // salvage location even when only the registry operation needs retry.
+    // Commit the local result before the registry CAS. A sibling can
+    // defer the end even when both deletion and deregistration succeed.
     async fn remove_checkout(
         &self,
         seat: &SeatRt,
@@ -1522,11 +1522,7 @@ impl<B: BusApi> Bridge<B> {
             Ok(removed) => removed,
             Err(e) => return (None, Err(e)),
         };
-        let result = self
-            .deregister_checkout(seat, task, review, generation)
-            .await;
-        if result.is_err()
-            && let Some(rm) = &removed
+        if let Some(rm) = &removed
             && let Err(error) = lock(&seat.cleanup).record_local(
                 task,
                 review,
@@ -1534,9 +1530,39 @@ impl<B: BusApi> Bridge<B> {
                 local_result(rm, self.roles.work_root()),
             )
         {
-            tracing::warn!(%task, "saving local removal result: {error}");
+            return (
+                removed,
+                Err(format!(
+                    "saving local removal before deregistration: {error}"
+                )),
+            );
         }
+        let result = self
+            .deregister_checkout(seat, task, review, generation)
+            .await;
         (removed, result)
+    }
+
+    /// A successor can serve the seat but cannot retire this host's
+    /// registration. Under the local lock, finish only recorded deletions.
+    /// No checkout access, delivery settlement or task-wide end is needed.
+    pub(super) async fn reconcile_local_cleanup(&self, seat: &SeatRt) {
+        let removed = lock(&seat.cleanup).pending_deregistrations();
+        for item in removed {
+            let task = item.task();
+            if let Err(error) = self
+                .deregister_checkout(seat, &task, item.review, item.generation.as_ref())
+                .await
+            {
+                tracing::warn!(%task, "retrying local deregistration: {error}");
+                continue;
+            }
+            if let Err(error) = lock(&seat.cleanup).mark_removed(&item) {
+                tracing::warn!(%task, "saving local cleanup recovery: {error}");
+                return;
+            }
+        }
+        self.flush_cleanup_reports(seat).await;
     }
 
     /// A crash can leave either an initial removal or a successful retry

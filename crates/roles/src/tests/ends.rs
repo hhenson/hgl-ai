@@ -2013,6 +2013,7 @@ async fn queued_sendback_preserves_worker_removal_when_closed_defers_on_review()
     let branch = hgl_ai_tree::read_task(&dir).unwrap().branch.unwrap();
     let head = commit(&h.git, &src, "work.txt", "pushed\n", "ready");
     push(&h, &src, &branch);
+    std::fs::write(src.join("uncommitted"), "preserve this change").unwrap();
     let mut sendback = note(
         Kind::Sendback,
         "w1",
@@ -2041,7 +2042,19 @@ async fn queued_sendback_preserves_worker_removal_when_closed_defers_on_review()
         })
         .await;
     stop_after_fetch(tx, j).await;
-    assert_eq!(h.bus.sent_containing("Cleanup: demo#90").len(), 1);
+    let reports = h.bus.sent_containing("Cleanup: demo#90");
+    assert_eq!(reports.len(), 1);
+    let patch = reports[0]
+        .body
+        .split_once("salvage: ")
+        .expect("worker salvage")
+        .1;
+    let patch = h.work().join(patch.trim_end().trim_end_matches('.'));
+    assert!(
+        std::fs::read_to_string(patch)
+            .unwrap()
+            .contains("preserve this change")
+    );
     assert!(owed(&h, 90).is_none());
     assert!(dir.exists());
 }
@@ -2080,6 +2093,38 @@ async fn closed_keeps_worker_failure_when_review_read_defers_the_end() {
     assert!(reports[0].body.contains("tried again"));
     assert!(reports[1].body.contains("removed demo-90"));
     assert!(review.join("task.json").is_file());
+}
+
+async fn land_with_surviving_review(
+    h: &H,
+    dir: &Path,
+    stream: i128,
+    end: u64,
+) -> (hgl_ai_proto::TreeRecord, PathBuf) {
+    use hgl_ai_bus::Registry;
+    let file = hgl_ai_tree::read_task(dir).unwrap();
+    let record = trees_of(&h.cfg, h.git.clone()).record(dir, &file, 0);
+    h.bus.tree_put(&record).await.unwrap();
+    // The unmatched review prevents a task-wide end from masking a stale assignment.
+    let review = h.work().join("w1/demo-90-review");
+    std::fs::create_dir_all(&review).unwrap();
+    let mut survivor = file;
+    survivor.review = true;
+    survivor.head = Some("a".repeat(40));
+    hgl_ai_tree::write_task(&review, &survivor).unwrap();
+    h.bus.set_tree_del_down(true);
+    h.bus
+        .deliver_in_stream("w1", stream, end, 1, landed_for(h, "w1", 90, false));
+    let (tx, j) = h.start(&["w1"]);
+    assert_eq!(h.bus.wait_settled(end).await, [Ev::Ack]);
+    stop_after_fetch(tx, j).await;
+    assert_eq!(h.bus.ended("w1", "demo", 90), None);
+    assert_eq!(owed(h, 90).unwrap()["tries"], 1);
+    let registered = h.bus.trees()[&record.key()].clone();
+    assert_eq!(registered.created_at, record.created_at);
+    assert_eq!(registered.handoff_position(), record.handoff_position());
+    h.bus.set_tree_del_down(false);
+    (record, review)
 }
 
 #[tokio::test(start_paused = true)]
@@ -2138,28 +2183,8 @@ async fn missing_retry_reconciles_the_registration_before_reassignment() {
         }
         file.handoff_seq = Some(end - 1);
         hgl_ai_tree::write_task(&dir, &file).unwrap();
-        let mut record = trees_of(&h.cfg, h.git.clone()).record(&dir, &file, 0);
-        h.bus.tree_put(&record).await.unwrap();
-        // The unmatched review prevents a task-wide end from masking a stale assignment.
-        let review = h.work().join("w1/demo-90-review");
-        std::fs::create_dir_all(&review).unwrap();
-        let mut survivor = file.clone();
-        survivor.review = true;
-        survivor.head = Some("a".repeat(40));
-        hgl_ai_tree::write_task(&review, &survivor).unwrap();
-        h.bus.set_tree_del_down(true);
-        h.bus
-            .deliver_in_stream("w1", stream, end, 1, landed_for(&h, "w1", 90, false));
-        let (tx, j) = h.start(&["w1"]);
-        assert_eq!(h.bus.wait_settled(end).await, [Ev::Ack]);
-        stop_after_fetch(tx, j).await;
+        let (mut record, review) = land_with_surviving_review(&h, &dir, stream, end).await;
         assert!(!dir.exists());
-        assert_eq!(h.bus.ended("w1", "demo", 90), None);
-        assert_eq!(owed(&h, 90).unwrap()["tries"], 1);
-        let registered = h.bus.trees()[&record.key()].clone();
-        assert_eq!(registered.created_at, record.created_at);
-        assert_eq!(registered.handoff_position(), record.handoff_position());
-        h.bus.set_tree_del_down(false);
         match case {
             Same | ReusedStream => {}
             Remnant => std::fs::create_dir(&dir).unwrap(),
@@ -2210,6 +2235,75 @@ async fn missing_retry_reconciles_the_registration_before_reassignment() {
             assert_eq!(h.calls("codex").len(), 1);
             assert_eq!(hgl_ai_tree::read_task(&dir).unwrap().seq, Some(assign));
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn returning_host_reconciles_only_committed_removals_while_successor_serves() {
+    use hgl_ai_bus::Registry;
+    #[derive(Clone, Copy, PartialEq)]
+    enum Worker {
+        Removed,
+        Replacement,
+        Live,
+    }
+    for worker in [Worker::Removed, Worker::Replacement, Worker::Live] {
+        let h = harness();
+        h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+        let dir = legacy_checkout(&h);
+        let obstruction = dir.join(hgl_ai_tree::REMOVING_FILE);
+        if worker == Worker::Live {
+            std::fs::create_dir_all(obstruction.join("x")).unwrap();
+        }
+        h.bus.fail_sends(Kind::Done, u64::MAX);
+        let (mut record, review) = land_with_surviving_review(&h, &dir, 10, 42).await;
+        if worker == Worker::Live {
+            std::fs::remove_dir_all(obstruction).unwrap();
+        } else {
+            assert!(!dir.exists());
+        }
+        if worker == Worker::Replacement {
+            record.handoff_seq = Some(44);
+            h.bus.tree_put(&record).await.unwrap();
+        }
+
+        // B serves deliveries throughout A's return. A's pending failure
+        // report gives an event even if it never retries the registry CAS.
+        let other = h.other_host("build-2");
+        let (tx_b, j_b) = h.start_with(&other, &["w1"]);
+        h.bus
+            .deliver_in_stream("w1", 10, 43, 1, note(Kind::Closed, "w1", 91, "other"));
+        assert_eq!(h.bus.wait_settled(43).await, [Ev::Ack]);
+        let holder = h.bus.lease_holder("seat.w1").unwrap();
+        h.bus.fail_sends(Kind::Done, 0);
+        let (tx_a, j_a) = h.start(&["w1"]);
+        h.bus
+            .wait_until(|| !h.bus.sent_containing("Cleanup: demo#90").is_empty())
+            .await;
+        stop_after_fetch(tx_a, j_a).await;
+        assert_eq!(h.bus.lease_holder("seat.w1"), Some(holder));
+        assert!(review.join("task.json").is_file());
+        assert!(h.calls("codex").is_empty());
+        if worker == Worker::Removed {
+            h.bus
+                .deliver_in_stream("w1", 10, 45, 1, note(Kind::Assign, "w1", 90, "Again"));
+            assert_eq!(h.bus.wait_settled(45).await, [Ev::Ack]);
+            assert_eq!(h.calls("codex").len(), 1);
+            assert!(!h.bus.trees().contains_key(&record.key()));
+            assert!(h.bus.trees().contains_key("build-2.w1.demo-90"));
+        } else {
+            let held = &h.bus.trees()[&record.key()];
+            assert_eq!(held.created_at, record.created_at);
+            assert_eq!(held.handoff_position(), record.handoff_position());
+            assert_eq!(held.seq, record.seq);
+        }
+        stop_after_fetch(tx_b, j_b).await;
+        assert_eq!(dir.join("src/.git").exists(), worker == Worker::Live);
+        assert_eq!(owed(&h, 90).is_some(), worker == Worker::Live);
+        assert_eq!(
+            h.bus.sent_containing("Cleanup: demo#90").len(),
+            if worker == Worker::Live { 1 } else { 2 }
+        );
     }
 }
 

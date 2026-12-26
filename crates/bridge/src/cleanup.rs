@@ -353,6 +353,21 @@ impl Cleanup {
             .collect()
     }
 
+    /// Only a committed ordinary removal with an exact generation can
+    /// be reconciled by a host that no longer owns the seat lease.
+    pub fn pending_deregistrations(&self) -> Vec<Owed> {
+        self.owed
+            .iter()
+            .filter(|o| {
+                o.local.is_some()
+                    && o.generation.is_some()
+                    && o.audit.is_none()
+                    && o.needs_removal()
+            })
+            .cloned()
+            .collect()
+    }
+
     fn entry(&mut self, task: &TaskKey, review: bool, stamp: DeliveryStamp) -> Option<&mut Owed> {
         // Binding another legacy entry can compact the old diagnostic.
         self.owed
