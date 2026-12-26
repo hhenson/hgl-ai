@@ -77,23 +77,13 @@ pub fn lock_errors(lock: &str, text: &str, known: &BTreeSet<Package>) -> Vec<Fin
     }
 }
 
-/// A version's numbers and the range that a semver-compatible update stays in: its major
-/// version, or for `0.x` its minor, or for `0.0.x` its patch.
-fn numbers(version: &str) -> Option<([u64; 3], String)> {
-    let core = version.split(['-', '+']).next()?;
-    let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
-    let major = parts.next()??;
-    let minor = parts.next()??;
-    let patch = parts.next()??;
-    // Cargo's compatible range: a major version, a minor below 1, a patch below 0.1.
-    let range = if major == 0 && minor == 0 {
-        format!("0.0.{patch}")
-    } else if major == 0 {
-        format!("0.{minor}")
-    } else {
-        major.to_string()
-    };
-    Some(([major, minor, patch], range))
+/// Cargo's compatible range: a major version, a minor below 1, a patch below 0.1.
+fn range(version: &semver::Version) -> (u64, u64, u64) {
+    match (version.major, version.minor, version.patch) {
+        (0, 0, patch) => (0, 0, patch),
+        (0, minor, _) => (0, minor, 0),
+        (major, _, _) => (major, 0, 0),
+    }
 }
 
 /// The packages of the locks `(path, text)` whose version lags: the same package, from
@@ -101,36 +91,46 @@ fn numbers(version: &str) -> Option<([u64; 3], String)> {
 /// Only the root lock's packages count (`known`): one that it does not have is
 /// `lock_errors`'s, as is a lock that does not parse.
 pub fn lagging(locks: &[(String, String)], known: &BTreeSet<Package>) -> Vec<Finding> {
-    type Key = (String, String, String);
-    // Each key to the highest version anywhere, and the lock that has it.
-    let mut best: BTreeMap<Key, ([u64; 3], String, String)> = BTreeMap::new();
-    let mut have: Vec<(String, Key, [u64; 3], String)> = Vec::new();
+    type Core = (u64, u64, u64);
+    type Key = (String, String, Core);
+    type Candidate = (semver::Version, String, String);
+    // Prereleases are candidates only for consumers already on a prerelease of
+    // the same major, minor and patch. Stable candidates use the compatible range.
+    let mut best = BTreeMap::<(Key, Option<Core>), Candidate>::new();
+    let mut have = Vec::new();
     for (path, text) in locks {
         let Ok(found) = sourced(text) else { continue };
         for (name, version, source) in found {
             if !known.contains(&(name.clone(), version.clone(), source.clone())) {
                 continue;
             }
-            let Some((n, range)) = numbers(&version) else {
+            let Ok(parsed) = semver::Version::parse(&version) else {
                 continue;
             };
-            let key = (name, range, source);
-            have.push((path.clone(), key.clone(), n, version.clone()));
+            let key = (name, source, range(&parsed));
+            let pre =
+                (!parsed.pre.is_empty()).then_some((parsed.major, parsed.minor, parsed.patch));
+            have.push((path, key.clone(), pre, parsed.clone(), version.clone()));
             let entry = best
-                .entry(key)
-                .or_insert((n, version.clone(), path.clone()));
-            if n > entry.0 {
-                *entry = (n, version, path.clone());
+                .entry((key, pre))
+                .or_insert_with(|| (parsed.clone(), version.clone(), path.clone()));
+            if parsed.cmp_precedence(&entry.0).is_gt() {
+                *entry = (parsed, version, path.clone());
             }
         }
     }
     have.into_iter()
-        .filter_map(|(path, key, n, version)| {
-            let (top, top_version, top_path) = best.get(&key)?;
-            (n < *top).then(|| {
+        .filter_map(|(path, key, pre, parsed, version)| {
+            let stable = best.get(&(key.clone(), None));
+            let prerelease = pre.and_then(|core| best.get(&(key.clone(), Some(core))));
+            let (top, top_version, top_path) = stable
+                .into_iter()
+                .chain(prerelease)
+                .max_by(|a, b| a.0.cmp_precedence(&b.0))?;
+            parsed.cmp_precedence(top).is_lt().then(|| {
                 Finding::new(
                     "lock-lag",
-                    path,
+                    path.as_str(),
                     format!(
                         "{} {version} lags {} {top_version} of {top_path}; bring it level",
                         key.0, key.0
@@ -226,6 +226,9 @@ mod tests {
             ("serde", "1.0.199", Some(REGISTRY)),
             ("serde", "1.0.200", Some(REGISTRY)),
             ("serde", "1.9.0", Some(REGISTRY)),
+            ("serde", "1.2.3-rc.1", Some(REGISTRY)),
+            ("serde", "1.2.3", Some(REGISTRY)),
+            ("serde", "1.2.4-rc.1", Some(REGISTRY)),
             ("serde", "2.0.0", Some(REGISTRY)),
             ("serde", "0.3.9", Some(REGISTRY)),
             ("serde", "0.4.0", Some(REGISTRY)),
@@ -247,6 +250,10 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].file, "units/a/Cargo.lock");
         assert_eq!(found[0].rule, "lock-lag");
+        let found = lagging(&locks("1.2.3-rc.1", "1.2.3"));
+        assert_eq!(found.len(), 1);
+        assert!(found[0].message.contains("1.2.3-rc.1 lags serde 1.2.3 of"));
+        assert!(lagging(&locks("1.2.3", "1.2.4-rc.1")).is_empty());
         // 1.x and 2.x are two ranges; 0.3 and 0.4 are two ranges; 0.4.1 lags 0.4.2.
         assert!(lagging(&locks("1.9.0", "2.0.0")).is_empty());
         assert!(lagging(&locks("0.3.9", "0.4.0")).is_empty());

@@ -859,3 +859,704 @@ impl Env {
         self.trees.check_ready(&self.dir, &self.file, &head).now()
     }
 }
+
+fn run_with_swap_hook<T>(hook: impl FnMut(SwapPoint<'_>) + 'static, run: impl FnOnce() -> T) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            ON_SWAP.with(|h| *h.borrow_mut() = None);
+        }
+    }
+    ON_SWAP.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    let _clear = Clear;
+    run()
+}
+
+fn prepare_stage(git_dir: &std::path::Path, files: &[(&str, &[u8], &[u8])]) -> LabelStage {
+    let stage = LabelStage::new(git_dir).unwrap();
+    for (rel, expected, labeled) in files {
+        let exp = stage.expected.join(rel);
+        let lab = stage.labeled.join(rel);
+        if let Some(p) = exp.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        if let Some(p) = lab.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(&exp, expected).unwrap();
+        std::fs::write(&lab, labeled).unwrap();
+    }
+    stage
+}
+
+fn swap(
+    src: &std::path::Path,
+    dir: &std::path::Path,
+    rec: &mut WorkRecord,
+    stage: &LabelStage,
+    paths: &[&[u8]],
+) -> Result<Labeled> {
+    replace_labeled_files(src, dir, rec, stage, paths)
+}
+
+fn merging_record() -> WorkRecord {
+    WorkRecord {
+        merging: Some(Merging {
+            base: "a1".repeat(20),
+            tree: None,
+            shown: false,
+            accepted: false,
+            undoing: false,
+            restoring: None,
+            head: None,
+            labeled: None,
+            dirty: BTreeSet::new(),
+            ignored: vec![],
+            sizes: None,
+        }),
+        ..Default::default()
+    }
+}
+
+/// hgl-ai#5681: untouched regular files (including nested, executable, and many files) are
+/// replaced, while modified bytes, mode changes, deletions, non-regular or symlinked paths
+/// are preserved and marked dirty.
+#[test]
+fn replace_labeled_files_replaces_untouched_and_preserves_changes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Happy path: regular file + nested executable file.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let git_dir = src.join(".git");
+        std::fs::create_dir_all(src.join("dir")).unwrap();
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(src.join("both.txt"), b"orig\n").unwrap();
+        std::fs::write(src.join("dir/run.sh"), b"orig-sh\n").unwrap();
+        let stage = prepare_stage(
+            &git_dir,
+            &[
+                ("both.txt", b"orig\n", b"labeled\n"),
+                ("dir/run.sh", b"orig-sh\n", b"labeled-sh\n"),
+            ],
+        );
+        let exec = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(src.join("dir/run.sh"), exec.clone()).unwrap();
+        let exp_sh = stage.expected.join("dir/run.sh");
+        std::fs::set_permissions(exp_sh, exec.clone()).unwrap();
+        let lab_sh = stage.labeled.join("dir/run.sh");
+        std::fs::set_permissions(lab_sh, exec).unwrap();
+        let mut rec = merging_record();
+        let paths = [b"both.txt".as_slice(), b"dir/run.sh".as_slice()];
+        let res = swap(&src, dir.path(), &mut rec, &stage, &paths).unwrap();
+        assert_eq!(res, Labeled::Done);
+        assert_eq!(std::fs::read(src.join("both.txt")).unwrap(), b"labeled\n");
+        let got = std::fs::read(src.join("dir/run.sh")).unwrap();
+        assert_eq!(got, b"labeled-sh\n");
+        let mode = std::fs::metadata(src.join("dir/run.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o111);
+        assert!(rec.merging.as_ref().unwrap().restoring.is_none());
+        assert!(rec.merging.as_ref().unwrap().dirty.is_empty());
+        cleanup_archived(dir.path(), &mut rec).unwrap();
+        assert!(!dir.path().join(aside::HELD).exists());
+    }
+
+    // Executable mode change (`chmod +x` on a 100644 file) is detected and preserved.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let git_dir = src.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(src.join("both.txt"), b"orig\n").unwrap();
+        let exec = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(src.join("both.txt"), exec).unwrap();
+        let stage = prepare_stage(&git_dir, &[("both.txt", b"orig\n", b"labeled\n")]);
+        let mut rec = merging_record();
+        let paths = [b"both.txt".as_slice()];
+        let res = swap(&src, dir.path(), &mut rec, &stage, &paths).unwrap();
+        assert_eq!(res, Labeled::Changed("both.txt".into()));
+        let mode = std::fs::metadata(src.join("both.txt"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o111);
+        assert_eq!(std::fs::read(src.join("both.txt")).unwrap(), b"orig\n");
+        let dirty = &rec.merging.as_ref().unwrap().dirty;
+        assert!(dirty.contains(&path_key(b"both.txt")));
+    }
+
+    // Same-length and different-length concurrent edits are preserved.
+    for edited in [&b"mine\n"[..], &b"longer edit\n"[..]] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let git_dir = src.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(src.join("both.txt"), edited).unwrap();
+        let stage = prepare_stage(&git_dir, &[("both.txt", b"orig\n", b"labeled\n")]);
+        let mut rec = merging_record();
+        let paths = [b"both.txt".as_slice()];
+        let res = swap(&src, dir.path(), &mut rec, &stage, &paths).unwrap();
+        assert_eq!(res, Labeled::Changed("both.txt".into()));
+        assert_eq!(std::fs::read(src.join("both.txt")).unwrap(), edited);
+        let dirty = &rec.merging.as_ref().unwrap().dirty;
+        assert!(dirty.contains(&path_key(b"both.txt")));
+    }
+
+    // Deleted file is not recreated.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let git_dir = src.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        let stage = prepare_stage(&git_dir, &[("both.txt", b"orig\n", b"labeled\n")]);
+        let mut rec = merging_record();
+        let paths = [b"both.txt".as_slice()];
+        let res = swap(&src, dir.path(), &mut rec, &stage, &paths).unwrap();
+        assert_eq!(res, Labeled::Changed("both.txt".into()));
+        assert!(!src.join("both.txt").exists());
+    }
+
+    // Symlink in place of file is never followed or overwritten.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let git_dir = src.join(".git");
+        let outside = dir.path().join("outside.txt");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(&outside, b"orig\n").unwrap();
+        std::os::unix::fs::symlink(&outside, src.join("both.txt")).unwrap();
+        let stage = prepare_stage(&git_dir, &[("both.txt", b"orig\n", b"labeled\n")]);
+        let mut rec = merging_record();
+        let paths = [b"both.txt".as_slice()];
+        let res = swap(&src, dir.path(), &mut rec, &stage, &paths).unwrap();
+        assert_eq!(res, Labeled::Changed("both.txt".into()));
+        assert!(
+            src.join("both.txt")
+                .symlink_metadata()
+                .unwrap()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&outside).unwrap(), b"orig\n");
+    }
+
+    // Directory in place of file is preserved with its contents.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let git_dir = src.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::create_dir_all(src.join("both.txt")).unwrap();
+        std::fs::write(src.join("both.txt/note"), b"keep\n").unwrap();
+        let stage = prepare_stage(&git_dir, &[("both.txt", b"orig\n", b"labeled\n")]);
+        let mut rec = merging_record();
+        let paths = [b"both.txt".as_slice()];
+        let res = swap(&src, dir.path(), &mut rec, &stage, &paths).unwrap();
+        assert_eq!(res, Labeled::Changed("both.txt".into()));
+        assert_eq!(std::fs::read(src.join("both.txt/note")).unwrap(), b"keep\n");
+    }
+
+    // Symlink ancestor pointing outside checkout is rejected.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let git_dir = src.join(".git");
+        let outside_dir = dir.path().join("outside");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("both.txt"), b"orig\n").unwrap();
+        std::os::unix::fs::symlink(&outside_dir, src.join("sub")).unwrap();
+        let stage = prepare_stage(&git_dir, &[("sub/both.txt", b"orig\n", b"labeled\n")]);
+        let mut rec = merging_record();
+        let paths = [b"sub/both.txt".as_slice()];
+        let res = swap(&src, dir.path(), &mut rec, &stage, &paths).unwrap();
+        assert_eq!(res, Labeled::Changed("sub/both.txt".into()));
+        assert_eq!(
+            std::fs::read(outside_dir.join("both.txt")).unwrap(),
+            b"orig\n"
+        );
+    }
+
+    // Symlink checkout root is rejected without touching the target.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let git_dir = dir.path().join("git");
+        let link = dir.path().join("src");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(real.join("both.txt"), b"orig\n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let stage = prepare_stage(&git_dir, &[("both.txt", b"orig\n", b"labeled\n")]);
+        let mut rec = merging_record();
+        let paths = [b"both.txt".as_slice()];
+        assert!(swap(&link, dir.path(), &mut rec, &stage, &paths).is_err());
+        assert_eq!(std::fs::read(real.join("both.txt")).unwrap(), b"orig\n");
+    }
+
+    // Bounded descriptors and streaming comparison: 600 conflicts succeed in one pass.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let git_dir = src.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        let stage = LabelStage::new(&git_dir).unwrap();
+        let names: Vec<String> = (0..600).map(|i| format!("f{i}.txt")).collect();
+        for name in &names {
+            std::fs::write(src.join(name), b"orig\n").unwrap();
+            std::fs::write(stage.expected.join(name), b"orig\n").unwrap();
+            std::fs::write(stage.labeled.join(name), b"lab\n").unwrap();
+        }
+        let paths: Vec<&[u8]> = names.iter().map(|n| n.as_bytes()).collect();
+        let mut rec = merging_record();
+        let res = swap(&src, dir.path(), &mut rec, &stage, &paths).unwrap();
+        assert_eq!(res, Labeled::Done);
+        assert_eq!(std::fs::read(src.join("f0.txt")).unwrap(), b"lab\n");
+        assert_eq!(std::fs::read(src.join("f599.txt")).unwrap(), b"lab\n");
+    }
+}
+
+/// hgl-ai#5681: mid-swap races never overwrite placed edits, never delete unrestored moves
+/// or open-fd edits, recover across crashes via `Aside`, and reject moved parent directories.
+#[test]
+fn replace_labeled_files_preserves_mid_swap_races_and_recovers() {
+    use std::io::{Seek as _, Write as _};
+
+    // 1. In-place edit to already-placed `a.txt` + fresh `b.txt` at BeforePlace(b.txt):
+    // neither `a.txt` nor `b.txt` is overwritten.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let git_dir = src.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(src.join("a.txt"), b"orig-a\n").unwrap();
+        std::fs::write(src.join("b.txt"), b"orig-b\n").unwrap();
+        let stage = prepare_stage(
+            &git_dir,
+            &[
+                ("a.txt", b"orig-a\n", b"lab-a\n"),
+                ("b.txt", b"orig-b\n", b"lab-b\n"),
+            ],
+        );
+        let a_path = src.join("a.txt");
+        let b_path = src.join("b.txt");
+        let mut rec = merging_record();
+        let paths = [b"a.txt".as_slice(), b"b.txt".as_slice()];
+        let res = run_with_swap_hook(
+            move |pt| {
+                if pt == SwapPoint::BeforePlace(b"b.txt") {
+                    let mut f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&a_path)
+                        .unwrap();
+                    f.write_all(b"edited-a\n").unwrap();
+                    std::fs::write(&b_path, b"created-b\n").unwrap();
+                }
+            },
+            || swap(&src, dir.path(), &mut rec, &stage, &paths).unwrap(),
+        );
+        assert_eq!(res, Labeled::Changed("b.txt".into()));
+        assert_eq!(std::fs::read(src.join("a.txt")).unwrap(), b"edited-a\n");
+        assert_eq!(std::fs::read(src.join("b.txt")).unwrap(), b"created-b\n");
+        assert!(rec.merging.as_ref().unwrap().restoring.is_none());
+    }
+
+    // 2. Directory with note moved aside + recreated `b.txt` blocks restore: directory and
+    // note are kept durably in `<dir>/undo` and reported instead of deleted.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let git_dir = src.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(src.join("b.txt"), b"orig-b\n").unwrap();
+        let stage = prepare_stage(&git_dir, &[("b.txt", b"orig-b\n", b"lab-b\n")]);
+        let b_path = src.join("b.txt");
+        let mut rec = merging_record();
+        let paths = [b"b.txt".as_slice()];
+        let err = run_with_swap_hook(
+            move |pt| {
+                if pt == SwapPoint::BeforeMove(b"b.txt") {
+                    std::fs::remove_file(&b_path).unwrap();
+                    std::fs::create_dir(&b_path).unwrap();
+                    std::fs::write(b_path.join("note"), b"keep\n").unwrap();
+                } else if pt == SwapPoint::AfterMove(b"b.txt") {
+                    std::fs::write(&b_path, b"recreated\n").unwrap();
+                }
+            },
+            || swap(&src, dir.path(), &mut rec, &stage, &paths).unwrap_err(),
+        );
+        drop(stage);
+        let held = dir.path().join(aside::HELD).join(aside::name_of(b"b.txt"));
+        let msg = err.to_string();
+        let want = held.display().to_string();
+        assert!(msg.contains(&want), "{msg}");
+        assert_eq!(std::fs::read(src.join("b.txt")).unwrap(), b"recreated\n");
+        assert_eq!(std::fs::read(held.join("note")).unwrap(), b"keep\n");
+        assert!(rec.merging.as_ref().unwrap().restoring.is_some());
+    }
+
+    // 3. Open-fd edit to `a.txt` right after placing `a.txt`: caught immediately before
+    // moving on to `b.txt`, kept durably in `<dir>/undo`, and neither `a.txt` nor `b.txt`
+    // is overwritten.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let git_dir = src.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(src.join("a.txt"), b"orig-a\n").unwrap();
+        std::fs::write(src.join("b.txt"), b"orig-b\n").unwrap();
+        let mut open_a = std::fs::OpenOptions::new()
+            .write(true)
+            .open(src.join("a.txt"))
+            .unwrap();
+        let stage = prepare_stage(
+            &git_dir,
+            &[
+                ("a.txt", b"orig-a\n", b"lab-a\n"),
+                ("b.txt", b"orig-b\n", b"lab-b\n"),
+            ],
+        );
+        let mut rec = merging_record();
+        let paths = [b"a.txt".as_slice(), b"b.txt".as_slice()];
+        let err = run_with_swap_hook(
+            move |pt| {
+                if pt == SwapPoint::AfterPlace(b"a.txt") {
+                    open_a.set_len(0).unwrap();
+                    open_a.seek(std::io::SeekFrom::Start(0)).unwrap();
+                    open_a.write_all(b"open-fd-a\n").unwrap();
+                    open_a.flush().unwrap();
+                }
+            },
+            || swap(&src, dir.path(), &mut rec, &stage, &paths).unwrap_err(),
+        );
+        drop(stage);
+        let held = dir.path().join(aside::HELD).join(aside::name_of(b"a.txt"));
+        let msg = err.to_string();
+        let want = held.display().to_string();
+        assert!(msg.contains(&want), "{msg}");
+        assert_eq!(std::fs::read(&held).unwrap(), b"open-fd-a\n");
+        assert_eq!(std::fs::read(src.join("a.txt")).unwrap(), b"lab-a\n");
+        assert_eq!(std::fs::read(src.join("b.txt")).unwrap(), b"orig-b\n");
+    }
+
+    // 4. Open-fd edit + fresh file at BeforePlace(b.txt): both copies survive.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let git_dir = src.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(src.join("b.txt"), b"orig-b\n").unwrap();
+        let mut open_b = std::fs::OpenOptions::new()
+            .write(true)
+            .open(src.join("b.txt"))
+            .unwrap();
+        let stage = prepare_stage(&git_dir, &[("b.txt", b"orig-b\n", b"lab-b\n")]);
+        let b_path = src.join("b.txt");
+        let mut rec = merging_record();
+        let paths = [b"b.txt".as_slice()];
+        let err = run_with_swap_hook(
+            move |pt| {
+                if pt == SwapPoint::BeforePlace(b"b.txt") {
+                    open_b.set_len(0).unwrap();
+                    open_b.seek(std::io::SeekFrom::Start(0)).unwrap();
+                    open_b.write_all(b"open-fd-b\n").unwrap();
+                    open_b.flush().unwrap();
+                    std::fs::write(&b_path, b"fresh-b\n").unwrap();
+                }
+            },
+            || swap(&src, dir.path(), &mut rec, &stage, &paths).unwrap_err(),
+        );
+        drop(stage);
+        let held = dir.path().join(aside::HELD).join(aside::name_of(b"b.txt"));
+        let msg = err.to_string();
+        let want = held.display().to_string();
+        assert!(msg.contains(&want), "{msg}");
+        assert_eq!(std::fs::read(&held).unwrap(), b"open-fd-b\n");
+        assert_eq!(std::fs::read(src.join("b.txt")).unwrap(), b"fresh-b\n");
+    }
+
+    // 5. Crash between move-aside and place: `clear_private_indexes` does not delete
+    // `<dir>/undo`, and `Aside::give_back` recovers the moved edit from `work.json`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let git_dir = src.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(src.join("b.txt"), b"orig-b\n").unwrap();
+        let stage = prepare_stage(&git_dir, &[("b.txt", b"orig-b\n", b"lab-b\n")]);
+        let stage_dir = stage.root.clone();
+        std::mem::forget(stage);
+        let b_path = src.join("b.txt");
+        let mut rec = merging_record();
+        let paths = [b"b.txt".as_slice()];
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_with_swap_hook(
+                move |pt| {
+                    if pt == SwapPoint::BeforeMove(b"b.txt") {
+                        std::fs::write(&b_path, b"edited-crash\n").unwrap();
+                    } else if pt == SwapPoint::AfterMove(b"b.txt") {
+                        panic!("simulated stop after move-aside");
+                    }
+                },
+                || {
+                    let tmp_stage = LabelStage {
+                        expected: stage_dir.join("expected"),
+                        labeled: stage_dir.join("labeled"),
+                        root: stage_dir.clone(),
+                    };
+                    let _ = swap(&src, dir.path(), &mut rec, &tmp_stage, &paths);
+                    std::mem::forget(tmp_stage);
+                },
+            );
+        }));
+        clear_private_indexes(&git_dir);
+        assert!(!stage_dir.exists());
+        let saved = read_work(dir.path()).unwrap();
+        let restoring = saved.merging.unwrap().restoring;
+        assert!(restoring.is_some());
+        let aside = Aside::new(&src, dir.path(), restoring).unwrap();
+        let touched = BTreeSet::from([b"b.txt".to_vec()]);
+        let mut mismatched = BTreeSet::new();
+        aside.give_back(&touched, &mut mismatched).unwrap();
+        assert_eq!(mismatched, touched);
+        assert_eq!(std::fs::read(src.join("b.txt")).unwrap(), b"edited-crash\n");
+    }
+
+    // 5b. Multi-chunk conflict with an open writer still holding the original descriptor:
+    // on Linux `F_SETLEASE(F_RDLCK)` refuses to unlink the moved inode while any writer
+    // remains open, so writes to chunk 1 even after `swap` still land on `<dir>/undo/<name>`.
+    #[cfg(target_os = "linux")]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let git_dir = src.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        let big_orig = vec![b'a'; 24 * 1024];
+        let big_lab = vec![b'l'; 24 * 1024];
+        std::fs::write(src.join("a.txt"), &big_orig).unwrap();
+        std::fs::write(src.join("b.txt"), b"orig-b\n").unwrap();
+        let mut open_a = std::fs::OpenOptions::new()
+            .write(true)
+            .open(src.join("a.txt"))
+            .unwrap();
+        let stage = prepare_stage(
+            &git_dir,
+            &[
+                ("a.txt", &big_orig, &big_lab),
+                ("b.txt", b"orig-b\n", b"lab-b\n"),
+            ],
+        );
+        let mut rec = merging_record();
+        let paths = [b"a.txt".as_slice(), b"b.txt".as_slice()];
+        let err = swap(&src, dir.path(), &mut rec, &stage, &paths).unwrap_err();
+        drop(stage);
+        let held = dir.path().join(aside::HELD).join(aside::name_of(b"a.txt"));
+        let msg = err.to_string();
+        let want = held.display().to_string();
+        assert!(msg.contains(&want), "{msg}");
+        open_a.seek(std::io::SeekFrom::Start(0)).unwrap();
+        open_a.write_all(b"chunk1-edit\n").unwrap();
+        open_a.flush().unwrap();
+        drop(open_a);
+        let saved = std::fs::read(&held).unwrap();
+        assert!(saved.starts_with(b"chunk1-edit\n"));
+        assert_eq!(std::fs::read(src.join("a.txt")).unwrap(), big_lab);
+        assert_eq!(std::fs::read(src.join("b.txt")).unwrap(), b"orig-b\n");
+    }
+
+    // 5e. Non-lease fallback archives into `<dir>/tmp/orig.<name>*` tracked in
+    // `WorkRecord.archived` and detects post-swap writes during `cleanup_archived`.
+    #[cfg(target_os = "linux")]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let git_dir = src.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(src.join("a.txt"), b"orig-a\n").unwrap();
+        let mut open_a = std::fs::OpenOptions::new()
+            .write(true)
+            .open(src.join("a.txt"))
+            .unwrap();
+        let stage = prepare_stage(&git_dir, &[("a.txt", b"orig-a\n", b"lab-a\n")]);
+        let mut rec = merging_record();
+        let paths = [b"a.txt".as_slice()];
+        let res = aside::run_without_lease(|| swap(&src, dir.path(), &mut rec, &stage, &paths));
+        assert_eq!(res.unwrap(), Labeled::Done);
+        let archived = &rec.archived;
+        assert_eq!(archived.len(), 1);
+        let (arch_name, _) = archived.iter().next().unwrap();
+        let arch_path = dir.path().join(aside::ARCHIVES).join(arch_name);
+        assert!(arch_path.exists());
+        // Write through the original fd AFTER `swap` returned `Done`.
+        open_a.set_len(0).unwrap();
+        open_a.seek(std::io::SeekFrom::Start(0)).unwrap();
+        open_a.write_all(b"after-swap-fallback\n").unwrap();
+        open_a.flush().unwrap();
+        drop(open_a);
+        let err = check_archived(dir.path(), &rec).unwrap_err().to_string();
+        assert!(err.contains(&arch_path.display().to_string()), "{err}");
+        let err = cleanup_archived(dir.path(), &mut rec)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&arch_path.display().to_string()), "{err}");
+        assert_eq!(std::fs::read(&arch_path).unwrap(), b"after-swap-fallback\n");
+    }
+
+    // 5f. Malformed archive names in `work.json` are rejected without touching outside the archive directory.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = dir.path().join("outside-sentinel");
+        std::fs::write(&sentinel, b"precious\n").unwrap();
+        std::fs::create_dir_all(dir.path().join(aside::HELD)).unwrap();
+        let mut rec = merging_record();
+        rec.archived.insert(
+            "../outside-sentinel".into(),
+            Archived {
+                path: "both.txt".into(),
+                print: "file deadbeef".into(),
+            },
+        );
+        assert!(check_archived(dir.path(), &rec).is_err());
+        assert!(cleanup_archived(dir.path(), &mut rec).is_err());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"precious\n");
+        assert!(rec.archived.contains_key("../outside-sentinel"));
+    }
+
+    // 5c. Exact executable mask (0755 -> 0744) preserved across crash + slot collision.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let git_dir = src.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(src.join("run.sh"), b"orig-sh\n").unwrap();
+        let stage = prepare_stage(&git_dir, &[("run.sh", b"orig-sh\n", b"lab-sh\n")]);
+        let exec = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(src.join("run.sh"), exec.clone()).unwrap();
+        let exp_sh = stage.expected.join("run.sh");
+        std::fs::set_permissions(exp_sh, exec.clone()).unwrap();
+        let lab_sh = stage.labeled.join("run.sh");
+        std::fs::set_permissions(lab_sh, exec).unwrap();
+        let stage_dir = stage.root.clone();
+        std::mem::forget(stage);
+        let run_path = src.join("run.sh");
+        let mut rec = merging_record();
+        let paths = [b"run.sh".as_slice()];
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_with_swap_hook(
+                move |pt| {
+                    if pt == SwapPoint::BeforeMove(b"run.sh") {
+                        let p = std::fs::Permissions::from_mode(0o744);
+                        std::fs::set_permissions(&run_path, p).unwrap();
+                    } else if pt == SwapPoint::AfterMove(b"run.sh") {
+                        std::fs::write(&run_path, b"fresh\n").unwrap();
+                        panic!("simulated stop after move-aside");
+                    }
+                },
+                || {
+                    let tmp_stage = LabelStage {
+                        expected: stage_dir.join("expected"),
+                        labeled: stage_dir.join("labeled"),
+                        root: stage_dir.clone(),
+                    };
+                    let _ = swap(&src, dir.path(), &mut rec, &tmp_stage, &paths);
+                    std::mem::forget(tmp_stage);
+                },
+            );
+        }));
+        clear_private_indexes(&git_dir);
+        let saved = read_work(dir.path()).unwrap();
+        let restoring = saved.merging.unwrap().restoring;
+        let aside = Aside::new(&src, dir.path(), restoring).unwrap();
+        let touched = BTreeSet::from([b"run.sh".to_vec()]);
+        let err = aside
+            .give_back(&touched, &mut BTreeSet::new())
+            .unwrap_err()
+            .to_string();
+        let held = dir.path().join(aside::HELD).join(aside::name_of(b"run.sh"));
+        let want = held.display().to_string();
+        assert!(err.contains(&want), "{err}");
+        let mode = std::fs::metadata(&held).unwrap().permissions().mode();
+        assert_eq!(mode & 0o111, 0o100);
+        assert_eq!(std::fs::read(src.join("run.sh")).unwrap(), b"fresh\n");
+    }
+
+    // 5d. Inode-bound removal refuses to unlink a fresh regular file renamed over `held_a`
+    // at `BeforeUnlink`, and `unlinkat` errors propagate while retaining `Merging.restoring`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let git_dir = src.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(src.join("a.txt"), b"orig-a\n").unwrap();
+        std::fs::write(src.join("b.txt"), b"orig-b\n").unwrap();
+        let stage = prepare_stage(
+            &git_dir,
+            &[
+                ("a.txt", b"orig-a\n", b"lab-a\n"),
+                ("b.txt", b"orig-b\n", b"lab-b\n"),
+            ],
+        );
+        let held_a = dir.path().join(aside::HELD).join(aside::name_of(b"a.txt"));
+        let fresh = dir.path().join("fresh-replacement");
+        let held_hook = held_a.clone();
+        let mut rec = merging_record();
+        let paths = [b"a.txt".as_slice(), b"b.txt".as_slice()];
+        let res = run_with_swap_hook(
+            move |pt| {
+                if pt == SwapPoint::BeforeUnlink(b"a.txt") {
+                    std::fs::write(&fresh, b"replacement-edit\n").unwrap();
+                    std::fs::rename(&fresh, &held_hook).unwrap();
+                }
+            },
+            || swap(&src, dir.path(), &mut rec, &stage, &paths),
+        );
+        assert!(res.is_err());
+        assert_eq!(std::fs::read(&held_a).unwrap(), b"replacement-edit\n");
+        let restoring = rec.merging.as_ref().unwrap().restoring.as_ref().unwrap();
+        assert!(restoring.contains_key(&path_key(b"a.txt")));
+        assert_eq!(std::fs::read(src.join("b.txt")).unwrap(), b"orig-b\n");
+    }
+
+    // 6. Parent directory renamed to `saved` and replaced with a new `sub`: detected at
+    // both `BeforeMove` and `BeforePlace`, preserving `saved/both.txt` and `sub/both.txt`.
+    for at in [
+        SwapPoint::BeforeMove(b"sub/both.txt"),
+        SwapPoint::BeforePlace(b"sub/both.txt"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let git_dir = src.join(".git");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(src.join("sub/both.txt"), b"orig\n").unwrap();
+        let stage = prepare_stage(&git_dir, &[("sub/both.txt", b"orig\n", b"labeled\n")]);
+        let src_move = src.clone();
+        let mut rec = merging_record();
+        let paths = [b"sub/both.txt".as_slice()];
+        let res = run_with_swap_hook(
+            move |pt| {
+                if pt == at {
+                    let from = src_move.join("sub");
+                    let to = src_move.join("saved");
+                    std::fs::rename(&from, &to).unwrap();
+                    std::fs::create_dir(&from).unwrap();
+                    std::fs::write(from.join("both.txt"), b"edited-new\n").unwrap();
+                }
+            },
+            || swap(&src, dir.path(), &mut rec, &stage, &paths).unwrap(),
+        );
+        assert_eq!(res, Labeled::Changed("sub/both.txt".into()));
+        let saved = std::fs::read(src.join("saved/both.txt")).unwrap();
+        assert_eq!(saved, b"orig\n");
+        let current = std::fs::read(src.join("sub/both.txt")).unwrap();
+        assert_eq!(current, b"edited-new\n");
+    }
+}
+
+/// hgl-ai#5681: a concurrent edit to a conflicted file between `git merge` and separator
+/// labeling is never overwritten and is preserved by selective undo and later `drop_merge`.
