@@ -64,7 +64,12 @@
                         "$ref": "./cmd.bridge.status.v1.schema.json#/oneOf/0/properties/result/properties/notes/items/properties/sender"
                       },
                       "seat": {
-                        "$ref": "./cmd.bridge.status.v1.schema.json#/oneOf/0/properties/result/properties/notes/items/properties/seat"
+                        "$ref": "./cmd.bridge.status.v1.schema.json#/oneOf/0/properties/result/properties/notes/items/properties/seat",
+                        "properties": {
+                          "kind": {
+                            "const": "control"
+                          }
+                        }
                       },
                       "revision": {
                         "$ref": "./cmd.bridge.status.v1.schema.json#/oneOf/0/properties/result/properties/notes/items/properties/revision"
@@ -88,7 +93,21 @@
       }
     },
     {
-      "$ref": "./cmd.bridge.status.v1.schema.json#/oneOf/1"
+      "$ref": "./cmd.bridge.status.v1.schema.json#/oneOf/1",
+      "required": [
+        "result"
+      ]
+    },
+    {
+      "description": "A usage error writes only to stderr.",
+      "properties": {
+        "exit": {
+          "const": 2
+        },
+        "result": {
+          "enum": []
+        }
+      }
     }
   ]
 }

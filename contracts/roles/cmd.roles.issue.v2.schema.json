@@ -16,11 +16,14 @@
       "$ref": "./cmd.roles.issue.v1.schema.json#/oneOf/0",
       "properties": {
         "result": {
+          "description": "For creation and comment alike the key must match the request (reader check). A missing or different key leaves the request unanswered (exit 10).",
+          "required": [
+            "key"
+          ],
           "oneOf": [
             {
               "required": [
                 "op",
-                "key",
                 "created"
               ],
               "properties": {

@@ -2898,7 +2898,7 @@
         },
         "models": {
           "type": "object",
-          "description": "The menu, by the name that the owner picks a row by, for a message or for a thread. Require a nonempty menu, a `default` that names a row and row names matching the pattern of `default` (reader check).",
+          "description": "The menu, by the name that the owner picks a row by, for a message or for a thread. A new or edited deputy section must be valid, with a nonempty menu, a `default` that names a row and row names matching its pattern. Other edits may preserve existing deputy faults but must introduce none (reader check).",
           "additionalProperties": {
             "type": "object",
             "description": "One row of the menu: a model, with the accounts that run it.",
@@ -3013,7 +3013,7 @@
     },
     "ways": {
       "type": "object",
-      "description": "Added (hgl-ai#3983; page 9, what it remembers): the owner's ways of working, by an id. Require `^[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,99}$` on writes (reader check). For turn lines the bridge maps legacy invalid ids and ids matching `^way-[0-9a-f]{16}$` to `way-` followed by the first 16 lowercase hex digits of SHA-256 of the UTF-8 id. A turn of a role loads the lines that are for it whole, after the base layers and before the topic. At most 60, which rules checks. Only the owner, after a tap, and the operator set them.",
+      "description": "Added (hgl-ai#3983; page 9, what it remembers): the owner's ways of working, by an id. Require `^[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,99}$` for new or changed rows (reader check). Unchanged legacy rows do not block other edits. For turn lines the bridge maps legacy invalid ids and ids matching `^way-[0-9a-f]{16}$` to `way-` followed by the first 16 lowercase hex digits of SHA-256 of the UTF-8 id. A turn of a role loads the lines that are for it whole, after the base layers and before the topic. At most 60, which rules checks. Only the owner, after a tap, and the operator set them.",
       "additionalProperties": {
         "type": "object",
         "properties": {
@@ -3094,7 +3094,7 @@
                     "type": "string"
                   }
                 },
-                "description": "Every named body field must match one of its listed values. Require a nonempty map and nonempty lists (reader check). Omit to match every such event."
+                "description": "Every named body field must match one of its listed values. Require a nonempty map and nonempty lists for new or changed rows (reader check). Keep unchanged legacy rows on unrelated edits. Omit to match every such event."
               },
               "stage": {
                 "description": "count: the event is counted and starts nothing. beside: it wakes the deputy, and goes to the owner as without this row. instead: it waits `minutes` for the deputy's message, and then goes out under it; without one it goes out as it is. An event that is a p1 question never waits.",
@@ -3111,7 +3111,7 @@
                 "minimum": 1
               },
               "per_day": {
-                "description": "Absent at `count` (reader check). At `beside` or `instead`, how many wakes a day this row may start, by the day in UTC. Past it, the events go out as without this row.",
+                "description": "Omit at `count` on new or changed rows (reader check). Preserve unchanged legacy rows. At `beside` or `instead`, how many wakes a day this row may start, by the day in UTC. Past it, the events go out as without this row.",
                 "type": "integer",
                 "minimum": 0
               }
