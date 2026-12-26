@@ -704,11 +704,20 @@ impl Local {
             .start("step", &paths(&roots), &paths(&readable))?;
         launch.registration = step.slice.clone();
         let cmd = cmd(&mut launch)?;
-        Ok(if self.platform == Platform::Macos {
+        let run = if self.platform == Platform::Macos {
             launch.run_whole(&cmd, spec, log, cancel)
         } else {
             launch.run(&cmd, spec, log, cancel)
-        })
+        };
+        if run.launched.is_some()
+            && let Some(dir) = ws.job.as_deref().map(Path::new)
+            && Path::new(&ws.build) == dir.join("build").as_path()
+            && let Some(roots) = self.build_roots()
+            && let Err(e) = roots.record(dir)
+        {
+            tracing::warn!(%e, "could not record the build slot's roots");
+        }
+        Ok(run)
     }
 
     fn profiled_step(
@@ -1441,6 +1450,29 @@ fn gone(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
+/// Reclaim retired slot outputs after the build, while the checkout is still held.
+/// Try each retirement independently so an unopenable one cannot strand newer output.
+fn clean_retired_builds(dir: &Path) -> std::io::Result<()> {
+    let tmp = dir.join("tmp");
+    let scratch = match crate::cache::at::open_pinned(&tmp) {
+        Ok(scratch) => scratch,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in rustix::fs::Dir::read_from(&scratch)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .to_bytes()
+            .starts_with(super::RETIRED_BUILD_PREFIX.as_bytes())
+            && let Err(error) = crate::cache::remove_at_detailed(&scratch, name)
+        {
+            tracing::warn!(?name, %error, "could not reclaim retired build output");
+        }
+    }
+    Ok(())
+}
+
 /// Largest bundle a worktree job may name.
 const MAX_BUNDLE_BYTES: u64 = 4 << 30;
 
@@ -1602,6 +1634,17 @@ impl From<std::process::Output> for Out {
 impl Executor for Local {
     fn kind(&self) -> &'static str {
         "local"
+    }
+
+    fn build_roots(&self) -> Option<super::BuildRoots> {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let generation = self.generation()?;
+        Some(super::BuildRoots {
+            root: hex::encode(Sha256::digest(self.root.as_os_str().as_bytes())),
+            generation,
+        })
     }
 
     fn platform(&self) -> Platform {
@@ -2103,6 +2146,14 @@ cargo fetch --offline --locked --target "$host""#;
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(build, _)| *build != ws.build);
+        if ws.slot
+            && ws.clone.is_none()
+            && self.generation().is_some()
+            && let Some(dir) = ws.job.as_deref().map(Path::new)
+            && let Err(error) = clean_retired_builds(dir)
+        {
+            tracing::warn!(%error, "could not scan for retired build output");
+        }
         remove_job(self, ws)
     }
 

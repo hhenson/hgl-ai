@@ -189,10 +189,12 @@ becomes the exact count. Use only one spelling. Remove `step_min_jobs` from
 host files and live rules. The builder ignores it. Upgrade all recipe readers
 to schema 10 before switching recipes to `jobs`.
 
-The host's `jobs_by_step` map overrides the recipe by step name. Otherwise
-`step_jobs` supplies the count for steps without one. Its built-in default is
-two, or one on a single processor or with a one-job memory budget. An explicit
-count must fit. To replace the map for a host while the service runs, use
+The host's `jobs_by_step` map overrides the recipe by step name. For steps
+without an explicit count, the builder uses the smallest of `step_jobs`, the
+host's processor count, and the number of jobs that fit the step's memory
+budget. If `step_jobs` is unset, it defaults to two. Counts set by
+`jobs_by_step`, `jobs`, or `min_jobs` are exact and must fit. To replace the
+map for a host while the service runs, use
 
     hgl-ai rules set builder.jobs_by_step.HOST '{"test":12,"fmt":1}' --reason TEXT
 
@@ -226,7 +228,7 @@ the times in milliseconds and the positive job count.
 | `step_unmeasured_gib` | 32 | What a step without a measured run reserves if its recipe sets no `memcap_gb`: 1 to 32. |
 | `step_peak_runs` | 10 | The measured runs that count as recent, at most 1000. A very high peak drops out after that many. 0: each step reserves as before its first run. |
 | `step_peaks_kept` | 50 | The measured runs kept for each step, at most 1000 and never fewer than `step_peak_runs`. A higher value keeps more from then on; a lower one drops the oldest at the next run. |
-| `step_jobs` | 2 | Default processor count for a step. |
+| `step_jobs` | 2 | Default job count, capped by processors and the step's memory budget. |
 | `step_sdk_jobs` | 4 | The most jobs of an SDK installation. |
 | `step_max_parallel` | 8 | The steps that one build runs at a time. |
 | `step_cpu_sample_ms` | 2000, on macOS 1000 | The shortest interval of the average reading of idle cores. |
