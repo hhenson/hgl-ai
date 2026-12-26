@@ -1703,6 +1703,22 @@ pub(super) async fn late(
     Ok(d.term().await?)
 }
 
+/// A Ready in flight can only take the place immediately after its saved
+/// tail. Until that place is taken, leave the bind for retry_binds. Any
+/// event suffices, including this host's periodic report. A new reservation
+/// after this check loses or invalidates the seat comparison below.
+pub(super) async fn save_binding(bus: &Bus, doc: &mut Record, next: Value) -> Result<bool> {
+    if next.get("turn").is_none()
+        && let Some(tail) = doc.value["turn"]["ready_tail"].as_u64()
+    {
+        ensure!(
+            bus.hub.events_tail().await?.seq > tail,
+            "waiting for EVT to pass the Ready reservation at {tail}"
+        );
+    }
+    doc.save_if_current(bus, next).await
+}
+
 impl Bridge {
     /// Every worker and topic that a document gives this host work for.
     pub(super) async fn find_bound(&mut self) -> Result<()> {
@@ -2160,7 +2176,7 @@ impl Bridge {
                                 return Ok(Reply::refused(why));
                             }
                         }
-                        if doc.save_if_current(&self.bus, next).await? {
+                        if save_binding(&self.bus, &mut doc, next).await? {
                             break;
                         }
                     }

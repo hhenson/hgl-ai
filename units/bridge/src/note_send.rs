@@ -389,9 +389,36 @@ impl Handler {
                 .is_some_and(|b| b["number"] == ours["number"] && b["host"] == ours["host"])
     }
 
-    /// Once a bind has written a turn over, nothing it says goes out.
+    /// Reserve the next EVT place under the same revision that a bind must
+    /// replace. If the bind wins, the reservation fails. If we win, the bind
+    /// waits for EVT to pass this tail (see bound::save_binding). Even a
+    /// publish delayed in transit then cannot first append after displacement.
+    async fn publish_ready(&self, draft: Draft) -> Result<()> {
+        loop {
+            let mut doc = self.bus.record(&self.doc).await?;
+            self.may_send(&doc.value["turn"])?;
+            let tail = self.bus.hub.events_tail().await?.seq;
+            let mut next = doc.value.clone();
+            next["turn"]["ready_tail"] = json!(tail);
+            if !doc.save_if_current(&self.bus, next).await? {
+                continue;
+            }
+            let ready = draft.clone().expected_events_tail(tail);
+            match self.bus.hub.publish(ready).await {
+                // Another event took the place. Check ownership again before
+                // reserving another, keeping the original message id.
+                Err(kit::HubError::Conflict { .. }) => {}
+                Err(error) => return Err(error.into()),
+                Ok(_) => return Ok(()),
+            }
+        }
+    }
+
     async fn publish(&self, draft: Draft, to: Option<kit::hub::Seat>) -> Result<()> {
         let _turn = if seat::is_bound(&self.cfg.name) {
+            if draft.kind == ways::MADE {
+                return self.publish_ready(draft).await;
+            }
             let doc = self.bus.record(&self.doc).await?;
             self.may_send(&doc.value["turn"])?;
             if let Some(read) = self.read.as_ref().filter(|_| is_answer(&draft.kind)) {
@@ -1381,6 +1408,135 @@ mod relay_tests {
         next["turn"]["prepared"] = json!({});
         hub.doc_update(&key, next, live.revision).await.unwrap();
         handler.confirmed.store(true, Ordering::Release);
+    }
+
+    async fn ready_relay() -> (Player, Handler, Draft) {
+        let (p, mut handler) = bound_relay().await;
+        handler.cfg.name = "worker.impl.demo.12".into();
+        handler.cfg.role = "implementor".into();
+        handler.cfg.binding["account"] = json!("login");
+        handler.cfg.binding["runtime"] = json!("codex");
+        handler.turn = "20261219T120000Z-one-impl-demo-12-1".into();
+        handler.job = handler.turn.clone();
+        handler.confirmed.store(true, Ordering::Release);
+        let mut turn = bound_job(&handler.cfg, &handler.turn, "20261219T120000Z").turn;
+        turn["start"]["can_write"] = json!(true);
+        turn["start"]["start_head"] = json!("a".repeat(40));
+        let mut binding = handler.cfg.binding.clone();
+        binding["proven"] = json!(true);
+        let value = json!({"seat":handler.cfg.seat(),"repo":"demo","issue":12,
+            "bindings":[binding],"turn":turn});
+        let key = seat::document(&handler.cfg.name);
+        handler.bus.hub.doc_create(&key, value).await.unwrap();
+        handler.doc.lock().await.name = key;
+        let about = kit::About {
+            repo: Some("demo".into()),
+            issue: Some(12),
+            pr: Some(40),
+            head: Some("a".repeat(40)),
+            ..Default::default()
+        };
+        let ready = Draft::new("evt.roles.ready", json!({"text":"Release passed"}))
+            .id("ready")
+            .about(about);
+        let ready = handler.stamp(ready).unwrap();
+        (p, handler, ready)
+    }
+
+    async fn bind_over_ready(p: &Player, handler: &Handler) -> Result<()> {
+        let bus = Bus {
+            hub: p.connect("bridge.second"),
+            bound: Default::default(),
+            ..handler.bus.clone()
+        };
+        let mut doc = Record::unknown(&handler.cfg.name);
+        seat::read(&bus, &mut doc).await?;
+        let request = json!({"worker":handler.cfg.seat(),"number":2,"host":"second",
+            "account":"other","model":"model-a","step":"move","over":true});
+        let now = bus.hub.clock().now();
+        let bindings::Bind::Write(next) =
+            bindings::bind(Some(&doc.value), &request, "move", "second", true, now)?
+        else {
+            panic!("expected a new binding");
+        };
+        assert!(bound::save_binding(&bus, &mut doc, next).await?);
+        assert_ne!(doc.value["bindings"][0]["void"], true);
+        assert_eq!(doc.value["bindings"][1]["over"], handler.turn);
+        assert_eq!(bindings::list(&doc.value, "turns").len(), 1);
+        assert_eq!(doc.value["turns"][0]["body"]["outcome"], "displaced");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_displaced_turn_cannot_first_publish_ready_after_its_last_seat_read() {
+        let (p, handler, ready) = ready_relay().await;
+        let read = p.hub.gate("get:doc.bridge.seat.worker.impl.demo.12");
+        let send = handler.publish(ready, None);
+        tokio::pin!(send);
+        tokio::select! {
+            result = &mut send => panic!("missed seat read: {result:?}"),
+            () = read.reached() => {}
+        }
+        bind_over_ready(&p, &handler).await.unwrap();
+        read.open();
+        assert!(send.await.is_err());
+        assert!(p.hub.stored().is_empty());
+    }
+
+    async fn advance_events(handler: &Handler) {
+        let key = seat::document(&handler.cfg.name);
+        let live = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
+        completion::publish_start(&handler.bus, &live.value["turn"])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_in_transit_loses_its_place_before_displacement() {
+        let (p, handler, ready) = ready_relay().await;
+        let publish = p.hub.gate("publish:evt.roles.ready");
+        let send = handler.publish(ready, None);
+        tokio::pin!(send);
+        tokio::select! {
+            result = &mut send => panic!("missed publication: {result:?}"),
+            () = publish.reached() => {}
+        }
+        let error = bind_over_ready(&p, &handler).await.unwrap_err();
+        assert!(error.to_string().contains("Ready reservation"));
+        advance_events(&handler).await;
+        bind_over_ready(&p, &handler).await.unwrap();
+        publish.open();
+        assert!(send.await.is_err());
+        assert!(handler.bus.hub.fetch("ready").await.unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_current_turn_retries_ready_when_another_event_takes_its_place() {
+        let (p, handler, ready) = ready_relay().await;
+        let publish = p.hub.gate("publish:evt.roles.ready");
+        let send = handler.publish(ready, None);
+        tokio::pin!(send);
+        tokio::select! {
+            result = &mut send => panic!("missed publication: {result:?}"),
+            () = publish.reached() => {}
+        }
+        advance_events(&handler).await;
+        publish.open();
+        send.await.unwrap();
+        let event = handler.bus.hub.fetch("ready").await.unwrap().unwrap();
+        assert_eq!(event.place.seq, 2);
+        assert_eq!(p.hub.stored().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_published_before_displacement_keeps_its_place() {
+        let (p, handler, ready) = ready_relay().await;
+        handler.publish(ready, None).await.unwrap();
+        let before = handler.bus.hub.fetch("ready").await.unwrap().unwrap();
+        bind_over_ready(&p, &handler).await.unwrap();
+        let after = handler.bus.hub.fetch("ready").await.unwrap().unwrap();
+        assert_eq!(after.place, before.place);
+        assert_eq!(p.hub.stored().len(), 1);
     }
 
     /// The contract's new issue, in the repository of [`bound_relay`]'s task.
