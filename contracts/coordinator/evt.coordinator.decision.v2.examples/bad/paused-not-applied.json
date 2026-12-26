@@ -1,0 +1,24 @@
+{
+  "env": {
+    "id": "coord-pause-55",
+    "kind": "evt.coordinator.decision",
+    "v": 2,
+    "time": "20261226T060000Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 55
+    }
+  },
+  "body": {
+    "trigger": 100,
+    "candidates": [],
+    "state": "not-acted",
+    "to": null,
+    "rule": "queue-assign",
+    "action": "park",
+    "reason": "dispatch paused",
+    "for": "hold",
+    "paused": true
+  }
+}
