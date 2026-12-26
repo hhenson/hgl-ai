@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "work-pass.v1, the value of doc.<unit>.pass.<schedule>.<repo> for a daily job (#5874). Encode the schedule and repository with key-token.v1. New in v3. The executing unit records the automatic tick at start and adds its result at the end. The coordinator checks the key, tick ID and repository against the expectation and received event. Absence is no evidence of a pass.",
+  "type": "object",
+  "required": ["repo", "tick", "started_at"],
+  "properties": {
+    "repo": {"type": "string", "pattern": "^[a-z0-9_-][a-z0-9._-]{0,99}$"},
+    "tick": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$"},
+    "started_at": {"type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$"},
+    "ended": {
+      "type": "object",
+      "required": ["at", "result", "count"],
+      "properties": {
+        "at": {"type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$"},
+        "result": {"enum": ["passed", "failed"]},
+        "count": {"type": "integer", "minimum": 0, "description": "Items processed, including zero on an empty pass."}
+      }
+    }
+  }
+}

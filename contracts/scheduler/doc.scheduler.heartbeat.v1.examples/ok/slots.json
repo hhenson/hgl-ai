@@ -1,0 +1,16 @@
+{
+  "instance": "host-1:4242",
+  "lease": 17,
+  "at": "20261226T060500Z",
+  "schedules": 1,
+  "armed": 1,
+  "overdue": 0,
+  "slots": [
+    {
+      "schedule": "triage",
+      "last_due": "20261226T060000Z",
+      "next": "20261227T060000Z",
+      "misses": 2
+    }
+  ]
+}

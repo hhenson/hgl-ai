@@ -1,0 +1,14 @@
+{
+  "env": {
+    "id": "alert-pause-1-end",
+    "kind": "evt.coordinator.alert",
+    "v": 1,
+    "time": "20261226T060500Z",
+    "sender": "coordinator"
+  },
+  "body": {
+    "opening": "alert-pause-1",
+    "state": "recovered",
+    "cause": "pause"
+  }
+}

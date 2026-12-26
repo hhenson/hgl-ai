@@ -400,6 +400,10 @@
           "minimum": 1,
           "description": "That event's place in EVT; its row in doc.state.timeline names the change."
         },
+        "paused": {
+          "const": true,
+          "description": "WAITING for hold due to a dispatch pause (#5874). Retire the queue wait when eligibility ends, preserving independent questions."
+        },
         "for": {
           "type": "string",
           "enum": [

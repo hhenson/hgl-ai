@@ -29,6 +29,32 @@
       "minimum": 0,
       "description": "v2's Hb.armed: the schedules whose next firing is in the future."
     },
+    "slots": {
+      "type": "array",
+      "description": "Optional since #5874. One row per active schedule. A heartbeat is diagnostic only. It proves neither delivery of a tick nor completion of work.",
+      "items": {
+        "type": "object",
+        "required": ["schedule", "misses"],
+        "properties": {
+          "schedule": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_=-]{0,63}$"},
+          "last_due": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "Due time of the last confirmed automatic tick of this registration. Omit if unknown. Manual triggers and pending publications never advance it."
+          },
+          "next": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "Next automatic slot, absent after a one-shot."
+          },
+          "misses": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Skipped slots in this registration, including slots collapsed at catch-up."
+          }
+        }
+      }
+    },
     "overdue": {
       "type": "integer",
       "minimum": 0,

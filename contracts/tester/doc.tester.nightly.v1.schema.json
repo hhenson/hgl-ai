@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.tester.nightly.<tick>.<os>-<arch>, or doc.tester.nightly.<tick> before host identities. Existing v3 tester plan (service/nightly.rs), now read by coordinator (#5874). Only fields needed to find the frozen runs are described. Check the tick against the received automatic nightly tick. Join every selected run for the repository to doc.tester.run by ID, repository and tick. A queued plan is no verdict. A missing plan, unreadable run or missing result never counts as success.",
+  "type": "object",
+  "required": ["tick", "runs"],
+  "properties": {
+    "tick": {
+      "type": "object",
+      "required": ["env", "body"],
+      "properties": {
+        "env": {"$ref": "../common/envelope.v1.schema.json"},
+        "body": {"$ref": "../scheduler/evt.scheduler.tick.v1.schema.json"}
+      }
+    },
+    "state": {
+      "enum": ["choosing", "queuing", "queued"],
+      "description": "Only queued has finished submitting the selected set. Older plans without a state have a final selection."
+    },
+    "runs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["repo", "id"],
+        "properties": {
+          "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"},
+          "id": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
+        }
+      }
+    }
+  }
+}

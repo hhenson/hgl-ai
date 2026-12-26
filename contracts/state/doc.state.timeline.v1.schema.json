@@ -87,6 +87,10 @@
                   "DONE"
                 ]
               },
+              "paused": {
+                "const": true,
+                "description": "The new state is WAITING for hold due to a dispatch pause, as in doc.state.task (#5874)."
+              },
               "for": {
                 "type": "string",
                 "enum": [

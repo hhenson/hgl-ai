@@ -52,6 +52,10 @@
       "type": "string",
       "description": "v2's reason. v2 does not check it: no bound."
     },
+    "paused": {
+      "const": true,
+      "description": "Only on a queue-assign park with for=hold when tasks_in_hand is zero (#5874). A full positive limit is room. An owner-question park is independent of eligibility and never carries this flag."
+    },
     "for": {
       "type": "string",
       "enum": [

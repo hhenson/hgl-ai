@@ -3152,6 +3152,67 @@
         "rows"
       ]
     },
+    "expected_work": {
+      "type": "object",
+      "description": "The coordinator checks these expectations on its own clock (#5874). Changes apply while running. This section neither schedules nor enables work. In particular, a repository may be missing from repos, triage or schedules and still have work due. No rows means no expectations.",
+      "properties": {
+        "check_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Time between checks, independent of ticks. Default 60 seconds."
+        },
+        "progress_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Recheck eligible work through normal admission after this long without progress. Default 300 seconds. No question, binding or outstanding request expires by this setting."
+        },
+        "jobs": {
+          "type": "array",
+          "description": "One row per repository and schedule. Report conflicting rows as a configuration error. Never silently pick one.",
+          "items": {
+            "type": "object",
+            "required": ["repo", "schedule", "source", "enabled", "first_due", "every_seconds", "grace_seconds"],
+            "properties": {
+              "repo": {"type": "string", "pattern": "^[a-z0-9_-][a-z0-9._-]{0,99}$"},
+              "schedule": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_=-]{0,63}$",
+                "description": "The expected automatic tick. Manual ticks and work started by other triggers cannot satisfy it."
+              },
+              "source": {
+                "type": "string",
+                "enum": ["triage", "nightly", "integration", "daily"],
+                "description": "Completion evidence comes from the daily triage pass, the tester's nightly plan and runs, the integration run started by tick, or the named daily job's work-pass.v1."
+              },
+              "unit": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]{0,31}$",
+                "description": "The unit that reports a daily job."
+              },
+              "enabled": {
+                "type": "boolean",
+                "description": "False explicitly suspends the expectation. Missing execution settings never suspend it."
+              },
+              "first_due": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "First expected slot in UTC. Later slots are measured from here even across restarts, rule edits and missing ticks."
+              },
+              "every_seconds": {"type": "integer", "minimum": 1},
+              "grace_seconds": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "How long after a slot to allow for its tick and completion before raising the alarm."
+              }
+            },
+            "oneOf": [
+              {"properties": {"source": {"const": "daily"}}, "required": ["unit"]},
+              {"properties": {"source": {"enum": ["triage", "nightly", "integration"]}, "unit": {"enum": []}}}
+            ]
+          }
+        }
+      }
+    },
     "triage": {
       "type": "object",
       "description": "Added (hgl-ai#4061): the passes of the triage role over the open issues of a repository, each started by the coordinator with note.triage. A change holds from the next event. Absent: no pass is started.",
