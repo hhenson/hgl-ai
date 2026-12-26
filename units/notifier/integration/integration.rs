@@ -21,7 +21,7 @@ use hgl_ai_kit::{
 };
 use serde_json::{Value, json};
 
-#[path = "support/inputs.rs"]
+#[path = "../tests/support/inputs.rs"]
 mod inputs;
 use inputs::CONTRACTS;
 
