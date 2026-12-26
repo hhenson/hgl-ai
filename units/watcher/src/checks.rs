@@ -473,8 +473,6 @@ pub fn check_schedules_missed(
 /// Pure schedule state and heartbeat builder moved from v2 (`crates/proto/src/timer/engine.rs`
 /// and `crates/install/src/doctor.rs::scheduler_check_at`).
 pub mod scheduler_logic {
-    use super::*;
-
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ScheduleState {
         pub name: String,

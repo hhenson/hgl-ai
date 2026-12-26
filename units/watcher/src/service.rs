@@ -283,8 +283,8 @@ impl HostWatches {
 
 impl Drop for HostWatches {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.tasks.lock() {
-            for (_, handle) in map.drain(..) {
+        if let Ok(tasks) = self.tasks.get_mut() {
+            for handle in tasks.values() {
                 handle.abort();
             }
         }
