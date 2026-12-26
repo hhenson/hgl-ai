@@ -350,6 +350,9 @@ impl Lane {
     ) -> Result<(Option<i32>, Value)> {
         #[cfg(test)]
         if self.cfg.script.is_some() {
+            if request["tree"]["kit/change"] == "after" {
+                return Ok((Some(0), json!({"areas":["kit"],"findings":[]})));
+            }
             assert_eq!(request["tree"]["units/demo/change"], "after");
             return Ok((Some(0), json!({"areas":["units/demo"],"findings":[]})));
         }

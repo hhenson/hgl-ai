@@ -4,6 +4,7 @@ mod checks;
 pub(crate) mod compare;
 mod faults;
 mod files;
+pub(crate) mod gates;
 pub(crate) mod pins;
 mod placement;
 mod releases;
@@ -143,6 +144,7 @@ pub struct Lane {
     taking: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// See [`Lane::free_at`].
     releases: releases::Releases,
+    gates: gates::Gates,
     admission: Option<Arc<driver::admission::Host>>,
     // Set only after the execution site has answered its startup probes.
     pub(crate) site_processors: Option<usize>,
@@ -432,6 +434,7 @@ impl Lane {
             workspaces: Default::default(),
             taking: Default::default(),
             releases: Default::default(),
+            gates: Default::default(),
             ssh,
             connection: std::sync::Mutex::new(connection),
             site_processors: None,
@@ -608,6 +611,10 @@ impl Lane {
         // build could still clean when the next build has the checkout.
         let turn = self.releases.turn(key);
         let _one = turn.wait(waits);
+        // Only tree's user can return a shared checkout, once the last reader leaves.
+        if self.lent(id) {
+            return Ok(false);
+        }
         let workspace = self.workspaces.lock().unwrap().get(id).cloned();
         let dir = workspace.as_ref().and_then(|ws| ws.job.clone()).or(dir);
         let settled = || {
@@ -630,23 +637,34 @@ impl Lane {
             return Ok(false);
         }
         self.workspaces.lock().unwrap().remove(id);
+        let owner = match self.gates.leave(key, id) {
+            gates::Release::Done(freed) => {
+                if freed {
+                    self.taking.lock().unwrap().remove(id);
+                }
+                cleanup.map_err(|e| anyhow::anyhow!("cleaning workspace: {e:?}"))?;
+                return Ok(freed);
+            }
+            gates::Release::Last(owner) => owner,
+        };
         let (exit, result) = self.tree_command(
             "free",
             &[],
-            Some(json!({"key":key,"user":{"kind":"build","build":id}})),
+            Some(json!({"key":key,"user":{"kind":"build","build":owner}})),
         )?;
         // On replay another user may have taken the tree already.
         // Our build owes no further release in that case.
-        if exit == Some(1) && result["code"] == "in-use" {
-            return Ok(true);
+        if exit != Some(1) || result["code"] != "in-use" {
+            if exit != Some(0) {
+                bail!("{}", field(&result, "error")?);
+            }
+            ensure!(
+                result["key"] == key && result["freed"].is_boolean(),
+                "invalid tree free result"
+            );
         }
-        if exit != Some(0) {
-            bail!("{}", field(&result, "error")?);
-        }
-        ensure!(
-            result["key"] == key && result["freed"].is_boolean(),
-            "invalid tree free result"
-        );
+        self.gates.released(key, &owner);
+        self.taking.lock().unwrap().remove(&owner);
         cleanup.map_err(|e| anyhow::anyhow!("cleaning workspace: {e:?}"))?;
         self.taking.lock().unwrap().remove(id);
         Ok(true)
@@ -672,6 +690,13 @@ impl Lane {
     // Recovery also covers a lost make/copy reply. Never give back a
     // different user's tree (including a later user of this same key).
     pub fn free_owned(&self, id: &str) -> Result<bool> {
+        // Tree only lists the first build. A reader can also fail during preparation.
+        if self.lent(id) {
+            return Ok(false);
+        }
+        if let Some(key) = self.gates.key(id) {
+            return self.free(&key, id);
+        }
         // A make or copy whose reply was lost may write its row after this list.
         if let Err(error) = self.exec.settle_tree() {
             tracing::warn!(%id, ?error, "a lost command of tree may still take a checkout");
@@ -922,9 +947,7 @@ impl Lane {
         {
             self.git(&src, &["merge-base", "--is-ancestor", parent, head])?;
         }
-        let cold = request::asked_body(&record["asked"])["cold"] == true
-            || request::asked_body(&record["asked"])["measurement"] == true
-            || record["replaces"].is_string();
+        let cold = gates::cold(record);
         let (build, slot, slot_reason) = self.select_build_slot(&dir, id, cold)?;
         let tmp = format!("{dir}/tmp/{id}");
         self.prepare_tree(&build, &tmp)?;
@@ -1061,6 +1084,16 @@ impl Lane {
         programs: &[Landed],
         cancel: &Cancel,
     ) -> Result<Prepared> {
+        self.prepare_as(record, programs, cancel, false)
+    }
+
+    pub(crate) fn prepare_as(
+        &self,
+        record: &Value,
+        programs: &[Landed],
+        cancel: &Cancel,
+        reader: bool,
+    ) -> Result<Prepared> {
         let packed = Value::Null;
         let b = request::asked_body(&record["asked"]);
         let head = field(record, "head")?;
@@ -1071,7 +1104,11 @@ impl Lane {
         // An older builder accepted what a request is refused for now.
         request::check_tests(b)
             .map_err(|e| InvalidSteps(crate::recipe::RecipeError::Invalid(e.to_string())))?;
-        let (mut ws, tree_key, slot, slot_reason) = self.take_slot(record, cancel)?;
+        let (mut ws, tree_key, slot, slot_reason) = if reader {
+            self.read_gate(record)?
+        } else {
+            self.take_slot(record, cancel)?
+        };
         let mut meta = Meta {
             slot: Some(slot),
             slot_reason,

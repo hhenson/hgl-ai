@@ -719,6 +719,10 @@ impl Worker {
         claim: Option<&str>,
         error: anyhow::Error,
     ) -> Result<anyhow::Error> {
+        if error.is::<crate::lane::gates::Returned>() {
+            self.returned(field(&d.value, "id")?, true);
+            return self.put_back(h, d, waiting, claim).await;
+        }
         let Some(missing) = error.downcast_ref::<MissingInput>() else {
             return Ok(error);
         };
@@ -812,7 +816,7 @@ impl Worker {
         if let Some(reason) = cancel::reason(h.as_ref(), &d.value).await? {
             return self.conclude(h.as_ref(), d, Some(&reason)).await;
         }
-        let (tree, turn) = (queue::tree(&d.value), turn(&d.value));
+        let turn = turn(&d.value);
         let claimed = self.claim_as(h.as_ref(), &mut d, cancel, asked).await?;
         let Some((main_guard, slot)) = claimed else {
             return Ok(());
@@ -1001,7 +1005,7 @@ impl Worker {
             let _slot = match slot.take() {
                 Some(slot) => slot,
                 None => {
-                    let both = self.slots.both(asked, turn, tree, cancel);
+                    let both = self.slots.again(asked, turn, r, cancel);
                     let both = tokio::select! {
                         biased;
                         both = both => Some(both?),
@@ -1053,6 +1057,10 @@ impl Worker {
                     "build inputs changed while waiting"
                 );
                 tree_key = job.tree_key.clone();
+            }
+            let r = &d.value;
+            if let Some(offer) = self.lane.share_gate(r, &job) {
+                self.slots.share(r, offer);
             }
             let result = self.execute(h.clone(), &mut d, job, cancel.clone()).await;
             // It is on the disk, whatever becomes of the result.
@@ -1135,12 +1143,18 @@ impl Worker {
         landed: &[crate::lane::Landed],
         cancel: &Cancel,
     ) -> Result<Prepared> {
+        let reader = self
+            .reserved
+            .lock()
+            .unwrap()
+            .get(field(r, "id")?)
+            .is_some_and(queue::Hold::reader);
         self.free_kept(h, Some(&owner::place(r))).await;
         let lane = self.lane.clone();
         let (input, landed, cancel) = (r.clone(), landed.to_vec(), cancel.clone());
         let writing = self.writing(r)?;
         let job = self
-            .blocking(writing, move || lane.prepare(&input, &landed, &cancel))
+            .blocking(writing, move || lane.prepare_as(&input, &landed, &cancel, reader))
             .await??;
         if r["unit"] == "release" {
             return self.prepare_packages(h, r, job).await;
@@ -1153,7 +1167,7 @@ impl Worker {
         }
     }
     fn returned(&self, id: &str, freed: bool) -> bool {
-        if freed {
+        if freed || self.lane.lent(id) {
             self.reserved.lock().unwrap().remove(id);
         }
         freed

@@ -362,6 +362,15 @@ build with purpose `gate` before those with purpose `iterate`, `custom` or `read
 (#3139), and else in the order asked. A gate whose checkout is in use changes the order
 of no other build. This priority applies to checkout placement.
 
+Local builds of one gate can use up to `resources.concurrency` places. Once
+the first unit verifies the merge and starts execution, units with the same
+repository, task, life, head and base can read that checkout together. Each
+verifies the source and has its own scratch, logs and output. Additional
+readers use cold build directories. Tree keeps the first build as its user
+until the last reader finishes cleanup. Remote builders and explicit role
+trees keep exclusive access. A queued build waiting for a known holder says
+`waits for the checkout of BUILD` with its build ID.
+
 ## What a pending record states
 
 `doc.builder.build.<id>` says where the build is, also for a build without a

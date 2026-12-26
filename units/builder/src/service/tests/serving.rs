@@ -1,4 +1,5 @@
 //! The worker on a scripted hub, checkout, executor and clock.
+mod gates;
 use super::{
     faulty::{Fault, Faulty},
     *,

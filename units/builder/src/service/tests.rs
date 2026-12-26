@@ -1012,16 +1012,15 @@ async fn queued_records_say_what_they_wait_for() {
     let mut three = Box::pin(worker.claim_as(h.as_ref(), third, &ends[2], 13));
     assert!(one.as_mut().now_or_never().is_none());
     assert!(two.as_mut().now_or_never().is_none());
-    let tree = "waits for the checkout of demo#12, which another build has or gets first: \
-                `hgl-ai build list` shows it";
-    assert_eq!(says(SECOND).await, (Some(2), tree.into()));
+    let tree = format!("waits for the checkout of {FIRST}");
+    assert_eq!(says(SECOND).await, (Some(2), tree.clone()));
     // THIRD came last, but its checkout is free. The hub loses the reply to nothing here: it
     // refuses one write, which the next try makes good.
     memory.cut(&key(THIRD), 0);
     assert!(three.as_mut().now_or_never().is_none());
     assert_eq!(says(THIRD).await, (None, String::new()));
     assert!(two.as_mut().now_or_never().is_none());
-    assert_eq!(says(SECOND).await, (Some(3), tree.into()));
+    assert_eq!(says(SECOND).await, (Some(3), tree));
     ends[0].cancel();
     assert!(one.await.is_err());
     assert!(three.as_mut().now_or_never().is_none());
@@ -1081,7 +1080,11 @@ async fn a_gate_gets_the_first_free_place() {
         assert_eq!(r["queue_position"], position);
         // No build has the checkout yet. THIRD asked later, but gets it first.
         let reason = r["reason"].as_str().unwrap();
-        assert_eq!(reason.contains("has or gets first"), i == 0, "{reason}");
+        assert_eq!(
+            reason == format!("waits for the checkout of {THIRD}"),
+            i == 0,
+            "{reason}"
+        );
     }
     drop(busy);
     let order = [2, 3, 0, 1];
