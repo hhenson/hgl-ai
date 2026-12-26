@@ -5,7 +5,6 @@ mod faulty;
 mod finishing;
 mod full_hub;
 mod hosts;
-#[cfg(feature = "integration")]
 mod serving;
 use futures::FutureExt;
 use hgl_ai_kit::hub::memory::MemoryHub;
@@ -171,7 +170,11 @@ async fn a_waiting_follower_leaves_a_queued_leader_at_a_stop_and_keeps_a_running
 }
 
 async fn worker(root: &std::path::Path) -> Worker {
-    let cfg=serde_json::from_value(json!({"host":"host-a","root":root,"tree":"unused","checks":"unused","toolchain":"example"})).unwrap();
+    let mut cfg: crate::lane::Settings = serde_json::from_value(json!({
+        "host":"host-a", "root":root, "tree":"unused", "checks":"unused", "toolchain":"example"
+    }))
+    .unwrap();
+    cfg.script = Some(Default::default());
     Worker::new(Lane::new(cfg).await.unwrap())
 }
 
@@ -285,14 +288,10 @@ async fn a_start_goes_on_past_a_build_whose_result_it_cannot_state() {
     assert!(!worker.kept.has(FIRST));
 }
 
-// It runs the tree command, which this host does not have.
-#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_start_goes_on_past_a_build_whose_checkout_it_cannot_free() {
     let root = tempfile::tempdir().unwrap();
-    let mut cfg = worker(root.path()).await.lane.cfg.clone();
-    cfg.tree = root.path().join("no-tree");
-    let worker = Worker::new(Lane::new(cfg).await.unwrap());
+    let worker = worker(root.path()).await; // No answer from tree.
     check_unsettled(&worker, "taking_tree", json!(true)).await;
     // The checkout is tried again.
     assert!(worker.kept.has(FIRST));
@@ -473,7 +472,6 @@ async fn a_tree_removal_leaves_a_waiting_build_its_record() {
 }
 
 /// hgl-ai#3028, item 2: `builder.lock` does not cover another machine or root.
-#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_builder_that_lost_its_lane_leaves_queued_builds_to_the_successor() {
     let (memory, h) = hub();
@@ -509,7 +507,6 @@ async fn a_builder_that_lost_its_lane_leaves_queued_builds_to_the_successor() {
 }
 
 /// hgl-ai#3028, item 2: the first builder has not heard of the takeover yet.
-#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_takeover_ends_the_writes_that_were_under_way() {
     let (_, h) = hub();
@@ -562,7 +559,6 @@ async fn a_fenced_builder_does_not_end_a_record_that_nobody_has_claimed() {
 
 /// hgl-ai#3028, item 2: the hub answers the look at the owner for the request, but not the
 /// one for the job.
-#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn an_accepted_build_stays_queued_while_its_owner_cannot_be_read() {
     let clock = hgl_ai_kit::clock::ScriptedClock::at_epoch();
@@ -609,13 +605,11 @@ async fn an_accepted_build_stays_queued_while_its_owner_cannot_be_read() {
 }
 
 /// A scripted clock that tells how long each wait is, once it is armed.
-#[cfg(feature = "integration")]
 struct Waits {
     clock: hgl_ai_kit::clock::ScriptedClock,
     armed: tokio::sync::mpsc::UnboundedSender<chrono::Duration>,
 }
 
-#[cfg(feature = "integration")]
 #[async_trait]
 impl hgl_ai_kit::Clock for Waits {
     fn now(&self) -> hgl_ai_kit::clock::Time {
@@ -629,7 +623,6 @@ impl hgl_ai_kit::Clock for Waits {
 
 /// A worker with a working tree, whose only wait of 30 seconds is the one before it looks
 /// at the landings again.
-#[cfg(feature = "integration")]
 struct Looks {
     _root: tempfile::TempDir,
     memory: MemoryHub,
@@ -639,7 +632,6 @@ struct Looks {
     waits: tokio::sync::mpsc::UnboundedReceiver<chrono::Duration>,
 }
 
-#[cfg(feature = "integration")]
 impl Looks {
     const LANDING: &str = "doc.builder.landing.demo.12";
 
@@ -655,17 +647,16 @@ impl Looks {
         let h: Bus = Arc::new(memory.connect("lane"));
         let root = tempfile::tempdir().unwrap();
         // Tree works, so only a listing that fails needs a retry.
-        let tree = root.path().join("tree");
-        let stand_in = std::fs::canonicalize("tests/support/tree").unwrap();
-        std::os::unix::fs::symlink(stand_in, &tree).unwrap();
-        std::fs::write(root.path().join("list.json"), "[]").unwrap();
+        let script = crate::lane::scripted::Script::default();
+        script.tree.lock().unwrap().list = Some(json!([]));
         let file = root.path().join("host.toml");
         let others = "[builder.waits]\nreread = '1h'\nkept_retry = '1h'\nalive_every = '20m'\nalive_for = '1h'\n";
         std::fs::write(&file, others).unwrap();
         let mut cfg: crate::lane::Settings = serde_json::from_value(json!({"host":"host-a",
-            "root":root.path(),"tree":tree,"checks":"unused",
+            "root":root.path(),"tree":"unused","checks":"unused",
             "toolchain":"example"}))
         .unwrap();
+        cfg.script = Some(Arc::new(script));
         cfg.waits = crate::waits::Live::of(file);
         let worker = Worker::new(Lane::new(cfg).await.unwrap());
         Self {
@@ -698,7 +689,6 @@ impl Looks {
 }
 
 /// hgl-ai#3028, item 3
-#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_failed_listing_of_the_landings_is_tried_again() {
     let mut site = Looks::new().await;
@@ -717,7 +707,6 @@ async fn a_failed_listing_of_the_landings_is_tried_again() {
 }
 
 /// hgl-ai#3217: the listing that fails is the one of the start.
-#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_start_outlives_a_failed_listing_of_the_landings() {
     use faulty::{Fault, Faulty};
@@ -908,78 +897,7 @@ async fn a_handover_still_gives_a_follower_its_running_leaders_result() {
     assert_eq!((result.id.as_str(), how), (FIRST, ReuseKind::Attached));
 }
 
-#[cfg(feature = "integration")]
-#[tokio::test]
-async fn task_removal_waits_for_the_landed_artifact_and_survives_restart() {
-    use std::{fs, path::Path};
-    for task_first in [false, true] {
-        let (_memory, h) = hub();
-        let place = tempfile::tempdir().unwrap();
-        let root = place.path().canonicalize().unwrap();
-        let tree = root.join("tree");
-        std::os::unix::fs::symlink(
-            Path::new("tests/support/tree").canonicalize().unwrap(),
-            &tree,
-        )
-        .unwrap();
-        let cfg:crate::lane::Settings=serde_json::from_value(json!({"host":"host-a","root":root,"tree":tree,"checks":"unused","toolchain":"example"})).unwrap();
-        let worker = Worker::new(Lane::new(cfg.clone()).await.unwrap());
-        for (id, purpose, issue) in [(FIRST, "gate", 40), (SECOND, "iterate", 12)] {
-            let mut item = record(id, "pass");
-            item["issue"] = issue.into();
-            item["asked"]["request"]["env"]["about"] = json!({"repo":"demo","issue":12,"pr":40});
-            item["purpose"] = purpose.into();
-            item["published"] = true.into();
-            h.doc_create(&key(id), item).await.unwrap();
-            fs::create_dir_all(root.join("artifacts").join(id)).unwrap();
-        }
-        let mut artifact = record(THIRD, "running");
-        artifact["purpose"] = "artifact".into();
-        artifact["landing"] = 12.into();
-        let rev = h.doc_create(&key(THIRD), artifact.clone()).await.unwrap();
-        let mut parts = [json!({"builds":[THIRD]}), json!({"ended":true})];
-        if task_first {
-            parts.reverse();
-        }
-        for part in parts {
-            worker
-                .record_landing(h.as_ref(), "demo", 12, part)
-                .await
-                .unwrap();
-            assert!(!root.join("removed").exists());
-        }
-        artifact["status"] = "not-run".into();
-        artifact["published"] = true.into();
-        h.doc_update(&key(THIRD), artifact.clone(), rev)
-            .await
-            .unwrap();
-        worker.artifact_ended(h.as_ref(), THIRD).await.unwrap();
-        assert!(!root.join("removed").exists());
-        let retry = "20261218-163500-4c2a22";
-        artifact["id"] = retry.into();
-        artifact["retry_of"] = THIRD.into();
-        artifact["status"] = "pass".into();
-        artifact["reused"] = json!({"from":FIRST,"how":"pass","host":"host-a"});
-        artifact["published"] = true.into();
-        h.doc_create(&key(retry), artifact).await.unwrap();
-        if task_first {
-            worker.artifact_ended(h.as_ref(), retry).await.unwrap();
-        }
-        let restarted = Worker::new(Lane::new(cfg).await.unwrap());
-        restarted.reconcile_runs(h.clone()).await.unwrap();
-        assert_eq!(
-            fs::read_to_string(root.join("removed")).unwrap(),
-            "host-a=demo=12\n"
-        );
-        assert!(root.join("artifacts").join(FIRST).is_dir());
-        assert!(!root.join("artifacts").join(SECOND).exists());
-        assert_eq!(get(h.as_ref(), FIRST).await.unwrap().value["gone"], true);
-        assert_eq!(
-            get(h.as_ref(), SECOND).await.unwrap().value["removed"],
-            true
-        );
-    }
-}
+crate::integration_items!("src_service_tests.rs");
 
 #[tokio::test(start_paused = true)]
 async fn a_drain_records_new_builds_and_starts_them_on_resume() {
@@ -1185,6 +1103,7 @@ async fn a_gate_whose_checkout_is_in_use_holds_up_no_other_build() {
     let first = places.both(1, Turn::Yields, task(1), &end).await.unwrap();
     let mut gate = Box::pin(places.both(2, Turn::Gate, task(1), &end));
     assert!(gate.as_mut().now_or_never().is_none());
+    assert!(places.asked().now_or_never().is_some());
     let other = places.both(3, Turn::Yields, task(2), &end).await.unwrap();
     drop(other);
     drop(first);
@@ -1627,26 +1546,6 @@ async fn publication_fills_missing_change_metadata_from_the_build() {
 }
 
 #[cfg(feature = "integration")]
-#[tokio::test]
-async fn live_task_end_acknowledges_unpushed_work_and_salvage_completes_cleanup() {
-    let examples = crate::integration::examples::Examples::new();
-    for (action, decision_first, restart) in [
-        ("closed", true, false),
-        ("closed", true, true),
-        ("landed", true, false),
-        ("landed", false, false),
-    ] {
-        check_salvage(
-            Contracts::open(&examples.roots()).unwrap(),
-            action,
-            decision_first,
-            restart,
-        )
-        .await;
-    }
-}
-
-#[cfg(feature = "integration")]
 async fn check_salvage(contracts: Contracts, action: &str, decision_first: bool, restart: bool) {
     use std::{fs, path::Path};
     let (_, h) = hub();
@@ -1766,73 +1665,6 @@ async fn check_salvage(contracts: Contracts, action: &str, decision_first: bool,
         true
     );
     assert!(!artifacts.exists());
-}
-
-#[cfg(feature = "integration")]
-#[tokio::test]
-async fn task_end_cleans_up_the_gate_even_if_the_build_finishes_during_cancellation() {
-    use std::{fs, path::Path};
-    for (action, status) in [("closed", "pass"), ("landed", "fail")] {
-        let (_, h) = hub();
-        let place = tempfile::tempdir().unwrap();
-        let root = place.path().canonicalize().unwrap();
-        let tree = root.join("tree");
-        std::os::unix::fs::symlink(
-            Path::new("tests/support/tree").canonicalize().unwrap(),
-            &tree,
-        )
-        .unwrap();
-        let cfg = serde_json::from_value(json!({"host":"host-a","root":root,"tree":tree,"checks":"unused","toolchain":"example"})).unwrap();
-        let worker = Worker::new(Lane::new(cfg).await.unwrap());
-        let mut gate = record(FIRST, "running");
-        gate["purpose"] = "gate".into();
-        gate["issue"] = 40.into();
-        gate["asked"]["request"]["env"]["about"] = json!({"repo":"demo","issue":12,"pr":40});
-        let mut other = gate.clone();
-        other["id"] = SECOND.into();
-        other["status"] = "pass".into();
-        other["asked"]["request"]["env"]["about"] = json!({"repo":"demo","pr":40});
-        assert_eq!(task_issue(&other), Some(40));
-        h.doc_create(&key(SECOND), other).await.unwrap();
-        let rev = h.doc_create(&key(FIRST), gate.clone()).await.unwrap();
-        fs::create_dir_all(root.join("artifacts").join(FIRST)).unwrap();
-        let cancel = Cancel::default();
-        worker
-            .active
-            .lock()
-            .unwrap()
-            .insert(FIRST.into(), cancel.clone());
-        let event = json!({"env":{"id":"decision","kind":"evt.coordinator.decision","v":2,
-            "time":"20261218T172001Z","sender":"coordinator","about":{"repo":"demo","issue":12,"pr":40}},
-            "body":{"action":action,"state":"applied","trigger":0}});
-        let message = Message::decode(
-            &serde_json::to_vec(&event).unwrap(),
-            hgl_ai_kit::hub::Place::new("EVT", 1),
-        )
-        .unwrap();
-        if action == "landed" {
-            worker
-                .record_landing(h.as_ref(), "demo", 12, json!({"builds":[]}))
-                .await
-                .unwrap();
-        }
-        let cleanup = worker.handle(h.clone(), &message);
-        tokio::pin!(cleanup);
-        assert!(cleanup.as_mut().now_or_never().is_none());
-        assert!(cancel.is_cancelled());
-        gate["status"] = status.into();
-        h.doc_update(&key(FIRST), gate, rev).await.unwrap();
-        cleanup.await.unwrap();
-        assert_eq!(
-            fs::read_to_string(root.join("removed")).unwrap(),
-            "host-a=demo=12\n"
-        );
-        assert_ne!(get(h.as_ref(), SECOND).await.unwrap().value["gone"], true);
-        assert!(!root.join("artifacts").join(FIRST).exists());
-        assert_eq!(get(h.as_ref(), FIRST).await.unwrap().value["gone"], true);
-        let why = worker.end(h.as_ref(), FIRST).await.unwrap_err().to_string();
-        assert!(why.starts_with("already built"), "{why}");
-    }
 }
 
 /// A reader of v1 would take a step that the plan left out for one that ran.

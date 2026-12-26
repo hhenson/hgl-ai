@@ -8,6 +8,10 @@
 //! `required-features` are not enabled by default) is excluded. An approved exception is
 //! marked `// test-time: exception: <why>` on its line or above it.
 
+pub mod paused;
+
+pub use crate::test_code::imports::Imports;
+
 use std::{
     cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
@@ -23,7 +27,7 @@ use crate::{
     source::Source,
     test_code::{
         UnitTestView,
-        imports::{Imports, extract_path_before, is_ident_continue},
+        imports::{extract_path_before, is_ident_continue},
         rust_target, unit_test_code,
     },
 };
@@ -126,12 +130,10 @@ fn extract_receiver(code: &str, expr_end: usize) -> Option<Receiver<'_>> {
             }
             return None;
         }
-        if is_ident_continue(bytes[end - 1]) {
-            let mut name_start = end;
-            while name_start > 0 && is_ident_continue(bytes[name_start - 1]) {
-                name_start -= 1;
-            }
-            let name = &code[name_start..end];
+        // Use the same Unicode word boundaries as the local binding scanner.
+        if let Some(ident) = re!(r"\w+$").find(&code[..end]) {
+            let name_start = ident.start();
+            let name = ident.as_str();
             let before_name = code[..name_start].trim_end();
             if name == "await"
                 && let Some(before_dot) = before_name.strip_suffix('.')
@@ -589,6 +591,29 @@ fn is_hub_options_type(resolved: &str) -> bool {
     resolved.rsplit("::").next() == Some("HubOptions")
 }
 
+/// Keep receiver and import offsets relative to the file even for a single test body.
+fn hub_starts<'a>(
+    code: &'a str,
+    imports: &'a Imports,
+    range: std::ops::Range<usize>,
+) -> impl Iterator<Item = usize> + 'a {
+    let base = range.start;
+    re!(r"(?:::|\.)\s*(?:start|try_start)\s*\(")
+        .find_iter(&code[range])
+        .filter_map(move |call| {
+            let at = base + call.start();
+            if call.as_str().starts_with("::") {
+                let (start, ty) = extract_path_before(code, at)?;
+                return is_real_hub_type(&imports.resolve(start, ty)).then_some(start);
+            }
+            let is_hub = match extract_receiver(code, at)? {
+                Receiver::Type(pos, ty) => is_hub_options_type(&imports.resolve(pos, ty)),
+                Receiver::Var(pos, var) => is_hub_options_var(code, pos, var, imports, 0),
+            };
+            is_hub.then_some(at)
+        })
+}
+
 /// The lines that a line-comment exception leaves out: its own, where code stands beside it,
 /// else the next line that holds code. Block comments and string literals never match.
 fn excepted(raw: &str) -> BTreeSet<usize> {
@@ -624,8 +649,76 @@ fn view_imports<'a>(
         Rc::new(imports)
     })
 }
-
 fn sites(files: &Tree, manifests: &Tree) -> Sites {
+    scan(files, manifests, false)
+}
+
+// Trace a request builder back through method calls and local bindings.
+// A channel's send or a map's get alone says nothing about the network.
+fn http_request(code: &str, mut end: usize, imports: &Imports) -> bool {
+    loop {
+        match extract_receiver(code, end) {
+            Some(Receiver::Type(pos, ty)) => {
+                return matches!(
+                    imports.resolve(pos, ty).as_str(),
+                    "reqwest::Client" | "reqwest::blocking::Client" | "ureq::Agent"
+                );
+            }
+            Some(Receiver::Var(pos, name)) => {
+                let Some(semi) = binding_let_pos(code, pos, name, imports)
+                    .and_then(|start| statement_semi(code, start))
+                    .filter(|&semi| semi < pos)
+                else {
+                    return false;
+                };
+                end = semi;
+            }
+            None => return false,
+        }
+    }
+}
+
+fn http_sites(code: &str, imports: &Imports, offsets: &mut BTreeSet<usize>) {
+    let mut names = BTreeSet::from(["get"]);
+    for (path, name) in imports.bindings.values().flatten() {
+        if path.ends_with("::get") {
+            names.insert(name);
+        }
+    }
+    for call in re!(r"\b([a-zA-Z_]\w*)\s*\(").captures_iter(code) {
+        if names.contains(&call[1])
+            && let Some((start, path)) = extract_path_before(code, call.get(0).unwrap().end() - 1)
+            && !code[..start].trim_end().ends_with('.')
+            && matches!(
+                imports.resolve(start, path).as_str(),
+                "reqwest::get" | "reqwest::blocking::get" | "ureq::get"
+            )
+        {
+            offsets.insert(start);
+        }
+    }
+    for m in re!(r"\.\s*(?:send|execute|call)\s*\(").find_iter(code) {
+        if http_request(code, m.start(), imports) {
+            offsets.insert(m.start());
+        }
+    }
+}
+
+/// Absolute boundary of the change tier. The test-time ratchet's local
+/// exceptions apply only to the ratchet, never to this check.
+pub(crate) fn integration_sites(files: &Tree, manifests: &Tree) -> BTreeMap<String, Vec<usize>> {
+    scan(files, manifests, true)
+        .into_iter()
+        .filter_map(|(path, [_, mut process, servers])| {
+            process.extend(servers);
+            process.sort_unstable();
+            process.dedup();
+            (!process.is_empty()).then_some((path, process))
+        })
+        .collect()
+}
+
+fn scan(files: &Tree, manifests: &Tree, boundary: bool) -> Sites {
     let mut offsets = BTreeMap::<String, [BTreeSet<usize>; KINDS.len()]>::new();
     for views in unit_test_code(files, manifests) {
         let cache = vec![OnceCell::new(); views.len()];
@@ -638,6 +731,36 @@ fn sites(files: &Tree, manifests: &Tree) -> Sites {
             let (_, code) = strip_comments(&view.test);
             let imports = view_imports(&views, &cache, index);
 
+            if boundary {
+                for m in
+                    re!(r"::\s*(bind|connect|serve|connect_with_options)\s*\(").find_iter(&code)
+                {
+                    if let Some((start, path)) = extract_path_before(&code, m.start()) {
+                        let path = imports.resolve(start, path);
+                        let ty = path.rsplit("::").next().unwrap_or_default();
+                        if matches!(
+                            ty,
+                            "TcpListener"
+                                | "TcpStream"
+                                | "UnixListener"
+                                | "UnixStream"
+                                | "PlayedRelay"
+                                | "NatsHub"
+                                | "async_nats"
+                                | "axum"
+                                | "Endpoint"
+                        ) {
+                            hub_offsets.insert(start);
+                        }
+                    }
+                }
+                if view.active_full.contains("reqwest") || view.active_full.contains("ureq") {
+                    http_sites(&code, imports, hub_offsets);
+                }
+                for m in re!(r"\b(?:nats_server|axum\s*::\s*serve)\s*\(").find_iter(&code) {
+                    hub_offsets.insert(m.start());
+                }
+            }
             for m in re!(r"::\s*now\s*\(").find_iter(&code) {
                 if let Some((start, raw_path)) = extract_path_before(&code, m.start())
                     && is_wall_clock(&imports.resolve(start, raw_path))
@@ -654,25 +777,7 @@ fn sites(files: &Tree, manifests: &Tree) -> Sites {
                 }
             }
 
-            for m in re!(r"::\s*(?:start|try_start)\s*\(").find_iter(&code) {
-                if let Some((start, raw_path)) = extract_path_before(&code, m.start())
-                    && is_real_hub_type(&imports.resolve(start, raw_path))
-                {
-                    hub_offsets.insert(start);
-                }
-            }
-            for m in re!(r"\.\s*(?:start|try_start)\s*\(").find_iter(&code) {
-                let is_hub = match extract_receiver(&code, m.start()) {
-                    Some(Receiver::Type(pos, ty)) => is_hub_options_type(&imports.resolve(pos, ty)),
-                    Some(Receiver::Var(pos, var)) => {
-                        is_hub_options_var(&code, pos, var, imports, 0)
-                    }
-                    None => false,
-                };
-                if is_hub {
-                    hub_offsets.insert(m.start());
-                }
-            }
+            hub_offsets.extend(hub_starts(&code, imports, 0..code.len()));
         }
     }
 
@@ -683,7 +788,11 @@ fn sites(files: &Tree, manifests: &Tree) -> Sites {
             offsets.into_iter().map(|at| line_of(raw, at)).collect()
         };
         let mut at = offsets.map(lines);
-        let excepted = excepted(raw);
+        let excepted = if boundary {
+            BTreeSet::new()
+        } else {
+            excepted(raw)
+        };
         for lines in &mut at {
             lines.retain(|line| !excepted.contains(line));
             lines.sort_unstable();

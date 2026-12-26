@@ -585,6 +585,13 @@ fn forge_of<'a>(ingress: &'a Ingress, repo: &str) -> Option<&'a ForgejoForge> {
     ingress.repos.values().find(|r| r.repo == repo)
 }
 
+/// Without a row here the repository is another's to write, as for a Ready.
+pub(super) fn ours<'a>(ingress: &'a Ingress, repo: &str) -> Option<(&'a ForgejoForge, u64)> {
+    let row = ingress.rows.of(repo)?;
+    let forge = forge_of(ingress, repo)?;
+    Some((forge, row.writer_id))
+}
+
 fn assignment_id(ingress: &Ingress, work: &Work, writer_id: u64) -> String {
     let target = forge_of(ingress, &work.repo).map(|r| (&r.api_base, &r.owner));
     let task = (&work.repo, work.issue, &work.branch);

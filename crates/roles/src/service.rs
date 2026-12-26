@@ -134,6 +134,18 @@ impl<B: BusApi> RoleService<B> for Service {
         hgl_ai_tree::read_task_or_removing(dir).ok()
     }
 
+    fn removal_remainder(&self, dir: &Path) -> bool {
+        // A broken link or unreadable entry is not evidence of deletion.
+        dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && ["src", hgl_ai_tree::TASK_FILE, hgl_ai_tree::REMOVING_FILE]
+                .iter()
+                .all(|name| {
+                    dir.join(name)
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                })
+    }
+
     fn task_dir_name(&self, task: &TaskKey, review: bool) -> String {
         hgl_ai_tree::layout::task_dir_name(task, review)
     }

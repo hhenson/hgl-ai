@@ -543,6 +543,42 @@ mod tests {
     }
 
     #[test]
+    fn integration_wrappers_count_test_helpers_but_not_the_program_under_test() {
+        let lib = r#"
+pub mod service;
+fn run() { SLEEP(tick); }
+#[cfg(test)] mod cases;
+"#;
+        let service = r#"
+fn serve() { SLEEP(tick); }
+#[test] fn check() { SLEEP(tick); }
+"#;
+        for wrapper in [
+            r#"include!("../src/lib.rs");"#,
+            r#"#[path = "../src/service.rs"] mod service;"#,
+        ] {
+            assert_eq!(
+                counted(&[
+                    ("units/demo/src/lib.rs", lib),
+                    ("units/demo/src/service.rs", service),
+                    ("units/demo/src/cases.rs", "fn helper() { SLEEP(tick); }"),
+                    ("units/demo/integration/engine.rs", wrapper),
+                    (
+                        "units/demo/integration/case.rs",
+                        "fn case() { SLEEP(tick); }"
+                    ),
+                ]),
+                [
+                    "sleep units/demo/integration/case.rs 1",
+                    "sleep units/demo/src/cases.rs 1",
+                    "sleep units/demo/src/service.rs 1",
+                ],
+                "{wrapper}"
+            );
+        }
+    }
+
+    #[test]
     fn sleeps_polls_and_timeouts_are_counted_in_test_code_only() {
         let lib = r#"
 fn production() { loop { std::thread::SLEEP(tick); } }

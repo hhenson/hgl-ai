@@ -168,9 +168,9 @@ pub(crate) mod imports {
     }
 
     /// Scoped imports and local items in comment- and literal-blanked source.
-    pub(crate) struct Imports {
+    pub struct Imports {
         pub(crate) blocks: Vec<Block>,
-        bindings: BTreeMap<Option<usize>, Vec<(String, String)>>,
+        pub(crate) bindings: BTreeMap<Option<usize>, Vec<(String, String)>>,
         modules: BTreeMap<Option<usize>, BTreeMap<String, usize>>,
         pub(crate) parent: Option<(Rc<Self>, usize)>,
     }
@@ -213,28 +213,40 @@ pub(crate) mod imports {
 
         /// `None` means no binding was found. An explicit binding to an unknown
         /// external or local item still wins over a glob.
-        fn resolve(self, path: &str, depth: usize) -> Option<String> {
+        fn resolve<T>(
+            mut self,
+            mut path: &str,
+            depth: usize,
+            local: &impl Fn(Self, &str) -> Option<T>,
+        ) -> Option<(String, Option<T>)> {
             if depth >= 16 {
                 return None;
+            }
+            // Moving through parent modules does not consume an alias hop.
+            while let Some(rest) = path.strip_prefix("super::") {
+                self = self.parent_module()?;
+                path = rest;
             }
             let (first, rest) = path
                 .split_once("::")
                 .map_or((path, None), |(first, rest)| (first, Some(rest)));
             let depth = depth + 1;
             match first {
-                "std" | "tokio" | "core" | "local" => return Some(path.to_owned()),
-                "self" => return self.module().resolve(rest?, depth),
-                "super" => return self.parent_module()?.resolve(rest?, depth),
+                "std" | "tokio" | "core" | "local" => return Some((path.to_owned(), None)),
+                "self" => return self.module().resolve(rest?, depth, local),
                 "crate" => {
                     let root =
                         std::iter::successors(Some(self.module()), |scope| scope.parent_module())
                             .last()?;
-                    return root.resolve(rest?, depth);
+                    return root.resolve(rest?, depth, local);
                 }
                 _ => {}
             }
 
             for scope in std::iter::successors(Some(self), |scope| scope.enclosing()) {
+                if let Some(item) = local(scope, path) {
+                    return Some((path.to_owned(), Some(item)));
+                }
                 let items = scope
                     .imports
                     .bindings
@@ -243,9 +255,9 @@ pub(crate) mod imports {
                 if let Some((bound, _)) = items.iter().rev().find(|(_, local)| local == first) {
                     let path = rest.map_or_else(|| bound.clone(), |tail| join_path(bound, tail));
                     let resolved = (bound != first)
-                        .then(|| scope.resolve(&path, depth))
+                        .then(|| scope.resolve(&path, depth, local))
                         .flatten();
-                    return Some(resolved.unwrap_or(path));
+                    return Some(resolved.unwrap_or((path, None)));
                 }
                 if let Some(&block) = scope
                     .imports
@@ -257,11 +269,11 @@ pub(crate) mod imports {
                         block: Some(block),
                         ..scope
                     };
-                    return module.resolve(rest?, depth);
+                    return module.resolve(rest?, depth, local);
                 }
                 if items.iter().any(|(bound, _)| bound == "super::*")
                     && let Some(parent) = scope.parent_module()
-                    && let Some(resolved) = parent.resolve(path, depth)
+                    && let Some(resolved) = parent.resolve(path, depth, local)
                 {
                     return Some(resolved);
                 }
@@ -271,7 +283,7 @@ pub(crate) mod imports {
                             .iter()
                             .any(|(bound, _)| bound.strip_suffix("::*") == Some(glob))
                         {
-                            return Some(join_path(glob, path));
+                            return Some((join_path(glob, path), None));
                         }
                     }
                 }
@@ -284,7 +296,8 @@ pub(crate) mod imports {
     }
 
     impl Imports {
-        pub(crate) fn parse(full_code: &str) -> Self {
+        /// Index imports and local declarations in comment- and literal-blanked source.
+        pub fn parse(full_code: &str) -> Self {
             let mut imports = Self {
                 blocks: Vec::new(),
                 bindings: BTreeMap::new(),
@@ -374,16 +387,34 @@ pub(crate) mod imports {
         }
 
         /// Resolve a path in the lexical scope enclosing `offset`.
-        pub(crate) fn resolve(&self, offset: usize, raw_path: &str) -> String {
+        pub fn resolve(&self, offset: usize, raw_path: &str) -> String {
+            self.resolve_with_locals(offset, raw_path, |_, _| None::<()>)
+                .0
+        }
+
+        /// Resolve a path and return any declaration tracked by the caller.
+        pub(crate) fn resolve_with_locals<T>(
+            &self,
+            offset: usize,
+            raw_path: &str,
+            local: impl Fn(Option<usize>, &str) -> Option<T>,
+        ) -> (String, Option<T>) {
             let cleaned = clean_path(raw_path);
             if raw_path.trim_start().starts_with("::") || cleaned.is_empty() {
-                return cleaned;
+                return (cleaned, None);
             }
             let scope = Scope {
                 imports: self,
                 block: self.immediate_scope(offset),
             };
-            scope.resolve(&cleaned, 0).unwrap_or(cleaned)
+            // The caller's scope indexes belong only to this file.
+            scope
+                .resolve(&cleaned, 0, &|scope, path| {
+                    std::ptr::eq(scope.imports, self)
+                        .then(|| local(scope.block, path))
+                        .flatten()
+                })
+                .unwrap_or((cleaned, None))
         }
     }
 }
@@ -595,9 +626,10 @@ fn test_spans(code: &str, text: &str) -> Vec<Span> {
     spans
 }
 
-/// A target's `tests/` and `benches/`, and the kit's shared test support.
+/// Test programs in both tiers, benches and the kit's shared test support.
 fn test_directory(path: &str) -> bool {
-    re!(r"^(?:units/[^/]+|kit)/(?:tests|benches)/|^kit/src/testing(?:/|\.rs$)").is_match(path)
+    re!(r"^(?:units/[^/]+|kit)/(?:tests|integration|benches)/|^kit/src/testing(?:/|\.rs$)")
+        .is_match(path)
 }
 
 /// Active source and test code under the configurations relevant to a file's
@@ -782,6 +814,13 @@ fn modules(path: &str, text: &str, raw: &str, is_root: bool) -> Vec<(String, usi
     let (_, text_code) = strip_comments(text);
     let inline = inline_modules(&raw_text, &raw_code);
     let mut candidates = Vec::new();
+    // A crate wrapper can include its implementation at the crate root.
+    for m in re!(r#"\binclude!\s*\(\s*"([^"]+\.rs)"\s*\)"#).captures_iter(&raw_text) {
+        let offset = m.get(0).unwrap().start();
+        if text_code[offset..].starts_with("include!") {
+            candidates.push((normalize_join(parent(path), &m[1]), offset));
+        }
+    }
     for m in module_decls(&text_code) {
         let offset = m.get(0).map_or(0, |m| m.start());
         let enclosed = inline
@@ -820,9 +859,18 @@ fn test_modules(path: &str, text: &str, raw: &str) -> impl Iterator<Item = Strin
         .map(|(file, _)| file)
 }
 
-/// Each file with test code, cut to that code; its lines stay where they were. Test
-/// directories and modules declared by test code count whole.
+/// Each file with test code, cut to that code; its lines stay where they were.
+/// Test directories and modules declared only by test code count whole.
 pub fn test_code(files: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    // An integration harness can include the library or import a private
+    // production module. Keep scanning its test spans without treating every
+    // deadline in the program under test as a test deadline.
+    let roots = files
+        .keys()
+        .filter(|p| p.ends_with("/src/lib.rs") || p.ends_with("/src/main.rs"))
+        .cloned()
+        .collect();
+    let production = production_files(files, &roots, test_gated);
     let mut found = BTreeMap::new();
     let mut whole = Vec::new();
     for (path, raw) in files {
@@ -843,7 +891,11 @@ pub fn test_code(files: &BTreeMap<String, String>) -> BTreeMap<String, String> {
             continue;
         };
         if seen.insert(path.clone()) {
-            whole.extend(test_modules(&path, raw, raw));
+            whole.extend(
+                test_modules(&path, raw, raw)
+                    .into_iter()
+                    .filter(|child| !production.contains(child)),
+            );
             found.insert(path, raw.clone());
         }
     }
@@ -856,17 +908,11 @@ struct TargetConfig {
     enabled_tests: BTreeSet<String>,
 }
 
-fn default_features(table: &toml::Table) -> BTreeSet<String> {
+pub(crate) fn features_from(table: &toml::Table, root: &str) -> BTreeSet<String> {
     let Some(features) = table.get("features").and_then(toml::Value::as_table) else {
         return BTreeSet::new();
     };
-    let mut pending: Vec<String> = features
-        .get("default")
-        .and_then(toml::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str().map(str::to_owned))
-        .collect();
+    let mut pending = vec![root.to_owned()];
     let mut enabled = BTreeSet::new();
     while let Some(name) = pending.pop() {
         if !enabled.insert(name.clone()) {
@@ -921,7 +967,8 @@ fn target_config(
     let mut disabled_tests = BTreeSet::new();
 
     if let Some(table) = manifest.and_then(|text| toml::from_str::<toml::Table>(text).ok()) {
-        defaults = default_features(&table);
+        defaults = features_from(&table, "default");
+        defaults.remove("default");
         let package = table.get("package").and_then(toml::Value::as_table);
         let pkg_name = package
             .and_then(|p| p.get("name"))
@@ -1077,6 +1124,36 @@ impl UnitTestView {
     }
 }
 
+fn production_files(
+    files: &BTreeMap<String, String>,
+    roots: &BTreeSet<String>,
+    non_prod_cfg: impl Fn(&str) -> bool + Copy,
+) -> BTreeSet<String> {
+    let mut production = BTreeSet::new();
+    let mut prod_pending: Vec<String> = roots.iter().cloned().collect();
+    while let Some(path) = prod_pending.pop() {
+        let Some(raw) = files.get(&path) else {
+            continue;
+        };
+        if !production.insert(path.clone()) {
+            continue;
+        }
+        let (text, code) = strip_comments(raw);
+        if file_cfg(&code, &text, non_prod_cfg) {
+            continue;
+        }
+        let mut non_prod = cfg_item_spans(&code, &text, non_prod_cfg);
+        non_prod.extend(test_fn_spans(&code));
+        let prod_only = mask(&code, &non_prod);
+        for (child, _) in modules(&path, &prod_only, raw, roots.contains(&path)) {
+            if files.contains_key(&child) {
+                prod_pending.push(child);
+            }
+        }
+    }
+    production
+}
+
 fn unit_test_code_for_target_platform(
     cfg: &TargetConfig,
     defaults: &[&str],
@@ -1122,7 +1199,7 @@ fn unit_test_code_for_target_platform(
             spans.extend(test_fn_spans(&code));
             mask(&retain_spans(raw, spans), &excluded)
         };
-        let is_root = parent.is_none();
+        let is_root = parent.is_none() || cfg.prod_roots.contains(&path);
         let test_children: BTreeSet<_> = modules(&path, &test, raw, is_root)
             .into_iter()
             .map(|(_, offset)| offset)

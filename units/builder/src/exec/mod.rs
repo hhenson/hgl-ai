@@ -24,6 +24,44 @@ use std::time::Duration;
 
 use crate::build::Platform;
 
+pub(crate) const RETIRED_BUILD_PREFIX: &str = "stale-build-";
+
+/// Identity of the replaceable roots a recorded executor gives to its recipe steps.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BuildRoots {
+    pub(crate) root: String,
+    pub(crate) generation: u64,
+}
+
+impl BuildRoots {
+    const RECORD: &str = "tmp/build-generation";
+
+    pub(crate) fn read(dir: &Path) -> std::io::Result<Option<Self>> {
+        let record = dir.join(Self::RECORD);
+        match record.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        Ok(serde_json::from_slice(&std::fs::read(record)?).ok())
+    }
+
+    pub(crate) fn forget(dir: &Path) -> std::io::Result<()> {
+        match std::fs::remove_file(dir.join(Self::RECORD)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
+    pub(crate) fn record(&self, dir: &Path) -> std::io::Result<()> {
+        let mut stamp = tempfile::NamedTempFile::new_in(dir.join("tmp"))?;
+        serde_json::to_writer(&mut stamp, self).map_err(std::io::Error::other)?;
+        stamp.persist(dir.join(Self::RECORD)).map_err(|e| e.error)?;
+        Ok(())
+    }
+}
+
 /// Native builder paths. Only the step executes the staged program.
 pub struct CxxTools {
     pub launcher: PathBuf,
@@ -192,6 +230,11 @@ impl ResourceWait {
 
     pub fn wake(&self) -> std::sync::mpsc::SyncSender<()> {
         self.tx.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notified(&self) {
+        self.rx.recv().expect("the wait owns a sender");
     }
 
     pub fn check(&self) -> Result<(), String> {
@@ -678,6 +721,10 @@ const FETCH_MAIN: &[&str] = &[
 pub trait Executor: Send + Sync {
     /// `local`, `container` or `ssh`.
     fn kind(&self) -> &'static str;
+    /// Identity and generation of the replaceable roots, if recorded.
+    fn build_roots(&self) -> Option<BuildRoots> {
+        None
+    }
     fn image_digest(&self) -> Option<&str> {
         None
     }

@@ -1,7 +1,6 @@
 repo = "hgl-ai"
 unit = "release"
 
-# Cargo's target names, which the pack keeps. Stable libtest takes no --format=json.
 [[step]]
 name = "library"
 run = "tests/hgl_ai_release"
@@ -83,11 +82,4 @@ name = "contracts"
 run = "tests/contracts"
 parser = "cargo"
 needs = ["step:approval"]
-time = "10m"
-
-[[step]]
-name = "integration"
-run = "tests/integration"
-parser = "cargo"
-needs = ["step:contracts", "tool:git", "tool:nats-server"]
 time = "10m"
