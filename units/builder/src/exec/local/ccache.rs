@@ -524,5 +524,8 @@ mod attribution {
     }
 }
 
-#[cfg(all(test, feature = "integration"))]
-mod tests;
+crate::integration_items! {
+    #[cfg(all(test, feature = "integration"))]
+    #[path = "../../../integration/ccache.rs"]
+    mod tests;
+}

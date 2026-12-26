@@ -27,6 +27,7 @@ pub mod source;
 mod test_code;
 pub mod test_sleeps;
 pub mod test_time;
+mod tiers;
 pub mod units;
 
 use anyhow::bail;

@@ -1,0 +1,18 @@
+# path<TAB>source line (trimmed)<TAB>reason
+units/builder/src/exec/launch.rs	let mut cap = Command::new(program);	Builds the probe command to inspect its pooled flag without starting a child.
+units/builder/src/exec/launch.rs	let mut cap = Command::new("cap");	Inspects command tags and environment without starting a child.
+units/builder/src/exec/launch.rs	let mut env_i = Command::new("/usr/bin/env");	Inspects command tags and environment without starting a child.
+units/builder/src/exec/launch.rs	let plain = launch.tag(&Command::new("git"));	Inspects command tags and environment without starting a child.
+units/builder/src/exec/launch.rs	.tag(&Command::new("git"))	Inspects command tags and environment without starting a child.
+units/builder/src/exec/launch.rs	let mut cleared = Command::new("/usr/bin/env");	Inspects command tags and environment without starting a child.
+units/builder/src/exec/launch.rs	assert!(has(&tagged) && has(&scope.tag(&Command::new("true"))));	Inspects command tags and environment without starting a child.
+units/builder/src/exec/local.rs	let mut cmd = Command::new("/usr/bin/env");	Inspects the step environment and arguments without starting a child.
+units/builder/src/exec/local.rs	let mut sdk_command = Command::new("/usr/bin/env");	Inspects the SDK environment and arguments without starting a child.
+units/tester/src/exec/launch.rs	let mut cap = Command::new("cap");	Inspects command tags and environment without starting a child.
+units/tester/src/exec/launch.rs	let mut env_i = Command::new("/usr/bin/env");	Inspects command tags and environment without starting a child.
+units/tester/src/exec/launch.rs	let plain = launch.tag(&Command::new("git"));	Inspects command tags and environment without starting a child.
+units/tester/src/exec/launch.rs	.tag(&Command::new("git"))	Inspects command tags and environment without starting a child.
+units/builder/plans/hgl-ai/kit/recipe.toml	cargo clippy --all-targets --all-features --locked -- -D warnings	Reviewed kit plan follows the existing kit programs. The owner excluded kit changes from #5807.
+units/builder/plans/hgl-ai/kit/recipe.toml	cargo build --release --locked --tests --features integration --message-format=json	Reviewed kit plan follows the existing kit programs. The owner excluded kit changes from #5807.
+units/builder/plans/hgl-ai/kit/tests.toml	tests/nats	Reviewed kit plan follows the existing kit programs. The owner excluded kit changes from #5807.
+units/builder/plans/hgl-ai/kit/tests.toml	tests/proc	Reviewed kit plan follows the existing kit programs. The owner excluded kit changes from #5807.

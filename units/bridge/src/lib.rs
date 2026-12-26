@@ -1,6 +1,3 @@
-//! A bridge serves the control seats assigned to one host and the workers bound
-//! to it. The host loop owns admission, binding and drain decisions. Only the
-//! roles and adaptor commands run concurrently.
 mod accounts;
 mod activity;
 mod aside;
@@ -895,3 +892,5 @@ async fn next_delivery(seats: &mut BTreeMap<String, SeatRt>) -> (String, Result<
         None => futures::future::pending().await,
     }
 }
+
+include!("../../../ci/v3-unit.rs");

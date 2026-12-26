@@ -62,6 +62,7 @@ refuses invalid actions in its reply to `req.owner.answer`).
 
 - `cargo test --locked` runs the unit tier (`tests/hgl_ai_slack`) and the contract tests
   (`tests/contracts`).
-- `cargo test --locked --features integration` adds `tests/integration`, which starts the
-  real `hgl-ai-slack` program on a live JetStream hub with `unit.toml` read rights and a
-  local Slack stand-in.
+- From the repository root, `sh ci/v3-gate.sh --integration --hub slack` runs
+  `integration.toml`. The `integration` target starts the real program on a live
+  JetStream hub. The `integration_engine` target exercises the adapter against
+  local HTTP and WebSocket servers.

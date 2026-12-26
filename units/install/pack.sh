@@ -9,7 +9,7 @@ mkdir -p "$dir/tests"
 # The program is the release build. The tests have Cargo's test profile, as the gate's
 # `cargo test` has: optimised, they would hide a stack overflow (hgl-ai#3833).
 build() {
-    cargo "$@" --locked --features integration --message-format=json > "$work/built" ||
+    cargo "$@" --locked --message-format=json > "$work/built" ||
         { cat "$work/built"; exit 1; }
 }
 build build --release --bin hgl-ai-install
@@ -31,7 +31,7 @@ while read -r kind name test program; do
         test/*/true) cp "$program" "$dir/tests/$name" ;;
     esac
 done
-for name in unit contracts integration; do test -x "$dir/tests/$name"; done
+for name in unit contracts; do test -x "$dir/tests/$name"; done
 cp "$out/hgl-ai-install" "$dir/"
 cp -R unit.toml tests.toml recipe.toml "$dir/"
 cp -R ../../contracts "$work/"

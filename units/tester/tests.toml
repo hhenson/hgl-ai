@@ -3,7 +3,7 @@ unit = "tester"
 
 [[step]]
 name = "engine"
-run = "tests/hgl_ai_tester --skip integration::"
+run = "tests/hgl_ai_tester"
 parser = "cargo"
 time = "20m"
 
@@ -18,16 +18,3 @@ name = "parsers"
 run = "tests/parsers"
 parser = "cargo"
 time = "10m"
-
-[[step]]
-name = "hub"
-run = "tests/hub"
-parser = "cargo"
-needs = ["tool:nats-server"]
-time = "10m"
-
-[[step]]
-name = "integration-library"
-run = "tests/hgl_ai_tester integration::"
-parser = "cargo"
-time = "20m"

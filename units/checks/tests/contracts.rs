@@ -108,32 +108,6 @@ fn release_tests_run_every_test_target() {
     let expected = [
         ("unit", "tests/hgl_ai_checks", &[][..]),
         ("contracts", "tests/contracts", &["step:unit"]),
-        (
-            "git_change",
-            "tests/git_change",
-            &["tool:git", "step:contracts"],
-        ),
-        (
-            "git_contracts",
-            "tests/git_contracts",
-            &["tool:git", "step:contracts"],
-        ),
-        (
-            "git_units",
-            "tests/git_units",
-            &["tool:git", "step:contracts"],
-        ),
-        (
-            "git_literals",
-            "tests/git_literals",
-            &["tool:git", "step:contracts"],
-        ),
-        (
-            "git_layers",
-            "tests/git_layers",
-            &["tool:git", "step:contracts"],
-        ),
-        ("gate", "tests/gate", &["tool:git", "step:contracts"]),
     ];
     let steps = recipe["step"].as_array().unwrap();
     assert_eq!(steps.len(), expected.len(), "{steps:?}");
@@ -144,13 +118,14 @@ fn release_tests_run_every_test_target() {
         let found = step["needs"].as_array().cloned().unwrap_or_default();
         assert_eq!(found, needs, "{name}");
     }
-    // Each `[[test]]` of the manifest, and the library's own cases, are a step; and
+    // Each default `[[test]]` of the manifest, and the library's own cases, are a step; and
     // each source Cargo would find in `tests/` by itself is a `[[test]]` (`build.rs`).
     let manifest: toml::Value = toml::from_str(include_str!("../Cargo.toml")).unwrap();
     let mut paths: Vec<&str> = manifest["test"]
         .as_array()
         .unwrap()
         .iter()
+        .filter(|t| t.get("required-features").is_none())
         .map(|t| t["path"].as_str().unwrap())
         .collect();
     paths.sort();
@@ -163,6 +138,7 @@ fn release_tests_run_every_test_target() {
         .as_array()
         .unwrap()
         .iter()
+        .filter(|t| t.get("required-features").is_none())
         .map(|t| format!("tests/{}", t["name"].as_str().unwrap()))
         .collect();
     targets.push(format!(

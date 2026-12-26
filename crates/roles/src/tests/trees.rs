@@ -800,21 +800,29 @@ async fn wide_review_waits_for_a_valid_coordinator_before_start_or_replay() {
     }
 }
 
+fn wide_review_request(h: &H, damage: &str) -> (u64, Note) {
+    let head = h.git.run(&h.seed, ["rev-parse", "HEAD"]).unwrap();
+    h.script(
+        "claude",
+        &format!("{damage}\ncat '{}'", fixture("claude-ok.jsonl")),
+    );
+    let issue = hgl_ai_proto::WIDE_REVIEW_BIT | 5;
+    let mut request = note(
+        Kind::Review,
+        "r1",
+        issue,
+        "[coord] Wide Astra review of five Sol-only landings in demo",
+    );
+    request.sender = seat("coord");
+    request.head = Some(head.trim().to_owned());
+    (issue, request)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wide_review_restarts_after_either_completion_write_and_before_ack() {
     for journal_blocked in [true, false] {
         let h = harness();
-        let head = h.git.run(&h.seed, ["rev-parse", "HEAD"]).unwrap();
-        h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
-        let issue = hgl_ai_proto::WIDE_REVIEW_BIT | 5;
-        let mut request = note(
-            Kind::Review,
-            "r1",
-            issue,
-            "[coord] Wide Astra review of five Sol-only landings in demo",
-        );
-        request.sender = seat("coord");
-        request.head = Some(head.trim().to_owned());
+        let (issue, request) = wide_review_request(&h, "");
         let journal = h.root.join("data/bridge/cleanup/r1.json");
         let obstruction = journal.with_extension("json.tmp");
         if journal_blocked {
@@ -864,6 +872,42 @@ async fn wide_review_restarts_after_either_completion_write_and_before_ack() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_review_requests_a_rescan_on_live_journal_overflow() {
+    let mut h = harness();
+    h.opts.cleanup_retry = Duration::from_millis(150);
+    let (issue, request) = wide_review_request(&h, "");
+
+    // A legacy oversized receipt occupies the journal through the live
+    // completion. The startup scan has no local audit to recover yet.
+    let path = h.root.join("data/bridge/cleanup/r1.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut journal = serde_json::json!({"owed":[], "receipts":[
+        {"task":{"repo":"demo","issue":91},"id":"old","body":""}
+    ]});
+    let free = (16 << 20) - serde_json::to_vec(&journal).unwrap().len();
+    journal["receipts"][0]["body"] = "x".repeat(free).into();
+    std::fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    h.bus.fail_sends(Kind::Done, 1000);
+    let seq = h.bus.push("r1", request);
+    let (tx, j) = h.start(&["r1"]);
+    h.bus
+        .wait_until(|| h.bus.ended("r1", "demo", issue) == Some(seq))
+        .await;
+    let key = format!("build-1.r1.demo-{issue}-review");
+    assert_eq!(h.bus.trees()[&key].assign_done_seq, Some(seq));
+    h.bus.fail_sends(Kind::Done, 0);
+    h.bus
+        .wait_until(|| h.bus.events(seq).contains(&Ev::Ack) && !h.bus.trees().contains_key(&key))
+        .await;
+    stop(tx, j).await;
+    assert_eq!(h.calls("claude").len(), 1);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
+    let reports = h.bus.sent_containing("[truncated]");
+    assert_eq!(reports.len(), 1);
+    hgl_ai_bus::check_note(&reports[0]).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wide_review_handover_recovers_completion_without_the_first_hosts_journal() {
     wide_review_handover(AuditFault::End).await;
 }
@@ -888,7 +932,13 @@ async fn wide_review_handover_retries_cleanup_when_the_missing_task_file_returns
     wide_review_handover(AuditFault::MissingTaskFile).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_review_handover_rescans_after_a_full_journal_drains() {
+    wide_review_handover(AuditFault::Full).await;
+}
+
 enum AuditFault {
+    Full,
     End,
     Journal,
     Both,
@@ -897,9 +947,11 @@ enum AuditFault {
 }
 
 async fn wide_review_handover(fault: AuditFault) {
-    let h = harness();
-    let head = h.git.run(&h.seed, ["rev-parse", "HEAD"]).unwrap();
-    let journal_blocked = matches!(fault, AuditFault::Journal | AuditFault::Both);
+    let mut h = harness();
+    let journal_blocked = matches!(
+        fault,
+        AuditFault::Journal | AuditFault::Both | AuditFault::Full
+    );
     let end_blocked = matches!(fault, AuditFault::End | AuditFault::Both);
     let unreadable = matches!(fault, AuditFault::TaskFile | AuditFault::MissingTaskFile);
     let damage = match fault {
@@ -909,19 +961,7 @@ async fn wide_review_handover(fault: AuditFault) {
         AuditFault::MissingTaskFile => "mv ../task.json ../saved.json || exit 1",
         _ => "",
     };
-    h.script(
-        "claude",
-        &format!("{damage}\ncat '{}'", fixture("claude-ok.jsonl")),
-    );
-    let issue = hgl_ai_proto::WIDE_REVIEW_BIT | 5;
-    let mut review = note(
-        Kind::Review,
-        "r1",
-        issue,
-        "[coord] Wide Astra review of five Sol-only landings in demo",
-    );
-    review.sender = seat("coord");
-    review.head = Some(head.trim().to_owned());
+    let (issue, review) = wide_review_request(&h, damage);
     let key = format!("build-1.r1.demo-{issue}-review");
     let dir = h.work().join(format!("r1/demo-{issue}-review"));
     let journal = h.root.join("data/bridge/cleanup/r1.json");
@@ -985,7 +1025,7 @@ async fn wide_review_handover(fault: AuditFault) {
     h.bus
         .wait_until(|| h.bus.events(seq).contains(&Ev::Ack))
         .await;
-    let successor = if matches!(fault, AuditFault::End) {
+    let successor = if matches!(fault, AuditFault::End | AuditFault::Full) {
         stop(tx, j).await;
         None
     } else {
@@ -1019,6 +1059,10 @@ async fn wide_review_handover(fault: AuditFault) {
         );
         if journal_blocked {
             std::fs::remove_dir(&obstruction).unwrap();
+        }
+        if matches!(fault, AuditFault::Full) {
+            super::ends::full_cleanup_journal(&journal);
+            h.opts.cleanup_retry = Duration::from_millis(150);
         }
         if unreadable {
             std::fs::rename(dir.join("saved.json"), dir.join("task.json")).unwrap();

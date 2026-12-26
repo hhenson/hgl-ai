@@ -633,12 +633,12 @@ Cleanup uses the directory-handle traversal from tree at `89e6beef4`.
 It restores owner permissions on read-only directories and unlinks
 symlinks without following them.
 
-Run `cargo test --locked` for unit and contract tests. With
-`--features integration` the suite also runs the installed command and
+Run `cargo test --locked` for unit and contract tests. The separate
+`integration.toml` runs the installed command and
 packed programs with the kit hub, a simulated builder and a cap double.
-On Linux `tests/cap.rs` builds `units/cap` with Cargo and asks it for the
+On Linux `integration/cap.rs` builds `units/cap` with Cargo and asks it for the
 profile and the grants of a step. It needs a checkout, so `tests.toml` does not run it.
 Set `HGL_AI_TEST_CAP` to an absolute path to the v3 cap command or its `hgl-ai`
-binary to exercise the real cap boundary, including takeover. Only `tests/hub.rs` uses live JetStream: it starts the
+binary to exercise the real cap boundary, including takeover. Only `integration/hub.rs` uses live JetStream: it starts the
 program, stops it with a signal, rolls it with a test running, kills it, and runs
 two of it as two hosts, on a `nats-server` from `PATH` (hgl-ai#3740).

@@ -684,6 +684,11 @@ pub fn selected(path: &str) -> bool {
     }) {
         return false;
     }
+    // A unit's integration programs are tests of the second tier (#5807).
+    let mut parts = path.split('/').skip(2);
+    if path.starts_with("units/") && parts.next() == Some("integration") && parts.next().is_some() {
+        return false;
+    }
     let name = path.rsplit('/').next().unwrap_or("");
     if matches!(name, "tests.rs" | "test.rs" | "live_tests.rs")
         || name.contains(".test.")
@@ -767,9 +772,12 @@ fn file_findings(path: &str, text: &str, protocol: &BTreeSet<String>) -> Vec<Hit
         (text, lines, Vec::new())
     };
     let mut hits = findings(&text, protocol, &lines, &strings, !rust);
-    // The `repo` of a recipe.toml and a tests.toml is this repository's name
+    // The `repo` of a recipe.toml, an integration.toml and a tests.toml is this repository's name
     // (file.builder.recipe.v1 requires it): in those two files alone.
-    if matches!(path.rsplit('/').next(), Some("recipe.toml" | "tests.toml")) {
+    if matches!(
+        path.rsplit('/').next(),
+        Some("recipe.toml" | "integration.toml" | "tests.toml")
+    ) {
         hits.retain(|hit| {
             !(hit.category == "repository" && hit.literal.eq_ignore_ascii_case("hgl-ai"))
         });
@@ -1091,8 +1099,10 @@ const URL: &str = "nats://\
     #[test]
     fn leaves_out_tests_examples_the_rules_own_text_and_binary_files() {
         let host = "const HUB: &str = \"nats://runtime.corp.net\";\n";
-        let found = found(&[
+        let none = found(&[
             ("units/demo/tests/hub.rs", host),
+            ("units/demo/integration/hub.rs", host),
+            ("units/demo/integration/live/hub.rs", host),
             ("units/demo/src/hub_test.rs", host),
             ("units/demo/src/test_hub.rs", host),
             ("kit/tests/fixtures/a.toml", "owner = 'new-owner'\n"),
@@ -1107,7 +1117,14 @@ const URL: &str = "nats://\
                 "source = \"https://runtime.corp.net\"\n",
             ),
         ]);
-        assert!(found.is_empty(), "{found:#?}");
+        assert!(none.is_empty(), "{none:#?}");
+        // Only the folder of a unit is left out, not code that has the same name.
+        for path in [
+            "units/demo/src/integration/hub.rs",
+            "units/demo/src/integration.rs",
+        ] {
+            assert!(has(&found(&[(path, host)]), "runtime.corp.net"), "{path}");
+        }
     }
 
     #[test]
@@ -1123,8 +1140,8 @@ const URL: &str = "nats://\
 
     #[test]
     fn what_holds_in_one_kind_of_file_is_not_global() {
-        // The repo of a recipe.toml and a tests.toml is the repository's own name there...
-        for file in ["recipe.toml", "tests.toml"] {
+        // The repo of a recipe.toml, an integration.toml and a tests.toml is the repository's own name there...
+        for file in ["recipe.toml", "integration.toml", "tests.toml"] {
             let path = format!("units/demo/{file}");
             let found = found(&[(path.as_str(), "repo = \"hgl-ai\"\nunit = \"demo\"\n")]);
             assert!(found.is_empty(), "{file}: {found:#?}");

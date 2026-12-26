@@ -58,22 +58,9 @@ fn steps(text: &str) -> Result<Vec<Vec<(String, String)>>, String> {
 /// time. A platform, architecture or any other selector would leave a platform out.
 fn check(text: &str) -> Result<(), String> {
     // Cargo's target names, which the pack keeps. Stable libtest takes no --format=json.
-    // The two library filters select every case once. The harness of the `hgl-ai`
-    // program has no case.
     let expected = [
-        ("unit", "tests/hgl_ai_cap --skip integration::", None),
+        ("unit", "tests/hgl_ai_cap", None),
         ("contracts", "tests/contracts", Some(r#"["step:unit"]"#)),
-        (
-            "integration-library",
-            "tests/hgl_ai_cap integration::",
-            Some(r#"["step:contracts"]"#),
-        ),
-        ("cap", "tests/cap", Some(r#"["step:contracts"]"#)),
-        (
-            "integration",
-            "tests/integration",
-            Some(r#"["step:contracts"]"#),
-        ),
     ];
     let steps = steps(text)?;
     if steps.len() != expected.len() {
@@ -111,7 +98,7 @@ fn release_tests_run_each_program_after_its_tier() {
     assert_eq!(check(text), Ok(()));
     // Any selector on any step, however it is spaced or quoted, is refused, as are a
     // step that changes its command, a dropped step and a line the check cannot read.
-    let last = "needs = [\"step:contracts\"]\ntime = \"20m\"\n";
+    let last = "needs = [\"step:unit\"]\ntime = \"10m\"\n";
     assert!(text.ends_with(last));
     let base = &text[..text.len() - last.len()];
     for extra in [
