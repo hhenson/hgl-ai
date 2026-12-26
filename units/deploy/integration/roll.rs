@@ -887,7 +887,8 @@ async fn only_fresh_main_and_a_matching_ticket_install() {
 async fn restore_pre_upgrade(f: &Fleet, pending_retry: bool) {
     f.seed().await;
     f.pin(&["deploy"]).await;
-    let mut old: Value = serde_json::from_str(include_str!("fixtures/pre-upgrade.json")).unwrap();
+    let mut old: Value =
+        serde_json::from_str(include_str!("../tests/fixtures/pre-upgrade.json")).unwrap();
     old["seq"] = json!(f.tick().await.seq);
     if pending_retry {
         let run = old["rehearsal"]["run"].as_str().unwrap().to_owned();
@@ -4281,7 +4282,8 @@ async fn signed_roll_selects_only_its_host_and_its_proven_build() {
     assert_eq!(p.flight.as_ref().unwrap().op(), &signed.order.operation);
     // The old service saved the rest of the fleet alongside a signed order.
     // Its unrelated (now replaced) run must not cancel the host's install.
-    let old: Value = serde_json::from_str(include_str!("fixtures/pre-upgrade.json")).unwrap();
+    let old: Value =
+        serde_json::from_str(include_str!("../tests/fixtures/pre-upgrade.json")).unwrap();
     let mut saved = hub.doc_get(SET).await.unwrap().unwrap();
     saved.value["units"]["deploy"] = old["units"]["deploy"].clone();
     hub.doc_update(SET, saved.value, saved.revision)
