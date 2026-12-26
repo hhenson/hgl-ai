@@ -384,7 +384,9 @@ reserved until its writer returns and the executor proves its commands gone.
 A stopped cap gets TERM and CONT, then KILL after `cap_grace` if still there.
 The usual recovery of kept checkouts and unpublished results applies.
 
-A running build that waits for the same work of another build has no steps yet.
+A follower that gives back its checkout and place waits for its leader with
+the limit paused. It resumes with the time already spent still counted. A
+new recipe uses the unit's earlier passes until it has history of its own.
 
 ## Grants
 

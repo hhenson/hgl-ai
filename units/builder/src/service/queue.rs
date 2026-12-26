@@ -43,7 +43,8 @@ struct Held {
     /// until it ends.
     trees: BTreeMap<Tree, usize>,
     /// A dropped async waiter does not end its blocking writer.
-    writers: BTreeSet<String>,
+    /// True for a recovery, which another recovery can wait for.
+    writers: BTreeMap<String, bool>,
     /// The last number given to a build.
     last: u64,
     /// Who waits, by number, so in the order asked.
@@ -355,9 +356,10 @@ impl Places {
     /// Recovery by ID alone also excludes a concurrent release of that build.
     pub(super) fn writer(&self, id: &str, tree: Option<Tree>) -> Option<Hold> {
         let took = self.0.send_if_modified(|held| {
-            if !held.writers.insert(id.to_owned()) {
+            if held.writers.contains_key(id) {
                 return false;
             }
+            held.writers.insert(id.to_owned(), tree.is_none());
             if let Some(tree) = &tree {
                 *held.trees.entry(tree.clone()).or_default() += 1;
             }
@@ -369,10 +371,26 @@ impl Places {
         })
     }
 
+    /// Sweeps never wait on a running build. Concurrent releases of a kept
+    /// checkout must, however, finish before preparation can use it again.
+    pub(super) async fn releasing(&self, id: &str) -> Option<Hold> {
+        let mut changed = self.0.subscribe();
+        loop {
+            drop(changed.borrow_and_update());
+            if let Some(held) = self.writer(id, None) {
+                return Some(held);
+            }
+            if changed.borrow().writers.get(id) == Some(&false) {
+                return None;
+            }
+            changed.changed().await.expect("places alive");
+        }
+    }
+
     pub(super) async fn writer_done(&self, id: &str) {
         let mut changed = self.0.subscribe();
         changed
-            .wait_for(|held| !held.writers.contains(id))
+            .wait_for(|held| !held.writers.contains_key(id))
             .await
             .expect("places alive");
     }

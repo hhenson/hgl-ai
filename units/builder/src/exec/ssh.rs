@@ -2470,6 +2470,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
     }
 
     fn copy_file(&self, conn: &Conn, local: &Path, remote: &str) -> Result<(), HostError> {
+        let stop = super::build_stop().stop;
         let generation = conn.generation();
         let mut cmd = Command::new(conn.program.with_file_name("scp"));
         cmd.arg("-s")
@@ -2482,7 +2483,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             .arg(format!("{}:{remote}", conn.alias()));
         let Captured { status, err, .. } =
             run_with_timeout(cmd, None, GIT_TIMEOUT, 64 << 10, false, || {
-                self.expired.load(Ordering::SeqCst)
+                self.expired.load(Ordering::SeqCst) || stop.is_cancelled()
             })
             .map_err(|e| HostError::Failed(format!("transferring artifact: {e}")))?;
         if status == Some(0) {

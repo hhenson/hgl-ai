@@ -954,6 +954,44 @@ async fn overall_limit_ends_prepare_and_pack_even_with_live_host_beats() {
     }
 }
 
+/// Expiry gives the slot back before publication. The next user of this
+/// checkout must wait through both publication and the actual tree release.
+#[tokio::test(start_paused = true)]
+async fn expiry_keeps_a_queued_build_out_until_cleanup_returns() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.list_build();
+    let make = site.hold_make().await;
+    site.h
+        .doc_create(&key(SECOND), site.ask(SECOND))
+        .await
+        .unwrap();
+    let mut d = get(site.h.as_ref(), SECOND).await.unwrap();
+    let cancel = Cancel::default();
+    let mut next = Box::pin(site.worker.claim(site.h.as_ref(), &mut d, &cancel));
+    assert!(next.as_mut().now_or_never().is_none());
+    let publish = site.memory.gate(&format!("put:{}", key(FIRST)));
+    let (started, freeing) = oneshot::channel();
+    let (finish, release) = mpsc::channel::<()>();
+    *site.script.free.lock().unwrap() = Some(Box::new(move || {
+        let _ = started.send(());
+        let _ = release.recv();
+    }));
+    site.clock.advance(chrono::Duration::minutes(15));
+    publish.reached().await;
+    drop(make);
+    site.worker.slots.writer_done(FIRST).await;
+    assert_eq!(site.worker.slots.available_permits(), 1);
+    assert!(next.as_mut().now_or_never().is_none());
+    publish.open();
+    freeing.await.unwrap();
+    assert!(next.as_mut().now_or_never().is_none());
+    assert_eq!(site.saved(SECOND).await["status"], "queued");
+    drop(finish);
+    let _claimed = next.await.unwrap().unwrap();
+    assert_eq!(site.saved(SECOND).await["status"], "running");
+    site.worker.drained().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn overall_limit_counts_from_the_slot_through_driver_progress() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;

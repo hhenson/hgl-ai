@@ -298,10 +298,11 @@ impl Worker {
     pub(super) async fn free_owned(&self, id: &str) -> Result<bool> {
         let lane = self.lane.clone();
         let user = id.to_owned();
-        let Some(writing) = self.slots.writer(id, None) else {
+        let Some(writing) = self.slots.releasing(id).await else {
             return Ok(false);
         };
-        deadline::blocking(writing, move || lane.free_owned(&user)).await?
+        let freed = deadline::blocking(writing, move || lane.free_owned(&user)).await??;
+        Ok(self.returned(id, freed))
     }
 
     /// Try again to free the kept checkouts, or only those of the place `only`. One that is

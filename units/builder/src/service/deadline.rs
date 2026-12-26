@@ -41,7 +41,27 @@ pub(super) fn queued() {
     let _ = BUDGET.try_with(|budget| budget.send_replace(None));
 }
 
+/// A follower can give both its place and checkout back to a queued
+/// leader. Exclude that wait but retain the time already spent.
+pub(super) struct Suspended(Time, Budget);
+
+pub(super) fn suspend(h: &dyn Hub) -> Option<Suspended> {
+    let b = BUDGET.try_with(|budget| budget.send_replace(None)).ok()??;
+    Some(Suspended(h.clock().now(), b))
+}
+
+pub(super) fn resume(h: &dyn Hub, suspended: Option<Suspended>) {
+    if let Some(Suspended(at, mut b)) = suspended {
+        b.start += h.clock().now() - at;
+        BUDGET.with(|budget| budget.send_replace(Some(b)));
+    }
+}
+
 pub(super) fn usual(ms: Option<u64>) {
+    // No pass of the new recipe yet. Keep the unit's history.
+    if ms.is_none() {
+        return;
+    }
     let _ = BUDGET.try_with(|budget| {
         budget.send_if_modified(|b| {
             if let Some(b) = b
@@ -207,6 +227,30 @@ fn the_default_covers_ten_usual_runs_and_at_least_fifteen_minutes() {
         assert_eq!(budget.limit(Duration::ZERO).as_secs(), seconds);
         assert_eq!(budget.limit(Duration::from_secs(300)).as_secs(), 300);
     }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn follower_wait_preserves_the_budget_and_the_cross_recipe_history() {
+    use hgl_ai_kit::{Clock as _, hub::memory::MemoryHub};
+    let (hub, clock) = MemoryHub::scripted();
+    let h = hub.connect("builder");
+    let (budget, state) = watch::channel(None);
+    BUDGET
+        .scope(budget, async {
+            start(&h);
+            usual(Some(180_000));
+            clock.advance(chrono::Duration::minutes(5));
+            let held = suspend(&h);
+            assert!(state.borrow().is_none());
+            clock.advance(chrono::Duration::hours(1));
+            resume(&h, held);
+            usual(None);
+            let b = state.borrow().unwrap();
+            assert_eq!(clock.now() - b.start, chrono::Duration::minutes(5));
+            assert_eq!(b.limit(Duration::ZERO).as_secs(), 1800);
+        })
+        .await;
 }
 
 /// Also release the active entry on unwind in the supervisor's own settlement.

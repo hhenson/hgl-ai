@@ -356,6 +356,9 @@ pub struct Worker {
     admin: Arc<dyn Admin>,
     active: Arc<Mutex<HashMap<String, Cancel>>>,
     slots: queue::Places,
+    /// From taking the checkout through its verified release, even across
+    /// cancellation of the async job and publication of its result.
+    reserved: Arc<Mutex<BTreeMap<String, queue::Hold>>>,
     replies: Arc<replies::Replies>,
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
     retry_landing: Arc<tokio::sync::Notify>,
@@ -399,6 +402,7 @@ impl Worker {
             lane,
             active: Default::default(),
             slots: queue::Places::new(slots),
+            reserved: Default::default(),
             replies: Default::default(),
             unsubmitted: Default::default(),
             retry_landing: Default::default(),
@@ -534,7 +538,7 @@ impl Worker {
     /// build that tree names as the user. One on another machine does not, so this worker
     /// goes on trying.
     async fn leave(&self, h: &dyn Hub, id: &str) {
-        if !self.lane.holds(id) {
+        if !self.lane.holds(id) && !self.reserved.lock().unwrap().contains_key(id) {
             return;
         }
         let mut told = false;
@@ -809,7 +813,7 @@ impl Worker {
         }
         let (tree, turn) = (queue::tree(&d.value), turn(&d.value));
         let claimed = self.claim_as(h.as_ref(), &mut d, cancel, asked).await?;
-        let Some((mut main_guard, slot)) = claimed else {
+        let Some((main_guard, slot)) = claimed else {
             return Ok(());
         };
         // Only a build that has begun: a queued one stays for the next builder.
@@ -882,6 +886,7 @@ impl Worker {
             Vec::new()
         };
         drop(history);
+        self.reserve_checkout(id, main_guard);
         let mut job = match self.prepare(h.as_ref(), r, &landed, cancel).await {
             Ok(job) => job,
             Err(error) => {
@@ -934,6 +939,7 @@ impl Worker {
         // A leader keeps its own: with the checkout it would hold up a gate.
         let mut slot = Some(slot);
         let mut released = false;
+        let mut suspended = None;
         let mut freed = true;
         let answer = if let Some(leader) = self.landed_work(h.as_ref(), r).await? {
             Some((leader, ReuseKind::Pass))
@@ -943,7 +949,8 @@ impl Worker {
                     self.free(&tree_key, r).await?,
                     "an earlier command may still run in the checkout"
                 );
-                drop((main_guard.take(), slot.take()));
+                drop(slot.take());
+                suspended = deadline::suspend(h.as_ref());
                 released = true;
                 Ok(())
             })
@@ -951,6 +958,7 @@ impl Worker {
             match admitted {
                 Admitted::Lead => None,
                 Admitted::Answer(leader, how) => {
+                    deadline::resume(h.as_ref(), suspended.take());
                     // The leader packed the same builds, and one can be replaced since.
                     if self.repacks(h.as_ref(), r).await? {
                         let again = self.queue_again(h.as_ref(), &mut d, waiting, None);
@@ -985,8 +993,8 @@ impl Worker {
         } else {
             // If a leader did not run, take a new checkout and verify
             // the inputs again before acting on its vacated claim.
-            let _held = match slot.take() {
-                Some(slot) => (None, slot),
+            let _slot = match slot.take() {
+                Some(slot) => slot,
                 None => {
                     let both = self.slots.both(asked, turn, tree, cancel);
                     let both = tokio::select! {
@@ -1010,7 +1018,9 @@ impl Worker {
                         });
                         return again.await;
                     };
-                    both
+                    deadline::resume(h.as_ref(), suspended.take());
+                    self.reserve_checkout(id, both.0);
+                    both.1
                 }
             };
             if released {
@@ -1131,6 +1141,17 @@ impl Worker {
         }
         Ok(job)
     }
+    fn reserve_checkout(&self, id: &str, checkout: Option<queue::Hold>) {
+        if let Some(held) = checkout {
+            self.reserved.lock().unwrap().insert(id.into(), held);
+        }
+    }
+    fn returned(&self, id: &str, freed: bool) -> bool {
+        if freed {
+            self.reserved.lock().unwrap().remove(id);
+        }
+        freed
+    }
     fn writing(&self, r: &Value) -> Result<queue::Hold> {
         self.slots
             .writer(field(r, "id")?, Some(queue::tree(r)))
@@ -1140,7 +1161,8 @@ impl Worker {
         let lane = self.lane.clone();
         let tree = key.to_owned();
         let user = field(r, "id")?.to_owned();
-        deadline::blocking(self.writing(r)?, move || lane.free(&tree, &user)).await?
+        let freed = deadline::blocking(self.writing(r)?, move || lane.free(&tree, &user)).await??;
+        Ok(self.returned(field(r, "id")?, freed))
     }
     pub async fn drained(&self) {
         let mut finished = self.finished.subscribe();
