@@ -13,26 +13,18 @@ fn merge(r: &Repo<'_>, tree: &str, base: &str, head: &str, pr: u64) -> String {
 /// PR 1 may come from a fork. PR 2 is always local and adds one file.
 async fn train<'a>(forge: &'a Forge, name: &str, fork: bool) -> (Repo<'a>, Value) {
     let mut r = Repo::new(forge, name, fork).await;
+    let body = add_last(&mut r).await;
+    (r, body)
+}
+
+async fn add_last(r: &mut Repo<'_>) -> Value {
     write(&r.work().join("file"), "second\n", 0o600);
     r.ok(r.git("writer").args(["add", "file"]));
     let tree = r.ok(r.git("writer").arg("write-tree"));
     let head = r.ok(r
         .git("writer")
         .args(["commit-tree", &tree, "-p", &r.base, "-m", "second"]));
-    r.ok(r.push("writer", "owner", &format!("{head}:{LAST}")));
-    r.ok(&mut Forge::command(
-        forge.dir.path(),
-        &["manager", "flush-queues"],
-    ));
-    let pulls = format!("repos/owner/{name}/pulls");
-    let pr = forge
-        .api(
-            "writer",
-            "POST",
-            &pulls,
-            json!({"title":"second","head":"last","base":"main"}),
-        )
-        .await;
+    let pr = r.open_pull("owner", LAST, &head, "second").await;
     assert_eq!(pr["number"], 2);
     let first = r.land().await;
     let evidence = first.evidence.unwrap();
@@ -41,14 +33,14 @@ async fn train<'a>(forge: &'a Forge, name: &str, fork: bool) -> (Repo<'a>, Value
     let empty = r.ok(r
         .git("lander")
         .args(["rev-parse", &format!("{}^{{tree}}", r.base)]));
-    let prefix = merge(&r, &empty, &r.base, &r.head, 1);
-    r.merge = merge(&r, &tree, &prefix, &head, 2);
+    let prefix = merge(r, &empty, &r.base, &r.head, 1);
+    r.merge = merge(r, &tree, &prefix, &head, 2);
     let mut hub = evidence.hub;
     hub.retain(|b| b.stream != "EVT");
     for subject in ["evt.roles.receipt", "evt.builder.built"] {
-        hub.push(now(&forge.hub, "EVT", subject).await);
+        hub.push(now(&r.forge.hub, "EVT", subject).await);
     }
-    let body = json!({
+    json!({
         "v":2, "receiver":r.receiver, "nonce":hgl_ai_kit::hub::new_id(),
         "land":{"by":"rules", "base":r.base, "tip":r.merge, "tree":tree,
             "members":[
@@ -59,12 +51,15 @@ async fn train<'a>(forge: &'a Forge, name: &str, fork: bool) -> (Repo<'a>, Value
             ],
             "evidence":{"settings":evidence.settings, "hub":hub}
         }
-    });
-    (r, body)
+    })
+}
+
+fn message(body: &Value) -> String {
+    format!("lander mark\n\n{body}\n")
 }
 
 fn mark(r: &Repo<'_>, body: &Value) -> String {
-    r.mark_message(&r.mark, &format!("lander mark\n\n{body}\n"))
+    r.mark_message(&r.mark, &message(body))
 }
 
 fn refused(r: &Repo<'_>, body: &Value, why: &str) {
@@ -75,6 +70,25 @@ fn refused(r: &Repo<'_>, body: &Value, why: &str) {
         text(&out)
     );
     r.assert_unmoved(why);
+}
+
+#[tokio::test]
+async fn the_first_train_mark_must_be_a_commit_even_with_the_right_message() {
+    let forge = Forge::start().await;
+    let mut r = Repo::unmarked(&forge, "rootmark", false).await;
+    let body = add_last(&mut r).await;
+    write(&r.work().join("message"), &message(&body), 0o600);
+    let blob = r.ok(r.git("lander").args(["hash-object", "-w", "message"]));
+    let out = r.output(&mut r.landing(&blob));
+    assert!(
+        !out.status.success() && text(&out).contains("expected a commit object"),
+        "{}",
+        text(&out)
+    );
+    r.assert_unmoved("blob as first mark");
+    let root = mark(&r, &body);
+    r.ok(&mut r.landing(&root));
+    r.assert_landed(&root);
 }
 
 #[tokio::test]
@@ -249,16 +263,7 @@ async fn a_train_stopped_under_both_source_locks_commits_neither_ref() {
     let forge = Forge::start().await;
     let (r, body) = train(&forge, "stopped", false).await;
     let mark = mark(&r, &body);
-    r.arm("held");
-    let mut push = r.spawn("train", &mut r.landing(&mark));
-    let [server, hook] = r.stands_handles("held", &mut push);
-    let [holder, ..] = r.lockers(server.pid);
-    assert_locked(&r);
-    r.end_handle(&server, libc::SIGTERM);
-    r.open_watching("held", hook.pid);
-    assert!(!r.wait_output("train stopped", push).status.success());
-    ended_for(&holder.pidfd, "train holder exit", &r.stall());
-    r.assert_unmoved("stopped");
+    r.kill_held_push(&mark, assert_locked);
     for branch in [TASK, LAST] {
         assert!(!r.bare("owner").join(format!("{branch}.lock")).exists());
     }
