@@ -2212,23 +2212,26 @@ mod tests {
         drop(head);
     }
 
+    /// A pool of `gib` with twelve processors that shares its ledger in `dir`.
+    fn shared_gib(dir: &std::path::Path, gib: u64) -> Arc<Host> {
+        Host::with_ledger(
+            gib << 30,
+            move || {
+                Ok(Capacity {
+                    since: None,
+                    bytes: gib << 30,
+                    cores: 12,
+                })
+            },
+            false,
+            Some(Ledger::open(dir).unwrap()),
+        )
+    }
+
     #[test]
     fn a_waiting_recipe_step_holds_a_small_one_of_the_other_tester_back_past_the_bound_only() {
         let dir = tempfile::tempdir().unwrap();
-        let pool = || {
-            Host::with_ledger(
-                12 << 30,
-                || {
-                    Ok(Capacity {
-                        since: None,
-                        bytes: 12 << 30,
-                        cores: 12,
-                    })
-                },
-                false,
-                Some(Ledger::open(dir.path()).unwrap()),
-            )
-        };
+        let pool = || shared_gib(dir.path(), 12);
         let (mut a, mut b) = (pool(), pool());
         let clocks = [a.script_clock(), b.script_clock()];
         let (first, next) = (a.build().client(|| {}), b.build().client(|| {}));
@@ -2249,18 +2252,7 @@ mod tests {
     fn a_profile_grant_blocks_a_second_full_request_across_handover() {
         let dir = tempfile::tempdir().unwrap();
         let pool = || {
-            let mut pool = Host::with_ledger(
-                6 << 30,
-                || {
-                    Ok(Capacity {
-                        since: None,
-                        bytes: 6 << 30,
-                        cores: 12,
-                    })
-                },
-                false,
-                Some(Ledger::open(dir.path()).unwrap()),
-            );
+            let mut pool = shared_gib(dir.path(), 6);
             let host = Arc::get_mut(&mut pool).unwrap();
             host.session_jobs = Some(3);
             host.profiles = true;
