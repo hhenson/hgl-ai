@@ -150,7 +150,7 @@ fn find_page_reply(
     let send = &taken.1["send"];
     assert_eq!(send["kind"], "req.forge.find");
     let body = &send["body"];
-    let (_dir, mut contracts) = schemas();
+    let mut contracts = Contracts::built().unwrap();
     let errors = contracts.check_value("req.forge.find.v1", body);
     assert!(errors.is_empty(), "{errors:?} {body}");
     let mut expected = json!({"words":format!("\"{marker}\""),"repos":[repo],"state":"open"});
@@ -262,7 +262,7 @@ fn a_proposal_opens_one_task_in_the_layer_s_repository() {
                 let taken = held.taken();
                 let sent = taken.1["send"].clone();
                 let body = &sent["body"];
-                let (_dir, mut contracts) = schemas();
+                let mut contracts = Contracts::built().unwrap();
                 let errors = contracts.check_value("req.forge.write.v1", body);
                 assert!(errors.is_empty(), "{errors:?} {body}");
                 assert_eq!(sent["kind"], "req.forge.write");
@@ -646,7 +646,7 @@ fn open_task_takes_a_comment_while_closed_and_quoted_issues_open_a_new_one() {
                 let command = held.issue(&rev_args);
                 let taken = held.taken();
                 let body = &taken.1["send"]["body"];
-                let (_dir, mut contracts) = schemas();
+                let mut contracts = Contracts::built().unwrap();
                 let errors = contracts.check_value("req.forge.write.v1", body);
                 assert!(errors.is_empty(), "{errors:?} {body}");
                 assert_eq!(body["op"], "post_comment");
