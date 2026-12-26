@@ -82,6 +82,7 @@ async fn malformed_review_is_refused_on_set_and_revert() {
         ("/rule/0", "path", json!([path, path])),
         ("/rule/0", "path", json!([["p"]])),
         ("/rule/0/path/1", "weight", json!(1)),
+        ("/rule/0/path/1", "train_main", json!("stacked")),
         ("/rule/0/path/1", "stage", json!([])),
         ("/rule/0/path/1", "stage", json!([stage, stage])),
         ("/rule/0/path/1", "stage", json!([["a", ["key"], "any"]])),
@@ -97,6 +98,9 @@ async fn malformed_review_is_refused_on_set_and_revert() {
         ("proof", json!([])),
         ("proof", json!(["trust"])),
         ("main", json!("anywhere")),
+        ("main", json!("stacked")),
+        ("train_main", json!("stack")),
+        ("train_main", Value::Null),
         ("carry", json!(["guess"])),
         ("reviewer", json!("nobody")),
         ("reviewer", json!([])),
@@ -114,6 +118,12 @@ async fn malformed_review_is_refused_on_set_and_revert() {
         rows["rule"][0]["path"][1]["stage"][0][field] = value;
         bad.push(rows);
     }
+    // Even a valid train choice cannot supply the required main.
+    let mut rows = valid.clone();
+    let stage = &mut rows["rule"][0]["path"][1]["stage"][0];
+    stage["train_main"] = json!("stacked");
+    stage.as_object_mut().unwrap().remove("main");
+    bad.push(rows);
     for field in ["main", "proof"] {
         let mut rows = valid.clone();
         rows["rule"][0]["path"][1]["stage"][0]
@@ -224,6 +234,55 @@ async fn review_publication_waits_for_the_archive_and_replays_once() {
     );
     restarted.hub.doc_delete(RULES, now.revision).await.unwrap();
     assert!(!proved(&reader, &now).await);
+}
+
+#[tokio::test]
+async fn unrelated_edit_keeps_review_and_its_evidence_across_restart() {
+    let (bus, ctx) = fixture();
+    let h = ctx.hub.as_ref();
+    let rows = dec19();
+    let set_reply = ok(&ctx, &set("policy", "review", rows.clone())).await;
+    let first = revision_key(set_reply["revision"].as_u64().unwrap());
+    let original = h.doc_get(&first).await.unwrap().unwrap();
+    assert_eq!(original.value["document"], json!({"review":rows}));
+
+    // Stop after the unrelated edit is archived but before its event is published.
+    let edit = controller(set("count", "tasks_in_hand", json!(4)));
+    bus.cut("evt.rules.changed", 0);
+    assert!(Rules.request(&ctx, &edit).now_or_never().is_none());
+    let doc = h.doc_get(RULES).await.unwrap().unwrap();
+    assert_eq!(doc.value, json!({"review":rows,"tasks_in_hand":4}));
+    let n = doc.revision.0;
+    let key = revision_key(n);
+    let archive = h.doc_get(&key).await.unwrap().unwrap();
+    assert_eq!(bus.stored().len(), 1);
+
+    let restarted = context(&bus);
+    let reader = bus.connect("coordinator");
+    store::apply(restarted.hub.as_ref(), store::Input::Initialize)
+        .await
+        .unwrap();
+    let replay = Rules.request(&restarted, &edit).await;
+    assert!(replay.repeated);
+    assert_eq!(
+        replay.value.unwrap(),
+        json!({"state":"changed","revision":n})
+    );
+    assert!(proved(&reader, &doc).await);
+    assert_eq!(h.doc_get(&first).await.unwrap().unwrap(), original);
+    assert_eq!(h.doc_get(&key).await.unwrap().unwrap(), archive);
+    let event = reader
+        .fetch(&format!("rules-rev-{n}"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.body["keys"], json!(["tasks_in_hand"]));
+    assert_eq!(
+        archive.value,
+        json!({"document":doc.value,"event":event.body,"review_checked":true,
+            "verb":"set","request":"count"})
+    );
+    assert_eq!(bus.stored().len(), 2);
 }
 
 #[tokio::test]
