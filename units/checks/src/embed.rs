@@ -9,6 +9,9 @@ use std::{
 };
 
 fn sorted(dir: &Path) -> io::Result<Vec<fs::DirEntry>> {
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(not_regular(dir));
+    }
     let mut entries = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(|e| e.file_name());
     Ok(entries)
@@ -141,6 +144,30 @@ mod tests {
                 err.to_string()
                     .starts_with(&format!("{}: ", path.display())),
                 "{link}: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_input_root_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let file = real.join("one.json");
+        fs::write(&file, "{}").unwrap();
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        assert_eq!(data_files(&real, &["json"], true).unwrap(), [file]);
+        assert!(test_sources(&real).unwrap().is_empty());
+        for err in [
+            data_files(&linked, &["json"], true).unwrap_err(),
+            test_sources(&linked).unwrap_err(),
+        ] {
+            assert!(
+                err.to_string()
+                    .starts_with(&format!("{}: ", linked.display())),
+                "{err}"
             );
         }
     }

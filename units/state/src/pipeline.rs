@@ -975,6 +975,16 @@ impl Row {
         if !gate_result(e) {
             return;
         }
+        // The lander ends automatic work for the displaced head. Its test
+        // can report that stop after the PR returns to the same head and main.
+        if e.kind == "evt.tester.not_run"
+            && b["not_run_cause"] == "ended"
+            && text(&b["reason"])
+                .strip_prefix("ended: replaced by ")
+                .is_some_and(hgl_ai_kit::hub::is_head)
+        {
+            return;
+        }
         let id = ResultWork::read(e).id;
         let main = &b["base_sha"];
         let platform = format!(
