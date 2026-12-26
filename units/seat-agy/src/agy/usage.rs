@@ -414,8 +414,8 @@ pub async fn collect(cfg: &super::Config, login: &str) -> Result<UsageRecord, Sk
         .as_str()
         .ok_or_else(|| Skipped::new("agy returned no usage table"))?;
     let now = Utc::now();
-    let account = agy_login_with(src.dir, &before, MAX_FILE_BYTES)
-        .map_err(|why| Skipped::new(&why))?;
+    let account =
+        agy_login_with(src.dir, &before, MAX_FILE_BYTES).map_err(|why| Skipped::new(&why))?;
     let parsed = agy_usage(text);
     Ok(UsageRecord {
         runtime: "agy",
