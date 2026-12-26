@@ -12,11 +12,6 @@ fn release_suites_use_packed_cargo_targets_and_stable_libtest() {
     let expected = [
         ("unit", "tests/hgl_ai_lander", &[][..]),
         ("contracts", "tests/contracts", &["step:unit"]),
-        (
-            "integration",
-            "tests/integration",
-            &["step:contracts", "tool:git", "tool:nats-server"],
-        ),
     ];
     assert_eq!(steps.len(), expected.len());
     for (step, (name, run, needs)) in steps.iter().zip(expected) {

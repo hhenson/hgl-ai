@@ -1,14 +1,14 @@
 #![cfg(feature = "integration")]
 
-#[path = "integration/adaptor.rs"]
+#[path = "live/adaptor.rs"]
 mod adaptor;
-#[path = "integration/jetstream.rs"]
+#[path = "live/jetstream.rs"]
 mod jetstream;
-#[path = "integration/pending.rs"]
+#[path = "live/pending.rs"]
 mod pending;
-#[path = "integration/risk.rs"]
+#[path = "live/risk.rs"]
 mod risk;
-#[path = "integration/service.rs"]
+#[path = "live/service.rs"]
 mod service;
 
 use anyhow::Result;
@@ -33,7 +33,7 @@ async fn receive(ws: &GitWorkspace) -> Result<String> {
     std::fs::write(hooks.join("id"), &id)?;
     std::fs::write(hooks.join(FACTS), "f".repeat(64))?;
     let hook = hooks.join("pre-receive");
-    std::fs::write(&hook, include_str!("integration/receiver.sh"))?;
+    std::fs::write(&hook, include_str!("live/receiver.sh"))?;
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
     let options = ["config", "receive.advertisePushOptions", "true"];
     ws.run_checked(&options, None, None).await?;
@@ -884,7 +884,7 @@ async fn main_disjoint_global_overlap_shared_then_reverted_and_renamed() -> Resu
     Ok(())
 }
 
-#[path = "integration/tier.rs"]
+#[path = "live/tier.rs"]
 mod tier;
 
 fn frozen_rules() -> Result<Value> {
@@ -1063,10 +1063,10 @@ async fn changed_evidence_after_save_requires_reconciliation_without_a_push() ->
     Ok(())
 }
 
-#[path = "integration/independence.rs"]
+#[path = "live/independence.rs"]
 mod independence;
 
-#[path = "integration/waiver.rs"]
+#[path = "live/waiver.rs"]
 mod waiver;
 
 #[tokio::test]
@@ -1312,5 +1312,5 @@ async fn revoked_review_cannot_request_git_reads_at_dispatch() -> Result<()> {
     Ok(())
 }
 
-#[path = "integration/fences.rs"]
+#[path = "live/fences.rs"]
 mod fences;
