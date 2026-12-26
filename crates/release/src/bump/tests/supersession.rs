@@ -9,6 +9,7 @@ struct Script {
     store: MemoryReleaseStore,
     working: ResolvedRepo,
     public: ResolvedRepo,
+    pulls: FakeGh,
 }
 
 fn named(name: &str, prefix: &str) -> String {
@@ -32,6 +33,7 @@ impl Script {
                 "https://fork.example.test/team/tool.git",
             ),
             public: settings().resolved_repo("tool"),
+            pulls: FakeGh::default().fail("pulls?", "lookup failed"),
         };
         let prior = serde_json::from_value(json!({
             "name": "core", "base": MAIN, "current": "1.2.3", "next": "1.2.4", "tag": "core-v1.2.4",
@@ -48,6 +50,34 @@ impl Script {
         self.store.load_version("tool").await.unwrap().unwrap()
     }
 
+    async fn staged(pulls: FakeGh) -> Self {
+        let mut script = Self::new(false).await;
+        script.working = settings().resolved_repo("tool");
+        script.pulls = pulls;
+        let (mut prior, rev) = script.read().await;
+        prior
+            .rest
+            .insert("target".into(), json!(TargetIdentity::of(&script.working)));
+        prior.rest.insert("head".into(), json!("c".repeat(40)));
+        script
+            .store
+            .save_version("tool", &prior, rev)
+            .await
+            .unwrap();
+        script
+    }
+
+    async fn checkpoint(&self) -> Result<(execute::Checkpoint, u64)> {
+        let (prior, rev) = self.read().await;
+        let checkpoint = execute::Checkpoint::read(
+            Some(&serde_json::to_vec(&prior).unwrap()),
+            &settings(),
+            &self.working,
+            Some(&self.public),
+        )?;
+        Ok((checkpoint, rev))
+    }
+
     async fn start(
         &self,
         base: &str,
@@ -56,23 +86,24 @@ impl Script {
         version: &str,
         part: Part,
     ) -> Result<VersionRecord> {
-        let (prior, rev) = self.read().await;
+        let (mut checkpoint, mut rev) = self.checkpoint().await?;
         let s = settings();
-        let mut checkpoint = execute::Checkpoint::read(
-            Some(&serde_json::to_vec(&prior).unwrap()),
-            &s,
-            &self.working,
-            Some(&self.public),
-        )?;
         let config = Config::parse("tool", text).unwrap();
-        let entry = config.select("tool", Some(name)).unwrap();
+        let forge = forge::for_repo(&self.pulls, &s, "tool")?;
+        checkpoint
+            .intent_at_main(base, "tool", name, &config, &forge, async |record| {
+                let retired = serde_json::from_value(json!(record)).unwrap();
+                rev = self.store.save_version("tool", &retired, rev).await?;
+                Ok(())
+            })
+            .await?;
+        let entry = config.select("tool", Some(name))?;
         let req = PlanOpts {
             repo: "tool",
             merge: None,
             part: Some(part),
             ..opts(entry)
         };
-        checkpoint.intent_at_main(base, req.repo, name, &config)?;
         let gh = ReadOnly(
             FakeGh::default()
                 .on("git/ref/heads/main", &main_ref(base))
@@ -88,6 +119,172 @@ impl Script {
         self.store.save_version("tool", &next, rev).await?;
         Ok(next)
     }
+}
+
+#[tokio::test]
+async fn unpinned_legacy_supersession_still_excludes_the_version() {
+    let script = Script::new(true).await;
+    let (mut prior, rev) = script.read().await;
+    prior.rest.remove("target");
+    prior.rest.remove("public_target");
+    script
+        .store
+        .save_version("tool", &prior, rev)
+        .await
+        .unwrap();
+    let core = named("core", "core");
+    for base in [MAIN, NEW_MAIN] {
+        let err = script
+            .start(base, "core", &core, "1.2.3", Part::Patch)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("superseded"), "{err}");
+    }
+    let next = script
+        .start(NEW_MAIN, "core", &core, "1.2.4", Part::Patch)
+        .await
+        .unwrap();
+    assert_eq!(next.next, "1.2.5");
+}
+
+#[tokio::test]
+async fn enterprise_default_port_preserves_the_public_tag_namespace() {
+    let enterprise = |port: &str, prefix: &str| {
+        let web = format!("https://forge.example.test{port}{prefix}");
+        let target = ResolvedRepo::new(
+            "tool",
+            ForgeProvider::Github,
+            "team",
+            &web,
+            format!("{web}/api/v3"),
+            format!("{web}/team/tool.git"),
+        );
+        resolved_git_url(&target).unwrap();
+        target
+    };
+    let core = named("core", "core");
+    for (port, prefix, excluded) in [
+        (":443", "/group", true),
+        (":8443", "/group", false),
+        (":443", "/other", false),
+    ] {
+        let mut script = Script::new(true).await;
+        let (mut prior, rev) = script.read().await;
+        prior.rest.insert(
+            "public_target".into(),
+            json!(TargetIdentity::of(&enterprise("", "/group"))),
+        );
+        script
+            .store
+            .save_version("tool", &prior, rev)
+            .await
+            .unwrap();
+        script.public = enterprise(port, prefix);
+        let result = script
+            .start(MAIN, "core", &core, "1.2.3", Part::Patch)
+            .await;
+        if excluded {
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("superseded"), "{err}");
+        } else {
+            assert_eq!(result.unwrap().tag, "core-v1.2.4");
+        }
+    }
+}
+
+#[tokio::test]
+async fn staged_head_without_a_pull_is_retired_before_the_old_name_fails_selection() {
+    let script = Script::staged(FakeGh::default().on("pulls?head=", "[]")).await;
+    let renamed = named("renamed", "core");
+    let (_, rev) = script.read().await;
+    let err = script
+        .start(NEW_MAIN, "core", &renamed, "1.2.3", Part::Patch)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("select a configured release"),
+        "{err}"
+    );
+    let (retired, written) = script.read().await;
+    assert!(retired.done && !retired.superseded && written > rev);
+    assert_eq!(retired.rest["head"], "c".repeat(40));
+    let next = script
+        .start(NEW_MAIN, "renamed", &renamed, "1.2.3", Part::Patch)
+        .await
+        .unwrap();
+    assert_eq!(next.rest["name"], "renamed");
+    let calls = script.pulls.calls();
+    assert_eq!(calls.len(), 1);
+    assert!(
+        calls[0].contains(&format!("release-bump%2Fcore%2F1.2.4%2F{MAIN}&state=all")),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_staged_rename_needs_a_complete_empty_branch_lookup() {
+    let renamed = named("renamed", "core");
+    let pull = json!([{
+        "number": 7, "state": "open", "base": {"ref": "main"},
+        "head": {"ref": format!("release-bump/core/1.2.4/{MAIN}"), "sha": "c".repeat(40),
+                 "repo": {"full_name": settings().resolved_repo("tool").full_name()}}
+    }]);
+    for replies in [
+        FakeGh::default().fail("pulls?", "unavailable"),
+        FakeGh::default().on("pulls?", &pull.to_string()),
+    ] {
+        let script = Script::staged(replies).await;
+        let before = script.read().await;
+        let err = script
+            .start(NEW_MAIN, "renamed", &renamed, "1.2.3", Part::Patch)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unfinished"), "{err}");
+        assert_eq!(script.pulls.calls().len(), 1);
+        assert_eq!(script.read().await, before);
+    }
+    let script = Script::staged(FakeGh::default().on("pulls?", "[]")).await;
+    let next = script
+        .start(NEW_MAIN, "renamed", &renamed, "1.2.3", Part::Patch)
+        .await
+        .unwrap();
+    assert_eq!(next.rest["name"], "renamed");
+    assert!(!next.done && !next.superseded);
+}
+
+#[tokio::test]
+async fn staged_retirement_cannot_overwrite_an_intervening_pr() {
+    let script = Script::staged(FakeGh::default().on("pulls?", "[]")).await;
+    let (mut checkpoint, rev) = script.checkpoint().await.unwrap();
+    let config = Config::parse("tool", &named("renamed", "core")).unwrap();
+    let s = settings();
+    let forge = forge::for_repo(&script.pulls, &s, "tool").unwrap();
+    let (mut competing, _) = script.read().await;
+    competing.rest.insert("pr".into(), json!(7));
+    let result = checkpoint
+        .intent_at_main(
+            NEW_MAIN,
+            "tool",
+            "renamed",
+            &config,
+            &forge,
+            async |record| {
+                script
+                    .store
+                    .save_version("tool", &competing, rev)
+                    .await
+                    .unwrap();
+                let retired = serde_json::from_value(json!(record)).unwrap();
+                script.store.save_version("tool", &retired, rev).await?;
+                Ok(())
+            },
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(crate::Error::Bus(hgl_ai_bus::BusError::Conflict { .. }))
+    ));
+    assert_eq!(script.read().await.0, competing);
 }
 
 #[tokio::test]

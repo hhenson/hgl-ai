@@ -129,13 +129,22 @@ struct Supersession {
 }
 
 impl Supersession {
+    fn same_api(a: &str, b: &str) -> bool {
+        // URL origins include the effective port. Enterprise installations
+        // can also occupy separate paths on the same host.
+        match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
+            (Ok(a), Ok(b)) => a.origin() == b.origin() && a.path().eq_ignore_ascii_case(b.path()),
+            _ => a.eq_ignore_ascii_case(b),
+        }
+    }
+
     fn excludes(&self, target: &TargetIdentity, plan: &Plan<'_>) -> bool {
         // A profile rename changes neither the API repository nor the Git ref.
         // A legacy record without a public pin is scoped to this journal.
         self.public_target.as_ref().is_none_or(|prior| {
             (!prior.git_digest.is_empty() && prior.git_digest == target.git_digest)
                 || (prior.provider == target.provider
-                    && prior.api_base.eq_ignore_ascii_case(&target.api_base)
+                    && Self::same_api(&prior.api_base, &target.api_base)
                     && prior.owner.eq_ignore_ascii_case(&target.owner)
                     && prior.repo.eq_ignore_ascii_case(&target.repo))
         }) && (self.tag == plan.tag || (self.name == plan.release && self.version == plan.next))
@@ -306,31 +315,45 @@ impl Checkpoint {
         Ok(checkpoint)
     }
 
-    pub(super) fn intent_at_main(
+    pub(super) async fn intent_at_main(
         &mut self,
         latest: &str,
         repo: &str,
         name: &str,
         config: &release::Config,
+        forge: &impl Forge,
+        save: impl AsyncFnOnce(&Record) -> Result<()>,
     ) -> Result<&mut Option<Record>> {
-        // The head is checkpointed before publishing a branch. Only an
-        // untouched intent for a removed release can be replaced across names.
-        if let Some(r) = &self.saved
+        if let Some(r) = &mut self.saved
             && !r.done
         {
-            let untouched = r.head.is_none()
+            let stale = r.base != latest
                 && r.pr.is_none()
                 && r.landed.is_none()
                 && !r.tag_intent
                 && !r.tagged
                 && r.report.is_none();
-            if untouched
-                && r.base != latest
-                && (r.name == name
-                    || (self.public.is_some() && config.select(repo, Some(&r.name)).is_err()))
-            {
+            let removed =
+                stale && self.public.is_some() && config.select(repo, Some(&r.name)).is_err();
+            // A saved head can precede branch publication or a lost PR reply.
+            // Retire durably before selection of the removed name can fail.
+            if removed && let Some(head) = &r.head {
+                hgl_ai_proto::check_head(head)?;
+                hgl_ai_proto::check_head(&r.base)?;
+                let pulls = forge
+                    .branch_pulls(repo, &r.branch(), BranchPulls::Any)
+                    .await
+                    .map_err(crate::redacted_gh_error(
+                        "could not verify unfinished release PRs",
+                    ))?;
+                if pulls.is_empty() {
+                    r.done = true;
+                    save(r).await?;
+                }
+            }
+            if stale && r.head.is_none() && (r.name == name || removed) {
                 self.saved = None;
-            } else if r.name != name {
+            } else if !r.done && r.name != name {
                 return Err(invalid(
                     "an unfinished release requires its original named configuration and revision",
                 ));
@@ -620,7 +643,14 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
         .landing_main_head(repo)
         .await
         .map_err(crate::redacted_gh_error("could not read main"))?;
-    let saved = checkpoint.intent_at_main(&latest, repo, name, opts.config)?;
+    let saved = checkpoint
+        .intent_at_main(&latest, repo, name, opts.config, forge, async |record| {
+            guard
+                .check("retiring a stale bump without a pull request")
+                .await?;
+            journal.save(record).await
+        })
+        .await?;
     if let Some(r) = saved.as_ref()
         && r.done
         && r.name == name
