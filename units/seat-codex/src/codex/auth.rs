@@ -49,6 +49,21 @@ struct AuthGen {
     prev_digest: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum BindingGen {
+    Done {
+        id: String,
+    },
+    Pending {
+        id: String,
+        target_dev: u64,
+        target_ino: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prev_id: Option<String>,
+    },
+}
+
 const DIR: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -177,26 +192,29 @@ fn check_regular_or_missing(dir: BorrowedFd<'_>, name: &str, what: &str) -> io::
     }
 }
 
-fn install_with(login: &Path, bytes: &[u8], on_locked: impl FnOnce()) -> io::Result<()> {
-    if bytes.len() as u64 > LIMIT {
-        return Err(io::Error::other("file too long"));
-    }
-    let held = lock(login)?;
-    on_locked();
-    let login_fd = held.login.as_fd();
+struct PendingInstall<'a> {
+    id: String,
+    had_pending: bool,
+    staged_file: StagedFile<'a>,
+    staged_old_gen: Option<StagedFile<'a>>,
+}
+
+fn begin_install<'a>(login_fd: BorrowedFd<'a>, bytes: &[u8]) -> io::Result<PendingInstall<'a>> {
     check_regular_or_missing(login_fd, FILE, "login file")?;
     check_regular_or_missing(login_fd, GEN, "auth generation")?;
     let had_pending = check_regular_or_missing(login_fd, PENDING, "pending marker")?;
+    let old_digest = read_login_at(login_fd)?.map(|b| sha256_hex(&b));
+    let prev_gen = read_gen_at(login_fd)?;
     let digest = sha256_hex(bytes);
-    let prev_gen = read_gen_at(login_fd).ok().flatten();
-    let carry_prev = prev_gen
-        .as_ref()
-        .filter(|g| had_pending && g.digest != digest);
+    let active_prev = old_digest
+        .as_deref()
+        .and_then(|od| prev_gen.as_ref().and_then(|g| matching_gen(g, od)))
+        .filter(|&(_, pd)| pd != digest);
     let next_gen = AuthGen {
         id: uuid::Uuid::new_v4().to_string(),
         digest: digest.clone(),
-        prev_id: carry_prev.map(|g| g.id.clone()),
-        prev_digest: carry_prev.map(|g| g.digest.clone()),
+        prev_id: active_prev.map(|(id, _)| id.to_owned()),
+        prev_digest: active_prev.map(|(_, d)| d.to_owned()),
     };
     let gen_bytes = serde_json::to_vec(&next_gen).map_err(io::Error::other)?;
     // Stage every file before committing any visible path so quota or write errors
@@ -217,14 +235,30 @@ fn install_with(login: &Path, bytes: &[u8], on_locked: impl FnOnce()) -> io::Res
         restore_gen(login_fd, staged_old_gen);
         return Err(e);
     }
-    if let Err(e) = staged_file.commit(FILE) {
-        if !had_pending {
+    Ok(PendingInstall {
+        id: next_gen.id,
+        had_pending,
+        staged_file,
+        staged_old_gen,
+    })
+}
+
+fn install_with(login: &Path, bytes: &[u8], on_locked: impl FnOnce()) -> io::Result<()> {
+    if bytes.len() as u64 > LIMIT {
+        return Err(io::Error::other("file too long"));
+    }
+    let held = lock(login)?;
+    on_locked();
+    let login_fd = held.login.as_fd();
+    let pending = begin_install(login_fd, bytes)?;
+    if let Err(e) = pending.staged_file.commit(FILE) {
+        if !pending.had_pending {
             clear_pending_at(login_fd);
         }
-        restore_gen(login_fd, staged_old_gen);
+        restore_gen(login_fd, pending.staged_old_gen);
         return Err(e);
     }
-    let report = sync_bindings(login_fd, login, bytes, Some(next_gen.id.as_str()));
+    let report = sync_bindings(login_fd, login, bytes, Some(pending.id.as_str()));
     if report.failures == 0 {
         clear_pending_at(login_fd);
         Ok(())
@@ -398,14 +432,28 @@ fn read_login_at(login: BorrowedFd<'_>) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+fn valid_gen_id(s: &str) -> bool {
+    uuid::Uuid::parse_str(s).is_ok_and(|u| u.to_string() == s)
+}
+
+fn matching_gen<'a>(auth_gen: &'a AuthGen, digest: &str) -> Option<(&'a str, &'a str)> {
+    if auth_gen.digest == digest {
+        return Some((auth_gen.id.as_str(), auth_gen.digest.as_str()));
+    }
+    let prev_id = auth_gen.prev_id.as_deref()?;
+    let prev_digest = auth_gen.prev_digest.as_deref()?;
+    (prev_digest == digest).then_some((prev_id, prev_digest))
+}
+
 fn active_gen_id_at(login: BorrowedFd<'_>, digest: &str) -> io::Result<Option<String>> {
     match read_gen_at(login)? {
-        Some(g) if g.digest == digest => Ok(Some(g.id)),
-        Some(g) if g.prev_digest.as_deref() == Some(digest) => Ok(g.prev_id),
-        Some(_) => {
-            clear_gen_at(login);
-            Ok(None)
-        }
+        Some(g) => match matching_gen(&g, digest) {
+            Some((id, _)) => Ok(Some(id.to_owned())),
+            None => {
+                clear_gen_at(login);
+                Ok(None)
+            }
+        },
         None => Ok(None),
     }
 }
@@ -430,11 +478,11 @@ fn read_gen_at(login: BorrowedFd<'_>) -> io::Result<Option<AuthGen>> {
     let parsed: AuthGen =
         serde_json::from_slice(&bytes).map_err(|_| io::Error::other("invalid auth generation"))?;
     let prev_ok = match (&parsed.prev_id, &parsed.prev_digest) {
-        (Some(id), Some(_)) => !id.is_empty() && id.len() <= 64,
+        (Some(id), Some(_)) => valid_gen_id(id),
         (None, None) => true,
         _ => false,
     };
-    if parsed.id.is_empty() || parsed.id.len() > 64 || !prev_ok {
+    if !valid_gen_id(&parsed.id) || !prev_ok {
         return Err(io::Error::other("invalid auth generation"));
     }
     Ok(Some(parsed))
@@ -458,7 +506,11 @@ fn restore_gen(login: BorrowedFd<'_>, prev: Option<StagedFile<'_>>) {
     }
 }
 
-fn read_binding_gen_at(dir: BorrowedFd<'_>) -> io::Result<Option<String>> {
+fn encode_binding_gen(stamp: &BindingGen) -> io::Result<Vec<u8>> {
+    serde_json::to_vec(stamp).map_err(io::Error::other)
+}
+
+fn read_binding_gen_at(dir: BorrowedFd<'_>) -> io::Result<Option<BindingGen>> {
     let st = match statat(dir, BINDING_GEN, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) => st,
         Err(Errno::NOENT) => return Ok(None),
@@ -482,22 +534,57 @@ fn read_binding_gen_at(dir: BorrowedFd<'_>) -> io::Result<Option<String>> {
         || meta.nlink() != 1
         || meta.uid() != uid
         || (meta.mode() & 0o7777) != 0o600
-        || meta.len() > 64
+        || meta.len() > MAX_META
     {
         return Err(io::Error::other("invalid binding auth generation"));
     }
     let mut bytes = Vec::new();
-    file.take(65).read_to_end(&mut bytes)?;
-    if bytes.len() > 64 {
+    file.take(MAX_META + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_META {
         return Err(io::Error::other("invalid binding auth generation"));
     }
-    let text = std::str::from_utf8(&bytes)
-        .map_err(|_| io::Error::other("invalid binding auth generation"))?
-        .trim();
-    if text.is_empty() {
+    let parsed: BindingGen = serde_json::from_slice(&bytes)
+        .map_err(|_| io::Error::other("invalid binding auth generation"))?;
+    let valid = match &parsed {
+        BindingGen::Done { id } => valid_gen_id(id),
+        BindingGen::Pending { id, prev_id, .. } => {
+            valid_gen_id(id) && prev_id.as_deref().is_none_or(valid_gen_id)
+        }
+    };
+    if !valid {
         return Err(io::Error::other("invalid binding auth generation"));
     }
-    Ok(Some(text.to_owned()))
+    Ok(Some(parsed))
+}
+
+fn reconcile_binding_gen(
+    dir: BorrowedFd<'_>,
+    stamp: Option<&BindingGen>,
+) -> io::Result<(Option<String>, bool)> {
+    let (id, target_dev, target_ino, prev_id) = match stamp {
+        None => return Ok((None, false)),
+        Some(BindingGen::Done { id }) => return Ok((Some(id.clone()), false)),
+        Some(BindingGen::Pending {
+            id,
+            target_dev,
+            target_ino,
+            prev_id,
+        }) => (id, *target_dev, *target_ino, prev_id),
+    };
+    match statat(dir, FILE, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => {
+            let applied = FileType::from_raw_mode(st.st_mode as _) == FileType::RegularFile
+                && st.st_dev as u64 == target_dev
+                && st.st_ino as u64 == target_ino;
+            if applied {
+                Ok((Some(id.clone()), true))
+            } else {
+                Ok((prev_id.clone(), false))
+            }
+        }
+        Err(Errno::NOENT) => Ok((prev_id.clone(), false)),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn restore_binding_gen(dir: BorrowedFd<'_>, prev: Option<StagedFile<'_>>) {
@@ -582,6 +669,8 @@ fn binding_is_newer(binding: &[u8], login: &[u8]) -> bool {
 struct StagedFile<'a> {
     dir: BorrowedFd<'a>,
     tmp: String,
+    dev: u64,
+    ino: u64,
     committed: bool,
 }
 
@@ -591,12 +680,17 @@ impl<'a> StagedFile<'a> {
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let fd = openat(dir, tmp.as_str(), flags, Mode::RUSR | Mode::WUSR)?;
-        let staged = Self {
+        let mut staged = Self {
             dir,
             tmp,
+            dev: 0,
+            ino: 0,
             committed: false,
         };
         let mut file = File::from(fd);
+        let meta = file.metadata()?;
+        staged.dev = meta.dev();
+        staged.ino = meta.ino();
         fchmod(&file, Mode::RUSR | Mode::WUSR)?;
         file.write_all(bytes)?;
         file.sync_all()?;
@@ -777,54 +871,112 @@ fn sync_bindings(
     report
 }
 
+enum BindingUpdate<'a> {
+    Done,
+    Commit {
+        staged_auth: StagedFile<'a>,
+        staged_done: StagedFile<'a>,
+        staged_rollback: Option<StagedFile<'a>>,
+    },
+}
+
+fn begin_binding_update<'a>(
+    dir: BorrowedFd<'a>,
+    login: &Path,
+    bytes: &[u8],
+    target_id: Option<&str>,
+) -> io::Result<BindingUpdate<'a>> {
+    let state = binding_auth_state(dir, login)?;
+    let existing_stamp = match target_id {
+        Some(_) => read_binding_gen_at(dir)?,
+        None => None,
+    };
+    let (applied, needs_finalize) = reconcile_binding_gen(dir, existing_stamp.as_ref())?;
+    let stamp_id = target_id.filter(|&id| applied.as_deref() != Some(id));
+    let force_this = stamp_id.is_some();
+    let unchanged = state == BindingAuth::Regular
+        && read_private_copy(dir)
+            .is_some_and(|ex| ex == bytes || (!force_this && binding_is_newer(&ex, bytes)));
+
+    if unchanged {
+        let done_id = match (stamp_id, needs_finalize) {
+            (Some(id), _) => Some(id),
+            (None, true) => applied.as_deref(),
+            (None, false) => None,
+        };
+        if let Some(id) = done_id {
+            let done_bytes = encode_binding_gen(&BindingGen::Done { id: id.to_owned() })?;
+            StagedFile::new(dir, &done_bytes)?.commit(BINDING_GEN)?;
+        }
+        return Ok(BindingUpdate::Done);
+    }
+
+    let Some(id) = stamp_id else {
+        let staged_auth = StagedFile::new(dir, bytes)?;
+        let staged_done = if needs_finalize {
+            match applied.as_deref() {
+                Some(done_id) => {
+                    let b = encode_binding_gen(&BindingGen::Done {
+                        id: done_id.to_owned(),
+                    })?;
+                    Some(StagedFile::new(dir, &b)?)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        staged_auth.commit(FILE)?;
+        if let Some(done) = staged_done {
+            done.commit(BINDING_GEN)?;
+        }
+        return Ok(BindingUpdate::Done);
+    };
+
+    // Stage auth.json, Pending{id, target_dev, target_ino, prev_id}, Done{id}, and rollback
+    // before committing anything, then commit Pending -> auth.json -> Done so crash recovery
+    // reconciles completion against the actual credential inode.
+    let staged_auth = StagedFile::new(dir, bytes)?;
+    let pending_bytes = encode_binding_gen(&BindingGen::Pending {
+        id: id.to_owned(),
+        target_dev: staged_auth.dev,
+        target_ino: staged_auth.ino,
+        prev_id: applied,
+    })?;
+    let done_bytes = encode_binding_gen(&BindingGen::Done { id: id.to_owned() })?;
+    let staged_pending = StagedFile::new(dir, &pending_bytes)?;
+    let staged_done = StagedFile::new(dir, &done_bytes)?;
+    let staged_rollback = match existing_stamp.as_ref() {
+        Some(prev) => Some(StagedFile::new(dir, &encode_binding_gen(prev)?)?),
+        None => None,
+    };
+    staged_pending.commit(BINDING_GEN)?;
+    Ok(BindingUpdate::Commit {
+        staged_auth,
+        staged_done,
+        staged_rollback,
+    })
+}
+
 fn update_binding_at(
     dir: BorrowedFd<'_>,
     login: &Path,
     bytes: &[u8],
     target_id: Option<&str>,
 ) -> io::Result<()> {
-    let state = binding_auth_state(dir, login)?;
-    let applied = match target_id {
-        Some(_) => read_binding_gen_at(dir)?,
-        None => None,
-    };
-    let stamp_id = target_id.filter(|&id| applied.as_deref() != Some(id));
-    let force_this = stamp_id.is_some();
-    let unchanged = state == BindingAuth::Regular
-        && read_private_copy(dir)
-            .is_some_and(|ex| ex == bytes || (!force_this && binding_is_newer(&ex, bytes)));
-    // Stage both files before committing either so write/quota errors or an obstructed
-    // stamp never expose new credentials without a durable completion stamp.
-    let staged_auth = if unchanged {
-        None
-    } else {
-        Some(StagedFile::new(dir, bytes)?)
-    };
-    let staged_stamp = match stamp_id {
-        Some(id) => Some(StagedFile::new(dir, id.as_bytes())?),
-        None => None,
-    };
-    let staged_rollback = if staged_auth.is_some() && staged_stamp.is_some() {
-        applied
-            .as_deref()
-            .map(|old| StagedFile::new(dir, old.as_bytes()))
-            .transpose()?
-    } else {
-        None
-    };
-    if let Some(stamp) = staged_stamp {
-        stamp.commit(BINDING_GEN)?;
-    }
-    let Some(auth) = staged_auth else {
+    let BindingUpdate::Commit {
+        staged_auth,
+        staged_done,
+        staged_rollback,
+    } = begin_binding_update(dir, login, bytes, target_id)?
+    else {
         return Ok(());
     };
-    if let Err(e) = auth.commit(FILE) {
-        if stamp_id.is_some() {
-            restore_binding_gen(dir, staged_rollback);
-        }
+    if let Err(e) = staged_auth.commit(FILE) {
+        restore_binding_gen(dir, staged_rollback);
         return Err(e);
     }
-    Ok(())
+    staged_done.commit(BINDING_GEN)
 }
 
 /// The largest small file [`read`] accepts, in bytes.
@@ -1520,6 +1672,22 @@ mod tests {
         assert_eq!(fs::read(&b1_auth).unwrap(), t20);
         assert!(!login.join(PENDING).exists());
 
+        // Truncating the valid stamp to its first byte or corrupting its UUID must fail
+        // closed without clobbering `b1`'s newer `t20`.
+        let saved_stamp = fs::read(&b1_stamp).unwrap();
+        fs::write(&b1_stamp, &saved_stamp[..1]).unwrap();
+        fs::set_permissions(&b1_stamp, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(sync_binding(&login, &b1).is_err());
+        assert_eq!(fs::read(&b1_auth).unwrap(), t20);
+        fs::write(&b1_stamp, br#"{"state":"done","id":"not-a-uuid"}"#).unwrap();
+        fs::set_permissions(&b1_stamp, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(sync_binding(&login, &b1).is_err());
+        assert_eq!(fs::read(&b1_auth).unwrap(), t20);
+        fs::write(&b1_stamp, &saved_stamp).unwrap();
+        fs::set_permissions(&b1_stamp, fs::Permissions::from_mode(0o600)).unwrap();
+        sync_binding(&login, &b1).unwrap();
+        assert_eq!(fs::read(&b1_auth).unwrap(), t20);
+
         // A directory at `b2/.hgl-auth-gen` must fail before exposing `t18` in `b2/auth.json`.
         let b2_auth = b2.join(FILE);
         fs::write(&b2_auth, t20).unwrap();
@@ -1545,5 +1713,136 @@ mod tests {
         symlink(&victim, b2.join(BINDING_GEN)).unwrap();
         assert!(sync_binding(&login, &b2).is_err());
         assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+    }
+
+    #[test]
+    fn interrupted_metadata_commits_reconcile_cleanly_on_retry() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path().join("login");
+        let b1 = login.join("sessions/worker.impl.demo.12.1");
+        let b2 = login.join("sessions/worker.impl.demo.12.2");
+        fs::create_dir_all(&b1).unwrap();
+        fs::create_dir_all(&b2).unwrap();
+
+        let t18 = concat!(
+            r#"{"tokens":{"account_id":"acct-1","access_token":"t18"},"#,
+            r#""last_refresh":"2026-11-27T18:00:00Z"}"#,
+        )
+        .as_bytes();
+        let t19 = concat!(
+            r#"{"tokens":{"account_id":"acct-1","access_token":"t19"},"#,
+            r#""last_refresh":"2026-11-27T19:00:00Z"}"#,
+        )
+        .as_bytes();
+        let t20 = concat!(
+            r#"{"tokens":{"account_id":"acct-1","access_token":"t20"},"#,
+            r#""last_refresh":"2026-11-27T20:00:00Z"}"#,
+        )
+        .as_bytes();
+        let t21 = concat!(
+            r#"{"tokens":{"account_id":"acct-1","access_token":"t21"},"#,
+            r#""last_refresh":"2026-11-27T21:00:00Z"}"#,
+        )
+        .as_bytes();
+
+        // 1. Start with A (`t18`) pending on read-only `b2` (holding `t20`).
+        let b2_auth = b2.join(FILE);
+        fs::write(&b2_auth, t20).unwrap();
+        fs::set_permissions(&b2_auth, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&b2, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(install(&login, t18).is_err());
+
+        // Unreadable `.auth.gen` fails `install` without modifying `auth.json`.
+        let gen_path = login.join(GEN);
+        fs::set_permissions(&gen_path, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(
+            install(&login, t19).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read(login.join(FILE)).unwrap(), t18);
+        fs::set_permissions(&gen_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Interrupt B (`t19`) and then C (`t21`) after committing metadata but before
+        // publishing `auth.json`: A's generation must still be preserved for retry.
+        {
+            let held = lock(&login).unwrap();
+            let _interrupted_b = begin_install(held.login.as_fd(), t19).unwrap();
+        }
+        {
+            let held = lock(&login).unwrap();
+            let _interrupted_c = begin_install(held.login.as_fd(), t21).unwrap();
+        }
+        assert_eq!(fs::read(login.join(FILE)).unwrap(), t18);
+        fs::set_permissions(&b2, fs::Permissions::from_mode(0o700)).unwrap();
+        retry_pending(&login).unwrap();
+        assert_eq!(fs::read(&b2_auth).unwrap(), t18);
+        assert!(!login.join(PENDING).exists());
+
+        // 2. Interrupt a binding update after committing Pending stamp, before auth.json:
+        // retry must reconcile against the untouched inode and force `t18` over `t20`.
+        fs::write(&b2_auth, t20).unwrap();
+        fs::set_permissions(&b2_auth, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&b2, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(install(&login, t18).is_err());
+        fs::set_permissions(&b2, fs::Permissions::from_mode(0o700)).unwrap();
+        let target_id = {
+            let held = lock(&login).unwrap();
+            let digest = sha256_hex(t18);
+            active_gen_id_at(held.login.as_fd(), &digest)
+                .unwrap()
+                .unwrap()
+        };
+        {
+            let dir_fd = openat(CWD, &b2, DIR, Mode::empty()).unwrap();
+            let id = Some(target_id.as_str());
+            let pending = begin_binding_update(dir_fd.as_fd(), &login, t18, id).unwrap();
+            assert!(matches!(pending, BindingUpdate::Commit { .. }));
+            // Drop without committing `auth.json` or rolling back (simulating process exit).
+        }
+        assert_eq!(fs::read(&b2_auth).unwrap(), t20);
+        retry_pending(&login).unwrap();
+        assert_eq!(fs::read(&b2_auth).unwrap(), t18);
+        assert!(!login.join(PENDING).exists());
+
+        // 3. Interrupt after committing `auth.json`, before committing Done stamp:
+        // an in-place refresh to `t20` keeps the committed inode, so retry preserves `t20`
+        // and promotes `.hgl-auth-gen` to Done.
+        let b1_auth = b1.join(FILE);
+        fs::write(&b1_auth, t20).unwrap();
+        fs::set_permissions(&b1_auth, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&b1, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(install(&login, t18).is_err());
+        fs::set_permissions(&b1, fs::Permissions::from_mode(0o700)).unwrap();
+        let target_id = {
+            let held = lock(&login).unwrap();
+            let digest = sha256_hex(t18);
+            active_gen_id_at(held.login.as_fd(), &digest)
+                .unwrap()
+                .unwrap()
+        };
+        {
+            let dir_fd = openat(CWD, &b1, DIR, Mode::empty()).unwrap();
+            let id = Some(target_id.as_str());
+            let update = begin_binding_update(dir_fd.as_fd(), &login, t18, id).unwrap();
+            let BindingUpdate::Commit { staged_auth, .. } = update else {
+                panic!("expected binding commit");
+            };
+            staged_auth.commit(FILE).unwrap();
+            // Drop `staged_done` without committing (simulating exit before phase 3).
+        }
+        fs::write(&b1_auth, t20).unwrap();
+        fs::set_permissions(&b1_auth, fs::Permissions::from_mode(0o600)).unwrap();
+        retry_pending(&login).unwrap();
+        assert_eq!(fs::read(&b1_auth).unwrap(), t20);
+        assert!(!login.join(PENDING).exists());
+        let dir_fd = openat(CWD, &b1, DIR, Mode::empty()).unwrap();
+        assert_eq!(
+            read_binding_gen_at(dir_fd.as_fd()).unwrap(),
+            Some(BindingGen::Done { id: target_id })
+        );
     }
 }
