@@ -198,8 +198,10 @@ needs = ["tool:git", "tool:cargo"]
 [[step]]
 name = "test"
 on = ["main", "pull-request", "workflow-dispatch"]
-run.default = "cargo test --workspace --no-fail-fast --locked --message-format=json"
-run.macos = "cargo test --workspace --no-fail-fast --locked --config \"profile.dev.package.'*'.opt-level=3\" --message-format=json"
+# The compiler's own crates at opt-level 1: each test checks all of core, and the whole run
+# takes 158 s instead of 774 s for 74 s more of building (hgl-compiler#3220).
+run.default = "cargo test --workspace --no-fail-fast --locked --config profile.dev.opt-level=1 --message-format=json"
+run.macos = "cargo test --workspace --no-fail-fast --locked --config profile.dev.opt-level=1 --config \"profile.dev.package.'*'.opt-level=3\" --message-format=json"
 parallel_safe = true
 memory_per_job_mib = 448
 job_budget_mib = 5376
