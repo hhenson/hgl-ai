@@ -290,6 +290,10 @@ struct Unassigned {
     /// The bind was for an offer of room. It is not made again for the same
     /// event: only a later one tries the task again.
     offered: bool,
+    /// The automatic offer that passed admission. A retry can have a
+    /// different delivery place. Operator steps and repeats have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission: Option<u64>,
     /// The park is on record.
     told: bool,
     /// No bind: a reviewer was to be asked again.
@@ -298,6 +302,12 @@ struct Unassigned {
     /// No bind: the controller's one more turn did not go out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     turn: bool,
+}
+
+impl Step {
+    fn admission(&self) -> Option<u64> {
+        (self.asked.is_none() && self.resent.is_none()).then_some(self.trigger)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1117,6 +1127,8 @@ impl Handling<'_> {
         let step = journal.row.pending.as_ref().context("missing step")?;
         let replay = step.delivery();
         let scope = step.scope.clone();
+        let mut admission = step.admission();
+        let parked = journal.row.parked.is_some();
         // Both labels and turn ends can arrive while the delivery is
         // skipped. Recheck the queue through the newest such trigger.
         let labels = journal.row.work.labels_at;
@@ -1137,14 +1149,22 @@ impl Handling<'_> {
                 next.replay = Some(replay);
                 // It is still for the room, if the first one was.
                 next.scope = scope;
+                admission = next.admission();
                 revision = journal.save(hub, Some(revision)).await?;
                 Box::pin(self.resolve(hub, journal, &mut revision, false)).await?
             } else {
                 Handled::Done
             };
         }
-        if let (Some(at), Handled::Refused(why)) = (offer, &outcome) {
-            journal.row.unassigned = Some(self.unassigned(at, why, true));
+        // A task's own event reports a refusal directly to its caller.
+        // State also needs the result when it supersedes a queue park.
+        if let Handled::Refused(why) = &outcome
+            && let Some(at) = offer.or(admission.filter(|_| parked))
+        {
+            journal.row.unassigned = Some(Unassigned {
+                admission,
+                ..self.unassigned(at, why, offer.is_some())
+            });
         }
         revision = journal.save(hub, Some(revision)).await?;
         Ok((outcome, revision))
@@ -1162,9 +1182,12 @@ impl Handling<'_> {
         trigger: u64,
     ) -> Result<Option<(Handled, Revision)>> {
         match Box::pin(self.finish(hub, journal, revision, retry, offer)).await {
-            Ok(done) => {
+            Ok((outcome, mut rev)) => {
+                if offer.is_none() && matches!(outcome, Handled::Refused(_)) {
+                    rev = self.park(hub, journal, rev).await?;
+                }
                 self.bind_over(hub, &journal.row.task).await?;
-                Ok(Some(done))
+                Ok(Some((outcome, rev)))
             }
             Err(e) => {
                 let task = &journal.row.task;
@@ -1419,6 +1442,7 @@ impl Handling<'_> {
             at,
             why: crate::redact::single_line(why, self.tuning.get().escalation_bytes),
             offered,
+            admission: None,
             told: false,
             review: false,
             turn: false,
@@ -1435,7 +1459,7 @@ impl Handling<'_> {
         } else if owed.review {
             crate::wake::unasked(hub, &j.row.task, owed.at, &owed.why).await?;
         } else {
-            crate::wake::unassigned(hub, &j.row.task, owed.at, &owed.why).await?;
+            crate::wake::unassigned(hub, &j.row.task, owed.at, owed.admission, &owed.why).await?;
         }
         owed.told = true;
         j.save(hub, Some(rev)).await
@@ -2490,6 +2514,12 @@ impl Handling<'_> {
             .await
         };
         let (mut journal, mut revision) = load().await?;
+        // A cut after a direct refusal can leave only its publication owed.
+        if let Some(rev) = revision
+            && journal.row.unassigned.as_ref().is_some_and(|u| !u.told)
+        {
+            revision = Some(self.park(hub, &mut journal, rev).await?);
+        }
         if !replay && journal.row.closing.replay.is_some() {
             self.replay(hub, &task, trigger).await?;
             (journal, revision) = load().await?;

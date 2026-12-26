@@ -1063,6 +1063,45 @@ async fn recheck_restores_a_cut_state_wait_before_deferring_to_it() {
     assert!(answering.findings().is_empty());
 }
 
+fn refused_offers(p: &Player) -> Vec<u64> {
+    p.hub
+        .stored()
+        .into_iter()
+        .map(|s| s.decode().unwrap())
+        .filter(|m| m.body["rule"] == "queue-bind-refused")
+        .map(|m| {
+            assert_eq!(m.body["state"], "not-acted");
+            assert_eq!(m.body["action"], "park");
+            m.body["trigger"].as_u64().unwrap()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn replay_a_refused_relabel_after_a_cut_before_publication() {
+    let (mut p, unit, ctx, m) = setup().await;
+    roomy(&p, 0).await;
+    let first = label(&p, &m, 2, ("hgl-ai", 77)).await;
+    assert_eq!(dispatch().handle(&ctx, &first).await, Handled::Done);
+    assert_eq!(waits_for(&p), ["hold"]);
+    roomy(&p, 1).await;
+    let again = relabel(&p, &m, 3, 77, &["priority"]).await;
+    p.fixtures = p
+        .fixtures
+        .reply("req.bridge.bind.v1", Reply::refused("tree in use"));
+    let answering = p.answer_requests(&unit).await;
+    p.hub.cut("evt.coordinator.decision", 0);
+    let cut = dispatch().handle(&ctx, &again).await;
+    assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+    assert!(refused_offers(&p).is_empty());
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &again).await, Handled::Done);
+        assert_eq!(refused_offers(&p), [3]);
+        assert_eq!(bind_requests(&p).len(), 1);
+    }
+    assert!(answering.findings().is_empty());
+}
+
 #[tokio::test]
 async fn recheck_and_rules_share_one_resume_even_on_a_refused_bind() {
     for watch_first in [true, false] {
@@ -1104,6 +1143,7 @@ async fn recheck_and_rules_share_one_resume_even_on_a_refused_bind() {
         let next = work_events(&p, "evt.coordinator.decision").remove(1);
         assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
         assert_eq!(bind_requests(&p).len(), 2);
+        assert_eq!(refused_offers(&p), [pair[0].place.seq, next.place.seq]);
         roomy(&p, 0).await;
         check_queue(&mut monitor, &ctx).await;
         let pause = work_events(&p, "evt.coordinator.decision").remove(2);

@@ -158,10 +158,24 @@ pub(crate) async fn not_run(hub: &dyn Hub, task: &Task, place: u64, why: String)
 }
 
 /// Report that the bridge refused a worker for the room that an event made.
-pub(crate) async fn unassigned(hub: &dyn Hub, task: &Task, at: u64, why: &str) -> Result<()> {
-    let id = format!("unassigned-{at}-{}", crate::review::scope(task));
+pub(crate) async fn unassigned(
+    hub: &dyn Hub,
+    task: &Task,
+    at: u64,
+    admission: Option<u64>,
+    why: &str,
+) -> Result<()> {
+    let scope = crate::review::scope(task);
     let reason = format!("bind refused: {why}");
-    once(hub, task, id, at, "queue-assign", "park", reason).await
+    let (id, trigger, rule) = match admission {
+        Some(trigger) => (
+            format!("queue-refused-{trigger}-{scope}"),
+            trigger,
+            "queue-bind-refused",
+        ),
+        None => (format!("unassigned-{at}-{scope}"), at, "queue-assign"),
+    };
+    once(hub, task, id, trigger, rule, "park", reason).await
 }
 
 /// Report that an operator's repeat of a review request did not go out.

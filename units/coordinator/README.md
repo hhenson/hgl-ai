@@ -405,6 +405,10 @@ the coordinator can ask the event consumer to reconsider waiting tasks.
 It reads the current queue, bindings, questions and holds through ordinary
 admission. No wait expires a question or authorizes repeating a bind.
 Existing retry timers (#3908) continue to own outstanding requests.
+If admission succeeds but the bridge definitely refuses the bind, a
+`queue-bind-refused` park names the automatic offer's trigger. This ends
+an earlier admission wait without assigning a worker. Operator steps and
+repeated requests leave that wait alone.
 
 `evt.coordinator.alert` opens once per cause and names the same opening on
 recovery. A pause affects the fleet. Capacity may affect the fleet or a

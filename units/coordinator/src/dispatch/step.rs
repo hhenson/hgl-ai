@@ -817,6 +817,7 @@ impl Handling<'_> {
         let order = open.cloned();
         let step = j.row.stepped.as_ref().filter(|s| !s.done);
         let turn = step.is_some_and(|s| s.asked.seat.is_some());
+        let admission = j.row.pending.as_ref().and_then(Step::admission);
         let outcome = if let Some(order) = &order {
             Box::pin(self.ask_again(hub, j, order)).await?
         } else if j.row.pending.is_some() {
@@ -846,6 +847,7 @@ impl Handling<'_> {
         }
         if let (Some(at), Handled::Refused(why) | Handled::Stuck(why)) = (park, &outcome) {
             j.row.unassigned = Some(Unassigned {
+                admission,
                 review: order.is_some(),
                 turn,
                 ..self.unassigned(at, why, false)
