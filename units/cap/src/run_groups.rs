@@ -59,6 +59,10 @@ pub(super) fn prepare(cmd: &mut Command) -> io::Result<Option<Registration>> {
     let run = environment(cmd, RUN)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| io::Error::other("missing run id"))?;
+    prepare_record(&path, run.as_bytes()).map(Some)
+}
+
+fn prepare_record(path: &Path, run: &[u8]) -> io::Result<Registration> {
     if !path.is_absolute()
         || !path.file_name().is_some_and(|name| {
             name.as_bytes().ends_with(b".run.groups") && name.len() > b".run.groups".len()
@@ -67,7 +71,7 @@ pub(super) fn prepare(cmd: &mut Command) -> io::Result<Option<Registration>> {
         return Err(io::Error::other("invalid run groups path"));
     }
     let check_run = || -> io::Result<()> {
-        if read(&path.with_extension("lock"))? != run.as_bytes() {
+        if read(&path.with_extension("lock"))? != run {
             return Err(io::Error::other("run id mismatch"));
         }
         Ok(())
@@ -86,7 +90,7 @@ pub(super) fn prepare(cmd: &mut Command) -> io::Result<Option<Registration>> {
     }
     lock.try_lock()?;
     check_run()?;
-    let kept: Kept = serde_json::from_slice(&read(&path)?)?;
+    let kept: Kept = serde_json::from_slice(&read(path)?)?;
     // SAFETY: getpgrp takes no arguments.
     let supervisor = unsafe { libc::getpgrp() };
     if hgl_ai_kit::way::boot_id().as_deref() != Some(kept.boot.as_str())
@@ -109,7 +113,7 @@ pub(super) fn prepare(cmd: &mut Command) -> io::Result<Option<Registration>> {
     file.write_all(&groups[1..])?;
     file.write_all(b"}")?;
     let (file, temporary) = file.into_parts();
-    Ok(Some(Registration {
+    Ok(Registration {
         _lock: lock,
         source: CString::new(temporary.as_os_str().as_bytes())?,
         _temporary: temporary,
@@ -117,7 +121,7 @@ pub(super) fn prepare(cmd: &mut Command) -> io::Result<Option<Registration>> {
         file,
         offset,
         existing: kept.groups.into_keys().collect(),
-    }))
+    })
 }
 
 impl Registration {
@@ -163,13 +167,6 @@ mod preparation {
     use serde_json::{Value, json};
 
     #[test]
-    fn no_setting_needs_no_run() {
-        let mut cmd = Command::new("unused");
-        cmd.env_remove(GROUPS).env_remove(RUN);
-        assert!(prepare(&mut cmd).unwrap().is_none());
-    }
-
-    #[test]
     fn publication_is_atomic_and_accepts_the_longest_group_key() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap().join("task.run.groups");
@@ -181,9 +178,7 @@ mod preparation {
         });
         std::fs::write(&path, kept.to_string()).unwrap();
         std::fs::write(path.with_extension("lock"), "run").unwrap();
-        let mut cmd = Command::new("unused");
-        cmd.env(GROUPS, &path).env(RUN, "run");
-        let record = prepare(&mut cmd).unwrap().unwrap();
+        let record = prepare_record(&path, b"run").unwrap();
         assert!(record.publish(group).is_err());
         let old = File::open(&path).unwrap();
         record.publish(i32::MAX).unwrap();

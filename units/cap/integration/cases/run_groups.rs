@@ -68,6 +68,13 @@ mod tests {
     }
 
     #[test]
+    fn no_setting_needs_no_run() {
+        let mut cmd = Command::new("unused");
+        cmd.env_remove(GROUPS).env_remove(RUN);
+        assert!(prepare(&mut cmd).unwrap().is_none());
+    }
+
+    #[test]
     fn command_observes_both_groups_at_exec() {
         let run = Run::new();
         let child = run.cap().spawn().unwrap();
