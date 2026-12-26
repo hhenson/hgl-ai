@@ -1486,6 +1486,13 @@ async fn expected_slots_keep_a_deferred_deadline_before_a_newer_gap() {
 
 #[tokio::test]
 async fn expected_slots_replay_both_gaps_across_a_denied_resume() {
+    let (r, _) = denied_resume().await;
+    r.p.clock.advance(chrono::Duration::seconds(7140));
+    r.counted("last", "passed", 0).await;
+    two_recovered_gaps(&r, "completed").await;
+}
+
+async fn denied_resume() -> (Rig, String) {
     let r = Rig::new().await;
     r.counts().await;
     let key = tick_key(&r.tick("first"));
@@ -1493,9 +1500,52 @@ async fn expected_slots_replay_both_gaps_across_a_denied_resume() {
     r.p.clock.advance(chrono::Duration::seconds(240));
     suspend(&r, 3420).await;
     assert_eq!(r.check_without(&key).await["state"], "not_due");
-    r.p.clock.advance(chrono::Duration::seconds(7140));
+    (r, key)
+}
+
+#[tokio::test]
+async fn expected_slots_restore_the_gap_before_an_isolated_post_resume_miss() {
+    for restore_at_c in [false, true] {
+        let (r, key) = denied_resume().await;
+        restore_separate_gaps(&r, &key, restore_at_c).await;
+    }
+}
+
+#[tokio::test]
+async fn expected_slots_restore_the_gap_before_a_timely_intervening_tick() {
+    let r = Rig::new().await;
+    r.counts().await;
+    let key = tick_key(&r.tick("first"));
+    r.p.clock.advance(chrono::Duration::hours(1));
+    r.counted("between", "passed", 0).await;
+    restore_separate_gaps(&r, &key, true).await;
+}
+
+async fn restore_separate_gaps(r: &Rig, key: &str, restore_at_c: bool) {
+    r.p.clock.advance(chrono::Duration::seconds(3720));
+    assert_eq!(r.check_without(key).await["missing_tick"], true);
+    if restore_at_c {
+        assert_eq!(r.check_job().await["missing_tick"], true);
+        assert_eq!(r.transitions("missing_tick"), ["open", "recovered", "open"]);
+    }
+    r.p.clock.advance(chrono::Duration::seconds(3420));
     r.counted("last", "passed", 0).await;
-    two_recovered_gaps(&r, "completed").await;
+    two_recovered_gaps(r, "completed").await;
+}
+
+#[tokio::test]
+async fn expected_slots_join_an_unseen_miss_to_an_isolated_gap() {
+    let r = Rig::new().await;
+    r.counts().await;
+    let key = tick_key(&r.tick("first"));
+    r.p.clock.advance(chrono::Duration::hours(2));
+    r.counted("c", "passed", 0).await;
+    assert_eq!(r.check_without(&key).await["problem"], "evidence");
+    assert_eq!(r.transitions("missing_tick"), ["open", "recovered"]);
+    for _ in 0..2 {
+        assert_eq!(r.check_job().await["state"], "completed");
+        assert_eq!(r.transitions("missing_tick"), ["open", "recovered"]);
+    }
 }
 
 #[tokio::test]

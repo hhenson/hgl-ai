@@ -16,8 +16,16 @@ enum Scan {
 #[derive(Clone, Copy, PartialEq)]
 enum Gap {
     Clear,
-    Missing,
+    // An unread slot before the first known miss in this run.
+    Unseen,
+    Missing(Time),
     Unresolved,
+}
+
+impl Gap {
+    fn has_miss(self) -> bool {
+        matches!(self, Self::Missing(_) | Self::Unresolved)
+    }
 }
 
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -104,6 +112,21 @@ impl History {
             .entry((due, true))
             .or_default()
             .push(Observation { row, scope });
+    }
+
+    // Each staged history belongs to one job. If a run reaches a miss
+    // already journaled in isolation, its earlier slots add only pass
+    // evidence, even if the original alert has since recovered.
+    fn join_gap(&mut self, first: Time) {
+        if let Some(rows) = self.past.get_mut(&(first, true)) {
+            rows.retain_mut(|observation| {
+                if observation.scope == Scope::Tick {
+                    return false;
+                }
+                observation.scope = Scope::Pass;
+                true
+            });
+        }
     }
 
     fn record(
@@ -343,13 +366,20 @@ impl Job {
                     if cursor.skips(i) {
                         // A sparse scan can discover both outages together.
                         // Replay the intervening suspension as a recovery.
-                        if gap != Gap::Clear {
+                        if gap == Gap::Unseen {
+                            deferred = true;
+                        } else if gap != Gap::Clear {
                             let mut off = row.clone();
                             off["due"] = json!(utc_stamp(due));
                             history.replay(due, off, Scope::Tick);
                         }
                         gap = Gap::Clear;
                         continue;
+                    }
+                    if let Gap::Missing(first) = gap
+                        && cursor.isolated_gaps.contains(&i)
+                    {
+                        history.join_gap(first);
                     }
                     let (mut past, tick) = match self.at(hub, row.clone(), due, now, true).await {
                         Err(e) if isolated && e.is::<HubError>() => {
@@ -358,12 +388,14 @@ impl Job {
                             // was missing and which tick broke the outage.
                             if cursor.current_tick == Some(i) {
                                 gap = Gap::Clear;
-                            } else if gap != Gap::Clear
+                            } else if gap.has_miss()
                                 || cursor.awaiting_tick == Some(i)
                                 || cursor.isolated_gaps.contains(&i)
                                 || scan == Scan::Isolated(Some(due))
                             {
                                 gap = Gap::Unresolved;
+                            } else {
+                                gap = Gap::Unseen;
                             }
                             if i == end {
                                 // A readable current tick can still supersede
@@ -382,20 +414,24 @@ impl Job {
                     let known = revisiting
                         || Some(i) <= cursor.ticks_through
                         || cursor.isolated_gaps.contains(&i);
-                    let tick_checked = gap != Gap::Clear || known;
+                    let tick_checked = gap.has_miss() || known;
                     if isolated && !revisiting {
                         cursor.observe(&mut past);
                         let missed = tick
                             .is_none_or(|at| (at - due).num_seconds() > self.grace_seconds as i64);
-                        // A missed deadline after an unread boundary may
-                        // start a separate outage. Don't commit a newer
-                        // opening ahead of it. Still report the latest row.
-                        deferred |= gap == Gap::Unresolved && missed && !known;
+                        // Keep the report current, but don't journal a new
+                        // opening ahead of a possible earlier outage. An
+                        // unseen slot can share the next miss only until
+                        // a timely tick or suspension separates them.
+                        deferred |= gap == Gap::Unresolved && missed && !known
+                            || gap == Gap::Unseen && !missed;
                         if deferred {
                             if i == end {
-                                if tick.is_some() {
-                                    gap = Gap::Clear;
-                                }
+                                gap = if tick.is_some() {
+                                    Gap::Clear
+                                } else {
+                                    Gap::Unresolved
+                                };
                                 latest = Some(past);
                             }
                             continue;
@@ -413,8 +449,8 @@ impl Job {
                         gap = Gap::Clear;
                     } else if gap == Gap::Unresolved {
                         continue;
-                    } else {
-                        gap = Gap::Missing;
+                    } else if !matches!(gap, Gap::Missing(_)) {
+                        gap = Gap::Missing(due);
                     }
                     // A known gap with no tick has no new tick evidence.
                     // Only a pass scan catching up can have work left here.
