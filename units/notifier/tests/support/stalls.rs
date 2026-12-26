@@ -1224,16 +1224,16 @@ async fn evicted_and_pending_disk_reminders_reconcile_on_live_state_and_reports(
     );
 }
 
-/// Even with 70 valid matching rows using distinct 65-byte field names (exceeding both
-/// `MAX_FIELDS_BYTES` and `MAX_MATCHED_ROWS`), where the first 69 accept `free_gb=12` and
-/// the 70th accepts `12` or `50`, removing the original event via `MemoryHub::remove`
-/// (simulating 14-day expiry) still preserves row 70's match at `50 GB free` (for both
-/// ledger ticks and pending reminders) and clears once it reaches `80 GB free`.
+/// Even with 300 overflow `12`-only rows using distinct 65-byte field names (exceeding both
+/// `MAX_FIELDS_BYTES` and `MAX_MATCHED_ROWS`) plus a `50`-only row requiring an absent tag:
+/// after `MemoryHub::remove` simulates 14-day expiry, the absent-tag row NEVER authorizes
+/// a reminder (zero false positives), while a real statically-matching `12`/`50` row (row
+/// 301) is prioritized by its distinct live predicate and still matches at `50 GB free`.
 #[tokio::test]
 async fn many_long_named_matching_rows_preserve_match_across_live_changes() {
-    // 1st attempt (initial push) ok; 2nd attempt (50 GB tick reminder) fails so we also
-    // exercise pending-item urgency across event expiry on restart.
-    let mut fleet = Fleet::new(&[None, Some("down")]).await;
+    // Part A: 300 `12`-only matches + 1 `50`-only row with an ABSENT tag -> at 50 GB after
+    // event expiry, MUST clear (absent-tag row must never falsely match).
+    let mut fleet = Fleet::new(&[]).await;
     let mut urgent_rows = Vec::new();
     let mut body = serde_json::Map::new();
     body.insert("kind".into(), json!("disk"));
@@ -1241,24 +1241,64 @@ async fn many_long_named_matching_rows_preserve_match_across_live_changes() {
     body.insert("level".into(), json!("critical"));
     body.insert("free_gb".into(), json!(12));
     body.insert("min_free_gb".into(), json!(200));
-    for n in 0..70_usize {
-        let name = format!("f{n:02}_{}", "x".repeat(61));
+    for n in 0..300_usize {
+        let name = format!("f{n:03}_{}", "x".repeat(60));
         assert_eq!(name.len(), 65);
         body.insert(name.clone(), json!("yes"));
-        let free_vals = if n == 69 {
-            json!(["12", "50"])
-        } else {
-            json!(["12"])
-        };
         let mut when = serde_json::Map::new();
         when.insert("kind".into(), json!(["disk"]));
-        when.insert("free_gb".into(), free_vals);
+        when.insert("free_gb".into(), json!(["12"]));
         when.insert(name, json!(["yes"]));
-        urgent_rows.push(json!({
-            "event": "evt.watcher.stall",
-            "when": when,
-        }));
+        urgent_rows.push(json!({ "event": "evt.watcher.stall", "when": when }));
     }
+    urgent_rows.push(json!({
+        "event": "evt.watcher.stall",
+        "when": {
+            "kind": ["disk"],
+            "free_gb": ["50"],
+            "missing_tag": ["absent"]
+        }
+    }));
+    fleet
+        .rule("urgent", Value::Array(urgent_rows.clone()))
+        .await;
+    fleet
+        .set_state_doc("doc.state.host.host-m", host_doc("host-m", 12, 200))
+        .await;
+    let mut up = fleet.start().await;
+
+    let body_fp = Value::Object(body.clone());
+    let place = fleet
+        .publish_stall("disk-fp-check", About::default(), body_fp)
+        .await;
+    fleet.attempts.recv().await.unwrap();
+    assert_eq!(handled(&mut up, "disk-fp-check").await, Handled::Done);
+    fleet.bus.remove(&place);
+
+    fleet
+        .set_state_doc("doc.state.host.host-m", host_doc("host-m", 50, 200))
+        .await;
+    fleet.after(3600);
+    fleet.stall_tick("tick-fp-1", "watch", 1, 300).await;
+    assert_eq!(handled(&mut up, "tick-fp-1").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(
+        fleet.check("stalls").await,
+        (Level::Ok, "no active stall".into())
+    );
+    up.stop().await;
+
+    // Part B: add row 301 with distinct `free_gb: ["12", "50"]` and present 65-byte field ->
+    // after event expiry, row 301 stays matched at 50 GB (tick + restarted pending reminder)
+    // and clears at 80 GB.
+    let mut fleet = Fleet::new(&[None, Some("down")]).await;
+    let name301 = format!("f301_{}", "y".repeat(60));
+    body.insert(name301.clone(), json!("yes"));
+    let mut when301 = serde_json::Map::new();
+    when301.insert("kind".into(), json!(["disk"]));
+    when301.insert("free_gb".into(), json!(["12", "50"]));
+    when301.insert(name301, json!(["yes"]));
+    urgent_rows.push(json!({ "event": "evt.watcher.stall", "when": when301 }));
     fleet.rule("urgent", Value::Array(urgent_rows)).await;
     fleet
         .set_state_doc("doc.state.host.host-m", host_doc("host-m", 12, 200))
@@ -1267,45 +1307,117 @@ async fn many_long_named_matching_rows_preserve_match_across_live_changes() {
 
     let body_val = Value::Object(body);
     let place = fleet
-        .publish_stall("disk-70rows", About::default(), body_val.clone())
+        .publish_stall("disk-301rows", About::default(), body_val.clone())
         .await;
     fleet.attempts.recv().await.unwrap();
-    assert_eq!(handled(&mut up, "disk-70rows").await, Handled::Done);
-    fleet.settled("disk-70rows", "sent", "").await;
-
-    // Expire the original event from `EVENTS` BEFORE the 50 GB tick!
+    assert_eq!(handled(&mut up, "disk-301rows").await, Handled::Done);
+    fleet.settled("disk-301rows", "sent", "").await;
     fleet.bus.remove(&place);
 
-    // At 50 GB free (with source event gone!): first 69 rows fail, 70th STILL matches ->
-    // repeats `50 GB free` (fails on channel to test pending reminder recovery too).
     fleet
         .set_state_doc("doc.state.host.host-m", host_doc("host-m", 50, 200))
         .await;
     fleet.after(3600);
-    fleet.stall_tick("tick-70-1", "watch", 1, 300).await;
+    fleet.stall_tick("tick-301-1", "watch", 1, 300).await;
     let repush = fleet.attempts.recv().await.unwrap();
     let want_50 = "stall still open: host-m disk critical (50 GB free, min 200 GB)";
     assert_eq!(repush.title, want_50);
-    assert_eq!(handled(&mut up, "tick-70-1").await, Handled::Done);
-    let rem_70 = stall::reminder_id("tick-70-1", &stall::key(&body_val));
-    fleet.settled(&rem_70, "unsent", "down").await;
+    assert_eq!(handled(&mut up, "tick-301-1").await, Handled::Done);
+    let rem_301 = stall::reminder_id("tick-301-1", &stall::key(&body_val));
+    fleet.settled(&rem_301, "unsent", "down").await;
 
-    // Restart while still at 50 GB (and source event expired): pending reminder stays live
-    // and delivers on channel recovery!
+    // Restart while still at 50 GB (and source event expired): pending reminder stays live!
     up.stop().await;
     let mut up = fleet.start().await;
     fleet.after(60);
     let recovered = fleet.attempts.recv().await.unwrap();
     assert_eq!(recovered.title, want_50);
-    fleet.settled(&rem_70, "sent", "").await;
+    fleet.settled(&rem_301, "sent", "").await;
 
-    // At 80 GB free: all 70 rows fail -> clears cleanly!
+    // At 80 GB free: all rows fail -> clears cleanly!
     fleet
         .set_state_doc("doc.state.host.host-m", host_doc("host-m", 80, 200))
         .await;
     fleet.after(7200);
-    fleet.stall_tick("tick-70-2", "watch", 2, 300).await;
-    assert_eq!(handled(&mut up, "tick-70-2").await, Handled::Done);
+    fleet.stall_tick("tick-301-2", "watch", 2, 300).await;
+    assert_eq!(handled(&mut up, "tick-301-2").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(
+        fleet.check("stalls").await,
+        (Level::Ok, "no active stall".into())
+    );
+}
+
+/// A disk row that only becomes applicable after a live measurement changes (e.g.
+/// `free_gb=50` + non-core `tag="B"`, when the event arrived at `free_gb=12, tag="B"`)
+/// retains its non-measured condition so the stall and pending reminders stay active at 50 GB.
+#[tokio::test]
+async fn disk_transition_matches_newly_applicable_row_with_non_core_tag() {
+    let mut fleet = Fleet::new(&[None, Some("down")]).await;
+    fleet
+        .rule(
+            "urgent",
+            json!([
+                {
+                    "event": "evt.watcher.stall",
+                    "when": { "kind": ["disk"], "host": ["host-n"], "free_gb": ["12"] }
+                },
+                {
+                    "event": "evt.watcher.stall",
+                    "when": {
+                        "kind": ["disk"],
+                        "host": ["host-n"],
+                        "free_gb": ["50"],
+                        "tag": ["B"]
+                    }
+                }
+            ]),
+        )
+        .await;
+    fleet
+        .set_state_doc("doc.state.host.host-n", host_doc("host-n", 12, 200))
+        .await;
+    let mut up = fleet.start().await;
+
+    let body = json!({
+        "kind": "disk", "host": "host-n", "level": "critical",
+        "free_gb": 12, "min_free_gb": 200, "tag": "B"
+    });
+    fleet
+        .publish_stall("disk-n-init", About::default(), body.clone())
+        .await;
+    fleet.attempts.recv().await.unwrap();
+    assert_eq!(handled(&mut up, "disk-n-init").await, Handled::Done);
+    fleet.settled("disk-n-init", "sent", "").await;
+
+    // Change host-n from 12 -> 50 GB free: row 1 fails, row 2 (`free_gb=50, tag="B"`) matches!
+    fleet
+        .set_state_doc("doc.state.host.host-n", host_doc("host-n", 50, 200))
+        .await;
+    fleet.after(3600);
+    fleet.stall_tick("tick-n-1", "watch", 1, 300).await;
+    let repush = fleet.attempts.recv().await.unwrap();
+    let want_50 = "stall still open: host-n disk critical (50 GB free, min 200 GB)";
+    assert_eq!(repush.title, want_50);
+    assert_eq!(handled(&mut up, "tick-n-1").await, Handled::Done);
+    let rem_n = stall::reminder_id("tick-n-1", &stall::key(&body));
+    fleet.settled(&rem_n, "unsent", "down").await;
+
+    // Pending reminder also stays live on restart at 50 GB and delivers on recovery.
+    up.stop().await;
+    let mut up = fleet.start().await;
+    fleet.after(60);
+    let delivered = fleet.attempts.recv().await.unwrap();
+    assert_eq!(delivered.title, want_50);
+    fleet.settled(&rem_n, "sent", "").await;
+
+    // At 80 GB: neither row matches -> clears cleanly.
+    fleet
+        .set_state_doc("doc.state.host.host-n", host_doc("host-n", 80, 200))
+        .await;
+    fleet.after(7200);
+    fleet.stall_tick("tick-n-2", "watch", 2, 300).await;
+    assert_eq!(handled(&mut up, "tick-n-2").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err());
     assert_eq!(
         fleet.check("stalls").await,

@@ -110,8 +110,6 @@ pub struct StallRef {
     pub fields_complete: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub matched_rows: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub overflow_bloom: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -207,7 +205,6 @@ impl Item {
                 fields: snap.fields,
                 fields_complete: snap.complete,
                 matched_rows: snap.matched_rows,
-                overflow_bloom: snap.overflow_bloom,
             }
         });
         Self {
@@ -270,7 +267,6 @@ impl Item {
                 fields: entry.fields.clone(),
                 fields_complete: entry.fields_complete,
                 matched_rows: entry.matched_rows.clone(),
-                overflow_bloom: entry.overflow_bloom.clone(),
             }),
             state: ItemState::Unsent,
             channel: None,
@@ -408,6 +404,33 @@ impl Row {
         self.event == kind && self.when.iter().all(has)
     }
 
+    /// Whether the row matches `body` on all non-live fields (ignoring `free_gb` and
+    /// `min_free_gb` for `disk` stalls, which `doc.state.host` can change while active).
+    pub fn matches_static(&self, kind: &str, body: &Value) -> bool {
+        let is_disk = kind == stall::KIND && body["kind"] == "disk";
+        let has = |(field, values): (&String, &Vec<String>)| {
+            if is_disk && matches!(field.as_str(), "free_gb" | "min_free_gb") {
+                return true;
+            }
+            let given = match &body[field] {
+                Value::String(s) => s.clone(),
+                v @ (Value::Bool(_) | Value::Number(_)) => v.to_string(),
+                _ => return false,
+            };
+            values.contains(&given)
+        };
+        self.event == kind && self.when.iter().all(has)
+    }
+
+    /// The row's live-measured field constraints (`free_gb`, `min_free_gb`), used to
+    /// prioritize distinct live predicates when exact matching-row digests are bounded.
+    pub fn live_signature(&self) -> (Option<&[String]>, Option<&[String]>) {
+        (
+            self.when.get("free_gb").map(Vec::as_slice),
+            self.when.get("min_free_gb").map(Vec::as_slice),
+        )
+    }
+
     /// Match against pre-extracted canonical scalar fields (used for tracked stalls).
     pub fn matches_fields(&self, kind: &str, fields: &BTreeMap<String, String>) -> bool {
         self.event == kind
@@ -419,8 +442,8 @@ impl Row {
             })
     }
 
-    /// Stable 64-hex sha256 digest of this row, used for compact matching-row tags and
-    /// fixed-size Bloom filter fallback when a stall matches many rows.
+    /// Stable 64-hex sha256 digest of this row, used for exact matching-row tags when a
+    /// stall's field projection overflows `MAX_FIELDS_BYTES`.
     pub fn digest_hex(&self) -> String {
         let json = serde_json::to_vec(self).expect("a row is JSON");
         sha256_hex(&json)

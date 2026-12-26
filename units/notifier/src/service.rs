@@ -455,14 +455,12 @@ impl Notify {
                             || s.fields != snap.fields
                             || s.fields_complete != snap.complete
                             || s.matched_rows != snap.matched_rows
-                            || s.overflow_bloom != snap.overflow_bloom
                         {
                             s.obs_event_id = next_obs_id;
                             s.obs_event_seq = next_obs_seq;
                             s.fields = snap.fields.clone();
                             s.fields_complete = snap.complete;
                             s.matched_rows = snap.matched_rows.clone();
-                            s.overflow_bloom = snap.overflow_bloom.clone();
                             changed = true;
                         }
                     }
