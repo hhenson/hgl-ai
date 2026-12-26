@@ -3409,15 +3409,16 @@ fn a_backfill_shows_the_wait_that_it_passes() {
 #[test]
 fn checks_compile_receives_only_the_prepared_proof_base() {
     use crate::lane::scripted::{HEAD, Script as LaneScript};
+    use crate::unit::HOME;
 
     const VAR: &str = "HGL_AI_CHECKS_PROOF_BASE";
     let staged = "d".repeat(40);
     let mut build = Build::from_recipe(
-        Recipe::parse(
-            "repo = 'hgl-ai'\nunit = 'checks'\n\
+        Recipe::parse(&format!(
+            "repo = '{HOME}'\nunit = 'checks'\n\
              [[step]]\nname = 'compile'\nrun = 'sh pack.sh'\n\
              [[step]]\nname = 'other'\nrun = 'true'\nneeds = ['step:compile']\n",
-        )
+        ))
         .unwrap(),
     );
     build.recipe.env.insert(VAR.into(), "recipe".into());
@@ -3438,7 +3439,7 @@ fn checks_compile_receives_only_the_prepared_proof_base() {
     };
     let mut meta = Meta {
         builder_job: true,
-        repo: "hgl-ai".into(),
+        repo: HOME.into(),
         head: Some(HEAD.into()),
         ..Default::default()
     };
