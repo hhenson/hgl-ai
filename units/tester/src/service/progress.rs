@@ -21,11 +21,62 @@ struct Rows {
 impl Rows {
     fn of(s: &Summary, roots: &[&std::path::Path]) -> Self {
         Self {
-            steps: json!(crate::summary::shared(s, roots).steps),
+            steps: json!(crate::client::summary::shared_steps(&s.steps, roots)),
             waiting_jobs: json!(s.waiting_jobs),
             held_jobs: json!(s.held_jobs),
             total: s.total_steps,
         }
+    }
+}
+
+#[test]
+fn progress_projects_steps_without_visiting_failures() {
+    use crate::client::summary::{FAILURE_VISITS, shared};
+
+    let root = std::path::Path::new("/fixture/private");
+    let roots = [root];
+    let mut run: Summary = serde_json::from_value(json!({
+        "v":1, "id":"20261218-000000-001102", "repo":"demo", "host":"lab1",
+        "platform":"linux", "executor":"local", "status":"running",
+        "started_at":"20261218T000000Z", "log_dir":root, "total_steps":2,
+        "steps":[{
+            "name":"suite", "status":"fail", "reason":"failed in /fixture/private/work",
+            "log":"suite.log", "artifacts":["current.xml"],
+            "first_attempt":{
+                "reason":"failed in /fixture/private/previous", "wall_ms":15,
+                "log_bytes":50, "errors":0, "warnings":0, "artifacts":["previous.xml"]
+            }
+        }, {"name":"other", "status":"running"}]
+    }))
+    .unwrap();
+    let empty = Rows::of(&run, &roots);
+    run.tests.failed = 200;
+    run.tests.failures = (0..200)
+        .map(|i| crate::build::TestFailure {
+            step: "suite".into(),
+            name: format!("case-{i}"),
+            message: "a failure".into(),
+            start: 0,
+            end: 9,
+            source: None,
+        })
+        .collect();
+    FAILURE_VISITS.set(0);
+    let progress = Rows::of(&run, &roots);
+    assert!(progress == empty);
+    assert_eq!(FAILURE_VISITS.get(), 0);
+    run.status = crate::build::BuildStatus::Fail;
+    let final_result = shared(&run, &roots);
+    assert_eq!(FAILURE_VISITS.get(), 200);
+    assert_eq!(final_result.tests.failures.len(), 20);
+    assert_eq!(progress.steps, json!(final_result.steps));
+    assert!(!progress.steps.to_string().contains("/fixture/private"));
+    for (row, field) in [
+        (&progress.steps[0], "log"),
+        (&progress.steps[0], "artifacts"),
+        (&progress.steps[0]["first_attempt"], "artifacts"),
+    ] {
+        assert!(row[field].is_null());
     }
 }
 

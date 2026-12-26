@@ -1709,6 +1709,47 @@ mod tests {
     }
 
     #[test]
+    fn compact_run_status_keeps_a_flaky_pass_visible() {
+        let ended = "20261218T000000Z";
+        let mut run = json!({
+            "v":1, "id":"20261218-000000-001102", "repo":"demo", "unit":"demo",
+            "host":"lab1", "platform":"linux", "executor":"local", "status":"pass",
+            "started_at":ended, "ended_at":ended, "log_dir":"",
+            "steps":[{
+                "name":"suite", "status":"pass", "wall_ms":8000, "flaky":true,
+                "first_attempt":{"exit":124, "wall_ms":5000, "log_bytes":0,
+                    "errors":0, "warnings":0, "artifacts":[]},
+                "reason":"x".repeat(RUN_LIMIT)
+            }, {"name":"other", "status":"pass", "wall_ms":2000}]
+        });
+        let status = |row: &Value| {
+            let summary = serde_json::from_value(row.clone()).unwrap();
+            crate::render::status(row, &summary, None)
+        };
+        let full = status(&run);
+        assert!(full.contains("flaky (suite@first failed exit 124 in 5.0s)"));
+        fit_result(&mut run).unwrap();
+        let compact = status(&run);
+        let suite = compact
+            .lines()
+            .find(|line| line.starts_with("  suite "))
+            .unwrap();
+        let other = compact
+            .lines()
+            .find(|line| line.starts_with("  other "))
+            .unwrap();
+        assert!(suite.ends_with("- flaky"), "{suite}");
+        assert!(other.ends_with('-'), "{other}");
+        let now = crate::parse_stamp(ended).unwrap();
+        let groups = crate::flakes::rates(vec![run], now, |_| true).unwrap();
+        let rate = groups["demo/demo"]
+            .iter()
+            .find(|rate| rate.step == "suite")
+            .unwrap();
+        assert_eq!((rate.flakes, rate.runs), (1, 1));
+    }
+
+    #[test]
     fn a_result_that_is_too_large_loses_output_before_rows() {
         let shown = format!("why{}\nlast", "\nx".repeat(5000));
         let failures = vec![json!({"step":"unit","name":"t","message":shown}); 200];

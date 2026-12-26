@@ -273,12 +273,15 @@ fn body(o: &mut String, s: &Summary, width: usize, shown: usize) {
         .max()
         .unwrap_or(4)
         .max(4);
-    for st in &s.steps {
+    for (index, st) in s.steps.iter().enumerate() {
         let mut line = format!(
             "  {:<wname$} {:<8} {:>7}",
             st.name,
             st.status.as_str(),
-            if st.wall_ms > 0 || st.status == StepStatus::Pass || st.status == StepStatus::Fail {
+            if st.wall_ms > 0
+                || (matches!(st.status, StepStatus::Pass | StepStatus::Fail)
+                    && row["steps"][index]["wall_ms"].is_number())
+            {
                 ms(st.wall_ms)
             } else {
                 "-".into()
@@ -348,6 +351,8 @@ fn body(o: &mut String, s: &Summary, width: usize, shown: usize) {
                 let _ = write!(line, " exit {exit}");
             }
             let _ = write!(line, " in {})", ms(first.wall_ms));
+        } else if st.flaky {
+            line.push_str(" flaky");
         }
         if let Some(skip) = st.trigger_skip {
             let _ = write!(line, " ({})", skip.reason());
