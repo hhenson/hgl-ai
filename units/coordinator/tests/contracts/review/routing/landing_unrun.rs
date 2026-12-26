@@ -65,6 +65,28 @@ async fn used_up(p: &Player, ctx: &Ctx) {
     ends(p, ctx, 48).await;
 }
 
+async fn longer_wait(p: &Player, seq: u64) -> Message {
+    revise(p, "rules", "doc.rules.rules", |r| {
+        r["stall_limits"]["not_run_wait"] = json!("5m");
+    })
+    .await;
+    let rules = p.connect("rules");
+    let doc = rules.doc_get("doc.rules.rules").await.unwrap().unwrap();
+    let mut event = changed(seq);
+    event.env.id = format!("rules-rev-{}", doc.revision.0);
+    event.body["revision"] = json!(doc.revision.0);
+    event.body["keys"] = json!(["stall_limits.not_run_wait"]);
+    event
+}
+
+fn controller_note(p: &Player) -> Message {
+    let notes = all(p, "note.escalate");
+    assert_eq!(notes.len(), 1);
+    let note = notes.into_iter().next().unwrap();
+    assert_eq!(note.env.to.as_deref(), Some("controller"));
+    note
+}
+
 #[tokio::test]
 async fn each_try_waits_twice_as_long_and_then_the_controller_is_told_once() {
     let (mut p, unit, ctx, _a) = queued(carries).await;
@@ -93,12 +115,17 @@ async fn each_try_waits_twice_as_long_and_then_the_controller_is_told_once() {
         assert!(!health(&ctx, &lands()).await.1.contains("nothing runs"));
     }
     ends(&p, &ctx, 48).await;
+    assert_eq!((told(&p).len(), asked(&p).len()), (1, 4));
+    let note = controller_note(&p);
+    let revised = longer_wait(&p, 49).await;
     p.clock.advance(seconds(86_400));
-    for seq in [49, 50] {
-        give(&ctx, &changed(seq)).await;
+    // Each delivery opens a fresh dispatch over the saved pool.
+    for event in [&revised, &revised, &changed(50)] {
+        give(&ctx, event).await;
+        assert_eq!((told(&p).len(), asked(&p).len()), (1, 4));
+        assert_eq!(controller_note(&p).env.id, note.env.id);
     }
     let said = told(&p);
-    assert_eq!((said.len(), asked(&p).len()), (1, 4));
     let hand = "hgl-ai coordinator override step demo#12 land --reason TEXT";
     for part in [&build(48), "no builder", "again 3 times", hand] {
         assert!(said[0].contains(part), "{part}: {}", said[0]);
@@ -117,6 +144,36 @@ async fn each_try_waits_twice_as_long_and_then_the_controller_is_told_once() {
     p.clock.advance(seconds(86_400));
     give(&ctx, &changed(53)).await;
     assert_eq!((told(&p).len(), asked(&p).len()), (1, 5));
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn an_unsent_controller_note_is_recovered_after_a_rules_edit() {
+    let (mut p, unit, ctx, _a) = queued(carries).await;
+    for (n, wait) in [60, 120, 240].into_iter().enumerate() {
+        ends(&p, &ctx, 42 + 2 * n as u64).await;
+        p.clock.advance(seconds(wait));
+        give(&ctx, &changed(43 + 2 * n as u64)).await;
+    }
+    let no = re(&p, no_gate(48));
+    queue(&p, None).await;
+    let dispatch = Dispatch {
+        notes: pre_upgrade().notes,
+        ..lands()
+    };
+    assert_eq!(dispatch.handle(&ctx, &no).await, Handled::Done);
+    let decision = decisions(&p, "escalate").pop().unwrap();
+    assert!(all(&p, "note.escalate").is_empty());
+
+    let revised = longer_wait(&p, 49).await;
+    for _ in 0..2 {
+        give(&ctx, &revised).await;
+        assert_eq!((told(&p).len(), asked(&p).len()), (1, 4));
+        assert_eq!(
+            controller_note(&p).env.id,
+            format!("note-{}", decision.env.id)
+        );
+    }
     keeps_contracts(&mut p, &unit);
 }
 
