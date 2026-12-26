@@ -61,7 +61,7 @@ The owner asked for this on 2026-12-18:
 1. [The current structure, measured](1-baseline.md). The baseline.
 2. [The target architecture](2-architecture.md). The rules of v3, the diagram, the units.
 3. [The boundary contracts](3-contracts.md). One card for each unit.
-4. [The key workflows](4-workflows.md). Sixteen sequence diagrams.
+4. [The key workflows](4-workflows.md). Seventeen sequence diagrams.
 5. [The build and change unit](5-build-and-change.md). How a unit builds alone and how a
    feature is split.
 6. [The implementation language](6-language.md). Rust, decided.
@@ -363,11 +363,12 @@ the owner any that should be the owner's.
     levels, and a handover. A topic takes no place of N. Where its task is a worker's,
     that task has its one place, and a question or a sign-off lands no change. A task
     that a control seat works itself, a change to a layer, takes one place of N only
-    while a worker is bound for it, as its reviewer is (hgl-ai#4401). In both cases the seat counts against the limit of its account,
-    once. A topic is handed over when its next note comes, and not when the seat's row
-    changes. Which control roles distil when a topic closes is a row of the rules
-    document: the architect and the designer first (hgl-ai#2451, question 7). For the
-    others the closing note clears the topic with no model run.
+    while a worker is bound for it, as its reviewer is (hgl-ai#4401). In both cases the
+    seat counts against the limit of its account, once. A topic is handed over when its
+    next note comes, and not when the seat's row changes. Which control roles distil when
+    a topic closes is a row of the rules document: the architect and the designer first
+    (hgl-ai#2451, question 7). For the others the closing note clears the topic with no
+    model run.
 21. **"With the role"** is read as one file for each role, beside the core in the wrapper.
     A row of the rules document names the place. No layer's text is in hgl-ai, but for its
     own project's: hgl-ai is a tool for any project, and these texts are about ours.
