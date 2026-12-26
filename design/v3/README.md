@@ -22,7 +22,7 @@ is read [below](#the-fleet-seen-by-task).
 (hgl-ai#3857). Pages 2, 3, 4 and 7 have it.
 
 **Agreed by the owner, 2026-12-25:** unit **integration**, which runs the integration tier
-each night and before a release (hgl-ai#3932, q-d223602b). Pages 2 and 3 have it.
+each night and before a release (hgl-ai#3932, q-d223602b). Pages 2, 3, 4 and 7 have it.
 
 **v3 starts from [`design/`](../README.md).** `design/` is the reference: a good starting
 point that is itself not yet agreed. The code is not the design. It is where `design/` has
