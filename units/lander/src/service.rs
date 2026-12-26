@@ -150,7 +150,7 @@ struct Lane {
     changes: BTreeMap<String, Changes>,
     /// The asks of this round that a later one can stand on.
     stack: Stack,
-    /// A preview has no gate or landing. No live setting selects it.
+    /// Integration-only preview. No live setting selects it.
     train: Option<train::Train>,
     /// The staged merges that the forge keeps for gates. `None`: not known.
     kept: Option<BTreeSet<String>>,

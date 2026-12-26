@@ -875,7 +875,10 @@ impl<'a> Search<'a> {
             }
         }
         match (&stage.main, &r.main) {
-            (MainNeed::Any, _) | (_, MainFact::Current) => {}
+            (MainNeed::Any, _) | (MainNeed::Current | MainNeed::Disjoint, MainFact::Current) => {}
+            (MainNeed::Stacked, MainFact::Current) => {
+                return Some("main: needs an exact receipt on published main".into());
+            }
             (MainNeed::Disjoint, main) if main.carries() => {}
             (MainNeed::Stacked, MainFact::Published { .. }) if r.carry == Carry::Exact => {}
             (need, MainFact::Disjoint | MainFact::Published { not_disjoint: None }) => {

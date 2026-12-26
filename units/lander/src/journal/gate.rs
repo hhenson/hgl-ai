@@ -499,6 +499,12 @@ impl Gate<'_> {
         }
         let names = risk.as_ref().map(|(_, labels)| &labels.issue.current[..]);
         let policy = PolicyDoc::read(hub, &self.limits).await;
+        let policy = match stage {
+            Stage::Member { base, .. } if target.main != base => {
+                policy.map(PolicyDoc::above_predecessor)
+            }
+            _ => policy,
+        };
         let rules = policy.as_ref().map_err(String::as_str);
         let facts = self
             .facts(

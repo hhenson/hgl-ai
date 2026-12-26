@@ -538,7 +538,8 @@ id = "p"
 id = "s"
 proof = ["bridge"]
 carry = ["delta"]
-main = "{need}"
+main = "current"
+train_main = "{need}"
 "#
         )
     };
@@ -552,10 +553,27 @@ main = "{need}"
         .concat(),
         1,
     );
+    let first = Change {
+        risk: Fact::Known("ordinary".into()),
+        ..gpt_change()
+    };
+    assert!(judge(Ok(&policy), &first, &[neon(5, "r7")]).holds());
+    assert!(
+        !judge(
+            Ok(&policy),
+            &first,
+            &[Receipt {
+                main: MainFact::Disjoint.published(),
+                ..neon(5, "r7")
+            }]
+        )
+        .holds()
+    );
+    let policy = policy.above_predecessor();
     let overlap = MainFact::NotCarried("shared path".into());
     // Each column is a separate rule in the same policy.
     for (main, carry, expected) in [
-        (MainFact::Current, Carry::Exact, [true, true, true, true]),
+        (MainFact::Current, Carry::Exact, [false, true, true, true]),
         (
             overlap.clone().published(),
             Carry::Exact,

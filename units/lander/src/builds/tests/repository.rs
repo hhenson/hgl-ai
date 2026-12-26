@@ -90,6 +90,50 @@ impl Gate {
 }
 
 #[tokio::test]
+async fn the_train_proves_the_comparison_of_the_actual_work_even_with_no_skips() {
+    let mut g = Gate::planned(json!([{"name":"unit"}]));
+    let paths = BTreeSet::from(["layers.toml".into(), "docs/b".into()]);
+    g.change = Some(
+        Change::union("", &paths, &paths)
+            .unwrap()
+            .for_train("this".into()),
+    );
+    g.refused("another train").await;
+    g.build["asked"]["request"]["env"]["id"] = json!("gate-this-id");
+    g.pass().await.unwrap();
+    // The gate restates work prepared with A already in its analyser base.
+    g.maker["compared"] = json!("f".repeat(40));
+    g.refused("against published main").await;
+    g.maker["compared"] = g.build["base_sha"].clone();
+    g.without("compared");
+    g.refused("against published main").await;
+}
+
+#[tokio::test]
+async fn a_release_in_the_first_member_still_needs_its_steps_at_the_tip() {
+    let mut g = Gate::planned(json!([{"name":"unit"}, by_on("full")]));
+    let paths = BTreeSet::from(["docs/releases/a".into(), "src/b".into()]);
+    g.build["asked"]["request"]["env"]["id"] = json!("gate-this-id");
+    g.change = Some(
+        Change::union(RELEASE, &paths, &paths)
+            .unwrap()
+            .for_train("this".into()),
+    );
+    g.refused("[release] steps did not pass").await;
+}
+
+#[test]
+fn the_last_members_paths_cannot_hide_an_earlier_member() {
+    let docs = BTreeSet::from(["docs/b".into()]);
+    for path in ["native/a", "docs/releases/a", "tests.toml"] {
+        let mut paths = docs.clone();
+        paths.insert(path.into());
+        let err = Change::union(RELEASE, &paths, &docs).unwrap_err();
+        assert!(err.to_string().contains(path), "{err}");
+    }
+}
+
+#[tokio::test]
 async fn work_without_a_plan_proves_a_gate_only_with_every_step() {
     let mut g = Gate::whole();
     g.pass().await.unwrap();

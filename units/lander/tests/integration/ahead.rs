@@ -105,10 +105,19 @@ pub(super) async fn asked(work: Work, files: [&str; 3], gates: u32) -> Result<Ru
 /// The same with as many files, for the first of which the pull request is there. Its
 /// facts of the kind `late` are not told.
 async fn asked_of(
-    (fleet, hub, idle): (Fleet, MemoryHub, Arc<tokio::sync::Notify>),
+    set: (Fleet, MemoryHub, Arc<tokio::sync::Notify>),
     files: &[&str],
     late: &str,
 ) -> Result<Run> {
+    Ok(split_asks(set, files, late, files.len()).await?.0)
+}
+
+async fn split_asks(
+    (fleet, hub, idle): (Fleet, MemoryHub, Arc<tokio::sync::Notify>),
+    files: &[&str],
+    late: &str,
+    first: usize,
+) -> Result<(Run, Vec<Draft>)> {
     let s = &fleet.rig.staged;
     let ws = &fleet.rig.primary;
     // As the lander saves it when it first sees the head.
@@ -137,17 +146,21 @@ async fn asked_of(
         asks.push(ask);
     }
     let (lander, running) = fleet.start(fleet.site()).await?;
+    let later = asks.split_off(first);
     for ask in asks {
         let reply = fleet.ask("coordinator", ask).await?;
         assert_eq!(reply.state, Said::Accepted, "{reply:?}");
     }
-    Ok(Run {
-        fleet,
-        hub,
-        idle,
-        lander,
-        running,
-    })
+    Ok((
+        Run {
+            fleet,
+            hub,
+            idle,
+            lander,
+            running,
+        },
+        later,
+    ))
 }
 
 pub(super) const THREE: [&str; 3] = [
@@ -707,7 +720,7 @@ async fn two_asks_of_one_unit_land_with_one_gate_more() -> Result<()> {
 }
 
 mod train {
-    //! The first train slice: use the real judge and Git, with no gate or push.
+    //! Real judge and Git. Only the gate preview asks for builds.
     use super::*;
 
     async fn caught_up(run: &Run) -> Result<()> {
@@ -784,6 +797,88 @@ mod train {
     }
 
     #[tokio::test]
+    async fn five_members_have_one_gate_per_platform_and_three_more_wait_through_restart()
+    -> Result<()> {
+        let files = [
+            "native/a",
+            "layers.toml",
+            "src/c",
+            "src/d",
+            "docs/e",
+            "src/f",
+            "src/g",
+            "src/h",
+        ];
+        let rig = super::super::repository::change("", None, &[files[0]]).await?;
+        let set = set_up(rig, Work::Slow("repository"), 6).await?;
+        let rows = "tiers.2.review_receipt=false\n[github.gate.demo.units.repository]\nverdicts=['linux-x86_64','macos-arm64']\n";
+        Fleet::rows(set.0.dir.path(), rows)?;
+        let (run, later) = split_asks(set, &files, "", 5).await?;
+        caught_up(&run).await?;
+        let (first, pass) = run.lander.preview_train_gate("demo").await?;
+        assert!(!pass);
+        assert_eq!(first.len(), 5);
+        let main = &first[0].main;
+        let tip = &first[4];
+        let requests = stated(&run.hub, GATE);
+        assert_eq!(requests.len(), 2);
+        assert_ne!(requests[0].body["platform"], requests[1].body["platform"]);
+        for m in &requests {
+            let about = m.env.about.as_ref().unwrap();
+            assert_eq!((about.pr, about.issue), (Some(38), Some(16)));
+            assert_eq!(about.head.as_ref(), Some(&tip.merge));
+            assert_eq!(m.body["base"], *main);
+            assert_eq!(m.body["head"], tip.merge);
+            assert_eq!(m.body["unit"], "repository");
+        }
+        let kept = run
+            .fleet
+            .on(&format!("refs/landing/ahead/{}", tip.merge))
+            .await?;
+        assert_eq!(kept, tip.merge);
+        for ask in later {
+            assert_eq!(
+                run.fleet.ask("coordinator", ask).await?.state,
+                Said::Accepted
+            );
+        }
+        let run = run.restarted().await?;
+        caught_up(&run).await?;
+        let (all, pass) = run.lander.preview_train_gate("demo").await?;
+        assert!(!pass);
+        assert_eq!(all.len(), 8);
+        assert_eq!(&all[..5], first);
+        assert!(
+            row(&told(&run.hub, 39).pop().unwrap(), 9)
+                .1
+                .starts_with("next train member 1 of 3")
+        );
+        assert_eq!(gates(&run.hub).len(), 2);
+        let (builder, tester) = (run.fleet.hub("builder"), run.fleet.hub("tester"));
+        for m in requests {
+            let id = m.body["id"].as_str().unwrap();
+            answer_gate(
+                builder.as_ref(),
+                tester.as_ref(),
+                Work::Planned(TESTS, &[("unit", false)]),
+                &m,
+                id,
+                &tip.tree,
+            )
+            .await?;
+        }
+        caught_up(&run).await?;
+        let (again, pass) = run.lander.preview_train_gate("demo").await?;
+        assert!(pass);
+        assert_eq!(again, all);
+        assert_eq!(gates(&run.hub).len(), 2);
+        assert_eq!(run.fleet.on(MAIN).await?, *main);
+        assert!(attempts(&run.fleet.rig.primary).is_empty());
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_manual_move_rebuilds_the_train_with_the_new_first_parents_attributes() -> Result<()>
     {
         let run = asked(Work::Pass, [THREE[0], THREE[0], THREE[2]], 6).await?;
@@ -849,7 +944,8 @@ mod train {
         // This policy needs the exact first parent. The receipt for the
         // published main cannot admit a change above #35.
         let third = told(&run.hub, 36).pop().unwrap();
-        assert!(row(&third, 2).1.contains("needs current"));
+        assert_eq!(row(&third, 2).0, "holds");
+        assert!(row(&third, 9).1.contains("needs current"));
         assert!(row(&third, 9).1.contains(&one[0].merge));
         let mut facts = run.fleet.facts().await?;
         facts.retain(|m| m.env.kind == late);

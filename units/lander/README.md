@@ -689,16 +689,25 @@ chosen gate (not in a `repository`-only repository, which has no separate units)
 
 ### Train preview (#6010)
 
-Only the integration tests can request a preview. It asks for no builds and
-makes no landing attempt. The live loop and settings are unchanged.
-
-The preview saves admitted request IDs in `train_order` in the dispatch
-journal. Each look judges them again, then tries new asks in queue order.
+Only integration tests select the preview. The dispatch journal records
+the first parent, visit and overlapping PRs for each member in `train`.
+Each look judges them again, then tries new asks in queue order.
 Each member must lack only the gate on its proposed first parent. Line 9
 shows that parent, the member's place and the tip. The status's `main` stays
 at published main. A conflict waits beside the train and line 6 names the
 first member whose merge conflicts. A restart rebuilds the same commits
 from the same base and heads.
+
+Above a predecessor, a stage can select `train_main` (#6020). With
+`stacked`, only an exact receipt on published main qualifies. Otherwise
+each stage keeps its own base check. A prefix wait appears on line 9
+while line 2 reports the standalone review.
+
+For a single repository target the gate preview keeps the tip under
+`refs/landing/ahead/`. It checks that the comparison from published main
+covers every member path, then asks once per platform. Later arrivals wait
+in the next train. A pass leaves `train_gate` pinned. The preview never
+writes a landing attempt or moves main.
 
 ### A gate on top of those ahead
 

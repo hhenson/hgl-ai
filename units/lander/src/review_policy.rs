@@ -185,6 +185,9 @@ pub struct Stage {
     /// The proofs that count.
     pub proof: Vec<Proof>,
     pub main: MainNeed,
+    /// Used only above a preceding member of the same train (#6020).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub train_main: Option<MainNeed>,
     /// The carry kinds that count besides `exact`.
     #[serde(default)]
     pub carry: Vec<Carry>,
@@ -482,6 +485,9 @@ fn check_shape(top: &Value, limits: &Limits) -> Result<(), String> {
                 continue;
             };
             for stage in tables(stages, "rule.path.stage")? {
+                if stage["main"] == "stacked" {
+                    return Err("stacked requires train_main".into());
+                }
                 if let Some(r) = stage.get("reviewer") {
                     if !r.is_object() && !r.is_string() {
                         return Err("a stage's reviewer is neither a group name nor a table".into());
@@ -490,8 +496,10 @@ fn check_shape(top: &Value, limits: &Limits) -> Result<(), String> {
                         selectors(r)?;
                     }
                 }
-                if stage.get("main").is_some_and(|v| !v.is_string()) {
-                    return Err("main must be a string".into());
+                for key in ["main", "train_main"] {
+                    if stage.get(key).is_some_and(|v| !v.is_string()) {
+                        return Err(format!("{key} must be a string"));
+                    }
                 }
                 for key in ["proof", "carry"] {
                     if let Some(list) = stage.get(key)
@@ -603,6 +611,8 @@ mod tests {
             ("".into(), "text must be"),
             ("rule = [".into(), "review policy:"),
             (stage("colour = \"red\""), "unknown field"),
+            (stage("train_main = \"unknown\""), "unknown variant"),
+            (stage("").replace("main = \"any\"", "main = \"stacked\""), "stacked requires train_main"),
             (stage("writer_family_counts = \"yes\""), "expected a boolean"),
             (format!("bogus = 1\n{}", stage("")), "unknown field"),
             (
@@ -878,6 +888,23 @@ impl PolicyDoc {
     /// Who reads a contract change, by these rules.
     pub(crate) fn designer(&self) -> Option<&str> {
         self.designer.as_deref()
+    }
+
+    /// Select once for this judgement, including findings and writer checks.
+    /// The retained document itself is never changed.
+    pub(crate) fn above_predecessor(mut self) -> Self {
+        if let Ok(policy) = &mut self.rows {
+            for rule in &mut policy.rule {
+                for path in &mut rule.path {
+                    for stage in &mut path.stage {
+                        if let Some(need) = stage.train_main {
+                            stage.main = need;
+                        }
+                    }
+                }
+            }
+        }
+        self
     }
 
     // A repository freeze prohibits landing. Dispatch holds cover the

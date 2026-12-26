@@ -34,10 +34,18 @@ pub struct GateUnit {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Admission {
     pub request: String,
+    pub visit: String,
     pub after: u64,
     pub staged: Staged,
     /// Earlier PRs in this train that touched a path of this member.
     pub overlaps: Vec<u64>,
+}
+
+/// Once recorded, this prefix owns the gate even as the queue grows.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrainGate {
+    pub members: Vec<Admission>,
+    pub platforms: Vec<String>,
 }
 
 /// The work that proved one target on one platform: its EVT places and the
@@ -620,6 +628,7 @@ struct Kept {
     /// Open requests in the order first admitted to the train. This grants
     /// no standing: every look proves each member again.
     train: Vec<Admission>,
+    train_gate: Option<TrainGate>,
     /// By the request of each `queue-renew` whose answer the kit has not recorded: what
     /// it set aside.
     renewed: BTreeMap<String, Vec<String>>,
@@ -640,6 +649,7 @@ impl Kept {
             counted: Counted::default(),
             gates: Vec::new(),
             train: Vec::new(),
+            train_gate: None,
             renewed: BTreeMap::new(),
             untold: None,
         })
@@ -669,6 +679,9 @@ impl Kept {
         }
         if !self.train.is_empty() {
             value["train"] = json!(self.train);
+        }
+        if let Some(gate) = &self.train_gate {
+            value["train_gate"] = json!(gate);
         }
         if !self.renewed.is_empty() {
             value["renewed"] = json!(self.renewed);
@@ -1288,6 +1301,7 @@ impl Journal {
             counted: part(value, "counted")?.unwrap_or_default(),
             gates: part(value, "gates")?.unwrap_or_default(),
             train: part(value, "train")?.unwrap_or_default(),
+            train_gate: part(value, "train_gate")?,
             renewed: part(value, "renewed")?.unwrap_or_default(),
             untold,
         })
@@ -1771,12 +1785,21 @@ impl Journal {
         &self.kept.train
     }
 
-    pub(crate) async fn save_train(&mut self, train: Vec<Admission>) -> Result<()> {
-        if self.kept.train == train {
+    pub(crate) fn train_gate(&self) -> Option<&TrainGate> {
+        self.kept.train_gate.as_ref()
+    }
+
+    pub(crate) async fn save_train(
+        &mut self,
+        train: Vec<Admission>,
+        gate: Option<TrainGate>,
+    ) -> Result<()> {
+        if self.kept.train == train && self.kept.train_gate == gate {
             return Ok(());
         }
         let mut kept = self.kept.clone();
         kept.train = train;
+        kept.train_gate = gate;
         self.save(kept).await
     }
 

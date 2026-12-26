@@ -315,6 +315,11 @@ impl Standing {
         (1..=7).all(|n| (n == 5) != (self.row(n).status == Status::Holds))
     }
 
+    pub(crate) fn review_wait(&self) -> Option<&str> {
+        let row = self.rows.get(&2)?;
+        (row.status != Status::Holds).then_some(&row.record)
+    }
+
     pub fn end(&self) -> Option<(End, String)> {
         (1..=7).find_map(|n| {
             let row = self.row(n);

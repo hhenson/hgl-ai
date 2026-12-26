@@ -12,6 +12,9 @@ use std::collections::BTreeSet;
 /// What the lander itself reads of a change: the staged merge against its main.
 #[derive(Debug)]
 pub struct Change {
+    /// A train needs the comparison base of the actual work, even when the
+    /// builder reports no path skips. The analyser itself reads that base.
+    train_tag: Option<String>,
     /// It touches `recipe.toml` or `tests.toml`.
     recipes: bool,
     /// The steps that `[release]` asks for, where the change is a release cut.
@@ -50,6 +53,28 @@ fn covers(listed: &str, path: &str) -> bool {
 }
 
 impl Change {
+    /// A single comparison can cover a union only while all its paths
+    /// remain visible. Park the member that would hide one from the builder.
+    pub(crate) fn union(
+        tests: &str,
+        union: &BTreeSet<String>,
+        compared: &BTreeSet<String>,
+    ) -> Result<Self> {
+        if let Some(path) = union.difference(compared).next() {
+            return Err(crate::standing::on(
+                5,
+                format!("the train's comparison with published main omits {path}"),
+            ));
+        }
+        Self::of(tests, compared)
+    }
+
+    /// Bind retries to the same ordered members and visits.
+    pub(crate) fn for_train(mut self, tag: String) -> Self {
+        self.train_tag = Some(tag);
+        self
+    }
+
     pub async fn read(ws: &GitWorkspace, staged: &Staged) -> Result<Self> {
         let tests = format!("{}:tests.toml", staged.merge);
         let tests = ws.texts(&[tests]).await?.pop().flatten();
@@ -80,6 +105,7 @@ impl Change {
             release = paths.iter().any(hit).then_some(steps);
         }
         Ok(Self {
+            train_tag: None,
             recipes: ["recipe.toml", "tests.toml"]
                 .iter()
                 .any(|f| paths.contains(*f)),
@@ -187,7 +213,23 @@ pub(super) fn check(want: &Want<'_>, builds: &[&Value], run: &Value) -> Result<(
         return Ok(());
     }
     let change = want.change.context("the change was not compared")?;
+    if let Some(tag) = &change.train_tag {
+        let record = builds.first().context("missing train build")?;
+        let id = string(&record["asked"]["request"]["env"]["id"]);
+        ensure!(
+            id.starts_with(&format!("gate-{tag}-")),
+            "gate request of another train"
+        );
+    }
     for build in builds {
+        if change.train_tag.is_some() {
+            ensure!(
+                build["tree"] == want.tree
+                    && build["compared"] == want.target.main
+                    && (build["purpose"] == "ready" || build["base_sha"] == want.target.main),
+                "the work does not prove the train tree against published main"
+            );
+        }
         let mut names = BTreeSet::new();
         let mut plan = rows(build, "test_plan").iter();
         ensure!(
