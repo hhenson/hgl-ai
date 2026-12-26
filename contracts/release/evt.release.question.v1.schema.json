@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.release.question: the release unit's question to the owner, may this go out, or that question withdrawn (hgl-ai#4344, the design on hgl-ai#4341, section 3). The body of a role's question (evt.roles.question.v1, by `$ref`) of the types `ask` and `withdraw`, so that the owner unit makes it a thread in the same way, with `release` added: what the question is about, in parts. New: v2 has no such question. The thread's id is `env.about.ask`, which the release unit names and keeps in `doc.release.run` with the version and the commit before it asks, so asking again after a restart is under the same id. `env.about.repo` is the repository. The options are `yes` and `not_now` and there is no `suggested`: an answer `accept` would name neither. A yes is `evt.owner.answer` with `choice` `option` and `option` `yes`, for this version and this commit only, and only with a `session` and not `relayed`.",
+  "description": "evt.release.question: the release unit's question to the owner, may this go out, or that question withdrawn (hgl-ai#4344, the design on hgl-ai#4341, section 3). The body of a role's question (evt.roles.question.v1, by `$ref`) of the types `ask` and `withdraw`, so that the owner unit makes it a thread in the same way, with `release` added: what the question is about, in parts. New: v2 has no such question. The thread's id is `env.about.ask`, which the release unit names and keeps in `doc.release.run` with the version and the commit before it asks, so asking again after a restart is under the same id. `env.about.repo` is the repository. The options are `yes` and `not_now` and there is no `suggested`: an answer `accept` would name neither. A yes is `evt.owner.answer` with `choice` `option` and `option` `yes`, for this version and this commit only, and only with a `session` and not `relayed`. Distinct events require distinct `env.id` values. The published `ask` and `bugs-not-read` examples share an id and must be played as separate scenarios.",
   "$ref": "../roles/evt.roles.question.v1.schema.json",
   "type": "object",
   "required": [
@@ -15,7 +15,7 @@
       ]
     },
     "options": {
-      "description": "Both, each once (reader check).",
+      "description": "Both, each once (reader check). An `ask` cannot have an empty list.",
       "type": "array",
       "items": {
         "type": "object",
@@ -153,7 +153,7 @@
           }
         },
         "missing": {
-          "description": "Anything missing, one line each, where the question goes out under the override `publish`. Absent or empty: nothing.",
+          "description": "Anything missing, one line each, where the question goes out under the override `publish`. Absent or empty: nothing. If `known_bugs` is absent, at least one line must report the failed read. Include `override` exactly when `missing` is nonempty (reader check).",
           "type": "array",
           "items": {
             "type": "string",
@@ -199,7 +199,7 @@
       ]
     },
     {
-      "description": "`reason` says why: a new cut, a proof that was replaced, a blocker, or the run withdrawn.",
+      "description": "`reason` says why: a new cut, a proof that was replaced, a blocker, or the run withdrawn. Omit both `options` and `release` (reader check).",
       "properties": {
         "type": {
           "const": "withdraw"

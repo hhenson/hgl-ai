@@ -34,7 +34,7 @@
       }
     },
     "lines": {
-      "description": "The lines, in the order of their events.",
+      "description": "The lines, in the order of their events. Besides `at`, `kind` and `text`, use only the fields of the event (reader check). A release gives `repo` and `version` when known. An override can omit the version and tag. A landing names `repo` and `pr`, optionally `issue`. A deploy names `unit` and `version`, optionally `hosts`. A rule names `revision`, optionally `key` and `thread`. An `issue` or `pr` always requires `repo`. Each host must match `^[a-z0-9][a-z0-9-]{0,31}$`. Each `version`, `key` and `thread` is one nonblank line.",
       "type": "array",
       "items": {
         "type": "object",
