@@ -194,6 +194,12 @@ async fn a_wake_whose_bind_is_refused_leaves_no_wait_and_the_task_to_the_next_ro
 /// The wake comes once, and does nothing while the operator's step is open.
 #[tokio::test]
 async fn a_wake_during_an_operators_step_comes_again_when_the_step_is_refused() {
+    for cut in [false, true] {
+        refused_step(cut).await;
+    }
+}
+
+async fn refused_step(cut: bool) {
     let (mut p, unit, ctx, m, mut doc) = early().await;
     let folded = std::mem::replace(&mut doc["folded"], json!({"place":0,"id":"opened"}));
     written(&p, doc).await;
@@ -229,7 +235,15 @@ async fn a_wake_during_an_operators_step_comes_again_when_the_step_is_refused() 
     p.fixtures = p.fixtures.reply("req.bridge.bind.v1", refused);
     let answering = p.answer_requests(&unit).await;
     let ask = request("ov-2", 2385, assign());
+    if cut {
+        // Lose the completion of ov-1 after its renewal. ov-2 resumes it again.
+        p.hub.cut("doc.coordinator.pool", 0);
+    }
     assert_eq!(refusal(take(&ctx, &ask).await), "tree in use");
+    let original = binds()
+        .into_iter()
+        .filter(|m| m.body["step"] == bind["step"]);
+    assert_eq!(original.count(), 4 + usize::from(cut));
     assert_eq!(assigned(&p), Vec::<u64>::new());
     drop(answering);
 

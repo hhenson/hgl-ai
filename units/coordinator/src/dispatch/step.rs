@@ -819,16 +819,16 @@ impl Handling<'_> {
         let turn = step.is_some_and(|s| s.asked.seat.is_some());
         let outcome = if let Some(order) = &order {
             Box::pin(self.ask_again(hub, j, order)).await?
-        } else if j.row.pending.is_some() {
+        } else if let Some(pending) = &j.row.pending {
+            // A refusal clears the pending step. Keep its stable ID for the wake.
+            let renewal = j.row.awaits.filter(|_| retry).map(|at| (at, pending.id()));
             let outcome = self.resolve(hub, j, &mut rev, retry).await?;
             // The wake for the task's document can have come while this step
-            // was open, and it comes once. Before the save, so that a stop
-            // between the two leaves the step to do it again.
-            if retry
-                && outcome != Handled::Done
-                && let Some(through) = j.row.awaits
+            // was open. Renew before the save so a stop cannot lose the wake.
+            if outcome != Handled::Done
+                && let Some((through, id)) = renewal
             {
-                crate::wake::renew(hub, &j.row.task, through).await?;
+                crate::wake::renew(hub, &j.row.task, through, &id).await?;
             }
             outcome
         } else {
