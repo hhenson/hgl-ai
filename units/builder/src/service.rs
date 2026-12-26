@@ -983,7 +983,6 @@ impl Worker {
         };
         let r = &d.value;
         let summary = if let Some((leader, how)) = answer {
-            drop(slot.take());
             let mut own = crate::driver::start(
                 &job.meta,
                 self.lane.exec.as_ref(),
@@ -1067,9 +1066,11 @@ impl Worker {
             result
         };
         if !released {
+            // Immediate reuse still needs its slot to start cleanup during a takeover.
             self.phase(h.as_ref(), &mut d, "cleanup").await?;
             freed = self.free(&tree_key, &d.value).await?;
         }
+        drop(slot);
         if freed {
             d.value.as_object_mut().unwrap().remove("taking_tree");
         }

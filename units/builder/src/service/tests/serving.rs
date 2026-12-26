@@ -285,6 +285,35 @@ async fn a_handover_ends_while_a_build_waits_for_a_queued_fresh_build() {
     assert_eq!(follower["reused"]["from"], THIRD);
 }
 
+#[tokio::test(start_paused = true)]
+async fn immediate_reuse_keeps_its_pass_when_takeover_pauses_cleanup() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.submit(FIRST).await;
+    let first = site.ended(FIRST).await;
+    assert_eq!(first["status"], "pass", "{first}");
+    site.worker.drained().await;
+
+    // FIRST already passed. SECOND goes straight from the claim read to cleanup.
+    let inputs = field(&first, "fingerprint").unwrap();
+    let claim = site.memory.gate(&format!("get:{inputs}"));
+    site.submit(SECOND).await;
+    claim.reached().await;
+    let cleanup = site.memory.gate(&format!("wrote:{}", key(SECOND)));
+    claim.open();
+    cleanup.reached().await;
+    assert_eq!(site.saved(SECOND).await["phase"], "cleanup");
+    let paused = site.worker.slots.pause();
+    assert!(paused.idle().now_or_never().is_none());
+    cleanup.open();
+
+    let row = site.ended(SECOND).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    assert_eq!(row["reused"]["from"], FIRST);
+    assert!(row["taking_tree"].is_null());
+    paused.idle().await;
+    site.worker.drained().await;
+}
+
 async fn follower_behind_a_failed_leader(site: &Site) -> (String, queue::Hold) {
     site.submit(FIRST).await;
     let old = site.ended(FIRST).await;
