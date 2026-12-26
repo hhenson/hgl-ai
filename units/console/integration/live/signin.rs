@@ -15,7 +15,7 @@ use hgl_ai_kit::{
 
 use super::{Daemon, layout, program};
 
-#[path = "../support/signin.rs"]
+#[path = "../../tests/support/signin.rs"]
 pub mod common;
 use common::*;
 
@@ -192,10 +192,16 @@ fn the_sign_in_as_the_page_has_it() {
     for (name, text) in [
         ("key.js", include_str!("../../web/key.js")),
         ("passkey.js", include_str!("../../web/passkey.js")),
-        ("passkey.test.mjs", include_str!("../passkey.test.mjs")),
+        (
+            "passkey.test.mjs",
+            include_str!("../../tests/passkey.test.mjs"),
+        ),
         ("proof.js", include_str!("../../web/proof.js")),
         ("session.js", include_str!("../../web/session.js")),
-        ("session.test.mjs", include_str!("../session.test.mjs")),
+        (
+            "session.test.mjs",
+            include_str!("../../tests/session.test.mjs"),
+        ),
         ("package.json", r#"{ "type": "module" }"#),
     ] {
         fs::write(dir.path().join(name), text).unwrap();
