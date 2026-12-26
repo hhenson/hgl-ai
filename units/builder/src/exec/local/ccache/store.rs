@@ -269,16 +269,6 @@ impl CxxStore {
             if crate::check_head(commit).is_err() || crate::check_head(tree).is_err() {
                 return Ok(None);
             }
-            if let Some(i) = current
-                && records[i].main.as_deref() == Some(commit)
-            {
-                if records[i].tree != tree {
-                    return Ok(None);
-                }
-                chosen.get_or_insert((i, commit));
-                found_current = true;
-                break;
-            }
             if chosen.is_none()
                 && let Some(i) = records
                     .iter()
@@ -288,6 +278,16 @@ impl CxxStore {
                 if current.is_none() {
                     break;
                 }
+            }
+            if let Some(i) = current
+                && records[i].main.as_deref() == Some(commit)
+            {
+                if records[i].tree != tree {
+                    return Ok(None);
+                }
+                chosen.get_or_insert((i, commit));
+                found_current = true;
+                break;
             }
         }
         if let Some(i) = current {
@@ -326,6 +326,10 @@ impl CxxStore {
         let build = artifact_directory(ws, Path::new(&ws.build))?;
         let mut index = self.index()?;
         if index.collection_blocked {
+            tracing::warn!(
+                repo = %self.repo,
+                "skipping C++ cache candidate: collection blocked by unindexed entry"
+            );
             return Ok(());
         }
         // A surviving macOS descendant can retain a pathname grant after
@@ -357,19 +361,43 @@ impl CxxStore {
         };
         let bytes = match moved() {
             Ok(bytes) if bytes <= self.limit => bytes,
-            other => {
+            Ok(bytes) => {
                 discard_unindexed(&path);
-                return other.map(|_| ());
+                return Err(io::Error::other(format!(
+                    "C++ cache ({bytes} bytes) exceeds store limit ({} bytes)",
+                    self.limit
+                )));
+            }
+            Err(error) => {
+                discard_unindexed(&path);
+                return Err(error);
             }
         };
         index.records.push(Record {
-            id,
+            id: id.clone(),
             repo: self.repo.clone(),
             tree: tree.into(),
             bytes,
             main: None,
         });
-        self.save(&mut index.records)
+        self.save(&mut index.records)?;
+        if index.records.iter().any(|r| r.id == id) {
+            tracing::info!(
+                repo = %self.repo,
+                %tree,
+                bytes,
+                "published C++ cache candidate"
+            );
+        } else {
+            tracing::warn!(
+                repo = %self.repo,
+                %tree,
+                bytes,
+                reason = "C++ cache evicted on publication",
+                "skipping C++ cache candidate"
+            );
+        }
+        Ok(())
     }
 }
 

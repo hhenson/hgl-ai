@@ -461,6 +461,7 @@ dependencies = [
  "anyhow",
  "hgl-ai-kit",
  "regex",
+ "semver",
  "serde",
  "serde_json",
  "tempfile",
