@@ -89,13 +89,13 @@ async fn run(
 const AREAS: [(&str, &str); 3] = [
     (
         "kit",
-        include_str!("../../../../builder/plans/hgl-ai/kit/tests.toml"),
+        include_str!("../../../builder/plans/hgl-ai/kit/tests.toml"),
     ),
     (
         "contracts",
-        include_str!("../../../../builder/plans/hgl-ai/contracts/tests.toml"),
+        include_str!("../../../builder/plans/hgl-ai/contracts/tests.toml"),
     ),
-    ("builder", include_str!("../../../../builder/tests.toml")),
+    ("builder", include_str!("../../../builder/tests.toml")),
 ];
 
 /// The programs that `recipe` names for any platform, the steps that this one requires,
