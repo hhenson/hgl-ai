@@ -914,20 +914,19 @@ function landedView() {
 
 /** The timeline is read again when the task's document changes: state writes both. */
 async function readTimeline(key) {
-  const place = model.folded(state.docs, key);
-  const held = state.timeline;
-  if (held?.key === key && held.place === place && !(held.why && Date.now() > held.again)) return;
-  const before = state.timeline?.key === key ? state.timeline : { told: null };
-  state.timeline = { ...before, key, place };
-  const wanted = state.timeline;
+  const held = model.taskTimeline(state.docs, key, state.timeline);
+  if (held && !(held.why && Date.now() > held.again)) return;
+  const wanted = { key, place: model.folded(state.docs, key) };
+  state.timeline = wanted;
   try {
     const answer = await fetch(`api/timeline/${encodeURIComponent(key)}`);
     const body = await answer.json();
     if (!answer.ok) throw new Error(body.why);
-    Object.assign(wanted, { told: body, why: null });
+    wanted.told = body;
   } catch (e) {
-    Object.assign(wanted, { why: String(e.message ?? e), again: Date.now() + 5_000 });
+    wanted.why = String(e.message ?? e);
   }
+  wanted.again = Date.now() + 5_000;
   draw();
 }
 
@@ -977,7 +976,7 @@ function storyView(key, { rows, reviews, no_reviews: without }, row) {
 
 function taskView(key) {
   const row = model.task(state.docs, key, state.status);
-  const { told, why } = state.timeline?.key === key ? state.timeline : {};
+  const { told, why } = model.taskTimeline(state.docs, key, state.timeline) ?? {};
   const fact = (name, ...value) => h("div", null, h("dt", null, name), h("dd", null, ...value));
   return [
     back(),

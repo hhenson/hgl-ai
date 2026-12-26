@@ -356,6 +356,17 @@ export const task = (docs, key, status, locale = []) => {
 /** The place in the hub of the last event folded into a task: its timeline has it too. */
 export const folded = (docs, key) => docs[TASK + key]?.folded?.place ?? 0;
 
+/** The task stream and the timeline request can arrive in either order. */
+export function taskTimeline(docs, key, held) {
+  const place = folded(docs, key);
+  if (held?.key !== key || held.place !== place) return null;
+  if (held.why) return { why: held.why, again: held.again };
+  if (held.told && held.told.rows.at(-1)?.place !== place) {
+    return { why: "The timeline and task are out of sync. Trying again.", again: held.again };
+  }
+  return held;
+}
+
 const EVENTS = {
   "evt.bridge.seat": "Worker",
   "evt.bridge.turn": "Turn",

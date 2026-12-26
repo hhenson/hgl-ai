@@ -467,6 +467,37 @@ const event = (clock, kind, to, reason, summary) => ({
 const told = (steps) => steps.map((s) => [s.says, s.outcome, s.took === null ? null : model.length(s.took),
   s.waits.map((w) => `${model.length(w.ms)} ${w.for}`).join(", ")]);
 
+test("a refresh cannot lend a pause's start to a new wait or keep it live after withdrawal", () => {
+  const key = "demo.1";
+  const pause = { ...event("10:00", "coordinator.decision", "WAITING", "hold"), paused: true, place: 1 };
+  const cached = { key, place: 1, told: { rows: [pause], reviews: [] } };
+  for (const owner of [true, false]) {
+    const state = owner ? { name: "WAITING", for: "owner" } : { name: "QUEUED" };
+    const all = docs(task(1, state, { folded: { place: 2 } }));
+    if (owner) Object.assign(all, asks("q-1", "demo#1"));
+    const read = (held) => model.taskTimeline(all, key, held);
+    assert.equal(read(cached), null);
+    const pending = { key, place: 2 };
+    assert.equal(read(pending).told, undefined);
+    const stale = { ...pending, told: cached.told, again: NOW };
+    assert.deepEqual(read({ ...stale, why: "offline" }), { why: "offline", again: NOW });
+    for (const place of [1, 3]) {
+      const mismatch = read({ ...stale, told: { rows: [{ ...pause, place }] } });
+      assert.equal(mismatch.told, undefined);
+      assert.ok(mismatch.why);
+      assert.equal(mismatch.again, NOW);
+    }
+    const next = event("11:00", owner ? "coordinator.decision" : "forge.issue", state.name, state.for);
+    const fresh = { rows: [pause, { ...next, place: 2 }], reviews: [] };
+    const { rows, reviews } = read({ ...pending, told: fresh }).told;
+    const { rounds, spent } = model.story(rows, reviews, NOW, model.task(all, key, STATUS));
+    assert.deepEqual(told(rounds[0].steps), [
+      [owner ? "Waits for the owner’s answer" : "Not ready", "", owner ? "1 h" : null, "1 h Dispatch paused"],
+    ]);
+    assert.deepEqual(spent, [{ what: "Waiting", ms: (owner ? 2 : 1) * 3_600_000 }]);
+  }
+});
+
 test("withdrawal ends a pause or room wait even when re-entry has no state change", () => {
   const state = { name: "QUEUED", since: stamp("10:10") };
   const queue = { priority: false, created_at: "2026-12-20T00:00:00Z" };
