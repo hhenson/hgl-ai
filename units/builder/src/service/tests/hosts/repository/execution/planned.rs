@@ -643,7 +643,7 @@ async fn a_failed_merge_base_ends_ready_as_not_run_instead_of_skipping_strict() 
     repo.set_exec(base_exec).await;
     repo.give(&head);
     let ask = repo.ready_ask("demo", &next(), &head);
-    let demo = repo.build(ask, 2).await;
+    let demo = repo.build(ask, 1).await;
     assert_eq!(demo["base"], main);
     assert_eq!(demo["base_sha"], Value::Null);
     let dir = repo.site.worker.lane.log_dir(work(&demo)).unwrap();
@@ -662,7 +662,7 @@ async fn a_failed_merge_base_ends_ready_as_not_run_instead_of_skipping_strict() 
     git(&repo.origin, &["switch", "-q", "main"]);
     repo.give(&orphan_head);
     let ask = repo.ready_ask("demo", &next(), &orphan_head);
-    let orphan = repo.build(ask, 2).await;
+    let orphan = repo.build(ask, 1).await;
     assert_eq!(orphan["base"], Value::Null);
     let strict = orphan["steps"]
         .as_array()
