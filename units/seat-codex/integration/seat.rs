@@ -1473,28 +1473,20 @@ fn refused_calls_accept_broken_pipe_while_checking_exit_and_output() {
     assert!(forget.stderr.contains("usage"), "{}", forget.stderr);
 }
 
-#[cfg(target_os = "macos")]
-fn confined() -> bool {
-    #[link(name = "sandbox")]
-    unsafe extern "C" {
-        fn sandbox_check(
-            pid: libc::pid_t,
-            op: *const libc::c_char,
-            kind: libc::c_int,
-            ...
-        ) -> libc::c_int;
-    }
-    // SAFETY: null operation, no filter, our own PID.
-    unsafe { sandbox_check(libc::getpid(), std::ptr::null(), 0) == 1 }
-}
-
 /// hgl-ai#6055: after a first binding of a login was forgotten, `sessions/.forgotten` and
 /// `sessions/.ended` exist and cap's Seatbelt profile denies them. A turn for a second
 /// binding still starts and resumes with grants only for the login file and its own directory.
 #[cfg(target_os = "macos")]
 #[test]
 fn seatbelt_allows_a_second_binding_after_a_first_was_forgotten() {
-    if confined() {
+    let probe = Command::new("/usr/bin/sandbox-exec")
+        .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+        .output()
+        .unwrap();
+    if !probe.status.success() {
+        let err = String::from_utf8_lossy(&probe.stderr);
+        let nested = err.contains("sandbox_apply") || err.contains("Operation not permitted");
+        assert!(nested, "{err}");
         eprintln!("skipped: already in a sandbox");
         return;
     }

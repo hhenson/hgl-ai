@@ -159,23 +159,56 @@ pub fn write_tag(dir: &Path, tag: &Tag) -> io::Result<()> {
     save(&dir.join(TAG), &encode_tag(tag)?)
 }
 
-fn forgotten(login: &Path, b: &Binding, session: &str) -> bool {
-    let Ok(sessions) = open_dir(CWD, login).and_then(|l| open_dir(l, "sessions")) else {
-        return false;
+/// Open a directory for traversal without following links; Linux `O_PATH` needs only search permission.
+#[cfg(target_os = "linux")]
+const TRAVERSE: OFlags = OFlags::PATH
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+#[cfg(not(target_os = "linux"))]
+const TRAVERSE: OFlags = DIR;
+
+fn forgotten(login: &Path, b: &Binding, session: &str) -> io::Result<bool> {
+    let login = match openat(CWD, login, TRAVERSE, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(false),
+        Err(e) => return Err(e.into()),
     };
-    let Ok(dir) = open_dir(&sessions, ".forgotten") else {
-        return false;
+    let sessions = match openat(&login, "sessions", TRAVERSE, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let dir = match openat(&sessions, ".forgotten", TRAVERSE, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(false),
+        Err(e) => return Err(e.into()),
     };
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let Ok(fd) = openat(&dir, b.key().as_str(), flags, Mode::empty()) else {
-        return false;
+    let fd = match openat(&dir, b.key().as_str(), flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(false),
+        Err(e) => return Err(e.into()),
     };
     let mut file = fs::File::from(fd);
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return false;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("invalid forgotten mark"));
     }
     let mut text = String::new();
-    file.read_to_string(&mut text).is_ok() && text.lines().any(|l| l == session)
+    file.read_to_string(&mut text)?;
+    Ok(text.lines().any(|l| l == session))
+}
+
+fn sandbox_denied(e: &io::Error) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        e.raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        e.kind() == io::ErrorKind::PermissionDenied
+    }
 }
 
 /// The time and the session id in a rollout's file name.
@@ -267,13 +300,10 @@ pub fn resume(
     {
         return Ok(tag.id);
     }
-    match check_dir(&login.join("sessions/.forgotten")) {
-        Ok(()) => {
-            if forgotten(login, b, session) {
-                return Err(Refusal::new("forgotten", "the session was forgotten"));
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+    match forgotten(login, b, session) {
+        Ok(true) => return Err(Refusal::new("forgotten", "the session was forgotten")),
+        Ok(false) => {}
+        Err(e) if sandbox_denied(&e) => {}
         Err(e) => return Err(Refusal::io("binding", e)),
     }
     Err(Refusal::new(
@@ -296,8 +326,8 @@ pub struct Exported {
 pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Exported, Refusal> {
     let dir = checked_dir(login, b).map_err(|e| Refusal::io("binding", e))?;
     check_dir(&login.join("sessions/.forgotten")).map_err(|e| Refusal::io("binding", e))?;
-    if forgotten(login, b, session)
-        && read_tag(&dir).is_none_or(|t| t.name != session && t.id != session)
+    if read_tag(&dir).is_none_or(|t| t.name != session && t.id != session)
+        && forgotten(login, b, session).map_err(|e| Refusal::io("binding", e))?
     {
         return Err(Refusal::new("forgotten", "the session was forgotten"));
     }
@@ -1216,7 +1246,7 @@ mod tests {
                     fs::set_permissions(dir.join(inner), fs::Permissions::from_mode(mode)).unwrap();
                     assert!(forget(login, &b, kept, at(0)).expect(&case), "{case}");
                     assert!(!dir.exists(), "{case}");
-                    assert!(forgotten(login, &b, "one"), "{case}");
+                    assert!(forgotten(login, &b, "one").unwrap(), "{case}");
                     let ended = ended_dir(login).read_dir().map_or(0, |d| d.count());
                     assert_eq!(ended, usize::from(kept), "{case}");
                 }
@@ -1454,6 +1484,37 @@ mod tests {
         assert_eq!(err.code, None);
         let why = err.error;
         assert!(why.starts_with("the binding's directory:"), "{why}");
+    }
+
+    /// Search-only (`0100`) `sessions` or `sessions/.forgotten` never turns a `forgotten`
+    /// refusal into `no-session`: Linux traverses via `O_PATH`, and macOS surfaces the
+    /// directory-read error rather than hiding the mark.
+    #[test]
+    fn search_only_forgotten_dirs_never_hide_a_forgotten_mark() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = binding();
+        let tag = import(login, &b, BUNDLE, Level::Full, "m", "1", "m").unwrap();
+        assert!(forget(login, &b, true, at(0)).unwrap());
+        let dir = binding_dir(login, &b);
+        let out = root.path().join("export");
+
+        for target in [login.join("sessions/.forgotten"), login.join("sessions")] {
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o100)).unwrap();
+            let res = resume(login, &b, &dir, &tag.name, "m").unwrap_err();
+            let exp = export(login, &b, &tag.name, &out).unwrap_err();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(res.code, Some("forgotten"), "{}", target.display());
+                assert_eq!(exp.code, Some("forgotten"), "{}", target.display());
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                assert_eq!(res.code, None, "{}", target.display());
+                assert_eq!(exp.code, None, "{}", target.display());
+            }
+        }
     }
 
     #[test]
