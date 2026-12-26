@@ -523,8 +523,8 @@ impl Step {
         self.env.contains_key("HGL_AI_REQUIRES_BASE")
     }
 
-    /// A strict comparison is skipped on an unbased iteration. A `fallback`
-    /// one still runs its own documented comparison there.
+    /// A strict comparison is skipped when the build has no comparison base.
+    /// A `fallback` one still runs its own documented comparison there.
     pub fn skip_without_base(&self) -> bool {
         self.env
             .get("HGL_AI_REQUIRES_BASE")
