@@ -106,6 +106,10 @@ impl Gate<'_> {
 }
 
 impl TrainFailure {
+    pub(crate) fn failed_id(&self) -> &str {
+        self.run.as_ref().map_or(&self.build, |(id, _)| id)
+    }
+
     /// Recheck the failed upper bound even after a passing probe.
     pub(crate) async fn evidence(&self, hub: &dyn Hub) -> Result<Value> {
         let build = hub

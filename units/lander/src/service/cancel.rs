@@ -97,25 +97,14 @@ impl Work {
         jobs: &TrainJobs,
         answers: &plan::Asked,
         stop: Option<(&str, chrono::Duration)>,
-    ) -> Result<bool> {
+    ) -> Result<Option<BTreeSet<String>>> {
         let tip = &gate.tip().merge;
         let base = &gate.members[0].staged.main;
         ensure!(
             answers.keys().all(|id| jobs.contains_key(id)),
             "missing train request record"
         );
-        let tag = plan::request_tag(&gate.request()?, gate.after());
-        let prefix = format!("gate-{tag}-");
-        for (id, job) in jobs {
-            ensure!(
-                crate::builds::valid_id(&job.build)
-                    && gate.platforms.contains(&job.platform)
-                    && id.strip_prefix(&prefix).is_some_and(|digest| {
-                        digest.len() == 24 && digest.starts_with(&job.build[16..])
-                    }),
-                "invalid train request record"
-            );
-        }
+        gate.check_jobs(jobs)?;
         let owns = |b: &Value| {
             let req = &b["asked"]["request"];
             let body = &req["body"];
@@ -140,8 +129,15 @@ impl Work {
             .await?;
         let mut tests = BTreeSet::new();
         let mut pending = false;
+        // Documents can precede the events. Return every failed ID so
+        // isolation cannot attribute the gate from only the first event.
+        let mut failed = BTreeSet::new();
         let mut observe = |b: &Value| -> Result<bool> {
             Ok(match b["status"].as_str() {
+                Some("fail") if b["replaced"].is_null() => {
+                    failed.insert(b["id"].as_str().context("missing failed build")?.to_owned());
+                    false
+                }
                 Some("fail" | "stopped" | "not-run") => false,
                 Some("pass") => {
                     if b["test"].is_object() {
@@ -198,7 +194,7 @@ impl Work {
             self.stop(h, reason, owns, wait).await?;
         }
         if tests.is_empty() {
-            return Ok(!pending);
+            return Ok((!pending).then_some(failed));
         }
         let runs = self
             .runs
@@ -230,12 +226,15 @@ impl Work {
             );
             match r["status"].as_str() {
                 Some("pass" | "fail" | "stopped" | "not-run") => {
+                    if r["status"] == "fail" && r["replaced"].is_null() {
+                        failed.insert(r["id"].as_str().context("missing failed run")?.to_owned());
+                    }
                     finished.insert(build.to_owned());
                 }
                 _ => pending = true,
             }
         }
-        Ok(!pending && tests == finished)
+        Ok((!pending && tests == finished).then_some(failed))
     }
 
     // Read each bucket once, then its changes. A gate failure concerns every

@@ -77,6 +77,11 @@ impl Train {
         let train: Self = serde_json::from_value(value)?;
         let land = &train.land;
         let mut prs = BTreeSet::new();
+        let mut merges = BTreeSet::new();
+        ensure!(
+            land.members.iter().all(|m| merges.insert(&m.merge)),
+            "duplicate train merge"
+        );
         ensure!(
             land.members.len() >= 2 && land.members.iter().all(|m| prs.insert(m.pr)),
             "a train needs at least two distinct pull requests and no repeats"

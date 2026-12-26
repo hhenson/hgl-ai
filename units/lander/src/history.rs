@@ -421,16 +421,26 @@ pub(crate) async fn task_now(
     repo: &str,
     pr: u64,
 ) -> Result<Option<u64>> {
-    let pulls = pulls_now(hub, history, repo, pr).await?;
+    Ok(task_through(
+        &pulls_now(hub, history, repo, pr).await?,
+        repo,
+        pr,
+        u64::MAX,
+    )
+    .task())
+}
+
+/// The task as of a confirmed push. Later edits can name a different task.
+pub(crate) fn task_through(pulls: &[Message], repo: &str, pr: u64, through: u64) -> Pull {
     let mut pull = Pull::default();
-    for m in &pulls {
+    for m in pulls.iter().filter(|m| m.place.seq <= through) {
         if let Some((name, new)) = Pull::of(m)
             && name == (repo.to_owned(), pr)
         {
             pull.add(&new);
         }
     }
-    Ok(pull.task())
+    pull
 }
 
 /// [seats] from these states of the bridge's stream and of EVT. `None`: EVT is not, or no

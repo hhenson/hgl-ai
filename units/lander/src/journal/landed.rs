@@ -1,5 +1,5 @@
 //! Recreate the event after a restart solely from the saved attempt.
-use super::{Outcome, Record};
+use super::{Outcome, Record, attempt};
 use anyhow::{Result, ensure};
 use hgl_ai_kit::{Draft, hub::Seat};
 use serde_json::{Value, json};
@@ -11,11 +11,61 @@ pub(crate) fn landed_id(repo: &str, pr: u64, merge: &str) -> String {
     format!("merged-{}", &digest[..24])
 }
 
+pub(super) fn visit_bound(train: &attempt::Train) -> Result<&attempt::Bound> {
+    let mut bounds = train
+        .land
+        .evidence
+        .hub
+        .iter()
+        .filter(|b| b.stream == "EVT" && b.subject == "evt.forge.pr");
+    let Some(bound) = bounds.next() else {
+        anyhow::bail!("train lacks the Forge event bound")
+    };
+    ensure!(bounds.next().is_none(), "ambiguous Forge event bound");
+    Ok(bound)
+}
+
+/// The identity comes from the atomic mark. The entry and task must
+/// come from the decision or independent evidence of that same push.
+pub(super) fn remaining<'a>(
+    train: &attempt::Train,
+    index: usize,
+    entries: impl Iterator<Item = (Option<u64>, Option<&'a str>)>,
+) -> Result<Value> {
+    let bound = visit_bound(train)?;
+    let suffix = &train.land.members[index + 1..];
+    let mut members = Vec::new();
+    for (member, (issue, request)) in suffix.iter().zip(entries) {
+        let mut row = json!({"pr":member.pr,"head":member.head,"merge_commit":member.merge});
+        if let Some(task) = issue {
+            ensure!(task != 0 && task != member.pr, "invalid train task");
+            row["issue"] = json!(task);
+        }
+        if let Some(id) = request {
+            ensure!(hgl_ai_kit::hub::is_id(id), "invalid train entry");
+            row["request"] = json!(id);
+        }
+        members.push(row);
+    }
+    ensure!(
+        !members.is_empty() && members.len() == suffix.len(),
+        "incomplete train suffix"
+    );
+    Ok(json!({"created":bound.created,"after":bound.after,"members":members}))
+}
+
 impl Record {
     pub(super) fn events(&self) -> Result<Vec<Draft>> {
         let mut events = Vec::new();
-        for member in self.prefix() {
+        for (i, member) in self.prefix().enumerate() {
             let mut body = json!({"units":[],"mark":"rules"});
+            if let Some(saved) = self.train.as_ref().filter(|s| s.remaining) {
+                let later = self
+                    .asks()
+                    .skip(i + 1)
+                    .map(|ask| (ask.issue, Some(ask.request.as_str())));
+                body["train_remaining"] = remaining(&saved.attempt, i, later)?;
+            }
             if let Some(review) = Self::landed_review(&member.ask, &member.review)? {
                 body["review"] = review;
             }

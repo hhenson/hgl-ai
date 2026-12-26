@@ -8,6 +8,9 @@ pub(super) struct SavedTrain {
     pub prefix: Vec<Reviewed>,
     /// Earlier and later PR of each pair that touched the same path.
     pub overlaps: Vec<[u64; 2]>,
+    /// Keep any pre-upgrade decision's event bodies unchanged on replay.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remaining: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -79,10 +82,90 @@ impl SavedTrain {
     }
 }
 
+impl TrainGate {
+    pub(crate) fn check_jobs(&self, jobs: &TrainJobs) -> Result<()> {
+        let tag = crate::plan::request_tag(&self.request()?, self.after());
+        let prefix = format!("gate-{tag}-");
+        ensure!(
+            jobs.iter()
+                .all(|(id, job)| crate::builds::valid_id(&job.build)
+                    && self.platforms.contains(&job.platform)
+                    && id.strip_prefix(&prefix).is_some_and(
+                        |digest| digest.len() == 24 && digest.starts_with(&job.build[16..])
+                    )),
+            "train jobs do not match the saved gate"
+        );
+        Ok(())
+    }
+}
+
+/// A recorded send owns the exact gate until all work is settled.
+pub(super) fn ownership(raw: &Value) -> Result<(Option<TrainGate>, TrainJobs)> {
+    let gate = TrainGate::read(raw)?;
+    let jobs: TrainJobs = if let Some(gate) = &gate {
+        let jobs: TrainJobs = part(raw, "train_jobs")?.context("missing train_jobs")?;
+        gate.check_jobs(&jobs)?;
+        jobs
+    } else {
+        ensure!(raw.get("train_jobs").is_none(), "train jobs without a gate");
+        TrainJobs::new()
+    };
+    if let Some(sent) = raw.get("train_sent") {
+        ensure!(
+            gate.is_some()
+                && sent["train_gate"] == raw["train_gate"]
+                && sent["train_jobs"] == raw["train_jobs"],
+            "train ownership differs from the saved send"
+        );
+    }
+    Ok((gate, jobs))
+}
+
+pub(super) fn check_answers(
+    gate: Option<&TrainGate>,
+    jobs: &TrainJobs,
+    answers: &crate::plan::Asked,
+) -> Result<()> {
+    let owner = gate.map(TrainGate::request).transpose()?;
+    ensure!(
+        answers
+            .iter()
+            .all(|(id, (request, _))| jobs.contains_key(id) && Some(request) == owner.as_ref()),
+        "train reply has no matching request"
+    );
+    Ok(())
+}
+
 impl Record {
-    /// A singleton releases its gate before dispatch. A multi-member
-    /// dispatch keeps it through publication, even after the push is
-    /// known to have landed. Losing either half requires repair from Git.
+    /// A later dispatch replaces this record. Keep the exact pairs beside
+    /// the queue, keyed by the landed tip, before retiring the decision.
+    pub(super) async fn archive_overlaps(&self, h: &dyn Hub) -> Result<()> {
+        let Some(saved) = &self.train else {
+            return Ok(());
+        };
+        if saved.overlaps.is_empty() {
+            return Ok(());
+        }
+        let land = &saved.attempt.land;
+        let key = format!(
+            "doc.lander.overlaps.{}.{}",
+            queue::token(&self.ask.repo)?,
+            land.tip
+        );
+        let members: Vec<_> = land
+            .members
+            .iter()
+            .map(|m| json!({"pr":m.pr,"head":m.head,"visit":m.visit,"merge":m.merge}))
+            .collect();
+        write_once(
+            h,
+            &key,
+            json!({"repo":self.ask.repo,"tip":land.tip,"members":members,"pairs":saved.overlaps}),
+        )
+        .await
+    }
+
+    /// Keep the gate through publication, even after a confirmed push.
     pub(super) fn check_train_gate(&self, gate: Option<&TrainGate>) -> Result<()> {
         if !self.outstanding() {
             // A later gate can coexist with the previous settled record.
@@ -90,6 +173,16 @@ impl Record {
         }
         let (saved, gate) = match (&self.train, gate) {
             (None, None) => return Ok(()),
+            (None, Some(gate))
+                if gate.search.is_none()
+                    && gate.platforms == self.unit.platforms
+                    && gate.members.len() == 1
+                    && gate.members[0].request == self.ask.request
+                    && gate.tip() == &self.staged
+                    && self.over.is_none() =>
+            {
+                return Ok(());
+            }
             (Some(saved), Some(gate)) => (saved, gate),
             _ => anyhow::bail!("outstanding attempt and train gate disagree"),
         };
@@ -239,9 +332,7 @@ impl Journal {
                 next.search = None;
             }
         }
-        kept.train_gate = Some(next);
-        kept.train_answers.clear();
-        kept.train_jobs.clear();
+        kept.replace_gate((kept.refusal.is_none() || next.members.len() > 1).then_some(next));
         self.save(kept).await?;
         self.state_refusal().await
     }
@@ -339,7 +430,6 @@ impl Journal {
         let final_review = reviewed.pop().context("missing final review")?;
         let (train, message) = if reviewed.is_empty() {
             // A one-member train still uses the single-landing contract.
-            kept.train_gate = None;
             let entry = entries.pop().context("missing member")?;
             let land = Land {
                 pr: tip.pr,
@@ -369,6 +459,7 @@ impl Journal {
                 attempt,
                 prefix: reviewed,
                 overlaps,
+                remaining: true,
             };
             (Some(Box::new(saved)), message)
         };

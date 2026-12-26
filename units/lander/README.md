@@ -705,19 +705,24 @@ For a single repository target the gate preview keeps the tip under
 covers every member path, then asks once per platform. Members that need
 different triggers (pull request or nightly) use separate gates. A change
 to `recipe.toml` or `tests.toml` lands alone. Later arrivals wait in the
-next train. The journal saves each request before sending and
-the reply separately. A main move waits for the old builds and release
-tests, including automatic retries, before gating the restacked tip.
-A withdrawal can stop that work. Later arrivals stay behind the survivors.
+next train. The journal saves each request before sending and the reply
+separately. A second copy of the gate and job IDs (`train_sent`) protects
+the tip ref during queue repair. A main move waits for the old builds and
+release tests, including automatic retries. A withdrawal can stop that
+work. A fenced miss keeps the same group for revalidation.
 
-A failed step naming one member's unit or crate, or a test naming its
-changed file, returns that ask with the failing build or test ID. Shared
-or unknown ownership starts a search. The journal pins the full group,
-the passing and failing prefix lengths and the failed work revisions.
+Wait for every failed sibling's evidence before attributing a failure.
+A step naming one member's unit or crate, or a complete set of failures
+naming only its changed files, returns that ask with the build or test ID.
+A non-run ends the routing ask with `build_not_run` and the available IDs.
+A conflict on main ends the ask. A conflict only with a predecessor waits.
+
+Shared or unknown ownership starts a search. The journal pins the group,
+the passing and failing prefix lengths and the work revisions behind both.
 The gate tests a prefix halfway between those bounds against published
 main. A probe never lands. Once the bounds differ by one, the lander
 returns that member and gates the survivors together. A changed base,
-visit or membership invalidates the search.
+visit, membership or bound invalidates the search.
 
 The gate preview stops with the pass pinned. An integration test can
 also exercise dispatch against a scripted receiver. It refreshes every
@@ -738,6 +743,17 @@ An incomplete chain stays pending. Publication resumes in member order
 with each merge's original event ID and the common tip as `resulting_main`.
 For `set-aside` the outcome covers the push. After a miss only the named
 entry leaves the queue.
+
+Each nonfinal rules event carries `train_remaining` (#6065). It lists the
+later members in order with the saved Forge PR event bound. Renewal uses
+the original decision or a published suffix when available. From Git
+alone the entry IDs are unknown. Omit them and verify tasks against Forge
+history through that bound. Older decisions finish in their original
+shape. Roll out Coordinator before enabling emission.
+
+Before retiring a landed decision with shared paths, save the PR pairs
+and each member's head, visit and merge in the immutable private document
+`doc.lander.overlaps.<repo>.<tip>` for the later review (#6020).
 
 ### A gate on top of those ahead
 

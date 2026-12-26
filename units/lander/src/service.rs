@@ -2305,6 +2305,44 @@ impl Lander {
         Ok(Some(UNREAD.into()))
     }
 
+    async fn fresh_decision(
+        &self,
+        lane: &mut Lane,
+        ask: &LandAsk,
+        view: &mut View,
+        judged: &Judged,
+    ) -> Result<bool> {
+        if view.extend(self.hub.as_ref(), self.newest().await?).await? {
+            return Ok(false);
+        }
+        if self.unsure(lane, ask, judged).await?.is_some() {
+            lane.unread = true;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    async fn terminal(
+        &self,
+        r: &Repo,
+        s: &Settings,
+        ask: &LandAsk,
+        judged: &Judged,
+        end: End,
+        why: &str,
+    ) -> Result<Next> {
+        let mut body = refused(ask, end, why, judged.main.as_deref());
+        let lacked = judged.standing.lacked();
+        if !lacked.is_empty() {
+            body["ids"] = json!(lacked);
+        }
+        ensure!(
+            schema::accepts("evt.lander.refused.v1", &body),
+            "invalid refusal"
+        );
+        self.refuse(r, s, ask, body).await
+    }
+
     async fn consider(
         &self,
         lane: &mut Lane,
@@ -2506,27 +2544,11 @@ impl Lander {
             lane.told.insert(ask.request.clone(), said);
         }
         // An end and a landing both rest on the whole record so far.
-        let through = self.newest().await?;
-        if view.extend(self.hub.as_ref(), through).await? {
-            // Saving that fact wakes this loop.
-            return Ok(Next::Waits);
-        }
-        // The other asks have their turn first. The next round follows at once and says why.
-        if self.unsure(lane, ask, &judged).await?.is_some() {
-            lane.unread = true;
+        if !self.fresh_decision(lane, ask, &mut view, &judged).await? {
             return Ok(Next::Waits);
         }
         if let Some((end, why)) = end {
-            let mut body = refused(ask, end, &why, judged.main.as_deref());
-            let lacked = judged.standing.lacked();
-            if !lacked.is_empty() {
-                body["ids"] = json!(lacked);
-            }
-            ensure!(
-                schema::accepts("evt.lander.refused.v1", &body),
-                "invalid refusal"
-            );
-            return self.refuse(r, s, ask, body).await;
+            return self.terminal(r, s, ask, &judged, end, &why).await;
         }
         self.land(lane, r, s, ask, asked, &view, judged, body, place)
             .await
@@ -2601,6 +2623,41 @@ impl Lander {
             return Err(e);
         }
         Ok(Next::Again)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decision_gate<'a>(
+        s: &'a Settings,
+        asked: Result<&'a Asked, &'a str>,
+        view: &'a View,
+        scope: &'a [&'a str],
+        full_repo: &'a str,
+        unit: &'a str,
+        rows: &'a Value,
+        work: &'a Works,
+        hold_labels: &'a dyn Fn() -> Vec<String>,
+        news: &'a dyn Fn() -> bool,
+        held: &'a dyn Fn() -> LocalBoxFuture<'a, Result<()>>,
+    ) -> Gate<'a> {
+        Gate {
+            asked,
+            events: &view.events,
+            passed: &view.passed,
+            settings: &s.landing,
+            scope,
+            full_repo,
+            issues: &view.issues,
+            risk_wait: seconds(s.figures.risk_seconds),
+            hold_labels,
+            limits: s.figures.review(),
+            unit,
+            rows: Some(rows),
+            checks: s.checks.as_deref(),
+            work,
+            revoked: &|_, _| false,
+            news,
+            held,
+        }
     }
 
     /// Read git, the settings, the evidence and the gate. It writes only the
@@ -2767,25 +2824,21 @@ impl Lander {
             Err(e) => Err(e),
         };
         let scope: Vec<_> = j.scope.iter().map(String::as_str).collect();
-        let judge = Gate {
+        let full = s.full(&ask.repo);
+        let holds = || s.hold_labels.clone();
+        let judge = Self::decision_gate(
+            s,
             asked,
-            events: &view.events,
-            passed: &view.passed,
-            settings: &s.landing,
-            scope: &scope,
-            full_repo: &s.full(&ask.repo),
-            issues: &view.issues,
-            risk_wait: seconds(s.figures.risk_seconds),
-            hold_labels: &|| s.hold_labels.clone(),
-            limits: s.figures.review(),
-            unit: &unit,
-            rows: Some(&j.rows),
-            checks: s.checks.as_deref(),
-            work: &j.work,
-            revoked: &|_, _| false,
-            news: &|| false,
-            held: &|| Box::pin(async { Ok(()) }),
-        };
+            view,
+            &scope,
+            &full,
+            &unit,
+            &j.rows,
+            &j.work,
+            &holds,
+            &|| false,
+            &|| Box::pin(async { Ok(()) }),
+        );
         j.standing = judge
             .standing(
                 self.hub.as_ref(),
@@ -3530,30 +3583,26 @@ impl Lander {
                 Ok(())
             })
         };
-        let gate = Gate {
-            asked,
-            events: &view.events,
-            passed: &view.passed,
-            settings: &s.landing,
-            scope: &scope,
-            full_repo: &s.full(&ask.repo),
-            issues: &view.issues,
-            risk_wait: seconds(s.figures.risk_seconds),
-            // Of now, at each check: an owner's new hold stops this attempt.
-            hold_labels: &|| self.settings.current().hold_labels,
-            limits: s.figures.review(),
-            unit,
-            rows: Some(&judged.rows),
-            checks: s.checks.as_deref(),
-            work: &judged.work,
-            revoked: &|_, _| false,
-            news: &|| {
-                let heard = r.heard.lock().expect("heard");
-                let new = |m: &Message| m.place.seq > view.through && view.concerns(m);
-                heard.iter().flatten().any(new)
-            },
-            held: &held,
+        let full = s.full(&ask.repo);
+        let holds = || self.settings.current().hold_labels;
+        let news = || {
+            let heard = r.heard.lock().expect("heard");
+            let new = |m: &Message| m.place.seq > view.through && view.concerns(m);
+            heard.iter().flatten().any(new)
         };
+        let gate = Self::decision_gate(
+            s,
+            asked,
+            view,
+            &scope,
+            &full,
+            unit,
+            &judged.rows,
+            &judged.work,
+            &holds,
+            &news,
+            &held,
+        );
         // The forge can take long to answer, so a drop finds the slot free meanwhile. The
         // lease is kept, and all that can have changed is looked at again below.
         let proving = {

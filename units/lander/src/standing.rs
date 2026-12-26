@@ -60,6 +60,10 @@ impl Unmet {
         }
     }
 
+    pub(crate) fn missing_id(&self) -> Option<&str> {
+        self.lacked.as_deref()
+    }
+
     pub(crate) fn gate_failed(&self) -> bool {
         self.end.is_some_and(|end| end.failure == "build_failed")
     }

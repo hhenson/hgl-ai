@@ -1097,7 +1097,7 @@ impl Sorter<'_> {
             ensure!(whole && own, "its ask does not stay as it was");
             Ok(record)
         });
-        let none = raw.get("attempt").is_some_and(Value::is_null);
+        let none = raw.get("attempt").is_some_and(Value::is_null) && !known.values().any(|k| k.own);
         if let Err(e) = &record
             && !none
         {
@@ -1252,7 +1252,7 @@ impl Sorter<'_> {
         kept.train
             .retain(|member| asks.iter().any(|ask| ask.request == member.request));
         if landed.is_some() {
-            kept.train_gate = None;
+            kept.replace_gate(None);
         }
         kept.queue = Queue::of(repo, asks, accepted, dropping);
         kept.attempt = record;
@@ -1319,16 +1319,34 @@ impl Sorter<'_> {
         );
         // A pinned gate can still own work even if one of its asks was lost.
         // Keep the whole decision until it is settled.
-        match TrainGate::read(raw) {
-            Ok(gate) => kept.train_gate = gate,
-            Err(e) => dropped.push(format!("train_gate: {e:#}")),
-        }
-        // Do not lose the IDs of work still in flight during a repair.
-        if kept.train_gate.is_some() {
-            kept.train_jobs = part(raw, "train_jobs")?.unwrap_or_default();
-        }
-        match part(raw, "train_answers") {
-            Ok(Some(replies)) => kept.train_answers = replies,
+        (kept.train_gate, kept.train_jobs) = match train::ownership(raw) {
+            Ok(pair) => pair,
+            Err(e) => {
+                dropped.push(format!("train_gate: {e:#}"));
+                let sent = raw
+                    .get("train_sent")
+                    .context("cannot release unverified train work")?;
+                let pair = train::ownership(sent)?;
+                ensure!(!pair.1.is_empty(), "missing saved train work");
+                pair
+            }
+        };
+        match part::<crate::plan::Asked>(raw, "train_answers") {
+            Ok(Some(mut replies)) => {
+                let original = replies.len();
+                let owner = kept
+                    .train_gate
+                    .as_ref()
+                    .map(TrainGate::request)
+                    .transpose()?;
+                replies.retain(|id, (request, _)| {
+                    kept.train_jobs.contains_key(id) && owner.as_ref() == Some(request)
+                });
+                if original != replies.len() {
+                    dropped.push("train_answers: no matching request".into());
+                }
+                kept.train_answers = replies;
+            }
             Ok(None) => {}
             Err(e) => dropped.push(format!("train_answers: {e:#}")),
         }
@@ -1661,58 +1679,129 @@ impl Sorter<'_> {
                 return Ok(None);
             }
         }
+        // Losing a queue row does not invalidate the saved judgements.
+        // Use them only for the exact accepted mark, including its evidence.
+        let saved = self.attempt(attempt).ok().filter(|record| {
+            record.outstanding() && record.train.as_ref().is_some_and(|t| t.attempt == train)
+        });
+        let events = saved.as_ref().map(Record::events).transpose()?;
+        let mut prior = Vec::new();
+        for m in &train.land.members {
+            prior.push(self.hub.fetch(&landed_id(repo, m.pr, &m.merge)).await?);
+        }
+        // An already published suffix proves the original entry even
+        // after the queue and decision have gone. Check the whole suffix
+        // against the mark below before carrying out any part of the plan.
+        let published = prior
+            .iter()
+            .enumerate()
+            .find_map(|(i, m)| m.as_ref()?.body.get("train_remaining").map(|v| (i, v)));
+        let legacy = prior
+            .first()
+            .and_then(Option::as_ref)
+            .is_some_and(|m| m.body.get("train_remaining").is_none());
+        let mut entries = Vec::new();
+        for (i, member) in train.land.members.iter().enumerate() {
+            if let Some(record) = &saved {
+                let ask = record
+                    .asks()
+                    .nth(i)
+                    .context("missing saved member")?
+                    .clone();
+                entries.push((ask.clone(), Some(ask.request)));
+                continue;
+            }
+            let pr = member.pr;
+            let id = landed_id(repo, pr, &member.merge);
+            let mut ask = LandAsk::named(repo, &id, &json!({"pr":pr,"head":member.head}))
+                .context("invalid train member")?;
+            let mut request = None;
+            if let Some((start, suffix)) = published.filter(|(start, _)| i > *start) {
+                let row = &suffix["members"][i - start - 1];
+                ask.issue = row["issue"].as_u64();
+                request = row["request"].as_str().map(str::to_owned);
+            } else if let Some(event) = &prior[i] {
+                ask.issue = event.env.about.as_ref().and_then(|a| a.issue);
+            } else {
+                // Never take the current queue's task or request. Even the
+                // same head may have returned in another task lifetime.
+                let bound = landed::visit_bound(&train)?;
+                history::same_evt(self.hub.as_ref(), bound.created).await?;
+                r.history.lock().await.configure(r.figures);
+                let facts = history::pulls_now(self.hub.as_ref(), r.history, repo, pr).await?;
+                let heads: Vec<_> = facts
+                    .iter()
+                    .filter(|m| m.place.seq <= bound.after)
+                    .filter_map(|m| Told::of(m, repo))
+                    .filter_map(|(n, told)| (n == pr).then_some(told))
+                    .collect();
+                ensure!(
+                    Told::newest(&heads) == Some(member.head.as_str()),
+                    "unproved head for train member #{pr}"
+                );
+                let pull = history::task_through(&facts, repo, pr, bound.after);
+                ensure!(
+                    pull.task().is_some() || pull.told().flatten().is_some(),
+                    "unproved task for train member #{pr}"
+                );
+                ask.issue = pull.task().filter(|task| *task != pr);
+            }
+            entries.push((ask, request));
+        }
+
         let mut prefix = Vec::new();
-        for (base, member) in train.steps() {
+        for (i, (base, member)) in train.steps().enumerate() {
             let (pr, merge) = (member.pr, &member.merge);
             let id = landed_id(repo, pr, merge);
-            let prior = self.hub.fetch(&id).await?;
-            let about = json!({"pr":pr,"head":member.head});
-            let mut ask = known
-                .values()
-                .filter_map(|k| k.ask.as_ref())
-                .find(|a| a.pr == pr && a.head == member.head)
-                .cloned()
-                .or_else(|| LandAsk::named(repo, &id, &about))
-                .context("the mark names no change")?;
+            let ask = &entries[i].0;
             let moved = json!({"previous_main":base,"merge_commit":merge,"resulting_main":tip});
-            let event = if let Some(m) = prior {
+            let body = if let Some(events) = &events {
+                events[i].body.clone()
+            } else {
+                let mut body = if let Some(m) = &prior[i] {
+                    m.body.clone()
+                } else {
+                    let units = if merge == tip {
+                        follow::touched(&r.remotes.ws, r.file, repo, (&train.land.base, tip))
+                            .await?
+                    } else {
+                        Vec::new()
+                    };
+                    json!({"merge":moved,"units":units,"mark":"rules"})
+                };
+                body.as_object_mut()
+                    .context("invalid train event")?
+                    .remove("train_remaining");
+                if !legacy && merge != tip {
+                    let later = entries[i + 1..]
+                        .iter()
+                        .map(|(a, request)| (a.issue, request.as_deref()));
+                    body["train_remaining"] = landed::remaining(&train, i, later)?;
+                }
+                body
+            };
+            ensure!(
+                body["merge"] == moved
+                    && body["mark"] == "rules"
+                    && schema::accepts("evt.lander.landed.v1", &body),
+                "invalid train event {id}"
+            );
+            let event = if let Some(m) = &prior[i] {
                 ensure!(
                     m.place.stream == hub::EVENTS
                         && m.env.sender == "lander"
                         && m.env.kind == "evt.lander.landed"
-                        && m.body["mark"] == "rules"
-                        && m.body["merge"] == moved
-                        && m.env
-                            .about
-                            .as_ref()
-                            .is_some_and(|a| a.repo.as_deref() == Some(repo)
-                                && a.pr == Some(pr)
-                                && a.head.as_ref() == Some(&member.head)),
+                        && m.env.v == 1
+                        && m.env.about == Some(ask.about())
+                        && m.body == body,
                     "conflicting train event {id}"
                 );
                 None
             } else {
-                r.history.lock().await.configure(r.figures);
-                if let Some(task) =
-                    history::task_now(self.hub.as_ref(), r.history, repo, pr).await?
-                {
-                    ask.issue = Some(task).filter(|task| *task != pr);
-                }
-                // Name the deployed versions once, at the common tip.
-                let units = if merge == tip {
-                    follow::touched(&r.remotes.ws, r.file, repo, (&train.land.base, tip)).await?
-                } else {
-                    Vec::new()
-                };
-                let body = json!({"merge":moved,"units":units,"mark":"rules"});
-                ensure!(
-                    schema::accepts("evt.lander.landed.v1", &body),
-                    "invalid landed event"
-                );
                 Some(body)
             };
             prefix.push(Settled {
-                ask,
+                ask: ask.clone(),
                 merge: merge.clone(),
                 event,
             });
@@ -1724,6 +1813,9 @@ impl Sorter<'_> {
             train.receiver == r.receiver,
             "train mark is from another receiver"
         );
+        if let Some(record) = saved {
+            record.archive_overlaps(self.hub.as_ref()).await?;
+        }
         let settled = prefix.pop().context("empty train")?;
         Ok(Some(Landed {
             prefix,
