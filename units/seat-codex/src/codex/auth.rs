@@ -7,7 +7,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
-use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
@@ -15,8 +15,8 @@ use std::path::Path;
 use hgl_ai_kit::adaptor::binding::Binding;
 use hgl_ai_kit::adaptor::stamp::sha256_hex;
 use rustix::fs::{
-    AtFlags, CWD, Dir, FileType, FlockOperation, Mode, OFlags, fchmod, flock, fstat, openat,
-    readlinkat, renameat, statat, unlinkat,
+    AtFlags, CWD, Dir, FileType, FlockOperation, Mode, OFlags, fchmod, flock, fstat, mkdirat,
+    openat, readlinkat, renameat, statat, unlinkat,
 };
 use rustix::io::{Errno, retry_on_intr};
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,9 @@ const BINDING_GEN: &str = ".hgl-auth-gen";
 /// whenever the latest credential propagation was incomplete and must be retried on
 /// the next `where`, `usage`, or `forget`.
 const PENDING: &str = ".auth.pending";
+/// Adaptor-owned staging directory (`<login>/.auth.staging`, mode 0700) holding
+/// temporary binding credential files outside `CODEX_HOME` during publication.
+const STAGING_DIR: &str = ".auth.staging";
 const MAX_META: u64 = 1024;
 const TMP_PREFIX: &str = ".auth.json.";
 
@@ -60,8 +63,6 @@ struct FileIdentity {
 struct PendingGen {
     id: String,
     staged_tmp: String,
-    #[serde(default)]
-    staged_in_login: bool,
     target_dev: u64,
     target_ino: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -275,7 +276,6 @@ fn install_with(login: &Path, bytes: &[u8], on_locked: impl FnOnce()) -> io::Res
     let report = sync_bindings(login_fd, login, bytes, Some(pending.id.as_str()));
     if report.failures == 0 {
         clear_pending_at(login_fd);
-        cleanup_staged_in_login(login_fd);
         Ok(())
     } else {
         let summary = report.summary();
@@ -295,7 +295,6 @@ pub(crate) fn sync_refreshed(login: &Path) -> io::Result<()> {
     let Some(bytes) = read_login_at(login_fd)? else {
         clear_pending_at(login_fd);
         clear_gen_at(login_fd);
-        cleanup_staged_in_login(login_fd);
         return Ok(());
     };
     if !has_token(&bytes) {
@@ -306,7 +305,6 @@ pub(crate) fn sync_refreshed(login: &Path) -> io::Result<()> {
     let report = sync_bindings(login_fd, login, &bytes, target_id.as_deref());
     if report.failures == 0 {
         clear_pending_at(login_fd);
-        cleanup_staged_in_login(login_fd);
         Ok(())
     } else {
         write_pending_at(login_fd, &digest);
@@ -327,7 +325,6 @@ pub(crate) fn retry_pending(login: &Path) -> io::Result<()> {
     let Some(bytes) = read_login_at(login_fd)? else {
         clear_pending_at(login_fd);
         clear_gen_at(login_fd);
-        cleanup_staged_in_login(login_fd);
         return Ok(());
     };
     if !has_token(&bytes) {
@@ -338,7 +335,6 @@ pub(crate) fn retry_pending(login: &Path) -> io::Result<()> {
     let report = sync_bindings(login_fd, login, &bytes, target_id.as_deref());
     if report.failures == 0 {
         clear_pending_at(login_fd);
-        cleanup_staged_in_login(login_fd);
         Ok(())
     } else {
         write_pending_at(login_fd, &digest);
@@ -518,20 +514,75 @@ fn read_gen_at(login: BorrowedFd<'_>) -> io::Result<Option<AuthGen>> {
     Ok(Some(parsed))
 }
 
-fn cleanup_staged_in_login(login_fd: BorrowedFd<'_>) {
-    let Ok(dir) = openat(login_fd, ".", DIR, Mode::empty()) else {
-        return;
+fn open_staging_dir_at(login_fd: BorrowedFd<'_>, create: bool) -> io::Result<Option<OwnedFd>> {
+    let created = if create {
+        match mkdirat(login_fd, STAGING_DIR, Mode::RWXU) {
+            Ok(()) => true,
+            Err(Errno::EXIST) => false,
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        false
     };
-    let Ok(entries) = Dir::read_from(&dir) else {
-        return;
+    let fd = match openat(login_fd, STAGING_DIR, DIR, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) if !create => return Ok(None),
+        Err(Errno::LOOP | Errno::NOTDIR) => {
+            return Err(io::Error::other("invalid auth staging directory"));
+        }
+        Err(e) => return Err(e.into()),
     };
-    for entry in entries.flatten() {
-        if let Ok(name) = entry.file_name().to_str()
-            && valid_tmp_name(name)
-        {
-            let _ = unlinkat(login_fd, name, AtFlags::empty());
+    if created {
+        fchmod(&fd, Mode::RWXU)?;
+    }
+    let st = fstat(&fd)?;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if FileType::from_raw_mode(st.st_mode as _) != FileType::Directory
+        || st.st_uid != uid
+        || (st.st_mode & 0o7777) != 0o700
+    {
+        return Err(io::Error::other("invalid auth staging directory"));
+    }
+    Ok(Some(fd))
+}
+
+fn verify_staged_if_present(
+    staging_fd: BorrowedFd<'_>,
+    name: &str,
+    target_dev: u64,
+    target_ino: u64,
+) -> io::Result<bool> {
+    match statat(staging_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => {
+            #[allow(clippy::unnecessary_cast)]
+            let matches = FileType::from_raw_mode(st.st_mode as _) == FileType::RegularFile
+                && st.st_dev as u64 == target_dev
+                && st.st_ino as u64 == target_ino;
+            if matches {
+                Ok(true)
+            } else {
+                Err(io::Error::other("unexpected staged credential file"))
+            }
+        }
+        Err(Errno::NOENT) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn unlink_staged_if_matching(
+    staging_fd: BorrowedFd<'_>,
+    name: &str,
+    target_dev: u64,
+    target_ino: u64,
+) -> io::Result<()> {
+    if verify_staged_if_present(staging_fd, name, target_dev, target_ino)? {
+        match unlinkat(staging_fd, name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => return Err(e.into()),
         }
     }
+    Ok(())
 }
 
 fn clear_gen_at(login: BorrowedFd<'_>) {
@@ -630,14 +681,20 @@ fn file_identity_at(dir: BorrowedFd<'_>, name: &str) -> io::Result<Option<FileId
     }))
 }
 
+struct StaleStaged {
+    name: String,
+    dev: u64,
+    ino: u64,
+}
+
 struct ReconciledBinding {
     applied: Option<String>,
     needs_finalize: bool,
-    stale_tmp: Option<(bool, String)>,
+    stale_tmp: Option<StaleStaged>,
 }
 
 fn reconcile_binding_gen(
-    login_fd: BorrowedFd<'_>,
+    staging_fd: BorrowedFd<'_>,
     dir: BorrowedFd<'_>,
     stamp: Option<&BindingGen>,
 ) -> io::Result<ReconciledBinding> {
@@ -658,28 +715,20 @@ fn reconcile_binding_gen(
         }
         Some(BindingGen::Pending(p)) => p,
     };
-    let stage_dir = if p.staged_in_login { login_fd } else { dir };
-    // POSIX `renameat(stage_dir, staged_tmp, dir, "auth.json")` atomically removes
-    // `staged_tmp`. When `staged_in_login` is true, `staged_tmp` lives in `<login>`
-    // (outside `CODEX_HOME`, unwritable by running turns). Even if `staged_tmp` is
-    // removed externally, `prev_file` still identifies an untouched pre-install file.
-    match statat(stage_dir, p.staged_tmp.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) => {
-            #[allow(clippy::unnecessary_cast)]
-            let unpublished = FileType::from_raw_mode(st.st_mode as _) == FileType::RegularFile
-                && st.st_dev as u64 == p.target_dev
-                && st.st_ino as u64 == p.target_ino;
-            if unpublished {
-                return Ok(ReconciledBinding {
-                    applied: p.prev_id.clone(),
-                    needs_finalize: p.prev_id.is_some(),
-                    stale_tmp: Some((p.staged_in_login, p.staged_tmp.clone())),
-                });
-            }
-            return Err(io::Error::other("invalid binding auth generation"));
-        }
-        Err(Errno::NOENT) => {}
-        Err(e) => return Err(e.into()),
+    // `staged_tmp` lives in adaptor-owned `<login>/.auth.staging` (outside `CODEX_HOME`,
+    // unwritable by running turns). POSIX `renameat(staging_fd, staged_tmp, dir, FILE)`
+    // atomically removes it. If it still exists with `(target_dev, target_ino)`, the
+    // update was never published.
+    if verify_staged_if_present(staging_fd, &p.staged_tmp, p.target_dev, p.target_ino)? {
+        return Ok(ReconciledBinding {
+            applied: p.prev_id.clone(),
+            needs_finalize: p.prev_id.is_some(),
+            stale_tmp: Some(StaleStaged {
+                name: p.staged_tmp.clone(),
+                dev: p.target_dev,
+                ino: p.target_ino,
+            }),
+        });
     }
     match statat(dir, FILE, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) if FileType::from_raw_mode(st.st_mode as _) == FileType::RegularFile => {
@@ -694,28 +743,26 @@ fn reconcile_binding_gen(
                     stale_tmp: None,
                 });
             }
-            if p.prev_file
-                .as_ref()
-                .is_some_and(|prev| prev.dev == cur_dev && prev.ino == cur_ino)
-            {
-                if file_identity_at(dir, FILE)? == p.prev_file {
+            let Some(cur) = file_identity_at(dir, FILE)? else {
+                return Err(io::Error::other("ambiguous binding auth generation"));
+            };
+            if let Some(prev) = &p.prev_file {
+                if cur == *prev {
                     return Ok(ReconciledBinding {
                         applied: p.prev_id.clone(),
                         needs_finalize: p.prev_id.is_some(),
                         stale_tmp: None,
                     });
                 }
-                return Err(io::Error::other("ambiguous binding auth generation"));
+                if (cur.dev == prev.dev && cur.ino == prev.ino) || cur.digest == prev.digest {
+                    return Err(io::Error::other("ambiguous binding auth generation"));
+                }
             }
-            if p.staged_in_login {
-                Ok(ReconciledBinding {
-                    applied: Some(p.id.clone()),
-                    needs_finalize: true,
-                    stale_tmp: None,
-                })
-            } else {
-                Err(io::Error::other("ambiguous binding auth generation"))
-            }
+            Ok(ReconciledBinding {
+                applied: Some(p.id.clone()),
+                needs_finalize: true,
+                stale_tmp: None,
+            })
         }
         Ok(_) | Err(Errno::NOENT) => Ok(ReconciledBinding {
             applied: p.prev_id.clone(),
@@ -1040,32 +1087,43 @@ enum BindingUpdate<'a> {
     },
 }
 
-fn unlink_stale_tmp(login_fd: BorrowedFd<'_>, dir: BorrowedFd<'_>, stale: Option<(bool, String)>) {
-    if let Some((in_login, tmp)) = stale {
-        let stage_dir = if in_login { login_fd } else { dir };
-        let _ = unlinkat(stage_dir, tmp.as_str(), AtFlags::empty());
+fn unlink_stale_tmp(staging_fd: BorrowedFd<'_>, stale: Option<StaleStaged>) {
+    if let Some(s) = stale
+        && let Err(e) = unlink_staged_if_matching(staging_fd, &s.name, s.dev, s.ino)
+    {
+        tracing::warn!("removing superseded staged credential: {e}");
     }
 }
 
 fn begin_binding_update<'a>(
     login_fd: BorrowedFd<'a>,
+    staging_fd: Option<BorrowedFd<'a>>,
     dir: BorrowedFd<'a>,
     login: &Path,
     bytes: &[u8],
     target_id: Option<&str>,
 ) -> io::Result<BindingUpdate<'a>> {
     let state = binding_auth_state(dir, login)?;
+    if fstat(login_fd)?.st_dev != fstat(dir)?.st_dev {
+        return Err(io::Error::other(
+            "binding directory must be on the same filesystem as login",
+        ));
+    }
     let existing_stamp = read_binding_gen_at(dir)?;
     let Some(target_id) = target_id else {
         if let Some(BindingGen::Pending(p)) = existing_stamp {
+            let has_staged = match staging_fd {
+                Some(sfd) => {
+                    verify_staged_if_present(sfd, &p.staged_tmp, p.target_dev, p.target_ino)?
+                }
+                None => false,
+            };
             match unlinkat(dir, BINDING_GEN, AtFlags::empty()) {
                 Ok(()) | Err(Errno::NOENT) => {}
                 Err(e) => return Err(e.into()),
             }
-            let stage_dir = if p.staged_in_login { login_fd } else { dir };
-            match unlinkat(stage_dir, p.staged_tmp.as_str(), AtFlags::empty()) {
-                Ok(()) | Err(Errno::NOENT) => {}
-                Err(e) => return Err(e.into()),
+            if let Some(sfd) = staging_fd.filter(|_| has_staged) {
+                unlink_staged_if_matching(sfd, &p.staged_tmp, p.target_dev, p.target_ino)?;
             }
         }
         let unchanged = state == BindingAuth::Regular
@@ -1076,7 +1134,15 @@ fn begin_binding_update<'a>(
         return Ok(BindingUpdate::Done);
     };
 
-    let reconciled = reconcile_binding_gen(login_fd, dir, existing_stamp.as_ref())?;
+    let Some(staging_fd) = staging_fd else {
+        return Err(io::Error::other("missing auth staging directory"));
+    };
+    if fstat(staging_fd)?.st_dev != fstat(dir)?.st_dev {
+        return Err(io::Error::other(
+            "binding directory must be on the same filesystem as login",
+        ));
+    }
+    let reconciled = reconcile_binding_gen(staging_fd, dir, existing_stamp.as_ref())?;
     let stamp_id = (reconciled.applied.as_deref() != Some(target_id)).then_some(target_id);
     let force_this = stamp_id.is_some();
     let unchanged = state == BindingAuth::Regular
@@ -1092,7 +1158,7 @@ fn begin_binding_update<'a>(
         if let Some(id) = done_id {
             let done_bytes = encode_binding_gen(&BindingGen::Done { id: id.to_owned() })?;
             StagedFile::new(dir, &done_bytes)?.commit(BINDING_GEN)?;
-            unlink_stale_tmp(login_fd, dir, reconciled.stale_tmp);
+            unlink_stale_tmp(staging_fd, reconciled.stale_tmp);
         }
         return Ok(BindingUpdate::Done);
     }
@@ -1115,26 +1181,23 @@ fn begin_binding_update<'a>(
         staged_auth.commit(FILE)?;
         if let Some(done) = staged_done {
             done.commit(BINDING_GEN)?;
-            unlink_stale_tmp(login_fd, dir, reconciled.stale_tmp);
+            unlink_stale_tmp(staging_fd, reconciled.stale_tmp);
         }
         return Ok(BindingUpdate::Done);
     };
 
-    // Stage auth.json in `<login>` when on the same filesystem so running turns cannot
-    // delete it inside `CODEX_HOME`, and also record `prev_file` so even external removal
-    // of the staged file cannot misclassify an untouched pre-install credential as applied.
-    let same_fs = fstat(login_fd)?.st_dev == fstat(dir)?.st_dev;
-    let stage_dir = if same_fs { login_fd } else { dir };
+    // Stage auth.json in adaptor-owned `<login>/.auth.staging` (outside `CODEX_HOME`,
+    // unwritable by running turns) and record `prev_file` so even external removal of
+    // the staged file cannot silently skip an unpublished renewal.
     let prev_file = if state == BindingAuth::Regular {
         file_identity_at(dir, FILE)?
     } else {
         None
     };
-    let mut staged_auth = StagedFile::new(stage_dir, bytes)?;
+    let mut staged_auth = StagedFile::new(staging_fd, bytes)?;
     let pending_bytes = encode_binding_gen(&BindingGen::Pending(PendingGen {
         id: id.to_owned(),
         staged_tmp: staged_auth.tmp.clone(),
-        staged_in_login: same_fs,
         target_dev: staged_auth.dev,
         target_ino: staged_auth.ino,
         prev_id: reconciled.applied.clone(),
@@ -1154,7 +1217,7 @@ fn begin_binding_update<'a>(
     };
     staged_pending.commit(BINDING_GEN)?;
     staged_auth.disarm();
-    unlink_stale_tmp(login_fd, dir, reconciled.stale_tmp);
+    unlink_stale_tmp(staging_fd, reconciled.stale_tmp);
     Ok(BindingUpdate::Commit {
         staged_auth,
         staged_done,
@@ -1169,11 +1232,14 @@ fn update_binding_at(
     bytes: &[u8],
     target_id: Option<&str>,
 ) -> io::Result<()> {
+    let staging = open_staging_dir_at(login_fd, target_id.is_some())?;
+    let staging_fd = staging.as_ref().map(AsFd::as_fd);
+    let update = begin_binding_update(login_fd, staging_fd, dir, login, bytes, target_id)?;
     let BindingUpdate::Commit {
         mut staged_auth,
         staged_done,
         staged_rollback,
-    } = begin_binding_update(login_fd, dir, login, bytes, target_id)?
+    } = update
     else {
         return Ok(());
     };
@@ -1950,6 +2016,11 @@ mod tests {
             r#""last_refresh":"2026-11-27T20:00:00Z"}"#,
         )
         .as_bytes();
+        let t20_post = concat!(
+            r#"{"tokens":{"account_id":"acct-1","access_token":"t20-post"},"#,
+            r#""last_refresh":"2026-11-27T20:00:00Z"}"#,
+        )
+        .as_bytes();
         let t21 = concat!(
             r#"{"tokens":{"account_id":"acct-1","access_token":"t21"},"#,
             r#""last_refresh":"2026-11-27T21:00:00Z"}"#,
@@ -1990,8 +2061,8 @@ mod tests {
         assert!(!login.join(PENDING).exists());
 
         // 2a. Interrupt a binding update after committing Pending stamp, before auth.json:
-        // the unpublished staged file lives in `<login>` (outside CODEX_HOME), so retry
-        // reconciles as unapplied, forces `t18` over `t20`, and removes the staged file.
+        // the unpublished staged file lives in `<login>/.auth.staging` (outside CODEX_HOME),
+        // so retry reconciles as unapplied, forces `t18` over `t20`, and removes it.
         fs::write(&b2_auth, t20).unwrap();
         fs::set_permissions(&b2_auth, fs::Permissions::from_mode(0o600)).unwrap();
         fs::set_permissions(&b2, fs::Permissions::from_mode(0o500)).unwrap();
@@ -2008,12 +2079,14 @@ mod tests {
             let held = lock(&login).unwrap();
             let dir_fd = openat(CWD, &b2, DIR, Mode::empty()).unwrap();
             let lfd = held.login.as_fd();
+            let staging = open_staging_dir_at(lfd, true).unwrap().unwrap();
+            let sfd = Some(staging.as_fd());
             let id = Some(target_id.as_str());
-            let update = begin_binding_update(lfd, dir_fd.as_fd(), &login, t18, id).unwrap();
+            let update = begin_binding_update(lfd, sfd, dir_fd.as_fd(), &login, t18, id).unwrap();
             let BindingUpdate::Commit { staged_auth, .. } = update else {
                 panic!("expected binding commit");
             };
-            login.join(&staged_auth.tmp)
+            login.join(STAGING_DIR).join(&staged_auth.tmp)
             // Drop without committing `auth.json` or rolling back (simulating process exit).
         };
         assert!(staged_tmp_path.is_file());
@@ -2025,7 +2098,9 @@ mod tests {
 
         // 2b. Even if the staged temp file is removed externally before publication while
         // `b2/auth.json` remains untouched (`t20`), `prev_file` proves it was unpublished
-        // and retry still forces `t18` over `t20`.
+        // and retry still forces `t18` over `t20`. If a byte-identical `t20` is renamed onto
+        // a different inode after staged removal, reconciliation fails closed as ambiguous
+        // instead of silently clearing `.auth.pending`.
         fs::write(&b2_auth, t20).unwrap();
         fs::set_permissions(&b2_auth, fs::Permissions::from_mode(0o600)).unwrap();
         fs::set_permissions(&b2, fs::Permissions::from_mode(0o500)).unwrap();
@@ -2042,21 +2117,21 @@ mod tests {
             let held = lock(&login).unwrap();
             let dir_fd = openat(CWD, &b2, DIR, Mode::empty()).unwrap();
             let lfd = held.login.as_fd();
+            let staging = open_staging_dir_at(lfd, true).unwrap().unwrap();
+            let sfd = Some(staging.as_fd());
             let id = Some(target_id.as_str());
-            let update = begin_binding_update(lfd, dir_fd.as_fd(), &login, t18, id).unwrap();
+            let update = begin_binding_update(lfd, sfd, dir_fd.as_fd(), &login, t18, id).unwrap();
             let BindingUpdate::Commit { staged_auth, .. } = update else {
                 panic!("expected binding commit");
             };
-            login.join(&staged_auth.tmp)
+            login.join(STAGING_DIR).join(&staged_auth.tmp)
         };
         fs::remove_file(&staged_tmp_path).unwrap();
         retry_pending(&login).unwrap();
         assert_eq!(fs::read(&b2_auth).unwrap(), t18);
         assert!(!login.join(PENDING).exists());
 
-        // 2c. If `app-server` replaces `<login>/auth.json` with a new digest (`t21`) before
-        // retry (so no explicit generation is active), `sync_refreshed` still retires the
-        // obsolete `Pending` stamp and deletes the superseded staged credential file.
+        // Byte-identical `t20` renamed onto a new inode after external staged removal.
         fs::write(&b2_auth, t20).unwrap();
         fs::set_permissions(&b2_auth, fs::Permissions::from_mode(0o600)).unwrap();
         fs::set_permissions(&b2, fs::Permissions::from_mode(0o500)).unwrap();
@@ -2073,12 +2148,95 @@ mod tests {
             let held = lock(&login).unwrap();
             let dir_fd = openat(CWD, &b2, DIR, Mode::empty()).unwrap();
             let lfd = held.login.as_fd();
+            let staging = open_staging_dir_at(lfd, true).unwrap().unwrap();
+            let sfd = Some(staging.as_fd());
             let id = Some(target_id.as_str());
-            let update = begin_binding_update(lfd, dir_fd.as_fd(), &login, t18, id).unwrap();
+            let update = begin_binding_update(lfd, sfd, dir_fd.as_fd(), &login, t18, id).unwrap();
             let BindingUpdate::Commit { staged_auth, .. } = update else {
                 panic!("expected binding commit");
             };
-            login.join(&staged_auth.tmp)
+            login.join(STAGING_DIR).join(&staged_auth.tmp)
+        };
+        fs::remove_file(&staged_tmp_path).unwrap();
+        let copy_tmp = b2.join("copy-same-t20.tmp");
+        fs::write(&copy_tmp, t20).unwrap();
+        fs::set_permissions(&copy_tmp, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::rename(&copy_tmp, &b2_auth).unwrap();
+        assert!(retry_pending(&login).is_err());
+        assert!(login.join(PENDING).is_file());
+        assert_eq!(fs::read(&b2_auth).unwrap(), t20);
+        // Clearing the ambiguous stamp lets retry complete and apply `t18`.
+        fs::remove_file(b2.join(BINDING_GEN)).unwrap();
+        retry_pending(&login).unwrap();
+        assert_eq!(fs::read(&b2_auth).unwrap(), t18);
+        assert!(!login.join(PENDING).exists());
+
+        // 2c. If `app-server` replaces `<login>/auth.json` with a new digest (`t21`) before
+        // retry (so no explicit generation is active), `sync_refreshed` verifies identity
+        // before unlinking the superseded staged file and retiring the obsolete `Pending`
+        // stamp, and refuses to delete an unrelated file at the recorded name.
+        fs::write(&b2_auth, t20).unwrap();
+        fs::set_permissions(&b2_auth, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&b2, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(install(&login, t18).is_err());
+        fs::set_permissions(&b2, fs::Permissions::from_mode(0o700)).unwrap();
+        let target_id = {
+            let held = lock(&login).unwrap();
+            let digest = sha256_hex(t18);
+            active_gen_id_at(held.login.as_fd(), &digest)
+                .unwrap()
+                .unwrap()
+        };
+        let staged_tmp_path = {
+            let held = lock(&login).unwrap();
+            let dir_fd = openat(CWD, &b2, DIR, Mode::empty()).unwrap();
+            let lfd = held.login.as_fd();
+            let staging = open_staging_dir_at(lfd, true).unwrap().unwrap();
+            let sfd = Some(staging.as_fd());
+            let id = Some(target_id.as_str());
+            let update = begin_binding_update(lfd, sfd, dir_fd.as_fd(), &login, t18, id).unwrap();
+            let BindingUpdate::Commit { staged_auth, .. } = update else {
+                panic!("expected binding commit");
+            };
+            login.join(STAGING_DIR).join(&staged_auth.tmp)
+        };
+        assert!(staged_tmp_path.is_file());
+        // Replace the staged file with a different inode at the same name: superseded cleanup
+        // must fail closed without deleting the unrelated file.
+        let other_tmp = login.join(STAGING_DIR).join("other.tmp");
+        fs::write(&other_tmp, b"other-staged").unwrap();
+        fs::set_permissions(&other_tmp, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::rename(&other_tmp, &staged_tmp_path).unwrap();
+        fs::write(login.join(FILE), t21).unwrap();
+        assert!(sync_refreshed(&login).is_err());
+        assert_eq!(fs::read(&staged_tmp_path).unwrap(), b"other-staged");
+        // Restore a real superseded Pending update and verify clean retirement.
+        fs::remove_file(&staged_tmp_path).unwrap();
+        fs::remove_file(b2.join(BINDING_GEN)).unwrap();
+        fs::write(&b2_auth, t20).unwrap();
+        fs::set_permissions(&b2_auth, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&b2, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(install(&login, t18).is_err());
+        fs::set_permissions(&b2, fs::Permissions::from_mode(0o700)).unwrap();
+        let target_id = {
+            let held = lock(&login).unwrap();
+            let digest = sha256_hex(t18);
+            active_gen_id_at(held.login.as_fd(), &digest)
+                .unwrap()
+                .unwrap()
+        };
+        let staged_tmp_path = {
+            let held = lock(&login).unwrap();
+            let dir_fd = openat(CWD, &b2, DIR, Mode::empty()).unwrap();
+            let lfd = held.login.as_fd();
+            let staging = open_staging_dir_at(lfd, true).unwrap().unwrap();
+            let sfd = Some(staging.as_fd());
+            let id = Some(target_id.as_str());
+            let update = begin_binding_update(lfd, sfd, dir_fd.as_fd(), &login, t18, id).unwrap();
+            let BindingUpdate::Commit { staged_auth, .. } = update else {
+                panic!("expected binding commit");
+            };
+            login.join(STAGING_DIR).join(&staged_auth.tmp)
         };
         assert!(staged_tmp_path.is_file());
         fs::write(login.join(FILE), t21).unwrap();
@@ -2108,8 +2266,10 @@ mod tests {
             let held = lock(&login).unwrap();
             let dir_fd = openat(CWD, &b1, DIR, Mode::empty()).unwrap();
             let lfd = held.login.as_fd();
+            let staging = open_staging_dir_at(lfd, true).unwrap().unwrap();
+            let sfd = Some(staging.as_fd());
             let id = Some(target_id.as_str());
-            let update = begin_binding_update(lfd, dir_fd.as_fd(), &login, t18, id).unwrap();
+            let update = begin_binding_update(lfd, sfd, dir_fd.as_fd(), &login, t18, id).unwrap();
             let BindingUpdate::Commit {
                 mut staged_auth, ..
             } = update
@@ -2131,8 +2291,9 @@ mod tests {
         );
 
         // 3b. Interrupt after committing `auth.json`, before committing Done stamp,
-        // followed by an ATOMIC RENAME CLI refresh to `t20` (new inode): retry still sees
-        // the staged file was published, preserves `t20`, and promotes `.hgl-auth-gen` to Done.
+        // followed by an ATOMIC RENAME CLI refresh to `t20_post` (new inode, new digest):
+        // retry sees the staged file was published, preserves `t20_post`, and promotes
+        // `.hgl-auth-gen` to Done.
         fs::write(&b2_auth, t20).unwrap();
         fs::set_permissions(&b2_auth, fs::Permissions::from_mode(0o600)).unwrap();
         fs::set_permissions(&b2, fs::Permissions::from_mode(0o500)).unwrap();
@@ -2149,8 +2310,10 @@ mod tests {
             let held = lock(&login).unwrap();
             let dir_fd = openat(CWD, &b2, DIR, Mode::empty()).unwrap();
             let lfd = held.login.as_fd();
+            let staging = open_staging_dir_at(lfd, true).unwrap().unwrap();
+            let sfd = Some(staging.as_fd());
             let id = Some(target_id.as_str());
-            let update = begin_binding_update(lfd, dir_fd.as_fd(), &login, t18, id).unwrap();
+            let update = begin_binding_update(lfd, sfd, dir_fd.as_fd(), &login, t18, id).unwrap();
             let BindingUpdate::Commit {
                 mut staged_auth, ..
             } = update
@@ -2162,13 +2325,13 @@ mod tests {
             ino
         };
         let cli_tmp = b2.join("cli-refresh.tmp");
-        fs::write(&cli_tmp, t20).unwrap();
+        fs::write(&cli_tmp, t20_post).unwrap();
         fs::set_permissions(&cli_tmp, fs::Permissions::from_mode(0o600)).unwrap();
         fs::rename(&cli_tmp, &b2_auth).unwrap();
         let new_ino = fs::symlink_metadata(&b2_auth).unwrap().ino();
         assert_ne!(new_ino, committed_ino);
         retry_pending(&login).unwrap();
-        assert_eq!(fs::read(&b2_auth).unwrap(), t20);
+        assert_eq!(fs::read(&b2_auth).unwrap(), t20_post);
         assert!(!login.join(PENDING).exists());
         let dir_fd = openat(CWD, &b2, DIR, Mode::empty()).unwrap();
         assert_eq!(
