@@ -7,8 +7,10 @@
 //! (docs/install.md#tap-app-checklist).
 
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 
 use regex::Regex;
+use serde_yaml_ng::Value;
 
 use crate::{Result, invalid};
 
@@ -19,32 +21,76 @@ pub(crate) struct Requirement {
     pub(crate) name: String,
 }
 
-/// The `${{ vars.NAME }}` and `${{ secrets.NAME }}` references in a workflow file,
-/// deduplicated. `secrets.GITHUB_TOKEN` is provided by GitHub itself, never by an
-/// owner step, and is left out. `github.*` contexts and step outputs are not
-/// repository variables or secrets either.
-pub(crate) fn requirements(workflow: &str) -> Vec<Requirement> {
-    let expression = Regex::new(r#"\$\{\{\s*(vars|secrets)\s*\.\s*([A-Za-z0-9_]+)"#)
-        .expect("static workflow expression pattern");
+/// Scan YAML scalars so comments disappear but quoted hashes and block text survive.
+pub(crate) fn requirements(workflow: &str) -> Result<Vec<Requirement>> {
+    let document = serde_yaml_ng::from_str(workflow)
+        .map_err(|_| invalid("could not parse release workflow YAML for preflight"))?;
     let mut found = Vec::new();
-    for capture in expression.captures_iter(workflow) {
-        let kind = if &capture[1] == "vars" {
-            "variable"
-        } else {
-            "secret"
-        };
-        if kind == "secret" && &capture[2] == "GITHUB_TOKEN" {
-            continue;
+    collect(&document, &mut found);
+    Ok(found)
+}
+
+fn collect(value: &Value, found: &mut Vec<Requirement>) {
+    match value {
+        Value::Mapping(map) => {
+            for (key, value) in map {
+                collect(key, found);
+                collect(value, found);
+            }
         }
-        let requirement = Requirement {
-            kind,
-            name: capture[2].to_owned(),
-        };
-        if !found.contains(&requirement) {
-            found.push(requirement);
+        Value::Sequence(items) => {
+            for item in items {
+                collect(item, found);
+            }
+        }
+        Value::Tagged(tag) => collect(&tag.value, found),
+        Value::String(text) => scan_expressions(text, found),
+        _ => {}
+    }
+}
+
+fn scan_expressions(mut text: &str, found: &mut Vec<Requirement>) {
+    // Only root context references capture. Consume literals and other names
+    // whole so e.g. steps.secrets.TOKEN never counts as a secret.
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?x)
+            '(?:[^']|'')*'                       # expression string
+            | \}\}                               # end of expression
+            | \.\s*[\w-]+                        # property of another context
+            | (vars|secrets)\s*\.\s*([A-Za-z0-9_]+)
+            | [\w-]+                             # other identifier
+        ",
+        )
+        .expect("static workflow token pattern")
+    });
+    while let Some((_, expression)) = text.split_once("${{") {
+        text = "";
+        for capture in TOKEN.captures_iter(expression) {
+            if &capture[0] == "}}" {
+                text = &expression[capture.get(0).unwrap().end()..];
+                break;
+            }
+            let Some(context) = capture.get(1) else {
+                continue;
+            };
+            let kind = if context.as_str() == "vars" {
+                "variable"
+            } else {
+                "secret"
+            };
+            if kind == "secret" && &capture[2] == "GITHUB_TOKEN" {
+                continue;
+            }
+            let requirement = Requirement {
+                kind,
+                name: capture[2].to_owned(),
+            };
+            if !found.contains(&requirement) {
+                found.push(requirement);
+            }
         }
     }
-    found
 }
 
 /// The owner steps for the tag workflows' variables and secrets
@@ -112,9 +158,21 @@ mod tests {
 
     #[test]
     fn requirements_scans_only_vars_and_secrets_references() {
-        let text = "name: Ship\non: push\njobs:\n  ship:\n    env:\n      A: ${{ vars.APP_ID }}\n      B: ${{ vars. APP_ID }}\n      C: ${{ secrets.PRIVATE_KEY }}\n      D: ${{ secrets.GITHUB_TOKEN }}\n      E: ${{ github.token }}\n      F: ${{ steps.mint.outputs.token }}\n";
+        let text = r#"name: Ship
+on: push
+jobs:
+  ship:
+    env:
+      # old input: ${{ secrets.TAP_TOKEN }}
+      A: ${{ vars.APP_ID }}
+      B: ${{ vars. APP_ID }}
+      C: ${{ secrets.PRIVATE_KEY }} # ${{ vars.RETIRED }}
+      D: ${{ secrets.GITHUB_TOKEN }}
+      E: ${{ github.token }}
+      F: ${{ steps.mint.outputs.token }}
+"#;
         assert_eq!(
-            requirements(text),
+            requirements(text).unwrap(),
             [
                 Requirement {
                     kind: "variable",
@@ -126,6 +184,36 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn nested_references_respect_yaml_and_expression_strings() {
+        let text = r##"steps:
+  - run: |
+      echo "${{ format('it''s }} secrets.OLD {0}', vars.ID || secrets.KEY) }}"
+      echo '${{ steps.secrets.OTHER }} ${{ myvars.OTHER }}'
+    name: "# ${{ secrets.NAME }} ${{ vars.ID }} ${{ vars.LAST }}"
+"##;
+        let found = requirements(text).unwrap();
+        assert_eq!(
+            found
+                .iter()
+                .map(|r| (r.kind, r.name.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("variable", "ID"),
+                ("secret", "KEY"),
+                ("secret", "NAME"),
+                ("variable", "LAST")
+            ]
+        );
+    }
+
+    #[test]
+    fn unreadable_yaml_refuses_without_echoing_the_workflow() {
+        let error = requirements("env: [private-data").unwrap_err().to_string();
+        assert!(error.contains("workflow YAML"));
+        assert!(!error.contains("private-data"));
     }
 
     #[test]

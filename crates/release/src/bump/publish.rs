@@ -239,7 +239,7 @@ pub(super) async fn preflight<G: Gh>(gh: &G, api: &str, r: &Release, ref_sha: &s
     let mut required = Vec::new();
     for workflow in &workflows {
         let text = file_contents(gh, api, ref_sha, &workflow.path).await?;
-        for requirement in super::preflight::requirements(&text) {
+        for requirement in super::preflight::requirements(&text)? {
             if !required.contains(&requirement) {
                 required.push(requirement);
             }
@@ -272,7 +272,7 @@ pub async fn release_variables_at_main(
     let mut required = Vec::new();
     for workflow in &workflows {
         let text = file_contents(gh, &api, &main, &workflow.path).await?;
-        for requirement in super::preflight::requirements(&text) {
+        for requirement in super::preflight::requirements(&text)? {
             if !required.contains(&requirement) {
                 required.push(requirement);
             }
@@ -576,12 +576,16 @@ mod tests {
     /// The preflight's GitHub answers, with the tap App's variable and secret
     /// present unless `missing` (hgl-ai#1198).
     fn scripted(missing: bool) -> FakeGh {
-        let variables = if missing {
+        scripted_workflow(WORKFLOW, missing, missing)
+    }
+
+    fn scripted_workflow(workflow: &str, missing_id: bool, missing_key: bool) -> FakeGh {
+        let variables = if missing_id {
             json!({"total_count":0,"variables":[]})
         } else {
             json!({"total_count":1,"variables":[{"name":"TAP_APP_ID"}]})
         };
-        let secrets = if missing {
+        let secrets = if missing_key {
             json!({"total_count":1,"secrets":[{"name":"TAP_TOKEN"}]})
         } else {
             json!({"total_count":1,"secrets":[{"name":"TAP_APP_PRIVATE_KEY"}]})
@@ -597,7 +601,7 @@ mod tests {
                     .to_string(),
             )
             .on("/runs?status=", &json!({"workflow_runs":[]}).to_string())
-            .on("contents/.github/workflows/release.yml", &file(WORKFLOW))
+            .on("contents/.github/workflows/release.yml", &file(workflow))
             .on("actions/variables?", &variables.to_string())
             .on("actions/secrets?", &secrets.to_string())
     }
@@ -738,7 +742,8 @@ mod tests {
         let crate::release::Entry::Sources(release) = config.select("hgl-ai", None).unwrap() else {
             panic!("expected explicit version sources")
         };
-        let error = preflight(&scripted(true), "repos/hhenson/hgl-ai", release, MAIN)
+        let missing = scripted(true);
+        let error = preflight(&missing, "repos/hhenson/hgl-ai", release, MAIN)
             .await
             .unwrap_err()
             .to_string();
@@ -750,12 +755,52 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            scripted(true)
+            missing
                 .calls()
                 .iter()
                 .all(|call| call.starts_with("api --method GET")),
             "the preflight only reads"
         );
+    }
+
+    #[tokio::test]
+    async fn preflight_checks_nested_inputs_and_ignores_retired_comments() {
+        let config = crate::release::Config::parse("hgl-ai", CONFIG).unwrap();
+        let crate::release::Entry::Sources(release) = config.select("hgl-ai", None).unwrap() else {
+            panic!("expected explicit version sources")
+        };
+        let workflow = r#"env:
+  ID: ${{ vars.TAP_APP_ID }}
+  KEY: ${{ format('{0}', secrets.TAP_APP_PRIVATE_KEY) }}
+  # old input: ${{ secrets.TAP_TOKEN }}
+"#;
+        let api = "repos/hhenson/hgl-ai";
+        let error = preflight(
+            &scripted_workflow(workflow, false, true),
+            api,
+            release,
+            MAIN,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("secret TAP_APP_PRIVATE_KEY"), "{error}");
+        assert!(error.contains("tap App"), "{error}");
+        assert!(!error.contains("TAP_APP_ID"), "{error}");
+        preflight(
+            &scripted_workflow(workflow, false, false),
+            api,
+            release,
+            MAIN,
+        )
+        .await
+        .unwrap();
+        let live = workflow.replace("# old input:", "TOKEN:");
+        let error = preflight(&scripted_workflow(&live, false, false), api, release, MAIN)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("secret TAP_TOKEN"), "{error}");
     }
 
     /// The doctor entry reads the workflows at main through the concrete runner

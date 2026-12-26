@@ -2,16 +2,18 @@
 //!
 //! A send is stored with the time of each request before the request. A retry first waits out
 //! the request's time limit. A complete scan of the marker that began after the last request's
-//! time plus that limit settles the send: it keeps the oldest marked reply and deletes the others.
+//! time plus that limit settles the send: it keeps the oldest copy of the stored reply and
+//! deletes the other marked comments.
 //! An incomplete scan settles nothing. While the item is open, every pass applies the same rule
 //! again; once it closes, one final scan is owed a day after the close, with no age limit.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::public::{PublicComment, ReleasePublicPort};
+use super::public::ReleasePublicPort;
 use super::store::ReleaseLease;
 use crate::{Result, invalid};
 
@@ -86,16 +88,6 @@ pub enum ReplyNext {
     Done,
 }
 
-/// Comments by `author` that carry this reply's marker, oldest first.
-fn marked<'a>(comments: &'a [PublicComment], author: &str, marker: &str) -> Vec<&'a PublicComment> {
-    let mut out: Vec<&PublicComment> = comments
-        .iter()
-        .filter(|c| c.author == author && c.body.contains(marker))
-        .collect();
-    out.sort_by(|a, b| (&a.created_at, a.id).cmp(&(&b.created_at, b.id)));
-    out
-}
-
 /// Reconcile one reply at `now` (scripted in tests). Deletes twins under `lease`.
 pub async fn reconcile(
     port: &dyn ReleasePublicPort,
@@ -118,13 +110,12 @@ pub async fn reconcile(
         }
         // The final scan is due a day after the closure the provider reports now: an item
         // reopened and closed again between passes restarts the day.
-        let closed = state
-            .closed_at
-            .filter(|t| parse_time(t).is_ok())
-            .or_else(|| reply.closed_at.clone())
-            .unwrap_or_else(|| now.to_rfc3339());
-        reply.closed_at = Some(closed.clone());
-        if now < after(&closed, FINAL_SCAN_AFTER)? {
+        // Without a usable current timestamp the previous closure proves no deadline.
+        reply.closed_at = state.closed_at.filter(|t| parse_time(t).is_ok());
+        let Some(closed) = &reply.closed_at else {
+            return Ok(ReplyNext::Wait);
+        };
+        if now < after(closed, FINAL_SCAN_AFTER)? {
             return Ok(ReplyNext::Wait);
         }
         // The owed final scan: complete, and begun at or after the due time.
@@ -152,8 +143,8 @@ pub async fn reconcile(
     Ok(ReplyNext::Send)
 }
 
-/// One complete scan: keep the oldest marked reply, delete the others, record the kept one.
-/// Returns whether a marked reply exists. An error is an incomplete scan and settles nothing.
+/// Only the stored body proves which release and attempt the reply names. Leave stale
+/// markers in place until a correct copy is visible. Validate the scan before deleting.
 async fn keep_oldest(
     port: &dyn ReleasePublicPort,
     lease: &ReleaseLease,
@@ -163,14 +154,240 @@ async fn keep_oldest(
     reply: &mut ReplyRecord,
 ) -> Result<bool> {
     let comments = port.comments(repo, reply.number).await?;
-    let found = marked(&comments, author, mark);
-    let Some(oldest) = found.first() else {
+    // Overlapping pages can include the same ID twice, possibly across an edit.
+    let mut by_id = BTreeMap::new();
+    for comment in &comments {
+        if let Some(previous) = by_id.insert(comment.id, comment)
+            && previous != comment
+        {
+            return Err(invalid("inconsistent comment across release reply pages"));
+        }
+    }
+    by_id.retain(|_, c| c.author == author && c.body.contains(mark));
+    let mut oldest = None;
+    for comment in by_id.values().filter(|c| c.body == reply.body) {
+        let key = (parse_time(&comment.created_at)?, comment.id);
+        if oldest.is_none_or(|current| key < current) {
+            oldest = Some(key);
+        }
+    }
+    let Some((_, kept)) = oldest else {
         return Ok(false);
     };
-    for twin in &found[1..] {
+    by_id.remove(&kept);
+    for id in by_id.into_keys() {
         lease.confirm("deleting a duplicate release reply").await?;
-        port.delete_comment(repo, twin.id).await?;
+        port.delete_comment(repo, id).await?;
     }
-    reply.kept = Some(oldest.id);
+    reply.kept = Some(kept);
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::release_back::{
+        checks::WorkflowRun,
+        port::BoxFuture,
+        public::{ItemState, PublicComment},
+        store::{MemoryReleaseStore, ReleaseStore},
+    };
+
+    struct Scan {
+        rows: Vec<PublicComment>,
+        deleted: Mutex<Vec<u64>>,
+        state: ItemState,
+    }
+
+    impl Scan {
+        fn open(rows: Vec<PublicComment>) -> Self {
+            Self {
+                rows,
+                deleted: Mutex::default(),
+                state: ItemState {
+                    open: true,
+                    closed_at: None,
+                },
+            }
+        }
+
+        async fn run(&self, reply: &mut ReplyRecord, time: &str) -> Result<ReplyNext> {
+            let store = MemoryReleaseStore::default();
+            let lease = store.acquire_release_lease("alpha", "test", None).await?;
+            let next = reconcile(self, &lease, "alpha", "app", reply, parse_time(time)?).await;
+            lease.release().await?;
+            next
+        }
+    }
+
+    impl ReleasePublicPort for Scan {
+        fn runs_at<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<WorkflowRun>>> {
+            unreachable!()
+        }
+        fn post_comment<'a>(&'a self, _: &'a str, _: u64, _: &'a str) -> BoxFuture<'a, Result<()>> {
+            unreachable!()
+        }
+        fn comments<'a>(&'a self, _: &'a str, _: u64) -> BoxFuture<'a, Result<Vec<PublicComment>>> {
+            Box::pin(async { Ok(self.rows.clone()) })
+        }
+        fn delete_comment<'a>(&'a self, _: &'a str, id: u64) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                self.deleted.lock().unwrap().push(id);
+                Ok(())
+            })
+        }
+        fn item_state<'a>(&'a self, _: &'a str, _: u64) -> BoxFuture<'a, Result<ItemState>> {
+            Box::pin(async { Ok(self.state.clone()) })
+        }
+    }
+
+    const NOW: &str = "2026-12-02T01:00:00Z";
+
+    fn reply() -> ReplyRecord {
+        ReplyRecord {
+            number: 7,
+            kind: "released".into(),
+            attempt: "a1".into(),
+            body: format!(
+                "Released in abc (alpha release attempt a1).\n\n{}",
+                marker("alpha", 7, "released")
+            ),
+            requests: vec!["2026-12-01T00:00:00Z".into()],
+            kept: None,
+            settled: false,
+            closed_at: None,
+        }
+    }
+
+    fn comment(id: u64, at: &str) -> PublicComment {
+        PublicComment {
+            id,
+            author: "app".into(),
+            created_at: at.into(),
+            body: reply().body,
+        }
+    }
+
+    #[tokio::test]
+    async fn overlapping_pages_never_delete_the_kept_id_or_delete_a_twin_twice() {
+        let original = comment(41, "2026-12-01T00:00:00Z");
+        let mut scan = Scan::open(vec![original.clone(), original]);
+        let mut record = reply();
+        scan.run(&mut record, NOW).await.unwrap();
+        assert!(record.settled);
+        assert_eq!(record.kept, Some(41));
+        assert!(scan.deleted.lock().unwrap().is_empty());
+
+        scan.rows.extend([comment(42, NOW), comment(42, NOW)]);
+        scan.run(&mut record, NOW).await.unwrap();
+        assert_eq!(record.kept, Some(41));
+        assert_eq!(*scan.deleted.lock().unwrap(), [42]);
+    }
+
+    #[tokio::test]
+    async fn inconsistent_pages_or_invalid_times_cannot_settle_or_delete() {
+        let mut edited = comment(41, NOW);
+        edited.body.clear();
+        for bad in [edited, comment(43, "invalid")] {
+            let scan = Scan::open(vec![comment(41, NOW), comment(42, NOW), bad]);
+            let mut record = reply();
+            assert!(scan.run(&mut record, NOW).await.is_err());
+            assert_eq!(record, reply());
+            assert!(scan.deleted.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_wait_from_the_stored_request_and_exhaustion_still_scans() {
+        let mut record = reply();
+        record.requests = vec!["2026-12-01T00:01:15Z".into()];
+        let mut scan = Scan::open(vec![]);
+        for time in ["2026-12-01T00:01:20Z", "2026-12-01T00:02:14Z"] {
+            assert_eq!(scan.run(&mut record, time).await.unwrap(), ReplyNext::Wait);
+        }
+        assert_eq!(
+            scan.run(&mut record, "2026-12-01T00:02:16Z").await.unwrap(),
+            ReplyNext::Send
+        );
+        record.requests = vec!["2026-12-01T00:01:15Z".into(); MAX_REQUESTS];
+        assert!(scan.run(&mut record, NOW).await.is_err());
+        scan.rows.push(comment(41, NOW));
+        assert_eq!(scan.run(&mut record, NOW).await.unwrap(), ReplyNext::Wait);
+        assert!(record.settled);
+        assert_eq!(record.kept, Some(41));
+    }
+
+    #[tokio::test]
+    async fn only_the_recorded_release_can_settle_and_displace_a_retry() {
+        let mut original = comment(41, "2026-12-01T00:00:00Z");
+        original.body = marker("alpha", 7, "released");
+        let mut scan = Scan::open(vec![original]);
+        let mut record = reply();
+        assert_eq!(scan.run(&mut record, NOW).await.unwrap(), ReplyNext::Send);
+        assert!(!record.settled);
+        assert!(scan.deleted.lock().unwrap().is_empty());
+
+        let mut outsider = comment(40, "2026-11-30T00:00:00Z");
+        outsider.author = "outsider".into();
+        scan.rows.extend([comment(42, NOW), outsider]);
+        scan.run(&mut record, NOW).await.unwrap();
+        assert!(record.settled);
+        assert_eq!(record.kept, Some(42));
+        assert_eq!(*scan.deleted.lock().unwrap(), [41]);
+    }
+
+    #[tokio::test]
+    async fn oldest_uses_the_instant_then_the_id_in_either_order() {
+        for (at, kept) in [
+            ("2026-12-01T01:00:00+02:00", 42),
+            ("2026-12-01T02:00:00+02:00", 41),
+        ] {
+            let mut rows = vec![comment(41, "2026-12-01T00:00:00Z"), comment(42, at)];
+            for _ in 0..2 {
+                let scan = Scan::open(rows.clone());
+                let mut record = reply();
+                scan.run(&mut record, NOW).await.unwrap();
+                assert_eq!(record.kept, Some(kept));
+                assert_eq!(
+                    *scan.deleted.lock().unwrap(),
+                    [if kept == 42 { 41 } else { 42 }]
+                );
+                rows.reverse();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_close_cannot_retire_the_record_on_an_old_deadline() {
+        for unknown in [None, Some("invalid".into())] {
+            let mut record = reply();
+            record.settled = true;
+            record.kept = Some(41);
+            record.closed_at = Some("2026-12-01T00:00:00Z".into());
+            let mut scan = Scan::open(vec![comment(41, "2026-12-01T00:00:00Z")]);
+            scan.state = ItemState {
+                open: false,
+                closed_at: unknown,
+            };
+            assert_eq!(scan.run(&mut record, NOW).await.unwrap(), ReplyNext::Wait);
+            scan.state.closed_at = Some(NOW.into());
+            scan.rows.push(comment(42, "2026-12-02T02:00:00Z"));
+            assert_eq!(
+                scan.run(&mut record, "2026-12-03T00:59:59Z").await.unwrap(),
+                ReplyNext::Wait
+            );
+            assert!(scan.deleted.lock().unwrap().is_empty());
+            assert_eq!(
+                scan.run(&mut record, "2026-12-03T01:00:00Z").await.unwrap(),
+                ReplyNext::Done
+            );
+            assert_eq!(*scan.deleted.lock().unwrap(), [42]);
+        }
+    }
 }
