@@ -7,6 +7,7 @@ mod health;
 mod inputs;
 mod lifecycle;
 mod log;
+mod receipts;
 crate::integration_items! {
     #[cfg(all(test, feature = "integration"))]
     #[path = "../integration/relay.rs"]
