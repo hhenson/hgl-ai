@@ -1107,3 +1107,55 @@ async fn expected_slots_check_the_entire_draft_after_an_alert_cut() {
     r.ctx.hub.publish(wrong).await.unwrap();
     assert!(check().await.is_err());
 }
+
+#[tokio::test]
+async fn expected_slots_keep_an_overdue_start_until_its_terminal_result() {
+    let r = Rig::new().await;
+    r.counts().await;
+    let mut tick = r.tick("unfinished");
+    tick.body["schedule"] = json!("counts");
+    r.play(&mut tick).await;
+    let key = "doc.coordinator.pass.counts.demo.unfinished";
+    r.ctx
+        .hub
+        .doc_create(
+            key,
+            json!({"repo":"demo","tick":"unfinished","started_at":utc_stamp(tick.env.time)}),
+        )
+        .await
+        .unwrap();
+    r.p.clock.advance(chrono::Duration::seconds(121));
+    assert_eq!(r.check_job().await["state"], "overdue");
+    revise(
+        &r.p,
+        "coordinator",
+        key,
+        |v| {
+            v["ended"] =
+                json!({"at":utc_stamp(r.ctx.hub.clock().now()),"result":"failed","count":2})
+        },
+    )
+    .await;
+    r.p.clock.advance(chrono::Duration::seconds(3419));
+    r.counted("later", "passed", 10).await;
+    r.p.clock.advance(chrono::Duration::seconds(30));
+    for _ in 0..2 {
+        assert_eq!(r.check_job().await["state"], "completed");
+        assert_eq!(r.transitions("failed"), ["open", "recovered"]);
+        assert_eq!(r.transitions("overdue"), ["open", "recovered"]);
+    }
+}
+
+#[tokio::test]
+async fn expected_slots_find_a_pass_between_two_long_gaps() {
+    let r = Rig::new().await;
+    r.counts().await;
+    r.p.clock.advance(chrono::Duration::hours(24));
+    r.counted("middle", "failed", 10).await;
+    r.p.clock.advance(chrono::Duration::hours(24));
+    for _ in 0..2 {
+        assert_eq!(r.check_job().await["state"], "overdue");
+        assert_eq!(r.transitions("missing_tick"), ["open", "recovered", "open"]);
+        assert_eq!(r.transitions("failed"), ["open", "recovered"]);
+    }
+}

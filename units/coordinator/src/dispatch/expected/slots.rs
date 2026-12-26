@@ -7,6 +7,8 @@ use super::*;
 pub(super) struct Cursor {
     through: Option<u64>,
     started: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    running: BTreeSet<u64>,
 }
 
 pub(super) struct History {
@@ -120,12 +122,30 @@ impl Job {
             ])
             .to_string();
             cursor = history.previous.remove(&key).unwrap_or_default();
+            // A deadline can pass while the worker is still running. Its
+            // eventual failure is separate evidence, even if a newer pass
+            // already succeeded. Never replay the deadline itself.
+            for i in std::mem::take(&mut cursor.running) {
+                let due = slot(i);
+                let (result, _) = self.at(hub, row.clone(), due, now).await?;
+                if result["ended_at"].is_null() {
+                    cursor.running.insert(i);
+                } else {
+                    history.past.entry((due, true)).or_default().push(result);
+                }
+            }
             if let Some(end) = expired {
                 let start = cursor.through.map_or(0, |n| n + 1);
                 for i in self.outstanding(hub, first, start, end).await? {
                     let due = slot(i);
                     let (mut past, tick) = self.at(hub, row.clone(), due, now).await?;
                     cursor.observe(&mut past);
+                    if past["started_at"].is_string()
+                        && past["ended_at"].is_null()
+                        && past["problem"].is_null()
+                    {
+                        cursor.running.insert(i);
+                    }
                     history.record(due, self.grace_seconds, tick, &past);
                     cursor.through = Some(i);
                     latest = Some(past);
