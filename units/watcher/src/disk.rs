@@ -155,10 +155,9 @@ pub fn trees_from_host(doc: &Value) -> Vec<HostTree> {
                     ""
                 };
                 format!("{repo}#{issue} ({seat}{review})")
-            } else if let Some(repo) = t["repo"].as_str() {
-                format!("{host}={repo}")
             } else {
-                return None;
+                let repo = t["repo"].as_str()?;
+                format!("{host}={repo}")
             };
             Some(HostTree {
                 host: host.to_owned(),
