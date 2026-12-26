@@ -98,8 +98,10 @@ pub async fn exchange(
 ) -> io::Result<Vec<u8>> {
     let mut stream = tokio::io::BufReader::new(stream);
     let request = json!({"token":token,operation:value});
-    stream.write_all(format!("{request}\n").as_bytes()).await?;
+    stream.write_all(request.to_string().as_bytes()).await?;
+    // The bridge can dispatch a complete JSON object at EOF.
     *written = true;
+    stream.write_all(b"\n").await?;
     stream.flush().await?;
     let mut line = Vec::new();
     stream.take(most).read_until(b'\n', &mut line).await?;

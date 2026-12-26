@@ -572,17 +572,28 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_forge_write_stalled_at_its_newline_is_reported_unsent() {
+    async fn a_forge_write_stalled_at_its_newline_has_no_definite_outcome() {
         let state = tempfile::tempdir().unwrap();
         let env = Env::from([("XDG_STATE_HOME".into(), state.path().into())]);
-        let value = json!({"kind":WRITE,"body":{"op":"create_issue"}});
+        let value = json!({
+            "kind": WRITE,
+            "body": {
+                "op": "create_issue",
+                "key": "layer-issue",
+                "repo": "demo",
+                "title": "Record the layer issue",
+                "body": "The layer needs a follow-up.",
+                "labels": [],
+                "first_attempt": "2026-12-26T12:00:00Z"
+            }
+        });
         let object = json!({"token":"secret","send":value}).to_string();
         let (mut bridge, stream) = duplex(object.len());
 
-        let why = ask(&env, async { Ok(stream) }, "secret", "send", &value)
+        let reply = ask(&env, async { Ok(stream) }, "secret", "send", &value)
             .await
-            .unwrap_err();
-        assert!(why.contains("nothing was sent"), "{why}");
+            .unwrap();
+        assert_eq!(reply, None);
 
         let mut received = Vec::new();
         bridge.read_to_end(&mut received).await.unwrap();
