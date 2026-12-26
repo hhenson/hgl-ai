@@ -16,7 +16,7 @@ use hgl_ai_kit::{About, Ctx, Draft, Handled, Hub, Unit, UtcClock};
 use hgl_ai_usage::{UsageService, spent};
 use serde_json::{Value, json};
 
-#[path = "support/inputs.rs"]
+#[path = "../tests/support/inputs.rs"]
 mod inputs;
 use inputs::CONTRACTS;
 
