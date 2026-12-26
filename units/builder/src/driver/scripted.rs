@@ -2874,19 +2874,19 @@ fn an_unbased_iteration_skips_a_strict_comparison_and_runs_a_fallback() {
 }
 
 #[test]
-fn a_ready_build_is_proof_and_runs_a_strict_comparison_without_a_base() {
+fn a_ready_build_without_a_base_skips_a_strict_comparison_and_runs_a_fallback() {
+    use StepStatus::{Pass, Skipped};
     let mut build = marker_build();
     build.opts.ready = true;
     let (s, ran) = run_markers(&build, None, false);
-    assert_eq!(statuses(&s), [StepStatus::Pass; 3]);
+    assert_eq!(statuses(&s), [Skipped, Pass, Pass]);
+    assert_eq!(s.status, BuildStatus::Pass);
     assert_eq!(
-        ran,
-        seen(&[
-            ("compare", Some("none")),
-            ("fallback", Some("none")),
-            ("ordinary", None),
-        ])
+        s.steps[0].reason.as_deref(),
+        Some("build has no comparison base")
     );
+    assert_eq!(ran, seen(&[("fallback", Some("none")), ("ordinary", None)]));
+    assert!(!s.ran_full());
 }
 
 #[test]
@@ -2898,47 +2898,79 @@ fn a_prepared_base_reaches_both_markers_on_every_kind_of_build() {
         ("fallback", Some(&prepared)),
         ("ordinary", None),
     ]);
-    for (gate, gate_rerun) in [(false, false), (true, false), (false, true)] {
+    for (ready, gate, gate_rerun) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        build.opts.ready = ready;
         build.opts.gate = gate;
         build.opts.gate_rerun = gate_rerun;
         let (s, ran) = run_markers(&build, Some(prepared.clone()), false);
-        assert_eq!(statuses(&s), [StepStatus::Pass; 3], "{gate} {gate_rerun}");
+        assert_eq!(
+            statuses(&s),
+            [StepStatus::Pass; 3],
+            "{ready} {gate} {gate_rerun}"
+        );
         assert!(s.steps.iter().all(|st| st.reason.is_none()));
-        assert_eq!(ran, want, "{gate} {gate_rerun}");
+        assert_eq!(ran, want, "{ready} {gate} {gate_rerun}");
     }
 }
 
 #[test]
-fn explicit_checks_and_verdicts_run_a_strict_comparison_without_a_base() {
+fn any_build_without_a_base_skips_a_strict_comparison_and_runs_a_fallback() {
+    use StepStatus::{Pass, Skipped};
     let mut build = marker_build();
-    let every = seen(&[
-        ("compare", Some("none")),
-        ("fallback", Some("none")),
-        ("ordinary", None),
-    ]);
+    let unbased = seen(&[("fallback", Some("none")), ("ordinary", None)]);
     build.opts.gate = true;
     let (s, ran) = run_markers(&build, None, false);
-    assert_eq!(statuses(&s), [StepStatus::Pass; 3]);
-    assert_eq!(ran, every);
+    assert_eq!(statuses(&s), [Skipped, Pass, Pass]);
+    assert_eq!(s.status, BuildStatus::Pass);
+    assert_eq!(
+        s.steps[0].reason.as_deref(),
+        Some("build has no comparison base")
+    );
+    assert_eq!(ran, unbased);
+    assert!(!s.ran_full());
+
     build.opts.gate = false;
     build.opts.gate_rerun = true;
-    assert_eq!(run_markers(&build, None, false).1, every);
+    let (s, ran) = run_markers(&build, None, false);
+    assert_eq!(statuses(&s), [Skipped, Pass, Pass]);
+    assert_eq!(s.status, BuildStatus::Pass);
+    assert_eq!(
+        s.steps[0].reason.as_deref(),
+        Some("build has no comparison base")
+    );
+    assert_eq!(ran, unbased);
+
     build.opts.gate_rerun = false;
     build.opts.only = Some(vec!["compare".into(), "fallback".into()]);
     let (s, ran) = run_markers(&build, None, false);
-    assert_eq!(statuses(&s), [StepStatus::Pass; 2]);
-    assert_eq!(ran, every[..2]);
-    // A full request is no implicit iteration either.
+    assert_eq!(statuses(&s), [Skipped, Pass]);
+    assert_eq!(s.status, BuildStatus::Pass);
+    assert_eq!(
+        s.steps[0].reason.as_deref(),
+        Some("build has no comparison base")
+    );
+    assert_eq!(ran, seen(&[("fallback", Some("none"))]));
+
+    // A full request without a base also skips the strict step.
     build.opts.only = None;
     build.opts.trigger = Trigger::PullRequest {
         base: None,
         full: true,
     };
-    assert_eq!(run_markers(&build, None, false).1, every);
+    let (s, ran) = run_markers(&build, None, false);
+    assert_eq!(statuses(&s), [Skipped, Pass, Pass]);
+    assert_eq!(s.status, BuildStatus::Pass);
+    assert_eq!(ran, unbased);
 }
 
 #[test]
 fn only_a_local_pr_build_takes_its_comparison_base_from_the_trigger() {
+    use StepStatus::{Pass, Skipped};
     let local = "b".repeat(40);
     let mut build = marker_build();
     let pr = |base: Option<&str>| Trigger::PullRequest {
@@ -2946,22 +2978,33 @@ fn only_a_local_pr_build_takes_its_comparison_base_from_the_trigger() {
         full: true,
     };
     for (trigger, builder_job, expected) in [
-        (pr(Some(&local)), false, local.as_str()),
-        (pr(Some(&local)), true, "none"),
-        (pr(Some("main")), false, "none"),
-        (Trigger::Manual, false, "none"),
+        (pr(Some(&local)), false, Some(local.as_str())),
+        (pr(Some(&local)), true, None),
+        (pr(Some("main")), false, None),
+        (Trigger::Manual, false, None),
     ] {
         build.opts.trigger = trigger;
         // A builder's gate skips the scripted checkout proof; its base is the
         // prepared one, never the trigger's.
         build.opts.gate = builder_job;
         let (s, ran) = run_markers(&build, None, builder_job);
-        assert_eq!(statuses(&s), [StepStatus::Pass; 3], "{expected}");
-        let want = seen(&[
-            ("compare", Some(expected)),
-            ("fallback", Some(expected)),
-            ("ordinary", None),
-        ]);
-        assert_eq!(ran, want, "{builder_job}");
+        assert_eq!(s.status, BuildStatus::Pass, "{expected:?}");
+        if let Some(sha) = expected {
+            assert_eq!(statuses(&s), [Pass, Pass, Pass], "{sha}");
+            let want = seen(&[
+                ("compare", Some(sha)),
+                ("fallback", Some(sha)),
+                ("ordinary", None),
+            ]);
+            assert_eq!(ran, want, "{builder_job}");
+        } else {
+            assert_eq!(statuses(&s), [Skipped, Pass, Pass], "{builder_job}");
+            assert_eq!(
+                s.steps[0].reason.as_deref(),
+                Some("build has no comparison base")
+            );
+            let want = seen(&[("fallback", Some("none")), ("ordinary", None)]);
+            assert_eq!(ran, want, "{builder_job}");
+        }
     }
 }

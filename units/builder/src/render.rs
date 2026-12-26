@@ -898,10 +898,11 @@ fn status_meta(out: &mut String, row: &Value, raw_status: Option<&str>) {
     }
 }
 
-const PLAN_OMIT_REASONS: [&str; 3] = [
+const PLAN_OMIT_REASONS: [&str; 4] = [
     "left out by the landed recipe",
     "left out by the override (without)",
     "iteration build has no comparison base",
+    "build has no comparison base",
 ];
 
 /// Whether a `skipped` step row was excluded before execution (and thus omitted from a

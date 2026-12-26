@@ -2,6 +2,7 @@
 use super::*;
 
 const FOURTH: &str = "20261218-163500-4c2a22";
+const FIFTH: &str = "20261218-163500-4c2a23";
 const RAN: &str = "run='echo $0 >> $HGL_AI_BUILD_DIR/ran'";
 
 struct Repo {
@@ -79,10 +80,8 @@ impl Repo {
         dir
     }
 
-    /// The record of a build, once it and its event keep to their contracts.
-    async fn build(&mut self, ask: Message, v: u32) -> Value {
-        let row = self.site.build(json!({"request":ask.to_json()})).await;
-        let errors = self.contracts.check("doc.builder.build.v2", &row);
+    fn check_built(&mut self, row: &Value, v: u32) {
+        let errors = self.contracts.check("doc.builder.build.v2", row);
         assert!(errors.is_empty(), "{errors:?} {row}");
         let sent = self.memory.stored();
         let sent = sent.iter().map(|s| s.decode().unwrap());
@@ -97,6 +96,32 @@ impl Repo {
             assert_eq!(event.body[k], row[k]);
         }
         assert_eq!(row["status"], "pass", "{row}");
+    }
+
+    /// The record of a build, once it and its event keep to their contracts.
+    async fn build(&mut self, ask: Message, v: u32) -> Value {
+        let row = self.site.build(json!({"request":ask.to_json()})).await;
+        self.check_built(&row, v);
+        row
+    }
+
+    async fn fresh(&mut self, ask_id: &str, old: &str) -> Value {
+        let body = json!({"way":"fresh","item":{"id":old},"reason":"rerun"});
+        let ov = serde_json::from_value(body.clone()).unwrap();
+        let mut ask = message(&body);
+        ask.env.id = ask_id.into();
+        let after = self
+            .site
+            .worker
+            .way(self.site.h.clone(), &ask, &ov)
+            .await
+            .unwrap()
+            .after
+            .unwrap();
+        self.site.worker.drained().await;
+        let id = field(&after, "id").unwrap();
+        let row = get(self.site.h.as_ref(), id).await.unwrap().value;
+        self.check_built(&row, 2);
         row
     }
 
@@ -151,6 +176,8 @@ async fn ready_on_top_of_main_answers_the_gate_and_one_behind_it_does_not() {
     let head = repo.change(&[("src/a", "b\n")]);
     let ready = repo.ready(FIRST, &head).await;
     assert_eq!(ready["compared"], main);
+    assert_eq!(ready["base"], main);
+    assert_eq!(ready["base_sha"], Value::Null);
     assert_eq!(ready["test_plan"], src_only());
     let (matched, unrelated) = (json!("matched"), json!("unrelated"));
     let built = [
@@ -173,6 +200,8 @@ async fn ready_on_top_of_main_answers_the_gate_and_one_behind_it_does_not() {
     let moved = commit(&repo.origin, "landed");
     let behind = repo.ready(THIRD, &head).await;
     assert_eq!(behind["compared"], main);
+    assert_eq!(behind["base"], main);
+    assert_eq!(behind["base_sha"], Value::Null);
     assert_eq!(behind["test_plan"], src_only());
     assert_eq!(behind["ready_key"], Value::Null);
     let gate = repo.gate("repository", FOURTH, &head).await;
@@ -286,4 +315,112 @@ async fn a_step_name_in_both_files_ends_the_build_with_the_reason() {
         let why = format!("recipe: step {name} is in both recipe.toml and tests.toml");
         assert_eq!(row["reason"], why);
     }
+}
+
+/// hgl-ai#5687: Ready prepares its `compared` commit as its base, a gate prepares its
+/// own base, reruns keep the prepared base, and a strict step is skipped rather than
+/// red when there is truly no base.
+#[tokio::test]
+async fn ready_gate_and_rerun_prepare_the_base_and_skip_strict_without_one() {
+    let mut repo = Repo::new().await;
+    let recipe = format!(
+        "repo='{STD}'\nunit='repository'\n\
+         [[step]]\nname='strict'\npaths=['src/**']\n\
+         env={{HGL_AI_REQUIRES_BASE='1'}}\n\
+         run='test \"$HGL_AI_BASE_SHA\" != none && printf \"%s\\n\" \"$HGL_AI_BASE_SHA\"'\n\
+         [[step]]\nname='fallback'\npaths=['src/**']\n\
+         env={{HGL_AI_REQUIRES_BASE='fallback'}}\n\
+         run='printf \"%s\\n\" \"$HGL_AI_BASE_SHA\"'\n"
+    );
+    write(&repo.origin, "recipe.toml", &recipe);
+    let main = commit(&repo.origin, "marked recipe");
+    repo.site.activate(&repo.origin, STD, &main).await;
+    let head = repo.change(&[("src/a", "b\n")]);
+
+    let step_log = |repo: &Repo, row: &Value, step: &str| {
+        let id = field(row, "id").unwrap();
+        let dir = repo.site.worker.lane.log_dir(id).unwrap();
+        fs::read_to_string(dir.join(format!("{step}.log"))).unwrap()
+    };
+    let step_row = |row: &Value, name: &str| {
+        row["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap()
+            .clone()
+    };
+
+    // Ready on top of main prepares `compared` as its base, and answers the gate.
+    let ready = repo.ready(FIRST, &head).await;
+    assert_eq!(ready["compared"], main);
+    assert_eq!(ready["base"], main);
+    assert_eq!(ready["base_sha"], Value::Null);
+    assert!(ready["ready_key"].is_string(), "{ready}");
+    assert_eq!(step_row(&ready, "strict")["status"], "pass");
+    assert_eq!(step_row(&ready, "fallback")["status"], "pass");
+    assert_eq!(step_log(&repo, &ready, "strict"), format!("{main}\n"));
+    assert_eq!(step_log(&repo, &ready, "fallback"), format!("{main}\n"));
+
+    let reused = repo.gate("repository", SECOND, &head).await;
+    assert_eq!(reused["reused"]["from"], FIRST);
+    assert_eq!(reused["base"], main);
+    assert_eq!(reused["base_sha"], main);
+    assert_eq!(reused["compared"], main);
+
+    // Main moves: Ready behind main prepares the merge base, and its rerun does too.
+    write(&repo.origin, "docs/a", "b\n");
+    let moved = commit(&repo.origin, "landed");
+    let behind = repo.ready(THIRD, &head).await;
+    assert_eq!(behind["compared"], main);
+    assert_eq!(behind["base"], main);
+    assert_eq!(behind["base_sha"], Value::Null);
+    assert_eq!(behind["ready_key"], Value::Null);
+    assert_eq!(step_log(&repo, &behind, "strict"), format!("{main}\n"));
+    assert_eq!(step_log(&repo, &behind, "fallback"), format!("{main}\n"));
+
+    let again = repo.fresh("fresh-ready", THIRD).await;
+    assert_eq!(again["reused"], Value::Null);
+    assert_eq!(again["replaces"], THIRD);
+    assert_eq!(again["compared"], main);
+    assert_eq!(again["base"], main);
+    assert_eq!(again["base_sha"], Value::Null);
+    assert_eq!(step_log(&repo, &again, "strict"), format!("{main}\n"));
+    assert_eq!(step_log(&repo, &again, "fallback"), format!("{main}\n"));
+
+    // Gate on the moved main prepares `moved`, and its rerun does too.
+    let gate = repo.gate("repository", FOURTH, &head).await;
+    assert_eq!(gate["reused"], Value::Null);
+    assert_eq!(gate["compared"], moved);
+    assert_eq!(gate["base"], moved);
+    assert_eq!(gate["base_sha"], moved);
+    assert_eq!(step_log(&repo, &gate, "strict"), format!("{moved}\n"));
+    assert_eq!(step_log(&repo, &gate, "fallback"), format!("{moved}\n"));
+
+    let again = repo.fresh("fresh-gate", FOURTH).await;
+    assert_eq!(again["reused"], Value::Null);
+    assert_eq!(again["replaces"], FOURTH);
+    assert_eq!(again["compared"], moved);
+    assert_eq!(again["base"], moved);
+    assert_eq!(again["base_sha"], moved);
+    assert_eq!(step_log(&repo, &again, "strict"), format!("{moved}\n"));
+    assert_eq!(step_log(&repo, &again, "fallback"), format!("{moved}\n"));
+
+    // Truly no base (an orphan head with no common commit with main): strict is
+    // skipped with that reason, fallback runs with `none`, and the build passes.
+    git(&repo.origin, &["switch", "-q", "--orphan", "other"]);
+    git(&repo.origin, &["checkout", "main", "--", "."]);
+    let orphan_head = commit(&repo.origin, "of no main");
+    git(&repo.origin, &["switch", "-q", "main"]);
+    let orphan = repo.ready(FIFTH, &orphan_head).await;
+    assert_eq!(orphan["compared"], Value::Null);
+    assert_eq!(orphan["base"], Value::Null);
+    assert_eq!(orphan["base_sha"], Value::Null);
+    assert_eq!(orphan["ready_key"], Value::Null);
+    let strict = step_row(&orphan, "strict");
+    assert_eq!(strict["status"], "skipped");
+    assert_eq!(strict["reason"], "build has no comparison base");
+    assert_eq!(step_row(&orphan, "fallback")["status"], "pass");
+    assert_eq!(step_log(&repo, &orphan, "fallback"), "none\n");
 }
