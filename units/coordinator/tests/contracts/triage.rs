@@ -712,3 +712,293 @@ async fn rules_that_ask_for_fewer_issues_start_the_pass_themselves() {
         r.published();
     }
 }
+
+use hgl_ai_coordinator::expected::Monitor;
+
+impl Rig {
+    async fn expect_daily(&self) {
+        let due = utc_stamp(self.ctx.hub.clock().now());
+        self.rules(|rules| {
+            rules["repos"] = json!(["demo"]);
+            rules["expected_work"] = json!({"check_seconds":10,"jobs":[{
+                "repo":"demo","schedule":"triage","source":"triage","enabled":true,
+                "first_due":due,"every_seconds":3600,"grace_seconds":180
+            }]});
+            rules["schedules"]["triage"] = json!({"name":"triage","spec":{
+                "schedule":{"every":{"period":3600,"offset":0}},"grace":180,"not_after":3600
+            },"by":"operator","at":due});
+        })
+        .await;
+    }
+
+    async fn check_job(&self) -> Value {
+        let hub = self.ctx.hub.as_ref();
+        // Each check also proves that the preceding pass survives a restart.
+        let interval = Monitor::default()
+            .check(hub, &Default::default(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(interval, 10);
+        hub.doc_get("doc.coordinator.work")
+            .await
+            .unwrap()
+            .unwrap()
+            .value["jobs"][0]
+            .clone()
+    }
+
+    fn alerts(&self) -> Vec<Value> {
+        self.p
+            .hub
+            .stored()
+            .into_iter()
+            .map(|s| s.decode().unwrap())
+            .filter(|m| m.env.kind == "evt.coordinator.alert")
+            .map(|m| m.body)
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn expected_triage_without_a_rule_is_never_started() {
+    let mut r = Rig::with(json!({})).await;
+    r.expect_daily().await;
+    r.rules(|rules| {
+        rules.as_object_mut().unwrap().remove("triage");
+    })
+    .await;
+    for _ in 0..2 {
+        let row = r.check_job().await;
+        assert_eq!(row["state"], "never_started");
+        assert_eq!(row["problem"], "rule");
+        let (level, detail) = r.shown().await;
+        assert_eq!(level, Level::Warn, "{detail}");
+        assert!(detail.contains("never_started"));
+    }
+    assert_eq!(r.alerts().len(), 1);
+    assert_eq!(r.alerts()[0]["cause"], "rule");
+    r.rules(|rules| rules["expected_work"]["jobs"][0]["enabled"] = json!(false))
+        .await;
+    assert_eq!(r.check_job().await["state"], "off");
+    assert_eq!(r.alerts()[1]["state"], "recovered");
+    r.published();
+}
+
+#[tokio::test]
+async fn lost_tick_without_a_scheduler_alerts_once_and_empty_pass_recovers() {
+    let mut r = Rig::new().await;
+    r.expect_daily().await;
+    r.p.clock.advance(chrono::Duration::seconds(180));
+    r.p.hub.cut("evt.coordinator.alert", 0);
+    let mut monitor = Monitor::default();
+    assert!(
+        monitor
+            .check(r.ctx.hub.as_ref(), &Default::default(), Default::default())
+            .await
+            .is_err()
+    );
+    for _ in 0..2 {
+        let row = r.check_job().await;
+        assert_eq!(row["missing_tick"], true);
+        assert_eq!(row["state"], "never_started");
+    }
+    assert_eq!(r.alerts().len(), 1);
+    assert_eq!(r.alerts()[0]["cause"], "missing_tick");
+    r.p.clock.advance(chrono::Duration::seconds(3420));
+    r.play(&mut r.tick("scheduled")).await;
+    assert_eq!(r.check_job().await["state"], "running");
+    r.end(&r.notes()[0], "clean").await;
+    for _ in 0..2 {
+        let row = r.check_job().await;
+        assert_eq!(row["state"], "completed", "{row}");
+        assert_eq!(row["count"], 0);
+        assert_eq!(row["missing_tick"], false);
+    }
+    let alerts = r.alerts();
+    assert_eq!(alerts.len(), 2, "{alerts:?}");
+    assert_eq!(alerts[1]["state"], "recovered");
+    assert_eq!(alerts[0]["opening"], alerts[1]["opening"]);
+    r.published();
+}
+
+#[tokio::test]
+async fn manual_tick_is_no_daily_evidence_and_a_failed_pass_is_never_green() {
+    let r = Rig::new().await;
+    r.expect_daily().await;
+    let mut manual = r.tick("manual");
+    manual.body["manual"] = json!(true);
+    r.play(&mut manual).await;
+    r.end(&r.notes()[0], "clean").await;
+    r.p.clock.advance(chrono::Duration::seconds(60));
+    assert_eq!(r.check_job().await["missing_tick"], true);
+    r.p.clock.advance(chrono::Duration::seconds(3420));
+    r.play(&mut r.tick("automatic")).await;
+    r.end(&r.notes()[1], "failed").await;
+    assert_eq!(r.check_job().await["state"], "failed");
+    r.p.clock.advance(chrono::Duration::hours(1));
+    // The failure stays visible throughout the next slot's grace period.
+    assert_eq!(r.check_job().await["state"], "failed");
+    r.p.clock.advance(chrono::Duration::seconds(60));
+    assert_eq!(r.check_job().await["state"], "overdue");
+}
+
+#[tokio::test]
+async fn independent_clock_detects_a_lost_tick_and_reloads_the_rule() {
+    use futures::StreamExt;
+    let r = Rig::new().await;
+    r.expect_daily().await;
+    let mut reports = r.ctx.hub.doc_watch("doc.coordinator.work").await.unwrap();
+    let watch = tokio::spawn(hgl_ai_coordinator::expected::watch(
+        r.ctx.hub.clone(),
+        Default::default(),
+        Default::default(),
+    ));
+    let first = reports.next().await.unwrap().unwrap();
+    assert_eq!(first.value["jobs"][0]["state"], "not_due");
+    // Nothing publishes a tick or any other event. Only the injected clock moves.
+    r.p.clock.advance(chrono::Duration::seconds(180));
+    r.p.hub.until(|_| !r.alerts().is_empty()).await;
+    assert_eq!(r.alerts()[0]["cause"], "missing_tick");
+    // A rules edit takes effect before the next clock advance.
+    r.rules(|rules| rules["expected_work"]["jobs"][0]["enabled"] = json!(false))
+        .await;
+    r.p.hub.until(|_| r.alerts().len() >= 2).await;
+    assert_eq!(r.alerts()[1]["state"], "recovered");
+    watch.abort();
+}
+
+#[tokio::test]
+async fn nightly_requires_the_plan_and_every_selected_result_including_zero() {
+    let r = Rig::new().await;
+    r.expect_daily().await;
+    r.rules(|rules| {
+        let mut schedule = rules["schedules"]["triage"].clone();
+        schedule["name"] = json!("nightly");
+        rules["schedules"]["nightly"] = schedule;
+        let job = &mut rules["expected_work"]["jobs"][0];
+        job["source"] = json!("nightly");
+        job["schedule"] = json!("nightly");
+    })
+    .await;
+    let mut tick = r.tick("night-1");
+    tick.body["schedule"] = json!("nightly");
+    r.play(&mut tick).await;
+    r.p.clock.advance(chrono::Duration::seconds(120));
+    assert_eq!(r.check_job().await["state"], "never_started");
+    let tester = r.p.connect("tester");
+    let plan = "doc.tester.nightly.night-1.linux-x86_64";
+    let run = "20261226-060001-1a2b3c";
+    let id = format!("doc.tester.run.{run}");
+    let message = json!({"env":tick.env.fixed(),"body":tick.body});
+    tester
+        .doc_create(
+            plan,
+            json!({"state":"queued","tick":message,"runs":[{"repo":"demo","id":run}]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.check_job().await["state"], "overdue");
+    let now = utc_stamp(r.ctx.hub.clock().now());
+    let mut record = example("tester/doc.tester.run.v2.examples/ok/nightly-from-tick.json");
+    record["id"] = json!(run);
+    record["repo"] = json!("demo");
+    record["started_at"] = json!(utc_stamp(tick.env.time));
+    record["ended_at"] = json!(now);
+    record["asked"]["event"]["id"] = json!("other-tick");
+    tester.doc_create(&id, record).await.unwrap();
+    assert_eq!(r.check_job().await["state"], "overdue");
+    revise(&r.p, "tester", &id, |doc| {
+        doc["asked"]["event"]["id"] = json!("night-1")
+    })
+    .await;
+    let row = r.check_job().await;
+    assert_eq!(row["state"], "completed", "{row}");
+    assert_eq!(row["count"], 1);
+    r.p.clock.advance(chrono::Duration::seconds(3420));
+    tick = r.tick("night-2");
+    tick.body["schedule"] = json!("nightly");
+    r.play(&mut tick).await;
+    let message = json!({"env":tick.env.fixed(),"body":tick.body});
+    tester
+        .doc_create(
+            "doc.tester.nightly.night-2.linux-x86_64",
+            json!({"state":"queued","tick":message,"runs":[]}),
+        )
+        .await
+        .unwrap();
+    let row = r.check_job().await;
+    assert_eq!(row["state"], "completed", "{row}");
+    assert_eq!(row["count"], 0);
+}
+
+#[tokio::test]
+async fn integration_needs_a_current_run_started_by_tick() {
+    let r = Rig::new().await;
+    r.expect_daily().await;
+    r.rules(|rules| {
+        let mut schedule = rules["schedules"]["triage"].clone();
+        schedule["name"] = json!("integration");
+        rules["schedules"]["integration"] = schedule;
+        let job = &mut rules["expected_work"]["jobs"][0];
+        job["source"] = json!("integration");
+        job["schedule"] = json!("integration");
+    })
+    .await;
+    let mut tick = r.tick("integration-1");
+    tick.body["schedule"] = json!("integration");
+    r.play(&mut tick).await;
+    r.p.clock.advance(chrono::Duration::seconds(120));
+    let mut run = example("integration/doc.integration.run.v1.examples/ok/passed.json");
+    let key = format!(
+        "doc.integration.run.demo.{}",
+        run["commit"].as_str().unwrap()
+    );
+    run["repo"] = json!("demo");
+    run["started_at"] = json!(utc_stamp(tick.env.time));
+    run["ended_at"] = json!(utc_stamp(r.ctx.hub.clock().now()));
+    run["asked_by"] = json!("operator");
+    r.p.connect("integration")
+        .doc_create(&key, run)
+        .await
+        .unwrap();
+    assert_eq!(r.check_job().await["state"], "never_started");
+    revise(&r.p, "integration", &key, |v| v["asked_by"] = json!("tick")).await;
+    assert_eq!(r.check_job().await["state"], "completed");
+    r.rules(|rules| rules["repos"] = json!([])).await;
+    let row = r.check_job().await;
+    assert_eq!(row["problem"], "repository");
+    assert_ne!(row["state"], "completed");
+}
+
+#[tokio::test]
+async fn a_daily_result_needs_the_tick_id_and_an_explicit_count() {
+    let r = Rig::new().await;
+    r.expect_daily().await;
+    r.rules(|rules| {
+        let mut schedule = rules["schedules"]["triage"].clone();
+        schedule["name"] = json!("counts");
+        rules["schedules"]["counts"] = schedule;
+        let job = &mut rules["expected_work"]["jobs"][0];
+        job["source"] = json!("daily");
+        job["schedule"] = json!("counts");
+        job["unit"] = json!("coordinator");
+    })
+    .await;
+    let mut tick = r.tick("counts-1");
+    tick.body["schedule"] = json!("counts");
+    r.play(&mut tick).await;
+    r.p.clock.advance(chrono::Duration::seconds(120));
+    let key = "doc.coordinator.pass.counts.demo";
+    let mut pass = example("common/work-pass.v1.examples/ok/empty.json");
+    pass["started_at"] = json!(utc_stamp(tick.env.time));
+    pass["ended"]["at"] = json!(utc_stamp(r.ctx.hub.clock().now()));
+    pass["ended"].as_object_mut().unwrap().remove("count");
+    r.ctx.hub.doc_create(key, pass).await.unwrap();
+    assert_eq!(r.check_job().await["state"], "never_started");
+    revise(&r.p, "coordinator", key, |v| v["tick"] = json!("counts-1")).await;
+    assert_eq!(r.check_job().await["problem"], "evidence");
+    revise(&r.p, "coordinator", key, |v| v["ended"]["count"] = json!(0)).await;
+    let row = r.check_job().await;
+    assert_eq!(row["state"], "completed");
+    assert_eq!(row["count"], 0);
+}

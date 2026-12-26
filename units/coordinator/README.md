@@ -230,9 +230,9 @@ The `park` of a refusal states what the task waits for in `for` (#3886):
 | --- | --- |
 | `room` | `tasks_in_hand`, the repository cap or a limit of `accounts` is full |
 | `allowance` | usage holds the account: at the rules' figure, spent, reserved, or no reading that says |
-| `hold` | a dispatch hold, or a host whose bridge gives no answer to a bind |
+| `hold` | a dispatch hold, a host whose bridge gives no answer to a bind, or a fleet pause (`paused: true` when `tasks_in_hand` is zero) |
 | `family` | no account of a family that may review, whatever stands against one |
-| `owner` | something is wrong or missing, or no place ever comes free: a limit is 0, control seats hold all of it, or it is too small for the task's own author and reviews |
+| `owner` | something is wrong or missing, or no place ever comes free because a repository or account limit is zero, control seats hold all of it, or it is too small for the task's own author and reviews |
 
 One of several accounts is enough, so the first in this order counts. All that
 stands against one account must end, and the author and each review need a
@@ -372,6 +372,31 @@ service one level above the test program, never from a build-time path.
 The service in it is the release build. The tests are built in Cargo's test
 profile, as the gate builds them, so that v3's tester and the gate see the same
 failures (hgl-ai#3833).
+
+## Expected work and resuming dispatch
+
+`doc.rules.expected_work.jobs` lists one expectation per repository and
+schedule (#5874). Set `enabled` to false to suspend it. Each slot falls at
+`first_due` (UTC) plus a multiple of `every_seconds`. Allow `grace_seconds`
+for the tick and result. The coordinator watches the rules and checks on its
+own clock every `check_seconds` (default 60). Missing rules, repositories,
+seats and schedules appear in `doc.coordinator.work` and health.
+
+An automatic tick identifies the slot. Manual triggers do not count. Triage
+reports new issues at the start of the daily pass. Nightly needs a frozen
+tester plan and results for all its runs for the repository. Integration
+counts a run started by tick since that slot. A daily job names its reporting
+unit and gives the tick ID and count in `work-pass.v1`. Zero counts.
+
+At startup, on leaving a pause and every `progress_seconds` (default 300),
+the coordinator can ask the event consumer to reconsider waiting tasks.
+It reads the current queue, bindings, questions and holds through ordinary
+admission. No wait expires a question or authorizes repeating a bind.
+Existing retry timers (#3908) continue to own outstanding requests.
+
+`evt.coordinator.alert` opens once per cause and names the same opening on
+recovery. A pause affects the fleet. Capacity may affect the fleet or a
+repository. Only a current question has a question ID.
 
 ## Triage passes
 

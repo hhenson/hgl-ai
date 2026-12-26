@@ -213,10 +213,10 @@ fn a_full_count_is_a_wait_for_room_and_never_hides_what_is_wrong() {
     assert!(refusal.why.contains("no mix"), "{refusal:?}");
     says(&f, For::Owner);
 
-    for limit in [None, Some(0)] {
+    for (limit, word) in [(None, For::Owner), (Some(0), For::Pause)] {
         let mut f = alone(&["a"]);
         f.rules.tasks_in_hand = limit;
-        says(&f, For::Owner);
+        says(&f, word);
     }
 }
 

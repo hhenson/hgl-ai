@@ -1028,7 +1028,10 @@ impl Step {
             Err(why) => {
                 event["action"] = json!("park");
                 event["reason"] = json!(why.why);
-                if let Some(word) = why.word() {
+                if why.word() == Some(crate::For::Pause) {
+                    event["for"] = json!("hold");
+                    event["paused"] = json!(true);
+                } else if let Some(word) = why.word() {
                     event["for"] = json!(word);
                 }
             }

@@ -35,6 +35,7 @@ fn contracts() -> Vec<PathBuf> {
         "roles",
         "builder",
         "tester",
+        "integration",
         "owner",
         "scheduler",
     ]

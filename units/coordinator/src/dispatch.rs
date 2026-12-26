@@ -23,6 +23,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod closing;
+pub mod expected;
 mod held;
 mod helper;
 mod landing;
@@ -206,6 +207,8 @@ struct Row {
     // What the last refusal on record says that the task waits for (#3886).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parked: Option<For>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    repo_full: bool,
     // The last note that this unit sent to the implementor. Older rows go by
     // the decision that bound it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -335,6 +338,7 @@ impl Row {
             awaits: None,
             short: None,
             parked: None,
+            repo_full: false,
             last_note: None,
             stepped: None,
             voided: None,
@@ -1524,6 +1528,8 @@ impl Handling<'_> {
             hub.publish(decision).await?;
         }
         journal.row.parked = step.choice.as_ref().err().and_then(Refusal::word);
+        journal.row.repo_full =
+            step.choice.as_ref().err().and_then(|r| r.cause) == Some(crate::Cause::RepoFull);
         if step.choice.is_ok() {
             // The note can outlive JetStream's duplicate window.
             let note = step.note();
@@ -1706,6 +1712,7 @@ impl Handling<'_> {
             }
             queued = Some(
                 doc["queue"].is_object()
+                    && doc["withdrawn"] != true
                     && doc.get("closed_at").is_none()
                     && doc.get("landed").is_none(),
             );
@@ -1793,6 +1800,16 @@ impl Handling<'_> {
     /// A bind that gets no answer leaves its task for later, and the others are
     /// still offered the room (#4239).
     async fn fill_room(&self, hub: &dyn Hub, trigger: u64, causes: bool) -> Result<()> {
+        self.offer_room(hub, trigger, causes, false).await
+    }
+
+    async fn offer_room(
+        &self,
+        hub: &dyn Hub,
+        trigger: u64,
+        causes: bool,
+        recovery: bool,
+    ) -> Result<()> {
         let Some((mut all, mut revision)) = self.reading.rows(hub).await? else {
             return Ok(());
         };
@@ -1803,7 +1820,7 @@ impl Handling<'_> {
         let stopped = all.iter().filter(|r| r.stopped() || resumes(r));
         let stopped = stopped.filter(|r| !held.contains(&r.task));
         let stopped: Vec<_> = stopped.map(|r| r.task.clone()).collect();
-        if !stopped.is_empty() {
+        if !recovery && !stopped.is_empty() {
             for task in &stopped {
                 Box::pin(self.route(hub, task, trigger)).await?;
             }
@@ -1872,14 +1889,65 @@ impl Handling<'_> {
             self.park(hub, &mut j, rev).await?;
         }
         for (.., task) in waiting {
+            if recovery {
+                // A due retry no longer appears in held(). Its bind still
+                // belongs to #3908 until the retry handler resolves it.
+                if again::lists(&BIND, hub, &task).await? {
+                    continue;
+                }
+                // Start a new reading for each offer, including slots and bindings.
+                self.reading.end();
+            }
             let (mut j, rev) = Journal::load(hub, &self.reading, &task, None, reads).await?;
             let mut rev = rev.context("missing task pool")?;
             let retry = j.row.pending.is_some();
+            if recovery
+                && j.row
+                    .pending
+                    .as_ref()
+                    .is_some_and(|step| step.delivery() != trigger)
+            {
+                // Another writer owns this bind. Only its own delivery or
+                // existing retry handler may resolve it.
+                continue;
+            }
             let mut at_limit = false;
             if !retry {
+                if recovery && (!j.row.wants_room || j.row.begun() || j.row.work.ended) {
+                    continue;
+                }
                 let class = j.row.work.class;
                 let before = j.row.short.is_some();
+                let rules_at = if recovery {
+                    Some(hub.doc_get(RULES).await?.context("missing rules")?.revision)
+                } else {
+                    None
+                };
                 let in_hand = Box::pin(self.admit(hub, &mut j, (trigger, true), class)).await?;
+                if let Some(at) = rules_at
+                    && j.row
+                        .pending
+                        .as_ref()
+                        .is_some_and(|step| step.choice.is_ok())
+                {
+                    // No reservation has escaped. Give a concurrent withdrawal
+                    // or rules edit a new reading on redelivery.
+                    let docs = self
+                        .reading
+                        .slots(hub, &mut Snapshot::default())
+                        .await?
+                        .of(&task);
+                    let [doc] = docs.as_slice() else {
+                        bail!("ambiguous task revision")
+                    };
+                    ensure!(
+                        hub.doc_get(&doc.name)
+                            .await?
+                            .is_some_and(|d| d.revision == doc.revision)
+                            && hub.doc_get(RULES).await?.is_some_and(|d| d.revision == at),
+                        "task or rules changed during admission"
+                    );
+                }
                 let refused = j.row.pending.as_ref().filter(|s| s.choice.is_err());
                 at_limit =
                     refused.is_some() && rules.tasks_in_hand.is_none_or(|limit| in_hand >= limit);
@@ -1893,7 +1961,10 @@ impl Handling<'_> {
                 {
                     // Its refusal is on record. Say nothing new, but keep what
                     // it waits for now.
-                    if before || j.row.short.is_some() {
+                    let repo_full = step.choice.as_ref().err().and_then(|r| r.cause)
+                        == Some(crate::Cause::RepoFull);
+                    if before || j.row.short.is_some() || j.row.repo_full != repo_full {
+                        j.row.repo_full = repo_full;
                         j.row.pending = None;
                         j.save(hub, Some(rev)).await?;
                     }
@@ -2144,6 +2215,18 @@ impl Handling<'_> {
         // Before anything picks an account by a reading from before this turn.
         if m.env.kind == "evt.bridge.turn" {
             allowance::ran_out(hub, &m.body).await?;
+        }
+        if m.env.kind == "evt.coordinator.decision"
+            && m.env.sender == hub.identity()
+            && m.body["rule"] == expected::RECHECK
+            && m.body["state"] == "not-acted"
+            && m.body["action"] == "again"
+        {
+            Box::pin(self.offer_room(hub, m.place.seq, true, true)).await?;
+            return Ok(Handled::Done);
+        }
+        if m.env.kind == "evt.scheduler.tick" {
+            expected::observe(hub, m).await?;
         }
         Box::pin(self.triage(hub, m)).await?;
         if let Fact::StepAgain(task) = &fact {
@@ -2786,7 +2869,16 @@ impl Unit for Dispatch {
         let hub = ctx.hub.as_ref();
         let documents = Handling::new(self).seat_documents(hub).await;
         let not_run = crate::unrun::check(hub, rules.as_ref().ok(), &self.tuning.get()).await;
-        let triage = triage::check(hub, rules.as_ref().ok()).await;
+        let mut triage = triage::check(hub, rules.as_ref().ok()).await;
+        let expected = expected::health(hub, &mut triage)
+            .await
+            .unwrap_or_else(|_| {
+                Some(Check::warn(
+                    "expected-work",
+                    "unreadable work report",
+                    "check the rules and hub",
+                ))
+            });
         let check = match rules {
             Ok(r)
                 if r.tasks_in_hand.is_some()
@@ -2807,7 +2899,7 @@ impl Unit for Dispatch {
                 "check rules and coordinator settings",
             ),
         };
-        vec![
+        let mut checks = vec![
             check,
             Check::ok("writer-family", writers),
             Check::ok("start-labels", starts),
@@ -2821,7 +2913,9 @@ impl Unit for Dispatch {
             crate::again::check(&crate::again::RUN, ctx.hub.as_ref()).await,
             not_run,
             triage,
-        ]
+        ];
+        checks.extend(expected);
+        checks
     }
     async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
         self.tuning.refresh();

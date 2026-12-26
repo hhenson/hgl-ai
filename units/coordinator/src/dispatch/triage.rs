@@ -176,7 +176,7 @@ async fn write(hub: &dyn Hub, key: &str, value: Value, revision: Option<Revision
 }
 
 /// The seat that the passes go to, or why there is none.
-fn seat(rules: &Rules) -> Result<String, String> {
+pub(super) fn seat(rules: &Rules) -> Result<String, String> {
     if let Some(Seat::Control { name }) = routing::control(rules, ROLE) {
         return Ok(name);
     }
@@ -487,6 +487,18 @@ impl Handling<'_> {
                     at: utc_stamp(m.env.time),
                     how: how.to_owned(),
                 });
+            }
+            if pass.cause == DAILY {
+                // A count-triggered pass can replace this one in the same delivery.
+                let end = pass.ended.as_ref().context("missing pass end")?;
+                let result = json!({
+                    "place": pass.place,
+                    "started_at": pass.at,
+                    "ended_at": end.at,
+                    "count": pass.opened.unwrap_or(0),
+                    "result": if end.how == "done" { "passed" } else { "failed" }
+                });
+                expected::ended(hub, &passes.repo, pass.place, result).await?;
             }
             let (rules, _) = rules_now(hub).await?;
             self.settle_passes(hub, &rules, (before, passes), Some(revision), m)
