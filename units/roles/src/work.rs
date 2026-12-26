@@ -3071,37 +3071,62 @@ impl Trees {
         let undone = (|| -> Result<()> {
             staging_copy(git_dir, &new)?;
             self.stage_home(src, &new, &touched, &home)?;
-            let mut restoring = |prints| {
-                if let Some(m) = &mut rec.merging {
-                    m.restoring = prints;
-                }
-                write_work(dir, rec)
-            };
-            restoring(Some(aside.prints.clone()))?;
+            if let Some(m) = &mut rec.merging {
+                m.restoring = Some(aside.prints.clone());
+            }
+            write_work(dir, rec)?;
             let late = aside.take(&changed)?;
             if !late.is_empty() {
                 let mut mismatched = BTreeSet::new();
                 let gave = aside.give_back(&touched, &mut mismatched);
-                if !mismatched.is_empty()
-                    && let Some(m) = &mut rec.merging
-                {
+                if let Some(m) = &mut rec.merging {
                     for p in &mismatched {
                         m.dirty.insert(path_key(p));
                     }
+                    if gave.is_ok() {
+                        m.restoring = None;
+                    }
+                }
+                if gave.is_ok() {
+                    write_work(dir, rec)?;
+                } else if !mismatched.is_empty() {
+                    let _ = write_work(dir, rec);
                 }
                 gave?;
-                restoring(None)?;
                 return Err(not_undone(&late));
             }
             if let Err(e) = self.write_home(&aside, &new, &now, &changed) {
-                if let Err(kept) = aside.give_back(&touched, &mut BTreeSet::new()) {
+                let mut mismatched = BTreeSet::new();
+                if let Err(kept) = aside.give_back(&touched, &mut mismatched) {
                     tracing::warn!("{kept}");
+                }
+                if !mismatched.is_empty() {
+                    if let Some(m) = &mut rec.merging {
+                        for p in &mismatched {
+                            m.dirty.insert(path_key(p));
+                        }
+                    }
+                    let _ = write_work(dir, rec);
                 }
                 return Err(e);
             }
             // Whoever had one open can have written to it until now.
             let mut late = aside.discard(&changed)?;
-            aside.give_back(&touched, &mut BTreeSet::new())?;
+            let mut mismatched = BTreeSet::new();
+            let gave = aside.give_back(&touched, &mut mismatched);
+            if !mismatched.is_empty() {
+                if let Some(m) = &mut rec.merging {
+                    for p in &mismatched {
+                        m.dirty.insert(path_key(p));
+                    }
+                }
+                if gave.is_ok() {
+                    write_work(dir, rec)?;
+                } else {
+                    let _ = write_work(dir, rec);
+                }
+            }
+            gave?;
             // Nor may another file have come where HEAD has none.
             late.extend(aside.taken(touched.iter().filter(|p| !home.contains_key(*p)))?);
             if !late.is_empty() {
@@ -4223,7 +4248,8 @@ fn discard_if_untouched(
     let rescue_name = format!("{held_name}.rescue");
     let rescue_path = held_path.with_file_name(&rescue_name);
     let _ = unlinkat(held_fd, rescue_name.as_str(), AtFlags::empty());
-    let wflags = OFlags::WRONLY | OFlags::CREAT | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let wflags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
+    let wflags = wflags | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mode = Mode::from_raw_mode(post_st.st_mode & 0o777);
     let rfd = openat(held_fd, rescue_name.as_str(), wflags, mode)
         .map_err(|e| TreeError::io(&rescue_path, e.into()))?;
