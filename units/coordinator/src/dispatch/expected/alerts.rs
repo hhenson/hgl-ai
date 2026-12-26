@@ -93,6 +93,18 @@ pub(super) struct Ledger {
 }
 
 impl Ledger {
+    pub(super) fn open_ticks(&self) -> BTreeMap<String, Time> {
+        self.open
+            .iter()
+            .filter_map(|opening| match opening {
+                Opening(Alert::MissingTick { schedule }, _, Some(due)) => {
+                    Some((schedule.clone(), *due))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     fn change(&mut self, alert: &Alert, opening: &str, recovered: bool) {
         let mut body = json!(alert);
         body["opening"] = json!(opening);
@@ -196,9 +208,13 @@ impl Ledger {
                 Alert::Job { repo, schedule, .. } => history
                     .unreadable
                     .contains(&(repo.clone(), schedule.clone())),
-                Alert::MissingTick { schedule } | Alert::Schedule { schedule } => {
-                    history.unreadable_ticks.contains(schedule)
+                Alert::MissingTick { schedule } if history.unreadable_ticks.contains(schedule) => {
+                    // The report may show a later missed deadline. Keep the
+                    // opening at the unread gap until we can tell them apart.
+                    current.insert(cause.clone(), *at);
+                    continue;
                 }
+                Alert::Schedule { schedule } => history.unreadable_ticks.contains(schedule),
                 _ => false,
             };
             if unknown {

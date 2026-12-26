@@ -190,6 +190,10 @@ struct Row {
     ended_asks: BTreeMap<String, BTreeSet<String>>,
     label_id: Option<String>,
     pending: Option<Step>,
+    // A replacement publishes under its new admission trigger. Remember
+    // the scoped deliveries it consumed, which have no decision of their own.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    replaced_offers: BTreeSet<u64>,
     deferred: Option<Waiting>,
     // Refused for want of room, held by `start_labels`, or of a repository
     // that is only followed. None has an event of its own that offers the task
@@ -347,6 +351,7 @@ impl Row {
             ended_asks: BTreeMap::new(),
             label_id: None,
             pending: None,
+            replaced_offers: BTreeSet::new(),
             deferred: None,
             wants_room: false,
             awaits: None,
@@ -1146,6 +1151,9 @@ impl Handling<'_> {
         {
             // The void is proven. Replace the old reservation and consume
             // the trigger together, before asking for a fresh bind.
+            if scope.is_some() && admission.is_some() {
+                journal.row.replaced_offers.insert(replay);
+            }
             Box::pin(self.admit(hub, journal, (trigger, false), held_class)).await?;
             outcome = if let Some(next) = &mut journal.row.pending {
                 next.replay = Some(replay);
@@ -2098,7 +2106,10 @@ impl Handling<'_> {
     ) -> Result<Option<usize>> {
         // Room offers, state wakes and cleared workers all use a scoped ID.
         // Pending steps go straight to finish.
-        if freed && Self::offer_decided(hub, &journal.row.task, trigger).await? {
+        if freed
+            && (journal.row.replaced_offers.contains(&trigger)
+                || Self::offer_decided(hub, &journal.row.task, trigger).await?)
+        {
             return Ok(None);
         }
         loop {
