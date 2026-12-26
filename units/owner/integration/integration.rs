@@ -25,7 +25,7 @@ use hgl_ai_kit::{
 };
 use serde_json::{Value, json};
 
-#[path = "support/inputs.rs"]
+#[path = "../tests/support/inputs.rs"]
 mod inputs;
 use inputs::CONTRACTS;
 
@@ -614,7 +614,7 @@ fn the_terminals_mod() {
     let dir = OwnedDir::new("owner-terminal").unwrap();
     let (module, script) = (dir.path().join("register.mjs"), dir.path().join("test.mjs"));
     fs::write(&module, include_str!("../terminal/hooks/register.js")).unwrap();
-    fs::write(&script, include_str!("terminal.mjs")).unwrap();
+    fs::write(&script, include_str!("../tests/terminal.mjs")).unwrap();
     let run = Command::new("node").arg(script).arg(module).output();
     let run = run.expect("node");
     let text = String::from_utf8_lossy(&run.stdout);
