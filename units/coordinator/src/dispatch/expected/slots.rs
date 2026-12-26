@@ -180,6 +180,23 @@ impl History {
             .filter_map(move |job| slot_index(job.first, job.period, due).map(|i| (job, i)))
     }
 
+    // A backfill can stop before a peer's first checked deadline, or
+    // straddle a checked tick on a different cadence. Only the next
+    // schedule observation can join or end this miss.
+    fn next_checked(&self, schedule: &str, due: Time) -> Option<Time> {
+        self.schedules
+            .get(schedule)?
+            .values()
+            .filter_map(|job| {
+                let i = u64::try_from((due - job.first).num_seconds())
+                    .map_or(0, |n| n / job.period + 1);
+                job.cursor
+                    .checked(i)
+                    .then(|| job.first + Duration::seconds((i * job.period) as i64))
+            })
+            .min()
+    }
+
     // Journaled misses have no key in the tick listing. Sample the
     // endpoints of checked ranges as well as isolated misses so a new
     // repository can join an outage that started on another timeline.
@@ -219,7 +236,9 @@ impl History {
             .entry(due)
             .or_default()
             .insert(schedule.to_owned());
-        self.past.entry((due, Phase::Observed)).or_default();
+        // A previously late tick covers the deadline, then recovers it
+        // at Observed. A backward walk must cross the recovery first.
+        self.past.entry((due, Phase::Deadline)).or_default();
     }
 
     // Walk both ways from journaled misses after merging all repositories.
@@ -245,7 +264,7 @@ impl History {
         phase: Phase,
         rows: &mut Vec<Observation>,
     ) {
-        if phase == Phase::Observed
+        if phase == Phase::Deadline
             && let Some(schedules) = journaled
         {
             covered.extend(schedules.iter().cloned());
@@ -476,13 +495,14 @@ impl Job {
             .max(cursor.ticks_through)
             .max(cursor.isolated_gaps.last().copied());
         let mut latest = None;
+        let mut dates = None;
         let isolated = matches!(recording, Some((Scan::Isolated(_), ..)));
         if let Some((scan, ref mut history, previous)) = recording {
             let ticks_only = scan != Scan::All;
             // A deadline can pass while the worker is still running. Its
             // eventual failure is separate evidence, even if a newer pass
             // already succeeded. Never replay the deadline itself.
-            let mut running = if ticks_only {
+            let running = if ticks_only {
                 BTreeSet::new()
             } else {
                 std::mem::take(&mut cursor.running)
@@ -490,7 +510,6 @@ impl Job {
             // A delayed delivery can fill any hole, including one behind
             // a newer expired gap. Reuse the sparse listing and follow
             // only passes whose immutable tick key has appeared.
-            let mut dates = None;
             if !ticks_only
                 && cursor
                     .absent
@@ -504,7 +523,14 @@ impl Job {
                         && cursor.received(i)
                         && !cursor.skips(i)
                     {
-                        running.insert(i);
+                        // Unlike a previously running pass, this one has
+                        // never had its deadline reported.
+                        let (mut pass, _) = self.at(hub, row.clone(), due, now, true).await?;
+                        cursor.observe(&mut pass);
+                        if pass["ended_at"].is_null() {
+                            cursor.running.insert(i);
+                        }
+                        history.replay(due, pass, Scope::Pass);
                     }
                 }
                 dates = Some(observed);
@@ -576,8 +602,10 @@ impl Job {
                         {
                             // Another job covered this slot but may now be
                             // disabled. Only its tick can end the outage.
-                            let key = format!("{}.{}", observed(&self.schedule)?, utc_stamp(due));
-                            let tick = read(hub, &key).await?;
+                            let Some(tick) = self.peer_tick(hub, due, isolated).await? else {
+                                gap = Gap::Unresolved;
+                                continue;
+                            };
                             if stamp(&tick["due"]) == Some(due) {
                                 history.recover_tick(due, &row);
                                 gap = Gap::Clear;
@@ -629,14 +657,34 @@ impl Job {
                         result => result?,
                     };
                     let revisiting = Some(i) == checked;
-                    let known = revisiting
-                        || Some(i) <= cursor.ticks_through
-                        || journaled
-                        || previous
-                            .matching(&self.schedule, due)
-                            .any(|(job, j)| job.cursor.missed(j, due, tick));
-                    if known && tick.is_none() {
+                    let missed_before = previous
+                        .matching(&self.schedule, due)
+                        .any(|(job, j)| job.cursor.missed(j, due, tick));
+                    let known =
+                        revisiting || Some(i) <= cursor.ticks_through || journaled || missed_before;
+                    if missed_before || known && tick.is_none() {
                         history.covered(&self.schedule, due);
+                    }
+                    if !known
+                        && tick.is_none()
+                        && let Some(next_due) = previous.next_checked(&self.schedule, due)
+                        && (next_due > slot(end) || slot_index(first, period, next_due).is_none())
+                    {
+                        // Only the peer's tick belongs in this replay. Its
+                        // deadline must never advance our pass cursor.
+                        if let Some(peer) = self.peer_tick(hub, next_due, isolated).await? {
+                            if previous
+                                .matching(&self.schedule, next_due)
+                                .any(|(job, j)| job.cursor.missed(j, next_due, stamp(&peer["at"])))
+                            {
+                                history.covered(&self.schedule, next_due);
+                            }
+                            if stamp(&peer["due"]) == Some(next_due) {
+                                history.recover_tick(next_due, &row);
+                            }
+                        } else {
+                            gap = Gap::Unresolved;
+                        }
                     }
                     if isolated && !revisiting {
                         cursor.observe(&mut past);
@@ -720,43 +768,46 @@ impl Job {
             return Ok(idle);
         }
         if fallback != Some(current) {
-            // On the last scan a denied read must not discard the other
-            // slot's evidence, regardless of which one is readable.
-            match self.at(hub, row.clone(), slot(current), now, false).await {
-                Err(e)
-                    if isolated && e.is::<HubError>() && cursor.current_tick == Some(current) =>
-                {
-                    let mut known = row;
-                    known["due"] = json!(utc_stamp(slot(current)));
-                    known["state"] = json!("overdue");
-                    return Ok(known);
-                }
-                Err(e) if isolated && fallback.is_some() && e.is::<HubError>() => (),
-                result => {
-                    let (mut present, tick) = result?;
-                    if tick.is_some() || fallback.is_none() {
+            // Start with the newest slot. A blank row still in grace
+            // cannot supersede an earlier failure or recovery. Search
+            // the sparse listing on cold checks with overlapping grace.
+            let start = expired.map_or(0, |i| i + 1);
+            let mut next = Some(current);
+            while let Some(candidate) = next {
+                match self.at(hub, row.clone(), slot(candidate), now, false).await {
+                    Err(e)
+                        if isolated
+                            && e.is::<HubError>()
+                            && cursor.current_tick == Some(candidate) =>
+                    {
+                        let mut known = row;
+                        known["due"] = json!(utc_stamp(slot(candidate)));
+                        known["state"] = json!("overdue");
+                        return Ok(known);
+                    }
+                    Err(e) if isolated && fallback.is_some() && e.is::<HubError>() => (),
+                    result => {
+                        let (mut present, tick) = result?;
                         if tick.is_some() {
-                            cursor.in_grace(current, &present);
+                            cursor.in_grace(candidate, &present);
+                            if let Some((_, history, _)) = recording {
+                                history.unreadable_ticks.remove(&self.schedule);
+                            }
+                            cursor.observe(&mut present);
+                            return Ok(present);
                         }
-                        if let Some((_, history, _)) = recording {
-                            history.unreadable_ticks.remove(&self.schedule);
+                        if candidate == current && fallback.is_none() {
+                            latest = Some(present);
                         }
-                        cursor.observe(&mut present);
-                        return Ok(present);
                     }
                 }
+                next = if candidate == current && start < current {
+                    self.earlier_in_grace(hub, cursor, first, start..current, dates.take())
+                        .await?
+                } else {
+                    None
+                };
             }
-        }
-        // Several newer slots can still be inside grace. Do not fall
-        // back behind a recovery just because the newest tick isn't due yet.
-        if let Some(i) = cursor
-            .current_tick
-            .filter(|&i| Some(i) > expired && i < current)
-        {
-            let (mut present, _) = self.at(hub, row.clone(), slot(i), now, false).await?;
-            cursor.in_grace(i, &present);
-            cursor.observe(&mut present);
-            return Ok(present);
         }
         if let Some(latest) = latest {
             return Ok(latest);
@@ -767,6 +818,45 @@ impl Job {
         Ok(latest)
     }
 
+    async fn earlier_in_grace(
+        &self,
+        hub: &dyn Hub,
+        cursor: &Cursor,
+        first: Time,
+        range: std::ops::Range<u64>,
+        dates: Option<Vec<Time>>,
+    ) -> Result<Option<u64>> {
+        let prior = cursor.current_tick.filter(|i| range.contains(i));
+        let last = range.end - 1;
+        if prior == Some(last) || range.start == last {
+            return Ok((!cursor.skips(last)).then_some(last));
+        }
+        let observed = match dates {
+            Some(dates) => dates,
+            None => self.tick_dates(hub).await?,
+        };
+        let newest = observed
+            .into_iter()
+            .filter_map(|due| slot_index(first, self.every_seconds.max(1), due))
+            .filter(|&i| range.contains(&i) && !cursor.skips(i))
+            .max();
+        Ok(prior.max(newest))
+    }
+
+    // A denied peer read leaves an unknown boundary on the final scan.
+    // Keep checking independent slots without committing past the fault.
+    async fn peer_tick(&self, hub: &dyn Hub, due: Time, isolated: bool) -> Result<Option<Value>> {
+        match self.tick(hub, due).await {
+            Err(e) if isolated && e.is::<HubError>() => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
+    async fn tick(&self, hub: &dyn Hub, due: Time) -> Result<Value> {
+        let key = format!("{}.{}", observed(&self.schedule)?, utc_stamp(due));
+        read(hub, &key).await
+    }
+
     async fn at(
         &self,
         hub: &dyn Hub,
@@ -775,8 +865,7 @@ impl Job {
         now: Time,
         late: bool,
     ) -> Result<(Value, Option<Time>)> {
-        let key = format!("{}.{}", observed(&self.schedule)?, utc_stamp(due));
-        let tick = read(hub, &key).await?;
+        let tick = self.tick(hub, due).await?;
         row["due"] = json!(utc_stamp(due));
         let seen = stamp(&tick["due"]) == Some(due);
         row["missing_tick"] = json!(!seen && late);
@@ -838,8 +927,12 @@ impl Job {
 }
 
 impl Cursor {
+    fn checked(&self, i: u64) -> bool {
+        Some(i) <= self.through.max(self.ticks_through) && !self.skips(i)
+    }
+
     fn missed(&self, i: u64, due: Time, tick: Option<Time>) -> bool {
-        if self.skips(i) || Some(i) > self.through.max(self.ticks_through) {
+        if !self.checked(i) {
             return false;
         }
         if self.prior_misses.contains(&i) {

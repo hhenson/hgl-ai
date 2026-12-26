@@ -1679,30 +1679,53 @@ async fn expected_slots_shared_schedule_reads_covered_tick_after_disable() {
     pause_one_repository(1, true, true).await;
 }
 
-async fn pause_one_repository(index: usize, disable_peer: bool, recover: bool) {
+#[tokio::test]
+async fn expected_slots_recover_despite_denied_covered_tick() {
+    let (r, b) = pause_through_b(1).await;
+    r.p.clock.advance(chrono::Duration::seconds(3540));
+    r.counted("c", "passed", 0).await;
+    r.p.clock.advance(chrono::Duration::seconds(120));
+    r.rules(|rules| rules["expected_work"]["jobs"][0]["enabled"] = json!(false))
+        .await;
+    for _ in 0..2 {
+        r.check_without(&tick_key(&b)).await;
+        assert_eq!(r.transitions("missing_tick"), ["open", "recovered"]);
+    }
+    r.check_job().await;
+    assert_eq!(r.transitions("missing_tick"), ["open", "recovered"]);
+}
+
+async fn pause_through_b(index: usize) -> (Rig, Message) {
     let r = Rig::new().await;
     r.counts().await;
     r.add_counts_repo(|_| {}).await;
     r.p.clock.advance(chrono::Duration::seconds(180));
     assert_eq!(r.check_job().await["missing_tick"], true);
     r.p.clock.advance(chrono::Duration::seconds(60));
-    for (enabled, seconds) in [(false, 3420), (true, 3720)] {
+    for enabled in [false, true] {
         r.rules(|rules| rules["expected_work"]["jobs"][index]["enabled"] = json!(enabled))
             .await;
         r.check_job().await;
         assert_eq!(r.transitions("missing_tick"), ["open"]);
-        if enabled && recover {
-            let mut b = r.tick("b");
-            b.body["schedule"] = json!("counts");
-            b.body["due"] = json!(utc_stamp(
-                r.ctx.hub.clock().now() - chrono::Duration::seconds(60)
-            ));
-            r.play(&mut b).await;
-            r.p.clock.advance(chrono::Duration::seconds(seconds - 60));
-        } else {
-            r.p.clock.advance(chrono::Duration::seconds(seconds));
+        if !enabled {
+            r.p.clock.advance(chrono::Duration::seconds(3420));
         }
     }
+    let mut b = r.tick("b");
+    b.body["schedule"] = json!("counts");
+    b.body["due"] = json!(utc_stamp(
+        r.ctx.hub.clock().now() - chrono::Duration::seconds(60)
+    ));
+    (r, b)
+}
+
+async fn pause_one_repository(index: usize, disable_peer: bool, recover: bool) {
+    let (r, mut b) = pause_through_b(index).await;
+    if recover {
+        r.play(&mut b).await;
+    }
+    r.p.clock
+        .advance(chrono::Duration::seconds(if recover { 3660 } else { 3720 }));
     if disable_peer {
         r.rules(|rules| rules["expected_work"]["jobs"][1 - index]["enabled"] = json!(false))
             .await;
@@ -1884,21 +1907,49 @@ async fn join_isolated_gap(add_repo_after: Option<(i64, u64)>) {
 
 #[tokio::test]
 async fn expected_slots_shared_schedule_joins_checked_backfill() {
+    checked_backfill(false, 180).await;
+}
+
+#[tokio::test]
+async fn expected_slots_join_checked_gap_beyond_backfill_deadline() {
+    checked_backfill(false, 3700).await;
+}
+
+#[tokio::test]
+async fn expected_slots_join_checked_gap_through_late_recovery() {
+    checked_backfill(true, 180).await;
+}
+
+async fn checked_backfill(late: bool, grace: u64) {
     let r = Rig::new().await;
     r.counts().await;
     let a = r.tick("a").body["due"].clone();
     r.p.clock.advance(chrono::Duration::hours(1));
-    let b = r.tick("b").body["due"].clone();
-    r.rules(|rules| rules["expected_work"]["jobs"][0]["first_due"] = b)
+    let mut b = r.tick("b");
+    b.body["schedule"] = json!("counts");
+    r.rules(|rules| rules["expected_work"]["jobs"][0]["first_due"] = b.body["due"].clone())
         .await;
-    r.p.clock.advance(chrono::Duration::hours(1));
+    if late {
+        r.p.clock.advance(chrono::Duration::seconds(180));
+        r.play(&mut b).await;
+    }
+    r.p.clock
+        .advance(chrono::Duration::seconds(if late { 3360 } else { 3600 }));
     r.counted("c", "passed", 0).await;
-    r.p.clock.advance(chrono::Duration::seconds(120));
+    if grace == 180 {
+        r.p.clock.advance(chrono::Duration::seconds(120));
+    }
     assert_eq!(r.check_job().await["state"], "completed");
     assert_eq!(r.transitions("missing_tick"), ["open", "recovered"]);
-    r.add_counts_repo(|job| job["first_due"] = a).await;
-    r.check_job().await;
-    assert_eq!(r.transitions("missing_tick"), ["open", "recovered"]);
+    r.add_counts_repo(|job| {
+        job["first_due"] = a;
+        job["grace_seconds"] = json!(grace);
+    })
+    .await;
+    for _ in 0..2 {
+        r.check_job().await;
+        assert_eq!(r.transitions("missing_tick"), ["open", "recovered"]);
+    }
 }
 
 #[tokio::test]
@@ -1943,6 +1994,30 @@ async fn expected_slots_merge_staggered_schedules_before_joining_misses() {
     two_recovered_gaps(&r, "completed").await;
 }
 
+#[tokio::test]
+async fn expected_slots_replay_checked_staggered_tick_on_backfill() {
+    let r = Rig::new().await;
+    r.counts().await;
+    let a = r.tick("a").body["due"].clone();
+    r.p.clock.advance(chrono::Duration::hours(1));
+    r.rules(|rules| {
+        let job = &mut rules["expected_work"]["jobs"][0];
+        job["every_seconds"] = json!(7200);
+        job["first_due"] = r.tick("b").body["due"].clone();
+    })
+    .await;
+    r.counted("b", "passed", 0).await;
+    r.p.clock.advance(chrono::Duration::seconds(120));
+    assert_eq!(r.check_job().await["state"], "completed");
+    r.add_counts_repo(|job| job["first_due"] = a).await;
+    r.p.clock.advance(chrono::Duration::seconds(7020));
+    r.counted("d", "passed", 0).await;
+    r.p.clock.advance(chrono::Duration::seconds(3540));
+    r.counted("e", "passed", 0).await;
+    r.p.clock.advance(chrono::Duration::seconds(120));
+    two_recovered_gaps(&r, "completed").await;
+}
+
 impl Rig {
     async fn set_grace(&self, seconds: u64) {
         self.rules(|rules| rules["expected_work"]["jobs"][0]["grace_seconds"] = json!(seconds))
@@ -1952,17 +2027,36 @@ impl Rig {
 
 #[tokio::test]
 async fn expected_slots_keep_newer_recovery_during_overlapping_grace() {
+    overlapping_recovery(true, 0).await;
+}
+
+#[tokio::test]
+async fn expected_slots_find_stored_tick_on_cold_grace_check() {
+    for extra in [0, 3600] {
+        overlapping_recovery(false, extra).await;
+    }
+}
+
+async fn overlapping_recovery(interim: bool, extra: i64) {
     let r = Rig::new().await;
     r.counts().await;
-    r.set_grace(4000).await;
+    r.set_grace((4000 + extra) as u64).await;
     r.p.clock.advance(chrono::Duration::hours(1));
+    let b = r.tick("b").body["due"].clone();
     r.counted("b", "passed", 0).await;
-    r.p.clock.advance(chrono::Duration::seconds(340));
-    assert_eq!(r.check_job().await["state"], "completed");
-    assert_eq!(r.transitions("missing_tick"), ["open", "recovered"]);
-    r.p.clock.advance(chrono::Duration::seconds(3260));
+    if interim {
+        r.p.clock.advance(chrono::Duration::seconds(340));
+        assert_eq!(r.check_job().await["state"], "completed");
+        assert_eq!(r.transitions("missing_tick"), ["open", "recovered"]);
+    }
+    r.p.clock.advance(chrono::Duration::seconds(if interim {
+        3260
+    } else {
+        3600 + extra
+    }));
     let row = r.check_job().await;
     assert_eq!(r.transitions("missing_tick"), ["open", "recovered"]);
+    assert_eq!(row["due"], b);
     assert_eq!(row["state"], "completed");
 }
 
@@ -1983,7 +2077,35 @@ async fn expected_slots_report_terminal_pass_only_once_during_overlapping_grace(
 }
 
 #[tokio::test]
+async fn expected_slots_keep_failure_in_grace_until_superseded() {
+    let r = Rig::new().await;
+    r.counts().await;
+    r.set_grace(4000).await;
+    r.counted("a", "failed", 0).await;
+    let mut states = Vec::new();
+    for delay in [0, 3600, 340] {
+        r.p.clock.advance(chrono::Duration::seconds(delay));
+        states.push(r.check_job().await["state"].clone());
+    }
+    assert_eq!(r.transitions("failed"), ["open"]);
+    assert_eq!(states, ["failed", "failed", "failed"]);
+    r.p.clock.advance(chrono::Duration::seconds(3200));
+    r.counted("c", "passed", 0).await;
+    assert_eq!(r.check_job().await["state"], "completed");
+    assert_eq!(r.transitions("failed"), ["open", "recovered"]);
+}
+
+#[tokio::test]
 async fn expected_slots_revisit_older_tick_after_another_miss() {
+    delayed_older_tick("failed").await;
+}
+
+#[tokio::test]
+async fn expected_slots_report_delayed_unstarted_pass_once() {
+    delayed_older_tick("never_started").await;
+}
+
+async fn delayed_older_tick(cause: &str) {
     let r = Rig::new().await;
     r.counts().await;
     r.rules(|rules| rules["expected_work"]["jobs"][0]["every_seconds"] = json!(300))
@@ -1997,13 +2119,15 @@ async fn expected_slots_revisit_older_tick_after_another_miss() {
     }
     inject(&r.p, &mut a);
     r.again(&a).await;
-    r.save_count("demo", &a, "failed", 0).await;
+    if cause == "failed" {
+        r.save_count("demo", &a, cause, 0).await;
+    }
     r.p.clock.advance(chrono::Duration::seconds(120));
     r.counted("c", "passed", 0).await;
     r.p.clock.advance(chrono::Duration::seconds(120));
     for _ in 0..2 {
         assert_eq!(r.check_job().await["state"], "completed");
-        assert_eq!(r.transitions("failed"), ["open", "recovered"]);
+        assert_eq!(r.transitions(cause), ["open", "recovered"]);
     }
 }
 
