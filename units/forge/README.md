@@ -201,7 +201,10 @@ It keeps the pull requests before in `past`, once the forge showed that they wer
 task's. They stay the task's, and a closed one of them does not count for the branch. A
 create without a known pull request can still arrive for `settle_s`, so the later life
 waits for that. A number that the create's answer gave is also read by itself, since the
-list can lack it. If the last one is still open, the later life goes on with it from the
+list can lack it. When the marker proves a number during reopening, the claim keeps it
+in `recovered` until binding or replacement. If a later read loses the marker or disagrees
+about closure, the Ready waits and checks that number again, even after a restart.
+If the last one is still open, the later life goes on with it from the
 first Ready that is published, and a Ready on another branch is refused until it is closed.
 
 A task is in hand from its saved claim (`doc.forge.binding.*`) on, also after its
