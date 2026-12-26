@@ -26,7 +26,7 @@ const PROOFS: [(&str, &str); 7] = [
     ("next", "macos"),
 ];
 
-fn rows(without: &str) -> String {
+pub(super) fn rows(without: &str) -> String {
     ROWS.iter()
         .filter(|(target, _)| *target != without)
         .map(|(target, on)| format!("[github.gate.demo.units.{target}]\nverdicts={on}\n"))
@@ -93,7 +93,7 @@ pub(super) async fn rig_with(more: &[(&str, &str)], files: &[(&str, &str)]) -> R
 }
 
 /// Install the played `checks` and name it in the host's settings.
-fn install_checks(fleet: &Fleet) -> Result<()> {
+pub(super) fn install_checks(fleet: &Fleet) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let program = fleet.dir.path().join("checks");
     std::fs::write(&program, include_str!("checks.sh"))?;
@@ -543,6 +543,76 @@ pub(super) async fn read(fleet: &Fleet) -> Result<()> {
         .from_parts(seat, "designer");
     bridge.publish(done).await?;
     bridge.publish(turn_of_designer(ENDED)).await?;
+    Ok(())
+}
+
+/// The coordinator's request and designer's passing read for `(pr, issue, head)`.
+pub(super) async fn contract_read_for(
+    fleet: &Fleet,
+    trigger: u64,
+    pr: u64,
+    issue: u64,
+    head: &str,
+) -> Result<()> {
+    let step = format!("read-3-7-demo-{issue}");
+    let note_id = format!("note-{step}");
+    let about = About {
+        repo: Some("demo".into()),
+        issue: Some(issue),
+        pr: Some(pr),
+        head: Some(head.into()),
+        ..Default::default()
+    };
+    let note = json!({"stream":"NOTE","seq":19,"id":note_id,"time":"20261219T145900Z"});
+    let request = json!({
+        "trigger":trigger,
+        "rule":"contract-read",
+        "action":"forward",
+        "to":"designer",
+        "reason":"a contract change",
+        "candidates":[],
+        "state":"applied",
+        "note":note
+    });
+    let request = Draft::new("evt.coordinator.decision", request)
+        .v(2)
+        .id(step.clone())
+        .about(about.clone());
+    fleet.hub("coordinator").publish(request).await?;
+    let bridge = fleet.hub("bridge.host-a");
+    let designer = json!({"kind":"topic","name":"designer","repo":"demo","issue":issue});
+    let seat = serde_json::from_value(designer.clone())?;
+    let note = json!({"id":note_id,"seq":19,"kind":"assign","from":"coordinator"});
+    let turn_of = |example: &str| {
+        let mut event: Value = serde_json::from_str(example).unwrap();
+        let body = &mut event["body"];
+        body["id"] = json!(format!("20261219T083000Z-host-a-designer-demo-{issue}-1-1"));
+        body["seat"] = designer.clone();
+        body["role"] = json!("designer");
+        body["can_write"] = json!(false);
+        body["notes"] = json!([note.clone()]);
+        let phase = body["phase"].as_str().unwrap().to_owned();
+        Draft::new("evt.bridge.turn", body.take())
+            .v(2)
+            .id(format!("designer-{issue}-{phase}"))
+            .about(About {
+                repo: Some("demo".into()),
+                issue: Some(issue),
+                ..Default::default()
+            })
+    };
+    bridge.publish(turn_of(STARTED)).await?;
+    let done = Draft::new("evt.roles.done", json!({"text":"The change is right."}))
+        .v(2)
+        .id(format!("designer-done-{issue}"))
+        .about(About {
+            step: Some(step),
+            ask: Some(note_id),
+            ..about
+        })
+        .from_parts(seat, "designer");
+    bridge.publish(done).await?;
+    bridge.publish(turn_of(ENDED)).await?;
     Ok(())
 }
 

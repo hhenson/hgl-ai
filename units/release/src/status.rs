@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use chrono::Duration;
 use hgl_ai_kit::{
     Answer, Draft, Hub, HubError, Reply,
@@ -485,6 +485,18 @@ fn stuck(synced: &Synced) -> Option<Stuck> {
 /// other that has a run. A run that cannot be read is named with the others shown, and the
 /// command fails.
 pub async fn status(hub: &dyn Hub, list: &List, synced: &Synced) -> Result<Done> {
+    narrowed(hub, list, synced, None).await
+}
+
+/// [`status`] of `only` this repository, where one is given. It fails where that is neither in
+/// the list nor has a run. A message that the service cannot get past is named also then: it
+/// holds this repository too.
+pub async fn narrowed(
+    hub: &dyn Hub,
+    list: &List,
+    synced: &Synced,
+    only: Option<&str>,
+) -> Result<Done> {
     let released = list.releases.iter().map(|r| &r.repo);
     let all = released.chain(list.sync.iter().map(|s| &s.repo));
     let mut repos: Vec<Result<String, String>> = all.map(|r| Ok(r.clone())).collect();
@@ -492,6 +504,13 @@ pub async fn status(hub: &dyn Hub, list: &List, synced: &Synced) -> Result<Done>
         if !repos.contains(&other) {
             repos.push(other);
         }
+    }
+    if let Some(only) = only {
+        repos.retain(|repo| repo.as_deref() == Ok(only));
+        ensure!(
+            !repos.is_empty(),
+            "{only} is not in the release list, and it has no run"
+        );
     }
     let (mut rows, mut text, mut unread) = (Vec::new(), String::new(), Vec::new());
     for repo in repos {
