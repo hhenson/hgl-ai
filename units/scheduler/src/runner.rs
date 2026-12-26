@@ -316,7 +316,12 @@ impl SchedulerEngine {
         if self.last_hb_at.is_none_or(|t| now - t >= HB_EVERY)
             || self.last_hb_schedules != Some(count)
         {
-            let hb = build_hb(&self.instance, backend.lease_generation(), now, &state_slice);
+            let hb = build_hb(
+                &self.instance,
+                backend.lease_generation(),
+                now,
+                &state_slice,
+            );
             backend.put_hb(&hb).await?;
             self.last_hb_at = Some(now);
             self.last_hb_schedules = Some(count);

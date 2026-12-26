@@ -99,8 +99,7 @@ pub fn validate_rules_doc(doc: &Value) -> Result<Vec<DesiredSchedule>, String> {
         .ok_or_else(|| "doc.rules.schedules must be an object".to_string())?;
     let mut out = Vec::with_capacity(map.len());
     for (raw_key, val) in map {
-        let key_name =
-            TimerName::new(raw_key).map_err(|e| format!("doc.rules.schedules: {e}"))?;
+        let key_name = TimerName::new(raw_key).map_err(|e| format!("doc.rules.schedules: {e}"))?;
         let def: ScheduleDef = serde_json::from_value(val.clone())
             .map_err(|e| format!("doc.rules.schedules.{key_name}: {e}"))?;
         if def.name != key_name {

@@ -523,12 +523,20 @@ impl Window {
 #[serde(rename_all = "lowercase")]
 pub enum Schedule {
     /// Fixed rate on multiples of `period` since the epoch plus `offset`.
-    Every { period: Secs, offset: Secs },
+    Every {
+        period: Secs,
+        offset: Secs,
+    },
     /// Fixed delay from the previous outcome; the first fire `first` after acceptance.
-    After { period: Secs, first: Secs },
+    After {
+        period: Secs,
+        first: Secs,
+    },
     Cron(Cron),
     /// Once (`at`, or `in` computed when accepted).
-    At { at: Secs },
+    At {
+        at: Secs,
+    },
     /// A level; each boundary is a fire.
     Window(Window),
 }
