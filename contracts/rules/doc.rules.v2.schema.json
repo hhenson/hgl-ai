@@ -3161,7 +3161,7 @@
           }
         },
         "gather_minutes": {
-          "description": "Gather events of one subject for this many minutes from the first. If absent, use the notifier setting `wake_gather_minutes` (default 5). Cap both explicit and default values at `wake_most_minutes` (default 1440), as for `rows[].minutes`. A full record can end a gathering early (doc.notifier.wakes).",
+          "description": "Gather events of one subject for this many minutes from the first. If absent, use the notifier setting `wake_gather_minutes` (default 5). Cap the chosen interval at `wake_most_minutes` (default 1440), as for `rows[].minutes`. Readers take these settings from `default_gather_minutes` and `most_minutes` in doc.notifier.wakes.v1, using each fallback only when missing. Preserve zero in either the explicit interval or the default. A full record can end a gathering early.",
           "type": "integer",
           "minimum": 0
         }

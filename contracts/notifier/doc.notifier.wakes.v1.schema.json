@@ -38,7 +38,7 @@
             "wakes": {
               "type": "integer",
               "minimum": 0,
-              "description": "The wakes. One is the events of the row and one subject from the first of them until the rules' `gather_minutes` after it; the next one after that begins another. If the rules omit the interval, use the notifier setting `wake_gather_minutes` (default 5 minutes). Cap either interval at `most_minutes`. That time can end early: where the document would pass its 1 MiB, the notifier first drops gatherings that are still open, and a later event of such a subject counts as a new wake, also within `gather_minutes` of the first."
+              "description": "One wake gathers events for the same row and subject from the first event. Use the rules' `gather_minutes` when present, otherwise `default_gather_minutes`. Cap the chosen interval at `most_minutes`. The next event after the interval begins another wake. To keep the record within 1 MiB the notifier can drop open gatherings early, so a later event can start a new wake within the interval."
             },
             "events": {
               "type": "integer",
@@ -61,10 +61,15 @@
         }
       }
     },
+    "default_gather_minutes": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The notifier writes its `wake_gather_minutes` setting before capping it, alongside `most_minutes` at each write. Use this default only when doc.rules.v2 omits `wakes.gather_minutes`. Zero is a valid interval. Readers use 5 minutes when this field or the document is absent."
+    },
     "most_minutes": {
       "type": "integer",
       "minimum": 1,
-      "description": "The notifier setting `wake_most_minutes` at the last write. It caps both `gather_minutes` and each row's `minutes` in doc.rules.v2. Readers use 1440 minutes when absent."
+      "description": "The notifier setting `wake_most_minutes` at the last write. It caps the explicit or default gathering interval and each row's `minutes` in doc.rules.v2. Readers use 1440 minutes when this field or the document is absent."
     }
   },
   "required": [
