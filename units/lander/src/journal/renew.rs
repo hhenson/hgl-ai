@@ -1141,10 +1141,7 @@ impl Sorter<'_> {
         let settled = record.is_some() || none || is_over(raw);
         let landed = match settled {
             true => None,
-            false => {
-                self.landed_last(raw, known, &asides, read, kept.train_gate.as_ref())
-                    .await?
-            }
+            false => self.landed_last(raw, known, &asides, read, &kept).await?,
         };
         let mut lines = vec![match Journal::restore(repo, raw) {
             Ok(_) => LEASE.into(),
@@ -1671,7 +1668,7 @@ impl Sorter<'_> {
         Ok(named.then(|| id.to_owned()))
     }
 
-    /// Reconstruct one decision from the verified mark. The entire plan is
+    /// Reconstruct one decision from the verified mark or set-aside. The entire plan is
     /// saved before the first missing event can be published.
     async fn landed_train(
         &self,
@@ -1680,7 +1677,7 @@ impl Sorter<'_> {
         asides: &[Value],
         read: &Readable,
         gate: Option<&TrainGate>,
-        train: attempt::Train,
+        (primary, train): (&str, &attempt::Train),
     ) -> Result<Option<Landed>> {
         let (repo, r) = (self.repo, self.r);
         let attempt = &raw["attempt"];
@@ -1713,7 +1710,7 @@ impl Sorter<'_> {
                 return Ok(None);
             }
         }
-        let pin = gate.filter(|gate| gate.matches_mark(&train));
+        let pin = gate.filter(|gate| gate.matches_mark(train));
         let active = pin.and_then(|p| p.members.last()).is_some_and(|last| {
             known.get(&last.request).is_some_and(|k| {
                 k.own
@@ -1725,7 +1722,7 @@ impl Sorter<'_> {
         // Losing a queue row does not invalidate the saved judgements.
         // Use them only for the exact accepted mark, including its evidence.
         let saved = self.attempt(attempt).ok().filter(|record| {
-            record.outstanding() && record.train.as_ref().is_some_and(|t| t.attempt == train)
+            record.outstanding() && record.train.as_ref().is_some_and(|t| &t.attempt == train)
         });
         let events = saved.as_ref().map(Record::events).transpose()?;
         let mut prior = Vec::new();
@@ -1771,7 +1768,7 @@ impl Sorter<'_> {
             } else {
                 // Never take the current queue's task or request. Even the
                 // same head may have returned in another task lifetime.
-                let bound = landed::visit_bound(&train)?;
+                let bound = landed::visit_bound(train)?;
                 r.history.lock().await.configure(r.figures);
                 let facts =
                     history::train_pulls(self.hub.as_ref(), r.history, repo, pr, bound).await?;
@@ -1780,11 +1777,11 @@ impl Sorter<'_> {
                     .filter_map(|m| Told::of(m, repo))
                     .filter_map(|(n, told)| (n == pr).then_some(told))
                     .collect();
+                let (head, pull) = Told::visit(&heads);
                 ensure!(
-                    Told::newest(&heads) == Some(member.head.as_str()),
+                    head == Some(member.head.as_str()),
                     "unproved head for train member #{pr}"
                 );
-                let pull = history::task_through(&facts, repo, pr, bound.after);
                 let task = pull
                     .visit_task()
                     .with_context(|| format!("unproved task for train member #{pr}"))?;
@@ -1818,7 +1815,7 @@ impl Sorter<'_> {
                 let later = entries[i + 1..]
                     .iter()
                     .map(|(a, request)| (a.issue, request.as_deref()));
-                body["train_remaining"] = landed::remaining(&train, i, later)?;
+                body["train_remaining"] = landed::remaining(train, i, later)?;
             }
             ensure!(
                 body["merge"] == moved
@@ -1849,10 +1846,7 @@ impl Sorter<'_> {
         if !exact && !active && prefix.iter().all(|m| m.event.is_none()) {
             return Ok(None);
         }
-        ensure!(
-            train.receiver == r.receiver,
-            "train mark is from another receiver"
-        );
+        ensure!(primary == r.receiver, "train mark is from another receiver");
         ensure!(
             gate.is_none() || pin.is_some(),
             "another gate owns the train work"
@@ -1862,7 +1856,11 @@ impl Sorter<'_> {
         let mut paths: Vec<(u64, BTreeSet<String>)> = Vec::new();
         let mut pairs = Vec::new();
         for (base, m) in train.steps() {
-            let files = crate::evidence::carry::files(&r.remotes.ws, base, &m.merge, false).await?;
+            let stage = crate::landing::Stage::Member {
+                base: &train.land.base,
+                merge: &m.merge,
+            };
+            let (_, files) = r.remotes.merged_paths(base, &m.head, stage).await?;
             pairs.extend(
                 paths
                     .iter()
@@ -1871,12 +1869,18 @@ impl Sorter<'_> {
             );
             paths.push((m.pr, files));
         }
-        train::archive_overlaps(self.hub.as_ref(), repo, &train, &pairs).await?;
+        if let Some(pin) = pin {
+            ensure!(
+                pin.overlaps() == pairs,
+                "train overlap evidence differs from the gate"
+            );
+        }
+        train::archive_overlaps(self.hub.as_ref(), repo, train, &pairs).await?;
         let settled = prefix.pop().context("empty train")?;
         Ok(Some(Landed {
             prefix,
             settled,
-            nonce: train.nonce,
+            nonce: train.nonce.clone(),
             ended: None,
         }))
     }
@@ -1890,9 +1894,35 @@ impl Sorter<'_> {
         known: &BTreeMap<String, Known>,
         asides: &[Value],
         read: &Readable,
-        gate: Option<&TrainGate>,
+        kept: &Kept,
     ) -> Result<Option<Landed>> {
         let r = self.r;
+        let gate = kept.train_gate.as_ref();
+        // A replacement can hold only its new fence or have inherited the
+        // old primary's marks. Neither supersedes the operator's decision.
+        let attempt = &raw["attempt"];
+        if !attempt["train"]["aside"].is_null() {
+            let record = self.attempt(attempt)?;
+            record.check_train_gate(gate)?;
+            ensure!(
+                record.primary == r.receiver,
+                "set-aside is for another receiver"
+            );
+            record
+                .verify_landed(r.remotes, kept, self.hub.as_ref())
+                .await?;
+            let saved = record.train.as_ref().context("missing train set-aside")?;
+            return self
+                .landed_train(
+                    raw,
+                    known,
+                    asides,
+                    read,
+                    gate,
+                    (&record.primary, &saved.attempt),
+                )
+                .await;
+        }
         let Some((made, merge)) = r.remotes.last_landing().await? else {
             return Ok(None);
         };
@@ -1900,7 +1930,7 @@ impl Sorter<'_> {
             attempt::Mark::Single(made) => made,
             attempt::Mark::Train(train) => {
                 return self
-                    .landed_train(raw, known, asides, read, gate, train)
+                    .landed_train(raw, known, asides, read, gate, (&train.receiver, &train))
                     .await;
             }
         };

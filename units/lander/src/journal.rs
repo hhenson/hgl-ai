@@ -2287,6 +2287,9 @@ impl Journal {
                 }
                 (record.primary, record.mark) = (named.receiver.clone(), mark);
                 record.state = State::Landed;
+                if record.train.is_some() {
+                    set_aside["decision"] = json!(record.decision_digest()?);
+                }
                 kept.attempt = Some(record);
             }
             (Some(_), _) => {
@@ -2819,35 +2822,9 @@ impl Journal {
                 self.save(kept).await?;
             }
             State::Landed => {
-                let current = remote.bound(&record.mark).await?;
-                if let Some(saved) = &record.train {
-                    if let Some(by) = &saved.aside {
-                        let decision = self
-                            .kept
-                            .dropped(self.hub.as_ref(), &self.repo, by)
-                            .await?
-                            .and_then(|d| d.aside)
-                            .context("missing train set-aside")?;
-                        ensure!(
-                            decision["outcome"] == Said::Landed.word()
-                                && decision["attempt"] == record.nonce
-                                && decision["receiver"] == record.primary
-                                && decision["merge"] == record.staged.merge,
-                            "different train set-aside"
-                        );
-                    } else {
-                        ensure!(
-                            remote
-                                .accepted_train(&record.mark, &current, &saved.attempt)
-                                .await?,
-                            "missing accepted train mark"
-                        );
-                    }
-                }
-                ensure!(
-                    record.on_primary(remote).await?,
-                    "saved landing missing from primary"
-                );
+                record
+                    .verify_landed(remote, &self.kept, self.hub.as_ref())
+                    .await?;
                 self.refresh().await?;
             }
             State::Missed | State::Finished => return Ok(None),

@@ -3,6 +3,7 @@ use crate::{
     attempt::{Attempt, Land, Mark},
     git::full_head,
     landing::{Allowed, MARK, Remotes},
+    visits::Pull,
 };
 use anyhow::Result;
 use hgl_ai_kit::{Message, hub};
@@ -102,6 +103,7 @@ pub(super) struct Told {
     /// The event's ID. One that comes again tells nothing new.
     id: String,
     what: What,
+    pull: Pull,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,7 +138,8 @@ impl Told {
             _ => What::Shown(head?),
         };
         let id = m.env.id.clone();
-        Some((about.pr?, Self { id, what }))
+        let (_, pull) = Pull::of(m)?;
+        Some((about.pr?, Self { id, what, pull }))
     }
 
     /// The newest head, of what was told in this order. It is the coordinator's
@@ -144,6 +147,13 @@ impl Told {
     /// moves nothing, and only a push brings back a head that was left. After a close only an
     /// opening counts, at whatever head, and a merge is the end.
     pub fn newest<'a>(all: impl IntoIterator<Item = &'a Self>) -> Option<&'a str> {
+        Self::visit(all).0
+    }
+
+    /// Keep task evidence only from the events that establish this visit.
+    /// A late push cannot contribute a binding even when it names the same SHA.
+    pub(super) fn visit<'a>(all: impl IntoIterator<Item = &'a Self>) -> (Option<&'a str>, Pull) {
+        let mut visit = Pull::default();
         let (mut head, mut last) = (None::<&str>, 0_u64);
         let (mut left, mut seen) = (BTreeSet::<&str>::new(), BTreeSet::<&str>::new());
         let mut shut = false;
@@ -152,8 +162,9 @@ impl Told {
                 continue;
             }
             let (to, push) = match &told.what {
-                What::Merged => break,
+                What::Merged => return (head, Pull::default()),
                 What::Closed => {
+                    visit = Pull::default();
                     shut = true;
                     continue;
                 }
@@ -162,6 +173,7 @@ impl Told {
                     left.extend(head);
                     left.remove(to.as_str());
                     head = Some(to);
+                    visit = told.pull.clone();
                     continue;
                 }
                 _ if shut => continue,
@@ -178,9 +190,13 @@ impl Told {
                 left.remove(to);
                 head = Some(to);
             }
+            if moves || push.is_some_and(|n| n > last) {
+                visit = Pull::default();
+            }
+            visit.add(&told.pull);
             last = push.unwrap_or(last);
         }
-        head
+        (head, visit)
     }
 }
 
@@ -202,6 +218,7 @@ mod tests {
         let all = all.into_iter().enumerate().map(|(n, what)| Told {
             id: format!("pr-{n}"),
             what,
+            pull: Pull::default(),
         });
         let all: Vec<_> = all.collect();
         Told::newest(&all).map(str::to_owned)
@@ -237,6 +254,45 @@ mod tests {
         assert_eq!(newest(Vec::new()), None);
     }
 
+    #[tokio::test]
+    async fn an_unbound_return_cannot_borrow_a_task_from_the_same_sha() -> Result<()> {
+        use hgl_ai_kit::{About, Draft, Hub, hub::memory::MemoryHub};
+        use serde_json::json;
+
+        let (hub, _) = MemoryHub::scripted();
+        let forge = hub.connect("forge");
+        let lander = hub.connect("lander");
+        let mut events = Vec::new();
+        let head = "b".repeat(40);
+        for (n, sha, issue) in [
+            (11, "b", Some(14)),
+            (12, "a", Some(13)),
+            (13, "b", None),
+            (10, "b", Some(15)),
+        ] {
+            let event = Draft::new(
+                "evt.forge.pr",
+                json!({"kind":"pull-request-synchronized","push":n}),
+            )
+            .about(About {
+                repo: Some("demo".into()),
+                pr: Some(35),
+                head: Some(sha.repeat(40)),
+                issue,
+                ..Default::default()
+            });
+            let place = forge.publish(event).await?.place;
+            let m = lander.read_at(&place).await?.unwrap();
+            events.push(Told::of(&m, "demo").unwrap().1);
+        }
+        assert_eq!(Told::visit(&events[..1]).1.visit_task(), Some(14));
+        events.push(events[0].clone());
+        let (current, visit) = Told::visit(&events);
+        assert_eq!(current, Some(head.as_str()));
+        assert_eq!(visit.visit_task(), None);
+        Ok(())
+    }
+
     #[test]
     fn an_opening_after_a_close_counts_at_whatever_head() {
         use What::{Closed, Merged};
@@ -260,6 +316,7 @@ mod tests {
         let told = |id: &str, what| Told {
             id: id.into(),
             what,
+            pull: Pull::default(),
         };
         let first = told("pr-1", opened("a"));
         let all = [

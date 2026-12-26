@@ -197,6 +197,13 @@ pub(super) async fn archive_overlaps(
 }
 
 impl TrainGate {
+    pub(super) fn overlaps(&self) -> Vec<[u64; 2]> {
+        self.members
+            .iter()
+            .flat_map(|m| m.overlaps.iter().map(|earlier| [*earlier, m.staged.pr]))
+            .collect()
+    }
+
     pub(super) fn matches_mark(&self, train: &attempt::Train) -> bool {
         self.search.is_none()
             && self.members.len() == train.land.members.len()
@@ -251,6 +258,7 @@ impl Record {
         ensure!(
             gate.matches_mark(&saved.attempt)
                 && gate.platforms == self.unit.platforms
+                && gate.overlaps() == saved.overlaps
                 && gate.members.iter().zip(stages).all(|(pin, (ask, staged))| {
                     pin.request == ask.request && pin.staged == *staged
                 }),
@@ -291,6 +299,55 @@ impl Record {
             );
         }
         Ok(true)
+    }
+
+    /// The operator confirms the entire decision, including the original
+    /// train evidence, every review and entry, and the replacement fence.
+    pub(super) fn decision_digest(&self) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self)?)))
+    }
+
+    /// Both normal replay and queue repair need the same evidence before
+    /// publishing even one member on a replacement primary.
+    pub(super) async fn verify_landed(
+        &self,
+        remote: &Remotes,
+        kept: &Kept,
+        hub: &dyn Hub,
+    ) -> Result<()> {
+        ensure!(self.state == State::Landed, "unconfirmed landing");
+        let current = remote.bound(&self.mark).await?;
+        if let Some(saved) = &self.train {
+            if let Some(by) = &saved.aside {
+                let drop = kept
+                    .dropped(hub, &self.ask.repo, by)
+                    .await?
+                    .context("missing train set-aside")?;
+                let decision = drop.aside.context("missing train set-aside outcome")?;
+                ensure!(
+                    drop.ask == self.ask
+                        && decision["outcome"] == Said::Landed.word()
+                        && decision["attempt"] == self.nonce
+                        && decision["receiver"] == self.primary
+                        && decision["merge"] == self.staged.merge
+                        && decision["decision"] == self.decision_digest()?,
+                    "different train set-aside"
+                );
+            } else {
+                ensure!(
+                    remote
+                        .accepted_train(&self.mark, &current, &saved.attempt)
+                        .await?,
+                    "missing accepted train mark"
+                );
+            }
+        }
+        ensure!(
+            self.on_primary(remote).await?,
+            "saved landing missing from primary"
+        );
+        Ok(())
     }
 
     pub(super) async fn resolve(&self, remote: &Remotes) -> Result<bool> {
@@ -425,7 +482,6 @@ impl Journal {
         let mut decisions = Vec::new();
         let mut reviewed = Vec::new();
         let mut entries = Vec::new();
-        let mut overlaps = Vec::new();
         let mut observations = Vec::new();
         for (member, check) in members.iter().zip(checks) {
             let staged = &member.staged;
@@ -466,7 +522,6 @@ impl Journal {
                 issues: asked.issues.clone(),
                 facts: asked.facts.clone(),
             });
-            overlaps.extend(member.overlaps.iter().map(|pr| [*pr, staged.pr]));
             decisions.push(decision);
         }
         let read = tail().await?;
@@ -510,7 +565,7 @@ impl Journal {
             let saved = SavedTrain {
                 attempt,
                 prefix: reviewed,
-                overlaps,
+                overlaps: work.gate.overlaps(),
                 remaining: true,
                 aside: None,
             };

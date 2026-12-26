@@ -109,7 +109,7 @@ async fn asked_of(
     files: &[&str],
     late: &str,
 ) -> Result<Run> {
-    Ok(split_asks(set, files, late, files.len()).await?.0)
+    Ok(split_asks(set, files, late, files.len(), None).await?.0)
 }
 
 async fn split_asks(
@@ -117,6 +117,7 @@ async fn split_asks(
     files: &[&str],
     late: &str,
     first: usize,
+    shared: Option<&str>,
 ) -> Result<(Run, Vec<Draft>)> {
     let s = &fleet.rig.staged;
     let ws = &fleet.rig.primary;
@@ -136,7 +137,10 @@ async fn split_asks(
     for (n, file) in (1..).zip(&files[1..]) {
         let pr = 34 + n;
         // Another text than each other has at the same path.
-        let head = with_text(ws, &s.main, file, &format!("{pr}\n")).await?;
+        let mut head = with_text(ws, &s.main, file, &format!("{pr}\n")).await?;
+        if let Some(path) = shared {
+            head = with_text(ws, &head, path, "new\n").await?;
+        }
         let name = format!("refs/pull/{pr}/head");
         ws.run_checked(&["update-ref", &name, &head], None, None)
             .await?;
@@ -814,11 +818,22 @@ mod train {
         first: usize,
         work: Work,
     ) -> Result<(Run, Vec<Draft>)> {
-        let rig = super::super::repository::change_with(tests, "", None, &[files[0]]).await?;
+        repository_sharing(tests, files, first, work, None).await
+    }
+
+    async fn repository_sharing(
+        tests: &str,
+        files: &[&str],
+        first: usize,
+        work: Work,
+        shared: Option<&str>,
+    ) -> Result<(Run, Vec<Draft>)> {
+        let paths = std::iter::once(files[0]).chain(shared).collect::<Vec<_>>();
+        let rig = super::super::repository::change_with(tests, "", None, &paths).await?;
         let set = set_up(rig, work, 6).await?;
         let rows = "tiers.2.review_receipt=false\n[github.gate.demo.units.repository]\nverdicts=['linux-x86_64','macos-arm64']\n";
         Fleet::rows(set.0.dir.path(), rows)?;
-        let (run, later) = split_asks(set, files, "", first).await?;
+        let (run, later) = split_asks(set, files, "", first, shared).await?;
         caught_up(&run).await?;
         Ok((run, later))
     }
@@ -1004,6 +1019,67 @@ mod train {
     #[tokio::test]
     async fn repaired_overlaps_survive_a_later_dispatch() -> Result<()> {
         overlap_dispatch(true).await
+    }
+
+    // The second merge changes only b relative to the first merge, but
+    // both branches made the same edit to x relative to the merge base.
+    async fn identical_edit() -> Result<(Run, String)> {
+        let (run, _) = repository_sharing(
+            TESTS,
+            &["src/a", "src/b"],
+            2,
+            Work::Slow("repository"),
+            Some("src/x"),
+        )
+        .await?;
+        let (all, _) = run.lander.preview_train_gate("demo").await?;
+        assert_eq!(all.len(), 2);
+        pass_tip(&run, &all[1]).await?;
+        run.hub.cut(LANDED, 0);
+        assert!(run.lander.exercise_train("demo").await.is_err());
+        let doc = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+        assert_eq!(doc["attempt"]["train"]["overlaps"], json!([[34, 35]]));
+        assert_eq!(doc["train_gate"]["members"][1]["overlaps"], json!([34]));
+        Ok((run, all[1].merge.clone()))
+    }
+
+    #[tokio::test]
+    async fn identical_edit_survives_mark_only_repair() -> Result<()> {
+        use super::super::queue_renew::{done, edit, renewal};
+        let (run, tip) = identical_edit().await?;
+        let (at, _) = edit(&run.fleet, |raw| {
+            raw["attempt"]
+                .as_object_mut()
+                .unwrap()
+                .remove("train")
+                .unwrap();
+        })
+        .await?;
+        let run = run.restarted().await?;
+        done(renewal(&run.fleet, at).await?);
+        assert_eq!(landings(&run.hub), [34, 35]);
+        let key = format!("doc.lander.overlaps.demo.{tip}");
+        let proof = run.fleet.hub("lander").doc_get(&key).await?.unwrap().value;
+        assert_eq!(proof["pairs"], json!([[34, 35]]));
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn identical_edit_cannot_be_cleared_from_the_saved_pairs() -> Result<()> {
+        let (run, _) = identical_edit().await?;
+        super::super::queue_renew::edit(&run.fleet, |raw| {
+            raw["attempt"]["train"]["overlaps"] = json!([]);
+        })
+        .await?;
+        let err = Journal::acquire(run.fleet.hub("lander"), "demo", "again", TTL)
+            .await
+            .err()
+            .expect("lost admitted pair");
+        assert!(err.to_string().contains("train gate"), "{err:#}");
+        assert!(landings(&run.hub).is_empty());
+        run.running.stop().await?;
+        Ok(())
     }
 
     async fn overlap_dispatch(repair: bool) -> Result<()> {
@@ -1898,6 +1974,46 @@ mod train {
     }
 
     #[tokio::test]
+    async fn late_push_cannot_rebind_a_mark_only_train_member() -> Result<()> {
+        use super::super::queue_renew::{done, edit, renewal};
+        let (run, _) = repository(&["native/a", "src/b", "docs/c"], 3).await?;
+        let (members, _) = run.lander.preview_train_gate("demo").await?;
+        let forge = run.fleet.hub("forge");
+        for (push, head, task) in [(11, &members[1].head, 14), (10, &members[0].head, 13)] {
+            let about = About {
+                repo: Some("demo".into()),
+                pr: Some(35),
+                issue: Some(task),
+                head: Some(head.clone()),
+                ..Default::default()
+            };
+            forge
+                .publish(
+                    Draft::new(
+                        "evt.forge.pr",
+                        json!({"kind":"pull-request-synchronized","push":push}),
+                    )
+                    .about(about),
+                )
+                .await?;
+        }
+        let mark = primary_train(&run, &members, true).await?;
+        let (at, _) = edit(&run.fleet, |raw| {
+            raw["attempt"] = json!({"nonce":mark["nonce"],"state":"Dispatched"});
+        })
+        .await?;
+        let run = run.restarted().await?;
+        done(renewal(&run.fleet, at).await?);
+        let events = stated(&run.hub, LANDED);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].body["train_remaining"]["members"][0]["issue"], 14);
+        assert_eq!(events[1].env.about.as_ref().unwrap().issue, Some(14));
+        suffixes(&run, false);
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn renewing_a_lost_train_states_each_merge_in_order_without_a_push() -> Result<()> {
         use super::super::queue_renew::{done, edit, renewal};
         let (run, _) = repository(&["native/a", "src/b", "docs/c"], 3).await?;
@@ -2153,17 +2269,7 @@ mod train {
     async fn landed_replay_rechecks_the_accepted_visit_bound() -> Result<()> {
         use super::super::queue_renew::edit;
         let run = cut_train(0).await?;
-        edit(&run.fleet, |raw| {
-            let evidence = &mut raw["attempt"]["train"]["attempt"]["land"]["evidence"];
-            let bound = evidence["hub"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|row| row["subject"] == "evt.forge.pr")
-                .unwrap();
-            bound["after"] = json!(bound["after"].as_u64().unwrap() - 1);
-        })
-        .await?;
+        edit(&run.fleet, lower_bound).await?;
         let mut journal = Journal::acquire(run.fleet.hub("lander"), "demo", "again", TTL).await?;
         let err = journal
             .finish(&run.fleet.rig.restart().await?)
@@ -2175,32 +2281,127 @@ mod train {
         Ok(())
     }
 
+    fn lower_bound(raw: &mut Value) {
+        let evidence = &mut raw["attempt"]["train"]["attempt"]["land"]["evidence"];
+        let bound = evidence["hub"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|row| row["subject"] == "evt.forge.pr")
+            .unwrap();
+        bound["after"] = json!(bound["after"].as_u64().unwrap() - 1);
+    }
+
+    async fn on_replacement(inherit: bool) -> Result<(Run, Journal)> {
+        let (run, _) = dispatched(true).await?;
+        if !inherit {
+            run.fleet
+                .rig
+                .primary
+                .run_checked(&["update-ref", "-d", MARK], None, None)
+                .await?;
+        }
+        let receiver = super::super::renew::renew(&run.fleet)?;
+        let journal = decide_train(&run, receiver, true).await?;
+        Ok((run, journal))
+    }
+
+    #[tokio::test]
+    async fn replacement_aside_binds_the_original_visit_bound() -> Result<()> {
+        let (run, journal) = on_replacement(false).await?;
+        drop(journal);
+        run.fleet.clock.advance(TTL);
+        super::super::queue_renew::edit(&run.fleet, lower_bound).await?;
+        let mut again = Journal::acquire(run.fleet.hub("lander"), "demo", "again", TTL).await?;
+        let err = again
+            .finish(&run.fleet.rig.restart().await?)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("set-aside"), "{err:#}");
+        assert!(landings(&run.hub).is_empty());
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replacement_aside_repairs_a_lost_row_with_only_a_fence() -> Result<()> {
+        repair_aside(false).await
+    }
+
+    #[tokio::test]
+    async fn replacement_aside_repairs_a_lost_row_with_an_inherited_mark() -> Result<()> {
+        repair_aside(true).await
+    }
+
+    async fn repair_aside(inherit: bool) -> Result<()> {
+        use super::super::queue_renew::{done, edit, renewal};
+        let (run, mut journal) = on_replacement(inherit).await?;
+        run.hub.cut(LANDED, 1);
+        assert!(
+            journal
+                .finish(&run.fleet.rig.restart().await?)
+                .await
+                .is_err()
+        );
+        assert_eq!(landings(&run.hub), [34]);
+        let first = stated(&run.hub, LANDED)[0].clone();
+        drop(journal);
+        run.fleet.clock.advance(TTL);
+        let (at, _) = edit(&run.fleet, |raw| {
+            raw["asks"].as_array_mut().unwrap().remove(1);
+        })
+        .await?;
+        let mut run = run.restarted().await?;
+        tokio::select! {
+            reply = renewal(&run.fleet, at) => done(reply?),
+            _ = run.running.wait(|s| s.deferred.iter().any(|id| id == "renew-1")) => panic!("verified set-aside deferred"),
+        }
+        assert_eq!(landings(&run.hub), [34, 35, 36]);
+        let events = stated(&run.hub, LANDED);
+        assert_eq!(events[0], first);
+        suffixes(&run, true);
+        for m in events {
+            assert_eq!(m.body["review"]["revision"], 31);
+        }
+        assert_eq!(run.fleet.asks().await?, json!([]));
+        assert!(attempts(&run.fleet.rig.primary).is_empty());
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    async fn decide_train(run: &Run, receiver: String, pushed: bool) -> Result<Journal> {
+        use hgl_ai_lander::overrides::{Aside, Outcome};
+        let h = run.fleet.hub("lander");
+        let remote = run.fleet.rig.restart().await?;
+        let mut journal = Journal::acquire(h.clone(), "demo", "restart", TTL).await?;
+        let record = journal.record().unwrap();
+        let ask = &record.ask;
+        let item =
+            json!({"repo":"demo","id":ask.request,"at":ask.revision,"pr":ask.pr,"head":ask.head});
+        let named = Aside {
+            attempt: record.nonce.clone(),
+            was: run.fleet.rig.receiver.clone(),
+            receiver,
+            outcome: Some(if pushed {
+                Outcome::Landed
+            } else {
+                Outcome::Missed
+            }),
+        };
+        let tail = h.stream_state("evt.>").await?;
+        let (_, aside) = journal
+            .set_aside("aside", &item, &tail, &remote, &named, &|| Ok(()))
+            .await?;
+        assert_eq!(aside["members"], json!([34, 35, 36]));
+        Ok(journal)
+    }
+
     #[tokio::test]
     async fn set_aside_of_the_active_entry_decides_the_whole_train() -> Result<()> {
-        use hgl_ai_lander::overrides::{Aside, Outcome};
         for pushed in [false, true] {
             let (run, _) = dispatched(pushed).await?;
-            let h = run.fleet.hub("lander");
             let remote = run.fleet.rig.restart().await?;
-            let mut journal = Journal::acquire(h.clone(), "demo", "restart", TTL).await?;
-            let record = journal.record().unwrap();
-            let ask = &record.ask;
-            let item = json!({"repo":"demo","id":ask.request,"at":ask.revision,"pr":ask.pr,"head":ask.head});
-            let named = Aside {
-                attempt: record.nonce.clone(),
-                was: run.fleet.rig.receiver.clone(),
-                receiver: run.fleet.rig.receiver.clone(),
-                outcome: Some(if pushed {
-                    Outcome::Landed
-                } else {
-                    Outcome::Missed
-                }),
-            };
-            let tail = h.stream_state("evt.>").await?;
-            let (_, aside) = journal
-                .set_aside("aside", &item, &tail, &remote, &named, &|| Ok(()))
-                .await?;
-            assert_eq!(aside["members"], json!([34, 35, 36]));
+            let mut journal = decide_train(&run, run.fleet.rig.receiver.clone(), pushed).await?;
             if pushed {
                 journal.finish(&remote).await?;
                 assert_eq!(landings(&run.hub), [34, 35, 36]);
