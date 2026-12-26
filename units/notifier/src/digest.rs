@@ -2856,18 +2856,16 @@ mod tests {
         let before_item: Item = serde_json::from_value(doc.value).unwrap();
         let old_oid = before_item.digest.as_ref().unwrap().overflow_id.clone();
 
-        for (i, id) in [(1, "q-00000011"), (4, "q-00000014")] {
-            let body = json!({
-                "id": id,
-                "type": "answer",
-                "user": "github:owner",
-                "choice": "accept",
-            });
-            owner
-                .publish(Draft::new(ANSWER, body).id(format!("ans-{i}")))
-                .await
-                .unwrap();
-        }
+        let ans1 = json!({
+            "id": "q-00000011",
+            "type": "answer",
+            "user": "github:owner",
+            "choice": "accept",
+        });
+        owner
+            .publish(Draft::new(ANSWER, ans1).id("ans-1"))
+            .await
+            .unwrap();
         let lost = LostReplyHub::new(hub.clone(), None, Some("doc.notifier.item.tick-lost-2"));
         let waker = Waker {
             hub: hub.clone(),
@@ -2896,7 +2894,7 @@ mod tests {
         prune_overflow(hub.as_ref(), &keep).await.unwrap();
         assert_eq!(hub.doc_keys(OVERFLOW_PREFIX).await.unwrap().len(), 1);
 
-        for (i, id) in [(2, "q-00000012"), (3, "q-00000013")] {
+        for (i, id) in [(2, "q-00000012"), (3, "q-00000013"), (4, "q-00000014")] {
             let body = json!({
                 "id": id,
                 "type": "answer",
