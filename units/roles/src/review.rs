@@ -1153,7 +1153,12 @@ mod tests {
         let change_prompt = prompt::read(&designer, read, &scope, &limits, false);
         scope.contract = true;
         let contract_prompt = prompt::read(&designer, read, &scope, &limits, false);
-        for prompt in [review_prompt, signoff_prompt, change_prompt, contract_prompt] {
+        for prompt in [
+            review_prompt,
+            signoff_prompt,
+            change_prompt,
+            contract_prompt,
+        ] {
             assert_eq!(prompt.lines().filter(|line| *line == question).count(), 1);
         }
     }
