@@ -179,11 +179,7 @@ impl State {
     // join. Keep each such deadline paired with its own FIFO timestamp.
     fn protection(&self, bound: Duration) -> Option<Protection> {
         let mut pairs = self.queue.iter().map(|w| {
-            let remaining = if w.need.jobs > 0 {
-                Duration::ZERO
-            } else {
-                bound.saturating_sub(w.prior.queued)
-            };
+            let remaining = bound.saturating_sub(w.prior.queued);
             (w.since, w.since.saturating_add(remaining))
         });
         let head = pairs.next()?;
@@ -2214,6 +2210,39 @@ mod tests {
         let head = ask(&a, 1, 70, 123).unwrap();
         assert!(ask(&b, 0, 5, 124).is_some());
         drop(head);
+    }
+
+    #[test]
+    fn a_waiting_recipe_step_holds_a_small_one_of_the_other_tester_back_past_the_bound_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = || {
+            Host::with_ledger(
+                12 << 30,
+                || {
+                    Ok(Capacity {
+                        since: None,
+                        bytes: 12 << 30,
+                        cores: 12,
+                    })
+                },
+                false,
+                Some(Ledger::open(dir.path()).unwrap()),
+            )
+        };
+        let (mut a, mut b) = (pool(), pool());
+        let clocks = [a.script_clock(), b.script_clock()];
+        let (first, next) = (a.build().client(|| {}), b.build().client(|| {}));
+        let large = step("jobs=8\nmemory_per_job_mib=1024");
+        let small = step("jobs=1\nmemory_per_job_mib=1024");
+        let held = first.admit(0, "demo", &large, 1).unwrap().unwrap();
+        assert!(first.admit(1, "demo", &large, 1).unwrap().is_none());
+        for (at, passes) in [(119, true), (120, false)] {
+            clocks.iter().for_each(|time| time(at));
+            let peer = next.admit(0, "demo", &small, 1).unwrap();
+            assert_eq!(peer.is_some(), passes, "{at}");
+        }
+        drop(held);
+        assert!(first.admit(1, "demo", &large, 1).unwrap().is_some());
     }
 
     #[test]

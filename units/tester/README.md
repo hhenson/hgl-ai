@@ -408,8 +408,8 @@ refusal names it too. For a run that waits for another one that is the other's.
 ## Jobs for a test step
 
 Set `jobs = 12` on a step in `tests.toml` to run it with twelve jobs. It starts with
-that count as soon as a slot and its memory are free. The tester counts, reserves and
-measures no processors before a start: the operating system shares them among all that
+that count as soon as a slot and its memory are free. No count and no
+reading of processors holds it back: the operating system shares them among all that
 runs. If the work backs up, change the slots or the counts.
 Older recipes with `min_jobs` and `memory_per_job_mib` keep that count as
 an exact request. Use only one spelling. Remove `step_min_jobs` from host
