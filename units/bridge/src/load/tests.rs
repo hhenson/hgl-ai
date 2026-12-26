@@ -1,6 +1,6 @@
 //! A scripted machine, the memory hub and scripted time: nothing is measured.
 use super::{
-    system::{Device, Room, Ticks, Volume},
+    system::{Device, Room, Ticks, Volume, Work},
     *,
 };
 use kit::testing::player::{PLAYED_HOST, Player};
@@ -152,7 +152,7 @@ fn a_new_step_keeps_the_samples_and_never_more_rows_than_the_contract_takes() {
 
 /// Gives the next reading at each look.
 #[derive(Default)]
-struct Play(Mutex<(u64, Vec<Option<PathBuf>>)>, Mutex<Vec<Disk>>);
+pub(super) struct Play(Mutex<(u64, Vec<PathBuf>)>, Mutex<Vec<Disk>>);
 
 /// A volume as a test has it: `/<path>`, on the volume `id`.
 struct Disk {
@@ -181,7 +181,7 @@ thread_local! {
 }
 
 impl Play {
-    fn has(&self, path: &'static str, id: &'static str, used: u64) {
+    pub(super) fn has(&self, path: &'static str, id: &'static str, used: u64) {
         let mut disks = self.1.lock().unwrap();
         disks.retain(|d| d.path != path);
         disks.push(Disk {
@@ -202,11 +202,31 @@ impl Play {
 }
 
 impl Machine for Play {
-    fn read(&self, work: Option<&Path>) -> Reading {
+    fn read(&self) -> Reading {
         let mut play = self.0.lock().unwrap();
         play.0 += 1;
-        play.1.push(work.map(Into::into));
-        reading(play.0)
+        reading(play.0).with_work(Work::default())
+    }
+
+    fn work(&self, path: &Path) -> Work {
+        let n = {
+            let mut play = self.0.lock().unwrap();
+            play.1.push(path.to_owned());
+            play.1.len() as u64
+        };
+        if let Some(volume) = self.volume(path) {
+            return Work {
+                taken: volume.taken,
+                disk: Some(volume.room),
+                devices: volume.devices,
+            };
+        }
+        let read = reading(n);
+        Work {
+            taken: read.taken,
+            disk: read.disk,
+            devices: read.devices,
+        }
     }
 
     /// At its look `n` a disk has moved `n` times its use, and had work for 3 s of
@@ -368,11 +388,8 @@ async fn the_document_goes_on_from_its_history_after_a_restart() {
     assert_eq!(later["history"][0], row);
     assert_eq!(later["history"][1]["at"], "20261218T123000Z");
     let asked = &t.machine.0.lock().unwrap().1;
-    assert!(
-        asked
-            .iter()
-            .all(|w| w.as_deref() == Some(Path::new("/work")))
-    );
+    assert_eq!(asked.len(), 5);
+    assert!(asked.iter().all(|w| w == Path::new("/work")));
 }
 
 #[tokio::test(start_paused = true)]
@@ -589,10 +606,13 @@ async fn a_volume_that_does_not_answer_or_is_not_there_is_left_out_alone() {
         disk.asked.clone()
     });
     let answered = t.machine.with("/", |disk| disk.answered.clone());
+    t.machine.has("/work", "w", 70);
+    let work = t.machine.with("/work", |disk| disk.answered.clone());
     let load = t.start();
     asked.notified().await;
     // The wait is for both: past it, one that answers late has no figures either.
     answered.notified().await;
+    work.notified().await;
     t.advance(5);
     let mut shown = load.shown.0.subscribe();
     let written = shown.wait_for(|s| s.written.is_some()).await.unwrap();
@@ -619,18 +639,36 @@ async fn a_volume_that_does_not_answer_or_is_not_there_is_left_out_alone() {
     assert!(health.contains(why), "{health}");
     assert_eq!(t.machine.with("/builds", |disk| disk.looks), 1);
 
-    // Once it answers it is asked anew.
-    t.machine.with("/builds", |disk| disk.hangs = None);
-    drop(release);
     let next = async || {
         t.advance(30);
         t.volumes(&load, &utc_stamp(t.bus.hub.clock().now())).await
     };
-    let (mut volumes, mut health) = next().await;
-    // The thread of the first look may not have ended yet.
-    while health.contains(why) {
-        (volumes, health) = next().await;
+    // Removing the entry drops its history, but the read is still running.
+    t.host_file("[tree]\nwork_root = '/work'\n");
+    let (volumes, health) = next().await;
+    assert_eq!(volumes, Value::Null);
+    assert!(health.starts_with("ok"), "{health}");
+    for (name, used) in [("builds", 101), ("renamed", 102), ("builds", 103)] {
+        t.host_file(&two_volumes("/", "/builds").replace("'builds'", &format!("'{name}'")));
+        t.machine.with("/", |disk| disk.used = used);
+        let (volumes, health) = next().await;
+        assert_eq!(names(&volumes), ["system"]);
+        assert_eq!(volumes[0]["used_bytes"], used);
+        assert!(health.contains(&format!("the volume {name}: /builds gave no answer")));
+        assert_eq!(t.machine.with("/builds", |disk| disk.looks), 1);
     }
+
+    // Wait for the late reply, then require a fresh reading.
+    let ended = t.machine.with("/builds", |disk| {
+        disk.hangs = None;
+        disk.used = 401;
+        disk.answered.clone()
+    });
+    drop(release);
+    ended.notified().await;
+    let (volumes, health) = next().await;
+    assert_eq!(t.machine.with("/builds", |disk| disk.looks), 2);
+    assert_eq!(volumes[1]["used_bytes"], 401);
     assert_eq!(names(&volumes), ["system", "builds"]);
     assert!(health.starts_with("ok"), "{health}");
 
@@ -673,4 +711,160 @@ async fn the_list_is_read_at_each_sample_and_a_bad_one_keeps_the_last() {
         health.starts_with("ok") && !health.contains("volumes"),
         "{health}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_work_root_and_volume_leave_other_samples_running() {
+    let host = hub_host(60, 85).replace("/work", "/builds/work");
+    let t = T::new(&format!(
+        "{host}[load]\nvolumes = [{{name='builds',path='/builds'}},{{name='system',path='/'}}]\n"
+    ));
+    t.machine.has("/", "a", 100);
+    t.machine.has("/builds", "b", 400);
+    t.machine.has("/builds/work", "b", 300);
+    let paths = ["/builds", "/builds/work"];
+    let gates = paths.map(|path| {
+        let (release, hangs) = std::sync::mpsc::channel();
+        t.machine.with(path, |disk| {
+            disk.hangs = Some(Arc::new(Mutex::new(hangs)));
+            (release, disk.asked.clone(), disk.answered.clone())
+        })
+    });
+    let healthy = t.machine.with("/", |disk| disk.answered.clone());
+    t.port.uses(10);
+    let load = t.start();
+    for (_, asked, _) in &gates {
+        asked.notified().await;
+    }
+    healthy.notified().await;
+    t.port.asked.notified().await;
+    t.advance(6);
+
+    let mut shown = load.shown.0.subscribe();
+    let first = shown
+        .wait_for(|s| s.written.is_some())
+        .await
+        .unwrap()
+        .written
+        .clone()
+        .unwrap();
+    for (stamp, used, step) in [(first.as_str(), 10, 1), ("20261218T120940Z", 20, 2)] {
+        if step == 2 {
+            t.port.uses(used);
+            t.machine.with("/", |disk| disk.used = 200);
+            t.advance(24);
+        }
+        let (store, health) = t.store(&load, stamp).await;
+        assert_eq!(store["used_bytes"], used);
+        assert!(
+            health.contains("the volume builds: /builds gave no answer in 5 s"),
+            "{health}"
+        );
+        assert!(
+            health.contains("work root /builds/work gave no answer in 5 s"),
+            "{health}"
+        );
+        let doc = t.written(stamp).await;
+        let now = &doc["now"];
+        assert_eq!(now["load_1"], f64::from(step));
+        assert!(now.get("disk_used_bytes").is_none(), "{doc}");
+        assert!(now.get("disk_bytes_per_s").is_none(), "{doc}");
+        assert_eq!(now["volumes"].as_array().unwrap().len(), 1);
+        assert_eq!(now["volumes"][0]["name"], "system");
+        assert_eq!(now["volumes"][0]["used_bytes"], 100 * step);
+        for path in paths {
+            assert_eq!(t.machine.with(path, |disk| disk.looks), 1);
+        }
+    }
+
+    for (path, (release, _, ended)) in paths.into_iter().zip(gates) {
+        t.machine.with(path, |disk| {
+            disk.hangs = None;
+            disk.used += 1;
+        });
+        drop(release);
+        ended.notified().await;
+    }
+    t.advance(30);
+    let (volumes, health) = t.volumes(&load, "20261218T121010Z").await;
+    assert!(health.starts_with("ok"), "{health}");
+    assert_eq!(volumes[0]["used_bytes"], 401);
+    let doc = t.written("20261218T121010Z").await;
+    assert_eq!(doc["now"]["disk_used_bytes"], 301);
+    for path in paths {
+        assert_eq!(t.machine.with(path, |disk| disk.looks), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_work_directory_and_whole_volume_answer_independently_at_one_path() {
+    struct Shared {
+        whole: Play,
+        directory: Play,
+    }
+
+    impl Machine for Shared {
+        fn read(&self) -> Reading {
+            self.whole.read()
+        }
+
+        fn work(&self, path: &Path) -> Work {
+            self.directory.work(path)
+        }
+
+        fn volume(&self, path: &Path) -> Option<Volume> {
+            self.whole.volume(path)
+        }
+    }
+
+    let t = T::new("[load]\nvolumes = [{name='builds',path='/builds'}]\n");
+    let named = volumes::read(&t.dir.path().join("host.toml")).unwrap();
+    let work = Some(Path::new("/builds"));
+    let clock = t.bus.hub.clock();
+    for work_stalls in [true, false] {
+        let shared = Arc::new(Shared {
+            whole: Play::default(),
+            directory: Play::default(),
+        });
+        shared.whole.has("/builds", "b", 400);
+        shared.directory.has("/builds", "b", 300);
+        let (slow, healthy) = if work_stalls {
+            (&shared.directory, &shared.whole)
+        } else {
+            (&shared.whole, &shared.directory)
+        };
+        let (release, hangs) = std::sync::mpsc::channel();
+        let (asked, ended) = slow.with("/builds", |disk| {
+            disk.hangs = Some(Arc::new(Mutex::new(hangs)));
+            (disk.asked.clone(), disk.answered.clone())
+        });
+        let answered = healthy.with("/builds", |disk| disk.answered.clone());
+        let machine: Arc<dyn Machine> = shared.clone();
+        let mut sampler = volumes::Volumes::default();
+        let expire = async {
+            asked.notified().await;
+            answered.notified().await;
+            t.advance(6);
+        };
+        let (first, ()) = tokio::join!(sampler.sample(&named, work, &machine, &*clock, 5), expire);
+        t.advance(24);
+        let second = sampler.sample(&named, work, &machine, &*clock, 5).await;
+        for seen in [first, second] {
+            if work_stalls {
+                assert!(seen.work_error.unwrap().contains("gave no answer"));
+                assert!(seen.work.disk.is_none());
+                assert!(seen.missing.is_empty());
+                assert_eq!(seen.volumes[0].1["used_bytes"], 400);
+            } else {
+                assert!(seen.work_error.is_none());
+                assert_eq!(seen.work.disk.unwrap().used, 300);
+                assert!(seen.missing[0].contains("gave no answer"));
+                assert!(seen.volumes.is_empty());
+            }
+        }
+        assert_eq!(slow.with("/builds", |disk| disk.looks), 1);
+        assert_eq!(healthy.with("/builds", |disk| disk.looks), 2);
+        drop(release);
+        ended.notified().await;
+    }
 }

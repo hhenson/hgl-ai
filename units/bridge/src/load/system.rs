@@ -53,6 +53,23 @@ pub struct Device {
     pub bytes: u64,
 }
 
+/// Work-root figures use the directory's own space, even on a pooled volume.
+#[derive(Default)]
+pub struct Work {
+    pub taken: Duration,
+    pub disk: Option<Room>,
+    pub devices: BTreeMap<String, Device>,
+}
+
+impl Reading {
+    pub fn with_work(mut self, work: Work) -> Self {
+        self.taken = work.taken;
+        self.disk = work.disk;
+        self.devices = work.devices;
+        self
+    }
+}
+
 /// One look at a volume.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Volume {
@@ -65,8 +82,9 @@ pub struct Volume {
 }
 
 pub trait Machine: Send + Sync {
-    /// `work` is the work root, whose volume is the disk.
-    fn read(&self, work: Option<&Path>) -> Reading;
+    /// Host counters independent of the work filesystem.
+    fn read(&self) -> Reading;
+    fn work(&self, path: &Path) -> Work;
     /// The volume of `path`. None where nothing is there.
     fn volume(&self, path: &Path) -> Option<Volume>;
 }
@@ -81,13 +99,19 @@ impl Here {
 }
 
 impl Machine for Here {
-    fn read(&self, work: Option<&Path>) -> Reading {
-        let work = work.and_then(made);
+    fn read(&self) -> Reading {
         Reading {
             cpu: host::cpu(),
             cores: host::cores(),
             load: load(),
             memory: host::memory(),
+            ..Reading::default()
+        }
+    }
+
+    fn work(&self, path: &Path) -> Work {
+        let work = made(path);
+        Work {
             disk: work.and_then(volume),
             devices: work.and_then(host::devices).unwrap_or_default(),
             // Beside the counters that a rate divides by it.
@@ -150,7 +174,8 @@ mod tests {
     fn this_machine_states_its_figures() {
         let dir = tempfile::tempdir().unwrap();
         let work = dir.path().join("not/made/yet");
-        let read = Here::new().read(Some(&work));
+        let here = Here::new();
+        let read = here.read().with_work(here.work(&work));
         let cpu = read.cpu.unwrap();
         assert!(cpu.busy > 0 && cpu.busy <= cpu.total, "{read:?}");
         assert!(read.cores.unwrap() > 0, "{read:?}");
@@ -181,7 +206,7 @@ mod tests {
 
     #[test]
     fn a_machine_with_no_work_root_states_no_disk() {
-        let read = Here::new().read(None);
+        let read = Here::new().read();
         assert!(read.disk.is_none() && read.devices.is_empty(), "{read:?}");
         assert!(read.memory.is_some(), "{read:?}");
     }

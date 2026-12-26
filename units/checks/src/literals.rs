@@ -23,7 +23,7 @@ use regex::Regex;
 use crate::{
     finding::{Finding, Report},
     options::Options,
-    rust_source::{mask_rust_tests, re},
+    rust_source::{Span, mask_rust_tests, re, string_spans, unescape},
     source::Input,
 };
 
@@ -167,11 +167,12 @@ struct Hit {
     literal: String,
 }
 
+fn normalize_dots(text: &str) -> String {
+    text.replace(r"\.", ".").replace("[.]", ".")
+}
+
 fn normalize(text: &str) -> String {
-    text.replace(r"\\", "\\")
-        .replace(r"\.", ".")
-        .replace(r"\/", "/")
-        .replace("[.]", ".")
+    normalize_dots(&text.replace(r"\\", "\\").replace(r"\/", "/"))
 }
 
 fn placeholder_segment(value: &str) -> bool {
@@ -250,7 +251,7 @@ fn boundary(b: Option<u8>, set: &str) -> bool {
 
 /// Whether the path at `start` follows a one-letter option (`-L/…`) or a string escape
 /// (`\n/…`): the letter before it is then no part of a relative path.
-fn after_option_or_escape(text: &[u8], start: usize) -> bool {
+fn after_option_or_escape(text: &[u8], start: usize, spelled_escapes: bool) -> bool {
     let before = &text[..start];
     if !text[start..].starts_with(b"/") {
         return false;
@@ -261,7 +262,7 @@ fn after_option_or_escape(text: &[u8], start: usize) -> bool {
             last != Some(b'/') && boundary(last, "a-z0-9_.-")
         }
         // `normalize` has halved each pair of backslashes, so they are not counted.
-        [.., b'\\', b'n' | b't' | b'r'] => true,
+        [.., b'\\', b'n' | b't' | b'r'] => spelled_escapes,
         _ => false,
     }
 }
@@ -269,22 +270,46 @@ fn after_option_or_escape(text: &[u8], start: usize) -> bool {
 struct Finder<'a> {
     protocol: &'a BTreeSet<String>,
     text: &'a str,
-    lines: Vec<usize>,
+    lines: &'a [(usize, usize)],
+    strings: &'a [(usize, usize)],
+    spelled_escapes: bool,
     seen: BTreeSet<(String, usize, usize)>,
     findings: Vec<Hit>,
 }
 
 impl Finder<'_> {
+    fn string_at(&self, offset: usize) -> Option<(usize, usize)> {
+        let index = self.strings.partition_point(|&(open, _)| open <= offset);
+        let &(open, close) = self.strings.get(index.checked_sub(1)?)?;
+        (offset <= close).then_some((open, close))
+    }
+
+    fn paired_quotes(&self, left: usize, right: usize) -> bool {
+        match (self.string_at(left), self.string_at(right)) {
+            (None, None) => true,
+            (Some((open, close)), Some(other)) if (open, close) == other => {
+                // A quoted field in embedded text can have two interior delimiters.
+                // A Rust string delimiter can only pair with its own other end.
+                (left == open) == (right == close)
+            }
+            _ => false,
+        }
+    }
+
     fn apply(&mut self, rule: Rule) {
         let (regex, category, left, right, quoted) = rule.pattern();
         let mut pos = 0;
         while let Some(caps) = regex.captures_at(self.text, pos) {
             let matched = caps.get(0).unwrap();
             let bytes = self.text.as_bytes();
+            let value = caps.get(if quoted { 2 } else { 1 }).unwrap();
             if !(boundary(matched.start().checked_sub(1).map(|i| bytes[i]), left)
-                || matches!(rule, Rule::Home) && after_option_or_escape(bytes, matched.start()))
+                || matches!(rule, Rule::Home)
+                    && after_option_or_escape(bytes, matched.start(), self.spelled_escapes))
                 || !boundary(bytes.get(matched.end()).copied(), right)
                 || (quoted && bytes[matched.start()] != bytes[matched.end() - 1])
+                || ((quoted || rule.is_quoted_field())
+                    && !self.paired_quotes(value.start() - 1, value.end()))
             {
                 // A rejected match must not consume candidates that begin inside it.
                 pos = matched.start()
@@ -296,8 +321,18 @@ impl Finder<'_> {
                 continue;
             }
             pos = matched.end();
-            let value = caps.get(if quoted { 2 } else { 1 }).unwrap();
             let literal = value.as_str();
+            let host;
+            let literal = if matches!(
+                rule,
+                Rule::Url | Rule::Domain | Rule::DomainSuffix | Rule::SshAuthority
+            ) && literal.contains(['[', '\\'])
+            {
+                host = normalize_dots(literal);
+                host.as_str()
+            } else {
+                literal
+            };
             let lower = literal.to_ascii_lowercase();
             let tld = lower
                 .split(':')
@@ -343,10 +378,11 @@ impl Finder<'_> {
                 .insert((canonical.clone(), value.start(), value.end()))
             {
                 self.findings.push(Hit {
-                    line: self
+                    line: self.lines[self
                         .lines
-                        .partition_point(|&offset| offset < matched.start())
-                        + 1,
+                        .partition_point(|&(offset, _)| offset <= matched.start())
+                        - 1]
+                    .1,
                     category,
                     literal: canonical,
                 });
@@ -379,6 +415,17 @@ enum Rule {
 }
 
 impl Rule {
+    fn is_quoted_field(self) -> bool {
+        matches!(
+            self,
+            Self::OwnerField
+                | Self::SeatField
+                | Self::ModelField
+                | Self::BranchField
+                | Self::RepoField
+        )
+    }
+
     fn pattern(
         self,
     ) -> (
@@ -391,7 +438,7 @@ impl Rule {
         use Rule::*;
         match self {
             Url => (
-                re!(r###"(?i)\b(?:https?|wss?|ssh|git|nats)://([^\s/<>\"'`\\]+)"###),
+                re!(r###"(?i)\b(?:https?|wss?|ssh|git|nats)://((?:[^\s/<>\"'`\\]|\\\.)+)"###),
                 "authority",
                 "",
                 "",
@@ -399,7 +446,7 @@ impl Rule {
             ),
             Domain => (
                 re!(
-                    r###"(?i)((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63})(?::[1-9][0-9]{0,4})?)"###
+                    r###"(?i)((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.|\\\.|\[\.\]))+(?:[a-z]{2,63})(?::[1-9][0-9]{0,4})?)"###
                 ),
                 "host",
                 "a-z0-9_.-",
@@ -407,15 +454,15 @@ impl Rule {
                 false,
             ),
             DomainSuffix => (
-                re!(r###"(?i)((?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?){2,})"###),
+                re!(r###"(?i)((?:(?:\.|\\\.|\[\.\])[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?){2,})"###),
                 "host",
-                "a-z0-9_-",
+                "a-z0-9_-\\",
                 "a-z0-9_-",
                 false,
             ),
             UrlOwner => (
                 re!(
-                    r###"(?i)\b(?:https?|ssh|git)://[^\s/<>\"'`\\]+/([a-z0-9][a-z0-9_-]{0,100})/[^\s<>\"'`]+"###
+                    r###"(?i)\b(?:https?|ssh|git)://(?:[^\s/<>\"'`\\]|\\\.)+/([a-z0-9][a-z0-9_-]{0,100})/[^\s<>\"'`]+"###
                 ),
                 "owner",
                 "",
@@ -468,7 +515,9 @@ impl Rule {
                 false,
             ),
             SshAuthority => (
-                re!(r###"(?i)\b(?:git|ssh)@([a-z0-9][a-z0-9.-]*(?::[1-9][0-9]{0,4})?)"###),
+                re!(
+                    r###"(?i)\b(?:git|ssh)@([a-z0-9](?:[a-z0-9.-]|\\\.|\[\.\])*(?::[1-9][0-9]{0,4})?)"###
+                ),
                 "authority",
                 "",
                 "",
@@ -577,12 +626,20 @@ pub fn protocol_list(text: &str) -> Result<BTreeSet<String>> {
     Ok(list)
 }
 
-fn findings(text: &str, protocol: &BTreeSet<String>) -> Vec<Hit> {
+fn findings(
+    text: &str,
+    protocol: &BTreeSet<String>,
+    lines: &[(usize, usize)],
+    strings: &[(usize, usize)],
+    spelled_escapes: bool,
+) -> Vec<Hit> {
     use Rule::*;
     let mut scan = Finder {
         protocol,
         text,
-        lines: text.match_indices('\n').map(|(i, _)| i).collect(),
+        lines,
+        strings,
+        spelled_escapes,
         seen: BTreeSet::new(),
         findings: Vec::new(),
     };
@@ -643,17 +700,73 @@ pub fn selected(path: &str) -> bool {
         || name.starts_with("Containerfile")
 }
 
+/// Append text whose physical line breaks still correspond to source line breaks.
+fn append_lines(text: &mut String, lines: &mut Vec<(usize, usize)>, line: &mut usize, chunk: &str) {
+    for (offset, _) in chunk.match_indices('\n') {
+        *line += 1;
+        lines.push((text.len() + offset + 1, *line));
+    }
+    text.push_str(chunk);
+}
+
+fn rust_text(source: &str) -> (String, Vec<(usize, usize)>, Vec<Span>) {
+    let source = mask_rust_tests(source);
+    let mut text = String::new();
+    let mut lines = vec![(0, 1)];
+    let mut line = 1;
+    let mut cursor = 0;
+    let mut strings = Vec::new();
+    for ((start, end), body, raw) in string_spans(&source) {
+        append_lines(
+            &mut text,
+            &mut lines,
+            &mut line,
+            &normalize(&source[cursor..start]),
+        );
+        // Keep the quotes so field and quoted-value rules still see the assignment.
+        let open = text.len();
+        text.push('"');
+        if raw {
+            append_lines(&mut text, &mut lines, &mut line, body);
+        } else {
+            let start = text.len();
+            let decoded = unescape(body, |offset, count| {
+                line += count;
+                lines.push((start + offset, line));
+            });
+            text.push_str(&decoded);
+        }
+        strings.push((open, text.len()));
+        text.push('"');
+        cursor = end;
+    }
+    append_lines(
+        &mut text,
+        &mut lines,
+        &mut line,
+        &normalize(&source[cursor..]),
+    );
+    (text, lines, strings)
+}
+
 /// The findings of one file's text; a Rust file's test code is masked first.
 fn file_findings(path: &str, text: &str, protocol: &BTreeSet<String>) -> Vec<Hit> {
     if text.contains('\0') {
         return Vec::new();
     }
-    let text = if path.ends_with(".rs") {
-        normalize(&mask_rust_tests(text))
+    let rust = path.ends_with(".rs");
+    let (text, lines, strings) = if rust {
+        rust_text(text)
     } else {
-        normalize(text)
+        let text = normalize(text);
+        let lines = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(offset, _)| offset + 1))
+            .enumerate()
+            .map(|(index, start)| (start, index + 1))
+            .collect();
+        (text, lines, Vec::new())
     };
-    let mut hits = findings(&text, protocol);
+    let mut hits = findings(&text, protocol, &lines, &strings, !rust);
     // The `repo` of a recipe.toml and a tests.toml is this repository's name
     // (file.builder.recipe.v1 requires it): in those two files alone.
     if matches!(path.rsplit('/').next(), Some("recipe.toml" | "tests.toml")) {
@@ -794,6 +907,99 @@ const WINDOWS: &str = "C:\\Users\\actual\\project";
         ] {
             assert!(!has(&found, skipped), "{skipped}: {found:#?}");
         }
+    }
+
+    #[test]
+    fn rust_string_continuations_keep_the_authority_at_its_source_line() {
+        let path = "units/demo/src/lib.rs";
+        for source in [
+            "
+// Production
+const URL: &str = \"nats://broker\";
+",
+            r#"
+// Production
+const URL: &str = "nats://\
+    broker";
+"#,
+        ] {
+            let result = found(&[(path, source)]);
+            assert_eq!(result.len(), 1, "{result:?}");
+            assert!(
+                has(&result, &format!("{path}:3 authority broker")),
+                "{result:?}"
+            );
+        }
+        assert!(
+            found(&[(
+                path,
+                r#"const URL: &str = "nats://\
+    demo.example.net";"#
+            )])
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn rust_regexes_with_escaped_dots_still_report_hosts() {
+        let path = "units/demo/src/lib.rs";
+        for source in [
+            r#"const PATTERN: &str = r"^runtime[.]corp[.]net$";"#,
+            r#"const PATTERN: &str = r"^runtime\.corp\.net$";"#,
+            r#"const PATTERN: &str = "^runtime\\.corp\\.net$";"#,
+        ] {
+            let result = found(&[(path, source)]);
+            assert_eq!(result, [format!("{path}:1 host runtime.corp.net")]);
+        }
+    }
+
+    #[test]
+    fn rust_urls_with_escaped_dots_still_report_authorities() {
+        let path = "units/demo/src/lib.rs";
+        for source in [
+            r#"const URL: &str = r"nats://broker[.]internal";"#,
+            r#"const URL: &str = r"nats://broker\.internal";"#,
+            r#"const URL: &str = "nats://broker\\.internal";"#,
+            r#"const URL: &str = "nats://broker.internal";"#,
+        ] {
+            let result = found(&[(path, source)]);
+            assert_eq!(result, [format!("{path}:1 authority broker.internal")]);
+        }
+        let synthetic = r#"const URL: &str = r"nats://broker[.]example[.]net";"#;
+        assert!(found(&[(path, synthetic)]).is_empty());
+    }
+
+    #[test]
+    fn rust_field_values_keep_their_literal_delimiters() {
+        let path = "units/demo/src/lib.rs";
+        for source in [
+            r#"let owner = "alicecorp\"";"#,
+            r#"let owner = "\"alicecorp";"#,
+            r##"let owner = r#"alicecorp""#;"##,
+        ] {
+            let result = found(&[(path, source)]);
+            assert!(result.is_empty(), "{source}: {result:?}");
+        }
+        for source in [
+            r#"let owner = "alicecorp";"#,
+            r##"let owner = r#"alicecorp"#;"##,
+            r##"let config = r#"owner = "alicecorp""#;"##,
+        ] {
+            let result = found(&[(path, source)]);
+            assert_eq!(result, [format!("{path}:1 owner alicecorp")]);
+        }
+    }
+
+    #[test]
+    fn a_raw_rust_string_keeps_a_backslash_in_a_relative_path() {
+        let path = "units/demo/src/lib.rs";
+        let home = ["/", "home", "/alice/state"].concat();
+        let raw = format!(r#"const KEY: &str = r"relative\n{home}";"#);
+        assert!(found(&[(path, &raw)]).is_empty());
+        let cooked = format!(r#"const KEY: &str = "relative\n{home}";"#);
+        let result = found(&[(path, &cooked)]);
+        assert_eq!(result.len(), 1, "{result:?}");
+        assert!(has(&result, &format!("{path}:1 home {home}")), "{result:?}");
     }
 
     #[test]
