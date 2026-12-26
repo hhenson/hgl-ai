@@ -1,12 +1,9 @@
 use std::path::PathBuf;
 
-/// The built command: `bin/hgl-ai` beside the pack's `tests/`, else Cargo's. A pack
-/// without it fails; it never falls back to the build that made it.
+/// Use the reporter shipped with the tests when running from a pack.
 pub fn binary() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let dir = exe.parent().unwrap();
-    if dir.ends_with("tests") {
-        return dir.parent().unwrap().join("bin/hgl-ai");
-    }
-    env!("CARGO_BIN_EXE_hgl-ai").into()
+    hgl_ai_kit::testing::contract::pack().map_or_else(
+        || env!("CARGO_BIN_EXE_hgl-ai").into(),
+        |pack| pack.join("bin/hgl-ai"),
+    )
 }
