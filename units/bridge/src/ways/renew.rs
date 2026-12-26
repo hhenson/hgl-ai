@@ -754,13 +754,26 @@ impl<'a> Draw<'a> {
         } else {
             json!({"id":id,"body":body,"model_ran":false})
         };
-        end["published"] = json!(true);
-        end.as_object_mut().context("no end")?.remove("began");
+        let fields = end.as_object_mut().context("no end")?;
+        fields.remove("began");
+        match completion::turn_about(stated, &stated.body["task"]) {
+            Some(about) => {
+                fields.insert("about".into(), json!(about));
+            }
+            None => {
+                fields.remove("about");
+            }
+        }
+        fields.insert("published".into(), json!(true));
         let done = self
             .stated(&["round-end-done"])
             .find(|msg| msg.body["from_turn"] == *id);
         if let (true, Some(done)) = (end["owed"].is_object(), done) {
-            end["owed"]["done"] = json!({"id":done.env.id,"body":done.body,"published":true});
+            let mut row = json!({"id":done.env.id,"body":done.body,"published":true});
+            if let Some(about) = completion::turn_about(done, &done.body["task"]) {
+                row["about"] = json!(about);
+            }
+            end["owed"]["done"] = row;
         }
         Ok(end)
     }
@@ -2078,5 +2091,37 @@ mod tests {
         let cut_ends = r.ends(T2);
         assert_eq!(cut_ends.len(), 1);
         assert_eq!(cut_ends[0].env.about.as_ref(), Some(&task_only));
+        let doc = r.ways.bus.hub.doc_get(key).await.unwrap().unwrap().value;
+        assert_eq!(doc["turns"][0]["about"], json!(with_pr));
+        assert_eq!(doc["turns"][1]["about"], json!(task_only));
+
+        // Control seat: an already-published end on the hub keeps its `about` on the stored row.
+        let r = R::new();
+        let start = Draft::new(TURN, of_desk(began(T2), &desk, "designer"))
+            .v(3)
+            .id(T2)
+            .about(task_only.clone());
+        r.ways.bus.hub.publish(start).await.unwrap();
+        let published_end = Draft::new(TURN, of_desk(ended(T2), &desk, "designer"))
+            .v(3)
+            .id("end-t2")
+            .about(task_only.clone());
+        r.ways.bus.hub.publish(published_end).await.unwrap();
+        let raw = json!({"seat":desk,"serving":"one","turn":{"id":T2}});
+        let at = r.ways.bus.hub.doc_create(key, raw).await.unwrap();
+        let body = json!({"way":SEAT_RENEW,"reason":"it stands still",
+            "item":{"id":"control.desk","at":at.0,"host":"one"}});
+        let ov: Override = serde_json::from_value(body.clone()).unwrap();
+        let draft = Draft::new("req.bridge.override", body).v(2).id("r1");
+        let (env, body) = draft.stamp("operator", &kit::ScriptedClock::at_epoch());
+        let place = kit::Place::new("requests", 1);
+        let outcome = r.ways.go(&Message { env, body, place }, &ov).await;
+        assert!(matches!(outcome, Some(WayOutcome::Done(_))), "{outcome:?}");
+        assert_eq!(r.ends(T2).len(), 1);
+        let doc = r.ways.bus.hub.doc_get(key).await.unwrap().unwrap().value;
+        assert_eq!(doc["turns"][0]["id"], "end-t2");
+        assert_eq!(doc["turns"][0]["published"], true);
+        assert_eq!(doc["turns"][0]["about"], json!(task_only));
+        assert_eq!(doc["renewed"][0]["turns_whole"], true);
     }
 }
