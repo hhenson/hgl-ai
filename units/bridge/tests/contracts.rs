@@ -1521,7 +1521,12 @@ async fn a_clear_during_a_turn_answers_not_stopped_and_the_build_answer_goes_fir
         h.events("evt.bridge.seat").last().unwrap().body["state"],
         "busy"
     );
-    h.change(rules(json!([]))).await;
+    let mut clear = rules(json!([]));
+    let mut other = clear["seat"][0].clone();
+    other["name"] = json!("other");
+    other["effort"] = json!("");
+    clear["seat"].as_array_mut().unwrap().push(other);
+    h.change(clear).await;
     h.p.hub
         .until(|hub| !messages(hub, "evt.bridge.drain").is_empty())
         .await;
@@ -1539,7 +1544,12 @@ async fn a_clear_during_a_turn_answers_not_stopped_and_the_build_answer_goes_fir
         .unwrap();
     d.ack().await.unwrap();
     h.ack(&first).await;
-    h.state("waiting", None).await;
+    h.until(|hub| {
+        messages(hub, "evt.bridge.seat")
+            .iter()
+            .any(|m| m.body["seat"]["name"] == "desk" && m.body["state"] == "waiting")
+    })
+    .await;
     let later = h.send_task("queued").await;
     let mut example = ready_pass(&h);
     example["env"]["about"]["ask"] = json!(id);
@@ -1614,18 +1624,58 @@ async fn an_ending_note_waits_and_keeps_its_place() {
 
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
+async fn a_restart_read_before_a_cut_seat_read_is_answered_after_clear() {
+    let mut h = H::new(json!([restart()])).await;
+    let gate = h.p.hub.gate(&format!("get:{SEAT}"));
+    let running = h.start().await;
+    gate.reached().await;
+    h.change(rules(json!([]))).await;
+    running.stop().await.unwrap();
+    for _ in 0..2 {
+        let mut running = h.start().await;
+        h.check_loop(&mut running).await;
+        running.stop().await.unwrap();
+    }
+    let drains = h.events("evt.bridge.drain");
+    assert_eq!(drains.len(), 1);
+    assert_eq!(drains[0].body["hold"], restart()["id"]);
+    assert_eq!(drains[0].body["outcome"], "not-stopped");
+    h.check();
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
 async fn end_wait_is_scoped_to_the_ask_and_task() {
+    for legacy in [false, true] {
+        scoped_end(legacy).await;
+    }
+}
+
+#[cfg(feature = "integration")]
+async fn scoped_end(legacy: bool) {
     let mut h = H::new(json!([])).await;
+    let run = "20261217-020000-000001";
+    let seat = json!({"kind":"control","name":"desk"});
+    let row = json!({"kind":"test","id":"old","ref":run,
+        "request":{"about":{"repo":"demo","issue":12,"ask":"old"},
+            "body":{"repo":"demo","id":run,"kind":"custom","build":"20261217-000000-aaaaaa",
+                    "steps":["unit"]}}});
+    let ask = if legacy {
+        replies::direct_wrote(&h.p, &seat, &row).await;
+        json!({"id":"old","kind":"test","ref":run})
+    } else {
+        json!({"id":"old","kind":"test","task":{"repo":"demo","issue":12}})
+    };
     h.p.connect(&h.p.identity("bridge"))
-        .doc_create(
-            SEAT,
-            json!({"seat":{"kind":"control","name":"desk"},
-        "asks":[{"id":"old","kind":"test","task":{"repo":"demo","issue":12}}]}),
-        )
+        .doc_create(SEAT, json!({"seat":seat,"asks":[ask]}))
         .await
         .unwrap();
     let mut running = h.start().await;
-    let place = h.send("later").await;
+    let place = if legacy {
+        h.send_task("later").await
+    } else {
+        h.send("later").await
+    };
     h.state("waiting", None).await;
     let request = |seat: &str, issue: u64, ask: &str| {
         json!({"wait":{"seat":{"kind":"control","name":seat},
@@ -1655,6 +1705,37 @@ async fn end_wait_is_scoped_to_the_ask_and_task() {
     }
     h.ack(&place).await;
     assert_eq!(h.record().await["asks"], json!([]));
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_control_inbox_settles_a_drop_by_the_destination_alone() {
+    let mut h = H::new(json!([])).await;
+    let hub = h.p.connect(&h.p.identity("bridge"));
+    let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+    let place = h.send_task("moved").await;
+    let key = "doc.bridge.note.moved";
+    let revision = hub
+        .doc_create(
+            key,
+            json!({"note":"moved","seat":worker,
+        "seq":place.seq,"end":{"kind":"drop","cleared":{"revision":7},"at":"20261218T000000Z"}}),
+        )
+        .await
+        .unwrap();
+    let drop = json!({"note":"moved","seat":worker,"state":"ended","end":"drop",
+        "reason":"cleared","sender":"coordinator","kind":"note.assign",
+        "task":{"repo":"demo","issue":12}});
+    hub.publish(Draft::new("evt.bridge.note", drop.clone()).id("already-dropped"))
+        .await
+        .unwrap();
+    let running = h.start().await;
+    h.ack(&place).await;
+    let notices = h.events("evt.bridge.note");
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].body, drop);
+    assert_eq!(hub.doc_get(key).await.unwrap().unwrap().revision, revision);
     running.stop().await.unwrap();
     h.check();
 }
@@ -1712,6 +1793,7 @@ async fn an_unreadable_hold_holds_and_a_fleet_hold_covers_the_seat() {
         json!({"kind":"host","host":PLAYED_HOST}),
         json!({"kind":"task","task":{"repo":"demo","issue":12}}),
         json!({"kind":"seat","seat":{"kind":"control","name":"desk"}}),
+        json!({"kind":"seat","seat":{"kind":"control","name":"desk","display":"Design"}}),
     ]
     .into_iter()
     .enumerate()

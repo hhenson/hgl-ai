@@ -1452,6 +1452,27 @@ async fn took_over(bus: &Bus, run: &Value) -> Result<bool> {
     }))
 }
 
+/// Fill only legacy control waits whose immutable request proves the task.
+/// Never take the scope from the queued note or the operator's end request.
+pub(super) async fn scope_waits(bus: &Bus, value: &mut Value) -> Result<()> {
+    if value["seat"]["kind"] != "control" {
+        return Ok(());
+    }
+    for i in 0..list(value, "asks").len() {
+        let ask = &value["asks"][i];
+        if dispatch::waiting(ask)
+            && ask["task"].is_null()
+            && let Some(id) = ask["ref"].as_str()
+        {
+            let of = if ask["kind"] == "test" { RUNS } else { BUILDS };
+            if let Some(work) = Box::pin(origin(bus, of, value, ask, id)).await? {
+                value["asks"][i]["task"] = original_task(&work);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The record of the work that `ask` waits for: of its reference, or for an older
 /// row the one that the reply names. The request keeps the id of the first attempt.
 /// Where the reference is a later one, the records have to lead from that to it.

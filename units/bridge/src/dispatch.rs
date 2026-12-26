@@ -694,7 +694,10 @@ impl SeatRt {
                     }
                     let topic = self.topic_of(msg)?;
                     // A drop at a topic's clearing is stated before the note goes.
-                    if end["kind"] == "drop" && end.get("cleared").is_some() {
+                    if end["kind"] == "drop"
+                        && end.get("cleared").is_some()
+                        && !self.known.away(msg)
+                    {
                         let name = topic.as_deref().unwrap_or(&self.cfg.name);
                         completion::dropped(bus, name, msg).await?;
                     }
@@ -836,6 +839,10 @@ impl SeatRt {
         let mut doc = bus.record(&self.doc).await?;
         let seat_journal = journal(bus, &doc.name, &doc.value).await?;
         let mut own = doc.value.clone();
+        replies::scope_waits(bus, &mut own).await?;
+        if own != doc.value {
+            doc.save(bus, own.clone()).await?;
+        }
         let due = gather::Due::of(&self.cfg.role, &state.rules, &own);
         let due = due.through(self.gather.covers());
         let whole = self.gather.whole(bus.hub.clock().now());

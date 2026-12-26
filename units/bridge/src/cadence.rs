@@ -15,15 +15,57 @@ pub(super) fn next(rules: &Value, name: &str, now: Time) -> Option<Time> {
     if let Some(every) = schedule.get("every") {
         let period = every["period"].as_i64()?.max(1);
         let offset = every["offset"].as_i64()?;
-        let past = now.timestamp().checked_sub(offset)?.div_euclid(period);
-        let next = past.checked_add(1)?.checked_mul(period)?;
-        return at(next.checked_add(offset)?);
+        let delta = offset.rem_euclid(period) - now.timestamp().rem_euclid(period);
+        let wait = if delta > 0 { delta } else { period + delta };
+        return at(now.timestamp().checked_add(wait)?);
     }
     if let Some(once) = schedule.get("at") {
         return at(once["at"].as_i64()?).filter(|at| *at > now);
     }
+    if let Some(window) = schedule.get("window") {
+        return next_window(window, now);
+    }
     let cron = schedule.get("cron")?;
     next_cron(cron["expr"].as_str()?, cron["tz"].as_str()?, now)
+}
+
+fn next_window(window: &Value, now: Time) -> Option<Time> {
+    let zone: Tz = window["tz"].as_str()?.parse().ok()?;
+    let spans = window["spans"].as_array()?;
+    if spans.is_empty() {
+        return None;
+    }
+    let mut date = now.with_timezone(&zone).date_naive();
+    for _ in 0..SEARCH_DAYS {
+        if !bindings::list(window, "except").contains(&json!(date.to_string())) {
+            let mut next = None;
+            for span in spans {
+                if !has(
+                    span["days"].as_u64()?,
+                    date.weekday().num_days_from_monday(),
+                ) {
+                    continue;
+                }
+                for key in ["start", "end"] {
+                    let minute = span[key].as_i64()?;
+                    let local = date
+                        .and_hms_opt(0, 0, 0)?
+                        .checked_add_signed(chrono::Duration::try_minutes(minute)?)?;
+                    if let Some(at) = zone.from_local_datetime(&local).earliest()
+                        && at.to_utc() > now
+                        && next.is_none_or(|old| at.to_utc() < old)
+                    {
+                        next = Some(at.to_utc());
+                    }
+                }
+            }
+            if next.is_some() {
+                return next;
+            }
+        }
+        date = date.succ_opt()?;
+    }
+    None
 }
 
 fn has(bits: u64, n: u32) -> bool {
@@ -154,6 +196,23 @@ mod tests {
         ] {
             let found = next(schedule.clone(), now);
             assert_eq!(found.as_deref(), Some(expected), "{schedule}");
+        }
+        for offset in [2, i64::MIN] {
+            let every = json!({"every":{"period":10,"offset":offset}});
+            assert_eq!(
+                next(every.clone(), "19700101T000000Z").unwrap(),
+                "19700101T000002Z"
+            );
+            assert_eq!(next(every, "19700101T000002Z").unwrap(), "19700101T000012Z");
+        }
+        let window = json!({"window":{"tz":"UTC","except":["2026-12-27"],
+            "spans":[{"days":127,"start":60,"end":120}]}});
+        for (now, then) in [
+            ("20261226T003000Z", "20261226T010000Z"),
+            ("20261226T010000Z", "20261226T020000Z"),
+            ("20261226T020000Z", "20261228T010000Z"),
+        ] {
+            assert_eq!(next(window.clone(), now).as_deref(), Some(then));
         }
         for schedule in [
             json!({"at":{"at":86400}}),

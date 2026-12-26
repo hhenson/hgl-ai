@@ -601,7 +601,7 @@ impl Drain {
 }
 
 impl Bridge {
-    async fn remember_holds(&mut self) -> Result<()> {
+    pub(super) async fn remember_holds(&mut self) -> Result<()> {
         let bus = self.bus.waiting();
         let host = &self.opts.host;
         loop {
@@ -733,7 +733,6 @@ impl Bridge {
         let _pass = self.waiting.pass().await;
         let bus = self.bus.waiting();
         self.free_left();
-        self.remember_holds().await?;
         let current = !self.state.invalid && dispatch::current(&bus, self.state.revision).await?;
         if !bus.stopping() {
             self.forget_sessions().await;
@@ -919,6 +918,7 @@ impl Bridge {
                 return Ok(reply);
             }
             let mut next = doc.value.clone();
+            replies::scope_waits(&self.bus, &mut next).await?;
             let Some(asks) = next.get_mut("asks").and_then(Value::as_array_mut) else {
                 return Ok(Reply::refused("seat is not waiting"));
             };

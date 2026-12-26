@@ -578,6 +578,30 @@ async fn each_volume_has_its_own_figures_and_its_own_past() {
     );
 }
 
+#[test]
+fn a_change_of_diagnostic_does_not_start_another_outage() {
+    let disk = serde_json::from_value::<volumes::Named>(json!({"name":"builds","path":"/builds"}))
+        .unwrap();
+    let mut state = State::default();
+    let mut warnings = Vec::new();
+    let mut sample = |why: Option<&str>| {
+        let missing = why
+            .into_iter()
+            .map(|why| (disk.clone(), why.to_owned()))
+            .collect();
+        state.record_volumes(std::slice::from_ref(&disk), missing, |line| {
+            warnings.push(line.to_owned())
+        });
+        assert_eq!(state.missing.first().map(|(_, line)| line.as_str()), why);
+    };
+    sample(Some("5 seconds"));
+    sample(Some("3 seconds"));
+    sample(Some("absent"));
+    sample(None);
+    sample(Some("absent"));
+    assert_eq!(warnings, ["5 seconds", "absent"]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_volume_that_does_not_answer_or_is_not_there_is_left_out_alone() {
     let t = T::new(&two_volumes("/", "/builds"));
@@ -610,7 +634,7 @@ async fn a_volume_that_does_not_answer_or_is_not_there_is_left_out_alone() {
         health.starts_with("warn") && health.contains(why),
         "{health}"
     );
-    assert_eq!(shown.borrow().missing, [why]);
+    assert_eq!(shown.borrow().missing[0].1, why);
 
     // Not asked again while it hangs, and the next sample waits for nothing.
     t.advance(25);

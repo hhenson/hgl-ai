@@ -86,7 +86,7 @@ pub struct Seen {
     /// The figures of each, by name.
     pub volumes: Vec<(String, Figures)>,
     /// Why others have none.
-    pub missing: Vec<String>,
+    pub missing: Vec<(Named, String)>,
 }
 
 #[derive(Default)]
@@ -129,7 +129,7 @@ impl Volumes {
             let mut missing = |why: &str| {
                 let path = path.display();
                 seen.missing
-                    .push(format!("the volume {name}: {path} {why}"));
+                    .push((named.clone(), format!("the volume {name}: {path} {why}")));
             };
             match answer {
                 None => missing(&format!("gave no answer in {wait_s} s")),

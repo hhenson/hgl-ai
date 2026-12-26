@@ -201,12 +201,25 @@ impl Bus {
         body: &Value,
         about: Option<&kit::About>,
     ) -> Result<()> {
+        self.publish_checked(kind, v, id, body, about, None).await
+    }
+
+    async fn publish_checked(
+        &self,
+        kind: &str,
+        v: u32,
+        id: &str,
+        body: &Value,
+        about: Option<&kit::About>,
+        seat: Option<&Record>,
+    ) -> Result<()> {
         self.check(&format!("{kind}.v{v}"), body)?;
         let empty = kit::About::default();
         let about = about.filter(|a| **a != empty);
         if let Some(about) = about {
             about.check().map_err(anyhow::Error::msg)?;
         }
+        let checking = self.hub.clock().now();
         if let Some(stored) = self.hub.fetch(id).await? {
             let kept = stored.env.about.as_ref().filter(|a| **a != empty);
             ensure!(
@@ -217,6 +230,16 @@ impl Bus {
                 "event id already used"
             );
         } else {
+            if let Some(seat) = seat {
+                // Startup has no beat deadline. An absent event can be a day
+                // out of date by the time this host resumes after takeover.
+                let live = self.hub.doc_get(&seat.name).await?;
+                ensure!(
+                    live.is_some_and(|d| Some(d.revision) == seat.revision)
+                        && self.hub.clock().now() - checking < chrono::Duration::minutes(1),
+                    "stale seat publication"
+                );
+            }
             let mut draft = Draft::new(kind, body.clone()).v(v).id(id);
             if let Some(about) = about {
                 draft = draft.about(about.clone());

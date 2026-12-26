@@ -195,6 +195,10 @@ pub(super) async fn given_up(
     bus.publish_once("evt.bridge.note", 1, &event, &body).await
 }
 
+pub(super) fn move_id(request: &str) -> String {
+    format!("move-{:x}", Sha256::digest(request))
+}
+
 /// State that the override `request` moved a note: its wait at the seat `from`
 /// is over.
 pub(super) async fn moved(
@@ -208,7 +212,7 @@ pub(super) async fn moved(
     body["state"] = json!("ended");
     body["end"] = json!("move");
     body["moved_to"] = to.clone();
-    let event = format!("move-{:x}", Sha256::digest(request));
+    let event = move_id(request);
     bus.publish_once("evt.bridge.note", 1, &event, &body).await
 }
 
@@ -387,6 +391,20 @@ fn other_notices(turn: &Value) -> Result<Vec<(String, Value)>> {
     ends.collect()
 }
 
+fn notice_about(turn: &Value) -> Option<kit::About> {
+    // The reply's ask stays on its note's admission, from the claim on.
+    let note = turn["notes"][0].as_str()?;
+    let found = turn["matched"].get(note).or_else(|| {
+        let claim = &turn["claim"];
+        (claim["note"] == note && claim["match"]["kind"] != "question").then(|| &claim["match"])
+    });
+    let ask = found.and_then(|ask| ask["id"].as_str());
+    ask.map(|ask| kit::About {
+        ask: Some(ask.into()),
+        ..Default::default()
+    })
+}
+
 /// State that each note of the turn is over: this turn has it.
 pub(super) async fn publish_notice(bus: &Bus, turn: &Value) -> Result<()> {
     let Some(end) = ended_notice(turn)? else {
@@ -396,17 +414,7 @@ pub(super) async fn publish_notice(bus: &Bus, turn: &Value) -> Result<()> {
         return Ok(());
     }
     let id = turn["id"].as_str().context("missing turn id")?;
-    // The reply's ask stays on its note's admission, from the claim on.
-    let note = turn["notes"][0].as_str().context("missing note")?;
-    let found = turn["matched"].get(note).or_else(|| {
-        let claim = &turn["claim"];
-        (claim["note"] == note && claim["match"]["kind"] != "question").then(|| &claim["match"])
-    });
-    let ask = found.and_then(|ask| ask["id"].as_str());
-    let about = ask.map(|ask| kit::About {
-        ask: Some(ask.into()),
-        ..Default::default()
-    });
+    let about = notice_about(turn);
     bus.publish_about("evt.bridge.note", 1, &notice_id(id), &end, about.as_ref())
         .await?;
     for (id, end) in other_notices(turn)? {
@@ -461,6 +469,7 @@ async fn restore_start(
         return Ok(None);
     };
     turn["start"] = plan.publish(bus, turn, cfg).await?;
+    turn["notice"] = plan.notice();
     Ok(Some(plan))
 }
 
@@ -737,12 +746,20 @@ pub(super) async fn publish_owed(bus: &Bus, doc: &mut Record) -> Result<()> {
         // One that the hub confirmed can have left it since, and is not stated twice.
         if end["published"] == false {
             let about = stored_about(end)?;
-            bus.publish_about("evt.bridge.turn", 3, id, &end["body"], about.as_ref())
-                .await?;
+            bus.publish_checked(
+                "evt.bridge.turn",
+                3,
+                id,
+                &end["body"],
+                about.as_ref(),
+                Some(doc),
+            )
+            .await?;
         }
         if let Some(notice) = end.get("died") {
             let id = format!("died-{:x}", Sha256::digest(id));
-            bus.publish_once("evt.bridge.note", 1, &id, notice).await?;
+            bus.publish_checked("evt.bridge.note", 1, &id, notice, None, Some(doc))
+                .await?;
         }
         next["turns"][i]["published"] = json!(true);
         if let Some(end) = next["turns"][i].as_object_mut() {
@@ -898,6 +915,161 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn inherited_turns_keep_the_original_admission_and_reply() {
+        for role in ["architect", "designer", "deputy"] {
+            let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+            let bus = Bus {
+                hub: p.connect("bridge.first"),
+                contracts: Arc::new(Mutex::new(p.contracts)),
+                publications: Default::default(),
+                bound: Default::default(),
+                senders: Default::default(),
+                link: None,
+            };
+            let seat = json!({"kind":"control","name":"desk"});
+            let id = "20261219T120000Z-first-desk-2";
+            let earlier = "20261219T120000Z-first-desk-1";
+            let mut turn =
+                json!({"id":id,"started_at":"20261219T120000Z","notes":["one"],"end_id":"end"});
+            let mut taken = json!({"note":"one","seat":seat,"state":"taken","kind":"note.distil","sender":"coordinator"});
+            let mut start = json!({"phase":"started","id":id,"host":"first","seat":seat,
+                "role":role,"family":"gpt","can_write":false,"notes":[{"id":"one"}],
+                "started_at":"20261219T120000Z"});
+            let admitted = if role == "architect" {
+                turn["again"] = json!({"turn":earlier,"note":"one"});
+                earlier
+            } else {
+                id
+            };
+            if role == "designer" {
+                taken["kind"] = json!("note.test");
+                taken["sender"] = json!("tester");
+                taken["task"] = json!({"repo":"demo","issue":12});
+                start["task"] = taken["task"].clone();
+                turn["matched"] = json!({"one":{"id":"ask-a","kind":"test"}});
+            } else {
+                if role == "deputy" {
+                    turn["spoke"] = json!(["said"]);
+                }
+                bus.hub
+                    .publish(
+                        Draft::new("evt.bridge.note", by_turn(&taken, admitted))
+                            .id(notice_id(admitted)),
+                    )
+                    .await
+                    .unwrap();
+            }
+            bus.hub
+                .publish(Draft::new("evt.bridge.note", taken.clone()).id(taken_id("desk", "one")))
+                .await
+                .unwrap();
+            let admission = json!({"end":{"turn":admitted}});
+            if role == "designer" {
+                let mut conflict = json!({"seat":seat,"turn":turn});
+                conflict["turn"]["notice"] = taken.clone();
+                conflict["turn"]["notice"]["task"]["issue"] = json!(13);
+                assert!(
+                    MissingStart::read(&bus, &conflict, &admission)
+                        .await
+                        .is_err()
+                );
+            }
+            bus.hub
+                .publish(Draft::new("evt.bridge.turn", start).v(3).id(id))
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                let mut value = json!({"seat":seat,"turn":turn});
+                let mut plan = MissingStart::read(&bus, &value, &admission).await.unwrap();
+                let restored = plan.publish(&bus, &mut value["turn"], None).await.unwrap();
+                value["turn"]["start"] = restored;
+                value["turn"]["notice"] = plan.notice();
+                let next = decided(&bus, value, &TurnOut::failed("restart")).unwrap();
+                assert_eq!(next["turns"][0]["body"]["ending"]["kind"], "restart");
+                assert_eq!(next["turns"][0]["id"], "end");
+            }
+            if role == "architect" {
+                assert!(bus.hub.fetch(&notice_id(id)).await.unwrap().is_none());
+            } else if role == "designer" {
+                let event = bus.hub.fetch(&notice_id(id)).await.unwrap().unwrap();
+                assert_eq!(event.env.about.unwrap().ask.as_deref(), Some("ask-a"));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_suspended_publisher_cannot_repeat_an_end_after_takeover() {
+        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let first = Bus {
+            hub: p.connect("bridge.first"),
+            contracts: Arc::new(Mutex::new(
+                Contracts::open(&["../../contracts".into()]).unwrap(),
+            )),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let second = Bus {
+            hub: p.connect("bridge.second"),
+            ..first.clone()
+        };
+        let name = seat::document("desk");
+        let seat = json!({"kind":"control","name":"desk"});
+        let turn = json!({"id":"20261219T120000Z-first-desk-1","end_id":"end",
+            "started_at":"20261219T120000Z","notes":["one"],
+            "start":{"phase":"started","id":"20261219T120000Z-first-desk-1",
+            "host":"first","seat":seat,"role":"designer","family":"gpt",
+            "can_write":false,"notes":[{"id":"one"}],"started_at":"20261219T120000Z"}});
+        let value = decided(
+            &first,
+            json!({"seat":seat,"serving":"first","turn":turn}),
+            &TurnOut::failed("restart"),
+        )
+        .unwrap();
+        let revision = first.hub.doc_create(&name, value.clone()).await.unwrap();
+        let mut old = Record {
+            name: name.clone(),
+            revision: Some(revision),
+            value: value.clone(),
+            writing: None,
+        };
+        // The event lookup and the seat read have both observed the old state.
+        let gate = p.hub.gate(&format!("get:{name}"));
+        let pending = tokio::spawn(async move { publish_owed(&first, &mut old).await });
+        gate.reached().await;
+        p.clock.advance(chrono::Duration::minutes(2));
+        let mut value = value;
+        value["serving"] = json!("second");
+        let revision = second
+            .hub
+            .doc_update(&name, value.clone(), revision)
+            .await
+            .unwrap();
+        let mut live = Record {
+            name: name.clone(),
+            revision: Some(revision),
+            value,
+            writing: None,
+        };
+        publish_owed(&second, &mut live).await.unwrap();
+        p.clock.advance(chrono::Duration::hours(25));
+        gate.open();
+        assert!(pending.await.unwrap().is_err());
+        assert_eq!(
+            p.hub
+                .stored()
+                .iter()
+                .filter(|e| e.subject == "evt.bridge.turn")
+                .count(),
+            1
+        );
+        let saved = second.hub.doc_get(&name).await.unwrap().unwrap();
+        assert_eq!(Some(saved.revision), live.revision);
+        assert_eq!(saved.value["turns"][0]["published"], true);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn control_turn_publishes_and_replays_admitted_note_about() {
         let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
         let bus = Bus {
@@ -946,6 +1118,21 @@ mod tests {
         let mut wrong = job.turn.clone();
         wrong["about"]["pr"] = json!(41);
         assert!(publish_start(&bus, &wrong).await.is_err());
+        wrong.as_object_mut().unwrap().remove("start");
+        let admission = json!({"end":{"turn":job.id}});
+        let inherited = json!({"seat":cfg.seat(),"turn":wrong});
+        assert!(
+            MissingStart::read(&bus, &inherited, &admission)
+                .await
+                .is_err()
+        );
+        let mut matching = inherited;
+        matching["turn"]["about"]["pr"] = json!(40);
+        assert!(
+            MissingStart::read(&bus, &matching, &admission)
+                .await
+                .is_ok()
+        );
 
         // Decide and publish end: carries the same envelope about.
         let name = seat::document("desk");

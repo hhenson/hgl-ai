@@ -263,7 +263,24 @@ struct State {
     store: Option<store::Set>,
     /// The volumes that the host file names, and why some of them have no figures.
     named: Vec<volumes::Named>,
-    missing: Vec<String>,
+    missing: Vec<(volumes::Named, String)>,
+}
+
+impl State {
+    fn record_volumes(
+        &mut self,
+        named: &[volumes::Named],
+        missing: Vec<(volumes::Named, String)>,
+        mut warn: impl FnMut(&str),
+    ) {
+        for (volume, why) in &missing {
+            if !self.missing.iter().any(|(old, _)| old == volume) {
+                warn(why);
+            }
+        }
+        self.named = named.to_vec();
+        self.missing = missing;
+    }
 }
 
 /// For health.
@@ -289,13 +306,11 @@ impl Shown {
     }
 
     /// Each volume that has no figures is said once in the log, until it has some.
-    fn volumes(&self, named: &[volumes::Named], missing: Vec<String>) {
+    fn volumes(&self, named: &[volumes::Named], missing: Vec<(volumes::Named, String)>) {
         self.0.send_modify(|shown| {
-            for why in missing.iter().filter(|why| !shown.missing.contains(why)) {
+            shown.record_volumes(named, missing, |why| {
                 tracing::warn!("the load of this machine: {why}");
-            }
-            shown.named = named.to_vec();
-            shown.missing = missing;
+            });
         });
     }
 
@@ -312,7 +327,7 @@ impl Shown {
         let wrong: Vec<&str> = shown
             .wrong
             .iter()
-            .chain(&shown.missing)
+            .chain(shown.missing.iter().map(|(_, why)| why))
             .map(|w| &**w)
             .collect();
         if wrong.is_empty() {

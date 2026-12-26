@@ -1575,7 +1575,9 @@ pub(super) async fn drop_note(bus: &Bus, name: &str, at: u64, msg: &Message) -> 
         }
         // An end that a turn wrote is that turn's: there is no drop to state.
         if let Some(end) = note.get("end") {
-            break end["kind"] == "drop" && end.get("cleared").is_some();
+            break end["kind"] == "drop"
+                && end.get("cleared").is_some()
+                && ways::ours(name, &note["seat"]);
         }
         if !ways::ours(name, &note["seat"]) {
             return Ok(false);
@@ -2572,6 +2574,13 @@ mod tests {
                 } else {
                     let came = passed::arrived(&bus, "desk", &Default::default(), d).await;
                     assert!(came.unwrap().is_none());
+                }
+                if !gone && time == "a" {
+                    let original = bus.hub.fetch(first).await.unwrap().unwrap();
+                    let source = "worker.review.demo.12";
+                    assert!(drop_note(&bus, source, 99, &original).await.unwrap());
+                    let doc = bus.hub.doc_get(&key).await.unwrap().unwrap();
+                    assert_eq!(doc.value["end"]["cleared"]["revision"], 7);
                 }
                 let acked = p.hub.events(&place).contains(&kit::hub::memory::Ev::Ack);
                 assert!(acked, "{first}");
