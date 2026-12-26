@@ -797,6 +797,7 @@ mod tests {
             parsed: Parsed::default(),
             unreachable: false,
             host_oom: false,
+            output_incomplete: false,
             child_ranges: Vec::new(),
         }
     }

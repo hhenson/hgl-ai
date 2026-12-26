@@ -13,6 +13,7 @@ use crate::parse::{self, Parsed, Reports};
 use crate::recipe::{Need, Recipe, Step, sdk_var};
 
 const INCOMPLETE_XML: &str = "incomplete XML reports for verdict";
+const INCOMPLETE_OUTPUT: &str = "incomplete test output for verdict";
 
 fn uses_xml(step: &Step) -> bool {
     use crate::ParserKind::{Catch2, Junit};
@@ -36,6 +37,7 @@ pub(super) struct Completion {
     pub unreachable: bool,
     /// The host ran out of memory in some attempt, whatever the row says.
     pub host_oom: bool,
+    pub(super) output_incomplete: bool,
     /// One range per invocation with saved child output in `STEP.log`.
     /// Adjacent ranges stay separate so parsing ends at each invocation boundary.
     pub child_ranges: Vec<std::ops::Range<u64>>,
@@ -723,6 +725,9 @@ impl StepContext<'_> {
         {
             result.status = StepStatus::NotRun;
             result.reason = Some("incomplete or ambiguous XML evidence for retry".into());
+        } else if !uses_xml && result.status == StepStatus::Pass && first.output_incomplete {
+            result.status = StepStatus::NotRun;
+            result.reason = Some(INCOMPLETE_OUTPUT.into());
         }
         if uses_xml && (result.status == StepStatus::NotRun || done.unreachable) {
             // Keep unresolved failures and point their ranges at the
@@ -797,6 +802,7 @@ impl StepContext<'_> {
                 parsed: Parsed::default(),
                 unreachable: true,
                 host_oom: false,
+                output_incomplete: false,
                 child_ranges: Vec::new(),
             };
         }
@@ -901,7 +907,13 @@ impl StepContext<'_> {
             // Exit zero alone cannot clear an earlier failure or judge a
             // repetition when the parser only saw a prefix of its output.
             st.status = StepStatus::NotRun;
-            st.reason = Some("incomplete test output for verdict".into());
+            st.reason = Some(INCOMPLETE_OUTPUT.into());
+        }
+        if st.status == StepStatus::Fail && !uses_xml && output_incomplete {
+            match &mut st.reason {
+                Some(reason) => reason.push_str(&format!(", {INCOMPLETE_OUTPUT}")),
+                None => st.reason = Some(INCOMPLETE_OUTPUT.into()),
+            }
         }
         if st.status == StepStatus::Fail
             && *own
@@ -927,6 +939,7 @@ impl StepContext<'_> {
             parsed,
             unreachable: false,
             host_oom,
+            output_incomplete,
             child_ranges,
         }
     }
@@ -991,6 +1004,7 @@ fn failed_rotation_preserves_observed_attempt_costs() {
             parsed: Parsed::default(),
             unreachable: false,
             host_oom: false,
+            output_incomplete: false,
             child_ranges: Vec::new(),
         };
         let done = first.rotation_failed(
