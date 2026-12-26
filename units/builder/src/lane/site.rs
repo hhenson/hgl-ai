@@ -319,8 +319,7 @@ mod tests {
         assert!(lane.processors().is_ok());
         lane.site_processors = None;
         let rules = lane.serial_jobs.get_mut().unwrap();
-        rules.configured_jobs = true;
-        rules.jobs = 5;
+        Arc::make_mut(&mut rules.jobs_by_step).insert("test".into(), 5);
         let why = lane.accept_processors(4).unwrap_err().to_string();
         assert!(why.contains("4 processors"), "{why}");
         assert!(lane.processors().is_err());

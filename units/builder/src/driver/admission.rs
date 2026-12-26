@@ -579,8 +579,8 @@ fn residency(
 }
 
 impl Rules {
-    /// A named host rule wins over the recipe. Only the implicit default
-    /// adapts to a one-processor host or a one-job recipe budget.
+    /// A named host rule wins over the recipe. The host default adapts to
+    /// the processor count and the step's memory budget.
     pub(crate) fn jobs_for(&self, step: &Step, processors: usize) -> Result<usize, String> {
         let explicit = self
             .jobs_by_step
@@ -596,7 +596,6 @@ impl Rules {
             .map_or(usize::MAX, |_| (budget / step.job_bytes()) as usize);
         let jobs = match explicit {
             Some(n) => n as usize,
-            None if self.configured_jobs => self.jobs,
             None => self.jobs.min(processors).min(limit.max(1)),
         };
         if jobs > processors {

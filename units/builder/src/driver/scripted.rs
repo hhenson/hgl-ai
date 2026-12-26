@@ -1674,6 +1674,41 @@ fn pooled_build(
 }
 
 #[test]
+fn a_host_job_default_is_capped_by_processors_and_step_memory() {
+    let host = super::admission::Host::new(8 << 30, 4, true);
+    let cfg = crate::config::Builder {
+        step_jobs: Some(8),
+        step_pool_gib: Some(8),
+        step_reserve_gib: Some(0),
+        ..Default::default()
+    };
+    host.adjust(&cfg).unwrap();
+
+    let mut build = pooled_build(&host, &[("fmt", 4, None)]);
+    let step = &mut build.recipe.steps[0];
+    step.memory_per_job_mib = Some(512);
+    assert_eq!(host.jobs(step).unwrap(), 4);
+    step.job_budget_mib = Some(1024);
+
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        for name in [
+            "CARGO_BUILD_JOBS",
+            "CMAKE_BUILD_PARALLEL_LEVEL",
+            "RUST_TEST_THREADS",
+        ] {
+            assert!(
+                step.env
+                    .iter()
+                    .any(|(key, value)| key == name && value == "2")
+            );
+        }
+        pass()
+    });
+    let done = build.run::<1>(&exec, &Cancel::default(), |_| {});
+    assert_eq!(statuses(&done.summary), [StepStatus::Pass]);
+}
+
+#[test]
 fn only_a_step_that_the_pool_admitted_is_marked_so() {
     let host = super::admission::Host::new(8 << 30, 8, true);
     for pooled in [true, false] {
