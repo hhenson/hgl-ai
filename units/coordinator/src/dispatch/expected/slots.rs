@@ -45,6 +45,10 @@ pub(super) struct Cursor {
     // They do not advance either cursor past the unread history.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     isolated_gaps: BTreeSet<u64>,
+    // First slot and grace in seconds for each run of checked deadlines.
+    // A tick that met this job's deadline may miss another job's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    checked_grace: Vec<(u64, u64)>,
     started: bool,
     #[serde(default)]
     suspended: bool,
@@ -89,12 +93,22 @@ struct Timeline {
     enabled: bool,
 }
 
+fn slot_index(first: Time, period: u64, due: Time) -> Option<u64> {
+    let delta = u64::try_from((due - first).num_seconds()).ok()?;
+    delta.is_multiple_of(period).then_some(delta / period)
+}
+
 impl Timeline {
-    fn index(&self, due: Time) -> Option<u64> {
-        let delta = u64::try_from((due - self.first).num_seconds()).ok()?;
-        delta
-            .is_multiple_of(self.period)
-            .then_some(delta / self.period)
+    fn expected(&self, i: u64, due: Time, now: Time) -> bool {
+        if self.cursor.skips(i) {
+            return false;
+        }
+        // A disable first seen on this check starts at now. It cannot
+        // withdraw coverage from a slot that was already due.
+        if self.cursor.suspended {
+            return self.cursor.suspended_at.is_some_and(|at| due < at);
+        }
+        self.enabled || due < now
     }
 }
 
@@ -152,7 +166,24 @@ impl History {
             .get(schedule)
             .into_iter()
             .flat_map(|jobs| jobs.values())
-            .filter_map(move |job| job.index(due).map(|i| (job, i)))
+            .filter_map(move |job| slot_index(job.first, job.period, due).map(|i| (job, i)))
+    }
+
+    // An isolated miss may have no document in the listing. Include it
+    // even when it sits between the endpoints of another job's scan.
+    fn isolated_slots(&self, schedule: &str, first: Time, period: u64) -> BTreeSet<u64> {
+        self.schedules
+            .get(schedule)
+            .into_iter()
+            .flat_map(|jobs| jobs.values())
+            .flat_map(|job| {
+                job.cursor
+                    .isolated_gaps
+                    .iter()
+                    .map(|&i| job.first + Duration::seconds((i * job.period) as i64))
+            })
+            .filter_map(|due| slot_index(first, period, due))
+            .collect()
     }
 
     fn replay(&mut self, due: Time, row: Value, scope: Scope) {
@@ -222,11 +253,9 @@ impl Job {
             let Some(due) = key.strip_prefix(&prefix).and_then(parse_stamp) else {
                 continue;
             };
-            let Ok(delta) = u64::try_from((due - first).num_seconds()) else {
-                continue;
-            };
-            let index = delta / self.every_seconds;
-            if delta.is_multiple_of(self.every_seconds) && (start..=end).contains(&index) {
+            if let Some(index) = slot_index(first, self.every_seconds, due)
+                && (start..=end).contains(&index)
+            {
                 slots.insert(index);
                 if index < end {
                     slots.insert(index + 1);
@@ -420,7 +449,8 @@ impl Job {
                     }
                     result => (result?, true),
                 };
-                slots.extend(&cursor.isolated_gaps);
+                let isolated_slots = previous.isolated_slots(&self.schedule, first, period);
+                slots.extend(isolated_slots.range(start..=end));
                 // Sample both sides of the resume even in a long gap
                 // with no tick keys or when the listing failed.
                 for &(_, last) in &cursor.pauses {
@@ -451,7 +481,7 @@ impl Job {
                     if cursor.skips(i) {
                         if previous
                             .matching(&self.schedule, due)
-                            .any(|(job, j)| job.enabled && !job.cursor.skips(j))
+                            .any(|(job, j)| job.expected(j, due, now))
                         {
                             continue;
                         }
@@ -467,8 +497,9 @@ impl Job {
                         gap = Gap::Clear;
                         continue;
                     }
+                    let isolated_miss = isolated_slots.contains(&i);
                     if let Gap::Missing(first) = gap
-                        && cursor.isolated_gaps.contains(&i)
+                        && isolated_miss
                     {
                         history.join_gap(first);
                     }
@@ -481,7 +512,7 @@ impl Job {
                                 gap = Gap::Clear;
                             } else if gap.has_miss()
                                 || cursor.awaiting_tick == Some(i)
-                                || cursor.isolated_gaps.contains(&i)
+                                || isolated_miss
                                 || scan == Scan::Isolated(Some(due))
                             {
                                 gap = Gap::Unresolved;
@@ -504,13 +535,10 @@ impl Job {
                     let revisiting = Some(i) == checked;
                     let known = revisiting
                         || Some(i) <= cursor.ticks_through
-                        || cursor.isolated_gaps.contains(&i)
-                        || previous.matching(&self.schedule, due).any(|(job, j)| {
-                            let prior = &job.cursor;
-                            !prior.skips(j)
-                                && (Some(j) <= prior.through.max(prior.ticks_through)
-                                    || prior.isolated_gaps.contains(&j))
-                        });
+                        || isolated_miss
+                        || previous
+                            .matching(&self.schedule, due)
+                            .any(|(job, j)| job.cursor.missed(j, due, tick));
                     let tick_checked = gap.has_miss() || known;
                     if isolated && !revisiting {
                         cursor.observe(&mut past);
@@ -578,7 +606,7 @@ impl Job {
                 if gap == Gap::Unresolved {
                     history.unreadable_ticks.insert(self.schedule.clone());
                 }
-                cursor.advance(scan, end);
+                cursor.advance(scan, end, self.grace_seconds);
             }
         }
         // Continue checking the last expired slot for recovery until a new
@@ -698,15 +726,36 @@ impl Job {
 }
 
 impl Cursor {
-    fn advance(&mut self, scan: Scan, end: u64) {
+    fn missed(&self, i: u64, due: Time, tick: Option<Time>) -> bool {
+        if self.skips(i) || Some(i) > self.through.max(self.ticks_through) {
+            return false;
+        }
+        let Some(at) = tick else { return true };
+        // Retain the old deduplication rule for cursors without grace history.
+        let runs = self.checked_grace.partition_point(|&(first, _)| first <= i);
+        self.checked_grace[..runs]
+            .last()
+            .is_none_or(|&(_, grace)| (at - due).num_seconds() > grace as i64)
+    }
+
+    fn advance(&mut self, scan: Scan, end: u64, grace: u64) {
+        let checked = self.through.max(self.ticks_through);
         match scan {
             Scan::Isolated(_) => return,
             Scan::Ticks => self.ticks_through = Some(end),
             Scan::All => {
                 self.through = Some(end);
                 self.ticks_through = None;
-                self.pauses.retain(|&(_, last)| last >= end);
             }
+        }
+        if Some(end) > checked
+            && self
+                .checked_grace
+                .last()
+                .is_none_or(|&(_, prior)| prior != grace)
+        {
+            self.checked_grace
+                .push((checked.map_or(0, |last| last + 1), grace));
         }
         self.isolated_gaps.retain(|&i| i > end);
     }
@@ -725,7 +774,11 @@ impl Cursor {
         let start = index(at).max(self.through.map_or(0, |i| i + 1));
         let after = index(now);
         if start < after {
-            self.pauses.push((start, after - 1));
+            // Keep the skipped slots for later backfills by other jobs.
+            match self.pauses.last_mut() {
+                Some((_, last)) if *last + 1 >= start => *last = after - 1,
+                _ => self.pauses.push((start, after - 1)),
+            }
         }
     }
 
