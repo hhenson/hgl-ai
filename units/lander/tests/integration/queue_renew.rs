@@ -915,7 +915,8 @@ async fn a_saved_drop_is_not_refused_while_the_queue_cannot_be_read() -> Result<
 /// of it, or where none of it reads the record of the `set-aside`, also where the ask in that
 /// is damaged: in its own document, or in its row in dispatch, beside a document that has lost
 /// the decision ("thin": with the ask damaged too, "bare": with a sound ask, "undone": with one
-/// and the state of a push that landed).
+/// and the state of a push that landed). The row can also be sound, beside such a document, or
+/// be the one of the old form beside damaged ones ("legacy").
 #[tokio::test]
 async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> Result<()> {
     for case in [
@@ -934,13 +935,17 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
         "undone",
         "thin taken",
         "undone taken",
+        "bare sound",
+        "undone sound",
+        "legacy",
     ] {
+        let (left, with) = case.split_once(' ').unwrap_or((case, ""));
         // The name for the copy of one of the two values holds another.
-        let (left, taken) = match case.strip_suffix(" taken") {
-            Some(left) => (left, true),
-            None => (case, false),
-        };
-        let by_record = ["aside", "revision", "row", "thin", "bare", "undone"].contains(&left);
+        let taken = with == "taken";
+        let by_record = [
+            "aside", "revision", "row", "thin", "bare", "undone", "legacy",
+        ]
+        .contains(&left);
         let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
         left_open(&fleet, &hub, true).await?;
         let main = fleet.on(MAIN).await?;
@@ -994,7 +999,11 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
             if by_record {
                 value["attempt"] = json!(7);
                 if ["row", "thin", "bare", "undone"].contains(&left) {
-                    value["drops"] = json!([damaged]);
+                    let row = if with == "sound" { &sound } else { &damaged };
+                    value["drops"] = json!([row]);
+                } else if left == "legacy" {
+                    value["drops"] = json!(7);
+                    value["dropped"] = sound.clone();
                 }
                 return;
             }
@@ -1030,7 +1039,7 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
             value["attempt"] = attempt;
         })
         .await?;
-        if !by_record || left == "row" {
+        if !by_record || left == "row" || left == "legacy" {
             // As where the landing was stated once, and its event is gone. Or the row in
             // dispatch is all there is.
             for key in own.doc_keys("doc.lander.dropped.demo.").await? {
@@ -1058,7 +1067,7 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
         if !by_record {
             continue;
         }
-        if left == "bare" || left == "undone" {
+        if ["bare", "undone", "legacy"].contains(&left) {
             assert_eq!(own.doc_get(archive).await?.unwrap().value, sound);
         }
         if taken {
@@ -1066,9 +1075,13 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
             assert_eq!(spare.value, copied, "{case}");
             assert_eq!(own.doc_get(&copy).await?.unwrap().value, 7);
         }
-        // The decision outlives the renewal.
+        // The decision outlives the renewal, also where the new queue loses its rows.
         fleet.clock.advance(seconds(600));
-        let (at, _) = edit(&fleet, |value| value["attempt"] = json!(7)).await?;
+        let (at, _) = edit(&fleet, |value| {
+            value["attempt"] = json!(7);
+            value["drops"] = json!(7);
+        })
+        .await?;
         let (_lander, running) = fleet.start(fleet.site()).await?;
         done(renewal_by(&fleet, "renew-2", at, &receiver(&fleet)?).await?);
         assert!(stated(&hub, LANDED).is_empty(), "{case}");

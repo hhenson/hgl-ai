@@ -779,20 +779,6 @@ fn drop_rows(raw: &Value) -> Vec<(&str, &Value)> {
     named.filter(|(by, _)| hub::is_id(by)).collect()
 }
 
-/// Whether the answer of a `set-aside` says of which attempt it is and what became of that.
-fn decides(aside: &Value) -> bool {
-    let outcome = &aside["outcome"];
-    aside["attempt"].as_str().is_some_and(hub::is_id)
-        && match outcome.is_null() {
-            // Only an attempt that was over needs no outcome ([Record::outstanding]).
-            true => State::deserialize(&aside["state"])
-                .is_ok_and(|state| matches!(state, State::Missed | State::Finished)),
-            false => [Said::Landed, Said::Missed]
-                .iter()
-                .any(|said| *outcome == said.word()),
-        }
-}
-
 impl Sorter<'_> {
     async fn plan(&self, raw: &Value) -> Result<Plan> {
         let hub = self.hub.as_ref();
@@ -924,17 +910,20 @@ impl Sorter<'_> {
         Ok(())
     }
 
-    /// Give each drop whose row does not read the document that it would have moved to, as it
-    /// is: the new queue has no row of it. So its override, which acted, waits and is not
-    /// refused, and a later renewal still finds what a `set-aside` decided.
+    /// Give each drop the document that it would move to. A row that does not read goes there as
+    /// it is: the new queue has no row of it. So its override, which acted, waits and is not
+    /// refused, and a later renewal still finds what a `set-aside` decided, also where the new
+    /// queue loses the row.
     async fn keep_drops(&self, raw: &Value) -> Result<()> {
         let hub = self.hub.as_ref();
         for (by, row) in drop_rows(raw) {
-            if Dropped::read(row, self.repo, by).is_ok() {
-                continue;
-            }
+            let sound = Dropped::read(row, self.repo, by).ok();
+            // As a later save would move it.
+            let value = sound
+                .as_ref()
+                .map_or_else(|| row.clone(), |drop| json!(drop));
             let key = Dropped::key(self.repo, by)?;
-            match hub.doc_create(&key, row.clone()).await {
+            match hub.doc_create(&key, value.clone()).await {
                 Err(HubError::Conflict { .. }) => {}
                 created => {
                     created?;
@@ -947,16 +936,34 @@ impl Sorter<'_> {
                 Err(HubError::Invalid(_)) => None,
                 Err(e) => return Err(e.into()),
             };
-            // One that reads and lacks the decision gives a wrong answer, so it gets that.
-            let whole = old.filter(|old| Dropped::read(&old.value, self.repo, by).is_ok());
-            if let Some(old) = whole
-                && !decides(&old.value["aside"])
-                && decides(&row["aside"])
-            {
-                let mut new = old.value.clone();
-                new["aside"] = row["aside"].clone();
-                let how = "it has the answer that the damaged row of the queue had";
+            if old.as_ref().is_some_and(|old| old.value == value) {
+                continue;
+            }
+            // One that lacks the decision gives a wrong answer or none, so it gets that.
+            let better = old.and_then(|old| {
+                let new = match &sound {
+                    Some(drop) => {
+                        let read = Dropped::read(&old.value, self.repo, by);
+                        let less = |old: Dropped| old.aside.is_none() && drop.aside.is_some();
+                        read.map_or(true, less).then_some(value)
+                    }
+                    None if decides(&row["aside"]) && !decides(&old.value["aside"]) => {
+                        let mut new = old.value.clone();
+                        // Else it is no object, and does not read.
+                        new.as_object_mut()?
+                            .insert("aside".into(), row["aside"].clone());
+                        Dropped::read(&new, self.repo, by).is_ok().then_some(new)
+                    }
+                    None => None,
+                };
+                new.map(|new| (old, new))
+            });
+            if let Some((old, new)) = better {
+                let how = "it has the answer that the row of the queue had";
                 unread::mend(hub, self.r.mended, &old, Some(new), how).await?;
+                if sound.is_some() {
+                    continue;
+                }
             }
             // Whatever that document says, a later renewal finds the row too.
             unread::keep_value(hub, &key, row).await?;
@@ -1031,7 +1038,7 @@ impl Sorter<'_> {
             sound.then_some(decided)
         });
         // An operator's drop is saved here in the same write as `dropping`.
-        let (drops, asides) = self.drops(raw, &kept, &mut parts).await?;
+        let (drops, asides) = self.drops(raw, &mut parts).await?;
         // It is of the same change too, as far as that is known.
         let recorded = |id: &str| {
             let k = known.get(id);
@@ -1248,7 +1255,7 @@ impl Sorter<'_> {
         kept.drops = rows(
             raw,
             "drops",
-            |d: &Dropped| d.is_of(self.repo, &d.by),
+            |d: &Dropped| d.is_of(self.repo, &d.by) && d.is_whole(),
             dropped,
         );
         // Saved when only the last one was kept.
@@ -1256,7 +1263,9 @@ impl Sorter<'_> {
             && let Some(last) = raw.get("dropped").filter(|last| !last.is_null())
         {
             match Dropped::deserialize(last) {
-                Ok(last) if last.is_of(self.repo, &last.by) => kept.drops.push(last),
+                Ok(last) if last.is_of(self.repo, &last.by) && last.is_whole() => {
+                    kept.drops.push(last)
+                }
                 Ok(_) => dropped.push("dropped: it is not valid".into()),
                 Err(e) => dropped.push(format!("dropped: {e}")),
             }
@@ -1448,12 +1457,19 @@ impl Sorter<'_> {
     async fn drops(
         &self,
         raw: &Value,
-        kept: &Kept,
         unread: &mut Vec<String>,
     ) -> Result<(Vec<Dropped>, Vec<Value>)> {
-        let mut drops = kept.drops.clone();
-        let rows = drop_rows(raw).into_iter();
-        let mut asides: Vec<_> = rows.map(|(_, row)| row["aside"].clone()).collect();
+        // That an ask was dropped also counts where the answer to it does not read.
+        let dropped = |value: &Value, by: &str| {
+            let drop = Dropped::deserialize(value).ok();
+            drop.filter(|drop| drop.is_of(self.repo, by))
+        };
+        let rows = drop_rows(raw);
+        let mut drops: Vec<_> = rows
+            .iter()
+            .filter_map(|(by, row)| dropped(row, by))
+            .collect();
+        let mut asides: Vec<_> = rows.iter().map(|(_, row)| row["aside"].clone()).collect();
         let under = format!("doc.lander.dropped.{}.", queue::token(self.repo)?);
         for key in self.hub.doc_keys(&under).await? {
             let by = key.strip_prefix(&under).unwrap_or_default();
@@ -1463,18 +1479,16 @@ impl Sorter<'_> {
                     // Only the override that the key names can have written it.
                     let own = hub::is_id(by) && doc.value["by"] == by;
                     asides.extend(own.then(|| doc.value["aside"].clone()));
+                    drops.extend(dropped(&doc.value, by));
                     Dropped::read(&doc.value, self.repo, by)
                 }
                 Err(HubError::Invalid(why)) => Err(why),
                 Err(e) => return Err(e.into()),
             };
-            match read {
-                Ok(drop) => drops.push(drop),
-                Err(why) => {
-                    let why = redact(&why);
-                    tracing::warn!(repo = self.repo, document = key, %why, "saved drop not read");
-                    unread.push(format!("{key}, which shows no drop: {why}"));
-                }
+            if let Err(why) = read {
+                let why = redact(&why);
+                tracing::warn!(repo = self.repo, document = key, %why, "saved drop not read");
+                unread.push(format!("{key}, which shows no drop: {why}"));
             }
         }
         let under = format!("{}dropped.{}.", unread::KEPT, queue::token(self.repo)?);

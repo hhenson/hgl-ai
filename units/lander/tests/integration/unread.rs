@@ -260,6 +260,54 @@ async fn a_document_beside_the_queue_that_cannot_be_read_burns_no_ask() -> Resul
     Ok(())
 }
 
+/// A document beside the queue reads and says something else than the row that is to move there.
+/// It stays, and an ask for another pull request can come again (hgl-ai#5258).
+#[tokio::test]
+async fn a_conflicting_document_beside_the_queue_burns_no_ask() -> Result<()> {
+    for of in ["spent", "place", "dropped"] {
+        let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+        let (_lander, running) = fleet.start(fleet.site()).await?;
+        fleet.ask("coordinator", fleet.landing()).await?;
+        dropped(&fleet, "land-34", "drop-1").await?;
+        let (head, _) = second_change(&fleet).await?;
+        let all = hub.stored();
+        let mut asks = all.iter().filter_map(|s| s.decode().ok());
+        let place = asks.find(|m| m.env.id == "land-34").unwrap().place.seq;
+        let own = fleet.hub("lander");
+        let (name, other) = match of {
+            "spent" => {
+                let intake = "2026-12-18T20:10:00Z";
+                let other = json!({"seq":place,"intake":intake,"digest":"other","entry":"other"});
+                ("doc.lander.spent.demo.land-34".to_owned(), other)
+            }
+            "place" => {
+                let name = format!("doc.lander.place.demo.{place}");
+                (name, json!({"request":"land-33"}))
+            }
+            _ => {
+                let mut row = own.doc_get(KEY).await?.unwrap().value["drops"][0].clone();
+                assert_eq!(row["by"], "drop-1");
+                row["ask"]["pr"] = json!(36);
+                ("doc.lander.dropped.demo.drop-1".to_owned(), row)
+            }
+        };
+        let at = own.doc_create(&name, other.clone()).await?;
+        let ask = |id: &str| {
+            let mut ask = fleet.landing_of(id, 35, &head);
+            ask.about.as_mut().unwrap().issue = Some(13);
+            ask
+        };
+        let reply = fleet.ask("coordinator", ask("land-35")).await?;
+        not_now(&reply, &format!("conflicting document {name}"));
+        assert_eq!(own.doc_get(&name).await?.unwrap().value, other);
+        own.doc_delete(&name, at).await?;
+        let reply = fleet.ask("coordinator", ask("land-36")).await?;
+        assert_eq!(reply.state, Said::Accepted, "{of}: {reply:?}");
+        running.stop().await?;
+    }
+    Ok(())
+}
+
 /// The document of the ask's own place names no request, and goes. Or the one that says that
 /// the ask was refused names another: the ask can be made again.
 #[tokio::test]

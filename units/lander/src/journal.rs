@@ -196,6 +196,20 @@ pub(crate) use renew::{NotRenewed, Renewal, Renewed};
 const OTHER_PRIMARY: &str = "attempt is not bound to this primary";
 const UNSETTLED: &str = "an earlier attempt is not settled";
 
+/// Whether the answer of a `set-aside` says of which attempt it is and what became of that.
+fn decides(aside: &Value) -> bool {
+    let outcome = &aside["outcome"];
+    aside["attempt"].as_str().is_some_and(hub::is_id)
+        && match outcome.is_null() {
+            // Only an attempt that was over needs no outcome ([Record::outstanding]).
+            true => State::deserialize(&aside["state"])
+                .is_ok_and(|state| matches!(state, State::Missed | State::Finished)),
+            false => [Said::Landed, Said::Missed]
+                .iter()
+                .any(|said| *outcome == said.word()),
+        }
+}
+
 /// An entry that an override dropped. The kit can run the way again, also after
 /// a later drop.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -226,6 +240,16 @@ impl Dropped {
             && crate::git::full_head(&ask.head)
     }
 
+    /// Whether it lacks nothing of what a `set-aside` answered.
+    fn is_whole(&self) -> bool {
+        self.aside.as_ref().is_none_or(decides)
+    }
+
+    /// Whether it says at least what `row` does, of the same ask.
+    fn covers(&self, row: &Self) -> bool {
+        self.ask == row.ask && self.is_whole() && !row.aside.as_ref().is_some_and(decides)
+    }
+
     /// One that has left the dispatch document.
     async fn archived(hub: &dyn Hub, repo: &str, by: &str) -> Result<Option<Self>> {
         let key = Self::key(repo, by)?;
@@ -244,7 +268,10 @@ impl Dropped {
     /// What the document of the override `by` holds, or why that is no drop.
     fn read(value: &Value, repo: &str, by: &str) -> Result<Self, String> {
         match Self::deserialize(value) {
-            Ok(done) if done.is_of(repo, by) => Ok(done),
+            Ok(done) if done.is_of(repo, by) && done.is_whole() => Ok(done),
+            Ok(done) if done.is_of(repo, by) => Err(format!(
+                "does not say what became of the attempt that {by} set aside"
+            )),
             Ok(_) => Err(format!("names no ask that {by} dropped")),
             Err(e) => Err(format!("cannot be read: {e}")),
         }
@@ -493,7 +520,11 @@ impl Kept {
     /// written before it left this one.
     async fn dropped(&self, hub: &dyn Hub, repo: &str, by: &str) -> Result<Option<Dropped>> {
         match self.drops.iter().find(|d| d.by == by) {
-            Some(done) => Ok(Some(done.clone())),
+            Some(done) if done.is_whole() => Ok(Some(done.clone())),
+            Some(_) => {
+                let why = format!("the saved drop of {by} does not say what became of its attempt");
+                Err(UnreadDrop(why).into())
+            }
             None => Dropped::archived(hub, repo, by).await,
         }
     }
@@ -1345,7 +1376,8 @@ impl Journal {
     }
 
     /// [write_once] of what a save moves out of the dispatch document. One that is there and
-    /// does not read, as `reads` says, is written anew: it would hold up every save.
+    /// does not read, as `reads` says, is written anew: it would hold up every save. One that
+    /// reads and says something else does, which is no fault of the ask that this save is for.
     async fn move_out(
         &self,
         key: &str,
@@ -1362,7 +1394,9 @@ impl Journal {
         if old.value == value {
             return Ok(());
         }
-        ensure!(!reads(&old.value), "conflicting document {key}");
+        if reads(&old.value) {
+            return Err(anyhow::anyhow!("conflicting document {key}").context(BESIDE));
+        }
         self.mend(&old, Some(value), "written anew from the queue")
             .await
     }
@@ -1524,10 +1558,22 @@ impl Journal {
             .collect();
         for drop in &old {
             let key = Dropped::key(&self.repo, &drop.by)?;
+            let read = |old: &Value| Dropped::read(old, &self.repo, &drop.by).ok();
+            // One that has lost what the `set-aside` answered gets it from the row.
             let reads = |old: &Value| {
-                Dropped::deserialize(old).is_ok_and(|old| old.is_of(&self.repo, &drop.by))
+                read(old).is_some_and(|old| old.aside.is_some() || drop.aside.is_none())
             };
-            self.move_out(&key, json!(drop), reads).await?;
+            let moved = self.move_out(&key, json!(drop), reads).await;
+            if let Err(e) = moved {
+                // Or the row has lost it, and the document stays as it is.
+                let old = match e.is::<NotNow>() {
+                    true => self.hub.doc_get(&key).await?,
+                    false => None,
+                };
+                if !old.is_some_and(|old| read(&old.value).is_some_and(|old| old.covers(drop))) {
+                    return Err(e);
+                }
+            }
         }
         kept.drops.retain(|d| !old.contains(d));
         for id in self.kept.renewed.keys() {
