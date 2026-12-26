@@ -43,7 +43,8 @@ while read -r old new name; do
 done
 [ -z "$moved" ] || echo "$moved" >>"$here/ahead"
 if [ -n "$base" ] && [ -s "$here/no-ahead" ]; then
-  sed -i 1d "$here/no-ahead"
+  sed '1d' "$here/no-ahead" >"$here/no-ahead.next" &&
+    mv "$here/no-ahead.next" "$here/no-ahead"
   echo "no staged base is taken" >&2
   exit 1
 fi
