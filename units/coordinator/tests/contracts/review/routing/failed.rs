@@ -154,11 +154,16 @@ async fn a_reviewers_refused_turn_repeats_its_request_on_the_same_binding() {
 
 #[tokio::test]
 async fn recovering_a_sent_retry_clears_only_the_superseded_order() {
-    for busy_retry in [false, true] {
+    let mut uninterrupted = None;
+    for (cut, busy_retry) in [(false, false), (true, false), (true, true)] {
         let (p, unit, ctx, first) = under_review().await;
         let answering = p.answer_requests(&unit).await;
         let end = reviewer_turn(&p, "failed", "refused-1", &first, refused);
-        stopped(&p, &ctx, &end, "review-inbox-ack", 0).await;
+        if cut {
+            stopped(&p, &ctx, &end, "review-inbox-ack", 0).await;
+        } else {
+            play(&ctx, &end).await;
+        }
         assert_eq!(asks(&p).len(), 2);
         let next = asks(&p).pop().unwrap();
         if busy_retry {
@@ -188,7 +193,14 @@ async fn recovering_a_sent_retry_clears_only_the_superseded_order() {
                 .iter()
                 .filter(|call| *call == "doc_get_at doc.rules.rules")
                 .count();
-            assert_eq!(routed, 1);
+            // Policy can read a retained revision more than once. Recovery
+            // must add no work compared with uninterrupted delivery.
+            assert!(routed > 0);
+            if cut {
+                assert_eq!(Some(routed), uninterrupted);
+            } else {
+                uninterrupted = Some(routed);
+            }
         }
         assert_eq!(asks(&p).len(), 2);
         assert_eq!(decisions(&p, "review").len(), 2);
@@ -200,7 +212,7 @@ async fn recovering_a_sent_retry_clears_only_the_superseded_order() {
 async fn a_superseded_checkout_failure_does_not_offer_again_for_the_queued_review() {
     let (p, unit, ctx, first) = quota::reviewing(false).await;
     let answering = p.answer_requests(&unit).await;
-    let mut push = pr(100, "synchronized-with-files", NEXT, Some(12));
+    let mut push = pr(0, "synchronized-with-files", NEXT, Some(12));
     push.body["files"] = pr(0, "opened-with-files", HEAD, Some(12)).body["files"].clone();
     push.body["whole"] = json!(true);
     let mut w = writer(0);
@@ -211,6 +223,7 @@ async fn a_superseded_checkout_failure_does_not_offer_again_for_the_queued_revie
     let events = [
         push,
         pr(0, "read", NEXT, Some(12)),
+        pr(0, "unlabelled", NEXT, None),
         w,
         ready(0, NEXT, Some(40)),
     ];
@@ -219,7 +232,9 @@ async fn a_superseded_checkout_failure_does_not_offer_again_for_the_queued_revie
         inject(&p, &mut m);
         play(&ctx, &m).await;
     }
-    let replacement = asks(&p).pop().unwrap();
+    let notes = asks(&p);
+    assert_eq!(notes.len(), 2, "{:?}", one(&ctx).await.choice);
+    let replacement = &notes[1];
     assert_eq!(
         replacement.env.about.as_ref().unwrap().head.as_deref(),
         Some(NEXT)
@@ -886,9 +901,10 @@ async fn a_busy_sendback_is_retired_when_the_pr_merges() {
     let mut merged = pr(0, "merged", HEAD, None);
     inject(&p, &mut merged);
     play(&ctx, &merged).await;
-    let mut closed = event("forge/evt.forge.issue.v1.examples/ok/labelled", 0);
+    let mut closed = event("forge/evt.forge.issue.v1.examples/ok/closed", 0);
+    closed.env.id = "busy-back-issue-closed".into();
     closed.env.about.as_mut().unwrap().repo = Some("demo".into());
-    closed.body = json!({"kind":"issue-closed","number":12,"closed_at":"2026-12-20T09:00:00Z"});
+    closed.body["number"] = json!(12);
     inject(&p, &mut closed);
     play(&ctx, &closed).await;
     p.clock.advance(chrono::Duration::seconds(60));
