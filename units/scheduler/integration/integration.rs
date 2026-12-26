@@ -16,7 +16,7 @@ use hgl_ai_kit::{Hub, UtcClock};
 use hgl_ai_scheduler::{HB_DOC, RULES_DOC, TICK_KIND, TRIGGER_KIND, schema};
 use serde_json::{Value, json};
 
-#[path = "support/inputs.rs"]
+#[path = "../tests/support/inputs.rs"]
 mod inputs;
 use inputs::CONTRACTS;
 
