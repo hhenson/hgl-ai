@@ -408,11 +408,12 @@ fn print_of(at: impl AsFd, name: &OsStr) -> std::io::Result<Option<String>> {
 
 impl<'a> Aside<'a> {
     /// That of the tree at `dir`; `begun` is what an undo that did not end had journaled.
+    #[cfg(test)]
     pub(super) fn new(src: &'a Path, dir: &Path, begun: Option<Prints>) -> Result<Aside<'a>> {
         Self::new_with_archived(src, dir, begun, &BTreeMap::new())
     }
 
-    /// Like [`Aside::new`], allowing filenames tracked in `archived` to remain in `undo/`.
+    /// That of the tree at `dir`, allowing filenames tracked in `archived` to remain in `undo/`.
     pub(super) fn new_with_archived(
         src: &'a Path,
         dir: &Path,
@@ -678,9 +679,8 @@ impl<'a> Aside<'a> {
         Ok(None)
     }
 
-    /// Put what is here of `paths` back where nothing took its place. Any restored path whose
-    /// bytes or executable mask differed from its recorded print is added to `mismatched`.
-    /// Else it goes if it is as its print says, and stays here if not.
+    /// Test convenience wrapper for `give_back_with` without archive journaling.
+    #[cfg(test)]
     pub(super) fn give_back(
         &self,
         paths: &BTreeSet<Vec<u8>>,
@@ -689,7 +689,9 @@ impl<'a> Aside<'a> {
         self.give_back_with(paths, mismatched, &|_| false, &mut |_, _| Ok(()))
     }
 
-    /// Like [`Aside::give_back`], journaling non-lease archives via `on_record`.
+    /// Put what is here of `paths` back where nothing took its place, journaling non-lease
+    /// archives via `on_record`. Any restored or occupied slot whose bytes or executable mask
+    /// differed from its recorded print is added to `mismatched`.
     pub(super) fn give_back_with(
         &self,
         paths: &BTreeSet<Vec<u8>>,
