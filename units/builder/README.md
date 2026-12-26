@@ -179,8 +179,8 @@ Otherwise first make sure that the command is gone, then settle the record
 SSH steps use cap on Linux. macOS needs a native builder and Windows
 awaits the three commands (#2596).
 Set `jobs = 12` on a recipe step to run it with twelve jobs. A step starts with
-that count as soon as a slot and its memory are free. The builder counts,
-reserves and measures no processors before a start: the operating system shares
+that count as soon as a slot and its memory are free. No count and
+no reading of processors holds it back: the operating system shares
 them among all that runs. Readings of the load are for the choice of a host and
 for the reports. If the work backs up, change the slots or the counts. The host
 rejects a request above its processor count before running any recipe step.
