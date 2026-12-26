@@ -420,12 +420,12 @@ async function changeWay(id, shown, line, key = draftOf(id)) {
   }
 }
 
-/** Send what is written, or say why not. `shown`: the line as its card has it; null for none. */
-function sendWay(id, shown) {
+/** Send what is written, or say why not, against the line that stands in the rules now. */
+function sendWay(id) {
   const key = draftOf(id);
   const now = state.docs[RULES]?.ways ?? {};
-  // A line that is added has no card yet. A try whose reply was lost can have made it.
-  const stands = id ? shown : now[drafts[key].id] ?? null;
+  // A line's card can be held while the reader writes, and a new line has no card yet.
+  const stands = now[id || drafts[key].id] ?? null;
   const { line, taken, keep, why } = model.sending(drafts[key], stands, Object.keys(now).length >= model.MOST_WAYS);
   if (line) return changeWay(id || drafts[key].id, stands, line, key);
   if (taken) drafted(key);
@@ -442,7 +442,7 @@ function wayTap(button) {
   const shown = JSON.parse(card.dataset.shown);
   const key = draftOf(id);
   if (tries.get(key)?.busy) return;
-  if (what === "send") return sendWay(id, shown);
+  if (what === "send") return sendWay(id);
   if (what === "out") return changeWay(id, shown, null);
   if (what === "back") return changeWay(id, shown, JSON.parse(line));
   tries.delete(key);
@@ -509,7 +509,7 @@ function goneCard({ id, masked, out, earlier }, full) {
   const { busy } = tries.get(draftOf(id)) ?? {};
   return h("li", { class: "card ask", "data-row": id, ...shownAs(id, null) },
     h("p", null, h("small", null, out === null ? "Taken out" : `Taken out ${clock(out)}`)),
-    versions(id, earlier, busy, full, masked),
+    earlier.length ? versions(id, earlier, busy, full, masked) : null,
     masked ? (signedIn() ? h("p", { class: "quiet" }, MASKED_WAY) : null) : wayEnd(id));
 }
 
@@ -518,18 +518,22 @@ function waysView() {
   const { status, past } = state;
   const wrong = status.sources[RULES] || (status.refused.includes(RULES) && "they are not what their contract says");
   if (wrong) return [h("section", { class: "cards" }, h("h2", null, "How you work"), h("p", { class: "empty card" }, `The lines cannot be shown: ${wrong}`))];
-  const { lines, gone, full } = model.ways(state.docs, past?.lines);
+  const keep = [...(signedIn() ? Object.keys(drafts) : []), ...tries.keys()]
+    .filter((k) => k.startsWith("way-") && k.length > 4).map((k) => k.slice(4));
+  const { lines, gone, full } = model.ways(state.docs, past?.lines, keep);
   const cap = full ? `All ${model.MOST_WAYS} lines are in use. Take one out before you add another or put one back.` : `${lines.length} of at most ${model.MOST_WAYS} lines are in use.`;
+  // A line moves between the two lists with its form, so neither changes while a row is held.
   return [
-    h("section", { class: "cards", "data-part": "lines" }, h("h2", null, "How you work ", h("small", null, String(lines.length))),
-      h("p", { class: "quiet" }, "Each line goes whole into every turn of the roles that it is for. A change is one tap. It holds from each role's next turn, and you can take it back here."),
-      signedIn() ? null : h("p", { class: "quiet" }, canSignIn() ? [h("a", { href: "signin" }, "Sign in"), " to change a line."] : "This page cannot take a change: no sign-in is set up."),
-      lines.length ? h("ul", { class: "ways" }, lines.map(wayCard)) : h("p", { class: "empty card" }, "There is no line yet.")),
-    h("section", { class: "cards", "data-part": "new", ...shownAs("", null) }, h("h2", null, "Add a line"), h("p", { class: full ? null : "quiet" }, full ? "▲ " : "", cap),
-      wayEnd("", wayButton("", "new", "Add a line", { off: full, main: true }))),
-    gone.length ? h("section", { class: "cards", "data-part": "gone" }, h("h2", null, "Taken out ", h("small", null, String(gone.length))),
-      h("ul", { class: "ways" }, gone.map((g) => goneCard(g, full)))) : null,
-    past?.why ? h("p", { class: "empty card" }, `The earlier versions cannot be read: ${past.why}`) : past?.lines ? null : h("p", { class: "quiet" }, "Reading the earlier versions…"),
+    h("div", { "data-still": "" },
+      h("section", { class: "cards", "data-part": "lines" }, h("h2", null, "How you work ", h("small", null, String(lines.length))),
+        h("p", { class: "quiet" }, "Each line goes whole into every turn of the roles that it is for. A change is one tap. It holds from each role's next turn, and you can take it back here."),
+        signedIn() ? null : h("p", { class: "quiet" }, canSignIn() ? [h("a", { href: "signin" }, "Sign in"), " to change a line."] : "This page cannot take a change: no sign-in is set up."),
+        lines.length ? h("ul", { class: "ways" }, lines.map(wayCard)) : h("p", { class: "empty card" }, "There is no line yet.")),
+      h("section", { class: "cards", "data-part": "new", ...shownAs("", null) }, h("h2", null, "Add a line"), h("p", { class: full ? null : "quiet" }, full ? "▲ " : "", cap),
+        wayEnd("", wayButton("", "new", "Add a line", { off: full, main: true }))),
+      gone.length ? h("section", { class: "cards", "data-part": "gone" }, h("h2", null, "Taken out ", h("small", null, String(gone.length))),
+        h("ul", { class: "ways" }, gone.map((g) => goneCard(g, full)))) : null,
+      past?.why ? h("p", { class: "empty card" }, `The earlier versions cannot be read: ${past.why}`) : past?.lines ? null : h("p", { class: "quiet" }, "Reading the earlier versions…")),
   ];
 }
 
