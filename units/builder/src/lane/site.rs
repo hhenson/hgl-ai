@@ -8,6 +8,44 @@ use std::process::{Command, Stdio};
 /// a `.crate` against the lock only when it unpacks it, so it unpacks each again.
 const CARGO_LEFT: [&str; 4] = ["config.toml", "config", "bin", "registry/src"];
 
+/// Select the checkout's reusable build directory after tree has granted ownership
+/// and the executor has settled former commands. Tree seeds some checkouts by
+/// copying `build/`, so keep the generation record beside it.
+fn warm_build(dir: &Path, generation: u64) -> Result<(crate::build::SlotUse, Option<String>)> {
+    use crate::build::SlotUse;
+    use std::io::ErrorKind::NotFound;
+
+    let record = dir.join("build-generation");
+    let previous = match fs::read_to_string(&record) {
+        Ok(value) => value.trim().parse::<u64>().ok(),
+        Err(e) if matches!(e.kind(), NotFound | std::io::ErrorKind::InvalidData) => None,
+        Err(e) => return Err(e).context("reading the build slot's roots generation"),
+    };
+    let build = dir.join("build");
+    if previous == Some(generation) && build.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Ok((SlotUse::Warm, None));
+    }
+
+    let reason = match previous {
+        Some(old) if old != generation => {
+            format!("builder roots changed from generation {old} to {generation}")
+        }
+        Some(_) => "the build slot's output directory is missing or unusable".into(),
+        None => format!("the build slot has no recorded roots generation (current: {generation})"),
+    };
+    let parent = crate::cache::at::open_pinned(dir)?;
+    remove_left(&parent, "build").context("clearing the build slot")?;
+    fs::create_dir(&build)?;
+    // Publish only after the old outputs are gone. An interrupted reset with
+    // a stale record will start cold again.
+    let mut stamp = tempfile::NamedTempFile::new_in(dir)?;
+    writeln!(stamp, "{generation}")?;
+    stamp
+        .persist(&record)
+        .context("recording the build slot's roots generation")?;
+    Ok((SlotUse::Cold, Some(reason)))
+}
+
 /// Make the Cargo home `home` without [`CARGO_LEFT`]. No link that a step left there is
 /// followed: one in place of a directory is removed. Where a step took the rights to change
 /// a directory of it, the whole home goes. `home`'s parent is not a step's.
@@ -66,6 +104,23 @@ fn clear_cargo_home(parent: &OwnedFd, name: &str) -> std::io::Result<bool> {
 }
 
 impl Lane {
+    pub(super) fn select_build_slot(
+        &self,
+        dir: &str,
+        id: &str,
+        cold: bool,
+    ) -> Result<(String, crate::build::SlotUse, Option<String>)> {
+        use crate::build::SlotUse;
+        if cold {
+            return Ok((format!("{dir}/build/{id}"), SlotUse::Cold, None));
+        }
+        let (slot, reason) = match self.exec.roots_generation() {
+            Some(n) => warm_build(Path::new(dir), n)?,
+            None => (SlotUse::Warm, None),
+        };
+        Ok((format!("{dir}/build"), slot, reason))
+    }
+
     pub(super) async fn check_site(&mut self) -> Result<()> {
         let processors = if let Some(ssh) = self.ssh.clone() {
             let mut reachable = ssh.conn().watch();
@@ -303,6 +358,36 @@ impl Lane {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    #[test]
+    fn a_warm_build_slot_only_keeps_outputs_from_the_current_generation() {
+        use crate::build::SlotUse;
+
+        let place = tempfile::tempdir().unwrap();
+        let dir = place.path().canonicalize().unwrap();
+        let output = dir.join("build/configured");
+        fs::create_dir(dir.join("build")).unwrap();
+        fs::write(&output, "legacy").unwrap();
+        let (slot, reason) = warm_build(&dir, 1).unwrap();
+        assert_eq!(slot, SlotUse::Cold);
+        assert!(reason.unwrap().contains("no recorded roots generation"));
+        assert!(!output.exists());
+
+        fs::write(&output, "generation one").unwrap();
+        assert_eq!(warm_build(&dir, 1).unwrap(), (SlotUse::Warm, None));
+        assert_eq!(fs::read_to_string(&output).unwrap(), "generation one");
+
+        let (slot, reason) = warm_build(&dir, 2).unwrap();
+        assert_eq!(slot, SlotUse::Cold);
+        assert_eq!(
+            reason.as_deref(),
+            Some("builder roots changed from generation 1 to 2")
+        );
+        assert!(!output.exists());
+        fs::write(&output, "generation two").unwrap();
+        assert_eq!(warm_build(&dir, 2).unwrap(), (SlotUse::Warm, None));
+        assert_eq!(fs::read_to_string(&output).unwrap(), "generation two");
+    }
 
     async fn serial_lane(root: &Path) -> Lane {
         let cfg = json!({"host":"build-a","root":root,"tree":"unused","checks":"unused",

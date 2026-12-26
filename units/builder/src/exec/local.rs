@@ -1604,6 +1604,10 @@ impl Executor for Local {
         "local"
     }
 
+    fn roots_generation(&self) -> Option<u64> {
+        self.generation()
+    }
+
     fn platform(&self) -> Platform {
         self.platform
     }

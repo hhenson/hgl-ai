@@ -678,6 +678,10 @@ const FETCH_MAIN: &[&str] = &[
 pub trait Executor: Send + Sync {
     /// `local`, `container` or `ssh`.
     fn kind(&self) -> &'static str;
+    /// Generation of the replaceable roots used by this executor, if recorded.
+    fn roots_generation(&self) -> Option<u64> {
+        None
+    }
     fn image_digest(&self) -> Option<&str> {
         None
     }

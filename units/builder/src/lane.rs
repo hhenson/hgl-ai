@@ -13,7 +13,7 @@ mod whole;
 use crate::{
     Recipe,
     admit::{Identity, LaneFacts},
-    build::{BuildStatus, Platform, Summary},
+    build::{BuildStatus, Platform, SlotUse, Summary},
     driver::{self, Meta, Options},
     exec::{
         Cancel, CargoPaths, Executor, Workspace,
@@ -785,6 +785,15 @@ impl Lane {
     }
 
     pub fn take(&self, record: &Value, cancel: &Cancel) -> Result<(Workspace, String)> {
+        let (ws, key, _, _) = self.take_slot(record, cancel)?;
+        Ok((ws, key))
+    }
+
+    fn take_slot(
+        &self,
+        record: &Value,
+        cancel: &Cancel,
+    ) -> Result<(Workspace, String, SlotUse, Option<String>)> {
         let id = field(record, "id")?;
         let repo = field(record, "repo")?;
         let head = field(record, "head").context("a pushed head is required")?;
@@ -894,11 +903,7 @@ impl Lane {
         let cold = request::asked_body(&record["asked"])["cold"] == true
             || request::asked_body(&record["asked"])["measurement"] == true
             || record["replaces"].is_string();
-        let build = if cold {
-            format!("{dir}/build/{id}")
-        } else {
-            format!("{dir}/build")
-        };
+        let (build, slot, slot_reason) = self.select_build_slot(dir, id, cold)?;
         let tmp = format!("{dir}/tmp/{id}");
         self.prepare_tree(&build, &tmp)?;
         let ws = Workspace {
@@ -914,7 +919,7 @@ impl Lane {
             .lock()
             .unwrap()
             .insert(id.into(), ws.clone());
-        Ok((ws, expected))
+        Ok((ws, expected, slot, slot_reason))
     }
 
     pub(crate) fn version(&self, src: &str, dir: &str) -> Result<String> {
@@ -1044,14 +1049,10 @@ impl Lane {
         // An older builder accepted what a request is refused for now.
         request::check_tests(b)
             .map_err(|e| InvalidSteps(crate::recipe::RecipeError::Invalid(e.to_string())))?;
-        let (mut ws, tree_key) = self.take(record, cancel)?;
-        let cold = b["measurement"] == true || b["cold"] == true || record["replaces"].is_string();
+        let (mut ws, tree_key, slot, slot_reason) = self.take_slot(record, cancel)?;
         let mut meta = Meta {
-            slot: Some(if cold {
-                crate::build::SlotUse::Cold
-            } else {
-                crate::build::SlotUse::Warm
-            }),
+            slot: Some(slot),
+            slot_reason,
             builder_job: true,
             id: id.into(),
             repo: repo.into(),
@@ -1254,7 +1255,8 @@ impl Lane {
         if let Some(commit) = &stamp {
             env.push((driver::STAMP_ENV.into(), commit.clone()));
         }
-        if cold {
+        // An explicitly isolated run also bypasses shared build caches.
+        if slot == SlotUse::Cold && meta.slot_reason.is_none() {
             env.push(("HGL_AI_BUILD_COLD".into(), "1".into()));
         }
         if custom {
