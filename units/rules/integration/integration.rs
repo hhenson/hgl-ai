@@ -18,9 +18,9 @@ use std::{
     sync::Arc,
 };
 
-#[path = "support/fault.rs"]
+#[path = "../tests/support/fault.rs"]
 mod fault;
-#[path = "support/inputs.rs"]
+#[path = "../tests/support/inputs.rs"]
 mod inputs;
 use inputs::CONTRACTS;
 

@@ -7,7 +7,11 @@ mod health;
 mod inputs;
 mod lifecycle;
 mod log;
-mod relay;
+crate::integration_items! {
+    #[cfg(all(test, feature = "integration"))]
+    #[path = "../integration/relay.rs"]
+    mod relay;
+}
 mod repos;
 mod review;
 mod show_diff;

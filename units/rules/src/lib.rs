@@ -1,4 +1,3 @@
-//! One writer for doc.rules, shared by unit owner, the operator, controller and deploy.
 pub mod command;
 pub mod dispatch_hold;
 mod edit;
@@ -131,3 +130,5 @@ pub async fn start(h: Arc<dyn Hub>) -> hub::Result<Running> {
 
 #[cfg(test)]
 mod tests;
+
+include!("../../../ci/v3-unit.rs");
