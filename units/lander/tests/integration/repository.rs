@@ -5,6 +5,7 @@ use hgl_ai_lander::builds::Change;
 
 const ONLY: &str = "[github.gate.demo.units.repository]\nverdicts=['linux-x86_64']\n";
 const DEMO: &str = "[github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n";
+const PAUSED: &str = "no build yet: new repository gates are held (figures.batch is 0)";
 
 /// A child of this commit with one more file.
 async fn with_file(ws: &GitWorkspace, parent: &str, path: &str) -> Result<String> {
@@ -129,13 +130,7 @@ async fn batch_zero_holds_a_repository_gate_until_reenabled() -> Result<()> {
     })
     .await;
     let status = stated(&hub, STATUS).pop().unwrap();
-    assert_eq!(
-        row(&status, 5),
-        (
-            "missing",
-            "no build yet: new repository gates are held (figures.batch is 0)"
-        )
-    );
+    assert_eq!(row(&status, 5), ("missing", PAUSED));
     assert!(stated(&hub, GATE).is_empty());
     assert!(stated(&hub, REFUSED).is_empty());
     assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
@@ -177,6 +172,232 @@ async fn batch_zero_allows_gates_in_a_repository_with_named_units() -> Result<()
     .await;
     assert!(landed(&hub));
     assert_eq!(fleet.gates.lock().unwrap()[0].body["unit"], "repository");
+    running.stop().await?;
+    Ok(())
+}
+
+async fn second_ask(fleet: &Fleet, facts: &[Message]) -> Result<Draft> {
+    let s = &fleet.rig.staged;
+    let ws = &fleet.rig.primary;
+    let head = with_file(ws, &s.main, "src/c").await?;
+    ws.run_checked(&["update-ref", "refs/pull/35/head", &head], None, None)
+        .await?;
+    fleet.publish(&for_35(facts, &s.head, &head)).await?;
+    let mut ask = fleet.landing_of("land-35", 35, &head);
+    ask.about.as_mut().unwrap().issue = Some(13);
+    Ok(ask)
+}
+
+fn last_status(hub: &MemoryHub, pr: u64) -> Option<Message> {
+    stated(hub, STATUS)
+        .into_iter()
+        .rfind(|m| m.body["pr"] == pr)
+}
+
+async fn finish_gate(fleet: &Fleet, request: &Message, result: Work) -> Result<()> {
+    let [base, head, id] = ["base", "head", "id"].map(|key| request.body[key].as_str().unwrap());
+    let tree = fleet.rig.primary.merge_tree(base, head).await?.unwrap();
+    let builder = fleet.hub("builder");
+    let tester = fleet.hub("tester");
+    answer_gate(
+        builder.as_ref(),
+        tester.as_ref(),
+        result,
+        request,
+        id,
+        &tree,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn batch_zero_during_save_keeps_unsent_asks_in_queue_order_after_restart() -> Result<()> {
+    let rig = change("", None, &["src/b"]).await?;
+    let (fleet, hub) = set_up(rig, ONLY, Work::Pass).await?;
+    let figures = |batch| format!("stack_ahead=3\ngates_ahead=1\nbatch={batch}");
+    fleet.figures(&figures(1))?;
+    let facts = fleet.facts().await?;
+    let (late, initial): (Vec<_>, Vec<_>) = facts
+        .iter()
+        .cloned()
+        .partition(|m| m.env.kind == "evt.forge.review");
+    assert!(!late.is_empty());
+    fleet.publish(&initial).await?;
+    let second = second_ask(&fleet, &facts).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    fleet.ask("coordinator", second).await?;
+
+    let judging = hub.gate("get:doc.forge.risk.demo.35");
+    let pause = async {
+        judging.reached().await;
+        let still = hub.gate(&format!("wrote:{KEY}"));
+        let save = hub.gate(&format!("wrote:{KEY}"));
+        judging.open();
+        still.reached().await;
+        still.open();
+        save.reached().await;
+        let status = last_status(&hub, 35).unwrap();
+        assert!(
+            row(&status, 5).1.contains("no build yet"),
+            "{}",
+            status.body
+        );
+        fleet.figures(&figures(0))?;
+        save.open();
+        hub.until(|hub| {
+            !stated(hub, GATE).is_empty()
+                || last_status(hub, 35).is_some_and(|m| row(&m, 5).1 == PAUSED)
+        })
+        .await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = pause => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert!(stated(&hub, GATE).is_empty());
+    let saved = fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+
+    running.stop().await?;
+    drop(lander);
+    fleet.clock.advance(seconds(600));
+    fleet.publish(&late).await?;
+    fleet.figures(&figures(1))?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    until(&lander, &hub, |hub| {
+        !stated(hub, GATE).is_empty() || !stated(hub, REFUSED).is_empty()
+    })
+    .await;
+    let gates = stated(&hub, GATE);
+    assert_eq!(
+        gates[0].body["issue"], 34,
+        "saved gates before restart: {}",
+        saved["gates"]
+    );
+    assert!(
+        saved["gates"].is_null(),
+        "unsent gate saved: {}",
+        saved["gates"]
+    );
+    running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch_zero_after_dispatch_allows_running_work_to_land() -> Result<()> {
+    let rig = change("", None, &["src/b"]).await?;
+    let (fleet, hub) = set_up(rig, ONLY, Work::Slow("repository")).await?;
+    let facts = fleet.facts().await?;
+    let (lander, running) = begin(&fleet).await?;
+    let act = async {
+        hub.until(|hub| last_status(hub, 34).is_some_and(|m| row(&m, 5).1.contains(" asked")))
+            .await;
+        let gates = stated(&hub, GATE);
+        assert_eq!(gates.len(), 1);
+        fleet.figures("batch=0")?;
+        let second = second_ask(&fleet, &facts).await?;
+        fleet.ask("coordinator", second).await?;
+        hub.until(|hub| {
+            stated(hub, GATE).len() > 1
+                || last_status(hub, 35).is_some_and(|m| row(&m, 5).1 == PAUSED)
+        })
+        .await;
+        assert_eq!(stated(&hub, GATE).len(), 1);
+        let first = last_status(&hub, 34).unwrap();
+        assert_eq!(first.body["queue"]["of"], 2);
+        assert!(row(&first, 5).1.contains(" asked"), "{}", first.body);
+        finish_gate(&fleet, &gates[0], Work::Pass).await?;
+        hub.until(|hub| {
+            let queue = hub.writes().into_iter().rfind(|w| w.name == QUEUE).unwrap();
+            let remaining = queue.value["asks"].as_array().unwrap();
+            (!stated(hub, LANDED).is_empty() && remaining.len() == 1)
+                || !stated(hub, REFUSED).is_empty()
+        })
+        .await;
+        assert_eq!(
+            stated(&hub, LANDED)[0].env.about.as_ref().unwrap().pr,
+            Some(34)
+        );
+        assert_eq!(fleet.asks().await?[0]["pr"], 35);
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch_zero_keeps_a_failure_visible_while_its_other_platform_waits() -> Result<()> {
+    let rig = change("", None, &["src/b"]).await?;
+    let units = "[github.gate.demo.units.repository]\nverdicts=['linux-x86_64', 'macos-arm64']\n";
+    let (fleet, hub) = set_up(rig, units, Work::LateMacOnce).await?;
+    let host = fleet.dir.path().join("host.toml");
+    let text = std::fs::read_to_string(&host)?;
+    std::fs::write(
+        &host,
+        format!("{text}[lander.gate]\nstop_on_failure=false\n"),
+    )?;
+    let (lander, running) = begin(&fleet).await?;
+    let act = async {
+        hub.until(|hub| {
+            let gates = stated(hub, GATE);
+            gates.len() == 2
+                && gates.iter().all(|m| {
+                    hub.replies()
+                        .iter()
+                        .any(|(_, reply)| reply.body["id"] == m.env.id)
+                })
+        })
+        .await;
+        let linux = stated(&hub, GATE)
+            .into_iter()
+            .find(|m| m.body["platform"] == "linux")
+            .unwrap();
+        fleet.figures("batch=0")?;
+        finish_gate(&fleet, &linux, Work::BuildFails).await?;
+        hub.until(|hub| {
+            last_status(hub, 34).is_some_and(|m| {
+                let (_, reason) = row(&m, 5);
+                reason == PAUSED || reason.contains("build failed")
+            })
+        })
+        .await;
+        let status = last_status(&hub, 34).unwrap();
+        let (gate, why) = row(&status, 5);
+        assert_eq!(gate, "missing");
+        assert!(
+            why.contains("macos-arm64: no build yet") && why.contains("linux-x86_64: build failed"),
+            "{why}"
+        );
+        assert!(stated(&hub, REFUSED).is_empty());
+
+        fleet.clock.advance(seconds(RETRY));
+        fleet
+            .ask("coordinator", fleet.landing().id("retry-34"))
+            .await?;
+        hub.until(|hub| ended(hub) || landed(hub)).await;
+        let refused = &stated(&hub, REFUSED)[0];
+        assert_eq!(refused.body["failure"], "build_failed");
+        assert_eq!(
+            stated(&hub, GATE)
+                .iter()
+                .filter(|m| m.body["platform"] == "macos")
+                .count(),
+            2
+        );
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
     running.stop().await?;
     Ok(())
 }
