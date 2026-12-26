@@ -954,7 +954,12 @@ impl Sorter<'_> {
                 (Some(old), None) => {
                     let drop = Dropped::known(&old.value, self.repo, by);
                     let less = |d: &Dropped| {
-                        says(&row["aside"]) > d.says() && !names_another(&row["ask"], &d.ask)
+                        says(&row["aside"]) > d.says()
+                            && !names_another(&row["ask"], &d.ask)
+                            && !d
+                                .aside
+                                .as_ref()
+                                .is_some_and(|a| contradicts(&row["aside"], a))
                     };
                     if let Some(mut drop) = drop.filter(less) {
                         drop.aside = Some(row["aside"].clone());

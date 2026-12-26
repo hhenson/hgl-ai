@@ -266,6 +266,10 @@ impl Dropped {
             if old["by"] == self.by
                 && says(&old["aside"]) > self.says()
                 && !names_another(&old["ask"], &self.ask)
+                && !self
+                    .aside
+                    .as_ref()
+                    .is_some_and(|own| contradicts(&old["aside"], own))
             {
                 new.aside = Some(old["aside"].clone());
             }
@@ -277,10 +281,14 @@ impl Dropped {
         if known.ask != self.ask {
             return Beside::Other;
         }
-        match (known.says(), self.says()) {
-            (old, row) if old > row => Beside::Enough,
-            (2, 2) => Beside::Other,
-            _ => Beside::Less(json!(self)),
+        if let (Some(old), Some(own)) = (&known.aside, &self.aside)
+            && contradicts(old, own)
+        {
+            return Beside::Other;
+        }
+        match known.says() > self.says() {
+            true => Beside::Enough,
+            false => Beside::Less(json!(self)),
         }
     }
 
@@ -294,12 +302,15 @@ impl Dropped {
                 Beside::Other => return Err(conflict()),
                 Beside::Less(_) => true,
             },
+            None if other["by"] != self.by => false,
+            // Its ask is damaged. What still reads can be of another one all the same, also
+            // where it adds nothing.
             None => {
-                let more = other["by"] == self.by && says(&other["aside"]) > self.says();
-                if more && names_another(&other["ask"], &self.ask) {
+                let own = self.aside.as_ref().unwrap_or(&Value::Null);
+                if names_another(&other["ask"], &self.ask) || contradicts(&other["aside"], own) {
                     return Err(conflict());
                 }
-                more
+                says(&other["aside"]) > self.says()
             }
         };
         if more {
@@ -313,6 +324,7 @@ impl Dropped {
     /// waits.
     async fn settled(mut self, hub: &dyn Hub, repo: &str) -> Result<Self> {
         let key = Self::key(repo, &self.by)?;
+        let mut unread = None;
         for name in hub.doc_keys(&unread::kept_under(&key)?).await? {
             let copy = match hub.doc_get(&name).await {
                 Ok(None) => continue,
@@ -325,12 +337,12 @@ impl Dropped {
                     let with = self.with(&copy, repo);
                     self = with.map_err(|why| UnreadDrop(format!("{key}: {why}: {name}")))?;
                 }
-                // It can have had the answer.
-                None if self.says() < 2 => {
-                    return Err(UnreadDrop(format!("{name} cannot be read")).into());
-                }
-                None => {}
+                None => unread = Some(name),
             }
+        }
+        // It can have had the answer, where no other has it.
+        if let Some(name) = unread.filter(|_| self.says() < 2) {
+            return Err(UnreadDrop(format!("{name} cannot be read")).into());
         }
         let read = Self::read(&json!(self), repo, &self.by);
         Ok(read.map_err(|why| UnreadDrop(format!("{key} {why}")))?)
@@ -393,6 +405,16 @@ fn says(aside: &Value) -> u8 {
         aside if !decides(aside) => 1,
         _ => 2,
     }
+}
+
+/// Whether two of these answers are of two attempts, or say two things of one.
+fn contradicts(one: &Value, other: &Value) -> bool {
+    let attempt = |aside: &Value| {
+        let id = aside["attempt"].as_str().filter(|id| hub::is_id(id));
+        id.map(str::to_owned)
+    };
+    let two = attempt(one).zip(attempt(other));
+    two.is_some_and(|(one, other)| one != other) || decides(one) && decides(other) && one != other
 }
 
 /// What the document has that a row of the queue moves to.
@@ -640,14 +662,12 @@ impl Kept {
 
     /// What this override dropped. An older drop has a document of its own,
     /// written before it left this one. Where the row has no answer of a `set-aside`, that
-    /// document can have it, or a value that was kept beside that.
+    /// document can have it, or a value that was kept beside that. Where one of these is of
+    /// another ask, it is not known which is right.
     async fn dropped(&self, hub: &dyn Hub, repo: &str, by: &str) -> Result<Option<Dropped>> {
         let Some(row) = self.drops.iter().find(|d| d.by == by) else {
             return Dropped::archived(hub, repo, by).await;
         };
-        if row.says() == 2 {
-            return Ok(Some(row.clone()));
-        }
         let key = Dropped::key(repo, by)?;
         let mut row = row.clone();
         match hub.doc_get(&key).await {
@@ -656,6 +676,8 @@ impl Kept {
                 let with = row.with(&old.value, repo);
                 row = with.map_err(|why| UnreadDrop(format!("{key}: {why}")))?;
             }
+            // The row has the whole answer without it.
+            Err(HubError::Invalid(_)) if row.says() == 2 => {}
             Err(HubError::Invalid(why)) => return Err(UnreadDrop(why).into()),
             Err(e) => return Err(e.into()),
         }

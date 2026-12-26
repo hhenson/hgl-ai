@@ -918,7 +918,7 @@ async fn a_saved_drop_is_not_refused_while_the_queue_cannot_be_read() -> Result<
 /// the decision ("thin": with the ask damaged too, "bare": with a sound ask, "undone": with one
 /// and the state of a push that landed). The row can also be sound, beside such a document, or
 /// be the one of the old form beside damaged ones ("legacy"), also where the document is of
-/// another ask ("other") and stays.
+/// another ask ("other") and stays, with a decision too beside a damaged row ("both").
 #[tokio::test]
 async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> Result<()> {
     for case in [
@@ -941,6 +941,7 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
         "undone sound",
         "legacy",
         "legacy other",
+        "legacy both",
     ] {
         let (left, with) = case.split_once(' ').unwrap_or((case, ""));
         // The name for the copy of one of the two values holds another.
@@ -983,9 +984,12 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
         } else if left == "undone" {
             archived["aside"].as_object_mut().unwrap().remove("outcome");
         }
-        if with == "other" {
+        let another = with == "other" || with == "both";
+        if another {
             archived = sound.clone();
             archived["ask"]["pr"] = json!(36);
+        }
+        if with == "other" {
             archived.as_object_mut().unwrap().remove("aside");
         }
         let copied = match left {
@@ -1000,7 +1004,7 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
         if taken {
             own.doc_create(&copy, json!(7)).await?;
         }
-        if ["revision", "thin", "bare", "undone"].contains(&left) || with == "other" {
+        if ["revision", "thin", "bare", "undone"].contains(&left) || another {
             own.doc_update(archive, archived.clone(), saved.revision)
                 .await?;
         }
@@ -1012,7 +1016,8 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
                     value["drops"] = json!([row]);
                 } else if left == "legacy" {
                     value["drops"] = json!(7);
-                    value["dropped"] = sound.clone();
+                    let row = if with == "both" { &damaged } else { &sound };
+                    value["dropped"] = row.clone();
                 }
                 return;
             }
@@ -1079,7 +1084,7 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
         if !by_record {
             continue;
         }
-        if with == "other" {
+        if another {
             assert_eq!(own.doc_get(archive).await?.unwrap().value, archived);
         } else if ["bare", "undone", "legacy"].contains(&left) {
             assert_eq!(own.doc_get(archive).await?.unwrap().value, sound);
@@ -1091,7 +1096,7 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
         }
         // The override has its own answer, or waits where the ask does not read or the document
         // is of another one.
-        let waits = with == "other" || ["revision", "row", "thin"].contains(&left);
+        let waits = another || ["revision", "row", "thin"].contains(&left);
         let answered = async || -> Result<()> {
             let read = Journal::dropped(own.as_ref(), "demo", "aside").await;
             if waits {
