@@ -485,8 +485,7 @@ fi
 : "${HOST:?}" "${ENDPOINT:?}" "${CLONE_URL:?}" "${PARENT:?}"
 valid "$HOST"
 export COPYFILE_DISABLE=1
-readers='builder tester'
-shared="cap tree checks install $readers"
+shared='cap tree checks install'
 required=$(catalog | awk '$10=="yes" {print "seat-" $1}')
 extras=$(catalog | awk '$10=="no" {print "seat-" $1}')
 own="bridge roles cli $required"
@@ -537,10 +536,7 @@ build|pack)
         echo "built $u at $v"
     done
     rm -f "$seat/.artifacts"
-    for u in $shared; do
-        sealed "$set_" "bin/$u"
-        install -m 700 "$set_/bin/$u" "$seat/bin/$u"
-    done
+    for u in $shared; do install -m 700 "$set_/bin/$u" "$seat/bin/$u"; done
     for u in $shared $own; do
         mkdir -p "$seat/manifests/$u"
         install -m 600 "$set_/src/units/$u/unit.toml" "$seat/manifests/$u/unit.toml"
@@ -592,7 +588,7 @@ need_set() {
 table() {
     printf "host = '%s'\nmachine = '%s'\nuser = '%s'\nendpoint = '%s'\n" "$HOST" "$(uname -n)" "$(id -un)" "$ENDPOINT"
     printf "\n[tree]\nclone_url = '%s'\n%s\n" "$CLONE_URL" "${BRANCH_PREFIX:+branch_prefix = '$BRANCH_PREFIX'}"
-    for u in cap tree checks cli roles $readers $required; do program "$u" "$u"; done
+    for u in cap tree checks cli roles $required; do program "$u" "$u"; done
     for u in $extras; do
         [ ! -x "$set_/bin/$u" ] || program "$u" "$u"
     done

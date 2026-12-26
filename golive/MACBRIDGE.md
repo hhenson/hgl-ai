@@ -14,8 +14,7 @@ Only HUB has an operator key.
    bridge key and current offers. The hub profile must include the Mac in
    `other_hosts`. Keep Agy's key, Git configuration, CLI and login in place.
 2. BUILD runs `sh macbridge.sh build SET` on native arm64. Use the set of
-   `mac.sh` for that commit, including the checksummed builder and tester
-   binaries for the seat's CLI. Pipe the verified set between the two roles.
+   `mac.sh` for that commit. Pipe the verified set between the two roles.
 
        sudo -H -u BUILD sh BUILDHOME/golive/macbridge.sh pack SET |
          sudo -H -u SEAT sh SEATHOME/golive/macbridge.sh put set NAME
@@ -56,12 +55,6 @@ Only HUB has an operator key.
    and inspect before retrying. Watch the first review and coding receipts.
    Coding that pushes needs a worker Git identity and write access. Check
    the seat's compiler and tools before assigning builds.
-
-10. From an implementor turn on the Mac seat, run `hgl-ai build log BUILD`
-    with a failed build ID from that task. Check that the output contains the
-    end of the first failed step's log. For a failed test run use
-    `hgl-ai test log RUN`. Check that a log ID from a different task is refused
-    in the same turn. Use the turn's relay with the seat's normal permissions.
 
 For Agy substitute `agy agy-mac192` for `codex codex-h-hn-mac192` throughout.
 The owner pastes Google's code with the printed `--pasted` line. For a

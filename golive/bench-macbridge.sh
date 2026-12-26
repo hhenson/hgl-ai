@@ -22,12 +22,12 @@ done
 ln -s "$root" "$set_/src"
 ln -s "$(rustc --print sysroot)" "$builder/toolchain"
 echo "$HGL_AI_BUILD_COMMIT" >"$set_/COMMIT"
-for unit in cap tree checks install builder tester bridge cli roles seat-agy seat-codex seat-claude; do
+for unit in cap tree checks install bridge cli roles seat-agy seat-codex seat-claude; do
     echo "$unit $HGL_AI_BUILD_COMMIT" >>"$set_/VERSIONS"
 done
 
 # Shared inputs of mac.sh. Save cap before building cli (both are called hgl-ai).
-for unit in cap tree checks install builder tester; do
+for unit in cap tree checks install; do
     cargo build --locked -j "${JOBS:-4}" --manifest-path "units/$unit/Cargo.toml" --bins \
         --config 'profile.dev.package.sha2.opt-level=3'
     case $unit in cap) exe=hgl-ai ;; tree) exe=tree ;; *) exe=hgl-ai-$unit ;; esac
@@ -99,14 +99,6 @@ printf '[http "https://forge.invalid/"]\nextraHeader = X-Bench: fixture\n' | mac
 mac put agy <units/seat-agy/tests/stand-in/agy
 mac add "$first" agy >"$b/add-agy"
 grep -q 'install login agy-mac192 --runtime agy .* --pasted$' "$b/add-agy"
-for group in build test; do
-    env -i HOME="$seat" "$seat/.local/bin/v3/bin/hgl-ai" "$group" --help >"$b/$group-help"
-    grep -q 'status' "$b/$group-help"
-    grep -q 'log' "$b/$group-help"
-done
-for unit in builder tester; do
-    [ ! -e "$seat/services/bin/$unit" ]
-done
 sign() {
     env -i HOME="$seat" TMPDIR="$b" PATH="$seat/.local/bin:/usr/bin:/bin" \
         "$first/bin/install" install login "$1" --runtime "$2" --user "$(id -un)" ${3:+"$3"} 2>"$b/login.log"
