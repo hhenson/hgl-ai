@@ -325,9 +325,10 @@ async fn work_that_the_proxy_of_a_lost_executor_takes_ends_as_away() {
 /// hgl-ai#3219: a command is kept while the builder serves. Its peers know it at once, not
 /// after the next try to free what is kept.
 #[cfg(feature = "integration")]
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_kept_command_changes_the_sign_at_once() {
     use crate::exec::record::{Container, Record, Records};
+    // A regular beat cannot publish the change while the hub clock stands still.
     let (memory, _) = fleet();
     let linux = Site::new(&memory, LINUX).await;
     let mut cfg = linux.worker.lane.cfg.clone();
@@ -442,18 +443,13 @@ async fn a_landed_artifact_that_ended_as_away_is_published_by_whoever_is_left() 
     }
 }
 
-// The removal runs the tree command.
-#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_landed_task_keeps_its_place_until_every_away_builder_is_retired() {
     let (memory, _) = fleet();
     let mut mac = Site::new(&memory, MAC).await;
+    let script = Arc::new(crate::lane::scripted::Script::default());
     let mut cfg = mac.worker.lane.cfg.clone();
-    let stub = fs::canonicalize("tests/support/tree").unwrap();
-    let tree = cfg.root.join("tree");
-    std::os::unix::fs::symlink(stub, &tree).unwrap();
-    let removed = cfg.root.join("removed");
-    cfg.tree = tree;
+    cfg.script = Some(script.clone());
     let peer = cfg.peers[LINUX].clone();
     cfg.peers.insert("host-c".into(), peer);
     let mut lane = Lane::for_shell(cfg).await.unwrap();
@@ -479,7 +475,7 @@ async fn a_landed_task_keeps_its_place_until_every_away_builder_is_retired() {
         ("host-c", "retired"),
     ] {
         assert!(doc(h, &place).await["done"].is_null());
-        assert!(!removed.exists());
+        assert!(script.tree.lock().unwrap().removed.is_empty());
         let control = format!("doc.builder.control.{host}");
         owner::replace(h, &control, json!({"state":state}))
             .await
@@ -488,8 +484,8 @@ async fn a_landed_task_keeps_its_place_until_every_away_builder_is_retired() {
     }
     let row = doc(h, &place).await;
     assert_eq!(row["done"], true, "{row}");
-    let gone = fs::read_to_string(removed).unwrap();
-    assert_eq!(gone, format!("{MAC}=demo={issue}\n"));
+    let gone = script.tree.lock().unwrap().removed.clone();
+    assert_eq!(gone, [format!("{MAC}=demo={issue}")]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -565,12 +561,10 @@ async fn a_read_or_retry_of_work_on_a_dead_builder_is_refused_with_the_reason() 
     service.stop().await.unwrap();
 }
 
-// The takeover at a start runs cap.
-#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_started_builder_gives_its_sign_of_life_again() {
     let (memory, clock) = fleet();
-    let site = Site::new(&memory, LINUX).await;
+    let site = Site::scripted(&memory, LINUX).await;
     clock.advance(holds());
     let h = site.h.as_ref();
     let running = site.worker.start(site.h.clone()).await.unwrap();
@@ -591,12 +585,11 @@ async fn a_started_builder_gives_its_sign_of_life_again() {
 
 /// hgl-ai#4020: the old name is the kit's now, which leaves a document of the builder's
 /// own there and warns.
-#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_start_gives_the_name_of_its_old_sign_to_the_kit() {
     const ALIVE: &str = "doc.builder.alive.host-a";
     let (memory, clock) = fleet();
-    let site = Site::new(&memory, LINUX).await;
+    let site = Site::scripted(&memory, LINUX).await;
     let h = site.h.as_ref();
     let old = json!({"host":LINUX,"owner":7,"holds_secs":120,"runs":true});
     h.doc_create(ALIVE, old).await.unwrap();

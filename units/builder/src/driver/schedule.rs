@@ -515,6 +515,11 @@ pub(super) fn run(
         let _on_stop = external.hook(wake());
         let admission = ctx.opts.admission.as_ref().zip(client.as_ref());
         let shared = ctx.opts.admission.as_ref().is_some_and(|a| a.host.shared());
+        let poll_ledger = ctx
+            .opts
+            .admission
+            .as_ref()
+            .is_some_and(|a| a.host.polls_ledger());
         let poll = || {
             let rules = ctx.opts.admission.as_ref().map(|a| a.host.rules());
             rules.map_or_else(Default::default, |r| r.times).poll
@@ -537,7 +542,7 @@ pub(super) fn run(
                         }
                         // Another builder process's release wakes nobody here: a shared
                         // pool looks again each `step_poll_ms` (hgl-ai#1530).
-                        let event = if shared {
+                        let event = if poll_ledger {
                             match rx.recv_timeout(poll()) {
                                 Ok(event) => event,
                                 Err(mpsc::RecvTimeoutError::Timeout) => {
