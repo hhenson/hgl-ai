@@ -220,57 +220,65 @@ impl Imports {
     /// Resolves a Rust path (e.g. `Instant`, `wall::Instant`, `Cmd`) in the lexical scope
     /// enclosing `offset`.
     fn resolve(&self, offset: usize, raw_path: &str) -> String {
+        self.resolve_with_locals(offset, raw_path, |_, _| None::<()>)
+            .0
+    }
+
+    /// Check declarations in each scope reached by an import, before following
+    /// a glob into its parent. Return the local item with the resolved path.
+    fn resolve_with_locals<T>(
+        &self,
+        offset: usize,
+        raw_path: &str,
+        local: impl Fn(Option<usize>, &str) -> Option<T>,
+    ) -> (String, Option<T>) {
         let trimmed = raw_path.trim();
         let cleaned = clean_path(trimmed);
         if trimmed.starts_with("::") || cleaned.is_empty() {
-            return cleaned;
+            return (cleaned, None);
         }
         let scopes = self.enclosing_scopes(offset);
-        self.resolve_in(&scopes, 0, &cleaned, 0)
+        self.resolve_in(&scopes, 0, &cleaned, 0, &local)
     }
 
-    fn resolve_in(
+    fn resolve_in<T>(
         &self,
         scopes: &[Option<usize>],
-        start: usize,
-        path: &str,
+        mut start: usize,
+        mut path: &str,
         depth: usize,
-    ) -> String {
+        local: &impl Fn(Option<usize>, &str) -> Option<T>,
+    ) -> (String, Option<T>) {
         if depth >= 8 {
-            return path.to_owned();
+            return (path.to_owned(), None);
+        }
+        // A parent qualifier changes scope without consuming another alias hop.
+        while let Some(rest) = path.strip_prefix("super::") {
+            start = self.parent_mod_scope(scopes, start);
+            path = rest;
         }
         let (first, rest) = match path.split_once("::") {
             Some((first, rest)) => (first, Some(rest)),
             None => (path, None),
         };
-        if matches!(first, "std" | "tokio" | "core" | "crate") {
-            return path.to_owned();
-        }
-        if first == "super" {
-            let Some(rest) = rest else {
-                return path.to_owned();
-            };
-            let parent = self.parent_mod_scope(scopes, start);
-            return self.resolve_in(scopes, parent, rest, depth + 1);
+        if matches!(first, "std" | "tokio" | "core" | "crate" | "super") {
+            return (path.to_owned(), None);
         }
         let mut tokio_time_glob = false;
         let mut std_time_glob = false;
         for (i, &scope) in scopes.iter().enumerate().skip(start) {
+            if let Some(item) = local(scope, path) {
+                return (path.to_owned(), Some(item));
+            }
             if let Some(items) = self.by_scope.get(&scope) {
                 let bound = items.iter().rev().find(|(_, local)| local == first);
                 if let Some((canonical, _)) = bound {
-                    let resolved = if let Some(after_super) = canonical.strip_prefix("super::") {
-                        let parent = self.parent_mod_scope(scopes, i);
-                        self.resolve_in(scopes, parent, after_super, depth + 1)
-                    } else if canonical.split("::").next() != Some(first) {
-                        self.resolve_in(scopes, i, canonical, depth + 1)
-                    } else {
-                        canonical.clone()
-                    };
-                    return match rest {
-                        Some(tail) => join_path(&resolved, tail),
-                        None => resolved,
-                    };
+                    let expanded =
+                        rest.map_or_else(|| canonical.clone(), |tail| join_path(canonical, tail));
+                    if canonical.split("::").next() == Some(first) {
+                        return (expanded, None);
+                    }
+                    return self.resolve_in(scopes, i, &expanded, depth + 1, local);
                 }
                 for (canonical, local) in items {
                     if local == "*" {
@@ -291,13 +299,13 @@ impl Imports {
         }
         if first == "Instant" && rest.is_none() {
             if tokio_time_glob && !std_time_glob {
-                return "tokio::time::Instant".to_owned();
+                return ("tokio::time::Instant".to_owned(), None);
             }
             if std_time_glob {
-                return "std::time::Instant".to_owned();
+                return ("std::time::Instant".to_owned(), None);
             }
         }
-        path.to_owned()
+        (path.to_owned(), None)
     }
 
     fn parent_mod_scope(&self, scopes: &[Option<usize>], from: usize) -> usize {

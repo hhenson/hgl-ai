@@ -2,13 +2,17 @@
 //! Scan both tiers. Only diagnose calls visible in the test body and known
 //! process-backed fixtures. Arbitrary calls need type and call graph information.
 
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 use anyhow::{Context, Result, bail};
 
 use super::{
-    Imports, Receiver, binding_let_pos, clean_path, extract_path_before, extract_receiver,
-    hub_starts, is_process_spawn, line_of, statement_semi,
+    Imports, Receiver, binding_let_pos, extract_path_before, extract_receiver, hub_starts,
+    is_process_spawn, line_of, split_top_level_offsets, statement_semi,
 };
 use crate::rust_source::{matching_delimiter, re, strip_comments};
 
@@ -43,30 +47,51 @@ fn command_receiver(
     }
 }
 
+// Only top-level arguments following the format string can be name = value.
+// Assignments inside an argument (including a nested dbg!) still execute.
+fn named_format_arguments(body: &str) -> BTreeSet<usize> {
+    let mut named = BTreeSet::new();
+    let macros = re!(r"\b(\w+)\s*!\s*([({\[])");
+    for call in macros.captures_iter(body) {
+        let fixed = match &call[1] {
+            "format" | "format_args" | "print" | "println" | "eprint" | "eprintln" | "panic"
+            | "todo" | "unreachable" | "unimplemented" => 1,
+            "write" | "writeln" | "assert" | "debug_assert" => 2,
+            "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => 3,
+            _ => continue,
+        };
+        let open = call.get(2).unwrap().start();
+        let delimiter = body.as_bytes()[open];
+        let close = match delimiter {
+            b'(' => b')',
+            b'[' => b']',
+            _ => b'}',
+        };
+        let Some(end) = matching_delimiter(body, open, delimiter, close) else {
+            continue;
+        };
+        let args = split_top_level_offsets(&body[open + 1..end], b',');
+        for (offset, arg) in args.into_iter().skip(fixed) {
+            if let Some(name) = re!(r"^\s*(\w+)\s*=").captures(arg) {
+                named.insert(open + 1 + offset + name.get(1).unwrap().start());
+            }
+        }
+    }
+    named
+}
+
 fn starts_command(body: &str, base: usize, imports: &Imports) -> bool {
     let token = re!(r"(?x)
         [{};]
-        | \b\w+\s*!\s*(?P<args>[(\[])
         | (?:::|\.)\s*(?:spawn|status|output)\s*\(
         | \blet\s+(?:mut\s+)?(?P<decl>\w+)\b(?:\s*:\s*(?:\w+\s*::\s*)*\w+)?\s*=?
         | \b(?P<assign>\w+)\s*=
     ");
     let mut scopes = vec![Scope::default()];
-    let mut macro_end = 0;
+    let named = named_format_arguments(body);
     for item in token.captures_iter(body) {
         let whole = item.get(0).unwrap();
         let start = whole.start();
-        if let Some(args) = item.name("args") {
-            let (open, close) = if args.as_str() == "(" {
-                (b'(', b')')
-            } else {
-                (b'[', b']')
-            };
-            if start >= macro_end {
-                macro_end = matching_delimiter(body, args.start(), open, close).unwrap_or(start);
-            }
-            continue;
-        }
         match whole.as_str() {
             "{" => scopes.push(Scope::default()),
             "}" => {
@@ -101,11 +126,8 @@ fn starts_command(body: &str, base: usize, imports: &Imports) -> bool {
                     (scopes.len() - 1, name.as_str())
                 } else {
                     let name = item.name("assign").unwrap().as_str();
-                    // A named macro argument such as format!(..., tool = tool)
-                    // must not overwrite the enclosing statement's pending binding.
-                    // A statement inside a macro's block can still assign.
                     let before = body[..start].trim_end();
-                    if (start < macro_end && before.ends_with(['(', '[', ',']))
+                    if named.contains(&start)
                         || before.ends_with(['.', ':'])
                         || body[whole.end()..].starts_with(['=', '>'])
                     {
@@ -165,57 +187,20 @@ fn linked_sites(code: &str, imports: &Imports) -> Sites {
     sites
 }
 
-// resolve() strips super:: when following an import. Move the lookup to the
-// same module first, so a child's own Site cannot shadow an explicit parent.
-fn linked_site(pos: usize, path: &str, ty: &str, imports: &Imports, sites: &Sites) -> bool {
-    let scopes = imports.enclosing_scopes(pos);
-    let path = clean_path(path);
-    let first = path.split("::").next().unwrap();
-    let mut from = 0;
-    let mut source = path.as_str();
-    for (i, scope) in scopes.iter().enumerate() {
-        if let Some((bound, _)) = imports
-            .by_scope
-            .get(scope)
-            .and_then(|items| items.iter().rev().find(|(_, name)| name == first))
-        {
-            source = bound;
-            from = i;
-            break;
-        }
-        if scope.is_some_and(|i| imports.blocks[i].is_mod) {
-            break;
-        }
-    }
-    while let Some(parent) = source.strip_prefix("super::") {
-        from = imports.parent_mod_scope(&scopes, from);
-        source = parent;
-    }
-    let name = ty.strip_prefix("self::").unwrap_or(ty);
-    for &scope in &scopes[from..] {
-        if let Some(&linked) = sites.get(&scope).and_then(|types| types.get(name)) {
-            return linked;
-        }
-        if scope.is_some_and(|i| imports.blocks[i].is_mod) && !imports.scope_has_super_glob(scope) {
-            break;
-        }
-    }
-    false
-}
-
 fn starts_fixture(body: &str, base: usize, imports: &Imports, sites: &Sites) -> bool {
     for call in re!(r"::\s*(new|with|with_recipe|rooted)\s*\(").captures_iter(body) {
         let Some((pos, path)) = extract_path_before(body, call.get(0).unwrap().start()) else {
             continue;
         };
-        let ty = imports.resolve(base + pos, path);
+        let (ty, linked) = imports.resolve_with_locals(base + pos, path, |scope, name| {
+            sites
+                .get(&scope)?
+                .get(name.strip_prefix("self::").unwrap_or(name))
+                .copied()
+        });
         match (ty.rsplit("::").next(), &call[1]) {
             (Some("LinkedFixture"), "new" | "with_recipe" | "rooted") => return true,
-            (Some("Site"), "new" | "with")
-                if linked_site(base + pos, path, &ty, imports, sites) =>
-            {
-                return true;
-            }
+            (Some("Site"), "new" | "with") if linked == Some(true) => return true,
             _ => {}
         }
     }
@@ -257,8 +242,8 @@ fn violation(text: &str) -> Option<usize> {
     let sites = linked_sites(&code, &imports);
     for attr in test.captures_iter(&code) {
         let path = attr.get(1).unwrap();
-        if path.as_str() != "test" && imports.resolve(path.start(), path.as_str()) != "tokio::test"
-        {
+        let bare_test = path.as_str() == "test" && attr[2].trim().is_empty();
+        if !bare_test && imports.resolve(path.start(), path.as_str()) != "tokio::test" {
             continue;
         }
         let start = attr.get(0).unwrap().end();
@@ -329,6 +314,59 @@ mod tests {
         violation(&format!(
             "#[tokio::test(start_paused = true)] async fn case() {{ {code} }}"
         ))
+    }
+
+    #[test]
+    fn an_imported_site_retains_its_declaration_through_parent_imports() {
+        let run = |field| {
+            violation(&format!(
+                "struct Site {{ fixture: {field} }}
+                 mod outer {{ use super::Site;
+                    mod tests {{ use super::Site as Real; struct Site {{ script: Script }}
+                        #[tokio::test(start_paused=true)] async fn t() {{ Real::new(recipe).await; }}
+                    }}
+                 }}"
+            ))
+        };
+        assert_eq!(run("LinkedFixture"), Some(4));
+        assert_eq!(run("Script"), None);
+    }
+
+    #[test]
+    fn a_local_site_precedes_a_parent_glob() {
+        let run = |local| {
+            violation(&format!(
+                "mod real {{ pub struct Site {{ fixture: LinkedFixture }} }} use real::Site;
+                 mod tests {{ use super::*; {local}
+                    #[tokio::test(start_paused=true)] async fn t() {{ Site::new(recipe).await; }}
+                 }}"
+            ))
+        };
+        assert_eq!(run("struct Site { script: Script }"), None);
+        assert_eq!(run(""), Some(3));
+    }
+
+    #[test]
+    fn a_debug_macro_evaluates_its_assignment() {
+        let bind = r#"let mut c; dbg!(c = Command::new("git"));"#;
+        assert_eq!(paused(bind), None);
+        assert_eq!(paused(&format!("{bind} c.spawn().unwrap();")), Some(1));
+        assert_eq!(
+            paused(r#"let mut c; format!("{:?}", dbg!(c = Command::new(tool))); c.spawn();"#),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn an_attribute_with_arguments_uses_the_imported_test_macro() {
+        let run = |module| {
+            violation(&format!(
+                "use {module}::test;
+                 #[test(start_paused = true)] fn case() {{ Command::new(tool).status(); }}"
+            ))
+        };
+        assert_eq!(run("other"), None);
+        assert_eq!(run("tokio"), Some(2));
     }
 
     #[test]
