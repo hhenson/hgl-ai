@@ -93,6 +93,7 @@ esac
 
 case "$prompt" in
   *check-tools*)
+    test "$(pwd -P)" = "$base/work/src"
     test "$RUSTUP_HOME" = "$base/.rustup"
     case ":$PATH:" in *":$base/host-cargo/bin:"*) ;; *) exit 9 ;; esac
     ;;

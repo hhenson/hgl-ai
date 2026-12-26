@@ -527,6 +527,11 @@ impl Bound {
         self.doc.try_lock().map_or(true, |d| d.writing.is_some())
     }
 
+    /// Whether the command of its turn has not ended.
+    pub fn runs(&self) -> bool {
+        self.running.is_some() && self.done.is_none()
+    }
+
     fn worker(&self) -> bool {
         matches!(self.seat, Seat::Worker { .. })
     }

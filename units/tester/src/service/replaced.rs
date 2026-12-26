@@ -62,11 +62,16 @@ pub(super) async fn check(h: &dyn Hub, r: &Value, build: &Value) -> Result<()> {
 /// End the run `id` if it is still queued. This write and the one that starts the run
 /// exclude each other. Made twice, it changes nothing more.
 async fn end_queued(h: &dyn Hub, id: &str, why: &str) -> Result<Doc> {
+    let stop = cancel::reason(h, &get(h, id).await?.value).await?;
     amend(h, id, |r| {
         let waits = r["status"] == "queued";
         if waits {
             line::clear(r);
-            not_run(r, why, None);
+            not_run(
+                r,
+                stop.as_deref().unwrap_or(why),
+                stop.as_ref().map(|_| "ended"),
+            );
             r["ended_at"] = utc_stamp(h.clock().now()).into();
         }
         Ok(waits)
@@ -201,6 +206,112 @@ mod tests {
         plan::event(p.connect("tester").as_ref(), "test-a", id, &m, &m.body).unwrap()
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_late_pass_of_a_failed_gate_never_starts_tests() -> Result<()> {
+        let e = Examples::new();
+        let p = Player::new(&e.roots()).unwrap();
+        let h = p.connect("tester");
+        let dir = tempfile::tempdir()?;
+        let w = worker(dir.path());
+        w.start(h.clone()).await?;
+        let build = "20261219-090500-aaaaaa";
+        let reason = "ended: the gate failed on macos-arm64";
+        p.connect("lander")
+            .doc_create(
+                &format!("doc.lander.cancel.{build}"),
+                json!({"id":build,"reason":reason}),
+            )
+            .await?;
+        let late = run(&p, OLD, build, "20261219T090000Z").await;
+        w.submit(h.as_ref(), late).await?;
+        w.drained().await;
+        let r = get(h.as_ref(), OLD).await?.value;
+        assert_eq!(r["reason"], reason);
+        assert_eq!(r["not_run_cause"], "ended");
+        assert!(r["starting"].is_null());
+        assert_eq!(p.hub.stored().len(), 1);
+        assert_eq!(
+            p.hub.stored()[0].decode().unwrap().env.kind,
+            "evt.tester.not_run"
+        );
+        w.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lander_stop_and_completion_at_the_same_instant_settle_once() -> Result<()> {
+        for first in [true, false] {
+            let e = Examples::new();
+            let p = Player::new(&e.roots()).unwrap();
+            let h = p.connect("tester");
+            let root = tempfile::tempdir()?;
+            let w = worker(root.path());
+            w.start(h.clone()).await?;
+            let build = "20261219-090500-aaaaaa";
+            let mut r = run(&p, OLD, build, "20261219T090000Z").await;
+            r["status"] = "running".into();
+            h.doc_create(&key(OLD), r.clone()).await?;
+            let reason = format!("ended: replaced by {}", "a".repeat(40));
+            let example = p
+                .contracts
+                .examples("req.tester.cancel.v1")
+                .unwrap()
+                .0
+                .pop()
+                .unwrap();
+            let mut m = Message::decode(
+                &serde_json::to_vec(&example.value)?,
+                hgl_ai_kit::Place::new("REQ", 1),
+            )
+            .unwrap();
+            m.body = json!({"id":OLD,"reason":reason});
+            let stop = async {
+                p.connect("lander")
+                    .doc_create(
+                        &format!("doc.lander.cancel.{build}"),
+                        json!({"id":build,"reason":reason}),
+                    )
+                    .await?;
+                w.request(h.as_ref(), &m).await?;
+                anyhow::Ok(())
+            };
+            let mut summary: Summary = serde_json::from_value(r.clone())?;
+            summary.status = BuildStatus::Pass;
+            let outcome = Ok(summary);
+            let finish = w.finish(h.as_ref(), OLD, &outcome);
+            if first {
+                w.activate(OLD.into(), |_, _, _, cancel| async move {
+                    cancelled(&cancel).await;
+                });
+                tokio::try_join!(biased; stop, finish)?;
+                let saved = get(h.as_ref(), OLD).await?.value;
+                assert_eq!(saved["status"], "not-run");
+                assert_eq!(saved["reason"], reason);
+            } else {
+                tokio::try_join!(biased; finish, stop)?;
+                assert_eq!(get(h.as_ref(), OLD).await?.value["status"], "pass");
+            }
+            w.request(h.as_ref(), &m).await?;
+            let events: Vec<_> = p
+                .hub
+                .stored()
+                .iter()
+                .map(|m| m.decode().unwrap().env.kind)
+                .collect();
+            if first {
+                assert_eq!(events, ["evt.tester.not_run"]);
+            } else {
+                assert_eq!(events, ["evt.tester.run", "evt.tester.verdict"]);
+            }
+            r["retry_of"] = "20261226-072012-1a477d".into();
+            assert_eq!(cancel::reason(h.as_ref(), &r).await?, None);
+            r["automatic_retry"] = true.into();
+            assert_eq!(cancel::reason(h.as_ref(), &r).await?, Some(reason));
+            w.shutdown().await;
+        }
+        Ok(())
+    }
+
     /// The old run is queued, and the newer build is known. Its run need not be: the
     /// tester can stop at any point after that.
     #[tokio::test(start_paused = true)]
@@ -241,8 +352,11 @@ mod tests {
     /// answer. Meanwhile what the run waited for comes: its place, or another's result.
     #[tokio::test(start_paused = true)]
     async fn a_run_looks_for_a_newer_build_again_after_each_wait() {
-        for result in [false, true] {
-            let e = Examples::new();
+        let e = Examples::new();
+        for (result, waits) in [
+            (false, "waits for a free place"),
+            (true, line::WAITS_FOR_RUN),
+        ] {
             let p = Player::new(&e.roots()).unwrap();
             let h = p.connect("tester");
             let dir = tempfile::tempdir().unwrap();
@@ -266,10 +380,6 @@ mod tests {
             h.doc_create(&key(OLD), old).await.unwrap();
             let mut rows = h.doc_watch(&key(OLD)).await.unwrap();
             w.start(h.clone()).await.unwrap();
-            let waits = match result {
-                true => line::WAITS_FOR_RUN,
-                false => "waits for a free place",
-            };
             loop {
                 let row = rows.next().await.unwrap().unwrap().value;
                 if row["reason"].as_str().is_some_and(|r| r.starts_with(waits)) {
@@ -287,17 +397,21 @@ mod tests {
             drop(place);
             w.drained().await;
             let ended = get(h.as_ref(), OLD).await.unwrap().value;
-            assert_eq!(ended["status"], "not-run", "{ended}");
-            assert!(ended["reason"].as_str().unwrap().starts_with("replaced: "));
+            assert_eq!(ended["status"], "not-run", "{waits}: {ended}");
+            assert!(
+                ended["reason"].as_str().unwrap().starts_with("replaced: "),
+                "{waits}: {ended}"
+            );
             let sent: Vec<_> = p.hub.stored().iter().map(|m| m.decode().unwrap()).collect();
-            assert_eq!(sent.len(), 1, "{sent:?}");
-            assert_eq!(sent[0].env.kind, "evt.tester.not_run");
+            assert_eq!(sent.len(), 1, "{waits}: {sent:?}");
+            assert_eq!(sent[0].env.kind, "evt.tester.not_run", "{waits}");
             w.shutdown().await;
         }
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_build_whose_record_does_not_fit_its_event_replaces_nothing() {
+        let e = Examples::new();
         let edits = [
             ("/id", json!("20261219-090500-cccccc")),
             ("/head", json!("a".repeat(40))),
@@ -307,7 +421,6 @@ mod tests {
             ("/asked/request/env/about/repo", json!("another")),
         ];
         for (field, other) in edits {
-            let e = Examples::new();
             let p = Player::new(&e.roots()).unwrap();
             let h = p.connect("tester");
             let dir = tempfile::tempdir().unwrap();
@@ -329,11 +442,18 @@ mod tests {
             // The same record without the fault counts.
             builder.doc_update(&name, sound, revision).await.unwrap();
             w.note_gate(h.as_ref(), &new).await.unwrap();
-            assert!(why(h.as_ref(), &old, &build).await.unwrap().is_some());
+            assert!(
+                why(h.as_ref(), &old, &build).await.unwrap().is_some(),
+                "{field}: the corrected record should replace the old run"
+            );
             // Nor is a run dropped by the time of a request for another pull request.
             let mut build = build;
             build["asked"]["request"]["env"]["about"]["pr"] = 35.into();
-            assert_eq!(why(h.as_ref(), &old, &build).await.unwrap(), None);
+            assert_eq!(
+                why(h.as_ref(), &old, &build).await.unwrap(),
+                None,
+                "{field}: another pull request should not replace the old run"
+            );
         }
     }
 

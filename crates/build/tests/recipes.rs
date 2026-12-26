@@ -698,16 +698,11 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
             "core-doc-examples"
         ]
     );
-    assert!(
-        !linux
-            .iter()
-            .find(|s| s.name == "test")
-            .unwrap()
-            .run_for(Platform::Linux)
-            .unwrap()
-            .contains("opt-level"),
-        "linux test keeps ci.yml's command"
-    );
+    // The compiler's own crates run at opt-level 1; the dependencies as in ci.yml.
+    let test = linux.iter().find(|s| s.name == "test").unwrap();
+    let test = test.run_for(Platform::Linux).unwrap();
+    assert!(test.contains("--config profile.dev.opt-level=1 "), "{test}");
+    assert_eq!(test.matches("opt-level").count(), 1, "{test}");
 
     let mac = r.plan(Platform::Macos, None).unwrap();
     assert_eq!(

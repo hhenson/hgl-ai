@@ -1,10 +1,17 @@
 //! Request recovery through the kit's reply and settlement boundary.
+use super::stated::until;
 use super::*;
 use chrono::Duration;
+use hgl_ai_kit::Revisions;
 
 const RUN: &str = "req.tester.run.v1";
 const LOG: &str = "req.tester.log.v1";
 const AGAIN: &str = "req.tester.again.v1";
+
+async fn assert_published_pass(mut writes: Revisions) {
+    let published = until(&mut writes, |run| run["published"] == true).await;
+    assert_eq!(published["status"], "pass");
+}
 
 enum RunWatch {
     Visible,
@@ -127,13 +134,7 @@ async fn held_recovery(watch: RunWatch) {
         .doc_watch(&format!("doc.tester.run.{later}"))
         .await
         .unwrap();
-    let published = writes
-        .filter(|d| std::future::ready(d.as_ref().unwrap().value["published"] == true))
-        .next()
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(published.value["status"], "pass");
+    assert_published_pass(writes).await;
     w.drained().await;
     assert_eq!(events(&p, "note.test").len(), 2);
     assert_eq!(
@@ -242,13 +243,7 @@ async fn held_historical_binding_allows_kit_replies_and_later_recovery() {
     held.reached().await;
     let mut service = serve(h.clone(), &e, &w).await;
     check_log(&mut p, &mut service, h.as_ref()).await;
-    let published = writes
-        .filter(|d| std::future::ready(d.as_ref().unwrap().value["published"] == true))
-        .next()
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(published.value["status"], "pass");
+    assert_published_pass(writes).await;
     assert_eq!(events(&p, "evt.tester.run")[0].body["run"], later);
     held.open();
     w.finish_discovery().await;
@@ -336,13 +331,7 @@ async fn startup_retries_one_unreadable_binding_without_blocking_other_runs() {
         p.clock.advance(Duration::seconds(1));
         read.reached().await;
         read.open();
-        let published = writes
-            .filter(|d| std::future::ready(d.as_ref().unwrap().value["published"] == true))
-            .next()
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(published.value["status"], "pass");
+        assert_published_pass(writes).await;
         w.drained().await;
         assert_eq!(
             events(&p, "note.test").len(),
@@ -427,13 +416,7 @@ async fn abandoned_intents_allow_late_commit_without_consumer_capacity() {
     let writes = h.doc_watch(&key).await.unwrap();
     h.doc_create(name, saved).await.unwrap();
     p.clock.advance(Duration::seconds(2));
-    let published = writes
-        .filter(|d| std::future::ready(d.as_ref().unwrap().value["published"] == true))
-        .next()
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(published.value["status"], "pass");
+    assert_published_pass(writes).await;
     w.drained().await;
     w.shutdown().await;
     assert_eq!(crate::service::records(h.as_ref()).await.unwrap().len(), 1);
@@ -545,13 +528,7 @@ async fn restart_bound(contract: &str, fault: RestartCut) {
                 h.doc_create(&binding, saved.clone()).await.unwrap();
             }
             p.clock.advance(Duration::seconds(1));
-            let published = writes
-                .filter(|d| std::future::ready(d.as_ref().unwrap().value["published"] == true))
-                .next()
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(published.value["status"], "pass");
+            assert_published_pass(writes).await;
         }
         w.drained().await;
         w.shutdown().await;
@@ -608,13 +585,7 @@ async fn restart_recovers_a_renewal_of_an_expired_binding() {
         .await
         .unwrap();
     p.clock.advance(Duration::seconds(1));
-    let published = writes
-        .filter(|d| std::future::ready(d.as_ref().unwrap().value["published"] == true))
-        .next()
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(published.value["status"], "pass");
+    assert_published_pass(writes).await;
     w.drained().await;
     w.shutdown().await;
     assert_eq!(events(&p, "evt.tester.run").len(), 2);

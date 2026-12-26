@@ -19,7 +19,7 @@ use hgl_ai_release::{
     prepare::Preparer,
     revoked::{self, Rules},
     run::Run,
-    service,
+    schema, service,
     sources::Absent,
     sync::Syncer,
     way,
@@ -31,7 +31,7 @@ mod inputs;
 use inputs::CONTRACTS;
 
 /// The units whose contracts the player reads: this one's, and what it consumes.
-const UNITS: [&str; 10] = [
+const UNITS: [&str; 11] = [
     "common",
     "release",
     "scheduler",
@@ -42,6 +42,7 @@ const UNITS: [&str; 10] = [
     "builder",
     "tester",
     "coordinator",
+    "owner",
 ];
 
 /// The kit's player reads a directory: the contracts of `UNITS` and the unit's manifest.
@@ -154,5 +155,27 @@ fn every_example_of_the_landers_settings_is_read_as_the_contract_says() {
     examples_of("lander", "file.lander.landing.v1", |value| {
         // TOML has no null, so an example with one is no such file.
         revoked::read(&toml::to_string(value)?).map(drop)
+    });
+}
+
+#[test]
+fn every_example_of_a_question_is_read_as_the_contract_says() {
+    examples("evt.release.question.v1", |value| {
+        anyhow::ensure!(
+            schema::accepts("evt.release.question.v1", &value["body"]),
+            "refused"
+        );
+        Ok(())
+    });
+}
+
+#[test]
+fn every_example_of_an_owner_answer_is_read_as_the_contract_says() {
+    examples_of("owner", "evt.owner.answer.v1", |value| {
+        anyhow::ensure!(
+            schema::accepts("evt.owner.answer.v1", &value["body"]),
+            "refused"
+        );
+        Ok(())
     });
 }

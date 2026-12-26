@@ -1,0 +1,15 @@
+{
+  "env": {
+    "id": "cancel-tester-3",
+    "kind": "req.tester.cancel",
+    "v": 1,
+    "time": "20261226T082300Z",
+    "sender": "lander",
+    "until": "20261226T082800Z",
+    "reply": "_INBOX.lander.tester3"
+  },
+  "body": {
+    "id": "20261226-082000-abc013",
+    "reason": "failed"
+  }
+}

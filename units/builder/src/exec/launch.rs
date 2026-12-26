@@ -962,17 +962,7 @@ impl Launch {
         r
     }
 
-    fn capped(
-        mut self,
-        cmd: &Command,
-        spec: CapSpec,
-        stdout: Stdio,
-        stderr: Box<dyn io::Write + Send>,
-        cancel: &Cancel,
-        mut r: StepRun,
-    ) -> StepRun {
-        use std::io::Write;
-        use std::os::unix::process::CommandExt;
+    fn cap_command(&self, spec: &CapSpec) -> Command {
         #[cfg(all(test, feature = "integration"))]
         let mut command = Command::new(
             std::path::Path::new("tests/support/cap")
@@ -997,12 +987,31 @@ impl Launch {
             command.arg("--no-address-limit");
         }
         mark_pooled(&mut command, spec.pooled);
+        self.cap_paths(&mut command);
+        command
+    }
+
+    fn cap_paths(&self, command: &mut Command) {
         for root in &self.roots {
             command.arg("--writable").arg(root);
         }
         for root in &self.readable {
             command.arg("--readable").arg(root);
         }
+    }
+
+    fn capped(
+        mut self,
+        cmd: &Command,
+        spec: CapSpec,
+        stdout: Stdio,
+        stderr: Box<dyn io::Write + Send>,
+        cancel: &Cancel,
+        mut r: StepRun,
+    ) -> StepRun {
+        use std::io::Write;
+        use std::os::unix::process::CommandExt;
+        let mut command = self.cap_command(&spec);
         // Only cap writes its result stream. Redirect in a trusted shell
         // before exec, so even a detached child cannot inherit this pipe.
         command.args(["--", "/bin/sh", "-c"]);

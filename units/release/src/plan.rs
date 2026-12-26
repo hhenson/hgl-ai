@@ -38,7 +38,7 @@ fn all(items: &[impl AsRef<str>]) -> String {
     }
 }
 
-/// The steps up to the question: they publish nothing.
+/// The steps before publishing: they publish nothing.
 pub fn before(r: &Entry) -> Vec<Step> {
     let mut steps = vec![
         step("version", version(r)),
@@ -48,7 +48,10 @@ pub fn before(r: &Entry) -> Vec<Step> {
             "reviews",
             "every landing since the last release has its review",
         ),
-        step("blockers", "no open issue has the label release-blocker"),
+        step(
+            "blockers",
+            "no open P1 bug or issue with the label release-blocker",
+        ),
         step("sync", "GitHub's main is brought up to the cut"),
     ];
     if r.rehearsal == Rehearsal::Branch {
@@ -59,19 +62,28 @@ pub fn before(r: &Entry) -> Vec<Step> {
         steps.push(step("rehearsal", what));
     }
     steps.push(step(
+        "recheck",
+        "the cut is on main, the proofs and reviews are in force, no open P1 bug or \
+         release-blocker, the version is free; with approval none and nothing missing, \
+         publishing starts here",
+    ));
+    steps.push(step(
         "question",
-        "the owner is asked once, for this version and this commit",
+        "asked of the owner once, for this version and this commit, only where approval is owner \
+         or override publish goes with something missing",
     ));
     steps
 }
 
-/// The steps after the owner's yes, with no further question.
+/// The steps that publish, once every proof holds (and after the owner's yes where asked),
+/// with no further question.
 pub fn after(r: &Entry) -> Vec<Step> {
     let workflows = r.how.workflows();
     let mut steps = vec![
         step(
             "recheck",
-            "the cut is on main, the proofs are in force, nothing blocks, the version is free",
+            "checked again before the tag: the cut is on main, the proofs and reviews are in \
+             force, no open P1 bug or release-blocker, the version is free",
         ),
         step("tag", format!("{} on GitHub, on the cut", r.how.tag())),
     ];
@@ -281,8 +293,8 @@ pub fn of(r: &Entry) -> (Value, String) {
         writeln!(text, "  {what}: {value}").unwrap();
     }
     for (title, steps) in [
-        ("before the question; nothing is published", &before),
-        ("after the owner's yes", &after),
+        ("before publishing; nothing is published", &before),
+        ("publishing", &after),
     ] {
         writeln!(text, "  {title}:").unwrap();
         for step in steps {

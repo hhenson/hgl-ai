@@ -553,8 +553,8 @@ pub struct Summary {
     pub admission: Option<AdmissionWait>,
 }
 
-/// Which limit holds a step at the builder's step pool (hgl-ai#2904). Idle cores
-/// size a step's jobs but never hold it.
+/// Which limit holds a step at the builder's step pool (hgl-ai#2904). Processor grants
+/// remain charged through completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AdmissionBlock {
@@ -587,6 +587,17 @@ impl AdmissionBlock {
 /// limit and may give a fixed CPU share), or no running step's RSS could be read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdmissionWait {
+    /// Other ready steps in this build waiting for admission, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub other_jobs: BTreeMap<String, usize>,
+    /// Jobs held at admission, keyed by run ID and step name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub held_jobs: BTreeMap<String, usize>,
+    /// Unassigned processors when a shortage of jobs pauses admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_jobs: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<usize>,
     pub step: String,
     pub reason: AdmissionBlock,
     /// What the step asks for.

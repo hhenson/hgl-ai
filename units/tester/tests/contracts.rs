@@ -178,9 +178,14 @@ async fn build_documents() {
             let (lane, contracts) = (lane.clone(), contracts.clone());
             async move {
                 let doc = hub.doc_get(&name).await.unwrap().unwrap();
-                if name.starts_with("doc.rules.") {
+                if !name.starts_with("doc.builder.build.") {
                     let mut contracts = contracts.lock().unwrap();
-                    let errors = contracts.check_value("doc.rules.v2", &doc.value);
+                    let contract = if name.starts_with("doc.rules.") {
+                        "doc.rules.v2"
+                    } else {
+                        "doc.lander.cancel.v1"
+                    };
+                    let errors = contracts.check_value(contract, &doc.value);
                     return errors.is_empty().then_some(()).ok_or(errors.join(", "));
                 }
                 lane.check_build(&name, &doc.value)

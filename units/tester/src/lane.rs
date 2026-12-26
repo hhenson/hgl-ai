@@ -359,10 +359,17 @@ impl Lane {
         Self::with_method(cfg, Method::detect())
     }
     pub fn with_method(cfg: Settings, method: Method) -> Result<Self> {
+        Self::with_processors(cfg, method, std::thread::available_parallelism()?.get())
+    }
+    pub(crate) fn with_processors(
+        cfg: Settings,
+        method: Method,
+        processors: usize,
+    ) -> Result<Self> {
         ensure!(hgl_ai_kit::hub::is_host(&cfg.host), "invalid host");
         // Also without a pool, so that turning it on later cannot stop the start.
         let ram = driver::admission::physical_memory()?;
-        let followed = Arc::new(Followed::new(&cfg, ram).map_err(anyhow::Error::msg)?);
+        let followed = Arc::new(Followed::new(&cfg, ram, processors).map_err(anyhow::Error::msg)?);
         let rustup = cfg.figures.rustup_check(|name| std::env::var(name).ok());
         tracing::info!(check = %rustup.line(), "toolchain of the steps");
         fs::create_dir_all(&cfg.root)?;
@@ -381,8 +388,9 @@ impl Lane {
                 #[cfg(target_os = "macos")]
                 crate::exec::record::Records::new(records.clone()),
                 cfg.resources.concurrency,
+                processors,
                 &cfg.root.join("ledger"),
-                move || figures.read().rules,
+                move || figures.read().rules.clone(),
             )?)
         } else {
             None
@@ -473,7 +481,7 @@ impl Lane {
     }
     /// The step figures in force by name, and the bytes of the pool, if there is one.
     pub(crate) fn step_figures(&self) -> (Value, Option<u64>) {
-        let rules = self.in_force_now().rules;
+        let rules = self.in_force_now().rules.clone();
         let pool = self.admission.as_ref().map(|_| rules.total);
         (rules.report(), pool)
     }
@@ -539,6 +547,20 @@ impl Lane {
             Some(why) => bail!(why),
         }
     }
+    fn check_jobs(&self, recipe: &Recipe) -> Result<()> {
+        let platform = crate::build::Platform::current().context("unknown tester platform")?;
+        self.in_force_now()
+            .rules
+            .check_recipe(
+                recipe,
+                platform,
+                std::env::consts::ARCH,
+                self.followed.processors,
+            )
+            .map_err(anyhow::Error::msg)?;
+        Ok(())
+    }
+
     /// A build's own test recipe alone, without the pack around it.
     pub async fn recipe(&self, h: &dyn Hub, b: &Value) -> Result<Recipe> {
         let mut text = Vec::new();
@@ -558,6 +580,7 @@ impl Lane {
             if text.len() as u64 == size {
                 let recipe = Recipe::parse(std::str::from_utf8(&text)?)?;
                 check_owner(&recipe, b)?;
+                // Nightly selection reads metadata. Prepare validates the execution host.
                 return Ok(recipe);
             }
         }
@@ -815,6 +838,7 @@ impl Lane {
             crate::recipe::read(&pack.join("tests.toml")).context("unusable packed tests.toml")?;
         let mut recipe = Recipe::parse(&text)?;
         check_owner(&recipe, r)?;
+        self.check_jobs(&recipe)?;
         let only = crate::plan::selectors(r)?;
         if let Some(names) = &only {
             for name in names {
@@ -828,6 +852,17 @@ impl Lane {
                     )?);
                 }
             }
+        }
+        if self.admission.is_none() {
+            self.in_force_now()
+                .rules
+                .set_jobs(
+                    &mut recipe,
+                    crate::build::Platform::current().context("unknown tester platform")?,
+                    std::env::consts::ARCH,
+                    self.followed.processors,
+                )
+                .map_err(anyhow::Error::msg)?;
         }
         let figures = self.figures();
         let (taken, rustup_home) = figures.taken_over(|name| std::env::var(name).ok());
@@ -852,6 +887,7 @@ impl Lane {
         };
         let opts = driver::Options {
             admission: self.admission.as_ref().map(|h| h.build()),
+            serial_processors: self.admission.is_none().then_some(self.followed.processors),
             measured_as: peaks::scope(r),
             release: r["kind"] == "release",
             times: crate::plan::times(&r["times"])?,
@@ -1014,7 +1050,7 @@ fn a_build_is_judged_by_the_programs_own_contracts_not_by_a_named_directory() {
 }
 
 #[test]
-fn a_job_floor_out_of_range_stops_the_start_with_and_without_a_pool() {
+fn a_job_count_out_of_range_stops_the_start_with_and_without_a_pool() {
     let root = tempfile::tempdir().unwrap();
     let start = |resources: Value| {
         let cfg = json!({"host":"test-a","root":root.path(),
@@ -1022,14 +1058,14 @@ fn a_job_floor_out_of_range_stops_the_start_with_and_without_a_pool() {
         Lane::with_method(serde_json::from_value(cfg).unwrap(), Method::Rlimit)
     };
     for resources in [
-        json!({"step_min_jobs":1025}),
-        json!({"step_min_jobs":1025,"concurrency":0}),
-        json!({"step_min_jobs":1025,"concurrency":1}),
+        json!({"step_jobs":1025}),
+        json!({"step_jobs":1025,"concurrency":0}),
+        json!({"step_jobs":1025,"concurrency":1}),
     ] {
         let e = start(resources.clone()).err().unwrap().to_string();
-        assert!(e.contains("resources.step_min_jobs"), "{resources}: {e}");
+        assert!(e.contains("resources.step_jobs"), "{resources}: {e}");
     }
-    assert!(start(json!({"step_min_jobs":1024})).is_ok());
+    assert!(start(json!({"step_jobs":1})).is_ok());
 }
 
 #[test]
@@ -1185,6 +1221,44 @@ mod piece_tests {
 
     const BUILD: &str = "20261219-110000-abcdef";
     const PATH: &str = "artifacts/build/tests.tar";
+
+    #[tokio::test(start_paused = true)]
+    async fn nightly_inspection_can_skip_an_oversized_daytime_test() {
+        let (memory, _) = MemoryHub::scripted();
+        memory
+            .rights(&toml::from_str(include_str!("../../../contracts/builder/hub.toml")).unwrap());
+        let builder = memory.connect(&memory.identity_of("builder", "test-a"));
+        let h = memory.connect(&memory.identity_of("tester", "test-a"));
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = json!({"host":"test-a","root":dir.path()});
+        let lane =
+            Lane::with_processors(serde_json::from_value(cfg).unwrap(), Method::Rlimit, 2).unwrap();
+        let build = json!({"id":BUILD,"host":"test-a","repo":"demo"});
+        let mut asks = builder.requests("builder").await.unwrap();
+        let serve = async {
+            let d = asks.next().await.unwrap().unwrap();
+            let m = d.message.clone().unwrap();
+            let text = "repo='demo'\n[[step]]\nname='day'\nrun='test'\njobs=3";
+            let value = json!({"size":text.len(),"mode":0o644,"data":STANDARD.encode(text)});
+            builder
+                .answer(&m, Reply::value(value).body(&m.env.id))
+                .await
+                .unwrap();
+            d.ack().await.unwrap();
+        };
+        let (read, ()) = tokio::join!(lane.recipe(&h, &build), serve);
+        let recipe = read.unwrap();
+        assert!(!driver::has_night_tests(
+            &recipe,
+            crate::build::Platform::current().unwrap()
+        ));
+        assert!(
+            lane.check_jobs(&recipe)
+                .unwrap_err()
+                .to_string()
+                .contains("2 processors")
+        );
+    }
 
     /// hgl-ai#3940
     #[tokio::test(start_paused = true)]

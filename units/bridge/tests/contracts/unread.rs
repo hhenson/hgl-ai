@@ -3,6 +3,9 @@ use super::*;
 use hgl_ai_kit::Hub;
 use std::sync::Arc;
 
+#[path = "renew.rs"]
+mod renew;
+
 fn desk() -> Value {
     json!({"kind":"control","name":"desk"})
 }

@@ -136,62 +136,42 @@ impl Capacity {
             .saturating_sub(expected.saturating_sub(before.min(after)));
         self.cores = self.cores.saturating_sub(jobs);
     }
-
-    /// The idle cores at dispatch, shared by the groups `starting` together.
-    /// The grant is fixed for the step's life, so `min_jobs` keeps a long step
-    /// from holding the busy moment's share after its siblings end
-    /// (hgl-ai#3076), and `least` does so for a step without it. Memory still
-    /// bounds it.
-    pub fn jobs(self, step: &Step, starting: usize, least: usize) -> usize {
-        let floor = step.min_jobs.map_or(least, |n| n as usize).max(1);
-        let cores = (self.cores / starting).max(floor);
-        if step.memory_per_job_mib.is_none() {
-            return cores;
-        }
-        let budget = step
-            .job_budget_mib
-            .map_or(step.memcap_bytes(), |mib| u64::from(mib) << 20);
-        cores
-            .min((self.bytes.min(budget) / step.job_bytes()) as usize)
-            .max(1)
-    }
 }
 
 /// Return the CMake limit exported to native build scripts.
 pub(super) fn bound_jobs(max: usize, env: &mut Vec<(String, String)>) -> usize {
-    let mut bound = |name: &str| {
-        let jobs = env
-            .iter()
-            .rev()
-            .find(|(k, _)| k == name)
-            .and_then(|(_, v)| v.parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(max)
-            .min(max);
-        env.retain(|(k, _)| k != name);
-        env.push((name.into(), jobs.to_string()));
-        jobs
-    };
-    bound("CARGO_BUILD_JOBS");
-    bound("RUST_TEST_THREADS");
-    bound("CMAKE_BUILD_PARALLEL_LEVEL")
+    // The processor grant sets Cargo and the test runner. A narrower
+    // CMake limit for native build scripts is reported separately.
+    env.retain(|(key, _)| !matches!(key.as_str(), "CARGO_BUILD_JOBS" | "RUST_TEST_THREADS"));
+    env.push(("CARGO_BUILD_JOBS".into(), max.to_string()));
+    env.push(("RUST_TEST_THREADS".into(), max.to_string()));
+    let name = "CMAKE_BUILD_PARALLEL_LEVEL";
+    let jobs = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == name)
+        .and_then(|(_, v)| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(max)
+        .min(max);
+    env.retain(|(k, _)| k != name);
+    env.push((name.into(), jobs.to_string()));
+    jobs
 }
 
-/// Remote executors keep their defaults. Only the CMake invocations which
-/// consume a concrete job budget need a fallback on those lanes.
-pub(super) fn unpooled(step: &Step, local: bool, env: &mut Vec<(String, String)>) {
-    let Some(mib) = step.job_budget_mib else {
-        return;
-    };
-    let jobs = ((u64::from(mib) << 20) / step.job_bytes()) as usize;
-    if local {
-        bound_jobs(
-            jobs.min(std::thread::available_parallelism().map_or(1, usize::from)),
-            env,
-        );
-    } else if !env.iter().any(|(k, _)| k == "CMAKE_BUILD_PARALLEL_LEVEL") {
+/// Service lanes have already resolved the recipe against the host.
+pub(super) fn unpooled(step: &Step, env: &mut Vec<(String, String)>) -> Option<usize> {
+    if let Some(jobs) = step.jobs.or(step.min_jobs) {
+        let cmake = bound_jobs(jobs as usize, env);
+        return (cmake < jobs as usize).then_some(cmake);
+    } else if let Some(mib) = step.job_budget_mib
+        && !env.iter().any(|(k, _)| k == "CMAKE_BUILD_PARALLEL_LEVEL")
+    {
+        // A standalone remote command may only have a native build budget.
+        let jobs = (u64::from(mib) << 20) / step.job_bytes();
         env.push(("CMAKE_BUILD_PARALLEL_LEVEL".into(), jobs.to_string()));
     }
+    None
 }
 
 #[cfg(test)]
@@ -286,56 +266,13 @@ mod tests {
         assert!(Capacity::linux(8, 0, "MemFree: 99 kB").is_err());
     }
 
-    /// hgl-ai#3076: a gate starting eight groups on a busy host gave each two
-    /// jobs, and the longest then ran alone with two.
-    #[test]
-    fn a_step_keeps_its_fewest_jobs_on_a_busy_host_while_memory_allows() {
-        let step = |fields: &str| {
-            crate::recipe::Recipe::parse(&format!(
-                "repo='demo'\n[[step]]\nname='test'\nrun='true'\nmemcap_gb=8\n{fields}"
-            ))
-            .unwrap()
-            .steps
-            .remove(0)
-        };
-        let granted = |step: &Step, cores, gib: u64, starting, least| {
-            let free = Capacity {
-                bytes: gib << 30,
-                cores,
-                since: None,
-            };
-            free.jobs(step, starting, least)
-        };
-        let jobs = |step: &Step, cores, gib, starting| granted(step, cores, gib, starting, 2);
-        let plain = step("memory_per_job_mib=512\njob_budget_mib=6144");
-        let long = step("memory_per_job_mib=512\njob_budget_mib=6144\nmin_jobs=8");
-        for (cores, starting, before, after) in [
-            (17, 8, 2, 8),    // a measured Mac gate
-            (0, 1, 2, 8),     // no idle core at all
-            (80, 8, 10, 10),  // the idle share is already larger
-            (128, 1, 12, 12), // the job budget still bounds it
-        ] {
-            assert_eq!(jobs(&plain, cores, 64, starting), before, "{cores}");
-            assert_eq!(jobs(&long, cores, 64, starting), after, "{cores}");
-        }
-        // The host's setting is the floor of a step that names none.
-        for (least, floor) in [(0, 1), (1, 1), (4, 4), (1024, 12)] {
-            assert_eq!(granted(&plain, 0, 64, 8, least), floor, "{least}");
-            assert_eq!(granted(&long, 0, 64, 8, least), 8, "{least}");
-        }
-        // Free memory wins over the setting, down to the one job admission needs.
-        for (gib, granted) in [(4, 8), (3, 6), (1, 2), (0, 1)] {
-            assert_eq!(jobs(&long, 0, gib, 8), granted, "{gib} GiB");
-        }
-    }
-
     #[test]
     fn remote_cargo_defaults_survive_and_sdk_scripts_receive_a_budget() {
         let recipe = compiler_recipe();
         for name in ["test", "clippy", "sdk-plain", "sdk-sanitize"] {
             let step = recipe.steps.iter().find(|s| s.name == name).unwrap();
             let mut env = Vec::new();
-            unpooled(step, false, &mut env);
+            unpooled(step, &mut env);
             assert!(
                 !env.iter()
                     .any(|(k, _)| k == "CARGO_BUILD_JOBS" || k == "RUST_TEST_THREADS")

@@ -94,3 +94,36 @@ Copied from v2 at `96f595fd` (with shared kit adaptor from `4426287d`).
 - `src/kimi/mod.rs`: `default_program` from `runtime_program` of `crates/seats/src/lib.rs`.
 - `tests/seat.rs`, `tests/examples/mod.rs`, `tests/stand-in/kimi`: contract player tests
   and integration tests with a stand-in CLI (no real CLI, sign-in or fleet login).
+
+The v2 role tests are covered here at the adaptor boundary:
+
+- `kimi_print_turn_resumes_after_bridge_restart` supplies the prompt, cwd, model,
+  effort, and resume cases. The stand-in runs in a fresh adaptor process on each
+  call. Bridge restart, the turn lock, bus acknowledgement, and saved task
+  families belong to the role.
+- `kimi_seat_without_usage_kimi_refuses_to_start` supplies the missing usage
+  configuration case. The bridge startup refusal and dead-letter routing belong
+  to the role.
+- `kimi_print_quota_refusal_uses_the_next_binding` supplies the quota result and
+  diagnostic redaction cases. Selecting the next binding and sending the notice
+  belong to the role.
+
+The command frame changes from `seat-claude` are:
+
+- `src/cli.rs` removes the pasted-code reader and lets the kit read a device-login
+  request from stdin. The dispatch parser can be supplied by tests to keep their
+  home directory disposable.
+- `src/commands.rs` uses the configured native account for login, run, usage,
+  and binding operations. The device flow emits a code without accepting pasted
+  input. Describe reports that separate login directories are unavailable.
+  Health checks the native login and binding storage in place of Claude's
+  per-account login and renewal staging. Session commands use Kimi's transcript
+  and model tags, with levels above task-only gated on real CLI proof.
+- The test layout retains the embedded contract examples and substitutes the
+  Kimi stand-in and fixtures. Tests for Claude's pasted sign-in, renewal staging,
+  and login-directory capabilities give way to device sign-in, native account
+  validation, and Kimi's run and session behavior.
+
+The Kimi-specific device login, binding setup, transcript transfer and retention
+are new because the v2 adaptor has no implementation of those v3 commands. The
+usage transport connects the moved v2 usage mapping to the standalone command.

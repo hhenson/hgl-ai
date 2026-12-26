@@ -176,6 +176,41 @@ async fn worker(root: &std::path::Path) -> Worker {
 }
 
 #[tokio::test(start_paused = true)]
+async fn lander_ends_a_queued_build_once_without_a_verdict() -> Result<()> {
+    let (memory, h) = hub();
+    let root = tempfile::tempdir()?;
+    let worker = worker(root.path()).await;
+    let _permit = worker.slots.acquire().await?;
+    let reason = "ended: the gate failed on macos-arm64";
+    let body = json!({"id":FIRST,"reason":reason});
+    let mut r = record(FIRST, "queued");
+    r["head"] = "1".repeat(40).into();
+    r["purpose"] = "gate".into();
+    r["asked"] = json!({"request":{"env":{"sender":"lander"},"body":{"id":FIRST}}});
+    h.doc_create(&key(FIRST), r).await?;
+    worker.dispatch(h.clone(), FIRST.into());
+    let mut m = message(&body);
+    m.env.kind = "req.builder.cancel".into();
+    m.env.v = 1;
+    m.env.sender = "lander".into();
+    let lander = memory.connect("lander");
+    lander
+        .doc_create(&format!("doc.lander.cancel.{FIRST}"), body)
+        .await?;
+    worker.request(h.clone(), &m).await?;
+    worker.drained().await;
+    let ended = get(h.as_ref(), FIRST).await?;
+    assert_eq!(ended.value["status"], "not-run");
+    assert_eq!(ended.value["reason"], reason);
+    assert_eq!(ended.value["not_run_cause"], "ended");
+    worker.request(h.clone(), &m).await?;
+    assert_eq!(get(h.as_ref(), FIRST).await?.revision, ended.revision);
+    m.env.sender = "bridge.host-a".into();
+    assert!(worker.request(h, &m).await.is_err());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn end_cancels_a_queued_build_even_with_every_slot_taken() {
     let (_hub, h) = hub();
     let root = tempfile::tempdir().unwrap();
@@ -379,6 +414,26 @@ fn message(body: &Value) -> Message {
     let m = json!({"env":{"id":"ask","v":2,"kind":"req.builder.override",
         "time":"20261218T172001Z","sender":"operator"},"body":body});
     Message::decode(m.to_string().as_bytes(), hgl_ai_kit::Place::new("REQ", 1)).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_build_ending_while_waiting_drops_its_admission_report() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let mut row = record(FIRST, "running");
+    row["admission"] = json!({"step":"test","jobs":8,"reason":"paused",
+        "pool_bytes":1024,"request_bytes":512,"held_jobs":{"other/compile":4}});
+    h.doc_create(&key(FIRST), row).await.unwrap();
+    let running = get(h.as_ref(), FIRST).await.unwrap();
+    let answer = serde_json::from_value(record(FIRST, "not-run")).unwrap();
+    worker
+        .complete(h.as_ref(), running, answer, &Cancel::default())
+        .await
+        .unwrap();
+    let ended = get(h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(ended["status"], "not-run");
+    assert!(ended.get("admission").is_none(), "{ended}");
 }
 
 /// hgl-ai#3028, item 1
