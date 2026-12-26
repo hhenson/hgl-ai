@@ -14,7 +14,12 @@ pub struct Builder {
     pub step_pool_gib: Option<u32>,
     pub step_reserve_gib: Option<u32>,
     pub step_backfill_seconds: Option<u32>,
-    pub step_min_jobs: Option<u32>,
+    // Accept old host files during rollout. Never publish or apply the retired floor.
+    #[serde(rename = "step_min_jobs", skip_serializing)]
+    pub _legacy_step_min_jobs: Option<u32>,
+    pub step_jobs: Option<u32>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub jobs_by_step: std::collections::BTreeMap<String, u32>,
     pub step_peak_runs: Option<u32>,
     pub step_peak_margin_percent: Option<u32>,
     pub step_peak_margin_mib: Option<u32>,

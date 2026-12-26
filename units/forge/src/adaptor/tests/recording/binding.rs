@@ -1025,8 +1025,8 @@ async fn ours_requires_a_served_row_and_configured_repository() {
     assert_eq!(writer, 9);
     // A configured row without a matching repository is not ours.
     assert!(ready::ours(&ingress, "missing").is_none());
-    // A repository without a row is not ours.
-    assert!(ready::ours(&ingress, "other").is_none());
+    // A configured repository without a row is not ours.
+    assert!(ready::ours(&unlisted(&bus, &state), "demo").is_none());
     // A followed-only repository is not ours, even with a row and a repository.
     Arc::get_mut(&mut ingress).unwrap().rows = following(&["demo"]);
     assert!(ready::ours(&ingress, "demo").is_none());

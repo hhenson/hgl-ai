@@ -962,31 +962,42 @@ impl Launch {
         r
     }
 
-    /// What `cap` is told before `--`: the memory, the times and the writable and readable paths.
-    fn cap_options(&self, spec: &CapSpec) -> Vec<std::ffi::OsString> {
-        let mut options: Vec<std::ffi::OsString> = vec![
-            format!("{}B", spec.mem_bytes).into(),
-            "--profile".into(),
-            self.profile.name().into(),
-        ];
+    fn cap_command(&self, spec: &CapSpec) -> Command {
+        #[cfg(all(test, feature = "integration"))]
+        let mut command = Command::new(
+            std::path::Path::new("tests/support/cap")
+                .canonicalize()
+                .unwrap(),
+        );
+        #[cfg(not(all(test, feature = "integration")))]
+        let mut command =
+            Command::new(std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into()));
+        command
+            .arg(format!("{}B", spec.mem_bytes))
+            .args(["--profile", self.profile.name()]);
         if let Some(time) = spec.time {
-            options.push("--time".into());
-            options.push(format!("{}s", time.as_secs().max(1)).into());
+            command
+                .arg("--time")
+                .arg(format!("{}s", time.as_secs().max(1)));
         }
-        options.push("--kill-after".into());
-        options.push(format!("{}s", spec.kill_after.as_secs()).into());
+        command
+            .arg("--kill-after")
+            .arg(format!("{}s", spec.kill_after.as_secs()));
         if !spec.address_limit {
-            options.push("--no-address-limit".into());
+            command.arg("--no-address-limit");
         }
+        mark_pooled(&mut command, spec.pooled);
+        self.cap_paths(&mut command);
+        command
+    }
+
+    fn cap_paths(&self, command: &mut Command) {
         for root in &self.roots {
-            options.push("--writable".into());
-            options.push(root.into());
+            command.arg("--writable").arg(root);
         }
         for root in &self.readable {
-            options.push("--readable".into());
-            options.push(root.into());
+            command.arg("--readable").arg(root);
         }
-        options
     }
 
     fn capped(
@@ -1000,17 +1011,7 @@ impl Launch {
     ) -> StepRun {
         use std::io::Write;
         use std::os::unix::process::CommandExt;
-        #[cfg(all(test, feature = "integration"))]
-        let mut command = Command::new(
-            std::path::Path::new("tests/support/cap")
-                .canonicalize()
-                .unwrap(),
-        );
-        #[cfg(not(all(test, feature = "integration")))]
-        let mut command =
-            Command::new(std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into()));
-        command.args(self.cap_options(&spec));
-        mark_pooled(&mut command, spec.pooled);
+        let mut command = self.cap_command(&spec);
         // Only cap writes its result stream. Redirect in a trusted shell
         // before exec, so even a detached child cannot inherit this pipe.
         command.args(["--", "/bin/sh", "-c"]);

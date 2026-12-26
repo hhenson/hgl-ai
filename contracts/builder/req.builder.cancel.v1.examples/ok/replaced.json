@@ -1,0 +1,15 @@
+{
+  "env": {
+    "id": "cancel-builder-2",
+    "kind": "req.builder.cancel",
+    "v": 1,
+    "time": "20261226T082300Z",
+    "sender": "lander",
+    "until": "20261226T082800Z",
+    "reply": "_INBOX.lander.builder2"
+  },
+  "body": {
+    "id": "20261226-082000-abc002",
+    "reason": "ended: replaced by aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+}

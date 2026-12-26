@@ -13,6 +13,8 @@ pub(super) struct Change {
 #[derive(Clone, PartialEq)]
 struct Rows {
     steps: Value,
+    waiting_jobs: Value,
+    held_jobs: Value,
     total: Option<u32>,
 }
 
@@ -20,6 +22,8 @@ impl Rows {
     fn of(s: &Summary, roots: &[&std::path::Path]) -> Self {
         Self {
             steps: json!(crate::summary::shared(s, roots).steps),
+            waiting_jobs: json!(s.waiting_jobs),
+            held_jobs: json!(s.held_jobs),
             total: s.total_steps,
         }
     }
@@ -38,6 +42,16 @@ async fn keep_rows(h: &dyn Hub, id: &str, mut rows: tokio::sync::watch::Receiver
             if let Some(now) = &now {
                 amend(h, id, |r| {
                     ensure!(r["status"] == "running", "ended");
+                    for (field, jobs) in [
+                        ("waiting_jobs", &now.waiting_jobs),
+                        ("held_jobs", &now.held_jobs),
+                    ] {
+                        if jobs == &json!({}) {
+                            r.as_object_mut().unwrap().remove(field);
+                        } else {
+                            r[field] = jobs.clone();
+                        }
+                    }
                     r["steps"] = now.steps.clone();
                     r["total_steps"] = json!(now.total.unwrap_or_default());
                     ensure!(fit_rows(r)?, "the rows exceed the hub message limit");

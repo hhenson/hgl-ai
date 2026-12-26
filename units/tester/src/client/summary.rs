@@ -29,6 +29,10 @@ pub fn bounded(s: &Summary) -> Summary {
 /// test or compiler printed is evidence and keeps its other paths.
 pub fn shared(s: &Summary, roots: &[&Path]) -> Summary {
     let mut b = portable(s);
+    if b.status != BuildStatus::Running {
+        b.waiting_jobs.clear();
+        b.held_jobs.clear();
+    }
     b.errors.truncate(SHOWN);
     let mut of_step = HashMap::<String, usize>::new();
     b.tests.failures.retain(|f| {
@@ -95,6 +99,8 @@ pub fn shared(s: &Summary, roots: &[&Path]) -> Summary {
 
 /// A finished summary of a build that did not run.
 pub fn not_run(mut s: Summary, reason: impl Into<String>) -> Summary {
+    s.waiting_jobs.clear();
+    s.held_jobs.clear();
     s.status = BuildStatus::NotRun;
     s.reason = Some(reason.into());
     s.ended_at = Some(utc_now_stamp());
