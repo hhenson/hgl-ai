@@ -1179,7 +1179,8 @@ async fn slack_and_console_share_owner_actions_once() {
                 .await
                 .unwrap();
         } else {
-            let ts = action_ts(&root, 200_000);
+            // Separate actions in the same channel need distinct timestamps.
+            let ts = action_ts(&root, 200_000 + idx as u32);
             fake.send(&adapter, vec![click("answer", &root, action, &ts)])
                 .await;
             let form = fake
