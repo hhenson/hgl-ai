@@ -21,7 +21,7 @@ use tokio::{
 };
 
 #[allow(dead_code)]
-#[path = "support/examples.rs"]
+#[path = "../tests/support/examples.rs"]
 mod examples;
 
 /// A hang guard only. Every wait is on an event of the hub.
@@ -58,7 +58,7 @@ fn daemon(live: &LaidOut, identity: &str, host: &str, dir: &Path, more: &str) ->
     fs::write(place("key"), live.credential(identity).render()).unwrap();
     // A tester that runs here already reads it.
     if !place("cap").exists() {
-        fs::write(place("double"), include_str!("support/cap")).unwrap();
+        fs::write(place("double"), include_str!("../tests/support/cap")).unwrap();
         // The tester starts cap with SIGTERM ignored. Cap then sets a handler of
         // its own, which a shell cannot.
         let env = match cfg!(target_os = "linux") {
