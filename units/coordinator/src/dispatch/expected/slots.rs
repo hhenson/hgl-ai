@@ -9,6 +9,13 @@ pub(super) struct Cursor {
     // While a pass is unreadable, tick deadlines can advance on their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ticks_through: Option<u64>,
+    // The last expired slot can still receive its first tick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    awaiting_tick: Option<u64>,
+    // Gaps reported independently while older ticks were unreadable.
+    // They do not advance either cursor past the unread history.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    isolated_gaps: BTreeSet<u64>,
     started: bool,
     #[serde(default)]
     suspended: bool,
@@ -69,11 +76,18 @@ impl History {
         }
     }
 
-    fn record(&mut self, due: Time, grace: u64, tick: Option<Time>, observation: Observation) {
+    fn record(
+        &mut self,
+        due: Time,
+        grace: u64,
+        tick: Option<Time>,
+        tick_checked: bool,
+        observation: Observation,
+    ) {
         // Both records can be present by the first check after a deadline.
         let late = |at: Time| (at - due).num_seconds() > grace as i64;
         let missed = tick.is_some_and(late);
-        if missed && observation.scope != Scope::Pass
+        if missed && !tick_checked
             || !missed && stamp(&observation.row["ended_at"]).is_some_and(late)
         {
             let mut deadline = observation.clone();
@@ -175,53 +189,55 @@ impl Job {
             row["state"] = json!("not_due");
             return Ok(row);
         }
-        let mut cursor = before.clone();
-        // Stage this job alone. If its evidence cannot be read, publish a
-        // warning and retry from its old cursor without losing other jobs.
-        let mut staged = history.as_ref().map(|_| History::default());
-        let result = self
-            .inspect(hub, row.clone(), first, now, &mut cursor, staged.as_mut())
-            .await;
-        let result = match result {
-            Ok(result) => result,
-            Err(e) if e.is::<HubError>() => {
-                cursor = before.clone();
-                staged = history.as_ref().map(|_| History::default());
-                if let Some(h) = &mut history {
-                    h.unreadable
-                        .insert((self.repo.clone(), self.schedule.clone()));
-                }
-                // Replay only tick deadlines. Keep the unchecked passes
-                // and their suspension boundaries for the next reading.
-                row["problem"] = json!("evidence");
-                match self
-                    .inspect(hub, row.clone(), first, now, &mut cursor, staged.as_mut())
-                    .await
-                {
-                    Ok(report) => report,
-                    Err(e) if e.is::<HubError>() => {
-                        cursor = before;
-                        staged = None;
-                        if let Some(h) = &mut history {
-                            h.unreadable_ticks.insert(self.schedule.clone());
+        // Stage each scan from the last durable cursor. If pass evidence
+        // fails, still check tick deadlines. If even an older tick is
+        // unreadable, check the latest slot without consuming history.
+        enum Scan {
+            All,
+            Ticks,
+            Latest,
+        }
+        for scan in [Scan::All, Scan::Ticks, Scan::Latest] {
+            let mut cursor = before.clone();
+            let mut staged = history
+                .as_ref()
+                .filter(|_| !matches!(scan, Scan::Latest))
+                .map(|_| History::default());
+            match self
+                .inspect(hub, row.clone(), first, now, &mut cursor, staged.as_mut())
+                .await
+            {
+                Ok(report) => {
+                    if let Some(h) = history {
+                        h.checked.insert(key, cursor);
+                        if let Some(staged) = staged {
+                            for (slot, rows) in staged.past {
+                                h.past.entry(slot).or_default().extend(rows);
+                            }
                         }
-                        row["state"] = json!("overdue");
-                        row
                     }
-                    Err(e) => return Err(e),
+                    return Ok(report);
                 }
-            }
-            Err(e) => return Err(e),
-        };
-        if let Some(h) = history {
-            h.checked.insert(key, cursor);
-            if let Some(staged) = staged {
-                for (slot, rows) in staged.past {
-                    h.past.entry(slot).or_default().extend(rows);
+                Err(e) if e.is::<HubError>() => {
+                    if matches!(scan, Scan::All) {
+                        row["problem"] = json!("evidence");
+                        if let Some(h) = &mut history {
+                            h.unreadable
+                                .insert((self.repo.clone(), self.schedule.clone()));
+                        }
+                    } else if staged.is_none() {
+                        break;
+                    }
                 }
+                Err(e) => return Err(e),
             }
         }
-        Ok(result)
+        if let Some(h) = history {
+            h.checked.insert(key, before);
+            h.unreadable_ticks.insert(self.schedule.clone());
+        }
+        row["state"] = json!("overdue");
+        Ok(row)
     }
 
     async fn inspect(
@@ -241,7 +257,8 @@ impl Job {
             .checked_sub(self.grace_seconds)
             .map(|n| n / period)
             .max(cursor.through)
-            .max(cursor.ticks_through);
+            .max(cursor.ticks_through)
+            .max(cursor.isolated_gaps.last().copied());
         let ticks_only = row["problem"] == "evidence";
         let mut latest = None;
         if let Some(history) = history {
@@ -278,6 +295,11 @@ impl Job {
             if let Some(end) = expired.filter(|end| Some(*end) > checked) {
                 let start = checked.map_or(0, |n| n + 1);
                 let mut slots = self.outstanding(hub, first, start, end).await?;
+                // The previous gap may have closed since its deadline.
+                // Observe that tick before opening a gap at the next slot.
+                if ticks_only && cursor.awaiting_tick == cursor.ticks_through {
+                    slots.extend(cursor.ticks_through);
+                }
                 // A gap that crosses a suspension needs a representative
                 // after it, even when there was no tick on either side.
                 for &(_, last) in &cursor.pauses {
@@ -291,10 +313,15 @@ impl Job {
                     }
                     let due = slot(i);
                     let (mut past, tick) = self.at(hub, row.clone(), due, now, true).await?;
+                    if Some(i) == checked && tick.is_none() {
+                        continue;
+                    }
                     cursor.track(i, tick, &mut past);
+                    let tick_checked =
+                        Some(i) <= cursor.ticks_through || cursor.isolated_gaps.contains(&i);
                     let scope = if ticks_only {
                         Scope::Tick
-                    } else if Some(i) <= cursor.ticks_through {
+                    } else if tick_checked && tick.is_none() {
                         Scope::Pass
                     } else {
                         Scope::Both
@@ -303,6 +330,7 @@ impl Job {
                         due,
                         self.grace_seconds,
                         tick,
+                        tick_checked,
                         Observation {
                             row: past.clone(),
                             scope,
@@ -310,6 +338,7 @@ impl Job {
                     );
                     latest = Some(past);
                 }
+                cursor.isolated_gaps.retain(|&i| i > end);
                 if ticks_only {
                     cursor.ticks_through = Some(end);
                 } else {
@@ -340,12 +369,14 @@ impl Job {
         }
         let index = fallback.unwrap_or(current);
         let (mut latest, tick) = self.at(hub, row, slot(index), now, true).await?;
-        if ticks_only && tick.is_some() && Some(index) <= cursor.through {
-            // Its tick arrived after the deadline scan. That scan will not
-            // visit the slot again, so retry the pass with unfinished work.
-            cursor.running.insert(index);
+        if ticks_only && Some(index) > cursor.ticks_through.max(cursor.through) {
+            if tick.is_none() {
+                cursor.isolated_gaps.insert(index);
+            }
+            cursor.observe(&mut latest);
+        } else {
+            cursor.track(index, tick, &mut latest);
         }
-        cursor.track(index, tick, &mut latest);
         Ok(latest)
     }
 
@@ -444,11 +475,15 @@ impl Cursor {
     }
 
     fn track(&mut self, i: u64, tick: Option<Time>, row: &mut Value) {
-        // The tick itself may first arrive after its deadline. Keep it
-        // under observation until a terminal result is recorded.
-        if tick.is_some() && row["ended_at"].is_null() && row["problem"].is_null() {
+        // Only a newly arrived tick behind the pass cursor needs a retry
+        // on read failure. A settled pass must stay out of running.
+        let retry = row["problem"] == "evidence"
+            && self.awaiting_tick == Some(i)
+            && Some(i) <= self.through;
+        if tick.is_some() && row["ended_at"].is_null() && (row["problem"].is_null() || retry) {
             self.running.insert(i);
         }
+        self.awaiting_tick = tick.is_none().then_some(i);
         self.observe(row);
     }
 
