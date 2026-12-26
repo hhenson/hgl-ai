@@ -1207,9 +1207,13 @@ async fn a_cancelled_visits_late_handoff_does_not_mark_the_return_gate_not_run()
         assert_eq!(picture(&c).await, picture(&replay).await);
     }
     let timeline = get(&c, "timeline.demo.17").await;
-    assert!(timeline["rows"].as_array().unwrap().iter().any(|row| {
-        row["place"] == 7 && row["kind"] == "evt.tester.not_run"
-    }));
+    assert!(
+        timeline["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["place"] == 7 && row["kind"] == "evt.tester.not_run" })
+    );
 
     let mut stopped = late;
     stopped["body"]["id"] = json!("20261220-110300-cd0010");
