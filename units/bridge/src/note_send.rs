@@ -1299,7 +1299,7 @@ mod relay_tests {
         let p = Player::new(&paths).unwrap();
         let bus = Bus {
             hub: p.connect(&p.identity("bridge")),
-            contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
+            contracts: Arc::new(Mutex::new(Contracts::built().unwrap())),
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
@@ -1336,7 +1336,7 @@ mod relay_tests {
         let p = Player::new(&paths).unwrap();
         let bus = Bus {
             hub: p.connect(&p.identity("bridge")),
-            contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
+            contracts: Arc::new(Mutex::new(Contracts::built().unwrap())),
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
@@ -2038,7 +2038,7 @@ mod relay_tests {
         let link = outage::Link::new(hub.clone(), Default::default());
         let bus = Bus {
             hub: hub.clone(),
-            contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
+            contracts: Arc::new(Mutex::new(Contracts::built().unwrap())),
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
@@ -2166,7 +2166,7 @@ mod relay_tests {
             let link = outage::Link::new(hub.clone(), Default::default());
             let bus = Bus {
                 hub: hub.clone(),
-                contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
+                contracts: Arc::new(Mutex::new(Contracts::built().unwrap())),
                 publications: Default::default(),
                 bound: Default::default(),
                 senders: Default::default(),
@@ -2389,7 +2389,7 @@ mod relay_tests {
             }
             let bus = Bus {
                 hub: hub.clone(),
-                contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
+                contracts: Arc::new(Mutex::new(Contracts::built().unwrap())),
                 publications: Default::default(),
                 bound: Default::default(),
                 senders: Default::default(),
@@ -2422,7 +2422,7 @@ mod relay_tests {
         // field and publishes the restart end without leaking it.
         let bus = Bus {
             hub: hub.clone(),
-            contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
+            contracts: Arc::new(Mutex::new(Contracts::built().unwrap())),
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
@@ -2444,7 +2444,7 @@ mod relay_tests {
             .set_reading("login", &login, true, Some(usage_reading(LATER_FP, &at)));
         let bus = Bus {
             hub: hub.clone(),
-            contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
+            contracts: Arc::new(Mutex::new(Contracts::built().unwrap())),
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
@@ -2511,7 +2511,7 @@ mod relay_tests {
             }
             let bus = Bus {
                 hub: hub.clone(),
-                contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
+                contracts: Arc::new(Mutex::new(Contracts::built().unwrap())),
                 publications: Default::default(),
                 bound: Default::default(),
                 senders: Default::default(),
