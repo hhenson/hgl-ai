@@ -10,7 +10,7 @@ use hgl_ai_kit::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{list::Names, schema};
+use crate::{figures::Approval, list::Names, schema};
 
 pub const PREFIX: &str = "doc.release.run.";
 const CONTRACT: &str = "doc.release.run.v1";
@@ -122,15 +122,33 @@ pub struct Step {
     pub url: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Withdrawn {
+    pub at: String,
     pub reason: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Question {
     pub id: String,
+    pub version: String,
+    pub commit: String,
+    pub stored_at: String,
     pub withdrawn: Option<Withdrawn>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Choice {
+    Yes,
+    NotNow,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct Answer {
+    pub id: String,
+    pub choice: Choice,
+    pub at: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -158,6 +176,7 @@ pub struct Run {
     #[serde(default)]
     pub changes: Vec<Change>,
     pub issue: Option<u64>,
+    pub note: Option<String>,
     /// `None`: not read from the cut yet.
     pub needs: Option<Vec<Need>>,
     #[serde(default)]
@@ -166,7 +185,11 @@ pub struct Run {
     pub steps: Vec<Step>,
     #[serde(default)]
     pub missing: Vec<String>,
+    #[serde(rename = "override")]
+    pub override_id: Option<String>,
     pub question: Option<Question>,
+    pub answer: Option<Answer>,
+    pub approval: Option<Approval>,
     pub stop: Option<Stop>,
     #[serde(default)]
     pub abandoned: Vec<Abandoned>,
@@ -195,9 +218,15 @@ impl Run {
 
 /// Whether the tag of the run can be there, by its document as it is, also where that cannot be
 /// read. Such a run is abandoned and not withdrawn.
+///
+/// A readable run in `publishing` without a `tag` step has not attempted tagging yet, so it can
+/// still be withdrawn.
 pub fn may_have_tag(value: &Value) -> bool {
     let mut steps = value["steps"].as_array().into_iter().flatten();
-    value["state"] == "publishing" || steps.any(|step| step["name"] == "tag")
+    if steps.any(|step| step["name"] == "tag") {
+        return true;
+    }
+    value["state"] == "publishing" && Run::read(value.clone()).is_err()
 }
 
 /// The command that ends a run whose document cannot be read, or that cannot be withdrawn.

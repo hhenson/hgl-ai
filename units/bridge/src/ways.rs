@@ -17,6 +17,9 @@ use kit::{
 };
 use sha2::{Digest, Sha256};
 
+mod renew;
+pub(super) use renew::every_part;
+
 pub(super) const DELIVER: &str = "deliver";
 pub(super) const READY: &str = "ready";
 pub(super) const DROP: &str = "drop";
@@ -24,12 +27,13 @@ pub(super) const MOVE: &str = "move";
 pub(super) const TREE_REMOVE: &str = "tree-remove";
 pub(super) const TREE_SET_BRANCH: &str = "tree-set-branch";
 pub(super) const TURNS: &str = "turns";
+pub(super) const SEAT_RENEW: &str = "seat-renew";
 /// What the turn of a `ready` makes.
 pub(super) const MADE: &str = "evt.roles.ready";
 const ASIDE: &str = "doc.bridge.aside.";
-/// A note's document as it was before the write of an override, by its request.
+/// A note's or a seat's document as it was before the write of an override, by its request.
 const BEFORE: &str = "doc.bridge.before.";
-pub(super) const WAYS: [&str; 7] = [
+pub(super) const WAYS: [&str; 8] = [
     DELIVER,
     READY,
     DROP,
@@ -37,6 +41,7 @@ pub(super) const WAYS: [&str; 7] = [
     TREE_REMOVE,
     TREE_SET_BRANCH,
     TURNS,
+    SEAT_RENEW,
 ];
 
 /// The note that a `move` sends. It has no body: the first note's document says all.
@@ -470,24 +475,33 @@ pub(super) struct Ways {
     data: std::path::PathBuf,
     tree: Arc<dyn Adaptor>,
     shown: tuning::Shown,
+    /// What the seat loop last said of the turns that run.
+    waiting: passed::Waiting,
 }
 
 impl Ways {
-    pub fn new(bus: &Bus, opts: &Options, shown: &tuning::Shown) -> Self {
+    pub fn new(
+        bus: &Bus,
+        opts: &Options,
+        shown: &tuning::Shown,
+        waiting: &passed::Waiting,
+    ) -> Self {
         Self {
             bus: bus.clone(),
             data: opts.data_dir.clone(),
             tree: tree(opts),
             shown: shown.clone(),
+            waiting: waiting.clone(),
         }
     }
 
     /// None: not yet, or its outcome is not known. It is asked again.
     pub async fn go(&self, req: &Message, ov: &Override) -> Option<WayOutcome> {
-        // The contract says what each way names.
-        if self.bus.check("override.bridge.v1", &req.body).is_err() {
+        // The contract of the request's version says what each way names.
+        let contract = format!("override.bridge.v{}", req.env.v);
+        if self.bus.check(&contract, &req.body).is_err() {
             return Some(WayOutcome::Refused(format!(
-                "not a {} of override.bridge.v1: `hgl-ai bridge override` states it",
+                "not a {} of {contract}: `hgl-ai bridge override` states it",
                 ov.way
             )));
         }
@@ -495,6 +509,7 @@ impl Ways {
             DELIVER | DROP | MOVE => self.note(req, ov).await,
             TREE_REMOVE | TREE_SET_BRANCH => self.tree(req, ov).await,
             TURNS => self.turns(ov).await,
+            SEAT_RENEW => Box::pin(self.renew(req, ov)).await,
             _ => self.ready(req, ov).await,
         };
         went.unwrap_or_else(|error| {
@@ -1573,6 +1588,7 @@ mod tests {
                         data: Default::default(),
                         tree: Arc::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
                         shown: Default::default(),
+                        waiting: Default::default(),
                     })
                 })
                 .collect();
@@ -2148,6 +2164,7 @@ mod tests {
             data: data.into(),
             tree: Arc::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
             shown: Default::default(),
+            waiting: Default::default(),
         }
     }
 

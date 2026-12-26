@@ -62,7 +62,7 @@ Every box of ours in `design/3-architecture.md` is a unit of v3. Ten keep the jo
 | Seats | **seat adaptors** | One unit for each vendor. Limits go to **cap**. A control seat's definition goes to **rules**, and a worker's account and model are the **coordinator**'s choice for its task. |
 | Builder | **builder** | It builds and no longer tests: testing is the **tester**'s. It builds in the task's tree. A result also names the tree and the platform. |
 
-Thirteen units are added. Eleven are work that `design/` describes inside a component page.
+Fourteen units are added. Eleven are work that `design/` describes inside a component page.
 
 | Unit added | Where `design/` has that work |
 | --- | --- |
@@ -79,6 +79,7 @@ Thirteen units are added. Eleven are work that `design/` describes inside a comp
 | **cli** | Install 1: the command that agents use. |
 | **kit** | Nowhere. New. |
 | **checks** | Nowhere. New. |
+| **integration** | Nowhere. New. |
 
 ## The objectives
 

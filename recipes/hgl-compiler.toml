@@ -200,16 +200,18 @@ needs = ["tool:git", "tool:cargo"]
 [[step]]
 name = "test"
 on = ["main", "pull-request", "workflow-dispatch"]
-run.windows = "cargo test --workspace --no-fail-fast --locked --message-format=json"
+# The compiler's own crates at opt-level 1: each test checks all of core, and the whole run
+# takes 158 s instead of 774 s for 74 s more of building (its issue #3220).
+run.windows = "cargo test --workspace --no-fail-fast --locked --config profile.dev.opt-level=1 --message-format=json"
 run.default = '''
 set -e
-set -- --no-fail-fast --locked --message-format=json
+set -- --no-fail-fast --locked --config profile.dev.opt-level=1 --message-format=json
 if [ -f scripts/run-test-programs ]; then exec python3 scripts/run-test-programs "$@"; fi
 exec cargo test --workspace "$@"
 '''
 run.macos = '''
 set -e
-set -- --no-fail-fast --locked --config "profile.dev.package.'*'.opt-level=3" --message-format=json
+set -- --no-fail-fast --locked --config profile.dev.opt-level=1 --config "profile.dev.package.'*'.opt-level=3" --message-format=json
 if [ -f scripts/run-test-programs ]; then exec python3 scripts/run-test-programs "$@"; fi
 exec cargo test --workspace "$@"
 '''

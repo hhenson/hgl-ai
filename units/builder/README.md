@@ -658,16 +658,22 @@ file of main.
 
 A step with `HGL_AI_REQUIRES_BASE` in its env receives the job's
 prepared base as `HGL_AI_BASE_SHA`, or `none` without one. The recipe
-and caller cannot set that variable. An implicit iteration with no base
-skips a strict step (any other value). Placement ignores that step's
-SDKs and tools, and does not pick a host where nothing else would run.
-Such a build has not run in full. A `fallback` step still runs its own
-comparison. Ready, gates, reruns and explicit or full steps run both. A
-marked recipe adds the base to the work and admission identity. Without
-a base, a fallback may read a ref that moves while it runs, so the job
+and caller cannot set that variable. A gate prepares its requested
+base, and Ready prepares the commit it compares against (the merge base
+of its head and `main`, recorded in `base`). Without a comparison base,
+a strict step (any value other than `fallback`) is skipped with that
+reason and the build is not red; a `fallback` step still runs its own
+comparison. On an implicit iteration with no base, placement ignores
+the strict step's SDKs and tools, and does not pick a host where
+nothing else would run. Such a build has not run in full. A marked
+recipe adds the base to the work and admission identity. Without a
+base, a fallback may read a ref that moves while it runs, so the job
 shares and replays no result. Its Ready result answers a gate only when
-the Ready job had a prepared base, and only for that exact base. Ready
-keys carry a policy version, so older passes answer no gate (#2913).
+the Ready job had a prepared base, and only for that exact base
+(#5687). Ready keys carry a policy version (`ready.v4`), so passes from
+before that policy answer no gate (#2913); unmarked recipes keep their
+existing keys, while older marked Ready jobs had no prepared base and
+therefore stored no Ready key.
 
 ## The steps of a whole repository
 
