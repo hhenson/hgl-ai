@@ -47,7 +47,11 @@ fn fit_rows(run: &mut Value) -> Result<bool> {
 /// Halve what the failed tests show of their output, but for the first line of each. False
 /// if there is no more to give. Then only the first tests stay.
 fn shorten_failures(run: &mut Value) -> bool {
-    let Some(rows) = run["tests"]["failures"].as_array_mut() else {
+    let Some(rows) = run
+        .get_mut("tests")
+        .and_then(|tests| tests.get_mut("failures"))
+        .and_then(Value::as_array_mut)
+    else {
         return false;
     };
     let mut shorter = false;
@@ -81,7 +85,7 @@ fn fit_result(run: &mut Value) -> Result<()> {
         run["steps"] = json!([]);
         run["status"] = "not-run".into();
         run["reason"] = "test result exceeds the hub message limit".into();
-        if let Some(tests) = run["tests"].as_object_mut() {
+        if let Some(tests) = run.get_mut("tests").and_then(Value::as_object_mut) {
             tests.remove("failures");
         }
         for field in ["errors", "warnings", "reused"] {
@@ -548,9 +552,8 @@ pub struct Worker {
     // including any interval where the write's outcome is unknown.
     // Startup restores these reservations from the leaders before serving.
     intake: Arc<tokio::sync::Mutex<BTreeSet<String>>>,
-    // Held while the launch records of an earlier process are taken over. That
-    // work goes on when the start that began it is dropped.
-    takeover: Arc<tokio::sync::Mutex<()>>,
+    // Held by blocking startup work, which can outlive the start future.
+    startup: Arc<tokio::sync::Mutex<()>>,
     discovery: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     binding_reads: Arc<tokio::sync::Semaphore>,
     binding_retries: Arc<Mutex<tokio::task::JoinSet<()>>>,
@@ -596,7 +599,7 @@ impl Worker {
             line: Arc::new(tokio::sync::watch::channel(Default::default()).0),
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             intake: Default::default(),
-            takeover: Default::default(),
+            startup: Default::default(),
             discovery: Default::default(),
             binding_reads: Arc::new(tokio::sync::Semaphore::new(request::MAX_READS)),
             binding_retries: Default::default(),
@@ -608,21 +611,21 @@ impl Worker {
     }
     pub async fn start(&self, h: Bus) -> Result<()> {
         self.check_identity(h.as_ref())?;
-        let launcher = self.lane.launcher.clone();
-        let held = self.takeover.clone().lock_owned().await;
-        let survey = tokio::task::spawn_blocking(move || {
+        let lane = self.lane.clone();
+        let held = self.startup.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
             let _held = held;
-            launcher.take_over()
+            let survey = lane.launcher.take_over()?;
+            ensure!(
+                survey.live == 0 && survey.unproven.is_empty(),
+                "cap takeover incomplete, retaining run claims (records {}): {RECOVERY}",
+                survey.kept.join(" ")
+            );
+            // What a kill left: the commands of those runs have ended.
+            lane.clear_scratch(None);
+            Ok::<(), anyhow::Error>(())
         })
         .await??;
-        ensure!(
-            survey.live == 0 && survey.unproven.is_empty(),
-            "cap takeover incomplete, retaining run claims (records {}): {RECOVERY}",
-            survey.kept.join(" ")
-        );
-        // What a kill left: the commands of those runs have ended.
-        let lane = self.lane.clone();
-        tokio::task::spawn_blocking(move || lane.clear_scratch(None)).await?;
         // This tester has the root alone and no run has begun, so a lock file that nobody
         // holds is what a stop left, also of a run whose directory is gone.
         if let Err(e) = self.lane.live.others() {
@@ -774,8 +777,8 @@ impl Worker {
             tracing::error!(%e, "request discovery failed");
         }
     }
-    /// End what is left, as not run. A takeover that has begun ends first: until then
-    /// it holds launch records, and another tester could not start (hgl-ai#4642).
+    /// End what is left, as not run. Wait for startup to finish with the former
+    /// tester's launch records and scratch before releasing the root.
     pub async fn shutdown(&self) {
         self.stop.send_replace(true);
         *self.serving.lock().unwrap() = None;
@@ -794,9 +797,9 @@ impl Worker {
         if let Some(following) = self.figures.lock().unwrap().take() {
             following.abort();
         }
-        if self.takeover.try_lock().is_err() {
-            tracing::info!("the exit waits for the cap of a former tester to end");
-            drop(self.takeover.lock().await);
+        if self.startup.try_lock().is_err() {
+            tracing::info!("the exit waits for startup takeover and scratch cleanup");
+            drop(self.startup.lock().await);
         }
     }
     /// The error in full goes to this host's log. Others get it without paths.
@@ -1706,6 +1709,48 @@ mod tests {
         let many = of(RUN_LIMIT / 70);
         assert_eq!(many["steps"][7], json!({"name":"suite-7","status":"pass"}));
         assert_eq!(many["status"], "pass");
+    }
+
+    #[test]
+    fn compact_run_status_keeps_a_flaky_pass_visible() {
+        let ended = "20261218T000000Z";
+        let mut run = json!({
+            "v":1, "id":"20261218-000000-001102", "repo":"demo", "unit":"demo",
+            "host":"lab1", "platform":"linux", "executor":"local", "status":"pass",
+            "started_at":ended, "ended_at":ended, "log_dir":"",
+            "steps":[{
+                "name":"suite", "status":"pass", "wall_ms":8000, "flaky":true,
+                "first_attempt":{"exit":124, "wall_ms":5000, "log_bytes":0,
+                    "errors":0, "warnings":0, "artifacts":[]},
+                "reason":"x".repeat(RUN_LIMIT)
+            }, {"name":"other", "status":"pass", "wall_ms":2000}]
+        });
+        let status = |row: &Value| {
+            let summary = serde_json::from_value(row.clone()).unwrap();
+            crate::render::status(row, &summary, None)
+        };
+        let full = status(&run);
+        assert!(full.contains("flaky (suite@first failed exit 124 in 5.0s)"));
+        fit_result(&mut run).unwrap();
+        assert!(run.get("tests").is_none());
+        let compact = status(&run);
+        let suite = compact
+            .lines()
+            .find(|line| line.starts_with("  suite "))
+            .unwrap();
+        let other = compact
+            .lines()
+            .find(|line| line.starts_with("  other "))
+            .unwrap();
+        assert!(suite.ends_with("- flaky"), "{suite}");
+        assert!(other.ends_with('-'), "{other}");
+        let now = crate::parse_stamp(ended).unwrap();
+        let groups = crate::flakes::rates(vec![run], now, |_| true).unwrap();
+        let rate = groups["demo/demo"]
+            .iter()
+            .find(|rate| rate.step == "suite")
+            .unwrap();
+        assert_eq!((rate.flakes, rate.runs), (1, 1));
     }
 
     #[test]

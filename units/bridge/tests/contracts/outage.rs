@@ -340,6 +340,7 @@ impl H {
 /// process holds the seat after it, and takes a note.
 #[tokio::test(start_paused = true)]
 async fn a_seat_outlives_an_outage_shorter_than_its_lease() {
+    let _tree = scope::shared(&contracts(), false);
     for done in [false, true] {
         let mut h = H::new(json!([hold()])).await;
         let hub = Away::new(&h, done);
@@ -521,6 +522,7 @@ async fn a_lease_lost_in_an_outage_still_stops_the_seat() {
 /// A delivery is kept through an outage at each call that its taking makes.
 #[tokio::test(start_paused = true)]
 async fn a_delivery_is_kept_through_an_outage() {
+    let _tree = scope::shared(&contracts(), false);
     for point in ["doc.bridge.note.one", "evt.bridge.note"] {
         for done in [false, true] {
             let mut h = H::new(json!([hold()])).await;
@@ -587,6 +589,7 @@ async fn a_running_turn_survives_an_outage() {
 /// turn, with one start and one end.
 #[cfg(feature = "integration")]
 async fn an_outage_at_any_call(done: bool) {
+    let _tree = scope::shared(&contracts(), false);
     let mut calls: i32 = 0;
     loop {
         let mut h = H::new(json!([])).await;

@@ -20,6 +20,9 @@ impl Work {
     fn id(&self, n: usize) -> String {
         format!("20261220-{}-ab0007", TIMES[n])
     }
+    fn kind(&self) -> &'static str {
+        if self.test { "test" } else { "build" }
+    }
     fn contract(&self) -> &'static str {
         if self.test {
             "req.tester.again.v1"
@@ -59,6 +62,10 @@ impl Work {
     }
     /// The same ask has a newer record of its producer, which runs.
     async fn by_hand(&self, p: &Player, n: usize) {
+        self.record(p, &self.id(n), None).await;
+    }
+
+    async fn record(&self, p: &Player, id: &str, retry_of: Option<&str>) {
         let (unit, prefix, path) = if self.test {
             ("tester", "doc.tester.run", "tester/doc.tester.run.v2")
         } else {
@@ -79,8 +86,12 @@ impl Work {
             .into_iter()
             .find(|d| d["asked"]["request"]["env"]["id"].is_string())
             .unwrap();
+        doc["id"] = json!(id);
         doc["asked"]["request"]["env"]["id"] = json!("ask-1");
-        let key = format!("{prefix}.{}", self.id(n));
+        if let Some(old) = retry_of {
+            doc["retry_of"] = json!(old);
+        }
+        let key = format!("{prefix}.{id}");
         let hub = p.connect(&p.identity(unit));
         hub.doc_create(&key, doc).await.unwrap();
     }
@@ -311,6 +322,15 @@ async fn an_older_ask_is_asked_again_while_state_shows_a_newer_one() {
                 invalid(m);
             };
             play(&ctx, &newer.ends(&p, 1, edit).await).await;
+            revise(
+                &p,
+                "bridge.host-a",
+                "doc.bridge.seat.worker.impl.demo.12",
+                |r| {
+                    r["asks"] = json!([{"id":"ask-1","kind":work.kind()},{"id":"ask-2","kind":newer.kind()}]);
+                },
+            )
+            .await;
             after(&p, &ctx, 60, true).await;
             let sent = work.asked(&p);
             assert_eq!(sent.len(), 1);
@@ -319,6 +339,248 @@ async fn an_older_ask_is_asked_again_while_state_shows_a_newer_one() {
             after(&p, &ctx, 86_400, false).await;
             assert_eq!((work.asked(&p).len(), wakes(&p).len()), (1, looks));
             assert_eq!(told(&p).len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_assign_ends_the_saved_retry_while_the_worker_waits_on_a_new_ask() {
+    for work in WORKS {
+        let (mut p, unit, ctx, a) = answered(&work, runs(&work, 2)).await;
+        let card = "doc.bridge.seat.worker.impl.demo.12";
+        revise(&p, "bridge.host-a", card, |r| {
+            r["asks"] = json!([{"id":"ask-1","kind":work.kind(),
+                "ref":work.id(0)}]);
+        })
+        .await;
+        play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
+
+        // The started example admits an assign. The bridge removes A and
+        // the new turn records B before the coordinator takes the due wake.
+        let assigned = turn(&p, "started", "assigned", |_| ());
+        assert_eq!(assigned.body["notes"][0]["kind"], "assign");
+        play(&ctx, &assigned).await;
+        revise(&p, "bridge.host-a", card, |r| {
+            r["asks"] = json!([{"id":"ask-2","kind":work.kind(),
+                "ref":work.id(1)}]);
+        })
+        .await;
+        play(&ctx, &work.ends(&p, 1, second).await).await;
+
+        after(&p, &ctx, 60, true).await;
+        play(&ctx, wakes(&p).last().unwrap()).await;
+        let sent = work.asked(&p);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].body, json!({"id":work.id(1)}));
+        assert!(told(&p).is_empty());
+        assert!(a.findings().is_empty(), "{:?}", a.findings());
+        assert!(p.check_published(&unit).is_empty());
+        assert!(p.refused_reads(&unit).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_assign_ends_a_retry_before_state_folds_the_assignment() {
+    for work in WORKS {
+        let (p, _, ctx, _a) = answered(&work, runs(&work, 1)).await;
+        let stopped = work.ends(&p, 0, |_| ()).await;
+        play(&ctx, &stopped).await;
+        revise(
+            &p,
+            "bridge.host-a",
+            "doc.bridge.seat.worker.impl.demo.12",
+            |r| {
+                r["asks"] = json!([]);
+            },
+        )
+        .await;
+
+        after(&p, &ctx, 60, true).await;
+        play(&ctx, wakes(&p).last().unwrap()).await;
+        assert!(work.asked(&p).is_empty());
+        assert!(told(&p).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_test_retry_stands_after_its_predecessor_reports_not_run() {
+    let work = Work { test: true };
+    for (old, retry, late) in [
+        ("20261220-100100-ab0007", "20261220-100200-ef0008", false),
+        ("20261220-100100-ab0007", "20261220-100200-ef0008", true),
+        ("20261220-100100-ab0007", "20261220-100100-ef0008", false),
+        ("20261220-100100-ef0008", "20261220-100100-ab0007", false),
+    ] {
+        let (p, _, ctx, a) = answered(&work, runs(&work, 2)).await;
+        work.record(&p, old, None).await;
+        work.record(&p, retry, Some(old)).await;
+        let mut events = Vec::new();
+        for (n, id) in if late {
+            [(1, retry), (0, old)]
+        } else {
+            [(0, old), (1, retry)]
+        } {
+            events.push(
+                work.ends(&p, n, |m| {
+                    m.body["id"] = json!(id);
+                    if n == 1 {
+                        m.body["retry_of"] = json!(old);
+                    }
+                })
+                .await,
+            );
+        }
+        shows(
+            &p,
+            events[1].place.seq,
+            Some(json!({
+                "on":"test","since":"20261220T100000Z","ask":"ask-1",
+                "result":"not-run","reason":"tester restarted","run_id":retry
+            })),
+        )
+        .await;
+        for event in &events {
+            play(&ctx, event).await;
+        }
+        after(&p, &ctx, 60, true).await;
+        play(&ctx, wakes(&p).last().unwrap()).await;
+        let sent = work.asked(&p);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].body, json!({"id":retry}));
+        assert!(told(&p).is_empty());
+        assert!(a.findings().is_empty(), "{:?}", a.findings());
+    }
+}
+
+#[tokio::test]
+async fn the_latest_test_retry_survives_a_delayed_ancestor_and_legacy_row() {
+    let work = Work { test: true };
+    for (ids, legacy) in [
+        (
+            [
+                "20261220-100100-ab0007",
+                "20261220-100200-ab0008",
+                "20261220-100300-ab0009",
+            ],
+            false,
+        ),
+        (
+            [
+                "20261220-100100-ab0007",
+                "20261220-100100-ab0008",
+                "20261220-100100-ab0009",
+            ],
+            false,
+        ),
+        (
+            [
+                "20261220-100100-ab0007",
+                "20261220-100100-ab0008",
+                "20261220-100100-ab0009",
+            ],
+            true,
+        ),
+    ] {
+        let (p, _, ctx, _a) = answered(&work, runs(&work, 3)).await;
+        for (n, id) in ids.into_iter().enumerate() {
+            work.record(&p, id, n.checked_sub(1).map(|old| ids[old]))
+                .await;
+        }
+        for n in [1usize, 2] {
+            let event = work
+                .ends(&p, n, |m| {
+                    m.body["id"] = json!(ids[n]);
+                    m.body["retry_of"] = json!(ids[n - 1]);
+                })
+                .await;
+            play(&ctx, &event).await;
+        }
+        if legacy {
+            revise(&p, "coordinator", "doc.coordinator.pool", |doc| {
+                let row = doc["row"]["reruns"][0].as_object_mut().unwrap();
+                assert_eq!(row.remove("retry_of"), Some(json!(ids[1])));
+            })
+            .await;
+        }
+        let late = work.ends(&p, 0, |m| m.body["id"] = json!(ids[0])).await;
+        shows(
+            &p,
+            late.place.seq,
+            Some(json!({
+                "on":"test","since":"20261220T100000Z","ask":"ask-1",
+                "result":"not-run","reason":"tester restarted","run_id":ids[2]
+            })),
+        )
+        .await;
+        play(&ctx, &late).await;
+        after(&p, &ctx, 60, true).await;
+        play(&ctx, wakes(&p).last().unwrap()).await;
+        let sent = work.asked(&p);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].body, json!({"id":ids[2]}));
+        assert!(told(&p).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn exhaustion_waits_for_state_unless_the_bridge_has_ended_the_ask() {
+    for work in WORKS {
+        for cleared in [false, true] {
+            let (p, _, ctx) = coding().await;
+            allow(&p, 0).await;
+            let stopped = work.ends(&p, 0, |_| ()).await;
+            shows(&p, stopped.place.seq - 1, None).await;
+            revise(
+                &p,
+                "bridge.host-a",
+                "doc.bridge.seat.worker.impl.demo.12",
+                |r| {
+                    r["asks"] = if cleared {
+                        json!([])
+                    } else {
+                        json!([{"id":"ask-1","kind":work.kind()}])
+                    };
+                },
+            )
+            .await;
+            play(&ctx, &stopped).await;
+            assert!(told(&p).is_empty());
+
+            work.ends(&p, 0, |_| ()).await;
+            after(&p, &ctx, 300, !cleared).await;
+            assert_eq!(told(&p).len(), usize::from(!cleared));
+            assert!(work.asked(&p).is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_running_test_retry_in_the_same_second_suppresses_the_predecessor() {
+    let work = Work { test: true };
+    let (p, _, ctx, _a) = answered(&work, runs(&work, 2)).await;
+    let old = work.id(0);
+    play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
+    work.record(&p, "20261220-100100-ef0008", Some(&old)).await;
+    after(&p, &ctx, 60, true).await;
+    assert!(work.asked(&p).is_empty());
+    assert!(told(&p).is_empty());
+}
+
+#[tokio::test]
+async fn exhaustion_tells_the_controller_only_if_the_work_still_needs_a_retry() {
+    for work in WORKS {
+        for replaced in [false, true] {
+            let (p, _, ctx) = coding().await;
+            allow(&p, 0).await;
+            let stopped = work.ends(&p, 0, |_| ()).await;
+            if replaced {
+                work.by_hand(&p, 1).await;
+            }
+            for _ in 0..2 {
+                play(&ctx, &stopped).await;
+            }
+            assert!(work.asked(&p).is_empty());
+            assert_eq!(told(&p).len(), usize::from(!replaced));
         }
     }
 }

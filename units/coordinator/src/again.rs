@@ -19,7 +19,7 @@
 use crate::Task;
 use anyhow::Result;
 use futures::StreamExt;
-use hgl_ai_kit::{Check, Hub, HubError, Time};
+use hgl_ai_kit::{Check, Hub, HubError, Revision, Time};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -116,6 +116,10 @@ struct Asks {
 struct Ask {
     #[serde(flatten)]
     task: Task,
+    /// The pool revision from which this step was listed. Older entries
+    /// and the other lists have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    step_after: Option<Revision>,
     /// The event that left the ask here. With `at` it names the one wake.
     trigger: u64,
     since: Time,
@@ -144,7 +148,7 @@ impl Ask {
 }
 
 impl Asks {
-    async fn read(list: &List, hub: &dyn Hub) -> Result<(Self, Option<hgl_ai_kit::Revision>)> {
+    async fn read(list: &List, hub: &dyn Hub) -> Result<(Self, Option<Revision>)> {
         Ok(match hub.doc_get(list.doc).await? {
             Some(d) if d.is_deleted() => (Self::default(), Some(d.revision)),
             Some(d) => (serde_json::from_value(d.value)?, Some(d.revision)),
@@ -152,13 +156,26 @@ impl Asks {
         })
     }
 
-    fn set(&mut self, task: &Task, trigger: u64, later: Option<Later>, now: Time) {
+    fn set(
+        &mut self,
+        task: &Task,
+        trigger: u64,
+        later: Option<Later>,
+        now: Time,
+        step_after: Option<Revision>,
+    ) -> Option<&mut Ask> {
         let old = self.asks.iter().position(|a| a.task == *task);
+        if let Some(pool) = step_after
+            && let Some(after) = old.and_then(|i| self.asks[i].step_after)
+            && (after > pool || (after == pool && later.is_none()))
+        {
+            return None;
+        }
         let Some(later) = later else {
             if let Some(i) = old {
                 self.asks.remove(i);
             }
-            return;
+            return None;
         };
         let (at, unanswered, failing) = match later {
             Later::Unanswered(at) => {
@@ -172,6 +189,7 @@ impl Asks {
         let since = old.map_or(now, |i| self.asks[i].since);
         let ask = Ask {
             task: task.clone(),
+            step_after,
             trigger,
             since,
             at,
@@ -182,8 +200,14 @@ impl Asks {
             host: None,
         };
         match old {
-            Some(i) => self.asks[i] = ask,
-            None => self.asks.push(ask),
+            Some(i) => {
+                self.asks[i] = ask;
+                Some(&mut self.asks[i])
+            }
+            None => {
+                self.asks.push(ask);
+                self.asks.last_mut()
+            }
         }
     }
 
@@ -191,7 +215,12 @@ impl Asks {
     /// next one.
     async fn wake(&self, list: &List, hub: &dyn Hub) -> Result<Option<Time>> {
         let now = hub.clock().now();
-        for a in self.asks.iter().filter(|a| a.at <= now) {
+        let mut next = None;
+        for a in &self.asks {
+            if a.at > now {
+                next = Some(next.map_or(a.at, |at: Time| at.min(a.at)));
+                continue;
+            }
             // A delivery that comes again lists its task under the same event.
             // The time gives that try a wake of its own.
             let id = format!(
@@ -209,7 +238,7 @@ impl Asks {
             let why = why.into();
             crate::wake::once(hub, &a.task, id, a.trigger, list.rule, "again", why).await?;
         }
-        Ok(self.asks.iter().map(|a| a.at).filter(|at| *at > now).min())
+        Ok(next)
     }
 }
 
@@ -228,7 +257,27 @@ pub(crate) async fn set(
     later: Option<Later>,
 ) -> Result<()> {
     let now = hub.clock().now();
-    update(list, hub, |asks| asks.set(task, trigger, later, now)).await
+    update(list, hub, |asks| {
+        let _ = asks.set(task, trigger, later, now, None);
+    })
+    .await
+}
+
+/// A step is listed before its pool save. A completion at revision R
+/// can clear only entries listed from before R. Even R itself can be
+/// the starting revision of the next step. Recheck on each list conflict.
+pub(crate) async fn step(
+    hub: &dyn Hub,
+    task: &Task,
+    pool: Revision,
+    trigger: u64,
+    later: Option<Later>,
+) -> Result<()> {
+    let now = hub.clock().now();
+    update(&STEP, hub, |asks| {
+        let _ = asks.set(task, trigger, later, now, Some(pool));
+    })
+    .await
 }
 
 /// A bind that has no answer from this host, with the text for the health
@@ -253,8 +302,7 @@ pub(crate) async fn unanswered(
         } else if let Some(known) = asks.asks.iter_mut().filter(on_host).map(|a| a.at).max() {
             at = known;
         }
-        asks.set(task, trigger, Some(Later::Unanswered(at)), now);
-        if let Some(ask) = asks.asks.iter_mut().find(|a| a.task == *task) {
+        if let Some(ask) = asks.set(task, trigger, Some(Later::Unanswered(at)), now, None) {
             ask.reason = Some(reason.to_owned());
             ask.host = Some(host.to_owned());
         }
@@ -273,8 +321,7 @@ pub(crate) async fn unread(
 ) -> Result<()> {
     let now = hub.clock().now();
     update(&BIND, hub, |asks| {
-        asks.set(task, trigger, Some(Later::Record(at)), now);
-        if let Some(ask) = asks.asks.iter_mut().find(|a| a.task == *task) {
+        if let Some(ask) = asks.set(task, trigger, Some(Later::Record(at)), now, None) {
             ask.reason = Some(reason.to_owned());
         }
     })

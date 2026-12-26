@@ -124,10 +124,16 @@ impl Fixture {
             .unwrap();
         git.run(&src, ["push", "-q", "origin", "HEAD:main"])
             .unwrap();
-        let played = ["cap/", "seat/", "tree/"];
-        let staged = inputs::staged(|name| played.iter().any(|unit| name.starts_with(unit)));
-        let contracts = [staged.path().to_owned()];
         let player = |name: &str, id: &str, example: &str| {
+            let schema = format!("{id}.schema.json");
+            let ok = format!("{id}.examples/ok/");
+            let bad = format!("{id}.examples/bad/");
+            let staged = inputs::staged(|path| {
+                path.split_once('/').is_some_and(|(_, file)| {
+                    file == schema || file.starts_with(&ok) || file.starts_with(&bad)
+                })
+            });
+            let contracts = [staged.path().to_owned()];
             let p = CommandPlayer::new(&contracts, id, &root.join(name)).unwrap();
             p.answer(example).unwrap();
             p

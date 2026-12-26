@@ -1,7 +1,14 @@
 //! `hgl-ai-checks`: the command of the checks unit (`hgl-ai checks ...`).
 
 fn main() -> std::process::ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Result<Vec<_>, _> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string())
+        .collect();
+    let Ok(args) = args else {
+        eprintln!("command arguments must be valid UTF-8");
+        return std::process::ExitCode::FAILURE;
+    };
     if hgl_ai_checks::health::precheck(&args).is_err() {
         let mut stdin = std::io::stdin().lock();
         let code = hgl_ai_checks::dispatch(

@@ -39,6 +39,9 @@ pub struct Table {
     review_tasks: BTreeMap<((String, u64), u64), Task>,
     #[serde(with = "saved::pairs")]
     comment_tasks: BTreeMap<((String, u64), u64), Task>,
+    // Findings whose parent review has not yet identified its task.
+    #[serde(with = "saved::pairs")]
+    pending_findings: BTreeMap<((String, u64), u64), BTreeSet<u64>>,
     heads: Heads,
     #[serde(with = "saved::pairs")]
     lifecycle: BTreeMap<(String, u64), Lifecycle>,
@@ -401,9 +404,9 @@ impl Table {
             .and_then(|row| Task::read(&row.doc["task"]))
             .or_else(|| self.links.get(key).cloned())
     }
-    // A landing can relink even the same head. Resolve the owner once for
-    // each review and comment so later findings, edits and deletions follow it.
-    fn historical_task(&mut self, key: &(String, u64), e: &Event) -> Option<Task> {
+    // A landing can relink even the same head. Keep the review's owner
+    // and correct a comment's provisional task once its review is known.
+    fn historical_task(&mut self, key: &(String, u64), e: &mut Event) -> Option<Task> {
         // Discovered links are lookahead for orphans only. They cannot
         // override a task already associated at this event's place.
         let head = e.head().map(|h| (key.clone(), h.to_owned()));
@@ -437,22 +440,44 @@ impl Table {
         match e.kind {
             "evt.forge.review" => {
                 let review = (key.clone(), e.field("review").as_u64()?);
-                Some(self.review_tasks.entry(review).or_insert(owner()?).clone())
+                let task = self
+                    .review_tasks
+                    .entry(review.clone())
+                    .or_insert(owner()?)
+                    .clone();
+                if let Some(ids) = self.pending_findings.remove(&review) {
+                    for id in ids {
+                        self.link_comment(key, id, &task, e);
+                    }
+                }
+                Some(task)
             }
             "evt.forge.comment" => {
-                let comment = (key.clone(), e.b["comment"].as_u64()?);
+                let id = e.b["comment"].as_u64()?;
+                let comment = (key.clone(), id);
+                if let Some(parent) = e.field("review").as_u64() {
+                    let review = (key.clone(), parent);
+                    if let Some(task) = self.review_tasks.get(&review).cloned() {
+                        self.link_comment(key, id, &task, e);
+                        return Some(task);
+                    }
+                    self.pending_findings.entry(review).or_default().insert(id);
+                }
                 if let Some(task) = self.comment_tasks.get(&comment) {
                     return Some(task.clone());
                 }
-                let task = e
-                    .field("review")
-                    .as_u64()
-                    .and_then(|id| self.review_tasks.get(&(key.clone(), id)).cloned())
-                    .or_else(owner)?;
+                let task = owner()?;
                 self.comment_tasks.insert(comment, task.clone());
                 Some(task)
             }
             _ => history,
+        }
+    }
+    fn link_comment(&mut self, key: &(String, u64), id: u64, task: &Task, e: &mut Event) {
+        if let Some(old) = self.comment_tasks.insert((key.clone(), id), task.clone())
+            && old != *task
+        {
+            e.moved_comments.push((id, old, task.clone()));
         }
     }
     pub fn task_pr(&self, t: &Task) -> Option<&Value> {
@@ -948,6 +973,16 @@ impl Row {
         let b = e.b;
         let test = e.unit == "tester";
         if !gate_result(e) {
+            return;
+        }
+        // The lander ends automatic work for the displaced head. Its test
+        // can report that stop after the PR returns to the same head and main.
+        if e.kind == "evt.tester.not_run"
+            && b["not_run_cause"] == "ended"
+            && text(&b["reason"])
+                .strip_prefix("ended: replaced by ")
+                .is_some_and(hgl_ai_kit::hub::is_head)
+        {
             return;
         }
         let id = ResultWork::read(e).id;

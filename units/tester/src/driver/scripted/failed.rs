@@ -155,6 +155,59 @@ fn every_repetition_and_every_failed_step_has_its_failures() {
     let (counts, tests) = told(&s);
     assert_eq!((counts, tests.len()), ((1, 2, 0), 2));
 
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for parser in ["", "parser='cargo'\n"] {
+        let recipe = Recipe::parse(&format!(
+            "repo='fixture'\n[[step]]\nname='suite'\nrun='suite'\n{parser}"
+        ))
+        .unwrap();
+        for (logs, names, tails) in [
+            (
+                ["test a ... FAILED", "test b ... FAILED\n"],
+                ["a", "b"],
+                ["test a ... FAILED", "test b ... FAILED"],
+            ),
+            (
+                [
+                    "test a ... FAILED\n---- a stdout ----\nfirst output",
+                    "test a ... FAILED\n---- a stdout ----\nsecond output\n",
+                ],
+                ["a", "a"],
+                ["first output", "second output"],
+            ),
+        ] {
+            let mut build = Build::from_recipe(recipe.clone());
+            build.opts.times = 2;
+            let calls = AtomicUsize::new(0);
+            let exec = Script(|_: &StepSpec, log: &Path, _: &Cancel| {
+                std::fs::write(log, logs[calls.fetch_add(1, Ordering::SeqCst)]).unwrap();
+                exited(101)
+            });
+            let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+            assert_eq!(s.tests.failed, 2);
+            assert_eq!(s.tests.failures.len(), 2);
+            let joined = std::fs::read_to_string(build.opts.log_dir.join("suite.log")).unwrap();
+            assert_eq!(joined, logs.concat());
+            let mut offset = 0;
+            for (i, f) in s.tests.failures.iter().enumerate() {
+                assert_eq!(f.name, names[i]);
+                assert!(f.message.ends_with(tails[i]), "{}", f.message);
+                let expected = if tails[i].starts_with("test ") {
+                    tails[i]
+                } else {
+                    logs[i].split_once('\n').unwrap().1.trim_end()
+                };
+                let start = offset + logs[i].find(expected).unwrap();
+                assert_eq!(
+                    f.start as usize..f.end as usize,
+                    start..start + expected.len()
+                );
+                assert_eq!(&joined[f.start as usize..f.end as usize], expected);
+                offset += logs[i].len();
+            }
+        }
+    }
+
     // Many failures in the first step do not hide those of the second.
     let mut build = Build::new(&[("many", &[]), ("one", &[])]);
     build.opts.keep_going = true;

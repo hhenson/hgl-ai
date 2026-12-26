@@ -539,6 +539,18 @@ impl Attempts for Journal {
     }
 }
 
+async fn dispatch(journal: &mut Journal, r: &Rig, peers: &Peers, through: u64) -> Result<()> {
+    journal
+        .attempt(
+            &r.remote,
+            r.staged.clone(),
+            r.mark.clone(),
+            &peers.gate(),
+            async || Ok(through),
+        )
+        .await
+}
+
 /// The EVT tail. The hub also stores the requests to the forge.
 fn last_event(hub: &MemoryHub) -> u64 {
     let stored = hub.stored();
@@ -1071,14 +1083,7 @@ async fn only_a_current_zero_from_forge_clears_blocking_threads() -> Result<()> 
     let zero = peers.events.pop().unwrap();
     peers.events[3].body["unresolved"] = json!(0);
     let refuse = async |peers: &Peers, journal: &mut Journal, why: &str| -> Result<()> {
-        let err = journal
-            .attempt(
-                &r.remote,
-                r.staged.clone(),
-                r.mark.clone(),
-                &peers.gate(),
-                async || Ok(peers.events.len() as u64),
-            )
+        let err = dispatch(journal, &r, peers, peers.events.len() as u64)
             .await
             .unwrap_err();
         assert!(err.to_string().contains(why), "{err}");
@@ -1149,15 +1154,7 @@ async fn only_a_current_zero_from_forge_clears_blocking_threads() -> Result<()> 
     clear.body["verdict"] = json!("commented");
     clear.body["blocking"] = json!(0);
     peers.events.push(clear);
-    journal
-        .attempt(
-            &r.remote,
-            r.staged.clone(),
-            r.mark.clone(),
-            &peers.gate(),
-            async || Ok(peers.events.len() as u64),
-        )
-        .await?;
+    dispatch(&mut journal, &r, &peers, peers.events.len() as u64).await?;
     journal.finish(&r.remote).await?;
     assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.merge);
     Ok(())

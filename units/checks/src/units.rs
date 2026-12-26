@@ -5938,7 +5938,12 @@ pub fn check(input: &Input) -> Result<Report> {
     let mut parsed: BTreeMap<&str, UnitToml> = BTreeMap::new();
     for &unit in &units {
         let path = format!("units/{unit}/unit.toml");
-        match head.read(&path)? {
+        let text = if tracked.contains(path.as_str()) {
+            head.read(&path)?
+        } else {
+            None
+        };
+        match text {
             None => out.push(Finding::new("unit-toml", path, "unit.toml is missing")),
             Some(text) => match unit_toml(unit, &text) {
                 Ok(toml) => {

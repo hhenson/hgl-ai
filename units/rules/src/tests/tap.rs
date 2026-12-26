@@ -118,10 +118,15 @@ async fn each_row_of_setters_needs_the_tap() {
         let m = set(&format!("row{i}"), key, value);
         needs_tap(&ctx, &untapped(m.clone())).await;
         let mut no = untapped(m.clone());
+        no.env.id.push_str("-explicit");
         no.body["tapped"] = json!(false);
         needs_tap(&ctx, &no).await;
-        refused(&ctx, &controller(m.clone()), "only the owner").await;
-        assert_eq!(ok(&ctx, &tapped(m)).await["state"], "changed", "{row}");
+        let mut denied = controller(m.clone());
+        denied.env.id.push_str("-controller");
+        refused(&ctx, &denied, "only the owner").await;
+        let mut approved = tapped(m);
+        approved.env.id.push_str("-tap");
+        assert_eq!(ok(&ctx, &approved).await["state"], "changed", "{row}");
     }
 }
 
@@ -140,7 +145,9 @@ async fn a_whole_account_needs_the_tap_only_for_a_new_place() {
     needs_tap(&ctx, &untapped(one.clone())).await;
     let all = set("all", "accounts", json!({"a":row}));
     needs_tap(&ctx, &untapped(all)).await;
-    ok(&ctx, &tapped(one)).await;
+    let mut approved = tapped(one);
+    approved.env.id.push_str("-tap");
+    ok(&ctx, &approved).await;
     assert_eq!(current(&ctx).await["accounts"]["a"], row);
 }
 
@@ -227,7 +234,7 @@ async fn a_revert_that_brings_back_a_kept_key_needs_the_tap() {
     needs_tap(&ctx, &untapped(back.clone())).await;
     // One that leaves such keys as they are does not.
     ok(&ctx, &untapped(revert("cap-off", &without["revision"]))).await;
-    ok(&ctx, &tapped(back)).await;
+    ok(&ctx, &tapped(revert("approved", &with["revision"]))).await;
     assert_eq!(current(&ctx).await, json!({"powers":powers()}));
 }
 

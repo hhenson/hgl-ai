@@ -6,7 +6,7 @@ pub const PART_BYTES: usize = 768 * 1024;
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Thread {
     issue: Value,
-    comments: BTreeMap<u64, Value>,
+    pub(super) comments: BTreeMap<u64, Value>,
     reviews: BTreeMap<u64, Value>,
     parts: usize,
 }
@@ -83,6 +83,9 @@ impl Thread {
             }
             _ => return,
         }
+        self.publish(t, e, out);
+    }
+    pub(super) fn publish(&mut self, t: &Task, e: &Event, out: &mut BTreeMap<String, Value>) {
         let mut first = t.value();
         if schema::field("doc.state.thread.v2", "issue_text", &self.issue) {
             first["issue_text"] = self.issue.clone();

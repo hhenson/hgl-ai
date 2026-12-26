@@ -37,18 +37,22 @@ impl Service {
         layout
             .confine_existing(&dir)
             .map_err(|e| BusError::Nats(e.to_string()))?;
+        let removed_without_record = || {
+            // Wide review cleanup can leave other entries once the checkout is gone.
+            if tree.review && tree.task.issue & hgl_ai_proto::WIDE_REVIEW_BIT != 0 {
+                return std::fs::symlink_metadata(dir.join("src"))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            }
+            // Removal can stop between unlinking the last marker and rmdir.
+            // Leave the directory alone and settle only a proven empty tree.
+            std::fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_none())
+        };
         let matches_generation = || -> hgl_ai_bus::Result<bool> {
             let file = match hgl_ai_tree::read_task_or_removing(&dir) {
                 Ok(file) => file,
-                // A partial removal may leave the directory without either
-                // marker. Only finish deregistration if the checkout is gone.
-                // Otherwise keep the journal until we can verify its generation.
                 Err(hgl_ai_tree::TreeError::Io { source, .. })
                     if source.kind() == std::io::ErrorKind::NotFound
-                        && tree.review
-                        && tree.task.issue & hgl_ai_proto::WIDE_REVIEW_BIT != 0
-                        && std::fs::symlink_metadata(dir.join("src"))
-                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                        && removed_without_record() =>
                 {
                     return Ok(false);
                 }

@@ -44,14 +44,29 @@ pub fn by_step(rows: &[PlanRow], steps: &[&Step]) -> Result<BTreeMap<String, Ste
             ));
         }
     }
-    // No trigger can leave out a step that names none.
-    let always = |s: &&&Step| s.on.is_none();
-    if let Some(step) = steps.iter().filter(always).find(|s| {
+    // Repository gate and Ready plans use one of these two triggers. The
+    // pull-request fields affect path selection, but do not affect `on`.
+    let triggers = [
+        Trigger::PullRequest {
+            base: None,
+            full: false,
+        },
+        Trigger::Nightly,
+    ];
+    if let Some(step) = steps.iter().find(|s| {
         plan.get(&s.name)
             .is_some_and(|how| how.trigger_skip.is_some())
+            && triggers
+                .iter()
+                .all(|trigger| s.trigger_skip(trigger).is_none())
     }) {
+        let why = if step.on.is_none() {
+            "tests.toml gives it no `on`"
+        } else {
+            "tests.toml selects it for both pull-request and nightly"
+        };
         return Err(format!(
-            "the build's test plan leaves out step {} by its trigger, but tests.toml gives it no `on`",
+            "the build's test plan leaves out step {} by its trigger, but {why}",
             step.name
         ));
     }

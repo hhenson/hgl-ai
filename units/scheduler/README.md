@@ -1,0 +1,52 @@
+# scheduler
+
+The Linux service says when each timed job is due, by a tick, and does none of
+the work. Start it with `serve` (or `run`) and its `[scheduler.hub]` settings.
+Commands use the caller's identity (`[hub]`, falling back to `[scheduler.hub]`
+for `list`), or the turn's relay (`HGL_AI_RELAY`) in a control seat's turn.
+
+```text
+hgl-ai schedule list
+hgl-ai schedule trigger NAME
+```
+
+## Contracts
+
+- **Provides:** `evt.scheduler.tick.v1`, `doc.scheduler.heartbeat.v1`,
+  `req.scheduler.trigger.v1`.
+- **Consumes:** `doc.rules.v2` (`schedules` rows).
+- **Private documents (rule 8):** `doc.scheduler.lease` (fenced generator lease
+  and schedule vault read by `schedule list`), `doc.scheduler.schedule.<name>`
+  (per-schedule mirror and migration source), `doc.scheduler.trigger.<name>`
+  (manual trigger queue), and separate outcome and coalescing records.
+
+A tick missed while the scheduler was down fires at most once if within the
+schedule's `grace` window; older slots are skipped and counted in `misses`.
+Manual triggers are requested through `req.scheduler.trigger.v1`: two triggers
+for the same registration stamped in the same second coalesce into one
+manual tick, an ID already taken emits no second tick, and the kit refuses a new request delivered after its envelope `until`. The
+CLI sets that deadline 300 seconds ahead. A request taken in time can finish
+after its deadline.
+
+## Source
+
+Copied and adapted from v2 at `96f595fd1f04a002f9e6fa3b825232375ef8ba10` (#2393):
+
+- `crates/proto/src/timer/schedule.rs` -> `src/schedule.rs`
+- `crates/proto/src/timer/wire.rs` + `TickEvent` from `crates/proto/src/events.rs` -> `src/wire.rs`
+- `crates/proto/src/timer/engine.rs` -> `src/engine.rs`
+- `crates/config/src/scheduler.rs` -> `src/rules.rs` (reading `doc.rules.v2`)
+- `crates/bus/src/timers.rs` -> `src/store.rs` (on the kit's `lease` and `Hub`)
+- `crates/bus/src/scheduler.rs` -> `src/runner.rs` and `src/service.rs`
+- `crates/hgl-ai/src/cmd/scheduler.rs` + `schedule.rs` -> `src/main.rs` and `src/command.rs`
+
+Not carried:
+
+- `train_timer_name` (`crates/proto/src/timer/schedule.rs`): v3 runs no train.
+- `crates/proto/src/timer/catalog.rs`: job names are rows of `doc.rules`, not code.
+- `crates/ci/src/timer_loops.rs`: a check; belongs to `checks`.
+- `schedule add` / `remove` and `schedule_def_put` / `del` / `defs`: owned by `rules`.
+- `TickSubscriber` (`crates/bus/src/tick.rs`): reader-side helper; each unit that
+  reads ticks keeps its own small check.
+
+Nothing here links a crate of `crates/`.

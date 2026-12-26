@@ -250,10 +250,11 @@ async fn state_commands() {
 async fn owner_only_across_replacement_removal_and_revert() {
     let (_, ctx) = fixture();
     let before = ok(&ctx, &controller(set("init", "tasks_in_hand", json!(1)))).await;
-    let row = set("hosts", "fleet.bridge_hosts.build-a", json!(["ctrl"]));
+    let mut row = set("hosts", "fleet.bridge_hosts.build-a", json!(["ctrl"]));
     refuse(&ctx, &controller(row.clone())).await;
     let hosts = json!({"bridge_hosts":{"build-a":["ctrl"]},"feature_intake":true});
     refuse(&ctx, &controller(set("add", "fleet", hosts.clone()))).await;
+    row.env.id = "operator-hosts".into();
     ok(&ctx, &row).await;
     let mut update = controller(set("update", "fleet", hosts.clone()));
     ok(&ctx, &update).await;
@@ -278,6 +279,7 @@ async fn owner_only_across_replacement_removal_and_revert() {
         ),
     ] {
         refuse(&ctx, &controller(m.clone())).await;
+        m.env.id.push_str("-conditional");
         m.body["if_revision"] = before["revision"].clone();
         refuse(&ctx, &controller(m)).await;
     }
@@ -320,13 +322,6 @@ async fn refuse_intact(ctx: &Ctx, m: &Message) {
         ctx.hub.doc_get(RULES).await.unwrap().map(|d| d.revision),
         revision
     );
-    assert!(
-        ctx.hub
-            .doc_get(&store::receipt(&stale.env.id))
-            .await
-            .unwrap()
-            .is_none()
-    );
 }
 
 #[tokio::test]
@@ -365,7 +360,8 @@ async fn each_owner_field_changes_only_through_an_owner_channel() {
     for (i, (key, value)) in cases.into_iter().enumerate() {
         let m = set(&format!("c{i}"), key, value);
         refuse_intact(&ctx, &controller(m.clone())).await;
-        let m = if i % 2 == 0 { m } else { tapped(m) };
+        let mut m = if i % 2 == 0 { m } else { tapped(m) };
+        m.env.id.push_str("-allowed");
         let done = ok(&ctx, &m).await;
         assert_eq!(done["state"], "changed", "{key} from {}", m.env.sender);
     }
@@ -384,7 +380,7 @@ async fn each_owner_field_changes_only_through_an_owner_channel() {
         ("tester", json!({})),
         ("tester.step_pool_gib.test-1", Value::Null),
     ] {
-        refuse_intact(&ctx, &controller(set("clear", key, value))).await;
+        refuse_intact(&ctx, &controller(set(&format!("clear-{key}"), key, value))).await;
     }
     for key in [
         "runbook",
@@ -410,7 +406,8 @@ async fn each_owner_field_changes_only_through_an_owner_channel() {
     for field in ["host", "user", "runtime"] {
         let mut moved = limits.clone();
         moved[field] = json!("other");
-        refuse_intact(&ctx, &controller(set("move", "accounts.a", moved))).await;
+        let edit = controller(set(&format!("move-{field}"), "accounts.a", moved));
+        refuse_intact(&ctx, &edit).await;
     }
     refuse_intact(&ctx, &controller(set("drop", "accounts", Value::Null))).await;
     assert_eq!(current(&ctx).await["accounts"]["a"], limits);
@@ -457,7 +454,11 @@ async fn a_builder_figure_is_set_only_for_a_host_name() {
     let figure = "builder.step_backfill_seconds";
     ok(&ctx, &set("host", &format!("{figure}.build-1"), json!(60))).await;
     for host in ["build_1", "Build-1", "-build", "build.1"] {
-        let one = set("one", &format!("{figure}.{host}"), json!(60));
+        let one = set(
+            &format!("one-{host}"),
+            &format!("{figure}.{host}"),
+            json!(60),
+        );
         let refused = Rules.request(&ctx, &one).await;
         assert!(
             format!("{refused:?}").contains("builder.step_backfill_seconds needs a host name"),
@@ -465,7 +466,7 @@ async fn a_builder_figure_is_set_only_for_a_host_name() {
         );
         refuse(&ctx, &one).await;
         let section = json!({"step_backfill_seconds":{"build-1":60,host:60}});
-        refuse(&ctx, &set("section", "builder", section)).await;
+        refuse(&ctx, &set(&format!("section-{host}"), "builder", section)).await;
     }
     // A figure of a later version keeps its own keys.
     let section = json!({"step_backfill_seconds":{"build-2":60},"step_later":{"build_1":1}});
@@ -505,12 +506,20 @@ async fn a_controller_revert_keeps_the_owner_fields_or_is_refused() {
     ok(&ctx, &set("book", "runbook", fleet()["runbook"].clone())).await;
     // Back past the owner's runbook and screen rule: refused whole.
     for to in [&first, &ruled] {
-        refuse_intact(&ctx, &controller(revert("undo", &to["revision"]))).await;
+        refuse_intact(
+            &ctx,
+            &controller(revert(&format!("undo-{}", to["revision"]), &to["revision"])),
+        )
+        .await;
     }
     assert_eq!(current(&ctx).await["tasks_in_hand"], 3);
     // An owner change since then is the same for every reader: allowed.
     ok(&ctx, &set("unbook", "runbook", Value::Null)).await;
-    let back = ok(&ctx, &controller(revert("undo", &ruled["revision"]))).await;
+    let back = ok(
+        &ctx,
+        &controller(revert("undo-after-unbook", &ruled["revision"])),
+    )
+    .await;
     assert_eq!(back["state"], "changed");
     assert_eq!(current(&ctx).await["tasks_in_hand"], 2);
     let log = store::log(ctx.hub.as_ref()).await.unwrap();
@@ -851,11 +860,13 @@ async fn a_controller_neither_adds_nor_brings_back_a_restart_hold() {
         assert!(refused.contains(why), "{refused}");
         refuse_intact(&ctx, &asked).await;
         // Unit owner without a tap has the controller's rights.
-        refuse_intact(&ctx, &from("owner", m)).await;
+        let mut m = from("owner", m);
+        m.env.id.push_str("-table");
+        refuse_intact(&ctx, &m).await;
     }
 
     // The operator's revert keeps deploy's name, so deploy can clear it.
-    ok(&ctx, &undo).await;
+    ok(&ctx, &revert("operator-undo", &held["revision"])).await;
     assert_eq!(actors(&ctx).await.1, json!([[2, "deploy"]]));
     ok(&ctx, &deploy("end2", "dispatch_hold.2", Value::Null)).await;
     assert_eq!(actors(&ctx).await.1, json!([]));
@@ -1083,12 +1094,15 @@ async fn restored_holds_are_renumbered_in_order_and_expire_once() {
         current(&ctx).await["dispatch_hold"],
         json!({"next":11,"holds":[]})
     );
-    for invalid in [
+    for (i, invalid) in [
         json!({"next":u64::MAX,"holds":holds["holds"]}),
         json!({"holds":[holds["holds"][0],holds["holds"][0]]}),
         json!({"holds":vec![holds["holds"][0].clone();65]}),
-    ] {
-        refuse(&ctx, &set("invalid", "dispatch_hold", invalid)).await;
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        refuse(&ctx, &set(&format!("invalid{i}"), "dispatch_hold", invalid)).await;
     }
 }
 
@@ -1151,7 +1165,7 @@ async fn an_invalid_request_is_refused_even_when_the_text_is_unchanged() {
     for field in ["reason", "source", "author"] {
         let mut invalid = book.clone();
         invalid[field] = json!(" ");
-        refuse(&ctx, &set("bad", "runbook", invalid)).await;
+        refuse(&ctx, &set(&format!("bad-{field}"), "runbook", invalid)).await;
     }
 }
 
@@ -1318,9 +1332,9 @@ async fn login_belongs_to_its_bridge_runtime_and_user_and_must_still_be_signed_i
     ] {
         let mut wrong = row.clone();
         wrong[k] = json!(v);
-        refuse(&ctx, &set("wrong", "accounts.a", wrong)).await;
+        refuse(&ctx, &set(&format!("wrong-{k}"), "accounts.a", wrong)).await;
     }
-    let rev = ok(&ctx, &add).await;
+    let rev = ok(&ctx, &set("a-signed-in", "accounts.a", row.clone())).await;
     let b = set("b", "accounts.b", row.clone());
     assert_eq!(
         Rules.handle(&ctx, &login("b", 2, false)).await,
@@ -1331,7 +1345,7 @@ async fn login_belongs_to_its_bridge_runtime_and_user_and_must_still_be_signed_i
         Rules.handle(&ctx, &login("b", 3, true)).await,
         Handled::Done
     );
-    ok(&ctx, &b).await;
+    ok(&ctx, &set("b-signed-in", "accounts.b", row.clone())).await;
     let mut gone = login("a", 4, true);
     gone.body["signed_in"] = json!(false);
     gone.body.as_object_mut().unwrap().remove("host");
@@ -1383,7 +1397,7 @@ async fn a_revert_that_changes_an_account_needs_its_live_login() {
     let ctx = with_model().await;
     let row = current(&ctx).await["accounts"]["a"].clone();
     let first = ok(&ctx, &set("cap", "tasks_in_hand", json!(1))).await;
-    let undo = revert("undo", &first["revision"]);
+    let mut undo = revert("undo", &first["revision"]);
     // The login moved to another user: its old placement is no longer valid.
     let mut report = login("a", 2, true);
     report.body["user"] = json!("other");
@@ -1395,12 +1409,14 @@ async fn a_revert_that_changes_an_account_needs_its_live_login() {
     // Bringing back a removed account needs its login too.
     ok(&ctx, &set("remove", "accounts.a", Value::Null)).await;
     assert_eq!(Rules.handle(&ctx, &signed_out("a", 3)).await, Handled::Done);
+    undo.env.id = "undo-signed-out".into();
     refuse(&ctx, &undo).await;
     assert_eq!(
         Rules.handle(&ctx, &login("a", 4, true)).await,
         Handled::Done
     );
-    assert_eq!(ok(&ctx, &undo).await["state"], "changed");
+    let retry = revert("undo-signed-in", &first["revision"]);
+    assert_eq!(ok(&ctx, &retry).await["state"], "changed");
     assert_eq!(current(&ctx).await["accounts"]["a"], row);
 }
 
@@ -1550,7 +1566,7 @@ async fn rejects_bad_bindings() {
     ] {
         let mut seat = control();
         seat[field] = json!(val);
-        refuse(&ctx, &set("bad", "seat", json!([seat]))).await;
+        refuse(&ctx, &set(&format!("bad-{field}"), "seat", json!([seat]))).await;
     }
     refuse(
         &ctx,
@@ -1565,12 +1581,15 @@ async fn rejects_bad_bindings() {
 async fn mix_checks_model_and_account_on_every_change() {
     let ctx = with_model().await;
     let mix = |model: &str, name: &str| json!([{"role":"impl","class":"complex","models":[{"model":model,"accounts":[name]}]}]);
-    for v in [mix("m", "missing"), mix("missing", "a")] {
-        refuse(&ctx, &set("unknown", "mix", v)).await;
+    for (i, v) in [mix("m", "missing"), mix("missing", "a")]
+        .into_iter()
+        .enumerate()
+    {
+        refuse(&ctx, &set(&format!("unknown{i}"), "mix", v)).await;
     }
     ok(&ctx, &set("bind", "mix", mix("m", "a"))).await;
     for key in ["accounts", "models"] {
-        refuse(&ctx, &set("delete", key, Value::Null)).await;
+        refuse(&ctx, &set(&format!("delete-{key}"), key, Value::Null)).await;
     }
 }
 #[tokio::test]
@@ -1581,14 +1600,17 @@ async fn seat_cost_and_qualities_round_trip_and_validate() {
     row["qualities"] = json!(["checks contracts"]);
     ok(&ctx, &set("cost", "seat", json!([row]))).await;
     assert_eq!(current(&ctx).await["seat"][0], row);
-    for qualities in [
+    for (i, qualities) in [
         json!([" "]),
         json!(["a\nb"]),
         json!(["x".repeat(201)]),
         json!(vec!["a"; 33]),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         row["qualities"] = qualities;
-        refuse(&ctx, &set("quality", "seat", json!([row]))).await;
+        refuse(&ctx, &set(&format!("quality{i}"), "seat", json!([row]))).await;
     }
 }
 #[tokio::test]
@@ -1615,7 +1637,11 @@ async fn reserved_seat_names() {
     ] {
         let mut seat = control();
         seat["name"] = json!(name);
-        refuse(&ctx, &set("reserved", "seat", json!([seat]))).await;
+        refuse(
+            &ctx,
+            &set(&format!("reserved-{name}"), "seat", json!([seat])),
+        )
+        .await;
     }
 }
 #[tokio::test]
@@ -1629,21 +1655,24 @@ async fn config_parses_and_validates_scheduler_schedules() {
 #[tokio::test]
 async fn rejects_invalid_scheduler_entries() {
     let (_, ctx) = fixture();
-    for schedule in [
+    for (i, schedule) in [
         json!({}),
         json!({"every":{"period":5,"offset":0}}),
         json!({"cron":{"expr":"* * * * *","tz":"No/Zone"}}),
         json!({"cron":{"expr":"* * *","tz":"UTC"}}),
         json!({"at":{"at":1},"every":{"period":12,"offset":2}}),
         json!({"window":{"tz":"UTC","spans":[{"days":127,"start":100,"end":50}]}}),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut row = fleet()["schedules"]["watch"].clone();
         row["spec"]["schedule"] = schedule;
-        refuse(&ctx, &set("bad", "schedules.watch", row)).await;
+        refuse(&ctx, &set(&format!("bad{i}"), "schedules.watch", row)).await;
     }
     let mut row = fleet()["schedules"]["watch"].clone();
     row["spec"]["not_after"] = json!(0);
-    refuse(&ctx, &set("bad", "schedules.watch", row)).await;
+    refuse(&ctx, &set("bad-not-after", "schedules.watch", row)).await;
 }
 #[tokio::test]
 async fn a_schedule_refuses_unknown_fields_at_every_level() {
@@ -1668,10 +1697,14 @@ async fn a_schedule_refuses_unknown_fields_at_every_level() {
         if kind == "window" {
             places.push("/spec/schedule/window/spans/0".into());
         }
-        for place in places {
+        for (j, place) in places.into_iter().enumerate() {
             let mut extra = row.clone();
             extra.pointer_mut(&place).unwrap()["extra"] = json!(1);
-            refuse(&ctx, &set("extra", "schedules.watch", extra)).await;
+            refuse(
+                &ctx,
+                &set(&format!("extra-{i}-{j}"), "schedules.watch", extra),
+            )
+            .await;
         }
     }
 }
@@ -1687,9 +1720,13 @@ async fn schedule_authors_are_one_bounded_line() {
         )
         .await;
     }
-    for by in bad_lines(64) {
+    for (i, by) in bad_lines(64).into_iter().enumerate() {
         row["by"] = json!(by);
-        refuse(&ctx, &set("bad", "schedules.watch", row.clone())).await;
+        refuse(
+            &ctx,
+            &set(&format!("bad{i}"), "schedules.watch", row.clone()),
+        )
+        .await;
     }
 }
 /// Texts that are not one line of 1 to `max` bytes; `max` is even.
@@ -1726,8 +1763,12 @@ async fn pins_name_units_and_freezes_name_repositories() {
             ok(&ctx, &set(&id, section, json!({name:row}))).await;
         }
         let over = "a".repeat(if section == "pins" { 33 } else { 101 });
-        for name in bad.into_iter().chain([over.as_str()]) {
-            refuse(&ctx, &set("bad", section, json!({name:row}))).await;
+        for (i, name) in bad.into_iter().chain([over.as_str()]).enumerate() {
+            refuse(
+                &ctx,
+                &set(&format!("bad-{section}-{i}"), section, json!({name:row})),
+            )
+            .await;
         }
     }
 }
@@ -1743,9 +1784,9 @@ async fn pin_and_freeze_reasons_and_authors_are_bounded_lines() {
             edge[field] = json!("a".repeat(max));
             let id = format!("{}-{field}", key.replace('.', "-"));
             ok(&ctx, &set(&id, key, edge.clone())).await;
-            for text in bad_lines(max) {
+            for (i, text) in bad_lines(max).into_iter().enumerate() {
                 edge[field] = json!(text);
-                refuse(&ctx, &set("bad", key, edge.clone())).await;
+                refuse(&ctx, &set(&format!("bad-{id}-{i}"), key, edge.clone())).await;
             }
         }
     }
@@ -1771,7 +1812,15 @@ async fn context_layers_go_by_the_role_of_a_turn() {
         ok(&ctx, &set(role, &key, place.clone())).await;
     }
     for role in ["Impl", "review-", "review-Final", "impl-1", "core", ""] {
-        refuse(&ctx, &set("bad", "context", json!({"layers":{role:place}}))).await;
+        refuse(
+            &ctx,
+            &set(
+                &format!("bad-{role}"),
+                "context",
+                json!({"layers":{role:place}}),
+            ),
+        )
+        .await;
     }
     for (worker, turn) in [
         ("impl", "implementor"),
@@ -1784,8 +1833,12 @@ async fn context_layers_go_by_the_role_of_a_turn() {
     ] {
         let key = format!("context.layers.{worker}");
         for m in [
-            set("bad", &key, place.clone()),
-            set("bad", "context", json!({"layers":{worker:place}})),
+            set(&format!("row-{worker}"), &key, place.clone()),
+            set(
+                &format!("section-{worker}"),
+                "context",
+                json!({"layers":{worker:place}}),
+            ),
         ] {
             refuse(&ctx, &m).await;
             let reason = Rules.request(&ctx, &m).await.reason.unwrap();
@@ -1880,7 +1933,9 @@ async fn stored_rows_that_break_a_later_check_block_nothing_else() {
     .into_iter()
     .enumerate()
     {
-        let reply = Rules.request(&ctx, &set("bad", key, bad)).await;
+        let reply = Rules
+            .request(&ctx, &set(&format!("bad{i}"), key, bad))
+            .await;
         assert_eq!(reply.state, State::Refused, "{key}");
         let reason = reply.reason.unwrap();
         assert!(reason.contains(key), "{reason}");
@@ -1940,8 +1995,11 @@ async fn no_op_redelivery_does_not_undo_a_later_change() {
 #[tokio::test]
 async fn mixed_case_repository_names_are_rejected() {
     let (_, ctx) = fixture();
-    for v in [json!(["Demo"]), json!(["demo", "demo"])] {
-        refuse(&ctx, &set("priority", "queue_priority", v)).await;
+    for (i, v) in [json!(["Demo"]), json!(["demo", "demo"])]
+        .into_iter()
+        .enumerate()
+    {
+        refuse(&ctx, &set(&format!("priority{i}"), "queue_priority", v)).await;
     }
 }
 #[tokio::test]
@@ -1975,12 +2033,15 @@ async fn notification_policy() {
     assert_eq!(doc["stall_limits"], fleet()["stall_limits"]);
     assert_eq!(doc["fleet"]["idle_intake_minutes"], 30);
     assert_eq!(doc["fleet"]["priority_idle_minutes"], 30);
-    for v in [
+    for (i, v) in [
         json!({"controller_inbox_overdue":"0s"}),
         json!({"stale_after":"18446744073709551615d"}),
         json!({"bad_limit":"5m"}),
-    ] {
-        refuse(&ctx, &set("limit", "stall_limits", v)).await;
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        refuse(&ctx, &set(&format!("limit{i}"), "stall_limits", v)).await;
     }
 }
 #[tokio::test]

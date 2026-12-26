@@ -14,10 +14,59 @@ pub(super) struct Delivery {
     dropped: bool,
     coordinator: bool,
     pub(super) moved: bool,
-    pub(super) turn: Option<String>,
+    turn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry: Option<DistilRetry>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum DistilRetry {
+    FirstNotice,
+    Available,
+    Started(String),
 }
 
 impl Delivery {
+    pub(super) fn retry_origin(&self, e: &Event) -> Option<&str> {
+        let first = self.turn.as_deref()?;
+        if e.kind != "evt.bridge.turn"
+            || e.task().is_some()
+            || e.b["seat"]["kind"] != "control"
+            || e.b["role"] == "deputy"
+            || self.seat != note_address(&e.b["seat"])
+            || e.b["id"] == first
+        {
+            return None;
+        }
+        match &self.retry {
+            Some(DistilRetry::Available) if e.b["phase"] == "started" => Some(first),
+            Some(DistilRetry::Started(turn)) if e.b["id"] == *turn => Some(first),
+            _ => None,
+        }
+    }
+
+    pub(super) fn observe_turn(&mut self, e: &Event) {
+        let id = text(&e.b["id"]);
+        // The bridge keeps the first turn as the note's sole delivery end.
+        // Its saved retry row and forge writes are private to the bridge.
+        if self.retry_origin(e).is_some() {
+            self.retry = Some(DistilRetry::Started(id.into()));
+            return;
+        }
+        if matches!(self.retry, Some(DistilRetry::FirstNotice))
+            && self.turn.as_deref() == Some(id)
+            && e.task().is_none()
+            && e.b["seat"]["kind"] == "control"
+            && e.b["role"] != "deputy"
+            && matches!(text(&e.b["phase"]), "ended" | "failed")
+            && e.b["outcome"] != "clean"
+            && e.b["ending"]["kind"] != "controller-ended"
+        {
+            self.retry = Some(DistilRetry::Available);
+        }
+        self.turn = Some(id.into());
+    }
+
     fn check_task(&self, e: &Event) -> Option<()> {
         if self.task.is_some() && self.task != e.task() {
             return None;
@@ -30,7 +79,8 @@ impl Delivery {
         if self.dropped
             || self.seat != note_address(&e.b["seat"])
             || (e.b["seat"]["kind"] == "topic" && self.task.is_none())
-            || self.turn.as_ref().is_some_and(|turn| e.b["id"] != *turn)
+            || (self.turn.as_ref().is_some_and(|turn| e.b["id"] != *turn)
+                && self.retry_origin(e).is_none())
         {
             return None;
         }
@@ -134,6 +184,13 @@ impl Picture {
                 return None;
             }
         }
+        let retry = prior.and_then(|old| old.retry.clone()).or_else(|| {
+            (end == "turn"
+                && task.is_none()
+                && seat["kind"] == "control"
+                && kind.or_else(|| prior?.kind.as_deref()) == Some("distil"))
+            .then_some(DistilRetry::FirstNotice)
+        });
         let delivery = Delivery {
             origin: prior
                 .map(|old| old.origin.clone())
@@ -152,6 +209,7 @@ impl Picture {
             dropped: end == "drop",
             moved,
             coordinator,
+            retry,
             turn: if end == "turn" {
                 Some(text(&b["turn"]).into())
             } else {

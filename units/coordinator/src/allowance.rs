@@ -67,8 +67,10 @@ struct Known {
     waits: Listed,
     accounts: BTreeSet<String>,
     logins: BTreeMap<Login, Signed>,
-    /// By login, when a turn last ended on its spent allowance.
+    /// Older documents named no host. Keep their cutoffs until later readings.
     ran_out: BTreeMap<String, String>,
+    /// The last quota end by the host of the turn and its login.
+    ran_out_by_host: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// Whether a login is signed in, and the event that last changed it. One that
@@ -88,6 +90,8 @@ struct Saved {
     logins: Vec<Kept>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     ran_out: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ran_out_by_host: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -116,6 +120,7 @@ impl Known {
             accounts: saved.accounts,
             logins: logins.collect(),
             ran_out: saved.ran_out,
+            ran_out_by_host: saved.ran_out_by_host,
         })
     }
 
@@ -176,14 +181,19 @@ pub(crate) fn spent_by(turn: &serde_json::Value) -> bool {
 
 /// Record that this turn of any seat ended on a spent allowance, if it did.
 pub(crate) async fn ran_out(hub: &dyn Hub, turn: &serde_json::Value) -> Result<()> {
-    let (Some(login), Some(ended)) = (turn["account"].as_str(), turn["ended_at"].as_str()) else {
+    let (Some(host), Some(login), Some(ended)) = (
+        turn["host"].as_str(),
+        turn["account"].as_str(),
+        turn["ended_at"].as_str(),
+    ) else {
         return Ok(());
     };
     if !spent_by(turn) || parse_stamp(ended).is_none() {
         return Ok(());
     }
     update(hub, |known| {
-        let at = known.ran_out.entry(login.into()).or_default();
+        let logins = known.ran_out_by_host.entry(host.into()).or_default();
+        let at = logins.entry(login.into()).or_default();
         // The stamps have one width, so their text orders them.
         if at.as_str() < ended {
             *at = ended.into();
@@ -201,7 +211,12 @@ pub(crate) async fn since_turns(
 ) -> Result<Vec<UsageRecord>> {
     let (known, _) = Known::read(hub).await?;
     for r in &mut usage {
-        let ended = r.login.as_ref().and_then(|login| known.ran_out.get(login));
+        let Some(login) = &r.login else { continue };
+        let local = known
+            .ran_out_by_host
+            .get(&r.host)
+            .and_then(|m| m.get(login));
+        let ended = local.max(known.ran_out.get(login));
         if ended.is_some_and(|at| parse_stamp(&r.collected_at) <= parse_stamp(at)) {
             r.limit_reached.get_or_insert_with(|| "turn".into());
         }
@@ -247,6 +262,7 @@ async fn update(hub: &dyn Hub, edit: impl Fn(&mut Known)) -> Result<Known> {
                 .map(|(login, signed)| Kept { login, signed })
                 .collect(),
             ran_out: known.ran_out,
+            ran_out_by_host: known.ran_out_by_host,
         })?;
         let written = match revision {
             Some(r) => hub.doc_update(WAITS, value, r).await,

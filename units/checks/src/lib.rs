@@ -394,9 +394,29 @@ mod tests {
             assert!(err.contains("takes no --request"), "{err}");
         }
 
-        let (code, out, err) = call(&Checks, &["checks", "health", "--host-file"], "");
-        assert_eq!((code, out.as_str()), (EXIT_USAGE, ""));
-        assert!(err.contains("--host-file needs a file"), "{err}");
+        for args in [
+            &["checks", "health", "--host-file"][..],
+            &["health", "--host-file", "--json"],
+            &["checks", "health", "--host-file", "--json"],
+        ] {
+            let (code, out, err) = call(&Checks, args, "");
+            assert_eq!((code, out.as_str()), (EXIT_USAGE, ""), "{args:?}");
+            assert!(err.contains("--host-file needs a file"), "{err}");
+        }
+
+        for args in [
+            &["health", "--host-file=--json", "--json"][..],
+            &["checks", "health", "--host-file=--json", "--json"],
+        ] {
+            let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+            health::precheck(&args).unwrap();
+            let parsed = parse(&args, &mut io::empty()).unwrap();
+            assert_eq!(
+                parsed.host_file.as_deref(),
+                Some(std::path::Path::new("--json"))
+            );
+            assert!(parsed.json);
+        }
 
         let raw = ["checks".into(), "health".into()];
         let parsed = parse(&raw, &mut io::empty()).unwrap();

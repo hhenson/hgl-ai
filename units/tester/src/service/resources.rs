@@ -1098,4 +1098,89 @@ mod tests {
         assert_eq!(*default_jobs(&row), 6);
         w.shutdown().await;
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_failure_follows_rules_and_host_file_and_refuses_bad_values() {
+        let site = Site::new();
+        let w = site.start();
+        w.follow_figures(site.h.clone()).await;
+        let mut rows = site.h.doc_watch(ROW).await.unwrap();
+        let mut next = async || rows.next().await.unwrap().unwrap().value;
+
+        let start = next().await;
+        assert_eq!(
+            start["in_force"]["figures"]["after_failure"],
+            "finish-running"
+        );
+        assert_eq!(start["in_force"]["figures"]["after_failure_minutes"], 5);
+
+        // Rules document overrides the host file for this host only.
+        let good = site
+            .set(json!({
+                "after_failure": {"test-a": "stop", "test-b": "go-on"},
+                "after_failure_minutes": {"test-a": 10},
+            }))
+            .await;
+        let row = next().await;
+        assert_eq!(row["in_force"]["figures"]["after_failure"], "stop");
+        assert_eq!(row["in_force"]["figures"]["after_failure_minutes"], 10);
+        assert_eq!(
+            row["in_force"]["set"],
+            json!({"after_failure": "stop", "after_failure_minutes": 10})
+        );
+        assert_eq!(row["in_force"]["rules_revision"], good);
+        assert_eq!(row["refused"], Value::Null);
+        assert!(
+            w.lane
+                .figures_check()
+                .line()
+                .contains("after_failure=stop after_failure_minutes=10")
+        );
+
+        // A bad value is refused and keeps the last good set in force.
+        let bad = site
+            .set(json!({
+                "after_failure": {"test-a": "invalid"},
+                "after_failure_minutes": {"test-a": 2},
+            }))
+            .await;
+        let refused = next().await;
+        assert_eq!(refused["in_force"], row["in_force"]);
+        assert_eq!(refused["refused"]["rules_revision"], bad);
+
+        // Host file change takes effect once rules clear the override.
+        let dir = site.dir.path();
+        let text = format!(
+            "[tester]\nhost='test-a'\nroot={dir:?}\nrules_retry_seconds=60\n\
+             after_failure='go-on'\nafter_failure_minutes=3\n\
+             [tester.resources]\nconcurrency=1\nstep_reserve_gib=0\n"
+        );
+        std::fs::write(dir.join("host.toml"), text).unwrap();
+        // While rules still override, reading the host file leaves rules in force.
+        assert_eq!(
+            w.lane.figures().after_failure,
+            crate::config::AfterFailure::Stop
+        );
+        site.set(json!({})).await;
+        let reverted = next().await;
+        assert_eq!(reverted["in_force"]["figures"]["after_failure"], "go-on");
+        assert_eq!(reverted["in_force"]["figures"]["after_failure_minutes"], 3);
+        assert_eq!(reverted["refused"], Value::Null);
+
+        // A subsequent host file edit updates the reported row directly.
+        let text = format!(
+            "[tester]\nhost='test-a'\nroot={dir:?}\nrules_retry_seconds=60\n\
+             after_failure='finish-running'\nafter_failure_minutes=0\n\
+             [tester.resources]\nconcurrency=1\nstep_reserve_gib=0\n"
+        );
+        std::fs::write(dir.join("host.toml"), text).unwrap();
+        let _ = w.lane.figures();
+        let updated = next().await;
+        assert_eq!(
+            updated["in_force"]["figures"]["after_failure"],
+            "finish-running"
+        );
+        assert_eq!(updated["in_force"]["figures"]["after_failure_minutes"], 0);
+        w.shutdown().await;
+    }
 }

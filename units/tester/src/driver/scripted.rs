@@ -6,6 +6,7 @@ use crate::build::{BuildStatus, Platform, StepStatus, Summary};
 use crate::exec::{Cancel, Executor, HostError, StepRun, StepSpec, Workspace};
 use crate::recipe::Recipe;
 
+mod after_failure;
 mod failed;
 mod repeats;
 mod scope;
@@ -76,6 +77,19 @@ impl Gate {
             .unwrap()
             .recv()
             .expect("scripted step was never released");
+    }
+}
+
+/// Wait until `cancel` fires after signaling `ready`, then report a stopped step.
+fn wait_until_stopped(ready: &Gate, cancel: &Cancel) -> StepRun {
+    let stop = Gate::new();
+    let tx = stop.tx.clone();
+    let _hook = cancel.hook(move || tx.send(()).unwrap());
+    ready.open();
+    stop.wait();
+    StepRun {
+        stopped: true,
+        ..Default::default()
     }
 }
 
@@ -1685,17 +1699,7 @@ fn pooled_gate_failure_stops_siblings_and_skips_pending_even_with_keep_going() {
     let attempts = std::sync::atomic::AtomicUsize::new(0);
     let exec = Script(
         |step: &StepSpec, _: &Path, cancel: &Cancel| match step.name.as_str() {
-            "busy" => {
-                let stop = Gate::new();
-                let tx = stop.tx.clone();
-                let _hook = cancel.hook(move || tx.send(()).unwrap());
-                started.open();
-                stop.wait();
-                StepRun {
-                    stopped: true,
-                    ..Default::default()
-                }
-            }
+            "busy" => wait_until_stopped(&started, cancel),
             "failure" => {
                 // The retry fails at once: only its final failure stops `busy`.
                 if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
