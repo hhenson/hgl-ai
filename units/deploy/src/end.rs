@@ -232,15 +232,15 @@ impl Plan {
     /// Why this host gets no order now.
     pub(crate) fn away(&self, host: &str) -> Option<String> {
         if let Some(f) = self.ended.get(host) {
-            let unit = &f.op().unit;
-            return Some(format!(
-                "{host} gets no order until its agent has given up {} and {unit} is not broken",
-                f.id()
-            ));
+            return Some(awaiting_agent(host, &f.op().unit, f.id()));
         }
         let gone = self.health.missing(host);
         gone.then(|| format!("{host} gets no order until it reports again"))
     }
+}
+
+pub(crate) fn awaiting_agent(host: &str, unit: &str, id: &str) -> String {
+    format!("{host} gets no order until its agent has given up {id} and {unit} is not broken")
 }
 
 /// Of a host that is not gone: the end of its flight, or why it is refused.

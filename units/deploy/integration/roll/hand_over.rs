@@ -199,6 +199,7 @@ async fn a_kept_process_is_proved_after_a_late_clean_up_and_can_be_rolled_again(
     assert_eq!((asked, state(&f).await.as_str()), (1, "idle"));
     assert!(f.tick().await.flight.is_none());
 
+    f.pin(&[]).await; // Lift the rollback pin before the next landing.
     let (build, run) = ("20261219-100000-aaaaaa", "20261219-100001-aaaaaa");
     limits::land_next(&f, "builder", build, run).await;
     let p = f.tick().await;

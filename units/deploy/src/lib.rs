@@ -292,6 +292,10 @@ pub struct Record {
     pub unjudged: bool,
 }
 impl Record {
+    fn rollback_reason(&self) -> &str {
+        self.reason.as_deref().unwrap_or("interrupted deploy")
+    }
+
     /// No order of the unit is under way, and nothing of one is still to be sent.
     fn at_rest(&self) -> bool {
         self.state == State::Idle && self.pending.is_none()
