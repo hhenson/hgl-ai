@@ -1785,5 +1785,8 @@ async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler
     }
 }
 
-#[cfg(feature = "integration")]
-mod commands;
+crate::integration_items! {
+    #[cfg(feature = "integration")]
+    #[path = "../../../integration/commands.rs"]
+    mod commands;
+}

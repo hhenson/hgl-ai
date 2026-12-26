@@ -22,10 +22,10 @@ use std::{
     process::Command,
     time::Duration,
 };
-#[path = "support/examples.rs"]
+#[path = "../tests/support/examples.rs"]
 #[allow(dead_code)]
 mod examples;
-#[path = "support/program.rs"]
+#[path = "../tests/support/program.rs"]
 mod program;
 use program::executable;
 

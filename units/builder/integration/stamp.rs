@@ -24,7 +24,7 @@ use std::{
     process::{Child, Command},
     sync::Arc,
 };
-#[path = "support/examples.rs"]
+#[path = "../tests/support/examples.rs"]
 mod examples;
 
 fn git(src: &Path, args: &[&str]) -> String {
