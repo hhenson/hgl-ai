@@ -37,8 +37,8 @@ use crate::hub::held::{HeldCopy, Source};
 use crate::hub::nats::{bucket, check_under};
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
-    Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision,
-    Revisions, Seat, SendReceipt, StreamState, bucket_made_again, check_durable,
+    Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
+    Result, Revision, Revisions, Seat, SendReceipt, StreamState, bucket_made_again, check_durable,
     check_event_filters, check_inbox_filters, check_kv_key, check_message_stream, check_name,
     control_inbox_filters, covers, event_step, first_after, gap_before, is_host, is_token, matches,
     reply_kind, stream_and_subject, unit_of,
@@ -191,6 +191,7 @@ struct State {
 /// `wrote:<doc>`, after it is written and before it returns;
 /// `answer:<reply subject>`, a reply before it is stored;
 /// `newest:<prefix>`, before a held set ([`Hub::doc_hold`]) looks at the hub;
+/// `ack:<stream>/<seq>`, before the delivery is acknowledged;
 /// `term:<stream>/<seq>`, before the delivery is settled.
 #[derive(Clone, Default)]
 pub struct Gate(Arc<(watch::Sender<bool>, tokio::sync::Notify)>);
@@ -946,7 +947,9 @@ impl MemoryAck {
 #[async_trait]
 impl Acker for MemoryAck {
     async fn ack(&self) -> Result<()> {
-        self.hub.take_cut(&format!("ack:{}", self.place))?;
+        let point = format!("ack:{}", self.place);
+        self.hub.take_cut(&point)?;
+        self.hub.pass(&point).await;
         self.record(Ev::Ack);
         if self.first() {
             self.hub.settle(&self.consumer, self.order, true);
@@ -1248,20 +1251,9 @@ fn doc_of(w: &Write) -> Doc {
 }
 
 impl MemoryClient {
-    /// [`Hub::answer`].
-    async fn answer_to(&self, request: &Message, body: Value) -> Result<()> {
-        let first = is_late(&body);
-        let subject =
-            request.env.reply.clone().ok_or_else(|| {
-                HubError::NoRoute(format!("request {} has no reply", request.env.id))
-            })?;
-        // `reply.v1`: it names the request it answers.
-        if body.get("id").and_then(Value::as_str) != Some(request.env.id.as_str()) {
-            return Err(HubError::Invalid(format!(
-                "a reply to {} names another request",
-                request.env.id
-            )));
-        }
+    async fn answer_to(&self, request: &Message, body: Value, first: bool) -> Result<()> {
+        let mut target = request.reply_target()?;
+        target.about.clone_from(&request.env.about);
         // To a request that the hub holds at its place, by the unit of its subject there.
         let routed = self.hub.lock().messages.iter().find_map(|m| {
             let same = m.place == request.place
@@ -1269,14 +1261,31 @@ impl MemoryClient {
                     .is_ok_and(|r| r.env == request.env && r.body == request.body);
             same.then(|| m.subject.clone())
         });
+        self.answer_target(&target, routed, body, first).await
+    }
+
+    async fn answer_target(
+        &self,
+        target: &ReplyTarget,
+        routed: Option<String>,
+        body: Value,
+        first: bool,
+    ) -> Result<()> {
+        if body.get("id").and_then(Value::as_str) != Some(target.id.as_str()) {
+            return Err(HubError::Invalid(format!(
+                "a reply to {} names another request",
+                target.id
+            )));
+        }
         let Some(routed) = routed else {
             return Err(HubError::Invalid(format!(
                 "{} is not a request that the hub holds",
-                request.env.id
+                target.id
             )));
         };
+        let subject = &target.subject;
         if unit_of(&routed) != self.hub.unit_of(&self.identity).as_deref() {
-            return Err(State::denied(&self.identity, &subject));
+            return Err(State::denied(&self.identity, subject));
         }
         let kind = match routed.strip_prefix(&format!("{HOST_PREFIX}.")) {
             Some(rest) => {
@@ -1289,20 +1298,20 @@ impl MemoryClient {
         };
         self.hub.take_cut(&kind)?;
         let mut draft = Draft::new(kind, body);
-        draft.about = request.env.about.clone();
+        draft.about = target.about.clone();
         let mut reply = self.message(draft);
         self.hub.pass(&format!("answer:{subject}")).await;
         {
             let mut state = self.hub.lock();
             // Decided where it is stored, as the stream decides it.
-            if first && state.replies.contains_key(&subject) {
+            if first && state.replies.contains_key(subject) {
                 return Ok(());
             }
             state.reply_seq += 1;
             reply.place =
                 Place::new("REPLY", state.reply_seq).with_accepted_at(self.hub.clock.now());
             state.answered.push((subject.clone(), reply.clone()));
-            state.replies.insert(subject, reply);
+            state.replies.insert(subject.clone(), reply);
         }
         self.hub.bump();
         Ok(())
@@ -1557,7 +1566,23 @@ impl Hub for MemoryClient {
     }
 
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        self.answer_to(request, body).await
+        let first = is_late(&body);
+        self.answer_to(request, body, first).await
+    }
+
+    async fn answer_if_empty(&self, request: &Message, body: Value) -> Result<()> {
+        self.answer_to(request, body, true).await
+    }
+
+    async fn replace_reply(&self, target: &ReplyTarget, body: Value) -> Result<()> {
+        let routed = self.hub.lock().messages.iter().find_map(|m| {
+            let same = m.place == target.place
+                && m.decode().is_ok_and(|request| {
+                    request.reply_target().is_ok_and(|saved| saved == *target)
+                });
+            same.then(|| m.subject.clone())
+        });
+        self.answer_target(target, routed, body, false).await
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {

@@ -59,11 +59,11 @@ use crate::clock::{Clock, Time, whole_second_up};
 use crate::hub::cred::Credential;
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
-    Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision,
-    Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again, check_durable,
-    check_event_filters, check_inbox_filters, check_kv_key, check_message_stream, check_name,
-    control_inbox_filters, covers, event_step, first_after, gap_before, is_host, is_sender,
-    is_token, matches, reply_kind, returns, stream_and_subject, unit_of,
+    Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
+    Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
+    check_durable, check_event_filters, check_inbox_filters, check_kv_key, check_message_stream,
+    check_name, control_inbox_filters, covers, event_step, first_after, gap_before, is_host,
+    is_sender, is_token, matches, reply_kind, returns, stream_and_subject, unit_of,
 };
 use crate::settings::{self, Every};
 use crate::way::is_late;
@@ -785,13 +785,14 @@ impl NatsHub {
         }
     }
 
-    /// [`Hub::answer`].
-    async fn answer_to(&self, request: &Message, body: Value) -> Result<()> {
-        let first = is_late(&body);
-        let (id, kind) = (&request.env.id, &request.env.kind);
-        let subject = request.env.reply.clone();
-        let subject =
-            subject.ok_or_else(|| HubError::NoRoute(format!("request {id} has no reply")))?;
+    async fn answer_to(&self, request: &Message, body: Value, first: bool) -> Result<()> {
+        let mut target = request.reply_target()?;
+        target.about.clone_from(&request.env.about);
+        self.answer_target(&target, body, first).await
+    }
+
+    async fn answer_target(&self, target: &ReplyTarget, body: Value, first: bool) -> Result<()> {
+        let (id, kind, subject) = (&target.id, &target.kind, &target.subject);
         // `reply.v1`: it names the request it answers.
         if body.get("id").and_then(Value::as_str) != Some(id.as_str()) {
             let why = format!("a reply to {id} names another request");
@@ -804,7 +805,7 @@ impl NatsHub {
         let tokens: Vec<&str> = rest.unwrap_or_default().split('.').collect();
         let ours = match tokens[..] {
             [nkey, _] if kind.starts_with("req.") && is_token(nkey) => {
-                subject == reply_subject(unit, nkey, kind, id)
+                *subject == reply_subject(unit, nkey, kind, id)
             }
             _ => false,
         };
@@ -813,11 +814,11 @@ impl NatsHub {
             return Err(HubError::Invalid(why));
         }
         let mut draft = Draft::new(reply_kind(kind), body);
-        draft.about = request.env.about.clone();
+        draft.about = target.about.clone();
         let reply = self.message(draft);
         let mut headers = async_nats::HeaderMap::new();
-        headers.insert(REQUEST_HEADER, binding(request).as_str());
-        self.put_where(&subject, &reply.env.id, &reply, Some(headers), first, None)
+        headers.insert(REQUEST_HEADER, target.binding.as_str());
+        self.put_where(subject, &reply.env.id, &reply, Some(headers), first, None)
             .await
             .map(drop)
     }
@@ -1988,7 +1989,16 @@ impl Hub for NatsHub {
     }
 
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        self.answer_to(request, body).await
+        let first = is_late(&body);
+        self.answer_to(request, body, first).await
+    }
+
+    async fn answer_if_empty(&self, request: &Message, body: Value) -> Result<()> {
+        self.answer_to(request, body, true).await
+    }
+
+    async fn replace_reply(&self, target: &ReplyTarget, body: Value) -> Result<()> {
+        self.answer_target(target, body, false).await
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {

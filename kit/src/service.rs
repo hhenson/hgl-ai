@@ -167,6 +167,21 @@ pub trait Unit: Send + Sync + 'static {
         Reply::refused(format!("{} is not a request of this unit", msg.env.kind))
     }
 
+    /// Publish a reply. Units that reclaim reply data can track the write through completion.
+    async fn answer(&self, ctx: &Ctx, msg: &Message, reply: Reply) -> Result<()> {
+        ctx.hub.answer(msg, reply.body(&msg.env.id)).await
+    }
+
+    /// Publish a reply, or return false to give back just this delivery for retry.
+    async fn answer_or_later(&self, ctx: &Ctx, msg: &Message, reply: Reply) -> Result<bool> {
+        self.answer(ctx, msg, reply).await.map(|()| true)
+    }
+
+    /// A read-only request after its deadline. The default sends the kit's late refusal.
+    fn late_request(&self, _msg: &Message) -> Option<Reply> {
+        None
+    }
+
     /// One of the unit's own ways out, as its card lists them, for the override request
     /// `req`: its envelope's `id` and `sender`, and `ov`, its body, checked. It may run
     /// twice for one request id, so a way that writes names `req.env.id` in its write, by
@@ -1379,7 +1394,10 @@ impl<U: Unit> Runner<U> {
                 Reply::value(self.up.health(&self.ctx.unit, &checks))
             }
             // Asked again it changes nothing, so nothing is kept of it.
-            _ if read_only && late => Reply::refused(LATE),
+            _ if read_only && late => self
+                .unit
+                .late_request(&m)
+                .unwrap_or_else(|| Reply::refused(LATE)),
             _ if read_only => self.unit.request(&self.ctx, &m).await,
             _ => match self.refusal(&m, late).await? {
                 Some(why) => Reply::refused(why),
@@ -1389,8 +1407,12 @@ impl<U: Unit> Runner<U> {
         .with_reason();
         let mut answered = true;
         if m.env.reply.is_some() {
-            match self.ctx.hub.answer(&m, reply.body(&id)).await {
-                Ok(()) => {}
+            match self.unit.answer_or_later(&self.ctx, &m, reply).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.note(|s| s.deferred.push(id));
+                    return d.nak(self.retry.to_std().unwrap_or_default()).await;
+                }
                 // One that the hub does not let this unit answer: settled, unanswered.
                 Err(
                     e @ (HubError::Denied { .. } | HubError::Invalid(_) | HubError::NoRoute(_)),

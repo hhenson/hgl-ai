@@ -1138,6 +1138,10 @@ pub async fn answers_first_only_where_none(f: &dyn Fixture) {
         assert!(unit.answer_first(&m, late().body(id)).await.unwrap());
         let after = reply(asker.request(draft(), until).await).body;
         assert_eq!(after, before);
+        unit.answer_if_empty(&m, Reply::value(json!("new data")).body(id))
+            .await
+            .unwrap();
+        assert_eq!(reply(asker.request(draft(), until).await).body, before);
         // Kept until now: a retry joins a request that is not yet acknowledged.
         got.ack().await.unwrap();
     }
