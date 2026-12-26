@@ -460,6 +460,30 @@ async fn a_quota_end_spends_only_the_login_on_the_host_of_the_turn() {
     }
 }
 
+#[tokio::test]
+async fn a_reading_one_second_ahead_wakes_the_task_without_another_write() {
+    let (p, unit, ctx, m) = quota_end("host-a").await;
+    let answering = p.answer_requests(&unit).await;
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    assert_eq!(waiting(&ctx).await.len(), 1);
+
+    let second = chrono::Duration::seconds(1);
+    p.clock.advance(second);
+    collect(&p, &ctx, ctx.hub.clock().now() + second).await;
+    let (watching, idle) = idling(&ctx, WAITS);
+    let wake = reset(&p, &watching, async {
+        idle.notified().await;
+        assert!(resets(&p).is_empty());
+        p.clock.advance(second);
+    })
+    .await;
+    assert_eq!(resets(&p).len(), 1);
+    assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+    assert_eq!(assigned(&p), [2385]);
+    assert!(waiting(&ctx).await.is_empty());
+    assert!(answering.findings().is_empty());
+}
+
 /// The sign-in is on record before the room is offered.
 #[tokio::test]
 async fn a_cut_at_the_sign_in_still_offers_the_room() {

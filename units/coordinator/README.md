@@ -256,8 +256,9 @@ does not show. Both are as before.
 An allowance comes back with no event of a task (#2994). A task that is refused
 while N and its repository have room is listed in `doc.coordinator.allowances`
 with each account and model of the mix that usage holds back. The watcher
-follows `doc.usage.account.*`, and the times at which a spent window resets or a
-reservation ends. When a listed account can be used again it publishes one
+follows `doc.usage.account.*` and checks again when a spent window resets, a
+reservation ends or its clock catches up to a reading's collection time.
+When a listed account can be used again it publishes one
 `allowance-reset` decision. The coordinator then routes the waiting reviews and
 offers the room. A task that is refused again is listed anew, so nothing repeats
 until the next reset. While N is full nothing is listed, since the end that makes
