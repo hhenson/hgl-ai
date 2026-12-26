@@ -25,6 +25,8 @@ use std::{
 /// The print of a directory.
 const DIRECTORY: &str = "directory";
 pub(super) const HELD: &str = "undo";
+/// The bridge removes this directory with the task tree.
+pub(super) const ARCHIVES: &str = "tmp";
 
 pub(super) struct Aside<'a> {
     pub(super) src: &'a Path,
@@ -172,7 +174,7 @@ pub(super) fn try_exclusive_lease(file: &std::fs::File, path: &Path) -> Result<E
 }
 
 /// Whether `name` is a single valid generated archive basename (`orig.<64-hex>` or
-/// `orig.<64-hex>.<positive-decimal>`), preventing any path traversal outside `undo/`.
+/// `orig.<64-hex>.<positive-decimal>`), preventing any path traversal outside the archive directory.
 pub(super) fn is_valid_archive_name(name: &str) -> bool {
     archive_base_hash(name).is_some()
 }
@@ -227,14 +229,24 @@ pub(super) fn unlink_if_same_inode(
     Ok(true)
 }
 
-/// Move `held_name` inside `held_fd` (`<dir>/undo`) to an unambiguous `orig.<held_name>*`
-/// name persisted in `WorkRecord.archived` before linking, via `linkat` + inode-bound `unlinkat`,
-/// so the inode never drops to 0 links when kernel lease exclusivity is unavailable.
+/// Open the task's scratch directory without following a symlink.
+pub(super) fn open_archive_dir(path: &Path) -> Result<OwnedFd> {
+    match std::fs::create_dir(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(TreeError::io(path, e)),
+    }
+    open(path, dir_flags(), Mode::empty()).map_err(|e| TreeError::io(path, e.into()))
+}
+
+/// Give the held inode a journaled name in the task's scratch directory before removing
+/// its undo name, so writers keep a recoverable file and tree removal can retire it.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn archive_in_undo(
+pub(super) fn archive_original(
     held_fd: &OwnedFd,
     held_name: &str,
     held_path: &Path,
+    archive_dir: &Path,
     held_file: &std::fs::File,
     pre_st: &rustix::fs::Stat,
     path: &[u8],
@@ -242,6 +254,7 @@ pub(super) fn archive_in_undo(
     is_taken: &dyn Fn(&str) -> bool,
     on_record: &mut dyn FnMut(&str, Option<Archived>) -> Result<()>,
 ) -> Result<Option<PathBuf>> {
+    let archive_fd = open_archive_dir(archive_dir)?;
     let mut attempt = 0usize;
     let (archive_name, archive_path) = loop {
         let candidate = if attempt == 0 {
@@ -253,8 +266,8 @@ pub(super) fn archive_in_undo(
             attempt += 1;
             continue;
         }
-        let cand_path = held_path.with_file_name(&candidate);
-        match statat(held_fd, candidate.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+        let cand_path = archive_dir.join(&candidate);
+        match statat(&archive_fd, candidate.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
             Ok(_) => {
                 attempt += 1;
                 continue;
@@ -270,7 +283,7 @@ pub(super) fn archive_in_undo(
         match linkat(
             held_fd,
             held_name,
-            held_fd,
+            &archive_fd,
             candidate.as_str(),
             AtFlags::empty(),
         ) {
@@ -285,10 +298,14 @@ pub(super) fn archive_in_undo(
             }
         }
     };
-    let linked_st = statat(held_fd, archive_name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(|e| TreeError::io(&archive_path, e.into()))?;
+    let linked_st = statat(
+        &archive_fd,
+        archive_name.as_str(),
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .map_err(|e| TreeError::io(&archive_path, e.into()))?;
     if linked_st.st_dev != pre_st.st_dev || linked_st.st_ino != pre_st.st_ino {
-        let _ = unlinkat(held_fd, archive_name.as_str(), AtFlags::empty());
+        let _ = unlinkat(&archive_fd, archive_name.as_str(), AtFlags::empty());
         let _ = on_record(&archive_name, None);
         return Ok(None);
     }
@@ -296,7 +313,7 @@ pub(super) fn archive_in_undo(
         // Keep `archive_name` when `held_file` is down to 1 link (`archive_name` is now the
         // verified original's only remaining name alongside the replacement at `held_name`).
         if fstat(held_file).is_ok_and(|st| st.st_nlink > 1) {
-            let _ = unlinkat(held_fd, archive_name.as_str(), AtFlags::empty());
+            let _ = unlinkat(&archive_fd, archive_name.as_str(), AtFlags::empty());
             let _ = on_record(&archive_name, None);
         }
         return Ok(None);
@@ -645,7 +662,7 @@ impl<'a> Aside<'a> {
 
     /// Discard a regular file in `held` only if it still matches `expected_print` and no
     /// writer holds it open. Returns `Ok(None)` when safely unlinked (with Linux read lease)
-    /// or archived into `<dir>/undo/orig.<name>*` (without leases), or `Ok(Some(path))` where
+    /// or archived into `<dir>/tmp/orig.<name>*` (without leases), or `Ok(Some(path))` where
     /// the file is kept if a writer is active or the file changed.
     fn discard_regular_held(
         &self,
@@ -706,10 +723,11 @@ impl<'a> Aside<'a> {
         if got != expected_print || !same_stat(&pre_st, &mid_st) {
             return Ok(Some(held_path));
         }
-        let Some(archive_path) = archive_in_undo(
+        let Some(archive_path) = archive_original(
             held,
             name,
             &held_path,
+            &self.at.with_file_name(ARCHIVES),
             &file,
             &pre_st,
             path,

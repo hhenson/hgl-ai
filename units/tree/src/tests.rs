@@ -3423,31 +3423,6 @@ fn a_merged_clean_tree_is_removed_with_its_branch() {
 }
 
 #[test]
-fn clean_removal_accepts_journaled_archives_and_keeps_untracked_undo_files() {
-    let e = env();
-    let (dir, _) = pushed_tree(&e, 90);
-    let undo = dir.join("undo");
-    std::fs::create_dir(&undo).unwrap();
-    let hash = "a".repeat(64);
-    let archive = format!("orig.{hash}");
-    std::fs::write(undo.join(&archive), "archived original").unwrap();
-    std::fs::write(
-        dir.join("work.json"),
-        serde_json::json!({"archived": {(&archive): {"path": "both.txt", "print": "file hash"}}})
-            .to_string(),
-    )
-    .unwrap();
-    std::fs::write(undo.join(&hash), "interrupted move").unwrap();
-    let result = clean(&e, &dir);
-    assert!(matches!(result, Clean::Kept(why) if why.contains("untracked entry in undo")));
-    assert!(undo.join(&archive).is_file());
-
-    std::fs::remove_file(undo.join(hash)).unwrap();
-    assert!(matches!(clean(&e, &dir), Clean::Removed(..)));
-    assert!(!dir.exists());
-}
-
-#[test]
 fn clean_removal_deletes_read_only_go_caches_in_bridge_directories() {
     let e = env();
     let (dir, _h) = pushed_tree(&e, 146);

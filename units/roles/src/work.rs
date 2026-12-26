@@ -136,8 +136,8 @@ pub struct WorkRecord {
     /// The comments on the task that each session was given, by the session's name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub given: BTreeMap<String, Given>,
-    /// Originals kept in `undo/orig.<hash>*` on platforms without kernel lease exclusivity,
-    /// keyed by filename in `undo/` and retained independently of `merging` (hgl-ai#5681).
+    /// Originals kept in `tmp/orig.<hash>*` on platforms without kernel lease exclusivity,
+    /// keyed by filename in `tmp/` and retained independently of `merging` (hgl-ai#5681).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub archived: BTreeMap<String, Archived>,
 }
@@ -183,7 +183,7 @@ pub struct Checkpoint {
     pub committed: String,
 }
 
-/// One original conflicted file held in `<dir>/undo/orig.<hash>*` while its merge lives on
+/// One original conflicted file held in `<dir>/tmp/orig.<hash>*` while its merge lives on
 /// platforms without kernel lease exclusivity (hgl-ai#5681).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Archived {
@@ -4269,8 +4269,44 @@ fn give_back_recorded(
     aside.give_back_with(paths, mismatched, &is_taken, &mut on_record)
 }
 
+/// Older work records held archived originals in undo. Move those names to scratch
+/// without replacing an existing archive or changing the inode behind an open descriptor.
+fn open_archives(dir: &Path, rec: &WorkRecord) -> Result<rustix::fd::OwnedFd> {
+    use rustix::{
+        fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, open, renameat_with, statat},
+        io::Errno,
+    };
+    validate_archived(&rec.archived)?;
+    let archive_dir = dir.join(aside::ARCHIVES);
+    let archive_fd = aside::open_archive_dir(&archive_dir)?;
+    let undo = dir.join(aside::HELD);
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let held_fd = match open(&undo, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(archive_fd),
+        Err(e) => return Err(TreeError::io(&undo, e.into())),
+    };
+    for name in rec.archived.keys() {
+        let path = undo.join(name);
+        match statat(&held_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile => {}
+            Ok(_) => {
+                return Err(TreeError::Invalid(format!(
+                    "archived original is not a regular file: {}",
+                    path.display()
+                )));
+            }
+            Err(Errno::NOENT) => continue,
+            Err(e) => return Err(TreeError::io(&path, e.into())),
+        }
+        renameat_with(&held_fd, name, &archive_fd, name, RenameFlags::NOREPLACE)
+            .map_err(|e| TreeError::io(&path, e.into()))?;
+    }
+    Ok(archive_fd)
+}
+
 /// Reconcile any interrupted `linkat` + `unlinkat` archive pair where both `<hash>` and
-/// `orig.<hash>*` in `<dir>/undo` still refer to the exact same inode (`st_nlink == 2`),
+/// its archive name still refer to the same inode (`st_nlink == 2`),
 /// removing the duplicate `<hash>` link so recovery can finish cleanly (hgl-ai#5681).
 fn reconcile_archived_links(dir: &Path, rec: &WorkRecord) -> Result<()> {
     use rustix::{
@@ -4280,7 +4316,7 @@ fn reconcile_archived_links(dir: &Path, rec: &WorkRecord) -> Result<()> {
     if rec.archived.is_empty() {
         return Ok(());
     }
-    validate_archived(&rec.archived)?;
+    let archive_fd = open_archives(dir, rec)?;
     let undo = dir.join(aside::HELD);
     let dflags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let held_fd = match open(&undo, dflags, Mode::empty()) {
@@ -4293,8 +4329,8 @@ fn reconcile_archived_links(dir: &Path, rec: &WorkRecord) -> Result<()> {
         let Some(hash) = aside::archive_base_hash(name) else {
             continue;
         };
-        let arch_path = undo.join(name);
-        let arch_st = match statat(&held_fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+        let arch_path = dir.join(aside::ARCHIVES).join(name);
+        let arch_st = match statat(&archive_fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) => st,
             Err(Errno::NOENT) => continue,
             Err(e) => return Err(TreeError::io(&arch_path, e.into())),
@@ -4323,25 +4359,15 @@ fn reconcile_archived_links(dir: &Path, rec: &WorkRecord) -> Result<()> {
 /// Fail if any archived original recorded in `WorkRecord.archived` has an invalid name or was
 /// modified on disk.
 fn check_archived(dir: &Path, rec: &WorkRecord) -> Result<()> {
-    use rustix::{
-        fs::{Mode, OFlags, open},
-        io::Errno,
-    };
     if rec.archived.is_empty() {
         return Ok(());
     }
-    validate_archived(&rec.archived)?;
-    let undo = dir.join(aside::HELD);
-    let dflags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let held_fd = match open(&undo, dflags, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(Errno::NOENT) => return Ok(()),
-        Err(e) => return Err(TreeError::io(&undo, e.into())),
-    };
+    let archive_fd = open_archives(dir, rec)?;
+    let archive_dir = dir.join(aside::ARCHIVES);
     let mut changed = Vec::new();
     for (name, entry) in &rec.archived {
-        let path = undo.join(name);
-        if let Some(found) = aside::print_of_entry(&held_fd, name, &path)?
+        let path = archive_dir.join(name);
+        if let Some(found) = aside::print_of_entry(&archive_fd, name, &path)?
             && found != entry.print
         {
             changed.push(format!("{} is in {}", entry.path, path.display()));
@@ -4359,30 +4385,16 @@ fn check_archived(dir: &Path, rec: &WorkRecord) -> Result<()> {
 /// Remove untouched archives only with writer exclusion. Keep the remaining originals
 /// and their journal entries until task tree removal, reporting any changed originals.
 fn cleanup_archived(dir: &Path, rec: &mut WorkRecord) -> Result<()> {
-    use rustix::{
-        fs::{AtFlags, Mode, OFlags, open, unlinkat},
-        io::Errno,
-    };
     if rec.archived.is_empty() {
         return Ok(());
     }
-    validate_archived(&rec.archived)?;
+    let archive_fd = open_archives(dir, rec)?;
+    let archive_dir = dir.join(aside::ARCHIVES);
     let entries = rec.archived.clone();
-    let dflags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let dir_fd = open(dir, dflags, Mode::empty()).map_err(|e| TreeError::io(dir, e.into()))?;
-    let undo = dir.join(aside::HELD);
-    let held_fd = match open(&undo, dflags, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(Errno::NOENT) => {
-            rec.archived.clear();
-            return Ok(());
-        }
-        Err(e) => return Err(TreeError::io(&undo, e.into())),
-    };
     let mut kept = Vec::new();
     for (name, entry) in entries {
-        let path = undo.join(&name);
-        match aside::cleanup_archive(&held_fd, &name, &path, &entry.print)? {
+        let path = archive_dir.join(&name);
+        match aside::cleanup_archive(&archive_fd, &name, &path, &entry.print)? {
             aside::ArchiveCleanup::Removed => {
                 rec.archived.remove(&name);
             }
@@ -4394,7 +4406,7 @@ fn cleanup_archived(dir: &Path, rec: &mut WorkRecord) -> Result<()> {
             }
         }
     }
-    let _ = unlinkat(&dir_fd, aside::HELD, AtFlags::REMOVEDIR);
+    let _ = std::fs::remove_dir(dir.join(aside::HELD));
     if !kept.is_empty() {
         let _ = write_work(dir, rec);
         return Err(TreeError::Invalid(format!(
@@ -4407,7 +4419,7 @@ fn cleanup_archived(dir: &Path, rec: &mut WorkRecord) -> Result<()> {
 
 enum Discard {
     /// Held file was untouched and has been removed (with Linux read lease) or archived into
-    /// `<dir>/undo/orig.<name>*` under `WorkRecord.archived` (without leases).
+    /// `<dir>/tmp/orig.<name>*` under `WorkRecord.archived` (without leases).
     Removed,
     /// Held file was modified, replaced, or held open by a writer and stays named at this path.
     Kept(PathBuf),
@@ -4417,7 +4429,7 @@ enum Discard {
 /// `expected`. On Linux, an `F_RDLCK` lease on the `O_RDONLY` descriptor guarantees no process
 /// holds the inode open for writing before unlinking, and `unlink_if_same_inode` binds removal
 /// to the verified inode. On platforms without leases, the original inode is never unlinked
-/// to 0 links: it is archived into `<dir>/undo/orig.<name>*` under `WorkRecord.archived` so late
+/// to 0 links: it is archived into `<dir>/tmp/orig.<name>*` under `WorkRecord.archived` so late
 /// open-fd writes are detected on recovery.
 #[allow(clippy::too_many_arguments)]
 fn discard_if_untouched(
@@ -4510,10 +4522,11 @@ fn discard_if_untouched(
     let is_taken = |name: &str| taken.contains(name);
     let mut on_record =
         |name: &str, entry: Option<Archived>| set_archived_entry(dir, rec, name, entry);
-    let Some(archive_path) = aside::archive_in_undo(
+    let Some(archive_path) = aside::archive_original(
         held_fd,
         held_name,
         held_path,
+        &dir.join(aside::ARCHIVES),
         &held_file,
         &pre_st,
         path,

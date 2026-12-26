@@ -1115,7 +1115,7 @@ fn a_conflict_is_merged_only_onto_the_head_that_it_is_of() {
     assert_eq!(std::fs::read_to_string(&both).unwrap(), "mine\n");
     assert!(added.exists());
     let undo = e.dir.join("undo");
-    assert_eq!(undo.exists(), !e.record().archived.is_empty());
+    assert!(!undo.exists());
     assert!(!undo.join(aside::name_of(b"both.txt")).exists());
     assert!(!undo.join(aside::name_of(b"added.txt")).exists());
     let mut rec = e.record();
@@ -1157,7 +1157,7 @@ fn a_conflict_is_merged_only_onto_the_head_that_it_is_of() {
     gone();
     assert_eq!(e.status(), "");
     assert!(!e.git_dir().join("index.lock").exists());
-    assert_eq!(e.dir.join("undo").exists(), !e.record().archived.is_empty());
+    assert!(!e.dir.join("undo").exists());
 
     // A run was given the merge, and the role died after only an unrelated edit.
     e.at("merge", &edit);
@@ -3474,10 +3474,7 @@ fn replace_labeled_files_replaces_untouched_and_preserves_changes() {
         assert!(rec.merging.as_ref().unwrap().restoring.is_none());
         assert!(rec.merging.as_ref().unwrap().dirty.is_empty());
         cleanup_archived(dir.path(), &mut rec).unwrap();
-        assert_eq!(
-            dir.path().join(aside::HELD).exists(),
-            !rec.archived.is_empty()
-        );
+        assert!(!dir.path().join(aside::HELD).exists());
     }
 
     // Executable mode change (`chmod +x` on a 100644 file) is detected and preserved.
@@ -3883,9 +3880,8 @@ fn replace_labeled_files_preserves_mid_swap_races_and_recovers() {
         assert_eq!(std::fs::read(src.join("b.txt")).unwrap(), b"orig-b\n");
     }
 
-    // 5e. Non-lease fallback archives into `<dir>/undo/orig.<name>*` tracked in
-    // `Merging.archived`, detects post-swap writes during `cleanup_archived`, and removes
-    // `<dir>/undo` completely when untouched.
+    // 5e. Non-lease fallback archives into `<dir>/tmp/orig.<name>*` tracked in
+    // `WorkRecord.archived` and detects post-swap writes during `cleanup_archived`.
     #[cfg(target_os = "linux")]
     {
         let dir = tempfile::tempdir().unwrap();
@@ -3905,7 +3901,7 @@ fn replace_labeled_files_preserves_mid_swap_races_and_recovers() {
         let archived = &rec.archived;
         assert_eq!(archived.len(), 1);
         let (arch_name, _) = archived.iter().next().unwrap();
-        let arch_path = dir.path().join(aside::HELD).join(arch_name);
+        let arch_path = dir.path().join(aside::ARCHIVES).join(arch_name);
         assert!(arch_path.exists());
         // Write through the original fd AFTER `swap` returned `Done`.
         open_a.set_len(0).unwrap();
@@ -3922,7 +3918,7 @@ fn replace_labeled_files_preserves_mid_swap_races_and_recovers() {
         assert_eq!(std::fs::read(&arch_path).unwrap(), b"after-swap-fallback\n");
     }
 
-    // 5f. Malformed archive names in `work.json` are rejected without touching outside `undo`.
+    // 5f. Malformed archive names in `work.json` are rejected without touching outside the archive directory.
     {
         let dir = tempfile::tempdir().unwrap();
         let sentinel = dir.path().join("outside-sentinel");
@@ -4477,11 +4473,11 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
         assert_eq!(e.record().merging, None);
         for (name, entry) in archived {
             assert_eq!(e.record().archived.get(&name), Some(&entry));
-            assert!(e.dir.join(aside::HELD).join(name).is_file());
+            assert!(e.dir.join(aside::ARCHIVES).join(name).is_file());
         }
 
-        // (b) Interrupted `linkat` + `unlinkat` pair (two hard links for the same inode)
-        // reconciles cleanly on `drop_merge`, keeping the archived name.
+        // (b) Recover an interrupted archive from the old layout. Moving its archive
+        // name to scratch preserves the inode and lets recovery retire the duplicate.
         let e = env();
         commit(&e.git, &e.src(), "both.txt", "ours\n", "ours");
         commit(&e.git, &e.seed, "both.txt", "theirs\n", "theirs");
@@ -4494,9 +4490,13 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
         assert_eq!(merged, Merged::Yes);
         let mut rec = e.record();
         let (arch_name, arch_entry) = rec.archived.iter().next().unwrap();
-        let arch_path = e.dir.join(aside::HELD).join(arch_name);
-        let held_path = e.dir.join(aside::HELD).join(aside::name_of(b"both.txt"));
-        std::fs::hard_link(&arch_path, &held_path).unwrap();
+        let arch_path = e.dir.join(aside::ARCHIVES).join(arch_name);
+        let undo = e.dir.join(aside::HELD);
+        std::fs::create_dir(&undo).unwrap();
+        let legacy_archive = undo.join(arch_name);
+        std::fs::rename(&arch_path, &legacy_archive).unwrap();
+        let held_path = undo.join(aside::name_of(b"both.txt"));
+        std::fs::hard_link(&legacy_archive, &held_path).unwrap();
         let mut restoring = Prints::new();
         restoring.insert(path_key(b"both.txt"), arch_entry.print.clone());
         rec.merging.as_mut().unwrap().restoring = Some(restoring);
@@ -4505,7 +4505,7 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
         assert_eq!(e.record().merging, None);
         assert!(e.record().archived.contains_key(arch_name));
         assert!(arch_path.is_file());
-        assert!(!held_path.exists());
+        assert!(!undo.exists());
 
         // (c) An original open across recovery remains reachable for a later write.
         let e = env();
@@ -4538,7 +4538,7 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
         let archived = e.record().archived;
         assert_eq!(archived.len(), 1);
         let (arch_name, _) = archived.iter().next().unwrap();
-        let arch_path = e.dir.join(aside::HELD).join(arch_name);
+        let arch_path = e.dir.join(aside::ARCHIVES).join(arch_name);
         let mut writer = holder.lock().unwrap().take().unwrap();
         writer.set_len(0).unwrap();
         writer.seek(std::io::SeekFrom::Start(0)).unwrap();
@@ -4580,7 +4580,7 @@ fn a_journaled_commit_retry_stops_if_a_retained_conflict_original_changed() {
         assert!(before.committing.is_some());
         assert_eq!(e.head(), parent);
         let name = before.archived.keys().next().unwrap();
-        let archive = e.dir.join(aside::HELD).join(name);
+        let archive = e.dir.join(aside::ARCHIVES).join(name);
         std::fs::write(&archive, b"late edit to the original\n").unwrap();
 
         let err = e
