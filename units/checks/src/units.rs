@@ -2975,10 +2975,7 @@ fn find_let_else(code: &str, start: usize, end: usize) -> Option<(usize, usize, 
                     let Some((b'{', open)) = find_expr_end(code, pos + 2, end) else {
                         return None;
                     };
-                    let Some(close) = rust_source::matching_delimiter(code, open, b'{', b'}')
-                    else {
-                        return None;
-                    };
+                    let close = rust_source::matching_delimiter(code, open, b'{', b'}')?;
                     pos = skip_else_chain(code, close.min(end) + 1, end);
                     continue;
                 }
