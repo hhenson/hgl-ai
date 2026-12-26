@@ -1227,21 +1227,68 @@ fn closing_delimiter(open: u8) -> u8 {
     }
 }
 
-/// Split `code[start..end]` on top-level commas (outside nested `()`, `[]`, `{}`).
-fn split_args(code: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
+/// Given `code.as_bytes()[open_pipe] == b'|'` starting a closure parameter list, return the
+/// byte offset immediately past the closing `|` (handling `||` and nested `()`/`[]`/`{}`/`<>`).
+fn skip_closure_pipes(code: &str, open_pipe: usize, end: usize) -> Option<usize> {
+    let bytes = code.as_bytes();
+    if bytes.get(open_pipe + 1) == Some(&b'|') {
+        return Some(open_pipe + 2);
+    }
+    let mut p = open_pipe + 1;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut angle = 0usize;
+    while p < end {
+        match bytes[p] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'-' if bytes.get(p + 1) == Some(&b'>') => {
+                p += 2;
+                continue;
+            }
+            b'<' => angle += 1,
+            b'>' => angle = angle.saturating_sub(1),
+            b'|' if paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
+                return Some(p + 1);
+            }
+            b';' if paren == 0 && bracket == 0 && brace == 0 => return None,
+            _ => {}
+        }
+        p += 1;
+    }
+    None
+}
+
+/// Split `code[start..end]` on top-level commas (outside nested `()`, `[]`, `{}` and closure
+/// parameter lists `|...|`).
+fn split_args(code: &str, no_comments: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
+    let bytes = code.as_bytes();
     let mut parts = Vec::new();
     let mut cur = start;
     let mut depth = 0usize;
-    for (offset, &byte) in code.as_bytes()[start..end].iter().enumerate() {
-        match byte {
+    let mut pos = start;
+    while pos < end {
+        match bytes[pos] {
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'|' if depth == 0 && !can_end_expr(no_comments, cur, pos) => {
+                if let Some(after) = skip_closure_pipes(code, pos, end) {
+                    pos = after;
+                    continue;
+                }
+            }
             b',' if depth == 0 => {
-                parts.push((cur, start + offset));
-                cur = start + offset + 1;
+                parts.push((cur, pos));
+                cur = pos + 1;
             }
             _ => {}
         }
+        pos += 1;
     }
     if cur < end {
         parts.push((cur, end));
@@ -1292,7 +1339,7 @@ fn is_manifest_dir_env(
     if close >= end || !code[close + 1..end].trim().is_empty() {
         return false;
     }
-    let args = split_args(code, open + 1, close);
+    let args = split_args(code, no_comments, open + 1, close);
     let Some(&(a_start, a_end)) = args.first() else {
         return false;
     };
@@ -1322,7 +1369,7 @@ fn eval_concat(
     if close >= end || !code[close + 1..end].trim().is_empty() {
         return None;
     }
-    let c_args = split_args(code, open + 1, close);
+    let c_args = split_args(code, no_comments, open + 1, close);
     let mut from_manifest = false;
     let mut joined = String::new();
     let mut truncated = false;
@@ -1374,7 +1421,7 @@ fn include_path_arg(
     end: usize,
     windows: bool,
 ) -> Option<(bool, String)> {
-    let args = split_args(env.code, start, end);
+    let args = split_args(env.code, env.no_comments, start, end);
     let &(first_start, first_end) = args.first()?;
     let lit = single_literal(
         env.code,
@@ -1921,7 +1968,7 @@ fn parse_path_root(env: &ScanEnv<'_>, pos: usize) -> Option<(usize, PathVal, boo
     if let Some(m) = path_re.find(slice) {
         let open = pos + m.end() - 1;
         let close = rust_source::matching_delimiter(env.code, open, b'(', b')')?;
-        let args = split_args(env.code, open + 1, close);
+        let args = split_args(env.code, env.no_comments, open + 1, close);
         let &(a_start, a_end) = args.first()?;
         let a_start = strip_ref_prefix(env.code, env.no_comments, a_start, a_end);
         if let Some(lit) = single_literal(env.code, env.no_comments, env.literals, a_start, a_end) {
@@ -1943,7 +1990,7 @@ fn parse_path_root(env: &ScanEnv<'_>, pos: usize) -> Option<(usize, PathVal, boo
     if let Some(m) = var_re.find(slice) {
         let open = pos + m.end() - 1;
         let close = rust_source::matching_delimiter(env.code, open, b'(', b')')?;
-        let args = split_args(env.code, open + 1, close);
+        let args = split_args(env.code, env.no_comments, open + 1, close);
         let &(a_start, a_end) = args.first()?;
         let lit = single_literal(env.code, env.no_comments, env.literals, a_start, a_end);
         if lit == Some("CARGO_MANIFEST_DIR") {
@@ -1992,7 +2039,7 @@ fn walk_join_chain(
             let Some(close) = rust_source::matching_delimiter(env.code, open, b'(', b')') else {
                 break;
             };
-            let args = split_args(env.code, open + 1, close);
+            let args = split_args(env.code, env.no_comments, open + 1, close);
             let Some(&(a_start, a_end)) = args.first() else {
                 break;
             };
@@ -2777,7 +2824,12 @@ fn find_assign_eq(code: &str, start: usize, end: usize) -> Option<usize> {
 }
 
 /// Strip balanced outermost `(...)` pairs around `code[start..end]`.
-fn strip_outer_parens(code: &str, mut start: usize, mut end: usize) -> (usize, usize) {
+fn strip_outer_parens(
+    code: &str,
+    no_comments: &str,
+    mut start: usize,
+    mut end: usize,
+) -> (usize, usize) {
     let bytes = code.as_bytes();
     loop {
         start = rust_source::skip_space(code, start);
@@ -2788,7 +2840,7 @@ fn strip_outer_parens(code: &str, mut start: usize, mut end: usize) -> (usize, u
             && bytes[start] == b'('
             && let Some(close) = rust_source::matching_delimiter(code, start, b'(', b')')
             && close + 1 == end
-            && split_args(code, start + 1, close).len() <= 1
+            && split_args(code, no_comments, start + 1, close).len() <= 1
         {
             start += 1;
             end = close;
@@ -2815,35 +2867,68 @@ fn parse_opt_label(code: &str, pos: usize, end: usize) -> (Option<String>, usize
 }
 
 /// Whether the token immediately preceding `pos` in `no_comments[start..pos]` can end a
-/// value expression (so a following `||` or `&&` is a binary operator rather than a
-/// zero-argument closure or double reference).
+/// value expression (so a following `||`, `&&`, or `|` is a binary operator rather than a
+/// closure header or double reference).
 fn can_end_expr(no_comments: &str, start: usize, pos: usize) -> bool {
     let trimmed = no_comments[start..pos].trim_end();
-    let Some(&last) = trimmed.as_bytes().last() else {
+    let Some(last) = trimmed.chars().next_back() else {
         return false;
     };
-    if matches!(last, b')' | b']' | b'}' | b'"' | b'\'' | b'?' | b'0'..=b'9') {
+    if matches!(last, ')' | ']' | '}' | '"' | '\'' | '?') {
         return true;
     }
-    if last.is_ascii_alphanumeric() || last == b'_' {
+    if last == '#' {
+        return trimmed.trim_end_matches('#').ends_with('"');
+    }
+    if last == '.' {
+        return trimmed[..trimmed.len() - 1]
+            .as_bytes()
+            .last()
+            .is_some_and(u8::is_ascii_digit);
+    }
+    if last.is_alphanumeric() || last == '_' {
         let mut w_start = trimmed.len();
-        let tb = trimmed.as_bytes();
-        while w_start > 0 && (tb[w_start - 1].is_ascii_alphanumeric() || tb[w_start - 1] == b'_') {
-            w_start -= 1;
+        for (idx, ch) in trimmed.char_indices().rev() {
+            if ch.is_alphanumeric() || ch == '_' {
+                w_start = idx;
+            } else {
+                break;
+            }
+        }
+        if trimmed[..w_start].ends_with("r#") {
+            return true;
         }
         let word = &trimmed[w_start..];
         return !matches!(
             word,
-            "move"
+            "as"
                 | "async"
-                | "static"
-                | "return"
                 | "break"
-                | "in"
-                | "if"
-                | "while"
-                | "match"
+                | "const"
                 | "else"
+                | "extern"
+                | "fn"
+                | "for"
+                | "if"
+                | "impl"
+                | "in"
+                | "let"
+                | "loop"
+                | "match"
+                | "mod"
+                | "move"
+                | "mut"
+                | "pub"
+                | "ref"
+                | "return"
+                | "static"
+                | "struct"
+                | "trait"
+                | "type"
+                | "unsafe"
+                | "use"
+                | "where"
+                | "while"
         );
     }
     false
@@ -2880,40 +2965,7 @@ fn parse_closure_at(code: &str, pos: usize, end: usize) -> Option<(usize, bool)>
     if cur >= end || bytes[cur] != b'|' {
         return None;
     }
-    let after_pipes = if bytes.get(cur + 1) == Some(&b'|') {
-        cur + 2
-    } else {
-        let mut p = cur + 1;
-        let mut paren = 0usize;
-        let mut bracket = 0usize;
-        let mut brace = 0usize;
-        let mut angle = 0usize;
-        let mut close_pipe = None;
-        while p < end {
-            match bytes[p] {
-                b'(' => paren += 1,
-                b')' => paren = paren.saturating_sub(1),
-                b'[' => bracket += 1,
-                b']' => bracket = bracket.saturating_sub(1),
-                b'{' => brace += 1,
-                b'}' => brace = brace.saturating_sub(1),
-                b'-' if bytes.get(p + 1) == Some(&b'>') => {
-                    p += 2;
-                    continue;
-                }
-                b'<' => angle += 1,
-                b'>' => angle = angle.saturating_sub(1),
-                b'|' if paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
-                    close_pipe = Some(p + 1);
-                    break;
-                }
-                b';' if paren == 0 && bracket == 0 && brace == 0 => return None,
-                _ => {}
-            }
-            p += 1;
-        }
-        close_pipe?
-    };
+    let after_pipes = skip_closure_pipes(code, cur, end)?;
     let body_start = rust_source::skip_space(code, after_pipes);
     if body_start >= end {
         return None;
@@ -3856,7 +3908,7 @@ impl FlowScanner<'_, '_, '_> {
         state: &mut FlowState,
     ) -> BlockOutcome {
         let mut out = BlockOutcome::fallthrough();
-        let args = split_args(self.env.code, open + 1, close);
+        let args = split_args(self.env.code, self.env.no_comments, open + 1, close);
         if let Some(&(s, e)) = args.first() {
             if let Some(lit) =
                 single_literal(self.env.code, self.env.no_comments, self.env.literals, s, e)
@@ -4258,7 +4310,7 @@ impl FlowScanner<'_, '_, '_> {
         end: usize,
         state: &FlowState,
     ) -> (Option<FlowState>, Option<FlowState>, BlockOutcome) {
-        let (s, e) = strip_outer_parens(self.env.code, start, end);
+        let (s, e) = strip_outer_parens(self.env.code, self.env.no_comments, start, end);
         if s >= e {
             return (
                 Some(state.clone()),
@@ -5267,7 +5319,7 @@ impl FlowScanner<'_, '_, '_> {
     }
 
     fn scan_expr(&mut self, start: usize, end: usize, state: &mut FlowState) -> BlockOutcome {
-        let (start, end) = strip_outer_parens(self.env.code, start, end);
+        let (start, end) = strip_outer_parens(self.env.code, self.env.no_comments, start, end);
         if start >= end {
             return BlockOutcome::fallthrough();
         }
@@ -5364,7 +5416,9 @@ impl FlowScanner<'_, '_, '_> {
                 {
                     let close = close.min(end);
                     let mut diverged = false;
-                    for (a_s, a_e) in split_args(self.env.code, pos + 1, close) {
+                    for (a_s, a_e) in
+                        split_args(self.env.code, self.env.no_comments, pos + 1, close)
+                    {
                         let arg_out = self.scan_expr(a_s, a_e, state);
                         if !expr_out.absorb(arg_out) {
                             diverged = true;
@@ -7274,12 +7328,27 @@ mod tests {
             ),
             (
                 "units/tree/build.rs",
+                "fn t(café: bool) -> bool { let _ = café && { return false; }; let _ = std::fs::read(\"../cap/unit.toml\"); true }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/build.rs",
+                "fn t(s: &str) -> bool { let _ = s == r#\"ok\"# && { return false; }; let _ = std::fs::read(\"../cap/unit.toml\"); true }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/build.rs",
                 "fn t() { let f = || return; let _ = f; let _ = std::fs::read(\"../cap/unit.toml\"); }\n",
                 "`cap`",
             ),
             (
                 "units/tree/build.rs",
                 "fn t() { let f = || -> () { return; }; let _ = f; let _ = std::fs::read(\"../cap/unit.toml\"); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/build.rs",
+                "fn main() { let _ = Some(|a: i32, b: i32| { return; }); let _ = std::fs::read(\"../cap/unit.toml\"); }\n",
                 "`cap`",
             ),
             (
