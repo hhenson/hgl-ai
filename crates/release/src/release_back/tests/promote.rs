@@ -52,6 +52,7 @@ const PUBLIC_ISSUE: u64 = 501;
 #[derive(Default)]
 struct ScriptedPublic {
     runs: Mutex<Vec<WorkflowRun>>,
+    during_runs: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     comments: Mutex<BTreeMap<u64, Vec<PublicComment>>>,
     /// Posts held in flight: (item, body, the time the request was sent).
     held: Mutex<Vec<(u64, String, String)>>,
@@ -118,6 +119,21 @@ impl ScriptedPublic {
         );
     }
 
+    fn rerun(&self, conclusion: Option<&str>) {
+        let mut runs = self.runs.lock().unwrap();
+        let mut run = runs.last().unwrap().clone();
+        run.id += 1;
+        let job = &mut run.jobs[0];
+        job.status = if conclusion.is_some() {
+            "completed"
+        } else {
+            "in_progress"
+        }
+        .into();
+        job.conclusion = conclusion.map(str::to_owned);
+        runs.push(run);
+    }
+
     fn add_run(&self, path: &str, event: &str, branch: &str, sha: &str, conclusion: &str) {
         let mut runs = self.runs.lock().unwrap();
         let id = runs.len() as u64 + 1;
@@ -144,6 +160,9 @@ impl ReleasePublicPort for ScriptedPublic {
         commit: &'a str,
     ) -> BoxFuture<'a, Result<Vec<WorkflowRun>>> {
         Box::pin(async move {
+            if let Some(arrive) = self.during_runs.lock().unwrap().take() {
+                arrive();
+            }
             if self.unsupported.load(Ordering::SeqCst) {
                 return Err(Error::Unsupported("cannot satisfy: scripted".into()));
             }
@@ -221,13 +240,17 @@ impl ReleasePublicPort for ScriptedPublic {
 
 /// Alerts as the hub keeps them: one per message id (deliveries counted separately).
 #[derive(Default)]
-struct Alerts(Mutex<Vec<(String, String)>>);
+struct Alerts {
+    sent: Mutex<Vec<(String, String)>>,
+    #[cfg(feature = "integration-tests")]
+    during_alert: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
 
 impl Alerts {
     /// Distinct alerts the controller sees.
     fn count(&self) -> usize {
         let ids: std::collections::BTreeSet<String> = self
-            .0
+            .sent
             .lock()
             .unwrap()
             .iter()
@@ -237,7 +260,7 @@ impl Alerts {
     }
 
     fn deliveries(&self) -> usize {
-        self.0.lock().unwrap().len()
+        self.sent.lock().unwrap().len()
     }
 }
 
@@ -248,10 +271,14 @@ impl ReleaseAlerts for Alerts {
         id: &'a str,
         body: &'a str,
     ) -> BoxFuture<'a, Result<()>> {
-        self.0
+        self.sent
             .lock()
             .unwrap()
             .push((id.to_string(), body.to_string()));
+        #[cfg(feature = "integration-tests")]
+        if let Some(arrive) = self.during_alert.lock().unwrap().take() {
+            arrive();
+        }
         Box::pin(async { Ok(()) })
     }
 
@@ -538,6 +565,22 @@ impl Harness {
         self.pass_as("release-test").await
     }
 
+    async fn scheduled(
+        &self,
+        tick: super::super::schedule::ScheduledTick<'_>,
+    ) -> Result<PassOutcome> {
+        super::super::promote::pass_with_tick(
+            &self.fork_port,
+            &self.public_port,
+            &self.api,
+            &self.store,
+            &self.alerts,
+            &self.pass_opts("scheduled-release"),
+            Some(tick),
+        )
+        .await
+    }
+
     async fn record(&self) -> ReleaseBackRecord {
         self.store
             .load_record("alpha")
@@ -552,12 +595,71 @@ impl Harness {
         (a.id, a.release_commit.unwrap(), a.state)
     }
 
+    async fn stop_after_promoting_saved(&self) -> (String, String) {
+        self.pass().await.unwrap();
+        let (id, r, _) = self.attempt().await;
+        self.api.green(&id, &r);
+        self.store.arm(1, true);
+        let err = self.pass().await.unwrap_err();
+        assert!(err.to_string().contains("scripted crash"), "{err}");
+        assert_eq!(self.attempt().await.2, AttemptState::Promoting);
+        assert_eq!(self.public_main(), self.p, "the update was not sent");
+        (id, r)
+    }
+
+    async fn close_failed_promotion(&self) -> (String, String) {
+        let (id, r) = self.stop_after_promoting_saved().await;
+        self.api.rerun(Some("failure"));
+        assert!(matches!(
+            self.pass().await.unwrap(),
+            PassOutcome::Failed { .. }
+        ));
+        (id, r)
+    }
+
+    fn move_main(&self, target: String) -> Box<dyn FnOnce() + Send> {
+        let bare = self.public.bare.clone();
+        let p = self.p.clone();
+        Box::new(move || {
+            run_git(&bare, &["update-ref", "refs/heads/main", &target, &p]);
+        })
+    }
+
+    async fn assert_confirmed_once(&self, id: String, r: String, alerts: usize) {
+        let out = self.pass().await.unwrap();
+        assert_eq!(
+            out,
+            PassOutcome::Released {
+                attempt: id.clone(),
+                release_commit: r.clone(),
+            }
+        );
+        assert_eq!(self.fork_public().as_deref(), Some(r.as_str()));
+        assert_eq!(self.candidate(&id), None);
+        assert!(matches!(
+            self.pass().await.unwrap(),
+            PassOutcome::Nothing(_) | PassOutcome::Waiting(_)
+        ));
+        let rec = self.record().await;
+        assert_eq!(rec.confirmed.unwrap().release_commit, r);
+        assert!(rec.failures.is_empty());
+        assert_eq!(self.alerts.deliveries(), alerts);
+        assert_eq!(self.api.posts.load(Ordering::SeqCst), 1);
+    }
+
     fn public_main(&self) -> String {
         ref_of(&self.public, "refs/heads/main").unwrap()
     }
 
     fn fork_public(&self) -> Option<String> {
         ref_of(&self.fork, "refs/heads/public")
+    }
+
+    fn set_fork_public(&self, from: &str, to: &str) {
+        run_git(
+            &self.fork.bare,
+            &["update-ref", "refs/heads/public", to, from],
+        );
     }
 
     fn candidate(&self, attempt: &str) -> Option<String> {
@@ -757,22 +859,265 @@ async fn green_run_from_another_ref_or_same_named_job_of_another_workflow_does_n
 
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
+async fn promoting_retry_fails_once_when_a_newer_run_fails_the_stored_job() {
+    let mut h = Harness::new();
+    let (id, _) = h.stop_after_promoting_saved().await;
+    h.checks.clear();
+    h.api.rerun(Some("failure"));
+    let out = h.pass().await.unwrap();
+    assert_eq!(h.public_main(), h.p);
+    assert_eq!(h.fork_public().as_deref(), Some(h.p.as_str()));
+    assert!(
+        matches!(&out, PassOutcome::Failed { attempt, reason }
+            if *attempt == id && reason.contains("ci.yml:test failure")),
+        "{out:?}"
+    );
+    let rec = h.record().await;
+    assert!(rec.attempt.is_none());
+    assert_eq!(rec.failures.len(), 1);
+    assert_eq!(rec.failures[0].id, id);
+    assert_eq!(h.candidate(&id), None);
+    assert_eq!(h.alerts.deliveries(), 1);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn promoting_restart_at_p_closes_the_saved_failure_without_retrying() {
+    let h = Harness::new();
+    let (id, _) = h.stop_after_promoting_saved().await;
+    h.api.rerun(Some("failure"));
+    h.store.arm(1, true);
+    let err = h.pass().await.unwrap_err();
+    assert!(err.to_string().contains("scripted crash"), "{err}");
+    h.api.rerun(Some("success"));
+    let out = h.pass().await.unwrap();
+    assert!(matches!(out, PassOutcome::Failed { attempt, .. } if attempt == id));
+    assert_eq!(h.public_main(), h.p);
+    assert_eq!(h.alerts.deliveries(), 1);
+    assert_eq!(h.candidate(&id), None);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn promoting_recovers_an_update_arriving_during_a_red_rerun() {
+    for restart in [false, true] {
+        let h = Harness::new();
+        let (id, r) = h.stop_after_promoting_saved().await;
+        h.api.rerun(Some("failure"));
+        *h.api.during_runs.lock().unwrap() = Some(h.move_main(r.clone()));
+        if restart {
+            h.store.arm(1, true); // Stop after saving the failed verdict, before reconciling main.
+            let err = h.pass().await.unwrap_err();
+            assert!(err.to_string().contains("scripted crash"), "{err}");
+            assert_eq!(h.public_main(), r);
+            assert_eq!(h.fork_public().as_deref(), Some(h.p.as_str()));
+            let a = h.record().await.attempt.unwrap();
+            assert_eq!(a.state, AttemptState::Promoting);
+            assert!(a.failure.unwrap().contains("ci.yml:test failure"));
+        }
+        h.assert_confirmed_once(id, r, 0).await;
+    }
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn promoting_recovers_arrival_during_alert_even_after_failed_closure() {
+    for restart in [true, false] {
+        let h = Harness::new();
+        let (id, r) = h.stop_after_promoting_saved().await;
+        h.api.rerun(Some("failure"));
+        *h.alerts.during_alert.lock().unwrap() = Some(h.move_main(r.clone()));
+        if restart {
+            h.store.arm(4, true); // Verdict, alert owed, delivered, failed attempt closed.
+            let err = h.pass().await.unwrap_err();
+            assert!(err.to_string().contains("scripted crash"), "{err}");
+            assert_eq!(h.public_main(), r);
+            assert_eq!(h.fork_public().as_deref(), Some(h.p.as_str()));
+            let rec = h.record().await;
+            assert!(rec.attempt.is_none());
+            assert_eq!(rec.failures[0].id, id);
+            let saved = serde_json::to_vec(&rec).unwrap();
+            h.store
+                .inner
+                .set_record("alpha", serde_json::from_slice(&saved).unwrap());
+        }
+        h.assert_confirmed_once(id, r, 1).await;
+    }
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn promoting_late_recovery_binds_the_tick_before_closing() {
+    use super::super::schedule::ScheduledTick;
+    use hgl_ai_bus::ScriptedClock;
+
+    let h = Harness::new();
+    let (_, r) = h.close_failed_promotion().await;
+    h.move_main(r.clone())();
+    let now = h.advance(1);
+    let clock = ScriptedClock::new(now.timestamp());
+    let tick = ScheduledTick::scripted("recover", now, &clock);
+    // Confirm, move public, delete candidate, queue replies, close. Stop before tick completion.
+    h.store.arm(5, true);
+    let err = h.scheduled(tick).await.unwrap_err();
+    assert!(err.to_string().contains("scripted crash"), "{err}");
+    let closed = h.record().await;
+    assert!(closed.attempt.is_none());
+    assert_eq!(closed.confirmed.unwrap().release_commit, r);
+
+    let (tip, _) = h.fork.merge_feature(
+        "feat-2",
+        &[("next.txt", "later\n", "later change")],
+        "Merge pull request #2 from feat-2",
+    );
+    let replay = h.scheduled(tick).await.unwrap();
+    assert!(matches!(replay, PassOutcome::Nothing(_)), "{replay:?}");
+    assert!(h.record().await.attempt.is_none());
+    let later = h.advance(1);
+    clock.set(later.timestamp());
+    let next = ScheduledTick::scripted("next", later, &clock);
+    assert!(matches!(
+        h.scheduled(next).await.unwrap(),
+        PassOutcome::Waiting(_)
+    ));
+    assert_eq!(h.record().await.attempt.unwrap().fork_commit, tip);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn promoting_late_recovery_keeps_a_newer_tick_marker() {
+    use super::super::schedule::ScheduledTick;
+    use hgl_ai_bus::ScriptedClock;
+
+    let h = Harness::new();
+    let (_, r) = h.close_failed_promotion().await;
+    let now = h.advance(1);
+    let clock = ScriptedClock::new(now.timestamp());
+    let older = ScheduledTick::scripted("older", fixed_time(), &clock);
+    let newer = ScheduledTick::scripted("newer", now, &clock);
+    assert!(matches!(
+        h.scheduled(newer).await.unwrap(),
+        PassOutcome::Waiting(_)
+    ));
+    let marker = h.record().await.scheduled_pass.unwrap();
+    h.move_main(r.clone())();
+    assert!(matches!(
+        h.scheduled(older).await.unwrap(),
+        PassOutcome::Released { .. }
+    ));
+    let rec = h.record().await;
+    assert_eq!(rec.scheduled_pass.unwrap(), marker);
+    assert_eq!(rec.confirmed.unwrap().release_commit, r);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn promoting_arrived_update_waits_for_fork_public_repair() {
+    let h = Harness::new();
+    let (id, r) = h.stop_after_promoting_saved().await;
+    h.move_main(r.clone())();
+    h.set_fork_public(&h.p, &h.m);
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Stopped(_)));
+    assert_eq!(h.attempt().await.2, AttemptState::Promoting);
+    assert!(h.record().await.confirmed.is_none());
+    h.set_fork_public(&h.m, &h.p);
+    h.assert_confirmed_once(id, r, 1).await;
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn promoting_late_arrival_must_match_a_closed_promotion_from_the_current_base() {
+    let h = Harness::new();
+    let (id, r) = h.close_failed_promotion().await;
+
+    // A different tip after closure must not be adopted.
+    h.move_main(h.m.clone())();
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Stopped(_)));
+    assert_eq!(h.public_main(), h.m);
+    assert_eq!(h.fork_public().as_deref(), Some(h.p.as_str()));
+    assert!(h.record().await.confirmed.is_none());
+
+    // The failure leaves the daily hold, but its push can still beat a new attempt on P.
+    run_git(
+        &h.public.bare,
+        &["update-ref", "refs/heads/main", &h.p, &h.m],
+    );
+    h.advance(24 * 60 + 1);
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+    let (next, next_r, _) = h.attempt().await;
+    assert_ne!(next, id);
+    let before = h.record().await;
+    let alerts = h.alerts.deliveries();
+    h.set_fork_public(&h.p, &h.m);
+    h.move_main(r.clone())();
+    for _ in 0..2 {
+        assert!(matches!(h.pass().await.unwrap(), PassOutcome::Stopped(_)));
+        let stopped = h.record().await;
+        assert_eq!(stopped.confirmed, before.confirmed);
+        assert_eq!(stopped.attempt, before.attempt);
+        assert_eq!(stopped.failures, before.failures);
+        assert_eq!(stopped.tag_handoffs, before.tag_handoffs);
+        assert_eq!(h.candidate(&next), Some(next_r.clone()));
+        assert_eq!(h.fork_public().as_deref(), Some(h.m.as_str()));
+        assert_eq!(h.public_main(), r);
+        assert_eq!(h.alerts.deliveries(), alerts + 1);
+    }
+    h.set_fork_public(&h.m, &h.p);
+    h.assert_confirmed_once(id, r, alerts + 1).await;
+    assert_eq!(h.candidate(&next), None);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn promoting_stops_on_foreign_main_during_a_red_rerun() {
+    let h = Harness::new();
+    let (id, r) = h.stop_after_promoting_saved().await;
+    h.api.rerun(Some("failure"));
+    *h.api.during_runs.lock().unwrap() = Some(h.move_main(h.m.clone()));
+    for _ in 0..2 {
+        assert!(matches!(h.pass().await.unwrap(), PassOutcome::Stopped(_)));
+    }
+    assert_eq!(h.public_main(), h.m);
+    assert_eq!(h.attempt().await.2, AttemptState::Promoting);
+    assert_eq!(h.candidate(&id).as_deref(), Some(r.as_str()));
+    assert_eq!(h.fork_public().as_deref(), Some(h.p.as_str()));
+    assert_eq!(h.alerts.deliveries(), 1);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn promoting_retry_waits_for_a_pending_rerun_then_releases() {
+    let h = Harness::new();
+    let (id, r) = h.stop_after_promoting_saved().await;
+    h.api.rerun(None);
+    let out = h.pass().await.unwrap();
+    assert!(
+        matches!(&out, PassOutcome::Waiting(why) if why.contains("in_progress")),
+        "{out:?}"
+    );
+    assert_eq!(h.public_main(), h.p);
+    assert_eq!(h.attempt().await.2, AttemptState::Promoting);
+    assert_eq!(h.candidate(&id).as_deref(), Some(r.as_str()));
+    h.api.rerun(Some("success"));
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Released { .. }
+    ));
+    assert_eq!(h.public_main(), r);
+    assert_eq!(h.alerts.deliveries(), 0);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
 async fn stopped_in_promoting_with_the_update_lost_or_arrived() {
     for arrived in [false, true] {
         let h = Harness::new();
-        h.pass().await.unwrap();
-        let (id, r, _) = h.attempt().await;
-        h.api.green(&id, &r);
-        // Stop right after `promoting` is stored (the write lands, the process stops).
-        h.store.arm(1, true);
-        let err = h.pass().await.unwrap_err();
-        assert!(err.to_string().contains("scripted crash"), "{err}");
-        assert_eq!(h.attempt().await.2, AttemptState::Promoting);
-        assert_eq!(h.public_main(), h.p, "the update was not sent");
+        let (_, r) = h.stop_after_promoting_saved().await;
         *h.builds.lock().unwrap() = crate::builds::Verdict::Pending("missing receipt".into());
         if arrived {
             // The update reached the public repository; the answer was lost.
             run_git(&h.public.bare, &["update-ref", "refs/heads/main", &r, &h.p]);
+            h.api.rerun(Some("failure"));
         } else {
             assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
             assert_eq!(h.public_main(), h.p);
@@ -1124,24 +1469,14 @@ async fn squash_then_record_loss_then_full_through_the_candidate_path() {
     assert!(!h.public.is_ancestor(&h.m, &r1));
 
     // A fresh tick sees the unchanged, squashed tip and tells the operator how to repair it.
-    use super::super::{promote::pass_with_tick, schedule::ScheduledTick};
+    use super::super::schedule::ScheduledTick;
     use hgl_ai_bus::ScriptedClock;
 
     *h.history.lock().unwrap() = History::Full;
     let now = h.advance(1);
     let clock = ScriptedClock::new(now.timestamp());
     let tick = ScheduledTick::scripted("release-back-squash", now, &clock);
-    let outcome = pass_with_tick(
-        &h.fork_port,
-        &h.public_port,
-        &h.api,
-        &h.store,
-        &h.alerts,
-        &h.pass_opts("scheduled-release"),
-        Some(tick),
-    )
-    .await
-    .unwrap();
+    let outcome = h.scheduled(tick).await.unwrap();
     let PassOutcome::Stopped(reason) = outcome else {
         panic!("expected a repair notice, got {outcome:?}");
     };
@@ -2072,7 +2407,7 @@ async fn an_owed_alert_past_its_evidence_is_resolved_by_one_labelled_notice() {
     // The service stays down past the evidence window (a day in this fixture).
     h.advance(24 * 60 + 1);
     let _ = h.pass().await.unwrap();
-    let sent = h.alerts.0.lock().unwrap().clone();
+    let sent = h.alerts.sent.lock().unwrap().clone();
     assert_eq!(sent.len(), 2, "{sent:?}");
     assert_eq!(sent[1].0, format!("{}.unconfirmed", sent[0].0));
     assert!(sent[1].1.contains("cannot be confirmed"), "{}", sent[1].1);
