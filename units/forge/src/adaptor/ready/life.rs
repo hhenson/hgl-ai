@@ -6,7 +6,48 @@ use super::{hub_away, new_id, refuse, retry, unread};
 use crate::MAX_JSON;
 use serde_json::{Value, json};
 
-impl Ready<'_> {
+/// A marker can first turn up in any read, including preflight. Save its
+/// number on the original claim before another read can contradict it.
+pub(super) struct Recovery<'a> {
+    pub(super) intent: Intent,
+    hub: &'a dyn Hub,
+    key: &'a str,
+    revision: Revision,
+}
+
+impl Recovery<'_> {
+    /// Its number and, only for a matching marker, whether it is open.
+    pub(super) async fn observe(&mut self, pull: &Value) -> Result<(u64, Option<bool>)> {
+        let number = pull["number"]
+            .as_u64()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| unread("the ended life's pull request"))?;
+        if !self.intent.matches_identity(number, pull) {
+            return Ok((number, None));
+        }
+        self.remember(number).await?;
+        let open = match pull["state"].as_str() {
+            Some("open") => true,
+            Some("closed") => false,
+            _ => return Err(unread("the ended life's pull request")),
+        };
+        Ok((number, Some(open)))
+    }
+
+    async fn remember(&mut self, pr: u64) -> Result<()> {
+        if let Some(known) = self.intent.recovered {
+            if known != pr {
+                return Err(retry("the ended life's marker names two pull requests"));
+            }
+            return Ok(());
+        }
+        self.intent.recovered = Some(pr);
+        self.revision = self.intent.settle(self.hub, self.key, self.revision).await?;
+        Ok(())
+    }
+}
+
+impl<'a> Ready<'a> {
     /// A claim that has sent nothing yet, of the first life until it adopts another.
     pub(super) fn claim(&self, past: Vec<Past>) -> Intent {
         Intent {
@@ -20,6 +61,7 @@ impl Ready<'_> {
             refused: BTreeSet::new(),
             reasons: BTreeMap::new(),
             created: None,
+            recovered: None,
             pr: None,
             confirmed_head: None,
             empty_opening: None,
@@ -43,24 +85,38 @@ impl Ready<'_> {
     /// that one, once the Ready is published: no other may bind it to this life.
     pub(super) async fn reopened(
         &mut self,
-        hub: &dyn Hub,
-        key: &str,
-        mut intent: Intent,
-        mut revision: Revision,
+        hub: &'a dyn Hub,
+        key: &'a str,
+        intent: Intent,
+        revision: Revision,
         life: &Life,
     ) -> Result<(Intent, Revision, bool)> {
-        let last = match intent.pr {
+        let mut recovery = Recovery {
+            intent,
+            hub,
+            key,
+            revision,
+        };
+        let last = match recovery.intent.pr {
             Some(pr) => Some((pr, self.is_open(pr).await?)),
-            // The number in the create's answer is no proof: only the marker is.
-            None if !intent.unsent => {
+            None if !recovery.intent.unsent => {
                 let read_at = hub.clock().now();
-                let mut made = self.reported(&intent).await?;
-                if made.is_none() {
-                    made = self.recover_creation(&intent).await?;
-                }
+                let made = match self.reported(&recovery.intent).await? {
+                    Some((pr, open)) => {
+                        recovery.remember(pr).await?;
+                        Some((pr, open))
+                    }
+                    None => self.recover_creation(&mut recovery).await?,
+                };
                 if made.is_none()
                     && self
-                        .settling(hub, key, &mut intent, &mut revision, read_at)
+                        .settling(
+                            hub,
+                            key,
+                            &mut recovery.intent,
+                            &mut recovery.revision,
+                            read_at,
+                        )
                         .await?
                 {
                     return Err(retry(
@@ -71,6 +127,8 @@ impl Ready<'_> {
             }
             None => None,
         };
+        let revision = recovery.revision;
+        let intent = &mut recovery.intent;
         if let Some((pr, true)) = last {
             if intent.branch != self.work.branch {
                 return Err(refuse(
@@ -88,20 +146,20 @@ impl Ready<'_> {
                 intent.empty_opening = None;
                 intent.forget_told();
             }
-            return Ok((intent, revision, false));
+            return Ok((recovery.intent, revision, false));
         }
-        let mut past = std::mem::take(&mut intent.past);
+        let mut past = intent.past.clone();
         if let Some((pr, _)) = last {
             let created = intent.created;
-            let empty_opening = intent.empty_opening.take().filter(|_| created == Some(pr));
+            let empty_opening = intent.empty_opening.clone().filter(|_| created == Some(pr));
             past.push(Past { pr, empty_opening });
         }
         let mut claim = self.claim(past);
         claim.life = intent.life;
-        claim.begun = std::mem::take(&mut intent.begun);
-        claim.since = std::mem::take(&mut intent.since);
+        claim.begun = intent.begun.clone();
+        claim.since = intent.since.clone();
         if !intent.unsent && intent.pr.is_none() {
-            self.previous = Some((Box::new(intent), last.map(|(pr, _)| pr)));
+            self.previous = Some(Box::new(recovery));
         }
         claim.adopt(life, &self.work.worker);
         Ok((claim, revision, true))
@@ -132,14 +190,19 @@ impl Ready<'_> {
         Ok(read_at < dispatched_at + chrono::Duration::seconds(self.settle_s.into()))
     }
 
-    /// The one that the create's answer named, if the marker proves it, and whether it is
-    /// open. The list can lack it for longer than a create takes.
+    /// A reported number can be unrelated. Once proved, missing or conflicting
+    /// evidence for that number cannot establish absence, even after settlement.
     async fn reported(&self, intent: &Intent) -> Result<Option<(u64, bool)>> {
-        let Some(pr) = intent.created else {
+        let Some(pr) = intent.recovered.or(intent.created) else {
             return Ok(None);
         };
         let pull = self.ended_pull(pr).await?;
         let own = pull.filter(|(pull, _)| intent.matches_identity(pr, pull));
+        if own.is_none() && intent.recovered.is_some() {
+            return Err(retry(
+                "the forge has yet to confirm the recovered pull request",
+            ));
+        }
         Ok(own.map(|(_, open)| (pr, open)))
     }
 

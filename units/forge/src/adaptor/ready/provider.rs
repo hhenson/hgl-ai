@@ -190,7 +190,7 @@ impl Ready<'_> {
     // but names one of several. The list has the others, also those to another
     // base. The branch had none before its task, and none beside the claim's own
     // when that was made, so the list is read only back to there (hgl-ai#4211).
-    pub(super) async fn branch_pr(&self, known: Option<u64>) -> Result<Option<u64>> {
+    pub(super) async fn branch_pr(&mut self, known: Option<u64>) -> Result<Option<u64>> {
         let pulls = format!("{}/pulls", self.api()?);
         let path = format!("{pulls}/{}/{}", self.base, self.work.branch);
         let mut found = self.own_pull(&path).await?;
@@ -205,7 +205,7 @@ impl Ready<'_> {
         // Issues and pull requests are numbered in one row.
         let after = known.unwrap_or(self.work.issue);
         for pull in &self.pulls_after(&pulls, after).await? {
-            let Some(number) = self.own(pull)? else {
+            let Some(number) = self.own(pull).await? else {
                 continue;
             };
             if let Some(first) = found.replace(number)
@@ -283,73 +283,78 @@ impl Ready<'_> {
 
     /// A branch lookup can see a create before it reaches the list. Conversely,
     /// the branch can name a different PR, so neither read replaces the other.
-    pub(super) async fn recover_creation(&self, intent: &Intent) -> Result<Option<(u64, bool)>> {
-        let path = format!("{}/pulls/{}/{}", self.api()?, intent.base, intent.branch);
+    pub(super) async fn recover_creation(
+        &self,
+        recovery: &mut super::life::Recovery<'_>,
+    ) -> Result<Option<(u64, bool)>> {
+        let pulls = format!("{}/pulls", self.api()?);
+        let intent = &recovery.intent;
+        let path = format!("{pulls}/{}/{}", intent.base, intent.branch);
         let direct = self
             .repo
             .get_opt("pull request of an ended life", &path, MAX_JSON)
             .await
             .map_err(|_| unread("the ended life's branch"))?;
-        self.lost(intent, direct.as_ref()).await
-    }
-
-    /// As [`Self::lost`], if it is closed.
-    pub(super) async fn lost_closed(&self, intent: &Intent) -> Result<Option<u64>> {
-        let lost = self.lost(intent, None).await?;
-        Ok(lost.and_then(|(number, open)| (!open).then_some(number)))
-    }
-
-    /// Only the marker proves ownership. A different PR on the branch is
-    /// harmless, but conflicting accounts of the same PR must be retried.
-    async fn lost(&self, intent: &Intent, direct: Option<&Value>) -> Result<Option<(u64, bool)>> {
-        let pulls = format!("{}/pulls", self.api()?);
-        let listed = self.pulls_after(&pulls, self.work.issue).await?;
-        let conflict = || retry("the forge disagrees about the ended life's pull request");
-        let mut found = None;
-        for pull in direct.into_iter().chain(&listed) {
-            let number = pull["number"]
-                .as_u64()
-                .filter(|&n| n > 0)
-                .ok_or_else(|| unread("the ended life's pull request"))?;
-            let own = intent.matches_identity(number, pull);
-            if let Some(other) = direct
-                && other["number"] == number
-                && intent.matches_identity(number, other) != own
+        let branch = match direct {
+            Some(pull) => Some(recovery.observe(&pull).await?),
+            None => None,
+        };
+        let mut found = branch.and_then(|(pr, state)| state.map(|open| (pr, open)));
+        for pull in self.pulls_after(&pulls, self.work.issue).await? {
+            let (number, state) = recovery.observe(&pull).await?;
+            if let Some((pr, prior)) = branch
+                && pr == number
+                && prior != state
             {
-                return Err(conflict());
+                return Err(retry(
+                    "the forge disagrees about the ended life's pull request",
+                ));
             }
-            if own {
-                let current = (number, pull["state"] != "closed");
-                if found.replace(current).is_some_and(|prior| prior != current) {
-                    return Err(conflict());
-                }
+            if let Some(open) = state {
+                found = Some((number, open));
             }
         }
         Ok(found)
     }
 
+    /// Whether the lost create made a closed pull request in this life.
+    pub(super) async fn lost_closed(&self, intent: &Intent) -> Result<Option<u64>> {
+        let pulls = format!("{}/pulls", self.api()?);
+        for pull in self.pulls_after(&pulls, self.work.issue).await? {
+            let number = pull["number"]
+                .as_u64()
+                .ok_or_else(|| unread("the branch's pull request"))?;
+            if intent.matches_identity(number, &pull) {
+                return Ok((pull["state"] == "closed").then_some(number));
+            }
+        }
+        Ok(None)
+    }
+
     /// As [`Self::own`], of the one at `path`. None also if the forge has none there.
-    async fn own_pull(&self, path: &str) -> Result<Option<u64>> {
+    async fn own_pull(&mut self, path: &str) -> Result<Option<u64>> {
         let pull = self
             .repo
             .get_opt("pull request by branch", path, MAX_JSON)
             .await
             .map_err(|_| unread("the branch's pull request"))?;
-        pull.map_or(Ok(None), |pull| self.own(&pull))
+        match pull {
+            Some(pull) => self.own(&pull).await,
+            None => Ok(None),
+        }
     }
 
     /// Its number, if it is of the branch in this repository and of the task's life
     /// now. A closed one is refused: after a lost response it still spent the claim.
-    fn own(&self, pull: &Value) -> Result<Option<u64>> {
+    async fn own(&mut self, pull: &Value) -> Result<Option<u64>> {
         let unusable = || unread("the branch's pull request");
         // Before filtering on the new branch, check both directions. The
         // marker can surface late, or disappear from a PR it already proved.
-        if let Some((previous, recovered)) = &self.previous
-            && let Some(number) = pull["number"].as_u64()
-        {
-            let expected = *recovered == Some(number);
-            let matches = previous.matches_identity(number, pull);
-            if expected != matches || (expected && pull["state"] != "closed") {
+        if let Some(previous) = &mut self.previous {
+            let recovered = previous.intent.recovered;
+            let (number, state) = previous.observe(pull).await?;
+            let expected = (recovered == Some(number)).then_some(false);
+            if state != expected {
                 return Err(retry(
                     "the ended life's pull request changed during preflight",
                 ));

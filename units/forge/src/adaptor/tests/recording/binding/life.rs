@@ -262,20 +262,38 @@ async fn a_lost_creation_reply_and_a_lagging_list_preserve_the_original_claim() 
             }));
             f.pulls[1]["body"].clone()
         };
-        let ingress = start(&bus, &state);
+        let mut ingress = start(&bus, &state);
         clock.advance(super::claim::settle() + chrono::Duration::seconds(1));
         let msg = later(&ingress, "second", LATER, "host-b");
         if !matches!(read, Open) {
             assert!(matches!(apply(&ingress, &msg).await, Handled::Stuck(_)));
-            assert_eq!(state.lock().unwrap().unlisted, None);
-            assert_eq!(state.lock().unwrap().posts, 1);
-            assert_eq!(claim(&ingress).await["marker"], saved["marker"]);
-            if matches!(read, Closed) {
+            let recovered = claim(&ingress).await;
+            assert_eq!(recovered["marker"], saved["marker"]);
+            assert_eq!(recovered["recovered"], 40);
+            assert!(recovered["pr"].is_null());
+            {
                 let mut f = state.lock().unwrap();
+                assert_eq!(f.unlisted, None);
+                assert_eq!(f.posts, 1);
                 assert_eq!(f.pulls[1]["state"], "open");
-                assert!(f.pulls[1]["body"].is_null());
-                f.pulls[1]["body"] = body;
+                if matches!(read, Closed) {
+                    assert!(f.pulls[1]["body"].is_null());
+                } else {
+                    // Only preflight saw the marker. Now it disappears too.
+                    f.pulls[1]["body"] = Value::Null;
+                }
             }
+            // A retry and a restart must both retain the proof of #40.
+            for restart in [false, true] {
+                if restart {
+                    drop(ingress);
+                    ingress = start(&bus, &state);
+                }
+                assert!(matches!(apply(&ingress, &msg).await, Handled::Stuck(_)));
+                assert_eq!(state.lock().unwrap().posts, 1);
+                assert_eq!(claim(&ingress).await, recovered);
+            }
+            state.lock().unwrap().pulls[1]["body"] = body;
         }
         let why = refusal(apply(&ingress, &msg).await);
         assert!(
