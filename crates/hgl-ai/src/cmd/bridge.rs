@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use hgl_ai_bridge::children::{KillChild, Request};
 use hgl_ai_bridge::{Bridge, Options, RunState, Statvfs};
 use hgl_ai_bus::Bus;
 use hgl_ai_config::{Config, SeatConfig};
@@ -40,6 +41,25 @@ enum Cmd {
     Run(RunArgs),
     /// Show the fleet's bridges, their seats and any handover in progress.
     Status,
+    /// Ask the bridge to send the live turn and child PID/start pairs to operator.
+    Children {
+        #[arg(long)]
+        seat: Seat,
+    },
+    /// Record a request to end one child. Use the operator NKey trusted by
+    /// bridge.turn_operator_keys and the identifiers from the operator note.
+    KillChild {
+        #[arg(long)]
+        seat: Seat,
+        #[arg(long)]
+        turn: String,
+        #[arg(long)]
+        pid: u32,
+        #[arg(long)]
+        start: u64,
+        #[arg(long)]
+        reason: String,
+    },
     /// Start the standby bridge and hand over each seat as it becomes idle.
     Handover {
         /// Print the service steps without applying them.
@@ -92,8 +112,47 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
     match args.cmd {
         Cmd::Run(a) => Box::pin(serve(ctx, a, notify_socket)).await,
         Cmd::Status => super::state::bridge_status(ctx).await,
+        Cmd::Children { seat } => child_request(ctx, seat, Request::List).await,
+        Cmd::KillChild {
+            seat,
+            turn,
+            pid,
+            start,
+            reason,
+        } => {
+            child_request(
+                ctx,
+                seat,
+                Request::Kill(KillChild {
+                    turn,
+                    pid,
+                    start,
+                    reason,
+                }),
+            )
+            .await
+        }
         Cmd::Handover { dry_run } => handover(ctx, dry_run),
     }
+}
+
+async fn child_request(ctx: &Ctx, seat: Seat, request: Request) -> anyhow::Result<i32> {
+    let note = request.note(seat).map_err(anyhow::Error::msg)?;
+    let cfg = ctx.load_config()?;
+    let bus = Bus::connect(&cfg).await?;
+    anyhow::ensure!(
+        bus.nkey_public()
+            .is_some_and(|key| cfg.bridge.turn_operator_keys.contains(&key)),
+        "use the operator credential and configure its public NKey in bridge.turn_operator_keys on the client and target bridge"
+    );
+    // Consecutive listings have identical bodies but need fresh observations.
+    let id = format!("turn-child/{}", hgl_ai_bridge::holder::random_id());
+    let receipt = bus.send_with_id(&note, &id).await?;
+    println!(
+        "Recorded request {}. The bridge reports the outcome to operator.",
+        receipt.seq
+    );
+    Ok(EXIT_OK)
 }
 
 fn handover(ctx: &Ctx, dry_run: bool) -> anyhow::Result<i32> {
@@ -1075,6 +1134,44 @@ pub async fn issue_title(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kill_child_requires_the_process_identity_and_a_reason() {
+        use clap::Parser as _;
+        let args = [
+            "hgl-ai",
+            "bridge",
+            "kill-child",
+            "--seat",
+            "controller",
+            "--turn",
+            "20261226T051100Z-test-controller-3-1",
+            "--pid",
+            "42",
+            "--start",
+            "73",
+        ];
+        assert!(crate::Cli::try_parse_from(args).is_err());
+        let parsed =
+            crate::Cli::try_parse_from(args.into_iter().chain(["--reason", "stuck"])).unwrap();
+        let crate::Command::Bridge(Args {
+            cmd:
+                Cmd::KillChild {
+                    seat,
+                    pid,
+                    start,
+                    reason,
+                    ..
+                },
+        }) = parsed.command
+        else {
+            panic!("wrong command")
+        };
+        assert_eq!(
+            (seat.as_str(), pid, start, reason.as_str()),
+            ("controller", 42, 73, "stuck")
+        );
+    }
 
     #[test]
     fn launchd_readiness_replaces_the_pid_file_and_checks_retirement() {

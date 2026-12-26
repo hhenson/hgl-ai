@@ -30,6 +30,11 @@ use tokio::time::Instant;
 /// The environment marker of a turn's processes.
 pub const MARKER: &str = "HGL_AI_TURN";
 
+pub mod children;
+
+// argv[3] of the lock shell identifies the boundary above the agent.
+const TURN_SHELL: &str = "hgl-ai-turn";
+
 /// Environment variable for the per-turn bridge note credential.
 pub const NOTE_TOKEN_ENV: &str = "HGL_AI_NOTE_TOKEN";
 
@@ -215,6 +220,8 @@ pub struct Limits {
 /// How to find the processes of one turn.
 #[derive(Debug, Clone, Default)]
 pub struct TreeId {
+    /// Only present while a locked turn's command is running.
+    pub turn_root: Option<children::Root>,
     /// The cap's cgroup directory: the turn's slice, or its scope when there is no slice.
     pub cgroup: Option<PathBuf>,
     /// An open file for identity checks during the listing, including after a panic.
@@ -566,9 +573,13 @@ async fn run_with_env(
         } else {
             prompt_arg.to_owned()
         };
-        cmd.arg("-c").arg(script).arg("hgl-ai-turn");
+        cmd.arg("-c").arg(script).arg(TURN_SHELL);
     } else if lock.is_some() {
-        cmd.args(["-c", r#"exec 9<&0; /bin/cat <&9 | "$@""#, "hgl-ai-turn"]);
+        cmd.args([
+            "-c",
+            r#"exec 9<&0; /bin/cat <&9 | "$@"; exit "$?""#,
+            TURN_SHELL,
+        ]);
     }
     if spec.isolated {
         if lock.is_some() || kimi {
@@ -625,6 +636,7 @@ async fn run_with_env(
         c = c.slice(turn_slice(marker)).slice_cpus(limits.cpus);
     }
     let mut tree = TreeId {
+        turn_root: None,
         cgroup: None,
         lock: lock.and_then(TurnLock::listing_file),
         lock_path: lock.map(|l| l.path().to_path_buf()),
@@ -659,6 +671,9 @@ async fn run_with_env(
     }
     let root = child.id();
     let scoped = child.method() == Method::Scope;
+    if lock.is_some() {
+        tree.turn_root = children::Root::capture(root);
+    }
     let slice = child.slice().map(str::to_string);
     tree.pgid = child.pgid().and_then(|g| i32::try_from(g).ok());
     publish(slot, &tree);
@@ -744,6 +759,8 @@ async fn run_with_env(
             }
         }
     };
+    tree.turn_root = None;
+    publish(slot, &tree);
     // The rest of stdout; a helper still holding the pipe cannot hold the turn.
     let _ = tokio::time::timeout(DRAIN, async {
         while out_open {

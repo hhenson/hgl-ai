@@ -244,6 +244,8 @@ impl<'a, B: BusApi> SeatWorkers<'a, B> {
         cfg.seats.clone_from(&self.bridge.cfg.seats);
         // Read by each `hgl-ai cap`, not by the bridge.
         cfg.cap.clone_from(&self.bridge.cfg.cap);
+        let minutes = cfg.limits.silent_turn_minutes;
+        cfg.limits.silent_turn_minutes = self.bridge.cfg.limits.silent_turn_minutes;
         if cfg != self.bridge.cfg
             || !same_policy
             || (!self.can_serve_headless && seats.iter().any(|s| s.headless))
@@ -257,6 +259,10 @@ impl<'a, B: BusApi> SeatWorkers<'a, B> {
             tracing::warn!(%error, "keeping the current seats");
             return None;
         }
+        self.bridge
+            .opts
+            .silent_turn_minutes
+            .send_if_modified(|current| std::mem::replace(current, minutes) != minutes);
         Some(seats)
     }
 

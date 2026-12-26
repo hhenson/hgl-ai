@@ -12,6 +12,7 @@ mod report;
 mod salvage;
 pub mod screen;
 mod service;
+mod silence;
 mod soft_limit;
 pub(crate) mod turn;
 
