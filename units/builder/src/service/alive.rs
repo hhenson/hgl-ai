@@ -5,6 +5,9 @@ use super::*;
 use hgl_ai_kit::clock::Time;
 use std::time::Duration;
 
+#[cfg(test)]
+mod tests;
+
 const SIGNS: &str = "doc.builder.sign.";
 
 fn name(host: &str) -> String {
@@ -154,7 +157,8 @@ pub(super) async fn seen(h: &dyn Hub, host: &str, now: Time) -> Result<Seen> {
     };
     let holds = Duration::from_secs(sign.value["holds_secs"].as_u64().unwrap_or(0));
     let until = sign.created + holds.min(crate::waits::MOST_ALIVE_FOR);
-    let answers = now < until;
+    // A withdrawal never holds, even if it was written after the scan that gave us `now`.
+    let answers = !holds.is_zero() && now < until;
     Ok(Seen {
         last: Some(sign.created),
         until: Some(until),

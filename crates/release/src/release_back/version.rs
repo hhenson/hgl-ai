@@ -11,7 +11,7 @@
 //! - the release workflow's runs on the tag's ref at R: a run found by push or by hand is
 //!   adopted; with none for [`RUN_WAIT`] a dispatch is stored, then the workflow is started on
 //!   the tag's ref with the intent's id and R;
-//! - the assets and the tap pull request verified at R, recorded as the proof.
+//! - the assets and the tap pull request verified at R, recorded after rechecking the tag.
 //!
 //! The owner alone supersedes a version that cannot pass ([`supersede`]): it is recorded as
 //! never published, nothing is tagged for it, and the bar on M is lifted.
@@ -368,6 +368,27 @@ impl State<'_> {
             .expect("the intent is stored first")
     }
 
+    /// Use the same alert key at proof time and on the next pass.
+    async fn tag_mismatch(&mut self, found: Option<String>) -> Result<VersionOutcome> {
+        let intent = self.publication();
+        let tag = &intent.tag;
+        let r = short(&intent.release_commit);
+        let (key, body) = match found {
+            Some(c) => (
+                format!("tag-elsewhere:{}", short(&c)),
+                format!(
+                    "tag {tag} names {}, not R {r}; it is not replaced",
+                    short(&c)
+                ),
+            ),
+            None => (
+                "tag-removed".into(),
+                format!("tag {tag} was removed after it was confirmed at R {r}; the owner decides"),
+            ),
+        };
+        self.alert_once(&key, &body).await
+    }
+
     /// Alert once per key: the sink deduplicates the stable id, the record keeps the key.
     async fn alert_once(&mut self, key: &str, body: &str) -> Result<VersionOutcome> {
         let body = clean(body);
@@ -594,30 +615,7 @@ pub async fn publish_pass(
     // The tag: the owner's create-only push at R.
     match port.tag_commit(&repo, &tag).await? {
         Some(c) if c == r => {}
-        Some(c) => {
-            return st
-                .alert_once(
-                    &format!("tag-elsewhere:{}", short(&c)),
-                    &format!(
-                        "tag {tag} names {}, not R {}; it is not replaced",
-                        short(&c),
-                        short(&r)
-                    ),
-                )
-                .await;
-        }
-        None if st.publication().tag_confirmed_at.is_some() => {
-            return st
-                .alert_once(
-                    "tag-removed",
-                    &format!(
-                        "tag {tag} was removed after it was confirmed at R {}; the owner decides",
-                        short(&r)
-                    ),
-                )
-                .await;
-        }
-        None => {
+        None if st.publication().tag_confirmed_at.is_none() => {
             let login = port.login().await?;
             if !login.eq_ignore_ascii_case(opts.owner) {
                 return Err(invalid(
@@ -640,6 +638,7 @@ pub async fn publish_pass(
                 }
             }
         }
+        other => return st.tag_mismatch(other).await,
     }
     if st.publication().tag_confirmed_at.is_none() {
         st.publication().tag_confirmed_at = Some(opts.now.to_rfc3339());
@@ -745,6 +744,11 @@ pub async fn publish_pass(
         }
         Err(e) => return Err(e),
     };
+    // The tag can move or disappear while assets and tap pull requests are verified.
+    match port.tag_commit(&repo, &tag).await? {
+        Some(c) if c == r => {}
+        other => return st.tag_mismatch(other).await,
+    }
     let p = st.publication();
     p.assets = proof.assets.clone();
     p.taps = proof.taps.clone();

@@ -377,8 +377,8 @@ async fn no_build_starts_while_the_roots_are_replaced() {
 #[tokio::test(start_paused = true)]
 async fn a_build_is_held_before_its_record_says_so_and_until_its_result_is_out() {
     // The first is refused before it needs a checkout. This lane has no tree to free the
-    // checkout of the second.
-    for (platform, kept) in [("windows", false), (std::env::consts::OS, true)] {
+    // checkout of the second. The scripted host is Linux on every machine.
+    for (platform, kept) in [("windows", false), ("linux", true)] {
         let (memory, h) = hub();
         let root = tempfile::tempdir().unwrap();
         let worker = worker(root.path()).await;
