@@ -1113,7 +1113,12 @@ fn a_conflict_is_merged_only_onto_the_head_that_it_is_of() {
     let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
     assert!(why.contains("both.txt already exists"), "{why}");
     assert_eq!(std::fs::read_to_string(&both).unwrap(), "mine\n");
-    assert!(added.exists() && !e.dir.join("undo").exists());
+    assert!(added.exists());
+    let undo = e.dir.join("undo");
+    #[cfg(target_os = "linux")]
+    assert!(!undo.exists());
+    assert!(!undo.join(aside::name_of(b"both.txt")).exists());
+    assert!(!undo.join(aside::name_of(b"added.txt")).exists());
     let mut rec = e.record();
     let merging = rec.merging.as_mut().unwrap();
     assert!(merging.restoring.is_some());
@@ -3419,6 +3424,7 @@ fn merging_record() -> WorkRecord {
             head: None,
             labeled: None,
             dirty: BTreeSet::new(),
+            archived: BTreeMap::new(),
             ignored: vec![],
             sizes: None,
         }),
@@ -3469,6 +3475,7 @@ fn replace_labeled_files_replaces_untouched_and_preserves_changes() {
         assert_eq!(mode & 0o111, 0o111);
         assert!(rec.merging.as_ref().unwrap().restoring.is_none());
         assert!(rec.merging.as_ref().unwrap().dirty.is_empty());
+        cleanup_archived(dir.path(), &mut rec).unwrap();
         assert!(!dir.path().join(aside::HELD).exists());
     }
 
@@ -3875,37 +3882,43 @@ fn replace_labeled_files_preserves_mid_swap_races_and_recovers() {
         assert_eq!(std::fs::read(src.join("b.txt")).unwrap(), b"orig-b\n");
     }
 
-    // 5e. `aside::archive_held` moves a held file into `<dir>/kept` via `linkat` + `unlinkat`
-    // so the inode never drops to 0 links and later open-fd writes still land on disk.
+    // 5e. Non-lease fallback archives into `<dir>/undo/orig.<name>*` tracked in
+    // `Merging.archived`, detects post-swap writes during `cleanup_archived`, and removes
+    // `<dir>/undo` completely when untouched.
+    #[cfg(target_os = "linux")]
     {
-        use rustix::fs::{Mode, OFlags, fstat, open};
         let dir = tempfile::tempdir().unwrap();
-        let undo = dir.path().join(aside::HELD);
-        std::fs::create_dir_all(&undo).unwrap();
-        let held_name = aside::name_of(b"a.txt");
-        let held_path = undo.join(&held_name);
-        std::fs::write(&held_path, b"orig-a\n").unwrap();
+        let src = dir.path().join("src");
+        let git_dir = src.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(src.join("a.txt"), b"orig-a\n").unwrap();
         let mut open_a = std::fs::OpenOptions::new()
             .write(true)
-            .open(&held_path)
+            .open(src.join("a.txt"))
             .unwrap();
-        let st = fstat(&open_a).unwrap();
-        let dflags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let dir_fd = open(dir.path(), dflags, Mode::empty()).unwrap();
-        let held_fd = open(&undo, dflags, Mode::empty()).unwrap();
-        let kept_dir = dir.path().join(aside::KEPT);
-        let archived =
-            aside::archive_held(&dir_fd, &kept_dir, &held_fd, &held_name, &held_path, &st)
-                .unwrap()
-                .unwrap();
-        assert!(!held_path.exists());
-        assert!(archived.starts_with(&kept_dir));
+        let stage = prepare_stage(&git_dir, &[("a.txt", b"orig-a\n", b"lab-a\n")]);
+        let mut rec = merging_record();
+        let paths = [b"a.txt".as_slice()];
+        let res = aside::run_without_lease(|| swap(&src, dir.path(), &mut rec, &stage, &paths));
+        assert_eq!(res.unwrap(), Labeled::Done);
+        let archived = &rec.merging.as_ref().unwrap().archived;
+        assert_eq!(archived.len(), 1);
+        let (arch_name, _) = archived.iter().next().unwrap();
+        let arch_path = dir.path().join(aside::HELD).join(arch_name);
+        assert!(arch_path.exists());
+        // Write through the original fd AFTER `swap` returned `Done`.
         open_a.set_len(0).unwrap();
         open_a.seek(std::io::SeekFrom::Start(0)).unwrap();
-        open_a.write_all(b"after-archive\n").unwrap();
+        open_a.write_all(b"after-swap-fallback\n").unwrap();
         open_a.flush().unwrap();
         drop(open_a);
-        assert_eq!(std::fs::read(&archived).unwrap(), b"after-archive\n");
+        let err = check_archived(dir.path(), &rec).unwrap_err().to_string();
+        assert!(err.contains(&arch_path.display().to_string()), "{err}");
+        let err = cleanup_archived(dir.path(), &mut rec)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&arch_path.display().to_string()), "{err}");
+        assert_eq!(std::fs::read(&arch_path).unwrap(), b"after-swap-fallback\n");
     }
 
     // 5c. Exact executable mask (0755 -> 0744) preserved across crash + slot collision.
@@ -3967,7 +3980,8 @@ fn replace_labeled_files_preserves_mid_swap_races_and_recovers() {
         assert_eq!(std::fs::read(src.join("run.sh")).unwrap(), b"fresh\n");
     }
 
-    // 5d. `unlinkat` failure propagates and retains `Merging.restoring` without moving on.
+    // 5d. Inode-bound removal refuses to unlink a fresh regular file renamed over `held_a`
+    // at `BeforeUnlink`, and `unlinkat` errors propagate while retaining `Merging.restoring`.
     {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
@@ -3983,18 +3997,21 @@ fn replace_labeled_files_preserves_mid_swap_races_and_recovers() {
             ],
         );
         let held_a = dir.path().join(aside::HELD).join(aside::name_of(b"a.txt"));
+        let fresh = dir.path().join("fresh-replacement");
+        let held_hook = held_a.clone();
         let mut rec = merging_record();
         let paths = [b"a.txt".as_slice(), b"b.txt".as_slice()];
         let res = run_with_swap_hook(
             move |pt| {
                 if pt == SwapPoint::BeforeUnlink(b"a.txt") {
-                    std::fs::remove_file(&held_a).unwrap();
-                    std::fs::create_dir(&held_a).unwrap();
+                    std::fs::write(&fresh, b"replacement-edit\n").unwrap();
+                    std::fs::rename(&fresh, &held_hook).unwrap();
                 }
             },
             || swap(&src, dir.path(), &mut rec, &stage, &paths),
         );
         assert!(res.is_err());
+        assert_eq!(std::fs::read(&held_a).unwrap(), b"replacement-edit\n");
         let restoring = rec.merging.as_ref().unwrap().restoring.as_ref().unwrap();
         assert!(restoring.contains_key(&path_key(b"a.txt")));
         assert_eq!(std::fs::read(src.join("b.txt")).unwrap(), b"orig-b\n");
@@ -4413,5 +4430,71 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
         let err_after = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
         assert!(err_after.contains(&want), "{err_after}");
         assert_eq!(std::fs::read(&held).unwrap(), b"after-drop-merge\n");
+    }
+
+    // 10. Non-lease fallback end-to-end through `merge_main` and `drop_merge`:
+    // (a) clean undo removes `<dir>/undo` completely with no leftover directory beside `src`;
+    // (b) a post-`merge_main` write through the original open fd is detected and kept by
+    // `drop_merge` via `Merging.archived`.
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::{Seek as _, Write as _};
+        // (a) Clean undo removes `<dir>/undo` completely.
+        let e = env();
+        commit(&e.git, &e.src(), "both.txt", "ours\n", "ours");
+        commit(&e.git, &e.seed, "both.txt", "theirs\n", "theirs");
+        let base = e.land(&[]);
+        let merged = aside::run_without_lease(|| {
+            e.trees
+                .merge_main(&e.dir, &base, MergeFor::SentBack)
+                .unwrap()
+        });
+        assert_eq!(merged, Merged::Yes);
+        assert!(!e.record().merging.unwrap().archived.is_empty());
+        aside::run_without_lease(|| e.trees.drop_merge(&e.dir).unwrap());
+        assert_eq!(e.record().merging, None);
+        assert!(!e.dir.join(aside::HELD).exists());
+
+        // (b) Post-swap open-fd write is detected and preserved by `drop_merge`.
+        let e = env();
+        commit(&e.git, &e.src(), "both.txt", "ours\n", "ours");
+        commit(&e.git, &e.seed, "both.txt", "theirs\n", "theirs");
+        let base = e.land(&[]);
+        let target = e.src().join("both.txt");
+        let holder = Arc::new(std::sync::Mutex::new(None::<std::fs::File>));
+        let holder_hook = Arc::clone(&holder);
+        let target_hook = target.clone();
+        let merged = aside::run_without_lease(|| {
+            run_with_swap_hook(
+                move |pt| {
+                    if pt == SwapPoint::BeforeMove(b"both.txt") {
+                        let f = std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(&target_hook)
+                            .unwrap();
+                        *holder_hook.lock().unwrap() = Some(f);
+                    }
+                },
+                || {
+                    e.trees
+                        .merge_main(&e.dir, &base, MergeFor::SentBack)
+                        .unwrap()
+                },
+            )
+        });
+        assert_eq!(merged, Merged::Yes);
+        let archived = e.record().merging.unwrap().archived;
+        assert_eq!(archived.len(), 1);
+        let (arch_name, _) = archived.iter().next().unwrap();
+        let arch_path = e.dir.join(aside::HELD).join(arch_name);
+        let mut writer = holder.lock().unwrap().take().unwrap();
+        writer.set_len(0).unwrap();
+        writer.seek(std::io::SeekFrom::Start(0)).unwrap();
+        writer.write_all(b"late-fallback-edit\n").unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        let err = aside::run_without_lease(|| e.trees.drop_merge(&e.dir).unwrap_err().to_string());
+        assert!(err.contains(&arch_path.display().to_string()), "{err}");
+        assert_eq!(std::fs::read(&arch_path).unwrap(), b"late-fallback-edit\n");
     }
 }

@@ -4,7 +4,7 @@
 //!
 //! Anybody can change the checkout meanwhile. Each step opens the directories of a path one
 //! by one from the checkout's own and follows no symbolic link, so that none leaves it.
-use super::{MAX_LABEL, Prints, os_path, path_key};
+use super::{Archived, MAX_LABEL, Prints, os_path, path_key};
 use crate::{Result, TreeError, redact::single_line};
 use rustix::{
     fd::{AsFd, OwnedFd},
@@ -16,7 +16,7 @@ use rustix::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     io::{ErrorKind, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -25,7 +25,6 @@ use std::{
 /// The print of a directory.
 const DIRECTORY: &str = "directory";
 pub(super) const HELD: &str = "undo";
-pub(super) const KEPT: &str = "kept";
 
 pub(super) struct Aside<'a> {
     pub(super) src: &'a Path,
@@ -121,9 +120,31 @@ pub(super) enum ExclusiveLease {
     Unsupported,
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static NO_LEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn run_without_lease<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            NO_LEASE.with(|c| c.set(false));
+        }
+    }
+    NO_LEASE.with(|c| c.set(true));
+    let _reset = Reset;
+    f()
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn try_exclusive_lease(file: &std::fs::File, path: &Path) -> Result<ExclusiveLease> {
     use std::os::fd::AsRawFd as _;
+    #[cfg(test)]
+    if NO_LEASE.with(std::cell::Cell::get) {
+        return Ok(ExclusiveLease::Unsupported);
+    }
     if let Err(code) = ensure_sigio_safe() {
         return Err(TreeError::io(path, std::io::Error::from_raw_os_error(code)));
     }
@@ -150,49 +171,192 @@ pub(super) fn try_exclusive_lease(file: &std::fs::File, path: &Path) -> Result<E
     }
 }
 
-/// Move `held_name` from `held_fd` into `<dir>/kept` via `linkat` + `unlinkat` so the inode
-/// never drops to 0 links when kernel lease exclusivity is unavailable. Returns `Ok(None)` if
-/// `held_name` was replaced with a different inode before linking.
-pub(super) fn archive_held(
+/// Unlink `name` in `dir_fd` only if `name` still refers to the exact `(st_dev, st_ino)` of
+/// `expected_st` and `file` still has the expected link count (`2` when archiving after
+/// `linkat`, else `1`). Returns `Ok(false)` without unlinking if `name` was replaced.
+pub(super) fn unlink_if_same_inode(
     dir_fd: &OwnedFd,
-    kept_dir: &Path,
+    name: &str,
+    path: &Path,
+    file: &std::fs::File,
+    expected_st: &rustix::fs::Stat,
+    two_links: bool,
+) -> Result<bool> {
+    let io_path = |e: Errno| TreeError::io(path, e.into());
+    let cur_file = fstat(file).map_err(io_path)?;
+    let want_nlink = if two_links { 2 } else { 1 };
+    if cur_file.st_nlink != want_nlink {
+        return Ok(false);
+    }
+    let cur_entry = match statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(Errno::NOENT) => return Ok(false),
+        Err(e) => return Err(io_path(e)),
+    };
+    if cur_entry.st_dev != expected_st.st_dev || cur_entry.st_ino != expected_st.st_ino {
+        return Ok(false);
+    }
+    unlinkat(dir_fd, name, AtFlags::empty()).map_err(io_path)?;
+    Ok(true)
+}
+
+/// Move `held_name` inside `held_fd` (`<dir>/undo`) to an unambiguous `orig.<held_name>*`
+/// name persisted in `Merging.archived` before linking, via `linkat` + inode-bound `unlinkat`,
+/// so the inode never drops to 0 links when kernel lease exclusivity is unavailable.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn archive_in_undo(
     held_fd: &OwnedFd,
     held_name: &str,
     held_path: &Path,
-    expected_st: &rustix::fs::Stat,
+    held_file: &std::fs::File,
+    pre_st: &rustix::fs::Stat,
+    path: &[u8],
+    expected_print: &str,
+    is_taken: &dyn Fn(&str) -> bool,
+    on_record: &mut dyn FnMut(&str, Option<Archived>) -> Result<()>,
 ) -> Result<Option<PathBuf>> {
-    made(mkdirat(dir_fd, KEPT, Mode::from_raw_mode(0o700)))
-        .map_err(|e| TreeError::io(kept_dir, e.into()))?;
-    let kept_fd = sub_dir(dir_fd, KEPT).map_err(|e| TreeError::io(kept_dir, e.into()))?;
     let mut attempt = 0usize;
     let (archive_name, archive_path) = loop {
         let candidate = if attempt == 0 {
-            held_name.to_owned()
+            format!("orig.{held_name}")
         } else {
-            format!("{held_name}.{attempt}")
+            format!("orig.{held_name}.{attempt}")
         };
-        let cand_path = kept_dir.join(&candidate);
+        if is_taken(&candidate) {
+            attempt += 1;
+            continue;
+        }
+        let cand_path = held_path.with_file_name(&candidate);
+        match statat(held_fd, candidate.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => {
+                attempt += 1;
+                continue;
+            }
+            Err(Errno::NOENT) => {}
+            Err(e) => return Err(TreeError::io(&cand_path, e.into())),
+        }
+        let entry = Archived {
+            path: path_key(path),
+            print: expected_print.to_owned(),
+        };
+        on_record(&candidate, Some(entry))?;
         match linkat(
             held_fd,
             held_name,
-            &kept_fd,
+            held_fd,
             candidate.as_str(),
             AtFlags::empty(),
         ) {
             Ok(()) => break (candidate, cand_path),
-            Err(Errno::EXIST) => attempt += 1,
-            Err(e) => return Err(TreeError::io(&cand_path, e.into())),
+            Err(Errno::EXIST) => {
+                let _ = on_record(&candidate, None);
+                attempt += 1;
+            }
+            Err(e) => {
+                let _ = on_record(&candidate, None);
+                return Err(TreeError::io(&cand_path, e.into()));
+            }
         }
     };
-    let linked_st = statat(&kept_fd, archive_name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+    let linked_st = statat(held_fd, archive_name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
         .map_err(|e| TreeError::io(&archive_path, e.into()))?;
-    if linked_st.st_dev != expected_st.st_dev || linked_st.st_ino != expected_st.st_ino {
-        let _ = unlinkat(&kept_fd, archive_name.as_str(), AtFlags::empty());
+    if linked_st.st_dev != pre_st.st_dev || linked_st.st_ino != pre_st.st_ino {
+        let _ = unlinkat(held_fd, archive_name.as_str(), AtFlags::empty());
+        let _ = on_record(&archive_name, None);
         return Ok(None);
     }
-    unlinkat(held_fd, held_name, AtFlags::empty())
-        .map_err(|e| TreeError::io(held_path, e.into()))?;
+    if !unlink_if_same_inode(held_fd, held_name, held_path, held_file, pre_st, true)? {
+        let _ = unlinkat(held_fd, archive_name.as_str(), AtFlags::empty());
+        let _ = on_record(&archive_name, None);
+        return Ok(None);
+    }
     Ok(Some(archive_path))
+}
+
+/// Whether `<dir>/undo` is absent, empty, or contains only filenames listed in `allowed`.
+pub(super) fn undo_is_clean(
+    dir: &Path,
+    dir_fd: &OwnedFd,
+    allowed: &BTreeSet<String>,
+) -> Result<bool> {
+    if allowed.is_empty() {
+        return Ok(matches!(
+            unlinkat(dir_fd, HELD, AtFlags::REMOVEDIR),
+            Ok(()) | Err(Errno::NOENT)
+        ));
+    }
+    let undo = dir.join(HELD);
+    let entries = match std::fs::read_dir(&undo) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(TreeError::io(&undo, e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| TreeError::io(&undo, e))?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            return Ok(false);
+        };
+        if !allowed.contains(&name) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Read the print of `name` inside `dir_fd` (`None` if absent).
+pub(super) fn print_of_entry(dir_fd: &OwnedFd, name: &str, path: &Path) -> Result<Option<String>> {
+    print_of(dir_fd, OsStr::new(name)).map_err(|e| TreeError::io(path, e))
+}
+
+/// Unlink a regular file `name` in `dir_fd` only if it still matches `expected_print`, has
+/// no open writer on Linux, and still refers to the verified inode at unlink time.
+pub(super) fn unlink_regular_if_idle(
+    dir_fd: &OwnedFd,
+    name: &str,
+    path: &Path,
+    expected_print: &str,
+) -> Result<bool> {
+    let io_path = |e: Errno| TreeError::io(path, e.into());
+    let io_err = |e| TreeError::io(path, e);
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = match openat(dir_fd, name, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(true),
+        Err(Errno::LOOP | Errno::ISDIR | Errno::NXIO | Errno::OPNOTSUPP) => return Ok(false),
+        Err(e) => return Err(io_path(e)),
+    };
+    let mut file = std::fs::File::from(fd);
+
+    #[cfg(target_os = "linux")]
+    match try_exclusive_lease(&file, path)? {
+        ExclusiveLease::Busy => return Ok(false),
+        ExclusiveLease::Acquired(guard) => {
+            let pre_st = fstat(&file).map_err(io_path)?;
+            if FileType::from_raw_mode(pre_st.st_mode) != FileType::RegularFile
+                || pre_st.st_nlink != 1
+            {
+                return Ok(false);
+            }
+            let got = stream_print_reader(&mut file, pre_st.st_mode).map_err(io_err)?;
+            let post_st = fstat(&file).map_err(io_path)?;
+            if got != expected_print || !same_stat(&pre_st, &post_st) || !guard.still_exclusive() {
+                return Ok(false);
+            }
+            return unlink_if_same_inode(dir_fd, name, path, &file, &pre_st, false);
+        }
+        ExclusiveLease::Unsupported => {}
+    }
+
+    let pre_st = fstat(&file).map_err(io_path)?;
+    if FileType::from_raw_mode(pre_st.st_mode) != FileType::RegularFile || pre_st.st_nlink != 1 {
+        return Ok(false);
+    }
+    let got = stream_print_reader(&mut file, pre_st.st_mode).map_err(io_err)?;
+    let post_st = fstat(&file).map_err(io_path)?;
+    if got != expected_print || !same_stat(&pre_st, &post_st) {
+        return Ok(false);
+    }
+    unlink_if_same_inode(dir_fd, name, path, &file, &pre_st, false)
 }
 
 /// Stream-hash regular file bytes with their exact executable mask (`st_mode & 0o111`).
@@ -245,6 +409,16 @@ fn print_of(at: impl AsFd, name: &OsStr) -> std::io::Result<Option<String>> {
 impl<'a> Aside<'a> {
     /// That of the tree at `dir`; `begun` is what an undo that did not end had journaled.
     pub(super) fn new(src: &'a Path, dir: &Path, begun: Option<Prints>) -> Result<Aside<'a>> {
+        Self::new_with_archived(src, dir, begun, &BTreeMap::new())
+    }
+
+    /// Like [`Aside::new`], allowing filenames tracked in `archived` to remain in `undo/`.
+    pub(super) fn new_with_archived(
+        src: &'a Path,
+        dir: &Path,
+        begun: Option<Prints>,
+        archived: &BTreeMap<String, Archived>,
+    ) -> Result<Aside<'a>> {
         let opened = |path: &Path| {
             open(path, dir_flags(), Mode::empty()).map_err(|e| TreeError::io(path, e.into()))
         };
@@ -256,15 +430,14 @@ impl<'a> Aside<'a> {
                 Err(e) => return Err(TreeError::io(&at, e.into())),
             }
         } else {
-            match unlinkat(&tree, HELD, AtFlags::REMOVEDIR) {
-                Ok(()) | Err(Errno::NOENT) => None,
-                Err(_) => {
-                    return Err(TreeError::Invalid(format!(
-                        "{} keeps files of an earlier undo of a merge, and this one was not undone",
-                        at.display()
-                    )));
-                }
+            let allowed: BTreeSet<String> = archived.keys().cloned().collect();
+            if !undo_is_clean(dir, &tree, &allowed)? {
+                return Err(TreeError::Invalid(format!(
+                    "{} keeps files of an earlier undo of a merge, and this one was not undone",
+                    at.display()
+                )));
             }
+            None
         };
         Ok(Aside {
             src,
@@ -345,7 +518,8 @@ impl<'a> Aside<'a> {
         Ok(late)
     }
 
-    /// Remove the files `paths` that still are as their prints say. Returns the others.
+    /// Remove the files `paths` that still are as their prints say (and, for regular files on
+    /// Linux, have no open write descriptor). Returns the others.
     pub(super) fn discard(&self, paths: &BTreeSet<Vec<u8>>) -> Result<BTreeSet<Vec<u8>>> {
         let mut late = BTreeSet::new();
         let Some(held) = &self.held else {
@@ -356,8 +530,14 @@ impl<'a> Aside<'a> {
                 continue;
             };
             let name = name_of(p);
-            let failed = |e| TreeError::io(&self.at.join(&name), e);
-            if print_of(held, name.as_ref()).map_err(failed)?.as_ref() == Some(print) {
+            let path = self.at.join(&name);
+            let failed = |e| TreeError::io(&path, e);
+            let is_regular = print.starts_with("file ") || print.starts_with("program:");
+            if is_regular {
+                if !unlink_regular_if_idle(held, &name, &path, print)? {
+                    late.insert(p.clone());
+                }
+            } else if print_of(held, name.as_ref()).map_err(failed)?.as_ref() == Some(print) {
                 unlinkat(held, &name, AtFlags::empty()).map_err(|e| failed(e.into()))?;
             } else {
                 late.insert(p.clone());
@@ -413,13 +593,16 @@ impl<'a> Aside<'a> {
 
     /// Discard a regular file in `held` only if it still matches `expected_print` and no
     /// writer holds it open. Returns `Ok(None)` when safely unlinked (with Linux read lease)
-    /// or archived into `<dir>/kept` (without leases), or `Ok(Some(path))` where the file is
-    /// kept if a writer is active or the file changed.
+    /// or archived into `<dir>/undo/orig.<name>*` (without leases), or `Ok(Some(path))` where
+    /// the file is kept if a writer is active or the file changed.
     fn discard_regular_held(
         &self,
         held: &OwnedFd,
         name: &str,
+        path: &[u8],
         expected_print: &str,
+        is_taken: &dyn Fn(&str) -> bool,
+        on_record: &mut dyn FnMut(&str, Option<Archived>) -> Result<()>,
     ) -> Result<Option<PathBuf>> {
         let held_path = self.at.join(name);
         let io_held = |e: Errno| TreeError::io(&held_path, e.into());
@@ -453,7 +636,9 @@ impl<'a> Aside<'a> {
                 {
                     return Ok(Some(held_path));
                 }
-                unlinkat(held, name, AtFlags::empty()).map_err(io_held)?;
+                if !unlink_if_same_inode(held, name, &held_path, &file, &pre_st, false)? {
+                    return Ok(Some(held_path));
+                }
                 return Ok(None);
             }
             ExclusiveLease::Unsupported => {}
@@ -469,9 +654,17 @@ impl<'a> Aside<'a> {
         if got != expected_print || !same_stat(&pre_st, &mid_st) {
             return Ok(Some(held_path));
         }
-        let kept_dir = self.at.with_file_name(KEPT);
-        let Some(archive_path) =
-            archive_held(&self.tree, &kept_dir, held, name, &held_path, &pre_st)?
+        let Some(archive_path) = archive_in_undo(
+            held,
+            name,
+            &held_path,
+            &file,
+            &pre_st,
+            path,
+            expected_print,
+            is_taken,
+            on_record,
+        )?
         else {
             return Ok(Some(held_path));
         };
@@ -492,6 +685,17 @@ impl<'a> Aside<'a> {
         &self,
         paths: &BTreeSet<Vec<u8>>,
         mismatched: &mut BTreeSet<Vec<u8>>,
+    ) -> Result<()> {
+        self.give_back_with(paths, mismatched, &|_| false, &mut |_, _| Ok(()))
+    }
+
+    /// Like [`Aside::give_back`], journaling non-lease archives via `on_record`.
+    pub(super) fn give_back_with(
+        &self,
+        paths: &BTreeSet<Vec<u8>>,
+        mismatched: &mut BTreeSet<Vec<u8>>,
+        is_taken: &dyn Fn(&str) -> bool,
+        on_record: &mut dyn FnMut(&str, Option<Archived>) -> Result<()>,
     ) -> Result<()> {
         let Some(held) = &self.held else {
             return Ok(());
@@ -538,7 +742,9 @@ impl<'a> Aside<'a> {
                     let path = single_line(&path.to_string_lossy(), MAX_LABEL);
                     kept.push(format!("{path} is in {}", self.at.join(&name).display()));
                 } else if is_regular {
-                    if let Some(at) = self.discard_regular_held(held, &name, &found)? {
+                    if let Some(at) =
+                        self.discard_regular_held(held, &name, p, &found, is_taken, on_record)?
+                    {
                         let path = single_line(&path.to_string_lossy(), MAX_LABEL);
                         kept.push(format!("{path} is in {}", at.display()));
                     }
