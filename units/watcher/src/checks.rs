@@ -42,22 +42,10 @@ fn track_since(first_seen: &mut FirstSeen, key: &str, now: DateTime<Utc>) -> Dat
 
 /// Canonical string key for a `seat-parts.v1` JSON object.
 pub fn parts_key(parts: &Value) -> Option<String> {
-    match parts["kind"].as_str()? {
-        "worker" => Some(format!(
-            "worker.{}.{}.{}",
-            parts["role"].as_str()?,
-            parts["repo"].as_str()?,
-            parts["issue"].as_u64()?
-        )),
-        "control" => Some(format!("control.{}", parts["name"].as_str()?)),
-        "topic" => Some(format!(
-            "topic.{}.{}.{}",
-            parts["name"].as_str()?,
-            parts["repo"].as_str()?,
-            parts["issue"].as_u64()?
-        )),
-        _ => None,
-    }
+    serde_json::from_value::<hgl_ai_kit::hub::Seat>(parts.clone())
+        .ok()?
+        .key()
+        .ok()
 }
 
 /// Extract a task `{ repo, issue }` from `parts` when it is a worker or topic.
@@ -951,9 +939,7 @@ pub fn check_v3_workers(
 
     // 1. unbound_work
     if let Some(limit) = limits.unbound_work {
-        let n_has_room = rules
-            .tasks_in_hand
-            .is_none_or(|cap| cap > 0 && tasks_in_hand < cap);
+        let n_has_room = rules.tasks_in_hand.is_some_and(|cap| tasks_in_hand < cap);
         for t in tasks {
             if t["closed_at"].is_string() || t["landed"].is_object() {
                 continue;

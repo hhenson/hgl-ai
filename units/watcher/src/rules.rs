@@ -12,27 +12,9 @@ use crate::schema;
 /// The single rules document key (`doc.rules.rules`).
 pub const RULES_KEY: &str = "doc.rules.rules";
 
-/// Parse v2's `parse_duration` form: `<digits>[s|m|h|d]`, bare seconds, trimmed.
-/// Returns `None` for invalid text or zero (schema requires minimum 1 second for limits).
+/// Parse a rules duration without overflowing chrono's signed representation.
 pub fn parse_duration(raw: &str) -> Option<TimeDelta> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let (digits, mult) = match s.as_bytes().last().copied()? {
-        b's' => (&s[..s.len() - 1], 1_i64),
-        b'm' => (&s[..s.len() - 1], 60_i64),
-        b'h' => (&s[..s.len() - 1], 3600_i64),
-        b'd' => (&s[..s.len() - 1], 86_400_i64),
-        b if b.is_ascii_digit() => (s, 1_i64),
-        _ => return None,
-    };
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let n: i64 = digits.parse().ok()?;
-    let secs = n.checked_mul(mult)?;
-    (secs > 0).then(|| TimeDelta::seconds(secs))
+    TimeDelta::from_std(hgl_ai_kit::settings::parse_duration(raw)?).ok()
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -413,7 +395,8 @@ mod tests {
         assert_eq!(parse_duration("2h"), Some(TimeDelta::hours(2)));
         assert_eq!(parse_duration("1d"), Some(TimeDelta::days(1)));
         assert_eq!(parse_duration(" 120 "), Some(TimeDelta::seconds(120)));
-        assert_eq!(parse_duration("0s"), None);
+        assert_eq!(parse_duration("0s"), Some(TimeDelta::zero()));
+        assert_eq!(parse_duration("9999999999999999s"), None);
         assert_eq!(parse_duration(""), None);
         assert_eq!(parse_duration("5w"), None);
         assert_eq!(parse_duration("-5m"), None);

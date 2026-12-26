@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
-use hgl_ai_kit::clock::utc_stamp;
 use hgl_ai_kit::{Check, Ctx, Handled, Hub, HubError, Message, Running, Service, Unit};
 use serde_json::Value;
 
@@ -97,7 +96,7 @@ async fn read_prefixed(
         if schema::accepts(contract_id, &doc.value) {
             docs.push(doc.value);
         } else {
-            tracing::warn!(key, contract_id, "ignoring unreadable state document");
+            return Err(HubError::Invalid(format!("{key} is not {contract_id}")));
         }
     }
     Ok((keys, docs))
@@ -183,7 +182,7 @@ pub fn evaluate_picture(picture: &Picture, ledger: &mut Ledger, now: DateTime<Ut
 pub async fn check_once(hub: &dyn Hub) -> Result<(Vec<Stall>, Picture), HubError> {
     let now = hub.clock().now();
     let picture = read_picture(hub).await?;
-    let mut ledger = ledger::load(hub).await.map(|(l, _)| l).unwrap_or_default();
+    let (mut ledger, _) = ledger::load(hub).await?;
     let stalls = evaluate_picture(&picture, &mut ledger, now);
     Ok((stalls, picture))
 }
@@ -314,43 +313,18 @@ async fn check_heartbeat_only(hub: &dyn Hub) -> Result<(), HubError> {
     let mut first_seen: FirstSeen = ledger.first_seen.clone();
     let stall = check_scheduler_stale(heartbeat.as_ref(), &limits, now, &mut first_seen);
     let subset: Vec<_> = stall.into_iter().collect();
-    // Preserve non-scheduler entries in the ledger while updating only scheduler-stale keys.
-    let saved_other: BTreeMap<String, ledger::Fault> = ledger
-        .active
-        .iter()
-        .filter(|(k, _)| !k.starts_with("scheduler-stale:"))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    ledger
-        .active
-        .retain(|k, _| k.starts_with("scheduler-stale:"));
     let changed_fs = first_seen != ledger.first_seen;
     ledger.first_seen = first_seen;
-    let reconciled = ledger.reconcile(&subset, now);
-    ledger.active.extend(saved_other);
-    if !reconciled && !changed_fs {
-        return Ok(());
-    }
-    let revision = ledger::save(hub, &ledger, revision).await?;
-    let mut published = 0;
-    let stamp = utc_stamp(now);
-    for stall in &subset {
-        if let Some(fault) = ledger.active.get_mut(&stall.key)
-            && !fault.notified
-            && schema::accepts("evt.watcher.stall.v2", &stall.body)
-        {
-            let draft = hgl_ai_kit::Draft::new("evt.watcher.stall", stall.body.clone())
-                .v(2)
-                .id(&fault.event_id);
-            hub.publish(draft).await?;
-            fault.notified = true;
-            fault.notified_at = Some(stamp.clone());
-            published += 1;
-        }
-    }
-    if published > 0 {
-        let _ = ledger::save(hub, &ledger, revision).await?;
-    }
+    ledger::publish_scoped(
+        hub,
+        &mut ledger,
+        revision,
+        &subset,
+        now,
+        changed_fs,
+        |key| key.starts_with("scheduler-stale:"),
+    )
+    .await?;
     Ok(())
 }
 

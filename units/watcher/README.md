@@ -50,3 +50,16 @@ both `seat` and `parts` and gate `ids` reopening), `restart_hold`, `reboot_pendi
   directory walks (`largest`/`over_budget` read `doc.state.host.trees`), and Forge/Bus
   live tests that exercise v2's `Bus`, `Forge`, `Gh`, `LandLock`, or controller note
   delivery.
+
+### Follow-up work
+
+The first unit follows the owner's December 26 scope in #2399, comment 179949.
+
+- #5958 tracks evidence and behavior still needed for B22. Queued moves, builder
+  failures and repeated Ready on watched heads need build and run history.
+  Held inbox tests need unread and admission records. Worker lifecycle, dispatch,
+  PR acknowledgements, reboot transitions, missed slots and disk/idle observations
+  need the source evidence or parity tests described there.
+- #5959 tracks durable pending event payloads, reconnecting host prefix watches,
+  shared kit helpers, and remaining service and restart proofs.
+- #5883 tracks scheduler failure when neither ticks nor host updates arrive.

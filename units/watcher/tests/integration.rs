@@ -206,7 +206,14 @@ async fn live_tick_stalls_dedup_restart_raised_limits_and_cli() {
         .await
         .unwrap();
 
-    let mut seen_kinds = BTreeSet::new();
+    let identity = |body: &Value| {
+        [
+            "kind", "target", "on", "repo", "pr", "seat", "parts", "host", "task",
+        ]
+        .map(|field| body[field].to_string())
+    };
+    let mut expected_incidents: Vec<_> = checked.iter().map(identity).collect();
+    let mut seen_incidents = Vec::new();
     for _ in 0..checked.len() {
         // test-sleeps: exception: generous hang guard around live stall event wait
         let delivery = tokio::time::timeout(limit, stalls_stream.next())
@@ -223,9 +230,11 @@ async fn live_tick_stalls_dedup_restart_raised_limits_and_cli() {
             "invalid stall body: {}",
             msg.body
         );
-        seen_kinds.insert(msg.body["kind"].as_str().unwrap().to_owned());
+        seen_incidents.push(identity(&msg.body));
     }
-    assert_eq!(seen_kinds, checked_kinds);
+    seen_incidents.sort_unstable();
+    expected_incidents.sort_unstable();
+    assert_eq!(seen_incidents, expected_incidents);
 
     // Wait until the ledger records every stall notified before restarting the daemon.
     let mut ledger_watch = watcher_hub.doc_watch("doc.watcher.ledger").await.unwrap();

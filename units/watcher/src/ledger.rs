@@ -62,12 +62,22 @@ impl Ledger {
     /// Reconcile `self.active` against `stalls` at `now`. Returns `true` if `self.active`
     /// or `self.next` changed.
     pub fn reconcile(&mut self, stalls: &[Stall], now: DateTime<Utc>) -> bool {
+        self.reconcile_scoped(stalls, now, |_| true)
+    }
+
+    fn reconcile_scoped(
+        &mut self,
+        stalls: &[Stall],
+        now: DateTime<Utc>,
+        in_scope: impl Fn(&str) -> bool,
+    ) -> bool {
         let mut current: BTreeMap<&str, &Stall> = BTreeMap::new();
         for stall in stalls {
             current.entry(stall.key.as_str()).or_insert(stall);
         }
         let before = self.active.len();
-        self.active.retain(|k, _| current.contains_key(k.as_str()));
+        self.active
+            .retain(|k, _| !in_scope(k) || current.contains_key(k.as_str()));
         let mut changed = self.active.len() != before;
         let since = utc_stamp(now);
         for (key, stall) in current {
@@ -143,12 +153,24 @@ pub async fn save(
 pub async fn publish_stalls(
     hub: &dyn Hub,
     ledger: &mut Ledger,
-    mut revision: Revision,
+    revision: Revision,
     stalls: &[Stall],
     now: DateTime<Utc>,
     force_save: bool,
 ) -> Result<usize, HubError> {
-    let reconciled = ledger.reconcile(stalls, now);
+    publish_scoped(hub, ledger, revision, stalls, now, force_save, |_| true).await
+}
+
+pub(crate) async fn publish_scoped(
+    hub: &dyn Hub,
+    ledger: &mut Ledger,
+    mut revision: Revision,
+    stalls: &[Stall],
+    now: DateTime<Utc>,
+    force_save: bool,
+    in_scope: impl Fn(&str) -> bool,
+) -> Result<usize, HubError> {
+    let reconciled = ledger.reconcile_scoped(stalls, now, in_scope);
     if (reconciled || force_save) && !(revision == Revision(0) && ledger.is_empty()) {
         revision = save(hub, ledger, revision).await?;
     }
@@ -167,7 +189,9 @@ pub async fn publish_stalls(
             continue;
         };
         if !schema::accepts("evt.watcher.stall.v2", &stall.body) {
-            tracing::error!(key, "refusing to publish invalid evt.watcher.stall.v2");
+            first_err.get_or_insert_with(|| {
+                HubError::Invalid(format!("{key}: invalid evt.watcher.stall.v2"))
+            });
             continue;
         }
         let mut draft = Draft::new("evt.watcher.stall", stall.body.clone())
@@ -203,10 +227,15 @@ pub async fn read_unit_doc(hub: &dyn Hub, unit: &str) -> Result<Option<Value>, H
     let Some(first) = hub.doc_get(&base).await? else {
         return Ok(None);
     };
-    if first.value["withdrawn"].as_bool() == Some(true) {
-        return Ok(None);
+    if !schema::accepts("doc.state.unit.v1", &first.value)
+        || first.value["unit"].as_str() != Some(unit)
+        || first.value.get("part").is_some()
+    {
+        return Err(HubError::Invalid(format!(
+            "{base} is not a valid first part"
+        )));
     }
-    if !schema::accepts("doc.state.unit.v1", &first.value) {
+    if first.value["withdrawn"].as_bool() == Some(true) {
         return Ok(None);
     }
     let count = first.value["parts"].as_u64().unwrap_or(1);

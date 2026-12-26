@@ -8,7 +8,7 @@ use hgl_ai_kit::command::{Done, Usage, WithValue};
 use serde_json::{Value, json};
 
 use crate::disk::{self, LARGEST};
-use crate::service;
+use crate::{schema, service};
 
 pub const USAGE: &str = "usage: hgl-ai watcher <serve|check|health|override>";
 
@@ -32,10 +32,16 @@ pub fn parse(args: &[&str]) -> Result<Action> {
 pub async fn run_check(hub: &dyn Hub) -> Result<Done> {
     let (stalls, picture) = service::check_once(hub).await?;
     let bodies: Vec<Value> = stalls.iter().map(|s| s.body.clone()).collect();
-    if stalls.is_empty() {
-        return Ok(Done::new(json!(bodies), "fleet healthy\n"));
+    if let Some(stall) = stalls
+        .iter()
+        .find(|stall| !schema::accepts("evt.watcher.stall.v2", &stall.body))
+    {
+        return Err(anyhow!("{}: invalid evt.watcher.stall.v2", stall.key));
     }
     let mut text = String::new();
+    if stalls.is_empty() {
+        text.push_str("fleet healthy\n");
+    }
     for stall in &stalls {
         writeln!(text, "{}", stall.summary).expect("string write");
     }
@@ -62,6 +68,9 @@ pub async fn run_check(hub: &dyn Hub) -> Result<Done> {
             .map(|(name, bytes)| format!("{name} {}", disk::human_bytes(*bytes)))
             .collect();
         writeln!(text, "largest trees: {}", list.join(", ")).expect("string write");
+    }
+    if stalls.is_empty() {
+        return Ok(Done::new(json!(bodies), text));
     }
     let err = anyhow!("{} stall(s) found", stalls.len());
     Err(WithValue::new(err, json!(bodies)).text(text).into())
