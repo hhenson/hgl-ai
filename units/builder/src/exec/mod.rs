@@ -72,6 +72,22 @@ pub struct CxxTools {
 #[derive(Clone, Default)]
 pub struct Cancel(Arc<Mutex<CancelState>>, Option<Arc<Mutex<CancelState>>>);
 
+/// Inherited by blocking lane work, including Git queries and helpers that have no
+/// driver step. A stuck cap gets a second signal after its cleanup grace.
+#[derive(Clone, Default)]
+pub(crate) struct BuildStop {
+    pub stop: Cancel,
+    pub kill: Cancel,
+}
+
+tokio::task_local! {
+    pub(crate) static BUILD_STOP: BuildStop;
+}
+
+pub(crate) fn build_stop() -> BuildStop {
+    BUILD_STOP.try_with(Clone::clone).unwrap_or_default()
+}
+
 #[derive(Default)]
 struct CancelState {
     cancelled: bool,

@@ -621,10 +621,13 @@ pub(super) fn run(
                 }
             } else {
                 let tx = tx.clone();
+                let stop = crate::exec::build_stop();
                 scope.spawn(move || {
                     let done = catch_unwind(AssertUnwindSafe(|| {
-                        ctx.execute(step, spec, st, child, || {
-                            let _ = tx.send(Some(WorkerEvent::Retrying));
+                        crate::exec::BUILD_STOP.sync_scope(stop, || {
+                            ctx.execute(step, spec, st, child, || {
+                                let _ = tx.send(Some(WorkerEvent::Retrying));
+                            })
                         })
                     }));
                     // Only reuse this worker's capacity after the coordinator

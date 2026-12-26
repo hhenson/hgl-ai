@@ -2077,7 +2077,14 @@ impl ShellExecutor {
         script: &str,
         timeout: Duration,
     ) -> Result<Out, HostError> {
-        self.exec_until(what, roots, None, script, timeout, &Cancel::default())
+        self.exec_until(
+            what,
+            roots,
+            None,
+            script,
+            timeout,
+            &super::build_stop().stop,
+        )
     }
 
     /// [`Self::exec_recorded`], which a cancel ends. The remote command may still run then:

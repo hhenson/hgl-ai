@@ -55,6 +55,7 @@ it, and why its table was refused, or the full JSON document with
 | `reread` | `30s` | 1 s to 1 h | between two reads of this table |
 | `kept_retry` | `30s` | 1 s to 1 h | between two tries to free a checkout that a remote command may still write |
 | `owner_retry` | `30s` | 1 s to 1 h | between two tries to take a queued build, or to state what it waits for, after the hub did not answer |
+| `build_limit` | `0s` | 0 s to 7 days | from taking a slot to the result, including preparation, steps, packing and cleanup. Zero uses ten times the usual duration, with a 15 minute minimum. A change counts from the original start. |
 | `fetch_main` | `10m` | 10 s to 1 h | for one fetch of main, which other builds of the repository wait for, and of main of a pinned repository; a running fetch keeps the one it started with |
 | `remote_grace` | `10s` | 6 s to 20 s | between TERM and KILL for what a remote command left; a running command keeps the one it started with |
 | `step_output` | `5s` | 1 s to 60 s | for the rest of a remote step's output once its session has ended; an error about a missing cap result names it if it ran out |
@@ -368,10 +369,20 @@ and the next one makes it good.
   out, with its `selection`, `trigger_skip` or `reason`. `total_steps` counts
   only the steps that this build runs, with the packing. `usual_ms` is the
   median time of the passes of this unit on this host with the same recipe,
-  stated before the first step. It is absent where there is none.
+  stated before the first step. It is absent where there is none. Until the
+  recipe is known the limit uses passes across recipes, or 15 minutes without
+  history. `phase` and `progress_at` track preparation and step transitions
+  through cleanup. After a minute `build status` shows `no progress for N min`.
+  Host beats and repeated admission readings do not count as progress.
 - **Ended:** `total_steps` counts all rows, those left out too, as the lander
   and deploy check. A build that a restart stopped states no total, and its
   running steps are `stopped`.
+
+Expiry ends the build as a host fault (`evt.builder.not_run`), eligible for
+the coordinator's automatic retry. The slot is free. The checkout stays
+reserved until its writer returns and the executor proves its commands gone.
+A stopped cap gets TERM and CONT, then KILL after `cap_grace` if still there.
+The usual recovery of kept checkouts and unpublished results applies.
 
 A running build that waits for the same work of another build has no steps yet.
 

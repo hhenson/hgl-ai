@@ -42,6 +42,8 @@ struct Held {
     /// By how many. A build of another builder can have freed its checkout, and is counted
     /// until it ends.
     trees: BTreeMap<Tree, usize>,
+    /// A dropped async waiter does not end its blocking writer.
+    writers: BTreeSet<String>,
     /// The last number given to a build.
     last: u64,
     /// Who waits, by number, so in the order asked.
@@ -116,6 +118,7 @@ pub(super) struct Hold {
 
 enum What {
     Place,
+    Writer(String, Option<Tree>),
     Tree(Tree),
     /// The place of a build that another builder of this host runs, and its checkout.
     Beside(Option<Tree>),
@@ -135,6 +138,12 @@ impl Held {
 impl Drop for Hold {
     fn drop(&mut self) {
         self.places.0.send_modify(|held| match &self.what {
+            What::Writer(id, tree) => {
+                held.writers.remove(id);
+                if let Some(tree) = tree {
+                    held.leave(tree);
+                }
+            }
             What::Tree(tree) => held.leave(tree),
             What::Place => {
                 held.free += 1;
@@ -251,6 +260,7 @@ impl Places {
             stopped: 0,
             closed: false,
             trees: Default::default(),
+            writers: Default::default(),
             last: 0,
             line: Default::default(),
         })))
@@ -339,6 +349,32 @@ impl Places {
         cancel: &Cancel,
     ) -> Result<(Option<Hold>, Hold)> {
         self.ask(asked, turn, Ask::Build(tree)).taken(cancel).await
+    }
+
+    /// Hold the checkout independently of the slot until synchronous work has returned.
+    /// Recovery by ID alone also excludes a concurrent release of that build.
+    pub(super) fn writer(&self, id: &str, tree: Option<Tree>) -> Option<Hold> {
+        let took = self.0.send_if_modified(|held| {
+            if !held.writers.insert(id.to_owned()) {
+                return false;
+            }
+            if let Some(tree) = &tree {
+                *held.trees.entry(tree.clone()).or_default() += 1;
+            }
+            true
+        });
+        took.then(|| Hold {
+            places: self.clone(),
+            what: What::Writer(id.into(), tree),
+        })
+    }
+
+    pub(super) async fn writer_done(&self, id: &str) {
+        let mut changed = self.0.subscribe();
+        changed
+            .wait_for(|held| !held.writers.contains(id))
+            .await
+            .expect("places alive");
     }
 
     /// The checkout of main, if no build has it or waits for it.
@@ -571,6 +607,7 @@ impl Worker {
             let Some((tree, slot)) = taken.await? else {
                 return Ok(None);
             };
+            deadline::start(h);
             if self.starts_none() {
                 return Ok(None);
             }
@@ -580,6 +617,7 @@ impl Worker {
                 && self.replaced_input(h, &row.doc.value).await?.is_some()
             {
                 drop((tree, slot));
+                deadline::queued();
                 continue;
             }
             self.settle(h, &mut row).await?;
@@ -596,6 +634,7 @@ impl Worker {
             }
             waits_no_more(&mut row.doc.value);
             row.doc.value["status"] = "running".into();
+            deadline::progress(h, &mut row.doc.value, "prepare");
             self.save(h, row.doc).await?;
             let control = h.doc_get(&control).await?;
             let active = control.is_none_or(|v| v.value["state"] == "active");
@@ -605,7 +644,9 @@ impl Worker {
             // A drain or a stop may have arrived while the claim was in flight.
             // No tree or execution has started. Restore the queued job.
             row.doc.value["status"] = "queued".into();
+            deadline::clear(&mut row.doc.value);
             self.save(h, row.doc).await?;
+            deadline::queued();
         }
     }
 }

@@ -1,7 +1,7 @@
 //! Operations at the execution site, including transfers across the SSH boundary.
 use super::*;
 use std::os::fd::OwnedFd;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// What a step can leave in its Cargo home that every later build of the checkout would use
 /// and no diff shows (hgl-ai#3563): settings, programs and unpacked sources. Cargo checks
@@ -323,7 +323,7 @@ impl Lane {
                 Ok(file)
             })
             .transpose()?;
-        let out = c.stdin(Stdio::null()).output()?;
+        let out = crate::exec::launch::unit_output(&mut c)?;
         drop(request);
         let result: Value = serde_json::from_slice(&out.stdout).context("unreadable tree reply")?;
         Ok((out.status.code(), result))
@@ -360,7 +360,7 @@ impl Lane {
         } else {
             let mut command = Command::new(checks);
             command.args(["change", "--json", "--request"]).arg(&file);
-            let out = command.stdin(Stdio::null()).output()?;
+            let out = crate::exec::launch::unit_output(&mut command)?;
             (out.status.code(), out.stdout)
         };
         // Without a result it can judge nothing, whatever its exit.

@@ -1,0 +1,225 @@
+//! One budget from admission through the result. Dropping a future fences its hub writes
+//! by revision, but cannot stop a blocking writer. It keeps its own checkout hold.
+use super::*;
+use futures::FutureExt;
+use hgl_ai_kit::clock::Time;
+use std::{panic::AssertUnwindSafe, time::Duration};
+use tokio::sync::watch;
+
+#[derive(Clone, Copy)]
+struct Budget {
+    start: Time,
+    usual: Option<u64>,
+}
+
+impl Budget {
+    fn limit(self, configured: Duration) -> Duration {
+        if !configured.is_zero() {
+            return configured;
+        }
+        Duration::from_millis(self.usual.unwrap_or(0))
+            .saturating_mul(10)
+            .max(Duration::from_secs(15 * 60))
+    }
+}
+
+tokio::task_local! {
+    static BUDGET: watch::Sender<Option<Budget>>;
+}
+
+/// Arm before even the first hub wait with a slot. A claim in isolation has no job.
+pub(super) fn start(h: &dyn Hub) {
+    let _ = BUDGET.try_with(|budget| {
+        budget.send_replace(Some(Budget {
+            start: h.clock().now(),
+            usual: None,
+        }));
+    });
+}
+
+pub(super) fn queued() {
+    let _ = BUDGET.try_with(|budget| budget.send_replace(None));
+}
+
+pub(super) fn usual(ms: Option<u64>) {
+    let _ = BUDGET.try_with(|budget| {
+        budget.send_if_modified(|b| {
+            if let Some(b) = b
+                && b.usual != ms
+            {
+                b.usual = ms;
+                return true;
+            }
+            false
+        })
+    });
+}
+
+pub(super) fn progress(h: &dyn Hub, r: &mut Value, phase: &str) {
+    r["phase"] = phase.into();
+    r["progress_at"] = utc_stamp(h.clock().now()).into();
+}
+
+pub(super) fn clear(r: &mut Value) {
+    if let Some(r) = r.as_object_mut() {
+        r.remove("phase");
+        r.remove("progress_at");
+    }
+}
+
+/// Transfer both the stop signal and the checkout hold into the blocking thread.
+pub(super) async fn blocking<T: Send + 'static>(
+    writing: queue::Hold,
+    run: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let stop = crate::exec::build_stop();
+    tokio::task::spawn_blocking(move || {
+        let _writing = writing;
+        crate::exec::BUILD_STOP.sync_scope(stop, run)
+    })
+    .await
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct Interrupted(String);
+
+impl Worker {
+    async fn limit(&self, h: &dyn Hub, mut budget: watch::Receiver<Option<Budget>>) -> Duration {
+        let clock = h.clock();
+        let mut settings = self.lane.cfg.waits.changes();
+        loop {
+            let current = *budget.borrow_and_update();
+            let Some(current) = current else {
+                budget.changed().await.expect("job alive");
+                continue;
+            };
+            let limit = current.limit(settings.borrow_and_update().in_force.build_limit);
+            let end = chrono::Duration::from_std(limit)
+                .ok()
+                .and_then(|by| current.start.checked_add_signed(by))
+                .unwrap_or(Time::MAX_UTC);
+            tokio::select! {
+                biased;
+                _ = budget.changed() => {}
+                _ = settings.changed() => {}
+                () = clock.until(end) => return limit,
+            }
+        }
+    }
+
+    pub(super) async fn supervise(
+        &self,
+        h: Bus,
+        id: &str,
+        cancel: &Cancel,
+        asked: u64,
+    ) -> Result<()> {
+        let (budget, changes) = watch::channel(None);
+        let stop = crate::exec::BuildStop::default();
+        let run = async {
+            if let Err(error) = self.run_job(h.clone(), id, cancel, asked).await {
+                tracing::warn!(%id,%error,"builder could not finish");
+                if !self.lost(h.as_ref(), id).await {
+                    self.insist(h.as_ref(), id, || {
+                        self.recover(h.as_ref(), id, Some(&error))
+                    })
+                    .await?;
+                }
+            }
+            anyhow::Ok(())
+        };
+        let run = Box::pin(BUDGET.scope(budget, crate::exec::BUILD_STOP.scope(stop.clone(), run)));
+        let reason = tokio::select! {
+            biased;
+            limit = self.limit(h.as_ref(), changes) => {
+                format!("build exceeded its overall limit of {}s", limit.as_secs())
+            }
+            done = AssertUnwindSafe(run).catch_unwind() => match done {
+                Ok(result) => return result,
+                Err(_) => "build job panicked".into(),
+            }
+        };
+        // The async job (and its slot) is gone. Cancel even a command outside the driver.
+        let ended = cancel.is_cancelled();
+        let clock = h.clock();
+        let kill_at = clock.now() + self.lane.cfg.waits.get().cap_grace;
+        tokio::spawn(async move {
+            clock.until(kill_at).await;
+            stop.kill.cancel();
+        });
+        stop.stop.cancel();
+        cancel.cancel();
+        if ended {
+            return Err(Interrupted("ended".into()).into());
+        }
+        Err(Interrupted(format!("builder host fault: {reason}")).into())
+    }
+
+    /// Re-read after any write that might have committed just as the job was stopped.
+    /// A late progress write can win one CAS, never replace a terminal result.
+    pub(super) async fn interrupted(&self, h: &dyn Hub, id: &str, why: &Interrupted) -> Result<()> {
+        loop {
+            let mut d = get(h, id).await?;
+            self.check_owner(&d.value)?;
+            if !pending(&d.value) {
+                self.kept.add(&d.value);
+                return publish(h, &d.value).await;
+            }
+            let mut reason = why.to_string();
+            if reason != "ended"
+                && let Some(phase) = d.value["phase"].as_str()
+            {
+                reason.push_str(&format!(" during {phase}"));
+            }
+            cut_short(&mut d.value);
+            match self.finish(h, d, Some(&reason)).await {
+                Err(e) if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) => continue,
+                result => return result,
+            }
+        }
+    }
+
+    pub(super) fn release_after_stop(&self, h: Bus, id: String) {
+        if !self.kept.has(&id) {
+            return;
+        }
+        let worker = self.clone();
+        tokio::spawn(async move {
+            worker.slots.writer_done(&id).await;
+            if let Ok(d) = get(h.as_ref(), &id).await {
+                worker
+                    .free_kept(h.as_ref(), Some(&owner::place(&d.value)))
+                    .await;
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_default_covers_ten_usual_runs_and_at_least_fifteen_minutes() {
+    for (usual, seconds) in [(None, 900), (Some(90_000), 900), (Some(170_000), 1700)] {
+        let budget = Budget {
+            start: Time::UNIX_EPOCH,
+            usual,
+        };
+        assert_eq!(budget.limit(Duration::ZERO).as_secs(), seconds);
+        assert_eq!(budget.limit(Duration::from_secs(300)).as_secs(), 300);
+    }
+}
+
+/// Also release the active entry on unwind in the supervisor's own settlement.
+pub(super) struct Active<'a>(pub(super) &'a Worker, pub(super) &'a str);
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        let Self(worker, id) = *self;
+        let mut active = worker.active.lock().unwrap();
+        active.remove(id);
+        if !worker.kept.has(id) && !worker.lane.holds(id) {
+            worker.live.release(id);
+        }
+        worker.finished.send_replace(());
+    }
+}
