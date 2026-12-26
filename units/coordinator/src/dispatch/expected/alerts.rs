@@ -150,7 +150,7 @@ impl Ledger {
         hub: &dyn Hub,
         old: Option<Revision>,
         history: slots::History,
-        current: Causes,
+        mut current: Causes,
     ) -> Result<()> {
         // Replay each deadline in order. Only the jobs in that observation
         // can close earlier causes. Other jobs and queue alerts stand.
@@ -177,6 +177,22 @@ impl Ledger {
                 job(&r, &mut then);
             }
             advanced |= self.update(then);
+        }
+        // A read failure is an additional cause, never proof of recovery.
+        // Schedule evidence can still be available when a pass is not.
+        for Opening(cause, _, at) in &self.open {
+            let unknown = match cause {
+                Alert::Job { repo, schedule, .. } => history
+                    .unreadable
+                    .contains(&(repo.clone(), schedule.clone())),
+                Alert::MissingTick { schedule } | Alert::Schedule { schedule } => {
+                    history.unreadable_ticks.contains(schedule)
+                }
+                _ => false,
+            };
+            if unknown {
+                current.entry(cause.clone()).or_insert(*at);
+            }
         }
         advanced |= self.update(current);
         if !advanced && self.pending.is_empty() && self.checked == history.checked {

@@ -9,6 +9,12 @@ pub(super) struct Cursor {
     started: bool,
     #[serde(default)]
     suspended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    suspended_at: Option<Time>,
+    // Inclusive slot ranges. A suspension can start and end while several
+    // earlier slots are still inside grace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pauses: Vec<(u64, u64)>,
     #[serde(default)]
     skipped: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -20,6 +26,8 @@ pub(super) struct History {
     previous: BTreeMap<String, Cursor>,
     pub(super) checked: BTreeMap<String, Cursor>,
     pub(super) past: BTreeMap<(Time, bool), Vec<Value>>,
+    pub(super) unreadable: BTreeSet<(String, String)>,
+    pub(super) unreadable_ticks: BTreeSet<String>,
 }
 
 impl History {
@@ -41,8 +49,7 @@ impl History {
                     (key, cursor.clone())
                 })
                 .collect(),
-            checked: BTreeMap::new(),
-            past: BTreeMap::new(),
+            ..Self::default()
         }
     }
 
@@ -100,7 +107,7 @@ impl Job {
         rules: &Rules,
         duplicate: bool,
         now: Time,
-        history: Option<&mut History>,
+        mut history: Option<&mut History>,
     ) -> Result<Value> {
         let key = json!([
             self.repo,
@@ -112,16 +119,19 @@ impl Job {
         ])
         .to_string();
         let mut row = json!({"repo":self.repo,"schedule":self.schedule,"due":self.first_due,"state":"off","missing_tick":false});
-        let before = history
+        let mut before = history
             .as_ref()
             .and_then(|h| h.previous.get(&key))
             .cloned()
             .unwrap_or_default();
-        let mut cursor = before.clone();
         if !duplicate && !self.enabled {
             if let Some(h) = history {
-                cursor.suspended = true;
-                h.checked.insert(key, cursor);
+                if !before.suspended {
+                    before.suspended = true;
+                    // A job first seen disabled has no known enabled period.
+                    before.suspended_at = h.previous.contains_key(&key).then_some(now);
+                }
+                h.checked.insert(key, before);
             }
             return Ok(row);
         }
@@ -142,6 +152,8 @@ impl Job {
             row["state"] = json!("not_due");
             return Ok(row);
         }
+        before.resume(first, now, self.every_seconds.max(1));
+        let mut cursor = before.clone();
         // Stage this job alone. If its evidence cannot be read, publish a
         // warning and retry from its old cursor without losing other jobs.
         let mut staged = history.as_ref().map(|_| History::default());
@@ -153,9 +165,28 @@ impl Job {
             Err(e) if e.is::<HubError>() => {
                 cursor = before;
                 staged = None;
-                row["state"] = json!("overdue");
+                if let Some(h) = &mut history {
+                    h.unreadable
+                        .insert((self.repo.clone(), self.schedule.clone()));
+                }
+                // The tick is independent of the pass. With a problem set,
+                // inspect only the current tick and its fallback, without
+                // advancing the cursor or retrying any pass reads.
                 row["problem"] = json!("evidence");
-                row
+                match self
+                    .inspect(hub, row.clone(), first, now, &mut cursor.clone(), None)
+                    .await
+                {
+                    Ok(report) => report,
+                    Err(e) if e.is::<HubError>() => {
+                        if let Some(h) = &mut history {
+                            h.unreadable_ticks.insert(self.schedule.clone());
+                        }
+                        row["state"] = json!("overdue");
+                        row
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             Err(e) => return Err(e),
         };
@@ -184,14 +215,6 @@ impl Job {
         let slot = |index: u64| first + Duration::seconds((index * period) as i64);
         let current = elapsed / period;
         let expired = elapsed.checked_sub(self.grace_seconds).map(|n| n / period);
-        if cursor.suspended {
-            cursor.suspended = false;
-            let before_resume = elapsed.checked_sub(1).map(|n| n / period);
-            if before_resume > cursor.through {
-                cursor.through = before_resume;
-                cursor.skipped = before_resume;
-            }
-        }
         let mut latest = None;
         if let Some(history) = history {
             // A deadline can pass while the worker is still running. Its
@@ -207,34 +230,42 @@ impl Job {
                     history.past.entry((due, true)).or_default().push(result);
                 }
             }
-            if let Some(end) = expired {
+            if let Some(end) = expired.filter(|end| Some(*end) > cursor.through) {
                 let start = cursor.through.map_or(0, |n| n + 1);
-                for i in self.outstanding(hub, first, start, end).await? {
+                let mut slots = self.outstanding(hub, first, start, end).await?;
+                // A gap that crosses a suspension needs a representative
+                // after it, even when there was no tick on either side.
+                for &(_, last) in &cursor.pauses {
+                    if (start..end).contains(&last) {
+                        slots.insert(last + 1);
+                    }
+                }
+                for i in slots {
+                    if cursor.skips(i) {
+                        continue;
+                    }
                     let due = slot(i);
                     let (mut past, tick) = self.at(hub, row.clone(), due, now).await?;
-                    cursor.observe(&mut past);
-                    // A tick may have no start yet when its grace expires.
-                    if tick.is_some() && past["ended_at"].is_null() && past["problem"].is_null() {
-                        cursor.running.insert(i);
-                    }
+                    cursor.track(i, tick, &mut past);
                     history.record(due, self.grace_seconds, tick, &past);
-                    cursor.through = Some(i);
                     latest = Some(past);
                 }
+                cursor.through = Some(end);
+                cursor.pauses.retain(|&(_, last)| last >= end);
             }
         }
         // Continue checking the last expired slot for recovery until a new
         // automatic tick arrives. Grace alone never closes an alarm.
-        let skipped = |i| cursor.skipped.is_some_and(|last| i <= last);
-        if skipped(current) {
+        let fallback = expired.max(cursor.through).filter(|&i| !cursor.skips(i));
+        if cursor.skips(current) {
             let mut idle = row;
             idle["due"] = json!(utc_stamp(slot(current)));
             idle["state"] = json!("not_due");
             return Ok(idle);
         }
-        if expired != Some(current) {
+        if fallback != Some(current) {
             let (mut present, tick) = self.at(hub, row.clone(), slot(current), now).await?;
-            if tick.is_some() || expired.is_none_or(skipped) {
+            if tick.is_some() || fallback.is_none() {
                 cursor.observe(&mut present);
                 return Ok(present);
             }
@@ -242,10 +273,9 @@ impl Job {
         if let Some(latest) = latest {
             return Ok(latest);
         }
-        let (mut latest, _) = self
-            .at(hub, row, slot(expired.unwrap_or(current)), now)
-            .await?;
-        cursor.observe(&mut latest);
+        let index = fallback.unwrap_or(current);
+        let (mut latest, tick) = self.at(hub, row, slot(index), now).await?;
+        cursor.track(index, tick, &mut latest);
         Ok(latest)
     }
 
@@ -320,6 +350,38 @@ impl Job {
 }
 
 impl Cursor {
+    fn resume(&mut self, first: Time, now: Time, period: u64) {
+        if !std::mem::take(&mut self.suspended) {
+            return;
+        }
+        // Older journals only knew the job was off. Preserve their policy
+        // of skipping the unchecked slots up to the resume.
+        let at = self.suspended_at.take().unwrap_or(first);
+        let index = |t: Time| {
+            let i = (t - first).num_seconds().max(0) as u64 / period;
+            i + u64::from(first + Duration::seconds((i * period) as i64) < t)
+        };
+        let start = index(at).max(self.through.map_or(0, |i| i + 1));
+        let after = index(now);
+        if start < after {
+            self.pauses.push((start, after - 1));
+        }
+    }
+
+    fn skips(&self, i: u64) -> bool {
+        self.skipped.is_some_and(|last| i <= last)
+            || self.pauses.iter().any(|&(a, b)| (a..=b).contains(&i))
+    }
+
+    fn track(&mut self, i: u64, tick: Option<Time>, row: &mut Value) {
+        // The tick itself may first arrive after its deadline. Keep it
+        // under observation until a terminal result is recorded.
+        if tick.is_some() && row["ended_at"].is_null() && row["problem"].is_null() {
+            self.running.insert(i);
+        }
+        self.observe(row);
+    }
+
     fn observe(&mut self, row: &mut Value) {
         if row["started_at"].is_string() {
             self.started = true;

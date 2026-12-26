@@ -1096,16 +1096,35 @@ async fn recheck_and_rules_share_one_resume_even_on_a_refused_bind() {
         }
         p.clock.advance(chrono::Duration::seconds(301));
         check_queue(&mut monitor, &ctx).await;
+        assert!(
+            work_events(&p, "evt.coordinator.alert")
+                .iter()
+                .any(|m| m.body["cause"] == "progress" && m.body["state"] == "open")
+        );
         let next = work_events(&p, "evt.coordinator.decision").remove(1);
         assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
         assert_eq!(bind_requests(&p).len(), 2);
+        roomy(&p, 0).await;
+        check_queue(&mut monitor, &ctx).await;
+        let pause = work_events(&p, "evt.coordinator.decision").remove(2);
+        assert_eq!(dispatch().handle(&ctx, &pause).await, Handled::Done);
+        assert_eq!(waits_for(&p).iter().filter(|w| *w == "hold").count(), 2);
         assert!(answering.findings().is_empty());
     }
 }
 
 #[tokio::test]
 async fn recheck_registers_a_new_question_on_the_only_paused_task() {
-    for resume in [true, false] {
+    enum Resume {
+        BeforeCheck,
+        BeforeAnswer,
+        AfterAnswer,
+    }
+    for resume in [
+        Resume::BeforeCheck,
+        Resume::BeforeAnswer,
+        Resume::AfterAnswer,
+    ] {
         let (p, unit, ctx, m) = setup().await;
         roomy(&p, 0).await;
         assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
@@ -1113,7 +1132,7 @@ async fn recheck_registers_a_new_question_on_the_only_paused_task() {
         check_queue(&mut monitor, &ctx).await;
         let q = "q-0123abcd";
         super::question::ask(&p, q, Some("hgl-ai#2385")).await;
-        if resume {
+        if matches!(resume, Resume::BeforeCheck) {
             roomy(&p, 1).await;
             check_queue(&mut monitor, &ctx).await;
         } else {
@@ -1127,13 +1146,25 @@ async fn recheck_registers_a_new_question_on_the_only_paused_task() {
         assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
         assert!(bind_requests(&p).is_empty());
         assert_eq!(waits_for(&p), ["hold", "owner"]);
-        if !resume {
+        if matches!(resume, Resume::BeforeAnswer) {
             roomy(&p, 1).await;
         }
         super::question::answer(&p, q, "answered").await;
         let over = super::question::over(&p, &ctx, 1).await;
         assert_eq!(dispatch().handle(&ctx, &over).await, Handled::Done);
+        if matches!(resume, Resume::AfterAnswer) {
+            assert_eq!(waits_for(&p), ["hold", "owner", "hold"]);
+            // Lose the ack for the answer. Only a fresh wake may use the new place.
+            roomy(&p, 1).await;
+            assert_eq!(dispatch().handle(&ctx, &over).await, Handled::Done);
+            assert!(bind_requests(&p).is_empty());
+            assert_eq!(waits_for(&p), ["hold", "owner", "hold"]);
+            check_queue(&mut monitor, &ctx).await;
+            let next = work_events(&p, "evt.coordinator.decision").remove(1);
+            assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
+        }
         assert_eq!(assigned(&p), [FIRST]);
+        assert_eq!(bind_requests(&p).len(), 1);
         assert!(answering.findings().is_empty());
     }
 }

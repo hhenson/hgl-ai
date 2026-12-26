@@ -1118,6 +1118,43 @@ impl Rig {
             self.p.clock.advance(chrono::Duration::seconds(121));
             assert_eq!(self.check_job().await["state"], "never_started");
         }
+        let key = self.start_pass().await;
+        if !late {
+            self.p.clock.advance(chrono::Duration::seconds(121));
+        }
+        key
+    }
+
+    async fn check_without(&self, key: &str) -> Value {
+        use super::faulty_read_hub::FaultyReadHub;
+        let faulty = FaultyReadHub {
+            inner: self.ctx.hub.clone(),
+            list_error: None,
+            extra_keys: Vec::new(),
+            faults: [(
+                key.into(),
+                hgl_ai_kit::HubError::Denied {
+                    subject: key.into(),
+                    who: "coordinator".into(),
+                },
+            )]
+            .into(),
+        };
+        Monitor::default()
+            .check(&faulty, &Default::default(), Default::default())
+            .await
+            .unwrap();
+        self.ctx
+            .hub
+            .doc_get("doc.coordinator.work")
+            .await
+            .unwrap()
+            .unwrap()
+            .value["jobs"][0]
+            .clone()
+    }
+
+    async fn start_pass(&self) -> &'static str {
         let key = "doc.coordinator.pass.counts.demo.unfinished";
         let start = utc_stamp(self.ctx.hub.clock().now());
         self.ctx
@@ -1128,9 +1165,6 @@ impl Rig {
             )
             .await
             .unwrap();
-        if !late {
-            self.p.clock.advance(chrono::Duration::seconds(121));
-        }
         key
     }
 
@@ -1171,6 +1205,88 @@ async fn expected_slots_keep_an_overdue_start_until_its_terminal_result() {
 }
 
 #[tokio::test]
+async fn expected_slots_follow_a_tick_first_seen_after_expiry() {
+    let r = Rig::new().await;
+    r.counts().await;
+    let mut tick = r.tick("unfinished");
+    tick.body["schedule"] = json!("counts");
+    r.p.clock.advance(chrono::Duration::seconds(180));
+    assert_eq!(r.check_job().await["missing_tick"], true);
+    r.play(&mut tick).await;
+    let key = r.start_pass().await;
+    assert_eq!(r.check_job().await["state"], "overdue");
+    r.finish_pass(key, "failed").await;
+    r.p.clock.advance(chrono::Duration::seconds(3360));
+    r.counted("later", "passed", 1).await;
+    r.p.clock.advance(chrono::Duration::seconds(120));
+    assert_eq!(r.check_job().await["state"], "completed");
+    assert_eq!(r.transitions("failed"), ["open", "recovered"]);
+}
+
+#[tokio::test]
+async fn expected_slots_keep_work_due_before_suspension() {
+    for hours in [0, 2] {
+        let r = Rig::new().await;
+        r.counts().await;
+        let mut tick = r.tick("unfinished");
+        tick.body["schedule"] = json!("counts");
+        r.play(&mut tick).await;
+        let key = r.start_pass().await;
+        assert_eq!(r.check_job().await["state"], "running");
+        r.p.clock.advance(chrono::Duration::seconds(20));
+        r.finish_pass(key, "failed").await;
+        r.rules(|rules| rules["expected_work"]["jobs"][0]["enabled"] = json!(false))
+            .await;
+        assert_eq!(r.check_job().await["state"], "off");
+        r.p.clock
+            .advance(chrono::Duration::seconds(hours * 3600 + 120));
+        r.rules(|rules| rules["expected_work"]["jobs"][0]["enabled"] = json!(true))
+            .await;
+        r.check_job().await;
+        assert_eq!(r.transitions("failed").first(), Some(&json!("open")));
+        assert!(r.transitions("missing_tick").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn expected_slots_larger_grace_cannot_reopen_a_resolved_failure() {
+    let r = Rig::new().await;
+    r.counts().await;
+    r.counted("failed", "failed", 1).await;
+    r.p.clock.advance(chrono::Duration::seconds(3540));
+    r.counted("success", "passed", 1).await;
+    r.p.clock.advance(chrono::Duration::seconds(120));
+    assert_eq!(r.check_job().await["state"], "completed");
+    r.p.clock.advance(chrono::Duration::seconds(3480));
+    r.rules(|rules| rules["expected_work"]["jobs"][0]["grace_seconds"] = json!(3700))
+        .await;
+    assert_eq!(r.check_job().await["state"], "completed");
+    assert_eq!(r.transitions("failed"), ["open", "recovered"]);
+}
+
+#[tokio::test]
+async fn expected_slots_unreadable_pass_or_tick_cannot_resolve_an_open_cause() {
+    let r = Rig::new().await;
+    let key = r.unfinished(false).await;
+    assert_eq!(r.check_job().await["state"], "overdue");
+    assert_eq!(r.check_without(key).await["problem"], "evidence");
+    assert_eq!(r.check_job().await["state"], "overdue");
+    assert_eq!(r.transitions("overdue"), ["open"]);
+    r.finish_pass(key, "passed").await;
+    r.p.clock.advance(chrono::Duration::hours(1));
+    let gap = r.check_job().await;
+    assert_eq!(gap["missing_tick"], true);
+    let tick = format!(
+        "doc.coordinator.tick.counts.{}",
+        gap["due"].as_str().unwrap()
+    );
+    assert_eq!(r.check_without(&tick).await["problem"], "evidence");
+    assert_eq!(r.check_job().await["missing_tick"], true);
+    assert_eq!(r.transitions("missing_tick"), ["open"]);
+    assert_eq!(r.transitions("overdue"), ["open", "recovered"]);
+}
+
+#[tokio::test]
 async fn expected_slots_an_older_completion_cannot_reopen_a_newer_gap() {
     let r = Rig::new().await;
     let key = r.unfinished(false).await;
@@ -1178,7 +1294,11 @@ async fn expected_slots_an_older_completion_cannot_reopen_a_newer_gap() {
     r.p.clock.advance(chrono::Duration::hours(1));
     assert_eq!(r.check_job().await["missing_tick"], true);
     r.finish_pass(key, "passed").await;
+    let row = r.check_without(key).await;
+    assert_eq!(row["problem"], "evidence");
+    assert_eq!(row["missing_tick"], true);
     assert_eq!(r.check_job().await["missing_tick"], true);
+    assert_eq!(r.transitions("evidence"), ["open", "recovered"]);
     assert_eq!(r.transitions("missing_tick"), ["open"]);
 }
 
@@ -1213,7 +1333,6 @@ async fn expected_slots_skip_suspension_and_keep_checked_slots_across_edits() {
 
 #[tokio::test]
 async fn expected_slots_retry_unreadable_evidence_without_stopping_other_jobs() {
-    use super::faulty_read_hub::FaultyReadHub;
     let r = Rig::new().await;
     r.counts().await;
     r.rules(|rules| {
@@ -1226,23 +1345,7 @@ async fn expected_slots_retry_unreadable_evidence_without_stopping_other_jobs() 
     r.counted("hidden", "failed", 1).await;
     r.p.clock.advance(chrono::Duration::seconds(120));
     let key = "doc.coordinator.pass.counts.demo.hidden";
-    let faulty = FaultyReadHub {
-        inner: r.ctx.hub.clone(),
-        list_error: None,
-        extra_keys: Vec::new(),
-        faults: [(
-            key.into(),
-            hgl_ai_kit::HubError::Denied {
-                subject: key.into(),
-                who: "coordinator".into(),
-            },
-        )]
-        .into(),
-    };
-    Monitor::default()
-        .check(&faulty, &Default::default(), Default::default())
-        .await
-        .unwrap();
+    r.check_without(key).await;
     assert_eq!(r.transitions("evidence"), ["open"]);
     assert_eq!(r.transitions("repository"), ["open"]);
     r.p.clock.advance(chrono::Duration::seconds(3420));
