@@ -338,22 +338,6 @@ impl Run {
         anyhow::anyhow!(HOST_OOM)
     }
 
-    /// Fails a run that the controller ended, unless cap's hard limit came first. Of two
-    /// cap results (`one` is false) neither tells that.
-    fn controller_end(
-        &mut self,
-        end: Option<soft_limit::End>,
-        one: bool,
-        cap: &Value,
-    ) -> Result<()> {
-        if let Some(end) = end.filter(|end| !one || end.applies(cap)) {
-            let reason = end.reason;
-            self.ending = Some(json!({"kind":"controller-ended","reason":reason}));
-            bail!("controller ended: {reason}");
-        }
-        Ok(())
-    }
-
     fn complete_cap(
         &mut self,
         status: Option<i32>,
@@ -706,10 +690,15 @@ pub async fn launch(
         done=control.beside(turn,limits,out,stop)=>done,
         err=endpoint.serve(handler,bridge.as_ref())=>{stop();child.wait().await?;err?;bail!("listener stopped");}
     };
+    // Of two cap results neither is proof.
+    let end = control.settle(end, cap.is_ok() && cap_result["time_limit"] == true);
     let exit = status.as_ref().ok().and_then(|status| status.code());
     let unread = cap.is_ok() && seat.is_ok() && run.unread(exit, &cap_result);
     let ended = (|| -> Result<i32> {
-        run.controller_end(end, cap.is_ok(), &cap_result)?;
+        if let Some(reason) = end {
+            run.ending = Some(json!({"kind":"controller-ended","reason":reason}));
+            bail!("controller ended: {reason}");
+        }
         // Reject duplicate cap results before interpreting a single one.
         cap?;
         // A hard limit can truncate the adaptor stream.
@@ -788,28 +777,6 @@ mod tests {
             assert!(run.unread(Some(code), &cap));
             run.complete_cap(Some(code), cap, None).unwrap_err();
             assert_eq!(run.ending.unwrap(), json!({"kind":"limit","limit":limit}));
-        }
-    }
-    #[test]
-    fn an_answer_to_a_warning_does_not_hide_the_hard_limit_that_came_first() {
-        let result = |time: bool| {
-            json!({"started":true,"status":143,"command_status":143,"memory_limit":false,
-                "time_limit":time,"stopped":!time})
-        };
-        for (scoped, time, one, kind) in [
-            (true, true, true, "limit"),
-            (true, false, true, "controller-ended"),
-            (true, true, false, "controller-ended"),
-            // An end of the turn applies whenever the turn runs.
-            (false, true, true, "controller-ended"),
-        ] {
-            let mut run = Run::default();
-            let reason = "enough".to_string();
-            let end = soft_limit::End { reason, scoped };
-            run.controller_end(Some(end), one, &result(time))
-                .and_then(|()| run.complete_cap(Some(143), result(time), None))
-                .unwrap_err();
-            assert_eq!(run.ending.unwrap()["kind"], kind, "{scoped} {time} {one}");
         }
     }
     #[test]
