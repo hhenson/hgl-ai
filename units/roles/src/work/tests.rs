@@ -3834,7 +3834,7 @@ fn replace_labeled_files_preserves_mid_swap_races_and_recovers() {
     }
 
     // 5b. Multi-chunk conflict with an open writer still holding the original descriptor:
-    // on Linux `F_SETLEASE(F_WRLCK)` refuses to unlink the moved inode while any descriptor
+    // on Linux `F_SETLEASE(F_RDLCK)` refuses to unlink the moved inode while any writer
     // remains open, so writes to chunk 1 even after `swap` still land on `<dir>/undo/<name>`.
     #[cfg(target_os = "linux")]
     {

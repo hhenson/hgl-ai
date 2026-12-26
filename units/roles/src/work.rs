@@ -2951,32 +2951,31 @@ impl Trees {
         let mut aside = Aside::new(src, dir, restoring)?;
         if rec.merging.as_ref().is_some_and(|m| m.restoring.is_some()) {
             let pre_dirty = aside.mismatched_restoring(&touched)?;
-            if !pre_dirty.is_empty() {
-                if let Some(m) = &mut rec.merging {
-                    for p in &pre_dirty {
-                        m.dirty.insert(path_key(p));
-                    }
+            let mut changed = false;
+            if let Some(m) = &mut rec.merging {
+                for p in &pre_dirty {
+                    changed |= m.dirty.insert(path_key(p));
                 }
+            }
+            if changed {
                 write_work(dir, rec)?;
             }
         }
         let mut restored_dirty = BTreeSet::new();
         let gave = aside.give_back(&touched, &mut restored_dirty);
-        let clear_restoring =
-            gave.is_ok() && rec.merging.as_ref().is_some_and(|m| m.restoring.is_some());
-        if !restored_dirty.is_empty() || clear_restoring {
+        if !restored_dirty.is_empty() {
+            let mut changed = false;
             if let Some(m) = &mut rec.merging {
                 for p in &restored_dirty {
-                    m.dirty.insert(path_key(p));
-                }
-                if clear_restoring {
-                    m.restoring = None;
+                    changed |= m.dirty.insert(path_key(p));
                 }
             }
-            if gave.is_ok() {
-                write_work(dir, rec)?;
-            } else {
-                let _ = write_work(dir, rec);
+            if changed {
+                if gave.is_ok() {
+                    write_work(dir, rec)?;
+                } else {
+                    let _ = write_work(dir, rec);
+                }
             }
         }
         gave?;
@@ -4214,7 +4213,7 @@ struct LeaseGuard(libc::c_int);
 impl LeaseGuard {
     fn still_exclusive(&self) -> bool {
         // SAFETY: `self.0` is a live open descriptor outlived by `held_file`.
-        unsafe { libc::fcntl(self.0, libc::F_GETLEASE) == libc::F_WRLCK }
+        unsafe { libc::fcntl(self.0, libc::F_GETLEASE) == libc::F_RDLCK }
     }
 }
 
@@ -4239,9 +4238,11 @@ enum ExclusiveLease {
 fn try_exclusive_lease(file: &std::fs::File, path: &Path) -> Result<ExclusiveLease> {
     use std::os::fd::AsRawFd as _;
     let raw = file.as_raw_fd();
-    // SAFETY: `raw` is a live open descriptor on `file`; `F_SETLEASE` with `F_WRLCK`
-    // succeeds only when no other open file description refers to this inode.
-    let rc = unsafe { libc::fcntl(raw, libc::F_SETLEASE, libc::F_WRLCK) };
+    // SAFETY: `raw` is a live `O_RDONLY` descriptor on `file`; `F_SETLEASE` with `F_RDLCK`
+    // succeeds only when no process holds the inode open for writing (`i_writecount == 0`),
+    // and is unaffected by `O_CLOEXEC` read-only fd duplication during `fork()` in other
+    // threads.
+    let rc = unsafe { libc::fcntl(raw, libc::F_SETLEASE, libc::F_RDLCK) };
     if rc >= 0 {
         // Clear signal owner so a conflicting open cannot send SIGIO to this process.
         // SAFETY: `raw` is a live open descriptor on `file`.
@@ -4334,11 +4335,11 @@ fn rescue_open_inode(
 }
 
 /// Remove `held_name` from `held_fd` only when it is still an untouched regular file matching
-/// `expected`. On Linux, an exclusive `F_WRLCK` lease guarantees no other file descriptor is
-/// open on the inode before unlinking; if another descriptor is open, `held_name` stays named
-/// and is returned as `Discard::Kept`. On platforms without leases, bytes and metadata are
-/// verified before and after unlink and any raced write is rescued without deleting completed
-/// rescue files on failure.
+/// `expected`. On Linux, an `F_RDLCK` lease on the `O_RDONLY` descriptor guarantees no process
+/// holds the inode open for writing before unlinking; if any writer holds it open, `held_name`
+/// stays named and is returned as `Discard::Kept`. On platforms without leases, bytes and
+/// metadata are verified before and after unlink and any raced write is rescued without
+/// deleting completed rescue files on failure.
 #[allow(clippy::too_many_arguments)]
 fn discard_if_untouched(
     held_fd: &std::os::fd::OwnedFd,
