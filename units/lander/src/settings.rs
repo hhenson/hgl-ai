@@ -5,6 +5,8 @@
 use crate::git::{GitAuth, GitEndpoint};
 use crate::review_judge::Limits;
 use anyhow::{Context, Result, ensure};
+use chrono::{NaiveTime, Timelike};
+use hgl_ai_kit::clock::Time;
 use hgl_ai_kit::settings::{HubSettings, expand, load_from};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -377,6 +379,97 @@ pub fn seconds(n: u32) -> chrono::Duration {
     chrono::Duration::seconds(n.into())
 }
 
+/// Minutes since midnight of `HH:MM`. `twenty_four`: allow `24:00` (1440).
+fn clock_minutes(s: &str, twenty_four: bool) -> Option<u16> {
+    let b = s.as_bytes();
+    if b.len() != 5 || b[2] != b':' || !b[..2].iter().chain(&b[3..5]).all(u8::is_ascii_digit) {
+        return None;
+    }
+    let h: u16 = s[..2].parse().ok()?;
+    let m: u16 = s[3..5].parse().ok()?;
+    if twenty_four && h == 24 && m == 0 {
+        return Some(24 * 60);
+    }
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+/// Start and end, in minutes since midnight, of `HH:MM-HH:MM` (UTC); they differ.
+/// `end` may be `24:00`, so `00:00-24:00` allows every hour.
+fn parse_hours(s: &str) -> Option<(u16, u16)> {
+    let (start, end) = s.split_once('-')?;
+    let (start, end) = (clock_minutes(start, false)?, clock_minutes(end, true)?);
+    (start != end).then_some((start, end))
+}
+
+fn contains_minute(start: u16, end: u16, minute: u16) -> bool {
+    if start < end {
+        (start..end).contains(&minute)
+    } else {
+        minute >= start || minute < end
+    }
+}
+
+/// Limits on wide (`kit/` and `contracts/`) landings: how many may have a gate
+/// or land at once, and in which UTC hours new wide gates may begin.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Wide {
+    /// How many wide landings may be under way at once. 0 holds new ones while
+    /// letting any already begun end.
+    pub at_once: u32,
+    /// UTC hours `HH:MM-HH:MM` when new wide gates may begin; may wrap midnight.
+    /// `00:00-24:00` allows any hour.
+    pub hours: String,
+}
+
+impl Default for Wide {
+    fn default() -> Self {
+        Self {
+            at_once: 1,
+            hours: "00:00-24:00".into(),
+        }
+    }
+}
+
+impl Wide {
+    fn check(&self) -> Result<()> {
+        ensure!(
+            parse_hours(&self.hours).is_some(),
+            "wide.hours is not HH:MM-HH:MM"
+        );
+        Ok(())
+    }
+
+    /// Whether `now` (UTC) is within `self.hours`.
+    pub fn allows(&self, now: Time) -> bool {
+        let Some((start, end)) = parse_hours(&self.hours) else {
+            return false;
+        };
+        let minute = (now.hour() * 60 + now.minute()) as u16;
+        contains_minute(start, end, minute)
+    }
+
+    /// When `self.hours` next opens after `now`, or `None` if `now` is within it.
+    pub fn next_open(&self, now: Time) -> Option<Time> {
+        let (start, end) = parse_hours(&self.hours)?;
+        let minute = (now.hour() * 60 + now.minute()) as u16;
+        if contains_minute(start, end, minute) {
+            return None;
+        }
+        let time = NaiveTime::from_hms_opt(u32::from(start / 60), u32::from(start % 60), 0)?;
+        let date = if minute < start {
+            now.date_naive()
+        } else {
+            now.date_naive().succ_opt()?
+        };
+        Some(date.and_time(time).and_utc())
+    }
+
+    fn line(&self) -> String {
+        format!("wide.at_once {}, wide.hours {}", self.at_once, self.hours)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -396,6 +489,8 @@ pub struct Settings {
     #[serde(default = "hold_labels")]
     pub hold_labels: Vec<String>,
     #[serde(default)]
+    pub wide: Wide,
+    #[serde(default)]
     pub figures: Figures,
 }
 
@@ -407,6 +502,7 @@ fn hold_labels() -> Vec<String> {
 impl Settings {
     fn read(path: &Path) -> Result<Self> {
         let settings: Self = load_from(path, "lander")?;
+        settings.wide.check()?;
         settings.figures.check()?;
         ensure!(
             settings
@@ -469,7 +565,11 @@ impl Live {
     pub fn shown(&self) -> (String, Option<String>) {
         let settings = self.current();
         let labels = settings.hold_labels.join(", ");
-        let line = format!("{}, hold_labels [{labels}]", settings.figures.line());
+        let line = format!(
+            "{}, {}, hold_labels [{labels}]",
+            settings.figures.line(),
+            settings.wide.line()
+        );
         (line, self.state.lock().expect("settings").1.clone())
     }
 }
@@ -777,5 +877,182 @@ mod tests {
         assert_eq!(endpoint.url, "https://forge/demo.git");
         assert!(endpoint.auth == GitAuth::HttpAuthHeader("token example".into()));
         Ok(())
+    }
+
+    #[test]
+    fn wide_settings_are_live_shown_and_bad_values_keep_last_good() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let write = |tail: &str| std::fs::write(file.path(), format!("{FILE}{tail}"));
+        write("")?;
+        let live = Live::open(file.path())?;
+        assert_eq!(live.current().wide, Wide::default());
+        assert_eq!(live.current().wide.at_once, 1);
+        assert_eq!(live.current().wide.hours, "00:00-24:00");
+        let (line, why) = live.shown();
+        assert!(why.is_none());
+        assert!(
+            line.contains("wide.at_once 1, wide.hours 00:00-24:00"),
+            "{line}"
+        );
+
+        for (at_once, hours) in [
+            (0, "01:00-07:00"),
+            (2, "21:00-03:00"),
+            (3, "23:00-24:00"),
+            (1, "23:00-00:00"),
+            (1, "00:00-06:00"),
+            (1, "00:00-24:00"),
+        ] {
+            let text = format!("[lander.wide]\nat_once={at_once}\nhours='{hours}'\n");
+            write(&text)?;
+            assert_eq!(
+                live.current().wide,
+                Wide {
+                    at_once,
+                    hours: hours.into(),
+                }
+            );
+            let (line, why) = live.shown();
+            assert!(why.is_none(), "{at_once} {hours}: {why:?}");
+            assert!(
+                line.contains(&format!("wide.at_once {at_once}, wide.hours {hours}")),
+                "{line}"
+            );
+        }
+
+        write("[lander.wide]\nat_once=2\nhours='01:00-07:00'\n")?;
+        assert_eq!(live.current().wide.at_once, 2);
+        assert_eq!(live.current().wide.hours, "01:00-07:00");
+
+        for bad in [
+            "at_once=-1",
+            "at_once='x'",
+            "at_once=1.5",
+            "hours=''",
+            "hours='any'",
+            "hours='01:00'",
+            "hours='1:00-07:00'",
+            "hours='01:00-7:00'",
+            "hours='01:00 - 07:00'",
+            "hours='01:00-01:00'",
+            "hours='00:00-00:00'",
+            "hours='24:00-06:00'",
+            "hours='24:00-24:00'",
+            "hours='01:00-24:01'",
+            "hours='25:00-07:00'",
+            "hours='01:60-07:00'",
+            "hours='01:00-07:60'",
+            "hours='+1:00-07:00'",
+            "hours='01:00-07:00Z'",
+            "hours='01:00-07:00-08:00'",
+            "hours=123",
+            "extra=1",
+        ] {
+            write(&format!("[lander.wide]\n{bad}\n"))?;
+            assert_eq!(live.current().wide.at_once, 2, "{bad}");
+            assert_eq!(live.current().wide.hours, "01:00-07:00", "{bad}");
+            let (line, why) = live.shown();
+            assert!(
+                line.contains("wide.at_once 2, wide.hours 01:00-07:00"),
+                "{line}"
+            );
+            assert!(why.is_some(), "{bad}");
+        }
+
+        write("[lander.wide]\nat_once=1\nhours='02:00-06:00'\n")?;
+        assert_eq!(live.current().wide.at_once, 1);
+        assert_eq!(live.current().wide.hours, "02:00-06:00");
+        assert!(live.shown().1.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn wide_hours_check_membership_and_next_opening() {
+        let stamp = |s: &str| hgl_ai_kit::clock::parse_stamp(s).unwrap();
+        let wide = |hours: &str| Wide {
+            at_once: 1,
+            hours: hours.into(),
+        };
+        let cases: &[(&str, &str, bool, Option<&str>)] = &[
+            ("00:00-24:00", "20261218T000000Z", true, None),
+            ("00:00-24:00", "20261218T235959Z", true, None),
+            (
+                "01:00-07:00",
+                "20261218T005959Z",
+                false,
+                Some("20261218T010000Z"),
+            ),
+            ("01:00-07:00", "20261218T010000Z", true, None),
+            ("01:00-07:00", "20261218T065959Z", true, None),
+            (
+                "01:00-07:00",
+                "20261218T070000Z",
+                false,
+                Some("20261219T010000Z"),
+            ),
+            (
+                "01:00-07:00",
+                "20261231T080000Z",
+                false,
+                Some("20270101T010000Z"),
+            ),
+            (
+                "21:00-03:00",
+                "20261218T205959Z",
+                false,
+                Some("20261218T210000Z"),
+            ),
+            ("21:00-03:00", "20261218T210000Z", true, None),
+            ("21:00-03:00", "20261218T235959Z", true, None),
+            ("21:00-03:00", "20261219T000000Z", true, None),
+            ("21:00-03:00", "20261219T025959Z", true, None),
+            (
+                "21:00-03:00",
+                "20261219T030000Z",
+                false,
+                Some("20261219T210000Z"),
+            ),
+            (
+                "23:00-24:00",
+                "20261218T225959Z",
+                false,
+                Some("20261218T230000Z"),
+            ),
+            ("23:00-24:00", "20261218T230000Z", true, None),
+            ("23:00-24:00", "20261218T235959Z", true, None),
+            (
+                "23:00-24:00",
+                "20261219T000000Z",
+                false,
+                Some("20261219T230000Z"),
+            ),
+            (
+                "23:00-00:00",
+                "20261218T225959Z",
+                false,
+                Some("20261218T230000Z"),
+            ),
+            ("23:00-00:00", "20261218T230000Z", true, None),
+            (
+                "23:00-00:00",
+                "20261219T000000Z",
+                false,
+                Some("20261219T230000Z"),
+            ),
+            ("00:00-06:00", "20261218T000000Z", true, None),
+            (
+                "00:00-06:00",
+                "20261218T060000Z",
+                false,
+                Some("20261219T000000Z"),
+            ),
+        ];
+        for &(hours, now, allowed, expected_next) in cases {
+            let w = wide(hours);
+            let t = stamp(now);
+            assert_eq!(w.allows(t), allowed, "{hours} at {now}");
+            let got = w.next_open(t).map(hgl_ai_kit::clock::utc_stamp);
+            assert_eq!(got.as_deref(), expected_next, "{hours} at {now}");
+        }
     }
 }

@@ -1067,7 +1067,7 @@ impl Lane {
             .transpose()?;
         let package = crate::unit::package(unit);
         let reviewed = if self.planned_by_main(&ws.src, repo, unit, main)? {
-            let plan = self.reviewed(&ws.src, repo, unit, main)?;
+            let plan = self.reviewed(&ws.src, repo, unit, main, true)?;
             ensure!(
                 !matches!(purpose, "artifact" | "release"),
                 "{unit} has no artifact on main"
@@ -1508,7 +1508,7 @@ impl Lane {
     ) -> Result<Recipe> {
         ensure!(crate::recipe::name_ok(unit), "bad unit");
         let file = if self.planned_by_main(src, repo, unit, rev)? {
-            self.reviewed(src, repo, unit, rev)?;
+            self.reviewed(src, repo, unit, rev, !refresh)?;
             format!("{}/recipe.toml", crate::unit::plan(repo, unit))
         } else {
             crate::unit::path(unit, "recipe.toml")

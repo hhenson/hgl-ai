@@ -142,6 +142,7 @@ fn deputys(name: &str) -> bool {
             "doc.lander.queue.",
             "doc.deploy.host.",
             "doc.coordinator.blocked.",
+            "doc.coordinator.triage.",
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix))
@@ -1262,6 +1263,7 @@ mod relay_tests {
             [
                 "doc.coordinator.accounts",
                 "doc.coordinator.blocked",
+                "doc.coordinator.triage",
                 "doc.deploy.host",
                 "doc.lander.queue",
                 "doc.notifier.wakes",
@@ -1293,9 +1295,9 @@ mod relay_tests {
             "doc.coordinator.",
             "doc.coordinator.accounts.x",
             "doc.coordinator.blocked",
+            "doc.coordinator.triage",
             "doc.coordinator.task.demo.12",
             "doc.coordinator.override.r1",
-            "doc.coordinator.triage.demo",
         ] {
             assert!(!public(deputy::ROLE, name), "{name}");
         }
@@ -3134,7 +3136,7 @@ mod relay_tests {
         let missing = "doc.coordinator.blocked.demo.99";
         let bare = "doc.coordinator.blocked";
         let task = "doc.coordinator.task.demo.12";
-        let triage = "doc.coordinator.triage.demo";
+        let override_doc = "doc.coordinator.override.r1";
         let private = |name: &str| json!({"error":format!("{name} is private")});
         let above = |prefix: &str| {
             let why = format!("not every document under {prefix} may be read");
@@ -3161,7 +3163,7 @@ mod relay_tests {
             let rev = hub.doc_create(first, held.clone()).await.unwrap();
             hub.doc_create(second, waiting.clone()).await.unwrap();
             hub.doc_create(task, json!({})).await.unwrap();
-            hub.doc_create(triage, json!({})).await.unwrap();
+            hub.doc_create(override_doc, json!({})).await.unwrap();
             let asked = [
                 json!({"list":{"prefix":prefix}}),
                 json!({"list":{"prefix":demo_prefix}}),
@@ -3171,7 +3173,7 @@ mod relay_tests {
                 json!({"read":{"doc":missing}}),
                 json!({"read":{"doc":bare}}),
                 json!({"read":{"doc":task}}),
-                json!({"read":{"doc":triage}}),
+                json!({"read":{"doc":override_doc}}),
                 json!({"list":{"prefix":"doc.coordinator."}}),
             ];
             let said = replies(&mut p, &handler, &asked).await;
@@ -3193,8 +3195,86 @@ mod relay_tests {
             }
             assert_eq!(said[6], private(bare), "{role}");
             assert_eq!(said[7], private(task), "{role}");
-            assert_eq!(said[8], private(triage), "{role}");
+            assert_eq!(said[8], private(override_doc), "{role}");
             assert_eq!(said[9], above("doc.coordinator."), "{role}");
+            let refused = p.refused_reads(&unit);
+            assert!(refused.is_empty(), "{role}: {refused:?}");
+        }
+    }
+
+    /// `hgl-ai coordinator triage` lists `doc.coordinator.triage.` and reads each key through
+    /// the turn relay: allowed for the deputy under `unit.toml`'s `consumes`, refused for other
+    /// roles and for sibling coordinator documents (hgl-ai#5587).
+    #[tokio::test(start_paused = true)]
+    async fn the_deputy_lists_and_reads_triage_state_and_other_roles_are_refused() {
+        let unit = UnitToml::load(Path::new("unit.toml")).unwrap();
+        let prefix = "doc.coordinator.triage.";
+        let first = "doc.coordinator.triage.demo";
+        let second = "doc.coordinator.triage.other";
+        let missing = "doc.coordinator.triage.absent";
+        let bare = "doc.coordinator.triage";
+        let task = "doc.coordinator.task.demo.12";
+        let override_doc = "doc.coordinator.override.r1";
+        let private = |name: &str| json!({"error":format!("{name} is private")});
+        let above = |prefix: &str| {
+            let why = format!("not every document under {prefix} may be read");
+            json!({"error":why})
+        };
+        let roles = [
+            deputy::ROLE,
+            "controller",
+            "designer",
+            "architect",
+            "triage",
+            "implementor",
+            "reviewer",
+        ];
+        for role in roles {
+            let (mut p, handler) = relay(role);
+            p.limit_reads(&unit);
+            let id = "doc.coordinator.triage.v1";
+            let (examples, _) = p.contracts.examples(id).unwrap();
+            assert!(examples.len() >= 2);
+            let demo = examples[0].value.clone();
+            let mut other = examples[1].value.clone();
+            other["repo"] = json!("other");
+            handler.bus.check(id, &demo).unwrap();
+            handler.bus.check(id, &other).unwrap();
+            let hub = p.connect(&p.identity("coordinator"));
+            let rev = hub.doc_create(first, demo.clone()).await.unwrap();
+            hub.doc_create(second, other.clone()).await.unwrap();
+            hub.doc_create(task, json!({})).await.unwrap();
+            hub.doc_create(override_doc, json!({})).await.unwrap();
+            let asked = [
+                json!({"list":{"prefix":prefix}}),
+                json!({"read":{"doc":first}}),
+                json!({"read":{"doc":first,"revision":rev.0}}),
+                json!({"read":{"doc":second}}),
+                json!({"read":{"doc":missing}}),
+                json!({"read":{"doc":bare}}),
+                json!({"read":{"doc":task}}),
+                json!({"read":{"doc":override_doc}}),
+                json!({"list":{"prefix":"doc.coordinator."}}),
+            ];
+            let said = replies(&mut p, &handler, &asked).await;
+            if role == deputy::ROLE {
+                let ok_first = json!({"ok":{"revision":rev.0,"value":demo}});
+                assert_eq!(said[0], json!({"ok":{"names":[first, second]}}));
+                assert_eq!(said[1], ok_first);
+                assert_eq!(said[2], ok_first);
+                assert_eq!(said[3]["ok"]["value"], other);
+                assert_eq!(said[4], json!({"ok":{"missing":true}}));
+            } else {
+                assert_eq!(said[0], above(prefix), "{role}");
+                assert_eq!(said[1], private(first), "{role}");
+                assert_eq!(said[2], private(first), "{role}");
+                assert_eq!(said[3], private(second), "{role}");
+                assert_eq!(said[4], private(missing), "{role}");
+            }
+            assert_eq!(said[5], private(bare), "{role}");
+            assert_eq!(said[6], private(task), "{role}");
+            assert_eq!(said[7], private(override_doc), "{role}");
+            assert_eq!(said[8], above("doc.coordinator."), "{role}");
             let refused = p.refused_reads(&unit);
             assert!(refused.is_empty(), "{role}: {refused:?}");
         }

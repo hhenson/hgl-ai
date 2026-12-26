@@ -299,6 +299,11 @@ accepts an operating system (`linux`, `macos`, `windows`) or `<os>-<arch>` (`lin
 accepts `iterate`, `ready`, `gate`, `custom`, `release`, `artifact` or `nightly`; `--limit`
 takes a positive integer and keeps the last `N` matching runs.
 
+`hgl-ai test status RUN` shows one run: ID, repository, unit, commit, host, platform, state
+and duration, then each step, the first errors and failing tests, where their log is, and the
+command that [gets past the state](#past-a-stall). `--json` gives the whole run document with
+that command as `way_out`.
+
 `hgl-ai test speed [UNIT] [--platform PLATFORM]` summarizes measured durations (`count`,
 `median_ms`, `p90_ms`, `max_ms`, `hosts`, and per-step `steps` timings) of passed runs that
 were neither reused nor replaced, grouped by `<repo>/<unit>/<platform>-<arch>`. Only passing

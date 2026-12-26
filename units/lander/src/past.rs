@@ -44,6 +44,12 @@ pub struct AskedOn {
     /// The requests of the asks under it, if `main` is a staged merge of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub on: Vec<String>,
+    /// True only while a dispatched fresh wide request timed out without a reply or build
+    /// record yet (e.g. still in builder admission). Inactive for ordering until promoted
+    /// once a build record appears, preserving its original dispatch position ahead of later
+    /// asks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
 }
 
 impl AskedOn {
@@ -149,7 +155,7 @@ impl<'a> Past<'a> {
     /// The main that this gate was last asked for on.
     pub(crate) fn asked_on(&self, request: &str, unit: &str, platform: &str) -> Option<&str> {
         let mut rows = self.asked.iter();
-        let row = rows.find(|row| row.is_of(request, unit, platform))?;
+        let row = rows.find(|row| !row.pending && row.is_of(request, unit, platform))?;
         Some(&row.main)
     }
 

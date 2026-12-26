@@ -44,10 +44,11 @@ needs. `HGL_AI_CAP` selects the cap program. Optional `sdk`, `git_urls`,
 `[builder.waits]` sets the builder's waits, each a duration such as `30s`
 or `2m`. A running builder reads the table again, so a change needs no
 restart. A bad table is refused as a whole and the last good one stays in
-force, also over a restart. `builder waits [--host HOST]` prints what is
-in force on a builder (`doc.builder.waits.<host>`), the `owner` epoch of
-the start that wrote it, and why its table was refused. A refusal names
-the key and never its value.
+force, also over a restart. `builder waits [--host HOST]` prints a
+human-readable summary of what is in force on a builder
+(`doc.builder.waits.<host>`), the `owner` epoch of the start that wrote
+it, and why its table was refused, or the full JSON document with
+`--json`. A refusal names the key and never its value.
 
 | Key | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -624,8 +625,10 @@ plan is a change of this unit, and is in force once it has landed.
 
 A plan leaves out nothing: `left_out`, `[release]`, `on` and `paths` are refused,
 as are links, a file without a step for this platform, and a name of another unit
-or repository. A step may not name a tracked file of the candidate that is not in
-the plan. A gate or Ready build by a plan takes no `steps`, and there is no
+or repository. `recipe activate` installs a plan on every builder host without the
+checks for this platform, so another host can pass a request on; a build still
+requires this platform. A step may not name a tracked file of the candidate that is
+not in the plan. A gate or Ready build by a plan takes no `steps`, and there is no
 artifact by one.
 
 The work key has the recipe, as ever, and the tree id of the plan's directory: a
@@ -923,7 +926,13 @@ its record (about 300 KB) loses their names when the task ends and the files go.
 Run `sh ci/v3-gate.sh builder`. The integration feature uses real Git
 and child programs with the kit's hub in memory. The cap,
 checks and tree programs are fixtures. On Linux some tests build
-`units/cap` from this tree and run under it. One test needs live JetStream.
+`units/cap` from this tree and run under it. One of them, the dependency fetch, runs on
+macOS too. In a builder step there, which is under a Seatbelt profile already, it only
+checks that cap refuses a second one (hgl-ai#5198). GitHub's macOS `test` job in
+`.github/workflows/ci.yml` runs it whole outside any profile (hgl-ai#5212). By hand on a
+Mac, outside any profile, in `units/builder`:
+`cargo test --locked --features integration --lib real_cap_`.
+One test needs live JetStream.
 The two-instance tests use independent roots and simulated Linux and
 macOS execution platforms. They exercise both delivery orders, recovery
 and cleanup. No per-host layout is enabled by these tests.

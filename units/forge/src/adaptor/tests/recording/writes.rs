@@ -668,6 +668,59 @@ async fn owner_has_its_three_writes_and_a_thread_lowers_a_risk() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn integration_makes_only_an_unlabelled_issue() {
+    let rig = Rig::new();
+    let close = json!({"op":"close_issue","key":"k","repo":"demo","number":12,"comment":"no"});
+    let refused = [
+        (2, new_issue("k", &["triage"])),
+        (2, new_issue("k", &["ready"])),
+        (2, new_issue("k", &[""])),
+        (2, comment("k", 12)),
+        (2, label("add_label", "k", "priority")),
+        (2, label("remove_label", "k", "ready")),
+        (2, rename("k", "codex", "Up next")),
+        (2, wait("set_dependency", "k")),
+        (2, wait("remove_dependency", "k")),
+        (3, close),
+    ];
+    for (v, body) in &refused {
+        let mut msg = rig.message("a", "integration", body);
+        msg.env.v = *v;
+        msg.env.role = Some("triage".into());
+        let reply = rig.end(rig.begin(msg));
+        assert_eq!(reply.state, State::Refused, "{body}");
+    }
+    assert!(rig.board(|b| b.reads.is_empty() && b.writes.is_empty()));
+    let keys = rig.ingress.hub.doc_keys("doc.forge.write.").await.unwrap();
+    assert!(keys.is_empty());
+
+    let unlabelled = new_issue("k1", &[]);
+    let made = rig.done("a", "integration", &unlabelled);
+    is_result(&made);
+    assert_eq!(made["created"], true);
+    let number = made["number"].as_u64().unwrap();
+    assert!(rig.board(|b| b.names(number).is_empty()));
+    let again = rig.done("b", "integration", &unlabelled);
+    assert_eq!(again["number"], made["number"]);
+    assert_eq!(again["created"], false);
+    assert_eq!(rig.writes(), ["POST issues"]);
+
+    // Absent `labels` is also empty.
+    let mut omitted = new_issue("k2", &[]);
+    omitted.as_object_mut().unwrap().remove("labels");
+    let second = rig.done("c", "integration", &omitted);
+    assert_eq!(second["created"], true);
+    assert_eq!(rig.writes(), ["POST issues", "POST issues"]);
+
+    // Even for a bound key, a refused op is checked before the key is looked up.
+    let why = rig.refused("d", "integration", &new_issue("k1", &["ready"]));
+    assert!(why.contains("a new issue a label"), "{why}");
+    let why = rig.refused("e", "integration", &comment("k1", 12));
+    assert!(why.contains("a new issue only"), "{why}");
+    assert_eq!(rig.writes(), ["POST issues", "POST issues"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn what_is_no_valid_write_is_refused_before_anything_is_read() {
     let rig = Rig::new();
     let mut cases = vec![
