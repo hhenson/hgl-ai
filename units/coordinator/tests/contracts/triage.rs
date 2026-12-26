@@ -868,107 +868,27 @@ async fn independent_clock_detects_a_lost_tick_and_reloads_the_rule() {
 }
 
 #[tokio::test]
-async fn nightly_requires_the_plan_and_every_selected_result_including_zero() {
+async fn missing_repository_is_unhealthy_even_with_a_rule() {
     let r = Rig::new().await;
     r.expect_daily().await;
-    r.rules(|rules| {
-        let mut schedule = rules["schedules"]["triage"].clone();
-        schedule["name"] = json!("nightly");
-        rules["schedules"]["nightly"] = schedule;
-        let job = &mut rules["expected_work"]["jobs"][0];
-        job["source"] = json!("nightly");
-        job["schedule"] = json!("nightly");
-    })
-    .await;
-    let mut tick = r.tick("night-1");
-    tick.body["schedule"] = json!("nightly");
-    r.play(&mut tick).await;
-    r.p.clock.advance(chrono::Duration::seconds(120));
-    assert_eq!(r.check_job().await["state"], "never_started");
-    let writer = r.p.identity("tester");
-    let tester = r.p.connect(&writer);
-    let plan = "doc.tester.nightly.night-1.linux-x86_64";
-    let run = "20261226-060001-1a2b3c";
-    let id = format!("doc.tester.run.{run}");
-    let message = json!({"env":tick.env.fixed(),"body":tick.body});
-    tester
-        .doc_create(
-            plan,
-            json!({"state":"queued","tick":message,"runs":[{"repo":"demo","id":run}]}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r.check_job().await["state"], "overdue");
-    let now = utc_stamp(r.ctx.hub.clock().now());
-    let mut record = example("tester/doc.tester.run.v2.examples/ok/nightly-from-tick.json");
-    record["id"] = json!(run);
-    record["repo"] = json!("demo");
-    record["started_at"] = json!(utc_stamp(tick.env.time));
-    record["ended_at"] = json!(now);
-    record["asked"]["event"]["id"] = json!("other-tick");
-    tester.doc_create(&id, record).await.unwrap();
-    assert_eq!(r.check_job().await["state"], "overdue");
-    revise(&r.p, &writer, &id, |doc| {
-        doc["asked"]["event"]["id"] = json!("night-1")
-    })
-    .await;
-    let row = r.check_job().await;
-    assert_eq!(row["state"], "completed", "{row}");
-    assert_eq!(row["count"], 1);
-    r.p.clock.advance(chrono::Duration::seconds(3420));
-    tick = r.tick("night-2");
-    tick.body["schedule"] = json!("nightly");
-    r.play(&mut tick).await;
-    let message = json!({"env":tick.env.fixed(),"body":tick.body});
-    tester
-        .doc_create(
-            "doc.tester.nightly.night-2.linux-x86_64",
-            json!({"state":"queued","tick":message,"runs":[]}),
-        )
-        .await
-        .unwrap();
-    let row = r.check_job().await;
-    assert_eq!(row["state"], "completed", "{row}");
-    assert_eq!(row["count"], 0);
-}
-
-#[tokio::test]
-async fn integration_needs_a_current_run_started_by_tick() {
-    let r = Rig::new().await;
-    r.expect_daily().await;
-    r.rules(|rules| {
-        let mut schedule = rules["schedules"]["triage"].clone();
-        schedule["name"] = json!("integration");
-        rules["schedules"]["integration"] = schedule;
-        let job = &mut rules["expected_work"]["jobs"][0];
-        job["source"] = json!("integration");
-        job["schedule"] = json!("integration");
-    })
-    .await;
-    let mut tick = r.tick("integration-1");
-    tick.body["schedule"] = json!("integration");
-    r.play(&mut tick).await;
-    r.p.clock.advance(chrono::Duration::seconds(120));
-    let mut run = example("integration/doc.integration.run.v1.examples/ok/passed.json");
-    let key = format!(
-        "doc.integration.run.demo.{}",
-        run["commit"].as_str().unwrap()
-    );
-    run["repo"] = json!("demo");
-    run["started_at"] = json!(utc_stamp(tick.env.time));
-    run["ended_at"] = json!(utc_stamp(r.ctx.hub.clock().now()));
-    run["asked_by"] = json!("operator");
-    r.p.connect("integration")
-        .doc_create(&key, run)
-        .await
-        .unwrap();
-    assert_eq!(r.check_job().await["state"], "never_started");
-    revise(&r.p, "integration", &key, |v| v["asked_by"] = json!("tick")).await;
-    assert_eq!(r.check_job().await["state"], "completed");
     r.rules(|rules| rules["repos"] = json!([])).await;
     let row = r.check_job().await;
     assert_eq!(row["problem"], "repository");
-    assert_ne!(row["state"], "completed");
+    assert_eq!(row["state"], "never_started");
+    assert_eq!(r.shown().await.0, Level::Warn);
+    assert_eq!(r.alerts()[0]["cause"], "repository");
+}
+
+#[tokio::test]
+async fn nightly_is_switched_off_without_an_alert() {
+    let r = Rig::new().await;
+    r.expect_daily().await;
+    let checks = dispatch().checks(&r.ctx).await;
+    let nightly = checks.iter().find(|c| c.name == "nightly").unwrap();
+    assert_eq!(nightly.level, Level::Ok);
+    assert_eq!(nightly.detail, "switched off");
+    r.check_job().await;
+    assert!(r.alerts().is_empty());
 }
 
 #[tokio::test]
@@ -989,7 +909,7 @@ async fn a_daily_result_needs_the_tick_id_and_an_explicit_count() {
     tick.body["schedule"] = json!("counts");
     r.play(&mut tick).await;
     r.p.clock.advance(chrono::Duration::seconds(120));
-    let key = "doc.coordinator.pass.counts.demo";
+    let key = "doc.coordinator.pass.counts.demo.counts-1";
     let mut pass = example("common/work-pass.v1.examples/ok/empty.json");
     pass["started_at"] = json!(utc_stamp(tick.env.time));
     pass["ended"]["at"] = json!(utc_stamp(r.ctx.hub.clock().now()));

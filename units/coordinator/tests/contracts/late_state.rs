@@ -301,3 +301,29 @@ async fn a_cut_at_the_label_or_at_the_wake_loses_no_wait_and_assigns_once() {
     // bind, the decision, the note and the wait.
     assert!(cuts[0] >= 2 && cuts[1] >= 5, "{cuts:?}");
 }
+
+#[tokio::test]
+async fn restart_leaves_an_existing_state_wake_its_single_offer() {
+    let (p, unit, ctx, m, doc) = early().await;
+    let answering = p.answer_requests(&unit).await;
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    written(&p, doc).await;
+    let wake = woken(&p, &ctx).await;
+    p.clock.advance(chrono::Duration::seconds(600));
+    hgl_ai_coordinator::expected::Monitor::default()
+        .check(ctx.hub.as_ref(), &Default::default(), Default::default())
+        .await
+        .unwrap();
+    assert!(
+        !p.hub
+            .stored()
+            .iter()
+            .any(|s| s.decode().unwrap().body["rule"] == "recheck-queue")
+    );
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+    }
+    assert_eq!(assigned(&p), [2385]);
+    assert_eq!(bind_requests(&p).len(), 1);
+    assert!(answering.findings().is_empty());
+}

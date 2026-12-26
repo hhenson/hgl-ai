@@ -383,10 +383,10 @@ own clock every `check_seconds` (default 60). Missing rules, repositories,
 seats and schedules appear in `doc.coordinator.work` and health.
 
 An automatic tick identifies the slot. Manual triggers do not count. Triage
-reports new issues at the start of the daily pass. Nightly needs a frozen
-tester plan and results for all its runs for the repository. Integration
-counts a run started by tick since that slot. A daily job names its reporting
-unit and gives the tick ID and count in `work-pass.v1`. Zero counts.
+reports new issues at the start of the daily pass. A daily job names its
+reporting unit and gives the tick ID and count in `work-pass.v1`. Keep one
+key per tick so later results cannot erase an unseen failure. Zero counts.
+Nightly tests show as switched off until the second step of #5874.
 
 At startup, on leaving a pause and every `progress_seconds` (default 300),
 the coordinator can ask the event consumer to reconsider waiting tasks.

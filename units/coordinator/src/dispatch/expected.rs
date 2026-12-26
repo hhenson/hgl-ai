@@ -83,8 +83,7 @@ pub(super) async fn observe(hub: &dyn Hub, m: &Message) -> Result<()> {
         hub,
         &key,
         old.as_ref(),
-        json!({"id":m.env.id,"place":m.place.seq,"due":b["due"],"at":utc_stamp(m.env.time),
-            "tick":{"env":m.env.fixed(),"body":b}}),
+        json!({"id":m.env.id,"place":m.place.seq,"due":b["due"],"at":utc_stamp(m.env.time)}),
     )
     .await
 }
@@ -123,10 +122,6 @@ impl Job {
             if triage::seat(rules).is_err() {
                 return Some("seat");
             }
-        }
-        if matches!(self.source.as_str(), "nightly" | "integration") && self.source != self.schedule
-        {
-            return Some("rule");
         }
         let schedule = &doc["schedules"][&self.schedule];
         (schedule["name"] != self.schedule
@@ -196,7 +191,9 @@ impl Job {
         } else {
             Value::Null
         };
-        if let Some(started) = stamp(&pass["started_at"]).filter(|at| *at >= due && *at <= now) {
+        if let Some(started) = stamp(&pass["started_at"])
+            .filter(|at| *at >= due && *at <= now && Some(*at) >= stamp(&tick["at"]))
+        {
             row["started_at"] = pass["started_at"].clone();
             if let Some(end) = stamp(&pass["ended_at"]).filter(|at| *at >= started && *at <= now) {
                 row["ended_at"] = json!(utc_stamp(end));
@@ -406,7 +403,12 @@ impl Monitor {
                         continue;
                     }
                 }
-                if !row.wants_room || row.pending.is_some() || row.begun() || row.work.ended {
+                if !row.wants_room
+                    || row.awaits.is_some()
+                    || row.pending.is_some()
+                    || row.begun()
+                    || row.work.ended
+                {
                     continue;
                 }
                 for state in tasks.of(&row.task) {

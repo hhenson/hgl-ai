@@ -1913,7 +1913,14 @@ impl Handling<'_> {
             }
             let mut at_limit = false;
             if !retry {
-                if recovery && (!j.row.wants_room || j.row.begun() || j.row.work.ended) {
+                // An outstanding state wake, including a renewal recovered
+                // by journal load, owns its offer (#5819).
+                if recovery
+                    && (!j.row.wants_room
+                        || j.row.awaits.is_some()
+                        || j.row.begun()
+                        || j.row.work.ended)
+                {
                     continue;
                 }
                 let class = j.row.work.class;
@@ -2913,6 +2920,7 @@ impl Unit for Dispatch {
             crate::again::check(&crate::again::RUN, ctx.hub.as_ref()).await,
             not_run,
             triage,
+            Check::ok("nightly", "switched off"),
         ];
         checks.extend(expected);
         checks
