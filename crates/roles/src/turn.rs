@@ -1442,6 +1442,18 @@ impl<B: PromptBus + NoteBus, H: LaunchHost> Execution<'_, B, H> {
                 max_line: self.opts.max_line,
                 method: self.opts.cap_method,
             };
+            let mut monitored = crate::silence::monitored(seat.config().role);
+            let (activity, events) = watch::channel(started);
+            let observer = crate::silence::observe(
+                self.bus,
+                &name,
+                &marker,
+                &job.slot,
+                events,
+                self.opts.silent_turn_minutes.subscribe(),
+                self.opts.hub_retry,
+            );
+            tokio::pin!(observer);
             let run = turn.run(
                 &self.opts.usage_sources.credentials,
                 sandbox.as_ref(),
@@ -1454,6 +1466,7 @@ impl<B: PromptBus + NoteBus, H: LaunchHost> Execution<'_, B, H> {
                     out_log,
                     err_log,
                     live: &live,
+                    activity: monitored.then_some(&activity),
                 },
             );
             #[cfg(test)]
@@ -1520,7 +1533,9 @@ impl<B: PromptBus + NoteBus, H: LaunchHost> Execution<'_, B, H> {
             let mut serving = true;
             let run = loop {
                 tokio::select! {
+                    biased;
                     run = &mut run => break run,
+                    () = &mut observer, if monitored => monitored = false,
                     () = &mut serve, if serving => {
                         serving = false;
                         tracing::warn!(seat = %name, "the note send endpoint stopped; later sends in this turn fail");
