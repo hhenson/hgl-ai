@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "evt-fence-malformed-turn",
+    "kind": "evt.bridge.fence",
+    "v": 1,
+    "time": "20261219T130900Z",
+    "sender": "bridge.host-b",
+    "about": {
+      "repo": "demo",
+      "issue": 24
+    }
+  },
+  "body": {
+    "turn": "turn-24",
+    "tail": 412
+  }
+}
