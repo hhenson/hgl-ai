@@ -906,6 +906,48 @@ async fn resuming_offers_each_eligible_task_once_and_keeps_owner_questions() {
 }
 
 #[tokio::test]
+async fn replaying_a_resume_preserves_its_park_even_when_room_opens() {
+    let (mut p, unit, ctx, m) = setup().await;
+    roomy(&p, 0).await;
+    let answering = p.answer_requests(&unit).await;
+    for (place, issue) in [(1, 66), (2, 77)] {
+        let next = label(&p, &m, place, ("hgl-ai", issue)).await;
+        assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
+    }
+    let mut monitor = Monitor::default();
+    check_queue(&mut monitor, &ctx).await;
+    roomy(&p, 1).await;
+    check_queue(&mut monitor, &ctx).await;
+    let wake = work_events(&p, "evt.coordinator.decision").remove(0);
+    // The decision is published but its note is still due on this delivery.
+    let mut interrupted = dispatch();
+    interrupted.notes = Arc::new(CutDelivery);
+    let cut = interrupted.handle(&ctx, &wake).await;
+    assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+    assert!(assigned(&p).is_empty());
+    assert_eq!(bind_requests(&p).len(), 1);
+    assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+    assert_eq!(assigned(&p), [66]);
+    assert_eq!(waits_for(&p), ["hold", "hold", "room"]);
+
+    // Lose the acknowledgement. The old wake has already decided both tasks.
+    roomy(&p, 2).await;
+    assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+    assert_eq!(assigned(&p), [66]);
+    assert_eq!(bind_requests(&p).len(), 1);
+    assert_eq!(parked(&p), 3);
+
+    check_queue(&mut Monitor::default(), &ctx).await;
+    let wakes = work_events(&p, "evt.coordinator.decision");
+    assert_eq!(wakes.len(), 2);
+    assert_eq!(dispatch().handle(&ctx, &wakes[1]).await, Handled::Done);
+    assert_eq!(assigned(&p), [66, 77]);
+    assert_eq!(bind_requests(&p).len(), 2);
+    assert!(answering.findings().is_empty());
+    assert!(p.check_published(&unit).is_empty());
+}
+
+#[tokio::test]
 async fn restart_and_progress_checks_do_not_repeat_an_unknown_bind() {
     let (p, unit, ctx, m) = full().await;
     roomy(&p, 3).await;

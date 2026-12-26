@@ -1923,6 +1923,23 @@ impl Handling<'_> {
                 {
                     continue;
                 }
+                // The wake can have parked this task before losing its ack.
+                // Even if room opened since, only a new wake may offer it
+                // again. A pending step above still needs its own finish.
+                if recovery && let Some(m) = hub.fetch(&Step::offer_id(trigger, &task)).await? {
+                    ensure!(
+                        m.env.sender == hub.identity()
+                            && m.env.kind == "evt.coordinator.decision"
+                            && m.env.about.as_ref().is_some_and(|a| {
+                                a.repo.as_ref() == Some(&task.repo) && a.issue == Some(task.issue)
+                            })
+                            && m.body["rule"] == "queue-assign"
+                            && m.body["trigger"] == trigger,
+                        "decision id already used"
+                    );
+                    tried(&j.row);
+                    continue;
+                }
                 let class = j.row.work.class;
                 let before = j.row.short.is_some();
                 let rules_at = if recovery {
@@ -1964,7 +1981,7 @@ impl Handling<'_> {
                 let told = word == j.row.parked;
                 if let Some(step) = refused
                     && ((j.row.closing.replayed != trigger && told)
-                        || hub.fetch(&step.id()).await?.is_some())
+                        || (!recovery && hub.fetch(&step.id()).await?.is_some()))
                 {
                     // Its refusal is on record. Say nothing new, but keep what
                     // it waits for now.
