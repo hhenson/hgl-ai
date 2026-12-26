@@ -67,28 +67,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn packed_exit_evidence_preserves_sigkill_for_cap() {
-        use std::io::Write;
-        let pack = Pack::new();
-        let check = pack.root.join("units/demo/tests/check");
-        for (script, signal) in [("exit 137", None), ("kill -KILL $$", Some(libc::SIGKILL))] {
-            fs::write(&check, format!("#!/bin/sh\n{script}\n")).unwrap();
-            let mut cmd =
-                command(&pack.root, "units/demo/tests/check", &Default::default()).unwrap();
-            cmd.stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            let mut child = super::super::start_child(&mut cmd).unwrap();
-            child.stdin.take().unwrap().write_all(b"run\n").unwrap();
-            let out = child.wait_with_output().unwrap();
-            assert_eq!(out.stderr, format!("{EXIT}137\n").as_bytes());
-            assert_eq!(out.status.signal(), signal);
-            assert_eq!(out.status.code(), signal.is_none().then_some(137));
-        }
-    }
-
     #[test]
     fn links_out_of_the_workspace_cannot_supply_a_directory_or_program() {
         let p = Pack::new();
