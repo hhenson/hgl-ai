@@ -24,11 +24,12 @@ pub const TICK: &str = "evt.scheduler.tick";
 pub const WATCH_SCHEDULE: &str = "watch";
 /// Active urgent stalls and recently processed ids. This unit's own document.
 pub const RECORD: &str = "doc.notifier.stalls";
+/// Content-addressed exact row-tag sets for stalls whose matching rows exceed `MAX_FIELDS_BYTES`.
+pub const ROWS_PREFIX: &str = "doc.notifier.stall-rows.";
 
 const KEPT: usize = 256;
 const MOST_BYTES: usize = MAX_MESSAGE_BYTES;
 const MAX_FIELDS_BYTES: usize = 1024;
-const MAX_MATCHED_ROWS: usize = 256;
 const MAX_IDS: usize = 64;
 
 /// Core short scalar identifiers retained alongside fields explicitly named in
@@ -146,8 +147,8 @@ pub struct ActiveStall {
     pub fields: BTreeMap<String, String>,
     #[serde(default = "default_true")]
     pub fields_complete: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub matched_rows: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows_ref: Option<String>,
     pub detail: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<About>,
@@ -365,11 +366,84 @@ pub(crate) async fn decide(
 }
 
 /// Bounded rule-matching projection extracted from an `evt.watcher.stall` body.
+/// When `complete` is `false`, `packed_rows` holds sorted, concatenated 16-hex exact
+/// digests of ALL statically-matching rows, persisted into a content-addressed
+/// `doc.notifier.stall-rows.<id>` document so no predicate is ever dropped and
+/// `doc.notifier.stalls` stays compact.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FieldSnapshot {
     pub fields: BTreeMap<String, String>,
     pub complete: bool,
-    pub matched_rows: Vec<String>,
+    pub packed_rows: Option<String>,
+}
+
+/// Store `packed_rows` (when present) as a content-addressed `doc.notifier.stall-rows.<id>`
+/// document and return its 16-hex id. Immutable and idempotent on conflict.
+pub async fn persist_rows(hub: &dyn Hub, packed: Option<&str>) -> hub::Result<Option<String>> {
+    let Some(packed) = packed else {
+        return Ok(None);
+    };
+    let id = sha256_hex(packed.as_bytes())[..16].to_owned();
+    let name = format!("{ROWS_PREFIX}{id}");
+    let value = serde_json::json!({ "tags": packed });
+    match hub.doc_create(&name, value).await {
+        Ok(_) | Err(HubError::Conflict { .. }) => Ok(Some(id)),
+        Err(e) => Err(e),
+    }
+}
+
+async fn load_rows_ref(hub: &dyn Hub, rows_ref: Option<&str>) -> hub::Result<Option<String>> {
+    let Some(id) = rows_ref else {
+        return Ok(None);
+    };
+    let Some(doc) = hub.doc_get(&format!("{ROWS_PREFIX}{id}")).await? else {
+        return Ok(None);
+    };
+    Ok(doc.value["tags"].as_str().map(str::to_owned))
+}
+
+/// Delete any `doc.notifier.stall-rows.<id>` documents no longer referenced by an active
+/// stall or an unsent reminder item.
+pub async fn prune_rows_refs(hub: &dyn Hub, keep: &BTreeSet<String>) -> hub::Result<()> {
+    for name in hub.doc_keys(ROWS_PREFIX).await? {
+        let Some(id) = name.strip_prefix(ROWS_PREFIX) else {
+            continue;
+        };
+        if keep.contains(id) {
+            continue;
+        }
+        if let Some(doc) = hub.doc_get(&name).await? {
+            match hub.doc_delete(&name, doc.revision).await {
+                Ok(()) | Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pack_tags(mut tags: Vec<String>) -> String {
+    tags.sort();
+    tags.dedup();
+    tags.concat()
+}
+
+fn tags_contain(packed: &str, tag: &str) -> bool {
+    if tag.len() != 16 || !packed.is_ascii() || !packed.len().is_multiple_of(16) {
+        return false;
+    }
+    let count = packed.len() / 16;
+    let (mut lo, mut hi) = (0_usize, count);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let slice = &packed[mid * 16..(mid + 1) * 16];
+        match slice.cmp(tag) {
+            std::cmp::Ordering::Equal => return true,
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+        }
+    }
+    false
 }
 
 /// Bounded one-line detail text for `msg`, matching what `ActiveStall.detail` stores.
@@ -392,6 +466,11 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
     let on = crate::item::about(clean_about.as_ref());
     let summary = shown(&detail(&on, &msg.body), input.tuning.title_chars as usize);
     let snap = extract_fields(&msg.body, input.rows);
+    let rows_ref = if input.urgent {
+        persist_rows(hub, snap.packed_rows.as_deref()).await?
+    } else {
+        None
+    };
     let kind = text(&msg.body, "kind").to_owned();
     let rule_every = rule_every_secs(input.rules, &kind);
     let ids = gate_ids(&msg.body);
@@ -421,7 +500,7 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
                     entry.event_seq = Some(msg.place.seq);
                     entry.fields = snap.fields.clone();
                     entry.fields_complete = snap.complete;
-                    entry.matched_rows = snap.matched_rows.clone();
+                    entry.rows_ref = rows_ref.clone();
                     entry.detail = summary.clone();
                     entry.about = clean_about.clone();
                     entry.target = target.clone();
@@ -441,7 +520,7 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
                     entry.event_seq = Some(msg.place.seq);
                     entry.fields = snap.fields.clone();
                     entry.fields_complete = snap.complete;
-                    entry.matched_rows = snap.matched_rows.clone();
+                    entry.rows_ref = rows_ref.clone();
                     entry.detail = summary.clone();
                 }
             }
@@ -456,7 +535,7 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
                         kind: kind.clone(),
                         fields: snap.fields.clone(),
                         fields_complete: snap.complete,
-                        matched_rows: snap.matched_rows.clone(),
+                        rows_ref: rows_ref.clone(),
                         detail: summary.clone(),
                         about: clean_about.clone(),
                         target: target.clone(),
@@ -482,7 +561,7 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
 fn matches_projected(
     fields: &BTreeMap<String, String>,
     fields_complete: bool,
-    matched_rows: &[String],
+    packed_rows: Option<&str>,
     rows: &[Row],
     live_fields: &BTreeMap<String, String>,
 ) -> bool {
@@ -498,17 +577,19 @@ fn matches_projected(
             return false;
         }
         // Require exact positive proof that this row's non-live predicates matched at
-        // arrival (`matched_rows`), then verify all live-measured fields (including the
-        // event's own `free_gb`/`min_free_gb` when `live_fields` is empty).
+        // arrival (`packed_rows`), then require a matching value for every measurement
+        // named by the row (rejecting absent `free_gb`/`min_free_gb` as `Row::matches` does).
         let full = r.digest_hex();
         let tag = &full[..16];
-        if !matched_rows.iter().any(|d| d == tag) {
+        if !packed_rows.is_some_and(|p| tags_contain(p, tag)) {
             return false;
         }
-        let live_ok = live_fields.iter().all(|(k, v)| r.allows_field(k, v));
+        let live_ok = live_fields
+            .iter()
+            .all(|(k, v)| r.allows_opt_field(k, Some(v)));
         let disk_ok = ["free_gb", "min_free_gb"]
             .into_iter()
-            .all(|k| merged.get(k).is_none_or(|v| r.allows_field(k, v)));
+            .all(|k| r.allows_opt_field(k, merged.get(k).map(String::as_str)));
         live_ok && disk_ok
     })
 }
@@ -542,8 +623,8 @@ async fn matches_from_stream(
 /// Whether a tracked stall still matches any `urgent` rule row, overlaying live measured
 /// fields from `doc.state.*` (such as updated `free_gb`). When the per-stall field budget
 /// overflowed (`!entry.fields_complete`), re-evaluates the full event from `EVENTS` when
-/// available and falls back to exact statically-matched row digests across event expiry
-/// with zero probabilistic false positives.
+/// available and falls back to the complete exact row-tag set in
+/// `doc.notifier.stall-rows.<rows_ref>` across event expiry.
 pub async fn is_still_urgent(
     hub: &dyn Hub,
     entry: &ActiveStall,
@@ -556,18 +637,23 @@ pub async fn is_still_urgent(
     {
         return Ok(matched);
     }
+    let packed = if !entry.fields_complete {
+        load_rows_ref(hub, entry.rows_ref.as_deref()).await?
+    } else {
+        None
+    };
     Ok(matches_projected(
         &entry.fields,
         entry.fields_complete,
-        &entry.matched_rows,
+        packed.as_deref(),
         rows,
         live_fields,
     ))
 }
 
 /// Whether a queued reminder still matches any `urgent` rule row using its own `StallRef`
-/// reconciliation evidence (latest observation id/seq and snapshot, independent of
-/// `doc.notifier.stalls`, falling back across event expiry via exact matched-row digests).
+/// reconciliation evidence (latest observation id/seq, snapshot, and `rows_ref`,
+/// independent of `doc.notifier.stalls`).
 pub async fn is_ref_still_urgent(
     hub: &dyn Hub,
     stall_ref: &StallRef,
@@ -585,13 +671,18 @@ pub async fn is_ref_still_urgent(
     {
         return Ok(matched);
     }
-    if stall_ref.fields.is_empty() && stall_ref.matched_rows.is_empty() {
+    if stall_ref.fields.is_empty() && stall_ref.rows_ref.is_none() {
         return Ok(rows.iter().any(|r| r.event == KIND));
     }
+    let packed = if !stall_ref.fields_complete {
+        load_rows_ref(hub, stall_ref.rows_ref.as_deref()).await?
+    } else {
+        None
+    };
     Ok(matches_projected(
         &stall_ref.fields,
         stall_ref.fields_complete,
-        &stall_ref.matched_rows,
+        packed.as_deref(),
         rows,
         live_fields,
     ))
@@ -920,15 +1011,14 @@ fn raw_scalar(v: &Value) -> Option<String> {
 /// byte budget (`MAX_FIELDS_BYTES`). Considers every row whose non-live predicates match
 /// (`Row::matches_static`), so rows that become applicable after `free_gb`/`min_free_gb`
 /// changes retain their non-measured fields too. When fields overflow `MAX_FIELDS_BYTES`,
-/// exact 16-hex digests of statically-matching rows are recorded in `matched_rows`
-/// (prioritizing distinct live-field predicates first, up to `MAX_MATCHED_ROWS`) with no
-/// probabilistic false positives.
+/// ALL statically-matching rows' exact 16-hex digests are sorted and packed into
+/// `packed_rows` for content-addressed storage in `doc.notifier.stall-rows.<id>`.
 pub(crate) fn extract_fields(body: &Value, rows: &[Row]) -> FieldSnapshot {
     let Some(map) = body.as_object() else {
         return FieldSnapshot {
             fields: BTreeMap::new(),
             complete: true,
-            matched_rows: Vec::new(),
+            packed_rows: None,
         };
     };
     let static_matches: Vec<&Row> = rows
@@ -985,34 +1075,17 @@ pub(crate) fn extract_fields(body: &Value, rows: &[Row]) -> FieldSnapshot {
             used += cost;
         }
     }
-    let mut matched_rows = Vec::new();
-    if !complete {
-        // First capture one exact digest per distinct live-field predicate so a row with
-        // different `free_gb`/`min_free_gb` acceptance is never crowded out by hundreds of
-        // identical `12`-only rows; then fill any remaining slots with exact digests.
-        let mut seen_sigs = BTreeSet::new();
-        for row in &static_matches {
-            if seen_sigs.insert(row.live_signature()) {
-                let tag = row.digest_hex()[..16].to_owned();
-                if matched_rows.len() < MAX_MATCHED_ROWS && !matched_rows.contains(&tag) {
-                    matched_rows.push(tag);
-                }
-            }
-        }
-        for row in &static_matches {
-            if matched_rows.len() >= MAX_MATCHED_ROWS {
-                break;
-            }
-            let tag = row.digest_hex()[..16].to_owned();
-            if !matched_rows.contains(&tag) {
-                matched_rows.push(tag);
-            }
-        }
-    }
+    let packed_rows = (!complete).then(|| {
+        let tags = static_matches
+            .iter()
+            .map(|r| r.digest_hex()[..16].to_owned())
+            .collect();
+        pack_tags(tags)
+    });
     FieldSnapshot {
         fields: out,
         complete,
-        matched_rows,
+        packed_rows,
     }
 }
 
@@ -1702,10 +1775,11 @@ mod tests {
         assert!(!snap.fields.contains_key("a00"));
         assert_eq!(snap.fields["reference"], canonical_token(&"r".repeat(321)));
         assert!(rows[0].matches_fields(KIND, &snap.fields));
-        assert!(snap.matched_rows.is_empty());
+        assert!(snap.packed_rows.is_none());
 
-        // 1024 overflow `12`-only matches plus a `50`-only row requiring an ABSENT tag:
-        // at `50 GB free` the absent-tag row MUST be rejected (zero false positives!).
+        // 1024 distinct live predicates `["12", str(n)]` + absent-tag `["50"]` row:
+        // at 50 GB absent-tag row MUST be rejected; adding a 1025th distinct `["50"]`
+        // present-tag row MUST be preserved in `packed_rows` and match!
         let mut big_obj = serde_json::Map::new();
         let mut urgent = Vec::new();
         big_obj.insert("kind".into(), json!("disk"));
@@ -1715,7 +1789,7 @@ mod tests {
             big_obj.insert(k.clone(), json!("yes"));
             let mut when = serde_json::Map::new();
             when.insert("kind".into(), json!(["disk"]));
-            when.insert("free_gb".into(), json!(["12"]));
+            when.insert("free_gb".into(), json!(["12", (100 + n).to_string()]));
             when.insert(k, json!(["yes"]));
             urgent.push(json!({ "event": "evt.watcher.stall", "when": when }));
         }
@@ -1732,18 +1806,16 @@ mod tests {
         assert!(!big.complete);
         let total: usize = big.fields.iter().map(|(k, v)| k.len() + v.len()).sum();
         assert!(total <= MAX_FIELDS_BYTES);
-        assert_eq!(big.matched_rows.len(), MAX_MATCHED_ROWS);
+        assert_eq!(big.packed_rows.as_deref().map(str::len), Some(1024 * 16));
         let at_50 = BTreeMap::from([("free_gb".into(), "50".into())]);
         assert!(!matches_projected(
             &big.fields,
             big.complete,
-            &big.matched_rows,
+            big.packed_rows.as_deref(),
             &big_rows,
             &at_50,
         ));
 
-        // Now add a real `50`-only row whose non-live predicate (`present_tag = "ok"`)
-        // DOES match: distinct live predicate is prioritized into `matched_rows` and matches!
         big_obj.insert("present_tag".into(), json!("ok"));
         urgent.push(json!({
             "event": "evt.watcher.stall",
@@ -1755,12 +1827,29 @@ mod tests {
         }));
         let big_rows2 = crate::item::rows(&json!({ "urgent": urgent })).unwrap();
         let big2 = extract_fields(&Value::Object(big_obj), &big_rows2);
+        assert_eq!(big2.packed_rows.as_deref().map(str::len), Some(1025 * 16));
         assert!(matches_projected(
             &big2.fields,
             big2.complete,
-            &big2.matched_rows,
+            big2.packed_rows.as_deref(),
             &big_rows2,
             &at_50,
+        ));
+
+        // Missing `free_gb` on the event AND empty `live_fields` MUST reject rows naming `free_gb`.
+        let mut no_free = serde_json::Map::new();
+        no_free.insert("kind".into(), json!("disk"));
+        for n in 0..30_usize {
+            no_free.insert(format!("f{n:04}_{}", "z".repeat(59)), json!("yes"));
+        }
+        let no_free_snap = extract_fields(&Value::Object(no_free), &big_rows);
+        assert!(!no_free_snap.complete);
+        assert!(!matches_projected(
+            &no_free_snap.fields,
+            no_free_snap.complete,
+            no_free_snap.packed_rows.as_deref(),
+            &big_rows,
+            &BTreeMap::new(),
         ));
     }
 
@@ -1781,7 +1870,7 @@ mod tests {
                         ("level".into(), "critical".into()),
                     ]),
                     fields_complete: true,
-                    matched_rows: Vec::new(),
+                    rows_ref: None,
                     detail: "x".repeat(200),
                     about: None,
                     target: StateTarget::None,

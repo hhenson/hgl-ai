@@ -1224,15 +1224,17 @@ async fn evicted_and_pending_disk_reminders_reconcile_on_live_state_and_reports(
     );
 }
 
-/// Even with 300 overflow `12`-only rows using distinct 65-byte field names (exceeding both
-/// `MAX_FIELDS_BYTES` and `MAX_MATCHED_ROWS`) plus a `50`-only row requiring an absent tag:
-/// after `MemoryHub::remove` simulates 14-day expiry, the absent-tag row NEVER authorizes
-/// a reminder (zero false positives), while a real statically-matching `12`/`50` row (row
-/// 301) is prioritized by its distinct live predicate and still matches at `50 GB free`.
+/// With 260 distinct live predicates (`["12", str(n)]` for `n=100..359`) on distinct
+/// 65-byte fields plus an absent-tag `["50"]` row and a 261st distinct `["50"]` row:
+/// after `MemoryHub::remove` simulates 14-day expiry, the absent-tag row NEVER matches,
+/// while the 261st distinct live predicate IS preserved via `doc.notifier.stall-rows.*`
+/// and matches at `50 GB free` (for both ticks and restarted pending reminders). Also
+/// verifies that an event omitting `free_gb` with no `doc.state.host` drops a queued
+/// repeat once the unconditional row is removed.
 #[tokio::test]
 async fn many_long_named_matching_rows_preserve_match_across_live_changes() {
-    // Part A: 300 `12`-only matches + 1 `50`-only row with an ABSENT tag -> at 50 GB after
-    // event expiry, MUST clear (absent-tag row must never falsely match).
+    // Part A: 260 distinct `["12", str(n)]` matches + 1 `["50"]` row with an ABSENT tag ->
+    // at 50 GB after event expiry, MUST clear (absent-tag row must never falsely match).
     let mut fleet = Fleet::new(&[]).await;
     let mut urgent_rows = Vec::new();
     let mut body = serde_json::Map::new();
@@ -1241,13 +1243,13 @@ async fn many_long_named_matching_rows_preserve_match_across_live_changes() {
     body.insert("level".into(), json!("critical"));
     body.insert("free_gb".into(), json!(12));
     body.insert("min_free_gb".into(), json!(200));
-    for n in 0..300_usize {
+    for n in 0..260_usize {
         let name = format!("f{n:03}_{}", "x".repeat(60));
         assert_eq!(name.len(), 65);
         body.insert(name.clone(), json!("yes"));
         let mut when = serde_json::Map::new();
         when.insert("kind".into(), json!(["disk"]));
-        when.insert("free_gb".into(), json!(["12"]));
+        when.insert("free_gb".into(), json!(["12", (100 + n).to_string()]));
         when.insert(name, json!(["yes"]));
         urgent_rows.push(json!({ "event": "evt.watcher.stall", "when": when }));
     }
@@ -1288,17 +1290,17 @@ async fn many_long_named_matching_rows_preserve_match_across_live_changes() {
     );
     up.stop().await;
 
-    // Part B: add row 301 with distinct `free_gb: ["12", "50"]` and present 65-byte field ->
-    // after event expiry, row 301 stays matched at 50 GB (tick + restarted pending reminder)
-    // and clears at 80 GB.
+    // Part B: add row 261 with the 261st distinct live predicate `["50"]` and a present
+    // 65-byte field -> after event expiry, row 261 stays matched at 50 GB (tick + restarted
+    // pending reminder) and clears at 80 GB.
     let mut fleet = Fleet::new(&[None, Some("down")]).await;
-    let name301 = format!("f301_{}", "y".repeat(60));
-    body.insert(name301.clone(), json!("yes"));
-    let mut when301 = serde_json::Map::new();
-    when301.insert("kind".into(), json!(["disk"]));
-    when301.insert("free_gb".into(), json!(["12", "50"]));
-    when301.insert(name301, json!(["yes"]));
-    urgent_rows.push(json!({ "event": "evt.watcher.stall", "when": when301 }));
+    let name261 = format!("f261_{}", "y".repeat(60));
+    body.insert(name261.clone(), json!("yes"));
+    let mut when261 = serde_json::Map::new();
+    when261.insert("kind".into(), json!(["disk"]));
+    when261.insert("free_gb".into(), json!(["50"]));
+    when261.insert(name261, json!(["yes"]));
+    urgent_rows.push(json!({ "event": "evt.watcher.stall", "when": when261 }));
     fleet.rule("urgent", Value::Array(urgent_rows)).await;
     fleet
         .set_state_doc("doc.state.host.host-m", host_doc("host-m", 12, 200))
@@ -1307,24 +1309,24 @@ async fn many_long_named_matching_rows_preserve_match_across_live_changes() {
 
     let body_val = Value::Object(body);
     let place = fleet
-        .publish_stall("disk-301rows", About::default(), body_val.clone())
+        .publish_stall("disk-261rows", About::default(), body_val.clone())
         .await;
     fleet.attempts.recv().await.unwrap();
-    assert_eq!(handled(&mut up, "disk-301rows").await, Handled::Done);
-    fleet.settled("disk-301rows", "sent", "").await;
+    assert_eq!(handled(&mut up, "disk-261rows").await, Handled::Done);
+    fleet.settled("disk-261rows", "sent", "").await;
     fleet.bus.remove(&place);
 
     fleet
         .set_state_doc("doc.state.host.host-m", host_doc("host-m", 50, 200))
         .await;
     fleet.after(3600);
-    fleet.stall_tick("tick-301-1", "watch", 1, 300).await;
+    fleet.stall_tick("tick-261-1", "watch", 1, 300).await;
     let repush = fleet.attempts.recv().await.unwrap();
     let want_50 = "stall still open: host-m disk critical (50 GB free, min 200 GB)";
     assert_eq!(repush.title, want_50);
-    assert_eq!(handled(&mut up, "tick-301-1").await, Handled::Done);
-    let rem_301 = stall::reminder_id("tick-301-1", &stall::key(&body_val));
-    fleet.settled(&rem_301, "unsent", "down").await;
+    assert_eq!(handled(&mut up, "tick-261-1").await, Handled::Done);
+    let rem_261 = stall::reminder_id("tick-261-1", &stall::key(&body_val));
+    fleet.settled(&rem_261, "unsent", "down").await;
 
     // Restart while still at 50 GB (and source event expired): pending reminder stays live!
     up.stop().await;
@@ -1332,20 +1334,72 @@ async fn many_long_named_matching_rows_preserve_match_across_live_changes() {
     fleet.after(60);
     let recovered = fleet.attempts.recv().await.unwrap();
     assert_eq!(recovered.title, want_50);
-    fleet.settled(&rem_301, "sent", "").await;
+    fleet.settled(&rem_261, "sent", "").await;
 
     // At 80 GB free: all rows fail -> clears cleanly!
     fleet
         .set_state_doc("doc.state.host.host-m", host_doc("host-m", 80, 200))
         .await;
     fleet.after(7200);
-    fleet.stall_tick("tick-301-2", "watch", 2, 300).await;
-    assert_eq!(handled(&mut up, "tick-301-2").await, Handled::Done);
+    fleet.stall_tick("tick-261-2", "watch", 2, 300).await;
+    assert_eq!(handled(&mut up, "tick-261-2").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err());
     assert_eq!(
         fleet.check("stalls").await,
         (Level::Ok, "no active stall".into())
     );
+    up.stop().await;
+
+    // Part C: valid disk event omitting `free_gb` with NO `doc.state.host`, unconditional
+    // row + overflow `free_gb=["50"]` rows; expire event, fail repeat, remove unconditional
+    // row, restart -> missing `free_gb` MUST reject the `free_gb=["50"]` rows and drop!
+    let mut fleet = Fleet::new(&[None, Some("down")]).await;
+    let mut rows_c = vec![json!({
+        "event": "evt.watcher.stall",
+        "when": { "kind": ["disk"] }
+    })];
+    let mut no_free_body = serde_json::Map::new();
+    no_free_body.insert("kind".into(), json!("disk"));
+    no_free_body.insert("host".into(), json!("host-z"));
+    no_free_body.insert("level".into(), json!("critical"));
+    for n in 0..30_usize {
+        let name = format!("g{n:03}_{}", "q".repeat(60));
+        no_free_body.insert(name.clone(), json!("yes"));
+        let mut when = serde_json::Map::new();
+        when.insert("kind".into(), json!(["disk"]));
+        when.insert("free_gb".into(), json!(["50"]));
+        when.insert(name, json!(["yes"]));
+        rows_c.push(json!({ "event": "evt.watcher.stall", "when": when }));
+    }
+    fleet.rule("urgent", Value::Array(rows_c.clone())).await;
+    let mut up = fleet.start().await;
+    let body_c = Value::Object(no_free_body);
+    let place1 = fleet
+        .publish_stall("disk-z-1", About::default(), body_c.clone())
+        .await;
+    fleet.attempts.recv().await.unwrap();
+    assert_eq!(handled(&mut up, "disk-z-1").await, Handled::Done);
+    fleet.settled("disk-z-1", "sent", "").await;
+
+    fleet.after(3600);
+    let place2 = fleet
+        .publish_stall("disk-z-2", About::default(), body_c)
+        .await;
+    fleet.attempts.recv().await.unwrap();
+    assert_eq!(handled(&mut up, "disk-z-2").await, Handled::Done);
+    fleet.settled("disk-z-2", "unsent", "down").await;
+    fleet.bus.remove(&place1);
+    fleet.bus.remove(&place2);
+    up.stop().await;
+
+    // Remove the unconditional row (leaving only `free_gb=["50"]` rows) and restart.
+    rows_c.remove(0);
+    fleet.rule("urgent", Value::Array(rows_c)).await;
+    let _up = fleet.start().await;
+    fleet.after(120);
+    fleet.check("delivery").await;
+    assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(fleet.item("disk-z-2").await.unwrap()["state"], "dropped");
 }
 
 /// A disk row that only becomes applicable after a live measurement changes (e.g.

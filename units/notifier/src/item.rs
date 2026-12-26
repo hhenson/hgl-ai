@@ -108,8 +108,10 @@ pub struct StallRef {
     pub fields: BTreeMap<String, String>,
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub fields_complete: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub matched_rows: Vec<String>,
+    /// Content-addressed `doc.notifier.stall-rows.<id>` holding exact 16-hex tags of all
+    /// statically-matching rows when `fields` overflowed `MAX_FIELDS_BYTES`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows_ref: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -151,7 +153,7 @@ impl Item {
     /// not delivered until a channel took it (PROTO-26, rule 12). A release that is out is
     /// news and no alarm; every other event here is one that a row makes urgent.
     pub fn new(msg: &Message, settings: &Settings, now: Time) -> Self {
-        Self::build(msg, false, false, &[], settings, now)
+        Self::build(msg, false, false, None, settings, now)
     }
 
     /// The item of a stall event; `repeat` marks a re-notification after its repeat wait.
@@ -159,18 +161,18 @@ impl Item {
         msg: &Message,
         repeat: bool,
         state_backed: bool,
-        rows: &[Row],
+        snap: Option<(stall::FieldSnapshot, Option<String>)>,
         settings: &Settings,
         now: Time,
     ) -> Self {
-        Self::build(msg, repeat, state_backed, rows, settings, now)
+        Self::build(msg, repeat, state_backed, snap, settings, now)
     }
 
     fn build(
         msg: &Message,
         repeat: bool,
         state_backed: bool,
-        rows: &[Row],
+        snap: Option<(stall::FieldSnapshot, Option<String>)>,
         settings: &Settings,
         now: Time,
     ) -> Self {
@@ -192,7 +194,10 @@ impl Item {
             (title, Priority::Urgent, link)
         };
         let stall = (msg.env.kind == stall::KIND && repeat).then(|| {
-            let snap = stall::extract_fields(&msg.body, rows);
+            let (fields, fields_complete, rows_ref) = match snap {
+                Some((s, r)) => (s.fields, s.complete, r),
+                None => (BTreeMap::new(), true, None),
+            };
             StallRef {
                 key: stall::key(&msg.body),
                 event_id: msg.env.id.clone(),
@@ -202,9 +207,9 @@ impl Item {
                 target: stall::state_target(&msg.body),
                 named_ids: stall::gate_ids(&msg.body),
                 state_backed,
-                fields: snap.fields,
-                fields_complete: snap.complete,
-                matched_rows: snap.matched_rows,
+                fields,
+                fields_complete,
+                rows_ref,
             }
         });
         Self {
@@ -266,7 +271,7 @@ impl Item {
                 state_backed: entry.state_backed,
                 fields: entry.fields.clone(),
                 fields_complete: entry.fields_complete,
-                matched_rows: entry.matched_rows.clone(),
+                rows_ref: entry.rows_ref.clone(),
             }),
             state: ItemState::Unsent,
             channel: None,
@@ -422,15 +427,6 @@ impl Row {
         self.event == kind && self.when.iter().all(has)
     }
 
-    /// The row's live-measured field constraints (`free_gb`, `min_free_gb`), used to
-    /// prioritize distinct live predicates when exact matching-row digests are bounded.
-    pub fn live_signature(&self) -> (Option<&[String]>, Option<&[String]>) {
-        (
-            self.when.get("free_gb").map(Vec::as_slice),
-            self.when.get("min_free_gb").map(Vec::as_slice),
-        )
-    }
-
     /// Match against pre-extracted canonical scalar fields (used for tracked stalls).
     pub fn matches_fields(&self, kind: &str, fields: &BTreeMap<String, String>) -> bool {
         self.event == kind
@@ -449,10 +445,15 @@ impl Row {
         sha256_hex(&json)
     }
 
-    /// Whether `field = value` satisfies this row's `when` constraint on `field` (if any).
-    pub fn allows_field(&self, field: &str, value: &str) -> bool {
+    /// Whether `field` with optional measured value `value` satisfies this row's `when`
+    /// constraint on `field`: if the row names `field`, a matching value MUST be present
+    /// (matching `Row::matches`); if the row does not name `field`, always `true`.
+    pub fn allows_opt_field(&self, field: &str, value: Option<&str>) -> bool {
         let Some(values) = self.when.get(field) else {
             return true;
+        };
+        let Some(value) = value else {
+            return false;
         };
         let canon = canonical_token(value);
         values.iter().any(|want| canonical_token(want) == canon)

@@ -165,6 +165,12 @@ async fn restore(hub: &dyn Hub, queue: &Queue, settings: &Settings) -> hub::Resu
         .await?
         .map_or(Value::Null, |doc| doc.value);
     let urgent = rows(&rules).ok();
+    let mut keep_rows_refs: BTreeSet<String> = ledger
+        .as_ref()
+        .into_iter()
+        .flat_map(|l| l.active.values())
+        .filter_map(|e| e.rows_ref.clone())
+        .collect();
     for name in hub.doc_keys(PREFIX).await? {
         let Some(doc) = hub.doc_get(&name).await? else {
             continue;
@@ -250,6 +256,9 @@ async fn restore(hub: &dyn Hub, queue: &Queue, settings: &Settings) -> hub::Resu
                             }
                         }
                     }
+                    if let Some(r) = item.stall.as_ref().and_then(|s| s.rows_ref.as_ref()) {
+                        keep_rows_refs.insert(r.clone());
+                    }
                     queue.add(&item, now, holds.get(&item.id));
                 }
             }
@@ -261,6 +270,9 @@ async fn restore(hub: &dyn Hub, queue: &Queue, settings: &Settings) -> hub::Resu
             }
             _ => {}
         }
+    }
+    if ledger.is_some() {
+        stall::prune_rows_refs(hub, &keep_rows_refs).await?;
     }
     Ok(())
 }
@@ -306,7 +318,14 @@ impl Notify {
         let now = hub.clock().now();
         let settings = self.live.refresh();
         let item = if msg.env.kind == STALL {
-            Item::new_stall(msg, repeat, state_backed, rows, &settings, now)
+            let snap = if repeat {
+                let s = stall::extract_fields(&msg.body, rows);
+                let r = stall::persist_rows(hub, s.packed_rows.as_deref()).await?;
+                Some((s, r))
+            } else {
+                None
+            };
+            Item::new_stall(msg, repeat, state_backed, snap, &settings, now)
         } else {
             Item::new(msg, &settings, now)
         };
@@ -380,6 +399,7 @@ impl Notify {
                         obs_id,
                         obs_seq,
                         snap,
+                        rows_ref,
                     } => {
                         if s.key != key {
                             break;
@@ -387,7 +407,7 @@ impl Notify {
                         (
                             false,
                             Some(detail.to_owned()),
-                            Some((obs_id, obs_seq, snap)),
+                            Some((obs_id, obs_seq, snap, rows_ref)),
                         )
                     }
                     Reconcile::Tick(resolved) if resolved.contains(&s.key) => (true, None, None),
@@ -443,24 +463,25 @@ impl Notify {
                             changed = true;
                         }
                     }
-                    if let Some((obs_id, obs_seq, snap)) = refresh
+                    if let Some((obs_id, obs_seq, snap, rows_ref)) = refresh
                         && let Some(s) = item.stall.as_mut()
                     {
                         // Refresh reconciliation evidence from the newer observation while
                         // preserving the reminder's original `event_id` / `event_seq` provenance.
                         let next_obs_id = Some(obs_id.to_owned());
                         let next_obs_seq = Some(obs_seq);
+                        let next_rows_ref = rows_ref.map(str::to_owned);
                         if s.obs_event_id != next_obs_id
                             || s.obs_event_seq != next_obs_seq
                             || s.fields != snap.fields
                             || s.fields_complete != snap.complete
-                            || s.matched_rows != snap.matched_rows
+                            || s.rows_ref != next_rows_ref
                         {
                             s.obs_event_id = next_obs_id;
                             s.obs_event_seq = next_obs_seq;
                             s.fields = snap.fields.clone();
                             s.fields_complete = snap.complete;
-                            s.matched_rows = snap.matched_rows.clone();
+                            s.rows_ref = next_rows_ref;
                             changed = true;
                         }
                     }
@@ -844,12 +865,17 @@ impl Unit for Notify {
                 let k = stall::key(&msg.body);
                 let summary = stall::summary_for(msg, settings.tuning.title_chars as usize);
                 let snap = stall::extract_fields(&msg.body, &rows);
+                let rows_ref = match stall::persist_rows(hub, snap.packed_rows.as_deref()).await {
+                    Ok(r) => r,
+                    Err(e) => return Handled::Stuck(e.to_string()),
+                };
                 let scope = Reconcile::RefreshKey {
                     key: &k,
                     detail: &summary,
                     obs_id: &msg.env.id,
                     obs_seq: msg.place.seq,
                     snap: &snap,
+                    rows_ref: rows_ref.as_deref(),
                 };
                 if let Err(e) = self
                     .reconcile_reminders(hub, scope, &rules, &rows, &settings)
@@ -889,6 +915,7 @@ enum Reconcile<'a> {
         obs_id: &'a str,
         obs_seq: u64,
         snap: &'a stall::FieldSnapshot,
+        rows_ref: Option<&'a str>,
     },
 }
 
