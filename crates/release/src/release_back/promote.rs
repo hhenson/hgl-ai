@@ -396,6 +396,29 @@ impl Pass<'_> {
         Ok(PassOutcome::Stopped(msg))
     }
 
+    async fn check_candidate(
+        &mut self,
+        public_api: &dyn ReleasePublicPort,
+        r: &str,
+        builds: Verdict,
+    ) -> Result<Option<PassOutcome>> {
+        let seen = self
+            .attempt()
+            .candidate_seen_at
+            .clone()
+            .ok_or_else(|| invalid("stored attempt has no candidate push time"))?;
+        let runs = match public_api.runs_at(&self.repo, r).await {
+            Ok(runs) => runs,
+            Err(Error::Unsupported(msg)) => {
+                let msg = format!("FORGE-9 checks: {msg}");
+                self.alert_once("checks-unsupported", &msg).await?;
+                return Ok(Some(PassOutcome::Stopped(msg)));
+            }
+            Err(e) => return Err(e),
+        };
+        self.judge_candidate(&runs, &seen, builds).await
+    }
+
     async fn judge_candidate(
         &mut self,
         runs: &[checks::WorkflowRun],
@@ -437,8 +460,10 @@ impl Pass<'_> {
                     return Ok(Some(PassOutcome::Waiting(why)));
                 }
                 // Step 6: `promoting` is stored before the update is sent.
-                self.attempt_mut().state = AttemptState::Promoting;
-                self.save("storing promoting").await?;
+                if a.state == AttemptState::Checking {
+                    self.attempt_mut().state = AttemptState::Promoting;
+                    self.save("storing promoting").await?;
+                }
             }
         }
         Ok(None)
@@ -877,6 +902,7 @@ async fn drive(
     public_api: &dyn ReleasePublicPort,
     now: DateTime<Utc>,
 ) -> Result<PassOutcome> {
+    let recovering_promotion = pass.attempt().state == AttemptState::Promoting;
     loop {
         let a = pass.attempt().clone();
         let p = a.base_release.clone();
@@ -965,21 +991,7 @@ async fn drive(
                     pass.attempt_mut().candidate_seen_at = Some(now.to_rfc3339());
                     pass.save("storing the candidate push").await?;
                 }
-                let seen = pass
-                    .attempt()
-                    .candidate_seen_at
-                    .clone()
-                    .expect("stored above");
-                let runs = match public_api.runs_at(&pass.repo, &r).await {
-                    Ok(runs) => runs,
-                    Err(Error::Unsupported(msg)) => {
-                        let msg = format!("FORGE-9 checks: {msg}");
-                        pass.alert_once("checks-unsupported", &msg).await?;
-                        return Ok(PassOutcome::Stopped(msg));
-                    }
-                    Err(e) => return Err(e),
-                };
-                if let Some(stop) = pass.judge_candidate(&runs, &seen, builds).await? {
+                if let Some(stop) = pass.check_candidate(public_api, &r, builds).await? {
                     return Ok(stop);
                 }
             }
@@ -991,14 +1003,21 @@ async fn drive(
                     if a.tag.is_some() {
                         fork_port.check_version_blockers(&pass.repo).await?;
                     }
-                    // A restart can enter here without visiting Checking.
-                    match pass.builds(remotes.opts.builds, &r).await? {
-                        Verdict::Passed => {}
-                        Verdict::Pending(why) => return Ok(PassOutcome::Waiting(why)),
-                        Verdict::Failed(why) => {
-                            pass.fail(why).await?;
+                    let builds = pass.builds(remotes.opts.builds, &r).await?;
+                    if let Verdict::Failed(why) = builds {
+                        pass.fail(why).await?;
+                        continue;
+                    }
+                    // A restart skipped Checking. A newer hosted run can supersede its green result.
+                    if recovering_promotion {
+                        if let Some(stop) = pass.check_candidate(public_api, &r, builds).await? {
+                            return Ok(stop);
+                        }
+                        if pass.attempt().state == AttemptState::Failed {
                             continue;
                         }
+                    } else if let Verdict::Pending(why) = builds {
+                        return Ok(PassOutcome::Waiting(why));
                     }
                     pass.lease.confirm("updating the public main").await?;
                     let public = remotes.public.clone();

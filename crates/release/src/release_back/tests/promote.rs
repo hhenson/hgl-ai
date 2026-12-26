@@ -118,6 +118,21 @@ impl ScriptedPublic {
         );
     }
 
+    fn rerun(&self, conclusion: Option<&str>) {
+        let mut runs = self.runs.lock().unwrap();
+        let mut run = runs.last().unwrap().clone();
+        run.id += 1;
+        let job = &mut run.jobs[0];
+        job.status = if conclusion.is_some() {
+            "completed"
+        } else {
+            "in_progress"
+        }
+        .into();
+        job.conclusion = conclusion.map(str::to_owned);
+        runs.push(run);
+    }
+
     fn add_run(&self, path: &str, event: &str, branch: &str, sha: &str, conclusion: &str) {
         let mut runs = self.runs.lock().unwrap();
         let id = runs.len() as u64 + 1;
@@ -552,6 +567,18 @@ impl Harness {
         (a.id, a.release_commit.unwrap(), a.state)
     }
 
+    async fn stop_after_promoting_saved(&self) -> (String, String) {
+        self.pass().await.unwrap();
+        let (id, r, _) = self.attempt().await;
+        self.api.green(&id, &r);
+        self.store.arm(1, true);
+        let err = self.pass().await.unwrap_err();
+        assert!(err.to_string().contains("scripted crash"), "{err}");
+        assert_eq!(self.attempt().await.2, AttemptState::Promoting);
+        assert_eq!(self.public_main(), self.p, "the update was not sent");
+        (id, r)
+    }
+
     fn public_main(&self) -> String {
         ref_of(&self.public, "refs/heads/main").unwrap()
     }
@@ -757,22 +784,61 @@ async fn green_run_from_another_ref_or_same_named_job_of_another_workflow_does_n
 
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
+async fn promoting_retry_fails_once_when_a_newer_run_fails_the_stored_job() {
+    let mut h = Harness::new();
+    let (id, _) = h.stop_after_promoting_saved().await;
+    h.checks.clear();
+    h.api.rerun(Some("failure"));
+    let out = h.pass().await.unwrap();
+    assert_eq!(h.public_main(), h.p);
+    assert_eq!(h.fork_public().as_deref(), Some(h.p.as_str()));
+    assert!(
+        matches!(&out, PassOutcome::Failed { attempt, reason }
+            if *attempt == id && reason.contains("ci.yml:test failure")),
+        "{out:?}"
+    );
+    let rec = h.record().await;
+    assert!(rec.attempt.is_none());
+    assert_eq!(rec.failures.len(), 1);
+    assert_eq!(rec.failures[0].id, id);
+    assert_eq!(h.candidate(&id), None);
+    assert_eq!(h.alerts.deliveries(), 1);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn promoting_retry_waits_for_a_pending_rerun_then_releases() {
+    let h = Harness::new();
+    let (id, r) = h.stop_after_promoting_saved().await;
+    h.api.rerun(None);
+    let out = h.pass().await.unwrap();
+    assert!(
+        matches!(&out, PassOutcome::Waiting(why) if why.contains("in_progress")),
+        "{out:?}"
+    );
+    assert_eq!(h.public_main(), h.p);
+    assert_eq!(h.attempt().await.2, AttemptState::Promoting);
+    assert_eq!(h.candidate(&id).as_deref(), Some(r.as_str()));
+    h.api.rerun(Some("success"));
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Released { .. }
+    ));
+    assert_eq!(h.public_main(), r);
+    assert_eq!(h.alerts.deliveries(), 0);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
 async fn stopped_in_promoting_with_the_update_lost_or_arrived() {
     for arrived in [false, true] {
         let h = Harness::new();
-        h.pass().await.unwrap();
-        let (id, r, _) = h.attempt().await;
-        h.api.green(&id, &r);
-        // Stop right after `promoting` is stored (the write lands, the process stops).
-        h.store.arm(1, true);
-        let err = h.pass().await.unwrap_err();
-        assert!(err.to_string().contains("scripted crash"), "{err}");
-        assert_eq!(h.attempt().await.2, AttemptState::Promoting);
-        assert_eq!(h.public_main(), h.p, "the update was not sent");
+        let (_, r) = h.stop_after_promoting_saved().await;
         *h.builds.lock().unwrap() = crate::builds::Verdict::Pending("missing receipt".into());
         if arrived {
             // The update reached the public repository; the answer was lost.
             run_git(&h.public.bare, &["update-ref", "refs/heads/main", &r, &h.p]);
+            h.api.rerun(Some("failure"));
         } else {
             assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
             assert_eq!(h.public_main(), h.p);
