@@ -2048,12 +2048,8 @@ fn only_a_step_that_the_pool_admitted_is_marked_so() {
 }
 
 #[test]
-fn only_dispatchable_waiters_can_hold_up_other_builds() {
-    for (group, busy, peer_can_start) in [
-        ("default", 0, true), // the backfill takes the waiter's group
-        ("lint", 7, true),    // the backfill takes the last slot
-        ("lint", 0, false),   // the waiter is still first in line
-    ] {
+fn an_earlier_waiter_goes_first_even_across_groups() {
+    for (group, busy) in [("default", 0), ("lint", 7), ("lint", 0)] {
         let mut host = super::admission::Host::new((12 + busy) << 30, 32, true);
         let _clock = host.script_clock();
         let peer = host.build().client(|| {});
@@ -2074,7 +2070,12 @@ fn only_dispatchable_waiters_can_hold_up_other_builds() {
         });
         let mut observed = None;
         let result = build.run::<1>(&exec, &Cancel::default(), |s| {
-            if held.is_some() && s.steps.iter().any(|st| st.name == "backfill") {
+            if held.is_some()
+                && s.admission
+                    .as_ref()
+                    .is_some_and(|w| w.step == "large" && w.jobs == Some(1))
+            {
+                assert!(!s.steps.iter().any(|st| st.name == "backfill"));
                 // The large step now fits, but can it actually dispatch?
                 drop(held.take());
                 observed = Some(peer.take(8 << 30, false).is_some());
@@ -2083,7 +2084,7 @@ fn only_dispatchable_waiters_can_hold_up_other_builds() {
                 }
             }
         });
-        assert_eq!(observed, Some(peer_can_start), "{group}, {busy} busy");
+        assert_eq!(observed, Some(false), "{group}, {busy} busy");
         assert_eq!(
             statuses(&result.summary),
             vec![StepStatus::Pass; steps.len()]
@@ -2325,66 +2326,23 @@ fn a_reported_wait_is_looked_at_again_only_after_a_wake() {
     assert!(reports > 1, "each look finds another reason");
 }
 
-/// The shown wait stays while a step of another group starts beside it.
 #[test]
-fn a_backfill_leaves_the_shown_wait_in_place() {
+fn a_smaller_step_waits_behind_an_earlier_request() {
     let host = super::admission::Host::new(12 << 30, 32, true);
     let peer = host.build().client(|| {});
-    let held = std::sync::Mutex::new(peer.take(8 << 30, false));
-    let steps = [
-        ("first", 1, Some("a")),
-        ("large", 8, None),
-        ("small", 1, Some("a")),
-    ];
-    let build = pooled_build(&host, &steps);
-    let queued = Gate::new();
-    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
-        match step.name.as_str() {
-            "first" => queued.wait(),
-            "small" => drop(held.lock().unwrap().take()),
-            _ => {}
-        }
-        pass()
-    });
-    let mut seen = Vec::new();
-    let result = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            host.wait_for_queued();
-            queued.open();
-        });
-        build.run::<3>(&exec, &Cancel::default(), |s| {
-            let small = s.steps.iter().any(|st| st.name == "small");
-            seen.push((small, s.admission.as_ref().map(|w| w.step.clone())));
-        })
-    });
-    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 3]);
-    let start = seen.iter().find(|(small, _)| *small).unwrap();
-    assert_eq!(start.1.as_deref(), Some("large"), "{seen:?}");
-    seen.dedup_by(|a, b| a.1 == b.1);
-    assert_eq!(seen.iter().filter(|s| s.1.is_some()).count(), 1, "{seen:?}");
-    assert_eq!(seen.last().unwrap().1, None);
-}
-
-/// hgl-ai#3247: a step refused in the same look that starts a later one is shown as the
-/// later one starts, where it could start beside it.
-#[test]
-fn a_backfill_shows_the_wait_that_it_passes() {
-    for (group, shown) in [(Some("lint"), Some("large")), (None, None)] {
-        let host = super::admission::Host::new(12 << 30, 32, true);
-        let peer = host.build().client(|| {});
-        let mut held = peer.take(8 << 30, false);
-        let build = pooled_build(&host, &[("large", 8, None), ("small", 1, group)]);
-        let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
-        let mut seen = Vec::new();
-        let result = build.run::<2>(&exec, &Cancel::default(), |s| {
-            seen.push(s.admission.as_ref().map(|w| w.step.clone()));
-            // The peer releases while the later step starts.
+    let mut held = peer.take(8 << 30, false);
+    let build = pooled_build(&host, &[("large", 8, None), ("small", 1, Some("lint"))]);
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+    let result = build.run::<2>(&exec, &Cancel::default(), |s| {
+        if held.is_some() {
+            assert!(s.steps.is_empty());
+            let wait = s.admission.as_ref().unwrap();
+            assert_eq!((wait.step.as_str(), wait.jobs), ("large", Some(1)));
+            assert_eq!(wait.other_jobs.get("small"), Some(&1));
             drop(held.take());
-        });
-        assert_eq!(statuses(&result.summary), [StepStatus::Pass; 2]);
-        assert_eq!(seen[0].as_deref(), shown, "{group:?}: {seen:?}");
-        assert_eq!(seen.last(), Some(&None), "{group:?}");
-    }
+        }
+    });
+    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 2]);
 }
 
 /// hgl-ai#3221: an SDK installation that waits for the pool shows it before the first
@@ -2431,7 +2389,7 @@ fn an_sdk_installation_shows_its_wait_until_it_starts_or_ends() {
 }
 
 #[test]
-fn ready_steps_backfill_and_keep_cargo_groups_exclusive() {
+fn ready_steps_keep_cargo_groups_exclusive() {
     use super::admission::Host;
     let host = Host::new(12 << 30, 32, true);
     let mut build = pooled_build(
@@ -2484,23 +2442,12 @@ fn ready_steps_backfill_and_keep_cargo_groups_exclusive() {
         assert_eq!(get("CMAKE_BUILD_PARALLEL_LEVEL"), jobs.min(2).to_string());
         pass()
     });
-    let mut backfilled = false;
+    let mut released = false;
     let summary = build
         .run::<1>(&exec, &Cancel::default(), |s| {
-            if !backfilled
-                && s.steps
-                    .iter()
-                    .any(|st| st.name == "small" && st.status == StepStatus::Pass)
-            {
-                assert_eq!(
-                    s.steps
-                        .iter()
-                        .map(|st| st.name.as_str())
-                        .collect::<Vec<_>>(),
-                    ["first", "small"]
-                );
+            if !released && s.steps.iter().any(|st| st.name == "first") {
                 release.open();
-                backfilled = true;
+                released = true;
             }
             if s.steps
                 .iter()
@@ -2516,7 +2463,7 @@ fn ready_steps_backfill_and_keep_cargo_groups_exclusive() {
             }
         })
         .summary;
-    assert!(backfilled);
+    assert!(released);
     assert_eq!(statuses(&summary), [StepStatus::Pass; 4]);
 }
 
@@ -2675,6 +2622,7 @@ fn a_failed_prerequisites_group_does_not_take_idle_cores() {
     build.opts.keep_going = true;
     build.recipe.steps[0].parallel_safe = false;
     build.recipe.steps[1].memory_per_job_mib = Some(256);
+    build.recipe.steps[1].jobs = Some(12);
     build.recipe.steps[2].needs.push("step:bad".into());
     let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
         if step.name == "bad" {
@@ -2780,6 +2728,7 @@ fn profiled_steps_overlap_without_slices_and_keep_their_caps() {
     );
     for step in &mut build.recipe.steps {
         step.memory_per_job_mib = None;
+        step.jobs = Some(6);
     }
     let release = Gate::new();
     let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
@@ -2868,6 +2817,15 @@ fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
     let mut build = Build::from_recipe(super::compiler_recipe());
     build.opts.admission = Some(host.build());
     build.opts.gate = true;
+    for step in &mut build.recipe.steps {
+        match step.name.as_str() {
+            "test" | "clippy" => step.jobs = Some(12),
+            "core-cases" => step.jobs = Some(9),
+            "sdk-plain" | "sdk-sanitize" => step.jobs = Some(20),
+            "core-doc-examples" => step.jobs = Some(4),
+            _ => {}
+        }
+    }
     // A full PR exercises the native groups and skips the nightly variants.
     build.opts.trigger = Trigger::PullRequest {
         base: None,
@@ -2901,9 +2859,9 @@ fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
         assert_eq!(n, jobs("CMAKE_BUILD_PARALLEL_LEVEL"));
         assert_eq!(n, jobs("RUST_TEST_THREADS"));
         match step.name.as_str() {
-            "test" | "clippy" => assert!((1..=12).contains(&n)),
+            "test" | "clippy" => assert_eq!(n, 12),
             "sdk-plain" | "sdk-sanitize" => assert_eq!(n, 20),
-            "core-cases" => assert!((1..=9).contains(&n)),
+            "core-cases" => assert_eq!(n, 9),
             "core-doc-examples" => assert_eq!(n, 4),
             _ => {}
         }
@@ -2941,10 +2899,38 @@ fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
 }
 
 #[test]
+fn an_oversized_request_refuses_the_recipe_before_any_program_starts() {
+    let host = super::admission::Host::new(64 << 30, 8, true);
+    let mut build = Build::new(&[("first", &[]), ("second", &[])]);
+    build.opts.admission = Some(host.build());
+    build.recipe.steps[1].jobs = Some(9);
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| panic!("started an invalid recipe"));
+    let result = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(result.status, BuildStatus::NotRun);
+    assert!(result.reason.unwrap().contains("8 processors"));
+}
+
+#[test]
+fn serial_summary_reports_a_narrower_native_budget() {
+    let mut build = Build::new(&[("sdk", &[])]);
+    build.recipe.steps[0].jobs = Some(8);
+
+    build
+        .recipe
+        .env
+        .insert("CMAKE_BUILD_PARALLEL_LEVEL".into(), "3".into());
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+    let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    let step = &summary.steps[0];
+    assert_eq!((step.jobs, step.cmake_jobs), (Some(8), Some(3)));
+}
+
+#[test]
 fn pooled_summary_distinguishes_cargo_freshness_from_the_native_budget() {
     let host = super::admission::Host::new(64 << 30, 32, true);
     let mut build = Build::new(&[("sdk", &[])]);
     build.opts.admission = Some(host.build());
+    build.recipe.steps[0].jobs = Some(32);
     build.recipe.steps[0].parser = crate::recipe::ParserKind::Cargo;
     build
         .recipe

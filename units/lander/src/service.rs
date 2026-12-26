@@ -45,6 +45,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{Mutex, MutexGuard, Notify, mpsc, watch};
 
+mod cancel;
 mod merge;
 
 /// The two Git ends of a repository. The test tier plays the forge. On any
@@ -449,6 +450,7 @@ enum Next {
 }
 
 pub struct Lander {
+    cancellations: cancel::Work,
     hub: Arc<dyn Hub>,
     site: Box<dyn Site>,
     settings: Live,
@@ -687,6 +689,7 @@ impl Lander {
         }
         let (jobs, merging) = mpsc::unbounded_channel();
         Ok(Arc::new(Self {
+            cancellations: Default::default(),
             jobs,
             merging: Mutex::new(merging),
             late: Default::default(),
@@ -2110,6 +2113,21 @@ impl Lander {
         let answer = remotes.ask(Some(about)).await?;
         let source = answer.source.context("the receiver named no source")?;
         let known = self.visits(seen, repo).await?;
+        // Use the receiver's live head, never an old push delivered again.
+        // Save the visit only once all pending owners have been told.
+        if !known.same_visit(about.0, &source.visit) || told > 0 {
+            let facts = self.history.lock().await.of_pull(repo, about.0).await?;
+            self.cancellations
+                .replaced(
+                    self.hub.as_ref(),
+                    repo,
+                    about.0,
+                    &source.head,
+                    &facts,
+                    &self.settings.current().figures,
+                )
+                .await?;
+        }
         let after = match known.note(about.0, &source.visit, told).await {
             Ok(after) => after,
             Err(e) => {
@@ -2814,7 +2832,8 @@ impl Lander {
             past: Some(&past),
             ..gate
         };
-        let (mut waits, mut failed) = (Vec::new(), false);
+        let (mut waits, mut failed, mut stop) = (Vec::new(), false, false);
+        let settings = self.settings.current();
         let more = format!(" on top of {names}");
         for platform in &planned.platforms {
             waits.push(match gate.state(self.hub.as_ref(), platform).await {
@@ -2830,6 +2849,17 @@ impl Lander {
                 }
                 Err(e) if plan::is_end(&e) => {
                     failed = true;
+                    if e.downcast_ref::<Unmet>().is_some_and(Unmet::gate_failed) {
+                        if settings.gate.stop_on_failure {
+                            j.open.clear();
+                        }
+                        stop |= self
+                            .cancellations
+                            .failed(self.hub.as_ref(), &gate, platform, &settings, true)
+                            .await?;
+                    } else {
+                        stop = true;
+                    }
                     format!("{e}. That was on top of {names}, and counts once they have landed")
                 }
                 Err(e) => {
@@ -2838,8 +2868,8 @@ impl Lander {
                 }
             });
         }
-        if failed {
-            // What runs goes on. Nothing more is asked for on this base.
+        if stop {
+            // Nothing more is asked for on this base.
             j.gating = j.running;
             j.open.clear();
             j.held = None;
@@ -2889,6 +2919,8 @@ impl Lander {
         };
         let many = targets.len() > 1;
         let (mut waits, mut whole) = (Vec::new(), true);
+        let mut ended = None;
+        let settings = self.settings.current();
         for (target, recipe) in targets.iter().zip(recipes) {
             let unit = target.unit.as_str();
             let recipe = recipe.with_context(|| match plan::is_area(unit) {
@@ -2921,7 +2953,14 @@ impl Lander {
                         Ok(None) => {}
                         // Nor does a failure end the ask then: that one can mend it.
                         Err(e) if !free && plan::is_end(&e) => {}
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            if e.downcast_ref::<Unmet>().is_some_and(Unmet::gate_failed) {
+                                self.cancellations
+                                    .failed(self.hub.as_ref(), &gate, platform, &settings, false)
+                                    .await?;
+                            }
+                            return Err(e);
+                        }
                     }
                 }
                 let stands = match above {
@@ -2947,15 +2986,30 @@ impl Lander {
                 };
                 let state = match gate.state(self.hub.as_ref(), platform).await {
                     Ok(state) => state,
+                    Err(e) if plan::is_end(&e) => {
+                        let failed = e.downcast_ref::<Unmet>().is_some_and(Unmet::gate_failed);
+                        let e = if many { of_target(unit, e) } else { e };
+                        if failed && settings.gate.stop_on_failure {
+                            j.unplanned();
+                            self.cancellations
+                                .failed(self.hub.as_ref(), &gate, platform, &settings, false)
+                                .await?;
+                            return Err(e);
+                        }
+                        // A stopped sibling can be first on a replay. Keep looking
+                        // for the actual failure. With both results requested,
+                        // an outstanding sibling still gets its turn.
+                        if failed || ended.is_none() {
+                            ended = Some(e);
+                        }
+                        continue;
+                    }
                     Err(e) if !many => {
                         j.unplanned();
                         return Err(e);
                     }
                     Err(e) => {
                         let e = of_target(unit, e);
-                        if e.downcast_ref::<Unmet>().is_some_and(Unmet::is_end) {
-                            return Err(e);
-                        }
                         // The other proofs are asked for and shown all the same.
                         waits.push(e.to_string());
                         whole = false;
@@ -2964,6 +3018,14 @@ impl Lander {
                 };
                 waits.extend(j.note((unit, platform), &on, state, &past()));
             }
+        }
+        if let Some(e) = ended {
+            if settings.gate.stop_on_failure || !j.gating {
+                j.unplanned();
+                return Err(e);
+            }
+            waits.push(e.to_string());
+            whole = false;
         }
         j.stands = whole;
         if many && !waits.is_empty() {
