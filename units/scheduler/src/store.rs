@@ -412,14 +412,23 @@ pub async fn read_rules_schedules(hub: &dyn Hub) -> Result<ScheduleDefsSnapshot>
     snapshot_from_rules(&doc.value).map_err(StoreError::Invalid)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedTrigger {
+    #[serde(flatten)]
+    pub request: TriggerRequest,
+    // None is a legacy entry, and zero means intake preceded the first reconciliation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration: Option<u64>,
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum StoredTriggers {
-    Queue(Vec<TriggerRequest>),
-    Single(TriggerRequest),
+    Queue(Vec<QueuedTrigger>),
+    Single(QueuedTrigger),
 }
 
-fn decode_triggers(value: Value) -> hgl_ai_kit::hub::Result<Vec<TriggerRequest>> {
+fn decode_triggers(value: Value) -> hgl_ai_kit::hub::Result<Vec<QueuedTrigger>> {
     match serde_json::from_value(value) {
         Ok(StoredTriggers::Queue(requests)) => Ok(requests),
         Ok(StoredTriggers::Single(request)) => Ok(vec![request]),
@@ -445,7 +454,9 @@ pub async fn trigger_accepted(
 ) -> hgl_ai_kit::hub::Result<bool> {
     // Completion writes the outcome before removing the request from the queue.
     if let Some(doc) = hub.doc_get(&schedule_trigger_doc(name)).await?
-        && decode_triggers(doc.value)?.iter().any(|req| req.id == id)
+        && decode_triggers(doc.value)?
+            .iter()
+            .any(|entry| entry.request.id == id)
     {
         return Ok(true);
     }
@@ -479,8 +490,9 @@ async fn create_marker(hub: &dyn Hub, key: &str) -> hgl_ai_kit::hub::Result<()> 
 pub async fn put_trigger(
     hub: &dyn Hub,
     name: &TimerName,
-    req: &TriggerRequest,
+    entry: &QueuedTrigger,
 ) -> hgl_ai_kit::hub::Result<()> {
+    let req = &entry.request;
     req.check().map_err(HubError::Invalid)?;
     let key = schedule_trigger_doc(name);
     for _ in 0..8 {
@@ -489,12 +501,12 @@ pub async fn put_trigger(
             Some(doc) => (decode_triggers(doc.value)?, Some(doc.revision)),
             None => (Vec::new(), None),
         };
-        if requests.iter().any(|pending| pending.id == req.id)
+        if requests.iter().any(|pending| pending.request.id == req.id)
             || hub.doc_get(&trigger_outcome_doc(&req.id)).await?.is_some()
         {
             return Ok(());
         }
-        requests.push(req.clone());
+        requests.push(entry.clone());
         let value = encode_triggers(&requests)?;
         let result = match revision {
             Some(rev) => hub.doc_update(&key, value, rev).await,
@@ -508,7 +520,7 @@ pub async fn put_trigger(
     Err(HubError::Conflict { key, expected: 0 })
 }
 
-fn encode_triggers(requests: &[TriggerRequest]) -> hgl_ai_kit::hub::Result<Value> {
+fn encode_triggers(requests: &[QueuedTrigger]) -> hgl_ai_kit::hub::Result<Value> {
     serde_json::to_value(requests)
         .map_err(|e| HubError::Invalid(format!("encoding trigger queue: {e}")))
 }
@@ -516,7 +528,7 @@ fn encode_triggers(requests: &[TriggerRequest]) -> hgl_ai_kit::hub::Result<Value
 /// List queued manual triggers in schedule order and in insertion order for each schedule.
 pub async fn list_triggers(
     hub: &dyn Hub,
-) -> hgl_ai_kit::hub::Result<Vec<(TimerName, TriggerRequest)>> {
+) -> hgl_ai_kit::hub::Result<Vec<(TimerName, QueuedTrigger)>> {
     let keys = hub.doc_keys(TRIGGER_DOC_PREFIX).await?;
     let mut out = Vec::with_capacity(keys.len());
     for key in keys {
@@ -528,11 +540,9 @@ pub async fn list_triggers(
         };
         if let Some(doc) = hub.doc_get(&key).await? {
             match decode_triggers(doc.value) {
-                Ok(requests) => out.extend(
-                    requests
-                        .into_iter()
-                        .filter_map(|req| req.check().is_ok().then(|| (name.clone(), req))),
-                ),
+                Ok(requests) => out.extend(requests.into_iter().filter_map(|entry| {
+                    entry.request.check().is_ok().then(|| (name.clone(), entry))
+                })),
                 Err(e) => {
                     tracing::warn!(key = %key, error = %e, "skipping malformed trigger queue")
                 }
@@ -557,7 +567,7 @@ pub async fn delete_trigger_if_same(
         };
         let mut requests = decode_triggers(doc.value)?;
         let count = requests.len();
-        requests.retain(|req| req.id != id);
+        requests.retain(|entry| entry.request.id != id);
         if requests.len() == count {
             return Ok(());
         }
@@ -655,6 +665,14 @@ mod tests {
             id: "second".into(),
             ..first.clone()
         };
+        let first = QueuedTrigger {
+            request: first,
+            registration: Some(1),
+        };
+        let second = QueuedTrigger {
+            request: second,
+            registration: Some(1),
+        };
         // The kit's post-write gate applies to updates. Seed the queue first.
         put_trigger(&hub, &name, &second).await.unwrap();
         let gate = memory.gate(&format!("wrote:{}", schedule_trigger_doc(&name)));
@@ -662,13 +680,21 @@ mod tests {
             result = put_trigger(&hub, &name, &first) => panic!("unexpected queue reply: {result:?}"),
             () = gate.reached() => {}
         }
-        assert!(trigger_accepted(&hub, &name, &first.id).await.unwrap());
+        assert!(
+            trigger_accepted(&hub, &name, &first.request.id)
+                .await
+                .unwrap()
+        );
         put_trigger(&hub, &name, &first).await.unwrap();
         assert_eq!(list_triggers(&hub).await.unwrap().len(), 2);
-        delete_trigger_if_same(&hub, &name, &first.id)
+        delete_trigger_if_same(&hub, &name, &first.request.id)
             .await
             .unwrap();
-        assert!(trigger_accepted(&hub, &name, &first.id).await.unwrap());
+        assert!(
+            trigger_accepted(&hub, &name, &first.request.id)
+                .await
+                .unwrap()
+        );
         put_trigger(&hub, &name, &first).await.unwrap();
         assert_eq!(list_triggers(&hub).await.unwrap(), vec![(name, second)]);
     }

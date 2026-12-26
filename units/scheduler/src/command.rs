@@ -208,13 +208,6 @@ async fn send_trigger_body(hub: &dyn Hub, body: Value) -> Result<Done> {
         Answer::NoAnswer { id } => bail!("no answer for {id}, outcome unknown"),
         Answer::Reply(msg) => {
             let (id, reply) = Reply::of(&msg.body).context("invalid scheduler reply")?;
-            if reply
-                .value
-                .as_ref()
-                .is_some_and(|value| value["outcome"] == "unknown")
-            {
-                return Err(WithValue::new(anyhow!("outcome unknown for {id}"), msg.body).into());
-            }
             if reply.state == State::Refused {
                 let reason = reply.reason.unwrap_or_else(|| "refused".into());
                 return Err(WithValue::new(anyhow!("refused: {reason}"), msg.body).into());

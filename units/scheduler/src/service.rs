@@ -16,7 +16,9 @@ use crate::rules::desired_from_def;
 use crate::runner::{HubSchedulerBackend, SchedulerBackend, SchedulerEngine};
 use crate::schedule::Secs;
 use crate::schema;
-use crate::store::{TimerStore, put_trigger, read_rules_schedules, trigger_accepted};
+use crate::store::{
+    QueuedTrigger, TimerStore, put_trigger, read_rules_schedules, schedule_get, trigger_accepted,
+};
 use crate::wire::{
     LEASE_DOC, RULES_DOC, TRIGGER_DOC_PREFIX, TRIGGER_KIND, TriggerBody, TriggerRequest,
     normalize_instance, secs_to_stamp,
@@ -107,18 +109,10 @@ impl Unit for SchedulerUnit {
 
         let mut guard = self.shared.state.lock().await;
         let hub = ctx.hub.as_ref();
-        let unknown = || {
-            let mut reply = Reply::accepted();
-            reply.value = Some(serde_json::json!({ "outcome": "unknown" }));
-            reply
-        };
         match trigger_accepted(hub, &body.schedule, &req.id).await {
             Ok(true) => return Reply::accepted().repeated(),
             Ok(false) => {}
-            Err(e) => {
-                tracing::warn!(error = %e, "could not read trigger outcome");
-                return unknown();
-            }
+            Err(e) => return Reply::refused(format!("cannot verify trigger {}: {e}", req.id)),
         }
         let snapshot = match read_rules_schedules(hub).await {
             Ok(snapshot) => snapshot,
@@ -133,14 +127,25 @@ impl Unit for SchedulerUnit {
         {
             return Reply::refused("stale: trigger predates schedule registration");
         }
-        match put_trigger(hub, &body.schedule, &req).await {
+        let generation = match schedule_get(hub, &body.schedule).await {
+            Ok(state) => state.map_or(0, |state| state.generation),
+            Err(e) => return Reply::refused(format!("reading schedule generation failed: {e}")),
+        };
+        let entry = QueuedTrigger {
+            request: req,
+            registration: Some(generation),
+        };
+        let id = &entry.request.id;
+        match put_trigger(hub, &body.schedule, &entry).await {
             Ok(_) => {}
             Err(e @ HubError::Unreachable { .. }) => {
                 tracing::warn!(error = %e, "trigger queue write was unanswered");
                 self.shared.wake.notify_one();
-                return match trigger_accepted(hub, &body.schedule, &req.id).await {
+                return match trigger_accepted(hub, &body.schedule, id).await {
                     Ok(true) => Reply::accepted(),
-                    _ => unknown(),
+                    _ => Reply::refused(format!(
+                        "could not confirm enqueue for {id}; outcome unknown"
+                    )),
                 };
             }
             Err(e) => return Reply::refused(format!("queueing trigger failed: {e}")),
@@ -410,7 +415,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::store::{schedule_get, schedule_list, scheduler_hb};
+    use crate::store::{schedule_list, scheduler_hb};
     use crate::wire::{HB_DOC, LEASE_TTL, TICK_KIND, TRIGGER_MAX_AGE, TickEvent, TimerName};
 
     fn fleet_rules_example() -> Value {
@@ -617,6 +622,16 @@ mod tests {
         driver.stop().await.unwrap();
     }
 
+    async fn step_active(unit: &SchedulerUnit, clock: &ScriptedClock) {
+        let mut state = unit.shared.state.lock().await;
+        let active = state.as_mut().unwrap();
+        active
+            .engine
+            .step(&mut active.backend, clock.now().timestamp())
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn delayed_standby_delivery_coalesces_and_removed_schedule_repeats_its_answer() {
         let (memory, clock, reader, _) = seeded_hub().await;
@@ -653,20 +668,46 @@ mod tests {
         };
         let first = request("first", 1);
         let delayed = request("delayed", 2);
+        memory.reads("limited", &[]);
+        let limited = Ctx {
+            unit: "scheduler".into(),
+            hub: Arc::new(memory.connect("limited")),
+        };
+        let failure = standby.request(&limited, &first).await;
+        assert_eq!(failure.state, State::Refused);
+        assert!(failure.reason.unwrap().contains("cannot verify trigger"));
+
         clock.advance(Duration::seconds(1));
         assert_eq!(active.request(&ctx, &first).await.state, State::Accepted);
         let next_second = request("next-second", 3);
         clock.advance(Duration::seconds(1));
         assert_eq!(standby.request(&ctx, &delayed).await.state, State::Accepted);
+        let watch = TimerName::new("watch").unwrap();
+        memory.cut(&crate::wire::schedule_trigger_doc(&watch), 0);
+        let failure = standby.request(&ctx, &next_second).await;
+        assert_eq!(failure.state, State::Refused);
+        assert!(
+            failure
+                .reason
+                .unwrap()
+                .contains("could not confirm enqueue")
+        );
         assert_eq!(
-            active.request(&ctx, &next_second).await.state,
+            standby.request(&ctx, &next_second).await.state,
             State::Accepted
         );
 
-        let watch = TimerName::new("watch").unwrap();
+        let rules = memory.connect("rules");
+        let mut doc = rules.doc_get(RULES_DOC).await.unwrap().unwrap();
+        doc.value["schedules"]["watch"]["at"] = json!(secs_to_stamp(clock.now().timestamp()));
+        doc.value["schedules"]["watch"]["spec"]["grace"] = json!(301);
+        rules
+            .doc_update(RULES_DOC, doc.value, doc.revision)
+            .await
+            .unwrap();
+        step_active(&active, &clock).await;
         assert_eq!(schedule_get(&reader, &watch).await.unwrap().unwrap().seq, 2);
 
-        let rules = memory.connect("rules");
         let mut doc = rules.doc_get(RULES_DOC).await.unwrap().unwrap();
         doc.value["schedules"]
             .as_object_mut()
@@ -676,15 +717,7 @@ mod tests {
             .doc_update(RULES_DOC, doc.value, doc.revision)
             .await
             .unwrap();
-        {
-            let mut state = active.shared.state.lock().await;
-            let active = state.as_mut().unwrap();
-            active
-                .engine
-                .step(&mut active.backend, clock.now().timestamp())
-                .await
-                .unwrap();
-        }
+        step_active(&active, &clock).await;
         assert!(schedule_get(&reader, &watch).await.unwrap().is_none());
         for (unit, req) in [(&active, &first), (&standby, &delayed)] {
             let reply = unit.request(&ctx, req).await;

@@ -13,14 +13,14 @@ use hgl_ai_kit::{Hub, SendReceipt};
 
 use crate::engine::{
     DesiredSchedule, DueOutcome, PendingTick, ScheduleState, build_hb, next_wakeup,
-    reconcile_schedule, step_due, step_manual_trigger,
+    reconcile_schedule, step_accepted_trigger, step_due, step_manual_trigger,
 };
 use crate::rules::{ScheduleDefsSnapshot, desired_from_def};
 use crate::schedule::Secs;
 use crate::schema;
 use crate::store::{
-    Result, StoreError, TimerStore, delete_trigger_if_same, list_triggers, read_rules_schedules,
-    record_trigger_group, trigger_group_taken,
+    QueuedTrigger, Result, StoreError, TimerStore, delete_trigger_if_same, list_triggers,
+    read_rules_schedules, record_trigger_group, trigger_group_taken,
 };
 use crate::wire::{Created, HB_EVERY, Hb, LEASE_REFRESH_EVERY, TimerName, TriggerRequest};
 
@@ -50,7 +50,7 @@ pub trait SchedulerBackend {
     async fn delete_state(&mut self, name: &TimerName) -> Result<()>;
     async fn put_hb(&mut self, hb: &Hb) -> Result<()>;
     async fn list_schedules(&mut self) -> Result<ScheduleDefsSnapshot>;
-    async fn list_triggers(&mut self) -> Result<Vec<(TimerName, TriggerRequest)>>;
+    async fn list_triggers(&mut self) -> Result<Vec<(TimerName, QueuedTrigger)>>;
     async fn clear_trigger(&mut self, _name: &TimerName, _id: &str) -> Result<()> {
         Ok(())
     }
@@ -128,7 +128,7 @@ impl SchedulerBackend for HubSchedulerBackend {
         read_rules_schedules(self.hub.as_ref()).await
     }
 
-    async fn list_triggers(&mut self) -> Result<Vec<(TimerName, TriggerRequest)>> {
+    async fn list_triggers(&mut self) -> Result<Vec<(TimerName, QueuedTrigger)>> {
         Ok(list_triggers(self.hub.as_ref()).await?)
     }
 
@@ -304,16 +304,26 @@ impl SchedulerEngine {
         }
 
         // 4. Evaluate manual triggers.
-        for (name, req) in backend.list_triggers().await? {
+        for (name, entry) in backend.list_triggers().await? {
+            let req = entry.request;
             let Some(st) = states.get_mut(&name) else {
                 backend.clear_trigger(&name, &req.id).await?;
                 continue;
             };
-            if backend.group_taken(st, &req).await? {
+            if entry
+                .registration
+                .is_some_and(|generation| generation != 0 && generation != st.generation)
+                || backend.group_taken(st, &req).await?
+            {
                 backend.clear_trigger(&name, &req.id).await?;
                 continue;
             }
-            if let Some(tick) = step_manual_trigger(st, &req, created, now) {
+            let tick = if entry.registration.is_some() {
+                step_accepted_trigger(st, &req, created, now)
+            } else {
+                step_manual_trigger(st, &req, created, now)
+            };
+            if let Some(tick) = tick {
                 backend.put_state(st).await?;
                 let receipt = backend.publish_tick(&st.name, &tick).await?;
                 if receipt.duplicate {
@@ -530,7 +540,7 @@ mod tests {
             })
         }
 
-        async fn list_triggers(&mut self) -> Result<Vec<(TimerName, TriggerRequest)>> {
+        async fn list_triggers(&mut self) -> Result<Vec<(TimerName, QueuedTrigger)>> {
             Ok(self
                 .hub
                 .inner
@@ -538,7 +548,15 @@ mod tests {
                 .unwrap()
                 .triggers
                 .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        QueuedTrigger {
+                            request: v.clone(),
+                            registration: None,
+                        },
+                    )
+                })
                 .collect())
         }
 

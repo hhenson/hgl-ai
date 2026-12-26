@@ -181,12 +181,6 @@ pub fn reconcile_schedule(
                 st.generation = next_gen.max(1);
                 changed = true;
             }
-            if let Some(registered_at) = desired.registered_at
-                && registered_at != st.created_at
-            {
-                st.created_at = registered_at;
-                changed = true;
-            }
             if st.source != desired.source {
                 st.source = desired.source;
                 changed = true;
@@ -270,14 +264,20 @@ pub fn step_manual_trigger(
     created: Created,
     now: Secs,
 ) -> Option<PendingTick> {
-    if st.pending_tick.is_some() {
-        return None;
-    }
-    if st.took_trigger(&req.id) {
-        return None;
-    }
     let req_at = parse_stamp(&req.at)?.timestamp();
     if st.created_at > 0 && req_at < st.created_at {
+        return None;
+    }
+    step_accepted_trigger(st, req, created, now)
+}
+
+pub(crate) fn step_accepted_trigger(
+    st: &mut ScheduleState,
+    req: &TriggerRequest,
+    created: Created,
+    now: Secs,
+) -> Option<PendingTick> {
+    if st.pending_tick.is_some() || st.took_trigger(&req.id) {
         return None;
     }
     st.last_trigger_id = Some(req.id.clone());
