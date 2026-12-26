@@ -25,11 +25,19 @@ fn binary() -> PathBuf {
 const MODEL: &str = "gpt-5";
 const OTHER: &str = "gpt-5-mini";
 
+#[cfg(target_os = "macos")]
+struct Seatbelt {
+    params: Vec<(String, PathBuf)>,
+    profile: String,
+}
+
 struct Host {
     _dir: tempfile::TempDir,
     root: PathBuf,
     host_file: PathBuf,
     cwd: PathBuf,
+    #[cfg(target_os = "macos")]
+    within: Option<Seatbelt>,
 }
 
 /// What one call of the program gave.
@@ -68,6 +76,8 @@ impl Host {
             root,
             host_file,
             cwd,
+            #[cfg(target_os = "macos")]
+            within: None,
         }
     }
 
@@ -93,9 +103,25 @@ impl Host {
         std::fs::write(&self.host_file, format!("{text}{line}\n")).unwrap();
     }
 
+    fn program(&self) -> Command {
+        #[cfg(target_os = "macos")]
+        if let Some(sb) = &self.within {
+            let mut outer = Command::new("/usr/bin/sandbox-exec");
+            for (key, path) in &sb.params {
+                let mut def = std::ffi::OsString::from(format!("{key}="));
+                def.push(path);
+                outer.arg("-D").arg(def);
+            }
+            outer.args(["-p", &sb.profile]).arg(binary());
+            return outer;
+        }
+        Command::new(binary())
+    }
+
     /// Run the program with `args`, `input` on stdin, and wait for its exit.
     fn call(&self, args: &[&str], input: &[u8]) -> Out {
-        let mut child = Command::new(binary())
+        let mut child = self
+            .program()
             .args(args)
             .arg("--host-file")
             .arg(&self.host_file)
@@ -1445,4 +1471,81 @@ fn refused_calls_accept_broken_pipe_while_checking_exit_and_output() {
     assert_eq!(forget.code, 2, "{}{}", forget.stdout, forget.stderr);
     assert!(forget.stdout.is_empty(), "{}", forget.stdout);
     assert!(forget.stderr.contains("usage"), "{}", forget.stderr);
+}
+
+#[cfg(target_os = "macos")]
+fn confined() -> bool {
+    #[link(name = "sandbox")]
+    unsafe extern "C" {
+        fn sandbox_check(
+            pid: libc::pid_t,
+            op: *const libc::c_char,
+            kind: libc::c_int,
+            ...
+        ) -> libc::c_int;
+    }
+    // SAFETY: null operation, no filter, our own PID.
+    unsafe { sandbox_check(libc::getpid(), std::ptr::null(), 0) == 1 }
+}
+
+/// hgl-ai#6055: after a first binding of a login was forgotten, `sessions/.forgotten` and
+/// `sessions/.ended` exist and cap's Seatbelt profile denies them. A turn for a second
+/// binding still starts and resumes with grants only for the login file and its own directory.
+#[cfg(target_os = "macos")]
+#[test]
+fn seatbelt_allows_a_second_binding_after_a_first_was_forgotten() {
+    if confined() {
+        eprintln!("skipped: already in a sandbox");
+        return;
+    }
+    let mut h = Host::new();
+    let login = h.signed_in("codex-a");
+
+    let first = h.run("codex-a", 1, MODEL, None, "first");
+    assert_eq!(first.code, 0, "{}{}", first.stdout, first.stderr);
+    let forgot = h.request(
+        "forget",
+        json!({"account": "codex-a", "binding": binding(1)}),
+    );
+    assert_eq!(
+        (forgot.code, forgot.result().clone()),
+        (0, json!({"forgotten": true}))
+    );
+    assert!(login.join("sessions/.forgotten").is_dir());
+    assert!(login.join("sessions/.ended").is_dir());
+    assert!(login.join("sessions/.ending").is_dir());
+
+    let dir2 = h.where_("codex-a", 2);
+    assert!(dir2.is_dir());
+
+    h.within = Some(Seatbelt {
+        params: vec![
+            ("LOGINS".into(), h.root.join("logins")),
+            ("LOGIN".into(), login.clone()),
+            ("SESSIONS".into(), login.join("sessions")),
+            ("AUTH".into(), login.join("auth.json")),
+            ("BINDING".into(), dir2.clone()),
+        ],
+        profile: concat!(
+            "(version 1)\n",
+            "(allow default)\n",
+            "(deny file* (subpath (param \"LOGINS\")))\n",
+            "(allow file-read-metadata\n",
+            "  (literal (param \"LOGINS\"))\n",
+            "  (literal (param \"LOGIN\"))\n",
+            "  (literal (param \"SESSIONS\")))\n",
+            "(allow file-read* (literal (param \"AUTH\")))\n",
+            "(allow file-read* file-write* (subpath (param \"BINDING\")))\n",
+        )
+        .into(),
+    });
+
+    let second = h.run("codex-a", 2, MODEL, None, "second");
+    assert_eq!(second.code, 0, "{}{}", second.stdout, second.stderr);
+    let id2 = second.result()["session_id"].as_str().unwrap().to_string();
+    assert!(file(&dir2, &id2).is_file());
+
+    let resumed = h.run("codex-a", 2, MODEL, Some("gpt-5-[impl-demo#12]"), "go on");
+    assert_eq!(resumed.code, 0, "{}{}", resumed.stdout, resumed.stderr);
+    assert_eq!(resumed.result()["session_id"], id2.as_str());
 }

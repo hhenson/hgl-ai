@@ -78,23 +78,31 @@ pub fn id_ok(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+fn check_dir(path: &Path) -> io::Result<()> {
+    match path.symlink_metadata() {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(io::Error::other("invalid session directory")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 // Never let a substituted binding or sessions directory redirect an operation.
+// Checks only what a sandboxed turn uses; `forget` checks its own directories outside.
 fn checked_dir(login: &Path, b: &Binding) -> io::Result<PathBuf> {
     let dir = binding_dir(login, b);
-    for path in [
-        login.join("sessions"),
-        dir.clone(),
-        login.join("sessions/.forgotten"),
-        ended_dir(login),
-    ] {
-        match path.symlink_metadata() {
-            Ok(m) if m.is_dir() => {}
-            Ok(_) => return Err(io::Error::other("invalid session directory")),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+    for path in [login.join("sessions"), dir.clone()] {
+        check_dir(&path)?;
     }
     Ok(dir)
+}
+
+// Checked where `forget` runs, outside the turn's sandbox.
+fn check_forget_dirs(login: &Path) -> io::Result<()> {
+    for path in [login.join("sessions/.forgotten"), ended_dir(login)] {
+        check_dir(&path)?;
+    }
+    Ok(())
 }
 
 pub fn prepare(login: &Path, b: &Binding) -> io::Result<PathBuf> {
@@ -266,6 +274,7 @@ pub struct Exported {
 /// form: its session file. Nothing of the session changes.
 pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Exported, Refusal> {
     let dir = checked_dir(login, b).map_err(|e| Refusal::io("binding", e))?;
+    check_dir(&login.join("sessions/.forgotten")).map_err(|e| Refusal::io("binding", e))?;
     if forgotten(login, b, session)
         && read_tag(&dir).is_none_or(|t| t.name != session && t.id != session)
     {
@@ -413,6 +422,8 @@ pub fn import(
     };
     // Check the serialized tag size before mutating the binding.
     let encoded = encode_tag(&tag).map_err(|e| Refusal::new("not-accepted", e.to_string()))?;
+    check_dir(&login.join("sessions/.forgotten"))
+        .map_err(|e| Refusal::io("the forgotten mark", e))?;
     let dir = prepare(login, b).map_err(|e| Refusal::io("the binding's directory", e))?;
 
     let mut day = dir.clone();
@@ -818,6 +829,7 @@ fn remove(at: &OwnedFd, name: impl Arg + Copy) -> io::Result<()> {
 /// stay until [`expire`] deletes them. `false`: there was nothing to forget.
 pub fn forget(login: &Path, b: &Binding, kept: bool, now: DateTime<Utc>) -> io::Result<bool> {
     let dir = checked_dir(login, b)?;
+    check_forget_dirs(login)?;
     if std::fs::symlink_metadata(&dir).is_err() {
         return Ok(false);
     }
@@ -1370,6 +1382,31 @@ mod tests {
         assert!(prepare(login, &b).is_err());
         assert!(forget(login, &b, true, at(0)).is_err());
         assert_eq!(other.read_dir().unwrap().count(), 0);
+    }
+
+    /// hgl-ai#6055: a start checks only `sessions` and its own binding directory, while
+    /// `forget` checks `sessions/.forgotten` and `sessions/.ended` outside the sandbox.
+    #[test]
+    fn forget_checks_forgotten_and_ended_dirs_while_prepare_and_resume_leave_them_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let other = root.path().join("other");
+        private_dir(&other).unwrap();
+        let b = binding();
+        let tag = import(login, &b, BUNDLE, Level::Full, "m", "1", "m").unwrap();
+        let dir = binding_dir(login, &b);
+
+        for name in [".forgotten", ".ended"] {
+            let path = login.join("sessions").join(name);
+            symlink(&other, &path).unwrap();
+            assert_eq!(prepare(login, &b).unwrap(), dir);
+            assert_eq!(resume(login, &b, &dir, &tag.name, "m").unwrap(), tag.id);
+            assert!(forget(login, &b, true, at(0)).is_err(), "{name}");
+            assert!(dir.exists(), "{name}");
+            fs::remove_file(&path).unwrap();
+        }
+        assert_eq!(other.read_dir().unwrap().count(), 0);
+        assert!(forget(login, &b, true, at(0)).unwrap());
     }
 
     #[test]
