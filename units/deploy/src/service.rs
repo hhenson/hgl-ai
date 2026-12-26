@@ -392,6 +392,57 @@ impl Deploy {
         Ok(None)
     }
 
+    // After a restore, the agent still drains the outbox of an ended order.
+    // Name its repair even while another host has the flight.
+    async fn pin_repairs(
+        &self,
+        h: &dyn Hub,
+        p: &mut Plan,
+        hosts: &Hosts,
+    ) -> Result<Option<String>> {
+        let pending: Vec<_> = p
+            .flight
+            .iter()
+            .chain(p.ended.values())
+            .filter_map(|f| {
+                let op = f.op();
+                let r = hosts.get(&op.host)?.units.get(&op.unit)?;
+                (r.pending.as_deref() == Some(f.id())
+                    && r.build != op.build
+                    && !p.health.missing(&op.host))
+                .then_some((f, r))
+            })
+            .collect();
+        if pending.is_empty() {
+            return Ok(None);
+        }
+        let rules = self.schemas.doc(h, RULES, "doc.rules.v2").await?;
+        let now = stamp(h);
+        let mut blocked = None;
+        for (f, r) in pending {
+            let op = f.op();
+            let why = match rollback_pin(&rules.value, f, r, &now)? {
+                RollbackPin::Conflict => "a manual pin conflicts with the restored build",
+                RollbackPin::Set(_) if r.refused_pins > 0 => "rules refuse its pin",
+                _ => continue,
+            };
+            // One command per unit. The active flight takes precedence.
+            let pin = ways::pin(&op.unit, &op.prior, &f.prior_build, &now);
+            if blocked.is_none()
+                && p.flight
+                    .as_ref()
+                    .is_none_or(|active| active.op().host == op.host)
+            {
+                blocked = Some(format!(
+                    "{} was rolled back on {}, and {why}. `{pin}` sets the restored pin",
+                    op.unit, op.host
+                ));
+            }
+            p.ways.entry(op.unit.clone()).or_insert(pin);
+        }
+        Ok(blocked)
+    }
+
     async fn round(&self, h: &dyn Hub, p: &mut Plan) -> Result<()> {
         if let Some(path) = &self.options.file {
             p.take_settings(path);
@@ -424,6 +475,7 @@ impl Deploy {
         p.settle_ended(&hosts, &unreadable);
         p.take_lost(&hosts, &stamp(h));
         p.drop_ends(h).await?;
+        let pin_block = self.pin_repairs(h, p, &hosts).await?;
         ensure!(
             unreadable.is_empty(),
             "unreadable host reports for {}",
@@ -485,7 +537,7 @@ impl Deploy {
                 return Ok(());
             }
             if !past && p.ended.contains_key(&op.host) {
-                p.blocked = p.away(&op.host);
+                p.blocked = pin_block.or_else(|| p.away(&op.host));
                 return Ok(());
             }
             if !past && r.state == State::Broken {
@@ -498,27 +550,13 @@ impl Deploy {
                 );
             }
             if !past {
-                p.blocked = None;
+                p.blocked = pin_block;
                 if p.health.missing(&op.host) {
                     p.blocked = Some(format!(
                         "{} does not report, `{end}` ends its order for {}",
                         op.host, op.unit
                     ));
                     p.ways.insert(op.unit.clone(), end);
-                } else if r.pending.as_deref() == Some(f.id()) && r.build != op.build {
-                    let rules = self.schemas.doc(h, RULES, "doc.rules.v2").await?;
-                    let now = stamp(h);
-                    let why = match rollback_pin(&rules.value, f, r, &now)? {
-                        RollbackPin::Conflict => "a manual pin conflicts with the restored build",
-                        RollbackPin::Set(_) if r.refused_pins > 0 => "rules refuse its pin",
-                        _ => return Ok(()),
-                    };
-                    let pin = ways::pin(&op.unit, &op.prior, &f.prior_build, &now);
-                    p.blocked = Some(format!(
-                        "{} was rolled back on {}, and {why}. `{pin}` sets the restored pin",
-                        op.unit, op.host
-                    ));
-                    p.ways.insert(op.unit.clone(), pin);
                 }
                 return Ok(());
             }
@@ -920,6 +958,7 @@ impl Deploy {
         if let Some(e) = stalled {
             return Err(e);
         }
+        p.blocked = pin_block;
         Ok(())
     }
 }

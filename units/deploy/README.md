@@ -207,7 +207,8 @@ Where rules refuse the pin of a roll-back, the flight stays open and the agent a
 again. After a lost reply it reuses the request ID while the rules revision is unchanged.
 A newer manual pin of another image stays in place and leaves the order pending.
 For either a refusal or a conflict, `blocked` names the cause and `ways` gives the
-`hgl-ai rules set pins.UNIT` command. Check the manual decision before replacing it.
+`hgl-ai rules set pins.UNIT` command. The command remains in `deploy status --stalled`
+when a restore moves the order to `ended`. Check the manual decision before replacing it.
 The agent goes on once the active pin names the restored version and build.
 
 Before downgrading rules, check `hgl-ai deploy status --json` for each host's

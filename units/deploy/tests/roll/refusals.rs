@@ -73,10 +73,20 @@ fn pin_calls(hub: &MemoryHub) -> Vec<String> {
 
 async fn ended(f: &Fleet, p: &Plan) {
     let r = record(f).await;
-    assert_eq!(r["completed"], p.flight.as_ref().unwrap().id());
+    let order = p.ended.get("demo").or(p.flight.as_ref()).unwrap();
+    assert_eq!(r["completed"], order.id());
     assert!(r["pending"].is_null());
     assert_eq!(rolled_back(f), 1);
-    assert!(f.tick().await.flight.is_none());
+    let settled = f.tick().await;
+    assert!(settled.ended.is_empty());
+    assert!(settled.flight.is_none());
+    // A failed build may still have an override, but its pin needs no repair.
+    assert!(
+        settled
+            .ways
+            .get("builder")
+            .is_none_or(|way| !way.starts_with("hgl-ai rules set pins."))
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -279,11 +289,14 @@ async fn repair(f: &Fleet, shown: &Plan, local: &Fake) {
         .await
         .unwrap();
     let set = &status["set"];
-    let way = set["ways"]["builder"].as_str().unwrap();
+    let way = set["ways"]["builder"].as_str().expect("missing pin repair");
     assert!(set["blocked"].as_str().unwrap().contains(way));
     let value = way.strip_prefix("hgl-ai rules set pins.builder '").unwrap();
     let (pin, _) = value.split_once('\'').unwrap();
-    set_pin(f, serde_json::from_str(pin).unwrap()).await;
+    let pin: Value = serde_json::from_str(pin).unwrap();
+    assert_eq!(pin["version"], OLD);
+    assert_eq!(pin["build"], BASE);
+    set_pin(f, pin).await;
     f.apply(shown, local).await.unwrap();
     ended(f, shown).await;
 }
@@ -296,7 +309,17 @@ async fn the_pin_that_deploy_status_names_ends_the_roll_back() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn status_names_the_repair_for_a_manual_conflict_before_any_request() {
+async fn a_refused_pin_can_be_repaired_after_the_flight_is_lost() {
+    let (f, running, _, local, _) = refused().await;
+    ways::lose_the_flight(&f).await;
+    let shown = f.tick().await;
+    assert!(shown.ended.contains_key("demo"));
+    assert!(shown.blocked.as_ref().unwrap().contains("rules refuse"));
+    repair(&f, &shown, &local).await;
+    running.stop().await.unwrap();
+}
+
+async fn manual_conflict() -> (Fleet, hgl_ai_kit::Running, Plan, Fake, Value) {
     let (f, running, p, mut local) = rollback().await;
     local.answer = Some(Default::default());
     let manual = json!({"version":OLD,"build":BUILD,"reason":"hold","by":"owner","at":BOOT});
@@ -313,10 +336,55 @@ async fn status_names_the_repair_for_a_manual_conflict_before_any_request() {
     assert!(pin_calls(&f.memory.as_ref().unwrap().0).is_empty());
     assert_eq!(record(&f).await["pending"], p.flight.as_ref().unwrap().id());
     assert_eq!(rolled_back(&f), 0);
+    (f, running, p, local, manual)
+}
+
+#[tokio::test(start_paused = true)]
+async fn status_names_the_repair_for_a_manual_conflict_before_any_request() {
+    let (f, running, _, local, manual) = manual_conflict().await;
     let shown = f.tick().await;
     let rules = f.hub("rules").doc_get(RULES).await.unwrap().unwrap();
     assert_eq!(rules.value["pins"]["builder"], manual);
     assert!(shown.blocked.as_ref().unwrap().contains("manual pin"));
     repair(&f, &shown, &local).await;
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn restoring_the_set_without_the_flight_keeps_the_pin_repair() {
+    let (f, running, p, local, manual) = manual_conflict().await;
+    ways::lose_the_flight(&f).await;
+    let restored = f.tick().await;
+    assert!(restored.flight.is_none());
+    let id = p.flight.as_ref().unwrap().id();
+    assert_eq!(restored.ended["demo"].id(), id);
+    tokio::select! {
+        r = f.apply(&restored, &local) => r.unwrap(),
+        _ = f.answer("rules", SET_RULE, Value::Null) => panic!("asked over the pin"),
+    }
+    let shown = f.tick().await;
+    assert_eq!(shown.ended["demo"].id(), id);
+    assert_eq!(record(&f).await["pending"], id);
+    assert_eq!(rolled_back(&f), 0);
+    assert!(pin_calls(&f.memory.as_ref().unwrap().0).is_empty());
+    let h = f.hub("rules");
+    assert_eq!(
+        h.doc_get(RULES).await.unwrap().unwrap().value["pins"]["builder"],
+        manual
+    );
+    repair(&f, &shown, &local).await;
+
+    // Leave the repaired builder pin in place and let this host take another order.
+    let mut rules = h.doc_get(RULES).await.unwrap().unwrap();
+    rules.value["pins"]
+        .as_object_mut()
+        .unwrap()
+        .remove("deploy");
+    h.doc_update(RULES, rules.value, rules.revision)
+        .await
+        .unwrap();
+    let next = f.tick().await.flight.unwrap();
+    assert_eq!(next.op().unit, "deploy");
+    assert_eq!(next.op().host, "demo");
     running.stop().await.unwrap();
 }

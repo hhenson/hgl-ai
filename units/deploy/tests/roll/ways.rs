@@ -221,7 +221,7 @@ async fn an_install_may_take_twice_the_time_of_one_call_of_the_helper() {
     running.stop().await.unwrap();
 }
 
-async fn lose_the_flight(f: &Fleet) {
+pub(super) async fn lose_the_flight(f: &Fleet) {
     let h = f.hub("deploy");
     let (mut set, rev) = Plan::load(h).await.unwrap();
     assert!(set.flight.take().is_some());
