@@ -254,32 +254,85 @@ async fn an_attempt_that_reads_stays_beside_a_bad_ask() -> Result<()> {
 }
 
 /// The drop waits for the push to be settled, and then the document is lost: the attempt,
-/// or the drop itself.
+/// or the drop itself. The saved drop can also be there only as a value that was kept beside
+/// its document: that is of another ask ("other", and "legacy" where the renewal itself keeps
+/// the row there), or is not JSON.
 #[tokio::test]
 async fn an_ask_whose_drop_was_pending_does_not_come_back() -> Result<()> {
-    for lost_attempt in [true, false] {
-        let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    const ARCHIVE: &str = "doc.lander.dropped.demo.drop-1";
+    for (lost_attempt, kept) in [
+        (true, ""),
+        (false, ""),
+        (true, "other"),
+        (false, "other"),
+        (true, "not JSON"),
+        (false, "not JSON"),
+        (true, "legacy"),
+    ] {
+        let case = format!("{lost_attempt} {kept}");
+        let (mut fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
         left_open(&fleet, &hub, false).await?;
         let main = fleet.on(MAIN).await?;
+        let mut row = Value::Null;
         let (at, _) = edit(&fleet, |value| {
+            // The operator's drop is saved in the same write.
+            row = json!({"by":"drop-1","ask":value["asks"][0]});
             if lost_attempt {
-                value["dropping"] = value["asks"][0].clone();
                 value["attempt"]["mark"] = json!(7);
-            } else {
-                value["dropping"] = json!(7);
-                // The operator's drop is saved in the same write.
-                value["drops"] = json!([{"by":"drop-1","ask":value["asks"][0]}]);
+            }
+            if lost_attempt && kept.is_empty() {
+                value["dropping"] = value["asks"][0].clone();
+                return;
+            }
+            value["dropping"] = json!(7);
+            value["drops"] = match kept {
+                "" => json!([row]),
+                _ => json!(7),
+            };
+            if kept == "legacy" {
+                value["dropped"] = row.clone();
             }
         })
         .await?;
+        let own = fleet.hub("lander");
+        if kept == "other" || kept == "not JSON" {
+            use sha2::{Digest, Sha256};
+            let digest = format!("{:x}", Sha256::digest(row.to_string()));
+            let copy = format!("doc.lander.unread.dropped.demo.drop-1.{}", &digest[..16]);
+            own.doc_create(&copy, row.clone()).await?;
+        }
+        if kept == "not JSON" {
+            owed::garble(&mut fleet, ARCHIVE).await?;
+        } else if !kept.is_empty() {
+            let mut other = row.clone();
+            other["ask"]["pr"] = json!(36);
+            own.doc_create(ARCHIVE, other).await?;
+        }
         let (lander, running) = fleet.start(fleet.site()).await?;
         done(renewal(&fleet, at).await?);
-        assert_eq!(attempt_of(&hub).is_null(), lost_attempt);
+        assert_eq!(attempt_of(&hub).is_null(), lost_attempt, "{case}");
         retried(&fleet, &lander, &hub, &idle, emptied).await;
         assert_eq!(fleet.on(MAIN).await?, main);
-        assert!(stated(&hub, LANDED).is_empty());
+        assert!(stated(&hub, LANDED).is_empty(), "{case}");
         // The operator's own record tells of the drop.
-        assert!(refused(&hub).is_empty());
+        assert!(refused(&hub).is_empty(), "{case}");
+        running.stop().await?;
+        drop(lander);
+        if kept != "legacy" {
+            continue;
+        }
+        // Only the accepted request still names the ask.
+        fleet.clock.advance(seconds(600));
+        let (at, _) = edit(&fleet, |value| {
+            for part in ["asks", "attempt", "drops"] {
+                value[part] = json!(7);
+            }
+        })
+        .await?;
+        let (_lander, running) = fleet.start(fleet.site()).await?;
+        done(renewal_by(&fleet, "renew-2", at, &receiver(&fleet)?).await?);
+        assert!(stated(&hub, LANDED).is_empty(), "{case}");
+        assert!(refused(&hub).is_empty(), "{case}");
         running.stop().await?;
     }
     Ok(())

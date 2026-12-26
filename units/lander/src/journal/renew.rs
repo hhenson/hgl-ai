@@ -1455,8 +1455,8 @@ impl Sorter<'_> {
 
     /// What operators dropped, and what each `set-aside` answered. A document that does not
     /// read shows no drop: it stays, and `unread` names it. Its answer counts all the same where
-    /// the override is named, as that names the attempt and needs nothing of the ask. So does
-    /// that of an old value which was kept beside such a document.
+    /// the override is named, as that names the attempt and needs nothing of the ask. An old
+    /// value which was kept beside such a document shows both in the same way.
     async fn drops(
         &self,
         raw: &Value,
@@ -1505,6 +1505,7 @@ impl Sorter<'_> {
                     if of.is_ok_and(|of| unread::is_kept(&key, &of, &doc.value)) {
                         let own = doc.value["by"] == by;
                         asides.extend(own.then(|| doc.value["aside"].clone()));
+                        drops.extend(known(&doc.value, by));
                         continue;
                     }
                     "its name is not that of its value".to_owned()
@@ -1513,7 +1514,9 @@ impl Sorter<'_> {
                 Err(e) => return Err(e.into()),
             };
             tracing::warn!(repo = self.repo, document = key, %why, "old copy not read");
-            unread.push(format!("{key}, an old copy which shows no decision: {why}"));
+            unread.push(format!(
+                "{key}, an old copy which shows no drop and no decision: {why}"
+            ));
         }
         Ok((drops, asides))
     }

@@ -106,7 +106,7 @@ impl Hub for Garbled {
 }
 
 /// From now on the document is there and cannot be read.
-async fn garble(fleet: &mut Fleet, name: &'static str) -> Result<()> {
+pub(super) async fn garble(fleet: &mut Fleet, name: &'static str) -> Result<()> {
     fleet.hub("lander").doc_create(name, json!("text")).await?;
     let none: Connect = Box::new(|who: &str| -> Arc<dyn Hub> { unreachable!("{who}") });
     let plain = std::mem::replace(&mut fleet.connect, none);
