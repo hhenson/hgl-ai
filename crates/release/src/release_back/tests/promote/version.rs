@@ -16,11 +16,9 @@ use super::super::super::port::BoxFuture;
 #[cfg(feature = "integration-tests")]
 use super::super::super::promote::PassOutcome;
 use super::super::super::store::ReleaseStore;
-#[cfg(feature = "integration-tests")]
-use super::super::super::version::supersede;
 use super::super::super::version::{
     PublicationProof, ReleaseRun, VersionOpts, VersionOutcome, VersionPublicPort, VersionRecord,
-    publish_pass,
+    publish_pass, supersede,
 };
 #[cfg(feature = "integration-tests")]
 use super::super::run_git;
@@ -431,6 +429,58 @@ async fn release_pass_honours_the_reservation_and_rechecks_the_requested_version
             .to_string()
             .contains("different bump")
     );
+}
+
+#[tokio::test]
+async fn an_unlanded_patch_remains_resumable_after_refused_supersession() {
+    use super::super::super::{port::providers_from_settings, store::MemoryReleaseStore};
+    use crate::forge::version_only::{Part, Scheme, Source, VersionConfig};
+
+    let opts = VersionOpts {
+        repo: "alpha",
+        owner: OWNER,
+        holder: "supersede-test",
+        branch: "main",
+        now: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+    };
+    let port = ScriptedVersion::new(opts.now);
+    // No fork endpoint configured. Refusal must precede the fork lease.
+    let fork = providers_from_settings(&crate::testutil::settings(), None, None).fork;
+    let store = MemoryReleaseStore::new();
+    let config = VersionConfig {
+        source: None,
+        scheme: Scheme::Semver,
+        tag: "v{version}".into(),
+        sources: vec![Source::File {
+            path: "VERSION".into(),
+        }],
+    };
+    let patch = || {
+        let tags = port.tags.lock().unwrap();
+        config
+            .next(
+                "1.2.3",
+                tags.keys().map(String::as_str),
+                opts.now.date_naive(),
+                Some(Part::Patch),
+            )
+            .unwrap()
+    };
+    let plan: VersionRecord = serde_json::from_value(serde_json::json!({
+        "name": opts.repo, "base": "a".repeat(40), "current": "1.2.3",
+        "next": patch(), "tag": "v1.2.4", "head": null, "pr": null, "landed": null,
+        "revision": 1, "created": opts.now, "merge_targets": [], "tag_intent": false, "tagged": false
+    })).unwrap();
+    let rev = store.save_version(opts.repo, &plan, 0).await.unwrap();
+    let result = supersede(&fork, &store, &port, &opts, "1.2.4").await;
+
+    // With main and tags unchanged, this number is still the next patch.
+    // The bump must find the original unfinished intent at the same revision.
+    assert_eq!(patch(), "1.2.4");
+    let saved = store.load_version(opts.repo).await.unwrap().unwrap();
+    assert_eq!(saved, (plan, rev));
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("has not landed"), "{err}");
 }
 
 #[tokio::test]
