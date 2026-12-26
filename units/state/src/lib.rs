@@ -116,6 +116,7 @@ struct Event<'a> {
     admitted: Vec<Value>,
     request: Result<Option<requests::Request>, ()>,
     confirmed_ready: Option<PendingReady>,
+    moved_comments: Vec<(u64, Task, Task)>,
 }
 impl<'a> Event<'a> {
     fn new(m: &'a Message, at: String) -> Self {
@@ -131,6 +132,7 @@ impl<'a> Event<'a> {
             admitted: Vec::new(),
             request: Ok(None),
             confirmed_ready: None,
+            moved_comments: Vec::new(),
         };
         if pipeline::is_result(event.kind) {
             event.request = requests::Request::read(&event);
@@ -633,8 +635,7 @@ struct Picture {
     dirty: BTreeSet<String>,
     // The last event that a full read left out.
     last_excluded: Option<Value>,
-    // The picture as it was before the first event of each pull request that
-    // had no owner then, by place.
+    // Pictures from before events missing a PR owner or build source, by place.
     #[serde(skip)]
     points: Vec<late::Point>,
     // Too far back in a full read for such a copy.
@@ -656,7 +657,7 @@ struct Picture {
     #[serde(skip)]
     threads: BTreeMap<Task, Arc<thread::Thread>>,
     #[serde(with = "saved::pairs")]
-    running: BTreeMap<(String, String), Task>,
+    running: BTreeMap<(String, String), BTreeSet<Task>>,
     usual: usual::Usual,
     #[serde(skip)]
     days: days::Days,
@@ -700,11 +701,18 @@ impl Picture {
         // NOTE has one stream across all tasks. An ID can be admitted
         // before its place is known, so check both identities independently.
         let mut places = BTreeSet::new();
+        let mut retry_origin = None;
         for note in &mut notes {
-            // Only the matching seat and turn can complete inbox evidence.
-            // An unrelated end must not borrow the original admissions.
-            if let Some((key, evidence)) = self.inbox.get(text(&note["id"])) {
-                if task.is_some() || *key != turn_key(e) {
+            let id = text(&note["id"]);
+            let delivery = self.deliveries.get(id);
+            // A retry can take part of one saved row. Every note must come
+            // from that first turn, even when other notes are still waiting.
+            let origin = delivery.and_then(|d| d.retry_origin(e));
+            if *retry_origin.get_or_insert(origin) != origin {
+                return None;
+            }
+            if let Some((key, evidence)) = self.inbox.get(id) {
+                if task.is_some() || (*key != turn_key(e) && origin.is_none()) {
                     return None;
                 }
                 evidence.complete(note)?;
@@ -718,7 +726,6 @@ impl Picture {
                 return None;
             }
             let kind = text(&note["kind"]);
-            let delivery = self.deliveries.get(id);
             let decision = e.kind == "evt.coordinator.decision";
             if decision && let Some(delivery) = delivery {
                 delivery.check_decision(e, kind)?;
@@ -779,7 +786,7 @@ impl Picture {
             if e.kind == "evt.bridge.turn"
                 && let Some(delivery) = self.deliveries.get_mut(id)
             {
-                delivery.turn = Some(text(&e.b["id"]).into());
+                delivery.observe_turn(e);
             }
             if (kind.is_empty() || directed(kind))
                 && let Some(recipient) = Recipient::read(e, note)
@@ -933,18 +940,25 @@ impl Picture {
         // A completion need only name the work. The earlier progress
         // or start already associated it with the task.
         match e.kind {
-            "evt.builder.progress" | "evt.tester.progress" => {
-                if let Some(t) = e.task() {
-                    self.running
-                        .insert((e.unit.into(), text(&e.b["work"]["id"]).into()), t);
-                }
-            }
-            "evt.tester.run" => {
+            "evt.tester.run" if e.b["event"] == "ended" => {
                 let key = (e.unit.into(), text(&e.b["run"]).into());
-                if e.b["event"] == "ended" {
-                    tasks.extend(self.running.remove(&key));
-                } else if let Some(t) = e.task() {
-                    self.running.insert(key, t);
+                tasks.extend(self.running.remove(&key).into_iter().flatten());
+            }
+            "evt.builder.progress" | "evt.tester.progress" | "evt.tester.run" => {
+                // A PR can change hands between start, progress and end.
+                // Remember every task that displays this work.
+                let id = if e.kind == "evt.tester.run" {
+                    &e.b["run"]
+                } else {
+                    &e.b["work"]["id"]
+                };
+                for t in &tasks {
+                    if e.task().as_ref() == Some(t) || self.table.current(t, e) {
+                        self.running
+                            .entry((e.unit.into(), text(id).into()))
+                            .or_default()
+                            .insert(t.clone());
+                    }
                 }
             }
             "evt.builder.built"
@@ -954,7 +968,10 @@ impl Picture {
                 // A not-run attempt is no longer running. An explicit
                 // replacement still identifies its outstanding work wait
                 // even if neither a PR nor a base commit was supplied.
-                if let Some(id) = e.b["replaces"].as_str() {
+                for id in [&e.b["replaces"], &e.b["retry_of"]]
+                    .into_iter()
+                    .filter_map(Value::as_str)
+                {
                     let repo = e.about["repo"].as_str().or(e.b["repo"].as_str());
                     for (t, work) in &self.work {
                         if repo == Some(t.repo.as_str()) && work.waiting_on(id) {
@@ -966,7 +983,8 @@ impl Picture {
                     .into_iter()
                     .filter_map(Value::as_str)
                 {
-                    tasks.extend(self.running.remove(&(e.unit.to_owned(), id.to_owned())));
+                    let key = (e.unit.to_owned(), id.to_owned());
+                    tasks.extend(self.running.remove(&key).into_iter().flatten());
                 }
             }
             _ => {}
@@ -988,6 +1006,22 @@ impl Picture {
             {
                 self.usual.add(&t.repo, step, e);
             }
+        }
+        // Transfer the whole revision before merging a delayed creation
+        // or publishing its parent review. Republish each old thread once.
+        let mut sources = BTreeSet::new();
+        for (id, from, to) in &e.moved_comments {
+            if let Some(source) = self.threads.get_mut(from)
+                && let Some(piece) = Arc::make_mut(source).comments.remove(id)
+            {
+                sources.insert(from.clone());
+                let target = self.threads.entry(to.clone()).or_default();
+                Arc::make_mut(target).comments.insert(*id, piece);
+            }
+        }
+        for t in sources {
+            let thread = self.threads.get_mut(&t).unwrap();
+            Arc::make_mut(thread).publish(&t, e, &mut changes);
         }
         for t in tasks {
             let work = Arc::make_mut(self.work.entry(t.clone()).or_default());
@@ -1254,9 +1288,9 @@ async fn replay(
             reading.step("events searched for links", n, total).await;
             // The fold takes an ID once.
             if ids.insert(msg.env.id.as_str()) && *applied {
-                picture
-                    .table
-                    .discover(&Event::new(msg, at.clone()), &mut heads);
+                let event = Event::new(msg, at.clone());
+                picture.fleet.requests.discover(&event);
+                picture.table.discover(&event, &mut heads);
             }
         }
         let mut rediscover = false;
@@ -1498,9 +1532,11 @@ impl Projector {
     // Whether the event is folded onto the picture as it is, with no more read.
     fn follows(slot: Option<&Picture>, msg: &Message) -> bool {
         slot.is_some_and(|p| {
+            let event = Event::new(msg, String::new());
             msg.place.seq > p.through
                 && disposition(msg).is_none()
-                && !p.table.needs_discovery(&Event::new(msg, String::new()))
+                && p.fleet.requests.late_source(&event).is_none()
+                && !p.table.needs_discovery(&event)
         })
     }
 

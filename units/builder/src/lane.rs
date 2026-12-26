@@ -903,7 +903,7 @@ impl Lane {
         let cold = request::asked_body(&record["asked"])["cold"] == true
             || request::asked_body(&record["asked"])["measurement"] == true
             || record["replaces"].is_string();
-        let (build, slot, slot_reason) = self.select_build_slot(dir, id, cold)?;
+        let (build, slot, slot_reason) = self.select_build_slot(&dir, id, cold)?;
         let tmp = format!("{dir}/tmp/{id}");
         self.prepare_tree(&build, &tmp)?;
         let ws = Workspace {
