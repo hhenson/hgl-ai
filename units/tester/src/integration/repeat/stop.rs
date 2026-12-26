@@ -167,6 +167,60 @@ async fn a_stop_keeps_the_lock_until_the_takeover_has_ended() {
     assert!(records.dead().unwrap().is_empty());
 }
 
+/// A stop during startup cleanup holds the root until the scratch can be reused.
+#[tokio::test]
+async fn a_stop_keeps_the_lock_until_startup_scratch_cleanup_has_ended() {
+    use crate::lock::FileLock;
+    use tokio::sync::oneshot;
+
+    let e = Examples::new();
+    let p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "host": "test-a",
+        "root": dir.path(),
+        "scratch": scratch.path(),
+        "scratch_free_gib": 0,
+    });
+    let (signal, signals) = futures::channel::mpsc::unbounded();
+    let (reached, cleanup) = oneshot::channel();
+    let (release, resume) = oneshot::channel();
+    let granted = |cfg| -> anyhow::Result<Lane> {
+        let mut lane = Lane::new(cfg)?;
+        lane.place(GATE_RUN)?.expect("configured scratch");
+        *lane.before_startup_clear.get_mut().unwrap() = Some(Box::new(move || {
+            reached.send(()).unwrap();
+            let _ = resume.blocking_recv();
+        }));
+        Ok(lane)
+    };
+    let served = crate::cli::serve_lane(
+        p.connect("tester"),
+        serde_json::from_value(cfg.clone()).unwrap(),
+        signals,
+        granted,
+    );
+    tokio::pin!(served);
+    tokio::select! {
+        cleanup = cleanup => cleanup.unwrap(),
+        done = &mut served => panic!("serve ended before scratch cleanup: {:?}", done.err()),
+    }
+    signal.unbounded_send(()).unwrap();
+    assert!(futures::poll!(&mut served).is_pending());
+    let lock = dir.path().join("tester.lock");
+    assert!(FileLock::try_lock(&lock).unwrap().is_none());
+
+    release.send(()).unwrap();
+    let done = served.await.unwrap();
+    assert_eq!(done.value, json!({"stopped":true}));
+    let _successor_lock = FileLock::try_lock(&lock).unwrap().unwrap();
+    assert!(scratch.path().read_dir().unwrap().next().is_none());
+    let successor = Lane::new(serde_json::from_value(cfg).unwrap()).unwrap();
+    let fresh = successor.place(GATE_RUN).unwrap().unwrap();
+    assert!(fresh.dir().is_dir());
+}
+
 /// What the kit is given while another tester has the lock, and after it.
 #[tokio::test]
 async fn a_standby_is_given_health_alone_until_it_is_opened() {

@@ -219,7 +219,7 @@ pub(crate) async fn serve_lane(
     }
     .await;
     // Keep tester.lock until any work dispatched before the error has ended,
-    // and a takeover that a stop interrupted.
+    // including takeover and scratch cleanup from an interrupted start.
     worker.shutdown().await;
     drop(lock);
     served?;

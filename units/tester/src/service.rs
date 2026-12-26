@@ -548,9 +548,8 @@ pub struct Worker {
     // including any interval where the write's outcome is unknown.
     // Startup restores these reservations from the leaders before serving.
     intake: Arc<tokio::sync::Mutex<BTreeSet<String>>>,
-    // Held while the launch records of an earlier process are taken over. That
-    // work goes on when the start that began it is dropped.
-    takeover: Arc<tokio::sync::Mutex<()>>,
+    // Held by blocking startup work, which can outlive the start future.
+    startup: Arc<tokio::sync::Mutex<()>>,
     discovery: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     binding_reads: Arc<tokio::sync::Semaphore>,
     binding_retries: Arc<Mutex<tokio::task::JoinSet<()>>>,
@@ -596,7 +595,7 @@ impl Worker {
             line: Arc::new(tokio::sync::watch::channel(Default::default()).0),
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             intake: Default::default(),
-            takeover: Default::default(),
+            startup: Default::default(),
             discovery: Default::default(),
             binding_reads: Arc::new(tokio::sync::Semaphore::new(request::MAX_READS)),
             binding_retries: Default::default(),
@@ -608,21 +607,21 @@ impl Worker {
     }
     pub async fn start(&self, h: Bus) -> Result<()> {
         self.check_identity(h.as_ref())?;
-        let launcher = self.lane.launcher.clone();
-        let held = self.takeover.clone().lock_owned().await;
-        let survey = tokio::task::spawn_blocking(move || {
+        let lane = self.lane.clone();
+        let held = self.startup.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
             let _held = held;
-            launcher.take_over()
+            let survey = lane.launcher.take_over()?;
+            ensure!(
+                survey.live == 0 && survey.unproven.is_empty(),
+                "cap takeover incomplete, retaining run claims (records {}): {RECOVERY}",
+                survey.kept.join(" ")
+            );
+            // What a kill left: the commands of those runs have ended.
+            lane.clear_scratch(None);
+            Ok::<(), anyhow::Error>(())
         })
         .await??;
-        ensure!(
-            survey.live == 0 && survey.unproven.is_empty(),
-            "cap takeover incomplete, retaining run claims (records {}): {RECOVERY}",
-            survey.kept.join(" ")
-        );
-        // What a kill left: the commands of those runs have ended.
-        let lane = self.lane.clone();
-        tokio::task::spawn_blocking(move || lane.clear_scratch(None)).await?;
         // This tester has the root alone and no run has begun, so a lock file that nobody
         // holds is what a stop left, also of a run whose directory is gone.
         if let Err(e) = self.lane.live.others() {
@@ -774,8 +773,8 @@ impl Worker {
             tracing::error!(%e, "request discovery failed");
         }
     }
-    /// End what is left, as not run. A takeover that has begun ends first: until then
-    /// it holds launch records, and another tester could not start (hgl-ai#4642).
+    /// End what is left, as not run. Wait for startup to finish with the former
+    /// tester's launch records and scratch before releasing the root.
     pub async fn shutdown(&self) {
         self.stop.send_replace(true);
         *self.serving.lock().unwrap() = None;
@@ -794,9 +793,9 @@ impl Worker {
         if let Some(following) = self.figures.lock().unwrap().take() {
             following.abort();
         }
-        if self.takeover.try_lock().is_err() {
-            tracing::info!("the exit waits for the cap of a former tester to end");
-            drop(self.takeover.lock().await);
+        if self.startup.try_lock().is_err() {
+            tracing::info!("the exit waits for startup takeover and scratch cleanup");
+            drop(self.startup.lock().await);
         }
     }
     /// The error in full goes to this host's log. Others get it without paths.
