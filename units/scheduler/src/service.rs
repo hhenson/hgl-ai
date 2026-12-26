@@ -127,13 +127,41 @@ impl Unit for SchedulerUnit {
         {
             return Reply::refused("stale: trigger predates schedule registration");
         }
-        let generation = match schedule_get(hub, &body.schedule).await {
-            Ok(state) => state.map_or(0, |state| state.generation),
+        let mut state = match schedule_get(hub, &body.schedule).await {
+            Ok(state) => state,
             Err(e) => return Reply::refused(format!("reading schedule generation failed: {e}")),
         };
+        if state.as_ref().is_none_or(|state| state.generation == 0)
+            && let Some(active) = guard.as_mut()
+        {
+            match active.engine.step(&mut active.backend, now).await {
+                Ok(summary) => active.last_wakeup = summary.next_wakeup,
+                Err(e) => {
+                    if e.is_lease_lost() {
+                        *guard = None;
+                        self.shared.wake.notify_one();
+                    }
+                    return Reply::refused(format!("registering schedule failed: {e}"));
+                }
+            }
+            state = match schedule_get(hub, &body.schedule).await {
+                Ok(state) => state,
+                Err(e) => {
+                    return Reply::refused(format!("reading schedule generation failed: {e}"));
+                }
+            };
+        }
+        let Some(state) = state.filter(|state| state.generation != 0) else {
+            return Reply::refused(
+                "schedule registration is pending; try again after it is reconciled",
+            );
+        };
+        if state.created_at > req_at {
+            return Reply::refused("stale: trigger predates schedule registration");
+        }
         let entry = QueuedTrigger {
             request: req,
-            registration: Some(generation),
+            registration: Some(state.generation),
         };
         let id = &entry.request.id;
         match put_trigger(hub, &body.schedule, &entry).await {
@@ -724,6 +752,64 @@ mod tests {
             assert_eq!(reply.state, State::Accepted);
             assert!(reply.repeated);
         }
+    }
+
+    #[tokio::test]
+    async fn standby_cannot_queue_for_a_schedule_replaced_before_first_reconciliation() {
+        let (memory, clock, reader, _) = seeded_hub().await;
+        let ctx = Ctx {
+            unit: "scheduler".into(),
+            hub: Arc::new(memory.connect("scheduler")),
+        };
+        let standby = SchedulerUnit {
+            shared: Shared::new("standby".into(), None),
+        };
+        let (env, body) = Draft::new(TRIGGER_KIND, json!({"schedule": "watch", "by": "operator"}))
+            .id("before-replacement")
+            .stamp("operator", &clock);
+        let request = Message {
+            env,
+            body,
+            place: hub::Place::new("REQ", 1),
+        };
+        let reply = standby.request(&ctx, &request).await;
+        assert_eq!(reply.state, State::Refused);
+        assert!(reply.reason.unwrap().contains("registration is pending"));
+
+        let rules = memory.connect("rules");
+        let mut doc = rules.doc_get(RULES_DOC).await.unwrap().unwrap();
+        let mut watch_row = doc.value["schedules"]
+            .as_object_mut()
+            .unwrap()
+            .remove("watch")
+            .unwrap();
+        rules
+            .doc_update(RULES_DOC, doc.value.clone(), doc.revision)
+            .await
+            .unwrap();
+        clock.advance(Duration::seconds(1));
+        watch_row["at"] = json!(secs_to_stamp(clock.now().timestamp()));
+        watch_row["spec"]["schedule"]["every"]["period"] = json!(600);
+        doc.value["schedules"]["watch"] = watch_row;
+        let revision = rules.doc_get(RULES_DOC).await.unwrap().unwrap().revision;
+        rules
+            .doc_update(RULES_DOC, doc.value, revision)
+            .await
+            .unwrap();
+
+        let (running, driver) = start_with(ctx.hub.clone(), "primary".into()).await.unwrap();
+        let watch = TimerName::new("watch").unwrap();
+        assert_eq!(schedule_get(&reader, &watch).await.unwrap().unwrap().seq, 0);
+        let replay = standby.request(&ctx, &request).await;
+        assert_eq!(replay.state, State::Refused);
+        assert!(
+            replay
+                .reason
+                .unwrap()
+                .contains("predates schedule registration")
+        );
+        running.stop().await.unwrap();
+        driver.stop().await.unwrap();
     }
 
     #[tokio::test]

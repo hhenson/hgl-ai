@@ -416,7 +416,7 @@ pub async fn read_rules_schedules(hub: &dyn Hub) -> Result<ScheduleDefsSnapshot>
 pub struct QueuedTrigger {
     #[serde(flatten)]
     pub request: TriggerRequest,
-    // None is a legacy entry, and zero means intake preceded the first reconciliation.
+    // Missing and zero generations use the legacy timestamp check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration: Option<u64>,
 }

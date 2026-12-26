@@ -310,15 +310,14 @@ impl SchedulerEngine {
                 backend.clear_trigger(&name, &req.id).await?;
                 continue;
             };
-            if entry
-                .registration
-                .is_some_and(|generation| generation != 0 && generation != st.generation)
+            let registration = entry.registration.filter(|generation| *generation != 0);
+            if registration.is_some_and(|generation| generation != st.generation)
                 || backend.group_taken(st, &req).await?
             {
                 backend.clear_trigger(&name, &req.id).await?;
                 continue;
             }
-            let tick = if entry.registration.is_some() {
+            let tick = if registration.is_some() {
                 step_accepted_trigger(st, &req, created, now)
             } else {
                 step_manual_trigger(st, &req, created, now)
