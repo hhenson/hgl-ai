@@ -236,11 +236,70 @@ async fn review_publication_waits_for_the_archive_and_replays_once() {
     assert!(!proved(&reader, &now).await);
 }
 
+fn train_by_risk() -> Value {
+    let example: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/rules/doc.rules.v2.examples/ok/review-train-by-risk.json"
+    ))
+    .unwrap();
+    example["review"].clone()
+}
+
+#[tokio::test]
+async fn train_choice_switches_and_reverts_only_with_owner_authority() {
+    use crate::review_policy::{MainNeed, Policy, TrainMain};
+
+    let (_, ctx) = fixture();
+    let rows = train_by_risk();
+    let old = ok(&ctx, &set("prior", "review", dec19())).await;
+    refuse_intact(&ctx, &controller(set("denied", "review", rows.clone()))).await;
+    let selected = ok(&ctx, &tapped(set("select", "review", rows.clone()))).await;
+    let saved = current(&ctx).await;
+    assert_eq!(saved["review"], rows);
+
+    // Coordinator and Lander evaluate the selectors. Only an explicit
+    // ordinary risk can match the stacked row in this policy.
+    let rules = serde_json::from_value::<Policy>(saved["review"].clone())
+        .unwrap()
+        .rule;
+    assert_eq!(rules.len(), 2);
+    for (row, risk, choice) in [
+        (&rules[0], "ordinary", TrainMain::Stacked),
+        (&rules[1], "sensitive", TrainMain::Disjoint),
+    ] {
+        assert_eq!(row.when.risk.as_deref().unwrap(), [risk]);
+        let stage = &row.path[0].stage[0];
+        assert_eq!(stage.main, MainNeed::Current);
+        assert_eq!(stage.train_main, Some(choice));
+    }
+
+    let mut switched = rows.clone();
+    for choice in ["any", "current"] {
+        switched["rule"][0]["path"][0]["stage"][0]["train_main"] = json!(choice);
+        let reply = ok(&ctx, &set(choice, "review", switched.clone())).await;
+        assert_eq!(reply["state"], "changed");
+        assert_eq!(current(&ctx).await["review"], switched);
+    }
+    // Only train_main differs.
+    refuse_intact(&ctx, &controller(revert("blocked", &selected["revision"]))).await;
+    let restored = ok(&ctx, &revert("restore", &selected["revision"])).await;
+    assert_eq!(current(&ctx).await["review"], rows);
+    let event = store::log(ctx.hub.as_ref()).await.unwrap().pop().unwrap();
+    assert_eq!(event["revision"], restored["revision"]);
+    assert_eq!(event["reverted_to"], selected["revision"]);
+    assert_eq!(event["keys"], json!(["review"]));
+    ok(&ctx, &tapped(revert("prior-rows", &old["revision"]))).await;
+    assert_eq!(current(&ctx).await["review"], dec19());
+}
+
 #[tokio::test]
 async fn unrelated_edit_keeps_review_and_its_evidence_across_restart() {
+    check_review_restart(dec19()).await;
+    check_review_restart(train_by_risk()).await;
+}
+
+async fn check_review_restart(rows: Value) {
     let (bus, ctx) = fixture();
     let h = ctx.hub.as_ref();
-    let rows = dec19();
     let set_reply = ok(&ctx, &set("policy", "review", rows.clone())).await;
     let first = revision_key(set_reply["revision"].as_u64().unwrap());
     let original = h.doc_get(&first).await.unwrap().unwrap();
@@ -277,6 +336,8 @@ async fn unrelated_edit_keeps_review_and_its_evidence_across_restart() {
         .unwrap()
         .unwrap();
     assert_eq!(event.body["keys"], json!(["tasks_in_hand"]));
+    assert_eq!(event.body["by"], "control");
+    assert_eq!(event.body["reason"], "adjust");
     assert_eq!(
         archive.value,
         json!({"document":doc.value,"event":event.body,"review_checked":true,
