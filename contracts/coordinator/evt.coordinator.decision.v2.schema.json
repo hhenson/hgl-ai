@@ -126,7 +126,7 @@
     },
     "asked": {
       "type": "object",
-      "description": "Added (hgl-ai#3682): the controller asked for this step by req.coordinator.again: one more turn for a worker, in the binding that it has. It is no `override`: nothing is overridden, and the reports count overrides. Only on an applied `assign` or `review`, which names its `worker` and its `note`; its `supersedes` is the escalation that it answers.",
+      "description": "Added (hgl-ai#3682): the controller asked for this step by req.coordinator.again: one more turn for a worker, in the binding that it has. It is no `override`: nothing is overridden, and the reports count overrides. Only on an applied `assign` or `review`, which names its `worker` and its `note`; its `supersedes` is the escalation that it answers. Require `supersedes` and omit `tier` and `note.branch` (reader check). For `assign`, `worker.role` must be `impl`. For `review`, it must match `^(review|review-[a-z][a-z0-9-]{0,30})$`.",
       "properties": {
         "request": {
           "type": "string",
@@ -135,7 +135,7 @@
         },
         "seat": {
           "$ref": "../bridge/seat-parts.v1.schema.json",
-          "description": "Who asked, by its parts: the control seat, or its topic for the task.",
+          "description": "Who asked, by its parts: the control seat, or its topic for the task. For a topic, `repo` and `issue` must match `env.about` (reader check).",
           "properties": {
             "kind": {
               "enum": [

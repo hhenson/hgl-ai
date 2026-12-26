@@ -2582,6 +2582,14 @@
       "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
       "description": "Added (rules and state cards): how long a task's timeline (doc.state.timeline) is kept after the task is over, in v2's parse_duration form; then state removes it. Absent: it is removed when the task is over."
     },
+    "review_trigger": {
+      "description": "Added (hgl-ai#2624). When to ask for review. Absent or `ready` waits for Ready. With `first_push` the coordinator can ask alongside builds as soon as the forge verifies the task, pull request and current head on its assigned branch, including a draft. A raw push alone is insufficient. Ready at the same head does not repeat the request. The trigger changes neither receipt policy nor landing evidence. Set `first_push` explicitly via req.rules.set once readers support it.",
+      "type": "string",
+      "enum": [
+        "first_push",
+        "ready"
+      ]
+    },
     "review": {
       "type": "object",
       "description": "Added (#2607). The lander judges receipts by v2's Policy (crates/proto/src/review_policy.rs) as JSON, extended here. The rules unit keeps revision and authorship with the reason for each write, so the PolicyDoc wrapper is omitted. On set and revert, rules decodes strictly and runs Policy::validate (#2900) to check list sizes, byte limits, group names, unique ids and references to groups and earlier stages in the same path. Deploy readers for train_main in Rules, Coordinator and Lander before any write or revert containing it.",
