@@ -885,7 +885,8 @@ async fn nightly_requires_the_plan_and_every_selected_result_including_zero() {
     r.play(&mut tick).await;
     r.p.clock.advance(chrono::Duration::seconds(120));
     assert_eq!(r.check_job().await["state"], "never_started");
-    let tester = r.p.connect("tester");
+    let writer = r.p.identity("tester");
+    let tester = r.p.connect(&writer);
     let plan = "doc.tester.nightly.night-1.linux-x86_64";
     let run = "20261226-060001-1a2b3c";
     let id = format!("doc.tester.run.{run}");
@@ -907,7 +908,7 @@ async fn nightly_requires_the_plan_and_every_selected_result_including_zero() {
     record["asked"]["event"]["id"] = json!("other-tick");
     tester.doc_create(&id, record).await.unwrap();
     assert_eq!(r.check_job().await["state"], "overdue");
-    revise(&r.p, "tester", &id, |doc| {
+    revise(&r.p, &writer, &id, |doc| {
         doc["asked"]["event"]["id"] = json!("night-1")
     })
     .await;
