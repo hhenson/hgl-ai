@@ -39,7 +39,17 @@ impl<B: BusApi> Bridge<B> {
                 return None;
             }
             let mut retry = self.opts.seat_retry;
-            let why = match FileLock::try_exclusive(path) {
+            // A failed read is retried under the seat lock before any
+            // operation can replace the journal (including audit retirement).
+            let local = FileLock::try_exclusive(path).and_then(|held| {
+                if held.is_some() {
+                    seat.load_cleanup(data).map_err(|e| {
+                        std::io::Error::other(format!("reading cleanup journal: {e}"))
+                    })?;
+                }
+                Ok(held)
+            });
+            let why = match local {
                 Ok(Some(l)) => match async {
                     // A returning machine salvages even if another host now holds
                     // the seat. Check again after acquisition in case recovery just won.
@@ -84,10 +94,9 @@ impl<B: BusApi> Bridge<B> {
                         }
                     },
                     Err(BusError::Held { holder, since, .. }) => {
-                        // We hold this host's file lock. The successor owns
-                        // delivery and acknowledgement, but cannot retire a
-                        // checkout on this host.
-                        seat.load_cleanup(data);
+                        // The local file lock protects the journal while the
+                        // successor owns all delivery and acknowledgement.
+                        self.reconcile_local_cleanup(seat).await;
                         self.retire_ended_audits(seat).await;
                         format!("the seat lease {key} is held by {holder} since {since}")
                     }
