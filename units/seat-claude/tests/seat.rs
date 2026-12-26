@@ -152,18 +152,17 @@ impl Host {
     /// The login of `account`, signed in as `login` leaves it (written directly: the
     /// sign-in itself has its own test).
     fn signed_in(&self, account: &str) -> PathBuf {
-        use std::os::unix::fs::DirBuilderExt as _;
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
         let dir = self.root.join("logins").join(account);
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&dir)
             .unwrap();
-        std::fs::write(
-            dir.join(".credentials.json"),
-            r#"{"claudeAiOauth":{"accessToken":"stand-in-access"}}"#,
-        )
-        .unwrap();
+        let file = dir.join(".credentials.json");
+        let creds = r#"{"claudeAiOauth":{"accessToken":"stand-in-access"}}"#;
+        std::fs::write(&file, creds).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         dir
     }
 
