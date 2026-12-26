@@ -768,6 +768,27 @@ impl Journal {
     }
 }
 
+/// The rows of the old document that name the override whose drop they hold, also where the rest
+/// of the row does not read.
+fn drop_rows(raw: &Value) -> Vec<(&str, &Value)> {
+    let rows = raw["drops"].as_array().into_iter().flatten();
+    let rows = rows.chain([&raw["dropped"]]);
+    let named = rows.filter_map(|row| Some((row["by"].as_str()?, row)));
+    named.filter(|(by, _)| hub::is_id(by)).collect()
+}
+
+/// Whether the answer of a `set-aside` says of which attempt it is and what became of that.
+fn decides(aside: &Value) -> bool {
+    let outcome = &aside["outcome"];
+    aside["attempt"].as_str().is_some_and(hub::is_id)
+        && match outcome.is_null() {
+            true => State::deserialize(&aside["state"]).is_ok(),
+            false => [Said::Landed, Said::Missed]
+                .iter()
+                .any(|said| *outcome == said.word()),
+        }
+}
+
 impl Sorter<'_> {
     async fn plan(&self, raw: &Value) -> Result<Plan> {
         let hub = self.hub.as_ref();
@@ -845,6 +866,7 @@ impl Sorter<'_> {
     /// owed, and the landing loop tries it again.
     async fn carry_out(&self, plan: &Plan, raw: &Value) -> Result<()> {
         let hub = self.hub.as_ref();
+        self.keep_drops(raw).await?;
         if let Some(landed) = &plan.landed
             && let Some(body) = &landed.event
         {
@@ -893,6 +915,44 @@ impl Sorter<'_> {
                 if let Some(why) = state_lost(hub, self.repo, id, doc).await? {
                     tracing::warn!(repo = self.repo, why = %redact(&why), "refusal owed");
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Give each drop whose row does not read the document that it would have moved to, as it
+    /// is: the new queue has no row of it. So its override, which acted, waits and is not
+    /// refused, and a later renewal still finds what a `set-aside` decided.
+    async fn keep_drops(&self, raw: &Value) -> Result<()> {
+        let hub = self.hub.as_ref();
+        for (by, row) in drop_rows(raw) {
+            if Dropped::read(row, self.repo, by).is_ok() {
+                continue;
+            }
+            let key = Dropped::key(self.repo, by)?;
+            match hub.doc_create(&key, row.clone()).await {
+                Err(HubError::Conflict { .. }) => {}
+                created => {
+                    created?;
+                    continue;
+                }
+            }
+            let old = match hub.doc_get(&key).await {
+                Ok(old) => old.with_context(|| format!("lost document {key}"))?,
+                // Not JSON, so it has no revision to write over.
+                Err(HubError::Invalid(why)) => {
+                    let why = redact(&why);
+                    tracing::warn!(repo = self.repo, document = key, %why, "damaged drop not kept");
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            // One that reads, or has a decision itself, says no less than the row.
+            let says = Dropped::read(&old.value, self.repo, by).is_ok()
+                || old.value["by"] == by && decides(&old.value["aside"]);
+            if !says && decides(&row["aside"]) {
+                let how = "it has the damaged row of the queue now";
+                unread::mend(hub, self.r.mended, &old, Some(row.clone()), how).await?;
             }
         }
         Ok(())
@@ -1377,10 +1437,8 @@ impl Sorter<'_> {
         unread: &mut Vec<String>,
     ) -> Result<(Vec<Dropped>, Vec<Value>)> {
         let mut drops = kept.drops.clone();
-        let rows = raw["drops"].as_array().into_iter().flatten();
-        let rows = rows.chain([&raw["dropped"]]);
-        let rows = rows.filter(|row| row["by"].as_str().is_some_and(hub::is_id));
-        let mut asides: Vec<_> = rows.map(|row| row["aside"].clone()).collect();
+        let rows = drop_rows(raw).into_iter();
+        let mut asides: Vec<_> = rows.map(|(_, row)| row["aside"].clone()).collect();
         let under = format!("doc.lander.dropped.{}.", queue::token(self.repo)?);
         for key in self.hub.doc_keys(&under).await? {
             let by = key.strip_prefix(&under).unwrap_or_default();
@@ -1493,7 +1551,7 @@ impl Sorter<'_> {
         let of_land = |a: &&LandAsk| a.pr == land.pr && a.head == land.head;
         // Any one part of the attempt can be the damaged one.
         let staged = &attempt["staged"];
-        let certain = named || attempt["nonce"] == made.nonce || staged["merge"] == merge;
+        let certain = attempt["nonce"] == made.nonce || staged["merge"] == merge;
         let owned = || known.values().filter(|k| k.own);
         let own = owned().filter_map(|k| k.ask.as_ref()).any(|a| of_land(&a));
         // Whether what is left names another attempt than the one that landed.
@@ -1512,13 +1570,13 @@ impl Sorter<'_> {
             || other_commit(&staged["merge"], &merge)
             || owned().any(|k| match &k.ask {
                 // A head that is a guess names none.
-                Some(ask) => ask.pr != land.pr || !k.latest,
+                Some(ask) => !of_land(&ask) && (ask.pr != land.pr || !k.latest),
                 None => other_pr(k.pr),
             });
-        // These two can be left of an earlier attempt, so they count only where nothing names
+        // Either pair can be left of an earlier attempt, so it counts only where nothing names
         // another one.
         let paired = staged["pr"] == land.pr && staged["head"] == land.head;
-        let same = certain || paired && !other;
+        let same = certain || (named || paired) && !other;
         if !same && !own && (stated || other) {
             return Ok(None);
         }
