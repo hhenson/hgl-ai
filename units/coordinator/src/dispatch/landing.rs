@@ -41,7 +41,7 @@ pub(super) struct Land {
     // First observation of an adopted entry. A recovered train can lack
     // request IDs, so a later replacement cannot stand for the old ask.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    adopted: Option<u64>,
+    entry_seen: Option<(Time, u64)>,
     // The entry of the step before, which the lander's refusal ended.
     prior: Option<String>,
     // Evidence through this place did not give the lander its review.
@@ -158,18 +158,18 @@ impl Land {
     pub(super) fn train_entry(
         &self,
         now: &Visit,
+        created: Time,
         after: u64,
-        proved: Option<&str>,
+        proved: bool,
     ) -> Option<&str> {
         if !self.covers(now) || !self.open() || self.visit > after || self.trigger > after {
             return None;
         }
         let entry = self.entry.as_ref().unwrap_or(&self.request);
-        match proved {
-            Some(id) if id != entry => None,
-            None if entry != &self.request && self.adopted.is_none_or(|at| at > after) => None,
-            _ => Some(entry),
-        }
+        let seen = self
+            .entry_seen
+            .is_some_and(|(evt, at)| evt == created && at <= after);
+        (proved || entry == &self.request || seen).then_some(entry)
     }
 
     fn open(&self) -> bool {
@@ -686,18 +686,18 @@ impl Handling<'_> {
     /// answer alone. A dropped step is followed too: a request of ours that
     /// was on its way at the drop can still make an entry (#3384), and so can
     /// the operator. True if the row changed.
-    pub(super) fn follow(
+    pub(super) async fn follow(
         &self,
+        hub: &dyn Hub,
         row: &mut Row,
         now: &Visit,
         listed: Option<Entry>,
-        trigger: u64,
-    ) -> bool {
+    ) -> Result<bool> {
         let issue = row.task.issue;
         let Some(land) = row.routing.land.as_mut().filter(|l| {
             l.covers(now) && !matches!(l.state, Standing::Landed(_) | Standing::Closed(_))
         }) else {
-            return false;
+            return Ok(false);
         };
         // The answer to the entry can have come before the step knew it.
         let mut changed = false;
@@ -718,7 +718,7 @@ impl Handling<'_> {
         match listed {
             Some(e) if e.live(&row.refusals, now, &drops) => {
                 if land.other(&e.request) {
-                    land.adopt(e.request, &row.refusals, trigger);
+                    land.adopt(hub, e.request, &row.refusals).await?;
                     changed = true;
                 }
             }
@@ -732,7 +732,7 @@ impl Handling<'_> {
             },
             _ => (),
         }
-        changed
+        Ok(changed)
     }
 
     /// A new step for this change, in place of the one that `same` ended.
@@ -768,7 +768,7 @@ impl Handling<'_> {
             supersedes,
             request: new_id(),
             entry: None,
-            adopted: None,
+            entry_seen: None,
             prior: same
                 .filter(|l| matches!(l.state, Standing::Refused(_)))
                 .map(|l| l.entry.clone().unwrap_or_else(|| l.request.clone())),
@@ -856,7 +856,7 @@ impl Handling<'_> {
         let met = match &entry {
             // One whose answer is on record has only yet to leave the queue.
             Some(entry) if land.open() && j.row.refusals.ended(&now, &entry.request).is_none() => {
-                land.meet(entry, ask, trigger, &j.row.refusals)
+                land.meet(hub, entry, ask, trigger, &j.row.refusals).await?
             }
             _ => None,
         };
@@ -943,7 +943,7 @@ impl Handling<'_> {
                 };
                 let mut changed = false;
                 if let Some(entry) = entry {
-                    changed = land.adopt(entry.clone(), &j.row.refusals, trigger);
+                    changed = land.adopt(hub, entry.clone(), &j.row.refusals).await?;
                     if let Some(r) = j.row.refusals.ended(&now, &entry) {
                         land.end(r);
                         changed = true;
@@ -1043,25 +1043,37 @@ impl Land {
     /// Take in the entry that the lander's queue shows for this head. `None`
     /// if it is known, or is the ended one that has yet to leave. True if it
     /// can change the route.
-    fn meet(&mut self, e: &Entry, ask: &Ask<'_>, trigger: u64, said: &Refusals) -> Option<bool> {
+    async fn meet(
+        &mut self,
+        hub: &dyn Hub,
+        e: &Entry,
+        ask: &Ask<'_>,
+        trigger: u64,
+        said: &Refusals,
+    ) -> Result<Option<bool>> {
         let asking = matches!(self.state, Standing::Asking);
         if let Some(other) = &e.task {
-            return asking.then(|| {
+            return Ok(asking.then(|| {
                 let reason = format!("the lander's queue holds this head for {other}");
                 self.denied(ask, trigger, reason);
                 true
-            });
+            }));
         }
-        self.other(&e.request)
-            .then(|| self.adopt(e.request.clone(), said, trigger))
+        if !self.other(&e.request) {
+            return Ok(None);
+        }
+        self.adopt(hub, e.request.clone(), said).await.map(Some)
     }
 
     /// The step stands in this entry of the lander's queue. True if a status
     /// that came before says something new of the review.
-    fn adopt(&mut self, request: String, said: &Refusals, trigger: u64) -> bool {
+    async fn adopt(&mut self, hub: &dyn Hub, request: String, said: &Refusals) -> Result<bool> {
         let said = said.heard(&request);
         if !self.names(Some(&request)) {
-            self.adopted = Some(trigger);
+            // The routing trigger can be a replay. Date the observation
+            // after reading the queue or the reply that named this entry.
+            let evt = hub.stream_state("evt.forge.pr").await?;
+            self.entry_seen = Some((evt.created, evt.last));
             // What was said of the entry before is not of this one.
             self.status = (0, None);
             self.missing = None;
@@ -1077,7 +1089,7 @@ impl Land {
         if let Some(a) = said.filter(|a| a.seq > self.status.0) {
             self.answered(a);
         }
-        before != known(self)
+        Ok(before != known(self))
     }
 
     fn denied(&mut self, ask: &Ask<'_>, trigger: u64, reason: String) {

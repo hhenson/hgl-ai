@@ -187,12 +187,15 @@ fn by_risk(r: &mut Value) {
 
 // Require a review at either risk, so changing the label only changes the rule.
 async fn ordinary() -> (Player, UnitToml, Ctx, Answering) {
+    ordinary_at(pr(6, "opened-with-files", HEAD, Some(12))).await
+}
+
+async fn ordinary_at(mut open: Message) -> (Player, UnitToml, Ctx, Answering) {
     let mut w = writer(3);
     w.body["family"] = json!("gpt");
     let (p, unit, ctx) = setup_unopened(14, true, Some(MAIN), Some(w)).await;
     revise(&p, "rules", "doc.rules.rules", by_risk).await;
     labels(&p, &ctx, 5, "demo", 12, "ordinary").await;
-    let mut open = pr(6, "opened-with-files", HEAD, Some(12));
     open.body["files"] = json!(["sensitive/lib.rs"]);
     let answering = p.answer_requests(&unit).await;
     for m in [
@@ -506,10 +509,8 @@ async fn a_contradictory_train_is_refused_before_saving_main_or_ending_a_task() 
     keeps_contracts(&mut p, &unit);
 }
 
-#[tokio::test]
-async fn each_suffix_agrees_with_the_first_even_after_a_cut_before_closure() {
-    let (mut p, unit, ctx, _a) = ordinary().await;
-    let mut a = prefix(&p, &ctx, 43).await;
+async fn three(p: &Player, ctx: &Ctx) -> [Message; 3] {
+    let mut a = prefix(p, ctx, 43).await;
     let mid = "e".repeat(40);
     let mut b = second(45);
     b.env.about.as_mut().unwrap().pr = Some(42);
@@ -523,6 +524,15 @@ async fn each_suffix_agrees_with_the_first_even_after_a_cut_before_closure() {
             0,
             json!({"pr":42,"issue":14,"head":HEAD,"merge_commit":mid}),
         );
+    let mut c = second(47);
+    c.body["merge"]["previous_main"] = json!(mid);
+    [a, b, c]
+}
+
+#[tokio::test]
+async fn each_suffix_agrees_with_the_first_even_after_a_cut_before_closure() {
+    let (mut p, unit, ctx, _a) = ordinary().await;
+    let [a, b, c] = three(&p, &ctx).await;
     p.hub.cut("doc.coordinator.pool", 0);
     assert!(matches!(lands().handle(&ctx, &a).await, Handled::Stuck(_)));
     assert_eq!(published(&ctx).await, LATER);
@@ -534,8 +544,6 @@ async fn each_suffix_agrees_with_the_first_even_after_a_cut_before_closure() {
         lands().handle(&ctx, &conflict).await,
         Handled::Refused(_)
     ));
-    let mut c = second(47);
-    c.body["merge"]["previous_main"] = json!(mid);
     for event in [changed(44), b.clone(), a.clone(), changed(46), c, b, a] {
         give(&ctx, &event).await;
         assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1));
@@ -548,7 +556,17 @@ async fn each_suffix_agrees_with_the_first_even_after_a_cut_before_closure() {
 
 #[tokio::test]
 async fn recovery_cannot_bind_a_replacement_seen_after_the_mark() {
+    replacement_at(44).await;
+}
+
+#[tokio::test]
+async fn a_redelivered_trigger_cannot_backdate_an_adoption() {
+    replacement_at(42).await;
+}
+
+async fn replacement_at(trigger: u64) {
     let (mut p, unit, ctx, _a) = ordinary().await;
+    give(&ctx, &changed(42)).await;
     let mut a = prefix(&p, &ctx, 45).await;
     a.body["train_remaining"]["members"][0]
         .as_object_mut()
@@ -557,7 +575,7 @@ async fn recovery_cannot_bind_a_replacement_seen_after_the_mark() {
     let mut other = asked(&p)[0].clone();
     other.env.id = "after-mark".into();
     queue(&p, Some(&other)).await;
-    give(&ctx, &changed(44)).await;
+    give(&ctx, &changed(trigger)).await;
     queue(&p, None).await;
     give(&ctx, &a).await;
     assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2));
@@ -582,6 +600,136 @@ async fn a_brought_pr_can_share_the_merge_without_consuming_the_member() {
     give(&ctx, &second(46)).await;
     let ended: Vec<_> = decisions(&p, "landed").iter().map(|m| on(m).0).collect();
     assert_eq!(ended, [Some(13), Some(14), Some(12)]);
+    assert!(saved(&ctx).await.get("train").is_none());
+    keeps_contracts(&mut p, &unit);
+}
+
+async fn next_train(p: &Player, ctx: &Ctx) {
+    upgrade(p, 52);
+    let mut a = first(52, HEAD);
+    let about = a.env.about.as_mut().unwrap();
+    about.pr = Some(50);
+    about.issue = Some(20);
+    a.body["merge"] = json!({"previous_main":LATER,"merge_commit":NEXT,"resulting_main":HEAD});
+    let evt = ctx.hub.stream_state("evt.forge.pr").await.unwrap();
+    a.body["train_remaining"] = json!({"created":evt.created,"after":51,
+        "members":[{"pr":51,"issue":21,"head":MAIN,"merge_commit":HEAD}]});
+    give(ctx, &a).await;
+    assert_eq!(published(ctx).await, HEAD);
+    assert!(saved(ctx).await["train"].is_object());
+}
+
+#[tokio::test]
+async fn a_skipped_middle_member_can_finish_after_the_tip() {
+    let (mut p, unit, ctx, _a) = ordinary().await;
+    let [a, b, c] = three(&p, &ctx).await;
+    give(&ctx, &a).await;
+    p.hub.cut("doc.coordinator.main.demo", 0);
+    assert!(matches!(lands().handle(&ctx, &b).await, Handled::Stuck(_)));
+    for event in [&c, &c, &a, &b, &b, &c] {
+        give(&ctx, event).await;
+    }
+    let ended: Vec<_> = decisions(&p, "landed").iter().map(|m| on(m).0).collect();
+    assert_eq!(ended, [Some(13), Some(12), Some(14)]);
+    assert_eq!(saved(&ctx).await["known"]["at"], 47);
+    assert!(saved(&ctx).await.get("train").is_none());
+    next_train(&p, &ctx).await;
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_remade_evt_starts_a_new_landing_history() {
+    let (mut p, unit, ctx, _a) = ordinary().await;
+    let a = prefix(&p, &ctx, 43).await;
+    give(&ctx, &a).await;
+    p.hub.remake_stream("EVT");
+    let mut b = second(1);
+    inject(&p, &mut b);
+    assert_eq!(b.place.seq, 1);
+    give(&ctx, &b).await;
+    assert!(saved(&ctx).await.get("train").is_none());
+    assert_eq!(saved(&ctx).await["known"]["at"], 1);
+    next_train(&p, &ctx).await;
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_task_alone_cannot_close_a_pending_member() {
+    let (mut p, unit, ctx, _a) = ordinary().await;
+    let a = prefix(&p, &ctx, 43).await;
+    give(&ctx, &a).await;
+    let before = saved(&ctx).await;
+    for base in [MAIN, PREFIX] {
+        let mut missing = second(45);
+        missing.env.about.as_mut().unwrap().pr = None;
+        missing.body["merge"]["previous_main"] = json!(base);
+        assert!(matches!(
+            lands().handle(&ctx, &missing).await,
+            Handled::Refused(_)
+        ));
+        assert_eq!(saved(&ctx).await, before);
+        assert_eq!(decisions(&p, "landed").len(), 1);
+    }
+    give(&ctx, &second(46)).await;
+    assert_eq!(decisions(&p, "landed").len(), 2);
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn the_proved_entry_can_first_be_seen_while_routing_the_prefix() {
+    let (mut p, unit, ctx, _a) = ordinary().await;
+    let mut entry = asked(&p)[0].clone();
+    entry.env.id = "console".into();
+    queue(&p, Some(&entry)).await;
+    let mut a = prefix(&p, &ctx, 43).await;
+    a.body["train_remaining"]["members"][0]["request"] = json!("console");
+    give(&ctx, &a).await;
+    queue(&p, None).await;
+    give(&ctx, &changed(44)).await;
+    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1));
+    give(&ctx, &second(45)).await;
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_supplement_to_the_same_push_keeps_the_deferral() {
+    let (mut p, unit, ctx, _a) = ordinary_at(reconciliation::bound_push(6, HEAD, 71)).await;
+    let a = prefix(&p, &ctx, 43).await;
+    give(&ctx, &a).await;
+    let mut supplement = reconciliation::bound_push(46, HEAD, 71);
+    supplement.body["files"] = json!(["sensitive/lib.rs"]);
+    inject(&p, &mut supplement);
+    give(&ctx, &changed(47)).await;
+    give(&ctx, &supplement).await;
+    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1));
+    let mut moved = reconciliation::bound_push(48, NEXT, 72);
+    let mut back = reconciliation::bound_push(49, HEAD, 73);
+    inject(&p, &mut moved);
+    inject(&p, &mut back);
+    give(&ctx, &changed(50)).await;
+    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2));
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_later_train_does_not_discard_an_outstanding_delivery() {
+    let (mut p, unit, ctx, _a) = ordinary().await;
+    let [a, b, c] = three(&p, &ctx).await;
+    give(&ctx, &a).await;
+    give(&ctx, &c).await;
+    next_train(&p, &ctx).await;
+    for event in [b, c, a] {
+        give(&ctx, &event).await;
+        assert_eq!(published(&ctx).await, HEAD);
+    }
+    let mut tip = second(53);
+    let about = tip.env.about.as_mut().unwrap();
+    about.pr = Some(51);
+    about.issue = Some(21);
+    about.head = Some(MAIN.into());
+    tip.body["merge"] = json!({"previous_main":NEXT,"merge_commit":HEAD,"resulting_main":HEAD});
+    give(&ctx, &tip).await;
+    assert_eq!(decisions(&p, "landed").len(), 5);
     assert!(saved(&ctx).await.get("train").is_none());
     keeps_contracts(&mut p, &unit);
 }

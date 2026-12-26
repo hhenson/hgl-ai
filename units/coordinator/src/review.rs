@@ -237,6 +237,12 @@ impl History {
             .is_some_and(|p| p.current().awaiting_push)
     }
 
+    pub fn push_at(&self, head: &str, at: u64) -> Option<u64> {
+        let then = self.pull.as_ref()?.through(at);
+        then.push
+            .filter(|_| !then.awaiting_push && then.head.is_some_and(|h| h == head))
+    }
+
     /// The open PR's visit, if the forge says that its head does not merge with
     /// `main`, and the EVT place that says so. It says the same of any draft.
     pub fn unmergeable(&self) -> Option<(Visit, u64)> {

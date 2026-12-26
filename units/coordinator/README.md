@@ -716,7 +716,10 @@ On a confirmed train, each nonfinal event carries the remaining members
 in landing order (#6065). Coordinator saves them with the tip before routing.
 Only a matching task, PR, head, visit and original entry defer a new review
 or land ask. It checks the pre-push EVT stream and coverage on each use.
-A restart preserves those bindings. Each member closes on its own event.
+A restart preserves those bindings. A replacement EVT stream starts a new
+landing history. Each member closes on its own event, even if an earlier
+delivery was skipped. Its neighbours in the saved chain still determine
+which merge and suffix it must report.
 Unlisted tasks can route immediately, including when a brought merge names
 a later main and carries no list.
 

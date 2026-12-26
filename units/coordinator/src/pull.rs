@@ -357,6 +357,7 @@ impl Stamp {
 #[derive(Default)]
 pub(crate) struct Current<'a> {
     pub head: Option<&'a String>,
+    pub push: Option<u64>,
     pub ready_after: u64,
     /// The EVT place after which receipts and refusals can count. An opening
     /// after a close needs a new Ready, but keeps what was said of its head.
@@ -601,6 +602,12 @@ impl Pull {
     // Reads can precede the push they describe. Only a distinct push
     // establishes a return to a retired SHA.
     pub fn current(&self) -> Current<'_> {
+        self.through(u64::MAX)
+    }
+
+    /// Reconstruct the visit at a saved EVT bound, before any later
+    /// supplements or moves already folded into this row.
+    pub fn through(&self, through: u64) -> Current<'_> {
         let mut c = Current::default();
         let mut retired = BTreeSet::new();
         // A pending visit can have a binding or read even after the read
@@ -612,7 +619,7 @@ impl Pull {
         let mut established = false;
         let mut closes = self.states.iter().filter(|(_, open)| !**open).peekable();
         let mut shut = false;
-        for (&at, stamp) in &self.timeline {
+        for (&at, stamp) in self.timeline.range(..=through) {
             while closes.next_if(|(close, _)| **close < at).is_some() {
                 shut = true;
             }
@@ -726,6 +733,7 @@ impl Pull {
                 }
                 pending_read = None;
                 c.push_issue = stamp.issue;
+                c.push = Some(push);
                 last_push = push;
             } else if push.is_some() {
                 // An unbound supplement cannot erase this push's task.

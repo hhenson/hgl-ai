@@ -754,8 +754,18 @@ impl MainWrite {
         let mut value = old
             .as_ref()
             .map_or_else(|| json!({}), |doc| doc.value.clone());
+        // No saved place, including the last landing, orders events in
+        // another EVT stream. Keep the old revision for the replacing write.
+        let created = hub.stream_state("evt.forge.pr").await?.created;
+        let reset = value
+            .get("created")
+            .is_some_and(|made| *made != json!(created));
+        if reset {
+            value = json!({});
+        }
+        value["created"] = json!(created);
         let main = if let Fact::Landed(l) = fact {
-            if !Box::pin(train::advance(hub, &mut value, m, l)).await? {
+            if !Box::pin(train::advance(hub, &mut value, m, l, created)).await? {
                 return Ok(None);
             }
             &m.body["merge"]["resulting_main"]
@@ -763,8 +773,11 @@ impl MainWrite {
             &m.body["main"]
         };
         let new = json!({"at":m.place.seq,"main":main});
-        let known = old.as_ref().and_then(|d| known_main(&d.value));
-        if old.is_none() || value["at"].as_u64().context("bad main place")? < m.place.seq {
+        let known = old
+            .as_ref()
+            .filter(|_| !reset)
+            .and_then(|d| known_main(&d.value));
+        if reset || old.is_none() || value["at"].as_u64().context("bad main place")? < m.place.seq {
             value["at"] = new["at"].clone();
             value["main"] = main.clone();
         }
@@ -1079,7 +1092,7 @@ impl Handling<'_> {
         if let Some(now) = &visit {
             let listed = landing::listed(hub, task, now.pr, &now.head).await?;
             newer = landing::in_force(listed.as_ref(), &j.row, now);
-            if self.follow(&mut j.row, now, listed, trigger) {
+            if self.follow(hub, &mut j.row, now, listed).await? {
                 rev = j.save(hub, Some(rev)).await?;
             }
         }

@@ -28,10 +28,9 @@ struct Remaining {
 #[derive(Serialize, Deserialize)]
 struct Pending {
     previous: String,
-    tip: String,
     remaining: Remaining,
     // Bind once, including when recovery has no original request ID.
-    entries: BTreeMap<u64, String>,
+    outstanding: BTreeMap<u64, Option<String>>,
 }
 
 impl Member {
@@ -39,7 +38,8 @@ impl Member {
         self.issue.unwrap_or(self.pr)
     }
 
-    fn entry<'a>(&self, row: &'a Row, after: u64) -> Option<&'a str> {
+    fn entry<'a>(&self, row: &'a Row, suffix: &Remaining) -> Option<&'a str> {
+        let after = suffix.after;
         let now = row.review.visit()?;
         if row.work.ended
             || row.task.issue != self.task()
@@ -54,7 +54,7 @@ impl Member {
         row.routing
             .land
             .as_ref()?
-            .train_entry(&now, after, self.request.as_deref())
+            .train_entry(&now, suffix.created, after, self.request.is_some())
     }
 }
 
@@ -80,37 +80,52 @@ impl Remaining {
 }
 
 impl Pending {
-    fn advance(&mut self, m: &Message, l: &Landing, rest: Option<&Remaining>) -> bool {
-        let Some(next) = self.remaining.members.first() else {
-            return false;
-        };
-        if l.pr != Some(next.pr)
-            || l.issue != next.issue
-            || l.head != next.head
-            || l.base != next.merge_commit
-            || m.body["merge"]["previous_main"] != self.previous
-            || m.body["merge"]["resulting_main"] != self.tip
-            || !matches!(m.body["mark"].as_str(), None | Some("rules"))
-        {
-            return false;
-        }
-        self.entries.remove(&next.pr);
-        self.previous.clone_from(&l.base);
-        self.remaining.members.remove(0);
-        match rest {
-            Some(rest) => rest == &self.remaining,
-            None => self.remaining.members.is_empty(),
-        }
+    // Lander publishes in order, but the consumer can skip a stuck
+    // delivery. Check the member against its original neighbours even
+    // when some of those neighbours have already closed.
+    fn matches(&self, i: usize, m: &Message, l: &Landing, rest: Option<&Remaining>) -> bool {
+        let members = &self.remaining.members;
+        let member = &members[i];
+        let previous = members[..i]
+            .last()
+            .map_or(&self.previous, |n| &n.merge_commit);
+        l.issue == member.issue
+            && l.head == member.head
+            && l.base == member.merge_commit
+            && m.body["merge"]["previous_main"] == *previous
+            && matches!(m.body["mark"].as_str(), None | Some("rules"))
+            && match rest {
+                Some(s) => {
+                    s.created == self.remaining.created
+                        && s.after == self.remaining.after
+                        && s.members == members[i + 1..]
+                }
+                None => i + 1 == members.len(),
+            }
+    }
+
+    fn waiting(&self, row: &Row) -> Option<&Member> {
+        self.remaining.members.iter().find(|n| {
+            let Some(Some(entry)) = self.outstanding.get(&n.pr) else {
+                return false;
+            };
+            n.entry(row, &self.remaining) == Some(entry.as_str())
+        })
     }
 }
 
-/// Update a proposed main document. A replay finishes the normal closure
-/// but must never take a second snapshot of a member's entry.
+// Keyed by resulting_main. Even a skipped delivery from an older
+// train must still be able to close after a subsequent push.
+type Trains = BTreeMap<String, Pending>;
+
+/// Validate before the revisioned main write. The watermark prevents a
+/// replay from installing a new snapshot. It never settles a skipped PR.
 pub(super) async fn advance(
     hub: &dyn Hub,
     value: &mut Value,
     m: &Message,
     l: &Landing,
+    created: Time,
 ) -> Result<bool> {
     let suffix = match m.body.get("train_remaining") {
         None => None,
@@ -118,86 +133,113 @@ pub(super) async fn advance(
             let Some(s) = Remaining::read(m, l, group) else {
                 return Ok(false);
             };
+            if created == s.created && s.after >= m.place.seq {
+                return Ok(false);
+            }
             Some(s)
         }
     };
-    if value["landed_at"]
-        .as_u64()
-        .is_some_and(|at| at >= m.place.seq)
-    {
-        return Ok(true);
-    }
-
-    if let Some(saved) = value.get("train") {
-        let mut train: Pending = serde_json::from_value(saved.clone())?;
-        // A separate PR can be brought by the very same merge. Only a
-        // listed PR has to continue this sequence, even at the same tip.
-        if suffix.is_none() && !train.remaining.members.iter().any(|n| l.pr == Some(n.pr)) {
-            return Ok(true);
-        }
-        if !train.advance(m, l, suffix.as_ref()) {
+    let mut trains = read(value)?;
+    let tip = m.body["merge"]["resulting_main"]
+        .as_str()
+        .context("missing train tip")?;
+    let last = value["landed_at"].as_u64().unwrap_or_default();
+    for (end, train) in &mut trains {
+        let members = &train.remaining.members;
+        // A brought PR can share even the same merge. A task alone
+        // cannot stand in for the identity of an outstanding member.
+        if l.pr.is_none()
+            && members
+                .iter()
+                .any(|n| train.outstanding.contains_key(&n.pr) && l.issue == Some(n.task()))
+        {
             return Ok(false);
         }
-        value["landed_at"] = json!(m.place.seq);
-        if train.remaining.members.is_empty() {
+        let Some(i) = members.iter().position(|n| l.pr == Some(n.pr)) else {
+            continue;
+        };
+        if end != tip || !train.matches(i, m, l, suffix.as_ref()) {
+            return Ok(false);
+        }
+        train.outstanding.remove(&members[i].pr);
+        if train.outstanding.is_empty() {
+            trains.remove(tip);
+        }
+        if trains.is_empty() {
             value.as_object_mut().unwrap().remove("train");
         } else {
-            value["train"] = serde_json::to_value(train)?;
+            value["train"] = serde_json::to_value(trains)?;
         }
+        value["landed_at"] = json!(last.max(m.place.seq));
+        return Ok(true);
+    }
+    if last >= m.place.seq {
         return Ok(true);
     }
     value["landed_at"] = json!(m.place.seq);
-    let Some(remaining) = suffix else {
+    // A saved push reported after stream replacement still landed,
+    // but its earlier bound cannot identify a visit in the new stream.
+    let Some(remaining) = suffix.filter(|s| s.created == created) else {
         return Ok(true);
     };
-    // EVT places are comparable only within one stream. A saved push
-    // reported after stream replacement is still a landing, but cannot
-    // identify a visit on this stream.
-    if hub.stream_state(PR).await?.created != remaining.created {
-        return Ok(true);
-    }
-    if remaining.after >= m.place.seq {
+    if trains.contains_key(tip) {
         return Ok(false);
     }
-    let mut entries = BTreeMap::new();
+    let mut outstanding = BTreeMap::new();
     for member in &remaining.members {
         let task = Task {
             repo: l.repo.clone(),
             issue: member.task(),
         };
+        if trains
+            .values()
+            .any(|t| t.remaining.members.iter().any(|n| n.pr == member.pr))
+        {
+            return Ok(false);
+        }
         if let Owner::Task(owner) = Observation::task_of(hub, (&l.repo, member.pr)).await?
             && owner != task
         {
             return Ok(false);
         }
         let row = Row::newest(hub, &task).await?;
-        if let Some(entry) = member.entry(&row, remaining.after) {
-            entries.insert(member.pr, entry.to_owned());
-        }
+        // The queue can first show the proved entry in follow() on
+        // this very delivery. Compare it there, after adoption.
+        let entry = member
+            .entry(&row, &remaining)
+            .map(|id| member.request.as_deref().unwrap_or(id).to_owned());
+        outstanding.insert(member.pr, entry);
     }
-    value["train"] = serde_json::to_value(Pending {
-        previous: l.base.clone(),
-        tip: m.body["merge"]["resulting_main"]
-            .as_str()
-            .context("missing train tip")?
-            .to_owned(),
-        remaining,
-        entries,
-    })?;
+    trains.insert(
+        tip.into(),
+        Pending {
+            previous: l.base.clone(),
+            remaining,
+            outstanding,
+        },
+    );
+    value["train"] = serde_json::to_value(trains)?;
     Ok(true)
+}
+
+fn read(saved: &Value) -> Result<Trains> {
+    Ok(match saved.get("train") {
+        Some(v) => serde_json::from_value(v.clone())?,
+        None => Trains::new(),
+    })
 }
 
 /// Visit evidence must still be on the same stream. Check the places
 /// between the mark and now, including pushes awaiting delivery here.
 pub(super) async fn defers(hub: &dyn Hub, saved: &Value, row: &Row) -> Result<bool> {
-    let train: Pending = serde_json::from_value(saved["train"].clone())?;
-    let suffix = train.remaining;
-    let Some(member) = suffix.members.iter().find(|n| {
-        n.entry(row, suffix.after)
-            .is_some_and(|entry| train.entries.get(&n.pr).is_some_and(|id| id == entry))
-    }) else {
+    let trains = read(saved)?;
+    let Some((member, suffix)) = trains
+        .values()
+        .find_map(|t| t.waiting(row).map(|n| (n, &t.remaining)))
+    else {
         return Ok(false);
     };
+    let push = row.review.push_at(&member.head, suffix.after);
     let state = hub.stream_state(PR).await?;
     if state.created != suffix.created
         || state.last < saved["landed_at"].as_u64().context("missing train place")?
@@ -218,7 +260,8 @@ pub(super) async fn defers(hub: &dyn Hub, saved: &Value, row: &Row) -> Result<bo
                     && a.repo.as_ref() == Some(&row.task.repo)
                     && a.pr == Some(member.pr)
                     && (a.head.as_ref().is_some_and(|h| h != &member.head)
-                        || m.body["kind"] == "pull-request-synchronized")
+                        || (m.body["kind"] == "pull-request-synchronized"
+                            && push.is_none_or(|id| m.body["push"] != id)))
                 {
                     return Ok(false);
                 }
