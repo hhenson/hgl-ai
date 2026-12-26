@@ -302,13 +302,26 @@ impl Preparer {
             }
         };
         if let (Some(value), Some(doc)) = (next, &doc) {
-            Run::read(value.clone())?;
+            let written = Run::read(value.clone())?;
             if before.is_none() {
                 record.put(hub, &acted).await?;
             }
             hub.doc_update(&run::key(repo)?, value, doc.revision)
                 .await?;
             tracing::info!(%repo, id = %asked.id, act = ?asked.act, "by the operator");
+            if written
+                .question
+                .as_ref()
+                .is_some_and(|q| q.withdrawn.is_some())
+                && let Err(e) = self.flush_withdraw(&written).await
+            {
+                tracing::warn!(
+                    %repo,
+                    id = %asked.id,
+                    why = %line(&format!("{e:#}")),
+                    "withdrawal will be flushed on the next look"
+                );
+            }
         }
         self.wake();
         acted.came = Came::Done;

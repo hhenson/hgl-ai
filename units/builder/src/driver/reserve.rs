@@ -156,7 +156,10 @@ fn a_waiting_step_takes_a_changed_default_at_once() {
 fn a_measured_peak_counts_with_the_jobs_of_its_run() {
     for host in [pool(), mac()] {
         const MIB: u64 = 1 << 20;
-        let unit = step("unit", "memory_per_job_mib=1024\njob_budget_mib=16384");
+        let unit = step(
+            "unit",
+            "jobs=16\nmemory_per_job_mib=1024\njob_budget_mib=16384",
+        );
         let client = host.build().client(|| {});
         let grant = || {
             let permit = ask(&client, "gate", &unit).unwrap();
@@ -173,10 +176,10 @@ fn a_measured_peak_counts_with_the_jobs_of_its_run() {
         // The 14 jobs that the measured run did not have add the estimate.
         ran(1, 2, 2 * GIB);
         assert_eq!(grant(), (16, 2048 + 256 + 14 * 1024));
-        // With 10 GiB free, it gets as many as fit.
+        // With 10 GiB free, the full request waits.
         let other = host.build().client(|| {});
         let held = other.take(38 * GIB, false).unwrap();
-        assert_eq!(grant(), (9, 2048 + 256 + 7 * 1024));
+        assert!(ask(&client, "gate", &unit).is_none());
         drop(held);
         // Once a run had as many jobs, its peak counts, whatever the estimate says.
         set(&host, |c| c.step_peak_runs = Some(1));
@@ -222,8 +225,7 @@ fn a_step_that_asks_for_the_whole_pool_starts_alone_with_what_is_free() {
     assert!(ask(&client, "gate", &unit).is_none());
     drop(held);
     let grant = ask(&client, "gate", &unit).unwrap();
-    // Its jobs are those that the free memory holds.
-    assert_eq!((grant.reserved, grant.jobs), (24 * GIB, 23));
+    assert_eq!((grant.reserved, grant.jobs), (24 * GIB, 2));
     assert!(other.take(1, false).is_none());
 }
 

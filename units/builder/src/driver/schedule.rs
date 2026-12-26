@@ -140,7 +140,14 @@ impl<'a> Schedule<'a> {
                     .into(),
                 );
             } else if slot.plan.unbased {
-                st.reason = Some("iteration build has no comparison base".into());
+                st.reason = Some(
+                    if ctx.opts.implicit_iteration() {
+                        "iteration build has no comparison base"
+                    } else {
+                        "build has no comparison base"
+                    }
+                    .into(),
+                );
             }
         } else if let Some(why) = &self.stop_rest {
             st.status = StepStatus::Skipped;
@@ -223,6 +230,13 @@ impl<'a> Schedule<'a> {
             spec.mem_bytes = permit.session_limit(spec.mem_bytes);
             spec.track_profile = permit.track_profile;
             spec.slice = Some(permit.registration());
+        } else {
+            st.jobs = slot
+                .step
+                .jobs
+                .or(slot.step.min_jobs)
+                .map(|jobs| jobs as usize);
+            st.cmake_jobs = super::capacity::unpooled(slot.step, &mut spec.env);
         }
         slot.summary = Some(st.clone());
         Dispatch {
@@ -269,30 +283,6 @@ impl<'a> Schedule<'a> {
             }
             groups.push(slot.group());
         }
-        // Share this look's idle cores among distinct ready groups. Recompute
-        // after each dispatch with the preceding grant already charged.
-        let ready = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.summary.is_none() && !s.plan.is_skipped())
-            .take_while(|(_, s)| s.step.parallel_safe)
-            .filter(|(_, s)| {
-                s.deps.iter().all(|&dep| {
-                    self.slots[dep]
-                        .summary
-                        .as_ref()
-                        .is_some_and(|st| st.status == StepStatus::Pass)
-                })
-            })
-            .filter(|(_, s)| !groups.contains(&s.group()))
-            .map(|(_, s)| s.step)
-            .collect::<Vec<_>>();
-        let initial = ready
-            .iter()
-            .map(|s| s.cargo_group.as_deref().unwrap_or("default"))
-            .collect::<std::collections::HashSet<_>>();
-        let starting = initial.len().min(width - running).max(1);
         let mut blocked = false;
         let mut earlier_pending = false;
         for i in 0..self.slots.len() {
@@ -328,7 +318,7 @@ impl<'a> Schedule<'a> {
             let Some((policy, client)) = admission else {
                 return Ok(self.dispatch(i, None));
             };
-            match client.admit_ready(i, &ctx.opts.measured_as, step, starting, &ready, width) {
+            match client.admit_ready(i, &ctx.opts.measured_as, step, width) {
                 Ok(Some(permit)) => {
                     // The start's snapshot shows an earlier step that waits on (hgl-ai#3247).
                     if !self.still_waits(i, running, width) {
@@ -340,8 +330,16 @@ impl<'a> Schedule<'a> {
                 Ok(None) if policy.width() != width => return Err(Idle::Retry),
                 Ok(None) => {
                     blocked = true;
-                    if self.waiting.is_none() {
-                        self.waiting = client.blocked().map(|b| b.report(&step.name));
+                    if let Some(why) = client.blocked() {
+                        if let Some(first) = &mut self.waiting {
+                            if let Some(jobs) = why.jobs {
+                                first.other_jobs.insert(step.name.clone(), jobs);
+                            }
+                        } else {
+                            let mut wait = why.report(&step.name);
+                            wait.held_jobs = client.holders();
+                            self.waiting = Some(wait);
+                        }
                     }
                 }
                 Err(HostError::Unreachable(reason)) => {
@@ -509,7 +507,11 @@ pub(super) fn run(
                 let _ = tx.send(None);
             }
         };
-        let client = ctx.opts.admission.as_ref().map(|a| a.client(wake()));
+        let client = ctx
+            .opts
+            .admission
+            .as_ref()
+            .map(|a| a.client(wake()).for_run(&state.summary.id));
         let _on_stop = external.hook(wake());
         let admission = ctx.opts.admission.as_ref().zip(client.as_ref());
         let shared = ctx.opts.admission.as_ref().is_some_and(|a| a.host.shared());
@@ -677,6 +679,9 @@ mod tests {
         let mut rules = Rules::of(64 << 30);
         let look = |state: &mut Schedule<'_>, rules: &Rules, pool: u64, charged, cores| {
             state.waiting = Some(AdmissionWait {
+                other_jobs: Default::default(),
+                held_jobs: Default::default(),
+                free_jobs: None,
                 step: "large".into(),
                 reason: crate::build::AdmissionBlock::MemoryPool,
                 request_bytes: 32 << 30,
@@ -687,6 +692,7 @@ mod tests {
                 unread_steps: 0,
                 available_bytes: None,
                 idle_cores: Some(cores),
+                jobs: None,
             });
             state.wait_changed(rules)
         };

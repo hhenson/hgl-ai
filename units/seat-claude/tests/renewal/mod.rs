@@ -27,10 +27,13 @@ fn renewed(n: i64) -> Value {
     sign_in(&format!("access-{n}"), &format!("refresh-{n}"), FAR + n)
 }
 
+fn write_private(path: &Path, text: impl AsRef<[u8]>) {
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
 fn write(dir: &Path, value: &Value) {
-    let file = dir.join(".credentials.json");
-    std::fs::write(&file, value.to_string()).unwrap();
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    write_private(&dir.join(".credentials.json"), value.to_string());
 }
 
 /// The copy in `dir`: a file of its own, for this user alone.
@@ -46,7 +49,7 @@ fn copy(dir: &Path) -> Value {
 fn name(dir: &Path, account: &str) {
     let ids = json!({"accountUuid": account, "organizationUuid": "org"});
     let notes = json!({"oauthAccount": ids}).to_string();
-    std::fs::write(dir.join(".claude.json"), notes).unwrap();
+    write_private(&dir.join(".claude.json"), notes);
 }
 
 /// The account that the vendor names from now on.
@@ -175,7 +178,7 @@ fn a_sign_in_that_a_worker_made_up_never_becomes_the_logins() {
     .enumerate()
     {
         write(&one, made_up);
-        std::fs::write(two.join(".credentials.json.hgl"), made_up.to_string()).unwrap();
+        write_private(&two.join(".credentials.json.hgl"), made_up.to_string());
         h.where_("claude-a", 3);
         for dir in [&login, &one, &two] {
             assert_eq!(copy(dir), real, "{made_up}: {}", dir.display());
@@ -341,11 +344,8 @@ fn a_new_sign_in_goes_to_every_binding() {
     let (one, two) = (h.where_("claude-a", 1), h.where_("claude-a", 2));
     write(&login, &cleared());
     write(&one, &sign_in("x", "y", i64::MAX));
-    std::fs::write(
-        two.join(".credentials.json.hgl"),
-        sign_in("x", "z", i64::MAX).to_string(),
-    )
-    .unwrap();
+    let stale = sign_in("x", "z", i64::MAX).to_string();
+    write_private(&two.join(".credentials.json.hgl"), stale);
     // The person signs in as another account, on purpose (hgl-ai#3835).
     let before = account(&login);
     vendor_names(&h, "another");
@@ -590,7 +590,7 @@ fn a_login_file_that_cannot_be_read_comes_back_from_a_binding() {
         let h = Host::new();
         let login = login(&h, FAR, "refresh-0");
         let (one, two) = (h.where_("claude-a", 1), h.where_("claude-a", 2));
-        std::fs::write(login.join(".credentials.json"), text).unwrap();
+        write_private(&login.join(".credentials.json"), text);
         if forgets {
             assert_eq!(forget(&h, 1).code, 0);
         } else {
@@ -711,7 +711,7 @@ fn a_binding_gets_its_copy_whatever_is_in_its_place() {
     // Stopped after the exchange: the renewed sign-in has the other name.
     std::fs::write(h.root.join("vendor/log"), "renewed\n").unwrap();
     vendor_takes(&h, "refresh-1");
-    std::fs::write(two.join(".credentials.json.hgl"), renewed(1).to_string()).unwrap();
+    write_private(&two.join(".credentials.json.hgl"), renewed(1).to_string());
     // A link to a file that a worker cannot read itself.
     let secret = h.root.join("secret");
     std::fs::write(&secret, renewed(7).to_string()).unwrap();

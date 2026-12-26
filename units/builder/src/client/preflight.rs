@@ -198,6 +198,18 @@ mod tests {
     }
 
     #[test]
+    fn fixed_jobs_require_a_reader_newer_than_the_legacy_floor() {
+        let text = "repo='demo'\n[[step]]\nname='test'\nrun='true'\njobs=12\n";
+        let mut reader = builder("old", Platform::Linux, &[]);
+        reader.running_version = "2026.12.10".into();
+        reader.recipe_schema = Some(9);
+        let gaps = check_readers("demo", text, std::slice::from_ref(&reader), now(), true).unwrap();
+        assert_eq!(gaps[0].fields, ["step.jobs"]);
+        reader.recipe_schema = Some(RECIPE_SCHEMA);
+        assert!(check_readers("demo", text, &[reader], now(), false).is_ok());
+    }
+
+    #[test]
     fn readers_check_wire_fields_before_platform_selection() {
         let mut mac = builder("mac-a", Platform::Macos, &[]);
         let mut other = builder("linux-a", Platform::Linux, &[]);
