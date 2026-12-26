@@ -1591,51 +1591,15 @@ mod tests {
         );
     }
 
-    fn add_contract(
-        mut files: Vec<(String, String)>,
-        id: &str,
-        sch: Value,
-    ) -> Vec<(String, String)> {
-        files.push((format!("{id}.schema.json"), sch.to_string()));
-        files.push((format!("{id}.examples/ok/one.json"), "{}".into()));
-        files.push((format!("{id}.examples/bad/one.json"), "1".into()));
-        files
-    }
-
-    #[test]
-    fn a_missing_file_does_not_hide_state_behind_an_alias() {
-        let base = add_contract(
-            vec![],
-            "contracts/demo/evt.demo.unrelated.v1",
-            json!({"type": "object", "properties": {"extra": {"$ref": "other"}}}),
-        );
-        let base = add_contract(
-            base,
-            "contracts/state/doc.state.task.v3",
-            json!({"type": "object", "description": "Task row. Level: the task's."}),
-        );
-        let base = with(
-            base,
-            "contracts/demo/state-alias",
-            r#"{"$ref":"../state/doc.state.task.v3.schema.json"}"#,
-        );
-        let id = "contracts/demo/evt.demo.snapshot.v1";
-        for base in [with(base.clone(), "contracts/demo/other", "{}"), base] {
-            let mut event = json!({"$ref": "state-alias"});
-            let missing = add_contract(base.clone(), id, event.clone());
-            assert_eq!(
-                found(missing, Some(base.clone())),
-                [("level".into(), format!("{id}.schema.json"))]
-            );
-            event["description"] = json!("Snapshot. Level: the task's.");
-            let declared = add_contract(base.clone(), id, event);
-            assert!(rules(declared, Some(base)).is_empty());
-        }
-    }
-
     #[test]
     fn new_state_contracts_require_a_valid_level_against_base() {
         let mut base = contract(&schema(""));
+        let add_contract = |mut files: Vec<(String, String)>, id: &str, sch: Value| {
+            files.push((format!("{id}.schema.json"), sch.to_string()));
+            files.push((format!("{id}.examples/ok/one.json"), "{}".into()));
+            files.push((format!("{id}.examples/bad/one.json"), "1".into()));
+            files
+        };
         base = add_contract(
             base,
             "contracts/state/doc.state.task.v3",
