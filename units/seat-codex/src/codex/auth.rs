@@ -573,9 +573,10 @@ fn reconcile_binding_gen(
     };
     match statat(dir, FILE, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) => {
+            #[allow(clippy::unnecessary_cast)]
             let applied = FileType::from_raw_mode(st.st_mode as _) == FileType::RegularFile
-                && st.st_dev as _ == target_dev
-                && st.st_ino as _ == target_ino;
+                && st.st_dev as u64 == target_dev
+                && st.st_ino as u64 == target_ino;
             if applied {
                 Ok((Some(id.clone()), true))
             } else {
