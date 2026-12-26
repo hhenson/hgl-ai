@@ -826,3 +826,88 @@ async fn renewing_a_login_file_triggers_an_immediate_reading() {
     let events = t.reported(2).await;
     assert_eq!(events[1].body["account"], "8b4d0f2c3e55");
 }
+
+/// Renewing a login's file immediately clears standing figures for new
+/// admissions and fences out any in-flight reading started before the renewal
+/// so a stale fingerprint can neither admit a new turn nor overwrite the
+/// renewed state (hgl-ai#5684).
+#[tokio::test(start_paused = true)]
+async fn an_in_flight_reading_from_before_a_renewal_is_discarded_and_blocks_admissions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("logins");
+    std::fs::create_dir_all(&dir).unwrap();
+    let user = own_user().unwrap();
+    let text = format!("[login]\nruntime = 'claude'\nuser = '{user}'\nlogin_dir = true\n");
+    let put = || {
+        let stage = dir.join(".tmp-main");
+        std::fs::write(&stage, &text).unwrap();
+        std::fs::rename(&stage, dir.join("main.toml")).unwrap();
+    };
+    put();
+
+    let mut t = T::new();
+    let empty = BTreeMap::new();
+    let no_stamps = BTreeMap::new();
+    let (merged, stamps) = logins::load(tmp.path()).apply(&empty, &empty, &no_stamps, &empty);
+    t.accounts.set_stamps(stamps.clone());
+    t.follow(&merged, &Value::Null);
+    t.reading(0, figures(FIRST, OLD), 1).await;
+
+    let state = RunState {
+        rules: json!({"accounts":{"main":{"host":PLAYED_HOST,"user":user,"runtime":"claude"}}}),
+        ..Default::default()
+    };
+    let binding = json!({"number":1,"host":PLAYED_HOST,"account":"main","runtime":"claude",
+        "family":"claude","model":"opus"});
+    let cfg = SeatConfig {
+        name: "worker.impl.demo.12".into(),
+        role: "implementor".into(),
+        binding,
+        text: String::new(),
+    };
+    let task = json!({"repo":"demo","issue":12});
+    let now = parse_stamp(NOW).unwrap();
+    assert_eq!(
+        t.accounts.shown.admit(&cfg, &task, &state, now),
+        Ok(Some(FIRST.into()))
+    );
+
+    // Start a scheduled reading and hold its `usage` answer in flight.
+    t.advance(900);
+    t.describe(true).await;
+    let in_flight = t.next("usage").await;
+
+    // Renew while that older reading is still in flight.
+    put();
+    let (merged2, stamps2) = logins::load(tmp.path()).apply(&empty, &merged, &stamps, &merged);
+    assert_ne!(stamps2, stamps);
+    t.accounts.set_stamps(stamps2);
+    t.follow(&merged2, &Value::Null);
+
+    // Standing figures are cleared immediately: no new admission on the old fingerprint.
+    assert_eq!(
+        t.accounts.shown.admit(&cfg, &task, &state, now),
+        Err(Bar::Unread)
+    );
+    assert_eq!(t.accounts.shown.account(&cfg), None);
+
+    // Completing the superseded in-flight reading restores nothing and publishes no event.
+    let _ = in_flight.answer.send(Ok(Said {
+        exit: 0,
+        result: figures(FIRST, OLD),
+    }));
+    // The reader immediately starts a fresh reading at the new generation.
+    t.asks_now().await;
+    assert_eq!(
+        t.accounts.shown.admit(&cfg, &task, &state, now),
+        Err(Bar::Unread)
+    );
+    assert_eq!(t.reported(1).await.len(), 1);
+
+    // Only the post-renewal reading publishes and re-opens admissions.
+    t.reading(0, figures("8b4d0f2c3e55", OLD), 2).await;
+    assert_eq!(
+        t.accounts.shown.admit(&cfg, &task, &state, now),
+        Ok(Some("8b4d0f2c3e55".into()))
+    );
+}

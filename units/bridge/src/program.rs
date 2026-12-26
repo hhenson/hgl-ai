@@ -232,15 +232,19 @@ fn credential(opts: &Options) -> Result<(String, PathBuf)> {
     Ok((hub.url.clone(), path))
 }
 
-/// The programs that this host's turns and sessions need.
-pub(super) struct Programs {
+/// The programs that this host's turns and sessions need. Refreshed on each
+/// beat as effective logins change so live health stays current.
+#[derive(Clone)]
+pub(super) struct Programs(Arc<Mutex<ProgramsInner>>);
+
+struct ProgramsInner {
     roles: PathBuf,
     /// By runtime, for each that a login of this user is of.
     adaptors: BTreeMap<String, PathBuf>,
 }
 
-impl Programs {
-    pub fn of(opts: &Options) -> Self {
+impl ProgramsInner {
+    fn of(opts: &Options) -> Self {
         let adaptor = |runtime: &str| {
             let set = opts.adaptors.get(runtime).cloned();
             set.unwrap_or_else(|| format!("seat-{runtime}").into())
@@ -259,7 +263,7 @@ impl Programs {
     }
 
     /// Without `roles` no turn runs. Without an adaptor its runtime alone is out.
-    pub fn check(&self) -> Check {
+    fn check(&self) -> Check {
         let path = std::env::var_os("PATH").unwrap_or_default();
         if !runs(&self.roles, &path) {
             return Check::fail(
@@ -283,6 +287,20 @@ impl Programs {
                 "stage the seat adaptors with install",
             )
         }
+    }
+}
+
+impl Programs {
+    pub fn of(opts: &Options) -> Self {
+        Self(Arc::new(Mutex::new(ProgramsInner::of(opts))))
+    }
+
+    pub fn update(&self, opts: &Options) {
+        *self.0.lock().unwrap() = ProgramsInner::of(opts);
+    }
+
+    pub fn check(&self) -> Check {
+        self.0.lock().unwrap().check()
     }
 }
 

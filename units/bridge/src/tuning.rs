@@ -40,7 +40,9 @@ pub struct Tuning {
     /// Each login is read again after this, or sooner where a guard of the
     /// rules takes only younger figures.
     pub usage_every_s: u32,
-    /// But never sooner after a reading than this, also after a turn.
+    /// But never sooner after a reading than this, also after a turn, except
+    /// when a per-login file is replaced (renewed), which wakes a reading at
+    /// once at the next beat.
     pub usage_min_s: u32,
     /// How long one command of a seat adaptor may take for a reading.
     pub usage_limit_s: u32,
@@ -303,6 +305,7 @@ impl Bridge {
         );
         self.opts.logins = merged;
         self.accounts.set_stamps(stamps);
+        self.accounts.refresh_programs(&self.opts);
         if !loaded.errors.is_empty() {
             let joined = loaded.errors.join("; ");
             tracing::warn!("login files: {joined}");

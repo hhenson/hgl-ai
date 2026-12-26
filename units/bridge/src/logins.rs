@@ -447,4 +447,26 @@ mod tests {
         let (after, _) = loaded.apply(&base, &removed_state, &removed_stamps, &removed_state);
         assert!(after.is_empty());
     }
+
+    #[test]
+    fn startup_fails_closed_when_logins_directory_is_unreadable_or_symlinked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        symlink(&elsewhere, dir(&data)).unwrap();
+
+        let host_file = tmp.path().join("host.toml");
+        let host_text = format!(
+            "[bridge]\nhost = 'one'\nroles = 'roles'\ndata_dir = '{}'\n\
+             [bridge.logins.legacy]\nuser = 'svc'\nruntime = 'codex'\nlogin_dir = true\n",
+            data.display()
+        );
+        std::fs::write(&host_file, host_text).unwrap();
+
+        let (opts, warnings) = crate::Options::load_from_with_warnings(&host_file).unwrap();
+        assert!(opts.logins.is_empty(), "{:?}", opts.logins);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
 }

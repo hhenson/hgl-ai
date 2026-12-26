@@ -287,7 +287,7 @@ pub(super) async fn start(
     let loaded = logins::load(&opts.data_dir);
     let empty = BTreeMap::new();
     let no_stamps = BTreeMap::new();
-    let (merged, stamps) = loaded.apply(&base_logins, &empty, &no_stamps, &base_logins);
+    let (merged, stamps) = loaded.apply(&base_logins, &empty, &no_stamps, &empty);
     opts.logins = merged;
     let (contracts, senders) = match &opts.tree {
         Some(dir) => (
@@ -332,6 +332,7 @@ pub(super) async fn start(
     let mut reports = accounts::Accounts::of(link.logins().clone());
     reports.set_base_logins(base_logins);
     reports.set_stamps(stamps);
+    reports.set_programs(programs.clone());
     reports.set(&bus, &opts, &opts.tuning, &Value::Null);
     let accounts = reports.shown();
     state.logins = accounts.clone();

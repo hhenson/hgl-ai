@@ -71,6 +71,8 @@ echo "$session" >> "DIR/sessions"
 echo "$request" >> "DIR/requests"
 # The test hears that it was accepted and has written its request.
 if [[ $request =~ '"notes":[{'.*'"id":"gated' ]] && [ -p "DIR/gated" ]; then
+  host_var="HGL_AI_HO""ST_FILE"
+  ls -i "${!host_var}" > "DIR/turn-host-ino-before" 2>/dev/null || true
   echo "$turn" > "DIR/gated"
   rm "DIR/gated"
 fi
@@ -93,8 +95,10 @@ elif [[ $request =~ '"notes":[{'.*'"id":"own-' ]]; then
   printf '{"outcome":"clean","messages":[],"record":{"phase":"ended","id":"%s","host":"HOST","seat":{"kind":"control","name":"desk"},"family":"gpt","can_write":false,"notes":[],"started_at":"20261217T000000Z","ended_at":"20261217T000001Z","duration_ms":1000,"outcome":"clean","thinking":{"kind":"full","runtime":"codex","text":"%0300000d"}}}\n' "$turn" 0
 elif [[ $request =~ '"notes":[{'.*'"id":"gated-receipt"' ]]; then
   host_var="HGL_AI_HO""ST_FILE"
+  ls -i "${!host_var}" > "DIR/turn-host-ino-after" || exit 1
+  cmp -s "DIR/turn-host-ino-before" "DIR/turn-host-ino-after" || exit 1
   cat "${!host_var}" > "DIR/turn-host" || exit 1
-  cat "DIR/bridge/logins/login.toml" > "DIR/turn-login" || exit 1
+  cat "DIR/logins/login/auth.json" > "DIR/turn-login" || exit 1
   echo '{"outcome":"clean","messages":[{"kind":"evt.roles.receipt","about":{"repo":"demo","pr":41,"head":"HEAD_SHA"},"body":{"repo":"demo","batch":1,"tip":"HEAD_SHA","main":"HEAD_SHA","members":[{"pr":41,"head":"HEAD_SHA","verdict":"clean","evidence":"Read whole."}],"reviewer":"seat-r","family":"gpt","model":"model-a"}}],"run":{"session":"saved-session","result_ok":true}}'
 elif [[ $request =~ '"notes":[{'.*'"id":"asks"' ]]; then
   echo '{"outcome":"clean","messages":[{"kind":"req.builder.run","about":{"repo":"demo","issue":12},"body":{"id":"BUILD","repo":"demo","issue":12,"head":"HEAD_SHA","purpose":"iterate","unit":"demo"}}],"run":{"session":"saved-session","result_ok":true}}'
@@ -1677,6 +1681,9 @@ async fn a_turn_goes_on_and_ends_with_its_receipt_while_logins_are_added_and_ren
         user()
     );
     put_login("login", &entry);
+    let auth_dir = rig.dir.path().join("logins/login");
+    fs::create_dir_all(&auth_dir).unwrap();
+    fs::write(auth_dir.join("auth.json"), r#"{"token":"initial"}"#).unwrap();
 
     let host_file = rig.dir.path().join("host.toml");
     let host_text = fs::read_to_string(&host_file).unwrap();
@@ -1724,6 +1731,8 @@ async fn a_turn_goes_on_and_ends_with_its_receipt_while_logins_are_added_and_ren
     // While the turn is at its gate: add `added` and renew `login`.
     fs::write(rig.dir.path().join("fingerprint.added"), "112233445566").unwrap();
     put_login("added", &entry);
+    let renewed_auth = r#"{"token":"renewed-8b4d0f2c3e55"}"#;
+    fs::write(auth_dir.join("auth.json"), renewed_auth).unwrap();
     fs::write(rig.dir.path().join("fingerprint.login"), "8b4d0f2c3e55").unwrap();
     put_login("login", &entry);
 
@@ -1758,6 +1767,6 @@ async fn a_turn_goes_on_and_ends_with_its_receipt_while_logins_are_added_and_ren
     let read_host = fs::read_to_string(rig.dir.path().join("turn-host")).unwrap();
     assert_eq!(read_host, host_text);
     let read_login = fs::read_to_string(rig.dir.path().join("turn-login")).unwrap();
-    assert_eq!(read_login, entry);
+    assert_eq!(read_login, renewed_auth);
     assert!(running.stop().success());
 }

@@ -131,20 +131,26 @@ seat's.
 `[bridge.logins]` and `<data_dir>/logins/<account>.toml` (`src/logins.rs`,
 hgl-ai#5684), from its adaptor's `describe` and `usage --account NAME`. Each
 per-login file holds a `[login]` table (`runtime`, `user`, `login_dir`) or
-`removed = true` (which removes a login that `host.toml` still names), so
-adding, renewing or removing a login touches neither `host.toml` nor any other
-login. Hidden dot-files (atomic staging temporaries and lock files) and
-non-`.toml` files are ignored, symlinks and oversized files are refused, and a
-malformed file warns in `settings` health without leaking file text or
-affecting other logins. Replacing a per-login file (renewal) triggers an
-immediate reading at the next beat without waiting for `usage_every_s` or
-`usage_min_s`. It does so at the start, before any row of the rules names the
-login, and then every `usage_every_s`, or half of `usage_age_s` or of the least
-`max_age_s` that a guard of the rules has for it where that is less. A turn
-that ended under the login asks for a reading too. None starts within
-`usage_min_s` of the one before. Each login has a task of its own, so a slow
-one holds up nothing else. A login that install adds, renews or removes is
-taken at the next beat.
+`removed = true` (which removes a login that `host.toml` still names), so a
+writer (such as `install login`, hgl-ai#5693) can add, renew or remove a login
+without touching `host.toml` or any other login. Hidden dot-files (atomic
+staging temporaries and lock files) and non-`.toml` files are ignored, symlinks
+and oversized files are refused, and a malformed file warns in `settings` health
+without leaking file text or affecting other logins. If `<data_dir>/logins` is
+unreadable or unsafe, startup fails closed with an empty login map, while a
+running bridge preserves its last known effective map. The live `programs`
+health check refreshes its adaptor list from the effective logins at each beat.
+
+Readings start at boot, before any row of the rules names the login, and then
+every `usage_every_s`, or half of `usage_age_s` or of the least `max_age_s` that
+a guard of the rules has for it where that is less. A turn that ended under the
+login asks for a reading too. Scheduled and post-turn readings wait at least
+`usage_min_s` after the one before. Replacing a per-login file (renewal) is
+exempt from `usage_min_s`: at the next beat it clears the standing reading for
+new admissions, fences out any older in-flight reading by generation, and wakes
+a fresh reading at once while leaving any running turn's recorded account
+untouched. Each login has a task of its own, so a slow one holds up nothing
+else. Logins added, renewed or removed are picked up at the next beat.
 
 - The figures and their times are the adaptor's, whole. `no-login` and
   `not-signed-in` give `signed_in: false` with no figures. No turn can start under such

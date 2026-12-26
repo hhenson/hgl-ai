@@ -153,7 +153,8 @@ impl Options {
         let mut opts = Self::load_host(file)?;
         let loaded = logins::load(&opts.data_dir);
         let empty = BTreeMap::new();
-        let (merged, _) = loaded.apply(&opts.logins, &empty, &BTreeMap::new(), &opts.logins);
+        let no_stamps = BTreeMap::new();
+        let (merged, _) = loaded.apply(&opts.logins, &empty, &no_stamps, &empty);
         opts.logins = merged;
         Ok((opts, loaded.errors))
     }

@@ -729,11 +729,14 @@ async fn per_login_files_add_renew_and_remove_while_a_turn_runs() {
     assert_eq!(doc["turns"][0]["body"]["outcome"], "clean", "{doc}");
     assert_eq!(w.h.events("evt.roles.receipt").len(), 1);
 
-    // Remove the added login by deleting its file and remove the legacy host.toml
-    // login via tombstone, still without touching host.toml. Renewing `login`
-    // in the same beat gives an event barrier confirming the beat ran.
-    std::fs::remove_file(logins_dir.join("added.toml")).unwrap();
-    write_login("legacy", "[login]\nremoved = true\n");
+    // Adding a login of a missing runtime updates live `programs` health at the
+    // next beat, and removing it (along with `added` and tombstoned `legacy`)
+    // clears the warning — still without touching host.toml.
+    let missing = format!(
+        "[login]\nruntime = 'none-such'\nuser = '{}'\nlogin_dir = true\n",
+        own()
+    );
+    write_login("missing", &missing);
     says(&w, figures("9c5e1a3d4f66", w.h.p.clock.now()));
     write_login("login", &entry);
     w.beats(1).await;
@@ -745,25 +748,49 @@ async fn per_login_files_add_renew_and_remove_while_a_turn_runs() {
                 .any(|m| m.body["login"] == "login" && m.body["account"] == "9c5e1a3d4f66")
         })
         .await;
-    let health =
-        w.h.p
-            .connect("operator")
-            .request(
-                Draft::new("req.bridge.health", json!({})),
-                w.h.p.clock.now() + chrono::Duration::seconds(60),
-            )
-            .await
-            .unwrap();
-    let Answer::Reply(reply) = health else {
-        panic!("missing health reply");
+    let health_checks = async |w: &W| -> Vec<Value> {
+        let op = w.h.p.connect("operator");
+        let draft = Draft::new("req.bridge.health", json!({}));
+        let until = w.h.p.clock.now() + chrono::Duration::seconds(60);
+        let health = op.request(draft, until).await.unwrap();
+        let Answer::Reply(reply) = health else {
+            panic!("missing health reply");
+        };
+        reply.body["value"]["checks"].as_array().unwrap().clone()
     };
-    let check_names: Vec<&str> = reply.body["value"]["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|c| c["name"].as_str())
-        .collect();
+    let checks = health_checks(&w).await;
+    let programs = checks.iter().find(|c| c["name"] == "programs").unwrap();
+    assert_eq!(programs["level"], "warn", "{programs}");
+    assert!(
+        programs["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("seat-none-such")),
+        "{programs}"
+    );
+
+    // Remove the missing-runtime login, the added login, and the legacy host.toml
+    // login via tombstone, still without touching host.toml. Renewing `login`
+    // in the same beat gives an event barrier confirming the beat ran.
+    std::fs::remove_file(logins_dir.join("missing.toml")).unwrap();
+    std::fs::remove_file(logins_dir.join("added.toml")).unwrap();
+    write_login("legacy", "[login]\nremoved = true\n");
+    says(&w, figures("aa11bb22cc33", w.h.p.clock.now()));
+    write_login("login", &entry);
+    w.beats(1).await;
+    w.h.p
+        .hub
+        .until(|hub| {
+            messages(hub, "evt.bridge.account")
+                .iter()
+                .any(|m| m.body["login"] == "login" && m.body["account"] == "aa11bb22cc33")
+        })
+        .await;
+    let checks = health_checks(&w).await;
+    let programs = checks.iter().find(|c| c["name"] == "programs").unwrap();
+    assert_eq!(programs["level"], "ok", "{programs}");
+    let check_names: Vec<&str> = checks.iter().filter_map(|c| c["name"].as_str()).collect();
     assert!(check_names.contains(&"login login"), "{check_names:?}");
+    assert!(!check_names.contains(&"login missing"), "{check_names:?}");
     assert!(!check_names.contains(&"login added"), "{check_names:?}");
     assert!(!check_names.contains(&"login legacy"), "{check_names:?}");
     let final_meta = std::fs::metadata(&host_file).unwrap();
