@@ -378,6 +378,97 @@ fn an_unrelated_symlink_does_not_hide_a_removed_payload() {
     });
 }
 
+/// The caller and its links stay; only the file that they lead to goes.
+#[cfg(unix)]
+#[test]
+fn a_kept_symlink_does_not_hide_a_removed_payload() {
+    use hgl_ai_kit::testing::schema::Schemas;
+    use serde_json::json;
+
+    let caller = "contracts/demo/caller.v1.schema.json";
+    let middle = "contracts/demo/sub/middle";
+    // The caller's reference, the links (path, text), the payload and who refers to it.
+    type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str, &'a str);
+    let cases: [Case; 5] = [
+        ("alias", &[("alias", "payload")], "payload", caller),
+        (
+            "alias",
+            &[("alias", "second"), ("second", "./payload")],
+            "payload",
+            caller,
+        ),
+        // The directory goes with its only file.
+        (
+            "alias/payload",
+            &[("alias", "store")],
+            "store/payload",
+            caller,
+        ),
+        // The parent of a link's target, not of the link.
+        (
+            "alias/../payload",
+            &[("alias", "sub/dir")],
+            "sub/payload",
+            caller,
+        ),
+        // A file that a link leads to refers from its own directory.
+        ("alias", &[("alias", "sub/middle")], "sub/payload", middle),
+    ];
+    for (reference, links, payload, referrer) in cases {
+        let repo = Fixture::new();
+        repo.init();
+        let payload = format!("contracts/demo/{payload}");
+        repo.write(caller, &json!({"$ref": reference}).to_string());
+        repo.write("contracts/demo/caller.v1.examples/ok/one.json", r#""one""#);
+        repo.write("contracts/demo/caller.v1.examples/bad/one.json", "1");
+        repo.write("contracts/demo/sub/dir/keep", "");
+        repo.write(middle, r#"{"$ref":"payload"}"#);
+        repo.write("contracts/demo/unused", r#"{"type":"string"}"#);
+        repo.write(&payload, r#"{"type":"string"}"#);
+        for (link, text) in links {
+            let link = repo.root().join("contracts/demo").join(link);
+            std::os::unix::fs::symlink(text, link).unwrap();
+        }
+        repo.commit();
+        repo.git(&["checkout", "-q", "-b", "change"]);
+
+        let validate = || {
+            Schemas::new(&[repo.root().join("contracts")])
+                .validate(&repo.root().join(caller), &json!("one"))
+        };
+        assert_eq!(validate(), Vec::<String>::new(), "{reference}");
+        repo.git(&["rm", "-q", "contracts/demo/unused"]);
+        assert_eq!(validate(), Vec::<String>::new(), "{reference}");
+        run(&repo, 0, &["contracts: pass"]);
+        repo.git(&["rm", "-q", &payload]);
+        assert_eq!(validate().len(), 1, "{reference}");
+        run(&repo, 3, &[referrer, "version-in-use", &payload]);
+    }
+}
+
+/// A link out of the contracts is not followed, and a cycle of links ends.
+#[cfg(unix)]
+#[test]
+fn a_symlink_that_leads_to_no_contract_file_is_no_reference_to_a_removed_one() {
+    for text in ["../../notes", "alias"] {
+        let repo = Fixture::new();
+        repo.init();
+        repo.write(
+            "contracts/demo/caller.v1.schema.json",
+            r#"{"$ref":"alias"}"#,
+        );
+        repo.write("contracts/demo/caller.v1.examples/ok/one.json", r#""one""#);
+        repo.write("contracts/demo/caller.v1.examples/bad/one.json", "1");
+        repo.write("contracts/demo/notes", r#"{"type":"string"}"#);
+        repo.write("notes", r#"{"type":"string"}"#);
+        std::os::unix::fs::symlink(text, repo.root().join("contracts/demo/alias")).unwrap();
+        repo.commit();
+        repo.git(&["checkout", "-q", "-b", "change"]);
+        repo.git(&["rm", "-q", "contracts/demo/notes", "notes"]);
+        run(&repo, 0, &["contracts: pass"]);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn an_unrelated_symlink_does_not_hide_a_state_alias() {
