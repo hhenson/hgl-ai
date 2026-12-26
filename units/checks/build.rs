@@ -35,7 +35,11 @@ fn main() -> io::Result<()> {
     for owner in ["common", "checks"] {
         let dir = root.join(owner);
         println!("cargo:rerun-if-changed={}", dir.display());
-        examples.extend(embed::data_files(&dir, &["json", "toml"], true)?);
+        examples.extend(embed::data_files(
+            &dir,
+            &["json", "toml"],
+            owner == "checks",
+        )?);
     }
     list(out, "examples.rs", root, &examples)?;
 

@@ -1,0 +1,9 @@
+name = "slack"
+job = "Shows the owner's threads and the latest report in Slack, and sends the owner's words and answers from there."
+platforms = ["linux-x86_64", "linux-arm64"]
+provides = []
+consumes = [
+  "doc.owner.thread.v1", "doc.notifier.report.v1", "doc.rules.v2",
+  "req.owner.answer.v2", "req.owner.find.v1", "find-result.v1",
+]
+commands = ["slack"]

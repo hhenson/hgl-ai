@@ -1,11 +1,12 @@
 //! The `contracts` command (cmd.checks.contracts.v1): against the base, nothing of a
 //! contract is removed or made stricter inside a major version, and a closed list of values
 //! gains none; an example is never changed; an addition has an example; a major version's
-//! files go only when no `unit.toml` names it; an existing `Level:` declaration is not
-//! dropped and a new task- or worker-state contract names its level. Without a base only
-//! the files are judged: every JSON file under `contracts/` parses, each schema has an `ok`
-//! and a `bad` example, an open list is written as one with an `ok` example of an unknown
-//! value, and any top-level `Level:` declaration is valid.
+//! files go only when no `unit.toml` names it, and a file that a remaining schema
+//! references stays; an existing `Level:` declaration is kept and a new task- or worker-state contract names
+//! its level. Without a base only the files are judged: every JSON file under
+//! `contracts/` parses, each schema has an `ok` and a `bad` example, an open list is written
+//! as one with an `ok` example of an unknown value, and any top-level `Level:` declaration
+//! is valid.
 //!
 //! Moved from v2 (crates/ci): `ci v3-contracts` (`v3.rs`, `contract_errors`: the files),
 //! the lost/new/kept comparison of `compare_tests::compare` (here over the files of the
@@ -70,55 +71,145 @@ fn contract_paths(tree: &dyn Source) -> Result<Vec<String>> {
         .collect())
 }
 
-/// A base link can hide a schema root or change how a reference path resolves.
-/// Detect links from Git's tree modes without following them on the checkout host.
-fn base_has_links(input: &Input) -> Result<bool> {
-    let Some((root, commit)) = &input.git else {
-        return Ok(false);
-    };
-    let entries = git(root, &["ls-tree", "-r", "-z", commit, "--", DIR])?;
-    Ok(has_links(&entries))
+/// Detect links in each Git snapshot by mode. The checkout can also have links
+/// on disk that differ from the index, including in place of directories.
+fn link_paths(entries: &str) -> BTreeSet<String> {
+    nul_fields(entries)
+        .filter(|entry| entry.starts_with("120000 "))
+        .filter_map(|entry| entry.split_once('\t').map(|(_, path)| path.to_owned()))
+        .collect()
 }
 
-/// The same for the head, whose links can redirect a base reference: a link in the index
-/// or on the disk, also one in the place of a directory. None is followed.
-fn head_has_links(input: &Input, paths: &[String]) -> Result<bool> {
-    let Some((root, _)) = &input.git else {
-        return Ok(false);
-    };
-    let entries = git(root, &["ls-files", "-s", "-z", "--", DIR])?;
-    if has_links(&entries) {
-        return Ok(true);
-    }
-    let places: BTreeSet<&Path> = paths
+fn directory_paths(paths: &[String]) -> BTreeSet<&str> {
+    paths
         .iter()
-        .flat_map(|path| Path::new(path).ancestors())
-        .filter(|place| !place.as_os_str().is_empty())
-        .collect();
-    Ok(places.iter().any(|place| root.join(place).is_symlink()))
+        .flat_map(|path| path.match_indices('/').map(move |(end, _)| &path[..end]))
+        .collect()
 }
 
-fn has_links(entries: &str) -> bool {
-    nul_fields(entries).any(|entry| entry.starts_with("120000 "))
+struct ReferencePaths<'a> {
+    links: BTreeSet<String>,
+    directories: BTreeSet<&'a str>,
+    checkout: Option<&'a Path>,
 }
 
-/// The files of any suffix that `schemas` lead to and do not hold, or `None` where the
-/// paths of the tree do not suffice to follow each reference.
+struct ReferenceTarget {
+    path: String,
+    traversable: bool,
+}
+
+impl ReferencePaths<'_> {
+    fn is_link(&self, path: &str) -> bool {
+        self.links.contains(path)
+            || self
+                .checkout
+                .is_some_and(|root| root.join(path).is_symlink())
+    }
+
+    fn contains_link(&self, path: &str) -> bool {
+        let ancestors: Vec<_> = Path::new(path)
+            .ancestors()
+            .filter_map(Path::to_str)
+            .filter(|path| !path.is_empty())
+            .collect();
+        ancestors.into_iter().rev().any(|path| self.is_link(path))
+    }
+
+    fn is_directory(&self, path: &str) -> bool {
+        match self.checkout {
+            Some(root) => root.join(path).is_dir(),
+            None => self.directories.contains(path),
+        }
+    }
+
+    /// Reject links before normalization. A canceled component must have been
+    /// a directory, even when its name does not occur in the normalized path.
+    fn target(&self, caller: &str, file: &str) -> Option<ReferenceTarget> {
+        if file.is_empty() {
+            return Some(ReferenceTarget {
+                path: caller.to_owned(),
+                traversable: true,
+            });
+        }
+        if file.starts_with('/')
+            || matches!(file.rsplit('/').next()?, "" | "." | "..")
+            || (cfg!(windows) && (file.contains('\\') || file.contains(':')))
+        {
+            return None;
+        }
+        let (parent, _) = caller.rsplit_once('/')?;
+        let mut parts: Vec<_> = parent.split('/').collect();
+        let mut traversable = true;
+        for part in file.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    traversable &= self.is_directory(&parts.join("/"));
+                    parts.pop()?;
+                }
+                _ => {
+                    parts.push(part);
+                    if parts[0] != "contracts" || self.is_link(&parts.join("/")) {
+                        return None;
+                    }
+                }
+            }
+        }
+        let path = parts.join("/");
+        path.starts_with(DIR)
+            .then_some(ReferenceTarget { path, traversable })
+    }
+}
+
+#[derive(Default)]
+struct Aliases {
+    files: Vec<(String, Value)>,
+    missing: BTreeSet<(String, String)>,
+    targets: BTreeMap<(String, String), String>,
+    blocked: BTreeSet<(String, String)>,
+    incomplete: bool,
+}
+
+/// Follow references through files of any suffix, retaining resolved files even
+/// when some edges cannot be followed.
 fn aliases(
     tree: &dyn Source,
     paths: &BTreeSet<&str>,
     schemas: &BTreeMap<&str, &Value>,
-) -> Result<Option<Vec<(String, Value)>>> {
+    references: &ReferencePaths<'_>,
+) -> Result<Aliases> {
+    let mut result = Aliases {
+        incomplete: !references.links.is_empty(),
+        ..Aliases::default()
+    };
     let mut pending = Vec::new();
+    let mut enqueue = |caller: &str, file: &str| {
+        pending.push((caller.to_owned(), file.to_owned()));
+    };
     for (path, schema) in schemas {
-        schema::referenced_files(path, schema, &mut pending);
-    }
-    let mut found = Vec::new();
-    let mut seen = BTreeSet::new();
-    while let Some(path) = pending.pop() {
-        if !paths.contains(path.as_str()) {
-            return Ok(None);
+        if references.contains_link(path) {
+            result.incomplete = true;
+            continue;
         }
+        schema::referenced_files(path, schema, &mut enqueue);
+    }
+    let mut seen = BTreeSet::new();
+    while let Some((caller, file)) = pending.pop() {
+        let Some(ReferenceTarget { path, traversable }) = references.target(&caller, &file) else {
+            result.incomplete = true;
+            continue;
+        };
+        if !traversable {
+            result.incomplete = true;
+            result.blocked.insert((caller, file));
+            continue;
+        }
+        if !paths.contains(path.as_str()) {
+            result.incomplete = true;
+            result.missing.insert((caller, path));
+            continue;
+        }
+        result.targets.insert((caller, file), path.clone());
         if schemas.contains_key(path.as_str()) || !seen.insert(path.clone()) {
             continue;
         }
@@ -126,12 +217,15 @@ fn aliases(
             .read(&path)?
             .and_then(|text| serde_json::from_str(&text).ok())
         else {
-            return Ok(None);
+            result.incomplete = true;
+            continue;
         };
-        schema::referenced_files(&path, &value, &mut pending);
-        found.push((path, value));
+        schema::referenced_files(&path, &value, &mut |caller, file| {
+            pending.push((caller.to_owned(), file.to_owned()));
+        });
+        result.files.push((path, value));
     }
-    Ok(Some(found))
+    Ok(result)
 }
 
 /// What is in the first list and not in the second, what is in the second and not in the
@@ -313,26 +407,64 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
         .map(|(&path, schema)| (path, schema))
         .collect();
     // Follow references through files of any suffix, in each tree by its own paths.
-    let base_aliases = if base_has_links(input)? {
-        None
+    let (base_links, head_links, checkout) = if let Some((root, commit)) = &input.git {
+        let base_entries = git(root, &["ls-tree", "-r", "-z", commit, "--", DIR])?;
+        let head_entries = git(root, &["ls-files", "-s", "-z", "--", DIR])?;
+        (
+            link_paths(&base_entries),
+            link_paths(&head_entries),
+            Some(root.as_path()),
+        )
     } else {
-        aliases(base.as_ref(), &was, &old_schemas)?
+        (BTreeSet::new(), BTreeSet::new(), None)
     };
+    let base_refs = ReferencePaths {
+        links: base_links,
+        directories: directory_paths(&base_paths),
+        checkout: None,
+    };
+    let head_refs = ReferencePaths {
+        links: head_links,
+        directories: directory_paths(&head_paths),
+        checkout,
+    };
+    let base_aliases = aliases(base.as_ref(), &was, &old_schemas, &base_refs)?;
     let mut new_schemas: BTreeMap<&str, &Value> = head_schemas
         .iter()
         .map(|(&path, schema)| (path, schema))
         .collect();
-    let head_aliases = if head_has_links(input, &head_paths)? {
-        None
-    } else {
-        aliases(head, &present, &new_schemas)?
-    };
-    let unresolved = base_aliases.is_none() || head_aliases.is_none();
-    for (path, value) in base_aliases.iter().flatten() {
+    let head_aliases = aliases(head, &present, &new_schemas, &head_refs)?;
+    let unresolved = base_aliases.incomplete
+        || head_aliases.incomplete
+        || head_paths.iter().any(|path| head_refs.contains_link(path));
+    for (path, value) in &base_aliases.files {
         old_schemas.insert(path, value);
     }
-    for (path, value) in head_aliases.iter().flatten() {
+    for (path, value) in &head_aliases.files {
         new_schemas.insert(path, value);
+    }
+    // A removed schema can break a caller whose file did not change. When a
+    // canceled directory is also gone, require a loaded base target for that reference.
+    let mut missing: BTreeSet<_> = head_aliases
+        .missing
+        .iter()
+        .filter(|(_, target)| was.contains(target.as_str()))
+        .map(|(caller, target)| (caller, target))
+        .collect();
+    for reference in &head_aliases.blocked {
+        if let Some(target) = base_aliases.targets.get(reference)
+            && old_schemas.contains_key(target.as_str())
+            && !present.contains(target.as_str())
+        {
+            missing.insert((&reference.0, target));
+        }
+    }
+    for (caller, target) in missing {
+        report.push(Finding::new(
+            "version-in-use",
+            caller,
+            format!("references removed file {target}"),
+        ));
     }
     for path in &added {
         if !classify(path).is_some_and(|(_, kind)| kind == "schema") {
@@ -341,10 +473,17 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
         let Some(schema) = head_schemas.get(*path) else {
             continue;
         };
-        if schema::state_level(schema) == schema::StateLevel::Absent
-            && (schema::requires_level(path, schema, &new_schemas)
-                || prior_major_has_level(base.as_ref(), &base_paths, path)?)
-        {
+        if schema::state_level(schema) != schema::StateLevel::Absent {
+            continue;
+        }
+        let carries_state = !head_refs.contains_link(path)
+            && schema::requires_level_with(path, schema, &new_schemas, &|caller, file| {
+                head_refs
+                    .target(caller, file)
+                    .filter(|target| target.traversable)
+                    .map(|target| target.path)
+            });
+        if carries_state || prior_major_has_level(base.as_ref(), &base_paths, path)? {
             report.push(Finding::new(
                 "level",
                 *path,
@@ -359,7 +498,7 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
         let old = Tree::new(&old_schemas);
         let mut new = Tree::new(&new_schemas);
         // No comparison reads an alias, so one can lead its callers elsewhere.
-        for (path, was) in base_aliases.iter().flatten() {
+        for (path, was) in &base_aliases.files {
             if let Some(now) = new_schemas.get(path.as_str()) {
                 shared.extend(new.redirect(was, now));
             }
@@ -1134,13 +1273,14 @@ mod tests {
                 "contracts/demo/target.v1.examples/ok/two.json".into(),
                 r#"{"b":"y"}"#.into(),
             ));
-            for tree in [
-                head.clone(),
-                with(head.clone(), &alias, "{}"),
-                without(head.clone(), &alias),
-            ] {
+            for tree in [head.clone(), with(head.clone(), &alias, "{}")] {
                 assert_eq!(rules(tree, Some(base.clone())), ["stricter"], "{name}");
             }
+            assert_eq!(
+                rules(without(head.clone(), &alias), Some(base.clone())),
+                ["stricter", "version-in-use"],
+                "{name}"
+            );
             // A readable head cannot fill a gap in the base reference chain.
             for incomplete in [
                 without(base.clone(), &alias),
@@ -1288,6 +1428,58 @@ mod tests {
                 [(rule.to_owned(), format!("{ID}.schema.json"))],
                 "{sch}"
             );
+        }
+    }
+
+    #[test]
+    fn a_branch_can_repeat_a_parent_requirement_but_not_add_one() {
+        use hgl_ai_kit::testing::schema::Schemas;
+        let base = json!({
+            "type": "object",
+            "required": ["kind"],
+            "properties": {"kind": {"type": "string"}, "id": {"type": "string"}},
+            "oneOf": [
+                {"properties": {"kind": {"const": "a"}}},
+                {"properties": {"kind": {"const": "b"}}}
+            ]
+        });
+        let snapshot = |schema: &Value| {
+            with(
+                contract(&schema.to_string()),
+                &format!("{ID}.examples/ok/one.json"),
+                r#"{"kind":"a","id":"kept"}"#,
+            )
+        };
+        let mut redundant = base.clone();
+        redundant["oneOf"][0]["required"] = json!(["kind"]);
+        assert!(rules(snapshot(&redundant), Some(snapshot(&base))).is_empty());
+
+        let mut stricter = base.clone();
+        stricter["oneOf"][0]["required"] = json!(["id"]);
+        assert_eq!(
+            rules(snapshot(&stricter), Some(snapshot(&base))),
+            ["required-added"]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, schema, accepts_missing_id) in [
+            ("base.json", &base, true),
+            ("redundant.json", &redundant, true),
+            ("stricter.json", &stricter, false),
+        ] {
+            let file = dir.path().join(name);
+            std::fs::write(&file, schema.to_string()).unwrap();
+            let mut kit = Schemas::new(&[dir.path().to_owned()]);
+            for (value, accepted) in [
+                (json!({"kind":"a","id":"kept"}), true),
+                (json!({"kind":"a"}), accepts_missing_id),
+                (json!({"kind":"b"}), true),
+                (json!({"kind":"c"}), false),
+                (json!({}), false),
+            ] {
+                let errors = kit.validate(&file, &value);
+                assert_eq!(errors.is_empty(), accepted, "{name} {value}: {errors:?}");
+            }
         }
     }
 
@@ -1511,6 +1703,29 @@ mod tests {
             sch["description"] = json!(format!("{id}. {level}"));
             let declared = add_contract(base.clone(), id, sch);
             assert!(rules(declared, Some(base.clone())).is_empty(), "{id}");
+        }
+        let alias = "contracts/demo/state-alias";
+        let unrelated_file = "contracts/demo/unrelated";
+        let alias_base = add_contract(
+            with(
+                base.clone(),
+                alias,
+                r#"{"$ref":"../state/doc.state.task.v3.schema.json"}"#,
+            ),
+            "contracts/demo/zz.legacy.v1",
+            json!({"properties": {"optional": {"$ref": "unrelated"}}}),
+        );
+        let snapshot = "contracts/demo/evt.demo.snapshot.v1";
+        for alias_base in [with(alias_base.clone(), unrelated_file, "{}"), alias_base] {
+            let mut event = json!({"$ref": "state-alias"});
+            let missing = add_contract(alias_base.clone(), snapshot, event.clone());
+            assert_eq!(
+                found(missing, Some(alias_base.clone())),
+                [("level".into(), format!("{snapshot}.schema.json"))],
+            );
+            event["description"] = json!("Snapshot. Level: the task's.");
+            let declared = add_contract(alias_base.clone(), snapshot, event);
+            assert!(rules(declared, Some(alias_base)).is_empty());
         }
         // Non-state contracts need no Level: declaration.
         let empty = json!({"type": "object"});

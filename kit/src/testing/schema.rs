@@ -8,7 +8,9 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -43,7 +45,13 @@ const TYPES: &[&str] = &[
 pub struct Schemas {
     /// `None`: the program's own.
     roots: Option<Vec<PathBuf>>,
-    files: HashMap<PathBuf, Value>,
+    /// By canonical path, each of them under `roots`.
+    files: HashMap<PathBuf, Arc<Value>>,
+    /// The canonical path of each name that a schema was read by, letter for letter: `x`
+    /// and `x/` are two names. A check asks for the same few again for every message, and
+    /// on macOS each lookup costs far more than the check. A name that was refused, whose
+    /// file could not be read, or that leads through a link is looked up again.
+    names: HashMap<OsString, PathBuf>,
     patterns: HashMap<String, Result<regex::Regex, String>>,
 }
 
@@ -52,6 +60,7 @@ impl Schemas {
         Self {
             roots: Some(roots.to_vec()),
             files: HashMap::new(),
+            names: HashMap::new(),
             patterns: HashMap::new(),
         }
     }
@@ -73,8 +82,14 @@ impl Schemas {
         }
     }
 
-    fn load(&mut self, path: &Path) -> Result<Value, String> {
-        let path = self.canonical(path)?;
+    /// The schema that `name` leads to, with the one path of its file.
+    fn load(&mut self, name: &Path) -> Result<(PathBuf, Arc<Value>), String> {
+        if let Some(path) = self.names.get(name.as_os_str())
+            && let Some(v) = self.files.get(path)
+        {
+            return Ok((path.clone(), v.clone()));
+        }
+        let path = self.canonical(name)?;
         let under = self.roots.as_ref().is_none_or(|roots| {
             let mut roots = roots.iter().filter_map(|r| std::fs::canonicalize(r).ok());
             roots.any(|r| path.starts_with(r))
@@ -82,19 +97,53 @@ impl Schemas {
         if !under {
             return Err(format!("{} is not under the contracts", path.display()));
         }
-        if let Some(v) = self.files.get(&path) {
-            return Ok(v.clone());
-        }
-        let text = match self.roots {
-            Some(_) => std::fs::read_to_string(&path)
-                .map_err(|e| format!("{}: {e}", path.display()))?
-                .into(),
-            None => Cow::Borrowed(built::text(&path)?),
+        let v = match self.files.get(&path) {
+            Some(v) => v.clone(),
+            None => {
+                let text = match self.roots {
+                    Some(_) => std::fs::read_to_string(&path)
+                        .map_err(|e| format!("{}: {e}", path.display()))?
+                        .into(),
+                    None => Cow::Borrowed(built::text(&path)?),
+                };
+                let v: Value =
+                    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+                let v = Arc::new(v);
+                self.files.insert(path.clone(), v.clone());
+                v
+            }
         };
-        let v: Value =
-            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-        self.files.insert(path, v.clone());
-        Ok(v)
+        if self.is_plain(name, &path) {
+            self.names.insert(name.into(), path.clone());
+        }
+        Ok((path, v))
+    }
+
+    /// Whether `name` leads to `path` without a link below its root. A link can lead
+    /// elsewhere later, also out of the contracts.
+    fn is_plain(&self, name: &Path, path: &Path) -> bool {
+        let Some(roots) = &self.roots else {
+            return true;
+        };
+        let mut plain = PathBuf::new();
+        for part in name.components() {
+            match part {
+                Component::ParentDir => {
+                    plain.pop();
+                }
+                part => plain.push(part),
+            }
+        }
+        roots.iter().any(|root| {
+            let Ok(real) = std::fs::canonicalize(root) else {
+                return false;
+            };
+            let below = path.strip_prefix(&real).ok();
+            below.is_some()
+                && [root, &real]
+                    .iter()
+                    .any(|r| plain.strip_prefix(r).ok() == below)
+        })
     }
 
     /// The problems with the words of the schema in `file` and of each it refers to.
@@ -116,7 +165,7 @@ impl Schemas {
         }
         seen.push(file.clone());
         match self.load(&file) {
-            Ok(schema) => self.words(&schema, &file, "", problems, seen),
+            Ok((_, schema)) => self.words(&schema, &file, "", problems, seen),
             Err(e) => problems.push(e),
         }
     }
@@ -209,8 +258,7 @@ impl Schemas {
                     problems.push(format!("{}: {word} is a count", here()));
                 }
                 "$ref" => match v.as_str().map(|r| (r, self.target(file, r))) {
-                    Some((r, Ok((target, pointer)))) => {
-                        let whole = self.load(&target).unwrap_or(Value::Null);
+                    Some((r, Ok((target, whole, pointer)))) => {
                         if schema_at(&whole, &pointer).is_none() {
                             problems.push(format!("{}: $ref {r} names no schema", here()));
                         }
@@ -233,24 +281,23 @@ impl Schemas {
             .clone()
     }
 
-    /// The file, by its canonical path, and the JSON pointer that `$ref` names, from the
-    /// schema in `file`.
-    fn target(&mut self, file: &Path, r: &str) -> Result<(PathBuf, String), String> {
+    /// The file, by its canonical path, with what it holds, and the JSON pointer that `$ref`
+    /// names, from the schema in `file`.
+    fn target(&mut self, file: &Path, r: &str) -> Result<(PathBuf, Arc<Value>, String), String> {
         let (path, pointer) = r.split_once('#').unwrap_or((r, ""));
         let target = match path {
             "" => file.to_owned(),
             p => file.parent().unwrap_or(Path::new(".")).join(p),
         };
-        let target = self.canonical(&target)?;
-        self.load(&target)?;
-        Ok((target, pointer.to_owned()))
+        let (target, whole) = self.load(&target)?;
+        Ok((target, whole, pointer.to_owned()))
     }
 
     /// Check `value` against the schema in `file`: each error, with where it is.
     pub fn validate(&mut self, file: &Path, value: &Value) -> Vec<String> {
         let mut errors = Vec::new();
         match self.load(file) {
-            Ok(schema) => self.check(&schema, file, value, "", &mut errors, 0),
+            Ok((_, schema)) => self.check(&schema, file, value, "", &mut errors, 0),
             Err(e) => errors.push(e),
         }
         errors
@@ -284,13 +331,10 @@ impl Schemas {
         };
         if let Some(r) = map.get("$ref").and_then(Value::as_str) {
             match self.target(file, r) {
-                Ok((target, pointer)) => {
-                    let whole = self.load(&target).unwrap_or(Value::Null);
-                    match schema_at(&whole, &pointer) {
-                        Some(sub) => self.check(&sub.clone(), &target, v, at, errors, depth + 1),
-                        None => errors.push(format!("{}: $ref {r} names no schema", place())),
-                    }
-                }
+                Ok((target, whole, pointer)) => match schema_at(&whole, &pointer) {
+                    Some(sub) => self.check(sub, &target, v, at, errors, depth + 1),
+                    None => errors.push(format!("{}: $ref {r} names no schema", place())),
+                },
                 Err(e) => errors.push(format!("{}: {e}", place())),
             }
         }
@@ -488,6 +532,60 @@ mod tests {
             std::fs::write(p, v.to_string()).unwrap();
         }
         root
+    }
+
+    /// What was found once is not looked up again. What was refused is.
+    #[test]
+    fn only_a_name_that_led_to_a_schema_is_kept() {
+        let root = dir(&[("a.schema.json", json!({"type": "string"}))]);
+        let mut schemas = Schemas::new(std::slice::from_ref(&root));
+        let a = root.join("a.schema.json");
+        assert!(schemas.validate(&a, &json!("x")).is_empty());
+        std::fs::remove_file(&a).unwrap();
+        assert!(schemas.validate(&a, &json!("x")).is_empty());
+        // The same path to `Path`, another name to the system.
+        let slash = PathBuf::from(format!("{}/", a.display()));
+        assert_eq!(schemas.validate(&slash, &json!("x")).len(), 1);
+
+        let b = root.join("b.schema.json");
+        std::fs::write(&b, "{").unwrap();
+        assert_eq!(schemas.validate(&b, &json!("x")).len(), 1);
+        let outside = dir(&[("b.schema.json", json!({"type": "string"}))]);
+        std::fs::remove_file(&b).unwrap();
+        std::os::unix::fs::symlink(outside.join("b.schema.json"), &b).unwrap();
+        let refused = schemas.validate(&b, &json!("x"));
+        assert!(
+            refused[0].contains("is not under the contracts"),
+            "{refused:?}"
+        );
+    }
+
+    /// A link that was read once is followed again, and what a schema refers to beside it is
+    /// kept.
+    #[test]
+    fn a_name_that_leads_through_a_link_is_not_kept() {
+        let text = json!({"type": "string"});
+        let root = dir(&[
+            ("u/a.schema.json", json!({"$ref": "../v/link.schema.json"})),
+            ("u/b.schema.json", json!({"$ref": "../v/c.schema.json"})),
+            ("v/c.schema.json", text.clone()),
+        ]);
+        let outside = dir(&[("c.schema.json", text)]);
+        let link = root.join("v/link.schema.json");
+        std::os::unix::fs::symlink(root.join("v/c.schema.json"), &link).unwrap();
+        let mut schemas = Schemas::new(std::slice::from_ref(&root));
+        let (a, b) = (root.join("u/a.schema.json"), root.join("u/b.schema.json"));
+        assert!(schemas.validate(&a, &json!("x")).is_empty());
+        assert!(schemas.validate(&b, &json!("x")).is_empty());
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(outside.join("c.schema.json"), &link).unwrap();
+        let refused = schemas.validate(&a, &json!("x"));
+        assert!(
+            refused[0].contains("is not under the contracts"),
+            "{refused:?}"
+        );
+        std::fs::remove_file(root.join("v/c.schema.json")).unwrap();
+        assert!(schemas.validate(&b, &json!("x")).is_empty());
     }
 
     #[test]
