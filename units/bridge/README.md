@@ -77,6 +77,12 @@ seat's.
   is written: a wait that came between takes the turn back before its note ends. What of a
   desk's document cannot be read holds no worker.
 - A bind that starts a worker's next life waits until the clearing of the last is stated.
+- The listing of the trees also names a turn that the other bridge runs. To free a claim
+  takes the lock that a role needs, so the tree of a task has a lock between the bridges,
+  `DATA/seats/HOST=REPO=ISSUE.lock`. A turn has it from its admission until its command
+  ends, and a claim is freed only under it (`claims.rs`). A turn that finds it taken is
+  not begun, and its note waits. A topic's close does not take it: one that ends busy runs
+  again.
 - A request about a turn or a wait of such a seat goes to the host's own mailbox,
   `doc.bridge.run.HOST`. Both read it, and the one that has the lock answers.
 - Both write the drain record. The one whose write came second reads it again and decides
@@ -102,6 +108,9 @@ seat's.
 - No time limit of its own ends a turn that hangs: cap ends the model's run, and
   `bridge end turn` the rest. The request goes to the new bridge, which passes it on.
 - From the signal on no turn starts, also in a step that the seat loop is at.
+- A last turn keeps the lock of its tree until its command ends. No free is tried again;
+  one already under way may be interrupted when the bridge exits, and the next bridge
+  retries each remaining claim from its recovery and first listing of the trees.
 - An outage of the hub is waited out up to the lease while a turn runs, and not at all
   without one or after the second signal: the exit is 0 all the same.
 - The next bridge reads the logins. The old one tells it of each last turn, and whether it
@@ -499,6 +508,18 @@ read, and every write is guarded by its revision.
   document decides: a note with an end is acknowledged and not run, once a
   fresh read shows that end published. Each host settles its own copy, also
   one whose binding is void and released, and holds it through a failed read.
+- `claims.rs`: the claims on trees that turns cut short left (#5032). Tree clears a claim
+  for its own user alone, and a round end alone runs under another id, so the bridge asks
+  `hgl-ai tree free` for each turn that a document names as its recovery reads it: the
+  turn itself, and those whose round end is owed or that a restart ended. The first good
+  listing of the trees names the claims that no document does.
+  A run can outlive its role, so a claim is freed only once nobody holds the locks that
+  roles keeps for the task, no process group that roles recorded of a run is there (macOS),
+  and on Linux no process has the run's name in its environment. The claim lock of roles
+  is held while tree is asked.
+  Nothing starts in the tree until then. Each beat tries again, also after a failure of
+  tree, and health (`claims`) names the tree and why. Where tree names another user the
+  turn owes no free, and nothing is held for it.
 - `chores.rs`: forgetting a copy and clearing. A failure is tried again at the
   next beat. The adaptor is not run for a binding that no turn ran under.
 - `topics.rs`: a control seat's note that names a task runs in the topic's
@@ -646,11 +667,11 @@ and writes no handoff.
   names another thread than that note's. It is staged and sent again as a message is.
 - **It may read,** beside what every role reads, `doc.usage.account.*`, `doc.usage.seat.*`,
   `doc.lander.queue.*`, `doc.deploy.host.*`, `doc.notifier.wakes`,
-  `doc.coordinator.accounts` and `doc.coordinator.blocked.*`. Every other document of these
-  units is private: among them `doc.deploy.set`, which holds the pending requests, and
-  `doc.notifier.item.*`, whose failures can quote the servers and addresses of the owner's
-  channels. `doc.usage.cost.*`, `model.*` and `host.*` and `doc.notifier.report` are to be
-  added once a unit writes them.
+  `doc.coordinator.accounts`, `doc.coordinator.blocked.*` and `doc.coordinator.triage.*`.
+  Every other document of these units is private: among them `doc.deploy.set`, which holds the
+  pending requests, and `doc.notifier.item.*`, whose failures can quote the servers and
+  addresses of the owner's channels. `doc.usage.cost.*`, `model.*` and `host.*` and
+  `doc.notifier.report` are to be added once a unit writes them.
 
 A new session starts at `task-only`, with the task's thread in one text,
 read under the state's key tokens. Its parts must agree on task and fold. A

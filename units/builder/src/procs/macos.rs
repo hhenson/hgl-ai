@@ -154,6 +154,17 @@ fn allows(pid: u32, path: &CStr) -> io::Result<bool> {
     }
 }
 
+/// Whether this process is under a Seatbelt profile, where cap can apply no other.
+#[cfg(all(test, feature = "integration"))]
+pub(crate) fn is_confined() -> bool {
+    // SAFETY: a null operation and no filter query membership for our own PID.
+    match unsafe { sandbox_check(libc::getpid(), std::ptr::null(), 0) } {
+        0 => false,
+        1 => true,
+        _ => panic!("{}", io::Error::last_os_error()),
+    }
+}
+
 /// How a listed PID was bound before the listing that classifies it.
 enum Bound<P> {
     Pinned(P),
