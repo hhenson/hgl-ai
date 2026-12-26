@@ -693,6 +693,8 @@ pub struct Draft {
     /// `None`: a new id. The same id publishes once in a day ([`Hub::publish`]), and asks
     /// a request again.
     pub id: Option<String>,
+    /// Require this sequence at the tail of the event stream when appending.
+    pub expected_events_tail: Option<u64>,
     pub about: Option<About>,
     pub seat: Option<String>,
     pub seat_parts: Option<Seat>,
@@ -709,6 +711,7 @@ impl Draft {
             kind: kind.into(),
             v: 1,
             id: None,
+            expected_events_tail: None,
             about: None,
             seat: None,
             seat_parts: None,
@@ -722,6 +725,11 @@ impl Draft {
 
     pub fn id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());
+        self
+    }
+
+    pub fn expected_events_tail(mut self, seq: u64) -> Self {
+        self.expected_events_tail = Some(seq);
         self
     }
 
@@ -1060,6 +1068,9 @@ pub trait Hub: Send + Sync {
     /// it is another message. That is far more than the longest that an `unskip` takes to be
     /// taken over, three times [`Service::retry`](crate::Service::retry) (90 s by default), so
     /// what each of its attempts publishes under one id is there once.
+    /// A new event with an expected tail is appended only if the event stream is
+    /// at that sequence. A mismatch returns [`HubError::Conflict`]. A duplicate
+    /// within the window still returns the original receipt.
     async fn publish(&self, event: Draft) -> Result<SendReceipt>;
 
     /// Send a note, of kind `note.<kind>`, to `note.<seat>`, once for its id as
