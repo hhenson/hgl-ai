@@ -7,8 +7,8 @@ use std::{collections::BTreeMap, fs, path::Path};
 use anyhow::{Context, Result, bail};
 
 use super::{
-    Imports, Receiver, binding_let_pos, extract_path_before, extract_receiver, hub_starts,
-    is_process_spawn, line_of, statement_semi,
+    Imports, Receiver, binding_let_pos, clean_path, extract_path_before, extract_receiver,
+    hub_starts, is_process_spawn, line_of, statement_semi,
 };
 use crate::rust_source::{matching_delimiter, re, strip_comments};
 
@@ -46,14 +46,27 @@ fn command_receiver(
 fn starts_command(body: &str, base: usize, imports: &Imports) -> bool {
     let token = re!(r"(?x)
         [{};]
+        | \b\w+\s*!\s*(?P<args>[(\[])
         | (?:::|\.)\s*(?:spawn|status|output)\s*\(
         | \blet\s+(?:mut\s+)?(?P<decl>\w+)\b(?:\s*:\s*(?:\w+\s*::\s*)*\w+)?\s*=?
         | \b(?P<assign>\w+)\s*=
     ");
     let mut scopes = vec![Scope::default()];
+    let mut macro_end = 0;
     for item in token.captures_iter(body) {
         let whole = item.get(0).unwrap();
         let start = whole.start();
+        if let Some(args) = item.name("args") {
+            let (open, close) = if args.as_str() == "(" {
+                (b'(', b')')
+            } else {
+                (b'[', b']')
+            };
+            if start >= macro_end {
+                macro_end = matching_delimiter(body, args.start(), open, close).unwrap_or(start);
+            }
+            continue;
+        }
         match whole.as_str() {
             "{" => scopes.push(Scope::default()),
             "}" => {
@@ -88,7 +101,12 @@ fn starts_command(body: &str, base: usize, imports: &Imports) -> bool {
                     (scopes.len() - 1, name.as_str())
                 } else {
                     let name = item.name("assign").unwrap().as_str();
-                    if body[..start].trim_end().ends_with(['.', ':'])
+                    // A named macro argument such as format!(..., tool = tool)
+                    // must not overwrite the enclosing statement's pending binding.
+                    // A statement inside a macro's block can still assign.
+                    let before = body[..start].trim_end();
+                    if (start < macro_end && before.ends_with(['(', '[', ',']))
+                        || before.ends_with(['.', ':'])
                         || body[whole.end()..].starts_with(['=', '>'])
                     {
                         continue;
@@ -147,6 +165,44 @@ fn linked_sites(code: &str, imports: &Imports) -> Sites {
     sites
 }
 
+// resolve() strips super:: when following an import. Move the lookup to the
+// same module first, so a child's own Site cannot shadow an explicit parent.
+fn linked_site(pos: usize, path: &str, ty: &str, imports: &Imports, sites: &Sites) -> bool {
+    let scopes = imports.enclosing_scopes(pos);
+    let path = clean_path(path);
+    let first = path.split("::").next().unwrap();
+    let mut from = 0;
+    let mut source = path.as_str();
+    for (i, scope) in scopes.iter().enumerate() {
+        if let Some((bound, _)) = imports
+            .by_scope
+            .get(scope)
+            .and_then(|items| items.iter().rev().find(|(_, name)| name == first))
+        {
+            source = bound;
+            from = i;
+            break;
+        }
+        if scope.is_some_and(|i| imports.blocks[i].is_mod) {
+            break;
+        }
+    }
+    while let Some(parent) = source.strip_prefix("super::") {
+        from = imports.parent_mod_scope(&scopes, from);
+        source = parent;
+    }
+    let name = ty.strip_prefix("self::").unwrap_or(ty);
+    for &scope in &scopes[from..] {
+        if let Some(&linked) = sites.get(&scope).and_then(|types| types.get(name)) {
+            return linked;
+        }
+        if scope.is_some_and(|i| imports.blocks[i].is_mod) && !imports.scope_has_super_glob(scope) {
+            break;
+        }
+    }
+    false
+}
+
 fn starts_fixture(body: &str, base: usize, imports: &Imports, sites: &Sites) -> bool {
     for call in re!(r"::\s*(new|with|with_recipe|rooted)\s*\(").captures_iter(body) {
         let Some((pos, path)) = extract_path_before(body, call.get(0).unwrap().start()) else {
@@ -155,19 +211,10 @@ fn starts_fixture(body: &str, base: usize, imports: &Imports, sites: &Sites) -> 
         let ty = imports.resolve(base + pos, path);
         match (ty.rsplit("::").next(), &call[1]) {
             (Some("LinkedFixture"), "new" | "with_recipe" | "rooted") => return true,
-            (Some("Site"), "new" | "with") => {
-                let name = ty.strip_prefix("self::").unwrap_or(&ty);
-                for scope in imports.enclosing_scopes(base + pos) {
-                    if let Some(&linked) = sites.get(&scope).and_then(|types| types.get(name)) {
-                        if linked {
-                            return true;
-                        }
-                        break;
-                    }
-                    if scope.is_some_and(|i| imports.blocks[i].is_mod) {
-                        break;
-                    }
-                }
+            (Some("Site"), "new" | "with")
+                if linked_site(base + pos, path, &ty, imports, sites) =>
+            {
+                return true;
             }
             _ => {}
         }
@@ -210,10 +257,8 @@ fn violation(text: &str) -> Option<usize> {
     let sites = linked_sites(&code, &imports);
     for attr in test.captures_iter(&code) {
         let path = attr.get(1).unwrap();
-        if !matches!(
-            imports.resolve(path.start(), path.as_str()).as_str(),
-            "test" | "tokio::test"
-        ) {
+        if path.as_str() != "test" && imports.resolve(path.start(), path.as_str()) != "tokio::test"
+        {
             continue;
         }
         let start = attr.get(0).unwrap().end();
@@ -284,6 +329,70 @@ mod tests {
         violation(&format!(
             "#[tokio::test(start_paused = true)] async fn case() {{ {code} }}"
         ))
+    }
+
+    #[test]
+    fn a_parent_site_keeps_its_own_fixture() {
+        let run = |items, path| {
+            violation(&format!(
+                "struct Site {{ fixture: LinkedFixture }}\nmod tests {{ {items}
+             #[tokio::test(start_paused=true)] async fn t() {{ {path}::new(recipe).await; }} }}"
+            ))
+        };
+        assert_eq!(run("use super::Site;", "Site"), Some(3));
+        assert_eq!(
+            run("struct Site { script: Script }", "super::Site"),
+            Some(3)
+        );
+        assert_eq!(run("struct Site { script: Script }", "Site"), None);
+        assert_eq!(
+            run(
+                "use super::Site as Real; struct Site { script: Script }",
+                "Real"
+            ),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn a_format_argument_does_not_replace_a_pending_command() {
+        let bind = r#"let tool = "git"; let mut c = Command::new(format!("{tool}", tool = tool));"#;
+        assert_eq!(paused(bind), None);
+        assert_eq!(paused(&format!("{bind} c.spawn();")), Some(1));
+        assert_eq!(
+            paused("let c = Command::new(tool); format!(\"{c}\", c = response); c.spawn();"),
+            Some(1)
+        );
+        assert_eq!(
+            paused("assert!({ let mut c; c = Command::new(tool); c.spawn().is_ok() });"),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn command_names_use_the_same_unicode_boundaries_on_reads_and_writes() {
+        let bind = r#"let mut café = Command::new("git");"#;
+        assert_eq!(paused(&format!("{bind} café.spawn();")), Some(1));
+        assert_eq!(paused(&format!("{bind} café.arg(arg).output();")), Some(1));
+        assert_eq!(
+            paused(&format!("{bind} let café = response; café.status();")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_module_alias_does_not_hide_the_builtin_test_attribute() {
+        let run = |setup| {
+            violation(&format!(
+                "use tokio::runtime as test;\n#[test] fn case() {{
+             test::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {{
+                 {setup} std::process::Command::new(\"git\").status().unwrap();
+             }});
+             }}"
+            ))
+        };
+        assert_eq!(run("tokio::time::pause();"), Some(2));
+        assert_eq!(run(""), None);
     }
 
     #[test]

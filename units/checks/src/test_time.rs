@@ -443,12 +443,10 @@ fn extract_receiver(code: &str, expr_end: usize) -> Option<Receiver<'_>> {
             }
             return None;
         }
-        if is_ident_continue(bytes[end - 1]) {
-            let mut name_start = end;
-            while name_start > 0 && is_ident_continue(bytes[name_start - 1]) {
-                name_start -= 1;
-            }
-            let name = &code[name_start..end];
+        // Use the same Unicode word boundaries as the local binding scanner.
+        if let Some(ident) = re!(r"\w+$").find(&code[..end]) {
+            let name_start = ident.start();
+            let name = ident.as_str();
             let before_name = code[..name_start].trim_end();
             if name == "await"
                 && let Some(before_dot) = before_name.strip_suffix('.')
