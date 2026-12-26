@@ -689,6 +689,52 @@ async fn a_task_opened_again_gets_one_bind_with_again_and_the_next_number() {
     }
 }
 
+#[tokio::test]
+async fn a_cleared_worker_is_not_bound_twice_when_reporting_a_refusal_is_cut() {
+    use crate::room::refused_offers;
+
+    let (mut p, unit, ctx, labelled) = setup().await;
+    let answering = p.answer_requests(&unit).await;
+    let (worker, at) = taken_back(&p, &ctx, &labelled).await;
+    play(&ctx, &at(22, "issue-opened")).await;
+    // The document is ahead of the cleared event when the label parks.
+    let cleared = clear(&p, 25, &worker).await;
+    capacity(&p, 0).await;
+    let label = at(23, "labelled");
+    drop(at);
+    fold(&p, &label).await;
+    play(&ctx, &label).await;
+    assert_eq!(decisions(&p, "park").pop().unwrap().body["paused"], true);
+    assert!(answering.findings().is_empty());
+    drop(answering);
+
+    capacity(&p, 1).await;
+    let refused = Reply::refused("tree in use");
+    p.fixtures = p.fixtures.reply("req.bridge.bind.v1", refused);
+    let answering = p.answer_requests(&unit).await;
+    let binds = || all(&p, "req.bridge.bind").len();
+    p.hub.cut("evt.coordinator.decision", 0);
+    let cut = service().handle(&ctx, &cleared).await;
+    assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+    assert_eq!(binds(), 2);
+    assert!(refused_offers(&p).is_empty());
+    for _ in 0..2 {
+        let replay = service().handle(&ctx, &cleared).await;
+        assert_eq!(binds(), 2, "{replay:?}");
+        assert_eq!(replay, Handled::Done);
+        assert_eq!(refused_offers(&p), [25]);
+    }
+
+    let room = event("rules/evt.rules.changed.v1.examples/ok/set", 26);
+    play(&ctx, &room).await;
+    assert_eq!(binds(), 3);
+    assert_eq!(refused_offers(&p), [25, 26]);
+    // The row now remembers 26. The published decision still covers 25.
+    play(&ctx, &cleared).await;
+    assert_eq!(binds(), 3);
+    assert!(answering.findings().is_empty());
+}
+
 /// The document shows the worker cleared until the bridge has written the
 /// bind. That does not make the bind void.
 #[tokio::test]

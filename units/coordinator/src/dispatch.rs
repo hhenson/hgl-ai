@@ -2059,6 +2059,32 @@ impl Handling<'_> {
         allowance::replace(hub, &short).await
     }
 
+    /// A park or a refused bind leaves the task waiting for a new offer.
+    /// The row keeps only the last refusal, so check both published IDs.
+    async fn offer_decided(hub: &dyn Hub, task: &Task, trigger: u64) -> Result<bool> {
+        for (id, rule) in [
+            (Step::offer_id(trigger, task), "queue-assign"),
+            crate::wake::refused_offer(task, trigger),
+        ] {
+            let Some(m) = hub.fetch(&id).await? else {
+                continue;
+            };
+            ensure!(
+                m.env.sender == hub.identity()
+                    && m.env.kind == "evt.coordinator.decision"
+                    && m.env.v == 2
+                    && m.env.about.as_ref().is_some_and(|a| {
+                        a.repo.as_ref() == Some(&task.repo) && a.issue == Some(task.issue)
+                    })
+                    && m.body["rule"] == rule
+                    && m.body["trigger"] == trigger,
+                "decision id already used"
+            );
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Pick a worker for the task, if it is due one. Gives the tasks in hand,
     /// or None for an offer already decided on an earlier delivery.
     async fn admit(
@@ -2069,21 +2095,8 @@ impl Handling<'_> {
         previous_class: Option<Complexity>,
     ) -> Result<Option<usize>> {
         // Room offers, state wakes and cleared workers all use a scoped ID.
-        // A park leaves the task waiting, but losing its ack cannot give the
-        // same offer a new outcome. Pending steps go straight to finish.
-        let task = &journal.row.task;
-        if freed && let Some(m) = hub.fetch(&Step::offer_id(trigger, task)).await? {
-            ensure!(
-                m.env.sender == hub.identity()
-                    && m.env.kind == "evt.coordinator.decision"
-                    && m.env.v == 2
-                    && m.env.about.as_ref().is_some_and(|a| {
-                        a.repo.as_ref() == Some(&task.repo) && a.issue == Some(task.issue)
-                    })
-                    && m.body["rule"] == "queue-assign"
-                    && m.body["trigger"] == trigger,
-                "decision id already used"
-            );
+        // Pending steps go straight to finish.
+        if freed && Self::offer_decided(hub, &journal.row.task, trigger).await? {
             return Ok(None);
         }
         loop {

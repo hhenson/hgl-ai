@@ -1063,7 +1063,7 @@ async fn recheck_restores_a_cut_state_wait_before_deferring_to_it() {
     assert!(answering.findings().is_empty());
 }
 
-fn refused_offers(p: &Player) -> Vec<u64> {
+pub(crate) fn refused_offers(p: &Player) -> Vec<u64> {
     p.hub
         .stored()
         .into_iter()
