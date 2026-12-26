@@ -2881,10 +2881,8 @@ fn can_end_expr(no_comments: &str, start: usize, pos: usize) -> bool {
         return trimmed.trim_end_matches('#').ends_with('"');
     }
     if last == '.' {
-        return trimmed[..trimmed.len() - 1]
-            .as_bytes()
-            .last()
-            .is_some_and(u8::is_ascii_digit);
+        let before = trimmed.as_bytes()[..trimmed.len() - 1].last();
+        return before.is_some_and(u8::is_ascii_digit);
     }
     if last.is_alphanumeric() || last == '_' {
         let mut w_start = trimmed.len();
