@@ -548,7 +548,7 @@ pub fn flakes(groups: &Groups) -> String {
 }
 
 /// The columns of `test resources` that are figures, by their settings' names.
-const FIGURES: [(&str, &str); 8] = [
+const FIGURES: [(&str, &str); 10] = [
     ("POOL GIB", "step_pool_gib"),
     ("RESERVE GIB", "step_reserve_gib"),
     ("BACKFILL S", "step_backfill_seconds"),
@@ -557,6 +557,8 @@ const FIGURES: [(&str, &str); 8] = [
     ("MARGIN %", "step_peak_margin_percent"),
     ("MARGIN MIB", "step_peak_margin_mib"),
     ("UNMEASURED GIB", "step_unmeasured_gib"),
+    ("AFTER FAILURE", "after_failure"),
+    ("SHORT MIN", "after_failure_minutes"),
 ];
 
 /// The text of `test resources`, from the rows that the testers wrote.

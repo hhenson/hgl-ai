@@ -5,6 +5,7 @@ use std::sync::{Mutex, mpsc};
 use std::time::Instant;
 
 use crate::build::{BuildStatus, HOST_OOM, StepStatus, StepSummary, Summary};
+use crate::config::AfterFailure;
 use crate::utc_now_stamp;
 
 use super::Driven;
@@ -40,6 +41,10 @@ struct Schedule<'a> {
     summary: Summary,
     started: Instant,
     stop_rest: Option<String>,
+    /// The first step that failed for good (`StepStatus::Fail`).
+    failed_step: Option<String>,
+    /// Set once `AfterFailure::Stop` cancelled running siblings.
+    stopped_by_failure: bool,
     unreachable: bool,
     /// How many rows had ended at the last progress.
     stated: usize,
@@ -108,15 +113,30 @@ impl<'a> Schedule<'a> {
             summary,
             started,
             stop_rest: None,
+            failed_step: None,
+            stopped_by_failure: false,
             unreachable: false,
             stated: 0,
         }
     }
 
-    fn ready(&self, index: usize, stopping: bool) -> bool {
+    /// Why step `index` is left out after an earlier failure, if it should not start.
+    fn after_failure_reason(&self, index: usize, ctx: &StepContext<'_>) -> Option<String> {
+        let failed = self.failed_step.as_deref()?;
+        let policy = ctx.opts.after_failure.get();
+        let name = &self.slots[index].step.name;
+        if self.stopped_by_failure || !ctx.opts.runs_after_failure(name, policy) {
+            Some(format!("not run: {failed} failed before it"))
+        } else {
+            None
+        }
+    }
+
+    fn ready(&self, index: usize, stopping: bool, leave_out: bool) -> bool {
         let slot = &self.slots[index];
         slot.summary.is_none()
             && (stopping
+                || leave_out
                 || slot.plan.is_skipped()
                 || slot.missing.is_some()
                 || slot.deps.iter().all(|&dep| {
@@ -183,6 +203,9 @@ impl<'a> Schedule<'a> {
             // hide it. Like a blocked tool, it stops none of them.
             st.status = StepStatus::NotRun;
             st.reason = Some(why.clone());
+        } else if let Some(why) = self.after_failure_reason(index, ctx) {
+            st.status = StepStatus::NotRun;
+            st.reason = Some(why);
         } else if slot.prepared.is_some() {
             return true;
         } else {
@@ -279,6 +302,14 @@ impl<'a> Schedule<'a> {
         if self.unreachable || running >= width {
             return Err(if running == 0 { Idle::Done } else { Idle::Wait });
         }
+        if self.failed_step.is_some()
+            && !self.stopped_by_failure
+            && self.stop_rest.is_none()
+            && ctx.opts.after_failure.get().mode == AfterFailure::Stop
+        {
+            self.stopped_by_failure = true;
+            child.cancel();
+        }
         let active = self.slots.iter().filter(|s| {
             s.summary
                 .as_ref()
@@ -297,7 +328,12 @@ impl<'a> Schedule<'a> {
             .slots
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.summary.is_none() && !s.plan.is_skipped() && s.missing.is_none())
+            .filter(|(i, s)| {
+                s.summary.is_none()
+                    && !s.plan.is_skipped()
+                    && s.missing.is_none()
+                    && self.after_failure_reason(*i, ctx).is_none()
+            })
             .take_while(|(_, s)| s.step.parallel_safe)
             .filter(|(_, s)| {
                 s.deps.iter().all(|&dep| {
@@ -323,10 +359,11 @@ impl<'a> Schedule<'a> {
                 continue;
             }
             let stopping = external.is_cancelled() || self.stop_rest.is_some();
+            let leave_out = !stopping && self.after_failure_reason(i, ctx).is_some();
             let step = slot.step;
             // An unaudited step is a barrier in both directions. Never pass
             // it just because it is waiting on a dependency or on memory.
-            if admission.is_some() && !stopping && !slot.plan.is_skipped() {
+            if admission.is_some() && !stopping && !leave_out && !slot.plan.is_skipped() {
                 if !step.parallel_safe && (running > 0 || earlier_pending) {
                     break;
                 }
@@ -335,12 +372,12 @@ impl<'a> Schedule<'a> {
                     continue;
                 }
             }
-            if !self.ready(i, stopping) {
+            if !self.ready(i, stopping, leave_out) {
                 continue;
             }
             if !self.prepare(i, ctx, external, child) {
                 if let Some((_, client)) = admission
-                    && self.slots[i].prepared.is_some()
+                    && self.slots[i].prepared.take().is_some()
                     && let Some(st) = self.slots[i].summary.as_mut()
                 {
                     st.admission_wait_ms = client.end_wait(i);
@@ -415,7 +452,14 @@ impl<'a> Schedule<'a> {
         cancel.cancel();
     }
 
-    fn finished(&mut self, index: usize, done: Completion, ctx: &StepContext<'_>, cancel: &Cancel) {
+    fn finished(
+        &mut self,
+        index: usize,
+        done: Completion,
+        ctx: &StepContext<'_>,
+        external: &Cancel,
+        cancel: &Cancel,
+    ) {
         let opts = ctx.opts;
         if let Some(policy) = &opts.admission {
             let run = &self.summary.id;
@@ -437,6 +481,14 @@ impl<'a> Schedule<'a> {
                 self.summary.reason = Some(reason.clone());
             }
             self.stop_after(reason, cancel);
+        } else if st.status == StepStatus::Fail {
+            self.failed_step.get_or_insert_with(|| st.name.clone());
+            if opts.after_failure.get().mode == AfterFailure::Stop
+                || (cancel.is_cancelled() && !external.is_cancelled())
+            {
+                self.stopped_by_failure = true;
+                cancel.cancel();
+            }
         }
         (st.errors, st.warnings) = self.findings[index].add(&st.name, done.parsed);
         self.slots[index].summary = Some(st);
@@ -478,6 +530,12 @@ enum WorkerEvent {
     Finished(usize, std::thread::Result<Box<Completion>>, Option<Permit>),
 }
 
+#[derive(Default)]
+struct Closing {
+    stop_all: bool,
+    failed: bool,
+}
+
 // A panicking progress callback or worker must also release siblings waiting on cancellation
 // before the enclosing scope joins them.
 struct CancelOnUnwind<'a>(&'a Cancel);
@@ -514,7 +572,7 @@ pub(super) fn run(
     state.stated = state.ended();
     // Serialize the launch decision with delivery of a stopping completion.
     // Neither preparation nor a potentially blocking progress callback holds this lock.
-    let closing = &Mutex::new(false);
+    let closing = &Mutex::new(Closing::default());
     std::thread::scope(|scope| {
         let _on_unwind = CancelOnUnwind(&child);
         let child = &child;
@@ -579,7 +637,7 @@ pub(super) fn run(
                 if let WorkerEvent::Finished(index, result, permit) = event {
                     running -= 1;
                     let done = result.unwrap_or_else(|panic| resume_unwind(panic));
-                    state.finished(index, *done, ctx, child);
+                    state.finished(index, *done, ctx, external, child);
                     drop(permit);
                 }
                 if !state.unreachable {
@@ -598,12 +656,17 @@ pub(super) fn run(
             if let Some((_, client)) = admission {
                 state.withdraw_blocked(client, index, running + 1 == width);
             }
-            if !*closing.lock().unwrap() {
+            let step = state.slots[index].step;
+            let skip = |guard: &Closing| {
+                let policy = ctx.opts.after_failure.get();
+                guard.stop_all || (guard.failed && !ctx.opts.runs_after_failure(&step.name, policy))
+            };
+            if !skip(&closing.lock().unwrap()) {
                 state.publish(progress);
             }
             let guard = closing.lock().unwrap();
-            if *guard {
-                // Let the queued completion choose the skip reason. The
+            if skip(&guard) {
+                // Let the queued completion choose the skip or not-run reason. The
                 // grant already consumed the pool's record of this wait.
                 state.slots[index].unlaunched_wait_ms = st.admission_wait_ms;
                 state.slots[index].summary = None;
@@ -616,13 +679,12 @@ pub(super) fn run(
                 continue;
             }
 
-            let step = state.slots[index].step;
             // A shared pool of width one also needs the coordinator's ledger
             // wakes while its one worker runs. Width still limits dispatch.
             if width == 1 && !shared {
                 drop(guard);
                 let done = ctx.execute(step, spec, st, child, || state.publish(progress));
-                state.finished(index, done, ctx, child);
+                state.finished(index, done, ctx, external, child);
                 drop(permit);
                 if !state.unreachable {
                     state.publish(progress);
@@ -637,12 +699,17 @@ pub(super) fn run(
                     }));
                     // Only reuse this worker's capacity after the coordinator
                     // has observed its verdict, including any fail-fast stop.
-                    let stop = done
-                        .as_ref()
-                        .map_or(true, |d| d.unreachable || d.stop_reason(ctx.opts).is_some());
+                    let failed = done.as_ref().is_ok_and(|d| d.summary.status == StepStatus::Fail);
+                    let stop = done.as_ref().map_or(true, |d| {
+                        d.unreachable
+                            || d.stop_reason(ctx.opts).is_some()
+                            || (d.summary.status == StepStatus::Fail
+                                && ctx.opts.after_failure.get().mode == AfterFailure::Stop)
+                    });
                     let hooks = {
                         let mut guard = closing.lock().unwrap();
-                        *guard |= stop;
+                        guard.stop_all |= stop;
+                        guard.failed |= failed;
                         let hooks = stop.then(|| child.begin_cancel());
                         let _ = tx.send(Some(WorkerEvent::Finished(
                             index,

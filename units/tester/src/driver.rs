@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::build::{BUILD_VERSION, BuildStatus, Platform, Summary, Tests};
+use crate::config::{AfterFailure, DEFAULT_AFTER_FAILURE_MINUTES};
 use crate::exec::{Cancel, Executor, HostError, Workspace};
 use crate::recipe::{Recipe, Step, StepTrigger};
 use crate::selection;
@@ -17,6 +19,7 @@ mod mac_cpu;
 pub(crate) mod peaks;
 mod schedule;
 mod step;
+pub(crate) mod times;
 use step::StepContext;
 
 pub use crate::selection::Trigger;
@@ -50,6 +53,67 @@ pub struct Meta {
     pub queued_ms: Option<u64>,
 }
 
+/// Policy for steps after another step fails for good (hgl-ai#5711).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailurePolicy {
+    pub mode: AfterFailure,
+    pub minutes: u32,
+}
+
+impl Default for FailurePolicy {
+    fn default() -> Self {
+        Self {
+            mode: AfterFailure::FinishRunning,
+            minutes: DEFAULT_AFTER_FAILURE_MINUTES,
+        }
+    }
+}
+
+impl FailurePolicy {
+    /// Whether a waiting step with `usual_ms` may start after an earlier failure.
+    pub fn allows(self, usual_ms: Option<u64>) -> bool {
+        match self.mode {
+            AfterFailure::GoOn => true,
+            AfterFailure::Stop => false,
+            AfterFailure::FinishRunning => {
+                self.minutes > 0
+                    && usual_ms.is_some_and(|ms| ms <= u64::from(self.minutes) * 60_000)
+            }
+        }
+    }
+}
+
+/// Source of the active [`FailurePolicy`] for a run.
+#[derive(Clone)]
+pub struct FailureSource(Arc<dyn Fn() -> FailurePolicy + Send + Sync>);
+
+impl FailureSource {
+    pub fn fixed(mode: AfterFailure, minutes: u32) -> Self {
+        let policy = FailurePolicy { mode, minutes };
+        Self(Arc::new(move || policy))
+    }
+
+    pub fn live(read: impl Fn() -> FailurePolicy + Send + Sync + 'static) -> Self {
+        Self(Arc::new(read))
+    }
+
+    pub fn get(&self) -> FailurePolicy {
+        (self.0)()
+    }
+}
+
+impl Default for FailureSource {
+    fn default() -> Self {
+        Self::fixed(AfterFailure::GoOn, DEFAULT_AFTER_FAILURE_MINUTES)
+    }
+}
+
+impl std::fmt::Debug for FailureSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("FailureSource").field(&self.get()).finish()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     pub release: bool,
@@ -67,6 +131,10 @@ pub struct Options {
     pub keep_going: bool,
     pub trigger: Trigger,
     pub gate: bool,
+    /// What to do after a step fails for good (hgl-ai#5711).
+    pub after_failure: FailureSource,
+    /// Usual duration of each step in ms, from prior passes on this host.
+    pub step_usual_ms: BTreeMap<String, u64>,
     /// Environment of every step, before the recipe's (the caller's build variables).
     pub env: Vec<(String, String)>,
     /// What the files that each step leaves may take.
@@ -75,6 +143,12 @@ pub struct Options {
     pub failed: crate::config::Failed,
     /// Where the step logs and artifacts go (a local directory).
     pub log_dir: PathBuf,
+}
+
+impl Options {
+    pub(crate) fn runs_after_failure(&self, step: &str, policy: FailurePolicy) -> bool {
+        policy.allows(self.step_usual_ms.get(step).copied())
+    }
 }
 pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStatus) -> Summary {
     Summary {

@@ -3,7 +3,10 @@
 use super::Settings;
 use crate::{
     config::{Builder, Figures},
-    driver::figures::{self, Rules},
+    driver::{
+        FailurePolicy,
+        figures::{self, Rules},
+    },
 };
 use hgl_ai_kit::settings::load_from;
 use serde_json::{Value, json};
@@ -15,7 +18,11 @@ use tokio::sync::watch;
 
 /// The figures last read well, and why the host file was refused since.
 pub(super) struct InForce {
+    /// `[tester]` of the host file with `after_failure` and `after_failure_minutes`
+    /// from `set` in their place.
     pub figures: Figures,
+    /// `[tester]` of the host file alone, before `set`.
+    host_figures: Figures,
     /// `resources` of the host file.
     resources: Builder,
     /// What the rules document sets in their place, by figure.
@@ -23,6 +30,15 @@ pub(super) struct InForce {
     /// Both together.
     pub rules: Rules,
     pub refused: Option<String>,
+}
+
+impl InForce {
+    pub fn after_failure_policy(&self) -> FailurePolicy {
+        FailurePolicy {
+            mode: self.figures.after_failure,
+            minutes: self.figures.after_failure_minutes,
+        }
+    }
 }
 
 impl std::fmt::Display for InForce {
@@ -51,6 +67,7 @@ impl Followed {
         let set = json!({});
         let now = InForce {
             figures: cfg.figures.clone(),
+            host_figures: cfg.figures.clone(),
             resources: cfg.resources.clone(),
             rules: together(&cfg.resources, &set, ram, scratch)?,
             set,
@@ -83,19 +100,23 @@ impl Followed {
                 // back what it sets at any time.
                 together(&s.resources, &json!({}), self.ram, self.scratch)?;
                 let rules = together(&s.resources, &now.set, self.ram, self.scratch)?;
-                Ok((s, rules))
+                let figures = figures::over_figures(&s.figures, &now.set)?;
+                Ok((s, figures, rules))
             });
         match read {
-            Ok((s, rules)) => {
-                if s.figures != now.figures || rules != now.rules {
+            Ok((s, figures, rules)) => {
+                if figures != now.figures || rules != now.rules {
                     let from = now.to_string();
-                    let steps = rules != now.rules;
-                    (now.figures, now.rules) = (s.figures, rules);
+                    let reported = rules != now.rules
+                        || figures.after_failure != now.figures.after_failure
+                        || figures.after_failure_minutes != now.figures.after_failure_minutes;
+                    (now.figures, now.rules) = (figures, rules);
                     tracing::info!(%from, to = %*now, "settings changed");
-                    if steps {
+                    if reported {
                         self.changed.send_replace(());
                     }
                 }
+                now.host_figures = s.figures;
                 now.resources = s.resources;
                 now.refused = None;
             }
@@ -110,11 +131,15 @@ impl Followed {
         now
     }
 
-    /// Put `set` in the place of the host file's step figures. A bad set changes nothing.
+    /// Put `set` in the place of the host file's step and failure figures. A bad set
+    /// changes nothing.
     pub fn set(&self, set: Value) -> Result<(), String> {
         let mut now = self.read();
         let both = figures::over(&now.resources, &set)?;
-        now.rules = Rules::new(&both, self.ram)?.without(self.scratch)?;
+        let rules = Rules::new(&both, self.ram)?.without(self.scratch)?;
+        let figures = figures::over_figures(&now.host_figures, &set)?;
+        now.rules = rules;
+        now.figures = figures;
         now.set = set;
         Ok(())
     }

@@ -2,7 +2,10 @@
 //! default and the meaning of 0 that the builder gives it: `resources` of the host file,
 //! and over it `tester.<figure>.<host>` of the rules document. Both apply to waiting steps
 //! while the tester runs.
-use crate::{Step, config::Builder};
+use crate::{
+    Step,
+    config::{AfterFailure, Builder, Figures, MAX_AFTER_FAILURE_MINUTES},
+};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -250,24 +253,75 @@ pub(crate) fn of_host(section: Option<&Value>, host: &str) -> Result<(Value, Vec
         ));
     };
     for (name, hosts) in rows {
-        let Some(&(name, low, high)) = FIGURES.iter().find(|(known, ..)| known == name) else {
-            if !hosts[host].is_null() {
-                unknown.push(crate::redact::single_line(name, 40));
+        if let Some(&(name, low, high)) = FIGURES.iter().find(|(known, ..)| known == name) {
+            let Some(hosts) = hosts.as_object() else {
+                return Err(format!(
+                    "{name} must have a value for each host, not {}",
+                    shown(hosts)
+                ));
+            };
+            if let Some(value) = hosts.get(host) {
+                range(name, value, low, high)?;
+                set[name] = value.clone();
             }
             continue;
-        };
-        let Some(hosts) = hosts.as_object() else {
-            return Err(format!(
-                "{name} must have a value for each host, not {}",
-                shown(hosts)
-            ));
-        };
-        if let Some(value) = hosts.get(host) {
-            range(name, value, low, high)?;
-            set[name] = value.clone();
+        }
+        match name.as_str() {
+            "after_failure" => {
+                let Some(hosts) = hosts.as_object() else {
+                    return Err(format!(
+                        "after_failure must have a value for each host, not {}",
+                        shown(hosts)
+                    ));
+                };
+                if let Some(value) = hosts.get(host) {
+                    parse_after_failure(value)?;
+                    set["after_failure"] = value.clone();
+                }
+            }
+            "after_failure_minutes" => {
+                let Some(hosts) = hosts.as_object() else {
+                    return Err(format!(
+                        "after_failure_minutes must have a value for each host, not {}",
+                        shown(hosts)
+                    ));
+                };
+                if let Some(value) = hosts.get(host) {
+                    range("after_failure_minutes", value, 0, MAX_AFTER_FAILURE_MINUTES)?;
+                    set["after_failure_minutes"] = value.clone();
+                }
+            }
+            _ => {
+                if !hosts[host].is_null() {
+                    unknown.push(crate::redact::single_line(name, 40));
+                }
+            }
         }
     }
     Ok((set, unknown))
+}
+
+fn parse_after_failure(value: &Value) -> Result<AfterFailure, String> {
+    value.as_str().and_then(AfterFailure::parse).ok_or_else(|| {
+        format!(
+            "after_failure must be finish-running, go-on or stop, not {}",
+            shown(value)
+        )
+    })
+}
+
+/// `file`, the host file's `[tester]` figures, with `after_failure` and
+/// `after_failure_minutes` from `set` in their place.
+pub(crate) fn over_figures(file: &Figures, set: &Value) -> Result<Figures, String> {
+    let mut out = file.clone();
+    if let Some(value) = set.get("after_failure") {
+        out.after_failure = parse_after_failure(value)?;
+    }
+    if let Some(value) = set.get("after_failure_minutes") {
+        range("after_failure_minutes", value, 0, MAX_AFTER_FAILURE_MINUTES)?;
+        out.after_failure_minutes = value.as_u64().unwrap() as u32;
+    }
+    Ok(out)
 }
 
 /// `file`, the host file's figures, with those of `set` in their place.
@@ -330,13 +384,34 @@ mod tests {
         .unwrap();
         let rows = schema["properties"]["tester"]["properties"].as_object();
         let rows = rows.unwrap();
-        assert_eq!(rows.len(), FIGURES.len());
         for (name, low, high) in FIGURES {
             let row = &rows[name]["additionalProperties"];
             assert_eq!(row["minimum"], low, "{name}");
             match name {
                 "step_peak_margin_percent" => assert!(row["maximum"].as_u64() > Some(high.into())),
                 _ => assert_eq!(row["maximum"], high, "{name}"),
+            }
+        }
+        for (name, prop) in rows {
+            if FIGURES.iter().any(|(known, ..)| known == name) {
+                continue;
+            }
+            let entry = &prop["additionalProperties"];
+            match name.as_str() {
+                "after_failure" => {
+                    let values: Vec<_> = entry["enum"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_str().unwrap())
+                        .collect();
+                    assert_eq!(values, AfterFailure::ALL);
+                }
+                "after_failure_minutes" => {
+                    assert_eq!(entry["minimum"], 0);
+                    assert_eq!(entry["maximum"], MAX_AFTER_FAILURE_MINUTES);
+                }
+                other => panic!("doc.rules.v2 has unknown tester figure {other}"),
             }
         }
         for (name, low, high) in HOST_FIGURES {
@@ -347,6 +422,47 @@ mod tests {
                 (&row["minimum"], &row["maximum"]),
                 (&json!(low), &json!(high))
             );
+        }
+    }
+
+    #[test]
+    fn after_failure_figures_are_set_per_host_and_validated() {
+        for mode in AfterFailure::ALL {
+            let section = json!({
+                "after_failure": {"host-a": mode, "host-b": "bad"},
+                "after_failure_minutes": {"host-a": 10, "host-b": "bad"},
+            });
+            let (set, unknown) = of_host(Some(&section), "host-a").unwrap();
+            assert!(unknown.is_empty());
+            assert_eq!(set, json!({"after_failure": mode, "after_failure_minutes": 10}));
+            let merged = over_figures(&Figures::default(), &set).unwrap();
+            assert_eq!(merged.after_failure.as_str(), mode);
+            assert_eq!(merged.after_failure_minutes, 10);
+        }
+        for mins in [0u32, 1440] {
+            let section = json!({"after_failure_minutes": {"h": mins}});
+            let (set, _) = of_host(Some(&section), "h").unwrap();
+            let merged = over_figures(&Figures::default(), &set).unwrap();
+            assert_eq!(merged.after_failure_minutes, mins);
+        }
+        for bad in [json!("keep-going"), json!(1), json!(null), json!(true)] {
+            let section = json!({"after_failure": {"h": bad}});
+            let why = of_host(Some(&section), "h").unwrap_err();
+            assert!(
+                why.starts_with("after_failure must be finish-running, go-on or stop, not "),
+                "{why}"
+            );
+        }
+        for bad in [json!(1441), json!(-1), json!("5"), json!(null)] {
+            let section = json!({"after_failure_minutes": {"h": bad}});
+            let why = of_host(Some(&section), "h").unwrap_err();
+            assert!(
+                why.starts_with("after_failure_minutes must be from 0 to 1440, not "),
+                "{why}"
+            );
+        }
+        for bad in [json!({"after_failure": "stop"}), json!({"after_failure_minutes": 5})] {
+            assert!(of_host(Some(&bad), "h").is_err(), "{bad}");
         }
     }
 
