@@ -295,9 +295,8 @@ impl Target<'_> {
             let path = format!("{issues}/comments/{made}");
             let row = self.repo.get_opt("issue comment", &path, MAX_JSON).await;
             let row = row.map_err(unread)?;
-            return Ok(row.filter(|row| {
-                row["id"] == made && (legacy_close || row["user"]["id"] == writer)
-            }));
+            return Ok(row
+                .filter(|row| row["id"] == made && (legacy_close || row["user"]["id"] == writer)));
         }
         let path = format!("{issues}/{number}/comments?since={}", self.since(record.at));
         // With no such issue the write itself is declined.
