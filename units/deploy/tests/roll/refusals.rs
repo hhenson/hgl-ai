@@ -26,13 +26,17 @@ async fn ask(f: &Fleet, p: &Plan, local: &Fake, reply: Reply) -> Message {
     m
 }
 
-// The roll-back is done, and rules refused its pin.
-async fn refused() -> (Fleet, hgl_ai_kit::Running, Plan, Fake, Message) {
+async fn rollback() -> (Fleet, hgl_ai_kit::Running, Plan, Fake) {
     let (f, running) = memory().await;
     f.seed().await;
     f.pin(&["deploy"]).await;
     let p = f.tick().await;
-    let local = Fake::new(true);
+    (f, running, p, Fake::new(true))
+}
+
+// The roll-back is done, and rules refused its pin.
+async fn refused() -> (Fleet, hgl_ai_kit::Running, Plan, Fake, Message) {
+    let (f, running, p, local) = rollback().await;
     let first = ask(&f, &p, &local, incomplete()).await;
     let r = record(&f).await;
     assert!(r["pending"].is_string() && r["completed"].is_null());
@@ -40,12 +44,31 @@ async fn refused() -> (Fleet, hgl_ai_kit::Running, Plan, Fake, Message) {
     (f, running, p, local, first)
 }
 
-async fn set_pin(f: &Fleet, pin: Value) {
+async fn set_pin(f: &Fleet, pin: Value) -> u64 {
     let h = f.hub("rules");
     let mut doc = h.doc_get(RULES).await.unwrap().unwrap();
     doc.value["pins"]["builder"] = pin;
     f.check("doc.rules.v2", &doc.value);
-    h.doc_update(RULES, doc.value, doc.revision).await.unwrap();
+    h.doc_update(RULES, doc.value, doc.revision)
+        .await
+        .unwrap()
+        .0
+}
+
+async fn answer_changed(f: &Fleet, m: &Message, rev: u64) {
+    let reply = Reply::value(json!({"state":"changed","revision":rev}));
+    f.hub("rules")
+        .answer(m, reply.body(&m.env.id))
+        .await
+        .unwrap();
+}
+
+fn pin_calls(hub: &MemoryHub) -> Vec<String> {
+    hub.sent_calls()
+        .into_iter()
+        .filter(|(kind, _)| kind == SET_RULE)
+        .map(|(_, id)| id)
+        .collect()
 }
 
 async fn ended(f: &Fleet, p: &Plan) {
@@ -58,11 +81,7 @@ async fn ended(f: &Fleet, p: &Plan) {
 
 #[tokio::test(start_paused = true)]
 async fn lost_answer_then_repeated_null_keeps_the_pin_pending() {
-    let (f, running) = memory().await;
-    f.seed().await;
-    f.pin(&["deploy"]).await;
-    let p = f.tick().await;
-    let local = Fake::new(true);
+    let (f, running, p, local) = rollback().await;
     let h = f.hub("rules");
     let mut asks = h.requests("rules").await.unwrap();
     // Stop after the request, before the answer. The old reader answers a replay.
@@ -77,6 +96,10 @@ async fn lost_answer_then_repeated_null_keeps_the_pin_pending() {
     let reply = Reply::value(Value::Null).repeated().body(&m.env.id);
     h.answer(m, reply).await.unwrap();
     f.apply(&p, &local).await.unwrap();
+    assert_eq!(
+        pin_calls(&f.memory.as_ref().unwrap().0),
+        [m.env.id.clone(), m.env.id.clone()]
+    );
     req.ack().await.unwrap();
     let r = record(&f).await;
     assert_eq!(r["pending"], pending);
@@ -95,14 +118,7 @@ async fn changed_without_the_restored_build_keeps_the_pin_pending() {
     let (f, running, p, local, first) = refused().await;
     let mut wrong = first.body["value"].clone();
     wrong["build"] = json!(BUILD);
-    set_pin(&f, wrong).await;
-    let rev = f
-        .hub("rules")
-        .doc_get(RULES)
-        .await
-        .unwrap()
-        .unwrap()
-        .revision;
+    let rev = set_pin(&f, wrong).await;
     let reply = Reply::value(json!({"state":"changed","revision":rev}));
     ask(&f, &p, &local, reply).await;
     let r = record(&f).await;
@@ -111,6 +127,35 @@ async fn changed_without_the_restored_build_keeps_the_pin_pending() {
     assert_eq!(rolled_back(&f), 0);
     set_pin(&f, first.body["value"].clone()).await;
     f.apply(&p, &local).await.unwrap();
+    ended(&f, &p).await;
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pin_lifted_during_readback_gets_a_new_request_after_restart() {
+    let (f, running, p, local) = rollback().await;
+    let mut asks = f.hub("rules").requests("rules").await.unwrap();
+    let stop = async {
+        let req = asks.next().await.unwrap().unwrap();
+        let m = req.message.as_ref().unwrap();
+        let rev = set_pin(&f, m.body["value"].clone()).await;
+        let verify = f.memory.as_ref().unwrap().0.gate(&format!("get:{RULES}"));
+        answer_changed(&f, m, rev).await;
+        req.ack().await.unwrap();
+        verify.reached().await;
+        m.clone()
+    };
+    let first = tokio::select! {
+        r = f.apply(&p, &local) => panic!("expected readback: {r:?}"),
+        m = stop => m,
+    };
+    assert_eq!(record(&f).await["pending"], p.flight.as_ref().unwrap().id());
+    assert_eq!(rolled_back(&f), 0);
+    f.pin(&["deploy"]).await;
+    let next = ask(&f, &p, &local, Reply::value(json!({"changed":1}))).await;
+    assert_ne!(first.body["if_revision"], next.body["if_revision"]);
+    assert_ne!(first.env.id, next.env.id);
+    assert_eq!(first.body["value"], next.body["value"]);
     ended(&f, &p).await;
     running.stop().await.unwrap();
 }
@@ -129,11 +174,22 @@ async fn a_refused_pin_is_asked_again_under_a_new_id() {
     };
     let m = third.message.as_ref().unwrap().clone();
     let ids = [&first, &second, &m].map(|m| m.env.id.clone());
-    assert_eq!(std::collections::BTreeSet::from(ids).len(), 3);
+    assert_eq!(std::collections::BTreeSet::from(ids.clone()).len(), 3);
     assert_eq!(first.body["value"], m.body["value"]);
-    // The write landed but the answer was lost. Read back the pin.
-    set_pin(&f, m.body["value"].clone()).await;
-    f.apply(&p, &local).await.unwrap();
+    // Restart before rules writes. The hub joins the outstanding request.
+    let hub = &f.memory.as_ref().unwrap().0;
+    let retry = f.apply(&p, &local);
+    tokio::pin!(retry);
+    tokio::select! {
+        r = &mut retry => panic!("no answer yet: {r:?}"),
+        () = hub.until(|hub| pin_calls(hub).len() == 4) => {}
+    }
+    let mut expected = Vec::from(ids);
+    expected.push(m.env.id.clone());
+    assert_eq!(pin_calls(hub), expected);
+    let rev = set_pin(&f, m.body["value"].clone()).await;
+    answer_changed(&f, &m, rev).await;
+    retry.await.unwrap();
     third.ack().await.unwrap();
     ended(&f, &p).await;
     running.stop().await.unwrap();
@@ -217,17 +273,50 @@ async fn a_refused_clear_of_a_restart_hold_is_asked_again() {
     running.stop().await.unwrap();
 }
 
-/// Deploy status names the command that sets the pin, and the agent goes on with it.
-#[tokio::test(start_paused = true)]
-async fn the_pin_that_deploy_status_names_ends_the_roll_back() {
-    let (f, running, p, local, _) = refused().await;
-    let shown = f.tick().await;
-    let way = &shown.ways["builder"];
-    assert!(shown.blocked.unwrap().contains(way.as_str()));
+async fn repair(f: &Fleet, shown: &Plan, local: &Fake) {
+    let args = ["deploy", "status", "--stalled"].map(String::from);
+    let status = hgl_ai_deploy::command(f.hub("operator"), &args)
+        .await
+        .unwrap();
+    let set = &status["set"];
+    let way = set["ways"]["builder"].as_str().unwrap();
+    assert!(set["blocked"].as_str().unwrap().contains(way));
     let value = way.strip_prefix("hgl-ai rules set pins.builder '").unwrap();
     let (pin, _) = value.split_once('\'').unwrap();
-    set_pin(&f, serde_json::from_str(pin).unwrap()).await;
-    f.apply(&p, &local).await.unwrap();
-    ended(&f, &p).await;
+    set_pin(f, serde_json::from_str(pin).unwrap()).await;
+    f.apply(shown, local).await.unwrap();
+    ended(f, shown).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_pin_that_deploy_status_names_ends_the_roll_back() {
+    let (f, running, _, local, _) = refused().await;
+    repair(&f, &f.tick().await, &local).await;
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn status_names_the_repair_for_a_manual_conflict_before_any_request() {
+    let (f, running, p, mut local) = rollback().await;
+    local.answer = Some(Default::default());
+    let manual = json!({"version":OLD,"build":BUILD,"reason":"hold","by":"owner","at":BOOT});
+    let change = async {
+        let [asked, answer] = local.answer.as_ref().unwrap();
+        asked.notified().await;
+        set_pin(&f, manual.clone()).await;
+        answer.notify_one();
+    };
+    tokio::select! {
+        (r, ()) = async { tokio::join!(f.apply(&p, &local), change) } => r.unwrap(),
+        _ = f.answer("rules", SET_RULE, Value::Null) => panic!("asked over the pin"),
+    }
+    assert!(pin_calls(&f.memory.as_ref().unwrap().0).is_empty());
+    assert_eq!(record(&f).await["pending"], p.flight.as_ref().unwrap().id());
+    assert_eq!(rolled_back(&f), 0);
+    let shown = f.tick().await;
+    let rules = f.hub("rules").doc_get(RULES).await.unwrap().unwrap();
+    assert_eq!(rules.value["pins"]["builder"], manual);
+    assert!(shown.blocked.as_ref().unwrap().contains("manual pin"));
+    repair(&f, &shown, &local).await;
     running.stop().await.unwrap();
 }

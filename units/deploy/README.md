@@ -204,9 +204,11 @@ through `req.deploy.roll` was refused, or the helper gave no status for `inspect
 Where a refused confirmation finds a switch half done, the unit is `broken` instead.
 
 Where rules refuse the pin of a roll-back, the flight stays open and the agent asks
-again. `ways` has the `hgl-ai rules set pins.UNIT` that sets the pin by hand. The agent
-then goes on once the active pin names the restored version and build. A
-newer manual pin of another image stays in place and leaves the order pending.
+again. After a lost reply it reuses the request ID while the rules revision is unchanged.
+A newer manual pin of another image stays in place and leaves the order pending.
+For either a refusal or a conflict, `blocked` names the cause and `ways` gives the
+`hgl-ai rules set pins.UNIT` command. Check the manual decision before replacing it.
+The agent goes on once the active pin names the restored version and build.
 
 Before downgrading rules, check `hgl-ai deploy status --json` for each host's
 units with a pending rollback. Compare `installed` and `build` with `version`

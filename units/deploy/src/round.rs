@@ -1403,8 +1403,7 @@ impl Deployer<'_, '_> {
 
     fn mark_failed(&mut self) -> String {
         let op = self.flight.op();
-        let why = self.record.reason.clone();
-        let why = why.unwrap_or_else(|| "interrupted deploy".into());
+        let why = self.record.rollback_reason().to_owned();
         self.record.failed.insert(op.version.clone(), why.clone());
         self.record.failed_builds.insert(op.build.clone());
         why
@@ -1419,8 +1418,8 @@ impl Deployer<'_, '_> {
         self.finish_unmarked(restored).await
     }
 
-    // Commit an outbox entry before either publication. Reuse the same id
-    // after a crash, including a lost reply from the rules unit.
+    // Commit an outbox entry before either publication. Reuse the event ID
+    // after a crash and check the pin again before announcing a rollback.
     async fn finish_unmarked(&mut self, restored: bool) -> Result<()> {
         let op = self.flight.op();
         if restored {
@@ -1444,26 +1443,25 @@ impl Deployer<'_, '_> {
         self.notify().await
     }
 
-    // Without an answer the ID stays, as rules may still act on it. After a
-    // refusal it is spent. Rules can have set the pin all the same, and an
-    // owner can have changed it since, so read it first.
-    async fn pin(&self, pin: Value, why: &str) -> Result<bool> {
+    async fn pin(&self) -> Result<bool> {
+        use service::RollbackPin;
         let unit = &self.flight.op().unit;
         let h = self.proof.hub;
         let rules = self.proof.schemas.doc(h, RULES, "doc.rules.v2").await?;
-        let now = service::pin(&rules.value, unit, &stamp(h)).unwrap_or(&Value::Null);
-        if *now == pin {
-            return Ok(true);
-        }
-        if now["by"] != "deploy" && string(&now["at"]) >= string(&pin["at"]) {
-            // Never replace a newer manual decision. Only a pin of the
-            // restored image can complete this rollback.
-            return Ok(now["version"] == pin["version"] && now["build"] == pin["build"]);
-        }
-        let id = match self.record.refused_pins {
-            0 => digest(("pin", self.flight.id())),
-            n => digest(("pin", self.flight.id(), n)),
+        let pin = match service::rollback_pin(&rules.value, self.flight, &self.record, &stamp(h))? {
+            RollbackPin::Confirmed => return Ok(true),
+            RollbackPin::Conflict => return Ok(false),
+            RollbackPin::Set(pin) => pin,
         };
+        // A lost answer reuses the ID only while if_revision is unchanged.
+        // A refusal spends the ID even if the revision stays the same.
+        let id = digest((
+            "pin",
+            self.flight.id(),
+            rules.revision,
+            self.record.refused_pins,
+        ));
+        let why = self.record.rollback_reason();
         let body = json!({"key":format!("pins.{unit}"),"value":pin,"by":"deploy","reason":why,"if_revision":rules.revision.0});
         let draft = Draft::new("req.rules.set", body).id(id);
         let answer = ask(h, self.ask_wait(), draft).await?;
@@ -1500,17 +1498,10 @@ impl Deployer<'_, '_> {
             }
             "evt.deploy.rolled"
         } else {
-            let why = self
-                .record
-                .reason
-                .as_deref()
-                .unwrap_or("interrupted deploy");
-            body["reason"] = json!(why);
+            body["reason"] = json!(self.record.rollback_reason());
             body["prior_build"] = json!(f.prior_build);
-            let pin = json!({"version":op.prior,"build":f.prior_build,"reason":why,"by":"deploy","at":utc_stamp(hgl_ai_kit::Time::from_timestamp_micros(self.record.since_us).context("invalid time")?)});
-            let why = why.to_owned();
             self.before_wait().await?;
-            match self.pin(pin, &why).await {
+            match self.pin().await {
                 Ok(true) => (),
                 Ok(false) => return Ok(()),
                 Err(e) if e.is::<Refusal>() => {

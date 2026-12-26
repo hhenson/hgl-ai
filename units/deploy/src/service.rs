@@ -505,11 +505,17 @@ impl Deploy {
                         op.host, op.unit
                     ));
                     p.ways.insert(op.unit.clone(), end);
-                } else if r.pending.is_some() && r.refused_pins > 0 {
-                    // The agent accepts a manual pin of the restored image.
-                    let pin = ways::pin(&op.unit, &op.prior, &f.prior_build, &stamp(h));
+                } else if r.pending.as_deref() == Some(f.id()) && r.build != op.build {
+                    let rules = self.schemas.doc(h, RULES, "doc.rules.v2").await?;
+                    let now = stamp(h);
+                    let why = match rollback_pin(&rules.value, f, r, &now)? {
+                        RollbackPin::Conflict => "a manual pin conflicts with the restored build",
+                        RollbackPin::Set(_) if r.refused_pins > 0 => "rules refuse its pin",
+                        _ => return Ok(()),
+                    };
+                    let pin = ways::pin(&op.unit, &op.prior, &f.prior_build, &now);
                     p.blocked = Some(format!(
-                        "{} was rolled back on {}, and rules refuse its pin. `{pin}` sets it",
+                        "{} was rolled back on {}, and {why}. `{pin}` sets the restored pin",
                         op.unit, op.host
                     ));
                     p.ways.insert(op.unit.clone(), pin);
@@ -1398,6 +1404,39 @@ pub(crate) fn pin<'r>(rules: &'r Value, unit: &str, now: &str) -> Option<&'r Val
     let pin = rules["pins"].get(unit).filter(|pin| !pin.is_null())?;
     let ended = pin["until"].as_str().is_some_and(|end| end <= now);
     (!ended).then_some(pin)
+}
+
+pub(crate) enum RollbackPin {
+    Confirmed,
+    Conflict,
+    Set(Value),
+}
+
+/// Status and the agent must agree on which manual decisions block a rollback.
+pub(crate) fn rollback_pin(
+    rules: &Value,
+    f: &Flight,
+    r: &Record,
+    now: &str,
+) -> Result<RollbackPin> {
+    let op = f.op();
+    let at =
+        utc_stamp(hgl_ai_kit::Time::from_timestamp_micros(r.since_us).context("invalid time")?);
+    let wanted = json!({"version":op.prior,"build":f.prior_build,"reason":r.rollback_reason(),"by":"deploy","at":at});
+    if let Some(current) = pin(rules, &op.unit, now) {
+        if *current == wanted {
+            return Ok(RollbackPin::Confirmed);
+        }
+        if current["by"] != "deploy" && string(&current["at"]) >= at.as_str() {
+            let restored = current["version"] == op.prior && current["build"] == f.prior_build;
+            return Ok(if restored {
+                RollbackPin::Confirmed
+            } else {
+                RollbackPin::Conflict
+            });
+        }
+    }
+    Ok(RollbackPin::Set(wanted))
 }
 
 pub(crate) fn allowed(op: &Operation, r: &Record, rules: &Value, now: &str) -> Result<()> {
