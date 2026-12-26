@@ -25,7 +25,7 @@
                   "type": "string"
                 }
               },
-              "description": "The row's `when`, as in doc.rules.v2. Omit where the row has none. Require a nonempty map and nonempty lists (reader check). Two values are the notifier's own and no field of an event. `{\"(rows)\": [\"others\"]}`: several rows of this event and stage counted together. A reader shows its figures as sums; a row of the same event and stage beside it, or missing, then has at least the figures it shows. `{\"(row)\": [\"sha256:<hex>\"]}`: one row of more than 1024 bytes as JSON, kept as its event and the digest of that JSON."
+              "description": "The row's `when`, as in doc.rules.v2. Omit where the row has none. Require a nonempty map and nonempty lists (reader check). Two values are the notifier's own and no field of an event. `{\"(rows)\": [\"others\"]}`: several rows of this event and stage counted together. A reader shows its figures as sums; a row of the same event and stage beside it, or missing, then has at least the figures it shows. `{\"(row)\": [\"sha256:<hex>\"]}`: one row whose JSON exceeds the notifier setting `wake_row_bytes` (default 1024 bytes), kept as its event and the digest of that JSON. Set the threshold above the encoded size of a digest row. Readers use the stored form."
             },
             "stage": {
               "enum": [
@@ -38,7 +38,7 @@
             "wakes": {
               "type": "integer",
               "minimum": 0,
-              "description": "The wakes. One is the events of the row and one subject from the first of them until the rules' `gather_minutes` after it; the next one after that begins another. More than 1440 minutes (a day) count as 1440. That time can end early: where the document would pass its 1 MiB, the notifier first drops gatherings that are still open, and a later event of such a subject counts as a new wake, also within `gather_minutes` of the first."
+              "description": "The wakes. One is the events of the row and one subject from the first of them until the rules' `gather_minutes` after it; the next one after that begins another. If the rules omit the interval, use the notifier setting `wake_gather_minutes` (default 5 minutes). Cap either interval at `most_minutes`. That time can end early: where the document would pass its 1 MiB, the notifier first drops gatherings that are still open, and a later event of such a subject counts as a new wake, also within `gather_minutes` of the first."
             },
             "events": {
               "type": "integer",
@@ -60,6 +60,11 @@
           ]
         }
       }
+    },
+    "most_minutes": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The notifier setting `wake_most_minutes` at the last write. It caps both `gather_minutes` and each row's `minutes` in doc.rules.v2. Readers use 1440 minutes when absent."
     }
   },
   "required": [

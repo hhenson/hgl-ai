@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "doc.bridge.load.<host>: the load of one machine, written by the bridge that runs there (hgl-ai#3879). An example is the value. No event tells of it, and no unit folds it. A figure that the system does not state is left out, never guessed: Linux states `disk_busy_pct`, and where a system does not, a reader shows `disk_bytes_per_s`. A machine is silent where `at` is older than three times `every_s`: a reader then says since when and shows no old figure as the present one. The bridge keeps the history here itself and goes on from it after a restart. New: v2 has no such record.",
+  "description": "doc.bridge.load.<host>: the load of one machine, written by the bridge that runs there (hgl-ai#3879). An example is the value. No event tells of it, and no unit folds it. A figure that the system does not state is left out, never guessed: Linux states `disk_busy_pct`, and where a system does not, a reader shows `disk_bytes_per_s`. A machine is silent where `at` is older than `silent_after` times `every_s`: a reader then says since when and shows no old figure as the present one. The bridge keeps the history here itself and goes on from it after a restart. New: v2 has no such record.",
   "properties": {
     "host": {
       "type": "string",
@@ -17,6 +17,11 @@
       "type": "integer",
       "minimum": 1,
       "description": "How many seconds lie between two samples, by the setting in force."
+    },
+    "silent_after": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Added (hgl-ai#5200): the machine is silent where `at` is older than so many times `every_s`, by the bridge's setting `load_silent_after` in force (default 3). Readers use 3 when absent."
     },
     "now": {
       "type": "object",
@@ -81,7 +86,7 @@
         },
         "volumes": {
           "type": "array",
-          "description": "The volumes that the host file names (hgl-ai#4118), in its order, each once by `name`: at most 8 (reader check). Two paths on one volume, one ZFS pool or one APFS container are one, under the first name. One that is not there, or that does not answer in time, is left out. Without a list in the host file, and from a bridge from before it, there is none: a reader then shows the `disk_*` figures, which stay those of the work root.",
+          "description": "The volumes that the host file names (hgl-ai#4118), in its order, each once by `name`: at most as many as the bridge's setting `load_volumes` (default 8). A reader takes any number. Two paths on one volume, one ZFS pool or one APFS container are one, under the first name. One that is not there, or that does not answer in time, is left out. Without a list in the host file, and from a bridge from before it, there is none: a reader then shows the `disk_*` figures, which stay those of the work root.",
           "items": {
             "type": "object",
             "properties": {
@@ -154,11 +159,11 @@
     "history_every_s": {
       "type": "integer",
       "minimum": 1,
-      "description": "How many seconds lie between two rows of `history`, by the setting in force. Stated wherever `history` is."
+      "description": "How many seconds lie between two rows of `history`, by the setting in force. Require this interval with `history` (reader check). Ignore history without it because gaps between samples cannot be identified. Keep `now` usable."
     },
     "history": {
       "type": "array",
-      "description": "The past, oldest first: at most 288 rows (reader check).",
+      "description": "The past, oldest first: at most as many rows as the bridge's setting `load_history_rows` (default 288), and fewer where the document would pass 1 MiB: the oldest go. Readers impose no row limit.",
       "items": {
         "type": "object",
         "description": "The means of the samples of one stretch. A figure that is not known is left out.",

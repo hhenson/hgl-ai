@@ -548,7 +548,7 @@
       ]
     },
     {
-      "description": "Added (hgl-ai#3885): a park that states what the task waits for. It has neither `note` nor `asked`: the first of its branches always matches, so either of them is a second match.",
+      "description": "Added (hgl-ai#3885): a park that states what the task waits for. Require null `to` and reject `worker`, `binding`, `tier` and `override` (reader check). It has neither `note` nor `asked`: the first of its branches always matches, so either of them is a second match.",
       "properties": {
         "paused": {"const": true},
         "for": {"type": "string"},
