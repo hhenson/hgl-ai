@@ -401,7 +401,7 @@ pub(crate) enum TickPlan {
     /// Recorded in `deferred`; wake and hold are applied when it materializes on settlement.
     Deferred,
     /// Ready to create a fresh digest item.
-    Create(PreparedDigest),
+    Create(Box<PreparedDigest>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -832,7 +832,7 @@ pub(crate) async fn prepare_tick(
             }
             continue;
         }
-        return Ok(TickPlan::Create(prepared));
+        return Ok(TickPlan::Create(Box::new(prepared)));
     }
 }
 

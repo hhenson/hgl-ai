@@ -760,7 +760,7 @@ impl Notify {
                         Err(e) => return Handled::Stuck(e.to_string()),
                     };
                     let h = hold.as_ref();
-                    let created = digest::create_tick(hub, msg, prepared, &s, q, h).await;
+                    let created = digest::create_tick(hub, msg, *prepared, &s, q, h).await;
                     if let Err(e) = created {
                         return Handled::Stuck(e.to_string());
                     }
@@ -769,7 +769,7 @@ impl Notify {
                     self.waker.stir.notify_one();
                     Handled::Done
                 } else {
-                    let created = digest::create_tick(hub, msg, prepared, &s, q, None).await;
+                    let created = digest::create_tick(hub, msg, *prepared, &s, q, None).await;
                     let has_item = match created {
                         Ok(has_item) => has_item,
                         Err(e) => return Handled::Stuck(e.to_string()),
