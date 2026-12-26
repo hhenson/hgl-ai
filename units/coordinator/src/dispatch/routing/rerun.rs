@@ -28,6 +28,9 @@ pub(in crate::dispatch) struct Rerun {
     /// The newest build or run that was not run, and its event's EVT place.
     id: String,
     trigger: u64,
+    /// Explicit predecessor for a test retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_of: Option<String>,
     head: Option<String>,
     /// Masked and cut.
     reason: String,
@@ -146,7 +149,7 @@ impl Handling<'_> {
         let mut done = 0;
         if let Some(old) = old {
             let r = &row.reruns[old];
-            if r.id == work.id || r.trigger >= trigger {
+            if r.id == work.id || r.trigger >= trigger || r.retry_of.as_ref() == Some(&work.id) {
                 return Ok(());
             }
             // After the last word on it, only a hand began it.
@@ -166,6 +169,7 @@ impl Handling<'_> {
             test: work.test,
             id: work.id,
             trigger,
+            retry_of: work.retry_of,
             head: work.head,
             reason: single_line(&work.reason, tuning.lander_text_bytes),
             done,
@@ -201,6 +205,14 @@ impl Handling<'_> {
         };
         match why {
             Ok(due) => rerun.next = Next::Due(due),
+            Err(_)
+                if !invalid
+                    && in_a_row.is_none()
+                    && rerun.ask.is_some()
+                    && matches!(rerun.wait(hub).await?, Wait::Over) =>
+            {
+                rerun.runs();
+            }
             Err(why) => {
                 let report = rerun.give_up(&why, control(&rules, "controller"), &tuning);
                 if hub.fetch(&report.id()).await?.is_none() {
@@ -376,8 +388,8 @@ async fn tell(
 impl Rerun {
     /// Whether the worker still waits for this very work. State shows one wait
     /// of a seat, the newest that was not run, and shows it until a result
-    /// comes. So another wait there says nothing of this one, and a new try
-    /// that runs is in its record alone.
+    /// comes. The bridge records which asks are still open, and the
+    /// producer records which work has taken over.
     async fn wait(&self, hub: &dyn Hub) -> Result<Wait> {
         let seat = self.worker.seat().key().map_err(anyhow::Error::msg)?;
         let doc = hub.doc_get(&format!("doc.state.seat.{seat}")).await?;
@@ -385,10 +397,21 @@ impl Rerun {
             let place = doc.value["folded"]["place"].as_u64();
             place.is_some_and(|place| place >= self.trigger)
         });
-        if let Some(doc) = &folded
-            && doc.value["waits"]["result"] != "not-run"
-        {
-            return Ok(Wait::Over);
+        if let Some(doc) = &folded {
+            let wait = &doc.value["waits"];
+            if wait["result"] != "not-run" {
+                return Ok(Wait::Over);
+            }
+            // State projects one wait. For a different ask, check the bridge's
+            // outstanding asks, which an admitted assign can have cleared.
+            if let Some(ask) = self.ask.as_deref()
+                && wait["ask"] != ask
+                && let Some(bridge) = closing::worker_doc(hub, &self.worker).await?
+                && let Some(asks) = bridge["asks"].as_array()
+                && !asks.iter().any(|a| a["id"] == ask)
+            {
+                return Ok(Wait::Over);
+            }
         }
         if self.replaced(hub).await? {
             return Ok(Wait::Over);
@@ -413,6 +436,10 @@ impl Rerun {
                 // the run's own second can be the one that it tests.
                 let id = key.strip_prefix(prefix).unwrap_or_default();
                 let (made, ours) = (id.get(..15), self.id.get(..15));
+                // The retry link orders attempts made in the same second.
+                if same_kind && self.retry_of.as_deref() == Some(id) {
+                    continue;
+                }
                 let newer = made > ours || (same_kind && made == ours && id != self.id);
                 if !newer {
                     continue;
