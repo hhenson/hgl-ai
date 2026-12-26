@@ -2094,7 +2094,9 @@ fn real_cap_lets_a_fetch_run_the_plain_rust_of_the_home() {
 
 /// hgl-ai#4609: a unit is a Cargo workspace of its own whose manifest names a package beside
 /// it. The dependency fetch reads the checkout that has both, and nothing beside that. On
-/// macOS the rest of the way to a build runs under its profiles too.
+/// macOS the rest of the way to a build runs under its profiles too. A builder step there is
+/// under a profile already and profiles cannot nest, so in one the fetch must be refused
+/// (hgl-ai#5198). GitHub's macOS `test` job runs the rest outside any profile (hgl-ai#5212).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn real_cap_lets_a_fetch_read_the_packages_beside_its_unit() {
@@ -2167,6 +2169,12 @@ fn real_cap_lets_a_fetch_read_the_packages_beside_its_unit() {
     };
     let cancel = Default::default();
     let fetched = local.profiled_fetch(&ws, "units/demo", None, &[], &logs, &cancel);
+    #[cfg(target_os = "macos")]
+    if crate::procs::macos::is_confined() {
+        let why = "cargo: hgl-ai cap: cannot apply a nested Seatbelt profile (log fetch-cargo.log)";
+        assert_eq!(fetched, Err(why.into()));
+        return;
+    }
     let text = fs::read_to_string(logs.join("fetch-cargo-offline.log")).unwrap_or_default();
     assert_eq!(fetched, Ok(Vec::new()), "{text}");
 
