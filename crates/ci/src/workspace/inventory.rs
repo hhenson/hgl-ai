@@ -906,6 +906,11 @@ const NOT_TEST_STEPS: &[&str] = &[
     "test-schedule",
     "clippy",
     "fmt",
+    "deployment-literals",
+    "structure",
+    "test-time",
+    "test-sleeps",
+    "timer-loops",
     "role-image-sources",
     "package-x86_64-unknown-linux-musl",
     // v3's gate runs `ci/v3-gate.sh` in each v3 package's own directory (hgl-ai#2382).
