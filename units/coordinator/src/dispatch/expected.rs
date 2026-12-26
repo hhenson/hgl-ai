@@ -156,6 +156,10 @@ async fn report(
                 .and_modify(|(_, duplicate)| *duplicate = true)
                 .or_insert((job, false));
         }
+        // Resolve all suspensions before any repository replays a shared tick.
+        for (job, _) in by_key.values() {
+            job.prepare(history, now);
+        }
         for (_, (job, duplicate)) in by_key {
             let row = job
                 .status(hub, &doc.value, &rules, duplicate, now, Some(history))

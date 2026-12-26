@@ -80,18 +80,27 @@ pub(super) enum Phase {
     Observed,
 }
 
-// Repositories on the same schedule share tick deadlines. Their passes,
-// running work and suspensions still belong to the individual jobs.
-#[derive(Default)]
-struct TickProgress {
-    through: Option<u64>,
-    isolated: BTreeSet<u64>,
+// Slot numbers are local to a job. Only an absolute due time identifies
+// the same tick across repositories with different starts or periods.
+struct Timeline {
+    first: Time,
+    period: u64,
+    cursor: Cursor,
+    enabled: bool,
+}
+
+impl Timeline {
+    fn index(&self, due: Time) -> Option<u64> {
+        let delta = u64::try_from((due - self.first).num_seconds()).ok()?;
+        delta
+            .is_multiple_of(self.period)
+            .then_some(delta / self.period)
+    }
 }
 
 #[derive(Default)]
 pub(super) struct History {
-    previous: BTreeMap<String, Cursor>,
-    schedules: BTreeMap<String, TickProgress>,
+    schedules: BTreeMap<String, BTreeMap<String, Timeline>>,
     pub(super) open_ticks: BTreeMap<String, Time>,
     pub(super) checked: BTreeMap<String, Cursor>,
     pub(super) past: BTreeMap<(Time, Phase), Vec<Observation>>,
@@ -112,19 +121,38 @@ impl History {
             if fields.len() == 7 {
                 fields.pop();
             }
-            if let [_, schedule, _, _, first, period] = fields.as_slice() {
-                let ticks = history
+            if let [_, schedule, _, _, first, period] = fields.as_slice()
+                && let (Some(schedule), Some(first), Some(period)) =
+                    (schedule.as_str(), stamp(first), period.as_u64())
+            {
+                history
                     .schedules
-                    .entry(json!([schedule, first, period]).to_string())
-                    .or_default();
-                ticks.through = ticks.through.max(cursor.through).max(cursor.ticks_through);
-                ticks.isolated.extend(&cursor.isolated_gaps);
+                    .entry(schedule.to_owned())
+                    .or_default()
+                    .insert(
+                        Value::Array(fields).to_string(),
+                        Timeline {
+                            first,
+                            period: period.max(1),
+                            cursor: cursor.clone(),
+                            enabled: false,
+                        },
+                    );
             }
-            history
-                .previous
-                .insert(Value::Array(fields).to_string(), cursor.clone());
         }
         history
+    }
+
+    fn matching<'a>(
+        &'a self,
+        schedule: &str,
+        due: Time,
+    ) -> impl Iterator<Item = (&'a Timeline, u64)> {
+        self.schedules
+            .get(schedule)
+            .into_iter()
+            .flat_map(|jobs| jobs.values())
+            .filter_map(move |job| job.index(due).map(|i| (job, i)))
     }
 
     fn replay(&mut self, due: Time, row: Value, scope: Scope) {
@@ -208,6 +236,39 @@ impl Job {
         Ok(slots)
     }
 
+    fn cursor_key(&self) -> String {
+        json!([
+            self.repo,
+            self.schedule,
+            self.source,
+            self.unit,
+            self.first_due,
+            self.every_seconds
+        ])
+        .to_string()
+    }
+
+    pub(super) fn prepare(&self, history: &mut History, now: Time) {
+        if self.enabled
+            && let Some(first) = parse_stamp(&self.first_due)
+        {
+            let period = self.every_seconds.max(1);
+            let job = history
+                .schedules
+                .entry(self.schedule.clone())
+                .or_default()
+                .entry(self.cursor_key())
+                .or_insert_with(|| Timeline {
+                    first,
+                    period,
+                    cursor: Cursor::default(),
+                    enabled: true,
+                });
+            job.enabled = true;
+            job.cursor.resume(first, now, period);
+        }
+    }
+
     pub(super) async fn status(
         &self,
         hub: &dyn Hub,
@@ -217,27 +278,19 @@ impl Job {
         now: Time,
         mut history: Option<&mut History>,
     ) -> Result<Value> {
-        let key = json!([
-            self.repo,
-            self.schedule,
-            self.source,
-            self.unit,
-            self.first_due,
-            self.every_seconds
-        ])
-        .to_string();
+        let key = self.cursor_key();
         let mut row = json!({"repo":self.repo,"schedule":self.schedule,"due":self.first_due,"state":"off","missing_tick":false});
-        let mut before = history
+        let previous = history
             .as_ref()
-            .and_then(|h| h.previous.get(&key))
-            .cloned()
-            .unwrap_or_default();
+            .and_then(|h| h.schedules.get(&self.schedule)?.get(&key));
+        let was_configured = previous.is_some();
+        let mut before = previous.map(|job| job.cursor.clone()).unwrap_or_default();
         if !duplicate && !self.enabled {
             if let Some(h) = history {
                 if !before.suspended {
                     before.suspended = true;
                     // A job first seen disabled has no known enabled period.
-                    before.suspended_at = h.previous.contains_key(&key).then_some(now);
+                    before.suspended_at = was_configured.then_some(now);
                 }
                 h.checked.insert(key, before);
             }
@@ -256,16 +309,6 @@ impl Job {
             row["state"] = json!("never_started");
             return Ok(row);
         };
-        before.resume(first, now, self.every_seconds.max(1));
-        let schedule = json!([self.schedule, self.first_due, self.every_seconds]).to_string();
-        if let Some(ticks) = history.as_ref().and_then(|h| h.schedules.get(&schedule)) {
-            if ticks.through > before.through {
-                before.ticks_through = ticks.through;
-            }
-            before
-                .isolated_gaps
-                .extend(ticks.isolated.iter().filter(|&&i| Some(i) > ticks.through));
-        }
         if now < first {
             // A later disable must only skip slots due after that change.
             if let Some(h) = history {
@@ -284,7 +327,7 @@ impl Job {
         for scan in [Scan::All, Scan::Ticks, Scan::Isolated(open)] {
             let mut cursor = before.clone();
             let mut staged = History::default();
-            let recording = history.as_ref().map(|_| (scan, &mut staged));
+            let recording = history.as_deref().map(|h| (scan, &mut staged, h));
             match self
                 .inspect(hub, row.clone(), first, now, &mut cursor, recording)
                 .await
@@ -328,7 +371,7 @@ impl Job {
         first: Time,
         now: Time,
         cursor: &mut Cursor,
-        mut recording: Option<(Scan, &mut History)>,
+        mut recording: Option<(Scan, &mut History, &History)>,
     ) -> Result<Value> {
         let elapsed = (now - first).num_seconds() as u64;
         let period = self.every_seconds.max(1);
@@ -341,8 +384,8 @@ impl Job {
             .max(cursor.ticks_through)
             .max(cursor.isolated_gaps.last().copied());
         let mut latest = None;
-        let isolated = matches!(recording, Some((Scan::Isolated(_), _)));
-        if let Some((scan, ref mut history)) = recording {
+        let isolated = matches!(recording, Some((Scan::Isolated(_), ..)));
+        if let Some((scan, ref mut history, previous)) = recording {
             let ticks_only = scan != Scan::All;
             // A deadline can pass while the worker is still running. Its
             // eventual failure is separate evidence, even if a newer pass
@@ -406,6 +449,12 @@ impl Job {
                     next = i + 1;
                     let due = slot(i);
                     if cursor.skips(i) {
+                        if previous
+                            .matching(&self.schedule, due)
+                            .any(|(job, j)| job.enabled && !job.cursor.skips(j))
+                        {
+                            continue;
+                        }
                         // A sparse scan can discover both outages together.
                         // Replay the intervening suspension as a recovery.
                         if gap == Gap::Unseen {
@@ -455,7 +504,13 @@ impl Job {
                     let revisiting = Some(i) == checked;
                     let known = revisiting
                         || Some(i) <= cursor.ticks_through
-                        || cursor.isolated_gaps.contains(&i);
+                        || cursor.isolated_gaps.contains(&i)
+                        || previous.matching(&self.schedule, due).any(|(job, j)| {
+                            let prior = &job.cursor;
+                            !prior.skips(j)
+                                && (Some(j) <= prior.through.max(prior.ticks_through)
+                                    || prior.isolated_gaps.contains(&j))
+                        });
                     let tick_checked = gap.has_miss() || known;
                     if isolated && !revisiting {
                         cursor.observe(&mut past);
@@ -554,7 +609,7 @@ impl Job {
                         if tick.is_some() {
                             cursor.current_tick = Some(current);
                         }
-                        if let Some((_, history)) = recording {
+                        if let Some((_, history, _)) = recording {
                             history.unreadable_ticks.remove(&self.schedule);
                         }
                         cursor.observe(&mut present);

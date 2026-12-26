@@ -732,6 +732,10 @@ impl Rig {
     }
 
     async fn check_job(&self) -> Value {
+        self.check_job_at(0).await
+    }
+
+    async fn check_job_at(&self, index: usize) -> Value {
         let hub = self.ctx.hub.as_ref();
         // Each check also proves that the preceding pass survives a restart.
         let interval = Monitor::default()
@@ -743,7 +747,7 @@ impl Rig {
             .await
             .unwrap()
             .unwrap()
-            .value["jobs"][0]
+            .value["jobs"][index]
             .clone()
     }
 
@@ -916,6 +920,18 @@ async fn a_daily_result_needs_the_tick_id_and_an_explicit_count() {
 }
 
 impl Rig {
+    async fn add_counts_repo(&self, edit: impl FnOnce(&mut Value)) {
+        self.rules(|rules| {
+            rules["repos"] = json!(["demo", "other"]);
+            let jobs = rules["expected_work"]["jobs"].as_array_mut().unwrap();
+            let mut job = jobs[0].clone();
+            job["repo"] = json!("other");
+            edit(&mut job);
+            jobs.push(job);
+        })
+        .await;
+    }
+
     async fn counts(&self) {
         self.expect_daily().await;
         self.rules(|rules| {
@@ -1580,30 +1596,90 @@ async fn unseen_late_tick() -> Rig {
 #[tokio::test]
 async fn expected_slots_backfill_a_new_repository_without_replaying_the_schedule() {
     let r = unseen_late_tick().await;
+    backfill_other(&r, "a", |_| {}).await;
+    recover_isolated_gap(&r, "c").await;
+}
+
+async fn backfill_other(r: &Rig, id: &str, edit: impl FnOnce(&mut Value)) {
     assert_eq!(r.check_job().await["missing_tick"], true);
     assert_eq!(r.transitions("missing_tick"), ["open", "recovered", "open"]);
     let at = utc_stamp(r.ctx.hub.clock().now() - chrono::Duration::seconds(3540));
-    let pass = json!({"repo":"other","tick":"a","started_at":at,
+    let pass = json!({"repo":"other","tick":id,"started_at":at,
         "ended":{"at":at,"result":"failed","count":0}});
     r.ctx
         .hub
-        .doc_create("doc.coordinator.pass.counts.other.a", pass)
+        .doc_create(&format!("doc.coordinator.pass.counts.other.{id}"), pass)
         .await
         .unwrap();
-    r.rules(|rules| {
-        rules["repos"] = json!(["demo", "other"]);
-        let jobs = rules["expected_work"]["jobs"].as_array_mut().unwrap();
-        let mut job = jobs[0].clone();
-        job["repo"] = json!("other");
-        jobs.push(job);
-    })
-    .await;
+    r.add_counts_repo(edit).await;
     for _ in 0..2 {
         assert_eq!(r.check_job().await["missing_tick"], true);
         assert_eq!(r.transitions("missing_tick"), ["open", "recovered", "open"]);
         assert_eq!(r.transitions("failed"), ["open", "recovered"]);
     }
-    recover_isolated_gap(&r, "c").await;
+}
+
+#[tokio::test]
+async fn expected_slots_shared_schedule_keeps_each_pass_grace() {
+    let r = Rig::new().await;
+    r.counts().await;
+    r.counted("a", "passed", 0).await;
+    let start = utc_stamp(r.ctx.hub.clock().now());
+    r.p.clock.advance(chrono::Duration::seconds(120));
+    assert_eq!(r.check_job().await["state"], "completed");
+    r.add_counts_repo(|job| job["grace_seconds"] = json!(600))
+        .await;
+    let pass = json!({"repo":"other","tick":"a","started_at":start});
+    r.ctx
+        .hub
+        .doc_create("doc.coordinator.pass.counts.other.a", pass)
+        .await
+        .unwrap();
+    assert_eq!(r.check_job_at(1).await["state"], "running");
+    assert!(r.transitions("overdue").is_empty());
+    r.p.clock.advance(chrono::Duration::seconds(420));
+    assert_eq!(r.check_job_at(1).await["state"], "overdue");
+    assert_eq!(r.transitions("overdue"), ["open"]);
+}
+
+#[tokio::test]
+async fn expected_slots_shared_schedule_matches_overlapping_due_times() {
+    let r = Rig::new().await;
+    r.counts().await;
+    r.counted("a", "passed", 0).await;
+    r.p.clock.advance(chrono::Duration::seconds(3540));
+    let mut b = r.tick("b");
+    b.body["schedule"] = json!("counts");
+    r.p.clock.advance(chrono::Duration::seconds(180));
+    r.play(&mut b).await;
+    r.p.clock.advance(chrono::Duration::seconds(3540));
+    backfill_other(&r, "b", |job| job["first_due"] = b.body["due"].clone()).await;
+    recover_isolated_gap(&r, "d").await;
+}
+
+#[tokio::test]
+async fn expected_slots_shared_schedule_stays_active_during_one_pause() {
+    for index in [0, 1] {
+        pause_one_repository(index).await;
+    }
+}
+
+async fn pause_one_repository(index: usize) {
+    let r = Rig::new().await;
+    r.counts().await;
+    r.add_counts_repo(|_| {}).await;
+    r.p.clock.advance(chrono::Duration::seconds(180));
+    assert_eq!(r.check_job().await["missing_tick"], true);
+    r.p.clock.advance(chrono::Duration::seconds(60));
+    for (enabled, seconds) in [(false, 3420), (true, 3720)] {
+        r.rules(|rules| rules["expected_work"]["jobs"][index]["enabled"] = json!(enabled))
+            .await;
+        r.check_job().await;
+        assert_eq!(r.transitions("missing_tick"), ["open"]);
+        r.p.clock.advance(chrono::Duration::seconds(seconds));
+    }
+    assert_eq!(r.check_job().await["missing_tick"], true);
+    assert_eq!(r.transitions("missing_tick"), ["open"]);
 }
 
 #[tokio::test]
