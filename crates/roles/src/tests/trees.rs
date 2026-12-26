@@ -1,5 +1,156 @@
 use super::*;
 
+fn salvage_service(h: &H) -> Arc<Service> {
+    Service::new(
+        trees_of(&h.cfg, h.git.clone()),
+        Deps {
+            closed: Arc::new(|_: &str, _: u64, _: bool| None),
+            pr: h.prs.clone(),
+            title: h.title.clone(),
+            pulls: h.pulls.clone(),
+            ready: h.ready.clone(),
+        },
+    )
+}
+
+#[tokio::test]
+async fn salvage_replays_an_empty_task_directory_once_and_preserves_a_replacement() {
+    use hgl_ai_bus::{Bus, power::DisplacedTree};
+    use serde_json::json;
+
+    let h = harness();
+    let hub = hgl_ai_test_hub::TestHub::start();
+    let bus = Bus::connect_url(hub.url(), None).await.unwrap();
+    bus.provision().await.unwrap();
+    let bridge = h.bridge(&h.cfg, bus);
+    let bus = bridge.bus();
+    let roles = salvage_service(&h);
+    let seat = seat("w1");
+    let task = TaskKey {
+        repo: "demo".into(),
+        issue: 42,
+    };
+    let what = hgl_ai_tree::Create::Implement {
+        title: "Task 42".into(),
+        base: None,
+    };
+    let create = |seq| {
+        roles
+            .trees
+            .create_for(&seat, &task, &what, seq, &|| None)
+            .unwrap()
+    };
+    let old = create(1);
+    let generation = DisplacedTree::from(&old.record);
+    let key = old.record.key();
+    bus.tree_put(&old.record).await.unwrap();
+    // A released journal needs no active lease.
+    let journal = serde_json::from_value(json!({
+        "member": {"bridge": {
+            "host": h.cfg.host, "bridge": {"id":"machine.first","pid":1,"upgrading":false},
+            "seats":[{"seat":seat,"role":"implementor","runtime":"codex","family":"gpt","model":"worker"}],
+            "memcap_gb":1,"work_root_free_gb":1,"updated_at":"now"
+        }},
+        "claims":[{"name":"seat.w1","identity":1,"record":{"holder":"old","acquired_at":"then","token":"old"}}],
+        "power":{"state":"sleeping","since":1,"grace_until":2},
+        "grace_secs":1,"released":true,"recovery":[generation]
+    })).unwrap();
+    bus.power_save("power.first", &journal, 0).await.unwrap();
+    let replay = async || {
+        let pending = bus.power_salvage(&h.cfg.host, "machine", &seat).await?;
+        for (entry, tree) in &pending {
+            roles.salvage(&bridge, &seat, tree).await?;
+            bus.power_salvaged(entry, tree).await?;
+        }
+        Ok::<_, hgl_ai_bus::BusError>(pending.len())
+    };
+
+    let work = old.dir.join("src/work");
+    std::fs::write(&work, "unsaved work").unwrap();
+    std::fs::remove_file(old.dir.join(hgl_ai_tree::TASK_FILE)).unwrap();
+    assert!(replay().await.is_err());
+    assert_eq!(std::fs::read_to_string(&work).unwrap(), "unsaved work");
+    assert_eq!(
+        bus.tree_entry(&key).await.unwrap().unwrap().record,
+        old.record
+    );
+    assert_eq!(
+        bus.power_salvage(&h.cfg.host, "machine", &seat)
+            .await
+            .unwrap(),
+        [("power.first".into(), generation.clone())]
+    );
+
+    // Save the work, then recreate the state just before the final rmdir.
+    hgl_ai_tree::write_task(&old.dir, &old.file).unwrap();
+    roles.salvage(&bridge, &seat, &generation).await.unwrap();
+    std::fs::create_dir(&old.dir).unwrap();
+    let patches = || {
+        std::fs::read_dir(roles.trees.layout().salvage_dir())
+            .unwrap()
+            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let saved = patches();
+    assert_eq!(saved.len(), 1);
+    assert!(saved[0].contains("+unsaved work"));
+    assert_eq!(replay().await.unwrap(), 1);
+    let (entry, revision) = bus.state_last("power.first").await.unwrap();
+    assert!(entry.is_none());
+    assert_eq!(replay().await.unwrap(), 0);
+    assert_eq!(bus.state_last("power.first").await.unwrap().1, revision);
+    assert!(bus.tree_entry(&key).await.unwrap().is_none());
+    assert_eq!(patches(), saved);
+
+    // The same interrupted removal may instead be replayed after reuse.
+    let newer = create(2);
+    bus.tree_put(&newer.record).await.unwrap();
+    std::fs::write(&work, "new work").unwrap();
+    bus.power_save("power.first", &journal, revision)
+        .await
+        .unwrap();
+    assert_eq!(replay().await.unwrap(), 1);
+    assert!(bus.state_get("power.first").await.unwrap().is_none());
+    assert_eq!(hgl_ai_tree::read_task(&old.dir).unwrap(), newer.file);
+    assert_eq!(std::fs::read_to_string(work).unwrap(), "new work");
+    assert_eq!(
+        bus.tree_entry(&key).await.unwrap().unwrap().record,
+        newer.record
+    );
+    assert_eq!(patches(), saved);
+}
+
+#[tokio::test]
+async fn salvage_accepts_only_an_empty_unmarked_regular_review() {
+    let h = harness();
+    let bridge = h.bridge(&h.cfg, h.bus.clone());
+    let roles = salvage_service(&h);
+    let seat = seat("r1");
+    let tree = hgl_ai_bus::power::DisplacedTree {
+        seat: seat.clone(),
+        task: TaskKey {
+            repo: "demo".into(),
+            issue: 42,
+        },
+        review: true,
+        created_at: "20261215T010203Z".into(),
+        seq: Some(1),
+        handoff_seq: None,
+    };
+    let dir = roles
+        .trees
+        .layout()
+        .task_dir(&seat, &tree.task, true)
+        .unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let leftover = dir.join("unknown");
+    std::fs::write(&leftover, "keep").unwrap();
+    assert!(roles.salvage(&bridge, &seat, &tree).await.is_err());
+    std::fs::remove_file(leftover).unwrap();
+    roles.salvage(&bridge, &seat, &tree).await.unwrap();
+    roles.salvage(&bridge, &seat, &tree).await.unwrap();
+}
+
 #[tokio::test]
 async fn salvage_reconciles_each_build_before_resuming_a_displaced_removal() {
     use hgl_ai_build::store;
@@ -10,7 +161,8 @@ async fn salvage_reconciles_each_build_before_resuming_a_displaced_removal() {
     let hub = hgl_ai_test_hub::TestHub::start();
     let bus = Bus::connect_url(hub.url(), None).await.unwrap();
     bus.provision().await.unwrap();
-    let trees = trees_of(&h.cfg, h.git.clone());
+    let roles = salvage_service(&h);
+    let trees = &roles.trees;
     let seat = seat("w1");
     let task = TaskKey {
         repo: "demo".into(),
@@ -58,16 +210,6 @@ async fn salvage_reconciles_each_build_before_resuming_a_displaced_removal() {
     std::fs::write(log(&proved).join("pid"), i32::MAX.to_string()).unwrap();
     let bridge = h.bridge(&h.cfg, bus);
     let bus = bridge.bus();
-    let roles = Service::new(
-        trees,
-        Deps {
-            closed: Arc::new(|_: &str, _: u64, _: bool| None),
-            pr: h.prs.clone(),
-            title: h.title.clone(),
-            pulls: h.pulls.clone(),
-            ready: h.ready.clone(),
-        },
-    );
     // Confinement alone accepts an in-root link. Salvage must not take
     // the target seat's lock for a displaced record under another name.
     let alias = Seat::new("w2").unwrap();

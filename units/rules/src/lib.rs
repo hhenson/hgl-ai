@@ -67,6 +67,14 @@ fn builder_inbox(label: &str) -> Result<Seat, String> {
     Seat::new(format!("builder-{label}"))
 }
 
+fn refusal_reply(err: &anyhow::Error) -> Reply {
+    let mut reply = Reply::refused(redact::single_line(&err.to_string(), 256));
+    if err.is::<edit::NeedsTap>() {
+        reply.value = Some(serde_json::json!({"needs":"tap"}));
+    }
+    reply
+}
+
 pub struct Rules;
 #[async_trait::async_trait]
 impl Unit for Rules {
@@ -79,13 +87,7 @@ impl Unit for Rules {
         }
         match store::request(ctx.hub.as_ref(), m).await {
             Ok(reply) => reply,
-            Err(err) => {
-                let mut reply = Reply::refused(redact::single_line(&err.to_string(), 256));
-                if err.is::<edit::NeedsTap>() {
-                    reply.value = Some(serde_json::json!({"needs":"tap"}));
-                }
-                reply
-            }
+            Err(err) => refusal_reply(&err),
         }
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {

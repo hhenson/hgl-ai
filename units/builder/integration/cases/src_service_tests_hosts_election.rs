@@ -1,4 +1,4 @@
-#[cfg(all(feature = "integration", feature = "integration-tests"))]
+#[cfg(feature = "integration")]
 #[tokio::test]
 async fn lagging_source_keeps_the_sdk_owner_despite_sibling_affinity() {
     use crate::integration::git;
