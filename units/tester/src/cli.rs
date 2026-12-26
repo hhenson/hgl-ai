@@ -2083,7 +2083,8 @@ mod flakes_and_resources {
         let a = json!({"host":"test-a","in_force":{"figures":{"step_pool_gib":96,
             "step_reserve_gib":24,"step_backfill_seconds":120,"step_jobs":4,"jobs_by_step":{"test":8},
             "step_peak_runs":10,"step_peak_margin_percent":10,"step_peak_margin_mib":256,
-            "step_unmeasured_gib":32,"step_poll_ms":1000},"pool_bytes":64u64 << 30,
+            "step_unmeasured_gib":32,"step_poll_ms":1000,"after_failure":"finish-running",
+            "after_failure_minutes":5},"pool_bytes":64u64 << 30,
             "since":"20261218T100000Z","rules_revision":3,"set":{"step_jobs":4}},
             "refused":{"rules_revision":5,"error":"too many"},"unknown":[]});
         let b = json!({"host":"test-b","in_force":null,"refused":null,"unknown":["later"]});
@@ -2095,8 +2096,8 @@ mod flakes_and_resources {
         assert_eq!(all.value, json!([a, b]));
         let head = "HOST    FOR STEPS  POOL GIB";
         assert!(all.text.starts_with(head), "{}", all.text);
-        let line_a = "test-a 64G 96 24 120 4 10 10 256 32 20261218T100000Z";
-        let line_b = "test-b - - - - - - - - - -";
+        let line_a = "test-a 64G 96 24 120 4 10 10 256 32 finish-running 5 20261218T100000Z";
+        let line_b = "test-b - - - - - - - - - - - -";
         let jobs = r#"test-a: jobs_by_step {"test":8}"#;
         let refused = "test-a: refused rules revision 5: too many";
         let unknown = "test-b: unknown in the rules: later";

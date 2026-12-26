@@ -103,6 +103,52 @@ const OWN: [&str; 6] = [
     "XDG_DATA_HOME",
 ];
 
+/// Default threshold in minutes for starting waiting steps under `finish-running`.
+pub const DEFAULT_AFTER_FAILURE_MINUTES: u32 = 5;
+/// Upper bound in minutes for `after_failure_minutes`.
+pub const MAX_AFTER_FAILURE_MINUTES: u32 = 1440;
+
+/// What a run does after a step fails for good (hgl-ai#5711).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AfterFailure {
+    /// Running steps finish; waiting steps start only if their usual time is at most
+    /// `after_failure_minutes`.
+    #[default]
+    FinishRunning,
+    /// Go on with every step, as before hgl-ai#5711.
+    GoOn,
+    /// Running steps are stopped too, and no waiting step starts.
+    Stop,
+}
+
+impl AfterFailure {
+    pub const ALL: [&'static str; 3] = ["finish-running", "go-on", "stop"];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FinishRunning => "finish-running",
+            Self::GoOn => "go-on",
+            Self::Stop => "stop",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "finish-running" => Some(Self::FinishRunning),
+            "go-on" => Some(Self::GoOn),
+            "stop" => Some(Self::Stop),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for AfterFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The figures that the running service follows. It reads them again from
 /// `[tester]` of the host file before each use.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -125,6 +171,11 @@ pub struct Figures {
     /// How long before the rules document is watched again after its watch ended, and
     /// between two tries to show the step figures in force.
     pub rules_retry_seconds: u32,
+    /// What a run does after a step fails for good (overridden by `doc.rules.rules`).
+    pub after_failure: AfterFailure,
+    /// Longest usual step duration, in minutes, that may still start under
+    /// `finish-running` (overridden by `doc.rules.rules`). 0: no waiting step starts.
+    pub after_failure_minutes: u32,
     /// The variables that a step takes over from the tester's own environment.
     pub step_env: Vec<String>,
     /// The `RUSTUP_HOME` of a step where the tester's environment has none with toolchains.
@@ -146,6 +197,8 @@ impl Default for Figures {
             build_artifacts_gib: 16,
             standby_return_seconds: 2,
             rules_retry_seconds: 30,
+            after_failure: AfterFailure::FinishRunning,
+            after_failure_minutes: DEFAULT_AFTER_FAILURE_MINUTES,
             step_env: vec![RUSTUP_HOME.into()],
             rustup_home: None,
             failed: Failed::default(),
@@ -175,6 +228,11 @@ impl Figures {
         }
         if !(1..=3600).contains(&self.rules_retry_seconds) {
             return Err("rules_retry_seconds is not 1 to 3600".into());
+        }
+        if self.after_failure_minutes > MAX_AFTER_FAILURE_MINUTES {
+            return Err(format!(
+                "after_failure_minutes is not 0 to {MAX_AFTER_FAILURE_MINUTES}"
+            ));
         }
         for name in &self.step_env {
             let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
@@ -279,6 +337,8 @@ impl std::fmt::Display for Figures {
             build_artifacts_gib: build,
             standby_return_seconds: standby,
             rules_retry_seconds: rules,
+            after_failure,
+            after_failure_minutes,
             step_env,
             rustup_home,
             failed,
@@ -298,6 +358,7 @@ impl std::fmt::Display for Figures {
              progress_wait_seconds={progress} \
              step_artifacts_mib={step} build_artifacts_gib={build} \
              standby_return_seconds={standby} rules_retry_seconds={rules} \
+             after_failure={after_failure} after_failure_minutes={after_failure_minutes} \
              step_env={step_env} \
              rustup_home={rustup_home} failed_tests={tests} \
              failed_lines={lines} failed_line_bytes={bytes}"
@@ -365,9 +426,38 @@ fn the_limits_and_waits_are_settings() {
         ("failed_lines=1001", "failed_lines"),
         ("failed_line_bytes=39", "failed_line_bytes"),
         ("failed_line_bytes=4097", "failed_line_bytes"),
+        ("after_failure_minutes=1441", "after_failure_minutes"),
     ] {
         assert!(read(text).check().unwrap_err().starts_with(name), "{text}");
     }
+    assert!(
+        read("")
+            .to_string()
+            .contains(" after_failure=finish-running after_failure_minutes=5 ")
+    );
+    for (text, mode, mins) in [
+        (
+            "after_failure='finish-running'\nafter_failure_minutes=0",
+            AfterFailure::FinishRunning,
+            0,
+        ),
+        (
+            "after_failure='go-on'\nafter_failure_minutes=1440",
+            AfterFailure::GoOn,
+            1440,
+        ),
+        (
+            "after_failure='stop'\nafter_failure_minutes=12",
+            AfterFailure::Stop,
+            12,
+        ),
+    ] {
+        let figures = read(text);
+        figures.check().unwrap();
+        assert_eq!(figures.after_failure, mode, "{text}");
+        assert_eq!(figures.after_failure_minutes, mins, "{text}");
+    }
+    assert!(toml::from_str::<Figures>("after_failure='keep-going'").is_err());
 }
 
 #[test]
