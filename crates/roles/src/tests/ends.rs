@@ -1108,6 +1108,46 @@ async fn replacement_stream_reuses_a_discard_sequence_for_a_different_sender() {
     assert_eq!(h.calls("codex").len(), 2);
 }
 
+#[tokio::test(start_paused = true)]
+async fn discard_ids_distinguish_the_same_sender_task_and_sequence_after_stream_replacement() {
+    let h = harness();
+    legacy_checkout(&h);
+    let dup = note(Kind::Assign, "w1", 90, "duplicate");
+    for (stream, count) in [(10, 1), (20, 2)] {
+        h.bus.deliver_in_stream("w1", stream, 45, 1, dup.clone());
+        let (tx, j) = h.start(&["w1"]);
+        h.bus
+            .until("discard acknowledged", || h.bus.events(45).len() == count)
+            .await;
+        if stream == 20 {
+            h.bus.expire_dup_window();
+            h.bus.deliver_in_stream("w1", stream, 45, 2, dup.clone());
+            h.bus
+                .until("duplicate replay acknowledged", || {
+                    h.bus.events(45).len() == 3
+                })
+                .await;
+        }
+        stop_after_fetch(tx, j).await;
+    }
+    let ids: Vec<_> = h
+        .bus
+        .sent_id_calls()
+        .into_iter()
+        .filter(|(_, n)| n.body.contains("dropped duplicate"))
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "assign-drop/w1/demo/90/45/10",
+            "assign-drop/w1/demo/90/45/20"
+        ]
+    );
+    assert_eq!(h.bus.sent_containing("dropped duplicate").len(), 2);
+    assert!(h.calls("codex").is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_retained_discard_survives_handover_or_an_unwritable_local_log() {
     for moved in [true, false] {
@@ -1461,6 +1501,170 @@ fn obstruct_landing(h: &H) -> PathBuf {
     dir
 }
 
+// A following, absent task provides an event at the end of the retry pass.
+async fn run_cleanup_pass(h: &H) {
+    let path = h.root.join("data/bridge/cleanup/w1.json");
+    let mut journal: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    journal
+        .push(serde_json::json!({"repo":"demo", "issue":91, "review":false, "end":42, "tries":1}));
+    std::fs::write(path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .wait_until(|| !h.bus.sent_containing("Cleanup: demo#91").is_empty())
+        .await;
+    stop_after_fetch(tx, j).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn deferred_discard_lookup_cannot_retire_a_cleanup_retry() {
+    let mut h = harness();
+    h.opts.nak_delay = Duration::from_secs(3600);
+    let dir = legacy_checkout(&h);
+    let obstruction = dir.join(hgl_ai_tree::REMOVING_FILE);
+    std::fs::create_dir_all(obstruction.join("x")).unwrap();
+    let dup = note(Kind::Assign, "w1", 90, "duplicate");
+    h.bus.fail_ack(45, 1);
+    h.bus.deliver_in_stream("w1", 10, 45, 1, dup.clone());
+    h.bus
+        .deliver_in_stream("w1", 10, 42, 2, landed_for(&h, "w1", 90, false));
+    let (tx, j) = h.start(&["w1"]);
+    assert_eq!(h.bus.wait_settled(42).await, [Ev::Ack]);
+    stop_after_fetch(tx, j).await;
+    assert_eq!(h.bus.sent_containing("dropped duplicate").len(), 1);
+    assert!(owed(&h, 90).is_some());
+    std::fs::remove_dir_all(obstruction).unwrap();
+    h.bus.set_discard_reads_down(true);
+    h.bus.deliver_in_stream("w1", 10, 45, 2, dup.clone());
+    run_cleanup_pass(&h).await;
+    assert!(dir.exists() && owed(&h, 90).is_some());
+    h.bus.set_discard_reads_down(false);
+    h.bus.deliver_in_stream("w1", 10, 45, 3, dup);
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .wait_until(|| {
+            h.bus.events(45).contains(&Ev::Ack)
+                && !h.bus.sent_containing("removed demo-90").is_empty()
+        })
+        .await;
+    stop_after_fetch(tx, j).await;
+    assert!(!dir.exists());
+    assert!(h.calls("codex").is_empty());
+    assert_eq!(h.bus.sent_containing("dropped duplicate").len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cleanup_retry_accepts_only_repair_of_the_admitted_assignment() {
+    for completion in [39, 40] {
+        let h = harness();
+        let dir = obstruct_landing(&h);
+        let mut file = hgl_ai_tree::read_task(&dir).unwrap();
+        file.created_stream = Some(10);
+        file.notes_stream = Some(10);
+        hgl_ai_tree::write_task(&dir, &file).unwrap();
+        let (tx, j) = h.start(&["w1"]);
+        assert_eq!(h.bus.wait_settled(42).await, [Ev::Ack]);
+        stop_after_fetch(tx, j).await;
+        std::fs::remove_dir_all(dir.join(hgl_ai_tree::REMOVING_FILE)).unwrap();
+        file.assign_done_stream = Some(10);
+        file.assign_done_seq = Some(completion);
+        hgl_ai_tree::write_task(&dir, &file).unwrap();
+        run_cleanup_pass(&h).await;
+        assert_eq!(dir.exists(), completion != 40);
+        assert_eq!(
+            h.bus.sent_containing("removed demo-90").len(),
+            usize::from(completion == 40)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn moved_seat_reports_both_hosts_local_cleanup_results() {
+    let h = harness();
+    let other = h.other_host("build-2");
+    let mut review = hgl_ai_tree::read_task(&legacy_checkout(&h)).unwrap();
+    review.issue = 95;
+    review.review = true;
+    review.branch = None;
+    for (cfg, delivery) in [(&other, 1), (&h.cfg, 2)] {
+        let dir = cfg.work_root().unwrap().join("w1/demo-95-review");
+        std::fs::create_dir_all(&dir).unwrap();
+        review.head = Some(delivery.to_string().repeat(40));
+        hgl_ai_tree::write_task(&dir, &review).unwrap();
+        h.bus.ended_down(false, delivery == 1);
+        h.bus.deliver_in_stream(
+            "w1",
+            10,
+            42,
+            delivery,
+            note(Kind::Closed, "w1", 95, "closed"),
+        );
+        let (tx, j) = h.start_with(cfg, &["w1"]);
+        if delivery == 1 {
+            h.bus.until("end deferred", || h.bus.progressed(42)).await;
+        } else {
+            h.bus
+                .until("end settled", || h.bus.events(42).contains(&Ev::Ack))
+                .await;
+        }
+        stop_after_fetch(tx, j).await;
+        assert!(!dir.exists());
+    }
+    assert_eq!(h.bus.sent_containing("removed demo-95-review").len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn moved_seat_distinguishes_local_recovery_reports() {
+    let h = harness();
+    for (cfg, last) in [(&h.cfg, 97), (&h.other_host("build-2"), 98)] {
+        let path = PathBuf::from(&cfg.paths.data_dir).join("bridge/cleanup/w1.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let entries = [96, last].map(|issue| {
+            serde_json::json!({
+                "repo":"demo","issue":issue,"review":true,"end":42,"end_stream":10,"tries":1
+            })
+        });
+        std::fs::write(&path, serde_json::to_vec(&entries).unwrap()).unwrap();
+        let (tx, j) = h.start_with(cfg, &["w1"]);
+        h.bus
+            .wait_until(|| {
+                !h.bus
+                    .sent_containing(&format!("Cleanup: demo#{last}"))
+                    .is_empty()
+            })
+            .await;
+        stop_after_fetch(tx, j).await;
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
+    }
+    assert_eq!(h.bus.sent_containing("Cleanup: demo#96").len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_deregistration_preserves_local_salvage_across_restart() {
+    let h = harness();
+    let dir = legacy_checkout(&h);
+    std::fs::write(dir.join("src/uncommitted"), "keep").unwrap();
+    h.bus.set_tree_del_down(true);
+    h.bus
+        .deliver_in_stream("w1", 10, 42, 1, landed_for(&h, "w1", 90, false));
+    let (tx, j) = h.start(&["w1"]);
+    assert_eq!(h.bus.wait_settled(42).await, [Ev::Ack]);
+    stop_after_fetch(tx, j).await;
+    assert!(!dir.exists());
+    h.bus.set_tree_del_down(false);
+    run_cleanup_pass(&h).await;
+    let reports = h.bus.sent_containing("Cleanup: demo#90");
+    assert_eq!(reports.len(), 2);
+    assert!(reports[0].body.contains("removed demo-90"));
+    for report in reports {
+        assert!(
+            report.body.contains("salvage: salvage/") && report.body.contains(".patch"),
+            "{}",
+            report.body
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unwritable_cleanup_journal_leaves_the_end_for_redelivery() {
     for blocked in [false, true] {
@@ -1540,7 +1744,9 @@ async fn closed_retry_finishes_scratch_but_keeps_an_unreadable_checkout() {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let scoped = h.work().join("w1/demo-93");
     std::fs::create_dir_all(&scoped).unwrap();
-    let mut entries = [90, 91, 93, 92].map(|issue| {
+    let dangling = h.work().join("w1/demo-94");
+    std::os::unix::fs::symlink("missing", &dangling).unwrap();
+    let mut entries = [90, 91, 93, 94, 92].map(|issue| {
         serde_json::json!({
             "repo":"demo","issue":issue,"review":false,"end":issue,"error":"rmdir failed","tries":1
         })
@@ -1554,6 +1760,8 @@ async fn closed_retry_finishes_scratch_but_keeps_an_unreadable_checkout() {
     stop_after_fetch(tx, j).await;
     assert!(live.join("src/.git").exists());
     assert!(owed(&h, 90).is_some());
+    assert!(owed(&h, 94).is_some());
+    assert!(h.bus.sent_containing("Cleanup: demo#94").is_empty());
     assert!(!partial.exists());
     assert!(!scoped.exists());
     assert_eq!(h.bus.sent_containing("Cleanup: demo#93").len(), 1);
@@ -1653,6 +1861,7 @@ async fn full_journal_reserves_proof_even_when_a_sibling_owns_the_space() {
     let survivor = owed(&h, 90).unwrap();
     assert_eq!(survivor["review"], true);
     assert_eq!(survivor["expected"], entries[2]["expected"]);
+    assert_eq!(survivor["error"], "x");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1887,6 +2096,8 @@ async fn missing_retry_reconciles_the_registration_before_reassignment() {
         ClearedAssign,
         ReusedStream,
         NewCompletion,
+        EarlierCreationStamp,
+        RegistryCompletion,
     }
     for case in [
         Same,
@@ -1897,23 +2108,33 @@ async fn missing_retry_reconciles_the_registration_before_reassignment() {
         ClearedAssign,
         ReusedStream,
         NewCompletion,
+        RegistryCompletion,
+        EarlierCreationStamp,
     ] {
         let h = harness();
         h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
         let dir = legacy_checkout(&h);
         let mut file = hgl_ai_tree::read_task(&dir).unwrap();
-        let (stream, end, assign) = if matches!(case, ReusedStream | NewCompletion) {
-            (20, 6, 7)
-        } else {
-            (10, 42, 45)
-        };
-        if matches!(case, ClearedAssign | ReusedStream | NewCompletion) {
+        let (stream, end, assign) =
+            if matches!(case, ReusedStream | NewCompletion | EarlierCreationStamp) {
+                (20, 6, 7)
+            } else {
+                (10, 42, 45)
+            };
+        if matches!(
+            case,
+            ClearedAssign | ReusedStream | NewCompletion | EarlierCreationStamp
+        ) {
             // The first stamped Sendback clears a completed legacy
             // assignment. Later handoffs carry the same completion.
             file.assign_done_seq = Some(40);
             file.assign_seq = file.unfinished_assign(Some(stream));
             file.notes_stream = Some(stream);
             file.created_stream = (stream == 20).then_some(10);
+        }
+        if matches!(case, RegistryCompletion) {
+            file.notes_stream = Some(stream);
+            file.created_stream = Some(stream);
         }
         file.handoff_seq = Some(end - 1);
         hgl_ai_tree::write_task(&dir, &file).unwrap();
@@ -1953,6 +2174,15 @@ async fn missing_retry_reconciles_the_registration_before_reassignment() {
                 record.notes_stream = None;
                 record.handoff_seq = Some(40);
                 record.assign_seq = Some(40);
+            }
+            EarlierCreationStamp => {
+                record.created_stream = None;
+                record.notes_stream = Some(10);
+                record.handoff_seq = Some(41);
+            }
+            RegistryCompletion => {
+                record.assign_done_stream = Some(stream);
+                record.assign_done_seq = Some(40);
             }
             NewCompletion => {
                 record.assign_done_stream = Some(20);

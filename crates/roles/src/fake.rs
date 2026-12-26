@@ -109,6 +109,7 @@ struct Inner {
     /// Committed notes retained in the simulated `HGL_NOTES` stream.
     /// Survives `expire_dup_window` so `retained_note` reconciles prior publication.
     retained_notes: Mutex<Vec<hgl_ai_bus::StreamNote>>,
+    discard_reads_down: AtomicBool,
     /// Simulated `HGL_BUILD` KV revisions per key: `key -> Vec<(revision, bytes)>`.
     build_entries: Mutex<BuildEntries>,
     /// Simulated `HGL_STATE/moved.build.<id>` entries.
@@ -962,6 +963,11 @@ impl FakeBus {
         self.0.tree_scans.load(Ordering::SeqCst)
     }
 
+    #[cfg(feature = "integration-tests")]
+    pub fn set_discard_reads_down(&self, down: bool) {
+        self.0.discard_reads_down.store(down, Ordering::SeqCst);
+    }
+
     /// Every `state_get` fails while `down`.
     pub fn set_state_down(&self, down: bool) {
         self.0.state_down.store(down, Ordering::SeqCst);
@@ -1455,6 +1461,9 @@ impl InboxBus for FakeBus {
         from: u64,
         msg_id: &str,
     ) -> Result<Option<hgl_ai_bus::StreamNote>> {
+        if msg_id.starts_with("assign-drop/") && self.0.discard_reads_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
         Ok(g(&self.0.retained_notes)
             .iter()
             .find(|n| n.subject == subject && n.seq >= from && n.msg_id.as_deref() == Some(msg_id))

@@ -56,15 +56,48 @@ impl From<&hgl_ai_proto::task_tree::TaskFile> for CheckoutGeneration {
 }
 
 impl CheckoutGeneration {
+    // An older record may not yet have separated creation from the
+    // handoff. As in TreeRecord::creation_position, only infer creation
+    // when its sequence could belong to that stream.
+    fn same_creation(&self, record: &TreeRecord) -> bool {
+        self.created_at == record.created_at
+            && self.seq == record.seq
+            && (self.created_stream == record.created_stream
+                || (record.created_stream.is_none()
+                    && self.created_stream == record.notes_stream
+                    && record.handoff_seq.is_none_or(|n| record.seq <= Some(n))))
+    }
+
+    fn admitted(&self, stream: Option<i128>, seq: Option<u64>) -> bool {
+        seq.is_some() && (stream, seq) == (self.notes_stream, self.assign_seq)
+    }
+
+    /// A deferred completion write may catch up after the intent. No
+    /// creation, handoff or assignment field can change under this exception.
+    pub fn accepts_retry(&self, current: &Self) -> bool {
+        if self == current {
+            return true;
+        }
+        let done = (current.assign_done_stream, current.assign_done_seq);
+        if done <= (self.assign_done_stream, self.assign_done_seq) || !self.admitted(done.0, done.1)
+        {
+            return false;
+        }
+        let mut repaired = self.clone();
+        (repaired.assign_done_stream, repaired.assign_done_seq) = done;
+        &repaired == current
+    }
+
     pub fn matches(&self, record: &TreeRecord) -> bool {
         // The task file advances before tree_put. The registry may still
         // describe an earlier handoff of this creation. Never fold in a
         // newer assignment, even if a handoff sequence stayed unchanged.
-        if self.created_at != record.created_at
-            || self.seq != record.seq
-            || self.created_stream != record.created_stream
-            || (record.assign_done_stream, record.assign_done_seq)
+        // finish_assign publishes the registry even if writing the local
+        // completion failed. That completion must name this exact admission.
+        if !self.same_creation(record)
+            || ((record.assign_done_stream, record.assign_done_seq)
                 > (self.assign_done_stream, self.assign_done_seq)
+                && !self.admitted(record.assign_done_stream, record.assign_done_seq))
         {
             return false;
         }
@@ -115,6 +148,9 @@ pub struct Owed {
     pub audit: Option<DisplacedTree>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<CheckoutGeneration>,
+    /// The checkout is gone. Only deregistration and publication remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failure: Option<Failure>,
     /// The last error, one line.
@@ -131,6 +167,14 @@ pub struct Owed {
 
 fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
+}
+
+/// A moved seat can owe a distinct result on each host for the same end.
+pub fn cleanup_id(host: &str, seat: &Seat, stamp: DeliveryStamp) -> String {
+    format!(
+        "cleanup/{seat}/{}/{}/{host}",
+        stamp.stream_created, stamp.seq
+    )
 }
 
 impl Owed {
@@ -151,6 +195,7 @@ impl Owed {
             expected: expected.map(str::to_owned),
             audit: None,
             generation: None,
+            local: None,
             failure: None,
             error,
             tries,
@@ -184,14 +229,17 @@ impl Owed {
         (self.end_stream != 0).then_some((self.end_stream, self.end))
     }
 
-    pub fn failure_id(&self, seat: &Seat) -> String {
-        format!("{}/failed", self.recovery_id(seat))
+    pub fn failure_id(&self, host: &str, seat: &Seat) -> String {
+        format!("{}/failed", self.recovery_id(host, seat))
     }
 
-    pub fn recovery_id(&self, seat: &Seat) -> String {
+    pub fn recovery_id(&self, host: &str, seat: &Seat) -> String {
         format!(
-            "cleanup/{seat}/{}/{}/retry/{}/{}/{}",
-            self.end_stream, self.end, self.review, self.repo, self.issue
+            "{}/retry/{}/{}/{}",
+            cleanup_id(host, seat, self.stamp()),
+            self.review,
+            self.repo,
+            self.issue
         )
     }
 
@@ -320,8 +368,22 @@ impl Cleanup {
         Ok(())
     }
 
-    /// A legacy debt may predate generation tracking. Save its proof
-    /// before deleting the only local copy of the marker.
+    pub fn record_local(
+        &mut self,
+        task: &TaskKey,
+        review: bool,
+        stamp: DeliveryStamp,
+        details: String,
+    ) -> std::io::Result<()> {
+        let Some(o) = self.entry(task, review, stamp) else {
+            return Err(std::io::Error::other("cleanup entry changed"));
+        };
+        o.local = Some(details);
+        self.save_with_proof()
+    }
+
+    /// Save a legacy binding or completion repair before deleting the
+    /// only local copy of the marker.
     pub fn bind_generation(
         &mut self,
         item: &mut Owed,
@@ -451,13 +513,13 @@ impl Cleanup {
         self.owed.iter().filter(|o| o.done).cloned().collect()
     }
 
-    pub fn reported(&mut self, seat: &Seat, id: &str) {
+    pub fn reported(&mut self, host: &str, seat: &Seat, id: &str) {
         self.receipts.retain(|r| r.id != id);
         self.owed.retain_mut(|o| {
-            if o.failure.is_some() && o.failure_id(seat) == id {
+            if o.failure.is_some() && o.failure_id(host, seat) == id {
                 return o.failure.take() != Some(Failure::Retired);
             }
-            !o.done || o.recovery_id(seat) != id
+            !o.done || o.recovery_id(host, seat) != id
         });
         self.save_logged();
     }
@@ -519,6 +581,7 @@ impl Cleanup {
             expected: None,
             audit: Some(tree.clone()),
             generation: None,
+            local: None,
             failure: None,
             error: String::new(),
             tries: 0,
@@ -609,8 +672,9 @@ impl Cleanup {
 
     fn save_with_proof(&mut self) -> std::io::Result<()> {
         let mut bytes = self.encode()?;
-        if bytes.len() as u64 > MAX_FILE {
-            self.reclaim_diagnostics(bytes.len() - MAX_FILE as usize)?;
+        let excess = self.excess(bytes.len() as u64)?;
+        if excess > 0 {
+            self.reclaim_diagnostics(excess as usize)?;
             bytes = self.encode()?;
         }
         self.save_encoded(&bytes)
@@ -646,22 +710,26 @@ impl Cleanup {
 
     /// Only the bytes occupied by actual proofs qualify for the reserve.
     /// Their allowance disappears with them, never funding new receipts.
-    fn fits(&self, bytes: u64) -> std::io::Result<bool> {
-        if bytes <= MAX_FILE {
-            return Ok(true);
-        }
-        if bytes > READ_LIMIT {
-            return Ok(false);
-        }
-        let mut excess = bytes - MAX_FILE;
-        for proof in self.owed.iter().filter_map(|o| o.generation.as_ref()) {
-            let size = br#","generation":"#.len() + serde_json::to_vec(proof)?.len();
-            excess = excess.saturating_sub(MAX_PROOF.min(size as u64));
+    fn excess(&self, bytes: u64) -> std::io::Result<u64> {
+        let mut excess = bytes.saturating_sub(MAX_FILE);
+        for o in &self.owed {
             if excess == 0 {
-                return Ok(true);
+                break;
             }
+            let mut size = 0;
+            if let Some(proof) = &o.generation {
+                size += br#","generation":"#.len() + serde_json::to_vec(proof)?.len();
+            }
+            if let Some(details) = &o.local {
+                size += br#","local":"#.len() + serde_json::to_vec(details)?.len();
+            }
+            excess = excess.saturating_sub(MAX_PROOF.min(size as u64));
         }
-        Ok(false)
+        Ok(excess.max(bytes.saturating_sub(READ_LIMIT)))
+    }
+
+    fn fits(&self, bytes: u64) -> std::io::Result<bool> {
+        Ok(self.excess(bytes)? == 0)
     }
 
     fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
@@ -852,7 +920,11 @@ mod tests {
         let mut journal = Cleanup::load(path).unwrap();
         assert!(journal.for_task(&task).is_empty());
         let seat = Seat::new("w1").unwrap();
-        journal.reported(&seat, &journal.failures()[0].failure_id(&seat));
+        journal.reported(
+            "test",
+            &seat,
+            &journal.failures()[0].failure_id("test", &seat),
+        );
         assert!(journal.is_empty());
     }
 

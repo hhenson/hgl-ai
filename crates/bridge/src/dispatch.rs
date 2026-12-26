@@ -1,6 +1,43 @@
 use super::*;
-use crate::cleanup::{CheckoutGeneration, Owed, Receipt};
+use crate::cleanup::{CheckoutGeneration, Owed, Receipt, cleanup_id};
 use hgl_ai_bus::{DeliveryStamp, power::DisplacedTree};
+use hgl_ai_proto::task_tree::Removed;
+
+// Only NotFound proves absence. In particular a broken symlink still
+// occupies the task path and a metadata error cannot authorize tree_del.
+fn checkout_present(dir: &std::path::Path) -> std::io::Result<bool> {
+    match dir.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+// The tree service can also return None on a failed metadata read.
+fn checked_removal(
+    dir: &std::path::Path,
+    removed: Option<Removed>,
+) -> std::result::Result<Option<Removed>, String> {
+    if removed.is_none() {
+        match checkout_present(dir) {
+            Ok(false) => {}
+            Ok(true) => return Err("checkout still present after removal".into()),
+            Err(e) => return Err(format!("confirming checkout removal: {e}")),
+        }
+    }
+    Ok(removed)
+}
+
+fn local_result(rm: &Removed, root: &std::path::Path) -> String {
+    let mut details = format!(
+        "freed {}",
+        hgl_ai_proto::render::human_bytes(rm.freed_bytes)
+    );
+    if let Some(path) = rm.salvage.as_ref().and_then(|p| p.strip_prefix(root).ok()) {
+        details.push_str(&format!("; salvage: {}", path.display()));
+    }
+    details
+}
 
 fn cleanup_diagnostic(error: &str) -> String {
     let prefix: String = error.chars().take(4096).collect();
@@ -937,7 +974,7 @@ impl<B: BusApi> Bridge<B> {
                         note.branch.is_some()
                     };
                     if possible
-                        && !matches!(dir.try_exists(), Ok(false))
+                        && !matches!(checkout_present(&dir), Ok(false))
                         && !lock(&seat.cleanup).pending(&task, review, d.stamp())
                     {
                         st.deferred.push((d, Instant::now() + self.opts.hub_retry));
@@ -1117,7 +1154,7 @@ impl<B: BusApi> Bridge<B> {
             let Some(dir) = self.roles.task_dir(seat.name(), &task, review) else {
                 continue;
             };
-            let exists = match dir.try_exists() {
+            let exists = match checkout_present(&dir) {
                 Ok(exists) => exists,
                 Err(_) => {
                     st.deferred.push((d, Instant::now() + self.opts.hub_retry));
@@ -1160,12 +1197,13 @@ impl<B: BusApi> Bridge<B> {
                     return;
                 }
             }
-            let result = if exists {
-                self.remove_checkout(seat, &task, review, generation.as_ref())
+            let (local, result) = if exists {
+                self.remove_checkout(seat, &task, review, &dir, stamp, generation.as_ref())
                     .await
             } else {
-                Ok(None)
+                (None, Ok(()))
             };
+            removed.extend(local);
             match result {
                 Err(e) => {
                     let e = cleanup_diagnostic(&e);
@@ -1181,8 +1219,7 @@ impl<B: BusApi> Bridge<B> {
                     }
                     failures.push(review);
                 }
-                Ok(result) => {
-                    removed.extend(result);
+                Ok(()) => {
                     if exists {
                         completed.push(review);
                     }
@@ -1209,7 +1246,7 @@ impl<B: BusApi> Bridge<B> {
                 &errors,
                 self.roles.work_root(),
             );
-            let id = format!("cleanup/{}/{}/{end}", seat.name(), stamp.stream_created);
+            let id = cleanup_id(&self.cfg.host, seat.name(), stamp);
             let receipt = match self.cleanup_receipt(seat.name(), &task, id, body).await {
                 Ok(receipt) => receipt,
                 Err(e) => {
@@ -1465,20 +1502,41 @@ impl<B: BusApi> Bridge<B> {
         Ok(())
     }
 
+    // Local deletion and registry CAS have separate outcomes. Preserve the
+    // salvage location even when only the registry operation needs retry.
     async fn remove_checkout(
         &self,
         seat: &SeatRt,
         task: &TaskKey,
         review: bool,
+        dir: &std::path::Path,
+        stamp: DeliveryStamp,
         generation: Option<&CheckoutGeneration>,
-    ) -> std::result::Result<Option<hgl_ai_proto::task_tree::Removed>, String> {
-        let removed = self
+    ) -> (Option<Removed>, std::result::Result<(), String>) {
+        let removed = match self
             .roles
             .remove(self, seat.name().clone(), task.clone(), review)
-            .await?;
-        self.deregister_checkout(seat, task, review, generation)
-            .await?;
-        Ok(removed)
+            .await
+            .and_then(|removed| checked_removal(dir, removed))
+        {
+            Ok(removed) => removed,
+            Err(e) => return (None, Err(e)),
+        };
+        let result = self
+            .deregister_checkout(seat, task, review, generation)
+            .await;
+        if result.is_err()
+            && let Some(rm) = &removed
+            && let Err(error) = lock(&seat.cleanup).record_local(
+                task,
+                review,
+                stamp,
+                local_result(rm, self.roles.work_root()),
+            )
+        {
+            tracing::warn!(%task, "saving local removal result: {error}");
+        }
+        (removed, result)
     }
 
     /// A crash can leave either an initial removal or a successful retry
@@ -1502,7 +1560,7 @@ impl<B: BusApi> Bridge<B> {
             let Some(dir) = self.roles.task_dir(seat.name(), task, item.review) else {
                 continue;
             };
-            if dir.try_exists().map_err(|e| e.to_string())? {
+            if item.local.is_none() && checkout_present(&dir).map_err(|e| e.to_string())? {
                 // The final rmdir can fail after both markers and src are
                 // gone. A stale registration must not reject a new Assign.
                 if !self.roles.removal_remainder(&dir)
@@ -1513,8 +1571,16 @@ impl<B: BusApi> Bridge<B> {
                 {
                     continue;
                 }
-                self.remove_checkout(seat, task, item.review, item.generation.as_ref())
-                    .await?;
+                self.remove_checkout(
+                    seat,
+                    task,
+                    item.review,
+                    &dir,
+                    item.stamp(),
+                    item.generation.as_ref(),
+                )
+                .await
+                .1?;
             } else {
                 self.deregister_checkout(seat, task, item.review, item.generation.as_ref())
                     .await?;
@@ -1566,39 +1632,41 @@ impl<B: BusApi> Bridge<B> {
                 self.finish_audit_cleanup(seat, audit, o.end).await;
                 continue;
             }
-            // A newer note of the task, delivered but not run yet (held for the hub, a
-            // busy target, a quota hold, a tick): its turn uses the retained tree, or its
-            // create finishes the partial one. This older removal retires (hgl-ai#872).
-            let reused = st
-                .pending
-                .iter()
-                .chain(st.deferred.iter().map(|(d, _)| d))
-                .chain(st.tick_batch.values())
-                .any(|d| {
-                    d.note().task().as_ref() == Some(&task)
-                        && d.stamp() > o.stamp()
-                        && match self.plan(seat, d.note()) {
-                            turn::Plan {
-                                target: Target::Tree { review, .. },
-                                create,
-                            } if review == o.review => {
-                                create.is_none()
-                                    || self.roles.existing(seat.name(), &task, o.review).is_some()
-                            }
-                            _ => false,
+            // A deferred note may still be a discarded assignment. Keep
+            // both the tree and the debt until admission resolves that.
+            let uses_tree = |d: &Arc<B::Delivery>| {
+                d.note().task().as_ref() == Some(&task)
+                    && d.stamp() > o.stamp()
+                    && match self.plan(seat, d.note()) {
+                        turn::Plan {
+                            target: Target::Tree { review, .. },
+                            create,
+                        } if review == o.review => {
+                            create.is_none()
+                                || self.roles.existing(seat.name(), &task, o.review).is_some()
                         }
-                });
+                        _ => false,
+                    }
+            };
             let Some(dir) = self.roles.task_dir(seat.name(), &task, o.review) else {
                 continue;
             };
-            match dir.try_exists() {
+            match checkout_present(&dir) {
+                _ if o.local.is_some() => {}
                 Err(_) => continue,
                 Ok(false) => {}
                 Ok(true) if self.roles.removal_remainder(&dir) => {}
-                Ok(true) if reused => {
+                Ok(true)
+                    if st
+                        .pending
+                        .iter()
+                        .chain(st.tick_batch.values())
+                        .any(uses_tree) =>
+                {
                     lock(&seat.cleanup).settle(&task, o.review);
                     continue;
                 }
+                Ok(true) if st.deferred.iter().any(|(d, _)| uses_tree(d)) => continue,
                 Ok(true) => {
                     // An unreadable marker proves neither retirement nor ownership.
                     let Some(file) = self.roles.read_removal(&dir) else {
@@ -1611,7 +1679,10 @@ impl<B: BusApi> Bridge<B> {
                         continue;
                     }
                     let generation = CheckoutGeneration::from(&file);
-                    if start >= o.stamp() || o.generation.as_ref().is_some_and(|g| *g != generation)
+                    if start >= o.stamp()
+                        || o.generation
+                            .as_ref()
+                            .is_some_and(|g| !g.accepts_retry(&generation))
                     {
                         lock(&seat.cleanup).settle(&task, o.review);
                         continue;
@@ -1636,38 +1707,47 @@ impl<B: BusApi> Bridge<B> {
                             }
                         }
                     }
-                    if o.generation.is_none()
+                    if o.generation.as_ref() != Some(&generation)
                         && let Err(e) = lock(&seat.cleanup).bind_generation(&mut o, generation)
                     {
-                        tracing::warn!(%task, "saving legacy cleanup generation: {e}");
+                        tracing::warn!(%task, "saving cleanup generation: {e}");
                         continue;
                     }
                 }
             }
-            match self
-                .remove_checkout(seat, &task, o.review, o.generation.as_ref())
+            let (removed, result) = if o.local.is_some() {
+                (
+                    None,
+                    self.deregister_checkout(seat, &task, o.review, o.generation.as_ref())
+                        .await,
+                )
+            } else {
+                self.remove_checkout(
+                    seat,
+                    &task,
+                    o.review,
+                    &dir,
+                    o.stamp(),
+                    o.generation.as_ref(),
+                )
                 .await
-            {
-                Ok(rm) => {
+            };
+            match result {
+                Ok(()) => {
                     if !o.review {
                         self.retire_assignment(seat, st, &task, o.stamp()).await;
                     }
-                    let what = match &rm {
-                        Some(rm) => {
-                            let salvage = rm
-                                .salvage
-                                .as_ref()
-                                .and_then(|p| p.strip_prefix(self.roles.work_root()).ok())
-                                .map(|p| format!("; salvage: {}", p.display()))
-                                .unwrap_or_default();
-                            format!(
-                                "removed {} at try {}, freed {}{salvage}",
-                                self.roles.task_dir_name(&task, o.review),
-                                o.tries + 1,
-                                hgl_ai_proto::render::human_bytes(rm.freed_bytes)
-                            )
-                        }
-                        None => "nothing was left to remove".to_string(),
+                    let name = self.roles.task_dir_name(&task, o.review);
+                    let what = if let Some(rm) = &removed {
+                        format!(
+                            "removed {name} at try {}, {}",
+                            o.tries + 1,
+                            local_result(rm, self.roles.work_root())
+                        )
+                    } else if let Some(details) = &o.local {
+                        format!("deregistered previously removed {name}, {details}")
+                    } else {
+                        "nothing was left to remove".to_string()
                     };
                     tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), %task, "{what}");
                     let reason = if o.error.is_empty() {
@@ -1685,7 +1765,12 @@ impl<B: BusApi> Bridge<B> {
                         task.issue
                     );
                     let receipt = match self
-                        .cleanup_receipt(seat.name(), &task, o.recovery_id(seat.name()), body)
+                        .cleanup_receipt(
+                            seat.name(),
+                            &task,
+                            o.recovery_id(&self.cfg.host, seat.name()),
+                            body,
+                        )
                         .await
                     {
                         Ok(receipt) => receipt,
@@ -1740,18 +1825,22 @@ impl<B: BusApi> Bridge<B> {
         };
         for item in failures {
             let task = item.task();
+            let name = self.roles.task_dir_name(&task, item.review);
+            let failure = match &item.local {
+                Some(details) => format!("removed {name}, {details}. Deregistration failed"),
+                None => format!("removal of {name} failed"),
+            };
             let body = format!(
-                "[bridge] {}/{}: Cleanup: {}#{}: removal of {} failed. It will be tried again unless reassigned. {}",
+                "[bridge] {}/{}: Cleanup: {}#{}: {failure}. It will be tried again unless reassigned. {}",
                 self.cfg.host,
                 seat.name(),
                 task.repo,
                 task.issue,
-                self.roles.task_dir_name(&task, item.review),
                 item.error
             );
             receipts.push(Receipt {
                 task,
-                id: item.failure_id(seat.name()),
+                id: item.failure_id(&self.cfg.host, seat.name()),
                 position: item.report_bound(),
                 body,
             });
@@ -1759,16 +1848,20 @@ impl<B: BusApi> Bridge<B> {
         for item in compact {
             let task = item.task();
             let body = format!(
-                "[bridge] {}/{}: Cleanup: {}#{}: removal complete for {}.",
+                "[bridge] {}/{}: Cleanup: {}#{}: removal complete for {}{}.",
                 self.cfg.host,
                 seat.name(),
                 task.repo,
                 task.issue,
-                self.roles.task_dir_name(&task, item.review)
+                self.roles.task_dir_name(&task, item.review),
+                item.local
+                    .as_ref()
+                    .map(|details| format!(", {details}"))
+                    .unwrap_or_default()
             );
             receipts.push(Receipt {
                 task,
-                id: item.recovery_id(seat.name()),
+                id: item.recovery_id(&self.cfg.host, seat.name()),
                 position: item.report_bound(),
                 body,
             });
@@ -1788,7 +1881,7 @@ impl<B: BusApi> Bridge<B> {
                 tracing::warn!(seat = %seat.name(), "reporting cleanup: {e}");
                 return;
             }
-            lock(&seat.cleanup).reported(seat.name(), &receipt.id);
+            lock(&seat.cleanup).reported(&self.cfg.host, seat.name(), &receipt.id);
         }
     }
 
@@ -1958,6 +2051,19 @@ impl<B: BusApi> Bridge<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_removal_result_requires_a_confirmed_absence() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("checkout");
+        assert!(checked_removal(&path, None).unwrap().is_none());
+        assert!(checked_removal(temp.path(), None).is_err());
+        // A non-directory parent gives a metadata error even as root.
+        std::fs::write(&path, "file").unwrap();
+        let child = path.join("child");
+        assert!(checkout_present(&child).is_err());
+        assert!(checked_removal(&child, None).is_err());
+    }
 
     #[test]
     fn cleanup_bounds_git_errors_and_old_unbounded_receipts() {
