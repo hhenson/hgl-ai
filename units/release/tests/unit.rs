@@ -513,11 +513,21 @@ fn the_words_of_the_command() {
     assert_eq!(parse("").unwrap(), Cmd::Serve);
     assert_eq!(parse("release serve").unwrap(), Cmd::Serve);
     let wait = Duration::seconds;
-    let status = |seconds| Cmd::Status {
+    let status = |repo: Option<&str>, seconds| Cmd::Status {
+        repo: repo.map(str::to_owned),
         wait: wait(seconds),
     };
-    assert_eq!(parse("status").unwrap(), status(10));
-    assert_eq!(parse("release status --wait 2m").unwrap(), status(120));
+    assert_eq!(parse("status").unwrap(), status(None, 10));
+    assert_eq!(
+        parse("release status --wait 2m").unwrap(),
+        status(None, 120)
+    );
+    assert_eq!(parse("status a.b").unwrap(), status(Some("a.b"), 10));
+    let narrowed = parse("release status --wait 5s a.b").unwrap();
+    assert_eq!(narrowed, status(Some("a.b"), 5));
+    assert_eq!(parse("release intake").unwrap(), Cmd::Intake(None));
+    let one = Cmd::Intake(Some("a.b".into()));
+    assert_eq!(parse("intake a.b").unwrap(), one);
     let sync = |seconds| Cmd::Sync {
         repo: "a.b".into(),
         wait: wait(seconds),
@@ -531,7 +541,13 @@ fn the_words_of_the_command() {
         "plan a/b",
         "plan a b",
         "release prepare",
-        "status hgraph",
+        "status a/b",
+        "status a b",
+        "status --now",
+        "intake a/b",
+        "intake a b",
+        "intake --now",
+        "intake a --wait 5s",
         "status --wait",
         "sync",
         "sync a/b",
@@ -615,6 +631,60 @@ async fn with_no_run_each_repository_of_the_list_is_named() {
         done.text
     );
     assert_eq!(row(&done.value, "hgl-ai")["run"], Value::Null);
+}
+
+/// One repository alone, with its run or its sync. What holds all of them holds it too.
+#[tokio::test]
+async fn the_status_of_one_repository_is_shown_alone() {
+    let (bus, _) = MemoryHub::scripted();
+    let unit = bus.connect("release");
+    let mut left = run("stopped");
+    left["repo"] = json!("old.repo_1");
+    for (key, run) in [
+        ("hgraph", run("stopped")),
+        ("old_2erepo_5f1", left),
+        // Neither of these is asked for, so neither fails the command.
+        ("hgl-ai", json!({})),
+        ("a_zz", json!({})),
+    ] {
+        let name = format!("doc.release.run.{key}");
+        unit.doc_create(&name, run).await.unwrap();
+    }
+    let operator = bus.connect("operator");
+    let list = List::own().unwrap();
+    let why = "cannot get past m-1: it is no request";
+    let synced = Ok(vec![
+        Check::ok("sync-hgl_spec", "in sync with 0123"),
+        Check::warn("messages", why, "none"),
+    ]);
+    for (repo, shown) in [
+        ("hgraph", "hgraph: publishing 0.9.42"),
+        (
+            "hgl_spec",
+            "hgl_spec: only synced\n  sync: in sync with 0123\n",
+        ),
+        (
+            "old.repo_1",
+            "old.repo_1: (not in the release list) publishing",
+        ),
+    ] {
+        let done = status::narrowed(&operator, &list, &synced, Some(repo)).await;
+        let done = done.unwrap();
+        assert!(done.text.starts_with(shown), "{}", done.text);
+        let rows = done.value["releases"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{repo}");
+        assert_eq!(rows[0]["repo"], repo);
+        assert_eq!(done.value["stuck"]["message"], "m-1");
+    }
+    let error = status::narrowed(&operator, &list, &synced, Some("hgl-ai")).await;
+    let error = error.unwrap_err().to_string();
+    assert_eq!(error, "a run cannot be read: hgl-ai");
+    let error = status::narrowed(&operator, &list, &synced, Some("elsewhere")).await;
+    let error = error.unwrap_err().to_string();
+    assert!(
+        error.contains("elsewhere is not in the release list"),
+        "{error}"
+    );
 }
 
 /// The service's own words on each sync, a stop among the stops, and no guess where the

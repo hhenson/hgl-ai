@@ -46,8 +46,13 @@ One loop for each repository of the landing settings, beside the kit's service:
 4. **Gate.** The asks that lack only their gate, and whose gate can be
    planned, get a `req.builder.run` for each target on each platform
    ([below](#what-is-proved)), in queue order, up to `figures.gates_ahead` asks at once
-   ([below](#gates-ahead)). The requests of a round leave together, once `main` of each
-   is saved. The
+   ([below](#gates-ahead)). Where no fresh wide gate is in the round, the requests leave
+   together once each gate's `main` is saved. Where a fresh wide gate is in the round,
+   the asks leave in segments ending after each run of fresh wide asks: non-wide and
+   already-begun gates in a segment are saved first, the segment's requests leave
+   together, and any accepted or recorded fresh wide gates are saved before the next
+   segment is saved or sent (and reconciled from recorded builds of that request after a
+   stop). The
    request ID follows from the ask, head, visit to that head, `main`, unit,
    platform and any replaced build, so a restart repeats the request instead
    of adding one. Work is replaced when its own record or that of the work it
@@ -610,9 +615,9 @@ Several asks have their gates at once, and landings stay one at a time (#4751, `
 - It is worked out at each look and at both checks of an attempt. Line 5 names the earlier
   `main`, and so do the `proofs` in `doc.lander.dispatch`.
 - **One still under way** is waited for in the same way. `gates` in `doc.lander.dispatch` has
-  the `main` of each, saved before its request leaves, so a restart repeats none after
-  `main` moved. Once that `main` no longer counts, the gate is asked for on the one of now,
-  whatever the earlier one answers.
+  the `main` of each (saved before its request leaves, or once a builder accepts a fresh
+  wide gate), so a restart repeats none after `main` moved. Once that `main` no longer counts,
+  the gate is asked for on the one of now, whatever the earlier one answers.
 - **They land in queue order**, but for a [late one](#a-gate-on-top-of-those-ahead) and for an
   independent one (#4843). While an ask waits for its gate, a later one with every verdict lands
   if neither [depends on](#a-gate-on-top-of-those-ahead) the other. So `usage` passes
@@ -631,6 +636,26 @@ Several asks have their gates at once, and landings stay one at a time (#4751, `
   record: a lost reply or a lower `gates_ahead` costs it no place.
 - **Which asks:** those that lack only their gate, in queue order. One with its pass takes no
   place.
+
+### Wide landings
+
+A landing whose gate is `kit` or `contracts` voids every other gate, and nothing passes one
+whose gate is under way. Two live settings under `[lander.wide]` hold new wide gates to quiet
+hours and bound how many run at once (#5659). They apply where `kit` or `contracts` is the
+chosen gate (not in a `repository`-only repository, which has no separate units):
+
+- `wide.at_once` (default `1`): how many wide asks may have a gate or land at once. With `0`,
+  no new wide gate starts while any already begun may finish.
+- `wide.hours` (default `"00:00-24:00"`): UTC hours `HH:MM-HH:MM` when new wide gates may
+  begin. It may wrap midnight (for example `"21:00-03:00"`), and `end` may be `24:00`.
+- An ask outside them waits without a gate and holds up nobody: it takes no place in
+  `gates_ahead`, nothing is stacked on it, and later asks land past it. Line 5 is `missing`
+  and says until when (the next opening time in UTC, the wide pull requests ahead of it, or
+  that `wide.at_once` is `0`). Admission is rechecked against live settings and the clock right
+  before saving and sending fresh wide gate requests.
+- One whose gate has already begun on the current `main` (work running or a proof passed) may
+  finish, retry untaken platforms, and land even after `wide.hours` ends or `wide.at_once`
+  falls. `override merge` is unaffected.
 
 ### A gate on top of those ahead
 
@@ -901,6 +926,8 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `forge`, `mirror` | | URL with `{repo}`, refused with a password or an HTTP user in it; `credential`: a 0600 file with the Authorization value |
 | `checks` | | absolute path of the installed `hgl-ai-checks`. Without it `kit` and `contracts` have no gate |
 | `hold_labels` | `["hold", "freeze"]` | labels that keep a pull request from landing, in every repository. An empty list is a bad value |
+| `wide.at_once` | 1 | how many `kit/` and `contracts/` landings may have a gate or land [at once](#wide-landings). With 0 new ones wait |
+| `wide.hours` | `"00:00-24:00"` | UTC hours `HH:MM-HH:MM` (may wrap midnight) when new `kit/` and `contracts/` gates [may begin](#wide-landings) |
 | `figures.lease_seconds` | 120 | repository lease. A change takes a new lease at the next look |
 | `figures.lease_refreshes` | 3 | looks within one lease, at least 2 |
 | `figures.lease_retries` | 1 | new leases tried for one ask after a lost one |
@@ -937,7 +964,7 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `figures.receiver_error_chars` | 100 | characters kept of a forge receiver error in a `queue-renew` diagnostic, at least 1 |
 
 A change acts on the running service. A bad value keeps the last good one. The
-health check `settings` shows the figures and hold labels in force and the length of each held
+health check `settings` shows the figures, wide settings and hold labels in force and the length of each held
 lease. `hub` needs a restart. The commands `pending` and `override` read `figures` at each
 run. They have no last good value: with a bad one they go by the defaults and say so.
 
@@ -1128,7 +1155,10 @@ of an override, a failure of each write, and another lander after each step.
 `tests/integration/matrix.rs` does so for the kit and the contracts, with three units on two
 systems. `checks.sh` plays `hgl-ai-checks`. One result is withheld, one is of another
 recipe, main moves, an inventory does not fit, the designer's read is late, and a head has
-merged a newer main than the forge first shows, by whoever moved it.
+merged a newer main than the forge first shows, by whoever moved it. `tests/integration/wide.rs`
+covers `wide.hours` (including midnight wrap), `wide.at_once` (including `0` and a running wide
+gate behind a late ask), finishing a begun gate past the hours, waiting without holding up
+other asks, live changes and bad values in the `settings` health check.
 
 `read_paths.rs` has the same read for the owner's `read_paths` in a repository whose only row is
 `repository`: with it and without it, a rename, a waived review, the architect's bar, and a line
