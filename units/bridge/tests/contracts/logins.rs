@@ -616,3 +616,187 @@ async fn real_admission_keeps_the_admitted_account_across_mid_turn_changes_and_r
     running.stop().await.unwrap();
     w.check();
 }
+
+/// Adding, renewing and removing logins via `<data_dir>/logins/<account>.toml`
+/// never touches `host.toml`: a running turn goes on and ends with its receipt,
+/// while the bridge picks up the new login, immediately re-reads the renewed
+/// login and drops the removed ones (hgl-ai#5684).
+#[tokio::test(start_paused = true)]
+async fn per_login_files_add_renew_and_remove_while_a_turn_runs() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let mut w = W::new().await;
+    let host_file = w.h.opts.data_dir.join("host.toml");
+    let host_text = format!(
+        "[bridge]\nhost = '{PLAYED_HOST}'\nroles = '{}'\ndata_dir = '{}'\n\
+         [bridge.tuning]\nusage_age_s = {}\n\
+         [bridge.logins.legacy]\nuser = '{}'\nruntime = 'codex'\nlogin_dir = true\n",
+        w.h.opts.roles.display(),
+        w.h.opts.data_dir.display(),
+        u32::MAX,
+        own()
+    );
+    std::fs::write(&host_file, &host_text).unwrap();
+    let before = std::fs::metadata(&host_file).unwrap();
+    let logins_dir = w.h.opts.data_dir.join("logins");
+    std::fs::create_dir_all(&logins_dir).unwrap();
+    let write_login = |name: &str, text: &str| {
+        let stage = logins_dir.join(format!(".tmp-{name}"));
+        std::fs::write(&stage, text).unwrap();
+        std::fs::rename(&stage, logins_dir.join(format!("{name}.toml"))).unwrap();
+    };
+    let entry = format!(
+        "[login]\nruntime = 'codex'\nuser = '{}'\nlogin_dir = true\n",
+        own()
+    );
+    write_login("login", &entry);
+    w.h.opts.file = Some(host_file.clone());
+    w.h.opts.logins.clear();
+
+    let now = w.h.p.clock.now();
+    says(&w, figures(GUARDED, now));
+    let mut added_fig = figures("112233445566", now);
+    added_fig["login"] = json!("added");
+    std::fs::write(w.h.opts.data_dir.join("usage.added"), added_fig.to_string()).unwrap();
+    let mut legacy_fig = figures("665544332211", now);
+    legacy_fig["login"] = json!("legacy");
+    std::fs::write(
+        w.h.opts.data_dir.join("usage.legacy"),
+        legacy_fig.to_string(),
+    )
+    .unwrap();
+
+    let receipt: Value = serde_json::from_slice(
+        &std::fs::read(contracts().join("roles/evt.roles.receipt.v2.examples/ok/batch.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    let mut answer = quiet();
+    answer["messages"] = json!([{
+        "kind": "evt.roles.receipt",
+        "body": receipt["body"],
+        "about": {"repo": "demo", "pr": 41, "head": H1},
+    }]);
+    w.roles.answer(1, answer);
+    w.roles.gate(1);
+
+    let running = w.start().await;
+    w.read(1).await;
+    w.bind("review", 1).await;
+    let review_doc = "doc.bridge.seat.worker.review.demo.12";
+    let note = w
+        .note("review", "r1", "note.assign", json!({"text": "review"}))
+        .await;
+    w.until(review_doc, |d| d["turn"]["prepared"].is_object())
+        .await;
+
+    // While the turn runs: add a new login and renew `login` without touching host.toml.
+    write_login("added", &entry);
+    says(&w, figures("8b4d0f2c3e55", w.h.p.clock.now()));
+    write_login("login", &entry);
+    w.beats(1).await;
+
+    w.h.p
+        .hub
+        .until(|hub| {
+            let events = messages(hub, "evt.bridge.account");
+            let saw_added = events
+                .iter()
+                .any(|m| m.body["login"] == "added" && m.body["account"] == "112233445566");
+            let saw_renewed = events
+                .iter()
+                .any(|m| m.body["login"] == "login" && m.body["account"] == "8b4d0f2c3e55");
+            saw_added && saw_renewed
+        })
+        .await;
+
+    // host.toml was never touched (same device, inode and content).
+    let after = std::fs::metadata(&host_file).unwrap();
+    assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+    assert_eq!(std::fs::read_to_string(&host_file).unwrap(), host_text);
+
+    // Release the turn: it finishes cleanly and emits its receipt.
+    w.roles.release(&w.h.p.hub, 1).await;
+    w.h.ack(&note).await;
+    let doc = w
+        .until(review_doc, |d| {
+            d.get("turn").is_none()
+                && d["turns"]
+                    .as_array()
+                    .is_some_and(|t| t.len() == 1 && t[0]["published"] == true)
+        })
+        .await;
+    assert_eq!(doc["turns"][0]["body"]["outcome"], "clean", "{doc}");
+    assert_eq!(w.h.events("evt.roles.receipt").len(), 1);
+
+    // Adding a login of a missing runtime updates live `programs` health at the
+    // next beat, and removing it (along with `added` and tombstoned `legacy`)
+    // clears the warning — still without touching host.toml.
+    let missing = format!(
+        "[login]\nruntime = 'none-such'\nuser = '{}'\nlogin_dir = true\n",
+        own()
+    );
+    write_login("missing", &missing);
+    says(&w, figures("9c5e1a3d4f66", w.h.p.clock.now()));
+    write_login("login", &entry);
+    w.beats(1).await;
+    w.h.p
+        .hub
+        .until(|hub| {
+            messages(hub, "evt.bridge.account")
+                .iter()
+                .any(|m| m.body["login"] == "login" && m.body["account"] == "9c5e1a3d4f66")
+        })
+        .await;
+    let health_checks = async |w: &W| -> Vec<Value> {
+        let op = w.h.p.connect("operator");
+        let draft = Draft::new("req.bridge.health", json!({}));
+        let until = w.h.p.clock.now() + chrono::Duration::seconds(60);
+        let health = op.request(draft, until).await.unwrap();
+        let Answer::Reply(reply) = health else {
+            panic!("missing health reply");
+        };
+        reply.body["value"]["checks"].as_array().unwrap().clone()
+    };
+    let checks = health_checks(&w).await;
+    let programs = checks.iter().find(|c| c["name"] == "programs").unwrap();
+    assert_eq!(programs["level"], "warn", "{programs}");
+    assert!(
+        programs["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("seat-none-such")),
+        "{programs}"
+    );
+
+    // Remove the missing-runtime login, the added login, and the legacy host.toml
+    // login via tombstone, still without touching host.toml. Renewing `login`
+    // in the same beat gives an event barrier confirming the beat ran.
+    std::fs::remove_file(logins_dir.join("missing.toml")).unwrap();
+    std::fs::remove_file(logins_dir.join("added.toml")).unwrap();
+    write_login("legacy", "[login]\nremoved = true\n");
+    says(&w, figures("aa11bb22cc33", w.h.p.clock.now()));
+    write_login("login", &entry);
+    w.beats(1).await;
+    w.h.p
+        .hub
+        .until(|hub| {
+            messages(hub, "evt.bridge.account")
+                .iter()
+                .any(|m| m.body["login"] == "login" && m.body["account"] == "aa11bb22cc33")
+        })
+        .await;
+    let checks = health_checks(&w).await;
+    let programs = checks.iter().find(|c| c["name"] == "programs").unwrap();
+    assert_eq!(programs["level"], "ok", "{programs}");
+    let check_names: Vec<&str> = checks.iter().filter_map(|c| c["name"].as_str()).collect();
+    assert!(check_names.contains(&"login login"), "{check_names:?}");
+    assert!(!check_names.contains(&"login missing"), "{check_names:?}");
+    assert!(!check_names.contains(&"login added"), "{check_names:?}");
+    assert!(!check_names.contains(&"login legacy"), "{check_names:?}");
+    let final_meta = std::fs::metadata(&host_file).unwrap();
+    let final_id = (final_meta.dev(), final_meta.ino());
+    assert_eq!(final_id, (before.dev(), before.ino()));
+
+    running.stop().await.unwrap();
+    w.check();
+}
