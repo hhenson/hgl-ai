@@ -1,11 +1,11 @@
 //! The adaptor program with the kit's JetStream layout and a loopback API.
-#[path = "integration/http.rs"]
+#[path = "live/http.rs"]
 mod http;
-#[path = "integration/ready.rs"]
+#[path = "live/ready.rs"]
 mod ready;
-#[path = "integration/receiver.rs"]
+#[path = "live/receiver.rs"]
 mod receiver;
-#[path = "integration/turn.rs"]
+#[path = "live/turn.rs"]
 mod turn;
 
 use axum::{Router, routing::get};
