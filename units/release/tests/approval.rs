@@ -465,6 +465,7 @@ async fn row_4_override_publish_asks_with_missing_whatever_the_setting() {
     for (mode, bugs_readable) in [("none", true), ("owner", true), ("none", false)] {
         let case = Case::new(Some(mode)).await;
         case.open_issue(701, "[P1] Slow startup", &["bug"]);
+        case.windows(&case.first, "failure", "windows-check");
         if !bugs_readable {
             case.bench.board.lock().unwrap().no_label = vec!["bug".into()];
         }
@@ -506,7 +507,7 @@ async fn row_4_override_publish_asks_with_missing_whatever_the_setting() {
         assert!(
             missing
                 .iter()
-                .any(|m| m == "The proof on windows-x86_64 failed."),
+                .any(|m| m == "The proof on windows-x86_64 is failed."),
             "{missing:?}"
         );
         if bugs_readable {
@@ -2534,4 +2535,190 @@ async fn waived_status_recovers_after_transient_refusal_and_updates_card() {
         "{missing:?}"
     );
     assert_eq!(row(&run, "windows-x86_64")["state"], "failed");
+}
+
+// --- Round 5 review regressions ----------------------------------------------------------
+
+/// A tracked issue (such as `run.issue`, a version issue kept on the run) with no prior
+/// blocker history that receives a bare `issue-opened` after closure and `issue-closed`
+/// after a newer landing moves the cut safely, just like an unseen issue.
+#[tokio::test]
+async fn tracked_bare_reopen_and_hand_close_moves_cut() {
+    let case = Case::new(Some("owner")).await;
+    case.prepare().await;
+    let _ = case.all_pass().await;
+    case.bench
+        .change("hgraph", |run| run["issue"] = json!(780))
+        .await;
+
+    let newer = case.fix(4, None).await;
+    let mut bare = example("forge/evt.forge.issue.v1.examples/ok/opened.json");
+    bare["env"]["about"] = json!({ "repo": "hgraph" });
+    bare["body"] = json!({ "kind": "issue-opened", "number": 780 });
+    let msg = case.event(bare, "evt.forge.issue.v1");
+    case.bench.preparer().issue("hgraph", &msg).await.unwrap();
+    case.issue_event("issue-closed", 780, None, &[]).await;
+
+    let run = case.look().await;
+    assert_eq!(run["state"], "preparing");
+    assert_eq!(run["commit"], newer);
+}
+
+/// Under a `blockers` waiver while the `release-blocker` list is refused, a new
+/// `issue-labelled` (`release-blocker`) event still invalidates any prior `yes` or open
+/// question and names the blocker on the new card.
+#[tokio::test]
+async fn waived_blockers_with_refused_list_reasks_on_new_blocker_event() {
+    let case = Case::new(Some("none")).await;
+    case.bench.board.lock().unwrap().no_label = vec!["release-blocker".into()];
+    case.prepare().await;
+    let override_id = new_id();
+    case.bench
+        .change("hgraph", |run| {
+            run["steps"] = json!([
+                { "name": "version", "state": "done", "at": "20261224T060000Z" },
+                { "name": "needs", "state": "done", "at": "20261224T060000Z" },
+                {
+                    "name": "proof", "state": "set_aside",
+                    "at": "20261224T060000Z", "override": override_id,
+                },
+                { "name": "reviews", "state": "done", "at": "20261224T060000Z" },
+                {
+                    "name": "blockers", "state": "set_aside",
+                    "at": "20261224T060000Z", "override": override_id,
+                },
+                { "name": "sync", "state": "done", "at": "20261224T060000Z" },
+                { "name": "rehearsal", "state": "done", "at": "20261224T060000Z" },
+            ]);
+            run["override"] = json!(override_id);
+        })
+        .await;
+    let run = case.look().await;
+    assert_eq!(run["state"], "asked");
+    let qid1 = run["question"]["id"].as_str().unwrap().to_owned();
+
+    // Owner says `yes` to `qid1`, while a new `release-blocker` #781 arrives during the
+    // ongoing list refusal: old `yes` must NOT advance; a fresh question names `hgraph#781`.
+    case.say_yes(&qid1).await;
+    case.issue_event("issue-labelled", 781, None, &["release-blocker"])
+        .await;
+    let run = case.look().await;
+    assert_eq!(run["state"], "asked");
+    let qid2 = run["question"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(qid2, qid1);
+    assert!(run.get("answer").is_none());
+    let has_781 = run["missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m.as_str().is_some_and(|s| s.contains("hgraph#781")));
+    assert!(has_781, "{run}");
+}
+
+/// Under a `blockers` waiver, once both open-issue lists succeed and positively show an
+/// unverified issue open as a P2 non-blocker, its unverified mark is cleared so a later
+/// hand close after a landing keeps the cut (#4524 point A).
+#[tokio::test]
+async fn waived_blockers_look_clears_unverified_open_nonblocker() {
+    let case = Case::new(Some("none")).await;
+    case.prepare().await;
+    let override_id = new_id();
+    case.bench
+        .change("hgraph", |run| {
+            run["steps"] = json!([
+                { "name": "version", "state": "done", "at": "20261224T060000Z" },
+                { "name": "needs", "state": "done", "at": "20261224T060000Z" },
+                {
+                    "name": "proof", "state": "set_aside",
+                    "at": "20261224T060000Z", "override": override_id,
+                },
+                { "name": "reviews", "state": "done", "at": "20261224T060000Z" },
+                {
+                    "name": "blockers", "state": "set_aside",
+                    "at": "20261224T060000Z", "override": override_id,
+                },
+                { "name": "sync", "state": "done", "at": "20261224T060000Z" },
+                { "name": "rehearsal", "state": "done", "at": "20261224T060000Z" },
+            ]);
+            run["override"] = json!(override_id);
+        })
+        .await;
+    let run = case.look().await;
+    assert_eq!(run["state"], "asked");
+
+    // Refuse the `bug` lookup when #782 acquires `bug`, putting it in `unverified_blockers`.
+    case.bench.board.lock().unwrap().no_label = vec!["bug".into()];
+    case.issue_event("issue-labelled", 782, None, &["bug"])
+        .await;
+    // Now both lists succeed with #782 open as a P2 non-blocker -> clears unverified mark.
+    case.bench.board.lock().unwrap().no_label.clear();
+    case.open_issue(782, "[P2] Minor cosmetic issue", &["bug"]);
+    let run = case.look().await;
+    assert_eq!(run["state"], "asked");
+
+    // Land PR #4 and close P2 #782 by hand -> cut must stay at `case.first`.
+    let _newer = case.fix(4, None).await;
+    case.remove_issue(782);
+    case.issue_event("issue-closed", 782, None, &[]).await;
+    let run = case.look().await;
+    assert_eq!(run["state"], "asked");
+    assert_eq!(run["commit"], case.first);
+}
+
+/// Under a `proof` waiver with historical override text ("The proof on windows-x86_64
+/// failed."), once Windows subsequently passes while another proof remains failed, the
+/// fresh card and `doc.release.run.missing` no longer claim Windows failed.
+#[tokio::test]
+async fn waived_proof_passing_clears_historical_override_failure_wording() {
+    let case = Case::new(Some("none")).await;
+    case.prepare().await;
+    let run = case.all_pass().await;
+    let linux_run = row(&run, "linux-x86_64")["run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    case.fleet
+        .change_run(&linux_run, |r| r["status"] = json!("fail"))
+        .await;
+    case.windows(&case.first, "failure", "windows-check");
+    let override_id = new_id();
+    case.bench
+        .change("hgraph", |run| {
+            run["state"] = json!("preparing");
+            run.as_object_mut().unwrap().remove("approval");
+            let steps = run["steps"].as_array_mut().unwrap();
+            steps.retain(|s| s["name"] != "recheck" && s["name"] != "proof");
+            steps.push(json!({
+                "name": "proof", "state": "set_aside",
+                "at": "20261224T060000Z", "override": override_id,
+            }));
+            run["missing"] = json!(["The proof on windows-x86_64 failed."]);
+            run["override"] = json!(override_id);
+        })
+        .await;
+    let run = case.look().await;
+    assert_eq!(run["state"], "asked");
+    let qid1 = run["question"]["id"].as_str().unwrap().to_owned();
+
+    // Windows now passes while Linux remains failed.
+    case.windows(&case.first, "success", "windows-check");
+    let run = case.look().await;
+    assert_eq!(run["state"], "asked");
+    let qid2 = run["question"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(qid2, qid1);
+    assert_eq!(row(&run, "windows-x86_64")["state"], "passed");
+    let missing: Vec<&str> = run["missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        !missing.iter().any(|m| m.contains("windows-x86_64")),
+        "{missing:?}"
+    );
+    assert!(
+        missing.contains(&"The proof on linux-x86_64 is failed."),
+        "{missing:?}"
+    );
 }

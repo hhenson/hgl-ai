@@ -56,12 +56,10 @@ const UNSET_STATUS_BY: &str = "`status_by` of [release.prepare] is not set.";
 const UNSET_GATE_PREFIX: &str = "`gate.";
 const UNSET_GATE_SUFFIX: &str = "` of [release.prepare] is not set.";
 
-fn is_generated_proof_line(m: &str) -> bool {
+fn is_proof_line(m: &str) -> bool {
     m.starts_with("The proof on ")
-        && (m.ends_with(" is open.")
-            || m.ends_with(" is failed.")
-            || m.ends_with(" is not run.")
-            || m.ends_with(" is replaced."))
+        || m.starts_with("Proof on ")
+        || m == "Proofs were set aside by override."
 }
 
 /// What the decision step did.
@@ -983,7 +981,7 @@ impl Preparer {
                     && !m.starts_with(UNREVIEWED_PREFIX)
                     && !m.starts_with(UNREAD_STATUSES_PREFIX)
                     && !(m.starts_with(UNSET_GATE_PREFIX) && m.ends_with(UNSET_GATE_SUFFIX))
-                    && !is_generated_proof_line(m)
+                    && !is_proof_line(m)
             })
             .cloned()
             .collect();
@@ -1197,6 +1195,25 @@ impl Preparer {
                         never: false,
                     });
                 }
+            }
+            for number in open_other.iter().chain(&open_holding) {
+                w.waits.unverified_blockers.remove(number);
+            }
+            // Include event-recorded unended blockers not yet returned by a refused list so
+            // a new `release-blocker` arriving during a list refusal still invalidates the card.
+            let mut event_only: Vec<u64> = kept
+                .iter()
+                .filter(|c| c.step == "blockers" && c.ended.is_none())
+                .filter_map(|c| c.issue)
+                .filter(|n| !open_holding.contains(n))
+                .collect();
+            event_only.sort_unstable();
+            event_only.dedup();
+            for num in event_only {
+                add_missing(
+                    &mut missing,
+                    format!("{OPEN_BLOCKER_PREFIX}{repo}#{num} (reported by forge event)"),
+                );
             }
             if !kept.is_empty() {
                 w.waits.take_up(cut, &utc_stamp(self.now()));

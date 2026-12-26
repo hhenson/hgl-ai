@@ -1155,8 +1155,6 @@ impl Preparer {
                 });
                 told = true;
             }
-            let tracked =
-                run.issue == Some(num) || w.waits.causes.iter().any(|c| c.issue == Some(num));
             let has_blocker_cause = w
                 .waits
                 .causes
@@ -1208,7 +1206,7 @@ impl Preparer {
                                 is_blocker = true;
                             } else if open.other.contains(&num) {
                                 w.waits.unverified_blockers.remove(&num);
-                            } else if !(tracked && kind == "issue-opened") {
+                            } else {
                                 w.waits.take_up(cut, &utc_stamp(self.now()));
                                 w.waits.unverified_blockers.insert(num);
                             }
