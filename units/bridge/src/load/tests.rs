@@ -697,7 +697,10 @@ async fn a_missing_volume_sample_breaks_the_counter_baseline() {
             shown
                 .wait_for(|state| {
                     state.written.as_deref().is_some_and(|stamp| stamp != first)
-                        && state.missing.iter().any(|why| why.contains("gave no answer in 5 s"))
+                        && state
+                            .missing
+                            .iter()
+                            .any(|why| why.contains("gave no answer in 5 s"))
                 })
                 .await
                 .unwrap();
@@ -709,7 +712,10 @@ async fn a_missing_volume_sample_breaks_the_counter_baseline() {
             t.advance(30);
             let (volumes, health) = t.volumes(&load, "20261218T120930Z").await;
             assert_eq!(volumes, Value::Null);
-            assert!(health.contains("is not there or cannot be read"), "{health}");
+            assert!(
+                health.contains("is not there or cannot be read"),
+                "{health}"
+            );
             t.machine.has(path, "b", 400);
         }
 
