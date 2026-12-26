@@ -1266,7 +1266,12 @@ fn skip_closure_pipes(code: &str, open_pipe: usize, end: usize) -> Option<usize>
 
 /// Split `code[start..end]` on top-level commas (outside nested `()`, `[]`, `{}` and closure
 /// parameter lists `|...|`).
-fn split_args(code: &str, no_comments: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
+pub(crate) fn split_args(
+    code: &str,
+    no_comments: &str,
+    start: usize,
+    end: usize,
+) -> Vec<(usize, usize)> {
     let bytes = code.as_bytes();
     let mut parts = Vec::new();
     let mut cur = start;

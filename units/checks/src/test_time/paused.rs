@@ -12,9 +12,10 @@ use anyhow::{Context, Result, bail};
 
 use super::{
     Imports, Receiver, binding_let_pos, extract_path_before, extract_receiver, hub_starts,
-    is_process_spawn, line_of, split_top_level_offsets, statement_semi,
+    is_process_spawn, line_of, statement_semi,
 };
 use crate::rust_source::{matching_delimiter, re, strip_comments};
+use crate::units::split_args;
 
 // Bindings are published at the end of the initializer. In particular, the
 // receiver in 'let c = c.arg(...)' still refers to the previous command.
@@ -49,7 +50,7 @@ fn command_receiver(
 
 // Only top-level arguments following the format string can be name = value.
 // Assignments inside an argument (including a nested dbg!) still execute.
-fn named_format_arguments(body: &str) -> BTreeSet<usize> {
+fn named_format_arguments(body: &str, no_comments: &str) -> BTreeSet<usize> {
     let mut named = BTreeSet::new();
     let macros = re!(r"\b(\w+)\s*!\s*([({\[])");
     for call in macros.captures_iter(body) {
@@ -70,17 +71,18 @@ fn named_format_arguments(body: &str) -> BTreeSet<usize> {
         let Some(end) = matching_delimiter(body, open, delimiter, close) else {
             continue;
         };
-        let args = split_top_level_offsets(&body[open + 1..end], b',');
-        for (offset, arg) in args.into_iter().skip(fixed) {
-            if let Some(name) = re!(r"^\s*(\w+)\s*=").captures(arg) {
-                named.insert(open + 1 + offset + name.get(1).unwrap().start());
+        // These are expressions. Comparisons do not open or close a type parameter list.
+        let args = split_args(body, no_comments, open + 1, end);
+        for (start, end) in args.into_iter().skip(fixed) {
+            if let Some(name) = re!(r"^\s*(\w+)\s*=").captures(&body[start..end]) {
+                named.insert(start + name.get(1).unwrap().start());
             }
         }
     }
     named
 }
 
-fn starts_command(body: &str, base: usize, imports: &Imports) -> bool {
+fn starts_command(body: &str, no_comments: &str, base: usize, imports: &Imports) -> bool {
     let token = re!(r"(?x)
         [{};]
         | (?:::|\.)\s*(?:spawn|status|output)\s*\(
@@ -88,7 +90,7 @@ fn starts_command(body: &str, base: usize, imports: &Imports) -> bool {
         | \b(?P<assign>\w+)\s*=
     ");
     let mut scopes = vec![Scope::default()];
-    let named = named_format_arguments(body);
+    let named = named_format_arguments(body, no_comments);
     for item in token.captures_iter(body) {
         let whole = item.get(0).unwrap();
         let start = whole.start();
@@ -235,7 +237,7 @@ fn violation(text: &str) -> Option<usize> {
     if !text.contains("pause") {
         return None;
     }
-    let (_, code) = strip_comments(text);
+    let (no_comments, code) = strip_comments(text);
     let test = re!(r"#\s*\[\s*((?:::)?\w+(?:\s*::\s*\w+)*)\b([^\]]*)\]");
     let paused = re!(r"\bstart_paused\s*=\s*true\b");
     let imports = Imports::parse(&code);
@@ -259,7 +261,7 @@ fn violation(text: &str) -> Option<usize> {
             continue;
         }
         if starts_fixture(body, open + 1, &imports, &sites)
-            || starts_command(body, open + 1, &imports)
+            || starts_command(body, &no_comments[open + 1..close], open + 1, &imports)
             || hub_starts(&code, &imports, open + 1..close)
                 .next()
                 .is_some()
@@ -314,6 +316,20 @@ mod tests {
         violation(&format!(
             "#[tokio::test(start_paused = true)] async fn case() {{ {code} }}"
         ))
+    }
+
+    #[test]
+    fn a_less_than_comparison_keeps_the_next_format_argument_named() {
+        let bind = r#"let mut c = Command::new("git"); println!("{} {c}", 1 < 2, c = 42);"#;
+        assert_eq!(paused(bind), None);
+        assert_eq!(paused(&format!("{bind} c.spawn().unwrap();")), Some(1));
+    }
+
+    #[test]
+    fn a_greater_than_comparison_keeps_the_assignment_inside_dbg() {
+        let bind = r#"let mut c; println!("{:?}", dbg!(1 > 0, c = Command::new("git")));"#;
+        assert_eq!(paused(bind), None);
+        assert_eq!(paused(&format!("{bind} c.spawn().unwrap();")), Some(1));
     }
 
     #[test]
