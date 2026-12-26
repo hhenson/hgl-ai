@@ -996,9 +996,7 @@ async fn lost_replies_for_recorded_contracts_gate_keep_order_ahead_of_release() 
     let (fleet, hub, idle, ask_35) = contracts_and_release(
         "20261218T020000Z",
         Work::Lost("contracts", false),
-        &format!(
-            "retry_seconds={RETRY}\nlease_seconds={lease}\ngates_ahead=6\nstack_ahead=3"
-        ),
+        &format!("retry_seconds={RETRY}\nlease_seconds={lease}\ngates_ahead=6\nstack_ahead=3"),
     )
     .await?;
 
@@ -1155,9 +1153,7 @@ async fn late_then_lost_recorded_contracts_gate_clears_untaken_ahead_of_release(
     let (fleet, hub, idle, ask_35) = contracts_and_release(
         "20261218T020000Z",
         Work::LateThenLost("contracts"),
-        &format!(
-            "retry_seconds={RETRY}\nlease_seconds={lease}\ngates_ahead=6\nstack_ahead=3"
-        ),
+        &format!("retry_seconds={RETRY}\nlease_seconds={lease}\ngates_ahead=6\nstack_ahead=3"),
     )
     .await?;
 
