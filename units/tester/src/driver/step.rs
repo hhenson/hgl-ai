@@ -11,6 +11,7 @@ use crate::parse::{self, Parsed, Reports};
 use crate::recipe::{Need, Recipe, Step, sdk_var};
 
 const INCOMPLETE_XML: &str = "incomplete XML reports for verdict";
+const INCOMPLETE_OUTPUT: &str = "incomplete test output for verdict";
 
 fn uses_xml(step: &Step) -> bool {
     use crate::ParserKind::{Catch2, Junit};
@@ -34,6 +35,7 @@ pub(super) struct Completion {
     pub unreachable: bool,
     /// The host ran out of memory in some attempt, whatever the row says.
     pub host_oom: bool,
+    output_incomplete: bool,
     /// Byte ranges in `STEP.log` holding child output (excluding supervisor
     /// stop/limit diagnostics appended to the log).
     pub child_ranges: Vec<std::ops::Range<u64>>,
@@ -748,6 +750,9 @@ impl StepContext<'_> {
         {
             result.status = StepStatus::NotRun;
             result.reason = Some("incomplete or ambiguous XML evidence for retry".into());
+        } else if !uses_xml && result.status == StepStatus::Pass && first.output_incomplete {
+            result.status = StepStatus::NotRun;
+            result.reason = Some(INCOMPLETE_OUTPUT.into());
         }
         if uses_xml && (result.status == StepStatus::NotRun || done.unreachable) {
             // Keep unresolved failures and point their ranges at the
@@ -822,6 +827,7 @@ impl StepContext<'_> {
                 parsed: Parsed::default(),
                 unreachable: true,
                 host_oom: false,
+                output_incomplete: false,
                 child_ranges: Vec::new(),
             };
         }
@@ -926,7 +932,13 @@ impl StepContext<'_> {
             // Exit zero alone cannot clear an earlier failure or judge a
             // repetition when the parser only saw a prefix of its output.
             st.status = StepStatus::NotRun;
-            st.reason = Some("incomplete test output for verdict".into());
+            st.reason = Some(INCOMPLETE_OUTPUT.into());
+        }
+        if st.status == StepStatus::Fail && !uses_xml && output_incomplete {
+            match &mut st.reason {
+                Some(reason) => reason.push_str(&format!(", {INCOMPLETE_OUTPUT}")),
+                None => st.reason = Some(INCOMPLETE_OUTPUT.into()),
+            }
         }
         if st.status == StepStatus::Fail
             && *own
@@ -952,6 +964,7 @@ impl StepContext<'_> {
             parsed,
             unreachable: false,
             host_oom,
+            output_incomplete,
             child_ranges,
         }
     }
@@ -1010,6 +1023,7 @@ fn failed_rotation_preserves_observed_attempt_costs() {
             parsed: Parsed::default(),
             unreachable: false,
             host_oom: false,
+            output_incomplete: false,
             child_ranges: Vec::new(),
         };
         let done = first.rotation_failed(
@@ -1034,6 +1048,7 @@ fn child_ranges_coalesce_adjacent_and_omit_empty() {
         parsed: Parsed::default(),
         unreachable: false,
         host_oom: false,
+        output_incomplete: false,
         child_ranges: Vec::new(),
     };
     done.push_child_range(0..0);
@@ -1973,6 +1988,49 @@ fi
         assert_eq!(result.status, StepStatus::NotRun);
         assert!(!result.flaky);
         assert_eq!(result.first_attempt.is_some(), times == 1);
+    }
+}
+
+#[cfg(all(test, feature = "integration"))]
+#[test]
+fn truncated_first_cargo_log_survives_a_silent_retry_as_incomplete() {
+    let recipe =
+        Recipe::parse("repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='cargo'")
+            .unwrap();
+    let prefix = "ordinary output\n";
+    for (tail, expected, reason) in [
+        ("", StepStatus::Pass, None),
+        (
+            "echo 'test x ... FAILED'",
+            StepStatus::NotRun,
+            Some(INCOMPLETE_OUTPUT),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+if mkdir "$MARK" 2>/dev/null; then
+  printf '%s' '{prefix}'
+  {tail}
+  exit 1
+fi
+exit 0
+"#
+        );
+        let result = packed_suite(root.clone(), &recipe, &script, 1, prefix.len() as u64);
+        assert_eq!(result.status, expected, "{result:?}");
+        assert_eq!(result.exit, Some(0));
+        assert_eq!(result.flaky, expected == StepStatus::Pass);
+        assert_eq!(result.reason.as_deref(), reason);
+        let first = result.first_attempt.unwrap();
+        assert_eq!(first.exit, Some(1));
+        assert_eq!(first.reason.as_deref(), reason);
+        assert_eq!(first.log_bytes, prefix.len() as u64);
+        assert_eq!(
+            std::fs::read_to_string(root.join("suite@first.log")).unwrap(),
+            prefix
+        );
     }
 }
 
