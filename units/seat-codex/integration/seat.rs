@@ -1485,7 +1485,7 @@ fn seatbelt_allows_a_second_binding_after_a_first_was_forgotten() {
         .unwrap();
     if !probe.status.success() {
         let err = String::from_utf8_lossy(&probe.stderr);
-        let nested = err.contains("sandbox_apply") || err.contains("Operation not permitted");
+        let nested = err.contains("sandbox_apply: Operation not permitted");
         assert!(nested, "{err}");
         eprintln!("skipped: already in a sandbox");
         return;

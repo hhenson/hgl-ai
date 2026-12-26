@@ -159,7 +159,8 @@ pub fn write_tag(dir: &Path, tag: &Tag) -> io::Result<()> {
     save(&dir.join(TAG), &encode_tag(tag)?)
 }
 
-/// Open a directory for traversal without following links; Linux `O_PATH` needs only search permission.
+/// Open a directory for traversal without following links; Linux `O_PATH` needs only search
+/// permission.
 #[cfg(target_os = "linux")]
 const TRAVERSE: OFlags = OFlags::PATH
     .union(OFlags::DIRECTORY)
@@ -169,26 +170,74 @@ const TRAVERSE: OFlags = OFlags::PATH
 #[cfg(not(target_os = "linux"))]
 const TRAVERSE: OFlags = DIR;
 
-fn forgotten(login: &Path, b: &Binding, session: &str) -> io::Result<bool> {
-    let login = match openat(CWD, login, TRAVERSE, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(Errno::NOENT) => return Ok(false),
-        Err(e) => return Err(e.into()),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Forgotten {
+    Yes,
+    No,
+    /// The enclosing sandbox denied reading the forgotten mark.
+    Denied,
+}
+
+enum Step {
+    Dir(OwnedFd),
+    Stop(Forgotten),
+}
+
+fn open_traverse(at: impl AsFd, name: impl Arg) -> io::Result<Step> {
+    match openat(at, name, TRAVERSE, Mode::empty()) {
+        Ok(fd) => Ok(Step::Dir(fd)),
+        Err(Errno::NOENT) => Ok(Step::Stop(Forgotten::No)),
+        #[cfg(target_os = "macos")]
+        Err(Errno::PERM) => Ok(Step::Stop(Forgotten::Denied)),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// On Linux, Landlock denies `openat(..., O_RDONLY)` with `EACCES` even when the owner's
+/// POSIX permissions allow search on the directory and read on the regular file, and always
+/// requires `PR_SET_NO_NEW_PRIVS`. Ordinary mode/ownership failures return `false`.
+#[cfg(target_os = "linux")]
+fn landlock_denied(dir: &OwnedFd, name: &str) -> bool {
+    // SAFETY: PR_GET_NO_NEW_PRIVS takes no pointers and has no preconditions.
+    let confined = unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1 };
+    if !confined {
+        return false;
+    }
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let dir_ok = fstat(dir).is_ok_and(|st| st.st_uid == uid && st.st_mode & 0o100 != 0);
+    let file_ok = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|st| {
+        FileType::from_raw_mode(st.st_mode as _) == FileType::RegularFile
+            && st.st_uid == uid
+            && st.st_mode & 0o400 != 0
+    });
+    dir_ok && file_ok
+}
+
+fn forgotten(login: &Path, b: &Binding, session: &str) -> io::Result<Forgotten> {
+    let login = match open_traverse(CWD, login)? {
+        Step::Dir(fd) => fd,
+        Step::Stop(outcome) => return Ok(outcome),
     };
-    let sessions = match openat(&login, "sessions", TRAVERSE, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(Errno::NOENT) => return Ok(false),
-        Err(e) => return Err(e.into()),
+    let sessions = match open_traverse(&login, "sessions")? {
+        Step::Dir(fd) => fd,
+        Step::Stop(outcome) => return Ok(outcome),
     };
-    let dir = match openat(&sessions, ".forgotten", TRAVERSE, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(Errno::NOENT) => return Ok(false),
-        Err(e) => return Err(e.into()),
+    let dir = match open_traverse(&sessions, ".forgotten")? {
+        Step::Dir(fd) => fd,
+        Step::Stop(outcome) => return Ok(outcome),
     };
+    let key = b.key();
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let fd = match openat(&dir, b.key().as_str(), flags, Mode::empty()) {
+    let fd = match openat(&dir, key.as_str(), flags, Mode::empty()) {
         Ok(fd) => fd,
-        Err(Errno::NOENT) => return Ok(false),
+        Err(Errno::NOENT) => return Ok(Forgotten::No),
+        #[cfg(target_os = "macos")]
+        Err(Errno::PERM) => return Ok(Forgotten::Denied),
+        #[cfg(target_os = "linux")]
+        Err(Errno::ACCESS) if landlock_denied(&dir, key.as_str()) => {
+            return Ok(Forgotten::Denied);
+        }
         Err(e) => return Err(e.into()),
     };
     let mut file = fs::File::from(fd);
@@ -197,18 +246,11 @@ fn forgotten(login: &Path, b: &Binding, session: &str) -> io::Result<bool> {
     }
     let mut text = String::new();
     file.read_to_string(&mut text)?;
-    Ok(text.lines().any(|l| l == session))
-}
-
-fn sandbox_denied(e: &io::Error) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        e.raw_os_error() == Some(libc::EPERM)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        e.kind() == io::ErrorKind::PermissionDenied
-    }
+    Ok(if text.lines().any(|l| l == session) {
+        Forgotten::Yes
+    } else {
+        Forgotten::No
+    })
 }
 
 /// The time and the session id in a rollout's file name.
@@ -300,11 +342,9 @@ pub fn resume(
     {
         return Ok(tag.id);
     }
-    match forgotten(login, b, session) {
-        Ok(true) => return Err(Refusal::new("forgotten", "the session was forgotten")),
-        Ok(false) => {}
-        Err(e) if sandbox_denied(&e) => {}
-        Err(e) => return Err(Refusal::io("binding", e)),
+    match forgotten(login, b, session).map_err(|e| Refusal::io("binding", e))? {
+        Forgotten::Yes => return Err(Refusal::new("forgotten", "the session was forgotten")),
+        Forgotten::No | Forgotten::Denied => {}
     }
     Err(Refusal::new(
         "no-session",
@@ -326,10 +366,17 @@ pub struct Exported {
 pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Exported, Refusal> {
     let dir = checked_dir(login, b).map_err(|e| Refusal::io("binding", e))?;
     check_dir(&login.join("sessions/.forgotten")).map_err(|e| Refusal::io("binding", e))?;
-    if read_tag(&dir).is_none_or(|t| t.name != session && t.id != session)
-        && forgotten(login, b, session).map_err(|e| Refusal::io("binding", e))?
-    {
-        return Err(Refusal::new("forgotten", "the session was forgotten"));
+    if read_tag(&dir).is_none_or(|t| t.name != session && t.id != session) {
+        match forgotten(login, b, session).map_err(|e| Refusal::io("binding", e))? {
+            Forgotten::Yes => return Err(Refusal::new("forgotten", "the session was forgotten")),
+            Forgotten::No => {}
+            Forgotten::Denied => {
+                return Err(Refusal::io(
+                    "binding",
+                    io::Error::from(io::ErrorKind::PermissionDenied),
+                ));
+            }
+        }
     }
     let none = || Refusal::new("no-session", "no such session in this binding");
     let tag = read_tag(&dir)
@@ -1246,7 +1293,8 @@ mod tests {
                     fs::set_permissions(dir.join(inner), fs::Permissions::from_mode(mode)).unwrap();
                     assert!(forget(login, &b, kept, at(0)).expect(&case), "{case}");
                     assert!(!dir.exists(), "{case}");
-                    assert!(forgotten(login, &b, "one").unwrap(), "{case}");
+                    let marked = forgotten(login, &b, "one").unwrap();
+                    assert_eq!(marked, Forgotten::Yes, "{case}");
                     let ended = ended_dir(login).read_dir().map_or(0, |d| d.count());
                     assert_eq!(ended, usize::from(kept), "{case}");
                 }
@@ -1515,6 +1563,16 @@ mod tests {
                 assert_eq!(exp.code, None, "{}", target.display());
             }
         }
+
+        // An unreadable (`0000`) mark file is an ordinary access error in both `resume`
+        // and `export`, never silently downgraded to `no-session`.
+        let mark = forgotten_mark(login, &b);
+        fs::set_permissions(&mark, fs::Permissions::from_mode(0o000)).unwrap();
+        let res = resume(login, &b, &dir, &tag.name, "m").unwrap_err();
+        let exp = export(login, &b, &tag.name, &out).unwrap_err();
+        fs::set_permissions(&mark, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(res.code, None);
+        assert_eq!(exp.code, None);
     }
 
     #[test]
