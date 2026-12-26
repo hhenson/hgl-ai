@@ -1998,12 +1998,16 @@ fn a_base_that_only_the_clone_has_is_refused() {
 fn a_served_commit_is_no_head_and_no_replay_base() {
     let f = Fixture::new();
     let base = staged(&f);
-    drop_staged(&f, &base);
     let mut gate = f.gate();
     gate["merge"] = json!({"head":base,"base":f.base});
-    f.err(&["copy"], gate, "not-clean");
+    f.ok(&["copy"], gate.clone());
+    f.free(&format!("{KEY}=gate"), build());
     let replay = json!({"purpose":"test","task":task(),"user":turn("test"),
         "merge":{"head":f.head,"base":base},"from_build":ID});
+    // Even the live, fetched train tip is not on main.
+    f.err(&["copy"], replay.clone(), "not-clean");
+    drop_staged(&f, &base);
+    f.err(&["copy"], gate, "not-clean");
     f.err(&["copy"], replay, "not-clean");
 }
 

@@ -322,10 +322,7 @@ impl Trees {
                     }
                 }
             } else {
-                let file = self.checkout(p, task, &ask, reused)?;
-                let gate = p.suffix == Some("gate");
-                self.fill_place(p, if gate { Fill::Gate } else { Fill::Copy })?;
-                file
+                self.checkout(p, task, &ask, reused)?
             };
             result["file"] = json!(file);
             let saved = p.earlier_saved()?;
@@ -344,6 +341,10 @@ impl Trees {
     /// next `make` or `copy`, which finds the tree recorded.
     fn fill_place(&self, place: &Place, how: Fill) -> Result<()> {
         let _guard = self.lock_clone(&place.repo)?;
+        self.fill_locked(place, how)
+    }
+
+    fn fill_locked(&self, place: &Place, how: Fill) -> Result<()> {
         self.guard_place(place)?;
         self.fill_submodules(&place.dir.join("src"), how)
     }
@@ -773,6 +774,7 @@ impl Trees {
                     ));
                 }
                 p.keep_head(&current)?;
+                self.fill_locked(p, Fill::Copy)?;
                 return Ok(f);
             }
             if p.suffix == Some("gate") {
@@ -851,7 +853,7 @@ impl Trees {
         }
         let file = result?;
         // A hook can move HEAD or change the index. Leave such work for
-        // inspection. The submodules themselves are filled after checkout.
+        // inspection before following any submodule pins.
         if staged
             && (file.start != *head
                 || !self.git.check(
@@ -869,6 +871,13 @@ impl Trees {
             return Err(TreeError::BranchBlocked(
                 "checkout moved from the staged head".into(),
             ));
+        }
+        let gate_copy = p.suffix == Some("gate");
+        self.fill_locked(p, if gate_copy { Fill::Gate } else { Fill::Copy })?;
+        if staged {
+            // A hook can also edit just the working files. Judge them with
+            // submodules in place, outside the cleanup of a failed prepare.
+            self.checkout_is_clean(&dir.join("src"), head)?;
         }
         Ok(file)
     }

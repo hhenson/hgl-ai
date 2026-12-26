@@ -200,6 +200,30 @@ fn interrupted_train_copy_can_be_replaced_after_ref_cleanup() {
 }
 
 #[test]
+fn a_dirty_train_cannot_be_claimed_by_make() {
+    dirty_train("make", "demo#12");
+}
+
+#[test]
+fn a_dirty_train_cannot_be_claimed_by_copy() {
+    dirty_train("copy", "demo#12-gate");
+}
+
+fn dirty_train(word: &str, name: &str) {
+    let f = Fixture::new();
+    let tip = staged(&f);
+    post_merge(&f, "echo changed > ahead");
+    f.err(&[word], train(&f, word, &tip), "not-clean");
+    let tree = f.root.join("work/.tasks/demo#12").join(name);
+    assert!(!tree.join("user.json").exists());
+    assert_eq!(f.head(&tree), tip);
+    assert_eq!(
+        fs::read_to_string(tree.join("src/ahead")).unwrap(),
+        "changed\n"
+    );
+}
+
+#[test]
 fn a_hook_that_moves_the_train_checkout_cannot_claim_the_proof() {
     let f = Fixture::new();
     let tip = staged(&f);
