@@ -186,6 +186,7 @@ impl Volumes {
             let Named { name, path } = named;
             let probe = Probe::Volume(path.clone());
             let Some(Reply::Volume(is)) = replies.get(&probe) else {
+                self.last.remove(named);
                 let reason = why(&probe, replies.contains_key(&probe));
                 let path = path.display();
                 seen.missing
