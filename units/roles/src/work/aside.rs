@@ -234,6 +234,34 @@ impl<'a> Aside<'a> {
         Ok(taken)
     }
 
+    /// Paths among `paths` whose journaled `restoring` print disagrees with either the held
+    /// copy (if still in `undo`) or the checkout slot (if the held copy was already restored).
+    pub(super) fn mismatched_restoring(
+        &self,
+        paths: &BTreeSet<Vec<u8>>,
+    ) -> Result<BTreeSet<Vec<u8>>> {
+        let mut out = BTreeSet::new();
+        for p in paths {
+            let Some(expected) = self.print(p) else {
+                continue;
+            };
+            let found = if let Some(held) = &self.held {
+                let name = name_of(p);
+                let failed = |e| TreeError::io(&self.at.join(&name), e);
+                match print_of(held, name.as_ref()).map_err(failed)? {
+                    Some(found) => Some(found),
+                    None => self.now(p)?,
+                }
+            } else {
+                self.now(p)?
+            };
+            if found.as_ref() != Some(expected) {
+                out.insert(p.clone());
+            }
+        }
+        Ok(out)
+    }
+
     /// Put what is here of `paths` back where nothing took its place. Any restored path whose
     /// bytes or executable mask differed from its recorded print is added to `mismatched`.
     /// Else it goes if it is as its print says, and stays here if not.

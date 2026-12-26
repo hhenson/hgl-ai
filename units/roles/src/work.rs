@@ -2949,18 +2949,35 @@ impl Trees {
         }
 
         let mut aside = Aside::new(src, dir, restoring)?;
+        if rec.merging.as_ref().is_some_and(|m| m.restoring.is_some()) {
+            let pre_dirty = aside.mismatched_restoring(&touched)?;
+            if !pre_dirty.is_empty() {
+                if let Some(m) = &mut rec.merging {
+                    for p in &pre_dirty {
+                        m.dirty.insert(path_key(p));
+                    }
+                }
+                write_work(dir, rec)?;
+            }
+        }
         let mut restored_dirty = BTreeSet::new();
         let gave = aside.give_back(&touched, &mut restored_dirty);
-        if !restored_dirty.is_empty() {
+        let clear_restoring =
+            gave.is_ok() && rec.merging.as_ref().is_some_and(|m| m.restoring.is_some());
+        if !restored_dirty.is_empty() || clear_restoring {
             if let Some(m) = &mut rec.merging {
                 for p in &restored_dirty {
                     m.dirty.insert(path_key(p));
                 }
-                if gave.is_ok() {
+                if clear_restoring {
                     m.restoring = None;
                 }
             }
-            write_work(dir, rec)?;
+            if gave.is_ok() {
+                write_work(dir, rec)?;
+            } else {
+                let _ = write_work(dir, rec);
+            }
         }
         gave?;
         // Before the tree below: a later change differs from one of the two.
@@ -3206,6 +3223,7 @@ impl Trees {
             let mut path_arg = std::ffi::OsString::from("--path=");
             path_arg.push(os_path(&path));
             let cmd = [
+                std::ffi::OsString::from(format!("--attr-source={tree}")),
                 std::ffi::OsString::from("cat-file"),
                 std::ffi::OsString::from("--filters"),
                 path_arg,
@@ -4178,10 +4196,149 @@ enum Discard {
     Kept,
 }
 
-/// Discard `held_name` in `held_fd` only if it matches `expected` both before and after
-/// `unlinkat` (keeping the descriptor open across `unlinkat`). If modified between the
-/// pre-check and `unlinkat`, rescues the open inode's bytes and mode back into `held_name`.
-/// Propagates any `unlinkat` or rescue failure so `Merging.restoring` retains its mapping.
+fn same_file_meta(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    a.size() == b.size()
+        && a.mode() == b.mode()
+        && a.nlink() == b.nlink()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
+}
+
+#[cfg(target_os = "linux")]
+struct LeaseGuard(libc::c_int);
+
+#[cfg(target_os = "linux")]
+impl LeaseGuard {
+    fn still_exclusive(&self) -> bool {
+        // SAFETY: `self.0` is a live open descriptor outlived by `held_file`.
+        unsafe { libc::fcntl(self.0, libc::F_GETLEASE) == libc::F_WRLCK }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LeaseGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a live open descriptor outlived by `held_file`.
+        unsafe {
+            let _ = libc::fcntl(self.0, libc::F_SETLEASE, libc::F_UNLCK);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+enum ExclusiveLease {
+    Acquired(LeaseGuard),
+    Busy,
+    Unsupported,
+}
+
+#[cfg(target_os = "linux")]
+fn try_exclusive_lease(file: &std::fs::File, path: &Path) -> Result<ExclusiveLease> {
+    use std::os::fd::AsRawFd as _;
+    let raw = file.as_raw_fd();
+    // SAFETY: `raw` is a live open descriptor on `file`; `F_SETLEASE` with `F_WRLCK`
+    // succeeds only when no other open file description refers to this inode.
+    let rc = unsafe { libc::fcntl(raw, libc::F_SETLEASE, libc::F_WRLCK) };
+    if rc >= 0 {
+        // Clear signal owner so a conflicting open cannot send SIGIO to this process.
+        // SAFETY: `raw` is a live open descriptor on `file`.
+        unsafe {
+            let _ = libc::fcntl(raw, libc::F_SETOWN, 0);
+        }
+        return Ok(ExclusiveLease::Acquired(LeaseGuard(raw)));
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EAGAIN | libc::EACCES | libc::EPERM) => Ok(ExclusiveLease::Busy),
+        Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS) => Ok(ExclusiveLease::Unsupported),
+        _ => Err(TreeError::io(path, err)),
+    }
+}
+
+/// Copy modified bytes from a still-open unlinked inode to a fresh `<held_name>.rescue*`
+/// file and move it into `held_name` without overwriting anything. Never deletes a written
+/// rescue file on failure so the user's edit stays recoverable on disk.
+fn rescue_open_inode(
+    held_fd: &std::os::fd::OwnedFd,
+    held_name: &str,
+    held_path: &Path,
+    held_file: &mut std::fs::File,
+    post_st: &rustix::fs::Stat,
+) -> Result<()> {
+    use rustix::{
+        fs::{Mode, OFlags, RenameFlags, fchmod, openat, renameat_with},
+        io::Errno,
+    };
+    use std::io::{Seek as _, Write as _};
+    let wflags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
+    let wflags = wflags | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mode = Mode::from_raw_mode(post_st.st_mode & 0o777);
+    let mut attempt = 0usize;
+    let (rescue_name, rescue_path, rfd) = loop {
+        let candidate = if attempt == 0 {
+            format!("{held_name}.rescue")
+        } else {
+            format!("{held_name}.rescue.{attempt}")
+        };
+        let cand_path = held_path.with_file_name(&candidate);
+        match openat(held_fd, candidate.as_str(), wflags, mode) {
+            Ok(fd) => break (candidate, cand_path, fd),
+            Err(Errno::EXIST) => attempt += 1,
+            Err(e) => return Err(TreeError::io(&cand_path, e.into())),
+        }
+    };
+    let mut out = std::fs::File::from(rfd);
+    let io_read = |e| TreeError::io(held_path, e);
+    let io_rescue = |e| TreeError::io(&rescue_path, e);
+    let copied = (|| -> Result<()> {
+        held_file
+            .seek(std::io::SeekFrom::Start(0))
+            .map_err(io_read)?;
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = read_chunk(held_file, &mut buf).map_err(io_read)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n]).map_err(io_rescue)?;
+        }
+        fchmod(&out, mode).map_err(|e| io_rescue(e.into()))?;
+        out.sync_all().map_err(io_rescue)
+    })();
+    drop(out);
+    if let Err(e) = copied {
+        return Err(TreeError::Invalid(format!(
+            "could not finish rescuing modified copy of {} (rescue file kept at {}): {e}",
+            held_path.display(),
+            rescue_path.display()
+        )));
+    }
+    if let Err(e) = renameat_with(
+        held_fd,
+        rescue_name.as_str(),
+        held_fd,
+        held_name,
+        RenameFlags::NOREPLACE,
+    ) {
+        return Err(TreeError::Invalid(format!(
+            "could not restore rescued copy to {} ({}); complete rescue kept at {}",
+            held_path.display(),
+            std::io::Error::from(e),
+            rescue_path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Remove `held_name` from `held_fd` only when it is still an untouched regular file matching
+/// `expected`. On Linux, an exclusive `F_WRLCK` lease guarantees no other file descriptor is
+/// open on the inode before unlinking; if another descriptor is open, `held_name` stays named
+/// and is returned as `Discard::Kept`. On platforms without leases, bytes and metadata are
+/// verified before and after unlink and any raced write is rescued without deleting completed
+/// rescue files on failure.
 #[allow(clippy::too_many_arguments)]
 fn discard_if_untouched(
     held_fd: &std::os::fd::OwnedFd,
@@ -4193,27 +4350,14 @@ fn discard_if_untouched(
     path: &[u8],
 ) -> Result<Discard> {
     use rustix::{
-        fs::{
-            AtFlags, FileType, Mode, OFlags, RenameFlags, fchmod, fstat, openat, renameat_with,
-            statat, unlinkat,
-        },
+        fs::{AtFlags, FileType, Mode, OFlags, fstat, openat, unlinkat},
         io::Errno,
     };
-    use std::io::{Seek as _, Write as _};
+    use std::io::Seek as _;
     #[cfg(not(test))]
     let _ = path;
     let io_held = |e: Errno| TreeError::io(held_path, e.into());
-    let st = match statat(held_fd, held_name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) => st,
-        Err(Errno::NOENT) => return Ok(Discard::Removed),
-        Err(e) => return Err(io_held(e)),
-    };
-    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
-        || st.st_size != expected_st.st_size
-        || (st.st_mode & 0o111) != (expected_st.st_mode & 0o111)
-    {
-        return Ok(Discard::Kept);
-    }
+    let io_meta = |e| TreeError::io(held_path, e);
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let fd = match openat(held_fd, held_name, flags, Mode::empty()) {
         Ok(fd) => fd,
@@ -4224,7 +4368,42 @@ fn discard_if_untouched(
         Err(e) => return Err(io_held(e)),
     };
     let actual_st = fstat(&fd).map_err(io_held)?;
+    if FileType::from_raw_mode(actual_st.st_mode) != FileType::RegularFile
+        || actual_st.st_nlink != 1
+    {
+        return Ok(Discard::Kept);
+    }
     let mut held_file = std::fs::File::from(fd);
+    let meta = |f: &std::fs::File| f.metadata().map_err(io_meta);
+
+    #[cfg(target_os = "linux")]
+    match try_exclusive_lease(&held_file, held_path)? {
+        ExclusiveLease::Busy => return Ok(Discard::Kept),
+        ExclusiveLease::Acquired(guard) => {
+            let pre_meta = meta(&held_file)?;
+            if !files_equal(
+                expected,
+                expected_st,
+                &mut held_file,
+                &actual_st,
+                expected_path,
+                held_path,
+            )? {
+                return Ok(Discard::Kept);
+            }
+            let post_meta = meta(&held_file)?;
+            if !same_file_meta(&pre_meta, &post_meta) || !guard.still_exclusive() {
+                return Ok(Discard::Kept);
+            }
+            #[cfg(test)]
+            swap_point(SwapPoint::BeforeUnlink(path));
+            unlinkat(held_fd, held_name, AtFlags::empty()).map_err(io_held)?;
+            return Ok(Discard::Removed);
+        }
+        ExclusiveLease::Unsupported => {}
+    }
+
+    let pre_meta = meta(&held_file)?;
     if !files_equal(
         expected,
         expected_st,
@@ -4235,65 +4414,30 @@ fn discard_if_untouched(
     )? {
         return Ok(Discard::Kept);
     }
+    let mid_meta = meta(&held_file)?;
+    if !same_file_meta(&pre_meta, &mid_meta) {
+        return Ok(Discard::Kept);
+    }
     #[cfg(test)]
     swap_point(SwapPoint::BeforeUnlink(path));
     unlinkat(held_fd, held_name, AtFlags::empty()).map_err(io_held)?;
     let post_st = fstat(&held_file).map_err(io_held)?;
-    held_file
-        .seek(std::io::SeekFrom::Start(0))
-        .map_err(|e| TreeError::io(held_path, e))?;
-    if files_equal(
+    let post_meta = meta(&held_file)?;
+    let start = std::io::SeekFrom::Start(0);
+    held_file.seek(start).map_err(io_meta)?;
+    let eq = files_equal(
         expected,
         expected_st,
         &mut held_file,
         &post_st,
         expected_path,
         held_path,
-    )? {
+    )?;
+    let end_meta = meta(&held_file)?;
+    if eq && same_file_meta(&post_meta, &end_meta) {
         return Ok(Discard::Removed);
     }
-    // Rescue modified bytes from the still-open inode back into `<dir>/undo/<held_name>`.
-    let rescue_name = format!("{held_name}.rescue");
-    let rescue_path = held_path.with_file_name(&rescue_name);
-    let _ = unlinkat(held_fd, rescue_name.as_str(), AtFlags::empty());
-    let wflags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
-    let wflags = wflags | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mode = Mode::from_raw_mode(post_st.st_mode & 0o777);
-    let rfd = openat(held_fd, rescue_name.as_str(), wflags, mode)
-        .map_err(|e| TreeError::io(&rescue_path, e.into()))?;
-    let mut out = std::fs::File::from(rfd);
-    let io_read = |e| TreeError::io(held_path, e);
-    let io_rescue = |e| TreeError::io(&rescue_path, e);
-    let copied = (|| -> Result<()> {
-        held_file
-            .seek(std::io::SeekFrom::Start(0))
-            .map_err(io_read)?;
-        let mut buf = [0u8; 8192];
-        loop {
-            let n = read_chunk(&mut held_file, &mut buf).map_err(io_read)?;
-            if n == 0 {
-                break;
-            }
-            out.write_all(&buf[..n]).map_err(io_rescue)?;
-        }
-        fchmod(&out, mode).map_err(|e| io_rescue(e.into()))?;
-        out.sync_all().map_err(io_rescue)
-    })();
-    drop(out);
-    if let Err(e) = copied {
-        let _ = unlinkat(held_fd, rescue_name.as_str(), AtFlags::empty());
-        return Err(e);
-    }
-    if let Err(e) = renameat_with(
-        held_fd,
-        rescue_name.as_str(),
-        held_fd,
-        held_name,
-        RenameFlags::NOREPLACE,
-    ) {
-        let _ = unlinkat(held_fd, rescue_name.as_str(), AtFlags::empty());
-        return Err(io_held(e));
-    }
+    rescue_open_inode(held_fd, held_name, held_path, &mut held_file, &post_st)?;
     Ok(Discard::Kept)
 }
 
