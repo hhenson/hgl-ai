@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -49,8 +49,8 @@ pub struct Schemas {
     files: HashMap<PathBuf, Arc<Value>>,
     /// The canonical path of each name that a schema was read by, letter for letter: `x`
     /// and `x/` are two names. A check asks for the same few again for every message, and
-    /// on macOS each lookup costs far more than the check. A name that was refused, or whose
-    /// file could not be read, is looked up again.
+    /// on macOS each lookup costs far more than the check. A name that was refused, whose
+    /// file could not be read, or that leads through a link is looked up again.
     names: HashMap<OsString, PathBuf>,
     patterns: HashMap<String, Result<regex::Regex, String>>,
 }
@@ -113,8 +113,37 @@ impl Schemas {
                 v
             }
         };
-        self.names.insert(name.into(), path.clone());
+        if self.is_plain(name, &path) {
+            self.names.insert(name.into(), path.clone());
+        }
         Ok((path, v))
+    }
+
+    /// Whether `name` leads to `path` without a link below its root. A link can lead
+    /// elsewhere later, also out of the contracts.
+    fn is_plain(&self, name: &Path, path: &Path) -> bool {
+        let Some(roots) = &self.roots else {
+            return true;
+        };
+        let mut plain = PathBuf::new();
+        for part in name.components() {
+            match part {
+                Component::ParentDir => {
+                    plain.pop();
+                }
+                part => plain.push(part),
+            }
+        }
+        roots.iter().any(|root| {
+            let Ok(real) = std::fs::canonicalize(root) else {
+                return false;
+            };
+            let below = path.strip_prefix(&real).ok();
+            below.is_some()
+                && [root, &real]
+                    .iter()
+                    .any(|r| plain.strip_prefix(r).ok() == below)
+        })
     }
 
     /// The problems with the words of the schema in `file` and of each it refers to.
@@ -529,6 +558,34 @@ mod tests {
             refused[0].contains("is not under the contracts"),
             "{refused:?}"
         );
+    }
+
+    /// A link that was read once is followed again, and what a schema refers to beside it is
+    /// kept.
+    #[test]
+    fn a_name_that_leads_through_a_link_is_not_kept() {
+        let text = json!({"type": "string"});
+        let root = dir(&[
+            ("u/a.schema.json", json!({"$ref": "../v/link.schema.json"})),
+            ("u/b.schema.json", json!({"$ref": "../v/c.schema.json"})),
+            ("v/c.schema.json", text.clone()),
+        ]);
+        let outside = dir(&[("c.schema.json", text)]);
+        let link = root.join("v/link.schema.json");
+        std::os::unix::fs::symlink(root.join("v/c.schema.json"), &link).unwrap();
+        let mut schemas = Schemas::new(std::slice::from_ref(&root));
+        let (a, b) = (root.join("u/a.schema.json"), root.join("u/b.schema.json"));
+        assert!(schemas.validate(&a, &json!("x")).is_empty());
+        assert!(schemas.validate(&b, &json!("x")).is_empty());
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(outside.join("c.schema.json"), &link).unwrap();
+        let refused = schemas.validate(&a, &json!("x"));
+        assert!(
+            refused[0].contains("is not under the contracts"),
+            "{refused:?}"
+        );
+        std::fs::remove_file(root.join("v/c.schema.json")).unwrap();
+        assert!(schemas.validate(&b, &json!("x")).is_empty());
     }
 
     #[test]

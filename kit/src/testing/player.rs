@@ -249,9 +249,7 @@ impl Contracts {
     }
 }
 
-/// Every file under `roots` but those of a contract's examples: nearly all of a tree's
-/// files are examples, and none of them is a schema or a `hub.toml`. A link counts as what
-/// it leads to.
+/// Every file under `roots`. A link counts as what it leads to.
 fn files_under(roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut found = Vec::new();
     let mut dirs = roots.to_vec();
@@ -260,9 +258,6 @@ fn files_under(roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         for entry in entries {
             let entry = entry.map_err(|e| e.to_string())?;
             let path = entry.path();
-            if path.extension().is_some_and(|x| x == "examples") {
-                continue;
-            }
             // The directory says what an entry is. Only a link needs a look of its own.
             let kind = entry.file_type().map_err(|e| e.to_string())?;
             if kind.is_dir() || (kind.is_symlink() && path.is_dir()) {
