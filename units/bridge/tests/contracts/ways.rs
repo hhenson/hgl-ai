@@ -1164,8 +1164,11 @@ async fn a_tree_is_removed_only_after_the_turn_in_it() {
     let running = await_way("bridge startup", w.start()).await;
     await_way("worker binding", w.bind("impl", 1)).await;
     let place = w.assign("first").await;
-    let turn = await_way("worker turn to start", w.until(DOC, |d| d["turn"]["id"].is_string()))
-        .await["turn"]["id"]
+    let turn = await_way(
+        "worker turn to start",
+        w.until(DOC, |d| d["turn"]["id"].is_string()),
+    )
+    .await["turn"]["id"]
         .clone();
     let tree = format!("{PLAYED_HOST}=demo=12");
     let body = override_of("tree-remove", json!({"id":tree,"host":PLAYED_HOST}));
@@ -1175,7 +1178,11 @@ async fn a_tree_is_removed_only_after_the_turn_in_it() {
     assert!(trees.asked().is_empty());
     await_way("end-turn reply", w.end_turn(&turn)).await;
     await_way("assignment acknowledgement", w.h.ack(&place)).await;
-    await_way("worker turn to clear", w.until(DOC, |d| d.get("turn").is_none())).await;
+    await_way(
+        "worker turn to clear",
+        w.until(DOC, |d| d.get("turn").is_none()),
+    )
+    .await;
     await_way("tree removal after the turn", done(&w.h, "r2", body)).await;
     assert_eq!(trees.asked(), [format!("remove {tree} --salvage --json")]);
     await_way("bridge shutdown", running.stop()).await.unwrap();
