@@ -96,7 +96,7 @@
               "pattern": "^[0-9a-f]{64}$"
             },
             "hub": {
-              "description": "Bind every event subject, document and document set read for any member or the gate, including all risk and work revisions. Identical bounds can be shared. Never replace an earlier bound with a later one. The receiver requires an EVT bound and refuses streams outside contracts/receiver/hub.toml.",
+              "description": "Bind the exact EVT kinds used by any member or the gate, including the designer's kinds when a read is required, and every document and document set used, including all risk and work revisions. Identical bounds can be shared. Never replace an earlier bound with a later one. The receiver requires an EVT bound and refuses streams outside contracts/receiver/hub.toml. Exclude every subject or filter that can match evt.receiver.* or doc.receiver.*. Only the notifier acts on evt.receiver.report (#3329).",
               "type": "array",
               "oneOf": [
                 {"const": [], "description": "An empty array matches both branches and is refused."},
@@ -107,11 +107,21 @@
                 "type": "object",
                 "properties": {
                   "stream": {"description": "EVT or a document bucket's stream KV_doc_<unit>.", "type": "string", "pattern": "^[A-Za-z0-9_-]+$"},
-                  "subject": {"description": "A subject or filter, including $KV.doc_<unit>.<key> for a document.", "type": "string", "pattern": "^[^\\s]+$"},
+                  "subject": {"description": "An event subject, a document key $KV.doc_<unit>.<key> or a filter for a set of documents.", "type": "string", "pattern": "^[^\\s]+$"},
                   "after": {"description": "Document revision, EVT place read through, or stream tail before reading a set or absent key.", "type": "integer", "minimum": 0},
                   "created": {"description": "Stream creation time from the hub.", "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"}
                 },
-                "required": ["stream", "subject", "after", "created"]
+                "required": ["stream", "subject", "after", "created"],
+                "oneOf": [
+                  {"type": "object"},
+                  {
+                    "description": "A filter covering receiver events matches both branches and is refused, including a wildcard in place of evt or receiver.",
+                    "properties": {
+                      "stream": {"const": "EVT"},
+                      "subject": {"pattern": "^(>|(evt|\\*)\\.(>|(receiver|\\*)\\..+))$"}
+                    }
+                  }
+                ]
               }
             }
           },
