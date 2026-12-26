@@ -1,14 +1,13 @@
-//! The worker with real local builds, on a scripted hub.
+//! The worker on a scripted hub, checkout, executor and clock.
 use super::{
     faulty::{Fault, Faulty},
     *,
 };
-use crate::exec::{
-    ArtifactTarget, CargoPaths, Checkout, Collected, Executor, HostError, Out, Prep, Probe,
-    StepRun, StepSpec, Workspace,
-};
-use crate::integration::LinkedFixture;
+use crate::exec::{StepRun, StepSpec, Workspace};
+use crate::lane::scripted::{HEAD, Script, Tree};
+use std::sync::mpsc;
 use std::{fs, path::Path};
+use tokio::sync::oneshot;
 
 const PLACE: &str = "host-a=hgl-ai=12";
 const RETRY: chrono::Duration = chrono::Duration::minutes(7);
@@ -16,7 +15,8 @@ const BUILT: &str = "evt.builder.built";
 
 /// One slot, one task checkout and a recipe of the test's own.
 struct Site {
-    fixture: LinkedFixture,
+    root: tempfile::TempDir,
+    script: Arc<Script>,
     memory: MemoryHub,
     h: Bus,
     worker: Worker,
@@ -31,30 +31,112 @@ impl Site {
 
     async fn with(recipe: &str, set: impl FnOnce(&mut crate::config::Builder)) -> Self {
         let recipe = format!("repo='hgl-ai'\nunit='demo'\n{recipe}");
-        let mut fixture = LinkedFixture::with_recipe(&recipe).await;
-        fixture.change();
-        let src = fixture.linked("task", ".tasks/hgl-ai#12", &fixture.head);
-        fixture.play("make", PLACE, &src);
-        let free = json!({"key":PLACE,"freed":true});
-        fs::write(fixture.root.join("free.json"), free.to_string()).unwrap();
-        fixture.lane.cfg.resources.concurrency = 1;
-        set(&mut fixture.lane.cfg.resources);
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let task = dir.join("task");
+        let unit = task.join("src/units/demo");
+        fs::create_dir_all(&unit).unwrap();
+        fs::write(unit.join("tests.toml"), "").unwrap();
+        let mut cfg: crate::lane::Settings = serde_json::from_value(json!({
+            "host":"host-a", "root":dir.join("service"), "tree":"unused", "checks":"unused",
+            "toolchain":"fixture"
+        }))
+        .unwrap();
+        let file = dir.join("host.toml");
+        fs::write(&file, "[builder]\n").unwrap();
+        cfg.waits = crate::waits::Live::of(file);
+        let script = Arc::new(Script {
+            recipe,
+            ..Default::default()
+        });
+        *script.tree.lock().unwrap() = Tree {
+            checkout: json!({"key":PLACE, "dir":task}),
+            list: Some(json!([])),
+            ..Default::default()
+        };
+        cfg.script = Some(script.clone());
+        cfg.resources.concurrency = 1;
+        set(&mut cfg.resources);
         let clock = hgl_ai_kit::clock::ScriptedClock::at_epoch();
         let (sender, armed) = tokio::sync::mpsc::unbounded_channel();
         let (memory, h) = on(MemoryHub::new(Arc::new(Waits {
             clock: clock.clone(),
             armed: sender,
         })));
-        let worker = Worker::new(Lane::new(fixture.lane.cfg.clone()).await.unwrap());
+        let worker = Worker::new(Lane::new(cfg).await.unwrap());
         worker.shows.send_replace(Some(1));
         Self {
-            fixture,
+            root,
+            script,
             memory,
             h,
             worker,
             clock,
             armed,
         }
+    }
+
+    fn run(
+        &self,
+        run: impl Fn(&Workspace, &StepSpec, &Path, &Cancel) -> StepRun + Send + Sync + 'static,
+    ) {
+        *self.script.run.lock().unwrap() = Some(Arc::new(run));
+    }
+
+    /// The first step tells the test when to proceed. Dropping the sender also
+    /// releases it, including on an assertion failure.
+    fn hold_step(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (started, up) = oneshot::channel();
+        let (go, resume) = oneshot::channel();
+        let weak = Arc::downgrade(&self.script);
+        let first = Mutex::new(Some((started, resume)));
+        self.run(move |_, _, _, cancel| {
+            let pending = first.lock().unwrap().take();
+            if let Some((started, resume)) = pending {
+                let _ = started.send(());
+                let (stop, stopped) = oneshot::channel();
+                let stop = Mutex::new(Some(stop));
+                let _hook = cancel.hook(move || {
+                    let _ = stop.lock().unwrap().take().unwrap().send(());
+                });
+                futures::executor::block_on(futures::future::select(resume, stopped));
+                if cancel.is_cancelled() {
+                    weak.upgrade()
+                        .unwrap()
+                        .tree
+                        .lock()
+                        .unwrap()
+                        .events
+                        .push(json!("exited"));
+                    return StepRun {
+                        stopped: true,
+                        ..Default::default()
+                    };
+                }
+            }
+            Script::pass()
+        });
+        (up, go)
+    }
+
+    fn list_build(&self) {
+        let mut tree = self.script.tree.lock().unwrap();
+        tree.list = Some(
+            json!([{"host":"host-a","key":PLACE,"path":tree.checkout["dir"],
+            "user":{"kind":"build","build":FIRST}}]),
+        );
+    }
+
+    async fn hold_make(&self) -> mpsc::Sender<()> {
+        let (started, up) = oneshot::channel();
+        let (go, resume) = mpsc::channel();
+        *self.script.make.lock().unwrap() = Some(Box::new(move || {
+            let _ = started.send(());
+            let _ = resume.recv();
+        }));
+        self.submit(FIRST).await;
+        up.await.unwrap();
+        go
     }
 
     /// Once this worker, which has lost its build, waits for its next try to free the
@@ -68,8 +150,7 @@ impl Site {
     }
 
     fn ask(&self, id: &str) -> Value {
-        let head = &self.fixture.head;
-        let body = json!({"id":id,"repo":"hgl-ai","issue":12,"unit":"demo","head":head,
+        let body = json!({"id":id,"repo":"hgl-ai","issue":12,"unit":"demo","head":HEAD,
             "purpose":"ready"});
         let asked = json!({"request":{"env":{"id":format!("ask-{id}")},"body":body}});
         self.worker.initial(self.h.as_ref(), id, asked)
@@ -169,7 +250,7 @@ async fn a_handover_ends_while_a_build_waits_for_a_queued_fresh_build() {
         assert!(row["taking_tree"].is_null(), "{row}");
     }
 
-    let next = Worker::new(Lane::new(site.fixture.lane.cfg.clone()).await.unwrap());
+    let next = Worker::new(Lane::new(site.worker.lane.cfg.clone()).await.unwrap());
     next.reconcile_runs(site.h.clone()).await.unwrap();
     next.drained().await;
     let fresh = site.saved(THIRD).await;
@@ -185,8 +266,7 @@ async fn a_handover_ends_while_a_build_waits_for_a_queued_fresh_build() {
 #[tokio::test(start_paused = true)]
 async fn a_build_that_waits_for_a_place_again_is_queued_once_none_is_given() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
-    let list = site.fixture.root.join("list.json");
-    fs::write(&list, "[]").unwrap();
+
     site.submit(FIRST).await;
     let old = site.ended(FIRST).await;
     assert_eq!(old["status"], "pass", "{old}");
@@ -216,7 +296,7 @@ async fn a_build_that_waits_for_a_place_again_is_queued_once_none_is_given() {
     slots.asked().await;
     // Its checkout is free by now. A list of tree that fails must not cost it its place in
     // the queue.
-    fs::remove_file(&list).unwrap();
+    site.script.tree.lock().unwrap().list = None;
     assert!(site.worker.lane.free_owned(SECOND).is_err());
 
     let other = crate::live::Live::new(&site.worker.lane.cfg.root);
@@ -229,8 +309,8 @@ async fn a_build_that_waits_for_a_place_again_is_queued_once_none_is_given() {
     assert!(row["taking_tree"].is_null(), "{row}");
     assert!(h.doc_get(inputs).await.unwrap().is_none());
 
-    fs::write(&list, "[]").unwrap();
-    let next = Worker::new(Lane::new(site.fixture.lane.cfg.clone()).await.unwrap());
+    site.script.tree.lock().unwrap().list = Some(json!([]));
+    let next = Worker::new(Lane::new(site.worker.lane.cfg.clone()).await.unwrap());
     next.reconcile_runs(site.h.clone()).await.unwrap();
     next.drained().await;
     let row = site.saved(SECOND).await;
@@ -242,25 +322,10 @@ async fn a_build_that_waits_for_a_place_again_is_queued_once_none_is_given() {
 #[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_handover_through_serve_keeps_one_root_and_one_ledger() {
-    use std::io::{BufRead, Write};
     const MIB: u64 = 1 << 20;
     const CONTROL: &str = "doc.builder.control.host-a";
-    let dir = tempfile::tempdir().unwrap();
-    // Open for both ends, so that a step left by a failed test comes to its end.
-    let [_up, mut go] = ["up", "go"].map(|name| {
-        let path = dir.path().join(name);
-        let made = std::process::Command::new("mkfifo").arg(&path).status();
-        assert!(made.unwrap().success());
-        let both = fs::File::options().read(true).write(true).open(path);
-        both.unwrap()
-    });
-    // Only the first build's step waits.
-    let recipe = format!(
-        "[[step]]\nname='lint'\n\
-         run='if mkdir {0}/held; then echo up > {0}/up; read -r _ < {0}/go; fi'\n",
-        dir.path().display()
-    );
-    let mut site = Site::with(&recipe, |r| {
+    let recipe = "[[step]]\nname='lint'\nrun='true'\n";
+    let mut site = Site::with(recipe, |r| {
         r.step_reserve_gib = Some(0);
         r.step_unmeasured_gib = Some(1);
     })
@@ -271,7 +336,7 @@ async fn a_handover_through_serve_keeps_one_root_and_one_ledger() {
     site.h = Arc::new(site.memory.connect("builder.host-a"));
     let h = site.h.as_ref();
     let serve = || {
-        let cfg = site.fixture.lane.cfg.clone();
+        let cfg = site.worker.lane.cfg.clone();
         crate::cli::serve(site.h.clone(), cfg, futures::stream::pending())
     };
     let reserved = |row: &Value| {
@@ -282,18 +347,12 @@ async fn a_handover_through_serve_keeps_one_root_and_one_ledger() {
     };
 
     h.doc_create(&key(FIRST), site.ask(FIRST)).await.unwrap();
-    let up = dir.path().join("up");
-    let up = tokio::task::spawn_blocking(move || {
-        let mut line = String::new();
-        let mut up = std::io::BufReader::new(fs::File::open(up).unwrap());
-        up.read_line(&mut line).unwrap();
-        line
-    });
+    let (up, go) = site.hold_step();
     let mut outgoing = std::pin::pin!(serve());
     tokio::select! {
         ended = &mut outgoing => panic!("{:?}", ended.err()),
         row = site.ended(FIRST) => panic!("{row}"),
-        line = up => assert_eq!(line.unwrap(), "up\n"),
+        line = up => line.unwrap(),
     }
 
     let handover = json!({"state":"handover"});
@@ -327,25 +386,12 @@ async fn a_handover_through_serve_keeps_one_root_and_one_ledger() {
     assert_eq!(control.value, handover);
     assert_eq!(site.saved(FIRST).await["status"], "running");
 
-    // The pool of another lane on that root. It gives all of its memory only to a step
-    // that is alone.
-    let pool = site.worker.lane.pool().unwrap().clone();
-    let mut incoming = tokio::task::spawn_blocking(move || {
-        let wait = crate::exec::ResourceWait::unbounded("the test", &Cancel::default());
-        let (_, all) = pool.figures();
-        let admitted = pool.build().provision(all, &wait, &mut |_| ());
-        admitted.map(drop)
-    });
     let pool = site.worker.lane.pool().unwrap();
-    tokio::select! {
-        ended = &mut outgoing => panic!("{:?}", ended.err()),
-        early = &mut incoming => panic!("not held back by the running step: {early:?}"),
-        () = pool.blocked.notified() => {}
-    }
-
-    go.write_all(b"go\n").unwrap();
+    let (_, all) = pool.figures();
+    assert!(!pool.can_take(all));
+    go.send(()).unwrap();
     outgoing.await.unwrap();
-    incoming.await.unwrap().unwrap();
+    assert!(pool.can_take(all));
     assert_eq!(reserved(&site.saved(FIRST).await), 1024 * MIB);
     assert_eq!(site.saved(SECOND).await["status"], "queued");
 
@@ -365,36 +411,20 @@ async fn a_handover_through_serve_keeps_one_root_and_one_ledger() {
 /// hgl-ai#4090: the first stop would leave the running build to its end.
 #[tokio::test(start_paused = true)]
 async fn a_second_stop_ends_the_running_build_and_leaves_the_queued_one() {
-    use std::io::BufRead;
-    let dir = tempfile::tempdir().unwrap();
-    // Open for both ends, so that a step left by a failed test does not wait for one.
-    let [_up, _go] = ["up", "go"].map(|name| {
-        let path = dir.path().join(name);
-        let made = std::process::Command::new("mkfifo").arg(&path).status();
-        assert!(made.unwrap().success());
-        let both = fs::File::options().read(true).write(true).open(path);
-        both.unwrap()
-    });
-    let recipe = format!(
-        "[[step]]\nname='lint'\nrun='echo up > {0}/up; read -r _ < {0}/go'\n",
-        dir.path().display()
-    );
-    let site = Site::new(&recipe).await;
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let (up, _go) = site.hold_step();
     let h = site.h.as_ref();
     for id in [FIRST, SECOND] {
         h.doc_create(&key(id), site.ask(id)).await.unwrap();
     }
     let (stop, stops) = futures::channel::mpsc::unbounded();
-    let cfg = site.fixture.lane.cfg.clone();
+    let cfg = site.worker.lane.cfg.clone();
     let mut served = std::pin::pin!(crate::cli::serve(site.h.clone(), cfg, stops));
-    let up = dir.path().join("up");
-    let up = tokio::task::spawn_blocking(move || {
-        let mut line = String::new();
-        let mut up = std::io::BufReader::new(fs::File::open(up).unwrap());
-        up.read_line(&mut line).unwrap();
-    });
+
     tokio::select! {
         ended = &mut served => panic!("{:?}", ended.err()),
+        row = site.ended(FIRST) => panic!("ended before the step started: {row}"),
+        row = site.ended(SECOND) => panic!("ended before the step started: {row}"),
         line = up => line.unwrap(),
     }
     // Either of them can have the one place.
@@ -418,45 +448,28 @@ async fn a_second_stop_ends_the_running_build_and_leaves_the_queued_one() {
 /// The start fails at the second record, once the build of the first one runs.
 #[tokio::test(start_paused = true)]
 async fn a_start_that_fails_lets_the_build_that_it_began_finish() {
-    use std::io::{BufRead, Write};
-    let dir = tempfile::tempdir().unwrap();
-    // Open for both ends, so that a step left by a failed test does not wait for one.
-    let [_up, mut go] = ["up", "go"].map(|name| {
-        let path = dir.path().join(name);
-        let made = std::process::Command::new("mkfifo").arg(&path).status();
-        assert!(made.unwrap().success());
-        let both = fs::File::options().read(true).write(true).open(path);
-        both.unwrap()
-    });
-    let recipe = format!(
-        "[[step]]\nname='lint'\nrun='echo up > {0}/up; read -r _ < {0}/go'\n",
-        dir.path().display()
-    );
-    let site = Site::new(&recipe).await;
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let (up, go) = site.hold_step();
     for id in [FIRST, SECOND] {
         let ask = site.ask(id);
         site.h.doc_create(&key(id), ask).await.unwrap();
     }
     let second = site.memory.gate(&format!("put:{}", key(SECOND)));
     site.memory.cut(&key(SECOND), 0);
-    let cfg = site.fixture.lane.cfg.clone();
+    let cfg = site.worker.lane.cfg.clone();
     let lock = cfg.root.join("builder.lock");
     let served = crate::cli::serve(site.h.clone(), cfg, futures::stream::pending());
     let mut served = std::pin::pin!(served);
-    let up = dir.path().join("up");
-    let up = tokio::task::spawn_blocking(move || {
-        let mut line = String::new();
-        let mut up = std::io::BufReader::new(fs::File::open(up).unwrap());
-        up.read_line(&mut line).unwrap();
-    });
+
     tokio::select! {
         ended = &mut served => panic!("{:?}", ended.err()),
+        row = site.ended(FIRST) => panic!("ended before the step started: {row}"),
         (up, ()) = async { tokio::join!(up, second.reached()) } => up.unwrap(),
     }
     assert!(crate::lock::FileLock::try_lock(&lock).unwrap().is_none());
 
     second.open();
-    go.write_all(b"go\n").unwrap();
+    go.send(()).unwrap();
     assert!(served.await.is_err());
     let [first, left] = [site.saved(FIRST).await, site.saved(SECOND).await];
     assert_eq!(first["status"], "pass", "{first}");
@@ -482,12 +495,12 @@ async fn a_step_reserves_what_the_records_show_after_a_start() {
     site.submit(FIRST).await;
     let first = lint(&site.ended(FIRST).await);
     assert_eq!(first["reserved_bytes"], 1024 * MIB, "{first}");
-    // As the cap double says of each step.
+    // As the scripted executor reports for each step.
     assert_eq!(first["peak_bytes"], 64 * MIB);
     site.worker.drained().await;
 
-    fs::remove_file(site.fixture.lane.cfg.root.join("ledger/.peaks")).unwrap();
-    site.worker = Worker::new(Lane::new(site.fixture.lane.cfg.clone()).await.unwrap());
+    fs::remove_file(site.worker.lane.cfg.root.join("ledger/.peaks")).unwrap();
+    site.worker = Worker::new(Lane::new(site.worker.lane.cfg.clone()).await.unwrap());
     site.worker.shows.send_replace(Some(1));
     site.worker.reconcile_runs(site.h.clone()).await.unwrap();
     let mut fresh = site.ask(SECOND);
@@ -502,10 +515,11 @@ async fn a_step_reserves_what_the_records_show_after_a_start() {
 /// failure. It waits for an answer to that ask.
 #[tokio::test(start_paused = true)]
 async fn a_fresh_build_answers_the_last_ask_that_took_over_the_old_result() {
-    let host = tempfile::tempdir().unwrap();
-    let well = host.path().join("well");
-    let recipe = format!("[[step]]\nname='lint'\nrun='test -e {}'\n", well.display());
-    let site = Site::new(&recipe).await;
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.run(|_, _, _, _| StepRun {
+        exit: Some(1),
+        ..Script::pass()
+    });
     let h = site.h.as_ref();
     for id in [FIRST, SECOND, THIRD] {
         site.submit(id).await;
@@ -542,7 +556,7 @@ async fn a_fresh_build_answers_the_last_ask_that_took_over_the_old_result() {
         "{refused}"
     );
 
-    fs::write(&well, "").unwrap();
+    site.run(|_, _, _, _| Script::pass());
     let body = json!({"way":"fresh","item":{"id":FIRST},"reason":"the host is well"});
     let ov = serde_json::from_value(body.clone()).unwrap();
     let mut told = Vec::new();
@@ -736,9 +750,10 @@ async fn a_pass_outlives_a_hub_that_is_away_as_it_ends() {
     site.worker.drained().await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_end_still_stops_a_step_that_runs() {
-    let site = Site::new("[[step]]\nname='lint'\nrun='mkfifo never && read x < never'\n").await;
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let (_up, _go) = site.hold_step();
     site.submit(FIRST).await;
     let started = |m: &MemoryHub| {
         m.stored().iter().any(|s| {
@@ -750,7 +765,10 @@ async fn an_end_still_stops_a_step_that_runs() {
                     .any(|f| f["name"] == "step" && f["value"] == "lint")
         })
     };
-    site.memory.until(started).await;
+    tokio::select! {
+        () = site.memory.until(started) => {},
+        row = site.ended(FIRST) => panic!("no step progress: {row}"),
+    }
     let row = site.worker.end(site.h.as_ref(), FIRST).await.unwrap().value;
     assert_eq!(row["status"], "not-run", "{row}");
     assert_eq!(row["not_run_cause"], "ended", "{row}");
@@ -758,25 +776,10 @@ async fn an_end_still_stops_a_step_that_runs() {
 }
 
 /// hgl-ai#4310: an adoption starts the build once `end` has found no job of it.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_end_frees_the_checkout_only_after_the_step_of_a_job_that_has_just_started() {
-    let dir = tempfile::tempdir().unwrap();
-    let started = dir.path().join("started");
-    let made = std::process::Command::new("mkfifo").arg(&started).status();
-    assert!(made.unwrap().success());
-    // The step states its exit in the file where tree states what it frees.
-    let recipe = format!(
-        "[[step]]\nname='lint'\nrun='''\ncd {}\nmkfifo never\nexec 3<>never\n\
-         trap 'echo exited >> tree/freed; exit 1' TERM\necho > started\nread x <&3\n'''\n",
-        dir.path().display()
-    );
-    let site = Site::new(&recipe).await;
-    let root = site.fixture.root.clone();
-    std::os::unix::fs::symlink(&root, dir.path().join("tree")).unwrap();
-    let made: Value =
-        serde_json::from_slice(&fs::read(root.join("make-response.json")).unwrap()).unwrap();
-    let row = json!([{"host":"host-a","key":PLACE,"path":made["dir"],
-        "user":{"kind":"build","build":FIRST}}]);
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let (started, _go) = site.hold_step();
     let name = key(FIRST);
     site.h.doc_create(&name, site.ask(FIRST)).await.unwrap();
 
@@ -785,10 +788,12 @@ async fn an_end_frees_the_checkout_only_after_the_step_of_a_job_that_has_just_st
     let adopt = async {
         read.reached().await;
         site.worker.adopt(&site.h).await.unwrap();
-        let runs = tokio::task::spawn_blocking(move || fs::read(started));
-        runs.await.unwrap().unwrap();
+        tokio::select! {
+            up = started => up.unwrap(),
+            row = site.ended(FIRST) => panic!("ended before the step started: {row}"),
+        }
         assert_eq!(site.saved(FIRST).await["taking_tree"], true);
-        fs::write(root.join("list.json"), row.to_string()).unwrap();
+        site.list_build();
         read.open();
     };
     let (ended, ()) = tokio::join!(end, adopt);
@@ -799,30 +804,31 @@ async fn an_end_frees_the_checkout_only_after_the_step_of_a_job_that_has_just_st
     site.worker.drained().await;
     let ended = ended.unwrap().0.value;
     assert_eq!(ended["not_run_cause"], "ended", "{ended}");
-    let freed = fs::read_to_string(root.join("freed")).unwrap();
-    let lines: Vec<_> = freed.lines().collect();
-    assert_eq!(lines[0], "exited", "{freed}");
-    assert!(lines[1..].iter().any(|l| l.contains(PLACE)), "{freed}");
+    let events = site.script.tree.lock().unwrap().events.clone();
+    assert_eq!(events[0], "exited");
+    assert!(events[1..].iter().any(|v| v["key"] == PLACE), "{events:?}");
     assert!(site.saved(FIRST).await["taking_tree"].is_null());
 }
 
 /// hgl-ai#3026
 #[tokio::test(start_paused = true)]
 async fn a_cargo_log_with_other_bytes_still_packs_its_programs() {
-    let recipe = r#"[[step]]
-name = "compile"
-parser = "cargo"
-run = '''
-say() { printf '{"reason":"compiler-artifact","target":{"name":"%s","kind":["bin"]},"profile":{"test":false},"executable":"%s"}\n' "$1" "$HGL_AI_BUILD_DIR/$1"; }
-for name in one two; do printf "$name" > "$HGL_AI_BUILD_DIR/$name"; done
-printf 'caf\351\n'
-say one
-printf 'caf\351\n'
-say two
-printf 'caf\351\n'
-'''
-"#;
-    let site = Site::new(recipe).await;
+    let site = Site::new("[[step]]\nname='compile'\nparser='cargo'\nrun='true'\n").await;
+    site.run(|ws, _, log, _| {
+        use std::io::Write;
+        let mut log = fs::File::create(log).unwrap();
+        let noise = b"caf\xe9\n";
+        log.write_all(noise).unwrap();
+        for name in ["one","two"] {
+            let file = Path::new(&ws.build).join(name);
+            fs::write(&file, name).unwrap();
+            let artifact = json!({"reason":"compiler-artifact", "target":{"name":name,"kind":["bin"]},
+                "profile":{"test":false},"executable":file});
+            writeln!(log, "{artifact}").unwrap();
+            log.write_all(noise).unwrap();
+        }
+        Script::pass()
+    });
     for (id, reused) in [(FIRST, None), (SECOND, Some(FIRST))] {
         site.submit(id).await;
         let row = site.ended(id).await;
@@ -830,7 +836,7 @@ printf 'caf\351\n'
         assert_eq!(row["reused"]["from"].as_str(), reused, "{row}");
         site.worker.drained().await;
     }
-    let packed = site.fixture.lane.cfg.root.join("artifacts").join(FIRST);
+    let packed = site.worker.lane.cfg.root.join("artifacts").join(FIRST);
     for name in ["one", "two"] {
         let program = packed.join("pack/bin").join(name);
         assert_eq!(fs::read_to_string(program).unwrap(), name);
@@ -842,7 +848,7 @@ printf 'caf\351\n'
 async fn a_pack_that_the_host_fails_is_not_run() {
     use crate::build::{BuildStatus, StepStatus};
     let site = Site::new("[[step]]\nname='check'\nrun='true'\n").await;
-    let lane = &site.fixture.lane;
+    let lane = &site.worker.lane;
     let job = lane
         .prepare(&site.ask(FIRST), &[], &Default::default())
         .unwrap();
@@ -869,38 +875,30 @@ async fn a_retry_counts_only_the_reports_that_it_wrote() {
     };
     let old = report("old", "<failure message=\"first\"/>");
     let new = report("new", "<failure message=\"again\"/>");
-    // One length, so that only its ctime tells an old file with new bytes. Without a
-    // version to compare, or with another one, there is no report. Apple's `stat` has `-f`.
-    assert_eq!(old.len(), new.len());
-    let in_place = format!(
-        "version() {{ stat -c %i:%s:%y report.xml 2>/dev/null || stat -f %i:%z:%Fm report.xml; }}\n\
-         v=$(version) && [ -n \"$v\" ] || {{ rm report.xml; exit 1; }}\n\
-         touch -r report.xml stamp && printf '%s' '{new}' > report.xml &&\n\
-         touch -r stamp report.xml && [ \"$v\" = \"$(version)\" ] || rm report.xml\nexit 1"
-    );
-    // What the retry does, and what the build then reports.
     for (retry, status, passed, failing) in [
-        ("exit 1".to_owned(), BuildStatus::Fail, 0, None),
-        ("exit 0".to_owned(), BuildStatus::Pass, 0, None),
-        (
-            format!("printf '%s' '{new}' > report.xml; exit 1"),
-            BuildStatus::Fail,
-            1,
-            Some("new"),
-        ),
-        // hgl-ai#3217
-        (in_place, BuildStatus::Fail, 1, Some("new")),
+        ("fail", BuildStatus::Fail, 0, None),
+        ("pass", BuildStatus::Pass, 0, None),
+        ("replace", BuildStatus::Fail, 1, Some("new")),
     ] {
-        let recipe = format!(
-            "[[step]]\nname = \"check\"\nparser = \"junit\"\n\
-             artifacts = [\"$HGL_AI_BUILD_DIR/report.xml\"]\nrun = \"\"\"\n\
-             cd \"$HGL_AI_BUILD_DIR\"\nif [ -f report.xml ]; then {}; fi\n\
-             printf '%s' '{}' > report.xml; exit 1\n\"\"\"\n",
-            retry.replace('"', "\\\""),
-            old.replace('"', "\\\""),
-        );
-        let site = Site::new(&recipe).await;
-        let lane = &site.fixture.lane;
+        let site = Site::new("[[step]]\nname='check'\nparser='junit'\nartifacts=['$HGL_AI_BUILD_DIR/report.xml']\nrun='true'\n").await;
+        let (old, new) = (old.clone(), new.clone());
+        site.run(move |ws, _, _, _| {
+            let report = Path::new(&ws.build).join("report.xml");
+            if !report.exists() {
+                fs::write(report, &old).unwrap();
+            } else if retry == "replace" {
+                let replacement = report.with_extension("new");
+                fs::write(&replacement, &new).unwrap();
+                fs::rename(replacement, report).unwrap();
+            } else if retry == "pass" {
+                return Script::pass();
+            }
+            StepRun {
+                exit: Some(1),
+                ..Script::pass()
+            }
+        });
+        let lane = &site.worker.lane;
         let job = lane
             .prepare(&site.ask(FIRST), &[], &Default::default())
             .unwrap();
@@ -922,118 +920,26 @@ async fn a_retry_counts_only_the_reports_that_it_wrote() {
     }
 }
 
-/// The lane's own executor, whose host goes away when `lint` runs for the second time.
-struct Dropping(Arc<dyn Executor>, std::sync::atomic::AtomicUsize);
-
-impl Executor for Dropping {
-    fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
-        use std::sync::atomic::Ordering;
-        if step.name == "lint" && self.1.fetch_add(1, Ordering::SeqCst) == 1 {
-            return StepRun {
-                unreachable: true,
-                ..Default::default()
-            };
-        }
-        self.0.run_step(ws, step, log, cancel)
-    }
-    fn kind(&self) -> &'static str {
-        self.0.kind()
-    }
-    fn platform(&self) -> crate::build::Platform {
-        self.0.platform()
-    }
-    fn sdk(&self, name: &str) -> Option<String> {
-        self.0.sdk(name)
-    }
-    fn sdk_names(&self) -> Vec<String> {
-        self.0.sdk_names()
-    }
-    fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
-        self.0.has_tool(tool)
-    }
-    fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError> {
-        self.0.git(cwd, args)
-    }
-    fn index_tree(&self, src: &str, repo: &str) -> Result<Out, HostError> {
-        self.0.index_tree(src, repo)
-    }
-    fn merge_tree(&self, src: &str, repo: &str, start: &str, head: &str) -> Result<Out, HostError> {
-        self.0.merge_tree(src, repo, start, head)
-    }
-    fn fetch_main(&self, src: &str, repo: &str, cancel: &Cancel) -> Result<(), HostError> {
-        self.0.fetch_main(src, repo, cancel)
-    }
-    fn prepare(&self, c: &Checkout) -> Result<Workspace, Prep> {
-        self.0.prepare(c)
-    }
-    fn fetch_dependencies(
-        &self,
-        ws: &Workspace,
-        dir: &str,
-        cargo: Option<&CargoPaths>,
-        sources: &[crate::recipe::Source],
-        log_dir: &Path,
-        cancel: &Cancel,
-    ) -> Result<Vec<(String, String)>, String> {
-        self.0
-            .fetch_dependencies(ws, dir, cargo, sources, log_dir, cancel)
-    }
-    fn prepare_step_dirs(&self, ws: &Workspace, indices: &[usize]) -> Result<String, HostError> {
-        self.0.prepare_step_dirs(ws, indices)
-    }
-    fn collect(
-        &self,
-        ws: &Workspace,
-        cwd: &str,
-        patterns: &[String],
-        env: &[(String, String)],
-        target: ArtifactTarget<'_>,
-        cancel: &Cancel,
-    ) -> Collected {
-        self.0.collect(ws, cwd, patterns, env, target, cancel)
-    }
-    fn cleanup(&self, ws: &Workspace) -> Result<(), HostError> {
-        self.0.cleanup(ws)
-    }
-    fn settle(&self, dir: Option<&str>) -> Result<(), HostError> {
-        self.0.settle(dir)
-    }
-    fn settle_outside(&self, others: &[String]) -> Result<(), HostError> {
-        self.0.settle_outside(others)
-    }
-    fn clean_all(&self, keep: &BTreeSet<String>) -> Result<(), HostError> {
-        self.0.clean_all(keep)
-    }
-    fn cargo_cache_slots(&self) -> Result<Vec<String>, HostError> {
-        self.0.cargo_cache_slots()
-    }
-    fn cargo_cache_path(&self, slot: &str) -> String {
-        self.0.cargo_cache_path(slot)
-    }
-    fn cargo_cache_size(&self, path: &str) -> Result<u64, HostError> {
-        self.0.cargo_cache_size(path)
-    }
-    fn remove_cargo_cache(&self, path: &str) -> Result<(), HostError> {
-        self.0.remove_cargo_cache(path)
-    }
-    fn probe(&self, tools: &[String]) -> Result<Probe, HostError> {
-        self.0.probe(tools)
-    }
-    fn shell(&self, ws: &Workspace, env: &[(String, String)]) -> std::io::Result<i32> {
-        self.0.shell(ws, env)
-    }
-}
-
 /// hgl-ai#3217: the build has no verdict, and its record still says what failed, also where
 /// the hub is away for the last progress and for the first write of the end.
 #[tokio::test(start_paused = true)]
 async fn a_record_keeps_the_failure_whose_retry_lost_the_host() {
     for away in [false, true] {
         let mut site = Site::new("[[step]]\nname='lint'\nrun='exit 7'\n").await;
-        let mut lane = Lane::new(site.fixture.lane.cfg.clone()).await.unwrap();
-        lane.exec = Arc::new(Dropping(lane.exec.clone(), Default::default()));
-        site.worker = Worker::new(lane);
-        site.worker.shows.send_replace(Some(1));
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        site.run(move |_, _, _, _| {
+            if failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                StepRun {
+                    unreachable: true,
+                    ..Default::default()
+                }
+            } else {
+                StepRun {
+                    exit: Some(7),
+                    ..Script::pass()
+                }
+            }
+        });
         let missed = Arc::new(Mutex::new(Vec::new()));
         let (name, lost) = (key(FIRST), missed.clone());
         let h = Faulty::picked(&site.h, move |call, doc, value| {
@@ -1066,7 +972,6 @@ async fn a_record_keeps_the_failure_whose_retry_lost_the_host() {
             "{lint}"
         );
         let why = "the retry could not start: the remote dropped";
-        // On macOS the end of the failed step's output comes first.
         assert!(lint["reason"].as_str().unwrap().ends_with(why), "{lint}");
         site.worker.drained().await;
     }
@@ -1076,14 +981,35 @@ async fn a_record_keeps_the_failure_whose_retry_lost_the_host() {
 /// attempts' files share the limits of one attempt.
 #[tokio::test(start_paused = true)]
 async fn a_retry_keeps_its_new_file_and_one_budget() {
-    let recipe = "[[step]]\nname='check'\nartifacts=['new/report.txt', 'old/report.txt', 'more/*']\n\
-         run='''\nmkdir -p new old more\nif [ -f new/report.txt ]; then\n\
-         echo second > new/report.txt\n\
-         for i in $(seq 60); do echo again > more/a$i; done\nexit 0\nfi\n\
-         echo first > new/report.txt\necho other > old/report.txt\n\
-         for i in $(seq 60); do echo a > more/a$i; echo b > more/b$i; done\nexit 1\n'''\n";
+    let recipe = "[[step]]\nname='check'\nartifacts=['new/report.txt', 'old/report.txt', 'more/*']\nrun='true'\n";
     let site = Site::new(recipe).await;
-    let lane = &site.fixture.lane;
+    site.run(|ws, step, _, _| {
+        let dir = Path::new(&ws.src).join(&step.cwd);
+        let report = dir.join("new/report.txt");
+        let retry = report.exists();
+        if !retry {
+            for sub in ["new", "old", "more"] {
+                fs::create_dir(dir.join(sub)).unwrap();
+            }
+            fs::write(dir.join("old/report.txt"), "other\n").unwrap();
+        }
+        fs::write(report, if retry { "second\n" } else { "first\n" }).unwrap();
+        for i in 1..=60 {
+            fs::write(
+                dir.join(format!("more/a{i}")),
+                if retry { "again\n" } else { "a\n" },
+            )
+            .unwrap();
+            if !retry {
+                fs::write(dir.join(format!("more/b{i}")), "b\n").unwrap();
+            }
+        }
+        StepRun {
+            exit: Some(i32::from(!retry)),
+            ..Script::pass()
+        }
+    });
+    let lane = &site.worker.lane;
     let job = lane
         .prepare(&site.ask(FIRST), &[], &Default::default())
         .unwrap();
@@ -1105,59 +1031,39 @@ async fn a_retry_keeps_its_new_file_and_one_budget() {
 }
 
 /// hgl-ai#3028, item 2: tree gives the checkout only after the takeover.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_checkout_that_comes_after_a_takeover_is_given_back() {
-    use std::io::Write;
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
-    let root = &site.fixture.root;
-    let answer = fs::read(root.join("make-response.json")).unwrap();
-    fs::remove_file(root.join("make-response.json")).unwrap();
-    let late = root.join("response.json");
-    let made = std::process::Command::new("mkfifo").arg(&late).status();
-    assert!(made.unwrap().success());
-    let dir: Value = serde_json::from_slice(&answer).unwrap();
-    let row = json!([{"host":"host-a","key":PLACE,"path":dir["dir"],
-        "user":{"kind":"build","build":FIRST}}]);
-    fs::write(root.join("list.json"), row.to_string()).unwrap();
-    site.submit(FIRST).await;
-    // It opens once tree has the request.
-    let open = move || fs::File::options().write(true).open(late).unwrap();
-    let mut late = tokio::task::spawn_blocking(open).await.unwrap();
+    site.list_build();
+    let late = site.hold_make().await;
     site.worker.fenced.cancel();
     for c in site.worker.active.lock().unwrap().values() {
         c.cancel();
     }
-    late.write_all(&answer).unwrap();
-    drop(late);
+    late.send(()).unwrap();
     site.worker.drained().await;
-    let freed = fs::read_to_string(root.join("freed")).unwrap();
-    assert!(freed.contains(PLACE) && freed.contains(FIRST), "{freed}");
+    let freed = site.script.tree.lock().unwrap().events.clone();
+    assert_eq!(freed.len(), 1);
+    assert_eq!(freed[0]["key"], PLACE);
+    assert_eq!(freed[0]["user"]["build"], FIRST);
     assert_eq!(site.saved(FIRST).await["status"], "running");
 }
 
 /// A build whose checkout tree gives only after a successor has ended it.
 struct Late {
     ownership: tokio::task::JoinHandle<Result<()>>,
-    answer: Vec<u8>,
-    reply: fs::File,
+    reply: mpsc::Sender<()>,
 }
 
 impl Late {
     /// `next` is the successor's lane.
     async fn new(site: &Site, mut next: crate::lane::Settings) -> Self {
-        let root = &site.fixture.root;
-        let answer = fs::read(root.join("make-response.json")).unwrap();
-        fs::remove_file(root.join("make-response.json")).unwrap();
-        let reply = root.join("response.json");
-        let made = std::process::Command::new("mkfifo").arg(&reply).status();
-        assert!(made.unwrap().success());
+        let root = site.root.path();
+
         let waits = "[builder.waits]\nkept_retry = '7m'\n";
         fs::write(root.join("host.toml"), waits).unwrap();
         site.worker.lane.cfg.waits.reread();
-        site.submit(FIRST).await;
-        // It opens once tree has the request.
-        let open = move || fs::File::options().write(true).open(reply).unwrap();
-        let reply = tokio::task::spawn_blocking(open).await.unwrap();
+        let reply = site.hold_make().await;
         // The successor finds no checkout and ends the build.
         let file = root.join("next.toml");
         fs::write(&file, "[builder]\n").unwrap();
@@ -1170,127 +1076,108 @@ impl Late {
             !pending(&ended) && ended["taking_tree"].is_null(),
             "{ended}"
         );
-        let dir: Value = serde_json::from_slice(&answer).unwrap();
-        let row = json!([{"host":"host-a","key":PLACE,"path":dir["dir"],
-            "user":{"kind":"build","build":FIRST}}]);
-        fs::write(root.join("list.json"), row.to_string()).unwrap();
+        site.list_build();
         site.worker.fenced.cancel();
         for c in site.worker.active.lock().unwrap().values() {
             c.cancel();
         }
-        Self {
-            ownership,
-            answer,
-            reply,
-        }
+        Self { ownership, reply }
     }
 
     /// The former builder gets the checkout.
-    fn give(mut self) -> tokio::task::JoinHandle<Result<()>> {
-        use std::io::Write;
-        self.reply.write_all(&self.answer).unwrap();
+    fn give(self) -> tokio::task::JoinHandle<Result<()>> {
+        self.reply.send(()).unwrap();
         self.ownership
     }
 }
 
 /// The lane of a successor on another machine, whose tree has no checkout.
 fn elsewhere(site: &Site) -> crate::lane::Settings {
-    let mut next = site.fixture.lane.cfg.clone();
-    let other = site.fixture.root.join("other");
-    fs::create_dir(&other).unwrap();
-    let tree = other.join("tree");
-    std::os::unix::fs::symlink(fs::canonicalize(&next.tree).unwrap(), &tree).unwrap();
-    fs::write(other.join("list.json"), "[]").unwrap();
-    next.tree = tree;
+    let mut next = site.worker.lane.cfg.clone();
+    let other = Script::default();
+    other.tree.lock().unwrap().list = Some(json!([]));
+    next.script = Some(Arc::new(other));
     next
 }
 
 /// hgl-ai#3028, item 2: the former builder cannot free such a checkout, and the record of
 /// the build, which the successor has ended, says nothing of it.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_checkout_that_the_former_builder_could_not_free_is_the_successors_to_free() {
-    use std::io::Read;
-    // Dropped after the site: tree opens this pipe twice for one request.
-    let asked;
     let mut site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
-    let root = site.fixture.root.clone();
-    let late = Late::new(&site, site.fixture.lane.cfg.clone()).await;
+
+    let late = Late::new(&site, site.worker.lane.cfg.clone()).await;
     // Tree refuses to take it back.
-    let free = fs::read(root.join("free.json")).unwrap();
-    fs::remove_file(root.join("free.json")).unwrap();
+    site.script.tree.lock().unwrap().refuse_free = true;
     // The first such wake, so the successor has looked only in its start until now.
     let wake = owner::late_doc("host-a");
     let told = site.memory.gate(&format!("get:{wake}"));
     let ownership = late.give();
     told.reached().await;
-    assert!(root.join("freed").is_file());
-    fs::remove_file(root.join("freed")).unwrap();
-    fs::write(root.join("free.json"), free).unwrap();
-    // The successor's own request, which the test reads as it comes.
-    let freed = root.join("freed");
-    let made = std::process::Command::new("mkfifo").arg(&freed).status();
-    assert!(made.unwrap().success());
-    let pipe = fs::File::options().read(true).write(true).open(freed);
-    asked = pipe.unwrap();
+    site.script.freed.notified().await;
+    {
+        let mut tree = site.script.tree.lock().unwrap();
+        assert_eq!(tree.events.len(), 1);
+        tree.events.clear();
+        tree.refuse_free = false;
+    }
     told.open();
-    let mut request = asked.try_clone().unwrap();
-    let read = tokio::task::spawn_blocking(move || {
-        let mut bytes = [0; 4096];
-        let n = request.read(&mut bytes).unwrap();
-        String::from_utf8_lossy(&bytes[..n]).into_owned()
-    });
-    let freed = read.await.unwrap();
-    assert!(freed.contains(PLACE) && freed.contains(FIRST), "{freed}");
+    site.script.freed.notified().await;
+    let freed = site.script.tree.lock().unwrap().events.clone();
+    assert_eq!(freed.len(), 1);
+    assert_eq!(freed[0]["key"], PLACE);
+    assert_eq!(freed[0]["user"]["build"], FIRST);
     // The former builder finds at its next try that nothing is left to free.
-    fs::write(root.join("list.json"), "[]").unwrap();
+    site.script.tree.lock().unwrap().list = Some(json!([]));
     site.next_try().await;
     site.worker.drained().await;
     ownership.abort();
 }
 
 /// hgl-ai#3028, item 2: the successor is on another machine, whose tree does not have it.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_checkout_that_the_successor_cannot_see_is_freed_by_the_former_builder() {
     let mut site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
-    let root = site.fixture.root.clone();
-    let late = Late::new(&site, elsewhere(&site)).await;
-    let free = fs::read(root.join("free.json")).unwrap();
-    fs::remove_file(root.join("free.json")).unwrap();
+    let next = elsewhere(&site);
+    let other = next.script.clone().unwrap();
+    let late = Late::new(&site, next).await;
+    site.script.tree.lock().unwrap().refuse_free = true;
     let wrote = site
         .memory
         .gate(&format!("get:{}", owner::late_doc("host-a")));
     let ownership = late.give();
     // The first try has failed.
     wrote.reached().await;
-    fs::remove_file(root.join("freed")).unwrap();
-    fs::write(root.join("free.json"), free).unwrap();
+    {
+        let mut tree = site.script.tree.lock().unwrap();
+        assert_eq!(tree.events.len(), 1);
+        tree.events.clear();
+        tree.refuse_free = false;
+    }
     // A stop does not end the tries: nothing shows that a command keeps it.
     site.worker.quiesce();
     wrote.open();
     site.next_try().await;
     site.worker.drained().await;
-    let freed = fs::read_to_string(root.join("freed")).unwrap();
-    assert!(freed.contains(PLACE) && freed.contains(FIRST), "{freed}");
-    assert!(!root.join("other/freed").exists());
+    let freed = site.script.tree.lock().unwrap().events.clone();
+    assert_eq!(freed.len(), 1);
+    assert_eq!(freed[0]["key"], PLACE);
+    assert_eq!(freed[0]["user"]["build"], FIRST);
+    assert!(other.tree.lock().unwrap().events.is_empty());
     ownership.abort();
 }
 
 /// hgl-ai#3028, item 2: that successor takes the build and ends it after the former
 /// builder has seen that the build is still its own.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_checkout_is_given_back_when_the_build_is_lost_during_its_recovery() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
-    let root = site.fixture.root.clone();
-    let made = fs::read(root.join("make-response.json")).unwrap();
-    let made: Value = serde_json::from_slice(&made).unwrap();
-    let row = json!([{"host":"host-a","key":PLACE,"path":made["dir"],
-        "user":{"kind":"build","build":FIRST}}]);
-    fs::write(root.join("list.json"), "[]").unwrap();
+    let root = site.root.path();
     // It does not hear of the takeover.
     let ownership = site.worker.start(site.h.clone()).await.unwrap();
     ownership.abort();
     // Tree gives the checkout, but the answer is lost.
-    fs::write(root.join("make-response.json"), "{}").unwrap();
+    let made = site.script.tree.lock().unwrap().checkout.take();
     let preparing = site.memory.gate(&format!("wrote:{}", key(FIRST)));
     site.submit(FIRST).await;
     // Of the writes of the record, that of `taking_tree` is the last before tree is asked.
@@ -1305,7 +1192,9 @@ async fn a_checkout_is_given_back_when_the_build_is_lost_during_its_recovery() {
         }
         last
     };
-    fs::write(root.join("list.json"), row.to_string()).unwrap();
+    site.script.tree.lock().unwrap().list =
+        Some(json!([{"host":"host-a","key":PLACE,"path":made["dir"],
+        "user":{"kind":"build","build":FIRST}}]));
     let seen = site.memory.gate(&format!("get:{}", key(FIRST)));
     preparing.open();
     seen.reached().await;
@@ -1315,43 +1204,32 @@ async fn a_checkout_is_given_back_when_the_build_is_lost_during_its_recovery() {
     let ownership = next.start(site.h.clone()).await.unwrap();
     let ended = site.saved(FIRST).await;
     assert!(!pending(&ended), "{ended}");
-    assert!(!root.join("freed").exists());
+    assert!(site.script.tree.lock().unwrap().events.is_empty());
     seen.open();
     site.worker.drained().await;
-    let freed = fs::read_to_string(root.join("freed")).unwrap();
-    assert!(freed.contains(PLACE) && freed.contains(FIRST), "{freed}");
+    let freed = site.script.tree.lock().unwrap().events.clone();
+    assert_eq!(freed.len(), 1);
+    assert_eq!(freed[0]["key"], PLACE);
+    assert_eq!(freed[0]["user"]["build"], FIRST);
     ownership.abort();
 }
 
 /// hgl-ai#3028, item 2: a command that may never end keeps such a checkout.
 #[tokio::test(start_paused = true)]
 async fn a_stop_does_not_wait_for_a_command_that_may_never_end() {
-    use crate::exec::record::{Container, Record, Records};
     let mut site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
-    let root = site.fixture.root.clone();
+
     let late = Late::new(&site, elsewhere(&site)).await;
-    let lane = site.worker.lane.clone();
-    let record = Record {
-        nonce: "a".repeat(32),
-        what: "step".into(),
-        owner: 1,
-        container: Container::Session {
-            sid: Some(std::process::id()),
-            leader: Some(1),
-        },
-        roots: vec![root.display().to_string()],
-        boot: crate::procs::boot_id(),
-        slice: None,
-    };
-    drop(Records::new(lane.cfg.root.join("records")).create(record));
-    lane.exec.take_over(&Cancel::default()).unwrap();
-    assert!(lane.exec.unsettled());
+    site.script
+        .kept
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(site.worker.lane.exec.unsettled());
     let ownership = late.give();
     // It is tried again until the stop.
     site.next_try().await;
     site.worker.quiesce();
     site.worker.drained().await;
-    assert!(!root.join("freed").exists());
+    assert!(site.script.tree.lock().unwrap().events.is_empty());
     let wake = owner::late_doc("host-a");
     assert!(site.h.doc_get(&wake).await.unwrap().is_some());
     ownership.abort();
@@ -1362,74 +1240,6 @@ async fn over(site: &Site, id: &str, body: Value) -> Result<Changed> {
     let mut ask = message(&body);
     ask.env.id = id.into();
     site.worker.way(site.h.clone(), &ask, &ov).await
-}
-
-/// hgl-ai#4390: from the start that keeps the checkout to a build in it.
-#[tokio::test(start_paused = true)]
-async fn a_checkout_that_a_former_command_keeps_is_built_in_after_a_settle() {
-    use crate::exec::record::{Container, Record, Records};
-    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
-    let root = site.fixture.root.clone();
-    let lane = site.worker.lane.clone();
-    let made = fs::read(root.join("make-response.json")).unwrap();
-    let made: Value = serde_json::from_slice(&made).unwrap();
-    let dir = made["dir"].as_str().unwrap();
-    let row = json!([{"host":"host-a","key":PLACE,"path":dir,"kind":"task","user":null}]);
-    fs::write(root.join("list.json"), row.to_string()).unwrap();
-    let records = Records::new(lane.cfg.root.join("records"));
-    // cap was killed. The second command wrote elsewhere.
-    let elsewhere = root.join("elsewhere").display().to_string();
-    let [first, second] = [('a', format!("{dir}/build")), ('b', elsewhere)].map(|(c, place)| {
-        let nonce = c.to_string().repeat(32);
-        let record = Record {
-            nonce: nonce.clone(),
-            what: "step".into(),
-            owner: 1,
-            container: Container::Session {
-                sid: Some(std::process::id()),
-                leader: Some(1),
-            },
-            roots: vec![place],
-            boot: crate::procs::boot_id(),
-            slice: None,
-        };
-        drop(records.create(record).unwrap());
-        nonce
-    });
-    lane.exec.take_over(&Cancel::default()).unwrap();
-
-    site.submit(FIRST).await;
-    let row = site.ended(FIRST).await;
-    site.worker.drained().await;
-    assert_eq!(row["status"], "not-run", "{row}");
-    let why = row["reason"].as_str().unwrap();
-    let way = format!("`hgl-ai build override settle {first} --host host-a --reason TEXT`");
-    assert!(why.contains(&way) && why.contains("make sure"), "{why}");
-
-    let settle = |nonce: &str, host: &str| {
-        let item = json!({"id":nonce,"host":host});
-        json!({"way":"settle","item":item,"reason":"it is gone"})
-    };
-    over(&site, "r1", settle(&first, "host-b"))
-        .await
-        .unwrap_err();
-    let unknown = over(&site, "r2", settle(&"c".repeat(32), "host-a")).await;
-    let unknown = unknown.unwrap_err().to_string();
-    assert!(unknown.contains("keeps no record"), "{unknown}");
-    let done = over(&site, "o1", settle(&first, "host-a")).await.unwrap();
-    assert!(done.set_aside[0].contains(&first), "{done:?}");
-    // Given again after a stop, before the kit had its record; and asked by another.
-    let again = over(&site, "o1", settle(&first, "host-a")).await.unwrap();
-    assert_eq!(again, done);
-    over(&site, "r3", settle(&first, "host-a"))
-        .await
-        .unwrap_err();
-    assert!(lane.exec.keeps(&second).unwrap());
-
-    site.submit(SECOND).await;
-    let row = site.ended(SECOND).await;
-    assert_eq!(row["status"], "pass", "{row}");
-    site.worker.drained().await;
 }
 
 /// hgl-ai#4390: from the drain to the build that waited for its end.
@@ -1460,7 +1270,7 @@ async fn a_build_that_waits_on_a_drained_builder_runs_after_a_resume() {
 
 /// hgl-ai#3028, item 2: the same request comes to the successor while it takes over what
 /// the former builder accepted.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_repeat_during_an_adoption_leaves_the_build_to_one_job() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
     let ownership = site.worker.start(site.h.clone()).await.unwrap();
@@ -1499,88 +1309,6 @@ async fn a_repeat_during_an_adoption_leaves_the_build_to_one_job() {
     ownership.abort();
 }
 
-/// hgl-ai#3017
-#[tokio::test]
-async fn a_cancel_ends_the_fetch_of_main_and_the_wait_for_it() {
-    use crate::lock::FileLock;
-    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
-    let (reached, release) = site.fixture.hang_fetch();
-    site.submit(FIRST).await;
-    tokio::task::spawn_blocking(move || fs::read_to_string(reached).unwrap())
-        .await
-        .unwrap();
-    let locks = site.fixture.fetch_locks();
-    for lock in &locks {
-        assert!(FileLock::try_lock(lock).unwrap().is_none(), "{lock:?}");
-    }
-
-    // Another build of the repository waits for the first one's fetch.
-    let waiting = Cancel::default();
-    let refused = waiting.refusals();
-    let second = {
-        let lane = site.worker.lane.clone();
-        let (record, cancel) = (site.ask(SECOND), waiting.clone());
-        tokio::task::spawn_blocking(move || lane.prepare(&record, &[], &cancel))
-    };
-    tokio::task::spawn_blocking(move || refused.recv().unwrap())
-        .await
-        .unwrap();
-    // The server still hangs, so only the cancels can end the wait and then the fetch.
-    waiting.cancel();
-    assert_eq!(second.await.unwrap().err().unwrap().to_string(), "ended");
-    site.worker.active.lock().unwrap()[FIRST].cancel();
-    let first = site.ended(FIRST).await;
-    assert_eq!(first["status"], "not-run", "{first}");
-    assert_eq!(first["reason"], "ended", "{first}");
-    drop(release);
-    for lock in &locks {
-        assert!(FileLock::try_lock(lock).unwrap().is_some(), "{lock:?}");
-    }
-    let fetches = fs::read_to_string(site.fixture.common.join("fetches")).unwrap();
-    assert_eq!(fetches.lines().count(), 1);
-}
-
-/// hgl-ai#3017: `waits.fetch_main`, as it is when the fetch starts.
-#[tokio::test]
-async fn a_fetch_of_main_has_the_limit_in_force() {
-    let fixture = LinkedFixture::with_recipe("repo='hgl-ai'\nunit='demo'\n").await;
-    let src = fixture.linked("task", ".tasks/hgl-ai#12", &fixture.head);
-    let fetch = || {
-        let exec = &fixture.lane.exec;
-        exec.fetch_main(src.to_str().unwrap(), "hgl-ai", &Cancel::default())
-            .unwrap();
-    };
-    fetch();
-    let file = fixture.root.join("host.toml");
-    fs::write(file, "[builder.waits]\nfetch_main = '2m'\n").unwrap();
-    fixture.lane.cfg.waits.reread();
-    fetch();
-    let limits = fs::read_to_string(fixture.common.join("fetch-limits")).unwrap();
-    assert_eq!(limits, "600s\n120s\n");
-}
-
-/// hgl-ai#3017: tree's own Git commands take the second lock.
-#[tokio::test]
-async fn a_cancel_ends_the_wait_for_the_lock_of_the_shared_clone() {
-    let fixture = LinkedFixture::with_recipe("repo='hgl-ai'\nunit='demo'\n").await;
-    let src = fixture.linked("task", ".tasks/hgl-ai#12", &fixture.head);
-    let held = crate::lock::FileLock::lock(&fixture.fetch_locks()[1]).unwrap();
-    let cancel = Cancel::default();
-    let refused = cancel.refusals();
-    std::thread::scope(|s| {
-        let fetch = s.spawn(|| {
-            let exec = &fixture.lane.exec;
-            exec.fetch_main(src.to_str().unwrap(), "hgl-ai", &cancel)
-        });
-        refused.recv().unwrap();
-        cancel.cancel();
-        // The lock is still held, so only the cancel can end the wait.
-        assert!(fetch.join().unwrap().is_err());
-    });
-    drop(held);
-    assert!(!fixture.common.join("fetches").exists());
-}
-
 /// hgl-ai#3128: the owner or the operator corrects a figure in the rules document, and
 /// the step that it holds starts in the same process.
 #[tokio::test(start_paused = true)]
@@ -1613,7 +1341,6 @@ async fn a_held_step_starts_when_the_rules_document_changes_its_figure() {
     assert_eq!(start["in_force"]["pool_bytes"], 32u64 << 30);
 
     // A bad value, with a good one beside it: nothing changes, and the reason shows.
-    // Before the build: paused time cannot end a wait while a step waits in its thread.
     let bad = set(json!({"step_pool_gib":{"host-a":40},"step_poll_ms":{"host-a":0}})).await;
     let row = next().await;
     assert_eq!(row["in_force"], start["in_force"]);
@@ -1630,7 +1357,10 @@ async fn a_held_step_starts_when_the_rules_document_changes_its_figure() {
     let wait = crate::exec::ResourceWait::unbounded("the test", &Cancel::default());
     let _held = pool.build().provision(1 << 30, &wait, &mut |_| ()).unwrap();
     site.submit(FIRST).await;
-    pool.blocked.notified().await;
+    tokio::select! {
+        () = pool.blocked.notified() => {},
+        row = site.ended(FIRST) => panic!("no admission wait: {row}"),
+    }
 
     let good = set(json!({"step_pool_gib":{"host-a":40,"host-b":7},"later":{"host-a":1}})).await;
     let row = next().await;
@@ -1679,7 +1409,7 @@ async fn a_restart_keeps_the_last_good_figures_and_shows_its_own_alone() {
     let bad = rules.doc_update(name, bad, good).await.unwrap();
 
     // The host file has changed meanwhile. That counts where the rules set nothing.
-    let mut cfg = site.fixture.lane.cfg.clone();
+    let mut cfg = site.worker.lane.cfg.clone();
     cfg.resources.step_small_mib = Some(7);
     let mut starts = Vec::new();
     for epoch in [2, 3] {
@@ -1726,8 +1456,15 @@ async fn a_restart_keeps_the_last_good_figures_and_shows_its_own_alone() {
 #[tokio::test(start_paused = true)]
 async fn the_rules_document_changes_what_a_step_may_keep() {
     let recipe = "[[step]]\nname='compile'\nartifacts=['$HGL_AI_BUILD_DIR/tests.tar']\n\
-         run='dd if=/dev/zero of=\"$HGL_AI_BUILD_DIR/tests.tar\" bs=1048576 count=2'\n";
+         run='true'\n";
     let site = Site::with(recipe, |r| r.concurrency = 0).await;
+    site.run(|ws, _, _, _| {
+        fs::File::create(Path::new(&ws.build).join("tests.tar"))
+            .unwrap()
+            .set_len(2 << 20)
+            .unwrap();
+        Script::pass()
+    });
     let rules = site.memory.connect("rules");
     let set = async |limit: Value| {
         let name = "doc.rules.rules";
@@ -1845,7 +1582,7 @@ async fn figures_change_while_the_row_that_shows_them_cannot_be_written() {
     assert_eq!(pool(&row), 48, "{row}");
     assert_eq!(row["refused"]["rules_revision"], bad, "{row}");
 
-    let file = site.fixture.root.join("host.toml");
+    let file = site.root.path().join("host.toml");
     fs::write(file, "[builder.waits]\nrules_retry = '1m'\n").unwrap();
     site.worker.lane.cfg.waits.reread();
     assert_eq!(next().await["retry"], "60s");
@@ -1905,7 +1642,7 @@ async fn figures_are_followed_into_a_rules_bucket_made_again() {
 
 /// hgl-ai#3465: the kit fences the hub of an unskipped landing once its handler returns,
 /// and the build that the handler queued is claimed only after that.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler() {
     for per_host in [false, true] {
         let mut site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
@@ -1913,20 +1650,16 @@ async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler
             site.memory.unit("builder", "builder", true);
             site.h = Arc::new(site.memory.connect("builder.host-a"));
         }
-        let root = &site.fixture.root;
-        let main = "host-a=hgl-ai";
-        let landed = crate::integration::git(&root.join("origin"), &["rev-parse", "main"]);
-        let src = site.fixture.linked("main", "main", &landed);
-        site.fixture.play("make", main, &src);
-        let free = json!({"key":main,"freed":true});
-        fs::write(root.join("free.json"), free.to_string()).unwrap();
+        let root = site.root.path();
+        let landed = HEAD;
+        site.script.tree.lock().unwrap().checkout["key"] = "host-a=hgl-ai".into();
         // Of all waits, only that for a claim that failed has this length.
         let waits = "[builder.waits]\nowner_retry = '7m'\n";
         fs::write(root.join("host.toml"), waits).unwrap();
         site.worker.lane.cfg.waits.reread();
 
         let ownership = site.worker.start(site.h.clone()).await.unwrap();
-        let examples = crate::integration::examples::Examples::new();
+        let examples = hosts::examples::Examples::new();
         let contracts = Contracts::open(&examples.roots()).unwrap();
         let mut service = Builder::service(site.h.clone())
             .start(Builder::new(contracts, site.worker.clone()))
@@ -1943,12 +1676,8 @@ async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler
             "../../../../../contracts/lander/evt.lander.landed.v1.examples/ok/by-rules.json"
         ))
         .unwrap();
-        let arch = match std::env::consts::ARCH {
-            "aarch64" => "arm64",
-            arch => arch,
-        };
-        let platform = format!("{}-{arch}", std::env::consts::OS);
-        event["body"]["merge"]["resulting_main"] = landed.clone().into();
+        let platform = site.worker.lane.platform();
+        event["body"]["merge"]["resulting_main"] = landed.into();
         event["body"]["units"] = json!([{"unit":"demo","platforms":[platform]}]);
         let bytes = serde_json::to_vec(&event).unwrap();
         let landed = Message::decode(&bytes, hgl_ai_kit::Place::new("EVT", 1)).unwrap();
@@ -2009,3 +1738,6 @@ async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler
         ownership.abort();
     }
 }
+
+#[cfg(feature = "integration")]
+mod commands;

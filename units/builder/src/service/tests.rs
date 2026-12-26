@@ -1185,6 +1185,7 @@ async fn a_gate_whose_checkout_is_in_use_holds_up_no_other_build() {
     let first = places.both(1, Turn::Yields, task(1), &end).await.unwrap();
     let mut gate = Box::pin(places.both(2, Turn::Gate, task(1), &end));
     assert!(gate.as_mut().now_or_never().is_none());
+    assert!(places.asked().now_or_never().is_some());
     let other = places.both(3, Turn::Yields, task(2), &end).await.unwrap();
     drop(other);
     drop(first);

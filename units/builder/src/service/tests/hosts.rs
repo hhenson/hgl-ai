@@ -35,6 +35,17 @@ struct Site {
 }
 
 impl Site {
+    async fn scripted(memory: &MemoryHub, host: &str) -> Self {
+        let mut site = Self::new(memory, host).await;
+        let mut cfg = site.worker.lane.cfg.clone();
+        let script = crate::lane::scripted::Script::default();
+        script.tree.lock().unwrap().list = Some(json!([]));
+        cfg.script = Some(Arc::new(script));
+        let mut lane = Lane::for_shell(cfg).await.unwrap();
+        lane.arch = site.worker.lane.arch.clone();
+        site.worker = Worker::new(lane);
+        site
+    }
     async fn new(memory: &MemoryHub, host: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().canonicalize().unwrap();

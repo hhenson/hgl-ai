@@ -477,7 +477,7 @@ pub struct Host {
     /// Notified once the pool knows of a launch.
     #[cfg(test)]
     known: std::sync::Condvar,
-    #[cfg(feature = "integration")]
+    #[cfg(test)]
     pub(crate) blocked: tokio::sync::Notify,
 }
 
@@ -755,6 +755,41 @@ impl Host {
         Ok(pool)
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn can_take(self: &Arc<Self>, bytes: u64) -> bool {
+        self.build().client(|| {}).take(bytes, false).is_some()
+    }
+
+    /// Real admission and shared peak accounting, independent of the test host's load.
+    #[cfg(test)]
+    pub(crate) fn scripted(
+        cfg: &crate::config::Builder,
+        ledger: &std::path::Path,
+    ) -> std::io::Result<Arc<Self>> {
+        let ram = 128 << 30;
+        let rules = Rules::new(cfg, ram).map_err(std::io::Error::other)?;
+        let mut pool = Self::with_rules(
+            rules,
+            |rules| {
+                Ok(Capacity {
+                    idle_measured: false,
+                    since: None,
+                    bytes: rules.total,
+                    cores: usize::MAX,
+                })
+            },
+            true,
+            Some(Ledger::open(ledger)?),
+        );
+        let host = Arc::get_mut(&mut pool).unwrap();
+        host.ram = ram;
+        host.check = Some(crate::lane::largest_check());
+        let peaks = &mut host.state.get_mut().unwrap().peaks;
+        peaks.share(ledger.join(PEAKS));
+        peaks.kept = host.rules.get_mut().unwrap().peaks_kept;
+        host.clock = Some(Box::new(|_| Duration::ZERO));
+        Ok(pool)
+    }
     #[cfg(test)]
     pub fn new(total: u64, cores: usize, allows_slices: bool) -> Arc<Self> {
         let mut pool = Self::with_ledger(
@@ -853,7 +888,7 @@ impl Host {
             queued: Default::default(),
             #[cfg(test)]
             known: Default::default(),
-            #[cfg(feature = "integration")]
+            #[cfg(test)]
             blocked: Default::default(),
         })
     }
@@ -1668,7 +1703,7 @@ impl Client {
                 state.wakes.remove(&self.id);
             }
         } else {
-            #[cfg(feature = "integration")]
+            #[cfg(test)]
             self.host.blocked.notify_one();
             if let Some(waiter) = state.queue.iter_mut().find(|w| w.key == key) {
                 if waiter.ask != ask {
