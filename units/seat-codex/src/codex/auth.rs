@@ -38,7 +38,10 @@ struct Pending {
     digest: String,
     scan_all: bool,
     bindings: Vec<String>,
-    force: bool,
+    #[serde(default)]
+    forced: Vec<String>,
+    #[serde(default)]
+    forced_all: bool,
 }
 const DIR: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -182,8 +185,9 @@ fn install_with(login: &Path, bytes: &[u8], on_locked: impl FnOnce()) -> io::Res
         let pending = Pending {
             digest: sha256_hex(bytes),
             scan_all: report.scan_failed,
-            bindings: report.failed_bindings,
-            force: true,
+            bindings: Vec::new(),
+            forced: report.failed_bindings,
+            forced_all: report.scan_failed && !report.succeeded_any,
         };
         write_pending_at(login_fd, &pending);
         Err(io::Error::other(format!(
@@ -194,8 +198,8 @@ fn install_with(login: &Path, bytes: &[u8], on_locked: impl FnOnce()) -> io::Res
 
 /// Propagate a `<login>/auth.json` refreshed outside `login` (e.g., by `codex app-server`),
 /// preserving any binding whose CLI already wrote a strictly newer `last_refresh`.
-/// If any binding fails to update, `<login>/.auth.pending` records the unfinished work
-/// for retry on subsequent `where`, `usage`, or `forget` calls.
+/// Any prior per-binding `forced` state applies only when `<login>/auth.json` still has
+/// the same digest, and unfinished updates remain recorded in `<login>/.auth.pending`.
 pub(crate) fn sync_refreshed(login: &Path) -> io::Result<()> {
     let held = lock(login)?;
     let login_fd = held.login.as_fd();
@@ -206,24 +210,29 @@ pub(crate) fn sync_refreshed(login: &Path) -> io::Result<()> {
     if !has_token(&bytes) {
         return Ok(());
     }
+    let digest = sha256_hex(&bytes);
     let existing = read_pending_at(login_fd)?;
-    let forced_all = existing.as_ref().is_some_and(|p| p.force && p.scan_all);
-    let forced_bindings: Vec<String> = existing
-        .as_ref()
-        .filter(|p| p.force && !p.scan_all)
-        .map(|p| p.bindings.clone())
-        .unwrap_or_default();
+    let same_digest = existing.as_ref().is_some_and(|p| p.digest == digest);
+    let forced_all = same_digest && existing.as_ref().is_some_and(|p| p.forced_all);
+    let forced_bindings: Vec<String> = if same_digest {
+        existing.map(|p| p.forced).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let report = sync_bindings(login_fd, login, &bytes, None, !forced_all, &forced_bindings);
     if report.failures == 0 {
         clear_pending_at(login_fd);
         Ok(())
     } else {
         let summary = report.summary();
+        let (bindings, forced) =
+            split_failed(&report.failed_bindings, forced_all, &forced_bindings);
         let pending = Pending {
-            digest: sha256_hex(&bytes),
+            digest,
             scan_all: report.scan_failed,
-            bindings: report.failed_bindings,
-            force: forced_all,
+            bindings,
+            forced,
+            forced_all: forced_all && report.scan_failed && !report.succeeded_any,
         };
         write_pending_at(login_fd, &pending);
         Err(io::Error::other(summary))
@@ -231,8 +240,8 @@ pub(crate) fn sync_refreshed(login: &Path) -> io::Result<()> {
 }
 
 /// Retry unfinished binding credential propagation recorded in `<login>/.auth.pending`.
-/// Targets only bindings that failed (unless scanning `sessions/` itself failed) so
-/// bindings that already received the update keep any later CLI-side refreshes.
+/// Targets only bindings that failed (unless scanning `sessions/` itself failed) and
+/// preserves the original target list if opening `sessions/` fails during a targeted retry.
 pub(crate) fn retry_pending(login: &Path) -> io::Result<()> {
     let held = lock(login)?;
     let login_fd = held.login.as_fd();
@@ -247,27 +256,76 @@ pub(crate) fn retry_pending(login: &Path) -> io::Result<()> {
         return Ok(());
     }
     let digest = sha256_hex(&bytes);
+    let same_digest = pending.digest == digest;
+    let forced_all = same_digest && pending.forced_all;
+    let forced_targets: Vec<String> = if same_digest {
+        pending.forced.clone()
+    } else {
+        Vec::new()
+    };
+    let mut targets = Vec::new();
     let only = if pending.scan_all {
         None
     } else {
-        Some(pending.bindings.as_slice())
+        targets.extend(pending.bindings.iter().cloned());
+        targets.extend(pending.forced.iter().cloned());
+        targets.sort();
+        targets.dedup();
+        Some(targets.as_slice())
     };
-    let preserve = !(pending.force && pending.digest == digest);
-    let report = sync_bindings(login_fd, login, &bytes, only, preserve, &[]);
+    let report = sync_bindings(login_fd, login, &bytes, only, !forced_all, &forced_targets);
     if report.failures == 0 {
         clear_pending_at(login_fd);
         Ok(())
     } else {
         let summary = report.summary();
-        let updated = Pending {
-            digest,
-            scan_all: report.scan_failed,
-            bindings: report.failed_bindings,
-            force: !preserve,
+        let updated = if !pending.scan_all && report.sessions_open_failed {
+            // Preserve the original targeted list instead of escalating to `scan_all`/`forced_all`.
+            if same_digest {
+                pending
+            } else {
+                Pending {
+                    digest,
+                    scan_all: false,
+                    bindings: targets,
+                    forced: Vec::new(),
+                    forced_all: false,
+                }
+            }
+        } else {
+            let (bindings, forced) =
+                split_failed(&report.failed_bindings, forced_all, &forced_targets);
+            Pending {
+                digest,
+                scan_all: report.scan_failed,
+                bindings,
+                forced,
+                forced_all: forced_all && report.scan_failed && !report.succeeded_any,
+            }
         };
         write_pending_at(login_fd, &updated);
         Err(io::Error::other(summary))
     }
+}
+
+fn split_failed(
+    failed: &[String],
+    forced_all: bool,
+    forced_targets: &[String],
+) -> (Vec<String>, Vec<String>) {
+    if forced_all {
+        return (Vec::new(), failed.to_vec());
+    }
+    let mut bindings = Vec::new();
+    let mut forced = Vec::new();
+    for key in failed {
+        if forced_targets.iter().any(|f| f == key) {
+            forced.push(key.clone());
+        } else {
+            bindings.push(key.clone());
+        }
+    }
+    (bindings, forced)
 }
 
 /// Read-only inspection of `<login>/.auth.pending` for `health`.
@@ -300,28 +358,26 @@ pub(crate) fn sync_binding(login: &Path, dir: &Path) -> io::Result<()> {
     let key = dir.file_name().and_then(|n| n.to_str());
     let pending = read_pending_at(login_fd)?;
     let digest = sha256_hex(&bytes);
-    let is_pending_target = pending
-        .as_ref()
-        .is_some_and(|p| p.scan_all || key.is_some_and(|k| p.bindings.iter().any(|b| b == k)));
-    let force_this = is_pending_target
-        && pending
-            .as_ref()
-            .is_some_and(|p| p.force && p.digest == digest);
+    let force_this = pending.as_ref().is_some_and(|p| {
+        p.digest == digest
+            && (p.forced_all || key.is_some_and(|k| p.forced.iter().any(|b| b == k)))
+    });
     let unchanged = state == BindingAuth::Regular
         && read_private_copy(dir_fd.as_fd())
             .is_some_and(|ex| ex == bytes || (!force_this && binding_is_newer(&ex, &bytes)));
     if !unchanged {
         write_file_atomic_at(dir_fd.as_fd(), FILE, &bytes)?;
     }
-    if let (Some(mut p), Some(k)) = (pending, key)
-        && !p.scan_all
-        && p.bindings.iter().any(|b| b == k)
-    {
-        p.bindings.retain(|b| b != k);
-        if p.bindings.is_empty() {
-            clear_pending_at(login_fd);
-        } else {
-            write_pending_at(login_fd, &p);
+    if let (Some(mut p), Some(k)) = (pending, key) {
+        let had = p.bindings.iter().any(|b| b == k) || p.forced.iter().any(|b| b == k);
+        if had {
+            p.bindings.retain(|b| b != k);
+            p.forced.retain(|b| b != k);
+            if !p.scan_all && !p.forced_all && p.bindings.is_empty() && p.forced.is_empty() {
+                clear_pending_at(login_fd);
+            } else {
+                write_pending_at(login_fd, &p);
+            }
         }
     }
     Ok(())
@@ -416,12 +472,50 @@ fn read_pending_at(login: BorrowedFd<'_>) -> io::Result<Option<Pending>> {
         digest: String::new(),
         scan_all: true,
         bindings: Vec::new(),
-        force: false,
+        forced: Vec::new(),
+        forced_all: false,
     })))
 }
 
+/// Encode `pending` so the serialized marker is always at most `MAX_PENDING` bytes.
+/// If per-binding lists exceed the bound, fall back to a non-forced rescan (`scan_all = true`)
+/// while retaining the longest prefix of `forced` that fits (never escalating to `forced_all`).
+fn encode_pending(pending: &Pending) -> io::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(pending).map_err(io::Error::other)?;
+    if bytes.len() as u64 <= MAX_PENDING {
+        return Ok(bytes);
+    }
+    let mut compact = Pending {
+        digest: pending.digest.clone(),
+        scan_all: true,
+        bindings: Vec::new(),
+        forced: pending.forced.clone(),
+        forced_all: pending.forced_all,
+    };
+    let bytes = serde_json::to_vec(&compact).map_err(io::Error::other)?;
+    if bytes.len() as u64 <= MAX_PENDING {
+        return Ok(bytes);
+    }
+    let mut lo = 0usize;
+    let mut hi = pending.forced.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        compact.forced = pending.forced[..mid].to_vec();
+        let len = serde_json::to_vec(&compact)
+            .map_err(io::Error::other)?
+            .len() as u64;
+        if len <= MAX_PENDING {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    compact.forced = pending.forced[..lo].to_vec();
+    serde_json::to_vec(&compact).map_err(io::Error::other)
+}
+
 fn write_pending_at(login: BorrowedFd<'_>, pending: &Pending) {
-    match serde_json::to_vec(pending) {
+    match encode_pending(pending) {
         Ok(bytes) => {
             if let Err(e) = write_file_atomic_at(login, PENDING, &bytes) {
                 tracing::warn!("recording pending binding update: {e}");
@@ -586,7 +680,9 @@ fn is_binding_key(name: &str) -> bool {
 
 #[derive(Default)]
 struct SyncReport {
+    sessions_open_failed: bool,
     scan_failed: bool,
+    succeeded_any: bool,
     failed_bindings: Vec<String>,
     failures: usize,
     first_error: Option<String>,
@@ -628,6 +724,7 @@ fn sync_bindings(
         Ok(fd) => fd,
         Err(Errno::NOENT) => return report,
         Err(e) => {
+            report.sessions_open_failed = true;
             report.scan_failed = true;
             report.record(None, format!("opening sessions: {e}"));
             return report;
@@ -685,8 +782,9 @@ fn sync_bindings(
             }
         };
         let preserve = preserve_newer && !forced_bindings.iter().any(|b| b == &name);
-        if let Err(e) = update_binding_at(dir.as_fd(), login, bytes, preserve) {
-            report.record(Some(&name), format!("updating binding credentials: {e}"));
+        match update_binding_at(dir.as_fd(), login, bytes, preserve) {
+            Ok(()) => report.succeeded_any = true,
+            Err(e) => report.record(Some(&name), format!("updating binding credentials: {e}")),
         }
     }
     report
@@ -916,8 +1014,9 @@ mod tests {
         let b3 = sessions.join("worker.impl.demo.12.3");
         let b4 = sessions.join("worker.impl.demo.12.4");
         let dated = sessions.join("2026/11/27");
-        let bad_case = sessions.join("worker.impl.Demo.12.1");
-        let bad_mask = sessions.join("worker.impl.demo.12.1~10");
+        // Distinct binding numbers avoid colliding with `b1` on case-insensitive volumes.
+        let bad_case = sessions.join("worker.impl.Demo.12.99");
+        let bad_mask = sessions.join("worker.impl.demo.12.98~10");
         let forgotten = sessions.join(".forgotten");
         let outside = d.path().join("outside");
         for dir in [
@@ -981,11 +1080,16 @@ mod tests {
         assert!(!forgotten.join(FILE).exists());
 
         // Binding `b1` (which already succeeded) refreshes its copy to a later timestamp.
-        // Retrying pending work or calling `sync_binding` on `b1` must preserve it even
-        // while `b3`/`b4` are still failing.
+        // Retrying pending work (even if `sessions/` is temporarily unreadable) or calling
+        // `sync_binding` on `b1` must preserve it while `b3`/`b4` are still failing.
         let b1_auth = b1.join(FILE);
         fs::write(&b1_auth, post_install).unwrap();
         fs::set_permissions(&b1_auth, fs::Permissions::from_mode(0o600)).unwrap();
+        if non_root {
+            fs::set_permissions(&sessions, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(retry_pending(&login).is_err());
+            fs::set_permissions(&sessions, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         assert!(retry_pending(&login).is_err());
         assert_eq!(fs::read(&b1_auth).unwrap(), post_install);
         sync_binding(&login, &b1).unwrap();
@@ -1122,5 +1226,91 @@ mod tests {
         fs::remove_file(login.join(FILE)).unwrap();
         sync_binding(&login, &binding).unwrap();
         assert!(!binding.join(FILE).exists());
+    }
+
+    #[test]
+    fn pending_marker_is_bounded_and_recoverable_for_many_failed_bindings() {
+        let keys: Vec<String> = (1..=2_500)
+            .map(|i| {
+                let pad = "a".repeat(90);
+                format!("worker.impl.{pad}-{i:05}.12.1")
+            })
+            .collect();
+        let pending = Pending {
+            digest: "deadbeef".into(),
+            scan_all: false,
+            bindings: keys.clone(),
+            forced: keys,
+            forced_all: false,
+        };
+        let raw = serde_json::to_vec(&pending).unwrap();
+        assert!(raw.len() as u64 > MAX_PENDING);
+
+        let encoded = encode_pending(&pending).unwrap();
+        assert!(encoded.len() as u64 <= MAX_PENDING);
+        let decoded: Pending = serde_json::from_slice(&encoded).unwrap();
+        assert!(decoded.scan_all);
+        assert!(!decoded.forced_all);
+        assert!(decoded.bindings.is_empty());
+        assert!(!decoded.forced.is_empty());
+        assert!(decoded.forced.len() < pending.forced.len());
+    }
+
+    #[test]
+    fn sync_refreshed_respects_digest_and_preserves_per_binding_force() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path().join("login");
+        let b1 = login.join("sessions/worker.impl.demo.12.1");
+        let b2 = login.join("sessions/worker.impl.demo.12.2");
+        fs::create_dir_all(&b1).unwrap();
+        fs::create_dir_all(&b2).unwrap();
+
+        let t18 = concat!(
+            r#"{"tokens":{"account_id":"acct-1","access_token":"t18"},"#,
+            r#""last_refresh":"2026-11-27T18:00:00Z"}"#,
+        )
+        .as_bytes();
+        let t19 = concat!(
+            r#"{"tokens":{"account_id":"acct-1","access_token":"t19"},"#,
+            r#""last_refresh":"2026-11-27T19:00:00Z"}"#,
+        )
+        .as_bytes();
+        let t20 = concat!(
+            r#"{"tokens":{"account_id":"acct-1","access_token":"t20"},"#,
+            r#""last_refresh":"2026-11-27T20:00:00Z"}"#,
+        )
+        .as_bytes();
+
+        // Device install (`t18`) updates `b1` and fails on read-only `b2`.
+        let b2_auth = b2.join(FILE);
+        fs::write(&b2_auth, t20).unwrap();
+        fs::set_permissions(&b2_auth, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&b2, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(install(&login, t18).is_err());
+
+        // Same-digest `sync_refreshed` while `b2` is still read-only retains per-binding force.
+        assert!(sync_refreshed(&login).is_err());
+        fs::set_permissions(&b2, fs::Permissions::from_mode(0o700)).unwrap();
+        retry_pending(&login).unwrap();
+        assert_eq!(fs::read(&b2_auth).unwrap(), t18);
+        assert!(!login.join(PENDING).exists());
+
+        // Now fail a fresh device install (`t18`) on `b2`, then simulate `app-server`
+        // refreshing `<login>/auth.json` to a NEW digest (`t19`) while `b2` has `t20`.
+        fs::write(&b2_auth, t20).unwrap();
+        fs::set_permissions(&b2_auth, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&b2, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(install(&login, t18).is_err());
+        fs::set_permissions(&b2, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(login.join(FILE), t19).unwrap();
+        sync_refreshed(&login).unwrap();
+        // Stale force from `t18` must not overwrite `b2`'s strictly newer `t20`.
+        assert_eq!(fs::read(&b2_auth).unwrap(), t20);
+        assert_eq!(fs::read(b1.join(FILE)).unwrap(), t19);
+        assert!(!login.join(PENDING).exists());
     }
 }
