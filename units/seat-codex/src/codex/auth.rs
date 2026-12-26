@@ -359,8 +359,7 @@ pub(crate) fn sync_binding(login: &Path, dir: &Path) -> io::Result<()> {
     let pending = read_pending_at(login_fd)?;
     let digest = sha256_hex(&bytes);
     let force_this = pending.as_ref().is_some_and(|p| {
-        p.digest == digest
-            && (p.forced_all || key.is_some_and(|k| p.forced.iter().any(|b| b == k)))
+        p.digest == digest && (p.forced_all || key.is_some_and(|k| p.forced.iter().any(|b| b == k)))
     });
     let unchanged = state == BindingAuth::Regular
         && read_private_copy(dir_fd.as_fd())
