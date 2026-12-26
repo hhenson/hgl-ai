@@ -2901,8 +2901,7 @@ fn can_end_expr(no_comments: &str, start: usize, pos: usize) -> bool {
         let word = &trimmed[w_start..];
         return !matches!(
             word,
-            "as"
-                | "async"
+            "as" | "async"
                 | "break"
                 | "const"
                 | "else"
