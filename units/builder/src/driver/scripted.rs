@@ -1693,51 +1693,6 @@ fn only_a_step_that_the_pool_admitted_is_marked_so() {
     }
 }
 
-#[test]
-fn an_earlier_waiter_goes_first_even_across_groups() {
-    for (group, busy) in [("default", 0), ("lint", 7), ("lint", 0)] {
-        let mut host = super::admission::Host::new((12 + busy) << 30, 32, true);
-        let _clock = host.script_clock();
-        let peer = host.build().client(|| {});
-        let mut held = peer.take(8 << 30, false);
-        let mut steps = ["a", "b", "c", "d", "e", "f", "g"]
-            .into_iter()
-            .take(busy as usize)
-            .map(|name| (name, 1, Some(name)))
-            .collect::<Vec<_>>();
-        steps.extend([("large", 8, None), ("backfill", 4, Some(group))]);
-        let build = pooled_build(&host, &steps);
-        let release = Gate::new();
-        let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
-            if step.name.len() == 1 {
-                release.wait();
-            }
-            pass()
-        });
-        let mut observed = None;
-        let result = build.run::<1>(&exec, &Cancel::default(), |s| {
-            if held.is_some()
-                && s.admission
-                    .as_ref()
-                    .is_some_and(|w| w.step == "large" && w.jobs == Some(1))
-            {
-                assert!(!s.steps.iter().any(|st| st.name == "backfill"));
-                // The large step now fits, but can it actually dispatch?
-                drop(held.take());
-                observed = Some(peer.take(8 << 30, false).is_some());
-                for _ in 0..busy {
-                    release.open();
-                }
-            }
-        });
-        assert_eq!(observed, Some(false), "{group}, {busy} busy");
-        assert_eq!(
-            statuses(&result.summary),
-            vec![StepStatus::Pass; steps.len()]
-        );
-    }
-}
-
 /// hgl-ai#3165: the peak has the time at which the executor saw its command end. Here the
 /// step that the build takes up first ended last.
 #[test]
@@ -1970,25 +1925,6 @@ fn a_reported_wait_is_looked_at_again_only_after_a_wake() {
     });
     assert_eq!(idle_looks.load(Ordering::SeqCst), 0, "looks without a wake");
     assert!(reports > 1, "each look finds another reason");
-}
-
-#[test]
-fn a_smaller_step_waits_behind_an_earlier_request() {
-    let host = super::admission::Host::new(12 << 30, 32, true);
-    let peer = host.build().client(|| {});
-    let mut held = peer.take(8 << 30, false);
-    let build = pooled_build(&host, &[("large", 8, None), ("small", 1, Some("lint"))]);
-    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
-    let result = build.run::<2>(&exec, &Cancel::default(), |s| {
-        if held.is_some() {
-            assert!(s.steps.is_empty());
-            let wait = s.admission.as_ref().unwrap();
-            assert_eq!((wait.step.as_str(), wait.jobs), ("large", Some(1)));
-            assert_eq!(wait.other_jobs.get("small"), Some(&1));
-            drop(held.take());
-        }
-    });
-    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 2]);
 }
 
 /// hgl-ai#3221: an SDK installation that waits for the pool shows it before the first
@@ -2992,5 +2928,69 @@ fn only_a_local_pr_build_takes_its_comparison_base_from_the_trigger() {
             let want = seen(&[("fallback", Some("none")), ("ordinary", None)]);
             assert_eq!(ran, want, "{builder_job}");
         }
+    }
+}
+
+/// The shown wait stays while a step of another group starts beside it.
+#[test]
+fn a_backfill_leaves_the_shown_wait_in_place() {
+    let mut host = super::admission::Host::new(12 << 30, 32, true);
+    let _time = host.script_clock();
+    let peer = host.build().client(|| {});
+    let held = std::sync::Mutex::new(peer.take(8 << 30, false));
+    let steps = [
+        ("first", 1, Some("a")),
+        ("large", 8, None),
+        ("small", 1, Some("a")),
+    ];
+    let build = pooled_build(&host, &steps);
+    let queued = Gate::new();
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        match step.name.as_str() {
+            "first" => queued.wait(),
+            "small" => drop(held.lock().unwrap().take()),
+            _ => {}
+        }
+        pass()
+    });
+    let mut seen = Vec::new();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            host.wait_for_queued();
+            queued.open();
+        });
+        build.run::<3>(&exec, &Cancel::default(), |s| {
+            let small = s.steps.iter().any(|st| st.name == "small");
+            seen.push((small, s.admission.as_ref().map(|w| w.step.clone())));
+        })
+    });
+    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 3]);
+    let start = seen.iter().find(|(small, _)| *small).unwrap();
+    assert_eq!(start.1.as_deref(), Some("large"), "{seen:?}");
+    seen.dedup_by(|a, b| a.1 == b.1);
+    assert_eq!(seen.iter().filter(|s| s.1.is_some()).count(), 1, "{seen:?}");
+    assert_eq!(seen.last().unwrap().1, None);
+}
+
+/// hgl-ai#3247: a step refused in the same look that starts a later one is shown as the
+/// later one starts, where it could start beside it.
+#[test]
+fn a_backfill_shows_the_wait_that_it_passes() {
+    for (group, shown) in [(Some("lint"), Some("large")), (None, None)] {
+        let mut host = super::admission::Host::new(12 << 30, 32, true);
+        let _time = host.script_clock();
+        let peer = host.build().client(|| {});
+        let mut held = peer.take(8 << 30, false);
+        let build = pooled_build(&host, &[("large", 8, None), ("small", 1, group)]);
+        let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+        let mut seen = Vec::new();
+        let result = build.run::<2>(&exec, &Cancel::default(), |s| {
+            seen.push(s.admission.as_ref().map(|w| w.step.clone()));
+            // The peer releases while the later step starts.
+            drop(held.take());
+        });
+        assert_eq!(statuses(&result.summary), [StepStatus::Pass; 2]);
+        assert_eq!(seen[0].as_deref(), shown, "{group:?}: {seen:?}");
+        assert_eq!(seen.last(), Some(&None), "{group:?}");
     }
 }
