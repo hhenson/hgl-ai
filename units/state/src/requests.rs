@@ -276,7 +276,12 @@ struct Attempts {
 }
 
 impl Attempts {
-    fn accepts(&self, e: &Event, pending: Option<&Pending>) -> bool {
+    fn accepts(
+        &self,
+        e: &Event,
+        pending: Option<&Pending>,
+        fresh: &BTreeMap<String, String>,
+    ) -> bool {
         let b = e.b;
         let work = pipeline::ResultWork::read(e);
         if self.replaced.iter().any(|id| work.uses(id)) {
@@ -284,7 +289,18 @@ impl Attempts {
         }
         if e.unit == "builder" {
             return match &self.build {
-                Some(build) => b["replaces"] == build.work,
+                Some(build) => {
+                    // Again on a copied failure answers its own ask with a copy
+                    // of the fresh build. Only the source carries replaces.
+                    b["replaces"] == build.work
+                        || (build.id != build.work
+                            && e.kind == "evt.builder.built"
+                            && b["purpose"] == "ready"
+                            && b["status"] == "pass"
+                            && b.get("replaces").is_none()
+                            && b["reused"]["from"].as_str().and_then(|id| fresh.get(id))
+                                == Some(&build.work))
+                }
                 None => pending.is_some_and(|p| p.wait["on"] == "build"),
             };
         }
@@ -318,6 +334,7 @@ impl Attempts {
             }
             if let Some(old) = &self.build {
                 self.replaced.insert(old.id.clone());
+                self.replaced.insert(old.work.clone());
             }
             self.release = Release::default();
             self.stops.clear();
@@ -393,6 +410,7 @@ pub(super) struct Requests {
     by_seat: BTreeMap<String, Vec<Pending>>,
     #[serde(with = "saved::pairs")]
     attempts: BTreeMap<Request, Attempts>,
+    fresh: BTreeMap<String, String>,
     test_notes: BTreeMap<String, TestRun>,
     admissions: BTreeMap<String, TestAdmission>,
     // The workers that had a turn that an `assign` began.
@@ -590,6 +608,13 @@ impl Requests {
 
     pub fn result(&mut self, request: Request, e: &Event) -> bool {
         let b = e.b;
+        if e.kind == "evt.builder.built"
+            && b["purpose"] == "ready"
+            && b["status"] == "pass"
+            && let Some(old) = b["replaces"].as_str()
+        {
+            self.fresh.insert(text(&b["id"]).into(), old.into());
+        }
         if self.assigned.get(&request.seat).is_some_and(|a| a.idle) {
             self.attempts.entry(request.clone()).or_default().over = true;
         }
@@ -601,7 +626,7 @@ impl Requests {
         if self
             .attempts
             .get(&request)
-            .is_some_and(|a| !a.accepts(e, previous.map(|i| &waits[i])))
+            .is_some_and(|a| !a.accepts(e, previous.map(|i| &waits[i]), &self.fresh))
         {
             return false;
         }

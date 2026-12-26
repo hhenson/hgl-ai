@@ -1268,8 +1268,9 @@ impl Work {
         let prior_count = self.waiting.len();
         self.waiting.retain(|key, _| match key {
             Wait::Request { pr, .. } => pr.is_none_or(|n| table.accepts_pr(t, n, current)),
-            Wait::Work { work, pr, .. } => {
+            Wait::Work { unit, work, pr } => {
                 !work.replaced(table.replaced(&t.repo))
+                    && (unit != "tester" || !table.retried(work))
                     && pr.is_none_or(|n| table.accepts_pr(t, n, current))
             }
             _ => true,
@@ -1378,6 +1379,8 @@ impl Work {
             );
         } else if running
             || completion
+            // A question outlives the PR that was current when it was asked.
+            || (e.kind == "evt.owner.answer" && e.task().as_ref() == Some(t))
             || (fleet.current(e) && (current || assignment || e.kind == "evt.bridge.turn"))
         {
             self.read(t, e, fleet, current, table);

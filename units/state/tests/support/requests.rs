@@ -1419,3 +1419,44 @@ async fn a_late_attempt_of_a_custom_test_does_not_move_its_retry_over_a_newer_st
         assert_replays(&ctx, events[events.len() - 1], place).await;
     }
 }
+
+#[tokio::test]
+async fn fresh_also_hands_off_tests_for_the_second_ask_that_copied_the_failure() {
+    let a = built("ready-failed");
+    let mut b = a.clone();
+    b["env"]["about"]["ask"] = json!("second");
+    b["body"]["id"] = json!("20261220-081000-ab0007");
+    b["body"]["reused"] = json!({"from":a["body"]["id"],"host":"build-a","how":"attached"});
+    let mut c = built("ready-worker");
+    c["env"]["about"] = a["env"]["about"].clone();
+    c["body"]["replaces"] = a["body"]["id"].clone();
+    let mut d = built("ready-worker");
+    d["env"]["about"] = b["env"]["about"].clone();
+    d["body"]["id"] = json!("20261220-083000-ab0009");
+    d["body"]["reused"] = json!({"from":c["body"]["id"],"host":"build-a","how":"pass"});
+    let stop = test_retry(&d);
+    let mut first = example("evt.tester.verdict.v1", "ready-worker");
+    first["env"]["about"] = c["env"]["about"].clone();
+    let mut second = first.clone();
+    second["env"]["about"] = d["env"]["about"].clone();
+    second["body"]["build"] = d["body"]["id"].clone();
+    second["body"]["id"] = json!("20261220-113000-cd0009");
+    second["body"]["retry_of"] = stop["body"]["id"].clone();
+
+    let states = replay_steps(&[seat(&a), a, b, c, d, stop.clone(), first, second]).await;
+    let key = "doc.state.seat.worker.impl.demo.7";
+    assert_eq!(states[4][key]["waits"]["ask"], "second");
+    assert_eq!(states[4][key]["waits"]["result"], "running");
+    assert_eq!(states[4][key]["waits"]["on"], "test");
+    for snapshot in &states[5..=6] {
+        let wait = &snapshot[key]["waits"];
+        assert_eq!(wait["ask"], "second");
+        assert_eq!(wait["run_id"], stop["body"]["id"]);
+        assert_eq!(wait["reason"], stop["body"]["reason"]);
+    }
+    assert!(states[7][key].get("waits").is_none());
+    assert_eq!(
+        states[7]["doc.state.task.demo.7"]["state"]["name"],
+        "QUEUED"
+    );
+}
