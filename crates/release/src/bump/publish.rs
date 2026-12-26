@@ -775,26 +775,26 @@ mod tests {
   # old input: ${{ secrets.TAP_TOKEN }}
 "#;
         let api = "repos/hhenson/hgl-ai";
-        let error = preflight(
-            &scripted_workflow(workflow, false, true),
-            api,
-            release,
-            MAIN,
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("secret TAP_APP_PRIVATE_KEY"), "{error}");
-        assert!(error.contains("tap App"), "{error}");
-        assert!(!error.contains("TAP_APP_ID"), "{error}");
-        preflight(
-            &scripted_workflow(workflow, false, false),
-            api,
-            release,
-            MAIN,
-        )
-        .await
-        .unwrap();
+        for reference in [
+            "secrets.TAP_APP_PRIVATE_KEY",
+            "Secrets.TAP_APP_PRIVATE_KEY",
+            "secrets.tap_app_private_key",
+        ] {
+            let text = workflow.replace("secrets.TAP_APP_PRIVATE_KEY", reference);
+            let missing = scripted_workflow(&text, false, true);
+            let error = preflight(&missing, api, release, MAIN)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("secret TAP_APP_PRIVATE_KEY"),
+                "{reference}: {error}"
+            );
+            assert!(error.contains("tap App"), "{error}");
+            assert!(!error.contains("TAP_APP_ID"), "{error}");
+            let present = scripted_workflow(&text, false, false);
+            preflight(&present, api, release, MAIN).await.unwrap();
+        }
         let live = workflow.replace("# old input:", "TOKEN:");
         let error = preflight(&scripted_workflow(&live, false, false), api, release, MAIN)
             .await

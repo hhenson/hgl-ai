@@ -58,7 +58,7 @@ fn scan_expressions(mut text: &str, found: &mut Vec<Requirement>) {
             '(?:[^']|'')*'                       # expression string
             | \}\}                               # end of expression
             | \.\s*[\w-]+                        # property of another context
-            | (vars|secrets)\s*\.\s*([A-Za-z0-9_]+)
+            | (?i-u:(vars|secrets))\s*\.\s*([A-Za-z0-9_]+)
             | [\w-]+                             # other identifier
         ",
         )
@@ -74,18 +74,16 @@ fn scan_expressions(mut text: &str, found: &mut Vec<Requirement>) {
             let Some(context) = capture.get(1) else {
                 continue;
             };
-            let kind = if context.as_str() == "vars" {
+            let kind = if context.as_str().eq_ignore_ascii_case("vars") {
                 "variable"
             } else {
                 "secret"
             };
-            if kind == "secret" && &capture[2] == "GITHUB_TOKEN" {
+            let name = capture[2].to_ascii_uppercase();
+            if kind == "secret" && name == "GITHUB_TOKEN" {
                 continue;
             }
-            let requirement = Requirement {
-                kind,
-                name: capture[2].to_owned(),
-            };
+            let requirement = Requirement { kind, name };
             if !found.contains(&requirement) {
                 found.push(requirement);
             }
@@ -124,6 +122,14 @@ pub(crate) fn missing(
     variables: &BTreeSet<String>,
     secrets: &BTreeSet<String>,
 ) -> Result<()> {
+    let canonical = |names: &BTreeSet<String>| {
+        names
+            .iter()
+            .map(|name| name.to_ascii_uppercase())
+            .collect::<BTreeSet<_>>()
+    };
+    let variables = canonical(variables);
+    let secrets = canonical(secrets);
     let missing: Vec<&Requirement> = required
         .iter()
         .filter(|requirement| match requirement.kind {
@@ -184,6 +190,28 @@ jobs:
                 },
             ]
         );
+    }
+
+    #[test]
+    fn action_inputs_ignore_case_in_both_workflow_and_repository() {
+        let found = requirements(
+            r#"env:
+  ID: ${{ VaRs.tap_app_id }}
+  OTHER: ${{ VARS.TAP_APP_ID }}
+  KEY: ${{ secrets.tap_app_private_key || SECRETS.TAP_APP_PRIVATE_KEY }}
+  TOKEN: ${{ Secrets.github_token }}
+"#,
+        )
+        .unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].name, "TAP_APP_ID");
+        assert_eq!(found[1].name, "TAP_APP_PRIVATE_KEY");
+        missing(
+            &found,
+            &BTreeSet::from(["tap_App_Id".into()]),
+            &BTreeSet::from(["tap_app_private_key".into()]),
+        )
+        .unwrap();
     }
 
     #[test]

@@ -38,7 +38,7 @@ pub struct ReplyRecord {
     /// RFC 3339 time of each request, stored before the request is sent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requests: Vec<String>,
-    /// The kept comment, once a complete scan found one.
+    /// The matching comment kept by the last complete scan, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<u64>,
     /// Retries have ended (a complete scan after the last request's limit found the reply).
@@ -105,22 +105,29 @@ pub async fn reconcile(
         let state = port.item_state(repo, reply.number).await?;
         if state.open {
             reply.closed_at = None;
-            keep_oldest(port, lease, repo, author, &mark, reply).await?;
+        } else {
+            // A reclosure between passes restarts the day. Only the current
+            // timestamp can establish when the final scan is due.
+            reply.closed_at = state.closed_at.filter(|t| parse_time(t).is_ok());
+            let Some(closed) = &reply.closed_at else {
+                return Ok(ReplyNext::Wait);
+            };
+            if now < after(closed, FINAL_SCAN_AFTER)? {
+                return Ok(ReplyNext::Wait);
+            }
+        }
+        if !keep_oldest(port, lease, repo, author, &mark, reply).await? {
+            // Keep repair owed without retrying the POST or blocking later records.
+            reply.kept = None;
+            tracing::warn!(%repo, number = reply.number, attempt = %reply.attempt,
+                "settled release reply missing or changed, restore the recorded body");
             return Ok(ReplyNext::Wait);
         }
-        // The final scan is due a day after the closure the provider reports now: an item
-        // reopened and closed again between passes restarts the day.
-        // Without a usable current timestamp the previous closure proves no deadline.
-        reply.closed_at = state.closed_at.filter(|t| parse_time(t).is_ok());
-        let Some(closed) = &reply.closed_at else {
-            return Ok(ReplyNext::Wait);
-        };
-        if now < after(closed, FINAL_SCAN_AFTER)? {
-            return Ok(ReplyNext::Wait);
-        }
-        // The owed final scan: complete, and begun at or after the due time.
-        keep_oldest(port, lease, repo, author, &mark, reply).await?;
-        return Ok(ReplyNext::Done);
+        return Ok(if state.open {
+            ReplyNext::Wait
+        } else {
+            ReplyNext::Done
+        });
     }
 
     if let Some(last) = reply.requests.last()
@@ -338,6 +345,40 @@ mod tests {
         scan.rows.extend([comment(42, NOW), outsider]);
         scan.run(&mut record, NOW).await.unwrap();
         assert!(record.settled);
+        assert_eq!(record.kept, Some(42));
+        assert_eq!(*scan.deleted.lock().unwrap(), [41]);
+    }
+
+    #[tokio::test]
+    async fn a_settled_reply_needs_a_correct_copy_on_open_and_final_scans() {
+        let mut record = reply();
+        let mut scan = Scan::open(vec![comment(41, NOW)]);
+        scan.run(&mut record, NOW).await.unwrap();
+        assert!(record.settled);
+        assert_eq!(record.kept, Some(41));
+        let requests = record.requests.clone();
+
+        scan.rows[0].body = marker("alpha", 7, "released");
+        assert_eq!(scan.run(&mut record, NOW).await.unwrap(), ReplyNext::Wait);
+        assert_eq!(record.kept, None);
+        assert!(record.settled);
+        scan.state = ItemState {
+            open: false,
+            closed_at: Some(NOW.into()),
+        };
+        let due = "2026-12-03T01:00:00Z";
+        scan.rows.push(PublicComment {
+            id: 42,
+            ..scan.rows[0].clone()
+        });
+        assert_eq!(scan.run(&mut record, due).await.unwrap(), ReplyNext::Wait);
+        assert_eq!(record.kept, None);
+        assert!(record.settled);
+        assert_eq!(record.requests, requests);
+        assert!(scan.deleted.lock().unwrap().is_empty());
+
+        scan.rows[1].body = record.body.clone();
+        assert_eq!(scan.run(&mut record, due).await.unwrap(), ReplyNext::Done);
         assert_eq!(record.kept, Some(42));
         assert_eq!(*scan.deleted.lock().unwrap(), [41]);
     }
