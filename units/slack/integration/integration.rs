@@ -27,11 +27,11 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
 use tokio_websockets::{Message as WsMessage, ServerBuilder};
 
-#[path = "support/inputs.rs"]
+#[path = "../tests/support/inputs.rs"]
 mod inputs;
 use inputs::CONTRACTS;
 
-#[path = "support/slack.rs"]
+#[path = "../tests/support/slack.rs"]
 mod slack_fixture;
 
 const GUARD: Duration = Duration::from_secs(30);
