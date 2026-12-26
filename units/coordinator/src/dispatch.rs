@@ -199,6 +199,9 @@ struct Row {
     // EVT place. The wake then tries it again (wake.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     awaits: Option<u64>,
+    // The refused step whose completion owes this wait another wake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    renewal: Option<String>,
     // What usage held back when the task was last refused. Its reset then
     // tries the task again (allowance.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -333,6 +336,7 @@ impl Row {
             deferred: None,
             wants_room: false,
             awaits: None,
+            renewal: None,
             short: None,
             parked: None,
             last_note: None,
@@ -551,6 +555,9 @@ impl Journal {
         };
         journal.reading = reading.clone();
         journal.loaded = loaded;
+        // A stop after saving a refusal leaves its timer or the next request
+        // to publish the wake before anything can replace the wait.
+        journal.row.renew_wait(hub).await?;
         journal
             .row
             .review

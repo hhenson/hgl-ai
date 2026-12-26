@@ -1,7 +1,7 @@
 //! State reads the same events as the coordinator and can be behind. The task
 //! waits for its document then, and nothing waits for the task (#3559).
 use super::room::{assigned, end, label, roomy};
-use super::step::{assign, refusal, request, take};
+use super::step::{RETRY, assign, refusal, request, take, watched};
 use super::*;
 use hgl_ai_kit::Level;
 
@@ -191,15 +191,23 @@ async fn a_wake_whose_bind_is_refused_leaves_no_wait_and_the_task_to_the_next_ro
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    None,
+    OperatorSave,
+    TimerSave,
+    TimerWake,
+}
+
 /// The wake comes once, and does nothing while the operator's step is open.
 #[tokio::test]
 async fn a_wake_during_an_operators_step_comes_again_when_the_step_is_refused() {
-    for cut in [false, true] {
+    for cut in [Cut::None, Cut::OperatorSave, Cut::TimerSave, Cut::TimerWake] {
         refused_step(cut).await;
     }
 }
 
-async fn refused_step(cut: bool) {
+async fn refused_step(cut: Cut) {
     let (mut p, unit, ctx, m, mut doc) = early().await;
     let folded = std::mem::replace(&mut doc["folded"], json!({"place":0,"id":"opened"}));
     written(&p, doc).await;
@@ -235,24 +243,42 @@ async fn refused_step(cut: bool) {
     p.fixtures = p.fixtures.reply("req.bridge.bind.v1", refused);
     let answering = p.answer_requests(&unit).await;
     let ask = request("ov-2", 2385, assign());
-    if cut {
-        // Lose the completion of ov-1 after its renewal. ov-2 resumes it again.
-        p.hub.cut("doc.coordinator.pool", 0);
+    match cut {
+        Cut::None => (),
+        Cut::OperatorSave => p.hub.cut("doc.coordinator.pool", 0),
+        Cut::TimerSave | Cut::TimerWake => {
+            p.clock.advance(RETRY);
+            let timer = watched(&p, &ctx, 1).await.remove(0);
+            let point = if matches!(cut, Cut::TimerSave) {
+                "doc.coordinator.pool"
+            } else {
+                "evt.coordinator.decision"
+            };
+            p.hub.cut(point, 0);
+            assert_eq!(dispatch().handle(&ctx, &timer).await, Handled::Done);
+            // Nothing can consume the renewal before the refusal is durable.
+            assert_eq!(wakes(&p).len(), 1, "{cut:?}");
+        }
     }
+    // Before the next timer, ov-2 recovers ov-1 or its missing wake.
     assert_eq!(refusal(take(&ctx, &ask).await), "tree in use");
     let original = binds()
         .into_iter()
         .filter(|m| m.body["step"] == bind["step"]);
-    assert_eq!(original.count(), 4 + usize::from(cut));
+    let retried = matches!(cut, Cut::OperatorSave | Cut::TimerSave);
+    assert_eq!(original.count(), 4 + usize::from(retried), "{cut:?}");
     assert_eq!(assigned(&p), Vec::<u64>::new());
     drop(answering);
 
     p.fixtures = p.fixtures.reply("req.bridge.bind.v1", Reply::done());
     let _answering = p.answer_requests(&unit).await;
     let found = wakes(&p);
-    assert_eq!(found.len(), 2);
-    assert_eq!(dispatch().handle(&ctx, &found[1]).await, Handled::Done);
-    assert_eq!(assigned(&p), [2385]);
+    assert_eq!(found.len(), 2, "{cut:?}");
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &found[1]).await, Handled::Done);
+        assert_eq!(assigned(&p), [2385], "{cut:?}");
+    }
+    assert_eq!(wakes(&p).len(), 2);
     assert_eq!(waits(&ctx).await, json!([]));
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }

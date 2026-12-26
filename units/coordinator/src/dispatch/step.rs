@@ -23,9 +23,10 @@ pub(super) struct Stepped {
     asked: AskedBy,
     class: Option<Complexity>,
     set_aside: Vec<String>,
-    /// The order that asks a reviewer again.
+    /// The order that asks a reviewer again. Keep it off the stack of
+    /// every task row, especially during replay of a reopened task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    review: Option<routing::Order>,
+    review: Option<Box<routing::Order>>,
     /// Its note and its decision are out.
     done: bool,
 }
@@ -41,7 +42,7 @@ pub(super) struct Voided {
 impl Stepped {
     /// The repeated review request that is not on record yet.
     pub(super) fn open_review(&self) -> Option<&routing::Order> {
-        self.review.as_ref().filter(|_| !self.done)
+        self.review.as_deref().filter(|_| !self.done)
     }
 
     /// A turn for the worker that the task has.
@@ -55,7 +56,7 @@ impl Stepped {
             asked,
             class,
             set_aside,
-            review,
+            review: review.map(Box::new),
             done: false,
         }
     }
@@ -180,6 +181,15 @@ pub(super) fn noted(note: &Message) -> Value {
 }
 
 impl Row {
+    /// The next save clears the obligation. Until then the step ID makes
+    /// publishing it again harmless.
+    pub(super) async fn renew_wait(&mut self, hub: &dyn Hub) -> Result<()> {
+        if let (Some(through), Some(step)) = (self.awaits, self.renewal.take()) {
+            Box::pin(crate::wake::renew(hub, &self.task, through, &step)).await?;
+        }
+        Ok(())
+    }
+
     /// Whether an operator's step waits to hear of this seat's bind.
     pub(super) fn binds_for_operator(&self, seat: &Seat) -> bool {
         let step = self.pending.as_ref().filter(|p| p.asked.is_some());
@@ -576,7 +586,7 @@ impl Handling<'_> {
                 asked,
                 class: None,
                 set_aside: order.set_aside().to_vec(),
-                review: Some(order),
+                review: Some(Box::new(order)),
                 done: false,
             };
             return Box::pin(self.take_up(hub, j, rev, step)).await;
@@ -821,14 +831,10 @@ impl Handling<'_> {
             Box::pin(self.ask_again(hub, j, order)).await?
         } else if let Some(pending) = &j.row.pending {
             // A refusal clears the pending step. Keep its stable ID for the wake.
-            let renewal = j.row.awaits.filter(|_| retry).map(|at| (at, pending.id()));
+            let renewal = (retry && j.row.awaits.is_some()).then(|| pending.id());
             let outcome = self.resolve(hub, j, &mut rev, retry).await?;
-            // The wake for the task's document can have come while this step
-            // was open. Renew before the save so a stop cannot lose the wake.
-            if outcome != Handled::Done
-                && let Some((through, id)) = renewal
-            {
-                crate::wake::renew(hub, &j.row.task, through, &id).await?;
+            if outcome != Handled::Done {
+                j.row.renewal = renewal;
             }
             outcome
         } else {
@@ -852,6 +858,9 @@ impl Handling<'_> {
             });
         }
         rev = j.save(hub, Some(rev)).await?;
+        // An earlier publication could be consumed with the bind still open.
+        // Keep the timer until the saved refusal's wake is out.
+        j.row.renew_wait(hub).await?;
         again::set(&STEP, hub, &j.row.task, 0, None).await?;
         self.bind_over(hub, &j.row.task).await?;
         Ok((outcome, rev))

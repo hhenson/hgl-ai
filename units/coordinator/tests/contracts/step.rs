@@ -618,11 +618,11 @@ async fn a_bind_with_no_answer_is_made_void_by_the_host_that_takes_over() {
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
-const RETRY: chrono::Duration = chrono::Duration::seconds(300);
+pub(super) const RETRY: chrono::Duration = chrono::Duration::seconds(300);
 
 /// The wakes of open steps, once the coordinator's watch has published this
 /// many.
-async fn watched(p: &Player, ctx: &Ctx, n: usize) -> Vec<Message> {
+pub(super) async fn watched(p: &Player, ctx: &Ctx, n: usize) -> Vec<Message> {
     let again = || {
         let mut found = sent(p, "evt.coordinator.decision");
         found.retain(|m| m.body["rule"] == "step-again");

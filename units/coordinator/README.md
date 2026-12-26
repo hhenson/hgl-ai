@@ -42,8 +42,11 @@ State reads the same events and can be behind. A task whose document is not
 there yet, or not yet folded through its label, waits in
 `doc.coordinator.waits`, and its label is done: no other task stops (#3559).
 The watcher follows the document and publishes a `task-caught-up` decision
-once state has folded that far. The coordinator then picks the worker. The
-health check `task-documents` names the tasks that wait, and does not fail.
+once state has folded that far. The coordinator then picks the worker. If an
+open operator bind stood in the way, its refusal records that another wake
+is due. The coordinator publishes it after saving the refusal and before
+clearing the step timer. The health check `task-documents` names the tasks
+that wait, and does not fail.
 
 A task takes a place of `tasks_in_hand` while its implementor is bound or about
 to be bound, with a turn running or not, until the task ends or the worker is
