@@ -62,55 +62,7 @@ impl Asked {
 /// Returns `Ok(true)` for a valid `accounts` invocation, `Ok(false)` for any
 /// other subcommand, and `Err(Usage)` for invalid `accounts` global flags.
 pub fn check_raw(args: &[String]) -> Result<bool> {
-    let mut words: Vec<&str> = Vec::new();
-    let mut json_count = 0usize;
-    let mut host_file_count = 0usize;
-    let mut missing_host_file = false;
-    let mut has_request = false;
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        let (flag, inline) = match arg.split_once('=') {
-            Some((f, v)) => (f, Some(v)),
-            None => (arg.as_str(), None),
-        };
-        match flag {
-            "--json" if inline.is_none() => json_count += 1,
-            "--host-file" => {
-                host_file_count += 1;
-                if inline.is_none() && it.next().is_none() {
-                    missing_host_file = true;
-                }
-            }
-            "--request" => {
-                has_request = true;
-                if inline.is_none() {
-                    let _ = it.next();
-                }
-            }
-            _ => words.push(arg.as_str()),
-        }
-    }
-    let is_accounts = matches!(
-        words.as_slice(),
-        ["accounts", ..] | ["coordinator", "accounts", ..]
-    );
-    if !is_accounts {
-        return Ok(false);
-    }
-    let usage = |why: &str| Error::from(Usage(format!("{why}; {USAGE}")));
-    if has_request {
-        return Err(usage("no request file is taken"));
-    }
-    if json_count > 1 {
-        return Err(usage("--json is given twice"));
-    }
-    if host_file_count > 1 {
-        return Err(usage("--host-file is given twice"));
-    }
-    if missing_host_file {
-        return Err(usage("--host-file needs a file"));
-    }
-    Ok(true)
+    crate::raw_args::check(args, "accounts", USAGE, false)
 }
 
 /// Parse raw command arguments, validating `accounts` global flags before
