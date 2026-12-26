@@ -30,16 +30,16 @@ use hgl_ai_release::{
 };
 use serde_json::{Value, json};
 
-#[path = "support/inputs.rs"]
+#[path = "../tests/support/inputs.rs"]
 mod inputs;
 use inputs::CONTRACTS;
-#[path = "support/github.rs"]
+#[path = "../tests/support/github.rs"]
 mod github;
-#[path = "support/key.rs"]
+#[path = "../tests/support/key.rs"]
 mod key;
-#[path = "support/pages.rs"]
+#[path = "../tests/support/pages.rs"]
 mod pages;
-#[path = "support/web.rs"]
+#[path = "../tests/support/web.rs"]
 mod web;
 use web::{TOKEN, Web};
 
