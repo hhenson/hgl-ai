@@ -8,7 +8,17 @@
       "type": "object",
       "required": ["env", "body"],
       "properties": {
-        "env": {"$ref": "../common/envelope.v1.schema.json"},
+        "env": {
+          "description": "The tester keeps Envelope::fixed(), which omits the transport time.",
+          "type": "object",
+          "required": ["id", "kind", "v", "sender"],
+          "properties": {
+            "id": {"$ref": "../common/envelope.v1.schema.json#/properties/id"},
+            "kind": {"const": "evt.scheduler.tick"},
+            "v": {"const": 1},
+            "sender": {"const": "scheduler"}
+          }
+        },
         "body": {"$ref": "../scheduler/evt.scheduler.tick.v1.schema.json"}
       }
     },
