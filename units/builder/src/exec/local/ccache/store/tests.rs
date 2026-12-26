@@ -485,6 +485,48 @@ fn links_special_files_and_redirected_build_roots_never_enter_the_index() {
     assert!(root.join("outside/ccache").exists());
 }
 
+#[test]
+fn trimmed_and_oversized_caches_are_rejected_with_reason() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let open = || CxxStore::new(root, "demo", 1 << 20);
+    let tree = "a".repeat(40);
+    let history = format!("{} {tree}", "b".repeat(40));
+
+    // Counter 30 (`cleanups_performed`) non-zero means ccache trimmed this cache.
+    let ws = workspace(root);
+    let shard = Path::new(&ws.build).join("ccache/0");
+    fs::create_dir(&shard).unwrap();
+    fs::write(shard.join("stats"), format!("{}1\n", "0\n".repeat(29))).unwrap();
+    let err = open().publish(&ws, &tree, false).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("incomplete C++ cache after cleanup"), "{msg}");
+    assert!(open().index().unwrap().records.is_empty());
+    assert!(!Path::new(&ws.build).join("ccache").exists());
+
+    // A cache larger than the store budget is rejected with an error.
+    let ws = workspace(root);
+    let shard = Path::new(&ws.build).join("ccache/0");
+    fs::create_dir(&shard).unwrap();
+    fs::write(shard.join("stats"), "0\n".repeat(30)).unwrap();
+    let err = CxxStore::new(root, "demo", 4096)
+        .publish(&ws, &tree, false)
+        .unwrap_err();
+    assert!(err.to_string().contains("exceeds store limit"), "{err}");
+    assert!(open().index().unwrap().records.is_empty());
+
+    // An untrimmed cache within budget publishes and becomes the seed on main.
+    let ws = workspace(root);
+    let shard = Path::new(&ws.build).join("ccache/0");
+    fs::create_dir(&shard).unwrap();
+    fs::write(shard.join("stats"), "0\n".repeat(30)).unwrap();
+    open().publish(&ws, &tree, false).unwrap();
+    let seed = open().select(&history).unwrap().unwrap();
+    assert_eq!(seed.commit, "b".repeat(40));
+    drop(seed);
+    discard(&open().root).unwrap();
+}
+
 #[cfg(feature = "integration")]
 #[test]
 fn private_fetch_ignores_side_parents_and_does_not_use_stale_refs_on_failure() {

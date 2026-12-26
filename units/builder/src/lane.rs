@@ -1263,6 +1263,7 @@ impl Lane {
             without.is_none_or(|n| n == "pack" || recipe.steps.iter().any(|s| s.name == n)),
             "unknown omitted step"
         );
+        let cxx_active = cxx_active(purpose, !pins.is_empty(), without, only.as_deref());
         let opts = Options {
             left_out,
             without: without.map(str::to_owned),
@@ -1272,7 +1273,7 @@ impl Lane {
             main: known,
             cxx_origin: self.cfg.git_urls.get(repo).map(|url| driver::CxxOrigin {
                 url: url.clone(),
-                active: matches!(purpose, "artifact" | "release"),
+                active: cxx_active,
             }),
             env,
             cargo: self.cargo_home(&ws)?,
@@ -1558,5 +1559,47 @@ impl Lane {
             self.install(&self.cfg.installed_recipes(repo), unit, text.as_bytes())?;
         }
         Ok(r)
+    }
+}
+
+/// Whether a build runs the unmodified active recipe and may contribute a C++
+/// cache candidate (hgl-ai#5707). Proofs (`gate`, `ready`) and main builds
+/// (`artifact`, `release`) run main's landed recipe; `iterate` and `custom` run
+/// the checkout's own recipe. Moved `[[git]]` pins, omitted steps (`without`),
+/// or explicit step subsets (`only`) alter what runs and disqualify publication.
+pub(crate) fn cxx_active(
+    purpose: &str,
+    pins_moved: bool,
+    without: Option<&str>,
+    only: Option<&[String]>,
+) -> bool {
+    matches!(purpose, "artifact" | "release" | "gate" | "ready")
+        && !pins_moved
+        && without.is_none()
+        && only.is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cxx_active;
+
+    #[test]
+    fn only_unmodified_active_recipe_builds_can_publish_cxx_candidates() {
+        let one = [String::from("runtime-plain")];
+        for purpose in ["artifact", "release", "gate", "ready"] {
+            assert!(cxx_active(purpose, false, None, None), "{purpose}");
+            assert!(!cxx_active(purpose, true, None, None), "{purpose} pins");
+            assert!(
+                !cxx_active(purpose, false, Some("runtime-plain"), None),
+                "{purpose} without"
+            );
+            assert!(
+                !cxx_active(purpose, false, None, Some(&one)),
+                "{purpose} only"
+            );
+        }
+        for purpose in ["iterate", "custom"] {
+            assert!(!cxx_active(purpose, false, None, None), "{purpose}");
+        }
     }
 }

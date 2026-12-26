@@ -1045,6 +1045,14 @@ fn drive_at_width<const WIDTH: usize>(
             (!plan.is_skipped() && step.cxx_cache.is_some()).then_some(step.name.as_str())
         })
         .collect();
+    let all_tools_staged = planned
+        .iter()
+        .filter(|(_, plan)| !plan.is_skipped())
+        .all(|(step, _)| {
+            step.cxx_cache
+                .as_ref()
+                .is_none_or(|c| cxx_tools.contains_key(&c.source))
+        });
     let origin = opts
         .cxx_origin
         .as_ref()
@@ -1069,24 +1077,52 @@ fn drive_at_width<const WIDTH: usize>(
         scratch_root,
     };
     let driven = schedule::run(&context, planned, s, started, cancel, progress, WIDTH);
-    // Still under the build slot lease. Every selected cache step must
-    // actually have passed, including those skipped after a failure.
-    if let Some(tree) = context.tree
-        && let Some(store) = store
-        && origin.is_some_and(|o| o.active)
-        && !meta.worktree
-        && !driven.unreachable
-        && !cancel.is_cancelled()
-        && selected.iter().all(|name| {
-            driven
-                .summary
-                .steps
-                .iter()
-                .any(|s| s.name == *name && s.status == crate::build::StepStatus::Pass)
-        })
-        && let Err(error) = store.publish(ws, &tree, opts.tracks_profiles())
-    {
-        tracing::warn!(%error, "skipping C++ cache candidate");
+    let tree = context.tree;
+    // Still under the build slot lease. Only a passing build on the active
+    // recipe whose selected cache steps all passed can contribute a candidate.
+    if let Some(store) = store {
+        let skip = if !origin.is_some_and(|o| o.active) {
+            Some("not on the active recipe")
+        } else if meta.worktree {
+            Some("worktree build")
+        } else if driven.unreachable {
+            Some("executor unreachable")
+        } else if cancel.is_cancelled() {
+            Some("build cancelled")
+        } else if !all_tools_staged {
+            Some("ccache tool unavailable for a selected step")
+        } else if driven.summary.status != BuildStatus::Pass
+            || !selected.iter().all(|name| {
+                driven
+                    .summary
+                    .steps
+                    .iter()
+                    .any(|s| s.name == *name && s.status == crate::build::StepStatus::Pass)
+            })
+        {
+            Some("build did not pass")
+        } else if tree.is_none() {
+            Some("checkout tree unknown")
+        } else {
+            None
+        };
+        if let Some(reason) = skip {
+            tracing::warn!(
+                build = %meta.id,
+                repo = %recipe.repo,
+                reason,
+                "skipping C++ cache candidate"
+            );
+        } else if let Some(tree) = tree
+            && let Err(error) = store.publish(ws, &tree, opts.tracks_profiles())
+        {
+            tracing::warn!(
+                build = %meta.id,
+                repo = %recipe.repo,
+                %error,
+                "skipping C++ cache candidate"
+            );
+        }
     }
     driven
 }

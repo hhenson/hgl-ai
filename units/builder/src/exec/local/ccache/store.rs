@@ -326,6 +326,10 @@ impl CxxStore {
         let build = artifact_directory(ws, Path::new(&ws.build))?;
         let mut index = self.index()?;
         if index.collection_blocked {
+            tracing::warn!(
+                repo = %self.repo,
+                "skipping C++ cache candidate: collection blocked by unindexed entry"
+            );
             return Ok(());
         }
         // A surviving macOS descendant can retain a pathname grant after
@@ -357,9 +361,16 @@ impl CxxStore {
         };
         let bytes = match moved() {
             Ok(bytes) if bytes <= self.limit => bytes,
-            other => {
+            Ok(bytes) => {
                 discard_unindexed(&path);
-                return other.map(|_| ());
+                return Err(io::Error::other(format!(
+                    "C++ cache ({bytes} bytes) exceeds store limit ({} bytes)",
+                    self.limit
+                )));
+            }
+            Err(error) => {
+                discard_unindexed(&path);
+                return Err(error);
             }
         };
         index.records.push(Record {
@@ -369,7 +380,14 @@ impl CxxStore {
             bytes,
             main: None,
         });
-        self.save(&mut index.records)
+        self.save(&mut index.records)?;
+        tracing::info!(
+            repo = %self.repo,
+            %tree,
+            bytes,
+            "published C++ cache candidate"
+        );
+        Ok(())
     }
 }
 

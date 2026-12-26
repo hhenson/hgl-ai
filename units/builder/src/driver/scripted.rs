@@ -60,10 +60,11 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
         url: &str,
         _: &Cancel,
     ) -> Option<crate::exec::CxxStore> {
-        let mut store = crate::exec::CxxStore::new(Path::new(url), repo, 1 << 20);
-        store.seed = store
-            .select(&format!("{} {}", "b".repeat(40), "c".repeat(40)))
-            .unwrap();
+        let root = Path::new(url);
+        let history = std::fs::read_to_string(root.join("history"))
+            .unwrap_or_else(|_| format!("{} {}", "b".repeat(40), "c".repeat(40)));
+        let mut store = crate::exec::CxxStore::new(root, repo, 1 << 20);
+        store.seed = store.select(&history).unwrap();
         Some(store)
     }
     fn stage_ccache(
@@ -466,6 +467,193 @@ fn only_an_active_build_passing_every_selected_cache_step_can_seed() {
     }
     crate::exec::CxxStore::new(lane.path(), "demo", 0)
         .select(&format!("{} {}", "b".repeat(40), "c".repeat(40)))
+        .unwrap();
+}
+
+/// hgl-ai#5707: a passing gate on the active recipe publishes a candidate, and
+/// once its tree lands on main's first-parent history a later gate uses it as a
+/// read-only seed; another recipe, a failure and a trimmed cache publish none
+/// and log why.
+#[tokio::test(start_paused = true)]
+async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[derive(Clone, Default)]
+    struct LogSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for LogSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl LogSink {
+        fn take(&self) -> String {
+            let bytes = std::mem::take(&mut *self.0.lock().unwrap());
+            String::from_utf8(bytes).unwrap()
+        }
+    }
+
+    let sink = LogSink::default();
+    let writer = sink.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let recipe = Recipe::parse(&format!(
+        "{}\n[[step]]\nname = 'post-check'\nrun = 'check'\n",
+        include_str!("../../tests/fixtures/ccache.toml")
+    ))
+    .unwrap();
+    let lane = tempfile::tempdir().unwrap();
+    let tree_c = "c".repeat(40);
+    let tree_d = "d".repeat(40);
+    let older_main = "1".repeat(40);
+    let landed_main = "2".repeat(40);
+    let history_before = format!("{older_main} {tree_d}\n");
+    let history_after = format!("{landed_main} {tree_c}\n{history_before}");
+    std::fs::write(lane.path().join("history"), &history_before).unwrap();
+
+    let clean_stats = "0\n".repeat(30);
+    let trimmed_stats = format!("{}1\n", "0\n".repeat(29));
+
+    let run_gate = |active: bool, fail_step: Option<&str>, trimmed: bool, want_seed: bool| {
+        let mut b = Build::from_recipe(recipe.clone());
+        b.opts.gate = true;
+        b.opts.sdk_authority = super::SdkAuthority::Current;
+        b.opts.cxx_origin = Some(super::CxxOrigin {
+            url: lane.path().display().to_string(),
+            active,
+        });
+        let job_root = b.tmp.path().to_path_buf();
+        let cache = job_root.join("ccache");
+        let store_root = lane.path().join("cxx-store");
+        let stats_body = if trimmed {
+            trimmed_stats.clone()
+        } else {
+            clean_stats.clone()
+        };
+        let ex = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            if step.name != "post-check" {
+                assert_eq!(step.cxx_seed.is_some(), want_seed, "{}", step.name);
+                if let Some(seed) = &step.cxx_seed {
+                    assert!(seed.starts_with(store_root.canonicalize().unwrap()));
+                    assert!(!seed.starts_with(&job_root));
+                    assert_eq!(std::fs::metadata(seed).unwrap().mode() & 0o222, 0);
+                    let remote = step
+                        .env
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k == "CCACHE_REMOTE_STORAGE")
+                        .map(|(_, v)| v.as_str())
+                        .expect("remote storage");
+                    let suffix = " @layout=local read-only=true";
+                    assert!(remote.ends_with(suffix), "{remote}");
+                }
+                let shard = cache.join("0");
+                std::fs::create_dir_all(&shard).unwrap();
+                std::fs::write(shard.join("stats"), &stats_body).unwrap();
+                std::fs::write(cache.join("object"), "compiled").unwrap();
+                let scratch = step.scratch.as_deref().unwrap();
+                std::fs::create_dir_all(scratch).unwrap();
+                std::fs::write(
+                    Path::new(scratch).join("ccache.stats"),
+                    "# unit.cpp\ndirect_cache_hit\n",
+                )
+                .unwrap();
+            }
+            if fail_step == Some(step.name.as_str()) {
+                return StepRun {
+                    exit: Some(2),
+                    ..Default::default()
+                };
+            }
+            pass()
+        });
+        let summary = b.run::<1>(&ex, &Cancel::default(), |_| {}).summary;
+        (summary, cache.exists())
+    };
+
+    // Another recipe, a failing cache step, a failing non-cache step and a trimmed
+    // cache each leave no candidate and log why.
+    for (active, fail_step, trimmed, want_status, want_cache_kept, want_reason) in [
+        (
+            false,
+            None,
+            false,
+            BuildStatus::Pass,
+            true,
+            "not on the active recipe",
+        ),
+        (
+            true,
+            Some("sdk-sanitize"),
+            false,
+            BuildStatus::Fail,
+            true,
+            "build did not pass",
+        ),
+        (
+            true,
+            Some("post-check"),
+            false,
+            BuildStatus::Fail,
+            true,
+            "build did not pass",
+        ),
+        (
+            true,
+            None,
+            true,
+            BuildStatus::Pass,
+            false,
+            "incomplete C++ cache after cleanup",
+        ),
+    ] {
+        let (summary, cache_kept) = run_gate(active, fail_step, trimmed, false);
+        assert_eq!(summary.status, want_status, "{want_reason}");
+        assert_eq!(cache_kept, want_cache_kept, "{want_reason}");
+        let log = sink.take();
+        assert!(log.contains("WARN"), "{log}");
+        assert!(log.contains("skipping C++ cache candidate"), "{log}");
+        assert!(log.contains(want_reason), "{log}");
+        assert!(
+            crate::exec::CxxStore::new(lane.path(), "demo", 1 << 20)
+                .select(&history_after)
+                .unwrap()
+                .is_none(),
+            "{want_reason}"
+        );
+    }
+
+    // A passing gate on the active recipe publishes a candidate, which stays
+    // unpromoted until its tree appears on main's first-parent history.
+    let (first, cache_kept) = run_gate(true, None, false, false);
+    assert_eq!(first.status, BuildStatus::Pass);
+    assert!(!cache_kept);
+    let log = sink.take();
+    assert!(log.contains("published C++ cache candidate"), "{log}");
+
+    let (unlanded, _) = run_gate(false, None, false, false);
+    assert_eq!(unlanded.status, BuildStatus::Pass);
+    assert_eq!(unlanded.steps[0].cxx_cache.as_ref().unwrap().seed, None);
+    let _ = sink.take();
+
+    // Once the gate's tree lands on main, the next gate selects it as its seed.
+    std::fs::write(lane.path().join("history"), &history_after).unwrap();
+    let (seeded, _) = run_gate(false, None, false, true);
+    assert_eq!(seeded.status, BuildStatus::Pass);
+    for step in &seeded.steps[..2] {
+        let seed = step.cxx_cache.as_ref().unwrap().seed.as_deref();
+        assert_eq!(seed, Some(landed_main.as_str()));
+    }
+
+    crate::exec::CxxStore::new(lane.path(), "demo", 0)
+        .select(&history_after)
         .unwrap();
 }
 

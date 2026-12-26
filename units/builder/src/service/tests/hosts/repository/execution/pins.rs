@@ -290,3 +290,43 @@ async fn a_branch_from_before_a_raise_is_gated_with_mains_pin() {
     let row = repo.build("gate", THIRD, &head).await;
     assert_eq!(row["status"], "pass", "{row}");
 }
+
+#[tokio::test]
+async fn gate_and_ready_on_active_recipe_authorize_cxx_cache_candidates() {
+    let mut repo = Pins::new().await;
+    let mut cfg = repo.site.worker.lane.cfg.clone();
+    let url = repo.origin.display().to_string();
+    cfg.git_urls.insert(STD.to_owned(), url.clone());
+    let mut lane = Lane::for_shell(cfg).await.unwrap();
+    lane.exec = repo.site.worker.lane.exec.clone();
+    lane.arch = repo.site.worker.lane.arch.clone();
+    repo.site.worker = Worker::new(lane);
+
+    let ordinary = repo.change(&[("README.md", "change\n")]);
+    for (purpose, active) in [("gate", true), ("ready", true), ("iterate", false)] {
+        let job = repo.prepare(purpose, &ordinary);
+        let origin = job.opts.cxx_origin.as_ref().expect("configured origin");
+        assert_eq!(origin.url, url);
+        assert_eq!(origin.active, active, "{purpose}");
+    }
+
+    // A moved [[git]] pin alters the recipe from main's landed one.
+    let raised = repo.raise(&repo.new, "new\n");
+    for purpose in ["gate", "ready"] {
+        let job = repo.prepare(purpose, &raised);
+        assert!(
+            !job.opts.cxx_origin.as_ref().unwrap().active,
+            "{purpose} with moved pin"
+        );
+    }
+
+    // An omitted step (`without`) also disqualifies candidate publication.
+    let worker = &repo.site.worker;
+    let asked = repo.asked("gate", FIRST, &ordinary);
+    let mut row = worker.initial(repo.site.h.as_ref(), FIRST, asked);
+    row["without"] = "pins".into();
+    let lane = &worker.lane;
+    let job = lane.prepare(&row, &[], &Default::default()).unwrap();
+    assert!(lane.free_owned(FIRST).unwrap());
+    assert!(!job.opts.cxx_origin.as_ref().unwrap().active);
+}
