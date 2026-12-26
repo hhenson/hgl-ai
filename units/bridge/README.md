@@ -70,8 +70,8 @@ seat's.
   writes and publishes nothing for it. It tries again at each beat, and looks then for
   workers that the other bridge bound. Only a `req.bridge.bind` writes the worker's
   document without it, by its revision; what is to be published then is left in the
-  document for the bridge that has the lock. A `ready` override is asked again until that
-  bridge has it, or the lock is free.
+  document for the bridge that has the lock. A `ready` or a `seat renew` override is asked
+  again until that bridge has it, or the lock is free.
 - A build or test wait of a control seat, or of a topic, that the other bridge serves is
   read from its document before a turn starts in the task's tree, and again once the turn
   is written: a wait that came between takes the turn back before its note ends. What of a
@@ -352,6 +352,7 @@ hgl-ai bridge override deliver NOTE --at REVISION|none --reason TEXT [--thread I
 hgl-ai bridge override drop NOTE --at REVISION|none --reason TEXT ...
 hgl-ai bridge override move NOTE SEAT --at REVISION|none --reason TEXT ...
 hgl-ai bridge override ready REPO#N HEAD [--pr N] --reason TEXT ...
+hgl-ai bridge override seat renew SEAT --at REVISION --host HOST --reason TEXT ...
 hgl-ai bridge override tree remove TREE --reason TEXT ...
 hgl-ai bridge override tree set-branch TREE BRANCH --reason TEXT ...
 hgl-ai bridge override turns REPO#N --reason TEXT ...
@@ -412,7 +413,7 @@ without its group is one of these.
 | A Ready that a faulty release test keeps back | the task's status | `ready` |
 | A tree outlived its task, or stands at the wrong branch | `hgl-ai tree list` | `tree remove` (its work is saved first), `tree set-branch`. Neither goes under a turn |
 | A reader's chain of a task's turns has a gap | the lander's status | `turns` |
-| A seat's document cannot be read | `seat-documents`, with its revision and the command | `seat renew`, which no bridge serves yet (hgl-ai#4397) |
+| A seat's document cannot be read | `seat-documents`, with its revision and the command | `seat renew` |
 | The drain record cannot be read | the check `drains` | None is needed: the start writes it again |
 | A message cannot be taken | the kit's check `messages` | `skip`, then `unskip` |
 | The hub cannot be reached | exit 10, `health` | None here: each way needs the hub |
@@ -448,6 +449,39 @@ without its group is one of these.
   takes a task's tree alone: a main tree stands at `main`, a test, debug or gate tree at a
   commit.
 - `turns` leaves out what is no end of the document's own seat and task: `left_out` in the record.
+- `seat renew` (`src/ways/renew.rs`, `override.bridge.v2`; the other ways go as v1) rewrites a
+  seat's document that this bridge cannot read. Health's `seat-documents` states the command.
+  The raw document is kept first in `doc.bridge.before.<request>`, the record's `before`; one
+  too large for the record is only there, and the record says so. Then each part that the
+  contract and `seat::check` take alone stays as it was, and the document's `renewed` names
+  the others, as do the record's `set_aside` and the command. A field whose name the contract
+  does not take is `other_<digest>` there. Where the result still cannot be
+  read, or is too large, only the seat, its binding numbers and `renewed` are written.
+  - `voided` gets each number that no kept binding has, up to the greatest that the raw
+    document, `evt.coordinator.decision` or `evt.bridge.turn` shows. Each place after the last
+    decision or start that the hub does not show can have had one more. Of what aged
+    out (the gap at the start of the stream, up to the last event in state's timeline of the
+    task that is older than the hub keeps any) only the events of these kinds in that timeline
+    count. A decision that the hub lost young, before state saw it, looks the same once it is
+    that old, and its number is not counted. Where the list does not fit beside the parts that
+    read, one void binding of the answering host has the highest number and stands for it: no
+    such part goes to make room.
+  - Without all of `bindings`, `voided`, `ended`, `closing` and `cleared` each kept binding is
+    void, and the coordinator binds the worker again. A turn of such a binding gets its end
+    too, as no bridge would end it and a bind waits for it.
+  - A turn that cannot be read is known by its published start, by its ids or as the last one
+    with no end. It gets the end that the hub has, else one that is `failed` by `restart`. What
+    else that takes (the asks that its note ended, a closure, the deputy's words) is read from
+    the hub too. A writer's then owes its round end on its host, as after a restart.
+  - It gets none where the hub had one that it shows no more: the timeline has the end's id,
+    or, after a gap, the seat states that it is at rest or starts its next turn. At rest says nothing of a
+    writer's turn, which can still owe its round end then. Where there is
+    a gap and none of these, it gets one, and `turns_whole` is false.
+  - The request is done once those ends are out; until then it is asked again. The row in
+    `renewed` counts as its own only with the raw copy.
+  - A control seat's topics are those whose documents are not cleared.
+  - It is refused where a turn of the seat runs here, and for a control seat that another host
+    may have written within the lease's two minutes.
 
 ## Notes that wait
 

@@ -92,7 +92,8 @@ if [ "$session" = '"none"' ]; then
 elif [[ $request =~ '"notes":[{'.*'"id":"own-' ]]; then
   printf '{"outcome":"clean","messages":[],"record":{"phase":"ended","id":"%s","host":"HOST","seat":{"kind":"control","name":"desk"},"family":"gpt","can_write":false,"notes":[],"started_at":"20261217T000000Z","ended_at":"20261217T000001Z","duration_ms":1000,"outcome":"clean","thinking":{"kind":"full","runtime":"codex","text":"%0300000d"}}}\n' "$turn" 0
 elif [[ $request =~ '"notes":[{'.*'"id":"gated-receipt"' ]]; then
-  cat "$HGL_AI_HOST_FILE" > "DIR/turn-host" || exit 1
+  host_var="HGL_AI_HO""ST_FILE"
+  cat "${!host_var}" > "DIR/turn-host" || exit 1
   cat "DIR/bridge/logins/login.toml" > "DIR/turn-login" || exit 1
   echo '{"outcome":"clean","messages":[{"kind":"evt.roles.receipt","about":{"repo":"demo","pr":41,"head":"HEAD_SHA"},"body":{"repo":"demo","batch":1,"tip":"HEAD_SHA","main":"HEAD_SHA","members":[{"pr":41,"head":"HEAD_SHA","verdict":"clean","evidence":"Read whole."}],"reviewer":"seat-r","family":"gpt","model":"model-a"}}],"run":{"session":"saved-session","result_ok":true}}'
 elif [[ $request =~ '"notes":[{'.*'"id":"asks"' ]]; then

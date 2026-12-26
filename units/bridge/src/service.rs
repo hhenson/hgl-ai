@@ -321,8 +321,8 @@ pub(super) async fn start(
         ..Default::default()
     };
     let programs = program::Programs::of(&opts);
-    let ways = ways::Ways::new(&bus, &opts, &shown);
     let waiting = passed::Waiting::default();
+    let ways = ways::Ways::new(&bus, &opts, &shown, &waiting);
     let load = load::Load::start(&bus, &host, opts.file.clone(), &shown);
     let (first, listed) = oneshot::channel();
     let room = host::Room::start(&bus, &host, opts.file.clone(), &shown, first);
@@ -386,6 +386,7 @@ pub(super) async fn start(
     // The service ends with the seat loop, in its error: joining it joins both.
     let running = of_kit(Arc::new(link.beside()), &boot, &host)
         .ways(&ways::WAYS)
+        .override_versions(&[1, 2])
         .start(Inbox {
             requests,
             task: task.clone(),
@@ -728,6 +729,7 @@ impl Bridge {
     }
 
     pub(super) async fn reconcile(&mut self) -> Result<()> {
+        let _pass = self.waiting.pass().await;
         let bus = self.bus.waiting();
         self.free_left();
         self.remember_holds().await?;
