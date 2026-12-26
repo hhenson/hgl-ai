@@ -1090,7 +1090,7 @@ impl Sorter<'_> {
         let record = self.attempt(attempt).and_then(|record| {
             let own = !record.outstanding()
                 || record.over.is_some()
-                || read.asks.contains(&record.ask) && stays(&record.ask);
+                || record.asks().all(|a| read.asks.contains(a) && stays(a));
             ensure!(whole && own, "its ask does not stay as it was");
             Ok(record)
         });

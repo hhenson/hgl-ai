@@ -709,6 +709,15 @@ covers every member path, then asks once per platform. Later arrivals wait
 in the next train. A pass leaves `train_gate` pinned. The preview never
 writes a landing attempt or moves main.
 
+Recovery reads both mark versions. A saved train uses the final PR as
+its active queue entry and pins the earlier asks with their reviews.
+After a lost reply the lander checks the primary, fences late pushes and
+compares the accepted mark and the entire merge chain with the decision.
+An incomplete chain stays pending. Publication resumes in member order
+with each merge's original event ID and the common tip as `resulting_main`.
+For `set-aside` the outcome covers the push. After a miss only the named
+entry leaves the queue.
+
 ### A gate on top of those ahead
 
 With `figures.stack_ahead` above 0, a change that depends on asks ahead of it is gated on the

@@ -885,7 +885,7 @@ mod train {
 
     /// Play the result of a whole-train push on the primary. The preview
     /// put the candidate objects there for the gate.
-    async fn primary_train(run: &Run, members: &[Staged]) -> Result<Value> {
+    async fn primary_train(run: &Run, members: &[Staged], pushed: bool) -> Result<Value> {
         let rig = &run.fleet.rig;
         let ws = &rig.primary;
         let previous = run.fleet.on(MARK).await?;
@@ -906,6 +906,9 @@ mod train {
                 })
             })
             .collect();
+        if !pushed {
+            return Ok(mark);
+        }
         let tree = ws.run_checked(&["mktree"], None, Some(b"")).await?;
         let who = CommitIdentity {
             name: "hgl-ai lander".into(),
@@ -935,7 +938,7 @@ mod train {
         let (run, _) = repository(&["native/a", "src/b", "docs/c"], 3).await?;
         let (members, _) = run.lander.preview_train_gate("demo").await?;
         assert_eq!(members.len(), 3);
-        let mark = primary_train(&run, &members).await?;
+        let mark = primary_train(&run, &members, true).await?;
         let tip = &members[2].merge;
         let (at, _) = edit(&run.fleet, |raw| {
             raw["attempt"] =
@@ -963,6 +966,166 @@ mod train {
         assert_eq!(run.fleet.on(MAIN).await?, *tip);
         assert!(attempts(&run.fleet.rig.primary).is_empty());
         assert!(stated(&run.hub, REFUSED).is_empty());
+        // Forge can name the whole push's tip for an earlier PR. The
+        // event with that PR's own merge must stay its only one.
+        super::super::follow::told(&run.fleet, "one-push", 34, &members[0].head, tip).await?;
+        run.until(|hub| super::super::byhand::passed(hub, tip))
+            .await?;
+        assert_eq!(landings(&run.hub), [34, 35, 36]);
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    /// Restart at a saved dispatch, including when the push reply was lost.
+    async fn dispatched(pushed: bool) -> Result<(Run, Vec<Staged>)> {
+        use super::super::queue_renew::edit;
+        let (run, _) = repository(&["native/a", "src/b", "docs/c"], 3).await?;
+        let (members, _) = run.lander.preview_train_gate("demo").await?;
+        let previous = run.fleet.on(MARK).await?;
+        let mark = primary_train(&run, &members, pushed).await?;
+        let review = |pr: u64| {
+            let seat = hgl_ai_kit::hub::Seat::Worker {
+                role: "review".into(),
+                repo: "demo".into(),
+                issue: pr - 22,
+            }
+            .key()
+            .unwrap();
+            json!({"revision":31,"outcome":{"holds":{
+                "rule":"ordinary","path":"one","stages":[{"stage":"first","seq":pr,"seat":seat,
+                "family":"gemini","model":"gemini-4-neon","proof":"bridge","carry":"exact"}]
+            }}})
+        };
+        edit(&run.fleet, |raw| {
+            let prefix:Vec<_> = members.iter().enumerate().take(2)
+                .map(|(i,m)|json!({"ask":raw["asks"][i],"staged":m,"review":review(m.pr)})).collect();
+            let last = &mut raw["asks"][2];
+            last["under_way"] = json!(true);
+            last["revision"] = json!(last["revision"].as_u64().unwrap()+1);
+            let platforms = ["linux-x86_64","macos-arm64"];
+            let proofs = platforms.map(|platform|json!({"unit":"repository","platform":platform,
+                "build":201,"verdict":202,"records":{"doc.builder.build.20261222-120000-ab0001":870}}));
+            raw["attempt"] = json!({
+                "ask":last,"staged":members[2],"primary":mark["receiver"],"mark":previous,
+                "nonce":mark["nonce"],"unit":{"unit":"repository","platforms":platforms},
+                "review":review(members[2].pr),"proofs":proofs,"state":"Dispatched",
+                "train":{"attempt":mark,"prefix":prefix,"overlaps":[]}
+            });
+        }).await?;
+        Ok((run, members))
+    }
+
+    #[tokio::test]
+    async fn after_a_lost_reply_and_a_cut_between_events_the_same_reviews_finish_once() -> Result<()>
+    {
+        let (run, members) = dispatched(true).await?;
+        let h = run.fleet.hub("lander");
+        let remote = run.fleet.rig.restart().await?;
+        let mut journal = Journal::acquire(h.clone(), "demo", "restart", TTL).await?;
+        let old = run.fleet.on(MARK).await?;
+        assert!(journal.recover(&remote).await?.is_some());
+        assert_ne!(run.fleet.on(MARK).await?, old);
+        run.hub.cut(LANDED, 1);
+        assert!(journal.finish(&remote).await.is_err());
+        assert_eq!(landings(&run.hub), [34]);
+        assert_eq!(journal.queue().asks().len(), 3);
+        run.fleet.clock.advance(TTL);
+        let mut again = Journal::acquire(h, "demo", "again", TTL).await?;
+        again.finish(&run.fleet.rig.restart().await?).await?;
+        assert!(again.queue().asks().is_empty());
+        assert!(again.recover(&remote).await?.is_none());
+        assert_eq!(landings(&run.hub), [34, 35, 36]);
+        for (m, event) in members.iter().zip(stated(&run.hub, LANDED)) {
+            assert_eq!(event.body["merge"]["merge_commit"], m.merge);
+            assert_eq!(event.body["merge"]["previous_main"], m.main);
+            assert_eq!(event.body["merge"]["resulting_main"], members[2].merge);
+            assert_eq!(event.body["review"]["revision"], 31);
+            assert_eq!(event.body["review"]["stages"][0]["seq"], m.pr);
+        }
+        assert!(attempts(&run.fleet.rig.primary).is_empty());
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_aside_of_the_active_entry_decides_the_whole_train() -> Result<()> {
+        use hgl_ai_lander::overrides::{Aside, Outcome};
+        for pushed in [false, true] {
+            let (run, _) = dispatched(pushed).await?;
+            let h = run.fleet.hub("lander");
+            let remote = run.fleet.rig.restart().await?;
+            let mut journal = Journal::acquire(h.clone(), "demo", "restart", TTL).await?;
+            let record = journal.record().unwrap();
+            let ask = &record.ask;
+            let item = json!({"repo":"demo","id":ask.request,"at":ask.revision,"pr":ask.pr,"head":ask.head});
+            let named = Aside {
+                attempt: record.nonce.clone(),
+                was: run.fleet.rig.receiver.clone(),
+                receiver: run.fleet.rig.receiver.clone(),
+                outcome: Some(if pushed {
+                    Outcome::Landed
+                } else {
+                    Outcome::Missed
+                }),
+            };
+            let tail = h.stream_state("evt.>").await?;
+            let (_, aside) = journal
+                .set_aside("aside", &item, &tail, &remote, &named, &|| Ok(()))
+                .await?;
+            assert_eq!(aside["members"], json!([34, 35, 36]));
+            if pushed {
+                journal.finish(&remote).await?;
+                assert_eq!(landings(&run.hub), [34, 35, 36]);
+                assert!(journal.queue().asks().is_empty());
+            } else {
+                assert!(landings(&run.hub).is_empty());
+                let prs: Vec<_> = journal.queue().asks().iter().map(|a| a.pr).collect();
+                assert_eq!(prs, [34, 35]);
+            }
+            assert!(attempts(&run.fleet.rig.primary).is_empty());
+            run.running.stop().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_different_primary_or_a_prefix_only_cannot_settle_a_train() -> Result<()> {
+        let (run, members) = dispatched(true).await?;
+        let rig = &run.fleet.rig;
+        let remote = rig.restart().await?;
+        let mut journal = Journal::acquire(run.fleet.hub("lander"), "demo", "restart", TTL).await?;
+        let before = run.fleet.on(MARK).await?;
+        let identity = rig.primary.path().join("hooks/id");
+        std::fs::write(&identity, "a".repeat(32))?;
+        let error = journal.recover(&remote).await.unwrap_err();
+        assert!(error.to_string().contains("not bound"), "{error}");
+        assert_eq!(run.fleet.on(MARK).await?, before);
+        std::fs::write(&identity, &rig.receiver)?;
+        rig.primary
+            .run_checked(&["update-ref", MAIN, &members[0].merge], None, None)
+            .await?;
+        let error = journal.recover(&remote).await.unwrap_err();
+        assert!(error.to_string().contains("prefix"), "{error}");
+        assert!(journal.outstanding());
+        assert!(landings(&run.hub).is_empty());
+        assert!(attempts(&rig.primary).is_empty());
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_train_push_leaves_every_ask_and_a_fenced_miss() -> Result<()> {
+        let (run, members) = dispatched(false).await?;
+        let remote = run.fleet.rig.restart().await?;
+        let mut journal = Journal::acquire(run.fleet.hub("lander"), "demo", "restart", TTL).await?;
+        let before = run.fleet.on(MARK).await?;
+        assert!(journal.recover(&remote).await?.is_none());
+        assert_ne!(run.fleet.on(MARK).await?, before);
+        assert_eq!(run.fleet.on(MAIN).await?, members[0].main);
+        assert_eq!(journal.queue().asks().len(), 3);
+        assert!(journal.queue().asks().iter().all(|a| !a.under_way));
+        assert!(landings(&run.hub).is_empty());
+        assert!(attempts(&run.fleet.rig.primary).is_empty());
         run.running.stop().await?;
         Ok(())
     }

@@ -972,7 +972,9 @@ async fn own_push(hub: &dyn Hub, repo: &str, merge: &str) -> Result<bool> {
     let doc = hub.doc_get(&dispatch_key(repo)?).await?;
     Ok(doc.is_some_and(|doc| {
         let attempt = &doc.value["attempt"];
-        attempt["staged"]["merge"] == merge
+        let prefix = attempt["train"]["prefix"].as_array().into_iter().flatten();
+        (attempt["staged"]["merge"] == merge
+            || prefix.into_iter().any(|m| m["staged"]["merge"] == merge))
             && (attempt["state"] == "Dispatched" || attempt["state"] == "Landed")
     }))
 }

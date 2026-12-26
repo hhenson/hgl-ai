@@ -94,6 +94,10 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read: Option<crate::contract_read::Read>,
     pub review: Judgement,
+    /// In a train the active queue entry is the last member. The single
+    /// attempt owns every earlier entry until settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    train: Option<Box<SavedTrain>>,
     /// Of an override. Then `unit`, `proofs` and `review` state nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     over: Option<Over>,
@@ -110,11 +114,11 @@ enum State {
 
 impl Record {
     /// Check the persisted evidence without rerunning a newer policy.
-    fn valid_success(&self) -> bool {
-        if self.review.revision.is_none_or(|n| n == 0) {
+    fn valid_success(review: &Judgement) -> bool {
+        if review.revision.is_none_or(|n| n == 0) {
             return false;
         }
-        let (rule, path, stages) = match &self.review.outcome {
+        let (rule, path, stages) = match &review.outcome {
             Outcome::Holds { rule, path, stages } => (rule, path, stages),
             Outcome::Waived { tier } => return (1..=3).contains(tier),
             _ => return false,
@@ -159,7 +163,7 @@ impl Record {
     fn valid_ground(&self) -> bool {
         match &self.over {
             Some(_) => self.proofs.is_empty() && self.read.is_none(),
-            None => self.valid_proofs() && self.valid_success(),
+            None => self.valid_proofs() && Self::valid_success(&self.review),
         }
     }
 
@@ -198,7 +202,10 @@ impl Record {
                 && self.valid_ground(),
             "invalid landing record"
         );
-        self.landed()?;
+        if let Some(train) = &self.train {
+            train.validate(self)?;
+        }
+        self.events()?;
         Ok(())
     }
 }
@@ -206,10 +213,12 @@ impl Record {
 mod gate;
 mod landed;
 mod renew;
+mod train;
 pub use gate::{Asked, Gate, Work, Works};
 pub(crate) use gate::{current_visit, platforms};
 pub(crate) use landed::landed_id;
 pub(crate) use renew::{NotRenewed, Renewal, Renewed};
+use train::SavedTrain;
 
 const OTHER_PRIMARY: &str = "attempt is not bound to this primary";
 const UNSETTLED: &str = "an earlier attempt is not settled";
@@ -1327,6 +1336,12 @@ impl Journal {
         let queued = attempt.filter(|r| r.outstanding() && r.over.is_none());
         let expected = queued.map(|r| &r.ask);
         ensure!(active == expected, "attempt does not match active entry");
+        if let Some(record) = queued {
+            ensure!(
+                record.prefix().all(|p| queue.asks().contains(&p.ask)),
+                "train member changed during dispatch"
+            );
+        }
         Ok(())
     }
 
@@ -1991,7 +2006,7 @@ impl Journal {
         };
         // An override has no entry to take out, and its head no ask to fence.
         let queued = record.over.is_none();
-        let main = match remote.on_primary(&record.staged).await {
+        let main = match record.on_primary(remote).await {
             Ok(true) => "main holds",
             Ok(false) => "main does not hold",
             Err(_) => "it is not known whether main holds",
@@ -2001,7 +2016,7 @@ impl Journal {
             "{main} the landing of that attempt. Say which is right: run it again with \
              --outcome landed or --outcome missed"
         );
-        let set_aside = json!({
+        let mut set_aside = json!({
             "attempt":record.nonce,
             "was":record.primary,
             "receiver":named.receiver,
@@ -2019,6 +2034,14 @@ impl Journal {
             Some(outcome) => outcome == Said::Missed,
             None => record.state == State::Missed,
         };
+        if record.train.is_some() {
+            set_aside["members"] = json!(record.asks().map(|a| a.pr).collect::<Vec<_>>());
+            // The outcome is for the push. The drop names one entry only
+            // (override.lander.v3). After a miss the others still wait.
+            if open && missed {
+                kept.train_gate = None;
+            }
+        }
         if missed && !queued {
             self.end(&mut kept, &ask.request, Ended::SetAside).await?;
         }
@@ -2312,6 +2335,7 @@ impl Journal {
             mark,
             nonce: hub::new_id(),
             review: decision.review.clone(),
+            train: None,
             unit: decision.changed()?.clone(),
             proofs: decision.proofs(),
             read: decision.read.clone(),
@@ -2436,6 +2460,7 @@ impl Journal {
                 outcome: Outcome::Unreadable("set aside by an override".into()),
             },
             over: Some(over),
+            train: None,
             state: State::Dispatched,
         };
         record.validate(&self.repo)?;
@@ -2529,9 +2554,7 @@ impl Journal {
         };
         match record.state {
             State::Dispatched => {
-                let (_, landed) = remote
-                    .resume(&record.staged, &record.mark, &record.primary)
-                    .await?;
+                let landed = record.resolve(remote).await?;
                 let mut kept = self.kept.clone();
                 let outcome = match landed {
                     true => Some(Fate::Landed),
@@ -2544,6 +2567,9 @@ impl Journal {
                 if landed {
                     record.state = State::Landed;
                 } else {
+                    if record.train.is_some() {
+                        kept.train_gate = None;
+                    }
                     if record.over.is_none() {
                         if kept.untold.as_ref() == Some(&record.ask.request) {
                             // The fence made the miss final, so this holds also if the save
@@ -2561,7 +2587,7 @@ impl Journal {
             State::Landed => {
                 remote.bound(&record.mark).await?;
                 ensure!(
-                    remote.on_primary(&record.staged).await?,
+                    record.on_primary(remote).await?,
                     "saved landing missing from primary"
                 );
                 self.refresh().await?;
@@ -2577,11 +2603,16 @@ impl Journal {
             .await?
             .context("no landed record to finish")?
             .clone();
-        state_once(self.hub.as_ref(), record.landed()?).await?;
-        self.end_fences(record.ask.pr).await?;
-        if self.owes {
+        for event in record.events()? {
+            state_once(self.hub.as_ref(), event).await?;
+        }
+        for ask in record.asks() {
+            self.end_fences(ask.pr).await?;
+            if !self.owes {
+                continue;
+            }
             // Before the save: until then a restart does all this again.
-            let (hub, repo, ask) = (self.hub.clone(), self.repo.clone(), &record.ask);
+            let (hub, repo) = (self.hub.clone(), self.repo.clone());
             let asks = self.queue().asks().iter().chain([ask]);
             let same = asks.filter(|a| a.pr == ask.pr && a.head == ask.head);
             let requests: Vec<_> = same.map(|a| a.request.clone()).collect();
@@ -2604,9 +2635,15 @@ impl Journal {
             });
             self.end(&mut kept, &record.ask.request, landed).await?;
         } else {
+            if record.train.is_some() {
+                for member in record.prefix() {
+                    kept.queue.landed(member.ask.pr, &member.ask.head, None);
+                }
+                kept.train_gate = None;
+            }
             kept.queue.settle(&record.ask, true)?;
         }
-        kept.fences.retain(|f| f.pr != record.ask.pr);
+        kept.fences.retain(|f| !record.asks().any(|a| a.pr == f.pr));
         record.state = State::Finished;
         kept.attempt = Some(record);
         self.save(kept).await

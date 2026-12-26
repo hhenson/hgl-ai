@@ -12,6 +12,19 @@ pub(crate) fn landed_id(repo: &str, pr: u64, merge: &str) -> String {
 }
 
 impl Record {
+    pub(super) fn events(&self) -> Result<Vec<Draft>> {
+        let mut events = Vec::new();
+        for member in self.prefix() {
+            let mut body = json!({"units":[],"mark":"rules"});
+            if let Some(review) = Self::landed_review(&member.ask, &member.review)? {
+                body["review"] = review;
+            }
+            events.push(self.event(&member.ask, &member.staged, body)?);
+        }
+        events.push(self.landed()?);
+        Ok(events)
+    }
+
     pub fn landed_id(&self) -> String {
         landed_id(&self.ask.repo, self.ask.pr, &self.staged.merge)
     }
@@ -29,7 +42,7 @@ impl Record {
                 }
             }));
         }
-        let review = self.landed_review()?;
+        let review = Self::landed_review(&self.ask, &self.review)?;
         let platforms = &self.unit.platforms;
         ensure!(
             !platforms.is_empty()
@@ -54,11 +67,14 @@ impl Record {
     }
 
     /// The event with this body, and the merge.
-    fn stated(&self, mut body: Value) -> Result<Draft> {
-        let s = &self.staged;
+    fn stated(&self, body: Value) -> Result<Draft> {
+        self.event(&self.ask, &self.staged, body)
+    }
+
+    fn event(&self, ask: &super::LandAsk, s: &super::Staged, mut body: Value) -> Result<Draft> {
         body["merge"] = json!({
             "merge_commit":s.merge,
-            "resulting_main":s.merge,
+            "resulting_main":self.staged.merge,
             "previous_main":s.main
         });
         ensure!(
@@ -66,13 +82,13 @@ impl Record {
             "invalid landed event"
         );
         Ok(Draft::new("evt.lander.landed", body)
-            .id(self.landed_id())
-            .about(self.ask.about()))
+            .id(landed_id(&ask.repo, ask.pr, &s.merge))
+            .about(ask.about()))
     }
 
     /// `None`: the landing settings waived it, so the event has none.
-    fn landed_review(&self) -> Result<Option<Value>> {
-        let (rule, path, stages) = match &self.review.outcome {
+    fn landed_review(ask: &super::LandAsk, review: &super::Judgement) -> Result<Option<Value>> {
+        let (rule, path, stages) = match &review.outcome {
             Outcome::Holds { rule, path, stages } => (rule, path, stages),
             Outcome::Waived { .. } => return Ok(None),
             _ => anyhow::bail!("missing saved judgement"),
@@ -83,7 +99,7 @@ impl Record {
             ensure!(
                 matches!(&seat,Seat::Worker{role,repo,issue} if
                     (role=="review" || role.starts_with("review-")) &&
-                    *repo==self.ask.repo && *issue==self.ask.task())
+                    *repo==ask.repo && *issue==ask.task())
                     && t.proof == crate::review_facts::Proof::Bridge,
                 "invalid saved reviewer"
             );
@@ -92,7 +108,7 @@ impl Record {
             taken.push(stage);
         }
         Ok(Some(json!({
-            "revision":self.review.revision,
+            "revision":review.revision,
             "rule":rule,
             "path":path,
             "stages":taken
@@ -126,6 +142,7 @@ mod tests {
         let id = "0123456789abcdef".repeat(2);
         let record = Record {
             nonce: id.clone(),
+            train: None,
             ask,
             staged: Staged {
                 pr: 1_234_567,
@@ -184,6 +201,7 @@ mod tests {
         let head = expected.env.about.as_ref().unwrap().head.clone().unwrap();
         let mut record = Record {
             nonce: "n-0001".into(),
+            train: None,
             ask: LandAsk {
                 repo: "demo".into(),
                 pr: 34,

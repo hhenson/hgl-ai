@@ -565,6 +565,42 @@ impl Remotes {
         Ok((new_mark, self.on_primary(staged).await?))
     }
 
+    /// Fence any late train push first, including after a lost reply to a
+    /// previous fence. Only the direct successor could have used this mark.
+    pub(crate) async fn fence_train(&self, previous: &str, train: &Train) -> Result<bool> {
+        self.require(&train.receiver).await?;
+        let current = self.bound(previous).await?;
+        let fence = self
+            .advance_from(&train.receiver, &current, &|| Ok(()))
+            .await?;
+        let range = format!("{previous}..{fence}");
+        let args = ["log", "--first-parent", "--reverse", "--format=%H", &range];
+        let commits = self.ws.run_checked(&args, None, None).await?;
+        let next = commits.lines().next().context("missing train fence")?;
+        ensure!(
+            full_head(next) && self.ws.parents_of(next).await? == [previous],
+            "invalid train mark chain"
+        );
+        let message = self
+            .ws
+            .run_checked(
+                &["show", "-s", "--no-notes", "--format=%B", next],
+                None,
+                None,
+            )
+            .await?;
+        match Mark::read(&message)? {
+            Mark::Train(found) if found.nonce == train.nonce => {
+                ensure!(
+                    found == *train,
+                    "accepted train differs from saved decision"
+                );
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     pub(crate) async fn matches_merge(
         &self,
         merge: &str,
