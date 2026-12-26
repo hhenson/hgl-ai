@@ -1642,3 +1642,10 @@ test("landed rows carry their formatted cost or token totals where recorded", ()
     else process.env.TZ = zone;
   }
 });
+
+test("machines show both queues during a slot decrease, even without load", () => {
+  const row = {host:"a", used:3, waiting:1, in_force:{figures:{slots:2, step_jobs:8}}};
+  const [m] = model.machines({"doc.builder.resources.a":row, "doc.tester.resources.a":row}, NOW);
+  assert.deepEqual(m.resources, ["builder","tester"].map(unit => ({unit, slots:2, used:3, waiting:1, jobs:8})));
+  assert.equal(m.loads, "");
+});
