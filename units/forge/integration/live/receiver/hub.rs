@@ -318,7 +318,7 @@ async fn a_refusal_states_the_attempt_and_the_place_that_the_hub_passed() {
     let mut visit = attempt(Some(good.clone()));
     visit.land.as_mut().unwrap().visit = "0".repeat(64);
     let mut version = attempt(Some(good.clone()));
-    version.v = 2;
+    version.v = 3;
     let mut bare = attempt(Some(good));
     bare.land.as_mut().unwrap().evidence = None;
     for (stated, why) in [
