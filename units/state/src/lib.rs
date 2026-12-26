@@ -700,14 +700,18 @@ impl Picture {
         // NOTE has one stream across all tasks. An ID can be admitted
         // before its place is known, so check both identities independently.
         let mut places = BTreeSet::new();
+        let mut retry_origin = None;
         for note in &mut notes {
             let id = text(&note["id"]);
             let delivery = self.deliveries.get(id);
-            // A saved distil retry shares the first turn's NOTE evidence.
+            // A retry can take part of one saved row. Every note must come
+            // from that first turn, even when other notes are still waiting.
+            let origin = delivery.and_then(|d| d.retry_origin(e));
+            if *retry_origin.get_or_insert(origin) != origin {
+                return None;
+            }
             if let Some((key, evidence)) = self.inbox.get(id) {
-                if task.is_some()
-                    || (*key != turn_key(e) && !delivery.is_some_and(|d| d.allows_retry(e)))
-                {
+                if task.is_some() || (*key != turn_key(e) && origin.is_none()) {
                     return None;
                 }
                 evidence.complete(note)?;

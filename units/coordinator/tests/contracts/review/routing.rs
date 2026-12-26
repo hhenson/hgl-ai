@@ -173,6 +173,36 @@ async fn setup_unopened(
     (p, unit, ctx)
 }
 
+/// A task whose worker is bound and has no pull request yet. The hub's own
+/// EVT places lie after those of the setup.
+async fn coding() -> (Player, UnitToml, Ctx) {
+    let (p, unit, ctx) = setup_unopened(19, true, None, Some(writer(3))).await;
+    upgrade(&p, 20);
+    (p, unit, ctx)
+}
+
+fn controller_seat(name: &str) -> Value {
+    json!({"name":name,"role":"controller","account":"claude-a","model":"claude-opus-5-5"})
+}
+
+fn set_controllers(rules: &mut Value, seats: usize) {
+    let list = rules["seat"].as_array_mut().unwrap();
+    list.retain(|s| s["role"] != "controller");
+    for n in 0..seats {
+        list.push(controller_seat(&format!("controller-{n}")));
+    }
+}
+
+fn change_controllers(rules: &mut Value, change: &str) {
+    let list = rules["seat"].as_array_mut().unwrap();
+    if change != "two" {
+        list.retain(|s| s["role"] != "controller");
+    }
+    if change != "removed" {
+        list.push(controller_seat("controller-2"));
+    }
+}
+
 /// Rules under which N alone limits the tasks in hand, and a mix that offers
 /// an implementor.
 async fn counts(p: &Player, n: u64) {
@@ -786,16 +816,7 @@ async fn a_pending_review_escalation_sends_once_unless_overtaken_or_ended() {
         let (mut p, unit, ctx, m) = setup_route(19, true, false).await;
         revise(&p, "rules", "doc.rules.rules", |r| {
             r["mix"][0]["models"].as_array_mut().unwrap().truncate(2);
-            let list = r["seat"].as_array_mut().unwrap();
-            list.retain(|s| s["role"] != "controller");
-            for n in 0..seats {
-                list.push(json!({
-                    "name": format!("controller-{n}"),
-                    "role": "controller",
-                    "account": "claude-a",
-                    "model": "claude-opus-5-5"
-                }));
-            }
+            set_controllers(r, seats);
         })
         .await;
         play(&ctx, &m).await;

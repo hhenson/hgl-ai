@@ -4514,44 +4514,47 @@ async fn taskless_end_uses_the_matching_seat_and_turn_after_restart() {
     }
 }
 
-#[tokio::test]
-async fn taskless_distil_retry_restores_the_seat_after_restart() {
-    let (_, c) = context();
-    let p = Projector::default();
-    let key = "seat.control.architect";
-    let seat = json!({"kind":"control","name":"architect"});
+fn architect_distil_start() -> Value {
     let mut first = inbox_turn("started");
     first["env"]["v"] = json!(3);
     first["env"]["seat"] = json!("architect");
     first["env"]["role"] = json!("architect");
     first["body"]["role"] = json!("architect");
-    first["body"]["seat"] = seat.clone();
+    first["body"]["seat"] = json!({"kind":"control","name":"architect"});
     first["body"]["note"]["kind"] = json!("distil");
     for note in first["body"]["notes"].as_array_mut().unwrap() {
         note["kind"] = json!("distil");
     }
+    first
+}
 
-    for (i, note) in first["body"]["notes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .enumerate()
-    {
+async fn fail_distil_turn(p: &Projector, c: &Ctx, start: &Value, mut place: u64) {
+    for note in start["body"]["notes"].as_array().unwrap() {
         let mut notice = example("evt.bridge.note.v1", "ended-turn");
         notice["env"].as_object_mut().unwrap().remove("about");
         notice["body"] = json!({
             "note":note["id"], "kind":"note.distil", "sender":"designer",
-            "seat":seat, "state":"ended", "end":"turn", "turn":first["body"]["id"]
+            "seat":start["body"]["seat"], "state":"ended", "end":"turn", "turn":start["body"]["id"]
         });
-        apply(&p, &c, notice, 1 + i as u64).await;
+        apply(p, c, notice, place).await;
+        place += 1;
     }
-    apply(&p, &c, first.clone(), 3).await;
-    let mut failed = first.clone();
+    apply(p, c, start.clone(), place).await;
+    let mut failed = start.clone();
     failed["body"]["phase"] = json!("failed");
     failed["body"]["outcome"] = json!("failed");
     failed["body"]["ending"] = json!({"kind":"crashed","exit":1});
-    failed["body"]["ended_at"] = json!("20261219T083100Z");
-    apply(&p, &c, failed, 4).await;
+    failed["body"]["ended_at"] = start["body"]["started_at"].clone();
+    apply(p, c, failed, place + 1).await;
+}
+
+#[tokio::test]
+async fn taskless_distil_retry_restores_the_seat_after_restart() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let key = "seat.control.architect";
+    let first = architect_distil_start();
+    fail_distil_turn(&p, &c, &first, 1).await;
     assert_eq!(get(&c, key).await["state"], "idle");
     drop(p);
 
@@ -4587,6 +4590,40 @@ async fn taskless_distil_retry_restores_the_seat_after_restart() {
         replay.handle(&c, &msg(retry, 7)).await,
         Handled::Refused(_)
     ));
+}
+
+#[tokio::test]
+async fn taskless_distil_retry_takes_a_subset_of_one_failed_turn() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let first = architect_distil_start();
+    fail_distil_turn(&p, &c, &first, 1).await;
+    let mut other = first.clone();
+    other["body"]["id"] = json!("20261219T083100Z-host-a-architect-2");
+    other["body"]["started_at"] = json!("20261219T083100Z");
+    other["body"]["note"]["seq"] = json!(115925);
+    other["body"]["notes"][0]["id"] = json!("other-first");
+    other["body"]["notes"][0]["seq"] = json!(115925);
+    other["body"]["notes"][1]["id"] = json!("other-second");
+    other["body"]["notes"][1]["seq"] = json!(115926);
+    fail_distil_turn(&p, &c, &other, 5).await;
+
+    let mut retry = first;
+    retry["body"]["id"] = json!("20261219T083200Z-host-a-architect-3");
+    retry["body"]["started_at"] = json!("20261219T083200Z");
+    let mut fresh = other["body"]["notes"][0].clone();
+    fresh["id"] = json!("fresh");
+    fresh["seq"] = json!(115927);
+    for companion in [other["body"]["notes"][0].clone(), fresh] {
+        let mut mixed = retry.clone();
+        mixed["body"]["notes"][1] = companion;
+        assert!(matches!(
+            p.handle(&c, &msg(mixed, 9)).await,
+            Handled::Refused(_)
+        ));
+    }
+    retry["body"]["notes"].as_array_mut().unwrap().truncate(1);
+    apply(&p, &c, retry, 9).await;
 }
 
 #[tokio::test]

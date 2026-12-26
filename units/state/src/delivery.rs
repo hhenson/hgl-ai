@@ -27,20 +27,21 @@ enum DistilRetry {
 }
 
 impl Delivery {
-    pub(super) fn allows_retry(&self, e: &Event) -> bool {
+    pub(super) fn retry_origin(&self, e: &Event) -> Option<&str> {
+        let first = self.turn.as_deref()?;
         if e.kind != "evt.bridge.turn"
             || e.task().is_some()
             || e.b["seat"]["kind"] != "control"
             || e.b["role"] == "deputy"
             || self.seat != note_address(&e.b["seat"])
-            || self.turn.as_ref().is_none_or(|turn| e.b["id"] == *turn)
+            || e.b["id"] == first
         {
-            return false;
+            return None;
         }
         match &self.retry {
-            Some(DistilRetry::Available) => e.b["phase"] == "started",
-            Some(DistilRetry::Started(turn)) => e.b["id"] == *turn,
-            _ => false,
+            Some(DistilRetry::Available) if e.b["phase"] == "started" => Some(first),
+            Some(DistilRetry::Started(turn)) if e.b["id"] == *turn => Some(first),
+            _ => None,
         }
     }
 
@@ -48,7 +49,7 @@ impl Delivery {
         let id = text(&e.b["id"]);
         // The bridge keeps the first turn as the note's sole delivery end.
         // Its saved retry row and forge writes are private to the bridge.
-        if self.allows_retry(e) {
+        if self.retry_origin(e).is_some() {
             self.retry = Some(DistilRetry::Started(id.into()));
             return;
         }
@@ -78,7 +79,8 @@ impl Delivery {
         if self.dropped
             || self.seat != note_address(&e.b["seat"])
             || (e.b["seat"]["kind"] == "topic" && self.task.is_none())
-            || (self.turn.as_ref().is_some_and(|turn| e.b["id"] != *turn) && !self.allows_retry(e))
+            || (self.turn.as_ref().is_some_and(|turn| e.b["id"] != *turn)
+                && self.retry_origin(e).is_none())
         {
             return None;
         }
