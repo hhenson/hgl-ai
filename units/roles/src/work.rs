@@ -3950,9 +3950,11 @@ enum SwapPoint<'a> {
 }
 
 #[cfg(test)]
+type SwapHook = Option<Box<dyn FnMut(SwapPoint<'_>)>>;
+
+#[cfg(test)]
 thread_local! {
-    static ON_SWAP: std::cell::RefCell<Option<Box<dyn FnMut(SwapPoint<'_>)>>> =
-        const { std::cell::RefCell::new(None) };
+    static ON_SWAP: std::cell::RefCell<SwapHook> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
