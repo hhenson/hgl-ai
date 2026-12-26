@@ -1,0 +1,23 @@
+{
+  "repo": "demo",
+  "issue": 55,
+  "folded": {
+    "place": 101,
+    "id": "coord-pause-55"
+  },
+  "rows": [
+    {
+      "place": 101,
+      "id": "coord-pause-55",
+      "at": "20261226T060000Z",
+      "kind": "evt.coordinator.decision",
+      "state": "WAITING",
+      "change": {
+        "from": "QUEUED",
+        "to": "WAITING",
+        "for": "room",
+        "paused": true
+      }
+    }
+  ]
+}

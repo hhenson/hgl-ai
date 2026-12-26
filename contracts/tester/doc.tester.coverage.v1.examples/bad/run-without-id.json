@@ -13,11 +13,10 @@
       "not_after": "20261226T060500Z"
     }
   },
-  "host": "test-a",
-  "state": "queued",
+  "repo": "demo",
+  "platform": "linux-x86_64",
+  "recipes_checked": 1,
   "runs": [
-    {
-      "repo": "demo"
-    }
+    {}
   ]
 }
