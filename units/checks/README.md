@@ -237,6 +237,11 @@ fixture. `ci/v3-gate.sh` runs the four commands, and `tests/gate.rs` proves from
 gate (hgl-ai#2438) that each compatibility rule and the literals rule rejects its case
 and that a clean control passes.
 
+The checks unit's compile step runs the same four commands with its freshly built
+binary over the whole checkout before packing it. This lets a checks-only change
+fail its own gate when a changed rule refuses a file already in another unit.
+The change and contract comparisons use the builder's prepared base when supplied.
+
 Copied, not linked, from v2 at `96f595fd1f04a002f9e6fa3b825232375ef8ba10` (the same
 files at `98ba2a9c4`, the newest commit that touches them), as the "Source in v2" table
 of hgl-ai#2389 gives it; each module's doc names its source. Nothing here links a crate

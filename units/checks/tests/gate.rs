@@ -35,6 +35,7 @@ fn corp_host() -> String {
 /// The gate and its list, embedded: a tester has no checkout.
 const GATE: &str = include_str!("../../../ci/v3-gate.sh");
 const HUB_UNITS: &str = include_str!("../../../ci/v3-hub-units.txt");
+const PACK_GATE: &str = include_str!("../gate.sh");
 
 fn lock(packages: &[(&str, &str)]) -> String {
     let mut text = String::from("version = 4\n");
@@ -255,6 +256,42 @@ fn the_gate_runs_the_four_commands_of_the_unit() {
             .collect::<Vec<_>>(),
         ["contracts", "units", "literals"],
         "{log}"
+    );
+}
+
+#[test]
+fn a_checks_only_change_is_gated_against_another_units_files() {
+    let gate = Gate::new();
+    let run = |base: &str| {
+        Command::new("sh")
+            .arg("gate.sh")
+            .arg(support::binary())
+            .current_dir(gate.root.join("units/checks"))
+            .env("HGL_AI_BASE_SHA", base)
+            .output()
+            .unwrap()
+    };
+    let base = gate.repo.rev("HEAD");
+    gate.change(&[("units/checks/gate.sh", PACK_GATE)]);
+    let out = run(&base);
+    assert!(out.status.success(), "{out:?}");
+
+    // The candidate's binary rejects this lock entry, which is already in the base.
+    let lockfile = "units/tree/Cargo.lock";
+    gate.change(&[(lockfile, &lock(&[("serde", "1.0.1")]))]);
+    let base = gate.repo.rev("HEAD");
+    gate.change(&[("units/checks/src/lib.rs", "// changed checks\n")]);
+    let out = run(&base);
+    let all = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(3), "{all}");
+    assert!(
+        all.lines()
+            .any(|line| line.starts_with(lockfile) && line.contains(": lock-source: ")),
+        "{all}"
     );
 }
 

@@ -11,6 +11,9 @@ build() {
         { cat "$work/built"; exit 1; }
 }
 build build --release --bins
+checks=$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "hgl-ai-checks")
+    | .executable // empty' "$work/built")
+sh gate.sh "$checks" >&2
 cat "$work/built" > "$work/messages"
 # Without debug data: with it the tests can be larger than the 256 MiB that the builder
 # keeps, and it leaves a larger file out (hgl-ai#3891).
