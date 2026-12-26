@@ -33,10 +33,10 @@ pub(crate) struct Read {
     ended: u64,
 }
 
-/// Where the head's present visit begins on EVT.
+/// Where the head's present visit begins on EVT, for the designer's read.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Present {
-    /// Evidence counts only after this place.
+    /// The request and the read that answers it count only after this place.
     pub after: u64,
     /// The first place that is proved to be of this visit. What rests on an
     /// earlier one can be of an earlier visit.
@@ -46,11 +46,13 @@ pub(crate) struct Present {
 impl Present {
     /// By the newest push that the events show, also one to the same commit, and
     /// by the receiver's word. The two are not joined: neither names the other, so
-    /// a push told of before the lander saw the visit does not prove it.
+    /// a push told of before the lander saw a later visit does not prove it. Of the
+    /// first visit that the lander saw (`began == 0`), the events alone decide.
     pub fn of(seen: &Seen, asked: Option<&Asked>) -> Self {
+        let later = asked.filter(|a| a.began > 0);
         Self {
-            after: seen.after.max(asked.map_or(0, |a| a.after)),
-            began: seen.after.max(asked.map_or(0, |a| a.began)),
+            after: seen.after.max(later.map_or(0, |a| a.after)),
+            began: seen.after.max(later.map_or(0, |a| a.began)),
         }
     }
 }
@@ -183,8 +185,7 @@ pub(crate) fn check(
     let what = if contract { "contract" } else { "change" };
     // The newest: a later request of this visit replaces the earlier. One whose
     // note went out in an earlier visit can be put on record in this one, so its
-    // trigger has to be proved of this one. `after` is too late for that: the lander
-    // can see the first visit later than the coordinator.
+    // trigger has to be proved of this one.
     let present = || {
         let all = originals.iter().copied();
         all.filter(move |m| m.place.seq > after)
@@ -859,6 +860,65 @@ mod tests {
         judged(&events, 6).unwrap();
         // What was said by then still does not count.
         judged(&events, 10).unwrap_err();
+    }
+
+    /// hgl-ai#5682: on a first visit the coordinator can ask for (and the designer
+    /// can complete) the read before the lander notes the visit. On a later visit
+    /// that request does not count.
+    #[test]
+    fn a_first_visit_counts_a_request_before_after_and_a_later_visit_does_not() {
+        let (head, main) = ("a".repeat(40), "b".repeat(40));
+        let t = target(&head, &main);
+        let events = read(&head);
+        let originals = sorted(&events);
+        let seen = |after| Seen {
+            high: crate::risk::Issues::new(),
+            stay: crate::risk::Stay::Opened,
+            after,
+        };
+        let visit = |after, first| Asked {
+            receiver: "e".repeat(32),
+            visit: "d".repeat(64),
+            facts: "f".repeat(64),
+            issues: vec![],
+            after,
+            began: if first { 0 } else { after + 1 },
+        };
+        let run = |p| check(t, &originals, p, Some("designer"), true, |_, _| false);
+        // Request at EVT 7, read ends at EVT 11; lander noted the visit at EVT 12.
+        let first = Present::of(&seen(0), Some(&visit(12, true)));
+        assert_eq!((first.after, first.began), (0, 0));
+        let done = run(first).unwrap();
+        assert_eq!(done.asked, 7);
+        // A push before the request still lets it count; one at or after it does not.
+        assert!(run(Present::of(&seen(5), Some(&visit(12, true)))).is_ok());
+        assert!(run(Present::of(&seen(7), Some(&visit(12, true)))).is_err());
+        // On a later visit the same request before `after` is refused.
+        let later = Present::of(&seen(0), Some(&visit(12, false)));
+        assert_eq!((later.after, later.began), (12, 13));
+        let e = run(later).unwrap_err().to_string();
+        let want = "the one at EVT 7 is from before the branch's present visit, \
+                    which counts after EVT 12";
+        assert!(e.contains(want), "{e}");
+        // On a first visit a review started after the read (EVT 13) and received after
+        // `asked.after` (EVT 14) is not marked early when `asked.after` is EVT 13.
+        let receipt = Receipt {
+            seq: 14,
+            seat: "worker.review.demo.12".into(),
+            family: "gemini".into(),
+            model: "gemini-4-neon".into(),
+            effort: Fact::Unknown("not recorded".into()),
+            runtime: Fact::Unknown("not recorded".into()),
+            verdict: "clean".into(),
+            proof: ProofFact::Proven {
+                kind: Proof::Bridge,
+                note: None,
+            },
+            main: MainFact::Current,
+            carry: Carry::Exact,
+        };
+        let first_late = Present::of(&seen(0), Some(&visit(13, true)));
+        assert!(early(t, &originals, first_late.after, &done, &[receipt]).is_empty());
     }
 
     /// The rules can name another designer, two or none while the gate runs.

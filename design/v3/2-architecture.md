@@ -9,13 +9,15 @@ and the layers of context. The fleet seen by task: asked by the owner, 2026-12-1
 The chat, agreed by the owner on 2026-12-23 (hgl-ai#3857), is written in: the **deputy**, the
 role that answers the owner, unit **owner** carrying out an act, and the owner's preferences in
 the rules document in place of the layers ([page 9](9-chat.md)).
+The **integration** unit, agreed by the owner on 2026-12-25 (hgl-ai#3932, q-d223602b), is
+written in.
 
 v3 starts from [`design/`](../README.md). The picture below is the system diagram of
 `design/3-architecture.md` drawn again. Its thirteen boxes of ours are all here, each as a
-unit, and thirteen units are added. Ten boxes keep the job `design/` gives them; the
-landing box, the seats box and the builder box change within. Eleven of the thirteen
-added units are work that `design/` describes inside a component page; only **kit** and
-**checks** are new.
+unit, and fourteen units are added. Ten boxes keep the job `design/` gives them; the
+landing box, the seats box and the builder box change within. Eleven of the fourteen
+added units are work that `design/` describes inside a component page; only **kit**,
+**checks** and **integration** are new.
 [Page 7](7-from-design.md) reads every feature of `design/` against v3.
 
 ## The rules of v3
@@ -66,6 +68,7 @@ flowchart TB
 
     Hub[(Hub<br/>NATS JetStream)]:::tool
     Forge[(Forge<br/>Forgejo)]:::tool
+    Integration[integration<br/>integration tier, hub host]
 
     subgraph Work["Work, build and test hosts: Linux, macOS, Windows"]
         Bridge[bridge<br/>delivers notes, runs seats and workers]
@@ -109,6 +112,7 @@ flowchart TB
     Hub <--> Bridge
     Hub <--> Builder
     Hub <--> Tester
+    Hub <--> Integration
     Hub <--> Deploy
     Bridge -- "runs, and sends on its checked messages" --> Roles
     Roles -- "runs" --> Seats
@@ -125,6 +129,7 @@ flowchart TB
     Adaptor <-->|"API, webhooks"| Forge
     Roles -- "git push" --> Forge
     Builder -- "git fetch" --> Forge
+    Integration -- "git fetch" --> Forge
     Lander -- "git: merge to main" --> Forge
     Release <-- "a release out, issues in" --> GitHub
     Deploy -- "installs a unit's version" --> Work
@@ -180,6 +185,7 @@ That is the whole build-time graph. Its depth is two, for every unit.
 | **cap** | Runs a command under memory and time limits and a sandbox. | Nothing. | Every work, build and test host. |
 | **builder** | Builds one tree and says whether it built. | Build results, build records, logs, artifacts. | Every work host and every build host. |
 | **tester** | Tests what was built, on its artifacts, and states the result. | Verdicts, test records, logs. | Every host that tests: a work host, a build host, or one kept for tests. |
+| **integration** | Runs, each night and before a release, the tests that the tester's sandbox cannot. | What each such run gave. | Hub host, in a login of its own. |
 | **deploy** | Decides and applies which version of each unit runs on each host. | The release set. Installed versions. | Hub host, and an agent on every host. |
 | **install** | Sets a host up once, and runs `doctor`. | Accounts, service units and credentials on a host. | Every host. |
 | **release** | Keeps the public face on GitHub: a release goes out, and what the public opens there comes in. | The public face. The release list. | Hub host. |
@@ -688,7 +694,7 @@ This table is against the code, not against `design/`. The code has not converge
 
 | Today | v3 |
 | --- | --- |
-| 26 crates in one workspace, one lock file, one version. | 26 units, counting the seat adaptors as one, each with its own manifest, lock file and version. No workspace over them. |
+| 26 crates in one workspace, one lock file, one version. | 27 units, counting the seat adaptors as one, each with its own manifest, lock file and version. No workspace over them. |
 | One binary holds every service and command. | One artifact for each unit. `hgl-ai` is a small front that hands over to them. |
 | Units meet in Rust types: `proto`, `config`, `bus`. | Units meet in contracts: schemas with examples. Each unit keeps its own types for the messages it uses. |
 | Every service's settings are in one crate, and fleet rules are in host files and in code. | A unit reads its own settings table. Fleet rules are in the rules document. |
@@ -716,6 +722,7 @@ pages, now that the owner has agreed the architecture.
 | scheduler, watcher, usage, owner, notifier, console, slack | `bus` (scheduler), `watchers`, `usage`, `owner`, `notify`, `console`, `slack` |
 | bridge, roles, seat adaptors, tree, cap | `bridge`, `roles`, `seats`, `tree`, `cap`, `seatbelt` |
 | builder, tester | `build`, `build-client`, `lan` |
+| integration | New. Today: the nightly and release integration steps in `ci`. |
 | deploy, install, release | `install`, `release`, `packaging/` |
 | cli | `hgl-ai` |
 | checks | `ci` |

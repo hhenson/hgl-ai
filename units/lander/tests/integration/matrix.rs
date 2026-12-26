@@ -767,6 +767,52 @@ async fn a_read_asked_for_before_this_visit_was_seen_does_not_count() -> Result<
     Ok(())
 }
 
+/// hgl-ai#5682: the coordinator asks for the read on a new PR before the lander
+/// notes its visit. On a first visit that request and read count; on a later
+/// visit they do not.
+#[tokio::test]
+async fn a_first_visit_counts_a_read_from_before_the_lander_noted_the_visit() -> Result<()> {
+    for first in [true, false] {
+        let rig = rig(&["contracts/b.json"]).await?;
+        let (fleet, hub) = set_up(rig, &rows(""), Work::Pass).await?;
+        install_checks(&fleet)?;
+        designers(&fleet, &["designer"]).await?;
+        let facts = fleet.facts().await?;
+        fleet.publish(&facts).await?;
+        let own = fleet.hub("lander");
+        let trigger = own.events_tail().await?.seq;
+        ask_read(&fleet, trigger).await?;
+        let asked_at = own.events_tail().await?.seq;
+        read(&fleet).await?;
+        let after = own.events_tail().await?.seq;
+        let mut doc = own.doc_get(VISITS).await?.unwrap();
+        doc.value["seen"]["34"]["after"] = json!(after);
+        doc.value["seen"]["34"]["first"] = json!(first);
+        own.doc_update(VISITS, doc.value, doc.revision).await?;
+        review_again(&fleet, &facts).await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        let reply = fleet.ask("coordinator", fleet.landing()).await?;
+        assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+        let old = format!(
+            "the one at EVT {asked_at} is from before the branch's present visit, \
+             which counts after EVT {after}"
+        );
+        until(&lander, &hub, |hub| {
+            landed(hub) || ended(hub) || says(hub, 1, &old)
+        })
+        .await;
+        assert!(stated(&hub, REFUSED).is_empty());
+        assert_eq!((landed(&hub), says(&hub, 1, &old)), (first, !first));
+        if first {
+            binds_the_read(&fleet).await?;
+        } else {
+            assert!(asked(&fleet).is_empty());
+        }
+        running.stop().await?;
+    }
+    Ok(())
+}
+
 fn who(name: &str, email: &str) -> CommitIdentity {
     CommitIdentity {
         name: name.into(),
