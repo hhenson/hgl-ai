@@ -1,7 +1,7 @@
 //! v2 admission, recovery and publication cases on the scripted hub.
 use super::*;
 mod askers;
-mod faulty;
+pub(super) mod faulty;
 mod finishing;
 mod full_hub;
 mod hosts;
@@ -9,7 +9,7 @@ mod serving;
 use futures::FutureExt;
 use hgl_ai_kit::hub::memory::MemoryHub;
 
-const FIRST: &str = "20261218-163500-4c2a19";
+pub(super) const FIRST: &str = "20261218-163500-4c2a19";
 const SECOND: &str = "20261218-163500-4c2a20";
 const THIRD: &str = "20261218-163500-4c2a21";
 const CLAIM: &str = "doc.builder.admit.inputs";
@@ -22,7 +22,7 @@ fn record(id: &str, status: &str) -> Value {
 fn hub() -> (MemoryHub, Bus) {
     on(MemoryHub::scripted().0)
 }
-fn on(hub: MemoryHub) -> (MemoryHub, Bus) {
+pub(super) fn on(hub: MemoryHub) -> (MemoryHub, Bus) {
     hub.rights(&crate::rights(false));
     let client = Arc::new(hub.connect("builder"));
     (hub, client)
@@ -169,7 +169,7 @@ async fn a_waiting_follower_leaves_a_queued_leader_at_a_stop_and_keeps_a_running
     }
 }
 
-async fn worker(root: &std::path::Path) -> Worker {
+pub(super) async fn worker(root: &std::path::Path) -> Worker {
     let mut cfg: crate::lane::Settings = serde_json::from_value(json!({
         "host":"host-a", "root":root, "tree":"unused", "checks":"unused", "toolchain":"example"
     }))
@@ -1292,7 +1292,7 @@ async fn a_finished_id_is_not_replayed_for_another_request() {
     assert!(memory.stored().is_empty());
 }
 
-async fn log_fixture(root: &std::path::Path, h: &dyn Hub, bytes: &[u8]) -> Worker {
+pub(super) async fn log_fixture(root: &std::path::Path, h: &dyn Hub, bytes: &[u8]) -> Worker {
     let worker = worker(root).await;
     let mut row = record(FIRST, "pass");
     // Synthetic packing has no separate log.

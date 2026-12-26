@@ -338,6 +338,7 @@ pub(crate) async fn serve(
         if let Some(ended) = requests_ended {
             return ended;
         }
+        worker.resume_piece_cleanup(h.clone());
         unit.begin(Builder::new(contracts, worker.clone()));
         if !worker.is_closing() {
             open.send_replace(true);

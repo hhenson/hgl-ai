@@ -325,10 +325,42 @@ impl Unit for Builder {
         if let Err(e) = self.check(m) {
             return Reply::refused(e.to_string());
         }
+        if m.env.kind == "req.builder.artifact" && m.env.reply.is_some() {
+            // Serve through answer(), where a hub fault can leave the delivery unsettled.
+            return Reply::accepted();
+        }
         self.jobs
             .request(ctx.hub.clone(), m)
             .await
             .unwrap_or_else(|e| Reply::refused(e.to_string()))
+    }
+    fn late_request(&self, m: &Message) -> Option<Reply> {
+        (m.env.kind == "req.builder.artifact"
+            && m.env.reply.is_some()
+            && m.body["taken"].is_string()
+            && self.check(m).is_ok())
+        .then(Reply::accepted)
+    }
+    async fn answer_or_later(
+        &self,
+        ctx: &Ctx,
+        m: &Message,
+        reply: Reply,
+    ) -> hgl_ai_kit::hub::Result<bool> {
+        let reply =
+            if m.env.kind == "req.builder.artifact" && reply.state == hgl_ai_kit::State::Accepted {
+                match self.jobs.request(ctx.hub.clone(), m).await {
+                    Ok(reply) => reply,
+                    Err(error) if is_away(&error) => return Ok(false),
+                    Err(error) => Reply::refused(error.to_string()),
+                }
+            } else {
+                reply
+            };
+        match self.jobs.answer_piece(&ctx.hub, m, reply).await {
+            Err(HubError::Unreachable { .. }) if m.env.kind == "req.builder.artifact" => Ok(false),
+            result => result.map(|()| true),
+        }
     }
     async fn way(&self, ctx: &Ctx, m: &Message, ov: &Override) -> WayOutcome {
         if let Err(e) = self.check(m) {
@@ -2200,8 +2232,10 @@ impl Worker {
             }
             "req.builder.log" | "req.builder.artifact" => {
                 self.owner_here(h.as_ref(), m).await?;
-                if m.env.kind == "req.builder.artifact" {
-                    self.piece_asked(&h, m);
+                if m.env.kind == "req.builder.artifact"
+                    && let Some(reply) = self.piece_asked(&h, m).await?
+                {
+                    return Ok(reply);
                 }
                 self.read(h.as_ref(), m).await
             }
