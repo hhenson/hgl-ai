@@ -703,8 +703,19 @@ while line 2 reports the standalone review.
 For a single repository target the gate preview keeps the tip under
 `refs/landing/ahead/`. It checks that the comparison from published main
 covers every member path, then asks once per platform. Later arrivals wait
-in the next train. Save the builder's answers separately from the gate
-identity so a restart or queue repair keeps the accepted work.
+in the next train. The journal saves each request before sending and
+the reply separately. A main move waits for the old builds and release
+tests, including automatic retries, before gating the restacked tip.
+A withdrawal can stop that work. Later arrivals stay behind the survivors.
+
+A failed step naming one member's unit or crate, or a test naming its
+changed file, returns that ask with the failing build or test ID. Shared
+or unknown ownership starts a search. The journal pins the full group,
+the passing and failing prefix lengths and the failed work revisions.
+The gate tests a prefix halfway between those bounds against published
+main. A probe never lands. Once the bounds differ by one, the lander
+returns that member and gates the survivors together. A changed base,
+visit or membership invalidates the search.
 
 The gate preview stops with the pass pinned. An integration test can
 also exercise dispatch against a scripted receiver. It refreshes every
