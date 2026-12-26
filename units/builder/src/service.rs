@@ -1011,7 +1011,7 @@ impl Worker {
                     if both.is_some() {
                         deadline::resume(h.as_ref(), suspended.take());
                     }
-                    self.settle(h.as_ref(), &mut row).await?;
+                    self.settle_done(h.as_ref(), id, &mut row).await?;
                     waits_no_more(&mut d.value);
                     let Some(both) = both else {
                         // No place is given here any more. The next start takes it from the

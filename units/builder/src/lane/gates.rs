@@ -162,9 +162,7 @@ impl Lane {
         {
             let turn = self.releases.turn(&key);
             let _one = turn.wait(|| ());
-            if let Err(error) = self.settle(&dir) {
-                tracing::warn!(%id, %key, %error, "withdrawing a checkout a command may still write");
-                self.gates.withdraw(&key);
+            if !self.settled_for_use(&key, id, Some(&dir)) {
                 return Err(Returned.into());
             }
             let mut gates = self.gates.0.lock().unwrap();
@@ -210,9 +208,7 @@ impl Lane {
             .find(|r| r["host"] == self.cfg.host && r["key"] == key)
         {
             let dir = self.checkout_dir(&json!({"dir":row["path"]}))?;
-            if let Err(error) = self.settle(&dir) {
-                self.gates.withdraw(&key);
-                tracing::warn!(%id, %key, %error, "keeping a gate reader's scratch");
+            if !self.settled_for_use(&key, id, Some(&dir)) {
                 return Ok(Outcome::Kept);
             }
             match crate::cache::at::open_pinned(&Path::new(&dir).join("tmp")) {

@@ -371,6 +371,11 @@ until the last reader finishes cleanup. Remote builders and explicit role
 trees keep exclusive access. A queued build waiting for a known holder says
 `waits for the checkout of BUILD` with its build ID.
 
+Each reader checks for unresolved writers before using the checkout. A
+failed check withdraws the offer and sends pending readers back to the queue.
+On restart the builder uses the checkout key in `gate-readers/<build>` to
+reclaim that reader's scratch once the writers have settled.
+
 ## What a pending record states
 
 `doc.builder.build.<id>` says where the build is, also for a build without a

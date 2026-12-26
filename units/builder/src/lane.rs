@@ -602,6 +602,15 @@ impl Lane {
         Ok(self.free_at(key, id, None, waits)? == Outcome::Freed)
     }
 
+    // Called under the release lock. On either side of cleanup and before
+    // joining, a failed proof invalidates every outstanding reader grant.
+    fn settled_for_use(&self, key: &str, id: &str, dir: Option<&str>) -> bool {
+        self.exec.settle(dir).inspect_err(|error| {
+            self.gates.withdraw(key);
+            tracing::warn!(%id, %key, ?error, "keeping a checkout that a command may still write");
+        }).is_ok()
+    }
+
     // Without a workspace the build failed while it took the tree, or before a restart.
     // If `dir` is not known either, a command in any checkout counts.
     fn free_at(
@@ -621,15 +630,7 @@ impl Lane {
         }
         let workspace = self.workspaces.lock().unwrap().get(id).cloned();
         let dir = workspace.as_ref().and_then(|ws| ws.job.clone()).or(dir);
-        let settled = || {
-            self.exec
-                .settle(dir.as_deref())
-                .inspect_err(|error| {
-                    self.gates.withdraw(key);
-                    tracing::warn!(%id, %key, ?error, "keeping a checkout that a command may still write");
-                })
-                .is_ok()
-        };
+        let settled = || self.settled_for_use(key, id, dir.as_deref());
         if !settled() {
             return Ok(Outcome::Kept);
         }
