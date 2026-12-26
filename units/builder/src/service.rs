@@ -543,9 +543,9 @@ impl Worker {
         }
         let mut told = false;
         loop {
-            let unproven = match self.free_owned(h, id).await {
-                Ok(true) => return,
-                Ok(false) => {
+            let unproven = match self.release_owned(h, id).await {
+                Ok(Outcome::Freed | Outcome::Lent) => return,
+                Ok(Outcome::Kept) => {
                     tracing::warn!(%id, "a command may still write in the tree of a lost build");
                     true
                 }
@@ -617,7 +617,7 @@ impl Worker {
                 let now = get(h, id).await?;
                 // The write took effect, and its answer was lost.
                 if !pending(&now.value) {
-                    self.kept.add(&now.value);
+                    self.keep(h, &now.value).await;
                     return publish(h, &now.value).await;
                 }
             }
@@ -952,7 +952,7 @@ impl Worker {
             let admitted = admit_while(h.as_ref(), &input, &name, cancel, &self.shutdown, async {
                 self.phase(h.as_ref(), &mut d, "cleanup").await?;
                 ensure!(
-                    self.free(&tree_key, &d.value).await?,
+                    self.free(h.as_ref(), &tree_key, &d.value).await?,
                     "an earlier command may still run in the checkout"
                 );
                 self.phase(h.as_ref(), &mut d, "admission").await?;
@@ -1070,14 +1070,14 @@ impl Worker {
             }
             let result = result?;
             self.phase(h.as_ref(), &mut d, "cleanup").await?;
-            freed = self.free(&tree_key, &d.value).await?;
+            freed = self.free(h.as_ref(), &tree_key, &d.value).await?;
             released = true;
             result
         };
         if !released {
             // Immediate reuse still needs its slot to start cleanup during a takeover.
             self.phase(h.as_ref(), &mut d, "cleanup").await?;
-            freed = self.free(&tree_key, &d.value).await?;
+            freed = self.free(h.as_ref(), &tree_key, &d.value).await?;
         }
         drop(slot);
         if freed {
@@ -1180,14 +1180,17 @@ impl Worker {
             .writer(field(r, "id")?, Some(queue::tree(r)))
             .context("build already has a writer")
     }
-    async fn free(&self, key: &str, r: &Value) -> Result<bool> {
+    async fn free(&self, h: &dyn Hub, key: &str, r: &Value) -> Result<bool> {
         let lane = self.lane.clone();
         let tree = key.to_owned();
         let user = field(r, "id")?.to_owned();
         let freed = self
             .blocking(self.writing(r)?, move || lane.release(&tree, &user))
             .await??;
-        Ok(self.returned(field(r, "id")?, freed))
+        let id = field(r, "id")?;
+        let returned = self.returned(id, freed);
+        self.retire_lender(h, id).await;
+        Ok(returned)
     }
     pub async fn drained(&self) {
         let mut finished = self.finished.subscribe();
@@ -1405,7 +1408,7 @@ impl Worker {
                 self.finish(h, d, Some("builder restarted")).await
             }
         } else {
-            self.kept.add(&d.value);
+            self.keep(h, &d.value).await;
             publish(h, &d.value).await
         }
     }
@@ -1430,7 +1433,7 @@ impl Worker {
         ensure!(!self.fenced.is_cancelled(), "successor took over");
         h.doc_update(&d.name, d.value.clone(), d.revision).await?;
         // The row has ended now, whether or not its result can be published.
-        self.kept.add(&d.value);
+        self.keep(h, &d.value).await;
         publish(h, &d.value).await
     }
     async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {

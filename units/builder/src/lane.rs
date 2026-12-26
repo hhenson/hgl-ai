@@ -146,6 +146,9 @@ pub struct Lane {
     /// See [`Lane::free_at`].
     releases: releases::Releases,
     gates: gates::Gates,
+    /// Original owner to last reader, until the worker retires the owner's claim.
+    /// The release can finish after its async waiter has expired.
+    returned: std::sync::Mutex<BTreeMap<String, String>>,
     admission: Option<Arc<driver::admission::Host>>,
     // Set only after the execution site has answered its startup probes.
     pub(crate) site_processors: Option<usize>,
@@ -436,6 +439,7 @@ impl Lane {
             taking: Default::default(),
             releases: Default::default(),
             gates: Default::default(),
+            returned: Default::default(),
             ssh,
             connection: std::sync::Mutex::new(connection),
             site_processors: None,
@@ -624,6 +628,10 @@ impl Lane {
         // build could still clean when the next build has the checkout.
         let turn = self.releases.turn(key);
         let _one = turn.wait(waits);
+        // A sweep of the owner can have queued behind its last reader.
+        if self.returned.lock().unwrap().contains_key(id) {
+            return Ok(Outcome::Freed);
+        }
         // Only tree's user can return a shared checkout, once the last reader leaves.
         if self.lent(id) {
             return Ok(Outcome::Lent);
@@ -662,6 +670,9 @@ impl Lane {
             }
             gates::Release::Last(owner) => owner,
         };
+        if self.has_readers(key)? {
+            return Ok(Outcome::Lent);
+        }
         let (exit, result) = self.tree_command(
             "free",
             &[],
@@ -679,6 +690,12 @@ impl Lane {
             );
         }
         self.gates.released(key, &owner);
+        if owner != id {
+            self.returned
+                .lock()
+                .unwrap()
+                .insert(owner.clone(), id.into());
+        }
         self.taking.lock().unwrap().remove(&owner);
         cleanup.map_err(|e| anyhow::anyhow!("cleaning workspace: {e:?}"))?;
         self.taking.lock().unwrap().remove(id);
@@ -709,6 +726,9 @@ impl Lane {
     }
 
     pub(crate) fn release_owned(&self, id: &str) -> Result<Outcome> {
+        if self.returned.lock().unwrap().contains_key(id) {
+            return Ok(Outcome::Freed);
+        }
         // Tree only lists the first build. A reader can also fail during preparation.
         if let Some(key) = self.gates.key(id) {
             return self.release(&key, id);

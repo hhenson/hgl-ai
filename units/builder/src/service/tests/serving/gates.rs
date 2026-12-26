@@ -87,17 +87,26 @@ async fn kit_units_read_one_checkout_and_the_last_returns_it() {
             .unwrap()
     );
     assert!(site.script.tree.lock().unwrap().events.is_empty());
+    site.worker.quiesce();
     finish_two.send(()).unwrap();
     let done = site.ended(SECOND).await;
     assert_eq!(done["status"], "pass", "{done}");
     site.worker.drained().await;
     assert!(site.worker.reserved.lock().unwrap().is_empty());
-    site.worker.free_kept(site.h.as_ref(), None).await;
-    assert!(site.saved(FIRST).await["taking_tree"].is_null());
+    assert_retired(&site).await;
     let events = &site.script.tree.lock().unwrap().events;
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["user"]["build"], FIRST);
     assert_eq!(site.worker.slots.available_permits(), 3);
+}
+
+async fn assert_retired(site: &Site) {
+    let worker = &site.worker;
+    assert!(site.saved(FIRST).await["taking_tree"].is_null());
+    assert!(!worker.kept.has(FIRST));
+    assert!(!worker.lane.holds(FIRST));
+    assert!(worker.lane.returned_owner(FIRST).is_none());
+    assert!(!worker.lane.cfg.root.join("live").join(FIRST).exists());
 }
 
 async fn granted(site: &Site) -> hgl_ai_kit::hub::memory::Gate {
@@ -170,6 +179,7 @@ async fn an_expired_owner_cannot_return_the_checkout_under_a_reader() {
     let row = site.ended(SECOND).await;
     assert_eq!(row["status"], "pass", "{row}");
     site.worker.drained().await;
+    assert_retired(&site).await;
     let events = &site.script.tree.lock().unwrap().events;
     assert_eq!(events.len(), 2, "{events:?}");
     assert_eq!(events[1]["user"]["build"], FIRST);
@@ -289,6 +299,18 @@ async fn the_last_reader_can_finish_before_the_owner_resumes() {
     let site = kit().await;
     prepare_pair(&site).await;
     let worker = &site.worker;
+    let mut row = gate(&site, FIRST, "demo");
+    row["status"] = "running".into();
+    row["taking_tree"] = true.into();
+    site.h.doc_create(&key(FIRST), row).await.unwrap();
+    let mut d = get(site.h.as_ref(), FIRST).await.unwrap();
+    worker
+        .active
+        .lock()
+        .unwrap()
+        .insert(FIRST.into(), Cancel::default());
+    let active = deadline::Active(worker, FIRST);
+    assert!(worker.live.take(FIRST).unwrap());
     let released = worker.lane.release(PLACE, FIRST).unwrap();
     assert_eq!(released, Outcome::Lent);
     assert!(worker.free_owned(site.h.as_ref(), SECOND).await.unwrap());
@@ -298,6 +320,13 @@ async fn the_last_reader_can_finish_before_the_owner_resumes() {
     );
     assert!(!worker.returned(FIRST, released));
     assert!(worker.reserved.lock().unwrap().is_empty());
+    // The reader must not race the pending owner's final revision.
+    assert_eq!(site.saved(FIRST).await["taking_tree"], true);
+    d.value["status"] = "pass".into();
+    worker.finish(site.h.as_ref(), d, None).await.unwrap();
+    assert!(worker.lane.cfg.root.join("live").join(FIRST).exists());
+    drop(active);
+    assert_retired(&site).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -319,11 +348,81 @@ async fn restart_reclaims_only_the_settled_readers_private_output() {
     site.script
         .kept
         .store(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(!next.free_owned(site.h.as_ref(), FIRST).await.unwrap());
+    assert!(site.script.tree.lock().unwrap().events.is_empty());
     assert!(next.free_owned(site.h.as_ref(), SECOND).await.unwrap());
     assert!(!scratch.join(SECOND).exists());
     assert!(scratch.join(FIRST).exists());
     assert!(site.script.tree.lock().unwrap().events.is_empty());
     assert!(next.free_owned(site.h.as_ref(), SECOND).await.unwrap());
     assert!(next.free_owned(site.h.as_ref(), FIRST).await.unwrap());
+    assert_eq!(site.script.tree.lock().unwrap().events.len(), 1);
+}
+
+async fn restart_owner_first(owner_status: &str, reader_status: &str) {
+    let mut site = kit().await;
+    prepare_pair(&site).await;
+    site.list_build();
+    for (id, unit, status) in [
+        (FIRST, "demo", owner_status),
+        (SECOND, "second", reader_status),
+    ] {
+        let mut r = gate(&site, id, unit);
+        r["status"] = status.into();
+        r["taking_tree"] = true.into();
+        site.h.doc_create(&key(id), r).await.unwrap();
+    }
+    let scratch = site.root.path().join("task/tmp").join(SECOND);
+    let marker = site.worker.lane.cfg.root.join("gate-readers").join(SECOND);
+    assert!(scratch.join("build").is_dir() && marker.exists());
+    let (sent, seen) = oneshot::channel();
+    let script = Arc::downgrade(&site.script);
+    *site.script.free.lock().unwrap() = Some(Box::new(move || {
+        sent.send((scratch.exists(), marker.exists())).unwrap();
+        // Startup rechecks its original list after reconciling running jobs.
+        script.upgrade().unwrap().tree.lock().unwrap().list = Some(json!([]));
+    }));
+    site.worker = Worker::new(Lane::new(site.worker.lane.cfg.clone()).await.unwrap());
+    let owner = site.worker.start(site.h.clone()).await.unwrap();
+    owner.abort();
+    assert_eq!(seen.now_or_never(), Some(Ok((false, false))));
+    assert_eq!(site.script.tree.lock().unwrap().events.len(), 1);
+    assert_retired(&site).await;
+    assert!(site.saved(SECOND).await["taking_tree"].is_null());
+}
+
+#[tokio::test(start_paused = true)]
+async fn listed_owner_stays_until_the_reader_recovers() {
+    restart_owner_first("pass", "running").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconciling_owner_stays_until_the_reader_recovers() {
+    restart_owner_first("running", "running").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn kept_owner_stays_until_the_reader_recovers() {
+    restart_owner_first("pass", "pass").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fenced_lender_leaves_without_waiting_for_a_writer() {
+    let site = kit().await;
+    prepare_pair(&site).await;
+    let worker = &site.worker;
+    assert!(worker.live.take(FIRST).unwrap());
+    worker.fenced.cancel();
+    let mut wake = site.h.doc_watch(&owner::late_doc("host-a")).await.unwrap();
+    tokio::select! {
+        () = worker.leave(site.h.as_ref(), FIRST) => {}
+        _ = wake.next() => panic!("lent checkout treated as an unproven writer"),
+    }
+    assert!(worker.lane.holds(FIRST));
+    assert!(site.script.tree.lock().unwrap().events.is_empty());
+    worker.quiesce();
+    worker.leave(site.h.as_ref(), SECOND).await;
+    assert!(!worker.lane.holds(FIRST));
+    assert!(!worker.lane.cfg.root.join("live").join(FIRST).exists());
     assert_eq!(site.script.tree.lock().unwrap().events.len(), 1);
 }

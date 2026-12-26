@@ -49,7 +49,7 @@ pub(super) struct Gates(Mutex<BTreeMap<String, Checkout>>);
 
 /// Only Kept still needs this build's queue reservation. A lent checkout
 /// retains the owner's durable claim until the last reader returns it.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Freed,
     Lent,
@@ -112,6 +112,20 @@ impl Gates {
 pub(crate) struct Returned;
 
 impl Lane {
+    /// Either the reader's release or the owner's result can finish first.
+    pub(crate) fn returned_owner(&self, id: &str) -> Option<String> {
+        self.returned
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(owner, reader)| *owner == id || *reader == id)
+            .map(|(owner, _)| owner.clone())
+    }
+
+    pub(crate) fn retired(&self, owner: &str) {
+        self.returned.lock().unwrap().remove(owner);
+    }
+
     /// Tree still names this build, but every remaining reader now has its own
     /// queue reservation. The first build need no longer block the next user.
     pub(super) fn lent(&self, id: &str) -> bool {
@@ -191,6 +205,38 @@ impl Lane {
         }
     }
 
+    /// A restart loses the in-memory users. Tree still names only the owner.
+    /// Check under the same release lock as recovery, before returning the key.
+    pub(super) fn has_readers(&self, key: &str) -> Result<bool> {
+        if self.cfg.remote.is_some() {
+            return Ok(false);
+        }
+        let entries = match fs::read_dir(self.cfg.root.join("gate-readers")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            read => read?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            // Ignore the temporary files of an atomic install.
+            if !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|id| crate::build::check_build_id(id).is_ok())
+            {
+                continue;
+            }
+            match fs::read_to_string(entry.path()) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                read => {
+                    if read? == key {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// After restart get the current path from tree. Never return somebody
     /// else's tree or follow a link left in scratch by a build.
     pub(super) fn recover_reader(&self, id: &str, rows: &[Value]) -> Result<Outcome> {
@@ -214,10 +260,7 @@ impl Lane {
             match crate::cache::at::open_pinned(&Path::new(&dir).join("tmp")) {
                 Ok(tmp) => {
                     let name = std::ffi::CString::new(id)?;
-                    match crate::cache::remove_at(&tmp, &name) {
-                        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
-                        Err(error) => return Err(error.into()),
-                    }
+                    removed(&tmp, &name, crate::cache::remove_at(&tmp, &name))?;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
@@ -226,4 +269,37 @@ impl Lane {
         self.forget_reader(id)?;
         Ok(Outcome::Freed)
     }
+}
+
+/// NOENT can refer to a child that disappeared during the walk.
+fn removed(
+    tmp: &impl std::os::fd::AsFd,
+    name: &std::ffi::CStr,
+    result: rustix::io::Result<()>,
+) -> Result<()> {
+    use rustix::{
+        fs::{AtFlags, statat},
+        io::Errno,
+    };
+    match result {
+        Ok(()) | Err(Errno::NOENT) => {}
+        Err(error) => return Err(error.into()),
+    }
+    match statat(tmp, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => bail!("gate reader scratch still present"),
+    }
+}
+
+#[test]
+fn missing_child_does_not_prove_reader_scratch_is_gone() {
+    let root = tempfile::tempdir().unwrap();
+    let tmp = fs::File::open(root.path()).unwrap();
+    let reader = root.path().join("reader");
+    fs::create_dir(&reader).unwrap();
+    let missing = Err(rustix::io::Errno::NOENT);
+    assert!(removed(&tmp, c"reader", missing).is_err());
+    fs::remove_dir(reader).unwrap();
+    removed(&tmp, c"reader", missing).unwrap();
 }
