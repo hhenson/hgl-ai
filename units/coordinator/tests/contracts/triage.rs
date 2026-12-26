@@ -186,7 +186,7 @@ async fn a_tick_starts_one_pass_for_each_repository() {
         let about = note.env.about.as_ref().unwrap();
         assert_eq!((about.repo.as_deref(), about.issue), (Some(repo), None));
         assert_eq!(note.env.to.as_deref(), Some("triage"));
-        assert_eq!(note.body, json!({"cause":"daily"}));
+        assert_eq!(note.body, json!({"cause":"daily","opened":0}));
     }
     let doc = r.doc().await;
     assert_eq!(doc["pass"]["place"], tick.place.seq);
@@ -895,17 +895,7 @@ async fn nightly_is_switched_off_without_an_alert() {
 #[tokio::test]
 async fn a_daily_result_needs_the_tick_id_and_an_explicit_count() {
     let r = Rig::new().await;
-    r.expect_daily().await;
-    r.rules(|rules| {
-        let mut schedule = rules["schedules"]["triage"].clone();
-        schedule["name"] = json!("counts");
-        rules["schedules"]["counts"] = schedule;
-        let job = &mut rules["expected_work"]["jobs"][0];
-        job["source"] = json!("daily");
-        job["schedule"] = json!("counts");
-        job["unit"] = json!("coordinator");
-    })
-    .await;
+    r.counts().await;
     let mut tick = r.tick("counts-1");
     tick.body["schedule"] = json!("counts");
     r.play(&mut tick).await;
@@ -923,4 +913,197 @@ async fn a_daily_result_needs_the_tick_id_and_an_explicit_count() {
     let row = r.check_job().await;
     assert_eq!(row["state"], "completed");
     assert_eq!(row["count"], 0);
+}
+
+impl Rig {
+    async fn counts(&self) {
+        self.expect_daily().await;
+        self.rules(|rules| {
+            let mut schedule = rules["schedules"]["triage"].clone();
+            schedule["name"] = json!("counts");
+            rules["schedules"]["counts"] = schedule;
+            let job = &mut rules["expected_work"]["jobs"][0];
+            job["source"] = json!("daily");
+            job["schedule"] = json!("counts");
+            job["unit"] = json!("coordinator");
+        })
+        .await;
+    }
+
+    async fn counted(&self, id: &str, result: &str, seconds: i64) {
+        let mut tick = self.tick(id);
+        tick.body["schedule"] = json!("counts");
+        self.play(&mut tick).await;
+        let at = utc_stamp(tick.env.time + chrono::Duration::seconds(seconds));
+        let pass = json!({"repo":"demo","tick":id,"started_at":utc_stamp(tick.env.time),
+            "ended":{"at":at,"result":result,"count":3}});
+        let key = format!("doc.coordinator.pass.counts.demo.{id}");
+        self.ctx.hub.doc_create(&key, pass).await.unwrap();
+    }
+
+    fn transitions(&self, cause: &str) -> Vec<Value> {
+        self.alerts()
+            .into_iter()
+            .filter(|a| a["cause"] == cause)
+            .map(|a| a["state"].clone())
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn expected_slots_reconcile_a_gap_and_a_failure_before_later_success() {
+    let r = Rig::new().await;
+    r.counts().await;
+    assert_eq!(r.check_job().await["state"], "not_due");
+    r.p.clock.advance(chrono::Duration::hours(1));
+    r.counted("first-failure", "failed", 10).await;
+    r.p.clock.advance(chrono::Duration::seconds(3540));
+    r.counted("second-success", "passed", 20).await;
+    r.p.clock.advance(chrono::Duration::seconds(120));
+    r.p.hub.cut("evt.coordinator.alert", 1);
+    assert!(
+        Monitor::default()
+            .check(r.ctx.hub.as_ref(), &Default::default(), Default::default())
+            .await
+            .is_err()
+    );
+    for _ in 0..2 {
+        assert_eq!(r.check_job().await["state"], "completed");
+        for cause in ["missing_tick", "failed"] {
+            assert_eq!(r.transitions(cause), ["open", "recovered"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn expected_slots_preserve_an_automatic_pass_after_a_manual_one() {
+    let r = Rig::new().await;
+    r.expect_daily().await;
+    r.play(&mut r.tick("automatic")).await;
+    r.end(&r.notes()[0], "clean").await;
+    let mut manual = r.tick("manual");
+    manual.body["manual"] = json!(true);
+    r.play(&mut manual).await;
+    r.end(&r.notes()[1], "failed").await;
+    assert_eq!(r.check_job().await["state"], "completed");
+    assert!(r.alerts().is_empty());
+}
+
+#[tokio::test]
+async fn expected_slots_do_not_invent_a_count_for_an_old_uncounted_pass() {
+    let r = Rig::new().await;
+    r.expect_daily().await;
+    r.play(&mut r.tick("automatic")).await;
+    revise(&r.p, "coordinator", DOC, |d| {
+        d["pass"].as_object_mut().unwrap().remove("opened");
+    })
+    .await;
+    r.end(&r.notes()[0], "clean").await;
+    let row = r.check_job().await;
+    assert_eq!(row["problem"], "evidence");
+    assert!(row.get("count").is_none());
+}
+
+#[tokio::test]
+async fn expected_slots_record_deadlines_before_recovery() {
+    for late_tick in [false, true] {
+        let r = Rig::new().await;
+        r.expect_daily().await;
+        let mut tick = r.tick("automatic");
+        if late_tick {
+            r.p.clock.advance(chrono::Duration::seconds(121));
+        }
+        r.play(&mut tick).await;
+        if !late_tick {
+            r.p.clock.advance(chrono::Duration::seconds(61));
+        }
+        r.end(&r.notes()[0], "clean").await;
+        for _ in 0..2 {
+            assert_eq!(r.check_job().await["state"], "completed");
+            let cause = if late_tick { "missing_tick" } else { "overdue" };
+            assert_eq!(r.transitions(cause), ["open", "recovered"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn expected_slots_reject_a_terminal_time_before_start_even_during_grace() {
+    let r = Rig::new().await;
+    r.counts().await;
+    r.counted("backwards", "failed", -1).await;
+    let row = r.check_job().await;
+    assert_eq!(row["problem"], "evidence");
+    assert_ne!(row["state"], "running");
+}
+
+#[tokio::test]
+async fn expected_slots_keep_a_missing_tick_open_across_rule_removal() {
+    let r = Rig::new().await;
+    r.expect_daily().await;
+    r.p.clock.advance(chrono::Duration::seconds(180));
+    r.check_job().await;
+    r.rules(|rules| {
+        rules.as_object_mut().unwrap().remove("triage");
+    })
+    .await;
+    r.check_job().await;
+    assert_eq!(r.transitions("rule"), ["open"]);
+    assert_eq!(r.transitions("missing_tick"), ["open"]);
+}
+
+#[tokio::test]
+async fn expected_slots_require_distinct_report_rows() {
+    let r = Rig::new().await;
+    r.expect_daily().await;
+    r.rules(|rules| {
+        let jobs = rules["expected_work"]["jobs"].as_array_mut().unwrap();
+        let mut job = jobs[0].clone();
+        job["repo"] = json!("other");
+        job["enabled"] = json!(false);
+        jobs.push(job);
+    })
+    .await;
+    r.check_job().await;
+    let health = async || {
+        dispatch()
+            .checks(&r.ctx)
+            .await
+            .into_iter()
+            .find(|c| c.name == "expected-work")
+            .unwrap()
+            .level
+    };
+    assert_eq!(health().await, Level::Ok);
+    revise(&r.p, "coordinator", "doc.coordinator.work", |d| {
+        d["jobs"][1] = d["jobs"][0].clone()
+    })
+    .await;
+    assert_eq!(health().await, Level::Warn);
+}
+
+#[tokio::test]
+async fn expected_slots_check_the_entire_draft_after_an_alert_cut() {
+    let r = Rig::new().await;
+    r.expect_daily().await;
+    r.p.clock.advance(chrono::Duration::seconds(180));
+    r.p.hub.cut("evt.coordinator.alert", 0);
+    let check = async || {
+        Monitor::default()
+            .check(r.ctx.hub.as_ref(), &Default::default(), Default::default())
+            .await
+    };
+    assert!(check().await.is_err());
+    let ledger = r
+        .ctx
+        .hub
+        .doc_get("doc.coordinator.alerts")
+        .await
+        .unwrap()
+        .unwrap();
+    let pending = &ledger.value["pending"][0];
+    let wrong = Draft::new("evt.coordinator.alert", pending[1].clone())
+        .id(pending[0].as_str().unwrap())
+        .v(2);
+    r.ctx.hub.publish(wrong).await.unwrap();
+    assert!(check().await.is_err());
 }

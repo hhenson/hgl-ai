@@ -8,7 +8,8 @@ impl Job {
         let repo = token(&self.repo)?;
         match self.source.as_str() {
             "triage" => {
-                let last = read(hub, &daily(&self.repo)?).await?;
+                let place = tick["place"].as_u64().context("missing tick place")?;
+                let last = read(hub, &daily(&self.repo, place)?).await?;
                 if last["place"] == tick["place"] {
                     return Ok(last);
                 }

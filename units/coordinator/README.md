@@ -385,7 +385,15 @@ seats and schedules appear in `doc.coordinator.work` and health.
 An automatic tick identifies the slot. Manual triggers do not count. Triage
 reports new issues at the start of the daily pass. A daily job names its
 reporting unit and gives the tick ID and count in `work-pass.v1`. Keep one
-key per tick so later results cannot erase an unseen failure. Zero counts.
+key per tick so later results cannot erase an unseen failure. Triage records
+the size of its set of new issues before clearing it. An explicit zero
+counts. Older passes without a measurement cannot certify an empty pass.
+
+The coordinator retains automatic ticks by schedule and due time, and
+triage results by repository and originating event place. It checks missed
+slots in order after a restart. A late tick or result opens an alert even
+if the same check can report recovery. The last checked slot and pending
+alerts are saved together.
 Nightly tests show as switched off until the second step of #5874.
 
 At startup, on leaving a pause and every `progress_seconds` (default 300),
@@ -423,7 +431,7 @@ One pass of a repository runs at a time. It ends when a turn that names its note
 ends or fails (`evt.bridge.turn`), or when the note is dropped (`evt.bridge.note`). A
 note that is moved still waits. Issues that are opened meanwhile count for the next
 pass, and if there are enough, the end of this one starts it. A tick meanwhile
-starts nothing and is not kept. A pass that failed is not tried again: the next
+starts no additional pass. The monitor still records the automatic tick. A pass that failed is not tried again: the next
 cause starts another.
 
 `doc.coordinator.triage.<repo>` holds the last pass and the issues that count. It is

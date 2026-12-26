@@ -495,7 +495,7 @@ impl Handling<'_> {
                     "place": pass.place,
                     "started_at": pass.at,
                     "ended_at": end.at,
-                    "count": pass.opened.unwrap_or(0),
+                    "count": pass.opened,
                     "result": if end.how == "done" { "passed" } else { "failed" }
                 });
                 expected::ended(hub, &passes.repo, pass.place, result).await?;
@@ -555,8 +555,9 @@ impl Handling<'_> {
             at: utc_stamp(hub.clock().now()),
             place: m.place.seq,
             since: passes.pass.take().map(|p| p.at),
-            // Without a document nothing was counted yet.
-            opened: (revision.is_some() || opened > 0).then_some(opened),
+            // Snapshot the set at start, including the first empty set.
+            // Old passes without this measurement remain uncounted.
+            opened: Some(opened),
             ended: None,
         };
         passes.pass = Some(pass.clone());

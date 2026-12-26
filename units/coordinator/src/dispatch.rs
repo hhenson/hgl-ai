@@ -1899,12 +1899,10 @@ impl Handling<'_> {
             self.park(hub, &mut j, rev).await?;
         }
         for (.., task) in waiting {
-            if recovery {
-                // A due retry no longer appears in held(). Its bind still
-                // belongs to #3908 until the retry handler resolves it.
-                if again::lists(&BIND, hub, &task).await? {
-                    continue;
-                }
+            // A due retry no longer appears in held(). Its bind still
+            // belongs to #3908 until the retry handler resolves it.
+            if recovery && again::lists(&BIND, hub, &task).await? {
+                continue;
             }
             let (mut j, rev) = Journal::load(hub, &self.reading, &task, None, reads).await?;
             let mut rev = rev.context("missing task pool")?;

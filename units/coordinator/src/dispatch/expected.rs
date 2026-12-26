@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 mod alerts;
 mod evidence;
+mod slots;
 
 const REPORT: &str = "doc.coordinator.work";
 pub(super) const RECHECK: &str = "recheck-queue";
@@ -70,13 +71,10 @@ pub(super) async fn observe(hub: &dyn Hub, m: &Message) -> Result<()> {
     {
         return Ok(());
     }
-    let key = observed(b["schedule"].as_str().context("missing schedule")?)?;
+    let prefix = observed(b["schedule"].as_str().context("missing schedule")?)?;
+    let key = format!("{prefix}.{}", utc_stamp(due));
     let old = hub.doc_get(&key).await?;
-    if old
-        .as_ref()
-        .and_then(|d| stamp(&d.value["due"]))
-        .is_some_and(|held| held >= due)
-    {
+    if old.is_some() {
         return Ok(());
     }
     save(
@@ -88,20 +86,17 @@ pub(super) async fn observe(hub: &dyn Hub, m: &Message) -> Result<()> {
     .await
 }
 
-fn daily(repo: &str) -> Result<String> {
-    Ok(format!("doc.coordinator.daily.{}", token(repo)?))
+fn daily(repo: &str, place: u64) -> Result<String> {
+    Ok(format!("doc.coordinator.daily.{}.{place}", token(repo)?))
 }
 
 /// Keep the result before a count-triggered pass can replace it. A cut before
 /// the pass document is saved replays this write with the same EVT place.
 pub(super) async fn ended(hub: &dyn Hub, repo: &str, place: u64, result: Value) -> Result<()> {
-    let key = daily(repo)?;
+    let key = daily(repo, place)?;
     let old = hub.doc_get(&key).await?;
-    if old
-        .as_ref()
-        .and_then(|d| d.value["place"].as_u64())
-        .is_some_and(|held| held >= place)
-    {
+    if let Some(saved) = &old {
+        ensure!(saved.value == result, "different end for one triage pass");
         return Ok(());
     }
     save(hub, &key, old.as_ref(), result).await
@@ -132,104 +127,14 @@ impl Job {
             ))
         .then_some("schedule")
     }
-
-    async fn status(
-        &self,
-        hub: &dyn Hub,
-        doc: &Value,
-        rules: &Rules,
-        duplicate: bool,
-        now: Time,
-    ) -> Result<Value> {
-        let mut row = json!({"repo":self.repo,"schedule":self.schedule,"due":self.first_due,"state":"off","missing_tick":false});
-        if !duplicate && !self.enabled {
-            return Ok(row);
-        }
-        let problem = if duplicate {
-            Some("rule")
-        } else {
-            self.problem(doc, rules)
-        };
-        if let Some(p) = problem {
-            row["problem"] = json!(p);
-        }
-        let Some(first) = parse_stamp(&self.first_due) else {
-            row["problem"] = json!("rule");
-            row["state"] = json!("never_started");
-            return Ok(row);
-        };
-        if now < first {
-            row["state"] = json!("not_due");
-            return Ok(row);
-        }
-        // Compute the slot from the independent anchor, never from the last
-        // observation. Even a restart with no scheduler must see it.
-        let elapsed = (now - first).num_seconds() as u64;
-        let period = self.every_seconds.max(1);
-        let tick = read(hub, &observed(&self.schedule)?).await?;
-        // Do not clear an old alarm merely because a new grace window
-        // opened. A new automatic tick may provide evidence immediately.
-        let current = first + Duration::seconds((elapsed - elapsed % period) as i64);
-        let expired = elapsed.saturating_sub(self.grace_seconds);
-        let due = if stamp(&tick["due"]) == Some(current) {
-            current
-        } else {
-            first + Duration::seconds((expired - expired % period) as i64)
-        };
-        row["due"] = json!(utc_stamp(due));
-        let seen = stamp(&tick["due"]) == Some(due);
-        let late = (now - due).num_seconds() as u64 >= self.grace_seconds;
-        row["missing_tick"] = json!(!seen && late);
-        let pass = if seen && problem.is_none() {
-            match self.pass(hub, &tick).await {
-                Ok(pass) => pass,
-                Err(_) => {
-                    row["problem"] = json!("evidence");
-                    Value::Null
-                }
-            }
-        } else {
-            Value::Null
-        };
-        if let Some(started) = stamp(&pass["started_at"])
-            .filter(|at| *at >= due && *at <= now && Some(*at) >= stamp(&tick["at"]))
-        {
-            row["started_at"] = pass["started_at"].clone();
-            if let Some(end) = stamp(&pass["ended_at"]).filter(|at| *at >= started && *at <= now) {
-                row["ended_at"] = json!(utc_stamp(end));
-                if let Some(count) = pass["count"].as_u64() {
-                    row["count"] = json!(count);
-                }
-                row["state"] = match pass["result"].as_str() {
-                    Some("passed") if row["count"].is_u64() => json!("completed"),
-                    Some("failed") => json!("failed"),
-                    _ => {
-                        row["problem"] = json!("evidence");
-                        json!("overdue")
-                    }
-                };
-            } else {
-                row["state"] = if late {
-                    json!("overdue")
-                } else {
-                    json!("running")
-                };
-            }
-        } else {
-            if !pass.is_null() {
-                row["problem"] = json!("evidence");
-            }
-            row["state"] = if !late && row["problem"].is_null() {
-                json!("not_due")
-            } else {
-                json!("never_started")
-            };
-        }
-        Ok(row)
-    }
 }
 
-async fn report(hub: &dyn Hub, doc: &Doc, now: Time) -> Result<Value> {
+async fn report(
+    hub: &dyn Hub,
+    doc: &Doc,
+    now: Time,
+    history: &mut slots::History,
+) -> Result<Value> {
     let configured = &doc.value["expected_work"]["jobs"];
     let mut rows = Vec::new();
     if !configured.is_null() {
@@ -252,26 +157,19 @@ async fn report(hub: &dyn Hub, doc: &Doc, now: Time) -> Result<Value> {
                 .or_insert((job, false));
         }
         for (_, (job, duplicate)) in by_key {
-            let mut row = job.status(hub, &doc.value, &rules, duplicate, now).await?;
-            // An earlier start makes a missing later pass overdue. Preserve that
-            // distinction across any number of empty observations and restarts.
-            let key = format!(
-                "doc.coordinator.started.{}.{}",
-                token(&job.repo)?,
-                token(&job.schedule)?
-            );
-            let known = hub.doc_get(&key).await?;
-            let identity = json!({"since":job.first_due,"source":job.source,"unit":job.unit});
-            if row["started_at"].is_string() {
-                save(hub, &key, known.as_ref(), identity).await?;
-            } else if row["state"] == "never_started" && known.is_some_and(|d| d.value == identity)
-            {
-                row["state"] = json!("overdue");
-            }
+            let row = job
+                .status(hub, &doc.value, &rules, duplicate, now, Some(history))
+                .await?;
             rows.push(row);
         }
     }
     Ok(json!({"checked_at":utc_stamp(now),"rules_revision":doc.revision.0,"jobs":rows}))
+}
+
+fn pairs(rows: &[Value]) -> BTreeSet<(&str, &str)> {
+    rows.iter()
+        .filter_map(|r| Some((r["repo"].as_str()?, r["schedule"].as_str()?)))
+        .collect()
 }
 
 pub(super) async fn health(hub: &dyn Hub, triage: &mut Check) -> Result<Option<Check>> {
@@ -289,7 +187,10 @@ pub(super) async fn health(hub: &dyn Hub, triage: &mut Check) -> Result<Option<C
     let rows = saved["jobs"].as_array();
     let fresh = crate::schema::accepts("doc.coordinator.work.v1", &saved)
         && saved["rules_revision"] == doc.revision.0
-        && rows.is_some_and(|rows| rows.len() == jobs.len())
+        && rows.is_some_and(|rows| {
+            let expected = pairs(jobs);
+            rows.len() == jobs.len() && expected.len() == jobs.len() && pairs(rows) == expected
+        })
         && stamp(&saved["checked_at"]).is_some_and(|at| {
             at <= now
                 && (now - at).num_seconds() as u64
@@ -306,7 +207,10 @@ pub(super) async fn health(hub: &dyn Hub, triage: &mut Check) -> Result<Option<C
             .find(|r| r["repo"] == job.repo && r["schedule"] == job.schedule);
         let row = match row {
             Some(row) if fresh => row.clone(),
-            _ => job.status(hub, &doc.value, &rules, false, now).await?,
+            _ => {
+                job.status(hub, &doc.value, &rules, false, now, None)
+                    .await?
+            }
         };
         let unhealthy = row["problem"].is_string()
             || row["missing_tick"] == true
@@ -414,12 +318,16 @@ impl Monitor {
             (now - last).num_seconds() >= 0 && (now - last).num_seconds() as u64 >= progress
         });
         let mut causes = BTreeSet::new();
-        let snapshot = report(hub, &doc, now).await?;
+        let (ledger, revision) = alerts::load(hub).await?;
+        let mut history = slots::History::new(&ledger);
+        let snapshot = report(hub, &doc, now, &mut history).await?;
         let old = hub.doc_get(REPORT).await?;
         if old.is_some() || !snapshot["jobs"].as_array().unwrap().is_empty() {
             save(hub, REPORT, old.as_ref(), snapshot.clone()).await?;
         }
-        alerts::jobs(&snapshot, &mut causes);
+        for row in snapshot["jobs"].as_array().unwrap() {
+            alerts::job(row, &mut causes);
+        }
         let reading = Reading::new(kept, tuning);
         if paused {
             causes.insert(alerts::Alert::Pause);
@@ -492,7 +400,7 @@ impl Monitor {
                 }
             }
         }
-        alerts::reconcile(hub, causes).await?;
+        ledger.reconcile(hub, revision, history, causes).await?;
         if self.paused || due {
             self.last = Some(now);
         }
