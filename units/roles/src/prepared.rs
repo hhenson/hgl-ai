@@ -99,8 +99,8 @@ pub async fn exchange(
     let mut stream = tokio::io::BufReader::new(stream);
     let request = json!({"token":token,operation:value});
     stream.write_all(format!("{request}\n").as_bytes()).await?;
-    stream.flush().await?;
     *written = true;
+    stream.flush().await?;
     let mut line = Vec::new();
     stream.take(most).read_until(b'\n', &mut line).await?;
     Ok(line)

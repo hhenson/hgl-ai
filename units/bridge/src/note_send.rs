@@ -987,9 +987,11 @@ impl Endpoint {
             _=stop.changed()=>return,
             result=reader.read_until(b'\n',&mut line)=>if result.is_err(){return},
         }
+        // EOF can leave a complete JSON object from an unfinished write.
         let reply = match serde_json::from_slice::<Value>(&line) {
             Ok(request)
                 if line.len() <= MAX_REQUEST
+                    && line.ends_with(b"\n")
                     && tokens_equal(request["token"].as_str().unwrap_or_default(), &self.token) =>
             {
                 match prepared::operation(&request) {
@@ -1404,6 +1406,35 @@ mod relay_tests {
         body["repo"] = json!("demo");
         body["labels"] = json!(["unit:bridge"]);
         body
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_forge_write_without_its_newline_is_never_dispatched() {
+        let (p, handler) = bound_relay().await;
+        prepare(&handler).await;
+        let endpoint = Endpoint::bind().await.unwrap();
+        let (stop, rx) = watch::channel(false);
+        let request = json!({
+            "token": endpoint.token(),
+            "send": {"kind":"req.forge.write","body":proposal(&p)}
+        });
+        let client = async {
+            let mut socket = TcpStream::connect(endpoint.address()).await.unwrap();
+            socket
+                .write_all(request.to_string().as_bytes())
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(socket).read_line(&mut line).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap(),
+                json!({"error":"invalid turn request"})
+            );
+            stop.send_replace(true);
+        };
+        tokio::join!(client, endpoint.serve(rx, &handler));
+        assert!(p.hub.sent_calls().is_empty());
     }
 
     /// A worker's search goes out as asked, and its new issue with the line
