@@ -709,6 +709,46 @@ async fn each_queued_volume_reply_is_judged_by_when_it_finished() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_queued_work_root_reply_is_judged_by_when_it_finished() {
+    for finished_at in [4, 6] {
+        let t = T::new("[tree]\nwork_root = '/work'\n");
+        t.machine.has("/work", "a", 100);
+        let (release, gate) = std::sync::mpsc::channel();
+        let answered = t.machine.with("/work", |disk| {
+            disk.hangs = Some(Arc::new(Mutex::new(gate)));
+            disk.answered.clone()
+        });
+        let machine: Arc<dyn Machine> = t.machine.clone();
+        let clock = t.bus.hub.clock();
+        let mut volumes = volumes::Volumes::default();
+        let work = Some(Path::new("/work"));
+        let mut sample = std::pin::pin!(volumes.sample(&[], work, &machine, &clock, 5));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(sample.as_mut().poll(&mut cx).is_pending());
+
+        t.advance(finished_at);
+        drop(release);
+        answered.notified().await;
+        // Both the queued reply and the deadline are ready when collection resumes.
+        t.advance(6 - finished_at);
+        let seen = sample.await;
+        let now = figures(None, &reading(1).with_work(seen.work));
+        if finished_at == 4 {
+            assert_eq!(now["disk_used_bytes"], 100);
+            assert_eq!(now["disk_total_bytes"], 1000);
+            assert!(seen.work_error.is_none());
+        } else {
+            assert!(!now.contains_key("disk_used_bytes"));
+            assert!(!now.contains_key("disk_total_bytes"));
+            assert_eq!(
+                seen.work_error.as_deref(),
+                Some("the work root /work gave no answer in 5 s")
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_volume_that_does_not_answer_or_is_not_there_is_left_out_alone() {
     let t = T::new(&two_volumes("/", "/builds"));
     t.machine.has("/", "a", 100);
