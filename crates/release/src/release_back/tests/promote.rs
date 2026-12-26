@@ -240,13 +240,17 @@ impl ReleasePublicPort for ScriptedPublic {
 
 /// Alerts as the hub keeps them: one per message id (deliveries counted separately).
 #[derive(Default)]
-struct Alerts(Mutex<Vec<(String, String)>>);
+struct Alerts {
+    sent: Mutex<Vec<(String, String)>>,
+    #[cfg(feature = "integration-tests")]
+    during_alert: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
 
 impl Alerts {
     /// Distinct alerts the controller sees.
     fn count(&self) -> usize {
         let ids: std::collections::BTreeSet<String> = self
-            .0
+            .sent
             .lock()
             .unwrap()
             .iter()
@@ -256,7 +260,7 @@ impl Alerts {
     }
 
     fn deliveries(&self) -> usize {
-        self.0.lock().unwrap().len()
+        self.sent.lock().unwrap().len()
     }
 }
 
@@ -267,10 +271,14 @@ impl ReleaseAlerts for Alerts {
         id: &'a str,
         body: &'a str,
     ) -> BoxFuture<'a, Result<()>> {
-        self.0
+        self.sent
             .lock()
             .unwrap()
             .push((id.to_string(), body.to_string()));
+        #[cfg(feature = "integration-tests")]
+        if let Some(arrive) = self.during_alert.lock().unwrap().take() {
+            arrive();
+        }
         Box::pin(async { Ok(()) })
     }
 
@@ -583,12 +591,34 @@ impl Harness {
         (id, r)
     }
 
-    fn move_main_during_runs(&self, target: String) {
+    fn move_main(&self, target: String) -> Box<dyn FnOnce() + Send> {
         let bare = self.public.bare.clone();
         let p = self.p.clone();
-        *self.api.during_runs.lock().unwrap() = Some(Box::new(move || {
+        Box::new(move || {
             run_git(&bare, &["update-ref", "refs/heads/main", &target, &p]);
-        }));
+        })
+    }
+
+    async fn assert_confirmed_once(&self, id: String, r: String, alerts: usize) {
+        let out = self.pass().await.unwrap();
+        assert_eq!(
+            out,
+            PassOutcome::Released {
+                attempt: id.clone(),
+                release_commit: r.clone(),
+            }
+        );
+        assert_eq!(self.fork_public().as_deref(), Some(r.as_str()));
+        assert_eq!(self.candidate(&id), None);
+        assert!(matches!(
+            self.pass().await.unwrap(),
+            PassOutcome::Nothing(_) | PassOutcome::Waiting(_)
+        ));
+        let rec = self.record().await;
+        assert_eq!(rec.confirmed.unwrap().release_commit, r);
+        assert!(rec.failures.is_empty());
+        assert_eq!(self.alerts.deliveries(), alerts);
+        assert_eq!(self.api.posts.load(Ordering::SeqCst), 1);
     }
 
     fn public_main(&self) -> String {
@@ -841,7 +871,7 @@ async fn promoting_recovers_an_update_arriving_during_a_red_rerun() {
         let h = Harness::new();
         let (id, r) = h.stop_after_promoting_saved().await;
         h.api.rerun(Some("failure"));
-        h.move_main_during_runs(r.clone());
+        *h.api.during_runs.lock().unwrap() = Some(h.move_main(r.clone()));
         if restart {
             h.store.arm(1, true); // Stop after saving the failed verdict, before reconciling main.
             let err = h.pass().await.unwrap_err();
@@ -852,26 +882,69 @@ async fn promoting_recovers_an_update_arriving_during_a_red_rerun() {
             assert_eq!(a.state, AttemptState::Promoting);
             assert!(a.failure.unwrap().contains("ci.yml:test failure"));
         }
-        let out = h.pass().await.unwrap();
-        assert_eq!(
-            out,
-            PassOutcome::Released {
-                attempt: id.clone(),
-                release_commit: r.clone(),
-            }
-        );
-        assert_eq!(h.fork_public().as_deref(), Some(r.as_str()));
-        assert_eq!(h.candidate(&id), None);
-        assert!(matches!(
-            h.pass().await.unwrap(),
-            PassOutcome::Nothing(_) | PassOutcome::Waiting(_)
-        ));
-        let rec = h.record().await;
-        assert_eq!(rec.confirmed.unwrap().release_commit, r);
-        assert!(rec.failures.is_empty());
-        assert_eq!(h.alerts.deliveries(), 0);
-        assert_eq!(h.api.posts.load(Ordering::SeqCst), 1);
+        h.assert_confirmed_once(id, r, 0).await;
     }
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn promoting_recovers_arrival_during_alert_even_after_failed_closure() {
+    for restart in [true, false] {
+        let h = Harness::new();
+        let (id, r) = h.stop_after_promoting_saved().await;
+        h.api.rerun(Some("failure"));
+        *h.alerts.during_alert.lock().unwrap() = Some(h.move_main(r.clone()));
+        if restart {
+            h.store.arm(4, true); // Verdict, alert owed, delivered, failed attempt closed.
+            let err = h.pass().await.unwrap_err();
+            assert!(err.to_string().contains("scripted crash"), "{err}");
+            assert_eq!(h.public_main(), r);
+            assert_eq!(h.fork_public().as_deref(), Some(h.p.as_str()));
+            let rec = h.record().await;
+            assert!(rec.attempt.is_none());
+            assert_eq!(rec.failures[0].id, id);
+            let saved = serde_json::to_vec(&rec).unwrap();
+            h.store
+                .inner
+                .set_record("alpha", serde_json::from_slice(&saved).unwrap());
+        }
+        h.assert_confirmed_once(id, r, 1).await;
+    }
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn promoting_late_arrival_must_match_a_closed_promotion_from_the_current_base() {
+    let h = Harness::new();
+    let (id, r) = h.stop_after_promoting_saved().await;
+    h.api.rerun(Some("failure"));
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Failed { .. }
+    ));
+
+    // A different tip after closure must not be adopted.
+    h.move_main(h.m.clone())();
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Stopped(_)));
+    assert_eq!(h.public_main(), h.m);
+    assert_eq!(h.fork_public().as_deref(), Some(h.p.as_str()));
+    assert!(h.record().await.confirmed.is_none());
+
+    // The failure leaves the daily hold, but its push can still beat a new attempt on P.
+    run_git(
+        &h.public.bare,
+        &["update-ref", "refs/heads/main", &h.p, &h.m],
+    );
+    h.advance(24 * 60 + 1);
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+    let (next, _, _) = h.attempt().await;
+    assert_ne!(next, id);
+    h.move_main(r.clone())();
+    let out = h.pass().await.unwrap();
+    assert!(matches!(out, PassOutcome::Released { attempt, .. } if attempt == id));
+    assert_eq!(h.fork_public().as_deref(), Some(r.as_str()));
+    assert_eq!(h.candidate(&next), None);
+    assert_eq!(h.api.posts.load(Ordering::SeqCst), 1);
 }
 
 #[cfg(feature = "integration-tests")]
@@ -880,7 +953,7 @@ async fn promoting_stops_on_foreign_main_during_a_red_rerun() {
     let h = Harness::new();
     let (id, r) = h.stop_after_promoting_saved().await;
     h.api.rerun(Some("failure"));
-    h.move_main_during_runs(h.m.clone()); // R's second parent is neither P nor R.
+    *h.api.during_runs.lock().unwrap() = Some(h.move_main(h.m.clone()));
     for _ in 0..2 {
         assert!(matches!(h.pass().await.unwrap(), PassOutcome::Stopped(_)));
     }
@@ -2224,7 +2297,7 @@ async fn an_owed_alert_past_its_evidence_is_resolved_by_one_labelled_notice() {
     // The service stays down past the evidence window (a day in this fixture).
     h.advance(24 * 60 + 1);
     let _ = h.pass().await.unwrap();
-    let sent = h.alerts.0.lock().unwrap().clone();
+    let sent = h.alerts.sent.lock().unwrap().clone();
     assert_eq!(sent.len(), 2, "{sent:?}");
     assert_eq!(sent[1].0, format!("{}.unconfirmed", sent[0].0));
     assert!(sent[1].1.contains("cannot be confirmed"), "{}", sent[1].1);
