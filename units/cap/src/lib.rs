@@ -886,9 +886,6 @@ impl CapCommand {
                     Ok(())
                 });
             }
-            // The adaptor leads a different group from the supervisor.
-            #[cfg(target_os = "macos")]
-            hgl_ai_kit::adaptor::run_group::inherit(&mut cmd)?;
         } else if self.group {
             cmd.process_group(0);
         }

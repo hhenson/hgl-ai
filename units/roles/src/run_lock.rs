@@ -20,6 +20,11 @@ use std::{
 };
 use tokio::time::{Instant, sleep};
 
+#[cfg(target_os = "macos")]
+mod registration;
+#[cfg(target_os = "linux")]
+mod snapshot;
+
 /// Names the run in its environment, for a child that closed the lock (Linux).
 const RUN_ENV: &str = "HGL_AI_RUN";
 
@@ -29,7 +34,7 @@ pub struct RunLock {
 }
 
 /// The lock, held by this role: no process of an earlier run is left.
-pub struct Idle(File);
+pub struct Idle(File, PathBuf);
 
 /// One process. Its number alone can be another one's by the time it is signalled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -178,33 +183,25 @@ impl RunLock {
         members: impl Fn(&std::path::Path, &File, Option<&str>, &mut Groups) -> Result<Found>,
     ) -> Result<Idle> {
         let mut file = crate::turn::open_lock(&self.path)?;
+        #[cfg(target_os = "macos")]
+        let _guard = registration::guard(&self.path)?;
         let mut groups = self.load()?;
         let mut saved = groups.clone();
-        #[cfg(not(target_os = "linux"))]
-        let mut seeded = BTreeSet::new();
+        let mut marker = String::new();
+        (&file).take(64).read_to_string(&mut marker)?;
+        #[cfg(target_os = "linux")]
+        let marker = if marker.is_empty() {
+            marker
+        } else {
+            snapshot::read(&self.path, &marker)?
+        };
+        let run = (!marker.is_empty()).then_some(marker.as_str());
         // The processes left that may be signalled, or none once this role has the lock. A
         // lock that is held with no holder found is never taken for free.
         let mut left = || -> Result<Option<Found>> {
             let taken = taken(&file)?;
-            // A forked child may still be recording its group when recovery starts.
-            // Read after trying the lock, including on the first look that takes it.
-            file.rewind()?;
-            let mut marker = String::new();
-            // Bound the input even if a holder wrote to the inherited file.
-            (&file).take(1 << 20).read_to_string(&mut marker)?;
-            if marker.len() == 1 << 20 {
-                bail!("in-use");
-            }
-            let run = (!marker.is_empty()).then_some(marker.as_str());
             if taken && run.is_none() && groups.0.is_empty() {
                 return Ok(None);
-            }
-            // Do not put a group back after proving its number was reused.
-            #[cfg(not(target_os = "linux"))]
-            for group in hgl_ai_kit::adaptor::run_group::groups(&marker)? {
-                if seeded.insert(group) {
-                    groups.hold(group, None);
-                }
             }
             let found = members(&self.path, &file, run, &mut groups);
             // Before any signal, and also where the look failed: a later try goes on from it.
@@ -264,9 +261,11 @@ impl RunLock {
             bail!("in-use");
         }
         self.keep(&Groups::default())?;
+        #[cfg(target_os = "linux")]
+        snapshot::clear(&self.path)?;
         file.set_len(0)?;
         file.rewind()?;
-        Ok(Idle(file))
+        Ok(Idle(file, self.path.clone()))
     }
 }
 
@@ -274,26 +273,21 @@ impl Idle {
     /// Hand the lock to the command's process. Drop `cmd` once it is spawned: until then
     /// this role holds the lock too.
     pub fn give(self, cmd: &mut tokio::process::Command) -> Result<()> {
-        let Self(mut file) = self;
+        let Self(mut file, path) = self;
         let run = uuid::Uuid::new_v4().simple().to_string();
         #[cfg(target_os = "linux")]
-        file.write_all(hgl_ai_kit::adaptor::run_marker::encode(&run)?.as_bytes())?;
-        #[cfg(not(target_os = "linux"))]
         {
-            // Write the group before exec, even if the role dies during spawn. No
-            // earlier scan of a holder is needed to find a child in this group.
-            write!(file, "{run}:{}:", boot()?)?;
-            cmd.process_group(0).env(
-                hgl_ai_kit::adaptor::run_group::LOCK_FD,
-                file.as_raw_fd().to_string(),
-            );
+            let mut since = crate::turn::open_lock(&path.with_extension("since"))?;
+            since.set_len(0)?;
+            since.write_all(snapshot::encode(&run)?.as_bytes())?;
         }
+        #[cfg(target_os = "macos")]
+        registration::prepare(&path, cmd)?;
+        file.write_all(run.as_bytes())?;
         cmd.env(RUN_ENV, run);
         // SAFETY: fcntl(2) is async-signal-safe, and the closure keeps the file open.
         unsafe {
             cmd.pre_exec(move || {
-                #[cfg(not(target_os = "linux"))]
-                hgl_ai_kit::adaptor::run_group::record(file.as_raw_fd())?;
                 // Only the child's copy of the descriptor stays open across its exec.
                 if libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
@@ -316,9 +310,10 @@ fn taken(file: &File) -> Result<bool> {
 #[cfg(target_os = "linux")]
 mod imp {
     //! `/proc` and pidfds.
+    use super::snapshot;
     use super::{Found, Groups, Proc, RUN_ENV};
     use anyhow::Result;
-    use hgl_ai_kit::adaptor::{proc::started, run_marker};
+    use hgl_ai_kit::adaptor::proc::started;
     use std::{
         fs::File,
         os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
@@ -418,7 +413,7 @@ mod imp {
         let lock = id(file.metadata()?);
         let (name, since) = match run {
             Some(marker) => {
-                let (id, since) = run_marker::decode(marker)?;
+                let (id, since) = snapshot::decode(marker)?;
                 (
                     (!id.is_empty()).then(|| format!("{RUN_ENV}={id}").into_bytes()),
                     since,
@@ -467,7 +462,7 @@ mod imp {
                         }
                         if since
                             .as_ref()
-                            .is_some_and(|s| run_marker::older(s, pid, token))
+                            .is_some_and(|s| snapshot::older(s, pid, token))
                             || bound.exited()
                         {
                             continue;

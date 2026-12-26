@@ -138,12 +138,11 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn session_supervisor() {
-        use hgl_ai_kit::adaptor::run_group;
         use std::os::unix::process::CommandExt as _;
         if std::env::var_os("HGL_AI_TEST_SESSION").is_none() {
             return;
         }
-        let fd = std::env::var(run_group::LOCK_FD)
+        let fd = std::env::var("HGL_AI_TEST_FD")
             .unwrap()
             .parse::<i32>()
             .unwrap();
@@ -161,8 +160,18 @@ mod tests {
                 Ok(())
             });
         }
-        run_group::inherit(&mut cmd).unwrap();
-        assert!(cmd.status().unwrap().success());
+        // Play cap's registration after setsid (#6069), using the same
+        // sidecar the bridge reads before any recovery scan by roles.
+        let path = PathBuf::from(std::env::var_os(registration::GROUPS).unwrap());
+        let guard = registration::acquire(&path, "register").unwrap();
+        let kept: Kept = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let publish = registration::publisher(&path, kept.groups, guard).unwrap();
+        cmd.env_remove(registration::GROUPS);
+        // SAFETY: publisher only writes a prepared record and renames it.
+        unsafe { cmd.pre_exec(publish) };
+        let mut child = cmd.spawn().unwrap();
+        drop(cmd);
+        assert!(child.wait().unwrap().success());
     }
 
     #[cfg(target_os = "macos")]
@@ -180,7 +189,9 @@ mod tests {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        runs.settle().await.unwrap().give(&mut cmd).unwrap();
+        let idle = runs.settle().await.unwrap();
+        cmd.env("HGL_AI_TEST_FD", idle.0.as_raw_fd().to_string());
+        idle.give(&mut cmd).unwrap();
         let mut cap = cmd.spawn().unwrap();
         drop(cmd);
         let mut input = cap.stdin.take().unwrap();
@@ -190,12 +201,17 @@ mod tests {
         out.read_line(&mut line).await.unwrap();
         let pid = line.trim().parse::<i32>().unwrap();
         let marker = std::fs::read_to_string(&runs.path).unwrap();
-        let groups = hgl_ai_kit::adaptor::run_group::groups(&marker).unwrap();
-        assert_eq!(groups.len(), 2);
-        assert_ne!(groups[0], groups[1]);
+        for phase in ["fork", "register"] {
+            let held = registration::acquire(&runs.path, phase).unwrap();
+            assert_eq!(runs.settle().await.err().unwrap().to_string(), "in-use");
+            assert_eq!(std::fs::read_to_string(&runs.path).unwrap(), marker);
+            drop(held);
+        }
+        let groups = runs.load().unwrap();
+        assert_eq!(groups.0.len(), 2);
         // SAFETY: getpgid reads no memory.
-        assert_eq!(unsafe { libc::getpgid(pid) }, groups[1]);
-        assert!(!runs.kept().exists());
+        let group = unsafe { libc::getpgid(pid) };
+        assert!(groups.0.contains_key(&group));
         for _ in 0..2 {
             input.write_all(b"up\n").await.unwrap();
             line.clear();
@@ -219,7 +235,13 @@ mod tests {
         let runs = lock(&dir);
         let mut writer = Writer::start(&runs).await;
         writer.orphan().await;
-        assert!(!runs.kept().exists());
+        // The launch alone must publish bridge's Kept format.
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(runs.kept()).unwrap()).unwrap();
+        assert_eq!(record["boot"], boot().unwrap());
+        // SAFETY: getpgid only reads the group number.
+        let group = unsafe { libc::getpgid(writer.pid) };
+        assert_eq!(record["groups"][group.to_string()], serde_json::json!([]));
         let marker = std::fs::read(&runs.path).unwrap();
         for _ in 0..2 {
             assert_eq!(runs.settle().await.err().unwrap().to_string(), "in-use");
@@ -282,7 +304,10 @@ mod tests {
         let pid = writer.pid;
         let bound = imp::bind(pid).unwrap().unwrap();
         let marker = std::fs::read(&runs.path).unwrap();
-        assert!(!marker.is_empty());
+        assert_eq!(marker.len(), 32, "bridge reads the plain run ID");
+        let since = runs.path.with_extension("since");
+        let before = std::fs::read(&since).unwrap();
+        assert!(before.starts_with(&marker));
         let target = PathBuf::from(format!("/proc/{pid}/environ"));
         for fail_stat in [true, false] {
             let failed = std::cell::Cell::new(false);
@@ -307,6 +332,7 @@ mod tests {
                 .settle_with(|_, file, run, _| imp::scan(file, run, started, environ))
                 .await;
             assert!(failed.get());
+            assert_eq!(std::fs::read(&since).unwrap(), before);
             assert_eq!(result.err().unwrap().to_string(), "in-use");
             assert_eq!(std::fs::read(&runs.path).unwrap(), marker);
             writer.echo().await;
@@ -317,6 +343,7 @@ mod tests {
         assert!(bound.exit_notification(30_000));
         writer.eof().await;
         assert!(std::fs::read(&runs.path).unwrap().is_empty());
+        assert!(!since.exists());
     }
 
     #[cfg(target_os = "linux")]

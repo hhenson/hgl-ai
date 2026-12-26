@@ -19,7 +19,6 @@ use std::{
     path::Path,
 };
 
-#[cfg(target_os = "linux")]
 /// Names a run in its environment (roles, `run_lock.rs`).
 const RUN_ENV: &str = "HGL_AI_RUN";
 
@@ -244,21 +243,10 @@ fn ended(dir: &Path, key: &str) -> Result<std::result::Result<Option<File>, &'st
         if !taken(&run)? {
             return Ok(Err(RUNS));
         }
-        // A child may close the lock before roles has ever seen a holder.
-        let mut marker = String::new();
-        (&mut run).take(1 << 20).read_to_string(&mut marker)?;
-        if marker.len() == 1 << 20 {
-            return Ok(Err(RUNS));
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let (name, since) = kit::adaptor::run_marker::decode(&marker)?;
-            if !name.is_empty() && carried(&format!("{RUN_ENV}={name}"), since.as_ref())? {
-                return Ok(Err(RUNS));
-            }
-        }
-        #[cfg(target_os = "macos")]
-        if any_group(kit::adaptor::run_group::groups(&marker)?)? {
+        // A child can have closed the lock. Its environment still names the run.
+        let mut name = String::new();
+        (&mut run).take(64).read_to_string(&mut name)?;
+        if !name.is_empty() && carried(&format!("{RUN_ENV}={name}"))? {
             return Ok(Err(RUNS));
         }
     }
@@ -288,11 +276,7 @@ fn recorded(file: &Path) -> Result<bool> {
     if kept.boot != kit::way::boot_id().context("no boot id")? {
         return Ok(false);
     }
-    any_group(kept.groups.into_keys())
-}
-
-fn any_group(groups: impl IntoIterator<Item = i32>) -> Result<bool> {
-    for group in groups {
+    for group in kept.groups.into_keys() {
         ensure!(group > 1, "a record of a run names no process group");
         // SAFETY: killpg(2) reads and writes no memory, and signal 0 is sent to nobody.
         let there = unsafe { libc::killpg(group, 0) } == 0;
@@ -303,54 +287,25 @@ fn any_group(groups: impl IntoIterator<Item = i32>) -> Result<bool> {
     Ok(false)
 }
 
-/// Whether a live process has the marker or might have it. The bridge
-/// cannot release the claim on a lookup that would make roles refuse it.
+/// Whether a live process has `variable` in its environment.
 #[cfg(target_os = "linux")]
-fn carried(variable: &str, since: Option<&kit::adaptor::proc::Since>) -> Result<bool> {
-    scan_environments(variable, since, |path| std::fs::read(path))
-}
-
-#[cfg(target_os = "linux")]
-fn scan_environments(
-    variable: &str,
-    since: Option<&kit::adaptor::proc::Since>,
-    read: impl Fn(&Path) -> std::io::Result<Vec<u8>>,
-) -> Result<bool> {
-    use kit::adaptor::{proc, run_marker};
-    use std::os::unix::fs::MetadataExt as _;
-    // SAFETY: geteuid only returns the effective user ID.
-    let uid = unsafe { libc::geteuid() };
+fn carried(variable: &str) -> Result<bool> {
     for entry in std::fs::read_dir("/proc")? {
-        let entry = entry?;
-        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
-            continue;
-        };
-        let env = match read(&entry.path().join("environ")) {
-            Ok(env) => env,
-            Err(e) => {
-                match entry.metadata() {
-                    Err(gone) if gone.kind() == ErrorKind::NotFound => continue,
-                    Ok(meta) if e.kind() == ErrorKind::PermissionDenied && meta.uid() != uid => {
-                        continue;
-                    }
-                    _ => {}
-                }
-                if let Some(since) = since
-                    && let Some(token) = proc::started(pid)
-                    && run_marker::older(since, pid, token)
-                {
-                    continue;
-                }
-                return Ok(true);
-            }
-        };
-        if env
-            .split(|byte| *byte == 0)
-            .any(|v| v == variable.as_bytes())
-        {
+        let path = entry?.path().join("environ");
+        // Another user's process, and one that just ended, cannot be read.
+        if std::fs::read(path).is_ok_and(|env| {
+            env.split(|byte| *byte == 0)
+                .any(|v| v == variable.as_bytes())
+        }) {
             return Ok(true);
         }
     }
+    Ok(false)
+}
+
+/// No other process's environment can be read here: the lock and [`recorded`] tell.
+#[cfg(not(target_os = "linux"))]
+fn carried(_: &str) -> Result<bool> {
     Ok(false)
 }
 
@@ -610,43 +565,13 @@ mod tests {
         assert!(ended(dir.path(), KEY).is_err(), "cut short");
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn the_command_group_keeps_the_claim_before_roles_first_scan() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join(format!("{KEY}.run.lock"));
-        let boot = kit::way::boot_id().unwrap();
-        // SAFETY: getpgrp reads no memory. The supervisor group is already gone.
-        let live = unsafe { libc::getpgrp() };
-        let state = |session: &str, group: i32| {
-            let marker = format!("{:032}:{session}:{:010}{group:010}", 1, i32::MAX);
-            std::fs::write(&file, marker).unwrap();
-            ended(dir.path(), KEY).unwrap().map(|lock| lock.is_some())
-        };
-        assert!(state(&boot, live).unwrap_err().contains("outlived"));
-        assert_eq!(state(&boot, i32::MAX), Ok(false));
-        assert_eq!(state("another boot", live), Ok(false));
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn a_process_is_known_by_its_environment() {
         let own = std::fs::read("/proc/self/environ").unwrap();
         let first = own.split(|byte| *byte == 0).next().unwrap();
-        let marker = kit::adaptor::run_marker::encode("no run has this name").unwrap();
-        let (id, since) = kit::adaptor::run_marker::decode(&marker).unwrap();
-        assert!(carried(std::str::from_utf8(first).unwrap(), since.as_ref()).unwrap());
-        let missing = format!("{RUN_ENV}={id}");
-        let me = PathBuf::from(format!("/proc/{}/environ", std::process::id()));
-        let unreadable = |path: &Path| {
-            if path == me {
-                Err(std::io::Error::from_raw_os_error(libc::EMFILE))
-            } else {
-                Ok(Vec::new())
-            }
-        };
-        assert!(scan_environments(&missing, None, unreadable).unwrap());
-        assert!(!scan_environments(&missing, since.as_ref(), unreadable).unwrap());
+        assert!(carried(std::str::from_utf8(first).unwrap()).unwrap());
+        assert!(!carried("HGL_AI_RUN=no run has this name").unwrap());
     }
 
     /// A tree that gives these answers in turn, and the claims that ask it.
