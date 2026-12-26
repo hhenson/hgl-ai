@@ -1,4 +1,4 @@
-//! v2 picker, rotation and admission scenarios on the v3 rows.
+// v2 picker, rotation and admission scenarios on the v3 rows.
 use hgl_ai_coordinator::*;
 use hgl_ai_kit::clock::parse_stamp;
 use serde_json::{Value, json};
@@ -1568,3 +1568,5 @@ fn a_row_of_the_mix_without_a_stage_holds_no_change_up_once_the_writer_may_revie
         assert_eq!(f.select(1, "impl").is_ok(), admits);
     }
 }
+
+include!("../../../ci/v3-unit.rs");
