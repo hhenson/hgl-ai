@@ -281,6 +281,30 @@ fn a_plan_cannot_leave_out_a_step_without_triggers_by_its_trigger() {
 }
 
 #[test]
+fn a_plan_cannot_leave_out_a_step_that_matches_both_triggers() {
+    let mut build = Build::from_recipe(
+        Recipe::parse(
+            "repo = 'fixture'\n[[step]]\nname = 'check'\nrun = 'check'\n\
+             on = ['pull-request', 'nightly']\n",
+        )
+        .unwrap(),
+    );
+    build.opts.release = true;
+    build.opts.plan = Some(
+        serde_json::from_value(json!([{"name":"check","trigger_skip":"trigger-mismatch"}]))
+            .unwrap(),
+    );
+    let s = run(&build);
+    assert_eq!(s.status, BuildStatus::NotRun);
+    assert!(s.steps.is_empty());
+    let reason = s.reason.unwrap();
+    assert_eq!(
+        reason,
+        "the build's test plan leaves out step check by its trigger, but tests.toml selects it for both pull-request and nightly"
+    );
+}
+
+#[test]
 fn a_step_that_needs_one_the_plan_left_out_is_not_run() {
     for (word, on) in [
         (json!({"name":"day","selection":"unrelated"}), None),
