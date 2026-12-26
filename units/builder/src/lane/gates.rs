@@ -47,8 +47,17 @@ struct Checkout {
 #[derive(Default)]
 pub(super) struct Gates(Mutex<BTreeMap<String, Checkout>>);
 
+/// Only Kept still needs this build's queue reservation. A lent checkout
+/// retains the owner's durable claim until the last reader returns it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Freed,
+    Lent,
+    Kept,
+}
+
 pub(super) enum Release {
-    Done(bool),
+    Done(Outcome),
     Last(String),
 }
 
@@ -76,11 +85,15 @@ impl Gates {
             return Release::Last(id.into());
         };
         if !c.users.contains(id) {
-            return Release::Done(true);
+            return Release::Done(Outcome::Freed);
         }
         if c.users.len() > 1 {
             c.users.remove(id);
-            return Release::Done(id != c.owner);
+            return Release::Done(if id == c.owner {
+                Outcome::Lent
+            } else {
+                Outcome::Freed
+            });
         }
         c.offer = None;
         Release::Last(c.owner.clone())
@@ -101,7 +114,7 @@ pub(crate) struct Returned;
 impl Lane {
     /// Tree still names this build, but every remaining reader now has its own
     /// queue reservation. The first build need no longer block the next user.
-    pub(crate) fn lent(&self, id: &str) -> bool {
+    pub(super) fn lent(&self, id: &str) -> bool {
         self.gates
             .0
             .lock()
@@ -132,6 +145,7 @@ impl Lane {
         r: &Value,
     ) -> Result<(Workspace, String, SlotUse, Option<String>)> {
         let id = field(r, "id")?;
+        crate::build::check_build_id(id)?;
         let gate = Gate::of(r).context("missing gate input")?;
         // A queue grant can predate a failed settle or the last release.
         // Serialize the proof and registration with both, without holding
@@ -161,10 +175,59 @@ impl Lane {
             ensure!(c.users.insert(id.into()), "already reading gate checkout");
         }
         self.taking.lock().unwrap().insert(id.into());
+        // Tree lists only the owner. Record the key before creating anything
+        // in the checkout so a fresh worker can find this reader's scratch.
+        self.install(&self.cfg.root.join("gate-readers"), id, key.as_bytes())?;
         // The warm build can write *all* of dir/build, including cold slots.
         let build = format!("{dir}/tmp/{id}/build");
         let ws = self.tree_workspace(&dir, id, build, Some(gate.base))?;
         let reason = (!cold(r)).then(|| "private output for a shared gate checkout".into());
         Ok((ws, key, SlotUse::Cold, reason))
+    }
+
+    pub(super) fn forget_reader(&self, id: &str) -> Result<()> {
+        crate::build::check_build_id(id)?;
+        match fs::remove_file(self.cfg.root.join("gate-readers").join(id)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            removed => Ok(removed?),
+        }
+    }
+
+    /// After restart get the current path from tree. Never return somebody
+    /// else's tree or follow a link left in scratch by a build.
+    pub(super) fn recover_reader(&self, id: &str, rows: &[Value]) -> Result<Outcome> {
+        if self.cfg.remote.is_some() || crate::build::check_build_id(id).is_err() {
+            return Ok(Outcome::Freed);
+        }
+        let key = match fs::read_to_string(self.cfg.root.join("gate-readers").join(id)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Outcome::Freed),
+            read => read?,
+        };
+        let turn = self.releases.turn(&key);
+        let _one = turn.wait(|| ());
+        if let Some(row) = rows
+            .iter()
+            .find(|r| r["host"] == self.cfg.host && r["key"] == key)
+        {
+            let dir = self.checkout_dir(&json!({"dir":row["path"]}))?;
+            if let Err(error) = self.settle(&dir) {
+                self.gates.withdraw(&key);
+                tracing::warn!(%id, %key, %error, "keeping a gate reader's scratch");
+                return Ok(Outcome::Kept);
+            }
+            match crate::cache::at::open_pinned(&Path::new(&dir).join("tmp")) {
+                Ok(tmp) => {
+                    let name = std::ffi::CString::new(id)?;
+                    match crate::cache::remove_at(&tmp, &name) {
+                        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.forget_reader(id)?;
+        Ok(Outcome::Freed)
     }
 }

@@ -306,7 +306,7 @@ impl Worker {
             let freed = self
                 .blocking(writing, move || {
                     let _held = live.recovery(&user)?;
-                    lane.free_owned(&user)
+                    lane.release_owned(&user)
                 })
                 .await??;
             Ok(self.returned(id, freed))

@@ -269,3 +269,67 @@ async fn a_grant_cannot_survive_the_owners_failed_settle() {
     assert_eq!(site.ended(SECOND).await["status"], "pass");
     site.worker.drained().await;
 }
+
+async fn prepare_pair(site: &Site) {
+    let worker = &site.worker;
+    let slots = &worker.slots;
+    let cancel = Cancel::default();
+    for (id, unit, reader) in [(FIRST, "demo", false), (SECOND, "second", true)] {
+        let r = gate(site, id, unit);
+        let (tree, _slot) = slots
+            .again(slots.number(), Turn::Gate, &r, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(tree.as_ref().unwrap().reader(), reader);
+        worker.reserve_checkout(id, tree);
+        let job = worker
+            .prepare(site.h.as_ref(), &r, &[], &cancel)
+            .await
+            .unwrap();
+        slots.share(&r, worker.lane.share_gate(&r, &job).unwrap());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_last_reader_can_finish_before_the_owner_resumes() {
+    let site = kit().await;
+    prepare_pair(&site).await;
+    let worker = &site.worker;
+    let released = worker.lane.release(PLACE, FIRST).unwrap();
+    assert_eq!(released, Outcome::Lent);
+    assert!(worker.free_owned(site.h.as_ref(), SECOND).await.unwrap());
+    assert_eq!(
+        site.script.tree.lock().unwrap().events[0]["user"]["build"],
+        FIRST
+    );
+    assert!(!worker.returned(FIRST, released));
+    assert!(worker.reserved.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_reclaims_only_the_settled_readers_private_output() {
+    let site = kit().await;
+    prepare_pair(&site).await;
+    site.list_build();
+    let scratch = site.root.path().join("task/tmp");
+    let output = scratch.join(SECOND).join("build/target");
+    fs::write(&output, "private").unwrap();
+    let cfg = site.worker.lane.cfg.clone();
+    drop(site.worker);
+    let next = Worker::new(Lane::new(cfg).await.unwrap());
+    site.script
+        .kept
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(!next.free_owned(site.h.as_ref(), SECOND).await.unwrap());
+    assert!(output.exists());
+    site.script
+        .kept
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(next.free_owned(site.h.as_ref(), SECOND).await.unwrap());
+    assert!(!scratch.join(SECOND).exists());
+    assert!(scratch.join(FIRST).exists());
+    assert!(site.script.tree.lock().unwrap().events.is_empty());
+    assert!(next.free_owned(site.h.as_ref(), SECOND).await.unwrap());
+    assert!(next.free_owned(site.h.as_ref(), FIRST).await.unwrap());
+    assert_eq!(site.script.tree.lock().unwrap().events.len(), 1);
+}

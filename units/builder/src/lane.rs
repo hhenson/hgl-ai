@@ -29,6 +29,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 pub use checks::Landed;
 pub(crate) use faults::Met;
+use gates::Outcome;
 pub use reviewed::Reviewed;
 pub(crate) use reviewed::WrongTarget;
 use serde::Deserialize;
@@ -585,9 +586,12 @@ impl Lane {
         ensure!(!cancel.is_cancelled(), "ended");
         fetched
     }
-    /// Give the tree back. `false`: a command of this build may still write in it, so it
-    /// stays the build's. The caller tries again later.
+    /// Give the tree back. Retry while a writer or another reader still needs it.
     pub fn free(&self, key: &str, id: &str) -> Result<bool> {
+        Ok(self.release(key, id)? == Outcome::Freed)
+    }
+
+    pub(crate) fn release(&self, key: &str, id: &str) -> Result<Outcome> {
         self.free_at(key, id, None, || ())
     }
 
@@ -595,7 +599,7 @@ impl Lane {
     /// (tests).
     #[doc(hidden)]
     pub fn free_told(&self, key: &str, id: &str, waits: impl FnOnce()) -> Result<bool> {
-        self.free_at(key, id, None, waits)
+        Ok(self.free_at(key, id, None, waits)? == Outcome::Freed)
     }
 
     // Without a workspace the build failed while it took the tree, or before a restart.
@@ -606,14 +610,14 @@ impl Lane {
         id: &str,
         dir: Option<String>,
         waits: impl FnOnce(),
-    ) -> Result<bool> {
+    ) -> Result<Outcome> {
         // One at a time from the cleanup to the release. Else a second call for the same
         // build could still clean when the next build has the checkout.
         let turn = self.releases.turn(key);
         let _one = turn.wait(waits);
         // Only tree's user can return a shared checkout, once the last reader leaves.
         if self.lent(id) {
-            return Ok(false);
+            return Ok(Outcome::Lent);
         }
         let workspace = self.workspaces.lock().unwrap().get(id).cloned();
         let dir = workspace.as_ref().and_then(|ws| ws.job.clone()).or(dir);
@@ -627,7 +631,7 @@ impl Lane {
                 .is_ok()
         };
         if !settled() {
-            return Ok(false);
+            return Ok(Outcome::Kept);
         }
         let cleanup = workspace
             .as_ref()
@@ -635,12 +639,21 @@ impl Lane {
             .transpose();
         // The cleanup's own commands count too.
         if !settled() {
-            return Ok(false);
+            return Ok(Outcome::Kept);
+        }
+        if workspace
+            .as_ref()
+            .is_some_and(|ws| Path::new(&ws.build).starts_with(&ws.tmp))
+        {
+            cleanup
+                .as_ref()
+                .map_err(|e| anyhow::anyhow!("cleaning gate reader: {e:?}"))?;
+            self.forget_reader(id)?;
         }
         self.workspaces.lock().unwrap().remove(id);
         let owner = match self.gates.leave(key, id) {
             gates::Release::Done(freed) => {
-                if freed {
+                if freed == Outcome::Freed {
                     self.taking.lock().unwrap().remove(id);
                 }
                 cleanup.map_err(|e| anyhow::anyhow!("cleaning workspace: {e:?}"))?;
@@ -668,7 +681,7 @@ impl Lane {
         self.taking.lock().unwrap().remove(&owner);
         cleanup.map_err(|e| anyhow::anyhow!("cleaning workspace: {e:?}"))?;
         self.taking.lock().unwrap().remove(id);
-        Ok(true)
+        Ok(Outcome::Freed)
     }
 
     /// Whether build `id` asked for a checkout here and may still have it.
@@ -691,33 +704,38 @@ impl Lane {
     // Recovery also covers a lost make/copy reply. Never give back a
     // different user's tree (including a later user of this same key).
     pub fn free_owned(&self, id: &str) -> Result<bool> {
+        Ok(self.release_owned(id)? == Outcome::Freed)
+    }
+
+    pub(crate) fn release_owned(&self, id: &str) -> Result<Outcome> {
         // Tree only lists the first build. A reader can also fail during preparation.
-        if self.lent(id) {
-            return Ok(false);
-        }
         if let Some(key) = self.gates.key(id) {
-            return self.free(&key, id);
+            return self.release(&key, id);
         }
         // A make or copy whose reply was lost may write its row after this list.
         if let Err(error) = self.exec.settle_tree() {
             tracing::warn!(%id, ?error, "a lost command of tree may still take a checkout");
-            return Ok(false);
+            return Ok(Outcome::Kept);
         }
-        let mut freed = true;
         let rows = self.tree("list", &[], None)?;
-        for row in rows.as_array().context("invalid tree list")? {
+        let rows = rows.as_array().context("invalid tree list")?;
+        let mut outcome = self.recover_reader(id, rows)?;
+        for row in rows {
             if row["host"] == self.cfg.host
                 && row["user"]["kind"] == "build"
                 && row["user"]["build"] == id
             {
                 let dir = self.checkout_dir(&json!({"dir":row["path"]})).ok();
-                freed &= self.free_at(field(row, "key")?, id, dir, || ())?;
+                let result = self.free_at(field(row, "key")?, id, dir, || ())?;
+                if result != Outcome::Freed {
+                    outcome = result;
+                }
             }
         }
-        if freed {
+        if outcome == Outcome::Freed {
             self.taking.lock().unwrap().remove(id);
         }
-        Ok(freed)
+        Ok(outcome)
     }
 
     /// Have tree move the checkout `key`, unless a former command may still write there.

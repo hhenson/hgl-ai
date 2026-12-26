@@ -5,7 +5,7 @@ use crate::{
     admit,
     build::{BuildStatus, ReuseKind, Summary},
     exec::Cancel,
-    lane::{Lane, Prepared, field, task_issue},
+    lane::{Lane, Prepared, field, gates::Outcome, task_issue},
     request::{self, asked_body},
     turn::Turn,
 };
@@ -720,7 +720,7 @@ impl Worker {
         error: anyhow::Error,
     ) -> Result<anyhow::Error> {
         if error.is::<crate::lane::gates::Returned>() {
-            self.returned(field(&d.value, "id")?, true);
+            self.returned(field(&d.value, "id")?, Outcome::Freed);
             return self.put_back(h, d, waiting, claim).await;
         }
         let Some(missing) = error.downcast_ref::<MissingInput>() else {
@@ -1168,11 +1168,11 @@ impl Worker {
             self.reserved.lock().unwrap().insert(id.into(), held);
         }
     }
-    fn returned(&self, id: &str, freed: bool) -> bool {
-        if freed || self.lane.lent(id) {
+    fn returned(&self, id: &str, outcome: Outcome) -> bool {
+        if outcome != Outcome::Kept {
             self.reserved.lock().unwrap().remove(id);
         }
-        freed
+        outcome == Outcome::Freed
     }
     fn writing(&self, r: &Value) -> Result<queue::Hold> {
         self.slots
@@ -1184,7 +1184,7 @@ impl Worker {
         let tree = key.to_owned();
         let user = field(r, "id")?.to_owned();
         let freed = self
-            .blocking(self.writing(r)?, move || lane.free(&tree, &user))
+            .blocking(self.writing(r)?, move || lane.release(&tree, &user))
             .await??;
         Ok(self.returned(field(r, "id")?, freed))
     }
