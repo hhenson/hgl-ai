@@ -72,6 +72,12 @@ impl Plan {
     /// Name the way past what holds each unit. The round has named the one of its flight.
     /// `fits`: the units whose version can be installed on their hosts, see `Proof::fitting`.
     pub(crate) fn name_ways(&mut self, fits: &Map<String, Fit>) {
+        // An end command for the active flight can supersede a pin repair.
+        self.pin_orders.retain(|unit, _| {
+            self.ways
+                .get(unit)
+                .is_some_and(|cmd| cmd.starts_with("hgl-ai rules set pins."))
+        });
         let mut ways = Map::new();
         for unit in self.stalled.keys() {
             // An override that waits already is no reason to ask for another one.

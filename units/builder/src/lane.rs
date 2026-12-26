@@ -1432,6 +1432,16 @@ impl Lane {
         cancel: &Cancel,
         progress: &mut dyn FnMut(&Summary),
     ) -> Result<Summary> {
+        self.execute_with_progress(job, cancel, &mut |s, _| progress(s))
+    }
+
+    /// The builder packs even when a recipe step already used the name `pack`.
+    pub(crate) fn execute_with_progress(
+        &self,
+        job: &Prepared,
+        cancel: &Cancel,
+        progress: &mut dyn FnMut(&Summary, bool),
+    ) -> Result<Summary> {
         let mut start = driver::start(
             &job.meta,
             self.exec.as_ref(),
@@ -1441,7 +1451,7 @@ impl Lane {
         let synthetic = !job.recipe.steps.iter().any(|s| s.name == "pack");
         let total = (job.recipe.steps.len() + usize::from(synthetic)) as u32;
         start.total_steps = None;
-        progress(&start);
+        progress(&start, false);
         // The packing below is a step that runs, also where the plan left out the
         // recipe's own `pack`.
         let without = job.opts.without.as_deref() == Some("pack");
@@ -1462,14 +1472,14 @@ impl Lane {
             &job.meta,
             &job.opts,
             cancel,
-            &mut |s| progress(&counted(s)),
+            &mut |s| progress(&counted(s), false),
         );
         let mut summary = driven.summary;
         let runs = counted(&summary).total_steps;
         if driven.unreachable {
             let last = counted(&summary);
             // For the readers of its logs. The record can miss this one: the error has it too.
-            progress(&last);
+            progress(&last, false);
             return Err(Unsupervised(Box::new(last)).into());
         }
         summary.total_steps = Some(total);
@@ -1497,7 +1507,7 @@ impl Lane {
                 .into(),
             );
             summary.steps.push(row);
-            progress(&running(&summary));
+            progress(&running(&summary), false);
         } else if summary.status == BuildStatus::Pass
             && !without
             && !summary
@@ -1506,14 +1516,14 @@ impl Lane {
                 .any(|s| s.name == "pack" && s.status == crate::build::StepStatus::Skipped)
         {
             let adds = !summary.steps.iter().any(|s| s.name == "pack");
+            let mut start = running(&summary);
             if adds {
-                let mut start = running(&summary);
                 start.steps.push(crate::build::StepSummary::new(
                     "pack",
                     crate::build::StepStatus::Running,
                 ));
-                progress(&start);
             }
+            progress(&start, true);
             if let Err(error) = crate::pack::pack(self, job, &mut summary, cancel) {
                 // Its own files and copies are the builder's, not the change's.
                 let host = error.is::<crate::exec::HostFault>() || error.is::<std::io::Error>();
@@ -1534,7 +1544,7 @@ impl Lane {
                 summary.total_steps = Some(summary.steps.len() as u32);
             }
             if adds {
-                progress(&running(&summary));
+                progress(&running(&summary), false);
             }
         }
         if let Some(candidate) = cxx_candidate {

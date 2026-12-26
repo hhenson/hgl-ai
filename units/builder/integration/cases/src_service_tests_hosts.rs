@@ -169,7 +169,7 @@ mod execution {
             .await
             .unwrap();
         assert_eq!(job.packed[0]["build"], FIRST);
-        linux.worker.free(&job.tree_key, SECOND).await.unwrap();
+        linux.worker.free(&job.tree_key, &r).await.unwrap();
     }
 
     #[tokio::test]

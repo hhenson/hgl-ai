@@ -1010,7 +1010,11 @@ impl Launch {
         mut r: StepRun,
     ) -> StepRun {
         use std::io::Write;
-        use std::os::unix::process::CommandExt;
+        let build = super::build_stop();
+        if build.stop.is_cancelled() {
+            r.stopped = true;
+            return r;
+        }
         let mut command = self.cap_command(&spec);
         // Only cap writes its result stream. Redirect in a trusted shell
         // before exec, so even a detached child cannot inherit this pipe.
@@ -1045,16 +1049,7 @@ impl Launch {
         }
         let mut gated = gate(&self.tag(&command));
         gated.stdin(Stdio::piped()).stdout(stdout);
-        // SAFETY: setsid is async signal safe and has no arguments.
-        unsafe {
-            gated.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
-        }
+        own_session(&mut gated);
         let mut cpu = None;
         let started = Instant::now();
         let result = (|| -> io::Result<()> {
@@ -1083,6 +1078,7 @@ impl Launch {
                 return Ok(());
             };
             drop(gated);
+            let _signals = build_signals(&build, &pid);
             let permit = (|| -> io::Result<()> {
                 if let Some((held, _)) = &mut self.recorded {
                     held.set_container(Container::Session {
@@ -1096,8 +1092,9 @@ impl Launch {
                 child.stdin.take().unwrap().write_all(b"go\n")
             })();
             if let Err(e) = permit {
-                *pid.lock().unwrap() = None;
                 drop(child.stdin.take());
+                let _ = wait_for_exit(&child);
+                *pid.lock().unwrap() = None;
                 let _ = child.wait();
                 return Err(e);
             }
@@ -1344,6 +1341,48 @@ fn last_lines(file: &Path, most: u64) -> io::Result<String> {
     };
     Ok(whole.to_owned())
 }
+
+/// Keep the PID pinned with WNOWAIT until both hooks are disarmed. A stopped cap
+/// cannot act on TERM or enforce its own time limit until continued.
+fn build_signals(
+    build: &super::BuildStop,
+    pid: &Arc<std::sync::Mutex<Option<u32>>>,
+) -> [super::Hook; 2] {
+    let signal = |stop: &Cancel, signal| {
+        let pid = pid.clone();
+        stop.hook(move || {
+            if let Some(pid) = *pid.lock().unwrap() {
+                // SAFETY: the signal lock prevents reaping and PID reuse.
+                unsafe {
+                    libc::kill(pid as i32, signal);
+                    if signal == libc::SIGTERM {
+                        libc::kill(pid as i32, libc::SIGCONT);
+                    }
+                }
+            }
+        })
+    };
+    [
+        signal(&build.stop, libc::SIGTERM),
+        signal(&build.kill, libc::SIGKILL),
+    ]
+}
+
+fn own_session(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: setsid is async signal safe and has no arguments.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+}
+
+mod unit;
 
 fn wait_for_exit(child: &std::process::Child) -> io::Result<()> {
     loop {

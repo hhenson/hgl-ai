@@ -8515,6 +8515,213 @@ fn park_for(cause: &str) -> Value {
     v
 }
 
+fn admission(cause: &str) -> Value {
+    let mut v = example("evt.coordinator.decision.v2", "paused");
+    v["env"]["about"]["issue"] = json!(12);
+    if cause != "paused" {
+        v["body"].as_object_mut().unwrap().remove("paused");
+        v["body"]["for"] = json!(cause);
+        v["body"]["reason"] = json!("dispatch refused");
+    }
+    v
+}
+
+fn refused_at(cause: &str, trigger: u64) -> Value {
+    let mut event = admission(cause);
+    event["body"]["trigger"] = json!(trigger);
+    event
+}
+
+fn bind_refused(trigger: u64) -> Value {
+    let mut event = refused_at("room", trigger);
+    let body = &mut event["body"];
+    body.as_object_mut().unwrap().remove("for");
+    body["state"] = json!("not-acted");
+    body["rule"] = json!("queue-bind-refused");
+    body["reason"] = json!("bind refused: tree in use");
+    event
+}
+
+async fn assert_status_word(c: &Ctx, word: &str) {
+    for opts in [&[][..], &["demo#12"]] {
+        let shown = status(c, opts).await.unwrap();
+        let line = shown
+            .text
+            .lines()
+            .find(|l| l.starts_with("demo#12 "))
+            .unwrap();
+        assert!(line.split_whitespace().any(|s| s == word), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_bind_ends_admission_before_the_next_pause() {
+    let (_, c) = context();
+    let p = Projector::saving_every(1);
+    apply(&p, &c, labelled(&["ready"]), 1).await;
+    apply(&p, &c, refused_at("paused", 1), 2).await;
+    assert_status_word(&c, "paused").await;
+    for seq in [3, 4] {
+        apply(&p, &c, bind_refused(seq - 1), seq).await;
+        assert_status_word(&c, "QUEUED").await;
+        let task = get(&c, "task.demo.12").await;
+        assert!(task.get("waits").is_none());
+        assert_eq!(task["state"]["place"], 3);
+    }
+    let restarted = Projector::saving_every(1);
+    // A late copy of the original pause cannot restore it.
+    apply(&restarted, &c, refused_at("paused", 1), 5).await;
+    assert_status_word(&c, "QUEUED").await;
+    let since = "20261226T070000Z";
+    let pause = taken_at(refused_at("paused", 5), 6, since);
+    assert_eq!(restarted.handle(&c, &pause).await, Handled::Done);
+    let timeline = get(&c, "timeline.demo.12").await;
+    let row = timeline["rows"].as_array().unwrap().last().unwrap();
+    assert_eq!(row["place"], 6);
+    assert_eq!(
+        row["change"],
+        json!({"from":"QUEUED","to":"WAITING","for":"hold"})
+    );
+    assert_eq!(row["paused"], true);
+    apply(&Projector::default(), &c, bind_refused(3), 7).await;
+    assert_status_word(&c, "paused").await;
+    let task = get(&c, "task.demo.12").await;
+    assert_eq!(task["state"]["place"], 6);
+    assert_eq!(task["state"]["since"], since);
+}
+
+#[tokio::test]
+async fn only_an_automatic_offer_can_retire_an_admission_wait() {
+    let (_, c) = context();
+    let p = Projector::saving_every(1);
+    apply(&p, &c, labelled(&["ready"]), 1).await;
+    apply(&p, &c, refused_at("room", 1), 2).await;
+    // An operator's step or a repeated request can fail beside this wait.
+    let mut other = bind_refused(2);
+    other["body"]["rule"] = json!("queue-assign");
+    apply(&p, &c, other, 3).await;
+    assert_status_word(&c, "room").await;
+    let mut question = park_for("owner");
+    question["env"]["about"]["ask"] = json!("q-1234abcd");
+    apply(&p, &c, question, 4).await;
+    apply(&Projector::default(), &c, bind_refused(3), 5).await;
+    let task = get(&c, "task.demo.12").await;
+    assert_waits(&task, "owner", "dependency");
+    assert_eq!(task["state"]["place"], 4);
+}
+
+#[tokio::test]
+async fn admission_requires_a_trigger_from_this_time_in_the_queue() {
+    let (_, c) = context();
+    let p = Projector::saving_every(1);
+    apply(&p, &c, labelled(&["ready"]), 1).await;
+    apply(&p, &c, labelled(&[]), 2).await;
+    apply(&p, &c, labelled(&["ready"]), 3).await;
+    let restarted = Projector::default();
+    apply(&restarted, &c, refused_at("paused", 1), 4).await;
+    let task = get(&c, "task.demo.12").await;
+    assert_eq!(task["state"]["name"], "QUEUED");
+    assert!(task["queue"].is_object());
+    apply(&restarted, &c, labelled(&["ready", "priority"]), 5).await;
+    apply(&restarted, &c, refused_at("room", 3), 6).await;
+    assert_waits(&get(&c, "task.demo.12").await, "room", "");
+}
+
+#[tokio::test]
+async fn admission_preserves_the_coordinators_owner_question_until_a_new_offer() {
+    let (_, c) = context();
+    let p = Projector::saving_every(1);
+    apply(&p, &c, labelled(&["ready"]), 1).await;
+    apply(&p, &c, refused_at("paused", 1), 2).await;
+    let mut question = refused_at("owner", 2);
+    question["body"]["rule"] = json!("owner-question");
+    question["body"]["reason"] = json!("waiting for q-0123abcd: no worker starts until then");
+    apply(&p, &c, question, 3).await;
+    let restarted = Projector::default();
+    apply(&restarted, &c, refused_at("room", 1), 4).await;
+    apply(&restarted, &c, labelled(&["needs-owner"]), 5).await;
+    let task = get(&c, "task.demo.12").await;
+    assert_waits(&task, "owner", "q-0123abcd");
+    assert_eq!(task["state"]["place"], 3);
+    let mut answer = example("evt.owner.answer.v1", "accept");
+    answer["env"]["about"] = json!({"repo":"demo","issue":12});
+    answer["body"]["id"] = json!("q-0123abcd");
+    apply(&restarted, &c, answer, 6).await;
+    apply(&restarted, &c, labelled(&["ready"]), 7).await;
+    apply(&restarted, &c, refused_at("room", 7), 8).await;
+    assert_waits(&get(&c, "task.demo.12").await, "room", "");
+}
+
+#[tokio::test]
+async fn status_and_timeline_distinguish_pause_hold_room_and_owner() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, labelled(&["ready"]), 1).await;
+    for (seq, cause) in [
+        (2, "hold"),
+        (3, "paused"),
+        (4, "hold"),
+        (5, "room"),
+        (6, "owner"),
+    ] {
+        let event = if cause == "owner" {
+            park_for(cause)
+        } else {
+            admission(cause)
+        };
+        apply(&p, &c, event, seq).await;
+        let task = get(&c, "task.demo.12").await;
+        let timeline = get(&c, "timeline.demo.12").await;
+        let row = timeline["rows"].as_array().unwrap().last().unwrap();
+        let paused = cause == "paused";
+        let on = if paused { "hold" } else { cause };
+        assert_waits(&task, on, "");
+        assert_eq!(task["state"]["place"], seq);
+        assert_eq!(
+            task["state"].get("paused"),
+            paused.then_some(&Value::Bool(true))
+        );
+        assert_eq!(row.get("paused"), task["state"].get("paused"));
+        assert_eq!(row["change"]["for"], on);
+        assert_status_word(&c, cause).await;
+    }
+}
+
+#[tokio::test]
+async fn losing_ready_retires_only_admission_waits_even_after_restart() {
+    for cause in ["room", "paused", "owner", "allowance"] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, labelled(&["ready"]), 1).await;
+        apply(&p, &c, admission(cause), 2).await;
+        let restarted = Projector::default();
+        apply(&restarted, &c, labelled(&["blocked"]), 3).await;
+        for seq in 3..=5 {
+            if seq == 4 {
+                apply(&restarted, &c, admission(cause), seq).await;
+            } else if seq == 5 {
+                apply(&restarted, &c, labelled(&["ready"]), seq).await;
+            }
+            let t = get(&c, "task.demo.12").await;
+            assert_eq!(t["state"]["name"], "QUEUED", "{t}");
+            assert!(t.get("waits").is_none());
+            assert_eq!(t.get("queue").is_some(), seq == 5);
+        }
+    }
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, labelled(&["ready"]), 1).await;
+    let mut question = park_for("owner");
+    question["env"]["about"]["ask"] = json!("q-1234abcd");
+    apply(&p, &c, question, 2).await;
+    apply(&p, &c, admission("paused"), 3).await;
+    apply(&Projector::default(), &c, labelled(&["needs-owner"]), 4).await;
+    let task = get(&c, "task.demo.12").await;
+    assert_waits(&task, "owner", "dependency");
+    assert_eq!(task["state"]["place"], 2);
+    assert!(task.get("queue").is_none());
+}
+
 // hgl-ai#3880: a task that waits for a free place asks the owner nothing.
 #[tokio::test]
 async fn a_park_waits_for_the_cause_that_it_states() {
@@ -8548,18 +8755,29 @@ async fn a_park_waits_for_the_cause_that_it_states() {
 
 #[tokio::test]
 async fn a_park_for_a_review_outlives_a_change_of_the_pull_request() {
-    let (_, c) = context();
-    let p = Projector::default();
-    let mut opened = forge_pr_at("opened", &"a".repeat(40));
-    opened["env"]["about"]["issue"] = json!(12);
-    apply(&p, &c, opened, 1).await;
-    apply(&p, &c, park_for("review"), 2).await;
-    let push = forge_pr_at("synchronized", &"b".repeat(40));
-    apply(&p, &c, push, 3).await;
-    let task = get(&c, "task.demo.12").await;
-    assert_eq!(task["pr"]["head"], "b".repeat(40));
-    assert_eq!(task["state"]["for"], "review");
-    assert_eq!(task["state"]["place"], 2);
+    for (cause, queued) in [("review", false), ("review", true), ("signoff", true)] {
+        let (_, c) = context();
+        let p = Projector::saving_every(1);
+        let (opened_at, park) = if queued {
+            let trigger = 1;
+            apply(&p, &c, labelled(&["ready"]), trigger).await;
+            (trigger + 1, refused_at(cause, trigger))
+        } else {
+            (1, park_for(cause))
+        };
+        let mut opened = forge_pr_at("opened", &"a".repeat(40));
+        opened["env"]["about"]["issue"] = json!(12);
+        apply(&p, &c, opened, opened_at).await;
+        let parked_at = opened_at + 1;
+        apply(&p, &c, park, parked_at).await;
+        let after = if queued { Projector::default() } else { p };
+        let push = forge_pr_at("synchronized", &"b".repeat(40));
+        apply(&after, &c, push, parked_at + 1).await;
+        let task = get(&c, "task.demo.12").await;
+        assert_eq!(task["pr"]["head"], "b".repeat(40));
+        assert_waits(&task, cause, "");
+        assert_eq!(task["state"]["place"], parked_at);
+    }
 }
 
 #[tokio::test]
