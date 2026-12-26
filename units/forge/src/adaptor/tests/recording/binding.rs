@@ -1011,6 +1011,27 @@ async fn unconfirmed_post_never_adopts_another_writers_pr() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn ours_requires_a_served_row_and_configured_repository() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let mut ingress = start(&bus, &state);
+    Arc::get_mut(&mut ingress).unwrap().rows = table(vec![
+        json!({"repo":"demo","writer_id":9}),
+        json!({"repo":"missing","writer_id":11}),
+    ]);
+    let (repo, writer) = ready::ours(&ingress, "demo").unwrap();
+    assert_eq!(repo.repo, "demo");
+    assert_eq!(writer, 9);
+    // A configured row without a matching repository is not ours.
+    assert!(ready::ours(&ingress, "missing").is_none());
+    // A repository without a row is not ours.
+    assert!(ready::ours(&ingress, "other").is_none());
+    // A followed-only repository is not ours, even with a row and a repository.
+    Arc::get_mut(&mut ingress).unwrap().rows = following(&["demo"]);
+    assert!(ready::ours(&ingress, "demo").is_none());
+}
+
 mod claim;
 mod feed;
 mod follows;
