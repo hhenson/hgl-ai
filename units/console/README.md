@@ -64,7 +64,9 @@ a search of the threads, which changes nothing.
   recorded (`doc.state.task.<repo>.<n>`); the rounds, newest first, each step with how long it
   took, what it waited for before, how it ended and what the reviews found; and where the time
   went. The lengths are between the hub's own times.
-  The raw events are one click further. It is read again when the task's document changes.
+  The raw events are one click further. The page reads the timeline again when the task
+  changes and waits for its last event to match the task before showing the story.
+  A saved link still shows a timeline ending in `DONE` after the task leaves the feed.
   Of the task's thread the page is given the title and, for this, the reviews of the pull
   request; no comment and no issue text.
 - **Health**, `#health`. Each build and test run that has not ended: for how long, how long
@@ -98,7 +100,14 @@ It derives nothing. A row is put in a group by its own fields and in the queue i
 of `hgl-ai status`. A title is shown as a sentence: without its priority, its unit and the
 issues that it names. The unit stands behind it. A landed one whose title has a priority
 (`[P2]`, `P2 —`) is a fault, and "Fixed" stands before it. `for: room` is in the queue and is
-never shown as a question to a person. `for: owner` is one for a person, with a worker or
+never shown as a question to a person. A dispatch pause (`state.paused`) keeps
+its place there too. The status counts these waits separately. A timeline row
+marked `paused` starts a dispatch pause even if it follows an ordinary hold.
+The task page uses the current `queue` entry to distinguish “In the queue”
+from “Not ready” when the state is `QUEUED` or absent. Eligibility can change
+without a state change. History shows `QUEUED` as “Idle” and counts only
+the recorded waits toward Waiting.
+`for: owner` is one for a person, with a worker or
 without, and `state.detail` stands beside it. `for: owner` with the detail `blocked` is
 "Reported as blocked": state writes that word for each `evt.roles.blocked`, without its text, so
 nobody can tell here whether other work or a person ends it. It is not counted for a person.
