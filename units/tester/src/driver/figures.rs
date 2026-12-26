@@ -14,10 +14,11 @@ const LIMIT_GIB: u32 = crate::recipe::DEFAULT_MEMCAP_GB as u32;
 pub(super) const MOST_PEAK_RUNS: u32 = 1000;
 
 /// Each figure that the rules document can set, with its lowest and highest value there.
-pub(crate) const FIGURES: [(&str, u32, u32); 8] = [
+pub(crate) const FIGURES: [(&str, u32, u32); 9] = [
     ("step_pool_gib", 0, 65_536),
     ("step_reserve_gib", 0, 65_536),
     ("step_backfill_seconds", 0, u32::MAX),
+    ("slots", 1, u32::MAX),
     ("step_jobs", 1, 1024),
     ("step_peak_runs", 0, MOST_PEAK_RUNS),
     // The contract allows more, and leaves this limit to the tester.
@@ -29,35 +30,10 @@ pub(crate) const FIGURES: [(&str, u32, u32); 8] = [
 
 /// The builder's figures that `tester` of doc.rules.v2 does not have: the host file alone
 /// sets them.
-const HOST_FIGURES: [(&str, u32, u32); 3] = [
-    ("step_cpu_sample_ms", 100, 60_000),
-    ("step_cpu_burst_ms", 10, 60_000),
-    ("step_poll_ms", 100, 60_000),
-];
+const HOST_FIGURES: [(&str, u32, u32); 1] = [("step_poll_ms", 100, 60_000)];
 
 fn all() -> impl Iterator<Item = (&'static str, u32, u32)> {
     FIGURES.into_iter().chain(HOST_FIGURES)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Times {
-    /// The shortest interval of the average reading of idle cores.
-    pub average: Duration,
-    /// The same for the recent one: dispatches in one burst share a reading.
-    pub recent: Duration,
-    /// A run that waits on a pool shared with another process looks again this often for
-    /// what that process released.
-    pub poll: Duration,
-}
-
-impl Default for Times {
-    fn default() -> Self {
-        Self {
-            average: Duration::from_secs(if cfg!(target_os = "macos") { 1 } else { 2 }),
-            recent: Duration::from_millis(250),
-            poll: Duration::from_secs(1),
-        }
-    }
 }
 
 /// The figures in force, as admission uses them.
@@ -72,7 +48,7 @@ pub(crate) struct Rules {
     pub backfill: Duration,
     /// Default job count when the recipe omits it.
     pub jobs: usize,
-    pub configured_jobs: bool,
+    pub slots: u32,
     pub jobs_by_step: std::sync::Arc<std::collections::BTreeMap<String, u32>>,
     /// How many of a step's last measured runs count.
     pub peak_runs: u32,
@@ -82,7 +58,8 @@ pub(crate) struct Rules {
     pub least_margin: u64,
     /// What a step without a measured run reserves where its recipe sets no `memcap_gb`.
     pub unmeasured: u64,
-    pub times: Times,
+    /// Interval for checking a memory release by a peer process.
+    pub poll: Duration,
 }
 
 impl Rules {
@@ -93,14 +70,14 @@ impl Rules {
             pool_gib: 0,
             reserve: 0,
             backfill: Duration::from_secs(120),
-            jobs: 2,
-            configured_jobs: false,
+            jobs: 8,
+            slots: 1,
             jobs_by_step: Default::default(),
             peak_runs: 10,
             margin: 10,
             least_margin: 256 << 20,
             unmeasured: u64::from(LIMIT_GIB) << 30,
-            times: Times::default(),
+            poll: Duration::from_secs(1),
         }
     }
 
@@ -128,18 +105,14 @@ impl Rules {
                 set => set.map_or(was.backfill, |n| Duration::from_secs(n.into())),
             },
             jobs_by_step: cfg.jobs_by_step.clone().into(),
-            configured_jobs: cfg.step_jobs.is_some(),
+            slots: cfg.slots.unwrap_or(cfg.concurrency.max(1)),
             jobs: cfg.step_jobs.map_or(was.jobs, |n| n as usize),
             peak_runs: cfg.step_peak_runs.unwrap_or(was.peak_runs),
             margin: cfg.step_peak_margin_percent.unwrap_or(was.margin),
             least_margin: (cfg.step_peak_margin_mib)
                 .map_or(was.least_margin, |n| u64::from(n) << 20),
             unmeasured: (cfg.step_unmeasured_gib).map_or(was.unmeasured, |n| u64::from(n) << 30),
-            times: Times {
-                average: ms(cfg.step_cpu_sample_ms, was.times.average),
-                recent: ms(cfg.step_cpu_burst_ms, was.times.recent),
-                poll: ms(cfg.step_poll_ms, was.times.poll),
-            },
+            poll: ms(cfg.step_poll_ms, was.poll),
         })
     }
 
@@ -149,24 +122,6 @@ impl Rules {
             0 => Err("scratch_memory_gib leaves no memory for steps".into()),
             total => Ok(Self { total, ..self }),
         }
-    }
-
-    /// Reject impossible live settings before replacing the last good set.
-    pub(crate) fn check_processors(&self, processors: usize) -> Result<(), String> {
-        if self.configured_jobs && self.jobs > processors {
-            return Err(format!(
-                "step_jobs requests {} jobs, host has {processors} processors",
-                self.jobs
-            ));
-        }
-        for (name, &jobs) in self.jobs_by_step.iter() {
-            if jobs as usize > processors {
-                return Err(format!(
-                    "jobs_by_step.{name} requests {jobs} jobs, host has {processors} processors"
-                ));
-            }
-        }
-        Ok(())
     }
 
     /// A measured `peak` with its margin.
@@ -197,14 +152,13 @@ impl Rules {
             "step_pool_gib": self.pool_gib,
             "step_reserve_gib": gib(self.reserve),
             "step_backfill_seconds": backfill,
+            "slots": self.slots,
             "step_jobs": self.jobs,
             "step_peak_runs": self.peak_runs,
             "step_peak_margin_percent": self.margin,
             "step_peak_margin_mib": self.least_margin >> 20,
             "step_unmeasured_gib": self.unmeasured >> 30,
-            "step_cpu_sample_ms": self.times.average.as_millis() as u64,
-            "step_cpu_burst_ms": self.times.recent.as_millis() as u64,
-            "step_poll_ms": self.times.poll.as_millis() as u64,
+            "step_poll_ms": self.poll.as_millis() as u64,
         });
         if !self.jobs_by_step.is_empty() {
             report["jobs_by_step"] = json!(&*self.jobs_by_step);
@@ -291,7 +245,14 @@ pub(crate) fn of_host(section: Option<&Value>, host: &str) -> Result<(Value, Vec
         ));
     };
     for (name, hosts) in rows {
-        if name == "step_min_jobs" {
+        if matches!(
+            name.as_str(),
+            "step_min_jobs"
+                | "step_cpu_sample_ms"
+                | "step_cpu_burst_ms"
+                | "step_wait_report_cores"
+                | "step_sdk_jobs"
+        ) {
             continue;
         }
         if name == "jobs_by_step" {
@@ -405,26 +366,7 @@ mod tests {
         let (set, unknown) = of_host(Some(&section), "a").unwrap();
         let cfg = over(&file, &set).unwrap();
         assert!(unknown.is_empty());
-        assert_eq!(Rules::new(&cfg, RAM).unwrap().jobs, 2);
-    }
-
-    #[test]
-    fn job_settings_must_fit_the_host() {
-        let mut cfg = Builder {
-            step_jobs: Some(9),
-            ..Default::default()
-        };
-        for field in ["step_jobs", "jobs_by_step.test"] {
-            let rules = Rules::new(&cfg, RAM).unwrap();
-            assert!(rules.check_processors(9).is_ok());
-            let error = rules.check_processors(8).unwrap_err();
-            assert!(
-                error.contains(field) && error.contains("8 processors"),
-                "{error}"
-            );
-            cfg.step_jobs = Some(8);
-            cfg.jobs_by_step.insert("test".into(), 9);
-        }
+        assert_eq!(Rules::new(&cfg, RAM).unwrap().jobs, 8);
     }
 
     #[test]
@@ -458,20 +400,15 @@ mod tests {
         assert_eq!(names, known);
 
         let rules = Rules::new(&Builder::default(), RAM).unwrap();
-        let sample = if cfg!(target_os = "macos") {
-            1000
-        } else {
-            2000
-        };
         let reserve = if cfg!(target_os = "linux") { 24 } else { 16 };
         assert_eq!(rules.total, (128 - reserve) << 30);
         assert_eq!(
             rules.to_string(),
             format!(
                 "step_pool_gib=0 step_reserve_gib={reserve} step_backfill_seconds=120 \
-                 step_jobs=2 step_peak_runs=10 step_peak_margin_percent=10 \
+                 slots=1 step_jobs=8 step_peak_runs=10 step_peak_margin_percent=10 \
                  step_peak_margin_mib=256 step_unmeasured_gib=32 \
-                 step_cpu_sample_ms={sample} step_cpu_burst_ms=250 step_poll_ms=1000"
+                 step_poll_ms=1000"
             )
         );
         // A misspelt one is refused, as in the builder's host file.
