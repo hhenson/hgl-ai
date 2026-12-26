@@ -285,12 +285,36 @@ async fn a_handover_ends_while_a_build_waits_for_a_queued_fresh_build() {
     assert_eq!(follower["reused"]["from"], THIRD);
 }
 
-/// hgl-ai#4955: it had let its place go to wait for another build, which gave no result.
-/// Then the owner task ends, and with it what this builder knows of the others' places.
 #[tokio::test(start_paused = true)]
-async fn a_build_that_waits_for_a_place_again_is_queued_once_none_is_given() {
+async fn immediate_reuse_keeps_its_pass_when_takeover_pauses_cleanup() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.submit(FIRST).await;
+    let first = site.ended(FIRST).await;
+    assert_eq!(first["status"], "pass", "{first}");
+    site.worker.drained().await;
 
+    // FIRST already passed. SECOND goes straight from the claim read to cleanup.
+    let inputs = field(&first, "fingerprint").unwrap();
+    let claim = site.memory.gate(&format!("get:{inputs}"));
+    site.submit(SECOND).await;
+    claim.reached().await;
+    let cleanup = site.memory.gate(&format!("wrote:{}", key(SECOND)));
+    claim.open();
+    cleanup.reached().await;
+    assert_eq!(site.saved(SECOND).await["phase"], "cleanup");
+    let paused = site.worker.slots.pause();
+    assert!(paused.idle().now_or_never().is_none());
+    cleanup.open();
+
+    let row = site.ended(SECOND).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    assert_eq!(row["reused"]["from"], FIRST);
+    assert!(row["taking_tree"].is_null());
+    paused.idle().await;
+    site.worker.drained().await;
+}
+
+async fn follower_behind_a_failed_leader(site: &Site) -> (String, queue::Hold) {
     site.submit(FIRST).await;
     let old = site.ended(FIRST).await;
     assert_eq!(old["status"], "pass", "{old}");
@@ -308,16 +332,59 @@ async fn a_build_that_waits_for_a_place_again_is_queued_once_none_is_given() {
 
     let slots = &site.worker.slots;
     let gate = site.memory.gate(&format!("get:{inputs}"));
+    let (entered, started) = oneshot::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    *site.script.free.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered.send(());
+        let _ = wait.recv();
+    }));
     site.submit(SECOND).await;
     gate.reached().await;
     // It has the only place, and lets it go to wait for THIRD.
     assert_eq!(slots.available_permits(), 0);
     gate.open();
-    let _busy = slots.acquire().await.unwrap();
+    started.await.unwrap();
+    assert_eq!(site.saved(SECOND).await["phase"], "cleanup");
+    drop(go);
+    let busy = slots.acquire().await.unwrap();
     leader["status"] = "not-run".into();
     leader["published"] = true.into();
     h.doc_update(&key(THIRD), leader, revision).await.unwrap();
     slots.asked().await;
+    (inputs.into(), busy)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_shows_the_second_preparation_after_a_failed_leader() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let (_, busy) = follower_behind_a_failed_leader(&site).await;
+    let (entered, started) = oneshot::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    *site.script.make.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered.send(());
+        let _ = wait.recv();
+    }));
+    drop(busy);
+    tokio::select! {
+        result = started => result.unwrap(),
+        row = site.ended(SECOND) => panic!("ended before preparation: {row}"),
+    }
+    assert_eq!(site.saved(SECOND).await["phase"], "prepare");
+    drop(go);
+    assert_eq!(site.ended(SECOND).await["status"], "pass");
+    site.worker.drained().await;
+}
+
+/// hgl-ai#4955: it had let its place go to wait for another build, which gave no result.
+/// Then the owner task ends, and with it what this builder knows of the others' places.
+#[tokio::test(start_paused = true)]
+async fn a_build_that_waits_for_a_place_again_is_queued_once_none_is_given() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let (inputs, _busy) = follower_behind_a_failed_leader(&site).await;
+    let h = site.h.as_ref();
+    // The follower owns no slot while waiting to lead. Neither a long
+    // wait nor losing the places can turn it into a timeout fault.
+    site.clock.advance(chrono::Duration::hours(1));
     // Its checkout is free by now. A list of tree that fails must not cost it its place in
     // the queue.
     site.script.tree.lock().unwrap().list = None;
@@ -331,7 +398,7 @@ async fn a_build_that_waits_for_a_place_again_is_queued_once_none_is_given() {
     let row = site.saved(SECOND).await;
     assert_eq!(row["status"], "queued", "{row}");
     assert!(row["taking_tree"].is_null(), "{row}");
-    assert!(h.doc_get(inputs).await.unwrap().is_none());
+    assert!(h.doc_get(&inputs).await.unwrap().is_none());
 
     site.script.tree.lock().unwrap().list = Some(json!([]));
     let next = Worker::new(Lane::new(site.worker.lane.cfg.clone()).await.unwrap());
@@ -861,6 +928,484 @@ async fn an_end_frees_the_checkout_only_after_the_step_of_a_job_that_has_just_st
     assert_eq!(events[0], "exited");
     assert!(events[1..].iter().any(|v| v["key"] == PLACE), "{events:?}");
     assert!(site.saved(FIRST).await["taking_tree"].is_null());
+}
+
+/// #5993. The blocking call outlives its waiter. Its checkout cannot be given back
+/// until the writer has returned, even on an explicit sweep.
+#[tokio::test(start_paused = true)]
+async fn overall_limit_ends_prepare_and_pack_even_with_live_host_beats() {
+    use hgl_ai_kit::Clock as _;
+    for (phase, step) in [
+        ("prepare", "lint"),
+        ("pack", "lint"),
+        ("pack", "pack"),
+        ("cleanup", "lint"),
+    ] {
+        let site = Site::new(&format!("[[step]]\nname='{step}'\nrun='true'\n")).await;
+        let (entered, up) = oneshot::channel();
+        let (go, resume) = mpsc::channel::<()>();
+        let wait = match phase {
+            "prepare" => &site.script.make,
+            "pack" => &site.script.pack,
+            _ => &site.script.free,
+        };
+        *wait.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered.send(crate::exec::build_stop());
+            let _ = resume.recv();
+        }));
+        site.list_build();
+        site.submit(FIRST).await;
+        let signals = tokio::select! {
+            started = up => started.unwrap(),
+            row = site.ended(FIRST) => panic!("ended before {phase}: {row}"),
+        };
+        assert!(!signals.stop.is_cancelled());
+        site.clock.advance(chrono::Duration::minutes(4));
+        alive::beat(
+            site.h.as_ref(),
+            "host-a",
+            1,
+            std::time::Duration::from_secs(120),
+            true,
+        )
+        .await
+        .unwrap();
+        let mut running = site.saved(FIRST).await;
+        assert_eq!(running["phase"], phase, "{running}");
+        crate::render::progress_age(&mut running, site.clock.now());
+        assert!(crate::render::status(&running).contains("no progress for 4 min"));
+        // A live reduction counts from admission, even for an already running build.
+        site.worker.lane.cfg.waits.set(crate::waits::Waits {
+            build_limit: std::time::Duration::from_secs(240),
+            ..Default::default()
+        });
+        let row = site.ended(FIRST).await;
+        assert_eq!(row["status"], "not-run", "{row}");
+        assert!(row["not_run_cause"].is_null(), "{row}");
+        assert!(
+            row["reason"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("240s during {phase}")),
+            "{row}"
+        );
+        assert!(
+            row["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["status"] != "running")
+        );
+        site.worker.drained().await;
+        assert_eq!(site.worker.slots.available_permits(), 1);
+        assert!(
+            !site
+                .worker
+                .free_owned(site.h.as_ref(), FIRST)
+                .await
+                .unwrap()
+        );
+        assert!(site.script.tree.lock().unwrap().events.is_empty());
+        assert_eq!(site.saved(FIRST).await["taking_tree"], true);
+        assert!(signals.stop.is_cancelled());
+        assert!(!signals.kill.is_cancelled());
+        site.clock.advance(chrono::Duration::seconds(25));
+        cancelled(&signals.kill).await;
+        drop(go);
+        site.script.freed.notified().await;
+        let changes = site.h.doc_watch(&key(FIRST)).await.unwrap();
+        let mut free = changes
+            .filter(|row| std::future::ready(row.as_ref().unwrap().value["taking_tree"].is_null()));
+        let freed = free.next().await.unwrap().unwrap().value;
+        assert_eq!(freed["status"], "not-run");
+        // The same record after a restart gives no second result.
+        site.worker.reconcile_runs(site.h.clone()).await.unwrap();
+        let events = site.memory.stored();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|s| s.subject == "evt.builder.not_run")
+                .count(),
+            1
+        );
+        assert!(!events.iter().any(|s| s.subject == BUILT));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_successor_cannot_free_a_tree_with_an_unproven_local_writer() {
+    use crate::exec::{
+        local::Local,
+        record::{Container, Record, Records},
+    };
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.list_build();
+    let mut row = site.ask(FIRST);
+    row["status"] = "running".into();
+    row["taking_tree"] = true.into();
+    site.h.doc_create(&key(FIRST), row).await.unwrap();
+    let root = site.worker.lane.cfg.root.clone();
+    let nonce = crate::exec::launch::new_nonce().unwrap();
+    let records = Records::new(root.join("records"));
+    drop(
+        records
+            .create(Record {
+                nonce: nonce.clone(),
+                what: "tree".into(),
+                owner: 1,
+                container: Container::Session {
+                    sid: Some(u32::MAX),
+                    leader: Some(1),
+                },
+                roots: vec!["/".into()],
+                boot: crate::procs::boot_id(),
+                slice: None,
+            })
+            .unwrap(),
+    );
+    let mut lane = Lane::new(site.worker.lane.cfg.clone()).await.unwrap();
+    lane.exec = Arc::new(
+        Local::new(root, Default::default(), Default::default())
+            .recorded_with(crate::cap::Method::Rlimit)
+            .unwrap(),
+    );
+    let next = Worker::new(lane);
+    next.lane.exec.unit_launcher().unwrap().take_over().unwrap();
+    next.reconcile_runs(site.h.clone()).await.unwrap();
+    let row = site.saved(FIRST).await;
+    assert_eq!(row["status"], "not-run");
+    assert_eq!(row["taking_tree"], true);
+    assert!(site.script.tree.lock().unwrap().events.is_empty());
+    next.lane.exec.set_aside(&nonce).unwrap();
+    next.free_kept(site.h.as_ref(), None).await;
+    assert!(site.saved(FIRST).await["taking_tree"].is_null());
+    assert_eq!(site.script.tree.lock().unwrap().events.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_successor_sees_a_parked_filesystem_writer_after_the_worker_is_gone() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let mut r = site.ask(FIRST);
+    r["status"] = "running".into();
+    r["taking_tree"] = true.into();
+    site.h.doc_create(&key(FIRST), r.clone()).await.unwrap();
+    let old = site.worker;
+    assert!(old.live.take(FIRST).unwrap());
+    let slots = old.slots.clone();
+    let cfg = old.lane.cfg.clone();
+    let (entered, started) = oneshot::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    let active = deadline::Active(&old, FIRST);
+    tokio::select! {
+        result = old.blocking(old.writing(&r).unwrap(), move || {
+            let _ = entered.send(());
+            let _ = wait.recv();
+        }) => panic!("writer returned early: {result:?}"),
+        result = started => result.unwrap(),
+    }
+    drop(active);
+    drop(old);
+    let next = Worker::new(Lane::new(cfg).await.unwrap());
+    let _beside = next.look_beside(site.h.as_ref()).await.unwrap();
+    next.reconcile_runs(site.h.clone()).await.unwrap();
+    assert!(next.held_beside(FIRST));
+    assert_eq!(
+        get(site.h.as_ref(), FIRST).await.unwrap().value["status"],
+        "running"
+    );
+    assert_eq!(next.slots.available_permits(), 0);
+    drop(go);
+    slots.writer_done(FIRST).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn release_git_runs_as_a_writer_after_the_hub_reads() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let mut input = site.ask(FIRST);
+    let worker = &site.worker;
+    let job = worker
+        .lane
+        .prepare(&input, &[], &Default::default())
+        .unwrap();
+    input["unit"] = "release".into();
+    let (entered, started) = oneshot::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    let supervisor = std::thread::current().id();
+    *site.script.release.lock().unwrap() = Some(Box::new(move || {
+        assert_ne!(supervisor, std::thread::current().id());
+        let _ = entered.send(crate::exec::build_stop());
+        let _ = wait.recv();
+    }));
+    let stop = crate::exec::BuildStop::default();
+    let resolve = worker.prepare_packages(site.h.as_ref(), &input, job);
+    let signals = tokio::select! {
+        result = crate::exec::BUILD_STOP.scope(stop.clone(), resolve) => panic!("release returned early: {:?}", result.err()),
+        signals = started => signals.unwrap(),
+    };
+    stop.stop.cancel();
+    assert!(signals.stop.is_cancelled());
+    assert!(worker.slots.releasing(FIRST).await.is_none());
+    drop(go);
+    worker.slots.writer_done(FIRST).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_recovery_is_stopped_and_keeps_its_writer_until_it_returns() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.list_build();
+    let (entered, started) = oneshot::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    *site.script.free.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered.send(crate::exec::build_stop());
+        let _ = wait.recv();
+    }));
+    let worker = &site.worker;
+    let mut release = Box::pin(worker.free_owned(site.h.as_ref(), FIRST));
+    let signals = tokio::select! {
+        result = &mut release => panic!("release returned early: {result:?}"),
+        signals = started => signals.unwrap(),
+    };
+    site.clock.advance(chrono::Duration::minutes(15));
+    assert!(release.await.unwrap_err().to_string().contains("900s"));
+    assert!(signals.stop.is_cancelled());
+    let next_start = crate::live::Live::new(&worker.lane.cfg.root);
+    assert!(!next_start.take(FIRST).unwrap());
+    site.clock.advance(chrono::Duration::seconds(25));
+    cancelled(&signals.kill).await;
+    let mut next = Box::pin(worker.free_owned(site.h.as_ref(), FIRST));
+    assert!(next.as_mut().now_or_never().is_none());
+    drop(go);
+    assert!(next.await.unwrap());
+    assert!(next_start.take(FIRST).unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_stops_a_sweep_before_its_deadline() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let (entered, started) = oneshot::channel();
+    let sweep = site.worker.cleanup_attempt(site.h.as_ref(), async {
+        let _ = entered.send(crate::exec::build_stop());
+        std::future::pending::<Result<()>>().await
+    });
+    let signals = tokio::select! {
+        result = sweep => panic!("sweep ended early: {result:?}"),
+        signals = started => signals.unwrap(),
+    };
+    assert!(signals.kill.is_cancelled());
+    assert!(signals.stop.is_cancelled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_spawn_cannot_hold_up_the_expiry_result() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let make = site.hold_make().await;
+    let cancel = site.worker.active.lock().unwrap()[FIRST].clone();
+    let (entered, started) = oneshot::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    let (called, stopped) = tokio::sync::mpsc::unbounded_channel();
+    let launch = tokio::task::spawn_blocking(move || {
+        cancel
+            .launch(|| {
+                let _ = entered.send(());
+                let _ = wait.recv();
+                anyhow::Ok(((), move || {
+                    let _ = called.send(());
+                }))
+            })
+            .unwrap()
+            .unwrap()
+    });
+    started.await.unwrap();
+    site.clock.advance(chrono::Duration::minutes(15));
+    let row = site.ended(FIRST).await;
+    assert_eq!(row["status"], "not-run");
+    assert!(row["reason"].as_str().unwrap().contains("overall limit"));
+    drop(go);
+    let _hook = launch.await.unwrap();
+    let mut stopped = stopped;
+    stopped.recv().await.unwrap();
+    drop(make);
+    site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_writer_delays_root_replacement_without_using_a_slot() {
+    let places = queue::Places::new(1);
+    let slot = places.acquire().await.unwrap();
+    let writing = places.writer(FIRST, Some(None)).unwrap();
+    let paused = places.pause();
+    drop(slot);
+    assert_eq!(places.available_permits(), 1);
+    let mut idle = Box::pin(paused.idle());
+    assert!(idle.as_mut().now_or_never().is_none());
+    drop(writing);
+    idle.await;
+    let mut release = Box::pin(places.releasing(SECOND));
+    assert!(release.as_mut().now_or_never().is_none());
+    drop(paused);
+    assert!(release.await.is_some());
+}
+
+/// Expiry gives the slot back before publication. The next user of this
+/// checkout must wait through both publication and the actual tree release.
+#[tokio::test(start_paused = true)]
+async fn expiry_keeps_a_queued_build_out_until_cleanup_returns() {
+    wait_for_checkout(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn expiry_keeps_a_queued_build_out_before_kept_registration() {
+    wait_for_checkout(true).await;
+}
+
+async fn wait_for_checkout(before_registration: bool) {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.list_build();
+    let make = site.hold_make().await;
+    site.h
+        .doc_create(&key(SECOND), site.ask(SECOND))
+        .await
+        .unwrap();
+    let mut d = get(site.h.as_ref(), SECOND).await.unwrap();
+    let cancel = Cancel::default();
+    let mut next = Box::pin(site.worker.claim(site.h.as_ref(), &mut d, &cancel));
+    assert!(next.as_mut().now_or_never().is_none());
+    let publish = site.memory.gate(&format!("put:{}", key(FIRST)));
+    let (started, freeing) = oneshot::channel();
+    let (finish, release) = mpsc::channel::<()>();
+    *site.script.free.lock().unwrap() = Some(Box::new(move || {
+        let _ = started.send(());
+        let _ = release.recv();
+    }));
+    site.clock.advance(chrono::Duration::minutes(15));
+    publish.reached().await;
+    drop(make);
+    site.worker.slots.writer_done(FIRST).await;
+    assert_eq!(site.worker.slots.available_permits(), 1);
+    if before_registration {
+        assert!(
+            next.as_mut().now_or_never().is_none(),
+            "claimed before registration"
+        );
+    }
+    publish.open();
+    freeing.await.unwrap();
+    assert!(
+        next.as_mut().now_or_never().is_none(),
+        "claimed during cleanup"
+    );
+    assert_eq!(site.saved(SECOND).await["status"], "queued");
+    drop(finish);
+    let _claimed = next.await.unwrap().unwrap();
+    assert_eq!(site.saved(SECOND).await["status"], "running");
+    site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_recipe_keeps_the_units_longer_limit_until_its_first_pass() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let mut previous = site.ask(FIRST);
+    previous["status"] = "pass".into();
+    previous["wall_ms"] = 180_000.into();
+    previous["recipe_rev"] = 1.into();
+    site.h.doc_create(&key(FIRST), previous).await.unwrap();
+    let (started, finish) = site.hold_step();
+    site.submit(SECOND).await;
+    tokio::select! {
+        result = started => result.unwrap(),
+        row = site.ended(SECOND) => panic!("ended before the step: {row}"),
+    }
+    assert!(site.saved(SECOND).await["usual_ms"].is_null());
+    site.clock.advance(chrono::Duration::minutes(16));
+    let _ = finish.send(());
+    let row = site.ended(SECOND).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn overall_limit_counts_from_the_slot_through_driver_progress() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let (started, _release) = site.hold_step();
+    let make = site.hold_make().await;
+    site.clock.advance(chrono::Duration::minutes(14));
+    drop(make);
+    started.await.unwrap();
+    site.clock.advance(chrono::Duration::minutes(1));
+    let ended = site.ended(FIRST).await;
+    assert!(
+        ended["reason"]
+            .as_str()
+            .unwrap()
+            .contains("overall limit of 900s"),
+        "{ended}"
+    );
+    site.worker.drained().await;
+    site.worker.slots.writer_done(FIRST).await;
+    assert_eq!(site.script.tree.lock().unwrap().events[0], "exited");
+    site.submit(SECOND).await;
+    assert_eq!(site.ended(SECOND).await["status"], "pass");
+}
+
+#[tokio::test(start_paused = true)]
+async fn overall_limit_excludes_the_queue_and_interrupts_a_progress_write() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let slot = site.worker.slots.acquire().await.unwrap();
+    let gate = site.memory.gate("publish:evt.builder.progress");
+    site.list_build();
+    site.submit(FIRST).await;
+    site.worker.slots.asked().await;
+    site.clock.advance(chrono::Duration::hours(2));
+    drop(slot);
+    tokio::select! {
+        () = gate.reached() => (),
+        row = site.ended(FIRST) => panic!("ended before progress: {row}"),
+    }
+    site.clock.advance(chrono::Duration::minutes(15));
+    let row = site.ended(FIRST).await;
+    assert_eq!(row["status"], "not-run");
+    site.script.freed.notified().await;
+    gate.open();
+    site.worker.drained().await;
+    assert_eq!(site.saved(FIRST).await["status"], "not-run");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_wins_over_expiry_while_tree_is_blocked() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.list_build();
+    let make = site.hold_make().await;
+    let mut end = Box::pin(site.worker.end(site.h.as_ref(), FIRST));
+    assert!(end.as_mut().now_or_never().is_none());
+    site.clock.advance(chrono::Duration::minutes(15));
+    let ended = end.await.unwrap().value;
+    assert_eq!(ended["not_run_cause"], "ended");
+    drop(make);
+    site.script.freed.notified().await;
+    site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_job_is_ended_once_and_releases_its_active_entry() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let fault = Faulty::picked(&site.h, |call, _, value| {
+        if call == "put" && value["status"] == "running" && value["taking_tree"] == true {
+            panic!("lost job before preparation");
+        }
+        Fault::No
+    });
+    site.worker.submit(fault, site.ask(FIRST)).await.unwrap();
+    let ended = site.ended(FIRST).await;
+    assert_eq!(
+        ended["reason"],
+        "builder host fault: build job panicked during prepare"
+    );
+    site.worker.drained().await;
+    assert_eq!(site.worker.slots.available_permits(), 1);
+    assert_eq!(
+        site.worker.end(site.h.as_ref(), FIRST).await.unwrap().value["status"],
+        "not-run"
+    );
 }
 
 /// hgl-ai#3026

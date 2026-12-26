@@ -598,6 +598,7 @@ struct SetIndex {
     flight: Option<FlightInfo>,
     blocked: Option<String>,
     ways: Map<String, String>,
+    pin_orders: Map<String, FlightInfo>,
     ended: Map<String, FlightInfo>,
     pending_ends: Vec<(String, String)>,
     asks: Vec<AskInfo>,
@@ -898,6 +899,12 @@ impl SetIndex {
                 }
             }
         }
+        let pin_orders = flight
+            .iter()
+            .chain(ended.values())
+            .filter(|f| set["pin_orders"][&f.unit] == f.id)
+            .map(|f| (f.unit.clone(), f.clone()))
+            .collect();
 
         let mut missing = Set::new();
         if let Some(arr) = set["health"]["missing"].as_array() {
@@ -941,6 +948,7 @@ impl SetIndex {
             flight,
             blocked,
             ways,
+            pin_orders,
             ended,
             pending_ends,
             asks,
@@ -1118,6 +1126,12 @@ impl SetIndex {
         let Some(why) = self.stalled.get(unit) else {
             return false;
         };
+        // The ended order can keep its host waiting while a peer rolls the same unit.
+        if let Some(order) = self.pin_orders.get(unit)
+            && *why == end::awaiting_agent(&order.host, unit, &order.id)
+        {
+            return order.host == host;
+        }
         if let Some(signed) = self.stalled_signed.get(unit) {
             return signed.sole_host() == Some(host);
         }
@@ -1389,6 +1403,10 @@ impl SetIndex {
         let Some(f) = &self.flight else {
             return false;
         };
+        if let Some(order) = self.pin_orders.get(unit) {
+            return f.unit == unit && f.id == order.id && f.host == order.host;
+        }
+        // Keep the original interpretation for sets without order metadata.
         f.unit == unit
             && ((!f.id.is_empty() && cmd.contains(&f.id))
                 || cmd.starts_with("hgl-ai rules set pins."))
@@ -2339,6 +2357,9 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
         }
         if let Some(ways) = set.get_mut("ways").and_then(Value::as_object_mut) {
             ways.retain(|unit, cmd| {
+                if let Some(order) = index.pin_orders.get(unit) {
+                    return order.host == want_host;
+                }
                 let cmd_str = cmd.as_str().unwrap_or_default();
                 if flight_excluded && index.is_flight_way(unit, cmd_str) {
                     return false;
@@ -2349,6 +2370,13 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
                 true
             });
         }
+    }
+
+    if let Some(mut orders) = set.remove("pin_orders") {
+        if let Some(map) = orders.as_object_mut() {
+            map.retain(|unit, _| set.get("ways").and_then(|ways| ways.get(unit)).is_some());
+        }
+        set.insert("pin_orders".into(), orders);
     }
 
     if let Some(waiting) = set.get_mut("waiting").and_then(Value::as_object_mut) {

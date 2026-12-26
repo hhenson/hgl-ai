@@ -2,8 +2,9 @@
 //! contract is removed or made stricter inside a major version, and a closed list of values
 //! gains none; an example is never changed; an addition has an example; a major version's
 //! files go only when no `unit.toml` names it, and a file that a remaining schema
-//! references stays; an existing `Level:` declaration is kept and a new task- or worker-state contract names
-//! its level. Without a base only the files are judged: every JSON file under
+//! references, also through a link, stays; an existing `Level:` declaration is kept and a
+//! new task- or worker-state contract names its level. Without a base only the files are
+//! judged: every JSON file under
 //! `contracts/` parses, each schema has an `ok` and a `bad` example, an open list is written
 //! as one with an `ok` example of an unknown value, and any top-level `Level:` declaration
 //! is valid.
@@ -36,6 +37,8 @@ use crate::{
 
 const DIR: &str = "contracts/";
 const SCHEMA: &str = ".schema.json";
+/// The links that one reference can pass, as on Linux; a cycle ends here.
+const MAX_LINKS: usize = 40;
 
 pub fn run(ctx: &Ctx) -> Result<Done> {
     let options = Options::parse(ctx, true)?;
@@ -159,6 +162,80 @@ impl ReferencePaths<'_> {
         path.starts_with(DIR)
             .then_some(ReferenceTarget { path, traversable })
     }
+
+    /// Where a reference leads through links, component by component as the file system
+    /// goes, by the links and directories of this tree alone: a link that is only on the
+    /// disk hides no removed file. `None` where it leaves the contracts.
+    fn follow(
+        &self,
+        tree: &dyn Source,
+        caller: &str,
+        file: &str,
+    ) -> Result<Option<ReferenceTarget>> {
+        let Some((parent, _)) = caller.rsplit_once('/') else {
+            return Ok(None);
+        };
+        let mut parts: Vec<String> = parent.split('/').map(str::to_owned).collect();
+        let mut pending: Vec<String> = Vec::new();
+        let mut next = Some(file.to_owned());
+        let mut links = 0;
+        let mut traversable = true;
+        loop {
+            if let Some(text) = next.take() {
+                if text.starts_with('/')
+                    || (cfg!(windows) && (text.contains('\\') || text.contains(':')))
+                {
+                    return Ok(None);
+                }
+                pending.extend(text.split('/').rev().map(str::to_owned));
+            }
+            let Some(part) = pending.pop() else {
+                break;
+            };
+            if matches!(part.as_str(), "" | "." | "..") {
+                traversable &=
+                    parts.is_empty() || self.directories.contains(parts.join("/").as_str());
+                if part == ".." && parts.pop().is_none() {
+                    return Ok(None);
+                }
+                continue;
+            }
+            parts.push(part);
+            if parts[0] != "contracts" {
+                return Ok(None);
+            }
+            let path = parts.join("/");
+            if self.links.contains(&path) {
+                links += 1;
+                if links > MAX_LINKS {
+                    return Ok(None);
+                }
+                next = self.link_text(tree, &path)?;
+                if next.is_none() {
+                    return Ok(None);
+                }
+                parts.pop();
+            }
+        }
+        let path = parts.join("/");
+        Ok(path
+            .starts_with(DIR)
+            .then_some(ReferenceTarget { path, traversable }))
+    }
+
+    /// `None` where the index has a link and the disk has something else, whose text is no
+    /// path, and where the text is not UTF-8: read lossily, it could name another file.
+    fn link_text(&self, tree: &dyn Source, path: &str) -> Result<Option<String>> {
+        if self
+            .checkout
+            .is_some_and(|root| !root.join(path).is_symlink())
+        {
+            return Ok(None);
+        }
+        Ok(tree
+            .read_bytes(path)?
+            .and_then(|text| String::from_utf8(text).ok()))
+    }
 }
 
 #[derive(Default)]
@@ -171,7 +248,8 @@ struct Aliases {
 }
 
 /// Follow references through files of any suffix, retaining resolved files even
-/// when some edges cannot be followed.
+/// when some edges cannot be followed. A link is followed to find a removed file; the
+/// walk still counts as incomplete.
 fn aliases(
     tree: &dyn Source,
     paths: &BTreeSet<&str>,
@@ -195,8 +273,14 @@ fn aliases(
     }
     let mut seen = BTreeSet::new();
     while let Some((caller, file)) = pending.pop() {
-        let Some(ReferenceTarget { path, traversable }) = references.target(&caller, &file) else {
-            result.incomplete = true;
+        let target = match references.target(&caller, &file) {
+            Some(target) => Some(target),
+            None => {
+                result.incomplete = true;
+                references.follow(tree, &caller, &file)?
+            }
+        };
+        let Some(ReferenceTarget { path, traversable }) = target else {
             continue;
         };
         if !traversable {
@@ -207,6 +291,11 @@ fn aliases(
         if !paths.contains(path.as_str()) {
             result.incomplete = true;
             result.missing.insert((caller, path));
+            continue;
+        }
+        // The disk has a link where the tree has a file: its text is no schema.
+        if references.contains_link(&path) {
+            result.incomplete = true;
             continue;
         }
         result.targets.insert((caller, file), path.clone());

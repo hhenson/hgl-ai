@@ -379,6 +379,209 @@ fn an_unrelated_symlink_does_not_hide_a_removed_payload() {
     });
 }
 
+/// The caller and its links stay; only the file that they lead to goes.
+#[cfg(unix)]
+#[test]
+fn a_kept_symlink_does_not_hide_a_removed_payload() {
+    use hgl_ai_kit::testing::schema::Schemas;
+    use serde_json::json;
+
+    let caller = "contracts/demo/caller.v1.schema.json";
+    let middle = "contracts/demo/sub/middle";
+    // The caller's reference, the links (path, text), the payload and who refers to it.
+    type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str, &'a str);
+    let cases: [Case; 5] = [
+        ("alias", &[("alias", "payload")], "payload", caller),
+        (
+            "alias",
+            &[("alias", "second"), ("second", "./payload")],
+            "payload",
+            caller,
+        ),
+        // The directory goes with its only file.
+        (
+            "alias/payload",
+            &[("alias", "store")],
+            "store/payload",
+            caller,
+        ),
+        // The parent of a link's target, not of the link.
+        (
+            "alias/../payload",
+            &[("alias", "sub/dir")],
+            "sub/payload",
+            caller,
+        ),
+        // A file that a link leads to refers from its own directory.
+        ("alias", &[("alias", "sub/middle")], "sub/payload", middle),
+    ];
+    for (reference, links, payload, referrer) in cases {
+        let repo = Fixture::new();
+        repo.init();
+        let payload = format!("contracts/demo/{payload}");
+        write_reference(&repo, reference);
+        repo.write("contracts/demo/sub/dir/keep", "");
+        repo.write(middle, r#"{"$ref":"payload"}"#);
+        repo.write("contracts/demo/unused", r#"{"type":"string"}"#);
+        repo.write(&payload, r#"{"type":"string"}"#);
+        for (link, text) in links {
+            let link = repo.root().join("contracts/demo").join(link);
+            std::os::unix::fs::symlink(text, link).unwrap();
+        }
+        repo.commit();
+        repo.git(&["checkout", "-q", "-b", "change"]);
+
+        let validate = || {
+            Schemas::new(&[repo.root().join("contracts")])
+                .validate(&repo.root().join(caller), &json!("one"))
+        };
+        assert_eq!(validate(), Vec::<String>::new(), "{reference}");
+        repo.git(&["rm", "-q", "contracts/demo/unused"]);
+        assert_eq!(validate(), Vec::<String>::new(), "{reference}");
+        run(&repo, 0, &["contracts: pass"]);
+        repo.git(&["rm", "-q", &payload]);
+        assert_eq!(validate().len(), 1, "{reference}");
+        run(&repo, 3, &[referrer, "version-in-use", &payload]);
+    }
+}
+
+/// A caller of the contract file `reference`, with its examples.
+#[cfg(unix)]
+fn write_reference(repo: &Fixture, reference: &str) {
+    let caller = "contracts/demo/caller.v1";
+    repo.write(
+        &format!("{caller}.schema.json"),
+        &serde_json::json!({"$ref": reference}).to_string(),
+    );
+    repo.write(&format!("{caller}.examples/ok/one.json"), r#""one""#);
+    repo.write(&format!("{caller}.examples/bad/one.json"), "1");
+}
+
+/// Git ignores a link that takes the place of the removed file, or of its directory: the
+/// same tracked files give the same finding with it and without it.
+#[cfg(unix)]
+#[test]
+fn an_ignored_symlink_does_not_hide_a_removed_payload() {
+    use std::os::unix::fs::symlink;
+
+    // The caller's reference, the text of `alias`, the payload, the ignored link and its text.
+    for (reference, alias, payload, local, text) in [
+        ("alias", "payload", "payload", "payload", "other"),
+        ("payload", "other", "payload", "payload", "other"),
+        ("alias", "store/payload", "store/payload", "store", "kept"),
+        ("alias/../payload", "sub/dir", "sub/payload", "sub", "kept"),
+    ] {
+        for with_local in [false, true] {
+            let repo = Fixture::new();
+            repo.init();
+            let demo = repo.root().join("contracts/demo");
+            let payload = format!("contracts/demo/{payload}");
+            write_reference(&repo, reference);
+            for file in ["other", "kept/payload", "kept/dir/keep"] {
+                repo.write(&format!("contracts/demo/{file}"), r#"{"type":"string"}"#);
+            }
+            repo.write(&payload, r#"{"type":"string"}"#);
+            if alias == "sub/dir" {
+                repo.write("contracts/demo/sub/dir/keep", "");
+            }
+            symlink(alias, demo.join("alias")).unwrap();
+            repo.commit();
+            repo.git(&["checkout", "-q", "-b", "change"]);
+            run(&repo, 0, &["contracts: pass"]);
+
+            // Of `sub`, the directory goes too.
+            if alias == "sub/dir" {
+                repo.git(&["rm", "-q", "contracts/demo/sub/dir/keep"]);
+            }
+            repo.git(&["rm", "-q", &payload]);
+            if with_local {
+                let ignored = format!("/contracts/demo/{local}\n");
+                std::fs::write(repo.root().join(".git/info/exclude"), ignored).unwrap();
+                symlink(text, demo.join(local)).unwrap();
+            }
+            run(
+                &repo,
+                3,
+                &["caller.v1.schema.json", "version-in-use", &payload],
+            );
+        }
+    }
+}
+
+/// A link that takes the place of a tracked file and is not staged: its text is not read as
+/// that file's schema, also where it is one.
+#[cfg(unix)]
+#[test]
+fn an_unstaged_symlink_text_is_no_schema() {
+    use hgl_ai_kit::testing::schema::Schemas;
+    use serde_json::json;
+
+    let repo = Fixture::new();
+    repo.init();
+    let text = r#"{"$ref":"payload"}"#;
+    write_reference(&repo, "alias");
+    for file in ["alias", "payload", text] {
+        repo.write(&format!("contracts/demo/{file}"), r#"{"type":"string"}"#);
+    }
+    repo.commit();
+    repo.git(&["checkout", "-q", "-b", "change"]);
+    repo.git(&["rm", "-q", "contracts/demo/payload"]);
+    let alias = repo.root().join("contracts/demo/alias");
+    std::fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(text, &alias).unwrap();
+
+    let caller = repo.root().join("contracts/demo/caller.v1.schema.json");
+    let errors = Schemas::new(&[repo.root().join("contracts")]).validate(&caller, &json!("one"));
+    assert_eq!(errors, Vec::<String>::new());
+    assert_output(
+        repo.check("contracts", &["--base", "main"]),
+        0,
+        &["contracts: pass"],
+    );
+    // `run` stages the link.
+    run(&repo, 0, &["contracts: pass"]);
+}
+
+/// A link's text that is not UTF-8 names no other file, also not the one that it is shown as.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_symlink_text_that_is_not_utf8_is_no_reference_to_a_removed_file() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let repo = Fixture::new();
+    repo.init();
+    let unused = "contracts/demo/bad-\u{fffd}";
+    write_reference(&repo, "alias");
+    repo.write(unused, r#"{"type":"string"}"#);
+    std::os::unix::fs::symlink(
+        OsStr::from_bytes(b"bad-\xff"),
+        repo.root().join("contracts/demo/alias"),
+    )
+    .unwrap();
+    repo.commit();
+    repo.git(&["checkout", "-q", "-b", "change"]);
+    repo.git(&["rm", "-q", unused]);
+    run(&repo, 0, &["contracts: pass"]);
+}
+
+/// A link out of the contracts is not followed, and a cycle of links ends.
+#[cfg(unix)]
+#[test]
+fn a_symlink_that_leads_to_no_contract_file_is_no_reference_to_a_removed_one() {
+    for text in ["../../notes", "alias"] {
+        let repo = Fixture::new();
+        repo.init();
+        write_reference(&repo, "alias");
+        repo.write("contracts/demo/notes", r#"{"type":"string"}"#);
+        repo.write("notes", r#"{"type":"string"}"#);
+        std::os::unix::fs::symlink(text, repo.root().join("contracts/demo/alias")).unwrap();
+        repo.commit();
+        repo.git(&["checkout", "-q", "-b", "change"]);
+        repo.git(&["rm", "-q", "contracts/demo/notes", "notes"]);
+        run(&repo, 0, &["contracts: pass"]);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn an_unrelated_symlink_does_not_hide_a_state_alias() {
@@ -462,6 +665,7 @@ fn check_payload_removal(suffix: &str, setup: impl FnOnce(&Fixture)) {
         repo.git(&args);
     };
     remove(&unused, "contracts/demo/unused.v1.examples");
+    assert!(validate().is_empty());
     run(&repo, 0, &["contracts: pass"]);
     remove(&payload, "contracts/demo/payload.v1.examples");
     let errors = validate();

@@ -55,6 +55,7 @@ it, and why its table was refused, or the full JSON document with
 | `reread` | `30s` | 1 s to 1 h | between two reads of this table |
 | `kept_retry` | `30s` | 1 s to 1 h | between two tries to free a checkout that a remote command may still write |
 | `owner_retry` | `30s` | 1 s to 1 h | between two tries to take a queued build, or to state what it waits for, after the hub did not answer |
+| `build_limit` | `0s` | 0 s to 7 days | from taking a slot to the result, including preparation, steps, packing and cleanup. Zero uses ten times the usual duration, with a 15 minute minimum. A change counts from the original start. |
 | `fetch_main` | `10m` | 10 s to 1 h | for one fetch of main, which other builds of the repository wait for, and of main of a pinned repository; a running fetch keeps the one it started with |
 | `remote_grace` | `10s` | 6 s to 20 s | between TERM and KILL for what a remote command left; a running command keeps the one it started with |
 | `step_output` | `5s` | 1 s to 60 s | for the rest of a remote step's output once its session has ended; an error about a missing cap result names it if it ran out |
@@ -146,6 +147,16 @@ except its steps, in `remote-commands` until their end is proven. So the
 builder and the shells end what any of them has lost. A shell needs a
 builder that has started on the remote, and is refused while one is still
 ending the commands of its predecessor.
+Local tree and checks requests also wait for a recorded launch permit.
+They run outside cap and synchronously wait for their helpers. A normal
+return and an empty process group release their record. If a request is
+interrupted, the builder keeps the record through restart. A bounded sweep
+cannot establish that a Git writer has exited. For checks the record covers
+its checkout. A tree mutation may have created a checkout whose path the
+builder never received, so it fences all checkouts on that host until
+the command is verified gone and the record settled (see [Past a stall](#past-a-stall))
+or the host restarts.
+
 A restart applies the same rule to the records of the former builder. It
 stops each cap that still runs and, on Linux, all that it finds of the
 command. A checkout is free again once cap has reported its result
@@ -368,12 +379,29 @@ and the next one makes it good.
   out, with its `selection`, `trigger_skip` or `reason`. `total_steps` counts
   only the steps that this build runs, with the packing. `usual_ms` is the
   median time of the passes of this unit on this host with the same recipe,
-  stated before the first step. It is absent where there is none.
+  stated before the first step. It is absent where there is none. Until the
+  recipe is known the limit uses passes across recipes, or 15 minutes without
+  history. `phase` and `progress_at` track preparation and step transitions
+  through cleanup. After a minute `build status` shows `no progress for N min`.
+  Host beats and repeated admission readings do not count as progress.
 - **Ended:** `total_steps` counts all rows, those left out too, as the lander
   and deploy check. A build that a restart stopped states no total, and its
   running steps are `stopped`.
 
-A running build that waits for the same work of another build has no steps yet.
+Expiry ends the build as a host fault (`evt.builder.not_run`), eligible for
+the coordinator's automatic retry. The slot is free. The checkout stays
+reserved until its writer returns and the executor proves its commands gone.
+A stopped cap gets TERM and CONT, then KILL after `cap_grace` if still there.
+The writer keeps the live build lock through shutdown. Each cleanup attempt
+outside the build gets its own `build_limit` (15 minutes at zero). An expired
+attempt leaves the checkout for a later sweep. Remote uploads use a unique
+staging file outside the checkout. Only a recorded move after a successful
+transfer writes to the checkout. An interrupted transfer can leave its
+private `upload-<nonce>` file on the remote.
+
+A follower that gives back its checkout and place waits for its leader with
+the limit paused. It resumes with the time already spent still counted. A
+new recipe uses the unit's earlier passes until it has history of its own.
 
 ## Grants
 

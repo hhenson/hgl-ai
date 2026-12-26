@@ -231,7 +231,7 @@ async fn an_order_that_broke_before_its_install_ends_without_a_pin() {
 }
 
 /// The builder also runs on `other`. The flight is for `demo`.
-async fn two_hosts(f: &Fleet) -> (Plan, String) {
+pub(super) async fn two_hosts(f: &Fleet) -> (Plan, String) {
     f.seed_builder().await;
     let host = f.report().await;
     f.hub("deploy").doc_create(OTHER, host).await.unwrap();
