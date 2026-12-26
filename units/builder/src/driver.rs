@@ -137,6 +137,20 @@ impl Options {
     fn tracks_profiles(&self) -> bool {
         self.admission.as_ref().is_some_and(|a| a.profiling())
     }
+
+    fn cxx_bypass(&self) -> Option<&'static str> {
+        if matches!(self.trigger, Trigger::Nightly | Trigger::ReleaseTag) {
+            Some("nightly or release build")
+        } else if self
+            .env
+            .iter()
+            .any(|(k, v)| k == "HGL_AI_BUILD_COLD" && v == "1")
+        {
+            Some("cold build")
+        } else {
+            None
+        }
+    }
 }
 
 /// The verified commit a marked step compares against, if the build has one.
@@ -243,6 +257,43 @@ pub struct Driven {
     /// The executor lost contact or supervision. The partial build is to be
     /// retried, not reported as failed.
     pub unreachable: bool,
+}
+
+/// A build's C++ cache candidate awaiting final publication after `pack`
+/// completes (hgl-ai#5707).
+pub(crate) struct CxxCandidate {
+    store: crate::exec::CxxStore,
+    tree: String,
+    tracked_profiles: bool,
+    build: String,
+    repo: String,
+}
+
+impl CxxCandidate {
+    pub(crate) fn finish(self, ws: &Workspace, status: BuildStatus, cancel: &Cancel) {
+        if cancel.is_cancelled() {
+            tracing::warn!(
+                build = %self.build,
+                repo = %self.repo,
+                reason = "build cancelled",
+                "skipping C++ cache candidate"
+            );
+        } else if status != BuildStatus::Pass {
+            tracing::warn!(
+                build = %self.build,
+                repo = %self.repo,
+                reason = "packing did not pass",
+                "skipping C++ cache candidate"
+            );
+        } else if let Err(error) = self.store.publish(ws, &self.tree, self.tracked_profiles) {
+            tracing::warn!(
+                build = %self.build,
+                repo = %self.repo,
+                %error,
+                "skipping C++ cache candidate"
+            );
+        }
+    }
 }
 
 /// The commit that the kit compiles into a program (`BUILD_COMMIT`). The lane sets it
@@ -693,6 +744,32 @@ pub fn drive(
     drive_at_width::<1>(exec, ws, recipe, meta, opts, cancel, progress)
 }
 
+/// Drive a build whose final pass depends on a following `pack` step. Returns
+/// any ready C++ cache candidate so the caller publishes it only after packing
+/// succeeds (hgl-ai#5707).
+pub(crate) fn drive_for_pack(
+    exec: &dyn Executor,
+    ws: &Workspace,
+    recipe: &Recipe,
+    meta: &Meta,
+    opts: &Options,
+    cancel: &Cancel,
+    progress: &mut dyn FnMut(&Summary),
+) -> (Driven, Option<CxxCandidate>) {
+    let mut candidate = None;
+    let driven = drive_inner::<1>(
+        exec,
+        ws,
+        recipe,
+        meta,
+        opts,
+        cancel,
+        progress,
+        Some(&mut candidate),
+    );
+    (driven, candidate)
+}
+
 fn drive_at_width<const WIDTH: usize>(
     exec: &dyn Executor,
     ws: &Workspace,
@@ -701,6 +778,20 @@ fn drive_at_width<const WIDTH: usize>(
     opts: &Options,
     cancel: &Cancel,
     progress: &mut dyn FnMut(&Summary),
+) -> Driven {
+    drive_inner::<WIDTH>(exec, ws, recipe, meta, opts, cancel, progress, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_inner<const WIDTH: usize>(
+    exec: &dyn Executor,
+    ws: &Workspace,
+    recipe: &Recipe,
+    meta: &Meta,
+    opts: &Options,
+    cancel: &Cancel,
+    progress: &mut dyn FnMut(&Summary),
+    deferred: Option<&mut Option<CxxCandidate>>,
 ) -> Driven {
     let started = Instant::now();
     let log_dir = opts.log_dir.as_path();
@@ -1038,15 +1129,11 @@ fn drive_at_width<const WIDTH: usize>(
             }
         }
     };
+    let has_cxx_steps = recipe.steps.iter().any(|s| s.cxx_cache.is_some());
     // A cold comparison and a nightly must not even fetch the optional tool.
     let mut cxx_tools = BTreeMap::new();
-    if meta.builder_job
-        && !matches!(opts.trigger, Trigger::Nightly | Trigger::ReleaseTag)
-        && !opts
-            .env
-            .iter()
-            .any(|(k, v)| k == "HGL_AI_BUILD_COLD" && v == "1")
-    {
+    let bypass = opts.cxx_bypass();
+    if meta.builder_job && bypass.is_none() {
         for source in &recipe.sources {
             if !cancel.is_cancelled()
                 && planned.iter().any(|(step, plan)| {
@@ -1068,11 +1155,17 @@ fn drive_at_width<const WIDTH: usize>(
             (!plan.is_skipped() && step.cxx_cache.is_some()).then_some(step.name.as_str())
         })
         .collect();
-    let origin = opts
+    let all_tools_staged = planned
+        .iter()
+        .filter(|(_, plan)| !plan.is_skipped())
+        .filter_map(|(step, _)| step.cxx_cache.as_ref())
+        .all(|c| cxx_tools.contains_key(&c.source));
+    let any_tools_staged = !cxx_tools.is_empty();
+    let store = opts
         .cxx_origin
         .as_ref()
-        .filter(|_| !cxx_tools.is_empty() && !cancel.is_cancelled());
-    let store = origin.and_then(|o| exec.cxx_store(ws, &recipe.repo, &o.url, cancel));
+        .filter(|_| any_tools_staged && !cancel.is_cancelled())
+        .and_then(|o| exec.cxx_store(ws, &recipe.repo, &o.url, cancel));
     let context = StepContext {
         seed: store.as_ref().and_then(|s| s.seed.as_ref()),
         cxx_tools,
@@ -1092,24 +1185,63 @@ fn drive_at_width<const WIDTH: usize>(
         scratch_root,
     };
     let driven = schedule::run(&context, planned, s, started, cancel, progress, WIDTH);
-    // Still under the build slot lease. Every selected cache step must
-    // actually have passed, including those skipped after a failure.
-    if let Some(tree) = context.tree
-        && let Some(store) = store
-        && origin.is_some_and(|o| o.active)
-        && !meta.worktree
-        && !driven.unreachable
-        && !cancel.is_cancelled()
-        && selected.iter().all(|name| {
-            driven
-                .summary
-                .steps
-                .iter()
-                .any(|s| s.name == *name && s.status == crate::build::StepStatus::Pass)
-        })
-        && let Err(error) = store.publish(ws, &tree, opts.tracks_profiles())
-    {
-        tracing::warn!(%error, "skipping C++ cache candidate");
+    let tree = context.tree;
+    // Still under the build slot lease. Only a passing build on the active
+    // recipe whose selected cache steps all passed can contribute a candidate.
+    if has_cxx_steps && let Some(origin) = &opts.cxx_origin {
+        let skip = if !origin.active {
+            Some("not on the active recipe")
+        } else if meta.worktree {
+            Some("worktree build")
+        } else if driven.unreachable {
+            Some("executor unreachable")
+        } else if cancel.is_cancelled() {
+            Some("build cancelled")
+        } else if let Some(why) = bypass {
+            Some(why)
+        } else if selected.is_empty() {
+            Some("no C++ cache steps selected")
+        } else if !any_tools_staged {
+            Some("ccache unavailable")
+        } else if !all_tools_staged {
+            Some("ccache tool unavailable for a selected step")
+        } else if driven.summary.status != BuildStatus::Pass
+            || !selected.iter().all(|name| {
+                driven
+                    .summary
+                    .steps
+                    .iter()
+                    .any(|s| s.name == *name && s.status == crate::build::StepStatus::Pass)
+            })
+        {
+            Some("build did not pass")
+        } else if tree.is_none() || store.is_none() {
+            Some("checkout tree or C++ cache store unavailable")
+        } else {
+            None
+        };
+        if let Some(reason) = skip {
+            tracing::warn!(
+                build = %meta.id,
+                repo = %recipe.repo,
+                reason,
+                "skipping C++ cache candidate"
+            );
+        } else if let (Some(tree), Some(mut store)) = (tree, store) {
+            store.seed.take();
+            let pending = CxxCandidate {
+                store,
+                tree,
+                tracked_profiles: opts.tracks_profiles(),
+                build: meta.id.clone(),
+                repo: recipe.repo.clone(),
+            };
+            if let Some(slot) = deferred {
+                *slot = Some(pending);
+            } else {
+                pending.finish(ws, driven.summary.status, cancel);
+            }
+        }
     }
     driven
 }

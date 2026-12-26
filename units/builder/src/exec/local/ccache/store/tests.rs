@@ -485,6 +485,86 @@ fn links_special_files_and_redirected_build_roots_never_enter_the_index() {
     assert!(root.join("outside/ccache").exists());
 }
 
+#[test]
+fn trimmed_and_oversized_caches_are_rejected_with_reason() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let open = || CxxStore::new(root, "demo", 1 << 20);
+    let tree = "a".repeat(40);
+    let history = format!("{} {tree}", "b".repeat(40));
+
+    // Counter 30 (`cleanups_performed`) non-zero means ccache trimmed this cache.
+    let ws = workspace(root);
+    let shard = Path::new(&ws.build).join("ccache/0");
+    fs::create_dir(&shard).unwrap();
+    fs::write(shard.join("stats"), format!("{}1\n", "0\n".repeat(29))).unwrap();
+    let err = open().publish(&ws, &tree, false).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("incomplete C++ cache after cleanup"), "{msg}");
+    assert!(open().index().unwrap().records.is_empty());
+    assert!(!Path::new(&ws.build).join("ccache").exists());
+
+    // A cache larger than the store budget is rejected with an error.
+    let ws = workspace(root);
+    let shard = Path::new(&ws.build).join("ccache/0");
+    fs::create_dir(&shard).unwrap();
+    fs::write(shard.join("stats"), "0\n".repeat(30)).unwrap();
+    let err = CxxStore::new(root, "demo", 4096)
+        .publish(&ws, &tree, false)
+        .unwrap_err();
+    assert!(err.to_string().contains("exceeds store limit"), "{err}");
+    assert!(open().index().unwrap().records.is_empty());
+
+    // An untrimmed cache within budget publishes and becomes the seed on main.
+    let ws = workspace(root);
+    let shard = Path::new(&ws.build).join("ccache/0");
+    fs::create_dir(&shard).unwrap();
+    fs::write(shard.join("stats"), "0\n".repeat(30)).unwrap();
+    open().publish(&ws, &tree, false).unwrap();
+    let seed = open().select(&history).unwrap().unwrap();
+    assert_eq!(seed.commit, "b".repeat(40));
+    drop(seed);
+    discard(&open().root).unwrap();
+}
+
+#[test]
+fn a_newer_candidate_renews_the_seed_for_an_unchanged_main_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let open = || CxxStore::new(root, "demo", 1 << 20);
+    let tree = "a".repeat(40);
+    let main = "b".repeat(40);
+    let history = format!("{main} {tree}");
+    let stale = format!("{} {}", "1".repeat(40), "2".repeat(40));
+
+    let first_ws = workspace(root);
+    fs::write(Path::new(&first_ws.build).join("ccache/object"), "old").unwrap();
+    open().publish(&first_ws, &tree, false).unwrap();
+    let first = open().select(&history).unwrap().unwrap();
+    assert_eq!(first.commit, main);
+    assert_eq!(
+        fs::read_to_string(first.path.join("object")).unwrap(),
+        "old"
+    );
+
+    // A second publication for the same tree renews the seed even on unchanged main.
+    let second_ws = workspace(root);
+    fs::write(Path::new(&second_ws.build).join("ccache/object"), "new").unwrap();
+    open().publish(&second_ws, &tree, false).unwrap();
+    let second = open().select(&history).unwrap().unwrap();
+    assert_eq!(second.commit, main);
+    assert_ne!(second.path, first.path);
+    assert_eq!(
+        fs::read_to_string(second.path.join("object")).unwrap(),
+        "new"
+    );
+
+    // Stale history without the current seed commit still refuses rollback.
+    assert!(open().select(&stale).unwrap().is_none());
+    drop((first, second));
+    discard(&open().root).unwrap();
+}
+
 #[cfg(feature = "integration")]
 #[test]
 fn private_fetch_ignores_side_parents_and_does_not_use_stale_refs_on_failure() {
