@@ -293,6 +293,11 @@ fn aliases(
             result.missing.insert((caller, path));
             continue;
         }
+        // The disk has a link where the tree has a file: its text is no schema.
+        if references.contains_link(&path) {
+            result.incomplete = true;
+            continue;
+        }
         result.targets.insert((caller, file), path.clone());
         if schemas.contains_key(path.as_str()) || !seen.insert(path.clone()) {
             continue;

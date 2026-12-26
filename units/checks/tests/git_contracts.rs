@@ -507,6 +507,40 @@ fn an_ignored_symlink_does_not_hide_a_removed_payload() {
     }
 }
 
+/// A link that takes the place of a tracked file and is not staged: its text is not read as
+/// that file's schema, also where it is one.
+#[cfg(unix)]
+#[test]
+fn an_unstaged_symlink_text_is_no_schema() {
+    use hgl_ai_kit::testing::schema::Schemas;
+    use serde_json::json;
+
+    let repo = Fixture::new();
+    repo.init();
+    let text = r#"{"$ref":"payload"}"#;
+    write_reference(&repo, "alias");
+    for file in ["alias", "payload", text] {
+        repo.write(&format!("contracts/demo/{file}"), r#"{"type":"string"}"#);
+    }
+    repo.commit();
+    repo.git(&["checkout", "-q", "-b", "change"]);
+    repo.git(&["rm", "-q", "contracts/demo/payload"]);
+    let alias = repo.root().join("contracts/demo/alias");
+    std::fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(text, &alias).unwrap();
+
+    let caller = repo.root().join("contracts/demo/caller.v1.schema.json");
+    let errors = Schemas::new(&[repo.root().join("contracts")]).validate(&caller, &json!("one"));
+    assert_eq!(errors, Vec::<String>::new());
+    assert_output(
+        repo.check("contracts", &["--base", "main"]),
+        0,
+        &["contracts: pass"],
+    );
+    // `run` stages the link.
+    run(&repo, 0, &["contracts: pass"]);
+}
+
 /// A link's text that is not UTF-8 names no other file, also not the one that it is shown as.
 #[cfg(target_os = "linux")]
 #[test]
