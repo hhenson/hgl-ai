@@ -6,7 +6,10 @@ Workflows 1, 2, 3, 4, 5, 9, 10 and 11 are changed to it, and workflows 12 and 13
 Workflow 14, the fleet seen by task, was asked by the owner on 2026-12-19 (hgl-ai#2449).
 Workflow 15, the chat, and the last point of workflow 8 were agreed by the owner on 2026-12-23
 (hgl-ai#3857). In workflow 6, the rights before a roll and the standby follow the architect's
-ruling of 2026-12-23 (hgl-ai#4065).
+ruling of 2026-12-23 (hgl-ai#4065). In workflow 3, a dispute at the same head was decided
+by the owner on 2026-12-22 (hgl-ai#3082); the Ready's text and new comments in later
+rounds, merging `main` into the branch (workflow 2) and delta reviews after `main` moved
+follow the architect's ruling of 2026-12-23 (hgl-ai#3082).
 
 Each workflow shows the units it crosses and the contract at each crossing. Names are those
 of [the contracts](3-contracts.md): `evt.` is an event, `req.` a request, `note.` a note to
@@ -109,9 +112,12 @@ sequenceDiagram
     B->>B: note.SEAT arrives, hold and usage checked (doc.rules, doc.usage.account)
     B->>Ro: runs roles turn (turn request)
     Ro->>T: runs tree make (the task's tree, kept from the turn before)
+    opt assign, send-back without conflict.base, or failed ready build or test
+        Ro->>F: clean merge of origin's main (if [roles] merge_main)
+    end
     Ro->>Se: runs the seat adaptor (run request, under cap)
     Se-->>Ro: started, usage, result
-    Ro->>F: the round end: commits what the turn left, git push
+    Ro->>F: the round end: commits what the turn left, clean merge of origin's main if a ready build is asked, git push
     Ro-->>B: turn result (the pushed head, the handoff record, a build to ask for and its purpose)
     B->>Bu: req.builder.run (ready, the task's tree at the pushed head)
     B->>B: writes the handoff record, publishes evt.bridge.turn (ended), the seat waits
@@ -189,6 +195,22 @@ sequenceDiagram
   is bound again only on its own host. The watcher reports one that stays owed. Where the
   host is gone, the operator's `step` with `--over` binds the worker over it, and the
   record says that work was left on that host.
+- **The role brings `main` into the task's branch** (the architect, 2026-12-23,
+  hgl-ai#3082). **roles** is the only hand on Git; bridge, tree and contracts do not
+  change. At the start of a turn that takes an assignment, a send-back without
+  `conflict.base` (a landing conflict carries `conflict.base` and is handled on its own),
+  or a failed `ready` build or test, the role merges the tip of origin's `main` when it has
+  moved and names that commit and the files that both sides changed in the prompt. When a
+  turn asks for a `ready` build, it merges origin's `main` once more at the round end,
+  before the push, so the build, the Ready and the review are all at that head. No other
+  turn merges `main` — not the `ready` pass turn, not a turn with another note, and not
+  before a review round: a `ready` build or a review may be running at the head, and
+  moving the head before a review would make a new head with no build and no Ready (the
+  merge before the `ready` build covers it, and the gate builds on the `main` of that
+  moment). Only a clean merge is kept: on a conflict the role undoes it, goes on without
+  it, and names the conflicted files in the prompt. A failed run undoes a merge that
+  nobody worked on, and a merge does not overwrite an ignored local file. Controlled by
+  `[roles] merge_main` in the host file, default `true`, read at each use.
 - A worker's turn continues its session, in the task's tree. The turn request carries the
   binding: the account, the model and the session. A new session starts with the context
   layers in their order: the core, the project's, the role's, and then the task
@@ -217,13 +239,26 @@ sequenceDiagram
     opt the first review of this change
         C->>B: req.bridge.bind (review-TASK, an account and a model of another family)
     end
-    C->>B: note.review-TASK review (pull request, head, full or delta)
+    C->>B: note.review-TASK review (pull request, head, full or delta, and in later rounds the Ready's text)
     B->>Rv: runs roles turn (the reviewer's session, the task's tree, clean at that head)
     Rv->>C: evt.roles.receipt (head, clean or findings)
     Rv->>A: evt.roles.receipt
     A->>A: posts the review at that head
     alt findings
         C->>B: sendback note to the seat that wrote, impl-TASK or a control seat (findings, head)
+        opt first Ready at the same head after findings (dispute, once for each head and stage)
+            Ro->>C: evt.roles.ready (the same head, naming the disputed findings and why)
+            C->>B: note.review-TASK review (the same head, delta, that receipt's findings, the Ready's text)
+            B->>Rv: runs roles turn (the same session, answer each disputed finding)
+            Rv->>C: evt.roles.receipt (the same head, clean or findings, disputes)
+            Rv->>A: evt.roles.receipt
+            A->>A: posts the review at that head
+            alt findings
+                C->>B: sendback note (findings, head, only a new head enters review again)
+            else clean
+                C->>L: req.lander.land (pull request, head)
+            end
+        end
     else clean
         C->>L: req.lander.land (pull request, head)
     end
@@ -239,7 +274,25 @@ sequenceDiagram
   makes no such merge, so this arises only when an author merges `main` to settle a
   conflict.
 - The first review of a change is full. A re-review is a delta: the named findings and
-  their fix.
+  their fix. A later round stays a delta although `main` moved (the architect, 2026-12-23,
+  hgl-ai#3082): **roles** compares the merge of the earlier reviewed head and `main` with
+  the merge of the new head and the same `main`, so the difference is what the author
+  changed. The prompt names the old and the new `main`, and the files of the change that
+  `main` changed too; if the author only took in `main`, the delta is empty and the prompt
+  says so. If either merge conflicts, or the stack predecessor differs, the review shows
+  the whole diff.
+- **In every round after a reviewer's first, the reviewer hears the author's answer and
+  new issue comments** (the architect, 2026-12-23, hgl-ai#3082). Every later review note,
+  at a new head as well as in a dispute at the same head, carries the text of the Ready it
+  is for in its `text`, quoted as the author's words. The coordinator reads it from the
+  event stream (`EVT`) at the Ready's place, and if `EVT` no longer has it the note says
+  so. That text is not part of what makes an ask new: a second Ready at a head that is
+  being reviewed asks for no second review. The reviewer's prompt says that the Ready is
+  the author's claim, and a ruling counts only where it is a comment on the issue or text
+  on `main`. New comments come from **roles**, not from the coordinator: the bridge gives
+  a reviewer the task's thread in every round, and in a later round **roles** prints each
+  comment made or edited since the note of the reviewer's previous round (from the turn's
+  history, the newest `note.review` with another id, or all comments if none is there).
 - One reviewer for a pull request (the owner, 2026-12-19). `review-<repo>#N` is bound at
   the first review of the change and takes every later round, in the session that it
   has. So it keeps its context from round to round, and is cleared with the task. It has
@@ -275,6 +328,29 @@ sequenceDiagram
   none of the reviewer's context. Which changes get a final round, and which model takes
   it, are rows of the rules document: today that is the Astra final. The lander is asked
   when the last stage is clean.
+- **A Ready at the same head after a send-back is a dispute** (the owner, 2026-12-22,
+  hgl-ai#3082, thread `q-cfef3acf`: the coordinator asks the same reviewer once to answer
+  each disputed finding, and after that round only a new head enters review again). By the
+  architect's readings of that ruling (hgl-ai#3082, 2026-12-22 and 2026-12-23), a dispute
+  is the first Ready at head `H` after a send-back for findings at `H`; a Ready at `H`
+  after a failed gate or a conflict changes nothing. A send-back for findings tells the
+  author how to dispute and that it runs once for each head. The ask is a delta review at
+  `H` to the reviewer that sent the change back, in its session. The note carries that
+  receipt's findings at `H` (not omitting receipts at the current head) and the Ready's
+  `text`, which names the disputed findings and says why; the coordinator does not read
+  them, so no contract changes (`evt.roles.ready` and `note.review` have what is needed).
+  The prompt tells the reviewer to answer each disputed finding rather than reviewing the
+  whole diff again. The answer is a receipt at `H`: clean moves the change on, to the
+  final round or the lander (clean only if nothing stands); findings go back once more,
+  and that send-back says that only a new head enters review again. `disputes` records the
+  outcome of each finding with a rule id, and the verdict decides. This runs once for each
+  head and each stage: the coordinator records the ask as its decision for `H`, so
+  `coordinator why TASK` shows it and a restart does not ask again, and a later Ready at
+  `H` waits for a new head (a merge of `main` makes a new head, so it does not limit an
+  author who disputes again after `main` moved; each such round costs a build and a review
+  of an empty delta). A final round takes the same route: `review-final-<repo>#N` answers
+  a dispute of its own findings. A signer's findings (`evt.roles.signoff`) are not
+  covered; they wait until the sign-off step is sliced.
 - A reviewer takes its turn in the task's one tree and has no checkout of its own (the
   owner, 2026-12-19). The implementor's round end left the tree clean at the pushed
   head, and a review starts only from the head that its note names. So the reviewer
