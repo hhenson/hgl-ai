@@ -11,16 +11,8 @@ use std::process::{Command, Output, Stdio};
 #[path = "../tests/inputs/mod.rs"]
 mod inputs;
 
-/// The built command: `bin/hgl-ai` beside the pack's `tests/`, else Cargo's. A pack
-/// without it fails; it never falls back to the build that made it.
-fn binary() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let dir = exe.parent().unwrap();
-    if dir.ends_with("tests") {
-        return dir.parent().unwrap().join("bin/hgl-ai");
-    }
-    env!("CARGO_BIN_EXE_hgl-ai").into()
-}
+mod support;
+use support::binary;
 
 fn err(out: &Output) -> String {
     String::from_utf8(out.stderr.clone()).unwrap()

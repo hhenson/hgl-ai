@@ -13,7 +13,7 @@ mod integration {
             ("exit 137", STATUS_KILL, None),
         ] {
             let report = tempfile::NamedTempFile::new().unwrap();
-            let out = Command::new(reporter_exe().unwrap())
+            let out = Command::new(crate::support::binary())
                 .args([INNER, "/bin/sh", "-c"])
                 .arg(format!("echo child >&2; {script}"))
                 .env(REPORT_ENV, report.path())
@@ -80,8 +80,8 @@ mod integration {
     fn the_scope_does_not_run_a_command_whose_start_it_cannot_record() {
         let dir = tempfile::tempdir().unwrap();
         for report in [Path::new("/dev/full"), &dir.path().join("none/report")] {
-            let out = Command::new(reporter_exe().unwrap())
-                .args([INNER, "/bin/echo", "ran"])
+            let out = Command::new(crate::support::binary())
+                .args(["cap", INNER, "/bin/echo", "ran"])
                 .env(REPORT_ENV, report)
                 .output()
                 .unwrap();

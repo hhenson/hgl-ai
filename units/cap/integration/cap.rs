@@ -15,6 +15,8 @@ use std::time::Duration;
 use hgl_ai_cap::admission::{Nested, Settings};
 use hgl_ai_cap::{CapCommand, CapSpec, Method, STATUS_KILL, STATUS_TERM};
 
+mod support;
+
 const HELPER: &str = "HGL_AI_CAP_TEST_HELPER";
 const MIB: u64 = 1 << 20;
 
@@ -31,6 +33,7 @@ fn helper() {
     let Ok(mode) = std::env::var(HELPER) else {
         return;
     };
+    hgl_ai_cap::set_scope_reporter(support::binary()).unwrap();
     let f: Vec<&str> = mode.split(':').collect();
     match f[..] {
         ["alloc", mib, hold] => {
@@ -188,11 +191,16 @@ fn oom_tests(name: &str) -> bool {
     false
 }
 
+fn capped(spec: CapSpec, cmd: &Command) -> CapCommand {
+    hgl_ai_cap::set_scope_reporter(support::binary()).unwrap();
+    CapCommand::new(spec, cmd)
+}
+
 // The helper is another libtest harness. Keep its partial "test helper ..."
 // lines out of the parent results even when the helper is killed. CapCommand
 // builds its own stdio, so it needs the same redirect as direct spawns.
 fn capped_helper(spec: CapSpec, cmd: &Command) -> CapCommand {
-    CapCommand::new(spec, cmd).stdout(Stdio::null())
+    capped(spec, cmd).stdout(Stdio::null())
 }
 
 fn helper_cmd(mode: &str) -> Command {
@@ -246,10 +254,50 @@ fn ready(child: &mut hgl_ai_cap::CapChild) {
 }
 
 fn quiet(spec: CapSpec, cmd: &Command, method: Method) -> CapCommand {
-    CapCommand::new(spec, cmd)
+    capped(spec, cmd)
         .method(method)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
+}
+
+/// This harness has no reporter dispatch. Exercise the library launch even
+/// without a user bus by replacing only systemd-run's move into a scope.
+#[cfg(target_os = "linux")]
+#[test]
+fn library_caller_runs_the_selected_reporter() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let runner = dir.path().join("systemd-run");
+    std::fs::write(
+        &runner,
+        r#"#!/bin/sh
+while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
+shift
+exec "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "echo ran; exit 37"])
+        .current_dir(dir.path())
+        .env("PATH", dir.path())
+        .env("HGL_AI_CAP", "unrelated");
+    let mut child = capped(CapSpec::new(512 * MIB), &cmd)
+        .method(Method::Scope)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = String::new();
+    child
+        .take_stdout()
+        .unwrap()
+        .read_to_string(&mut output)
+        .unwrap();
+    let outcome = child.wait().unwrap();
+    assert!(outcome.started);
+    assert_eq!(outcome.command_status, 37);
+    assert_eq!(output, "ran\n");
 }
 
 #[test]
@@ -283,7 +331,7 @@ fn env_cwd_and_stdout_are_carried_over() {
         cmd.env("CAP_TEST", "value")
             .env_remove("CAP_GONE")
             .current_dir(dir.path());
-        let mut child = CapCommand::new(CapSpec::new(512 * MIB), &cmd)
+        let mut child = capped(CapSpec::new(512 * MIB), &cmd)
             .method(m)
             .stdout(Stdio::piped())
             .spawn()
@@ -533,7 +581,7 @@ fn without_the_address_limit_only_the_watchdog_limits() {
     assert!(inherited.status.success());
     let inherited = String::from_utf8(inherited.stdout).unwrap();
     let read = |spec: CapSpec| {
-        let mut child = CapCommand::new(spec, &sh("ulimit -v"))
+        let mut child = capped(spec, &sh("ulimit -v"))
             .method(Method::Rlimit)
             .stdout(Stdio::piped())
             .spawn()
@@ -673,7 +721,7 @@ fn a_turn_slice_is_named_to_its_command_and_removed() {
     assert!(slice.starts_with("app-hgl_ai_turn_cap_test_named_") && slice.ends_with(".slice"));
     let mut cmd = sh("printf '%s\\n' \"$HGL_AI_SLICE\"; cat /proc/self/cgroup; ls \"$TMPDIR\"");
     cmd.env("TMPDIR", tmp.path());
-    let mut child = CapCommand::new(CapSpec::new(128 * MIB), &cmd)
+    let mut child = capped(CapSpec::new(128 * MIB), &cmd)
         .method(Method::Scope)
         .slice(&slice)
         .stdout(Stdio::piped())

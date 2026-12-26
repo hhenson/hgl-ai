@@ -249,6 +249,9 @@ fn run(args: Args) -> std::io::Result<i32> {
     #[cfg(not(target_os = "linux"))]
     let share = None;
     let method = Method::detect();
+    if method == Method::Scope {
+        hgl_ai_cap::set_scope_reporter(std::env::current_exe()?)?;
+    }
     hgl_ai_cap::run_command(&spec, method, &cmd, soft, launch.as_ref(), share.as_ref())
 }
 
@@ -339,8 +342,15 @@ fn run_health(args: HealthArgs) -> ExitCode {
 
 fn main() -> ExitCode {
     let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
-    if raw.first().is_some_and(|arg| arg == hgl_ai_cap::INNER) {
-        return ExitCode::from(hgl_ai_cap::scope_reporter(&raw[1..]) as u8);
+    // The installed direct launcher prepends the command group.
+    let args = match raw.as_slice() {
+        [group, rest @ ..] if group == "cap" => rest,
+        args => args,
+    };
+    if let [name, command @ ..] = args
+        && name == hgl_ai_cap::INNER
+    {
+        return ExitCode::from(hgl_ai_cap::scope_reporter(command) as u8);
     }
     if let Some(health_args) = extract_health_args(&raw) {
         let args = match HealthArgs::try_parse_from(health_args) {

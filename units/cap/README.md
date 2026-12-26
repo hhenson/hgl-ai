@@ -149,7 +149,7 @@ to the resolver file even when the system keeps it outside `/etc`.
 
 On Linux a sandboxed run, in every profile, can signal only its own processes and those
 of a sandbox inside it (hgl-ai#3067). A signal to any other process of the account, cap
-and the shell of its scope included, fails with `EPERM`, so a `pkill` by pattern in one
+and its scope reporter included, fails with `EPERM`, so a `pkill` by pattern in one
 turn leaves the other turns alone. Cap itself still signals the whole tree. The macOS
 profiles allow a signal to the same sandbox only. A run with no sandbox has no such limit.
 

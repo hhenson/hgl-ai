@@ -604,19 +604,29 @@ fn report_dir(envs: &[(OsString, Option<OsString>)]) -> PathBuf {
 #[doc(hidden)]
 pub const INNER: &str = "cap-scope-reporter";
 
-fn reporter_exe() -> io::Result<PathBuf> {
-    let exe = std::env::current_exe()?;
-    // Process tests also use CapCommand directly from a test harness.
-    #[cfg(feature = "integration")]
-    if let Some(dir) = exe.parent() {
-        if dir.ends_with("tests") {
-            return Ok(dir.join("../bin/hgl-ai"));
-        }
-        if dir.ends_with("deps") {
-            return Ok(dir.join("../hgl-ai"));
-        }
+static REPORTER: OnceLock<PathBuf> = OnceLock::new();
+
+/// Select the cap executable for this process's Linux scopes before starting
+/// commands. Repeating the same selection is harmless. Otherwise the library
+/// resolves HGL_AI_CAP or the installed `cap` on the caller's PATH, independently
+/// of the command's environment and working directory.
+pub fn set_scope_reporter(path: impl AsRef<Path>) -> io::Result<()> {
+    let path = std::path::absolute(path)?;
+    if REPORTER.get_or_init(|| path.clone()) != &path {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "a different scope reporter is already configured",
+        ));
     }
-    Ok(exe)
+    Ok(())
+}
+
+fn reporter_exe() -> io::Result<PathBuf> {
+    if let Some(path) = REPORTER.get() {
+        return Ok(path.clone());
+    }
+    let program = std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into());
+    sandbox::executable(&program)
 }
 
 /// Stay in the foreground with the command, then sample its cgroup before
