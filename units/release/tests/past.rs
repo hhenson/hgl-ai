@@ -346,9 +346,16 @@ async fn an_abandoned_number_is_passed_over_by_the_next_run() {
     let bench = stopped().await;
     let why = refuses(&bench, &asked("end-1", Act::Abandon("0.9.41"))).await;
     assert!(why.contains("is for 0.9.42"), "{why}");
-    // With its tag there it cannot be withdrawn, and the refusal names what ends it.
+    // A pre-tag `publishing` run (no `tag` step yet) can still be withdrawn; once `tag` is
+    // recorded it may have its tag, so `withdraw` is refused and names `abandon`.
     bench
-        .change("hgraph", |run| run["state"] = json!("publishing"))
+        .change("hgraph", |run| {
+            run["state"] = json!("publishing");
+            run["steps"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({ "name": "tag", "state": "open", "at": "20261224T060000Z" }));
+        })
         .await;
     let why = refuses(&bench, &asked("end-2", Act::Withdraw)).await;
     assert!(

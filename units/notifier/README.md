@@ -2,8 +2,9 @@
 
 Part of hgl-ai#2400: what is urgent, and each release that is out, goes to the owner
 **at once**, by push or email, and is tried again until a channel takes it. Only a row of `wakes`
-at the stage `instead` lets one wait, for some minutes ("An event that waits"). It also keeps the owner's
-report ("The report") and times the gates ("Gate speed"). The digest and stalls follow
+at the stage `instead` lets one wait, for some minutes ("An event that waits"). Urgent stalls are
+pushed at once and re-pushed on later `watch` ticks while they stay active ("Stalls"). It also
+keeps the owner's report ("The report") and times the gates ("Gate speed"). The digest follows
 ("Left", below).
 
 - Provides `doc.notifier.item.v1` (`doc.notifier.item.<event id>`), `doc.notifier.report.v1`,
@@ -11,9 +12,10 @@ report ("The report") and times the gates ("Gate speed"). The digest and stalls 
   `override` with `skip` and `unskip`.
 - Consumes `evt.coordinator.decision.v2`, `evt.roles.question.v1`,
   `evt.deploy.rolled_back.v1`, `evt.receiver.report.v1`, `evt.builder.fault.v1`,
-  `evt.release.published.v1`, `evt.release.stopped.v1`, every `evt.<unit>.override`
-  (`override-record.v1`) and `doc.rules.v2`. For the report `evt.owner.answer.v1`,
-  `doc.state.task.v1`, `doc.state.host.v1` and `doc.state.day.v1`, and for the
+  `evt.release.published.v1`, `evt.release.stopped.v1`, `evt.watcher.stall.v2`,
+  every `evt.<unit>.override` (`override-record.v1`), `doc.rules.v2`, and
+  `doc.state.{pr.v1,seat.v2,host.v1,task.v1}`. For the report `evt.owner.answer.v1`,
+  `doc.state.task.v1`, `doc.state.host.v1` and `doc.state.day.v1`, and for stalls and
   gate speed `evt.scheduler.tick.v1`, `doc.builder.build.v2` and `doc.tester.run.v2`.
 - Commands: `hgl-ai notifier serve`, `health [--json]`, `wakes`, `override skip|unskip MESSAGE --reason ...`;
   `hgl-ai report post`, `report list`, `report show`.
@@ -38,6 +40,41 @@ GitHub that a person has to end, once ([release](../release/README.md), "What th
 told"). Its title names the repository, what stopped, the reason and the command that goes on. A
 long reason is cut and the command stays whole. A command that does not fit in `title_chars` even
 without the reason is left out: `hgl-ai release status` shows it.
+
+### Stalls
+
+An `evt.watcher.stall.v2` that matches an `urgent` row in `doc.rules.v2` (such as a critical
+`disk` stall or a `ready_stalled` pull request waiting `on` `landing`) is pushed at once and
+tracked in `doc.notifier.stalls`, this unit's own document, keyed by the stalled subject rather
+than by `env.id` (including `since` for `not_run_wait` build/run stalls and tracking named work
+`ids` for `not_run_wait` gate stalls so fresh work alerts immediately). Retained metadata is
+bounded so oversized unknown fields on an event cannot evict active deduplication state.
+
+- **Deduplication and backoff.** Repeated events for the same active stall are suppressed until
+  its repeat wait elapses. The first wait is `stall_repeat_min_seconds` (or
+  `doc.rules.stall_limits.disk_alert_every` for `disk`,
+  `controller_inbox_alert_every` for `unread_inbox`, clamped to 7 days), and each repeat doubles
+  up to `stall_repeat_max_seconds`. Where a `wakes` row at stage `instead` holds the item for
+  the deputy, no reminder goes out while the hold is active and the repeat wait starts after the
+  hold ends.
+- **Re-notification on ticks.** On each fresh `evt.scheduler.tick.v1` of schedule `watch` (not
+  past `not_after`), each tracked stall is verified against its current `doc.state.*` document
+  where one backs it (`doc.state.pr`, `doc.state.seat`, `doc.state.host`, `doc.state.task`). If
+  current state confirms it is still active, it still matches `urgent`, and its repeat wait has
+  elapsed, it is pushed again under a deterministic synthetic item id (`stall-<digest>`) with
+  its stall key and originating event provenance stored in `stall` (leaving `source` absent so
+  `source.id == id` always holds). For stalls without a backing state document, re-notification
+  waits for a fresh `evt.watcher.stall` observation past the repeat wait rather than pushing
+  from a pre-tick report.
+- **Resolution.** When `doc.state.*` shows a tracked stall has cleared (or, without a backing
+  state document, a full `watch` cycle passes with no report), every unsent reminder item
+  carrying that stall's key in `stall` is marked `dropped` before it is removed from
+  `doc.notifier.stalls`. Pending unsent reminders also reconcile their title against live state
+  on later ticks and at startup `restore` (and verify their own `stall.target` independently if
+  their ledger entry was evicted), so channel recovery neither delivers stale settled details
+  nor drops still-active evicted reminders.
+- The health check `stalls` reports how many active stalls are tracked, and warns if any were
+  evicted when `doc.notifier.stalls` hit the hub size cap.
 
 A hub that already has a rules document keeps its own rows. `hgl-ai rules set urgent JSON
 --reason TEXT` replaces the whole list, so send every row.
@@ -278,6 +315,8 @@ follow one ntfy topic or Slack channel, or name both in `to`.
 | `keep_days` | 30 | 15 to 3650 | Records of items that are over, deleted at a start; and the days of `wakes` |
 | `first_start_minutes` | 60 | 0 to 20160 | See "Delivery" |
 | `release_headlines` | 5 | 1 to 20 | Headlines in the message of a release |
+| `stall_repeat_min_seconds` | 3600 | 1 to 86400 | First wait before an active stall is pushed again |
+| `stall_repeat_max_seconds` | 28800 | 1 to 604800 | Up to which an active stall's repeat wait doubles |
 
 ## Health of a host
 
@@ -333,7 +372,6 @@ From units: the line layout of `redact.rs` and the shape of `settings.rs` from t
 
 ## Left of hgl-ai#2400
 
-- Stalls (`evt.watcher.stall`), pushed when still there on a later tick. No unit sends one yet.
 - The digest at `evt.scheduler.tick`, with the hourly `p2` batch, `evt.lander.landed`, the
   overrides and what is set aside. It can read the events by place, so nothing that is
   passed over now is lost to it while the hub holds it.

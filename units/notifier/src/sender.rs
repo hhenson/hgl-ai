@@ -66,8 +66,14 @@ impl Queue {
     /// first attempt is still to come at the end of `hold`.
     pub fn add(&self, item: &Item, now: Time, hold: Option<&Hold>) {
         let hold = hold.filter(|h| item.untried(h.until));
+        let seq = item
+            .source
+            .as_ref()
+            .and_then(|s| s.seq)
+            .or_else(|| item.stall.as_ref().and_then(|s| s.event_seq))
+            .unwrap_or(0);
         self.entries().entry(item.name()).or_insert_with(|| Entry {
-            seq: item.source.as_ref().and_then(|s| s.seq).unwrap_or(0),
+            seq,
             next_at: item.next_at.unwrap_or(now),
             tried: 0,
             title: item.notification().headline().to_owned(),
@@ -82,6 +88,12 @@ impl Queue {
         self.entries().remove(name);
     }
 
+    /// Update the cached headline of an unsent item whose live title was reconciled.
+    pub(crate) fn retitle(&self, name: &str, item: &Item) {
+        let headline = item.notification().headline().to_owned();
+        self.change(name, |e| e.title = headline);
+    }
+
     pub fn names(&self) -> Vec<String> {
         self.entries().keys().cloned().collect()
     }
@@ -92,6 +104,11 @@ impl Queue {
         let of = |e: &Entry| e.held.as_deref() == Some(note) && e.waits(now);
         let held = entries.iter().filter(|(_, e)| of(e));
         held.map(|(name, _)| name.clone()).collect()
+    }
+
+    /// Whether the item `name` still waits for the deputy's answer.
+    pub(crate) fn is_held(&self, name: &str, now: Time) -> bool {
+        self.entries().get(name).is_some_and(|e| e.waits(now))
     }
 
     /// The deputy has answered: it waits no longer.

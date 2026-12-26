@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 mod inputs;
 use inputs::CONTRACTS;
 
-const UNITS: [&str; 15] = [
+const UNITS: [&str; 16] = [
     "common",
     "coordinator",
     "roles",
@@ -32,11 +32,12 @@ const UNITS: [&str; 15] = [
     "receiver",
     "builder",
     "release",
-    "rules",
+    "watcher",
     "scheduler",
+    "state",
+    "rules",
     "owner",
     "tester",
-    "state",
     "bridge",
     "usage",
     "notifier",
@@ -85,6 +86,7 @@ async fn the_service() {
         "evt.receiver.report",
         "evt.builder.fault",
         "evt.release.stopped",
+        "evt.watcher.stall",
         "evt.lander.override",
         "evt.state.override",
         "evt.usage.override",
