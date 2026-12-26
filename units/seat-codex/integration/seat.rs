@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 use hgl_ai_kit::testing::player::Contracts;
 use serde_json::{Value, json};
 
+#[path = "examples/mod.rs"]
 mod examples;
 
 fn binary() -> PathBuf {

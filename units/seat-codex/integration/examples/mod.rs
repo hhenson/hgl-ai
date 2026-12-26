@@ -31,7 +31,7 @@ fn unpack() -> tempfile::TempDir {
     )
     .unwrap();
     let cli = d.path().join("codex");
-    std::fs::write(&cli, include_bytes!("../stand-in/codex")).unwrap();
+    std::fs::write(&cli, include_bytes!("../../tests/stand-in/codex")).unwrap();
     std::fs::set_permissions(cli, std::fs::Permissions::from_mode(0o700)).unwrap();
     d
 }
