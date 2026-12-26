@@ -396,8 +396,8 @@ fn read_gen_at(login: BorrowedFd<'_>) -> io::Result<Option<AuthGen>> {
     if bytes.len() as u64 > MAX_META {
         return Err(io::Error::other("invalid auth generation"));
     }
-    let parsed: AuthGen = serde_json::from_slice(&bytes)
-        .map_err(|_| io::Error::other("invalid auth generation"))?;
+    let parsed: AuthGen =
+        serde_json::from_slice(&bytes).map_err(|_| io::Error::other("invalid auth generation"))?;
     if parsed.id.is_empty() || parsed.id.len() > 64 {
         return Err(io::Error::other("invalid auth generation"));
     }
