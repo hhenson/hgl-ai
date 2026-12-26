@@ -97,6 +97,8 @@ pub trait InboxBus: Send + Sync {
         slot: u64,
         expected_revision: u64,
     ) -> impl Future<Output = Result<u64>> + Send;
+    /// A lower bound recorded before the first publication of a cleanup receipt.
+    fn cleanup_position(&self) -> impl Future<Output = Result<(i128, u64)>> + Send;
     /// Current generation for deferred acknowledgements, even before any
     /// delivery from a replacement consumer has reached this bridge.
     fn inbox_stream(&self, seat: &Seat) -> impl Future<Output = Result<i128>> + Send {
@@ -128,12 +130,10 @@ pub trait InboxBus: Send + Sync {
     /// `HGL_NOTES` at or after `from`.
     fn retained_note_on(
         &self,
-        _subject: &str,
-        _from: u64,
-        _msg_id: &str,
-    ) -> impl Future<Output = Result<Option<u64>>> + Send {
-        async { Ok(None) }
-    }
+        subject: &str,
+        from: u64,
+        msg_id: &str,
+    ) -> impl Future<Output = Result<Option<hgl_ai_bus::StreamNote>>> + Send;
     /// Validate and resolve a protected build receipt (`hgl.notes.builder.<seat>`) or
     /// coordinator build-recovery notice (`hgl.notes.build-recovery.<seat>`).
     fn resolve_build_delivery(
@@ -167,6 +167,12 @@ pub trait LeaseBus: Send + Sync {
 }
 
 pub trait CheckoutBus: Registry {
+    /// Compare the generation against a strict read and delete only that revision.
+    fn deregister_if(
+        &self,
+        key: &str,
+        matches: impl FnOnce(&TreeRecord) -> bool + Send,
+    ) -> impl Future<Output = Result<()>> + Send;
     /// Before republishing a local tree, skip malformed data but propagate read failures.
     fn tree_record(&self, key: &str) -> impl Future<Output = Result<Option<TreeRecord>>> + Send;
     /// Confirm absence or replacement, or remove the observed generation.
@@ -175,7 +181,9 @@ pub trait CheckoutBus: Registry {
         &self,
         key: &str,
         tree: &DisplacedTree,
-    ) -> impl Future<Output = Result<()>> + Send;
+    ) -> impl Future<Output = Result<()>> + Send {
+        self.deregister_if(key, move |record| DisplacedTree::from(record) == *tree)
+    }
 }
 
 pub trait StateRead: Send + Sync {
@@ -530,6 +538,15 @@ impl InboxBus for hgl_ai_bus::Bus {
     async fn inbox_settled_through(&self, seat: &Seat) -> Result<Option<u64>> {
         hgl_ai_bus::Bus::inbox_settled_through(self, seat).await
     }
+    async fn cleanup_position(&self) -> Result<(i128, u64)> {
+        let (stream, tail) = self.notes_tail().await?;
+        Ok((
+            stream
+                .parse()
+                .map_err(|_| hgl_ai_bus::BusError::Nats("invalid notes generation".into()))?,
+            tail,
+        ))
+    }
     async fn inbox_stream(&self, _seat: &Seat) -> Result<i128> {
         self.notes_created().await
     }
@@ -553,12 +570,8 @@ impl InboxBus for hgl_ai_bus::Bus {
         subject: &str,
         from: u64,
         msg_id: &str,
-    ) -> Result<Option<u64>> {
-        Ok(
-            hgl_ai_bus::Bus::retained_note_on(self, subject, from.max(1), msg_id)
-                .await?
-                .map(|n| n.seq),
-        )
+    ) -> Result<Option<hgl_ai_bus::StreamNote>> {
+        hgl_ai_bus::Bus::retained_note_on(self, subject, from.max(1), msg_id).await
     }
     async fn resolve_build_delivery(
         &self,
@@ -606,17 +619,22 @@ impl LeaseBus for hgl_ai_bus::Bus {
 }
 
 impl CheckoutBus for hgl_ai_bus::Bus {
-    async fn tree_record(&self, key: &str) -> Result<Option<TreeRecord>> {
-        self.tree_for_republish(key).await
-    }
-
-    async fn deregister_generation(&self, key: &str, tree: &DisplacedTree) -> Result<()> {
+    async fn deregister_if(
+        &self,
+        key: &str,
+        matches: impl FnOnce(&TreeRecord) -> bool + Send,
+    ) -> Result<()> {
         if let Some(entry) = self.tree_entry(key).await?
-            && DisplacedTree::from(&entry.record) == *tree
+            && entry.record.key() == key
+            && matches(&entry.record)
         {
             self.tree_del_at(key, entry.revision).await?;
         }
         Ok(())
+    }
+
+    async fn tree_record(&self, key: &str) -> Result<Option<TreeRecord>> {
+        self.tree_for_republish(key).await
     }
 }
 

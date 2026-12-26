@@ -106,9 +106,10 @@ struct Inner {
     sent_ids: Mutex<std::collections::HashSet<String>>,
     /// Every `send_with_id` attempt (message id, note) in call order, including retries.
     sent_id_calls: Mutex<Vec<(String, Note)>>,
-    /// Committed notes retained in the simulated `HGL_NOTES` stream: `(recipient, subject, seq, id)`.
+    /// Committed notes retained in the simulated `HGL_NOTES` stream.
     /// Survives `expire_dup_window` so `retained_note` reconciles prior publication.
-    retained_notes: Mutex<Vec<(Seat, String, u64, String)>>,
+    retained_notes: Mutex<Vec<hgl_ai_bus::StreamNote>>,
+    discard_reads_down: AtomicBool,
     /// Simulated `HGL_BUILD` KV revisions per key: `key -> Vec<(revision, bytes)>`.
     build_entries: Mutex<BuildEntries>,
     /// Simulated `HGL_STATE/moved.build.<id>` entries.
@@ -720,11 +721,11 @@ impl FakeBus {
         let seq = self.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let subject = subject.into();
         if let Some(id) = &msg_id {
-            g(&self.0.retained_notes).push((
-                note.recipient.clone(),
-                subject.clone(),
+            g(&self.0.retained_notes).push(hgl_ai_bus::StreamNote::with_meta(
                 seq,
-                id.clone(),
+                subject.clone(),
+                Some(id.clone()),
+                note.clone(),
             ));
         }
         self.enqueue(Seat::new(to).unwrap(), (seq, 1, subject, msg_id, note, 0));
@@ -766,6 +767,8 @@ impl FakeBus {
     }
 
     pub fn deliver_in_stream(&self, to: &str, stream: i128, seq: u64, delivered: u64, note: Note) {
+        // A reply published in response to an injected delivery must follow it.
+        self.0.seq.fetch_max(seq, Ordering::SeqCst);
         let mut current = g(&self.0.inbox_stream);
         *current = (*current).max(stream);
         drop(current);
@@ -958,6 +961,11 @@ impl FakeBus {
     #[cfg(feature = "integration-tests")]
     pub fn tree_scans(&self) -> u64 {
         self.0.tree_scans.load(Ordering::SeqCst)
+    }
+
+    #[cfg(feature = "integration-tests")]
+    pub fn set_discard_reads_down(&self, down: bool) {
+        self.0.discard_reads_down.store(down, Ordering::SeqCst);
     }
 
     /// Every `state_get` fails while `down`.
@@ -1413,6 +1421,9 @@ impl InboxBus for FakeBus {
         map.insert((seat.clone(), slot), (None, new_rev));
         Ok(new_rev)
     }
+    async fn cleanup_position(&self) -> Result<(i128, u64)> {
+        Ok((*g(&self.0.inbox_stream), self.0.seq.load(Ordering::SeqCst)))
+    }
     async fn inbox_progress(&self, seat: &Seat) -> Result<hgl_ai_bus::DeliveryStamp> {
         let seq = self.inbox_settled_through(seat).await?.unwrap_or_default();
         Ok(hgl_ai_bus::DeliveryStamp {
@@ -1437,19 +1448,26 @@ impl InboxBus for FakeBus {
     ) -> Result<Option<u64>> {
         Ok(g(&self.0.retained_notes)
             .iter()
-            .find(|(to, _, seq, id)| to == recipient && *seq >= from && id == msg_id)
-            .map(|(_, _, seq, _)| *seq))
+            .find(|n| {
+                &n.note.recipient == recipient
+                    && n.seq >= from
+                    && n.msg_id.as_deref() == Some(msg_id)
+            })
+            .map(|n| n.seq))
     }
     async fn retained_note_on(
         &self,
         subject: &str,
         from: u64,
         msg_id: &str,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<hgl_ai_bus::StreamNote>> {
+        if msg_id.starts_with("assign-drop/") && self.0.discard_reads_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
         Ok(g(&self.0.retained_notes)
             .iter()
-            .find(|(_, subj, seq, id)| subj == subject && *seq >= from && id == msg_id)
-            .map(|(_, _, seq, _)| *seq))
+            .find(|n| n.subject == subject && n.seq >= from && n.msg_id.as_deref() == Some(msg_id))
+            .cloned())
     }
     async fn resolve_build_delivery(&self, delivery: &FakeDelivery) -> Result<BuildDelivery> {
         use hgl_ai_proto::build::{
@@ -1541,6 +1559,7 @@ impl InboxBus for FakeBus {
     async fn send_with_id(&self, note: &Note, id: &str) -> Result<()> {
         note.validate().map_err(BusError::Proto)?;
         g(&self.0.sent_id_calls).push((id.to_string(), note.clone()));
+        self.0.watch.bump();
         if let Some(n) = g(&self.0.send_failures)
             .get_mut(&note.kind)
             .filter(|n| **n > 0)
@@ -1555,11 +1574,11 @@ impl InboxBus for FakeBus {
             let seq = self.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
             g(&self.0.sent).push(note.clone());
             self.0.changed.notify_waiters();
-            g(&self.0.retained_notes).push((
-                note.recipient.clone(),
-                note.subject(),
+            g(&self.0.retained_notes).push(hgl_ai_bus::StreamNote::with_meta(
                 seq,
-                id.to_string(),
+                note.subject(),
+                Some(id.to_string()),
+                note.clone(),
             ));
             self.0.watch.bump();
         }
@@ -1606,18 +1625,20 @@ impl LeaseBus for FakeBus {
 }
 
 impl CheckoutBus for FakeBus {
-    async fn deregister_generation(
+    async fn deregister_if(
         &self,
         key: &str,
-        tree: &hgl_ai_bus::power::DisplacedTree,
+        matches: impl FnOnce(&TreeRecord) -> bool + Send,
     ) -> Result<()> {
-        if self.0.tree_del_down.load(Ordering::SeqCst) {
+        if self.0.tree_del_down.load(Ordering::SeqCst)
+            || self.0.tree_read_down.load(Ordering::SeqCst)
+        {
             return Err(no_responders());
         }
         let mut trees = g(&self.0.trees);
         if trees
             .get(key)
-            .is_some_and(|record| hgl_ai_bus::power::DisplacedTree::from(record) == *tree)
+            .is_some_and(|record| record.key() == key && matches(record))
         {
             trees.remove(key);
         }
