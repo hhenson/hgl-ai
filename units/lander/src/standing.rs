@@ -60,6 +60,10 @@ impl Unmet {
         }
     }
 
+    pub(crate) fn gate_failed(&self) -> bool {
+        self.end.is_some_and(|end| end.failure == "build_failed")
+    }
+
     pub(crate) fn is_end(&self) -> bool {
         self.end.is_some()
     }

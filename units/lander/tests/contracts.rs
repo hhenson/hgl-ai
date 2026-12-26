@@ -748,6 +748,7 @@ async fn an_unreadable_dispatch_document_stays_as_it_is_and_its_bad_part_is_name
         ("fences", json!([{"pr":"36"}])),
         ("counted", json!({})),
         ("renewed", json!(7)),
+        ("untold", json!("other")),
         ("_lease", json!(7)),
     ] {
         let mut value = good.clone();
@@ -811,6 +812,76 @@ async fn takeover_fences_a_delayed_public_write() -> anyhow::Result<()> {
     h.doc_delete(private, h.doc_get(private).await?.unwrap().revision)
         .await?;
     assert!(Journal::acquire(h, "hgl-ai", "fourth", ttl).await.is_err());
+    Ok(())
+}
+
+/// The lander writes no such names: each is reported, and ends no ask that is open.
+#[tokio::test]
+async fn an_owed_name_that_the_lander_never_writes_refuses_no_ask() -> anyhow::Result<()> {
+    for spare in ["0", "01", "100"] {
+        let (hub, _clock) = MemoryHub::scripted();
+        let h = std::sync::Arc::new(hub.connect("lander"));
+        let ttl = chrono::Duration::seconds(30);
+        let mut journal = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+        journal.enqueue(&request(), intake()).await?;
+        let asks = journal.queue().asks().to_vec();
+        let ask = &asks[0];
+        let bad = format!("doc.lander.owed.hgl-ai.{}.{spare}", ask.request);
+        let target = json!({"pr":ask.pr,"head":ask.head,"issue":ask.issue});
+        h.doc_create(&bad, target).await?;
+        let why = journal.state_owed().await?;
+        assert!(why.is_some_and(|why| why.contains(&bad)), "{spare}");
+        assert_eq!(journal.queue().asks(), asks, "{spare}");
+        assert!(h.doc_get(&bad).await?.is_some(), "{spare}");
+        let events = hub.stored();
+        let mut events = events.iter().filter_map(|s| s.decode().ok());
+        assert!(!events.any(|m| m.env.kind == "evt.lander.refused"));
+    }
+    Ok(())
+}
+
+/// The refusals that are owed can take longer than a lease. One whose key names no request is
+/// reported, and the next is stated all the same.
+#[tokio::test]
+async fn stating_what_is_owed_keeps_the_lease_and_passes_a_bad_document() -> anyhow::Result<()> {
+    const DISPATCH: &str = "doc.lander.dispatch.hgl-ai";
+    const BAD: &str = "doc.lander.owed.hgl-ai.bad.id";
+    const OWED: &str = "doc.lander.owed.hgl-ai.land-1";
+    let (hub, clock) = MemoryHub::scripted();
+    let h = std::sync::Arc::new(hub.connect("lander"));
+    let ttl = chrono::Duration::seconds(30);
+    let mut journal = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+    h.doc_create(BAD, json!({"pr":1})).await?;
+    let target = json!({"pr":1,"head":"d".repeat(40),"issue":null});
+    h.doc_create(OWED, target).await?;
+
+    let saves = |hub: &MemoryHub| hub.writes().iter().filter(|w| w.name == DISPATCH).count();
+    let before = saves(&hub);
+    let gate = hub.gate("create:doc.lander.lost.hgl-ai.land-1");
+    let why = {
+        let stating = journal.state_owed();
+        tokio::pin!(stating);
+        tokio::select! {
+            done = &mut stating => panic!("no mark: {done:?}"),
+            () = gate.reached() => {}
+        }
+        clock.advance(chrono::Duration::seconds(20));
+        tokio::select! {
+            done = &mut stating => panic!("done behind the gate: {done:?}"),
+            () = hub.until(|hub| saves(hub) > before) => {}
+        }
+        gate.open();
+        stating.await?
+    };
+    assert!(why.is_some_and(|why| why.contains(BAD)));
+    assert!(h.doc_get(OWED).await?.is_none());
+    let events = hub.stored();
+    let told = events.iter().filter_map(|s| s.decode().ok());
+    let told = told.filter(|m| m.env.kind == "evt.lander.refused");
+    assert_eq!(told.count(), 1);
+    // More than one lease after it was taken.
+    clock.advance(chrono::Duration::seconds(20));
+    journal.refresh().await?;
     Ok(())
 }
 
@@ -1471,6 +1542,181 @@ async fn a_drop_writes_over_no_other_lease_at_its_revision() -> anyhow::Result<(
     assert!(dropped.unwrap_err().is::<hgl_ai_kit::LeaseError>());
     assert_eq!(h.doc_get(DISPATCH).await?.unwrap(), before);
     assert!(other.release().await?);
+    Ok(())
+}
+
+/// hgl-ai#5258: the row of a `set-aside` or its document has lost what was answered. The one
+/// that has it gives the answer, before the row moves and after, and no save is held up. Where
+/// neither has it, the override waits. A document for another ask is no version of the row:
+/// it holds up the save, and the override waits.
+#[tokio::test]
+async fn a_set_aside_keeps_its_answer_in_the_document_that_it_moves_to() -> anyhow::Result<()> {
+    let aside = |outcome: Value| json!({"attempt":"nonce-1","state":"Landed","outcome":outcome});
+    let whole = Some(aside(json!("missed")));
+    let undone = Some(aside(Value::Null));
+    let none = None;
+    let same = ("", Value::Null);
+    let damaged = ("revision", json!("text"));
+    let another = ("pr", json!(36));
+    for (row, saved, (part, new), answers) in [
+        (&whole, &none, &same, true),
+        (&whole, &undone, &same, true),
+        (&none, &whole, &same, true),
+        (&undone, &whole, &same, true),
+        (&none, &whole, &damaged, true),
+        (&none, &undone, &same, false),
+        (&none, &undone, &damaged, false),
+        (&undone, &none, &same, false),
+        (&whole, &none, &another, false),
+        (&whole, &undone, &another, false),
+        (&none, &whole, &another, false),
+    ] {
+        let case = format!("{row:?} {saved:?} {part}");
+        let mut old = Queue::new("hgl-ai")?;
+        old.apply(&ask(1, "ask-1", 1, "a"), intake())?;
+        let entry = old.asks()[0].clone();
+        old.refuse(&entry)?;
+        let drop = |aside: &Option<Value>| {
+            let mut drop = json!({"by":"aside","ask":entry});
+            if let Some(aside) = aside {
+                drop["aside"] = aside.clone();
+            }
+            drop
+        };
+        let mut value = json!(old);
+        value["attempt"] = Value::Null;
+        value["drops"] = json!([drop(row)]);
+        let (hub, _) = MemoryHub::scripted();
+        let h = std::sync::Arc::new(hub.connect("lander"));
+        h.doc_create(DISPATCH, value).await?;
+        let name = "doc.lander.dropped.hgl-ai.aside";
+        let mut archived = drop(saved);
+        if !part.is_empty() {
+            archived["ask"][*part] = new.clone();
+        }
+        h.doc_create(name, archived.clone()).await?;
+        let ttl = chrono::Duration::seconds(60);
+        let mut journal = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+        let check = async || -> anyhow::Result<()> {
+            let read = Journal::dropped(h.as_ref(), "hgl-ai", "aside").await;
+            if answers {
+                assert_eq!(
+                    read?,
+                    Some((entry.clone(), whole.clone().unwrap())),
+                    "{case}"
+                );
+            } else {
+                let e = read.unwrap_err();
+                assert!(
+                    e.is::<hgl_ai_lander::journal::UnreadDrop>(),
+                    "{case}: {e:#}"
+                );
+            }
+            Ok(())
+        };
+        check().await?;
+        let saves = journal.enqueue(&ask(2, "ask-2", 2, "a"), intake()).await;
+        let left = h.doc_get(DISPATCH).await?.unwrap().value;
+        let now = h.doc_get(name).await?.unwrap().value;
+        if *part == "pr" {
+            let e = saves.unwrap_err();
+            assert!(e.is::<hgl_ai_lander::queue::NotNow>(), "{case}: {e:#}");
+            assert_eq!(left["drops"], json!([drop(row)]), "{case}");
+            assert_eq!(now, archived, "{case}");
+        } else {
+            saves?;
+            assert!(left["drops"].as_array().is_none_or(Vec::is_empty), "{left}");
+            let best = if answers { &whole } else { &undone };
+            assert_eq!(now, drop(best), "{case}");
+        }
+        check().await?;
+    }
+    Ok(())
+}
+
+/// hgl-ai#5258: a value that was kept beside the document has the answer that this has lost. One
+/// that does not read counts only where no other has it, in whatever order they are read.
+#[tokio::test]
+async fn a_kept_answer_counts_beside_a_kept_value_that_does_not_read() -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    let mut old = Queue::new("hgl-ai")?;
+    old.apply(&ask(1, "ask-1", 1, "a"), intake())?;
+    let entry = old.asks()[0].clone();
+    old.refuse(&entry)?;
+    let mut dispatch = json!(old);
+    dispatch["attempt"] = Value::Null;
+    let plain = json!({"by":"aside","ask":entry});
+    let aside = json!({"attempt":"nonce-1","state":"Dispatched","outcome":"missed"});
+    let mut whole = plain.clone();
+    whole["aside"] = aside.clone();
+    let digest = format!("{:x}", Sha256::digest(whole.to_string()));
+    let first = format!("doc.lander.unread.dropped.hgl-ai.aside.{}", &digest[..16]);
+    let spare = format!("{first}.1");
+    for (bad, good) in [
+        (&first, Some(&spare)),
+        (&spare, Some(&first)),
+        (&first, None),
+    ] {
+        let (hub, _) = MemoryHub::scripted();
+        let h = hub.connect("lander");
+        h.doc_create(DISPATCH, dispatch.clone()).await?;
+        let name = "doc.lander.dropped.hgl-ai.aside";
+        h.doc_create(name, plain.clone()).await?;
+        h.doc_create(bad, json!(7)).await?;
+        if let Some(good) = good {
+            h.doc_create(good, whole.clone()).await?;
+        }
+        let read = Journal::dropped(&h, "hgl-ai", "aside").await;
+        if good.is_some() {
+            assert_eq!(read?, Some((entry.clone(), aside.clone())), "{bad}");
+        } else {
+            let e = read.unwrap_err();
+            assert!(e.is::<hgl_ai_lander::journal::UnreadDrop>(), "{e:#}");
+        }
+    }
+    Ok(())
+}
+
+/// hgl-ai#5258: one record has a part of the answer with the attempt, one a part without it, and
+/// a kept value the whole answer of another attempt. The override waits, before the row moves
+/// and after.
+#[tokio::test]
+async fn a_record_that_says_less_hides_no_conflict_of_two_attempts() -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    let named = json!({"attempt":"nonce-2","state":"Dispatched"});
+    let unnamed = json!({"state":"Dispatched"});
+    let whole = json!({"attempt":"nonce-1","state":"Dispatched","outcome":"missed"});
+    for (row, saved) in [(&named, &unnamed), (&unnamed, &named)] {
+        let mut old = Queue::new("hgl-ai")?;
+        old.apply(&ask(1, "ask-1", 1, "a"), intake())?;
+        let entry = old.asks()[0].clone();
+        old.refuse(&entry)?;
+        let drop = |aside: &Value| json!({"by":"aside","ask":entry,"aside":aside});
+        let mut value = json!(old);
+        value["attempt"] = Value::Null;
+        value["drops"] = json!([drop(row)]);
+        let (hub, _) = MemoryHub::scripted();
+        let h = std::sync::Arc::new(hub.connect("lander"));
+        h.doc_create(DISPATCH, value).await?;
+        let name = "doc.lander.dropped.hgl-ai.aside";
+        h.doc_create(name, drop(saved)).await?;
+        let kept = drop(&whole);
+        let digest = format!("{:x}", Sha256::digest(kept.to_string()));
+        let copy = format!("doc.lander.unread.dropped.hgl-ai.aside.{}", &digest[..16]);
+        h.doc_create(&copy, kept).await?;
+        let waits = async || {
+            let read = Journal::dropped(h.as_ref(), "hgl-ai", "aside").await;
+            let e = read.unwrap_err();
+            assert!(e.is::<hgl_ai_lander::journal::UnreadDrop>(), "{row}: {e:#}");
+        };
+        waits().await;
+        let ttl = chrono::Duration::seconds(60);
+        let mut journal = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+        journal.enqueue(&ask(2, "ask-2", 2, "a"), intake()).await?;
+        let left = h.doc_get(DISPATCH).await?.unwrap().value;
+        assert!(left["drops"].as_array().is_none_or(Vec::is_empty), "{left}");
+        waits().await;
+    }
     Ok(())
 }
 

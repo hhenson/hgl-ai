@@ -9,7 +9,7 @@
 //! fast-forward only, never forced. Commits use the host's git identity (the fleet bot),
 //! with the turn's seat, model and task as trailers; hooks do not run.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::ErrorKind;
@@ -22,8 +22,11 @@ use crate::redact::single_line;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod aside;
+
 use crate::pin::Want;
 use crate::{Result, TaskFile, TreeError, Trees};
+use aside::Aside;
 
 /// The work record beside `task.json`.
 pub const WORK_FILE: &str = "work.json";
@@ -183,9 +186,28 @@ pub struct Merging {
     /// The work tree as the merge left it; none while the merge runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<String>,
-    /// Set before a launch. Until then nobody else wrote: the merge can be undone.
+    /// Set when a started run is given its prompt ([`Trees::mark_merge`]). Until then no
+    /// model wrote: the merge can be undone.
     #[serde(default)]
     pub shown: bool,
+    /// The last run that was shown the merge ended well. Until then a work tree as the merge
+    /// left it is nobody's resolution.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accepted: bool,
+    /// A model asked for the merge afresh: all of it goes, with every other change. A role
+    /// that dies in that has the next one go on with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undoing: bool,
+    /// The undo has begun to move files of the merge aside: what each of them held, by its
+    /// path in [`path_key`]'s form. The next step goes on with the undo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restoring: Option<Prints>,
+    /// The branch's head when the merge began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// The merge's tree after its separators were labeled, built from the merge itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labeled: Option<String>,
     /// Where it conflicts: the local files and directories that were ignored before it.
     /// What settles a `.gitignore` can bare them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -194,6 +216,9 @@ pub struct Merging {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sizes: Option<std::collections::BTreeSet<usize>>,
 }
+
+/// What files hold, with their kinds, by path.
+pub type Prints = BTreeMap<String, String>;
 
 /// A commit and the head it was made on, journaled before the branch moves to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +265,8 @@ pub(crate) enum Merged {
     Yes,
     /// Nothing was merged, and why.
     No(String),
+    /// Nothing was merged: the branch is not at the head that the merge is for, and why.
+    Stale(String),
 }
 
 /// What a merge of main is for. It decides which one stays in the checkout.
@@ -1756,9 +1783,19 @@ impl Trees {
         base: &str,
         env: &[(&str, &OsStr)],
     ) -> Result<(String, Vec<Vec<u8>>)> {
-        let mut a = args(&["diff", "--cached", "--name-status", "--no-renames", "-z"]);
-        a.extend([base.to_string(), "--".to_string()]);
-        let out = self.git.run_bytes_env(src, &a, env)?;
+        let out = self.git.run_bytes_env(
+            src,
+            args(&[
+                "diff",
+                "--cached",
+                "--name-status",
+                "--no-renames",
+                "-z",
+                base,
+                "--",
+            ]),
+            env,
+        )?;
         let fields: Vec<&[u8]> = out.split(|&b| b == 0).collect();
         let mut names = Vec::new();
         for pair in fields.chunks(2) {
@@ -1775,9 +1812,9 @@ impl Trees {
                 "diff",
                 "--cached",
                 "-U0",
-                "--no-renames",
                 "--no-color",
                 "--no-ext-diff",
+                "--no-renames",
                 "--submodule=short",
                 "--no-prefix",
                 base,
@@ -2030,8 +2067,11 @@ impl Trees {
     /// Write `base` behind the separator of each conflict in `files`, in the checkout: a
     /// `===` line alone is not told from a heading's (hgl-ai#5056). The index keeps its
     /// unmerged entries. Nothing is changed where a file is too large.
+    #[allow(clippy::too_many_arguments)]
     fn label_separators(
         &self,
+        dir: &Path,
+        rec: &mut WorkRecord,
         src: &Path,
         git_dir: &Path,
         base: &str,
@@ -2039,7 +2079,7 @@ impl Trees {
         files: &[Written],
     ) -> Result<Labeled> {
         if files.is_empty() {
-            return Ok(Labeled::None);
+            return Ok(Labeled::Done);
         }
         let labels = self.labels(src, "HEAD", &[base.to_string()], None)?;
         let stages = self.stages(src)?;
@@ -2077,7 +2117,7 @@ impl Trees {
             changed.push((file, object?.trim().to_string()));
         }
         if changed.is_empty() {
-            return Ok(Labeled::None);
+            return Ok(Labeled::Done);
         }
         // Git writes the files, with the filters and the encoding of the work tree.
         let index = private_index(git_dir, "labels");
@@ -2095,7 +2135,10 @@ impl Trees {
         };
         let made = labeled();
         let _ = std::fs::remove_file(&index);
-        let source = format!("--source={}", made?.trim());
+        let made = made?.trim().to_string();
+        rec.merging.as_mut().expect("set above").labeled = Some(made.clone());
+        write_work(dir, rec)?;
+        let source = format!("--source={made}");
         for files in changed.chunks(200) {
             let mut restore = os_args(&[
                 "--literal-pathspecs",
@@ -2108,7 +2151,7 @@ impl Trees {
             restore.extend(files.iter().map(|(f, _)| os_path(&f.path).into_os_string()));
             self.git.run(src, restore)?;
         }
-        Ok(Labeled::Some)
+        Ok(Labeled::Done)
     }
 
     /// Each conflict marker in the staged files at `paths` that neither side of the merge
@@ -2330,13 +2373,17 @@ impl Trees {
         Ok(!self.holds(&self.checkout, &tip, head)?)
     }
 
-    /// The untracked local files that a merge of `base` onto `head` would replace. The
-    /// checkout is clean, so each is an ignored one, which Git overwrites without a word.
-    fn in_the_way(&self, src: &Path, head: &str, base: &str) -> Result<Named> {
-        let out = self.git.output(
-            src,
-            args(&["merge-tree", "--write-tree", "--no-messages", head, base]),
-        )?;
+    /// The tree of a merge of `theirs` into `ours` under the options `config`, and whether it
+    /// has no conflict. It changes nothing in the checkout.
+    fn merge_tree(
+        &self,
+        src: &Path,
+        config: &[&str],
+        ours: &str,
+        theirs: &str,
+    ) -> Result<(bool, String)> {
+        let merge = ["merge-tree", "--write-tree", "--no-messages", ours, theirs];
+        let out = self.git.output(src, args(&[config, &merge].concat()))?;
         // 1 is a conflict, with its tree on the first line.
         let tree = out.stdout.lines().next().unwrap_or_default();
         if !matches!(out.code, Some(0 | 1)) || crate::check_head(tree).is_err() {
@@ -2347,6 +2394,13 @@ impl Trees {
                 stderr: self.diagnostic(why.unwrap_or("no tree")),
             });
         }
+        Ok((out.code == Some(0), tree.to_owned()))
+    }
+
+    /// The untracked local files that a merge of `base` onto `head` would replace. The
+    /// checkout is clean, so each is an ignored one, which Git overwrites without a word.
+    fn in_the_way(&self, src: &Path, head: &str, base: &str) -> Result<Named> {
+        let (_, tree) = self.merge_tree(src, &[], head, base)?;
         let added = self.git.run_bytes_env(
             src,
             args(&[
@@ -2356,7 +2410,7 @@ impl Trees {
                 "--diff-filter=A",
                 "-z",
                 head,
-                tree,
+                &tree,
                 "--",
             ]),
             &[],
@@ -2434,16 +2488,30 @@ impl Trees {
     pub(crate) fn merge_main(&self, dir: &Path, base: &str, purpose: MergeFor) -> Result<Merged> {
         let _lock = WorkLock::take(dir, LOCK_WAIT)?;
         let mut rec = read_work(dir)?;
-        self.merge_locked(dir, &mut rec, base, purpose)
+        self.merge_locked(dir, &mut rec, base, purpose, &|_| None)
     }
 
-    /// [`Trees::merge_main`] under the work lock.
+    /// [`Trees::merge_main`] for a conflict that was sent back. `stale` says why it is not
+    /// one of a head. One that waits already, or a base that the branch has, is no new merge.
+    pub(crate) fn merge_conflict(
+        &self,
+        dir: &Path,
+        base: &str,
+        stale: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Merged> {
+        let _lock = WorkLock::take(dir, LOCK_WAIT)?;
+        let mut rec = read_work(dir)?;
+        self.merge_locked(dir, &mut rec, base, MergeFor::SentBack, stale)
+    }
+
+    /// [`Trees::merge_main`] and [`Trees::merge_conflict`] under the work lock.
     fn merge_locked(
         &self,
         dir: &Path,
         rec: &mut WorkRecord,
         base: &str,
         purpose: MergeFor,
+        stale: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Merged> {
         let src = &self.checkout;
         let Some(git_dir) = self.git.checkout_git_dir(src)? else {
@@ -2461,12 +2529,17 @@ impl Trees {
                 Merged::No(format!("a {op} is in progress"))
             });
         }
+        // Somebody else's Git does not take the work lock. It cannot move the branch without
+        // this one, which `git merge --no-commit` does not need.
+        let Some(lock) = MarkedLock::take(&git_dir, "HEAD.lock")? else {
+            return Ok(Merged::No("HEAD is locked by a running git".into()));
+        };
+        let head = self.rev(src, "HEAD")?;
+        if let Some(why) = stale(&head) {
+            return Ok(Merged::Stale(why));
+        }
         // Undoing the merge must not take anybody's work.
-        let mut status = args(&["status", "--porcelain", "-z", "--untracked-files=all"]);
-        let pinned = self.still_pinned(src, &rec.behind)?;
-        status.extend(self.but_unedited(src, &pinned)?);
-        let dirty = self.git.run_bytes_env(src, status, &[])?;
-        if !dirty.is_empty() {
+        if !self.uncommitted(src, &rec.behind)?.is_empty() {
             return Ok(Merged::No(
                 "the checkout holds changes without a commit".into(),
             ));
@@ -2485,6 +2558,11 @@ impl Trees {
             base: base.to_string(),
             tree: None,
             shown: false,
+            accepted: false,
+            undoing: false,
+            restoring: None,
+            head: Some(head),
+            labeled: None,
             ignored: vec![],
             sizes: None,
         });
@@ -2523,18 +2601,28 @@ impl Trees {
             } else {
                 let mut behind = self.still_behind(src, &rec.behind)?;
                 behind.extend(self.left_behind(src)?);
-                let mut tree = self.work_tree(src, &git_dir, &behind)?;
-                let files = self.written_files(src, base, &tree)?;
-                let labeled = self.label_separators(src, &git_dir, base, &tree, &files)?;
+                let merged = if conflicts.is_empty() {
+                    None
+                } else {
+                    Some(self.merged_tree(src, &git_dir, base)?)
+                };
+                let files = match &merged {
+                    Some(merged) => self.written_files(src, base, merged)?,
+                    None => vec![],
+                };
+                let labeled = match &merged {
+                    Some(merged) => {
+                        self.label_separators(dir, rec, src, &git_dir, base, merged, &files)?
+                    }
+                    None => Labeled::Done,
+                };
                 if let Labeled::TooLarge(path) = labeled {
                     let most = MAX_LABELED >> 20;
                     Merged::No(format!(
                         "the conflict in {path} is in a file over {most} MiB, too large to mark"
                     ))
                 } else {
-                    if matches!(labeled, Labeled::Some) {
-                        tree = self.work_tree(src, &git_dir, &behind)?;
-                    }
+                    let tree = self.work_tree(src, &git_dir, &behind)?;
                     let sizes = files.into_iter().flat_map(|f| f.sizes).collect();
                     rec.behind = behind;
                     let merging = rec.merging.as_mut().expect("set above");
@@ -2548,32 +2636,45 @@ impl Trees {
                 }
             }
         };
-        self.undo_merge(dir, rec)?;
+        drop(lock);
+        self.undo_merge(dir, rec, true)?;
         Ok(not)
     }
 
-    /// Undo the role's merge where nobody has worked on it: before a launch showed it, or
-    /// (`unused`, after a run that failed) with the work tree as the merge left it. A merge
+    /// Record whether a model was shown the waiting merge, and whether its run ended well.
+    /// Returns what was recorded before.
+    pub(crate) fn mark_merge(
+        &self,
+        dir: &Path,
+        (shown, accepted): (bool, bool),
+    ) -> Result<(bool, bool)> {
+        if read_work(dir)?.merging.is_none() {
+            return Ok((false, false));
+        }
+        let _lock = WorkLock::take(dir, LOCK_WAIT)?;
+        let mut rec = read_work(dir)?;
+        let Some(m) = &mut rec.merging else {
+            return Ok((false, false));
+        };
+        let before = (m.shown, m.accepted);
+        (m.shown, m.accepted) = (shown, accepted);
+        write_work(dir, &rec)?;
+        Ok(before)
+    }
+
+    /// Undo the role's merge where nobody has worked on it: before a run was shown it, or
+    /// with its own paths still as the merge left them and no run that accepted that. A merge
     /// whose commit is in the journal stays: the next step finishes that commit, and can do
     /// so only in this merge ([`Trees::finish_journal`]).
-    pub(crate) fn drop_merge(&self, dir: &Path, unused: bool) -> Result<()> {
+    pub(crate) fn drop_merge(&self, dir: &Path) -> Result<()> {
         let _lock = WorkLock::take(dir, LOCK_WAIT)?;
         let mut rec = read_work(dir)?;
         let Some(m) = rec.merging.as_ref().filter(|_| rec.committing.is_none()) else {
             return Ok(());
         };
-        let untouched = || -> Result<bool> {
-            let Some(git_dir) = self.git.checkout_git_dir(&self.checkout)? else {
-                return Ok(false);
-            };
-            Ok(
-                merge_heads(&git_dir)?.as_deref() == Some(std::slice::from_ref(&m.base))
-                    && m.tree.as_deref()
-                        == Some(&self.work_tree(&self.checkout, &git_dir, &rec.behind)?),
-            )
-        };
-        if !m.shown || (unused && untouched()?) {
-            self.undo_merge(dir, &mut rec)?;
+        let must = !m.shown || m.undoing || m.restoring.is_some();
+        if must || !m.accepted {
+            self.undo_merge(dir, &mut rec, must)?;
         }
         Ok(())
     }
@@ -2615,10 +2716,13 @@ impl Trees {
             return self.conflicts(src);
         }
         still(wanted)?;
-        self.undo_merge(dir, &mut rec)?;
-        let not = match self.merge_locked(dir, &mut rec, &base, MergeFor::SentBack) {
+        if let Some(merging) = &mut rec.merging {
+            merging.undoing = true;
+        }
+        self.undo_merge(dir, &mut rec, true)?;
+        let not = match self.merge_locked(dir, &mut rec, &base, MergeFor::SentBack, &|_| None) {
             Ok(Merged::Yes) => None,
-            Ok(Merged::No(why)) => Some(why),
+            Ok(Merged::No(why) | Merged::Stale(why)) => Some(why),
             Err(e) => Some(e.to_string()),
         };
         if let Some(why) = not {
@@ -2661,7 +2765,7 @@ impl Trees {
                 single_line(file, MAX_LABEL)
             )));
         }
-        if let Some(path) = obstacle(src, file)? {
+        if let Some(path) = obstacle(src, Path::new(file))? {
             return Err(TreeError::Invalid(format!(
                 "{} is in the way of the file, and nothing was changed: move it away first",
                 single_line(&path, MAX_LABEL)
@@ -2685,23 +2789,407 @@ impl Trees {
         Ok(())
     }
 
-    fn undo_merge(&self, dir: &Path, rec: &mut WorkRecord) -> Result<()> {
-        // The checkout was clean before the merge, so all of this is the merge's.
+    /// Undo the role's merge. Only its own files go ([`Trees::undo_files`]), but for a model
+    /// that asked for the merge afresh. With `must`, a merge that nobody was shown is left as
+    /// it is where the branch moved since it began; without `must`, a shown merge that was
+    /// touched or moved stays untouched.
+    fn undo_merge(&self, dir: &Path, rec: &mut WorkRecord, must: bool) -> Result<()> {
         let src = &self.checkout;
-        self.git.run(src, args(&["reset", "--quiet", "--hard"]))?;
-        self.git.run(src, args(&["clean", "--quiet", "-ffd"]))?;
+        let Some(git_dir) = self.git.checkout_git_dir(src)? else {
+            return Err(TreeError::Invalid("the tree has no checkout".into()));
+        };
+        // No commit moves the branch from here, so `git reset`, which writes HEAD, cannot run.
+        let Some(_head) = MarkedLock::take(&git_dir, "HEAD.lock")? else {
+            let why = "HEAD is locked by a running git; the merge of main was not undone";
+            return Err(TreeError::Busy(why.into()));
+        };
+        let now = self.rev(src, "HEAD")?;
+        let Some(m) = &mut rec.merging else {
+            return Ok(());
+        };
+        if !must {
+            let same_merge = m.tree.is_some()
+                && merge_heads(&git_dir)?.as_deref() == Some(std::slice::from_ref(&m.base))
+                && m.head.as_deref().is_none_or(|head| head == now);
+            if !same_merge {
+                return Ok(());
+            }
+        }
+        if !m.shown
+            && let Some(began) = m.head.as_ref().filter(|head| **head != now)
+        {
+            let why = format!(
+                "the branch moved from {began} to {now} in a merge of main that the role began, and nothing in the checkout was changed or undone"
+            );
+            if operation(&git_dir).is_some() || !self.uncommitted(src, &rec.behind)?.is_empty() {
+                return Err(TreeError::Invalid(why));
+            }
+            // Whoever moved it left nothing of the merge.
+            rec.merging = None;
+            return write_work(dir, rec);
+        }
+        let undone = if m.undoing {
+            write_work(dir, rec)?;
+            self.git
+                .run(src, args(&["read-tree", "--reset", "-u", "HEAD"]))?;
+            self.git.run(src, args(&["clean", "--quiet", "-ffd"]))?;
+            true
+        } else {
+            self.undo_files(dir, &git_dir, rec, must)?
+        };
+        if !undone {
+            return Ok(());
+        }
+        for f in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"] {
+            match std::fs::remove_file(git_dir.join(f)) {
+                Err(e) if e.kind() != ErrorKind::NotFound => {
+                    return Err(TreeError::io(&git_dir.join(f), e));
+                }
+                _ => {}
+            }
+        }
         rec.merging = None;
         write_work(dir, rec)
+    }
+
+    /// Put back what the merge that waits changes, and nothing else. With `must`, a file of it
+    /// that is neither as HEAD has it nor as the merge wrote it, in the checkout or in the
+    /// index, or an obstacle where a file to put back belongs, is an error. Without `must`,
+    /// the merge goes only while every path of it is still as the merge left it, with no
+    /// obstacle in its way; otherwise it stays and `Ok(false)` is returned. The index is
+    /// locked from the first check until the new one is in its place. Nobody can lock the
+    /// checkout, so each file is moved aside and looked at again before it goes ([`Aside`]),
+    /// and none is written over.
+    fn undo_files(
+        &self,
+        dir: &Path,
+        git_dir: &Path,
+        rec: &mut WorkRecord,
+        must: bool,
+    ) -> Result<bool> {
+        let src = self.checkout.as_path();
+        let Some(m) = &rec.merging else {
+            return Ok(false);
+        };
+        let (base, behind) = (m.base.as_str(), &rec.behind);
+        let Some(_index) = MarkedLock::take(git_dir, "index.lock")? else {
+            let why = "the index is locked by a running git; the merge of main was not undone";
+            return Err(TreeError::Busy(why.into()));
+        };
+        let merged = self.merged_tree(src, git_dir, base)?;
+        // `<mode> <object> <stage>\t<path>`
+        let stages = self
+            .git
+            .run_bytes_env(src, args(&["ls-files", "-u", "-z"]), &[])?;
+        let mut touched = self.changed_paths(src, &["HEAD", &merged])?;
+        let mut pins = BTreeSet::new();
+        for entry in crate::nul_paths(&stages) {
+            let Some(path) = entry.splitn(2, |b| *b == b'\t').nth(1) else {
+                continue;
+            };
+            touched.insert(path.to_vec());
+            if entry.starts_with(b"160000 ") {
+                pins.insert(path);
+            }
+        }
+
+        let mut aside = Aside::new(src, dir, m.restoring.clone())?;
+        aside.give_back(&touched)?;
+        // Before the tree below: a later change differs from one of the two.
+        aside.look(&touched)?;
+        let pins: Vec<_> = pins.into_iter().collect();
+        let now = self.work_tree_at(src, git_dir, behind, &pins)?;
+        let mut changed = self.changed_paths(src, &["HEAD", &now])?;
+        changed.retain(|p| touched.contains(p));
+        let mut edited = match (&m.labeled, &m.tree) {
+            (Some(labeled), Some(_)) => self.changed_paths(src, &[labeled, &now])?,
+            (Some(labeled), None) => {
+                let mut diff = self.changed_paths(src, &[&merged, &now])?;
+                let after = self.changed_paths(src, &[labeled, &now])?;
+                diff.retain(|p| after.contains(p));
+                diff
+            }
+            (None, _) => self.changed_paths(src, &[&merged, &now])?,
+        };
+        if must {
+            edited.retain(|p| changed.contains(p));
+        } else {
+            edited.retain(|p| touched.contains(p));
+        }
+        // The index can hold another version than the checkout. Its unmerged entries are the
+        // merge's.
+        let staged = |tree: &str| self.changed_paths(src, &["--cached", "--diff-filter=u", tree]);
+        let theirs = staged(&merged)?;
+        if must {
+            let ours = staged("HEAD")?;
+            edited.extend(
+                ours.intersection(&theirs)
+                    .filter(|p| touched.contains(*p))
+                    .cloned(),
+            );
+        } else {
+            edited.extend(theirs.into_iter().filter(|p| touched.contains(p)));
+        }
+        // What HEAD has of the merge's files: `<mode> <type> <object>\t<path>`.
+        let mut home = BTreeMap::new();
+        let listed = args(&["ls-tree", "-r", "-z", "HEAD"]);
+        let listed = self.git.run_bytes_env(src, listed, &[])?;
+        for entry in crate::nul_paths(&listed) {
+            let mut parts = entry.splitn(2, |b| *b == b'\t');
+            let (Some(what), Some(path)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            if touched.contains(path) {
+                let what = String::from_utf8_lossy(what);
+                let what: Vec<_> = what.split(' ').collect();
+                let [mode, _, object] = what[..] else {
+                    return Err(TreeError::Invalid("git listed no tree of HEAD".into()));
+                };
+                home.insert(path.to_vec(), format!("{mode},{object},"));
+            }
+        }
+        // Another file can stand where a directory of theirs belongs, or under their name.
+        let dirs: BTreeSet<_> = home.keys().flat_map(|p| parents(p)).collect();
+        for listed in [
+            args(&["ls-files", "-z"]),
+            args(&["ls-tree", "-r", "--name-only", "-z", &now]),
+        ] {
+            let listed = self.git.run_bytes_env(src, listed, &[])?;
+            edited.extend(
+                crate::nul_paths(&listed)
+                    .filter(|p| !touched.contains(*p))
+                    .filter(|p| dirs.contains(p) || parents(p).any(|dir| home.contains_key(dir)))
+                    .map(<[u8]>::to_vec),
+            );
+        }
+        if !edited.is_empty() {
+            return if must {
+                Err(not_undone(&edited))
+            } else {
+                Ok(false)
+            };
+        }
+        tracing::warn!(%base, "a merge is undone: the files before it are tree {now}");
+
+        let new = private_index(git_dir, "undo");
+        let undone = (|| -> Result<()> {
+            staging_copy(git_dir, &new)?;
+            self.stage_home(src, &new, &touched, &home)?;
+            let mut restoring = |prints| {
+                if let Some(m) = &mut rec.merging {
+                    m.restoring = prints;
+                }
+                write_work(dir, rec)
+            };
+            restoring(Some(aside.prints.clone()))?;
+            let late = aside.take(&changed)?;
+            if !late.is_empty() {
+                aside.give_back(&touched)?;
+                restoring(None)?;
+                return Err(not_undone(&late));
+            }
+            if let Err(e) = self.write_home(&aside, &new, &now, &changed) {
+                if let Err(kept) = aside.give_back(&touched) {
+                    tracing::warn!("{kept}");
+                }
+                return Err(e);
+            }
+            // Whoever had one open can have written to it until now.
+            let mut late = aside.discard(&changed)?;
+            aside.give_back(&touched)?;
+            // Nor may another file have come where HEAD has none.
+            late.extend(aside.taken(touched.iter().filter(|p| !home.contains_key(*p)))?);
+            if !late.is_empty() {
+                return Err(TreeError::Invalid(format!(
+                    "somebody changed files of a merge of main while the role undid it, and it is not wholly undone: {}",
+                    named(&late)
+                )));
+            }
+            let index = git_dir.join("index");
+            std::fs::rename(&new, &index).map_err(|e| TreeError::io(&index, e))
+        })();
+        if undone.is_err() {
+            let _ = std::fs::remove_file(&new);
+        }
+        undone.map(|()| true)
+    }
+
+    /// Set the paths `touched`, and no other, in the private index `index` to what HEAD has
+    /// of them (`home`).
+    fn stage_home(
+        &self,
+        src: &Path,
+        index: &Path,
+        touched: &BTreeSet<Vec<u8>>,
+        home: &BTreeMap<Vec<u8>, String>,
+    ) -> Result<()> {
+        let all: Vec<_> = touched.iter().collect();
+        self.on_paths(src, index, &["update-index", "--force-remove", "--"], &all)?;
+        for chunk in home.iter().collect::<Vec<_>>().chunks(100) {
+            let mut a: Vec<std::ffi::OsString> = vec!["update-index".into(), "--add".into()];
+            for (path, what) in chunk {
+                let mut entry = std::ffi::OsString::from(what);
+                entry.push(os_path(path));
+                a.extend(["--cacheinfo".into(), entry]);
+            }
+            let env = [("GIT_INDEX_FILE", index.as_os_str())];
+            self.git.run_env(src, a, &env)?;
+        }
+        Ok(())
+    }
+
+    /// Run the git command `words` on `paths` with the private index `index`.
+    fn on_paths(&self, src: &Path, index: &Path, words: &[&str], paths: &[&Vec<u8>]) -> Result<()> {
+        for chunk in paths.chunks(100) {
+            let mut a: Vec<std::ffi::OsString> = args(words).into_iter().map(Into::into).collect();
+            a.extend(chunk.iter().map(|p| os_path(p).into_os_string()));
+            let env = [("GIT_INDEX_FILE", index.as_os_str())];
+            self.git.run_env(src, a, &env)?;
+        }
+        Ok(())
+    }
+
+    /// Write the files `changed` as `index` has them, once those of tree `now` are aside.
+    fn write_home(
+        &self,
+        aside: &Aside,
+        index: &Path,
+        now: &str,
+        changed: &BTreeSet<Vec<u8>>,
+    ) -> Result<()> {
+        let src = aside.src;
+        let added = self.changed_paths(src, &["--diff-filter=A", "HEAD", now])?;
+        for p in changed.intersection(&added) {
+            aside.remove_empty(&os_path(p));
+        }
+        let files = self.changed_paths(src, &["--ignore-submodules=all", "HEAD", now])?;
+        let mut back = vec![];
+        for p in changed.difference(&added) {
+            let path = os_path(p);
+            if !files.contains(p) {
+                // A submodule's directory. What is in it is not the merge's.
+                aside.make_dir(&path)?;
+                continue;
+            }
+            if let Some(way) = obstacle(src, &path)? {
+                return Err(TreeError::Invalid(format!(
+                    "{} is in the way of a file that a merge of main removed, and the merge is not wholly undone",
+                    single_line(&way, MAX_LABEL)
+                )));
+            }
+            back.push(p);
+        }
+        // The attributes first: Git writes the other files by them.
+        let (first, rest): (Vec<_>, Vec<_>) = back
+            .into_iter()
+            .partition(|p| os_path(p).ends_with(".gitattributes"));
+        for paths in [first, rest] {
+            // Without `-f` Git leaves a file that came meanwhile, names it and fails.
+            self.on_paths(src, index, &["checkout-index", "-u", "--"], &paths)
+                .map_err(|e| {
+                    // Not the command: its paths would take the room of what Git said.
+                    let why = match e {
+                        TreeError::Git { stderr, .. } => self.diagnostic(&stderr),
+                        e => self.diagnostic(&e.to_string()),
+                    };
+                    TreeError::Invalid(format!(
+                        "a merge of main that the role began is not wholly undone: checkout-index: {why}"
+                    ))
+                })?;
+        }
+        Ok(())
+    }
+
+    /// The tree that the merge of `base` onto HEAD wrote to the checkout, with the markers of
+    /// its conflicts: as Git recorded it, or where it did not get so far, made again.
+    fn merged_tree(&self, src: &Path, git_dir: &Path, base: &str) -> Result<String> {
+        if merge_heads(git_dir)?.as_deref() == Some(&[base.to_string()]) {
+            let auto = ["rev-parse", "--verify", "--quiet", "AUTO_MERGE^{tree}"];
+            let auto = self.git.output(src, auto)?;
+            let tree = auto.stdout.trim();
+            if auto.ok && crate::check_head(tree).is_ok() {
+                return Ok(tree.to_owned());
+            }
+        }
+        // `HEAD`, since Git writes that name into the conflicts.
+        let out = self.git.output(
+            src,
+            args(&[
+                "-c",
+                "merge.conflictStyle=diff3",
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                "HEAD",
+                base,
+            ]),
+        )?;
+        // 1 is a conflict, with its tree on the first line.
+        let tree = out.stdout.lines().next().unwrap_or_default();
+        if !matches!(out.code, Some(0 | 1)) || crate::check_head(tree).is_err() {
+            return Err(TreeError::Git {
+                args: "merge-tree".into(),
+                code: out.code,
+                stderr: self.diagnostic(&out.stderr),
+            });
+        }
+        Ok(tree.to_owned())
+    }
+
+    /// The paths of `git diff` with `between`: the trees, and any options before them.
+    fn changed_paths(&self, src: &Path, between: &[&str]) -> Result<BTreeSet<Vec<u8>>> {
+        let mut a = args(&[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "-z",
+        ]);
+        a.extend(between.iter().map(|s| s.to_string()));
+        a.push("--".into());
+        let out = self.git.run_bytes_env(src, a, &[])?;
+        Ok(crate::nul_paths(&out).map(<[u8]>::to_vec).collect())
+    }
+
+    /// What the checkout has that is in no commit, as `git status` lists it.
+    fn uncommitted(&self, src: &Path, behind: &Behind) -> Result<Vec<u8>> {
+        let mut status = args(&["status", "--porcelain", "-z", "--untracked-files=all"]);
+        let pinned = self.still_pinned(src, behind)?;
+        status.extend(self.but_unedited(src, &pinned)?);
+        self.git.run_bytes_env(src, status, &[])
     }
 
     /// The tree of every file in the checkout, by a private index. What took the place of a
     /// submodule of `behind` is in it.
     fn work_tree(&self, src: &Path, git_dir: &Path, behind: &Behind) -> Result<String> {
+        self.work_tree_at(src, git_dir, behind, &[])
+    }
+
+    /// [`Trees::work_tree`], with the submodules `pins` first put back to HEAD in the private
+    /// index: Git stages no conflicted one whose directory is empty.
+    fn work_tree_at(
+        &self,
+        src: &Path,
+        git_dir: &Path,
+        behind: &Behind,
+        pins: &[&[u8]],
+    ) -> Result<String> {
         let index = private_index(git_dir, "tree");
         staging_copy(git_dir, &index)?;
         let env = [("GIT_INDEX_FILE", index.as_os_str())];
-        let tree = self
-            .still_behind(src, behind)
+        let mut reset: Vec<std::ffi::OsString> =
+            args(&["--literal-pathspecs", "reset", "--quiet", "HEAD", "--"])
+                .into_iter()
+                .map(Into::into)
+                .collect();
+        reset.extend(pins.iter().map(|p| os_path(p).into_os_string()));
+        let ready = if pins.is_empty() {
+            Ok(String::new())
+        } else {
+            self.git.run_env(src, reset, &env)
+        };
+        let tree = ready
+            .and_then(|_| self.still_behind(src, behind))
             .and_then(|behind| self.stage_all(src, &env, &behind))
             .and_then(|_| self.git.run_env(src, args(&["write-tree"]), &env));
         let _ = std::fs::remove_file(&index);
@@ -3245,6 +3733,11 @@ fn os_path(p: &[u8]) -> PathBuf {
     }
 }
 
+/// A path's exact bytes as text, for the journal.
+fn path_key(path: &[u8]) -> String {
+    path.escape_ascii().to_string()
+}
+
 /// Asked right before the first change of a merge-again.
 fn still(wanted: impl Fn() -> bool) -> Result<()> {
     if wanted() {
@@ -3255,11 +3748,33 @@ fn still(wanted: impl Fn() -> bool) -> Result<()> {
     ))
 }
 
+/// The directories of `path`, as Git names them.
+fn parents(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let ends = path.iter().enumerate().filter(|(_, b)| **b == b'/');
+    ends.map(move |(at, _)| &path[..at])
+}
+
+/// The refusal to undo a merge that somebody has worked on.
+fn not_undone(edited: &BTreeSet<Vec<u8>>) -> TreeError {
+    TreeError::Invalid(format!(
+        "somebody changed files of a merge of main that the role began, and it was not undone: {}",
+        named(edited)
+    ))
+}
+
+fn named(paths: &BTreeSet<Vec<u8>>) -> Named {
+    let mut names = Named::default();
+    for p in paths {
+        names.push(&String::from_utf8_lossy(p));
+    }
+    names
+}
+
 /// What Git would remove to write `file`, with all that it holds: a directory in its place,
 /// or something else where a directory of its path belongs.
-fn obstacle(src: &Path, file: &str) -> Result<Option<String>> {
+fn obstacle(src: &Path, file: &Path) -> Result<Option<String>> {
     let mut at = PathBuf::new();
-    let mut parts = Path::new(file).components().peekable();
+    let mut parts = file.components().peekable();
     while let Some(part) = parts.next() {
         at.push(part);
         match std::fs::symlink_metadata(src.join(&at)) {
@@ -3296,9 +3811,7 @@ struct Written {
 
 /// What came of labeling the separators of a merge.
 enum Labeled {
-    /// There was none.
-    None,
-    Some,
+    Done,
     /// This file, or a side of it, is over [`MAX_LABELED`].
     TooLarge(String),
 }

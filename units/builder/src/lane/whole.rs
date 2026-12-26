@@ -124,10 +124,7 @@ impl Lane {
         for recipe in [landed, candidate] {
             distinct(recipe, &tests)?;
         }
-        let base = ws.base_sha.clone().or_else(|| {
-            let args = ["--no-replace-objects", "merge-base", "HEAD", main];
-            self.git(&ws.src, &args).ok()
-        });
+        let base = self.merge_base(ws, main)?;
         let exec = self.exec.as_ref();
         Ok(plan(exec, ws, &self.arch, (landed, &tests), base, full))
     }

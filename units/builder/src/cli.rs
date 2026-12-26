@@ -458,10 +458,11 @@ async fn waits(h: &dyn Hub, here: &str, args: &[String]) -> Result<Done> {
     };
     ensure!(hgl_ai_kit::hub::is_host(host), "invalid host");
     let doc = h.doc_get(&waits_doc(host)).await?;
-    display(
-        doc.with_context(|| format!("the builder of {host} has shown no waits"))?
-            .value,
-    )
+    let value = doc
+        .with_context(|| format!("the builder of {host} has shown no waits"))?
+        .value;
+    let text = render::waits(host, &value);
+    Ok(Done::new(value, text))
 }
 // These host commands use the same settings and credentials as serve.
 async fn control(h: &dyn Hub, host: &str, cmd: &str) -> Result<Done> {
@@ -2961,6 +2962,102 @@ mod tests {
             }
             assert_eq!(raw, format!("{expected}\n"), "{id}");
         }
+    }
+
+    /// hgl-ai#5611: `build waits` renders a human-readable summary without `--json` and
+    /// preserves the hub's JSON document byte-for-byte under `--json`.
+    #[tokio::test]
+    async fn waits_renders_human_summary_without_json_and_preserves_json_output() {
+        use hgl_ai_kit::command;
+
+        struct Fixed(Done);
+        impl Command for Fixed {
+            fn unit(&self) -> &str {
+                "builder"
+            }
+            fn version(&self) -> &str {
+                "0.0.0"
+            }
+            fn run(&self, _ctx: &Ctx) -> Result<Done> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let run = |done: &Done, args: &[&str]| {
+            let raw: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            let ctx = command::parse(&raw, &mut std::io::empty()).unwrap();
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = command::run_parsed(
+                &Fixed(done.clone()),
+                &raw,
+                Ok(ctx),
+                &mut std::io::empty(),
+                &mut out,
+                &mut err,
+            );
+            (
+                code,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        };
+
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.rights(&crate::rights(false));
+        let builder = hub.connect("builder");
+
+        let missing = waits(&builder, "host-a", &[]).await.unwrap_err();
+        assert!(missing.to_string().contains("host-a has shown no waits"));
+        let bogus = ["--bogus".into()];
+        assert!(waits(&builder, "host-a", &bogus).await.is_err());
+        let bad_host = ["--host".into(), "BAD_HOST".into()];
+        assert!(waits(&builder, "host-a", &bad_host).await.is_err());
+
+        let empty_doc = json!({
+            "owner": 1,
+            "in_force": {},
+            "refused": "bad\x1b[31m\nconfig"
+        });
+        builder
+            .doc_create(&waits_doc("host-a"), empty_doc.clone())
+            .await
+            .unwrap();
+        let done = waits(&builder, "host-a", &[]).await.unwrap();
+        let (code, text, err) = run(&done, &["build", "waits"]);
+        assert_eq!(code, command::EXIT_OK, "{err}");
+        assert!(serde_json::from_str::<Value>(&text).is_err(), "{text}");
+        assert!(text.starts_with("waits on host-a (owner 1)\n"), "{text}");
+        assert!(text.contains(r"refused: bad\u{1b}[31m\nconfig"), "{text}");
+        assert!(text.contains("no waits in force\n"), "{text}");
+        let no_ctrl = text.chars().all(|c| c == '\n' || !c.is_control());
+        assert!(no_ctrl, "{text:?}");
+        let (code, raw, err) = run(&done, &["build", "waits", "--json"]);
+        assert_eq!(code, command::EXIT_OK, "{err}");
+        assert_eq!(raw, format!("{empty_doc}\n"));
+
+        let mut populated = serde_json::to_value(crate::waits::Shown::default()).unwrap();
+        populated["owner"] = json!(42);
+        builder
+            .doc_create(&waits_doc("host-b"), populated.clone())
+            .await
+            .unwrap();
+        let args = ["--host".into(), "host-b".into()];
+        let done = waits(&builder, "host-a", &args).await.unwrap();
+        let (code, text, err) = run(&done, &["build", "waits", "--host", "host-b"]);
+        assert_eq!(code, command::EXIT_OK, "{err}");
+        assert!(serde_json::from_str::<Value>(&text).is_err(), "{text}");
+        assert!(text.starts_with("waits on host-b (owner 42)\n"), "{text}");
+        assert!(text.contains("WAIT"), "{text}");
+        assert!(text.contains("DURATION"), "{text}");
+        assert!(text.contains("fetch_main"), "{text}");
+        assert!(text.contains("10m"), "{text}");
+        assert!(text.contains("fault_known"), "{text}");
+        assert!(text.contains("7d"), "{text}");
+        assert!(!text.contains("refused:"), "{text}");
+        let (code, raw, err) = run(&done, &["build", "waits", "--host", "host-b", "--json"]);
+        assert_eq!(code, command::EXIT_OK, "{err}");
+        assert_eq!(raw, format!("{populated}\n"));
     }
 
     /// hgl-ai#4518: no builder takes the first request, so the kit has no claim of it.

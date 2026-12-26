@@ -406,6 +406,7 @@ use crate::{
     plan,
 };
 mod admission;
+mod cancel;
 mod closing;
 mod gone;
 mod hosts;
@@ -967,6 +968,9 @@ impl Worker {
         if d.value["status"] != "queued" || !self.owns(&d.value) {
             return Ok(());
         }
+        if let Some(reason) = cancel::reason(h.as_ref(), &d.value).await? {
+            bail!(reason);
+        }
         let _live = self.lane.live.register(id, d.revision.0)?;
         let r = &d.value;
         ensure!(r["kind"] != "rehearsal", "rehearsals retired");
@@ -1127,7 +1131,9 @@ impl Worker {
         } else {
             (None, false)
         };
-        let cancelled = was_closed
+        let stop = cancel::reason(h, &r).await?;
+        let cancelled = stop.is_some()
+            || was_closed
             || self
                 .active
                 .lock()
@@ -1206,7 +1212,7 @@ impl Worker {
                     "no tester for this platform" => Some("no-tester"),
                     _ => None,
                 };
-                not_run(&mut r, &reason, cause);
+                not_run(&mut r, stop.as_deref().unwrap_or(&reason), cause);
             }
         }
         r["ended_at"] = utc_stamp(h.clock().now()).into();
