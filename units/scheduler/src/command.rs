@@ -269,6 +269,7 @@ mod tests {
     #[tokio::test]
     async fn schedule_cli_list_and_trigger() {
         let (memory, _) = MemoryHub::scripted();
+        memory.only(TRIGGER_KIND, &["operator"]);
         let rules = memory.connect("rules");
         rules
             .doc_create(

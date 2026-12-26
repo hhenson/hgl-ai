@@ -539,6 +539,7 @@ mod tests {
     #[tokio::test]
     async fn manual_trigger_coalesces_deduplicates_and_refuses_late() {
         let (memory, clock) = MemoryHub::scripted();
+        memory.only(TRIGGER_KIND, &["operator"]);
         let rules = memory.connect("rules");
         rules
             .doc_create(RULES_DOC, fleet_rules_example())
