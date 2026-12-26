@@ -37,7 +37,13 @@ pub trait IssueTitle {
 
 /// Branch and pull request evidence for creating or adopting a checkout.
 pub trait TaskPulls: Send + Sync {
-    fn branch_merged(&self, _repo: &str, _branch: &str) -> std::result::Result<bool, String> {
+    fn branch_merged(
+        &self,
+        _trees: &hgl_ai_tree::Trees,
+        _repo: &str,
+        _base: &str,
+        _branch: &str,
+    ) -> std::result::Result<bool, String> {
         Ok(false)
     }
     /// Head of a same-repository open PR for this task and branch.
