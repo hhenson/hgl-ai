@@ -12,15 +12,16 @@ use std::{
 use async_trait::async_trait;
 use chrono::Duration;
 use hgl_ai_kit::{
-    Check, Ctx, Handled, Hub, HubError, Message, Place, Running, Service, Time, Unit,
+    Check, Ctx, Handled, Hub, HubError, Message, Running, Service, Time, Unit,
     clock::{parse_stamp, utc_stamp},
-    hub::{self, EVENTS},
+    hub,
 };
 use serde_json::{Value, json, to_value};
 
 use crate::{
+    digest,
     gate_speed::{self, Speed},
-    item::{Asked, Item, ItemState, PREFIX, QUESTION, Row, Said, Source, rows, shown},
+    item::{Asked, Item, ItemState, PREFIX, QUESTION, Row, Said, item_asked, rows, shown},
     release, report, schema,
     sender::{Channels, Queue, Sender},
     settings::{Live, Settings, Tuning},
@@ -35,10 +36,11 @@ const FAULT: &str = "evt.builder.fault";
 const RELEASE: &str = release::KIND;
 const STOPPED: &str = "evt.release.stopped";
 const STALL: &str = stall::KIND;
-pub(crate) const OVERRIDES: &str = "evt.*.override";
-const TICK: &str = stall::TICK;
+const TICK: &str = digest::TICK;
+const LANDED: &str = digest::LANDED;
 pub(crate) const ANSWER: &str = "evt.owner.answer";
-const READ: [&str; 9] = [
+pub(crate) const OVERRIDES: &str = "evt.*.override";
+const READ: [&str; 12] = [
     DECISION,
     QUESTION,
     ROLLED_BACK,
@@ -47,13 +49,13 @@ const READ: [&str; 9] = [
     RELEASE,
     STOPPED,
     STALL,
+    TICK,
+    LANDED,
+    ANSWER,
     OVERRIDES,
 ];
-/// What the unit takes beside those: no row can make one urgent or a wake. An answer is
-/// read by its place, when a report is made (`report.rs`).
-const BESIDE: [&str; 2] = [TICK, ANSWER];
 
-const RULES: &str = "doc.rules.rules";
+pub(crate) const RULES: &str = "doc.rules.rules";
 /// Since when this hub has a notifier: `{ "from": STAMP }`, written once.
 const BEGUN: &str = "doc.notifier.begun";
 
@@ -69,7 +71,7 @@ pub(crate) fn is_override(kind: &str) -> bool {
 pub(crate) fn contract(kind: &str) -> Option<(String, u32)> {
     match kind {
         DECISION | STALL => Some((format!("{kind}.v2"), 2)),
-        QUESTION | ROLLED_BACK | REPORT | FAULT | RELEASE | STOPPED | TICK | ANSWER => {
+        QUESTION | ROLLED_BACK | REPORT | FAULT | RELEASE | STOPPED | TICK | LANDED | ANSWER => {
             Some((format!("{kind}.v1"), 1))
         }
         kind if is_override(kind) => Some(("override-record.v1".into(), 1)),
@@ -97,12 +99,14 @@ pub async fn start(
     let settings = live.refresh();
     let from = begun(hub.as_ref(), &settings.tuning).await?;
     report::begin(hub.as_ref()).await?;
-    restore(hub.as_ref(), &queue, &settings).await?;
     let waker = Arc::new(Waker {
         hub: hub.clone(),
         live: live.clone(),
         stir: Arc::default(),
+        hold_lock: tokio::sync::Mutex::new(()),
+        pending: std::sync::Mutex::default(),
     });
+    restore(hub.as_ref(), &queue, from, &settings, &waker).await?;
     let unit = Notify {
         live: live.clone(),
         queue: queue.clone(),
@@ -117,7 +121,7 @@ pub async fn start(
         stir: unit.ticked.clone(),
     };
     let running = Service::new("notifier", env!("CARGO_PKG_VERSION"), hub.clone())
-        .consume(&[&READ[..], &BESIDE[..]].concat())
+        .consume(&READ)
         .start(unit)
         .await?;
     let sender = Sender {
@@ -126,6 +130,7 @@ pub async fn start(
         queue,
         channels,
         waker,
+        from,
         speed,
     };
     Ok((running, sender))
@@ -146,11 +151,19 @@ async fn begun(hub: &dyn Hub, tuning: &Tuning) -> hub::Result<Time> {
 }
 
 /// Take back what is not delivered, before any event is read (v2's `restore` and
-/// `restore_disk`), drop resolved or orphaned stall reminders while preserving evicted
-/// still-active reminders and reconciling live titles, and delete long-over item records.
-async fn restore(hub: &dyn Hub, queue: &Queue, settings: &Settings) -> hub::Result<()> {
+/// `restore_disk`), reconcile pending/deferred digests, drop resolved or orphaned stall
+/// reminders while preserving evicted still-active reminders and reconciling live titles,
+/// and delete long-over item records.
+async fn restore(
+    hub: &dyn Hub,
+    queue: &Queue,
+    from: Time,
+    settings: &Settings,
+    waker: &Waker,
+) -> hub::Result<()> {
     let now = hub.clock().now();
     let old = now - Duration::days(settings.tuning.keep_days.into());
+    digest::reconcile(hub, from, settings, queue, waker).await?;
     let holds = wake::holds(hub).await?;
     let ledger = match stall::load(hub).await {
         Ok((ledger, _)) => Some(ledger),
@@ -171,6 +184,7 @@ async fn restore(hub: &dyn Hub, queue: &Queue, settings: &Settings) -> hub::Resu
         .flat_map(|l| l.active.values())
         .filter_map(|e| e.rows_ref.clone())
         .collect();
+    let mut keep_digest_overflow: BTreeSet<String> = BTreeSet::new();
     for name in hub.doc_keys(PREFIX).await? {
         let Some(doc) = hub.doc_get(&name).await? else {
             continue;
@@ -184,6 +198,12 @@ async fn restore(hub: &dyn Hub, queue: &Queue, settings: &Settings) -> hub::Resu
         };
         match item.state {
             ItemState::Unsent => {
+                if item.digest.is_some() && !digest::recover_unsent(hub, &item).await? {
+                    continue;
+                }
+                if let Some(prefix) = digest::overflow_prefix(&item) {
+                    keep_digest_overflow.insert(prefix);
+                }
                 let mut drop_reminder = false;
                 let mut reconciled_detail = None;
                 if let Some(s) = &item.stall {
@@ -271,6 +291,7 @@ async fn restore(hub: &dyn Hub, queue: &Queue, settings: &Settings) -> hub::Resu
             _ => {}
         }
     }
+    digest::prune_overflow(hub, &keep_digest_overflow).await?;
     if ledger.is_some() {
         stall::prune_rows_refs(hub, &keep_rows_refs).await?;
     }
@@ -281,21 +302,8 @@ async fn restore(hub: &dyn Hub, queue: &Queue, settings: &Settings) -> hub::Resu
 async fn urgent_rows(hub: &dyn Hub) -> Result<(Value, Vec<Row>), String> {
     let doc = hub.doc_get(RULES).await.map_err(|e| e.to_string())?;
     let doc = doc.ok_or_else(|| format!("{RULES} is not there"))?;
-    let rows = rows(&doc.value)?;
+    let rows = crate::item::rows(&doc.value)?;
     Ok((doc.value, rows))
-}
-
-/// Whose question an item is that an earlier version wrote without it. It is read by its
-/// place: a `fetch` looks among the notes too, which this unit may not read. `None`: the
-/// event has expired.
-async fn asked_at(hub: &dyn Hub, source: &Source) -> hub::Result<Option<Asked>> {
-    let Some(seq) = source.seq else {
-        return Ok(None);
-    };
-    let msg = hub.read_at(&Place::new(EVENTS, seq)).await?;
-    Ok(msg
-        .filter(|m| m.env.id == source.id)
-        .and_then(|m| Asked::of(&m)))
 }
 
 impl Notify {
@@ -628,6 +636,7 @@ impl Notify {
             Err(e) => Handled::Stuck(e.to_string()),
         }
     }
+
     /// Send what waits for the deputy's answer, where `msg` is one: with its text above the
     /// event's own title and link. Any other message changes nothing, and what is not sent
     /// here goes at its time.
@@ -674,10 +683,13 @@ impl Notify {
         Ok(())
     }
 
-    /// Drop the question that was withdrawn, where it is not delivered yet (v2's
-    /// `p1_retry`: a question no longer open is not sent). Only the seat that asked can
-    /// withdraw it: the owner unit refuses any other, and the question stays open.
-    async fn withdrawn(&self, hub: &dyn Hub, by: &Asked) -> hub::Result<()> {
+    /// Drop queued unsent `ask` items selected by `drop_it` (withdrawn by the seat that
+    /// asked, or answered by the owner) before a channel takes them (v2's `p1_retry`).
+    async fn drop_questions(
+        &self,
+        hub: &dyn Hub,
+        drop_it: impl Fn(&Asked) -> bool,
+    ) -> hub::Result<()> {
         for name in self.queue.names() {
             loop {
                 let Some(doc) = hub.doc_get(&name).await? else {
@@ -690,11 +702,8 @@ impl Notify {
                 let (ItemState::Unsent, Some(source)) = (item.state, of) else {
                     break;
                 };
-                let asked = match item.asked.clone() {
-                    Some(asked) => Some(asked),
-                    None => asked_at(hub, source).await?,
-                };
-                if asked.as_ref() != Some(by) {
+                let asked = item_asked(hub, &item, source).await?;
+                if !asked.as_ref().is_some_and(&drop_it) {
                     break;
                 }
                 item.state = ItemState::Dropped;
@@ -702,7 +711,8 @@ impl Notify {
                 let value = to_value(&item).expect("an item is JSON");
                 match hub.doc_update(&name, value, doc.revision).await {
                     Ok(_) => {
-                        self.queue.remove(&name);
+                        self.queue.bump_epoch();
+                        self.queue.drop_entry(&name);
                         break;
                     }
                     Err(HubError::Conflict { .. }) => {}
@@ -711,6 +721,70 @@ impl Notify {
             }
         }
         Ok(())
+    }
+
+    async fn on_digest_tick(&self, hub: &dyn Hub, msg: &Message) -> Handled {
+        let rules = match hub.doc_get(RULES).await {
+            Ok(doc) => doc.map(|d| d.value),
+            Err(e) => return Handled::Stuck(e.to_string()),
+        };
+        let s = self.live.refresh();
+        let (q, w) = (&self.queue, self.waker.as_ref());
+        let plan = match digest::prepare_tick(hub, msg, self.from, &s, q, w).await {
+            Ok(plan) => plan,
+            Err(e) => return Handled::Stuck(e.to_string()),
+        };
+        match plan {
+            digest::TickPlan::Deferred => {
+                self.waker.finish_hold(&msg.env.id);
+                Handled::Done
+            }
+            digest::TickPlan::Done { has_item } => {
+                self.waker.finish_hold(&msg.env.id);
+                let Some(rules) = rules else {
+                    return Handled::Done;
+                };
+                match self.waker.take(&rules, msg, has_item, false).await {
+                    Ok(_) => Handled::Done,
+                    Err(e) => Handled::Stuck(e.to_string()),
+                }
+            }
+            digest::TickPlan::Create(prepared) => {
+                let waits = rules.as_ref().is_some_and(|r| wake::may_wait(r, msg));
+                if waits {
+                    let rules = rules.as_ref().expect("waits needs rules");
+                    let guard = self.waker.hold_lock.lock().await;
+                    self.waker.defer_hold(&msg.env.id);
+                    let hold = match self.waker.take(rules, msg, true, true).await {
+                        Ok(hold) => hold,
+                        Err(e) => return Handled::Stuck(e.to_string()),
+                    };
+                    let h = hold.as_ref();
+                    let created = digest::create_tick(hub, msg, *prepared, &s, q, h).await;
+                    if let Err(e) = created {
+                        return Handled::Stuck(e.to_string());
+                    }
+                    self.waker.finish_hold(&msg.env.id);
+                    drop(guard);
+                    self.waker.stir.notify_one();
+                    Handled::Done
+                } else {
+                    let created = digest::create_tick(hub, msg, *prepared, &s, q, None).await;
+                    let has_item = match created {
+                        Ok(has_item) => has_item,
+                        Err(e) => return Handled::Stuck(e.to_string()),
+                    };
+                    self.waker.finish_hold(&msg.env.id);
+                    let Some(rules) = rules else {
+                        return Handled::Done;
+                    };
+                    match self.waker.take(&rules, msg, has_item, false).await {
+                        Ok(_) => Handled::Done,
+                        Err(e) => Handled::Stuck(e.to_string()),
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -736,6 +810,7 @@ impl Unit for Notify {
         });
         checks.push(self.queue.check(ctx.hub.clock().now()));
         checks.push(self.waker.check(reads).await);
+        checks.push(digest::check(ctx.hub.as_ref()).await);
         checks.push(stall::check(ctx.hub.as_ref()).await);
         checks.extend(gate_speed::check(ctx.hub.as_ref(), &self.live.refresh()).await);
         checks
@@ -749,26 +824,52 @@ impl Unit for Notify {
         if msg.env.v != v || !schema::accepts(&id, &msg.body) {
             return Handled::Refused(format!("not {id}"));
         }
+        if kind == LANDED && digest::has_zero_head(msg) {
+            return Handled::Refused("the head is no commit".into());
+        }
+        if kind == TICK && msg.env.sender != "scheduler" {
+            return Handled::Refused("another unit sent a tick".into());
+        }
+        if kind == ANSWER && msg.env.sender != "owner" {
+            return Handled::Refused("another unit sent an answer".into());
+        }
         let hub = ctx.hub.as_ref();
         if kind == QUESTION
             && msg.body["type"] == "withdraw"
             && let Some(by) = Asked::of(msg)
-            && let Err(e) = self.withdrawn(hub, &by).await
         {
-            return Handled::Stuck(e.to_string());
+            if let Err(e) = self.drop_questions(hub, |asked| asked == &by).await {
+                return Handled::Stuck(e.to_string());
+            }
+            let (s, q, w) = (self.live.refresh(), &self.queue, self.waker.as_ref());
+            if let Err(e) = digest::prune_pending(hub, self.from, &s, q, w).await {
+                return Handled::Stuck(e.to_string());
+            }
+        }
+        if kind == ANSWER
+            && let Some(thread) = msg.body["id"].as_str()
+        {
+            if let Err(e) = self.drop_questions(hub, |asked| asked.ask == thread).await {
+                return Handled::Stuck(e.to_string());
+            }
+            let (s, q, w) = (self.live.refresh(), &self.queue, self.waker.as_ref());
+            if let Err(e) = digest::prune_pending(hub, self.from, &s, q, w).await {
+                return Handled::Stuck(e.to_string());
+            }
         }
         if msg.accepted_at().is_some_and(|at| at < self.from) {
             return Handled::Done;
         }
-        if kind == ANSWER {
-            return Handled::Done;
-        }
         if kind == TICK {
-            return match msg.body["schedule"].as_str() {
+            let handled = match msg.body["schedule"].as_str() {
+                Some(digest::SCHEDULE) => return self.on_digest_tick(hub, msg).await,
                 Some(gate_speed::SCHEDULE) => self.tick_gate_speed(hub, &msg.body).await,
                 Some(stall::WATCH_SCHEDULE) => self.on_watch_tick(hub, msg).await,
                 _ => Handled::Done,
             };
+            if handled != Handled::Done {
+                return handled;
+            }
         }
         // The owner is told of every release (hgl-ai#4341), whatever the rows are.
         let release = kind == RELEASE;

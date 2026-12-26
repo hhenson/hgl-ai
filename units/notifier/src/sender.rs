@@ -5,7 +5,10 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use async_trait::async_trait;
@@ -13,9 +16,10 @@ use hgl_ai_kit::{Check, Hub, HubError, Time};
 use serde_json::to_value;
 
 use crate::{
+    digest::{self, DigestSend},
     gate_speed::Speed,
-    item::{Failed, Item, ItemState, Said},
-    notify::{self, Notification, Notifier},
+    item::{Failed, Item, ItemState, QUESTION, Said, item_asked, question_resolved},
+    notify::{self, Notification, Notifier, Priority},
     settings::{Live, Settings},
     wake::{Hold, Waker},
 };
@@ -42,11 +46,14 @@ impl Entry {
     }
 }
 
-/// What a channel took: when, and the deputy's message where it went with it.
+/// What a channel took: when, what it sent, and the deputy's message where it went with it.
 #[derive(Clone, Debug)]
 struct Took {
     channel: &'static str,
     at: Time,
+    title: String,
+    priority: Priority,
+    link: String,
     said: Option<Said>,
 }
 
@@ -55,6 +62,9 @@ struct Took {
 pub struct Queue {
     entries: Mutex<BTreeMap<String, Entry>>,
     wake: tokio::sync::Notify,
+    /// Monotonic counter bumped whenever a concurrent handler drops a standalone question or
+    /// persists a digest prune/drop so `Sender::one` reloads before `channels.send` starts.
+    epoch: AtomicU64,
 }
 
 impl Queue {
@@ -88,12 +98,39 @@ impl Queue {
         self.entries().remove(name);
     }
 
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn bump_epoch(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Remove a queued item only if no channel has already taken it in this process.
+    /// Preserves an in-flight `Took` entry so a hub error writing `sent` still retries.
+    pub fn drop_entry(&self, name: &str) {
+        let mut entries = self.entries();
+        if entries.get(name).is_some_and(|e| e.took.is_none()) {
+            entries.remove(name);
+        }
+    }
+
+    /// Record that a channel took `name`, re-inserting the entry if a concurrent `drop_entry`
+    /// removed it while `channels.send` was in flight so a failed `sent` write still retries.
+    fn record_took(&self, name: &str, entry: &Entry, took: Took) {
+        let mut entries = self.entries();
+        let e = entries
+            .entry(name.to_owned())
+            .or_insert_with(|| entry.clone());
+        e.took = Some(took);
+        e.held = None;
+    }
+
     /// Update the cached headline of an unsent item whose live title was reconciled.
     pub(crate) fn retitle(&self, name: &str, item: &Item) {
         let headline = item.notification().headline().to_owned();
         self.change(name, |e| e.title = headline);
     }
-
     pub fn names(&self) -> Vec<String> {
         self.entries().keys().cloned().collect()
     }
@@ -204,6 +241,7 @@ pub struct Sender {
     pub(crate) queue: Arc<Queue>,
     pub(crate) channels: Channels,
     pub(crate) waker: Arc<Waker>,
+    pub(crate) from: Time,
     pub(crate) speed: Speed,
 }
 
@@ -251,6 +289,16 @@ impl Sender {
         }
     }
 
+    async fn settle_digest(&self, item: &Item, settings: &Settings) -> Result<(), HubError> {
+        if let Some(meta) = item.digest.as_ref() {
+            let (hub, id, q) = (self.hub.as_ref(), &item.id, &self.queue);
+            let (after, seq, from) = (meta.after, meta.through, self.from);
+            let w = &self.waker;
+            digest::settle(hub, id, after, seq, from, settings, q, w).await?;
+        }
+        Ok(())
+    }
+
     async fn one(
         &self,
         name: &str,
@@ -258,11 +306,12 @@ impl Sender {
         channels: &Result<Box<dyn Deliver>, notify::Error>,
         settings: &Settings,
     ) -> Result<(), HubError> {
-        let mut took = entry.took;
+        let mut took = entry.took.clone();
         // Its time is over: from here on no message of the deputy joins it.
         self.queue.change(name, |e| e.held = None);
         loop {
-            let Some(doc) = self.hub.doc_get(name).await? else {
+            let epoch = self.queue.epoch();
+            let Some(mut doc) = self.hub.doc_get(name).await? else {
                 self.queue.remove(name);
                 return Ok(());
             };
@@ -276,8 +325,77 @@ impl Sender {
             };
             if took.is_none() {
                 if item.state != ItemState::Unsent {
+                    if matches!(item.state, ItemState::Sent | ItemState::Dropped) {
+                        self.settle_digest(&item, settings).await?;
+                    }
                     self.queue.remove(name);
                     return Ok(());
+                }
+                if let Some(source) = item.source.as_ref().filter(|s| s.kind == QUESTION) {
+                    let asked = item_asked(self.hub.as_ref(), &item, source).await?;
+                    if let Some(asked) = asked
+                        && question_resolved(self.hub.as_ref(), &asked, source.seq).await?
+                    {
+                        item.state = ItemState::Dropped;
+                        item.next_at = None;
+                        let value = to_value(&item).expect("an item is JSON");
+                        match self.hub.doc_update(name, value, doc.revision).await {
+                            Ok(_) => {
+                                self.queue.remove(name);
+                                return Ok(());
+                            }
+                            Err(HubError::Conflict { .. }) => continue,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                if item.digest.is_some() {
+                    let hub = self.hub.as_ref();
+                    let prep = digest::prepare_send(hub, &mut item, self.from, settings).await?;
+                    match prep {
+                        DigestSend::Send => {
+                            let Some(now_doc) = self.hub.doc_get(name).await? else {
+                                self.queue.remove(name);
+                                return Ok(());
+                            };
+                            if now_doc.revision != doc.revision {
+                                continue;
+                            }
+                        }
+                        DigestSend::Updated(swap) => {
+                            let value = to_value(&item).expect("an item is JSON");
+                            match self.hub.doc_update(name, value, doc.revision).await {
+                                Ok(rev) => {
+                                    swap.finish(hub, &item.id, true).await;
+                                    doc.revision = rev;
+                                }
+                                Err(HubError::Conflict { .. }) => {
+                                    swap.finish(hub, &item.id, false).await;
+                                    continue;
+                                }
+                                // Uncertain outcome (e.g. write timeout): keep new shards until
+                                // settlement or startup `restore` reconciles references.
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        DigestSend::Drop => {
+                            item.state = ItemState::Dropped;
+                            item.next_at = None;
+                            let value = to_value(&item).expect("an item is JSON");
+                            match self.hub.doc_update(name, value, doc.revision).await {
+                                Ok(_) => {
+                                    self.settle_digest(&item, settings).await?;
+                                    self.queue.remove(name);
+                                    return Ok(());
+                                }
+                                Err(HubError::Conflict { .. }) => continue,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }
+                }
+                if self.queue.epoch() != epoch {
+                    continue;
                 }
                 let sent = match channels {
                     Ok(channels) => channels.send(&item.notification()).await,
@@ -287,13 +405,18 @@ impl Sender {
                 match sent {
                     Ok(kind) => {
                         tracing::info!(channel = kind, item = name, "notified");
-                        took = Some(Took {
+                        let accepted = Took {
                             channel: kind,
                             at: now,
+                            title: item.title.clone(),
+                            priority: item.priority,
+                            link: item.link.clone(),
                             said: item.said.clone(),
-                        });
-                        // Kept: where the write below fails, it is not sent once more.
-                        self.queue.change(name, |e| e.took = took.clone());
+                        };
+                        // Kept: where the write below fails, it is not sent once more, even
+                        // if a concurrent drop removed the entry while `send` was in flight.
+                        self.queue.record_took(name, &entry, accepted.clone());
+                        took = Some(accepted);
                     }
                     Err(e) => {
                         tracing::warn!(item = name, "notifying the owner failed: {e}");
@@ -325,18 +448,26 @@ impl Sender {
                         };
                     }
                 }
+            } else if item.state == ItemState::Sent {
+                self.settle_digest(&item, settings).await?;
+                self.queue.remove(name);
+                return Ok(());
             }
             let sent = took.as_ref().expect("a channel took it");
             item.state = ItemState::Sent;
             item.channel = Some(sent.channel.into());
             item.sent_at = Some(sent.at);
-            // As it went: a message written meanwhile did not go with it.
+            // As it went: a message or prune written meanwhile did not go with it.
+            item.title = sent.title.clone();
+            item.priority = sent.priority;
+            item.link = sent.link.clone();
             item.said = sent.said.clone();
             item.next_at = None;
             item.failures.clear();
             let value = to_value(&item).expect("an item is JSON");
             match self.hub.doc_update(name, value, doc.revision).await {
                 Ok(_) => {
+                    self.settle_digest(&item, settings).await?;
                     self.queue.remove(name);
                     return Ok(());
                 }

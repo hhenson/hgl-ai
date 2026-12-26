@@ -26,23 +26,25 @@ use serde_json::{Value, json};
 pub(crate) const FILE: &str = "auth.json";
 /// Per-login lock serializing writes to `<login>/auth.json` and binding copies.
 const LOCK: &str = ".auth.lock";
-/// Marker recording unfinished binding credential propagation (SHA-256 digest and
-/// unfinished binding keys only — never credential bytes) for retry on the next
-/// `where`, `usage`, or `forget`.
+/// Explicit device-login generation metadata (`<login>/.auth.gen`, mode 0600,
+/// holding only a unique install ID and SHA-256 digest — never credential bytes).
+const GEN: &str = ".auth.gen";
+/// Per-binding generation stamp (`<binding>/.hgl-auth-gen`, mode 0600) recording
+/// the explicit login install ID already applied to that binding.
+const BINDING_GEN: &str = ".hgl-auth-gen";
+/// Constant-size marker (`<login>/.auth.pending`, 64-byte SHA-256 digest) present
+/// whenever the latest credential propagation was incomplete and must be retried on
+/// the next `where`, `usage`, or `forget`.
 const PENDING: &str = ".auth.pending";
-const MAX_PENDING: u64 = 256 * 1024;
+const MAX_META: u64 = 1024;
 const TMP_PREFIX: &str = ".auth.json.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Pending {
+struct AuthGen {
+    id: String,
     digest: String,
-    scan_all: bool,
-    bindings: Vec<String>,
-    #[serde(default)]
-    forced: Vec<String>,
-    #[serde(default)]
-    forced_all: bool,
 }
+
 const DIR: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -174,22 +176,30 @@ fn install_with(login: &Path, bytes: &[u8], on_locked: impl FnOnce()) -> io::Res
         Err(Errno::NOENT) => {}
         Err(e) => return Err(e.into()),
     }
+    match statat(&held.login, GEN, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => match FileType::from_raw_mode(st.st_mode as _) {
+            FileType::RegularFile => {}
+            FileType::Symlink => return Err(io::Error::other("unexpected auth generation link")),
+            _ => return Err(io::Error::other("invalid auth generation")),
+        },
+        Err(Errno::NOENT) => {}
+        Err(e) => return Err(e.into()),
+    }
     let login_fd = held.login.as_fd();
+    let digest = sha256_hex(bytes);
+    let next_gen = AuthGen {
+        id: uuid::Uuid::new_v4().to_string(),
+        digest: digest.clone(),
+    };
     write_file_atomic_at(login_fd, FILE, bytes)?;
-    let report = sync_bindings(login_fd, login, bytes, None, false, &[]);
+    write_gen_at(login_fd, &next_gen)?;
+    let report = sync_bindings(login_fd, login, bytes, Some(next_gen.id.as_str()));
     if report.failures == 0 {
         clear_pending_at(login_fd);
         Ok(())
     } else {
+        write_pending_at(login_fd, &digest);
         let summary = report.summary();
-        let pending = Pending {
-            digest: sha256_hex(bytes),
-            scan_all: report.scan_failed,
-            bindings: Vec::new(),
-            forced: report.failed_bindings,
-            forced_all: report.scan_failed && !report.succeeded_any,
-        };
-        write_pending_at(login_fd, &pending);
         Err(io::Error::other(format!(
             "saved login auth.json, but incomplete binding update: {summary}"
         )))
@@ -198,134 +208,59 @@ fn install_with(login: &Path, bytes: &[u8], on_locked: impl FnOnce()) -> io::Res
 
 /// Propagate a `<login>/auth.json` refreshed outside `login` (e.g., by `codex app-server`),
 /// preserving any binding whose CLI already wrote a strictly newer `last_refresh`.
-/// Any prior per-binding `forced` state applies only when `<login>/auth.json` still has
-/// the same digest, and unfinished updates remain recorded in `<login>/.auth.pending`.
+/// Any prior explicit-install generation applies only while `<login>/auth.json` still
+/// matches that generation's digest; unfinished updates stay marked in `.auth.pending`.
 pub(crate) fn sync_refreshed(login: &Path) -> io::Result<()> {
     let held = lock(login)?;
     let login_fd = held.login.as_fd();
     let Some(bytes) = read_login_at(login_fd)? else {
         clear_pending_at(login_fd);
+        clear_gen_at(login_fd);
         return Ok(());
     };
     if !has_token(&bytes) {
         return Ok(());
     }
     let digest = sha256_hex(&bytes);
-    let existing = read_pending_at(login_fd)?;
-    let same_digest = existing.as_ref().is_some_and(|p| p.digest == digest);
-    let forced_all = same_digest && existing.as_ref().is_some_and(|p| p.forced_all);
-    let forced_bindings: Vec<String> = if same_digest {
-        existing.map(|p| p.forced).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let report = sync_bindings(login_fd, login, &bytes, None, !forced_all, &forced_bindings);
+    let target_id = active_gen_id_at(login_fd, &digest)?;
+    let report = sync_bindings(login_fd, login, &bytes, target_id.as_deref());
     if report.failures == 0 {
         clear_pending_at(login_fd);
         Ok(())
     } else {
-        let summary = report.summary();
-        let (bindings, forced) =
-            split_failed(&report.failed_bindings, forced_all, &forced_bindings);
-        let pending = Pending {
-            digest,
-            scan_all: report.scan_failed,
-            bindings,
-            forced,
-            forced_all: forced_all && report.scan_failed && !report.succeeded_any,
-        };
-        write_pending_at(login_fd, &pending);
-        Err(io::Error::other(summary))
+        write_pending_at(login_fd, &digest);
+        Err(io::Error::other(report.summary()))
     }
 }
 
 /// Retry unfinished binding credential propagation recorded in `<login>/.auth.pending`.
-/// Targets only bindings that failed (unless scanning `sessions/` itself failed) and
-/// preserves the original target list if opening `sessions/` fails during a targeted retry.
+/// Each binding records its own applied generation in `<binding>/.hgl-auth-gen`, so
+/// bindings that already received the explicit renewal preserve later CLI refreshes while
+/// bindings still behind the generation are forcefully updated.
 pub(crate) fn retry_pending(login: &Path) -> io::Result<()> {
     let held = lock(login)?;
     let login_fd = held.login.as_fd();
-    let Some(pending) = read_pending_at(login_fd)? else {
+    if !pending_at(login_fd)? {
         return Ok(());
-    };
+    }
     let Some(bytes) = read_login_at(login_fd)? else {
         clear_pending_at(login_fd);
+        clear_gen_at(login_fd);
         return Ok(());
     };
     if !has_token(&bytes) {
         return Ok(());
     }
     let digest = sha256_hex(&bytes);
-    let same_digest = pending.digest == digest;
-    let forced_all = same_digest && pending.forced_all;
-    let forced_targets: Vec<String> = if same_digest {
-        pending.forced.clone()
-    } else {
-        Vec::new()
-    };
-    let mut targets = Vec::new();
-    let only = if pending.scan_all {
-        None
-    } else {
-        targets.extend(pending.bindings.iter().cloned());
-        targets.extend(pending.forced.iter().cloned());
-        targets.sort();
-        targets.dedup();
-        Some(targets.as_slice())
-    };
-    let report = sync_bindings(login_fd, login, &bytes, only, !forced_all, &forced_targets);
+    let target_id = active_gen_id_at(login_fd, &digest)?;
+    let report = sync_bindings(login_fd, login, &bytes, target_id.as_deref());
     if report.failures == 0 {
         clear_pending_at(login_fd);
         Ok(())
     } else {
-        let summary = report.summary();
-        let updated = if !pending.scan_all && report.sessions_open_failed {
-            // Preserve the original targeted list instead of escalating to `scan_all`/`forced_all`.
-            if same_digest {
-                pending
-            } else {
-                Pending {
-                    digest,
-                    scan_all: false,
-                    bindings: targets,
-                    forced: Vec::new(),
-                    forced_all: false,
-                }
-            }
-        } else {
-            let (bindings, forced) =
-                split_failed(&report.failed_bindings, forced_all, &forced_targets);
-            Pending {
-                digest,
-                scan_all: report.scan_failed,
-                bindings,
-                forced,
-                forced_all: forced_all && report.scan_failed && !report.succeeded_any,
-            }
-        };
-        write_pending_at(login_fd, &updated);
-        Err(io::Error::other(summary))
+        write_pending_at(login_fd, &digest);
+        Err(io::Error::other(report.summary()))
     }
-}
-
-fn split_failed(
-    failed: &[String],
-    forced_all: bool,
-    forced_targets: &[String],
-) -> (Vec<String>, Vec<String>) {
-    if forced_all {
-        return (Vec::new(), failed.to_vec());
-    }
-    let mut bindings = Vec::new();
-    let mut forced = Vec::new();
-    for key in failed {
-        if forced_targets.iter().any(|f| f == key) {
-            forced.push(key.clone());
-        } else {
-            bindings.push(key.clone());
-        }
-    }
-    (bindings, forced)
 }
 
 /// Read-only inspection of `<login>/.auth.pending` for `health`.
@@ -347,39 +282,22 @@ pub(crate) fn sync_binding(login: &Path, dir: &Path) -> io::Result<()> {
     let login_fd = held.login.as_fd();
     let state = binding_auth_state(dir_fd.as_fd(), login)?;
     let Some(bytes) = read_login_at(login_fd)? else {
+        clear_gen_at(login_fd);
         if state != BindingAuth::Missing {
             match unlinkat(&dir_fd, FILE, AtFlags::empty()) {
                 Ok(()) | Err(Errno::NOENT) => {}
                 Err(e) => return Err(e.into()),
             }
         }
+        match unlinkat(&dir_fd, BINDING_GEN, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => return Err(e.into()),
+        }
         return Ok(());
     };
-    let key = dir.file_name().and_then(|n| n.to_str());
-    let pending = read_pending_at(login_fd)?;
     let digest = sha256_hex(&bytes);
-    let force_this = pending.as_ref().is_some_and(|p| {
-        p.digest == digest && (p.forced_all || key.is_some_and(|k| p.forced.iter().any(|b| b == k)))
-    });
-    let unchanged = state == BindingAuth::Regular
-        && read_private_copy(dir_fd.as_fd())
-            .is_some_and(|ex| ex == bytes || (!force_this && binding_is_newer(&ex, &bytes)));
-    if !unchanged {
-        write_file_atomic_at(dir_fd.as_fd(), FILE, &bytes)?;
-    }
-    if let (Some(mut p), Some(k)) = (pending, key) {
-        let had = p.bindings.iter().any(|b| b == k) || p.forced.iter().any(|b| b == k);
-        if had {
-            p.bindings.retain(|b| b != k);
-            p.forced.retain(|b| b != k);
-            if !p.scan_all && !p.forced_all && p.bindings.is_empty() && p.forced.is_empty() {
-                clear_pending_at(login_fd);
-            } else {
-                write_pending_at(login_fd, &p);
-            }
-        }
-    }
-    Ok(())
+    let target_id = active_gen_id_at(login_fd, &digest)?;
+    update_binding_at(dir_fd.as_fd(), login, &bytes, target_id.as_deref())
 }
 
 /// Verify that a confined run's binding directory already holds a regular `auth.json`
@@ -450,77 +368,84 @@ fn read_login_at(login: BorrowedFd<'_>) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn read_pending_at(login: BorrowedFd<'_>) -> io::Result<Option<Pending>> {
+fn active_gen_id_at(login: BorrowedFd<'_>, digest: &str) -> io::Result<Option<String>> {
+    match read_gen_at(login)? {
+        Some(g) if g.digest == digest => Ok(Some(g.id)),
+        Some(_) => {
+            clear_gen_at(login);
+            Ok(None)
+        }
+        None => Ok(None),
+    }
+}
+
+fn read_gen_at(login: BorrowedFd<'_>) -> io::Result<Option<AuthGen>> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let file = match openat(login, PENDING, flags, Mode::empty()) {
+    let file = match openat(login, GEN, flags, Mode::empty()) {
         Ok(fd) => File::from(fd),
         Err(Errno::NOENT) => return Ok(None),
-        Err(Errno::LOOP) => return Err(io::Error::other("invalid pending marker")),
+        Err(Errno::LOOP) => return Err(io::Error::other("invalid auth generation")),
         Err(e) => return Err(e.into()),
     };
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > MAX_PENDING {
-        return Err(io::Error::other("invalid pending marker"));
+    if !meta.is_file() || meta.len() > MAX_META {
+        return Err(io::Error::other("invalid auth generation"));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_PENDING + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_PENDING {
-        return Err(io::Error::other("invalid pending marker"));
+    file.take(MAX_META + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_META {
+        return Err(io::Error::other("invalid auth generation"));
     }
-    Ok(Some(serde_json::from_slice(&bytes).unwrap_or(Pending {
-        digest: String::new(),
-        scan_all: true,
-        bindings: Vec::new(),
-        forced: Vec::new(),
-        forced_all: false,
-    })))
+    let parsed: AuthGen = serde_json::from_slice(&bytes)
+        .map_err(|_| io::Error::other("invalid auth generation"))?;
+    if parsed.id.is_empty() || parsed.id.len() > 64 {
+        return Err(io::Error::other("invalid auth generation"));
+    }
+    Ok(Some(parsed))
 }
 
-/// Encode `pending` so the serialized marker is always at most `MAX_PENDING` bytes.
-/// If per-binding lists exceed the bound, fall back to a non-forced rescan (`scan_all = true`)
-/// while retaining the longest prefix of `forced` that fits (never escalating to `forced_all`).
-fn encode_pending(pending: &Pending) -> io::Result<Vec<u8>> {
-    let bytes = serde_json::to_vec(pending).map_err(io::Error::other)?;
-    if bytes.len() as u64 <= MAX_PENDING {
-        return Ok(bytes);
-    }
-    let mut compact = Pending {
-        digest: pending.digest.clone(),
-        scan_all: true,
-        bindings: Vec::new(),
-        forced: pending.forced.clone(),
-        forced_all: pending.forced_all,
-    };
-    let bytes = serde_json::to_vec(&compact).map_err(io::Error::other)?;
-    if bytes.len() as u64 <= MAX_PENDING {
-        return Ok(bytes);
-    }
-    let mut lo = 0usize;
-    let mut hi = pending.forced.len();
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        compact.forced = pending.forced[..mid].to_vec();
-        let len = serde_json::to_vec(&compact)
-            .map_err(io::Error::other)?
-            .len() as u64;
-        if len <= MAX_PENDING {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    compact.forced = pending.forced[..lo].to_vec();
-    serde_json::to_vec(&compact).map_err(io::Error::other)
+fn write_gen_at(login: BorrowedFd<'_>, auth_gen: &AuthGen) -> io::Result<()> {
+    let bytes = serde_json::to_vec(auth_gen).map_err(io::Error::other)?;
+    write_file_atomic_at(login, GEN, &bytes)
 }
 
-fn write_pending_at(login: BorrowedFd<'_>, pending: &Pending) {
-    match encode_pending(pending) {
-        Ok(bytes) => {
-            if let Err(e) = write_file_atomic_at(login, PENDING, &bytes) {
-                tracing::warn!("recording pending binding update: {e}");
-            }
-        }
-        Err(e) => tracing::warn!("encoding pending binding update: {e}"),
+fn clear_gen_at(login: BorrowedFd<'_>) {
+    match unlinkat(login, GEN, AtFlags::empty()) {
+        Ok(()) | Err(Errno::NOENT) => {}
+        Err(e) => tracing::warn!("clearing auth generation marker: {e}"),
+    }
+}
+
+fn read_binding_gen_at(dir: BorrowedFd<'_>) -> Option<String> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = openat(dir, BINDING_GEN, flags, Mode::empty()).ok()?;
+    let file = File::from(fd);
+    let meta = file.metadata().ok()?;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.uid() != uid
+        || (meta.mode() & 0o7777) != 0o600
+        || meta.len() > 64
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    if file.take(65).read_to_end(&mut bytes).is_err() || bytes.len() > 64 {
+        return None;
+    }
+    let text = std::str::from_utf8(&bytes).ok()?.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn write_binding_gen_at(dir: BorrowedFd<'_>, id: &str) -> io::Result<()> {
+    write_file_atomic_at(dir, BINDING_GEN, id.as_bytes())
+}
+
+fn write_pending_at(login: BorrowedFd<'_>, digest: &str) {
+    if let Err(e) = write_file_atomic_at(login, PENDING, digest.as_bytes()) {
+        tracing::warn!("recording pending binding update: {e}");
     }
 }
 
@@ -679,25 +604,16 @@ fn is_binding_key(name: &str) -> bool {
 
 #[derive(Default)]
 struct SyncReport {
-    sessions_open_failed: bool,
-    scan_failed: bool,
-    succeeded_any: bool,
-    failed_bindings: Vec<String>,
     failures: usize,
     first_error: Option<String>,
 }
 
 impl SyncReport {
-    fn record(&mut self, binding: Option<&str>, why: String) {
+    fn record(&mut self, why: String) {
         tracing::warn!("{why}");
         self.failures += 1;
         if self.first_error.is_none() {
             self.first_error = Some(why);
-        }
-        if let Some(name) = binding
-            && !self.failed_bindings.iter().any(|b| b == name)
-        {
-            self.failed_bindings.push(name.to_owned());
         }
     }
 
@@ -714,76 +630,54 @@ fn sync_bindings(
     login_fd: BorrowedFd<'_>,
     login: &Path,
     bytes: &[u8],
-    only_bindings: Option<&[String]>,
-    preserve_newer: bool,
-    forced_bindings: &[String],
+    target_id: Option<&str>,
 ) -> SyncReport {
     let mut report = SyncReport::default();
     let sessions = match openat(login_fd, "sessions", DIR, Mode::empty()) {
         Ok(fd) => fd,
         Err(Errno::NOENT) => return report,
         Err(e) => {
-            report.sessions_open_failed = true;
-            report.scan_failed = true;
-            report.record(None, format!("opening sessions: {e}"));
+            report.record(format!("opening sessions: {e}"));
             return report;
         }
     };
-    let names: Vec<String> = match only_bindings {
-        Some(list) => list.iter().filter(|n| is_binding_key(n)).cloned().collect(),
-        None => {
-            let mut found = Vec::new();
-            match Dir::read_from(&sessions) {
-                Ok(entries) => {
-                    for entry in entries {
-                        match entry {
-                            Ok(entry) => {
-                                if let Ok(name) = entry.file_name().to_str()
-                                    && is_binding_key(name)
-                                {
-                                    found.push(name.to_owned());
-                                }
-                            }
-                            Err(e) => {
-                                report.scan_failed = true;
-                                report.record(None, format!("reading sessions dir: {e}"));
-                            }
+    let mut names = Vec::new();
+    match Dir::read_from(&sessions) {
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Ok(entry) => {
+                        if let Ok(name) = entry.file_name().to_str()
+                            && is_binding_key(name)
+                        {
+                            names.push(name.to_owned());
                         }
                     }
-                }
-                Err(e) => {
-                    report.scan_failed = true;
-                    report.record(None, format!("reading sessions: {e}"));
-                    return report;
+                    Err(e) => report.record(format!("reading sessions dir: {e}")),
                 }
             }
-            found.sort();
-            found
         }
-    };
+        Err(e) => {
+            report.record(format!("reading sessions: {e}"));
+            return report;
+        }
+    }
+    names.sort();
     for name in names {
         let dir = match openat(&sessions, name.as_str(), DIR, Mode::empty()) {
             Ok(fd) => fd,
             Err(Errno::NOENT | Errno::NOTDIR) => continue,
             Err(Errno::LOOP) => {
-                report.record(
-                    Some(&name),
-                    "unexpected symlink in sessions directory".into(),
-                );
+                report.record("unexpected symlink in sessions directory".into());
                 continue;
             }
             Err(e) => {
-                report.record(
-                    Some(&name),
-                    format!("opening binding for credential update: {e}"),
-                );
+                report.record(format!("opening binding for credential update: {e}"));
                 continue;
             }
         };
-        let preserve = preserve_newer && !forced_bindings.iter().any(|b| b == &name);
-        match update_binding_at(dir.as_fd(), login, bytes, preserve) {
-            Ok(()) => report.succeeded_any = true,
-            Err(e) => report.record(Some(&name), format!("updating binding credentials: {e}")),
+        if let Err(e) = update_binding_at(dir.as_fd(), login, bytes, target_id) {
+            report.record(format!("updating binding credentials: {e}"));
         }
     }
     report
@@ -793,16 +687,22 @@ fn update_binding_at(
     dir: BorrowedFd<'_>,
     login: &Path,
     bytes: &[u8],
-    preserve_newer: bool,
+    target_id: Option<&str>,
 ) -> io::Result<()> {
     let state = binding_auth_state(dir, login)?;
-    if state == BindingAuth::Regular
-        && let Some(existing) = read_private_copy(dir)
-        && (existing == bytes || (preserve_newer && binding_is_newer(&existing, bytes)))
-    {
-        return Ok(());
+    let applied = read_binding_gen_at(dir);
+    let stamp_id = target_id.filter(|&id| applied.as_deref() != Some(id));
+    let force_this = stamp_id.is_some();
+    let unchanged = state == BindingAuth::Regular
+        && read_private_copy(dir)
+            .is_some_and(|ex| ex == bytes || (!force_this && binding_is_newer(&ex, bytes)));
+    if !unchanged {
+        write_file_atomic_at(dir, FILE, bytes)?;
     }
-    write_file_atomic_at(dir, FILE, bytes)
+    if let Some(id) = stamp_id {
+        write_binding_gen_at(dir, id)?;
+    }
+    Ok(())
 }
 
 /// The largest small file [`read`] accepts, in bytes.
@@ -1221,38 +1121,125 @@ mod tests {
             mode(&lock_path, 0o600);
         }
 
-        // Signing out removes the stale binding copy on the next sync.
+        // Signing out removes the stale binding copy and generation stamp on the next sync.
         fs::remove_file(login.join(FILE)).unwrap();
         sync_binding(&login, &binding).unwrap();
         assert!(!binding.join(FILE).exists());
+        assert!(!binding.join(BINDING_GEN).exists());
+        assert!(!login.join(GEN).exists());
     }
 
     #[test]
-    fn pending_marker_is_bounded_and_recoverable_for_many_failed_bindings() {
-        let keys: Vec<String> = (1..=2_500)
-            .map(|i| {
-                let pad = "a".repeat(90);
-                format!("worker.impl.{pad}-{i:05}.12.1")
-            })
-            .collect();
-        let pending = Pending {
-            digest: "deadbeef".into(),
-            scan_all: false,
-            bindings: keys.clone(),
-            forced: keys,
-            forced_all: false,
-        };
-        let raw = serde_json::to_vec(&pending).unwrap();
-        assert!(raw.len() as u64 > MAX_PENDING);
+    fn sessions_mode_0300_where_and_retry_preserve_post_install_refresh() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path().join("login");
+        let sessions = login.join("sessions");
+        let b1 = sessions.join("worker.impl.demo.12.1");
+        let b2 = sessions.join("worker.impl.demo.12.2");
+        fs::create_dir_all(&b1).unwrap();
+        fs::create_dir_all(&b2).unwrap();
 
-        let encoded = encode_pending(&pending).unwrap();
-        assert!(encoded.len() as u64 <= MAX_PENDING);
-        let decoded: Pending = serde_json::from_slice(&encoded).unwrap();
-        assert!(decoded.scan_all);
-        assert!(!decoded.forced_all);
-        assert!(decoded.bindings.is_empty());
-        assert!(!decoded.forced.is_empty());
-        assert!(decoded.forced.len() < pending.forced.len());
+        let t18 = concat!(
+            r#"{"tokens":{"account_id":"acct-1","access_token":"t18"},"#,
+            r#""last_refresh":"2026-11-27T18:00:00Z"}"#,
+        )
+        .as_bytes();
+        let t20 = concat!(
+            r#"{"tokens":{"account_id":"acct-1","access_token":"t20"},"#,
+            r#""last_refresh":"2026-11-27T20:00:00Z"}"#,
+        )
+        .as_bytes();
+
+        for dir in [&b1, &b2] {
+            let p = dir.join(FILE);
+            fs::write(&p, t20).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        // `sessions/` mode 0300 blocks enumeration while allowing traversal to `b1`.
+        fs::set_permissions(&sessions, fs::Permissions::from_mode(0o300)).unwrap();
+        assert!(install(&login, t18).is_err());
+        assert!(login.join(PENDING).is_file());
+
+        // `where` for `b1` traverses `sessions/` and applies the explicit renewal to `b1`.
+        sync_binding(&login, &b1).unwrap();
+        assert_eq!(fs::read(b1.join(FILE)).unwrap(), t18);
+        assert!(retry_pending(&login).is_err());
+
+        // `b1` then refreshes to a later same-account timestamp (`t20`).
+        let b1_auth = b1.join(FILE);
+        fs::write(&b1_auth, t20).unwrap();
+        fs::set_permissions(&b1_auth, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Restoring `sessions/` and retrying preserves `b1`'s newer copy while forcing `b2`.
+        fs::set_permissions(&sessions, fs::Permissions::from_mode(0o700)).unwrap();
+        retry_pending(&login).unwrap();
+        assert_eq!(fs::read(&b1_auth).unwrap(), t20);
+        assert_eq!(fs::read(b2.join(FILE)).unwrap(), t18);
+        assert!(!login.join(PENDING).exists());
+    }
+
+    #[test]
+    fn many_failed_bindings_keep_pending_bounded_and_recover_last_target() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path().join("login");
+        let sessions = login.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+
+        let t18 = concat!(
+            r#"{"tokens":{"account_id":"acct-1","access_token":"t18"},"#,
+            r#""last_refresh":"2026-11-27T18:00:00Z"}"#,
+        )
+        .as_bytes();
+        let t20 = concat!(
+            r#"{"tokens":{"account_id":"acct-1","access_token":"t20"},"#,
+            r#""last_refresh":"2026-11-27T20:00:00Z"}"#,
+        )
+        .as_bytes();
+
+        let pad = "a".repeat(90);
+        let mut dirs = Vec::with_capacity(2_500);
+        for i in 1..=2_500 {
+            let dir = sessions.join(format!("worker.impl.{pad}-{i:05}.12.1"));
+            fs::create_dir(&dir).unwrap();
+            dirs.push(dir);
+        }
+        let last = dirs.last().unwrap().clone();
+        let last_auth = last.join(FILE);
+        fs::write(&last_auth, t20).unwrap();
+        fs::set_permissions(&last_auth, fs::Permissions::from_mode(0o600)).unwrap();
+        for dir in &dirs {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+
+        // All 2,500 bindings fail, yet `.auth.pending` stays constant-size (64 bytes).
+        assert!(install(&login, t18).is_err());
+        let pending_len = fs::metadata(login.join(PENDING)).unwrap().len();
+        assert_eq!(pending_len, 64);
+
+        // An unrelated healthy binding still syncs cleanly while `.auth.pending` exists.
+        let healthy = sessions.join("control.triage.1");
+        fs::create_dir(&healthy).unwrap();
+        sync_binding(&login, &healthy).unwrap();
+        assert_eq!(fs::read(healthy.join(FILE)).unwrap(), t18);
+
+        // Remove the first 2,499 failed dirs and restore the 2,500th; retry forces `last`
+        // to `t18` despite its later `t20` timestamp, and clears `.auth.pending`.
+        for dir in &dirs[..2_499] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::remove_dir(dir).unwrap();
+        }
+        fs::set_permissions(&last, fs::Permissions::from_mode(0o700)).unwrap();
+        retry_pending(&login).unwrap();
+        assert_eq!(fs::read(&last_auth).unwrap(), t18);
+        assert!(!login.join(PENDING).exists());
     }
 
     #[test]
@@ -1263,8 +1250,9 @@ mod tests {
         }
         let d = tempfile::tempdir().unwrap();
         let login = d.path().join("login");
-        let b1 = login.join("sessions/worker.impl.demo.12.1");
-        let b2 = login.join("sessions/worker.impl.demo.12.2");
+        let sessions = login.join("sessions");
+        let b1 = sessions.join("worker.impl.demo.12.1");
+        let b2 = sessions.join("worker.impl.demo.12.2");
         fs::create_dir_all(&b1).unwrap();
         fs::create_dir_all(&b2).unwrap();
 
@@ -1291,7 +1279,11 @@ mod tests {
         fs::set_permissions(&b2, fs::Permissions::from_mode(0o500)).unwrap();
         assert!(install(&login, t18).is_err());
 
-        // Same-digest `sync_refreshed` while `b2` is still read-only retains per-binding force.
+        // Same-digest `sync_refreshed` failing to open `sessions/` retains `b2`'s forced state.
+        fs::set_permissions(&sessions, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(sync_refreshed(&login).is_err());
+        fs::set_permissions(&sessions, fs::Permissions::from_mode(0o700)).unwrap();
+        // Same-digest `sync_refreshed` while `b2` is still read-only also retains forced state.
         assert!(sync_refreshed(&login).is_err());
         fs::set_permissions(&b2, fs::Permissions::from_mode(0o700)).unwrap();
         retry_pending(&login).unwrap();
