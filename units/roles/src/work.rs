@@ -1924,17 +1924,23 @@ impl Trees {
         })
     }
 
-    /// The files with conflicts that the merge of `base` just wrote, from `tree`, the work
-    /// tree as it would be committed: no filter or encoding of the work tree hides a marker
-    /// there.
-    fn written_files(&self, src: &Path, base: &str, tree: &str) -> Result<Vec<Written>> {
+    /// The files with conflicts that the merge of `base` just wrote, from `tree`
+    /// (`AUTO_MERGE`): no filter or encoding of the work tree hides a marker there, and a
+    /// concurrent worktree edit cannot hide a conflicted file from the check.
+    fn written_files(
+        &self,
+        src: &Path,
+        base: &str,
+        tree: &str,
+        unmerged: &[Vec<u8>],
+    ) -> Result<Vec<Written>> {
         let labels = Labels {
             heads: vec![base.to_string()],
             bases: vec![],
             sizes: None,
         };
         let mut files = vec![];
-        for paths in self.unmerged(src)?.chunks(200) {
+        for paths in unmerged.chunks(200) {
             let mut list = os_args(&["--literal-pathspecs", "ls-tree", "-z", tree, "--"]);
             list.extend(paths.iter().map(|p| os_path(p).into_os_string()));
             let listed = self.git.run_bytes_env(src, list, &[])?;
@@ -1948,6 +1954,9 @@ impl Trees {
                 let [mode, "blob", object] = meta[..] else {
                     continue;
                 };
+                if !matches!(mode, "100644" | "100755") {
+                    continue;
+                }
                 let blob = args(&["cat-file", "blob", object]);
                 let sizes = self.git.read(src, &blob, |text| labels.written(text))?;
                 if !sizes.is_empty() {
@@ -2029,13 +2038,14 @@ impl Trees {
 
     /// Write `base` behind the separator of each conflict in `files`, in the checkout: a
     /// `===` line alone is not told from a heading's (hgl-ai#5056). The index keeps its
-    /// unmerged entries. Nothing is changed where a file is too large.
+    /// unmerged entries. Nothing is changed where a file is too large or where the checkout
+    /// copy no longer matches `auto_merge` (hgl-ai#5681).
     fn label_separators(
         &self,
         src: &Path,
         git_dir: &Path,
         base: &str,
-        tree: &str,
+        auto_merge: &str,
         files: &[Written],
     ) -> Result<Labeled> {
         if files.is_empty() {
@@ -2079,11 +2089,14 @@ impl Trees {
         if changed.is_empty() {
             return Ok(Labeled::None);
         }
-        // Git writes the files, with the filters and the encoding of the work tree.
+        // Git renders both the expected `AUTO_MERGE` copy and the labeled copy into private
+        // directories, applying worktree filters, encodings and modes without touching `src`.
+        let stage = LabelStage::new(git_dir)?;
         let index = private_index(git_dir, "labels");
         let env = [("GIT_INDEX_FILE", index.as_os_str())];
-        let labeled = || -> Result<String> {
-            self.git.run_env(src, args(&["read-tree", tree]), &env)?;
+        let render = || -> Result<()> {
+            self.git.run_env(src, args(&["read-tree", auto_merge]), &env)?;
+            self.checkout_to(src, &env, &stage.expected, &changed)?;
             for (file, object) in &changed {
                 let mut info = std::ffi::OsString::from(format!("{},{object},", file.mode));
                 info.push(os_path(&file.path));
@@ -2091,24 +2104,35 @@ impl Trees {
                 update.push(info);
                 self.git.run_env(src, update, &env)?;
             }
-            self.git.run_env(src, args(&["write-tree"]), &env)
+            self.checkout_to(src, &env, &stage.labeled, &changed)?;
+            Ok(())
         };
-        let made = labeled();
+        let rendered = render();
         let _ = std::fs::remove_file(&index);
-        let source = format!("--source={}", made?.trim());
-        for files in changed.chunks(200) {
-            let mut restore = os_args(&[
-                "--literal-pathspecs",
-                "restore",
-                "--quiet",
-                &source,
-                "--worktree",
-                "--",
-            ]);
-            restore.extend(files.iter().map(|(f, _)| os_path(&f.path).into_os_string()));
-            self.git.run(src, restore)?;
+        rendered?;
+        let paths: Vec<&[u8]> = changed.iter().map(|(f, _)| f.path.as_slice()).collect();
+        replace_labeled_files(src, &stage, &paths)
+    }
+
+    /// Check out each path of `changed` from the private index in `env` into `dir`.
+    fn checkout_to(
+        &self,
+        src: &Path,
+        env: &[(&str, &OsStr)],
+        dir: &Path,
+        changed: &[(&Written, String)],
+    ) -> Result<()> {
+        let mut prefix = std::ffi::OsString::from("--prefix=");
+        prefix.push(dir);
+        prefix.push("/");
+        for chunk in changed.chunks(200) {
+            let mut checkout = os_args(&["--literal-pathspecs", "checkout-index"]);
+            checkout.push(prefix.clone());
+            checkout.push("--".into());
+            checkout.extend(chunk.iter().map(|(f, _)| os_path(&f.path).into_os_string()));
+            self.git.run_env(src, checkout, env)?;
         }
-        Ok(Labeled::Some)
+        Ok(())
     }
 
     /// Each conflict marker in the staged files at `paths` that neither side of the merge
@@ -2523,28 +2547,56 @@ impl Trees {
             } else {
                 let mut behind = self.still_behind(src, &rec.behind)?;
                 behind.extend(self.left_behind(src)?);
-                let mut tree = self.work_tree(src, &git_dir, &behind)?;
-                let files = self.written_files(src, base, &tree)?;
-                let labeled = self.label_separators(src, &git_dir, base, &tree, &files)?;
-                if let Labeled::TooLarge(path) = labeled {
-                    let most = MAX_LABELED >> 20;
-                    Merged::No(format!(
-                        "the conflict in {path} is in a file over {most} MiB, too large to mark"
-                    ))
+                let unmerged = self.unmerged(src)?;
+                let auto = if unmerged.is_empty() && conflicts.is_empty() {
+                    None
                 } else {
-                    if matches!(labeled, Labeled::Some) {
-                        tree = self.work_tree(src, &git_dir, &behind)?;
+                    match auto_merge(&git_dir)? {
+                        Some(id) => Some(id),
+                        None => {
+                            rec.merging = None;
+                            write_work(dir, rec)?;
+                            return Err(TreeError::Invalid(
+                                "AUTO_MERGE is missing while labeling conflict separators".into(),
+                            ));
+                        }
                     }
-                    let sizes = files.into_iter().flat_map(|f| f.sizes).collect();
-                    rec.behind = behind;
-                    let merging = rec.merging.as_mut().expect("set above");
-                    merging.tree = Some(tree);
-                    merging.sizes = Some(sizes);
-                    if !conflicts.is_empty() {
-                        merging.ignored = ignored;
+                };
+                let files = match &auto {
+                    Some(auto) => self.written_files(src, base, auto, &unmerged)?,
+                    None => vec![],
+                };
+                let labeled = match &auto {
+                    Some(auto) => self.label_separators(src, &git_dir, base, auto, &files)?,
+                    None => Labeled::None,
+                };
+                match labeled {
+                    Labeled::TooLarge(path) => {
+                        let most = MAX_LABELED >> 20;
+                        Merged::No(format!(
+                            "the conflict in {path} is in a file over {most} MiB, too large to mark"
+                        ))
                     }
-                    write_work(dir, rec)?;
-                    return Ok(Merged::Yes);
+                    Labeled::Changed(path) => {
+                        rec.merging = None;
+                        write_work(dir, rec)?;
+                        return Err(TreeError::Invalid(format!(
+                            "the conflicted file {path} changed while labeling conflict separators"
+                        )));
+                    }
+                    Labeled::None | Labeled::Some => {
+                        let tree = self.work_tree(src, &git_dir, &behind)?;
+                        let sizes = files.into_iter().flat_map(|f| f.sizes).collect();
+                        rec.behind = behind;
+                        let merging = rec.merging.as_mut().expect("set above");
+                        merging.tree = Some(tree);
+                        merging.sizes = Some(sizes);
+                        if !conflicts.is_empty() {
+                            merging.ignored = ignored;
+                        }
+                        write_work(dir, rec)?;
+                        return Ok(Merged::Yes);
+                    }
                 }
             }
         };
@@ -3175,6 +3227,11 @@ fn clear_private_indexes(git_dir: &Path) {
             && e.file_type().is_ok_and(|t| t.is_file())
         {
             let _ = std::fs::remove_file(e.path());
+        } else if name.starts_with(PRIVATE_PREFIX)
+            && name.ends_with(".dir")
+            && e.file_type().is_ok_and(|t| t.is_dir())
+        {
+            let _ = std::fs::remove_dir_all(e.path());
         }
     }
 }
@@ -3200,6 +3257,401 @@ fn staging_copy(git_dir: &Path, to: &Path) -> Result<()> {
         let _ = file.set_times(std::fs::FileTimes::new().set_modified(modified));
     }
     Ok(())
+}
+
+/// The tree `AUTO_MERGE` names; `None` when it does not exist.
+fn auto_merge(git_dir: &Path) -> Result<Option<String>> {
+    let p = git_dir.join("AUTO_MERGE");
+    let text = match crate::read_regular(&p) {
+        Ok(t) => t,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(TreeError::io(&p, e)),
+    };
+    let tree = text.trim().to_string();
+    crate::check_head(&tree)
+        .map_err(|_| TreeError::Invalid("AUTO_MERGE holds an invalid tree".into()))?;
+    Ok(Some(tree))
+}
+
+/// Private directories inside `git_dir` for rendering and safely swapping labeled files.
+struct LabelStage {
+    root: PathBuf,
+    expected: PathBuf,
+    labeled: PathBuf,
+    aside: PathBuf,
+}
+
+impl LabelStage {
+    fn new(git_dir: &Path) -> Result<Self> {
+        use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("{PRIVATE_PREFIX}label.{}.{n}.dir", std::process::id());
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let git_fd = open(git_dir, dir_flags, Mode::empty())
+            .map_err(|e| TreeError::io(git_dir, std::io::Error::from(e)))?;
+        let root = git_dir.join(&name);
+        mkdirat(&git_fd, name.as_str(), Mode::RWXU)
+            .map_err(|e| TreeError::io(&root, std::io::Error::from(e)))?;
+        let stage = LabelStage {
+            expected: root.join("expected"),
+            labeled: root.join("labeled"),
+            aside: root.join("aside"),
+            root,
+        };
+        let root_fd = openat(&git_fd, name.as_str(), dir_flags, Mode::empty())
+            .map_err(|e| TreeError::io(&stage.root, std::io::Error::from(e)))?;
+        for (sub, path) in [
+            ("expected", &stage.expected),
+            ("labeled", &stage.labeled),
+            ("aside", &stage.aside),
+        ] {
+            mkdirat(&root_fd, sub, Mode::RWXU)
+                .map_err(|e| TreeError::io(path, std::io::Error::from(e)))?;
+        }
+        Ok(stage)
+    }
+}
+
+impl Drop for LabelStage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Open the parent directory of relative `path` under `root` without following any symlink,
+/// returning `(parent_dir_fd, file_name)`. Returns `Ok(None)` if a component is missing,
+/// not a directory, or a symlink.
+fn open_parent(
+    root: &std::os::fd::OwnedFd,
+    root_path: &Path,
+    path: &[u8],
+) -> Result<Option<(std::os::fd::OwnedFd, std::ffi::OsString)>> {
+    use rustix::{
+        fs::{Mode, OFlags, openat},
+        io::Errno,
+    };
+    let rel = os_path(path);
+    let mut parts = Vec::new();
+    for c in rel.components() {
+        match c {
+            std::path::Component::Normal(name) => parts.push(name),
+            _ => return Ok(None),
+        }
+    }
+    let Some((file_name, dirs)) = parts.split_last() else {
+        return Ok(None);
+    };
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut cur = root.try_clone().map_err(|e| TreeError::io(root_path, e))?;
+    let mut at = root_path.to_path_buf();
+    for dir in dirs {
+        at.push(dir);
+        match openat(&cur, *dir, flags, Mode::empty()) {
+            Ok(next) => cur = next,
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(None),
+            Err(e) => return Err(TreeError::io(&at, std::io::Error::from(e))),
+        }
+    }
+    Ok(Some((cur, file_name.to_os_string())))
+}
+
+/// Whether `name` in `dir` is a regular file whose bytes equal `expected` (never follows
+/// symlinks, never blocks on a FIFO, and never reads past `expected.len() + 1` bytes).
+fn regular_matches(
+    dir: &std::os::fd::OwnedFd,
+    name: &OsStr,
+    path: &Path,
+    expected: &[u8],
+) -> Result<bool> {
+    use rustix::{
+        fs::{AtFlags, FileType, Mode, OFlags, fstat, openat, statat},
+        io::Errno,
+    };
+    use std::io::Read as _;
+    let st = match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(Errno::NOENT) => return Ok(false),
+        Err(e) => return Err(TreeError::io(path, std::io::Error::from(e))),
+    };
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
+        || u64::try_from(st.st_size).ok() != Some(expected.len() as u64)
+    {
+        return Ok(false);
+    }
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = match openat(dir, name, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT | Errno::LOOP | Errno::ISDIR | Errno::NXIO | Errno::OPNOTSUPP) => {
+            return Ok(false);
+        }
+        Err(e) => return Err(TreeError::io(path, std::io::Error::from(e))),
+    };
+    let st = fstat(&fd).map_err(|e| TreeError::io(path, std::io::Error::from(e)))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
+        || u64::try_from(st.st_size).ok() != Some(expected.len() as u64)
+    {
+        return Ok(false);
+    }
+    let mut actual = Vec::with_capacity(expected.len());
+    let limit = expected.len() as u64 + 1;
+    std::fs::File::from(fd)
+        .take(limit)
+        .read_to_end(&mut actual)
+        .map_err(|e| TreeError::io(path, e))?;
+    Ok(actual == expected)
+}
+
+fn read_staged_regular(
+    root: &std::os::fd::OwnedFd,
+    root_path: &Path,
+    path: &[u8],
+) -> Result<Vec<u8>> {
+    use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
+    use std::io::Read as _;
+    let full = root_path.join(os_path(path));
+    let Some((parent, name)) = open_parent(root, root_path, path)? else {
+        return Err(TreeError::Invalid(format!(
+            "staged file missing: {}",
+            whole(path)
+        )));
+    };
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = openat(&parent, name.as_os_str(), flags, Mode::empty())
+        .map_err(|e| TreeError::io(&full, std::io::Error::from(e)))?;
+    let st = fstat(&fd).map_err(|e| TreeError::io(&full, std::io::Error::from(e)))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(TreeError::Invalid(format!(
+            "staged path is not a regular file: {}",
+            whole(path)
+        )));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::from(fd)
+        .read_to_end(&mut bytes)
+        .map_err(|e| TreeError::io(&full, e))?;
+    Ok(bytes)
+}
+
+struct SwapItem<'a> {
+    path: &'a [u8],
+    src_parent: std::os::fd::OwnedFd,
+    name: std::ffi::OsString,
+    labeled_parent: std::os::fd::OwnedFd,
+    expected: Vec<u8>,
+    aside_name: String,
+    moved_aside: bool,
+    placed: Option<rustix::fs::Stat>,
+}
+
+struct LabelSwap<'a> {
+    src: &'a Path,
+    stage: &'a LabelStage,
+    aside_fd: std::os::fd::OwnedFd,
+    items: Vec<SwapItem<'a>>,
+    committed: bool,
+}
+
+impl Drop for LabelSwap<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        use rustix::fs::{AtFlags, RenameFlags, renameat, renameat_with, statat};
+        for item in self.items.iter_mut().rev() {
+            if !item.moved_aside {
+                continue;
+            }
+            if let Some(placed_stat) = &item.placed {
+                // Only replace the worktree entry if it is still the exact labeled inode we placed.
+                let still_ours = statat(
+                    &item.src_parent,
+                    item.name.as_os_str(),
+                    AtFlags::SYMLINK_NOFOLLOW,
+                )
+                .is_ok_and(|st| st.st_dev == placed_stat.st_dev && st.st_ino == placed_stat.st_ino);
+                if still_ours {
+                    let _ = renameat(
+                        &self.aside_fd,
+                        item.aside_name.as_str(),
+                        &item.src_parent,
+                        item.name.as_os_str(),
+                    );
+                }
+            } else {
+                // Slot was left vacant by move-aside: never overwrite anything new that arrived.
+                let _ = renameat_with(
+                    &self.aside_fd,
+                    item.aside_name.as_str(),
+                    &item.src_parent,
+                    item.name.as_os_str(),
+                    RenameFlags::NOREPLACE,
+                );
+            }
+            item.moved_aside = false;
+            item.placed = None;
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwapPoint<'a> {
+    BeforeMove(&'a [u8]),
+    BeforePlace(&'a [u8]),
+    AfterPlace(&'a [u8]),
+}
+
+#[cfg(test)]
+thread_local! {
+    static ON_SWAP: std::cell::RefCell<Option<Box<dyn FnMut(SwapPoint<'_>)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn swap_point(point: SwapPoint<'_>) {
+    ON_SWAP.with(|hook| {
+        if let Some(f) = hook.borrow_mut().as_mut() {
+            f(point);
+        }
+    });
+}
+
+/// Replace each path in `src` with its rendered labeled file in `stage.labeled` only if
+/// the checkout copy is a regular file with no symlink ancestors whose bytes still match
+/// `stage.expected`. Any concurrent edit is preserved without overwriting (hgl-ai#5681).
+fn replace_labeled_files(src: &Path, stage: &LabelStage, paths: &[&[u8]]) -> Result<Labeled> {
+    use rustix::{
+        fs::{AtFlags, Mode, OFlags, RenameFlags, open, renameat_with, statat, unlinkat},
+        io::Errno,
+    };
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let src_fd = open(src, dir_flags, Mode::empty())
+        .map_err(|e| TreeError::io(src, std::io::Error::from(e)))?;
+    let expected_fd = open(&stage.expected, dir_flags, Mode::empty())
+        .map_err(|e| TreeError::io(&stage.expected, std::io::Error::from(e)))?;
+    let labeled_fd = open(&stage.labeled, dir_flags, Mode::empty())
+        .map_err(|e| TreeError::io(&stage.labeled, std::io::Error::from(e)))?;
+    let aside_fd = open(&stage.aside, dir_flags, Mode::empty())
+        .map_err(|e| TreeError::io(&stage.aside, std::io::Error::from(e)))?;
+
+    let mut swap = LabelSwap {
+        src,
+        stage,
+        aside_fd,
+        items: Vec::with_capacity(paths.len()),
+        committed: false,
+    };
+
+    // Phase 1: Open every parent without following symlinks and verify every worktree copy
+    // still matches `AUTO_MERGE` before moving anything.
+    for (idx, &path) in paths.iter().enumerate() {
+        let expected = read_staged_regular(&expected_fd, &stage.expected, path)?;
+        let Some((src_parent, name)) = open_parent(&src_fd, src, path)? else {
+            return Ok(Labeled::Changed(whole(path)));
+        };
+        let full = src.join(os_path(path));
+        if !regular_matches(&src_parent, name.as_os_str(), &full, &expected)? {
+            return Ok(Labeled::Changed(whole(path)));
+        }
+        let Some((labeled_parent, _)) = open_parent(&labeled_fd, &stage.labeled, path)? else {
+            return Err(TreeError::Invalid(format!(
+                "labeled file missing: {}",
+                whole(path)
+            )));
+        };
+        swap.items.push(SwapItem {
+            path,
+            src_parent,
+            name,
+            labeled_parent,
+            expected,
+            aside_name: idx.to_string(),
+            moved_aside: false,
+            placed: None,
+        });
+    }
+
+    // Phase 2: Move each worktree file aside and verify the moved inode still matches `AUTO_MERGE`.
+    for item in &mut swap.items {
+        #[cfg(test)]
+        swap_point(SwapPoint::BeforeMove(item.path));
+        let moved = renameat_with(
+            &item.src_parent,
+            item.name.as_os_str(),
+            &swap.aside_fd,
+            item.aside_name.as_str(),
+            RenameFlags::NOREPLACE,
+        );
+        match moved {
+            Ok(()) => item.moved_aside = true,
+            Err(Errno::NOENT) => return Ok(Labeled::Changed(whole(item.path))),
+            Err(e) => {
+                let full = swap.src.join(os_path(item.path));
+                return Err(TreeError::io(&full, std::io::Error::from(e)));
+            }
+        }
+        let aside_path = swap.stage.aside.join(&item.aside_name);
+        if !regular_matches(
+            &swap.aside_fd,
+            OsStr::new(&item.aside_name),
+            &aside_path,
+            &item.expected,
+        )? {
+            return Ok(Labeled::Changed(whole(item.path)));
+        }
+    }
+
+    // Phase 3: Place each labeled file without overwriting anything new in the vacant slot.
+    for item in &mut swap.items {
+        #[cfg(test)]
+        swap_point(SwapPoint::BeforePlace(item.path));
+        let labeled_path = swap.stage.labeled.join(os_path(item.path));
+        let labeled_stat = statat(
+            &item.labeled_parent,
+            item.name.as_os_str(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(|e| TreeError::io(&labeled_path, std::io::Error::from(e)))?;
+        let placed = renameat_with(
+            &item.labeled_parent,
+            item.name.as_os_str(),
+            &item.src_parent,
+            item.name.as_os_str(),
+            RenameFlags::NOREPLACE,
+        );
+        match placed {
+            Ok(()) => item.placed = Some(labeled_stat),
+            Err(Errno::EXIST) => return Ok(Labeled::Changed(whole(item.path))),
+            Err(e) => {
+                let full = swap.src.join(os_path(item.path));
+                return Err(TreeError::io(&full, std::io::Error::from(e)));
+            }
+        }
+    }
+
+    // Phase 4: Re-verify every moved-aside inode in case an open-fd writer modified it
+    // between Phase 2 and Phase 3.
+    for item in &swap.items {
+        #[cfg(test)]
+        swap_point(SwapPoint::AfterPlace(item.path));
+        let aside_path = swap.stage.aside.join(&item.aside_name);
+        if !regular_matches(
+            &swap.aside_fd,
+            OsStr::new(&item.aside_name),
+            &aside_path,
+            &item.expected,
+        )? {
+            return Ok(Labeled::Changed(whole(item.path)));
+        }
+    }
+
+    // Phase 5: Every file was untouched and safely replaced; discard the aside copies.
+    swap.committed = true;
+    for item in &swap.items {
+        let _ = unlinkat(&swap.aside_fd, item.aside_name.as_str(), AtFlags::empty());
+    }
+    Ok(Labeled::Some)
 }
 
 /// The commits `MERGE_HEAD` names; `None` with no merge in progress.
@@ -3295,12 +3747,15 @@ struct Written {
 }
 
 /// What came of labeling the separators of a merge.
+#[derive(Debug, PartialEq, Eq)]
 enum Labeled {
     /// There was none.
     None,
     Some,
     /// This file, or a side of it, is over [`MAX_LABELED`].
     TooLarge(String),
+    /// This conflicted file no longer matched the merge output on disk, so it was not overwritten.
+    Changed(String),
 }
 
 /// The lines of a text, each without its end.
