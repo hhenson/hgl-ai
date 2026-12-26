@@ -2934,7 +2934,8 @@ fn only_a_local_pr_build_takes_its_comparison_base_from_the_trigger() {
 /// The shown wait stays while a step of another group starts beside it.
 #[test]
 fn a_backfill_leaves_the_shown_wait_in_place() {
-    let host = super::admission::Host::new(12 << 30, 32, true);
+    let mut host = super::admission::Host::new(12 << 30, 32, true);
+    let _time = host.script_clock();
     let peer = host.build().client(|| {});
     let held = std::sync::Mutex::new(peer.take(8 << 30, false));
     let steps = [
@@ -2976,7 +2977,8 @@ fn a_backfill_leaves_the_shown_wait_in_place() {
 #[test]
 fn a_backfill_shows_the_wait_that_it_passes() {
     for (group, shown) in [(Some("lint"), Some("large")), (None, None)] {
-        let host = super::admission::Host::new(12 << 30, 32, true);
+        let mut host = super::admission::Host::new(12 << 30, 32, true);
+        let _time = host.script_clock();
         let peer = host.build().client(|| {});
         let mut held = peer.take(8 << 30, false);
         let build = pooled_build(&host, &[("large", 8, None), ("small", 1, group)]);
