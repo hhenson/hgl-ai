@@ -6,6 +6,21 @@ const BUILT: &str = "evt.builder.built.v2";
 const RUN: &str = "req.tester.run.v1";
 const RECORD: &str = "doc.tester.run.v2";
 
+async fn handled_places(service: &mut Running, places: &[Place]) -> Vec<Handled> {
+    let last = places.last().expect("expected at least one place");
+    let status = service
+        .wait(|s| s.handled.iter().any(|(at, _, _)| at == last) || s.stuck.is_some())
+        .await;
+    assert_eq!(status.stuck, None);
+    places
+        .iter()
+        .map(|place| {
+            let mut all = status.handled.iter();
+            all.find(|(at, _, _)| at == place).unwrap().2.clone()
+        })
+        .collect()
+}
+
 fn worker_seat(role: &str, repo: &str) -> Value {
     json!({"kind":"worker","role":role,"repo":repo,"issue":7})
 }
@@ -412,18 +427,7 @@ async fn an_event_with_other_or_unusable_tests_starts_no_run() {
         }
         places.push(p.give_raw(BUILT, &built).unwrap());
     }
-    let last = places.last().unwrap();
-    let status = service
-        .wait(|s| s.handled.iter().any(|(at, _, _)| at == last) || s.stuck.is_some())
-        .await;
-    assert_eq!(status.stuck, None);
-    let handled: Vec<_> = places
-        .iter()
-        .map(|place| {
-            let mut all = status.handled.iter();
-            all.find(|(at, _, _)| at == place).unwrap().2.clone()
-        })
-        .collect();
+    let handled = handled_places(&mut service, &places).await;
     let refused = |why: &str| Handled::Refused(why.into());
     let other = refused("build was asked for other tests");
     let unusable = refused("invalid named tests");
@@ -493,18 +497,10 @@ async fn an_event_for_another_task_starts_no_run() {
     wrong["body"]["repo"] = "other".into();
     places.push(p.give_raw(BUILT, &wrong).unwrap());
     places.push(p.give_raw(BUILT, &good).unwrap());
-    let last = places.last().unwrap();
-    let status = service
-        .wait(|s| s.handled.iter().any(|(at, _, _)| at == last) || s.stuck.is_some())
-        .await;
-    assert_eq!(status.stuck, None);
-    let of = |place: &Place| {
-        let mut all = status.handled.iter();
-        all.find(|(at, _, _)| at == place).unwrap().2.clone()
-    };
+    let handled = handled_places(&mut service, &places).await;
     let other = Handled::Refused("build is for another task".into());
     assert_eq!(
-        places.iter().map(of).collect::<Vec<_>>(),
+        handled,
         [
             other.clone(),
             other.clone(),
@@ -553,18 +549,10 @@ async fn an_event_that_restates_its_build_wrongly_leaves_its_run_id_free() {
         places.push(p.give_raw(BUILT, &wrong).unwrap());
     }
     places.push(p.give_raw(BUILT, &good).unwrap());
-    let last = places.last().unwrap();
-    let status = service
-        .wait(|s| s.handled.iter().any(|(at, _, _)| at == last) || s.stuck.is_some())
-        .await;
-    assert_eq!(status.stuck, None);
-    let of = |place: &Place| {
-        let mut all = status.handled.iter();
-        all.find(|(at, _, _)| at == place).unwrap().2.clone()
-    };
+    let handled = handled_places(&mut service, &places).await;
     let refused = |why: &str| Handled::Refused(why.into());
     assert_eq!(
-        places.iter().map(of).collect::<Vec<_>>(),
+        handled,
         [
             refused("build is of another tree"),
             refused("build leaves out other steps than its event says"),
@@ -597,19 +585,13 @@ async fn an_event_with_a_seat_that_cannot_ask_holds_up_no_later_one() {
     wrong["body"]["notify"] = "seat-a".into();
     let first = p.give_raw("evt.builder.built.v1", &wrong).unwrap();
     let next = p.give_raw("evt.builder.built.v1", &built).unwrap();
-    let status = service
-        .wait(|s| s.handled.iter().any(|(at, _, _)| at == &next) || s.stuck.is_some())
-        .await;
-    assert_eq!(status.stuck, None);
-    let of = |place: &Place| {
-        let mut all = status.handled.iter();
-        all.find(|(at, _, _)| at == place).unwrap().2.clone()
-    };
     assert_eq!(
-        of(&first),
-        Handled::Refused("no seat asks for this run".into())
+        handled_places(&mut service, &[first, next]).await,
+        [
+            Handled::Refused("no seat asks for this run".into()),
+            Handled::Done,
+        ]
     );
-    assert_eq!(of(&next), Handled::Done);
     w.drained().await;
     assert_eq!(events(&p, "evt.tester.verdict").len(), 1);
     service.stop().await.unwrap();
@@ -929,20 +911,9 @@ async fn an_event_too_large_for_a_run_is_refused_and_the_next_one_runs() {
         places.push(p.give_raw(contract, &large).unwrap());
     }
     places.push(p.give_raw("evt.builder.built.v1", &built).unwrap());
-    let last = places.last().unwrap();
-    let status = service
-        .wait(|s| s.handled.iter().any(|(at, _, _)| at == last) || s.stuck.is_some())
-        .await;
-    assert_eq!(status.stuck, None);
-    let of = |place: &Place| {
-        let mut all = status.handled.iter();
-        all.find(|(at, _, _)| at == place).unwrap().2.clone()
-    };
+    let handled = handled_places(&mut service, &places).await;
     let large = Handled::Refused("test request leaves no space for results".into());
-    assert_eq!(
-        places.iter().map(of).collect::<Vec<_>>(),
-        [large.clone(), large, Handled::Done]
-    );
+    assert_eq!(handled, [large.clone(), large, Handled::Done]);
     w.drained().await;
     assert_eq!(events(&p, "evt.tester.verdict").len(), 1);
     let h = p.connect("tester");
