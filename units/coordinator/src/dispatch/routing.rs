@@ -1073,8 +1073,16 @@ impl Handling<'_> {
             let check = |main, carry| {
                 let (row, landing) = (&j.row, &self.landing);
                 let after = row.routing.signoff_after(visit.as_ref());
-                row.proofs
-                    .check(task, c, &row.review, &pool, landing, main, carry, after)
+                row.proofs.check(
+                    task,
+                    c,
+                    &row.review,
+                    (&rules, &snapshot),
+                    landing,
+                    main,
+                    carry,
+                    after,
+                )
             };
             let denied = j.row.routing.denied(visit.as_ref());
             // The lander names `main` only for an ask, and the first ask needs

@@ -278,42 +278,50 @@ async fn a_landing_reaches_only_the_seats_that_have_no_note_yet() {
 
 #[tokio::test]
 async fn a_corrected_end_honors_an_expired_close_kept_by_the_bridge() {
-    let (p, _, ctx, _) = setup_route(19, true, false).await;
-    seats(&p).await;
-    play(&ctx, &pull(20, 40, "pull-request-closed")).await;
-    let d = Dispatch {
-        notes: Arc::new(Unsaid),
-        ..service()
-    };
-    let cut = d.handle(&ctx, &issue(21, "issue-closed")).await;
-    assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
-    let first = all(&p, "note.closed").pop().unwrap();
-    let to = first.env.recipient().unwrap();
-    let recipient = to.key().unwrap();
-    let key = format!("doc.bridge.seat.{recipient}");
-    let host = if serde_json::to_value(&to).unwrap() == worker("impl", "demo", 12) {
-        "bridge.host-a"
-    } else {
-        "bridge.host-b"
-    };
-    revise(&p, host, &key, |d| {
-        d["closing"] = json!({"seq":first.place.seq,"note":first.env.id,
-            "at":"20261220T100000Z","message":first.to_json()});
-    })
-    .await;
-    p.hub.remove(&first.place);
-    let landed = landed(23, Some(12), Some(40));
-    for _ in 0..2 {
-        play(&ctx, &landed).await;
+    for active in [false, true] {
+        let (p, _, ctx, _) = setup_route(19, true, false).await;
+        seats(&p).await;
+        play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+        let d = Dispatch {
+            notes: Arc::new(Unsaid),
+            ..service()
+        };
+        let cut = d.handle(&ctx, &issue(21, "issue-closed")).await;
+        assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+        let first = all(&p, "note.closed").pop().unwrap();
+        let to = first.env.recipient().unwrap();
+        let recipient = to.key().unwrap();
+        let key = format!("doc.bridge.seat.{recipient}");
+        let host = if serde_json::to_value(&to).unwrap() == worker("impl", "demo", 12) {
+            "bridge.host-a"
+        } else {
+            "bridge.host-b"
+        };
+        revise(&p, host, &key, |d| {
+            if active {
+                d["turn"] = json!({"id":"20261220T100000Z-close",
+                    "notes":[first.env.id],"ends_task":first.place.seq,
+                    "closing_note":first.to_json()});
+            } else {
+                d["closing"] = json!({"seq":first.place.seq,"note":first.env.id,
+                    "at":"20261220T100000Z","message":first.to_json()});
+            }
+        })
+        .await;
+        p.hub.remove(&first.place);
+        let landed = landed(23, Some(12), Some(40));
+        for _ in 0..2 {
+            play(&ctx, &landed).await;
+        }
+        assert!(all(&p, "note.closed").is_empty());
+        let mut expected = sorted(&own());
+        expected.retain(|seat| *seat != recipient);
+        assert_eq!(told(&p, "note.landed"), expected);
+        let closed = decisions(&p, "closed");
+        let corrected = decisions(&p, "landed");
+        assert_eq!(corrected.len(), 1);
+        assert_eq!(corrected[0].body["supersedes"], closed[0].env.id);
     }
-    assert!(all(&p, "note.closed").is_empty());
-    let mut expected = sorted(&own());
-    expected.retain(|seat| *seat != recipient);
-    assert_eq!(told(&p, "note.landed"), expected);
-    let closed = decisions(&p, "closed");
-    let corrected = decisions(&p, "landed");
-    assert_eq!(corrected.len(), 1);
-    assert_eq!(corrected[0].body["supersedes"], closed[0].env.id);
 }
 
 #[tokio::test]

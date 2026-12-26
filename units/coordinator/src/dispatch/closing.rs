@@ -283,20 +283,28 @@ async fn kept_close(hub: &dyn Hub, seat: &Seat, draft: &Draft) -> Result<bool> {
     let Some(doc) = hub.doc_get(&doc_key(seat)?).await? else {
         return Ok(false);
     };
-    let close = &doc.value["closing"];
-    let Some(seq) = close["seq"].as_u64() else {
-        return Ok(false);
-    };
-    if seq == 0 || close["note"].as_str() != draft.id.as_deref() {
-        return Ok(false);
+    let kept = &doc.value;
+    let active = &kept["turn"];
+    let waiting = &kept["closing"];
+    let notes = [
+        (&active["ends_task"], &active["closing_note"]),
+        (&waiting["seq"], &waiting["message"]),
+    ];
+    for (seq, message) in notes {
+        let Some(seq) = seq.as_u64().filter(|&n| n > 0) else {
+            continue;
+        };
+        let Ok(note) = Message::decode(
+            &serde_json::to_vec(message)?,
+            Place::new(hgl_ai_kit::hub::NOTES, seq),
+        ) else {
+            continue;
+        };
+        if routing::matches_draft(hub, &note, draft, Some(seat)) {
+            return Ok(true);
+        }
     }
-    let Ok(note) = Message::decode(
-        &serde_json::to_vec(&close["message"])?,
-        Place::new(hgl_ai_kit::hub::NOTES, seq),
-    ) else {
-        return Ok(false);
-    };
-    Ok(routing::matches_draft(hub, &note, draft, Some(seat)))
+    Ok(false)
 }
 
 impl Closing {

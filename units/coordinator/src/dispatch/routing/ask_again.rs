@@ -262,12 +262,37 @@ impl Handling<'_> {
                 .newest_request(worker, &order.intent.head, order.visit)
         });
         notes.extend(sent);
+        let answers = row.answers(&order.intent, &notes, &worker.seat());
+        if by.seat.is_some() && answers > 0 && row.routing.landed.is_none() {
+            let rules = rules(hub).await?;
+            let candidate = row.review.current(&row.task, &rules, &self.landing);
+            if let Some(c) = candidate.and_then(|c| c.choice.ok()) {
+                let mut snapshot = s.clone();
+                row.restore_review_proofs(&mut snapshot);
+                let main = super::newest_main(hub, &row.task.repo).await?;
+                let main = main.as_ref().map(|(_, head)| head.as_str());
+                let after = row.routing.signoff_after(row.review.visit().as_ref());
+                let checked = row.proofs.check(
+                    &row.task,
+                    &c,
+                    &row.review,
+                    (&rules, &snapshot),
+                    &self.landing,
+                    main,
+                    None,
+                    after,
+                );
+                if checked.is_ok_and(|f| f.clean_for(&notes, &rules, &self.tuning.get())) {
+                    return refused("the reviewer has already answered the request cleanly".into());
+                }
+            }
+        }
         let held = crate::dispatch::step::held(hub, worker, binding).await?;
         let waits = crate::question::aside(&row.asks_owner(hub, &self.reading).await?);
         Ok(Ok(order.again(Again {
             by,
             set_aside: held.into_iter().chain(waits).collect(),
-            answers: row.answers(&order.intent, &notes, &worker.seat()),
+            answers,
             notes,
         })))
     }
