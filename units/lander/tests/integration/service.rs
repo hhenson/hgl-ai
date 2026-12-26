@@ -669,6 +669,9 @@ async fn answer_gate(
     if built["unit"] == "release" {
         built["packed"] = json!([]);
     }
+    if m.body["unit"] == "repository" && matches!(work, Work::BuildFails | Work::TestsFail) {
+        built["compared"] = m.body["base"].clone();
+    }
     if work == Work::BuildFails {
         built["status"] = json!("fail");
         built["steps"][0]["status"] = json!("fail");

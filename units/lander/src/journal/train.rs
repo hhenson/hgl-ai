@@ -170,6 +170,48 @@ fn combined(evidence: Vec<attempt::Evidence>) -> Result<attempt::Bounds> {
 }
 
 impl Journal {
+    /// The next probe or the one refusal and the retirement of the old
+    /// requests are a single fenced write. On a crash, state_refusal
+    /// finishes publication before the survivors can form another gate.
+    pub(crate) async fn narrow_train(
+        &mut self,
+        gate: &TrainGate,
+        decision: Result<Search, (&LandAsk, Value)>,
+    ) -> Result<()> {
+        ensure!(
+            self.train_gate() == Some(gate)
+                && self.train().starts_with(&gate.members)
+                && self.kept.refusal.is_none()
+                && !self.outstanding(),
+            "train changed during failure isolation"
+        );
+        let mut kept = self.kept.clone();
+        let mut next = gate.clone();
+        match decision {
+            Ok(search) => next.search = Some(search),
+            Err((ask, body)) => {
+                self.queue().refusable(ask)?;
+                ensure!(
+                    gate.members
+                        .iter()
+                        .any(|m| m.request == ask.request && m.staged.head == ask.head),
+                    "refusal is outside the failed train"
+                );
+                kept.refusal = Some(Refusal {
+                    ask: ask.clone(),
+                    body,
+                });
+                // Keep the original group pinned while it is restacked.
+                next.search = None;
+            }
+        }
+        kept.train_gate = Some(next);
+        kept.train_answers.clear();
+        kept.train_jobs.clear();
+        self.save(kept).await?;
+        self.state_refusal().await
+    }
+
     /// The activation path stays closed. Integration tests exercise this
     /// with the same lease, receiver questions and recovery as singles.
     pub(crate) async fn dispatch_train(
@@ -192,7 +234,8 @@ impl Journal {
             UNSETTLED
         );
         ensure!(
-            checks.len() == members.len()
+            work.gate.search.is_none()
+                && checks.len() == members.len()
                 && self.train_gate() == Some(&work.gate)
                 && self.train().starts_with(members)
                 && work.unit.platforms == work.gate.platforms,

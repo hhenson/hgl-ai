@@ -2,6 +2,15 @@
 //! Only the integration tier selects this path.
 use super::*;
 use crate::journal::{Admission, MemberCheck, TrainGate, TrainWork};
+
+mod isolate;
+
+enum Progress {
+    Waiting,
+    /// An empty list is a passing diagnostic prefix.
+    Narrow(Vec<plan::TrainFailure>),
+    Passed(Box<TrainWork>),
+}
 use crate::landing::lander_identity;
 
 #[derive(Default)]
@@ -13,6 +22,7 @@ pub(super) struct Train {
     active: usize,
     passed: bool,
     draining: Option<String>,
+    isolating: Option<String>,
 }
 
 impl Train {
@@ -113,6 +123,8 @@ impl Train {
                     format!("waiting for the earlier gate on {old} to finish"),
                 ),
             );
+        } else if let Some(why) = &self.isolating {
+            standing.replace(5, on(5, why));
         } else if self.active > 0 {
             let why = if index >= self.active {
                 "waiting for the preceding train to land"
@@ -188,7 +200,7 @@ impl Lander {
                 journal.train_answers().clone(),
             )
         };
-        let mut plan = None;
+        let mut plans = Vec::new();
         let mut candidates = Vec::new();
         let pinned = active
             .iter()
@@ -221,7 +233,7 @@ impl Lander {
                     let remote = lane.remotes.as_ref().context("no Git remotes")?;
                     match train.plan(&remote.ws, &judged, ask).await {
                         Ok(next) => {
-                            plan = Some(next);
+                            plans.push(next);
                             candidates.push(Candidate {
                                 ask,
                                 answered,
@@ -260,10 +272,26 @@ impl Lander {
         }
 
         let train = lane.train.as_mut().expect("preview");
-        let gate = plan.as_ref().map(|plan| TrainGate {
+        let mut gate = plans.last().map(|plan| TrainGate {
             members: ready.iter().take(candidates.len()).cloned().collect(),
             platforms: plan.platforms.clone(),
+            search: None,
         });
+        // Rejudge the entire group. Any changed visit, parent, plan or
+        // member discards the search once the running work has finished.
+        if let (Some(old), Some(next)) = (&active, &mut gate)
+            && old.members == next.members
+            && old.platforms == next.platforms
+            && let Some(search) = &old.search
+        {
+            next.search = Some(search.clone());
+            train.isolating = Some(format!(
+                "isolating {}: testing the first {} of {} members",
+                search.failure,
+                old.width(),
+                old.members.len()
+            ));
+        }
         if let Some(old) = active.as_ref().filter(|old| gate.as_ref() != Some(*old)) {
             let withdrawn = old.members.iter().any(|m| {
                 !asks.iter().any(|(ask, _)| ask.request == m.request)
@@ -277,14 +305,15 @@ impl Lander {
             if withdrawn {
                 self.keep_lease(&lane.repo, r, s).await?;
             }
-            let stop = withdrawn.then(|| (replacement.as_str(), seconds(s.figures.ask_seconds)));
+            let reason = format!("ended: replaced by {replacement}");
+            let stop = withdrawn.then(|| (reason.as_str(), seconds(s.figures.ask_seconds)));
             if !self
                 .cancellations
                 .train_ended(self.hub.as_ref(), &lane.repo, old, &jobs, &answers, stop)
                 .await?
             {
                 train.draining = Some(old.tip().merge.clone());
-                plan = None;
+                plans.clear();
             }
         }
         if let Some(gate) = &gate {
@@ -321,18 +350,36 @@ impl Lander {
         journal.save_train(ready, saved).await?;
         let answers = journal.train_answers().clone();
         drop(slot);
-        if let (Some(plan), Some(gate)) = (plan, gate) {
+        if let Some(gate) = gate.filter(|_| !plans.is_empty()) {
             let remote = lane.remotes.as_ref().context("no Git remotes")?;
-            let view = &candidates.last().context("missing train evidence")?.view;
-            let work = self
+            let index = gate.width() - 1;
+            let view = &candidates[index].view;
+            let plan = plans.swap_remove(index);
+            ensure!(
+                plan.platforms == gate.platforms,
+                "different probe platforms"
+            );
+            match self
                 .train_gate(s, r, remote, &gate, plan, view, &answers)
-                .await?;
-            train.passed = work.is_some();
-            if train.dispatch
-                && let Some(work) = work
+                .await?
             {
-                let mark = lane.mark.take().context("no train mark")?;
-                return Box::pin(self.land_train(s, r, remote, mark, work, &candidates)).await;
+                Progress::Waiting => {}
+                Progress::Passed(work) => {
+                    train.passed = true;
+                    if train.dispatch {
+                        let mark = lane.mark.take().context("no train mark")?;
+                        return Box::pin(self.land_train(s, r, remote, mark, *work, &candidates))
+                            .await;
+                    }
+                }
+                Progress::Narrow(failed) => {
+                    if self
+                        .isolate(s, r, remote, &gate, train, &candidates, failed)
+                        .await?
+                    {
+                        return Ok(());
+                    }
+                }
             }
         }
         for (ask, place, mut judged) in statuses {
@@ -411,7 +458,7 @@ impl Lander {
         mut tip: Tip,
         view: &View,
         asked: &plan::Asked,
-    ) -> Result<Option<TrainWork>> {
+    ) -> Result<Progress> {
         let originals =
             complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
         let after = active.after();
@@ -433,23 +480,49 @@ impl Lander {
         let mut requests = Vec::new();
         let mut passes = Vec::new();
         ensure!(!active.platforms.is_empty(), "no train platforms");
+        let mut failures = Vec::new();
+        let mut error = None;
         for platform in &active.platforms {
-            match gate.train_state(self.hub.as_ref(), platform).await? {
+            let state = match gate.train_state(self.hub.as_ref(), platform).await {
+                Ok(state) => state,
+                Err(e) => {
+                    match e.downcast::<plan::TrainFailure>() {
+                        Ok(failure) => failures.push(failure),
+                        Err(e) => error = Some(e),
+                    }
+                    continue;
+                }
+            };
+            match state {
                 Ok(pass) => passes.push(pass),
                 Err(State::Open(draft) | State::Unheard(draft)) => requests.push(*draft),
                 Err(State::Held(_) | State::Building(_) | State::Testing(_)) => {}
                 Err(State::Pass(_)) => anyhow::bail!("missing train pass revisions"),
             }
         }
+        if !failures.is_empty() {
+            // A stopped sibling can have a not-run answer on restart.
+            // Always follow the proven failure, regardless of platform order.
+            return Ok(Progress::Narrow(failures));
+        }
+        if let Some(e) = error {
+            return Err(e);
+        }
         if requests.is_empty() {
-            return Ok((passes.len() == active.platforms.len()).then(|| TrainWork {
+            if passes.len() != active.platforms.len() {
+                return Ok(Progress::Waiting);
+            }
+            if active.search.is_some() {
+                return Ok(Progress::Narrow(Vec::new()));
+            }
+            return Ok(Progress::Passed(Box::new(TrainWork {
                 gate: active.clone(),
                 unit: GateUnit {
                     unit: plan::REPOSITORY.into(),
                     platforms: active.platforms.clone(),
                 },
                 passes,
-            }));
+            })));
         }
         let head = &tip.ask.head;
         let name = crate::landing::ahead_ref(head);
@@ -493,7 +566,7 @@ impl Lander {
         if let Some(e) = error {
             return Err(e);
         }
-        Ok(None)
+        Ok(Progress::Waiting)
     }
 }
 

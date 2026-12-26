@@ -826,6 +826,158 @@ mod train {
         caught_up(run).await
     }
 
+    async fn failed_tip(run: &Run, tip: &Staged, work: Work) -> Result<Vec<Message>> {
+        let requests: Vec<_> = stated(&run.hub, GATE)
+            .into_iter()
+            .filter(|m| m.body["head"] == tip.merge)
+            .collect();
+        assert_eq!(requests.len(), 2);
+        for m in &requests {
+            answer_gate(
+                run.fleet.hub("builder").as_ref(),
+                run.fleet.hub("tester").as_ref(),
+                work,
+                m,
+                m.body["id"].as_str().unwrap(),
+                &tip.tree,
+            )
+            .await?;
+        }
+        caught_up(run).await?;
+        Ok(requests)
+    }
+
+    #[tokio::test]
+    async fn named_failure_returns_only_the_third_and_lands_four_in_two_gates() -> Result<()> {
+        let (run, later) = repository(
+            &[
+                "src/a",
+                "src/b",
+                "crates/compile/src/lib.rs",
+                "src/d",
+                "src/e",
+                "src/f",
+            ],
+            5,
+        )
+        .await?;
+        let (members, _) = run.lander.preview_train_gate("demo").await?;
+        assert_eq!(members.len(), 5);
+        let requests = stated(&run.hub, GATE);
+        let failed = &requests[1];
+        let id = failed.body["id"].as_str().unwrap();
+        let builder = run.fleet.hub("builder");
+        answer_gate(
+            builder.as_ref(),
+            run.fleet.hub("tester").as_ref(),
+            Work::BuildFails,
+            failed,
+            id,
+            &members[4].tree,
+        )
+        .await?;
+        caught_up(&run).await?;
+        assert!(!run.lander.exercise_train("demo").await?);
+        assert!(stated(&run.hub, REFUSED).is_empty());
+        let sibling = requests[0].body["id"].as_str().unwrap();
+        assert!(
+            builder
+                .doc_get(&format!("doc.lander.cancel.{sibling}"))
+                .await?
+                .is_some()
+        );
+        let key = format!("doc.builder.build.{sibling}");
+        let mut doc = builder.doc_get(&key).await?.unwrap();
+        doc.value["status"] = json!("stopped");
+        builder.doc_update(&key, doc.value, doc.revision).await?;
+        answer_gate(
+            builder.as_ref(),
+            run.fleet.hub("tester").as_ref(),
+            Work::NotRun,
+            &requests[0],
+            sibling,
+            &members[4].tree,
+        )
+        .await?;
+        for ask in later {
+            assert_eq!(
+                run.fleet.ask("coordinator", ask).await?.state,
+                Said::Accepted
+            );
+        }
+        let run = run.restarted().await?;
+        caught_up(&run).await?;
+        assert!(!run.lander.exercise_train("demo").await?);
+        let refusals = stated(&run.hub, REFUSED);
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(refusals[0].body["request"], "land-36");
+        assert_eq!(refusals[0].body["failure"], "build_failed");
+        assert!(refusals[0].body["line"].as_str().unwrap().contains(id));
+        assert_eq!(
+            refusals[0].env.about.as_ref().unwrap().head.as_ref(),
+            Some(&members[2].head)
+        );
+        let run = run.restarted().await?;
+        caught_up(&run).await?;
+        let (rest, _) = run.lander.preview_train_gate("demo").await?;
+        assert_eq!(
+            rest.iter().map(|m| m.pr).collect::<Vec<_>>(),
+            [34, 35, 37, 38, 39]
+        );
+        pass_tip(&run, &rest[3]).await?;
+        assert!(run.lander.exercise_train("demo").await?);
+        assert_eq!(landings(&run.hub), [34, 35, 37, 38]);
+        assert_eq!(run.fleet.asks().await?[0]["pr"], 39);
+        assert_eq!(stated(&run.hub, GATE).len(), 4);
+        assert_eq!(stated(&run.hub, REFUSED).len(), 1);
+        assert_eq!(attempts(&run.fleet.rig.primary).len(), 1);
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ambiguous_failure_halves_across_restarts_without_pushing_a_probe() -> Result<()> {
+        let (run, _) = repository(&["src/a", "src/b", "src/c", "src/d", "src/e"], 5).await?;
+        let (all, _) = run.lander.preview_train_gate("demo").await?;
+        failed_tip(&run, &all[4], Work::BuildFails).await?;
+        assert!(!run.lander.exercise_train("demo").await?);
+        let run = run.restarted().await?;
+        caught_up(&run).await?;
+        assert!(!run.lander.exercise_train("demo").await?);
+        assert_eq!(stated(&run.hub, GATE).len(), 4);
+        failed_tip(&run, &all[1], Work::TestsFail).await?;
+        let verdicts = stated(&run.hub, "evt.tester.verdict");
+        assert!(!run.lander.exercise_train("demo").await?);
+        let run = run.restarted().await?;
+        caught_up(&run).await?;
+        assert!(!run.lander.exercise_train("demo").await?);
+        assert_eq!(stated(&run.hub, GATE).len(), 6);
+        assert!(stated(&run.hub, REFUSED).is_empty());
+        pass_tip(&run, &all[0]).await?;
+        let run = run.restarted().await?;
+        caught_up(&run).await?;
+        assert!(!run.lander.exercise_train("demo").await?);
+        assert_eq!(run.fleet.on(MAIN).await?, all[0].main);
+        assert!(attempts(&run.fleet.rig.primary).is_empty());
+        let refusals = stated(&run.hub, REFUSED);
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(refusals[0].body["request"], "land-35");
+        let line = refusals[0].body["line"].as_str().unwrap();
+        assert!(
+            verdicts
+                .iter()
+                .any(|m| line.contains(m.body["id"].as_str().unwrap()))
+        );
+        let (rest, _) = run.lander.preview_train_gate("demo").await?;
+        pass_tip(&run, &rest[3]).await?;
+        assert!(run.lander.exercise_train("demo").await?);
+        assert_eq!(landings(&run.hub), [34, 36, 37, 38]);
+        assert_eq!(stated(&run.hub, GATE).len(), 8);
+        assert_eq!(attempts(&run.fleet.rig.primary).len(), 1);
+        run.running.stop().await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_manual_main_move_waits_even_for_the_old_tests_then_regates_once() -> Result<()> {
         let (run, _) = repository(&["src/a", "src/b"], 2).await?;

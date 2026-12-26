@@ -46,11 +46,34 @@ pub(crate) struct Admission {
 pub(crate) struct TrainGate {
     pub members: Vec<Admission>,
     pub platforms: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<Search>,
+}
+
+/// Prefix lengths. The first incompatible member lies after `good` and
+/// within `bad`. Keep its failed work even when the next probe passes.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Search {
+    pub good: usize,
+    pub bad: usize,
+    pub failure: crate::plan::TrainFailure,
+}
+
+impl Search {
+    pub(crate) fn probe(&self) -> usize {
+        self.good.midpoint(self.bad)
+    }
 }
 
 impl TrainGate {
     pub(crate) fn tip(&self) -> &Staged {
-        &self.members.last().expect("nonempty train gate").staged
+        &self.members[self.width() - 1].staged
+    }
+
+    pub(crate) fn width(&self) -> usize {
+        self.search
+            .as_ref()
+            .map_or(self.members.len(), Search::probe)
     }
 
     pub(crate) fn after(&self) -> u64 {
@@ -77,6 +100,11 @@ impl TrainGate {
         let mut seen = BTreeSet::new();
         let sound = !gate.members.is_empty()
             && !gate.platforms.is_empty()
+            && gate.search.as_ref().is_none_or(|s| {
+                s.bad <= gate.members.len()
+                    && s.good.saturating_add(1) < s.bad
+                    && gate.platforms.contains(&s.failure.platform)
+            })
             && gate.members.iter().all(|m| seen.insert(&m.request))
             && gate
                 .members

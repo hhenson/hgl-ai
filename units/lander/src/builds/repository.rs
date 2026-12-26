@@ -69,6 +69,10 @@ impl Change {
         Self::of(tests, compared)
     }
 
+    pub(crate) fn is_train(&self) -> bool {
+        self.train_tag.is_some()
+    }
+
     /// Bind retries to the same ordered members and visits.
     pub(crate) fn for_train(mut self, tag: String) -> Self {
         self.train_tag = Some(tag);

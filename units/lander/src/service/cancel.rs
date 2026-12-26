@@ -87,7 +87,7 @@ async fn mark(h: &dyn Hub, id: &str, reason: &str) -> Result<String> {
 
 impl Work {
     /// A changed base or policy invalidates a decision, but leaves its
-    /// running gate alone. A withdrawal can stop the exact work it owned.
+    /// running gate alone. A withdrawal or failure can stop its own work.
     /// In both cases wait for the build *and* its automatic release test.
     pub(super) async fn train_ended(
         &self,
@@ -96,7 +96,7 @@ impl Work {
         gate: &TrainGate,
         jobs: &TrainJobs,
         answers: &plan::Asked,
-        withdrawal: Option<(&str, chrono::Duration)>,
+        stop: Option<(&str, chrono::Duration)>,
     ) -> Result<bool> {
         let tip = &gate.tip().merge;
         let base = &gate.members[0].staged.main;
@@ -178,8 +178,8 @@ impl Work {
                 job.build
             );
             pending |= observe(b)?;
-            if let Some((replacement, _)) = withdrawal {
-                mark(h, &job.build, &format!("ended: replaced by {replacement}")).await?;
+            if let Some((reason, _)) = stop {
+                mark(h, &job.build, reason).await?;
             }
         }
         // A coordinator retry has a different build ID, but keeps the
@@ -194,9 +194,8 @@ impl Work {
                 pending |= observe(b)?;
             }
         }
-        if let Some((replacement, wait)) = withdrawal {
-            self.stop(h, &format!("ended: replaced by {replacement}"), owns, wait)
-                .await?;
+        if let Some((reason, wait)) = stop {
+            self.stop(h, reason, owns, wait).await?;
         }
         if tests.is_empty() {
             return Ok(!pending);

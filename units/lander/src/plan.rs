@@ -17,6 +17,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod failure;
+pub(crate) use failure::TrainFailure;
+
 /// The reserved unit whose directory is the root (contracts/README.md).
 pub const REPOSITORY: &str = "repository";
 /// `kit/`. Each unit builds against it, so its gate has every unit too.
@@ -619,6 +622,9 @@ impl Gate<'_> {
                 continue;
             }
             if b["status"] != "pass" {
+                if self.change.is_some_and(Change::is_train) {
+                    return Err(self.failure(hub, platform, &request, b, None).await?.into());
+                }
                 return Err(failed("build", platform, &id));
             }
             if let Some(v) = self
@@ -632,6 +638,12 @@ impl Gate<'_> {
                     continue;
                 }
                 if v["word"] != "pass" {
+                    if self.change.is_some_and(Change::is_train) {
+                        return Err(self
+                            .failure(hub, platform, &request, b, Some(v))
+                            .await?
+                            .into());
+                    }
                     return Err(failed("tests", platform, run));
                 }
                 let why = refusals.get(&id).map_or("no reason known", String::as_str);
