@@ -1,5 +1,5 @@
 //! Portable results shared by requesters and builders.
-use crate::build::{BuildStatus, Summary, Tests};
+use crate::build::{BuildStatus, StepSummary, Summary, Tests};
 use crate::render::SHOWN;
 use crate::utc_now_stamp;
 use std::collections::HashMap;
@@ -7,6 +7,12 @@ use std::path::Path;
 
 /// Bound on one message in the hub's copy.
 pub const HUB_MESSAGE: usize = 300;
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static FAILURE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Remove paths that only have meaning on the host that ran the build.
 pub fn portable(s: &Summary) -> Summary {
     let mut copy = s.clone();
@@ -28,7 +34,8 @@ pub fn bounded(s: &Summary) -> Summary {
 /// reason is the tester's own words and names no other path of the host either. What a
 /// test or compiler printed is evidence and keeps its other paths.
 pub fn shared(s: &Summary, roots: &[&Path]) -> Summary {
-    let mut b = portable(s);
+    let mut b = s.clone();
+    b.log_dir.clear();
     if b.status != BuildStatus::Running {
         b.waiting_jobs.clear();
         b.held_jobs.clear();
@@ -36,6 +43,8 @@ pub fn shared(s: &Summary, roots: &[&Path]) -> Summary {
     b.errors.truncate(SHOWN);
     let mut of_step = HashMap::<String, usize>::new();
     b.tests.failures.retain(|f| {
+        #[cfg(test)]
+        FAILURE_VISITS.with(|visits| visits.set(visits.get() + 1));
         let n = of_step.entry(f.step.clone()).or_default();
         *n += 1;
         *n <= SHOWN
@@ -43,11 +52,6 @@ pub fn shared(s: &Summary, roots: &[&Path]) -> Summary {
     let named: Vec<_> = roots.iter().map(|root| (*root, "[path]")).collect();
     let cleaned = |text: &str| crate::redact::local(text, &named, HUB_MESSAGE);
     let clean = |field: &mut String| *field = cleaned(field);
-    let reason = |field: &mut Option<String>| {
-        if let Some(text) = field {
-            *text = crate::redact::shared(text, roots, HUB_MESSAGE);
-        }
-    };
     let optional = |field: &mut Option<String>| {
         if let Some(text) = field {
             clean(text)
@@ -65,18 +69,8 @@ pub fn shared(s: &Summary, roots: &[&Path]) -> Summary {
             };
         }
     };
-    reason(&mut b.reason);
-    for step in &mut b.steps {
-        reason(&mut step.reason);
-        clean(&mut step.name);
-        // Byte-range requests use diagnostic sources and the local inventory.
-        // The inventory itself can contain thousands of names per suite.
-        step.artifacts.clear();
-        if let Some(first) = &mut step.first_attempt {
-            reason(&mut first.reason);
-            first.artifacts.clear();
-        }
-    }
+    clean_reason(&mut b.reason, roots);
+    clean_steps(&mut b.steps, roots);
     for e in &mut b.errors {
         clean(&mut e.step);
         clean(&mut e.message);
@@ -95,6 +89,35 @@ pub fn shared(s: &Summary, roots: &[&Path]) -> Summary {
         *b.warnings.entry(code).or_default() += count;
     }
     b
+}
+
+/// Project just the step rows for a progress update.
+pub(crate) fn shared_steps(steps: &[StepSummary], roots: &[&Path]) -> Vec<StepSummary> {
+    let mut steps = steps.to_vec();
+    clean_steps(&mut steps, roots);
+    steps
+}
+
+fn clean_reason(reason: &mut Option<String>, roots: &[&Path]) {
+    if let Some(text) = reason {
+        *text = crate::redact::shared(text, roots, HUB_MESSAGE);
+    }
+}
+
+fn clean_steps(steps: &mut [StepSummary], roots: &[&Path]) {
+    let named: Vec<_> = roots.iter().map(|root| (*root, "[path]")).collect();
+    for step in steps {
+        clean_reason(&mut step.reason, roots);
+        step.name = crate::redact::local(&step.name, &named, HUB_MESSAGE);
+        step.log = None;
+        // Byte-range requests use diagnostic sources and the local inventory.
+        // The inventory itself can contain thousands of names per suite.
+        step.artifacts.clear();
+        if let Some(first) = &mut step.first_attempt {
+            clean_reason(&mut first.reason, roots);
+            first.artifacts.clear();
+        }
+    }
 }
 
 /// A finished summary of a build that did not run.

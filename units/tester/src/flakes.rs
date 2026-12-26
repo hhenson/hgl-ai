@@ -20,7 +20,7 @@ struct Sample {
 }
 
 impl Sample {
-    fn of(s: &Summary) -> Option<Self> {
+    fn ended(s: &Summary) -> Option<i64> {
         if !s.status.is_final()
             || s.reused.is_some()
             || check_build_id(&s.id).is_err()
@@ -28,7 +28,10 @@ impl Sample {
         {
             return None;
         }
-        let ended = parse_stamp(s.ended_at.as_deref()?)?.timestamp();
+        Some(parse_stamp(s.ended_at.as_deref()?)?.timestamp())
+    }
+
+    fn of(s: &Summary, ended: i64) -> Option<Self> {
         let steps: BTreeMap<_, _> = s
             .steps
             .iter()
@@ -84,29 +87,35 @@ pub fn rates(
     now: DateTime<Utc>,
     counts: impl Fn(&serde_json::Value) -> bool,
 ) -> anyhow::Result<Groups> {
-    let mut units = BTreeMap::<String, (Samples, FlakePolicy)>::new();
+    let mut units = BTreeMap::<String, Samples>::new();
     let mut latest = BTreeMap::new();
     for r in rows {
         let s: Summary = serde_json::from_value(r.clone())?;
-        if let Some(sample) = Sample::of(&s)
-            && Window(now).contains(sample.ended)
+        if let Some(ended) = Sample::ended(&s)
+            && Window(now).contains(ended)
         {
             let key = format!("{}/{}", s.repo, r["unit"].as_str().unwrap_or_default());
-            let stamp = (sample.ended, s.id.clone());
-            let (samples, policy) = units.entry(key.clone()).or_default();
+            let stamp = (ended, s.id.clone());
             if let Some(p) = r.get("flakes")
-                && latest.get(&key).is_none_or(|prev| prev < &stamp)
+                && latest.get(&key).is_none_or(|(prev, _)| prev < &stamp)
             {
-                latest.insert(key, stamp);
-                *policy = serde_json::from_value(p.clone())?;
+                let policy: FlakePolicy = serde_json::from_value(p.clone())?;
+                latest.insert(key.clone(), (stamp, policy));
             }
-            if counts(&r) {
-                samples.insert(s.id, sample);
+            if let Some(sample) = Sample::of(&s, ended) {
+                let samples = units.entry(key).or_default();
+                if counts(&r) {
+                    samples.insert(s.id, sample);
+                }
             }
         }
     }
     let mut groups = Groups::new();
-    for (unit, (samples, policy)) in units {
+    for (unit, samples) in units {
+        let policy = latest
+            .remove(&unit)
+            .map(|(_, policy)| policy)
+            .unwrap_or_default();
         let mut rows = aggregate(samples, Window(now), |_| true);
         for rate in &mut rows {
             rate.move_to_integration = exceeds(rate, policy)
@@ -209,13 +218,13 @@ mod tests {
             StepSummary::new("stop", StepStatus::Stopped),
             StepSummary::new("blocked", StepStatus::NotRun),
         ];
-        let sample = Sample::of(&run).unwrap();
+        let sample = Sample::of(&run, Sample::ended(&run).unwrap()).unwrap();
         run.reused = Some(Reused {
             from: run.id.clone(),
             host: run.host.clone(),
             how: ReuseKind::Pass,
         });
-        assert!(Sample::of(&run).is_none());
+        assert!(Sample::ended(&run).is_none());
         let mut samples = Samples::new();
         samples.insert("a".into(), sample.clone());
         samples.insert(
@@ -280,6 +289,40 @@ mod tests {
         let groups = rates(rows, now, older).unwrap();
         let rate = &groups["demo/demo"][0];
         assert_eq!((rate.runs, rate.move_to_integration), (2, true));
+    }
+
+    #[test]
+    fn an_entirely_skipped_run_updates_the_policy_without_adding_a_sample() {
+        let row = |id: &str, ended: &str, min_runs: u32, steps| {
+            serde_json::json!({
+                "v":1,"id":id,"repo":"demo","unit":"demo","host":"lab1","platform":"linux",
+                "executor":"local","status":"pass","started_at":ended,"ended_at":ended,"log_dir":"",
+                "steps":steps,"flakes":{"percent":5,"min_runs":min_runs}
+            })
+        };
+        let older = row(
+            "20261217-000000-001101",
+            "20261217T000000Z",
+            1,
+            serde_json::json!([{"name":"suite","status":"pass","flaky":true}]),
+        );
+        let newer = row(
+            "20261218-000000-001102",
+            "20261218T000000Z",
+            20,
+            serde_json::json!([{"name":"suite","status":"skipped","selection":"unrelated"}]),
+        );
+        let now = parse_stamp("20261218T000000Z").unwrap();
+        let groups = rates(vec![older.clone()], now, |_| true).unwrap();
+        assert!(groups["demo/demo"][0].move_to_integration);
+        for rows in [vec![older.clone(), newer.clone()], vec![newer, older]] {
+            let groups = rates(rows, now, |_| true).unwrap();
+            let rate = &groups["demo/demo"][0];
+            assert_eq!(
+                (rate.flakes, rate.runs, rate.move_to_integration),
+                (1, 1, false)
+            );
+        }
     }
 
     #[test]

@@ -47,7 +47,11 @@ fn fit_rows(run: &mut Value) -> Result<bool> {
 /// Halve what the failed tests show of their output, but for the first line of each. False
 /// if there is no more to give. Then only the first tests stay.
 fn shorten_failures(run: &mut Value) -> bool {
-    let Some(rows) = run["tests"]["failures"].as_array_mut() else {
+    let Some(rows) = run
+        .get_mut("tests")
+        .and_then(|tests| tests.get_mut("failures"))
+        .and_then(Value::as_array_mut)
+    else {
         return false;
     };
     let mut shorter = false;
@@ -81,7 +85,7 @@ fn fit_result(run: &mut Value) -> Result<()> {
         run["steps"] = json!([]);
         run["status"] = "not-run".into();
         run["reason"] = "test result exceeds the hub message limit".into();
-        if let Some(tests) = run["tests"].as_object_mut() {
+        if let Some(tests) = run.get_mut("tests").and_then(Value::as_object_mut) {
             tests.remove("failures");
         }
         for field in ["errors", "warnings", "reused"] {
@@ -1705,6 +1709,48 @@ mod tests {
         let many = of(RUN_LIMIT / 70);
         assert_eq!(many["steps"][7], json!({"name":"suite-7","status":"pass"}));
         assert_eq!(many["status"], "pass");
+    }
+
+    #[test]
+    fn compact_run_status_keeps_a_flaky_pass_visible() {
+        let ended = "20261218T000000Z";
+        let mut run = json!({
+            "v":1, "id":"20261218-000000-001102", "repo":"demo", "unit":"demo",
+            "host":"lab1", "platform":"linux", "executor":"local", "status":"pass",
+            "started_at":ended, "ended_at":ended, "log_dir":"",
+            "steps":[{
+                "name":"suite", "status":"pass", "wall_ms":8000, "flaky":true,
+                "first_attempt":{"exit":124, "wall_ms":5000, "log_bytes":0,
+                    "errors":0, "warnings":0, "artifacts":[]},
+                "reason":"x".repeat(RUN_LIMIT)
+            }, {"name":"other", "status":"pass", "wall_ms":2000}]
+        });
+        let status = |row: &Value| {
+            let summary = serde_json::from_value(row.clone()).unwrap();
+            crate::render::status(row, &summary, None)
+        };
+        let full = status(&run);
+        assert!(full.contains("flaky (suite@first failed exit 124 in 5.0s)"));
+        fit_result(&mut run).unwrap();
+        assert!(run.get("tests").is_none());
+        let compact = status(&run);
+        let suite = compact
+            .lines()
+            .find(|line| line.starts_with("  suite "))
+            .unwrap();
+        let other = compact
+            .lines()
+            .find(|line| line.starts_with("  other "))
+            .unwrap();
+        assert!(suite.ends_with("- flaky"), "{suite}");
+        assert!(other.ends_with('-'), "{other}");
+        let now = crate::parse_stamp(ended).unwrap();
+        let groups = crate::flakes::rates(vec![run], now, |_| true).unwrap();
+        let rate = groups["demo/demo"]
+            .iter()
+            .find(|rate| rate.step == "suite")
+            .unwrap();
+        assert_eq!((rate.flakes, rate.runs), (1, 1));
     }
 
     #[test]
