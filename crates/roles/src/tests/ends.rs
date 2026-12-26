@@ -110,35 +110,39 @@ async fn invalid_repository_cleanups_are_reported_once_and_forgotten() {
 #[tokio::test(start_paused = true)]
 async fn upgrade_reconciles_only_the_task_in_the_legacy_invalid_report() {
     use hgl_ai_bridge::bus::InboxBus;
-    let h = harness();
-    h.bus
-        .deliver_in_stream("w2", 10, 40, 1, note(Kind::Note, "w2", 1, "unserved"));
-    let prior = Note::new(
-        seat("w1"),
-        seat("claude"),
-        Kind::Done,
-        "[bridge] old-host/w1: Cleanup: owner/demo#7 (seq 40) dropped because the repository name is invalid.",
-    );
-    h.bus.lose_send_reply(Kind::Done, 1);
-    h.bus
-        .send_with_id(&prior, "invalid-cleanup/w1/40")
-        .await
-        .unwrap_err();
-    h.bus.expire_dup_window();
-    let path = h.root.join("data/bridge/cleanup/w1.json");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, serde_json::json!([
-        {"repo":"owner/demo","issue":7,"review":false,"end":40,"error":"invalid repo","tries":1},
-        {"repo":"owner/demo","issue":8,"review":false,"end":40,"error":"invalid repo","tries":1}
+    // A carried A/40 can be reported at B/5. A live end on B/40
+    // must still reject that same earlier publication (next test).
+    for (origin, stream, tail) in [(0, 10, 40), (10, 20, 4)] {
+        let h = harness();
+        h.bus
+            .deliver_in_stream("w2", stream, tail, 1, note(Kind::Note, "w2", 1, "unserved"));
+        let prior = Note::new(
+            seat("w1"),
+            seat("claude"),
+            Kind::Done,
+            "[bridge] old-host/w1: Cleanup: owner/demo#7 (seq 40) dropped because the repository name is invalid.",
+        );
+        h.bus.lose_send_reply(Kind::Done, 1);
+        h.bus
+            .send_with_id(&prior, "invalid-cleanup/w1/40")
+            .await
+            .unwrap_err();
+        h.bus.expire_dup_window();
+        let path = h.root.join("data/bridge/cleanup/w1.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::json!([
+        {"repo":"owner/demo","issue":7,"review":false,"end":40,"end_stream":origin,"error":"invalid repo","tries":1},
+        {"repo":"owner/demo","issue":8,"review":false,"end":40,"end_stream":origin,"error":"invalid repo","tries":1}
     ]).to_string()).unwrap();
-    let (tx, j) = h.start(&["w1"]);
-    h.bus
-        .wait_until(|| !h.bus.sent_containing("owner/demo#8").is_empty())
-        .await;
-    stop_after_fetch(tx, j).await;
-    assert_eq!(h.bus.sent_containing("owner/demo#7").len(), 1);
-    assert_eq!(h.bus.sent_containing("owner/demo#8").len(), 1);
-    assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
+        let (tx, j) = h.start(&["w1"]);
+        h.bus
+            .wait_until(|| !h.bus.sent_containing("owner/demo#8").is_empty())
+            .await;
+        stop_after_fetch(tx, j).await;
+        assert_eq!(h.bus.sent_containing("owner/demo#7").len(), 1);
+        assert_eq!(h.bus.sent_containing("owner/demo#8").len(), 1);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1578,6 +1582,28 @@ async fn a_full_cleanup_journal_drains_each_task_with_the_same_legacy_end() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_full_legacy_journal_binds_the_generation_before_removing_a_live_checkout() {
+    let h = harness();
+    let dir = legacy_checkout(&h);
+    let path = h.root.join("data/bridge/cleanup/w1.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut journal = serde_json::json!([{
+        "repo":"demo","issue":90,"review":false,"end":42,"error":"","tries":1,
+        "expected":hgl_ai_tree::read_task(&dir).unwrap().branch
+    }]);
+    let free = (16 << 20) - serde_json::to_vec(&journal).unwrap().len();
+    journal[0]["error"] = "x".repeat(free).into();
+    std::fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .wait_until(|| !h.bus.sent_containing("removed demo-90").is_empty())
+        .await;
+    stop_after_fetch(tx, j).await;
+    assert!(!dir.exists());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
+}
+
+#[tokio::test(start_paused = true)]
 async fn unreadable_end_targets_are_held_until_age_and_scope_can_be_verified() {
     for landed in [true, false] {
         let h = harness();
@@ -1663,13 +1689,108 @@ async fn an_interrupted_failure_is_reported_before_recovery() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn failed_retry_save_holds_reassignment_through_redelivery() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let dir = obstruct_landing(&h);
+    let (tx, j) = h.start(&["w1"]);
+    assert_eq!(h.bus.wait_settled(42).await, [Ev::Ack]);
+    stop_after_fetch(tx, j).await;
+    assert_eq!(owed(&h, 90).unwrap()["tries"], 1);
+    std::fs::remove_dir_all(dir.join(hgl_ai_tree::REMOVING_FILE)).unwrap();
+    let tmp = h.root.join("data/bridge/cleanup/w1.json.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let (tx, j) = h.start(&["w1"]);
+    h.bus.wait_until(|| !dir.exists()).await;
+    h.bus.deliver_in_stream(
+        "w1",
+        10,
+        45,
+        1,
+        note(Kind::Assign, "w1", 90, "[codex] Assign: demo#90 Again"),
+    );
+    for _ in 0..2 {
+        let before = h.bus.progress_count(45);
+        h.bus
+            .until("reassignment held or run", || {
+                h.bus.progress_count(45) > before || h.bus.events(45).contains(&Ev::Ack)
+            })
+            .await;
+        assert!(!dir.exists());
+        assert!(!h.bus.events(45).contains(&Ev::Ack));
+    }
+    stop_after_fetch(tx, j).await;
+    assert!(h.calls("codex").is_empty());
+    assert!(owed(&h, 90).is_some());
+    std::fs::remove_dir(tmp).unwrap();
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .until("reassignment settled", || {
+            h.bus.events(45).contains(&Ev::Ack)
+        })
+        .await;
+    stop_after_fetch(tx, j).await;
+    assert_eq!(h.bus.sent_containing("Cleanup: demo#90").len(), 2);
+    assert!(owed(&h, 90).is_none());
+    assert_eq!(hgl_ai_tree::read_task(&dir).unwrap().seq, Some(45));
+}
+
+#[tokio::test(start_paused = true)]
+async fn closed_keeps_worker_failure_when_review_read_defers_the_end() {
+    let h = harness();
+    let dir = legacy_checkout(&h);
+    let obstruction = dir.join(hgl_ai_tree::REMOVING_FILE);
+    std::fs::create_dir_all(obstruction.join("x")).unwrap();
+    let review = h.work().join("w1/demo-90-review");
+    std::fs::create_dir_all(&review).unwrap();
+    let mut survivor = hgl_ai_tree::read_task(&dir).unwrap();
+    survivor.review = true;
+    survivor.handoff_seq = Some(43);
+    std::fs::write(review.join("task.json"), "broken").unwrap();
+    h.bus
+        .deliver_in_stream("w1", 10, 42, 1, note(Kind::Closed, "w1", 90, "closed"));
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .until("review deferred", || h.bus.progressed(42))
+        .await;
+    stop_after_fetch(tx, j).await;
+    assert!(owed(&h, 90).unwrap()["tries"].as_u64().unwrap() >= 1);
+    assert!(!h.bus.events(42).contains(&Ev::Ack));
+    std::fs::remove_dir_all(obstruction).unwrap();
+    hgl_ai_tree::write_task(&review, &survivor).unwrap();
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .wait_until(|| {
+            h.bus.events(42).contains(&Ev::Ack)
+                && !h.bus.sent_containing("removed demo-90").is_empty()
+        })
+        .await;
+    stop_after_fetch(tx, j).await;
+    let reports = h.bus.sent_containing("Cleanup: demo#90");
+    assert_eq!(reports.len(), 2);
+    assert!(reports[0].body.contains("tried again"));
+    assert!(reports[1].body.contains("removed demo-90"));
+    assert!(review.join("task.json").is_file());
+}
+
+#[tokio::test(start_paused = true)]
 async fn missing_retry_reconciles_the_registration_before_reassignment() {
     use hgl_ai_bus::Registry;
-    for replaced in [false, true] {
+    // Exercise a missing tree, a failed last rmdir, a stale handoff
+    // after a lost tree_put and two kinds of replacement.
+    for (remnant, held, new_stream) in [
+        (false, 41, false),
+        (true, 41, false),
+        (false, 40, false),
+        (false, 43, false),
+        (false, 41, true),
+    ] {
         let h = harness();
         h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
         let dir = legacy_checkout(&h);
-        let file = hgl_ai_tree::read_task(&dir).unwrap();
+        let mut file = hgl_ai_tree::read_task(&dir).unwrap();
+        file.handoff_seq = Some(41);
+        hgl_ai_tree::write_task(&dir, &file).unwrap();
         let mut record = trees_of(&h.cfg, h.git.clone()).record(&dir, &file, 0);
         h.bus.tree_put(&record).await.unwrap();
         // The unmatched review prevents a task-wide end from masking a stale assignment.
@@ -1692,11 +1813,15 @@ async fn missing_retry_reconciles_the_registration_before_reassignment() {
         assert_eq!(registered.created_at, record.created_at);
         assert_eq!(registered.handoff_position(), record.handoff_position());
         h.bus.set_tree_del_down(false);
-        if replaced {
+        if remnant {
+            std::fs::create_dir(&dir).unwrap();
+        }
+        record.handoff_seq = Some(held);
+        if new_stream {
             record.notes_stream = Some(20);
             record.created_stream = Some(20);
-            h.bus.tree_put(&record).await.unwrap();
         }
+        h.bus.tree_put(&record).await.unwrap();
         h.bus.deliver_in_stream(
             "w1",
             10,
@@ -1710,8 +1835,9 @@ async fn missing_retry_reconciles_the_registration_before_reassignment() {
         assert_eq!(h.bus.sent_containing("Cleanup: demo#90").len(), 2);
         assert!(owed(&h, 90).is_none());
         assert!(review.exists());
-        if replaced {
+        if new_stream || held > 41 {
             assert_eq!(h.bus.trees()[&record.key()], record);
+            assert!(h.calls("codex").is_empty());
         } else {
             assert_eq!(h.calls("codex").len(), 1);
             assert_eq!(hgl_ai_tree::read_task(&dir).unwrap().seq, Some(45));

@@ -658,21 +658,29 @@ async fn wide_review_waits_for_a_valid_coordinator_before_start_or_replay() {
     }
 }
 
+fn wide_review_request(h: &H, damage: &str) -> (u64, Note) {
+    let head = h.git.run(&h.seed, ["rev-parse", "HEAD"]).unwrap();
+    h.script(
+        "claude",
+        &format!("{damage}\ncat '{}'", fixture("claude-ok.jsonl")),
+    );
+    let issue = hgl_ai_proto::WIDE_REVIEW_BIT | 5;
+    let mut request = note(
+        Kind::Review,
+        "r1",
+        issue,
+        "[coord] Wide Astra review of five Sol-only landings in demo",
+    );
+    request.sender = seat("coord");
+    request.head = Some(head.trim().to_owned());
+    (issue, request)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wide_review_restarts_after_either_completion_write_and_before_ack() {
     for journal_blocked in [true, false] {
         let h = harness();
-        let head = h.git.run(&h.seed, ["rev-parse", "HEAD"]).unwrap();
-        h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
-        let issue = hgl_ai_proto::WIDE_REVIEW_BIT | 5;
-        let mut request = note(
-            Kind::Review,
-            "r1",
-            issue,
-            "[coord] Wide Astra review of five Sol-only landings in demo",
-        );
-        request.sender = seat("coord");
-        request.head = Some(head.trim().to_owned());
+        let (issue, request) = wide_review_request(&h, "");
         let journal = h.root.join("data/bridge/cleanup/r1.json");
         let obstruction = journal.with_extension("json.tmp");
         if journal_blocked {
@@ -725,17 +733,7 @@ async fn wide_review_restarts_after_either_completion_write_and_before_ack() {
 async fn wide_review_requests_a_rescan_on_live_journal_overflow() {
     let mut h = harness();
     h.opts.cleanup_retry = Duration::from_millis(150);
-    let head = h.git.run(&h.seed, ["rev-parse", "HEAD"]).unwrap();
-    h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
-    let issue = hgl_ai_proto::WIDE_REVIEW_BIT | 5;
-    let mut request = note(
-        Kind::Review,
-        "r1",
-        issue,
-        "[coord] Wide Astra review of five Sol-only landings in demo",
-    );
-    request.sender = seat("coord");
-    request.head = Some(head.trim().to_owned());
+    let (issue, request) = wide_review_request(&h, "");
 
     // A legacy oversized receipt occupies the journal through the live
     // completion. The startup scan has no local audit to recover yet.
@@ -808,7 +806,6 @@ enum AuditFault {
 
 async fn wide_review_handover(fault: AuditFault) {
     let mut h = harness();
-    let head = h.git.run(&h.seed, ["rev-parse", "HEAD"]).unwrap();
     let journal_blocked = matches!(
         fault,
         AuditFault::Journal | AuditFault::Both | AuditFault::Full
@@ -822,19 +819,7 @@ async fn wide_review_handover(fault: AuditFault) {
         AuditFault::MissingTaskFile => "mv ../task.json ../saved.json || exit 1",
         _ => "",
     };
-    h.script(
-        "claude",
-        &format!("{damage}\ncat '{}'", fixture("claude-ok.jsonl")),
-    );
-    let issue = hgl_ai_proto::WIDE_REVIEW_BIT | 5;
-    let mut review = note(
-        Kind::Review,
-        "r1",
-        issue,
-        "[coord] Wide Astra review of five Sol-only landings in demo",
-    );
-    review.sender = seat("coord");
-    review.head = Some(head.trim().to_owned());
+    let (issue, review) = wide_review_request(&h, damage);
     let key = format!("build-1.r1.demo-{issue}-review");
     let dir = h.work().join(format!("r1/demo-{issue}-review"));
     let journal = h.root.join("data/bridge/cleanup/r1.json");

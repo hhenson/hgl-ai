@@ -315,6 +315,18 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         let idx = best?.0;
+        // Cleanup can have finished since this group was queued. Its
+        // receipt must survive a restart before any tree is taken over.
+        if matches!(plans[idx].target, Target::Tree { .. })
+            && let Err(error) = lock(&seat.cleanup).flush()
+        {
+            tracing::warn!(seat = %seat.name(), "saving cleanup before takeover: {error}");
+            st.busy.insert(
+                plans[idx].target.clone(),
+                Instant::now() + self.opts.hub_retry,
+            );
+            return None;
+        }
         if self.hold_check(seat, st, true).await {
             return None;
         }

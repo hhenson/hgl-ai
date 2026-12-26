@@ -44,12 +44,29 @@ impl From<&hgl_ai_proto::task_tree::TaskFile> for CheckoutGeneration {
 
 impl CheckoutGeneration {
     pub fn matches(&self, record: &TreeRecord) -> bool {
-        self.created_at == record.created_at
-            && self.created_stream == record.created_stream
-            && self.seq == record.seq
-            && self.notes_stream == record.notes_stream
-            && self.handoff_seq == record.handoff_seq
-            && self.assign_seq == record.assign_seq
+        // The task file advances before tree_put. The registry may still
+        // describe an earlier handoff of this creation. Never fold in a
+        // newer assignment, even if a handoff sequence stayed unchanged.
+        if self.created_at != record.created_at
+            || self.seq != record.seq
+            || self.created_stream != record.created_stream
+        {
+            return false;
+        }
+        let local = self.handoff_seq.or(self.assign_seq).or(self.seq);
+        let (stream, held) = record.handoff_position();
+        match (stream, self.notes_stream) {
+            (Some(a), Some(b)) if a != b => a < b,
+            (Some(_), None) => false,
+            _ => {
+                held <= local
+                    && record.assign_seq <= self.assign_seq
+                    && record.assign_done_seq.is_none_or(|seq| {
+                        (record.assign_done_stream.or(stream), Some(seq))
+                            <= (self.notes_stream, local)
+                    })
+            }
+        }
     }
 }
 
@@ -253,7 +270,7 @@ impl Cleanup {
             .position(|o| o.targets(task, review))
             .map(|i| (i, self.owed.remove(i)));
         self.owed.push(intent);
-        if let Err(error) = self.write() {
+        if let Err(error) = self.encode().and_then(|bytes| self.write(&bytes)) {
             self.owed.pop();
             if let Some((i, old)) = previous {
                 self.owed.insert(i, old);
@@ -271,8 +288,15 @@ impl Cleanup {
             .collect()
     }
 
+    fn entry(&mut self, task: &TaskKey, review: bool, stamp: DeliveryStamp) -> Option<&mut Owed> {
+        // Binding another legacy entry can compact the old diagnostic.
+        self.owed
+            .iter_mut()
+            .find(|o| o.targets(task, review) && o.stamp() == stamp)
+    }
+
     pub fn mark_removed(&mut self, item: &Owed) -> std::io::Result<()> {
-        if let Some(o) = self.owed.iter_mut().find(|o| *o == item) {
+        if let Some(o) = self.entry(&item.task(), item.review, item.stamp()) {
             o.mark_done();
             self.save()?;
         }
@@ -286,12 +310,32 @@ impl Cleanup {
         item: &mut Owed,
         generation: CheckoutGeneration,
     ) -> std::io::Result<()> {
-        let Some(o) = self.owed.iter_mut().find(|o| *o == item) else {
+        let Some(o) = self.entry(&item.task(), item.review, item.stamp()) else {
             return Err(std::io::Error::other("cleanup entry changed"));
         };
         o.generation = Some(generation);
         item.clone_from(o);
-        self.save()
+        self.save_with_proof()
+    }
+
+    /// Reclaim only enough already-reported diagnostics to fit a legacy
+    /// binding. Never discard scope, identity or a pending failure.
+    fn reclaim_diagnostics(&mut self, mut needed: usize) -> std::io::Result<()> {
+        for prior in &mut self.owed {
+            if needed == 0 {
+                break;
+            }
+            if prior.tries > 0
+                && prior.failure.is_none()
+                && prior.audit.is_none()
+                && !prior.error.is_empty()
+            {
+                let before = serde_json::to_vec(prior)?.len();
+                prior.error.clear();
+                needed = needed.saturating_sub(before - serde_json::to_vec(prior)?.len());
+            }
+        }
+        Ok(())
     }
 
     pub fn retry_failed(&mut self, item: &Owed, error: &str) -> std::io::Result<()> {
@@ -299,10 +343,22 @@ impl Cleanup {
             self.owe_scoped(&item.task(), item.review, item.stamp(), error, None);
             return self.save();
         }
+        self.first_failure(&item.task(), item.review, item.stamp(), error)
+    }
+
+    // Commit the first failure before another target can defer the end.
+    // Until the combined receipt is saved, this flag owns publication.
+    pub fn first_failure(
+        &mut self,
+        task: &TaskKey,
+        review: bool,
+        stamp: DeliveryStamp,
+        error: &str,
+    ) -> std::io::Result<()> {
         // Even a full journal can replace the interruption diagnostic with
         // the compact failure flag and attempt count.
         let stage = |journal: &mut Self, diagnostic: &str| {
-            let Some(o) = journal.owed.iter_mut().find(|o| *o == item) else {
+            let Some(o) = journal.entry(task, review, stamp) else {
                 return Err(std::io::Error::other("cleanup entry changed"));
             };
             o.failure = Some(Failure::Retry);
@@ -314,6 +370,24 @@ impl Cleanup {
             Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => stage(self, ""),
             result => result,
         }
+    }
+
+    pub fn record_end(
+        &mut self,
+        receipt: Receipt,
+        stamp: DeliveryStamp,
+        completed: Vec<bool>,
+        failures: Vec<bool>,
+    ) -> std::io::Result<()> {
+        for review in completed {
+            self.forget(&receipt.task, review);
+        }
+        for review in failures {
+            if let Some(o) = self.entry(&receipt.task, review, stamp) {
+                o.failure = None;
+            }
+        }
+        self.record(receipt)
     }
 
     pub fn failures(&self) -> Vec<Owed> {
@@ -346,7 +420,7 @@ impl Cleanup {
         match self.record(receipt) {
             Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
                 // save restored the last durable snapshot.
-                let Some(o) = self.owed.iter_mut().find(|o| *o == item) else {
+                let Some(o) = self.entry(&item.task(), item.review, item.stamp()) else {
                     return Err(e);
                 };
                 o.mark_done();
@@ -454,7 +528,7 @@ impl Cleanup {
         self.save_logged();
     }
 
-    /// Stage the failure for the same commit as the initial receipt.
+    /// Update a retry without changing its original generation or scope.
     pub fn owe_scoped(
         &mut self,
         task: &TaskKey,
@@ -516,8 +590,21 @@ impl Cleanup {
         }
     }
 
+    fn save_with_proof(&mut self) -> std::io::Result<()> {
+        let mut bytes = self.encode()?;
+        if bytes.len() as u64 > MAX_FILE {
+            self.reclaim_diagnostics(bytes.len() - MAX_FILE as usize)?;
+            bytes = self.encode()?;
+        }
+        self.save_encoded(&bytes)
+    }
+
     fn save(&mut self) -> std::io::Result<()> {
-        let result = self.write();
+        self.save_encoded(&self.encode()?)
+    }
+
+    fn save_encoded(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let result = self.write(bytes);
         self.dirty = result.is_err();
         // Retrying the same oversized snapshot can never make room. The
         // new end stays unacknowledged while older entries drain.
@@ -531,15 +618,18 @@ impl Cleanup {
         result
     }
 
-    fn write(&self) -> std::io::Result<()> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
+    fn encode(&self) -> std::io::Result<Vec<u8>> {
         // Preserve the original array format when no publications are pending.
-        let bytes = if self.receipts.is_empty() {
+        Ok(if self.receipts.is_empty() {
             serde_json::to_vec(&self.owed)?
         } else {
             serde_json::to_vec(self)?
+        })
+    }
+
+    fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
         };
         if bytes.len() as u64 > MAX_FILE {
             return Err(std::io::Error::new(
@@ -552,7 +642,7 @@ impl Cleanup {
         let tmp = path.with_extension("json.tmp");
         {
             let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&bytes)?;
+            f.write_all(bytes)?;
             f.sync_all()?;
         }
         std::fs::rename(&tmp, path)?;
@@ -665,8 +755,7 @@ mod tests {
         assert_eq!(Cleanup::load(p).unwrap().owed.len(), 2);
     }
 
-    #[test]
-    fn an_oversize_initial_receipt_leaves_a_recoverable_scoped_intent() {
+    fn scoped_intent() -> (tempfile::TempDir, TaskKey, DeliveryStamp, Cleanup) {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("w1.json");
         let task = TaskKey {
@@ -680,6 +769,13 @@ mod tests {
         let mut c = Cleanup::load(path.clone()).unwrap();
         c.begin_removal(&task, false, stamp, Some("branch-a"), None)
             .unwrap();
+        (d, task, stamp, c)
+    }
+
+    #[test]
+    fn an_oversize_initial_receipt_leaves_a_recoverable_scoped_intent() {
+        let (_dir, task, stamp, mut c) = scoped_intent();
+        let path = c.path.clone().unwrap();
         assert!(c.forget(&task, false));
         let result = c.record(Receipt {
             task: task.clone(),
@@ -699,20 +795,8 @@ mod tests {
 
     #[test]
     fn first_failure_fits_at_capacity_and_outlives_takeover() {
-        let d = tempfile::tempdir().unwrap();
-        let path = d.path().join("w1.json");
-        let task = TaskKey {
-            repo: "demo".into(),
-            issue: 90,
-        };
-        let stamp = DeliveryStamp {
-            stream_created: 10,
-            seq: 42,
-        };
-        let mut journal = Cleanup::load(path.clone()).unwrap();
-        journal
-            .begin_removal(&task, false, stamp, Some("branch-a"), None)
-            .unwrap();
+        let (_dir, task, _, mut journal) = scoped_intent();
+        let path = journal.path.clone().unwrap();
         let free = MAX_FILE - std::fs::metadata(&path).unwrap().len();
         journal.owed[0]
             .expected
@@ -730,6 +814,30 @@ mod tests {
         let seat = Seat::new("w1").unwrap();
         journal.reported(&seat, &journal.failures()[0].failure_id(&seat));
         assert!(journal.is_empty());
+    }
+
+    #[test]
+    fn binding_reclaims_only_reported_diagnostics_until_the_proof_fits() {
+        let (_dir, task, stamp, mut journal) = scoped_intent();
+        journal
+            .first_failure(&task, false, stamp, "pending")
+            .unwrap();
+        for issue in 91..=93 {
+            journal.owe(
+                &TaskKey {
+                    repo: "demo".into(),
+                    issue,
+                },
+                false,
+                stamp,
+                "x",
+            );
+        }
+        let before = journal.encode().unwrap().len();
+        journal.reclaim_diagnostics(13).unwrap();
+        assert!(before - journal.encode().unwrap().len() >= 13);
+        assert_eq!(journal.owed[0].error, "pending");
+        assert_eq!(journal.owed[3].error, "x");
     }
 
     #[test]

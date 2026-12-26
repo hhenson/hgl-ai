@@ -353,9 +353,9 @@ impl<B: BusApi> Bridge<B> {
                     }
                 }
             }
-            if d.note().kind.ends_task()
-                && let Err(e) = lock(&seat.cleanup).flush()
-            {
+            // A failed result write can leave only an in-memory receipt.
+            // Commit it before admission, including on deferred redelivery.
+            if let Err(e) = lock(&seat.cleanup).flush() {
                 tracing::warn!(seat = %seat.name(), seq, %task, "saving cleanup journal: {e}");
                 st.deferred.push((d, Instant::now() + self.opts.hub_retry));
                 return;
@@ -1180,7 +1180,13 @@ impl<B: BusApi> Bridge<B> {
                         "{e} (the removal is tried again every {:?} until it works)",
                         self.opts.cleanup_retry
                     ));
-                    failures.push((review, e, expected));
+                    if let Err(error) = lock(&seat.cleanup).first_failure(&task, review, stamp, &e)
+                    {
+                        tracing::warn!(%task, "saving cleanup failure: {error}");
+                        st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                        return;
+                    }
+                    failures.push(review);
                 }
                 Ok(result) => {
                     removed.extend(result);
@@ -1219,17 +1225,7 @@ impl<B: BusApi> Bridge<B> {
                     return;
                 }
             };
-            // Commit every failed tree together with its initial receipt.
-            let saved = {
-                let mut journal = lock(&seat.cleanup);
-                for review in completed {
-                    journal.forget(&task, review);
-                }
-                for (review, error, expected) in failures {
-                    journal.owe_scoped(&task, review, stamp, &error, expected.as_deref());
-                }
-                journal.record(receipt)
-            };
+            let saved = lock(&seat.cleanup).record_end(receipt, stamp, completed, failures);
             if let Err(e) = saved {
                 tracing::warn!(seat = %seat.name(), %task, "saving the cleanup result: {e}");
                 st.deferred.push((d, Instant::now() + self.opts.hub_retry));
@@ -1507,17 +1503,30 @@ impl<B: BusApi> Bridge<B> {
             let Some(dir) = self.roles.task_dir(seat.name(), task, item.review) else {
                 continue;
             };
-            if !dir.try_exists().map_err(|e| e.to_string())? {
+            if dir.try_exists().map_err(|e| e.to_string())? {
+                // The final rmdir can fail after both markers and src are
+                // gone. A stale registration must not reject a new Assign.
+                if !self.roles.removal_remainder(&dir)
+                    || st
+                        .running
+                        .as_ref()
+                        .is_some_and(|r| matches!(&r.target, Target::Tree { task: running, review } if running == task && *review == item.review))
+                {
+                    continue;
+                }
+                self.remove_checkout(seat, task, item.review, item.generation.as_ref())
+                    .await?;
+            } else {
                 self.deregister_checkout(seat, task, item.review, item.generation.as_ref())
                     .await?;
-                lock(&seat.cleanup)
-                    .mark_removed(&item)
-                    .map_err(|e| e.to_string())?;
-                if !item.review {
-                    self.retire_assignment(seat, st, task, item.stamp()).await;
-                }
-                recovered = true;
             }
+            lock(&seat.cleanup)
+                .mark_removed(&item)
+                .map_err(|e| e.to_string())?;
+            if !item.review {
+                self.retire_assignment(seat, st, task, item.stamp()).await;
+            }
+            recovered = true;
         }
         if recovered {
             self.flush_cleanup_reports(seat).await;
@@ -1586,11 +1595,11 @@ impl<B: BusApi> Bridge<B> {
             match dir.try_exists() {
                 Err(_) => continue,
                 Ok(false) => {}
+                Ok(true) if self.roles.removal_remainder(&dir) => {}
                 Ok(true) if reused => {
                     lock(&seat.cleanup).settle(&task, o.review);
                     continue;
                 }
-                Ok(true) if self.roles.removal_remainder(&dir) => {}
                 Ok(true) => {
                     // An unreadable marker proves neither retirement nor ownership.
                     let Some(file) = self.roles.read_removal(&dir) else {
@@ -1662,7 +1671,9 @@ impl<B: BusApi> Bridge<B> {
                         None => "nothing was left to remove".to_string(),
                     };
                     tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), %task, "{what}");
-                    let reason = if o.tries == 0 {
+                    let reason = if o.error.is_empty() {
+                        "previous removal failed".to_owned()
+                    } else if o.tries == 0 {
                         o.error.clone()
                     } else {
                         format!("the removal at its end had failed: {}", o.error)
@@ -1809,8 +1820,10 @@ impl<B: BusApi> Bridge<B> {
         // The pre-upgrade ID omitted the task. Authenticate the original
         // envelope and compare the entire task-specific suffix, including
         // the sequence. A moved seat may have a different host prefix.
+        // A debt carried into a replacement stream can have been
+        // reported before this stream reached the original sequence.
+        // For a live end, `from` still requires a later publication.
         if let Some((old_id, suffix)) = legacy
-            && (position.is_none() || current.is_some())
             && let Some(old) = self.bus.retained_note_on(&subject, from, old_id).await?
             && old.note.kind == Kind::Done
             && old.note.task().is_none()
