@@ -1105,25 +1105,37 @@ async fn recheck_and_rules_share_one_resume_even_on_a_refused_bind() {
 
 #[tokio::test]
 async fn recheck_registers_a_new_question_on_the_only_paused_task() {
-    let (p, unit, ctx, m) = setup().await;
-    roomy(&p, 0).await;
-    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
-    let mut monitor = Monitor::default();
-    check_queue(&mut monitor, &ctx).await;
-    let q = "q-0123abcd";
-    super::question::ask(&p, q, Some("hgl-ai#2385")).await;
-    roomy(&p, 1).await;
-    check_queue(&mut monitor, &ctx).await;
-    let wake = work_events(&p, "evt.coordinator.decision").remove(0);
-    let answering = p.answer_requests(&unit).await;
-    assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
-    assert!(bind_requests(&p).is_empty());
-    assert_eq!(waits_for(&p), ["hold", "owner"]);
-    super::question::answer(&p, q, "answered").await;
-    let over = super::question::over(&p, &ctx, 1).await;
-    assert_eq!(dispatch().handle(&ctx, &over).await, Handled::Done);
-    assert_eq!(assigned(&p), [FIRST]);
-    assert!(answering.findings().is_empty());
+    for resume in [true, false] {
+        let (p, unit, ctx, m) = setup().await;
+        roomy(&p, 0).await;
+        assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+        let mut monitor = Monitor::default();
+        check_queue(&mut monitor, &ctx).await;
+        let q = "q-0123abcd";
+        super::question::ask(&p, q, Some("hgl-ai#2385")).await;
+        if resume {
+            roomy(&p, 1).await;
+            check_queue(&mut monitor, &ctx).await;
+        } else {
+            for _ in 0..5 {
+                p.clock.advance(chrono::Duration::seconds(60));
+                check_queue(&mut monitor, &ctx).await;
+            }
+        }
+        let wake = work_events(&p, "evt.coordinator.decision").remove(0);
+        let answering = p.answer_requests(&unit).await;
+        assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+        assert!(bind_requests(&p).is_empty());
+        assert_eq!(waits_for(&p), ["hold", "owner"]);
+        if !resume {
+            roomy(&p, 1).await;
+        }
+        super::question::answer(&p, q, "answered").await;
+        let over = super::question::over(&p, &ctx, 1).await;
+        assert_eq!(dispatch().handle(&ctx, &over).await, Handled::Done);
+        assert_eq!(assigned(&p), [FIRST]);
+        assert!(answering.findings().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -1189,4 +1201,54 @@ async fn recheck_ignores_a_followed_repository() {
     check_queue(&mut Monitor::new(&landing), &ctx).await;
     assert!(work_events(&p, "evt.coordinator.alert").is_empty());
     assert!(work_events(&p, "evt.coordinator.decision").is_empty());
+}
+
+#[tokio::test]
+async fn recheck_coalesces_wakes_queued_across_a_pause_until_progress() {
+    let (mut p, unit, ctx, _) = full().await;
+    let mut monitor = Monitor::default();
+    roomy(&p, 0).await;
+    check_queue(&mut monitor, &ctx).await;
+    p.clock.advance(chrono::Duration::seconds(301));
+    roomy(&p, 3).await;
+    check_queue(&mut monitor, &ctx).await;
+    let wakes = work_events(&p, "evt.coordinator.decision");
+    assert_eq!(wakes.len(), 2);
+    p.fixtures = p
+        .fixtures
+        .reply("req.bridge.bind.v1", Reply::refused("tree in use"));
+    let answering = p.answer_requests(&unit).await;
+    let before = bind_requests(&p).len();
+    for wake in wakes {
+        assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+        assert_eq!(bind_requests(&p).len(), before + 2);
+    }
+    p.clock.advance(chrono::Duration::seconds(300));
+    check_queue(&mut monitor, &ctx).await;
+    let next = work_events(&p, "evt.coordinator.decision").remove(2);
+    assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
+    assert_eq!(bind_requests(&p).len(), before + 4);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn recheck_retires_capacity_when_the_bridge_refuses_a_free_place() {
+    let (mut p, unit, ctx, _) = full().await;
+    check_queue(&mut Monitor::default(), &ctx).await;
+    roomy(&p, 3).await;
+    p.fixtures = p
+        .fixtures
+        .reply("req.bridge.bind.v1", Reply::refused("tree in use"));
+    let answering = p.answer_requests(&unit).await;
+    let wake = work_events(&p, "evt.coordinator.decision").remove(0);
+    assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+    check_queue(&mut Monitor::default(), &ctx).await;
+    let alerts = work_events(&p, "evt.coordinator.alert");
+    assert_eq!(alerts[0].body["cause"], "capacity");
+    assert!(
+        alerts
+            .iter()
+            .any(|a| a.body["opening"] == alerts[0].env.id && a.body["state"] == "recovered")
+    );
+    assert!(answering.findings().is_empty());
 }

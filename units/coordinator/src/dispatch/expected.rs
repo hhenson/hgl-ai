@@ -259,29 +259,25 @@ fn seconds(doc: &Doc, field: &str, default: u64) -> u64 {
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) struct Offer {
-    pub(super) revision: Revision,
+    revision: Revision,
     at: i64,
-    rules: bool,
 }
 
 impl Offer {
-    pub(super) fn new(doc: &Doc, event: &Message, now: Time) -> Self {
-        let rules = event.env.kind == "evt.rules.changed";
-        // A queued wake can be much older than its delivery.
-        let at = if rules { now } else { event.env.time };
+    pub(super) fn new(doc: &Doc, now: Time) -> Self {
         Self {
             revision: doc.revision,
-            at: at.timestamp(),
-            rules,
+            at: now.timestamp(),
         }
     }
 
-    pub(super) fn repeats(self, last: &Self, doc: &Doc) -> bool {
-        self.revision == last.revision
-            && (self.rules
-                || (last.rules
-                    && (self.at.saturating_sub(last.at).max(0) as u64)
-                        < seconds(doc, "progress_seconds", 300)))
+    pub(super) fn repeats(&self, event: &Message, doc: &Doc) -> bool {
+        // Two old wakes can both read the resumed revision. Only a wake
+        // issued a progress interval after the actual offer can retry it.
+        self.revision == doc.revision
+            && (event.env.kind == "evt.rules.changed"
+                || (event.env.time.timestamp().saturating_sub(self.at).max(0) as u64)
+                    < seconds(doc, "progress_seconds", 300))
     }
 }
 
@@ -317,7 +313,7 @@ impl Monitor {
         let due = self.last.is_none_or(|last| {
             (now - last).num_seconds() >= 0 && (now - last).num_seconds() as u64 >= progress
         });
-        let mut causes = BTreeSet::new();
+        let mut causes = alerts::Causes::new();
         let (ledger, revision) = alerts::load(hub).await?;
         let mut history = slots::History::new(&ledger);
         let snapshot = report(hub, &doc, now, &mut history).await?;
@@ -330,7 +326,7 @@ impl Monitor {
         }
         let reading = Reading::new(kept, tuning);
         if paused {
-            causes.insert(alerts::Alert::Pause);
+            causes.insert(alerts::Alert::Pause, None);
         }
         if let Some((rows, at)) = reading.rows(hub).await? {
             let tasks = reading.slots(hub, &mut Snapshot::default()).await?;
@@ -341,9 +337,12 @@ impl Monitor {
                 if !row.questions.is_empty() || row.wants_room {
                     let questions = row.asks_owner(hub, &reading).await?;
                     for q in &questions {
-                        causes.insert(alerts::Alert::OwnerQuestion {
-                            question: q.id.clone(),
-                        });
+                        causes.insert(
+                            alerts::Alert::OwnerQuestion {
+                                question: q.id.clone(),
+                            },
+                            None,
+                        );
                     }
                     held = !questions.is_empty();
                     if held && questions == row.questions {
@@ -376,14 +375,17 @@ impl Monitor {
                     }
                     if row.parked == Some(For::Room) {
                         let repo = row.repo_full.then(|| row.task.repo.clone());
-                        causes.insert(alerts::Alert::Capacity { repo });
+                        causes.insert(alerts::Alert::Capacity { repo }, None);
                     } else if row.parked.is_none()
                         && (now - state.created).num_seconds().max(0) as u64 >= progress
                     {
-                        causes.insert(alerts::Alert::Progress {
-                            repo: row.task.repo.clone(),
-                            issue: row.task.issue,
-                        });
+                        causes.insert(
+                            alerts::Alert::Progress {
+                                repo: row.task.repo.clone(),
+                                issue: row.task.issue,
+                            },
+                            None,
+                        );
                     }
                 }
             }
@@ -401,7 +403,7 @@ impl Monitor {
             }
         }
         ledger.reconcile(hub, revision, history, causes).await?;
-        if self.paused || due {
+        if self.paused != paused || due {
             self.last = Some(now);
         }
         self.paused = paused;

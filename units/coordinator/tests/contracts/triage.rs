@@ -1108,42 +1108,149 @@ async fn expected_slots_check_the_entire_draft_after_an_alert_cut() {
     assert!(check().await.is_err());
 }
 
+impl Rig {
+    async fn unfinished(&self, late: bool) -> &'static str {
+        self.counts().await;
+        let mut tick = self.tick("unfinished");
+        tick.body["schedule"] = json!("counts");
+        self.play(&mut tick).await;
+        if late {
+            self.p.clock.advance(chrono::Duration::seconds(121));
+            assert_eq!(self.check_job().await["state"], "never_started");
+        }
+        let key = "doc.coordinator.pass.counts.demo.unfinished";
+        let start = utc_stamp(self.ctx.hub.clock().now());
+        self.ctx
+            .hub
+            .doc_create(
+                key,
+                json!({"repo":"demo","tick":"unfinished","started_at":start}),
+            )
+            .await
+            .unwrap();
+        if !late {
+            self.p.clock.advance(chrono::Duration::seconds(121));
+        }
+        key
+    }
+
+    async fn finish_pass(&self, key: &str, result: &str) {
+        revise(
+            &self.p,
+            "coordinator",
+            key,
+            |v| {
+                v["ended"] =
+                    json!({"at":utc_stamp(self.ctx.hub.clock().now()),"result":result,"count":2})
+            },
+        )
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn expected_slots_keep_an_overdue_start_until_its_terminal_result() {
+    for (late, saw_start) in [(false, true), (true, true), (true, false)] {
+        let r = Rig::new().await;
+        let key = r.unfinished(late).await;
+        if saw_start {
+            assert_eq!(r.check_job().await["state"], "overdue");
+        }
+        r.finish_pass(key, "failed").await;
+        r.p.clock.advance(chrono::Duration::seconds(3419));
+        r.counted("later", "passed", 10).await;
+        r.p.clock.advance(chrono::Duration::seconds(30));
+        for _ in 0..2 {
+            assert_eq!(r.check_job().await["state"], "completed");
+            assert_eq!(r.transitions("failed"), ["open", "recovered"]);
+            if saw_start {
+                assert_eq!(r.transitions("overdue"), ["open", "recovered"]);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn expected_slots_an_older_completion_cannot_reopen_a_newer_gap() {
+    let r = Rig::new().await;
+    let key = r.unfinished(false).await;
+    assert_eq!(r.check_job().await["state"], "overdue");
+    r.p.clock.advance(chrono::Duration::hours(1));
+    assert_eq!(r.check_job().await["missing_tick"], true);
+    r.finish_pass(key, "passed").await;
+    assert_eq!(r.check_job().await["missing_tick"], true);
+    assert_eq!(r.transitions("missing_tick"), ["open"]);
+}
+
+#[tokio::test]
+async fn expected_slots_skip_suspension_and_keep_checked_slots_across_edits() {
+    for suspended_hours in [Some(0), Some(2), None] {
+        let r = Rig::new().await;
+        r.counts().await;
+        r.counted("failed", "failed", 1).await;
+        r.p.clock.advance(chrono::Duration::seconds(3540));
+        r.counted("success", "passed", 1).await;
+        r.p.clock.advance(chrono::Duration::seconds(120));
+        assert_eq!(r.check_job().await["state"], "completed");
+        if let Some(hours) = suspended_hours {
+            r.rules(|rules| rules["expected_work"]["jobs"][0]["enabled"] = json!(false))
+                .await;
+            assert_eq!(r.check_job().await["state"], "off");
+            r.p.clock.advance(chrono::Duration::hours(hours));
+            r.rules(|rules| rules["expected_work"]["jobs"][0]["enabled"] = json!(true))
+                .await;
+        } else {
+            r.rules(|rules| rules["expected_work"]["jobs"][0]["grace_seconds"] = json!(160))
+                .await;
+        }
+        r.check_job().await;
+        assert_eq!(r.transitions("failed"), ["open", "recovered"]);
+        assert!(r.transitions("missing_tick").is_empty());
+        r.p.clock.advance(chrono::Duration::hours(1));
+        assert_eq!(r.check_job().await["missing_tick"], true);
+    }
+}
+
+#[tokio::test]
+async fn expected_slots_retry_unreadable_evidence_without_stopping_other_jobs() {
+    use super::faulty_read_hub::FaultyReadHub;
     let r = Rig::new().await;
     r.counts().await;
-    let mut tick = r.tick("unfinished");
-    tick.body["schedule"] = json!("counts");
-    r.play(&mut tick).await;
-    let key = "doc.coordinator.pass.counts.demo.unfinished";
-    r.ctx
-        .hub
-        .doc_create(
-            key,
-            json!({"repo":"demo","tick":"unfinished","started_at":utc_stamp(tick.env.time)}),
-        )
+    r.rules(|rules| {
+        let jobs = rules["expected_work"]["jobs"].as_array_mut().unwrap();
+        let mut other = jobs[0].clone();
+        other["repo"] = json!("elsewhere");
+        jobs.push(other);
+    })
+    .await;
+    r.counted("hidden", "failed", 1).await;
+    r.p.clock.advance(chrono::Duration::seconds(120));
+    let key = "doc.coordinator.pass.counts.demo.hidden";
+    let faulty = FaultyReadHub {
+        inner: r.ctx.hub.clone(),
+        list_error: None,
+        extra_keys: Vec::new(),
+        faults: [(
+            key.into(),
+            hgl_ai_kit::HubError::Denied {
+                subject: key.into(),
+                who: "coordinator".into(),
+            },
+        )]
+        .into(),
+    };
+    Monitor::default()
+        .check(&faulty, &Default::default(), Default::default())
         .await
         .unwrap();
-    r.p.clock.advance(chrono::Duration::seconds(121));
-    assert_eq!(r.check_job().await["state"], "overdue");
-    revise(
-        &r.p,
-        "coordinator",
-        key,
-        |v| {
-            v["ended"] =
-                json!({"at":utc_stamp(r.ctx.hub.clock().now()),"result":"failed","count":2})
-        },
-    )
-    .await;
-    r.p.clock.advance(chrono::Duration::seconds(3419));
-    r.counted("later", "passed", 10).await;
-    r.p.clock.advance(chrono::Duration::seconds(30));
-    for _ in 0..2 {
-        assert_eq!(r.check_job().await["state"], "completed");
-        assert_eq!(r.transitions("failed"), ["open", "recovered"]);
-        assert_eq!(r.transitions("overdue"), ["open", "recovered"]);
-    }
+    assert_eq!(r.transitions("evidence"), ["open"]);
+    assert_eq!(r.transitions("repository"), ["open"]);
+    r.p.clock.advance(chrono::Duration::seconds(3420));
+    r.counted("visible", "passed", 1).await;
+    r.p.clock.advance(chrono::Duration::seconds(120));
+    assert_eq!(r.check_job().await["state"], "completed");
+    assert_eq!(r.transitions("failed"), ["open", "recovered"]);
+    assert_eq!(r.transitions("evidence"), ["open", "recovered"]);
 }
 
 #[tokio::test]

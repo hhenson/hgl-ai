@@ -1526,6 +1526,11 @@ impl Handling<'_> {
                         // worker that is bound has its place.
                         if step.asked.is_none() && step.resent.is_none() {
                             journal.row.wants_room = journal.row.deferred.is_none();
+                            if journal.row.parked == Some(For::Room) {
+                                // Admission found a place. The bridge refused the bind.
+                                journal.row.parked = None;
+                                journal.row.repo_full = false;
+                            }
                         }
                         journal.row.pending = None;
                         return Ok(Handled::Refused(reason));
@@ -1847,7 +1852,6 @@ impl Handling<'_> {
         let kept: Vec<_> = kept.collect();
         let doc = hub.doc_get(RULES).await?.context("no rules document")?;
         let rules: Rules = serde_json::from_value(doc.value.clone())?;
-        let offer = event.map(|m| expected::Offer::new(&doc, m, hub.clock().now()));
         // What the tasks tried here wait for. It is the whole list, written
         // once at the end: every task that an allowance can help is tried,
         // unless N is full.
@@ -1929,8 +1933,8 @@ impl Handling<'_> {
                 if recovery && (!j.row.wants_room || j.row.begun() || j.row.work.ended) {
                     continue;
                 }
-                if let (Some(now), Some(last)) = (&offer, &j.row.resume)
-                    && now.repeats(last, &doc)
+                if let (Some(event), Some(last)) = (event, &j.row.resume)
+                    && last.repeats(event, &doc)
                 {
                     tried(&j.row);
                     continue;
@@ -1938,7 +1942,7 @@ impl Handling<'_> {
                 // A rules change or monitor wake can lose its ack after
                 // parking this task. Parking leaves resume unchanged, so check
                 // its decision before reserving newly available room.
-                if offer.is_some()
+                if event.is_some()
                     && let Some(m) = hub.fetch(&Step::offer_id(trigger, &task)).await?
                 {
                     ensure!(
@@ -1958,7 +1962,7 @@ impl Handling<'_> {
                 let class = j.row.work.class;
                 let before = j.row.short.is_some();
                 let in_hand = Box::pin(self.admit(hub, &mut j, (trigger, true), class)).await?;
-                if let Some(offer) = offer
+                if event.is_some()
                     && j.row
                         .pending
                         .as_ref()
@@ -1971,20 +1975,20 @@ impl Handling<'_> {
                         .slots(hub, &mut Snapshot::default())
                         .await?
                         .of(&task);
-                    let [doc] = docs.as_slice() else {
+                    let [state] = docs.as_slice() else {
                         bail!("ambiguous task revision")
                     };
                     ensure!(
-                        hub.doc_get(&doc.name)
+                        hub.doc_get(&state.name)
                             .await?
-                            .is_some_and(|d| d.revision == doc.revision)
+                            .is_some_and(|d| d.revision == state.revision)
                             && hub
                                 .doc_get(RULES)
                                 .await?
-                                .is_some_and(|d| d.revision == offer.revision),
+                                .is_some_and(|d| d.revision == doc.revision),
                         "task or rules changed during admission"
                     );
-                    j.row.resume = Some(offer);
+                    j.row.resume = Some(expected::Offer::new(&doc, hub.clock().now()));
                 }
                 let refused = j.row.pending.as_ref().filter(|s| s.choice.is_err());
                 at_limit =
@@ -1995,7 +1999,7 @@ impl Handling<'_> {
                 let told = word == j.row.parked;
                 if let Some(step) = refused
                     && ((j.row.closing.replayed != trigger && told)
-                        || (offer.is_none() && hub.fetch(&step.id()).await?.is_some()))
+                        || (event.is_none() && hub.fetch(&step.id()).await?.is_some()))
                 {
                     // Its refusal is on record. Say nothing new, but keep what
                     // it waits for now.

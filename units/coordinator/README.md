@@ -392,8 +392,12 @@ counts. Older passes without a measurement cannot certify an empty pass.
 The coordinator retains automatic ticks by schedule and due time, and
 triage results by repository and originating event place. It checks missed
 slots in order after a restart. A late tick or result opens an alert even
-if the same check can report recovery. The last checked slot and pending
-alerts are saved together.
+if the same check can report recovery. A tick whose pass has yet to start
+or finish stays under observation. A late result cannot close an alert
+for a newer slot. Changing grace keeps the checked slots. Resuming skips
+slots that fell during suspension. An unreadable result holds back only
+its own job. The last checked slots and pending alerts are saved together,
+in parts when necessary.
 Nightly tests show as switched off until the second step of #5874.
 
 At startup, on leaving a pause and every `progress_seconds` (default 300),
