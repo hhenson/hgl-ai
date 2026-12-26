@@ -42,7 +42,10 @@ impl Recovery<'_> {
             return Ok(());
         }
         self.intent.recovered = Some(pr);
-        self.revision = self.intent.settle(self.hub, self.key, self.revision).await?;
+        self.revision = self
+            .intent
+            .settle(self.hub, self.key, self.revision)
+            .await?;
         Ok(())
     }
 }
