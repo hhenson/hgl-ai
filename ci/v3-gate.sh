@@ -379,10 +379,13 @@ stop_on_failure
 # The original integration fixtures copy only this script and the list,
 # with stub Cargo and no root manifest. Only the pre-recipe suite (HGL_AI_CI)
 # expects the kit's fixed commands. CHECKS exercises the file checks alone.
-stub_unit() {
+stub_manifest() {
   [ ! -f Cargo.toml ] && [ ! -f ci/v3-recipe.rs ] && [ ! -f units/checks/src/recipe.rs ] &&
-    [ "$(cat "units/$1/Cargo.toml")" = "[package]
-[workspace]" ] &&
+    [ "$(cat "$1/Cargo.toml")" = "[package]
+[workspace]" ]
+}
+stub_unit() {
+  stub_manifest "units/$1" &&
     { [ -n "${HGL_AI_CI:-}" ] || { [ -n "${CHECKS:-}" ] && [ -f "units/$1/recipe.toml" ]; }; }
 }
 
@@ -727,6 +730,8 @@ run_target() {
         export HGL_AI_BUILD_DIR
         target landing integrate integration/landing . "$runner" repository integration.toml
       else
+        [ -n "${HGL_AI_CI:-}" ] && stub_manifest integration/landing ||
+          die "missing integration recipe runner"
         target landing integrate integration/landing integration/landing sh run.sh
       fi
       ;;

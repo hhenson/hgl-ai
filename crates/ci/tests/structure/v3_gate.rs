@@ -604,6 +604,28 @@ fn the_landing_test_is_linted_by_the_hub_run_and_has_its_own_integration_run() {
 }
 
 #[test]
+fn landing_requires_the_recipe_runner_before_it_can_run_the_launcher() {
+    let gate = Gate::new();
+    gate.stub("sqlite3", "");
+    gate.change(&[
+        ("Cargo.toml", "[workspace]\n"),
+        ("integration.toml", "invalid recipe\n"),
+        ("integration/landing/Cargo.toml", "[package]\n[workspace]\n"),
+        ("integration/landing/run.sh", "echo launched >>\"$LOG\"\n"),
+    ]);
+    let args = ["--integration", "--hub", "landing"];
+    // Even a caller with HGL_AI_CI set must use the root recipe.
+    for env in [&[("HGL_AI_CI", "")][..], &[]] {
+        assert_output(
+            gate.run_env(&args, env),
+            1,
+            &["FAIL missing integration recipe runner"],
+        );
+        assert_eq!(gate.log(), "");
+    }
+}
+
+#[test]
 fn a_missing_tool_fails_by_name() {
     let gate = Gate::new();
     gate.change(&[("units/rules/src/lib.rs", "// change\n")]);
