@@ -294,6 +294,7 @@ impl hgl_ai_kit::Hub for Altered {
         revision: hgl_ai_kit::Revision,
     ) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
         self.call("doc_get_at", name);
+        self.meet(name, &json!(revision.0)).await;
         self.hub.doc_get_at(name, revision).await
     }
     async fn doc_create(
