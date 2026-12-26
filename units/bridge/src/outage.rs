@@ -422,7 +422,8 @@ impl Hub for Link {
         self.hub.read_at(place).await
     }
     async fn events_tail(&self) -> Result<Place> {
-        self.wait(kit::hub::EVENTS, |_| self.hub.events_tail()).await
+        self.wait(kit::hub::EVENTS, |_| self.hub.events_tail())
+            .await
     }
     async fn stream_state(&self, of: &str) -> Result<StreamState> {
         self.wait(of, |_| self.hub.stream_state(of)).await
