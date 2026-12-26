@@ -316,22 +316,11 @@ fn identity(user: &Value) -> Option<(&str, &str)> {
     Some((kind, user[kind].as_str()?))
 }
 
-/// The user that `why`, tree's `in-use` for `key`, names as the one that has the tree: a
-/// valid one, and not `asked` (tree, `User::busy`). Tree prints its errors by
-/// `single_line`: the marks are quoted, and a key can look like a secret and be masked, as
-/// that of a repository `seed` is.
-fn other(bus: &Bus, key: &str, why: &str, asked: &Value) -> Option<Value> {
-    let text = why.replace("\\\"", "\"");
-    let mut read = serde_json::Deserializer::from_str(&text).into_iter::<Value>();
-    let owner = read.next()?.ok()?;
-    let rest = &text[read.byte_offset()..];
-    let record = json!({"args":["--request","free.json","--json"],
-        "request":{"key":key,"user":owner},"exit":1,"result":{"error":why,"code":"in-use"}});
-    let has = kit::redact::single_line(&format!(" has {key}: "), 1024);
-    let named = identity(&owner) != identity(asked)
-        && rest.starts_with(&has)
-        && bus.check("cmd.tree.free.v1", &record).is_ok();
-    named.then_some(owner)
+/// The structured `holder` of tree's `in-use` reply when it names another user than
+/// `asked` (cmd.tree.free.v1). `error` is for a person and is never read.
+fn other(holder: &Value, asked: &Value) -> Option<Value> {
+    let (owner, asked) = (identity(holder)?, identity(asked)?);
+    (owner != asked).then(|| holder.clone())
 }
 
 /// `hgl-ai tree free` for each turn that may have the tree, once they all have ended.
@@ -370,18 +359,19 @@ async fn free(
         bus.check("cmd.tree.free.v1", &record)
             .context("tree free gave an invalid answer")?;
         if said.exit != 0 {
-            let why = said.result["error"].as_str().unwrap_or_default();
-            // Its words can name a path: only the code goes on.
+            // Its words can name a path or be masked: only the code and structured
+            // `holder` are read.
             let code = said.result["code"].as_str().unwrap_or("no code");
             match code {
-                // The one `in-use` that names no other user (tree, `inspect_lock`).
-                "in-use" if why.contains("place lock") => {
-                    return Ok(Freed::Later("another command of tree is at it".into()));
-                }
                 // Another has the tree, so this turn owes no free (cmd.tree.free.v1).
+                // Without `holder` (e.g. place-lock contention or an older tree), keep
+                // the claim held and try again later.
                 "in-use" => {
                     ensure!(said.exit == 1, "tree free: in-use with another exit");
-                    let named = other(bus, key, why, user);
+                    let Some(holder) = said.result.get("holder") else {
+                        return Ok(Freed::Later("tree free: in-use without a holder".into()));
+                    };
+                    let named = other(holder, user);
                     owner = Some(named.context("tree free: in-use, and no other user named")?);
                     continue;
                 }
@@ -647,10 +637,17 @@ mod tests {
         (1, json!({"code":"in-use","error":why}))
     }
 
-    /// As tree says that `owner` has `key`, with its marks quoted.
-    fn has(owner: &Value, key: &str) -> (i32, Value) {
+    /// Printed `in-use` error without the structured `holder` field.
+    fn printed_has(owner: &Value, key: &str) -> (i32, Value) {
         let why = format!("{owner} has {key}: its end frees it");
         in_use(&kit::redact::single_line(&why, 1024))
+    }
+
+    /// As tree says that `owner` has `key`, with its structured `holder` and masked error.
+    fn has(owner: &Value, key: &str) -> (i32, Value) {
+        let mut reply = printed_has(owner, key);
+        reply.1["holder"] = owner.clone();
+        reply
     }
 
     #[tokio::test]
@@ -697,16 +694,17 @@ mod tests {
         assert_eq!(t.state(), (2, 1));
     }
 
-    /// Tree masks what looks like a named secret in its errors, and some keys do.
+    /// Tree masks what looks like a named secret in its errors, and some keys or holders do.
     #[tokio::test]
-    async fn another_user_is_known_where_tree_masks_the_key() {
+    async fn another_user_is_known_where_tree_masks_the_error() {
         let build = json!({"kind":"build","build":"20261219-085000-4c2a19"});
         let printed = concat!(
             r#"{\"build\":\"20261219-085000-4c2a19\",\"kind\":\"build\"} has host-a=[redacted] "#,
             "`hgl-ai build override end 20261219-085000-4c2a19 --reason TEXT` ends it"
         );
+        let with_holder = (1, json!({"code":"in-use","error":printed,"holder":&build}));
         for (key, why) in [
-            ("host-a=seed=12", in_use(printed)),
+            ("host-a=seed=12", with_holder),
             ("host-a=seed=12", has(&build, "host-a=seed=12")),
             (
                 "host-a=my-token=12=debug",
@@ -723,19 +721,100 @@ mod tests {
             t.step().await;
             assert_eq!(t.state(), (1, 0), "{key}");
         }
+
+        // Printed JSON alone without the structured `holder` stays held.
+        let mut t = T::new(vec![in_use(printed)]);
+        let mut seed_claim = claim(&[CUT]);
+        seed_claim.key = "host-a=seed=12".into();
+        t.claims.end(&t.bus, seed_claim);
+        t.step().await;
+        assert_eq!(t.state(), (1, 1));
+
+        // A holder whose repository looks like an access key is masked in `error`,
+        // while the structured `holder` keeps its identity intact (hgl-ai#5122).
+        let repo = format!("AKIA{}", "0".repeat(16));
+        let key = format!("host-a={repo}=12");
+        let seat = json!({"kind":"worker","role":"impl","repo":&repo,"issue":12});
+        let masked_turn = |suffix: &str| {
+            let id = format!("20261219T090000Z-host-a-impl-{repo}-12-1-{suffix}");
+            json!({"kind":"turn","seat":&seat,"turn":id})
+        };
+        let cut = masked_turn("1");
+        let second = masked_turn("2");
+        let foreign = masked_turn("3");
+
+        let foreign_reply = has(&foreign, &key);
+        let text = foreign_reply.1["error"].as_str().unwrap();
+        assert!(!text.contains(&repo), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+
+        // Foreign holder clears the claim even when `error` masks it.
+        let mut t = T::new(vec![foreign_reply]);
+        t.claims.end(
+            &t.bus,
+            Claim {
+                key: key.clone(),
+                users: vec![cut.clone()],
+            },
+        );
+        t.step().await;
+        assert_eq!(t.state(), (1, 0));
+
+        // Same-claim masked holders stay held, and never emit the raw holder.
+        let same_reply = has(&cut, &key);
+        let text = same_reply.1["error"].as_str().unwrap();
+        assert!(!text.contains(&repo), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+        let mut t = T::new(vec![same_reply]);
+        t.claims.end(
+            &t.bus,
+            Claim {
+                key: key.clone(),
+                users: vec![cut.clone()],
+            },
+        );
+        t.step().await;
+        assert_eq!(t.state(), (1, 1));
+        let line = t.claims.shown().check().line();
+        assert!(line.starts_with("warn"), "{line}");
+        assert!(!line.contains(cut["turn"].as_str().unwrap()), "{line}");
+
+        let mut t = T::new(vec![has(&second, &key), has(&cut, &key)]);
+        t.claims.end(
+            &t.bus,
+            Claim {
+                key,
+                users: vec![cut.clone(), second.clone()],
+            },
+        );
+        t.step().await;
+        assert_eq!(t.state(), (2, 1));
+        let line = t.claims.shown().check().line();
+        assert!(line.starts_with("warn"), "{line}");
+        assert!(!line.contains(cut["turn"].as_str().unwrap()), "{line}");
+        assert!(!line.contains(second["turn"].as_str().unwrap()), "{line}");
     }
 
     #[tokio::test]
     async fn an_in_use_that_names_no_other_user_keeps_the_tree() {
         let build = json!({"kind":"build","build":"20261219-085000-4c2a19"});
+        let printed = concat!(
+            r#"{\"build\":\"20261219-085000-4c2a19\",\"kind\":\"build\"} has host-a=[redacted] "#,
+            "`hgl-ai build override end 20261219-085000-4c2a19 --reason TEXT` ends it"
+        );
         let bad = [
             (1, json!({"code":"in-use"})),
+            (1, json!({"code":"in-use","holder":&build})),
             in_use(""),
             in_use("somebody has it"),
             in_use(r#"{"kind":"build""#),
+            in_use(printed),
+            printed_has(&build, KEY),
+            (1, json!({"code":"in-use","error":"held","holder":null})),
+            (1, json!({"code":"in-use","error":"held","holder":"build"})),
             has(&json!({"kind":"build"}), KEY),
             has(&json!({"kind":"build","build":"x"}), KEY),
-            has(&build, "host-a=demo=123"),
+            has(&json!({"kind":"turn","turn":CUT}), KEY),
             has(&user(CUT), KEY),
             (101, has(&build, KEY).1),
         ];
@@ -752,7 +831,10 @@ mod tests {
         for tried in 1..=tries {
             t.step().await;
             assert_eq!(t.state(), (tried, 1));
-            assert!(t.claims.shown().check().line().starts_with("warn"));
+            let line = t.claims.shown().check().line();
+            assert!(line.starts_with("warn"), "{line}");
+            assert!(!line.contains("20261219-085000-4c2a19"), "{line}");
+            assert!(!line.contains(CUT), "{line}");
             t.claims.again(&t.bus);
         }
         t.step().await;
