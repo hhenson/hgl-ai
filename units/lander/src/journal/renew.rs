@@ -127,6 +127,8 @@ struct Known {
     ask: Option<LandAsk>,
     /// It is the ask of the last attempt.
     own: bool,
+    /// Only what is left of the attempt itself says so.
+    by_attempt: bool,
     /// The pull request that something names, also where nothing names a head.
     pr: Option<u64>,
     /// The old queue has it as open.
@@ -782,7 +784,8 @@ fn decides(aside: &Value) -> bool {
     let outcome = &aside["outcome"];
     aside["attempt"].as_str().is_some_and(hub::is_id)
         && match outcome.is_null() {
-            true => State::deserialize(&aside["state"]).is_ok(),
+            // Only an attempt that was over needs no outcome.
+            true => State::deserialize(&aside["state"]).is_ok_and(|s| s != State::Dispatched),
             false => [Said::Landed, Said::Missed]
                 .iter()
                 .any(|said| *outcome == said.word()),
@@ -938,22 +941,24 @@ impl Sorter<'_> {
                 }
             }
             let old = match hub.doc_get(&key).await {
-                Ok(old) => old.with_context(|| format!("lost document {key}"))?,
+                Ok(old) => Some(old.with_context(|| format!("lost document {key}"))?),
                 // Not JSON, so it has no revision to write over.
-                Err(HubError::Invalid(why)) => {
-                    let why = redact(&why);
-                    tracing::warn!(repo = self.repo, document = key, %why, "damaged drop not kept");
-                    continue;
-                }
+                Err(HubError::Invalid(_)) => None,
                 Err(e) => return Err(e.into()),
             };
-            // One that reads, or has a decision itself, says no less than the row.
-            let says = Dropped::read(&old.value, self.repo, by).is_ok()
-                || old.value["by"] == by && decides(&old.value["aside"]);
-            if !says && decides(&row["aside"]) {
-                let how = "it has the damaged row of the queue now";
-                unread::mend(hub, self.r.mended, &old, Some(row.clone()), how).await?;
+            // One that reads and lacks the decision gives a wrong answer, so it gets that.
+            let whole = old.filter(|old| Dropped::read(&old.value, self.repo, by).is_ok());
+            if let Some(old) = whole
+                && !decides(&old.value["aside"])
+                && decides(&row["aside"])
+            {
+                let mut new = old.value.clone();
+                new["aside"] = row["aside"].clone();
+                let how = "it has the answer that the damaged row of the queue had";
+                unread::mend(hub, self.r.mended, &old, Some(new), how).await?;
             }
+            // Whatever that document says, a later renewal finds the row too.
+            unread::keep_value(hub, &key, row).await?;
         }
         Ok(())
     }
@@ -1307,11 +1312,19 @@ impl Sorter<'_> {
         if !by_override(raw)
             && let Some(id) = own["request"].as_str().filter(|id| hub::is_id(id))
         {
-            if !is_over(raw) {
-                all.entry(id.into()).or_default().own = true;
-            } else if let Some(k) = all.get_mut(id) {
-                // The ask of an attempt that is over can be long gone.
-                k.own = true;
+            // The ask of an attempt that is over can be long gone. So can one that has no row,
+            // where all rows read and another one is under way: that is of an earlier attempt.
+            let other = |a: &LandAsk| a.under_way && a.request != id;
+            let whole = rows.is_some_and(|rows| read.asks.len() == rows.len());
+            let gone = is_over(raw) || whole && read.asks.iter().any(other);
+            let k = match gone {
+                true => all.get_mut(id),
+                false => Some(all.entry(id.into()).or_default()),
+            };
+            if let Some(k) = k
+                && !k.own
+            {
+                (k.own, k.by_attempt) = (true, true);
             }
         }
         for (id, k) in &mut all {
@@ -1429,7 +1442,8 @@ impl Sorter<'_> {
 
     /// What operators dropped, and what each `set-aside` answered. A document that does not
     /// read shows no drop: it stays, and `unread` names it. Its answer counts all the same where
-    /// the override is named, as that names the attempt and needs nothing of the ask.
+    /// the override is named, as that names the attempt and needs nothing of the ask. So does
+    /// that of an old value which was kept beside such a document.
     async fn drops(
         &self,
         raw: &Value,
@@ -1461,6 +1475,16 @@ impl Sorter<'_> {
                     unread.push(format!("{key}, which shows no drop: {why}"));
                 }
             }
+        }
+        let under = format!("{}dropped.{}.", unread::KEPT, queue::token(self.repo)?);
+        for key in self.hub.doc_keys(&under).await? {
+            let name = key.strip_prefix(&under).unwrap_or_default();
+            let by = name.rsplit_once('.').map_or("", |(by, _)| by);
+            let Some(doc) = self.hub.doc_get(&key).await? else {
+                continue;
+            };
+            let own = hub::is_id(by) && doc.value["by"] == by;
+            asides.extend(own.then(|| doc.value["aside"].clone()));
         }
         Ok((drops, asides))
     }
@@ -1553,7 +1577,6 @@ impl Sorter<'_> {
         let staged = &attempt["staged"];
         let certain = attempt["nonce"] == made.nonce || staged["merge"] == merge;
         let owned = || known.values().filter(|k| k.own);
-        let own = owned().filter_map(|k| k.ask.as_ref()).any(|a| of_land(&a));
         // Whether what is left names another attempt than the one that landed.
         // Each part counts alone, as the others can be the damaged ones.
         let other_pr = |pr: Option<u64>| pr.is_some_and(|pr| pr > 0 && pr != land.pr);
@@ -1577,6 +1600,9 @@ impl Sorter<'_> {
         // another one.
         let paired = staged["pr"] == land.pr && staged["head"] == land.head;
         let same = certain || (named || paired) && !other;
+        // So does an ask that only the attempt itself names as its own.
+        let mut of_own = owned().filter(|k| k.ask.as_ref().is_some_and(|a| of_land(&a)));
+        let own = of_own.any(|k| !k.by_attempt || !other);
         if !same && !own && (stated || other) {
             return Ok(None);
         }

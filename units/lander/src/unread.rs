@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 const OWN: &str = "doc.lander.";
-const KEPT: &str = "doc.lander.unread.";
+pub(crate) const KEPT: &str = "doc.lander.unread.";
 
 /// Whether what the hub holds was read, and is the fault. Any error of the hub is none: the
 /// kit gives a failed read and bytes that are not JSON as the same one.
@@ -20,13 +20,18 @@ pub(crate) fn is_unreadable(e: &anyhow::Error) -> bool {
 /// Keep the value whole, under a name of its own content: a repair that was interrupted
 /// finds it there. Returns that name.
 pub(crate) async fn keep(hub: &dyn Hub, doc: &Doc) -> Result<String> {
-    let of = doc.name.strip_prefix(OWN).context("not an own document")?;
-    let digest = format!("{:x}", Sha256::digest(doc.value.to_string()));
+    keep_value(hub, &doc.name, &doc.value).await
+}
+
+/// [keep] of a value that was to be in the own document of this name.
+pub(crate) async fn keep_value(hub: &dyn Hub, name: &str, value: &Value) -> Result<String> {
+    let of = name.strip_prefix(OWN).context("not an own document")?;
+    let digest = format!("{:x}", Sha256::digest(value.to_string()));
     let name = format!("{KEPT}{of}.{}", &digest[..16]);
-    match hub.doc_create(&name, doc.value.clone()).await {
+    match hub.doc_create(&name, value.clone()).await {
         Err(HubError::Conflict { .. }) => {
             let kept = hub.doc_get(&name).await?.context("lost kept value")?;
-            ensure!(kept.value == doc.value, "{name} holds another value");
+            ensure!(kept.value == *value, "{name} holds another value");
         }
         created => _ = created?,
     }
