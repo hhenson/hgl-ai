@@ -161,7 +161,7 @@ fn reporting_reads_only_the_logs_it_uses() {
             parsed: Parsed::default(),
             unreachable: false,
             host_oom: false,
-            child_ranges: vec![0..raw.len() as u64],
+            child_ranges: std::iter::once(0..raw.len() as u64).collect(),
         };
         if with_report {
             done.parsed.tests.push(report_case.clone());

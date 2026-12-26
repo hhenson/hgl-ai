@@ -150,7 +150,7 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
         s.status.as_str().to_uppercase(),
         ms(s.wall_ms)
     );
-    body(&mut o, s, width, shown);
+    body(&mut o, s, None, width, shown);
     o
 }
 
@@ -192,12 +192,18 @@ fn status_at(row: &Value, s: &Summary, width: usize, shown: usize) -> String {
     if let Some(by) = text(&row["replaced"]["by"]) {
         let _ = writeln!(o, "  replaced by test run {by}");
     }
-    body(&mut o, s, width, shown);
+    body(
+        &mut o,
+        s,
+        row["steps"].as_array().map(Vec::as_slice),
+        width,
+        shown,
+    );
     o
 }
 
 /// All that follows the first line.
-fn body(o: &mut String, s: &Summary, width: usize, shown: usize) {
+fn body(o: &mut String, s: &Summary, rows: Option<&[Value]>, width: usize, shown: usize) {
     if let Some(rev) = s.recipe_rev {
         let _ = write!(o, "  imported recipe r{rev}");
         if let Some(sha) = &s.checkout_sha {
@@ -280,7 +286,10 @@ fn body(o: &mut String, s: &Summary, width: usize, shown: usize) {
             st.status.as_str(),
             if st.wall_ms > 0
                 || (matches!(st.status, StepStatus::Pass | StepStatus::Fail)
-                    && row["steps"][index]["wall_ms"].is_number())
+                    && rows.is_none_or(|rows| {
+                        rows.get(index)
+                            .is_some_and(|row| row["wall_ms"].is_number())
+                    }))
             {
                 ms(st.wall_ms)
             } else {
