@@ -98,7 +98,10 @@ It derives nothing. A row is put in a group by its own fields and in the queue i
 of `hgl-ai status`. A title is shown as a sentence: without its priority, its unit and the
 issues that it names. The unit stands behind it. A landed one whose title has a priority
 (`[P2]`, `P2 —`) is a fault, and "Fixed" stands before it. `for: room` is in the queue and is
-never shown as a question to a person. `for: owner` is one for a person, with a worker or
+never shown as a question to a person. A dispatch pause (`state.paused`) keeps
+its place there too. The status counts these waits separately. A timeline row
+marked `paused` starts a dispatch pause even if it follows an ordinary hold.
+`for: owner` is one for a person, with a worker or
 without, and `state.detail` stands beside it. `for: owner` with the detail `blocked` is
 "Reported as blocked": state writes that word for each `evt.roles.blocked`, without its text, so
 nobody can tell here whether other work or a person ends it. It is not counted for a person.

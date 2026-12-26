@@ -129,9 +129,41 @@ test("a reported block is shown as that alone, and is not counted for a person",
 test("a blocked task with an open question waits for the answer, also without a worker", () => {
   const all = { ...docs(task(1, stopped("blocked"))), ...asks("q-1", "demo#1") };
   const { active, queue } = model.tasks(all, STATUS, NOW);
-  assert.deepEqual([active.map((r) => [r.name, r.step, r.act]), queue], [[["demo#1", "Waits for a person", "Answer its question"]], []]);
+  assert.deepEqual([active.map((r) => [r.name, r.step, r.act]), queue], [[["demo#1", "Waits for the owner’s answer", "Answer its question"]], []]);
   assert.equal(model.questions(all, STATUS).open[0].holds, true);
   assert.equal(model.calls(forPerson(all)), "1 question waits for you.");
+});
+
+test("dispatch pauses, free places, owner questions and withdrawn issues stay distinct", () => {
+  const queue = { priority: false, created_at: "2026-12-20T00:00:00Z" };
+  const waiting = (reason) => ({ name: "WAITING", since: "20261223T100000Z", for: reason });
+  const all = { ...docs(
+    task(1, { ...waiting("hold"), paused: true }, { queue }),
+    task(2, waiting("room"), { queue }),
+    task(3, waiting("owner")),
+    task(4, { name: "QUEUED" }),
+    task(5, waiting("hold")),
+  ), ...asks("q-1", "demo#3") };
+  const view = model.tasks(all, STATUS, NOW);
+  assert.deepEqual(view.queue.map((r) => [r.step, r.person]), [["Dispatch paused", false], ["Waits for a free place", false]]);
+  assert.deepEqual(view.active.map((r) => [r.step, r.person]), [["Waits for the owner’s answer", true], ["Held back by a hold", false]]);
+  assert.equal(view.unready, 1);
+  assert.equal(model.task(all, "demo.4", STATUS).step, "Not ready");
+  assert.equal(model.task(all, "demo.1", STATUS).step, "Dispatch paused");
+  assert.equal(model.calls(forPerson(all)), "1 question waits for you.");
+});
+
+test("the timeline and story keep a dispatch pause separate from the hold before it", () => {
+  const hold = { kind: "evt.coordinator.decision", state: "WAITING", change: { from: "WAITING", to: "WAITING", for: "hold" } };
+  const rows = [
+    { ...hold, at: "20261223T100000Z" },
+    { ...hold, at: "20261223T101000Z", paused: true },
+    { ...hold, at: "20261223T102000Z" },
+  ];
+  assert.deepEqual(model.timeline(rows).map((r) => r.change.to), ["Held back by a hold", "Dispatch paused", "Held back by a hold"]);
+  const [last] = model.story(rows, [], NOW).rounds[0].steps;
+  assert.deepEqual(last.waits.map((w) => w.for), ["Held back by a hold", "Dispatch paused"]);
+  assert.equal(last.says, "Held back by a hold");
 });
 
 test("where nothing waits for a person, the top line says so, and what it does not know", () => {

@@ -201,7 +201,7 @@ function landedSays(day, most = 5) {
 function statusView({ active, queue }, day, open, proposed) {
   const calls = model.forPerson(state.docs, active, open, proposed);
   const { signIns, tasks: persons } = calls;
-  const waiting = active.filter((r) => !r.person && r.waits);
+  const waiting = [...active, ...queue].filter((r) => !r.person && r.waits);
   const working = active.filter((r) => !r.person && !r.waits).length;
   const runs = model.runs(state.docs, state.status).filter((r) => r.live).length;
   const silent = model.services(state.docs, now()).filter((s) => s.silent);

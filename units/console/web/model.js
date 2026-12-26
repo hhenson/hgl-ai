@@ -44,6 +44,7 @@ const WAITS = {
   owner: "Waits for a person",
   blocked: "Reported as blocked",
   hold: "Held back by a hold",
+  paused: "Dispatch paused",
   room: "Waits for a free place",
   allowance: "Waits until an account may work again",
   family: "Waits for a model family that may review it",
@@ -111,7 +112,11 @@ const reported = ({ state }) => state?.name === "WAITING" && state.for === "owne
  * The task's state, with a reported block by a word of its own. `asked`: a question about the
  * task is open, so a block waits for the answer.
  */
-const stateOf = (t, asked = false) => (reported(t) && !asked ? { ...t.state, for: "blocked" } : t.state);
+function stateOf(t, asked = false) {
+  if (reported(t) && !asked) return { ...t.state, for: "blocked" };
+  if (t.state?.paused) return { ...t.state, for: "paused" };
+  return t.state;
+}
 
 /** Whether a person has to do something before the task goes on. */
 const person = (t, asked) => stateOf(t, asked)?.for === "owner";
@@ -181,8 +186,8 @@ function group(t, now, landedHours, asked) {
     return t.landed && now - since(t) < landedHours * 3_600_000 ? "landed" : null;
   }
   if (t.closed_at) return null;
-  // A task that only waits for a free place is in the queue: it asks nobody.
-  if (state && state !== "QUEUED" && reason !== "room") return "active";
+  // A dispatch pause and a full pool both leave the task in queue order.
+  if (state && state !== "QUEUED" && reason !== "room" && reason !== "paused") return "active";
   if (state === "WAITING") return "queue";
   return t.queue ? "queue" : "unready";
 }
@@ -252,7 +257,10 @@ export function row(key, t, status, title = "", asked = false, locale = []) {
     title: says ? fixed + says : name,
     area,
     issue: link(status.issue_url, t.repo, t.issue),
-    step: landed ? "Landed" : step(state?.name ?? "QUEUED", state?.for),
+    step: landed ? "Landed"
+      : state?.name === "QUEUED" && !t.queue ? "Not ready"
+      : asked && state?.for === "owner" ? "Waits for the owner’s answer"
+      : step(state?.name ?? "QUEUED", state?.for),
     part: part(state),
     waits: state?.name === "WAITING",
     detail: blocked ? "" : detail(state),
@@ -377,6 +385,8 @@ function note(n) {
   return `${what}${from}${to}: ${n.state === "ended" ? `ended, ${n.end}` : n.state}`;
 }
 
+const changeReason = (r) => r.paused ? "paused" : r.change?.for;
+
 /** A timeline, newest first. */
 export const timeline = (rows) =>
   rows.map((r) => ({
@@ -385,7 +395,7 @@ export const timeline = (rows) =>
     event: EVENTS[r.kind] ?? r.kind,
     kind: r.kind,
     says: r.summary ?? note(r.note),
-    change: r.change ? { from: step(r.change.from), to: step(r.change.to, r.change.for) } : null,
+    change: r.change ? { from: step(r.change.from), to: step(r.change.to, changeReason(r)) } : null,
     sender: r.sender,
   })).reverse();
 
@@ -970,7 +980,7 @@ export function story(rows, reviews, now, blocked = false) {
   let asked = false;
   for (const r of rows) {
     const at = time(r.at);
-    const reason = r.change?.for;
+    const reason = changeReason(r);
     const [name, words, fixed] = OUTCOME[r.kind] ?? [];
     if (name) {
       const says = fixed ?? words[r.summary?.split(" ")[0]] ?? "";
