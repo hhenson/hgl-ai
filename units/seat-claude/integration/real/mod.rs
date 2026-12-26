@@ -6,7 +6,7 @@
 //! without an account. The first test checks that it still says so.
 //!
 //! The builders have no CLI, so both are run by hand, at least for each new CLI version:
-//! `cargo test --locked --features integration --test seat -- --ignored real::`
+//! `cargo test --locked --features integration --test integration_seat -- --ignored real::`
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
