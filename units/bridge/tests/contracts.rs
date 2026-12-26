@@ -1677,6 +1677,24 @@ async fn scoped_end(legacy: bool) {
         h.send("later").await
     };
     h.state("waiting", None).await;
+    if legacy {
+        // The blocked note stays behind its own wait while another task
+        // passes it. Recovering the scope must not change the ask on disk.
+        let note = Draft::new("note.assign", json!({"text":"other"}))
+            .id("other-task")
+            .about(kit::About {
+                issue: Some(13),
+                ..demo()
+            });
+        let other =
+            h.p.connect("coordinator")
+                .send_note("desk", note)
+                .await
+                .unwrap();
+        h.ack(&other.place).await;
+        assert!(!h.p.hub.events(&place).contains(&Ev::Ack));
+        assert_eq!(h.record().await["asks"], json!([ask]));
+    }
     let request = |seat: &str, issue: u64, ask: &str| {
         json!({"wait":{"seat":{"kind":"control","name":seat},
             "task":{"repo":"demo","issue":issue},"ask":ask},"decision":{"action":"end"},"reason":"cancel"})
@@ -2673,12 +2691,26 @@ async fn retire_a_helped_claim(restart_successor: bool) {
 
     claim.open();
     if restart_successor {
-        // The failed recovery CAS is retried on B's next beat.
+        // The drain record now precedes the first seat read. Wait for
+        // B's loop to answer its own mailbox so the retry beat is armed
+        // before advancing scripted time. A can take shared requests too.
+        let slot = "doc.bridge.run.second";
+        let (mut env, body) = Draft::new("req.bridge.run", cancel("absent", "missing"))
+            .id("check-loop")
+            .stamp("operator", &h.p.clock);
+        env.until = Some(h.p.clock.now() + chrono::Duration::minutes(1));
+        h.p.connect(&sender)
+            .doc_create(
+                slot,
+                json!({"attempt":"check-loop","request":{"env":env,"body":body}}),
+            )
+            .await
+            .unwrap();
         h.p.hub
             .until(|hub| {
                 hub.writes()
                     .iter()
-                    .any(|w| w.name == "doc.bridge.drains.second")
+                    .any(|w| w.name == slot && w.value.get("reply").is_some())
             })
             .await;
         h.p.clock.advance(chrono::Duration::seconds(30));

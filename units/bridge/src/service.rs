@@ -917,9 +917,9 @@ impl Bridge {
             if let Some(reply) = replay_wait(&doc.value, msg) {
                 return Ok(reply);
             }
-            let mut next = doc.value.clone();
-            replies::scope_waits(&self.bus, &mut next).await?;
-            let Some(asks) = next.get_mut("asks").and_then(Value::as_array_mut) else {
+            let mut scoped = doc.value.clone();
+            replies::scope_waits(&self.bus, &mut scoped).await?;
+            let Some(asks) = scoped.get("asks").and_then(Value::as_array) else {
                 return Ok(Reply::refused("seat is not waiting"));
             };
             let Some(i) = asks.iter().position(|a| {
@@ -938,7 +938,9 @@ impl Bridge {
                     format!("seat is waiting on {}", ids.join(", "))
                 }));
             };
-            asks.remove(i);
+            // Keep every other wait as originally asked, including omitted selectors.
+            let mut next = doc.value.clone();
+            next["asks"].as_array_mut().unwrap().remove(i);
             let most = self.state.tuning.wait_receipts;
             keep_receipt(&mut next, msg, self.bus.hub.clock().now(), most)?;
             doc.save(&self.bus, next).await?;

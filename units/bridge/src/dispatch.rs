@@ -285,11 +285,16 @@ pub(super) fn waiting(ask: &Value) -> bool {
 /// Whether `msg` waits behind a build or a test run that the seat of `value`
 /// awaits. Every note of a worker or a topic is of its one task.
 pub(super) fn waits(by: &Senders, value: &Value, msg: &Message) -> bool {
+    !releases(by, value, msg) && blocks(value, msg)
+}
+
+/// Which ordinary notes the waits hold back. A control seat can recover
+/// this scope even for an older ask whose reply need not state a task.
+fn blocks(value: &Value, msg: &Message) -> bool {
     let bound = matches!(value["seat"]["kind"].as_str(), Some("worker" | "topic"));
-    !releases(by, value, msg)
-        && bindings::list(value, "asks")
-            .iter()
-            .any(|a| waiting(a) && (bound || a["task"].is_null() || a["task"] == task(msg)))
+    bindings::list(value, "asks")
+        .iter()
+        .any(|a| waiting(a) && (bound || a["task"].is_null() || a["task"] == task(msg)))
 }
 
 // Once the sender has permission to publish, defer only the notes that
@@ -838,12 +843,9 @@ impl SeatRt {
         self.known.confirm(bus, &self.cfg.name).await?;
         let mut doc = bus.record(&self.doc).await?;
         let seat_journal = journal(bus, &doc.name, &doc.value).await?;
-        let mut own = doc.value.clone();
-        replies::scope_waits(bus, &mut own).await?;
-        if own != doc.value {
-            doc.save(bus, own.clone()).await?;
-        }
-        let due = gather::Due::of(&self.cfg.role, &state.rules, &own);
+        let mut scoped = doc.value.clone();
+        replies::scope_waits(bus, &mut scoped).await?;
+        let due = gather::Due::of(&self.cfg.role, &state.rules, &doc.value);
         let due = due.through(self.gather.covers());
         let whole = self.gather.whole(bus.hub.clock().now());
         // Leave moved notes in place. Scan each delivery at most once so
@@ -856,6 +858,7 @@ impl SeatRt {
             let Some(d) = self.pending.get(i) else {
                 return Ok(());
             };
+            let own = &doc.value;
             let msg = d.message.as_ref().unwrap();
             let topic = self.topic_of(msg)?;
             let offer = self.desk.offer(&msg.env.id);
@@ -876,14 +879,16 @@ impl SeatRt {
                 || self.owed.holds(msg, bus.hub.clock().now())
                 || self.known.stays(msg)
                 || (kept && !self.known.delivers(msg))
-                || publishing(&bus.senders, &own, &seat_journal, msg)
+                || publishing(&bus.senders, own, &seat_journal, msg)
             {
                 // One that was moved is another seat's.
                 behind |= !self.known.away(msg);
                 i += 1;
                 continue;
             }
-            if waits(&bus.senders, &own, msg) {
+            // Judge replies against the original selectors. Only the
+            // blocking decision uses the task recovered from the request.
+            if !releases(&bus.senders, own, msg) && blocks(&scoped, msg) {
                 // A topic that cannot be read is held. Whether the note is its reply is
                 // asked again once a beat has opened it.
                 let passes = match for_topic(bus, &self.cfg.name, msg).await {
@@ -901,7 +906,7 @@ impl SeatRt {
             if let Some(topic) = topic {
                 let passes = self.known.delivers(msg);
                 let stay = stays.get(&topic);
-                if stay.is_some_and(|s: &topics::Stays| s.holds(&bus.senders, &own, msg, passes)) {
+                if stay.is_some_and(|s: &topics::Stays| s.holds(&bus.senders, own, msg, passes)) {
                     i += 1;
                     continue;
                 }
@@ -916,7 +921,8 @@ impl SeatRt {
                     topics::Taken::Over => {}
                 }
                 doc = bus.record(&self.doc).await?;
-                own = doc.value.clone();
+                scoped = doc.value.clone();
+                replies::scope_waits(bus, &mut scoped).await?;
                 continue;
             }
             let key = note_key(&msg.env.id);
@@ -945,7 +951,7 @@ impl SeatRt {
                     i += 1;
                     continue;
                 }
-                let again = deputy::owed(&own, &msg.env.id).is_some();
+                let again = deputy::owed(own, &msg.env.id).is_some();
                 if old.value.get("end").is_some() && !again {
                     d.ack().await?;
                     self.pending.remove(i);
@@ -960,10 +966,10 @@ impl SeatRt {
                 continue;
             };
             if !deputy && gather::is(msg) {
-                let row = deputy::owed(&own, &msg.env.id);
+                let row = deputy::owed(own, &msg.env.id);
                 let beside = row.map(|row| gather::beside(&self.pending, row, &msg.env.id));
                 let (of, now) = ((msg, d.delivered), bus.hub.clock().now());
-                let job = gather::job(&self.cfg, &own, state, of, beside.transpose()?, now)?;
+                let job = gather::job(&self.cfg, own, state, of, beside.transpose()?, now)?;
                 if let Some(why) = gather::too_large(&job, row.is_some())? {
                     self.known.because(&msg.env.id, why);
                     i += 1;

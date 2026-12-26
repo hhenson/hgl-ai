@@ -79,7 +79,9 @@ impl SeatConfig {
         let mut binding = json!({"index":0,"host":host,"runtime":runtime,"family":family,"model":model,"account":account});
         for key in ["effort", "profile"] {
             if let Some(v) = row.get(key) {
-                if key == "effort" && v == "" && runtime != "kimi" {
+                // Account rows use the runtime default for an empty optional
+                // effort. Legacy profile bindings still require a value if set.
+                if key == "effort" && v == "" && row["account"].is_string() && runtime != "kimi" {
                     continue;
                 }
                 ensure!(v != "", "empty {key}");

@@ -1452,8 +1452,9 @@ async fn took_over(bus: &Bus, run: &Value) -> Result<bool> {
     }))
 }
 
-/// Fill only legacy control waits whose immutable request proves the task.
-/// Never take the scope from the queued note or the operator's end request.
+/// Fill a temporary view for queueing, status and explicit end-wait.
+/// Never persist this copy or use it to match a reply. An older ask and
+/// its reply can both omit the task that the immutable request proves.
 pub(super) async fn scope_waits(bus: &Bus, value: &mut Value) -> Result<()> {
     if value["seat"]["kind"] != "control" {
         return Ok(());

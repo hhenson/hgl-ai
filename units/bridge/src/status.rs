@@ -1082,15 +1082,15 @@ pub(super) async fn look(
     };
     let feed = feed::read(&**hub, &FEED.map(String::from)).await?;
     let mut view = View::read(&**hub, &feed.events).await?;
-    for (value, _) in view.seats.values_mut() {
-        replies::scope_waits(&bus, value).await?;
-    }
     let hosts = view.hosts()?;
     let mut open = Vec::new();
     for note in waiting(&feed.events) {
         open.extend(Open::read(&bus, note).await?);
     }
     view.answer(&bus, &open).await?;
+    for (value, _) in view.seats.values_mut() {
+        replies::scope_waits(&bus, value).await?;
+    }
     let rows = open.into_iter().map(|open| note_row(&view, open));
     let notes = rows.collect::<Result<Vec<_>>>()?;
     let (hosts, notes) = filter_results(&view, filter, hosts, notes);
