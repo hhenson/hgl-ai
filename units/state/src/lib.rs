@@ -92,6 +92,14 @@ impl Task {
     fn key(&self) -> String {
         format!("{}.{}", token(&self.repo), self.issue)
     }
+    // The key survives even when a fault lost the task's identity in the row.
+    fn from_key(key: &str) -> Option<Self> {
+        let (repo, number) = key.strip_prefix("doc.state.task.")?.split_once('.')?;
+        let repo = hgl_ai_kit::read_key_token(repo).ok()?;
+        let issue = number.parse::<u64>().ok()?;
+        (hgl_ai_kit::hub::is_repo(&repo) && issue > 0 && issue.to_string() == number)
+            .then_some(Self { repo, issue })
+    }
     fn value(&self) -> Value {
         json!({"repo":self.repo,"issue":self.issue})
     }
@@ -1391,7 +1399,15 @@ impl Picture {
             .or(self.last_excluded.as_ref())
             .unwrap_or(&old["folded"])
             .clone();
-        self.publish(key, withdrawn(kind, old, folded));
+        let value = if kind == "task" {
+            let Some(task) = Task::from_key(&key) else {
+                return;
+            };
+            withdrawn(kind, &task.value(), folded)
+        } else {
+            withdrawn(kind, old, folded)
+        };
+        self.publish(key, value);
     }
     // The last event of the picture, as a document names it.
     fn last(&self) -> Option<Value> {
