@@ -10,12 +10,13 @@ use serde_json::json;
 /// `contracts/checks` (embedded by `build.rs`) and `unit.toml`. A tester has no checkout.
 struct Data(tempfile::TempDir);
 
+const FILES: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/examples.rs"));
+
 impl Data {
     fn new() -> Self {
         let data = Self(tempfile::tempdir().unwrap());
-        let files: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/examples.rs"));
-        assert!(!files.is_empty(), "no contracts embedded");
-        for (name, bytes) in files {
+        assert!(!FILES.is_empty(), "no contracts embedded");
+        for (name, bytes) in FILES {
             let path = data.contracts().join(name);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, bytes).unwrap();
@@ -45,24 +46,46 @@ fn the_commands_play_their_examples() {
     let data = Data::new();
     let report = contract::command(&data.roots(), &data.unit_toml(), &hgl_ai_checks::Checks);
     report.assert_clean();
-    for command in ["change", "contracts", "units", "literals", "layers"] {
-        let name = format!("cmd.checks.{command}.v1");
-        assert!(
-            report.played.iter().any(|p| p.contains(&name)),
-            "{name} played no example: {:?}",
-            report.played
-        );
+    assert!(
+        FILES
+            .iter()
+            .all(|(name, _)| !name.starts_with("common/alive.v1.examples/"))
+    );
+    let manifest: toml::Value = toml::from_str(include_str!("../unit.toml")).unwrap();
+    for name in manifest["provides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(toml::Value::as_str)
+    {
+        for kind in ["ok", "bad"] {
+            let prefix = format!("checks/{name}.examples/{kind}/");
+            let mut files = FILES
+                .iter()
+                .map(|(path, _)| *path)
+                .filter(|path| path.starts_with(&prefix))
+                .peekable();
+            assert!(files.peek().is_some(), "{name} has no {kind} examples");
+            for path in files {
+                let path = data.contracts().join(path);
+                assert!(
+                    report.played.contains(&path.display().to_string()),
+                    "{} was not played",
+                    path.display()
+                );
+            }
+        }
     }
 }
 
 /// An argument is any text: `--root` takes an absolute path, `.` or `../repo`.
 #[test]
 fn the_arguments_may_be_any_path() {
-    let data = Data::new();
-    let roots = data.roots();
-    let mut schemas = Schemas::new(&roots);
+    let mut schemas = Schemas::built();
     for command in ["change", "contracts", "units", "literals", "layers"] {
-        let file = roots[1].join(format!("cmd.checks.{command}.v1.schema.json"));
+        let file = PathBuf::from(format!(
+            "contracts/checks/cmd.checks.{command}.v1.schema.json"
+        ));
         for root in ["/srv/checkout", ".", "../repo", "~/work/repo", "a b"] {
             let run = json!({"args": [command, "--root", root], "exit": 0});
             let found = schemas.validate(&file, &run);
