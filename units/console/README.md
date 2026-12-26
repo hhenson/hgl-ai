@@ -101,6 +101,10 @@ issues that it names. The unit stands behind it. A landed one whose title has a 
 never shown as a question to a person. A dispatch pause (`state.paused`) keeps
 its place there too. The status counts these waits separately. A timeline row
 marked `paused` starts a dispatch pause even if it follows an ordinary hold.
+The task page uses the current `queue` entry to distinguish “In the queue”
+from “Not ready” when the state is `QUEUED` or absent. Eligibility can change
+without a state change. History shows `QUEUED` as “Idle” and counts only
+the recorded waits toward Waiting.
 `for: owner` is one for a person, with a worker or
 without, and `state.detail` stands beside it. `for: owner` with the detail `blocked` is
 "Reported as blocked": state writes that word for each `evt.roles.blocked`, without its text, so

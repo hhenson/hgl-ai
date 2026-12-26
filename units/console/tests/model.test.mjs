@@ -123,7 +123,7 @@ test("a reported block is shown as that alone, and is not counted for a person",
   assert.deepEqual(model.waits(rows.filter((r) => !r.person)), [["reported as blocked", 2]]);
   // Its story says the same of the wait that goes on.
   const wait = [{ kind: "evt.roles.blocked", at: "20261223T100000Z", change: { from: "CODING", to: "WAITING", for: "owner" } }];
-  assert.equal(model.story(wait, [], NOW, true).rounds[0].steps[0].says, "Reported as blocked");
+  assert.equal(model.story(wait, [], NOW, model.task(all, "demo.1", STATUS)).rounds[0].steps[0].says, "Reported as blocked");
 });
 
 test("a blocked task with an open question waits for the answer, also without a worker", () => {
@@ -143,14 +143,29 @@ test("dispatch pauses, free places, owner questions and withdrawn issues stay di
     task(3, waiting("owner")),
     task(4, { name: "QUEUED" }),
     task(5, waiting("hold")),
+    task(6, { name: "QUEUED" }, { queue }),
   ), ...asks("q-1", "demo#3") };
   const view = model.tasks(all, STATUS, NOW);
-  assert.deepEqual(view.queue.map((r) => [r.step, r.person]), [["Dispatch paused", false], ["Waits for a free place", false]]);
+  assert.deepEqual(view.queue.map((r) => [r.step, r.person]), [["Dispatch paused", false], ["Waits for a free place", false], ["In the queue", false]]);
   assert.deepEqual(view.active.map((r) => [r.step, r.person]), [["Waits for the owner’s answer", true], ["Held back by a hold", false]]);
+  assert.deepEqual(model.statusWaits(view), {
+    total: 3, reasons: [["held back by a hold", 1], ["Dispatch paused", 1], ["for a free place", 1]],
+  });
   assert.equal(view.unready, 1);
   assert.equal(model.task(all, "demo.4", STATUS).step, "Not ready");
   assert.equal(model.task(all, "demo.1", STATUS).step, "Dispatch paused");
   assert.equal(model.calls(forPerson(all)), "1 question waits for you.");
+});
+
+test("a task without state needs a queue entry to be ready", () => {
+  // doc.state.task.v1 examples new.json and ready.json.
+  const fresh = task(1);
+  const ready = task(2, null, { queue: { priority: false, created_at: "2026-12-15T08:40:02Z" } });
+  const all = docs(fresh, ready);
+  const { unready, queue } = model.tasks(all, STATUS, NOW);
+  assert.equal(unready, 1);
+  assert.equal(model.task(all, "demo.1", STATUS).step, "Not ready");
+  assert.deepEqual(queue.map((r) => [r.name, r.step]), [["demo#2", "In the queue"]]);
 });
 
 test("the timeline and story keep a dispatch pause separate from the hold before it", () => {
@@ -304,7 +319,7 @@ test("a timeline is newest first, and says each change in words", () => {
   const [thing, note, seat] = model.timeline(rows);
   assert.equal(thing.event, "evt.new.thing");
   assert.equal(note.says, "assign from coordinator to impl-demo#7: taken");
-  assert.deepEqual(seat.change, { from: "In the queue", to: "Waits for its next turn to start" });
+  assert.deepEqual(seat.change, { from: "Idle", to: "Waits for its next turn to start" });
 });
 
 const at = "20261223T110000Z";
@@ -451,6 +466,33 @@ const event = (clock, kind, to, reason, summary) => ({
 });
 const told = (steps) => steps.map((s) => [s.says, s.outcome, s.took === null ? null : model.length(s.took),
   s.waits.map((w) => `${model.length(w.ms)} ${w.for}`).join(", ")]);
+
+test("withdrawal ends a pause or room wait even when re-entry has no state change", () => {
+  const state = { name: "QUEUED", since: stamp("10:10") };
+  const queue = { priority: false, created_at: "2026-12-20T00:00:00Z" };
+  const withdrawn = model.task(docs(task(1, state)), "demo.1", STATUS);
+  const ready = model.task(docs(task(1, state, { queue })), "demo.1", STATUS);
+  assert.deepEqual([withdrawn.since, ready.since], [null, null]);
+  for (const [reason, words] of [["hold", "Dispatch paused"], ["room", "for a free place"]]) {
+    const rows = [
+      { ...event("10:00", "coordinator.decision", "WAITING", reason), ...(reason === "hold" && { paused: true }) },
+      { ...event("10:10", "forge.issue"), change: { from: "WAITING", to: "QUEUED" } },
+    ];
+    const story = (row) => {
+      const { rounds, spent } = model.story(rows, [], NOW, row);
+      assert.deepEqual(spent, [{ what: "Waiting", ms: 10 * 60_000 }]);
+      if (row) assert.equal(rounds[0].steps[0].from, null);
+      return told(rounds[0].steps);
+    };
+    const wait = `10 min ${words}`;
+    assert.deepEqual(story(withdrawn), [["Not ready", "", null, wait]]);
+    rows.push(event("11:00", "forge.issue"));
+    assert.deepEqual(story(ready), [["In the queue", "", null, wait]]);
+    assert.equal(model.timeline(rows)[1].change.to, "Idle");
+    rows.push(event("11:30", "forge.issue", "DONE"));
+    assert.deepEqual(story(null), [["Idle", "", null, wait], ["Closed", "", null, ""]]);
+  }
+});
 
 test("a timeline is told in rounds, each step with its time, its waits and its result", () => {
   const rows = [

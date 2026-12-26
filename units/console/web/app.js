@@ -198,10 +198,11 @@ function landedSays(day, most = 5) {
 }
 
 /** The status, from the documents alone: what moves, what waits, what is next, and you. */
-function statusView({ active, queue }, day, open, proposed) {
+function statusView(tasks, day, open, proposed) {
+  const { active, queue } = tasks;
   const calls = model.forPerson(state.docs, active, open, proposed);
   const { signIns, tasks: persons } = calls;
-  const waiting = [...active, ...queue].filter((r) => !r.person && r.waits);
+  const { total, reasons } = model.statusWaits(tasks);
   const working = active.filter((r) => !r.person && !r.waits).length;
   const runs = model.runs(state.docs, state.status).filter((r) => r.live).length;
   const silent = model.services(state.docs, now()).filter((s) => s.silent);
@@ -211,7 +212,7 @@ function statusView({ active, queue }, day, open, proposed) {
       model.calls(calls)),
     h("dl", null,
       fact("Moving", `${some(working, "task")} in work, ${some(runs, "build or test run", "builds and test runs")} going. `, day ? landedSays(day) : "Nothing has landed lately."),
-      waiting.length ? fact("Waiting", `${some(waiting.length, "task")}: ${list(model.waits(waiting).map(([what, n]) => `${n} ${what}`))}.`) : null,
+      total ? fact("Waiting", `${some(total, "task")}: ${list(reasons.map(([what, n]) => `${n} ${what}`))}.`) : null,
       fact("Next", queue.length ? [links(queue.slice(0, 1)), queue.length > 1 ? `Then ${queue.length - 1} more in the queue.` : ""] : "The queue is empty."),
       open.length ? fact("You", `${some(open.length, "question")}. `,
         open.some((q) => q.holds) ? `${some(open.filter((q) => q.holds).length, "of them holds", "of them hold")} up a task. ` : "",
@@ -957,8 +958,8 @@ const eventsTable = (rows) =>
       cell("", { class: "step" }, r.change ? r.change.to : ""),
       cell("from", { class: "quiet" }, r.sender))));
 
-function storyView(key, { rows, reviews, no_reviews: without }, blocked) {
-  const { rounds, spent } = model.story(rows, reviews, now(), blocked);
+function storyView(key, { rows, reviews, no_reviews: without }, row) {
+  const { rounds, spent } = model.story(rows, reviews, now(), row);
   const most = Math.max(1, ...spent.map((s) => s.ms));
   return [
     without ? h("p", { class: "empty card" }, `What the reviews found cannot be shown: ${without}`) : null,
@@ -984,14 +985,14 @@ function taskView(key) {
       h("h2", { class: "title" }, a(row.issue, prose(row.title)), " ", h("small", null, row.title === row.name ? "" : row.name)),
       h("dl", { class: "facts" },
         fact("Step", way(row), h("b", null, row.step), asksFor(row), row.detail ? h("small", null, row.detail) : null),
-        fact("Since", clock(row.since)),
+        row.since ? fact("Since", clock(row.since)) : null,
         row.workers.length ? fact("Who", workers(row)) : null,
         row.cost ? fact("Cost", row.cost.says, row.cost.money && row.cost.tokens ? h("small", null, row.cost.tokens) : null) : null,
         row.round ? fact("Rounds of review", String(row.round)) : null,
         row.pr ? fact("Pull request", a(row.pr.url, row.pr.name)) : null),
     ] : h("h2", null, key),
     why ? h("p", { class: "empty card" }, `The timeline cannot be shown: ${why}`) : null,
-    told ? storyView(key, told, row?.blocked) : null,
+    told ? storyView(key, told, row) : null,
     !told && !why ? h("p", { class: "quiet" }, "Reading the timeline…") : null,
   ];
 }
