@@ -2630,7 +2630,7 @@ mod tests {
         assert_eq!(status.deferred, ["defer"]);
         assert_eq!(status.settled, [fresh]);
         let nak = Ev::Nak(retry.to_std().unwrap());
-        assert_eq!(hub.events(&deferred), [nak.clone()]);
+        assert_eq!(hub.events(&deferred), std::slice::from_ref(&nak));
         assert!(hub.take_reply(&first).is_none());
         assert_eq!(hub.take_reply(&second).unwrap().body["value"], "fresh");
         clock.advance(retry);
