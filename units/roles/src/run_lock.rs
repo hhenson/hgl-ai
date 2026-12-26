@@ -62,7 +62,7 @@ struct Now {
     gone: bool,
 }
 
-/// The launch group and groups that holders were seen in, each with the processes known
+/// The launch groups and groups that holders were seen in, each with the processes known
 /// to be of the run. A child that closed the lock is found by its group alone where there
 /// is no `/proc`, also once the holder is gone.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,6 +116,10 @@ struct Kept {
     groups: Groups,
 }
 
+fn boot() -> Result<String> {
+    hgl_ai_kit::way::boot_id().context("no boot id")
+}
+
 impl RunLock {
     /// The caller holds the claim on `key`, so any other holder is a run's.
     pub fn new(env: &Env, key: &str) -> Result<Self> {
@@ -137,7 +141,7 @@ impl RunLock {
         };
         let kept: Kept =
             serde_json::from_slice(&text).context("the process groups of an earlier run")?;
-        Ok(if kept.boot == imp::boot()? {
+        Ok(if kept.boot == boot()? {
             kept.groups
         } else {
             Groups::default()
@@ -153,7 +157,7 @@ impl RunLock {
             };
         }
         let kept = Kept {
-            boot: imp::boot()?,
+            boot: boot()?,
             groups: groups.clone(),
         };
         let dir = file.parent().context("no state directory")?;
@@ -177,7 +181,7 @@ impl RunLock {
         let mut groups = self.load()?;
         let mut saved = groups.clone();
         #[cfg(not(target_os = "linux"))]
-        let mut seeded = false;
+        let mut seeded = BTreeSet::new();
         // The processes left that may be signalled, or none once this role has the lock. A
         // lock that is held with no holder found is never taken for free.
         let mut left = || -> Result<Option<Found>> {
@@ -186,16 +190,21 @@ impl RunLock {
             // Read after trying the lock, including on the first look that takes it.
             file.rewind()?;
             let mut marker = String::new();
-            (&file).take(128).read_to_string(&mut marker)?;
+            // Bound the input even if a holder wrote to the inherited file.
+            (&file).take(1 << 20).read_to_string(&mut marker)?;
+            if marker.len() == 1 << 20 {
+                bail!("in-use");
+            }
             let run = (!marker.is_empty()).then_some(marker.as_str());
             if taken && run.is_none() && groups.0.is_empty() {
                 return Ok(None);
             }
             // Do not put a group back after proving its number was reused.
             #[cfg(not(target_os = "linux"))]
-            if !seeded && let Some(group) = imp::launch_group(&marker)? {
-                groups.hold(group, None);
-                seeded = true;
+            for group in hgl_ai_kit::adaptor::run_group::groups(&marker)? {
+                if seeded.insert(group) {
+                    groups.hold(group, None);
+                }
             }
             let found = members(&self.path, &file, run, &mut groups);
             // Before any signal, and also where the look failed: a later try goes on from it.
@@ -267,20 +276,24 @@ impl Idle {
     pub fn give(self, cmd: &mut tokio::process::Command) -> Result<()> {
         let Self(mut file) = self;
         let run = uuid::Uuid::new_v4().simple().to_string();
-        file.write_all(run.as_bytes())?;
+        #[cfg(target_os = "linux")]
+        file.write_all(hgl_ai_kit::adaptor::run_marker::encode(&run)?.as_bytes())?;
         #[cfg(not(target_os = "linux"))]
         {
             // Write the group before exec, even if the role dies during spawn. No
             // earlier scan of a holder is needed to find a child in this group.
-            write!(file, ":{}:", imp::boot()?)?;
-            cmd.process_group(0);
+            write!(file, "{run}:{}:", boot()?)?;
+            cmd.process_group(0).env(
+                hgl_ai_kit::adaptor::run_group::LOCK_FD,
+                file.as_raw_fd().to_string(),
+            );
         }
         cmd.env(RUN_ENV, run);
         // SAFETY: fcntl(2) is async-signal-safe, and the closure keeps the file open.
         unsafe {
             cmd.pre_exec(move || {
                 #[cfg(not(target_os = "linux"))]
-                imp::record_group(file.as_raw_fd())?;
+                hgl_ai_kit::adaptor::run_group::record(file.as_raw_fd())?;
                 // Only the child's copy of the descriptor stays open across its exec.
                 if libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
@@ -305,16 +318,12 @@ mod imp {
     //! `/proc` and pidfds.
     use super::{Found, Groups, Proc, RUN_ENV};
     use anyhow::Result;
+    use hgl_ai_kit::adaptor::{proc::started, run_marker};
     use std::{
         fs::File,
         os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
         path::Path,
     };
-
-    pub fn boot() -> Result<String> {
-        let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
-        Ok(id.trim().to_owned())
-    }
 
     /// A descriptor of one process. A later one with its number is never reached by it.
     pub struct Bound(OwnedFd);
@@ -333,14 +342,18 @@ mod imp {
 
         /// A pidfd becomes readable on exit, including before the parent reaps
         /// the zombie. Signal zero alone can still succeed in that interval.
-        pub(super) fn exited(&self) -> bool {
+        fn exited(&self) -> bool {
+            self.exit_notification(0)
+        }
+
+        pub(super) fn exit_notification(&self, timeout_ms: i32) -> bool {
             let mut fd = libc::pollfd {
                 fd: self.0.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             };
             // SAFETY: fd is one initialized pollfd, borrowed for this call.
-            let n = unsafe { libc::poll(&mut fd, 1, 0) };
+            let n = unsafe { libc::poll(&mut fd, 1, timeout_ms) };
             n == 1 && fd.revents & (libc::POLLIN | libc::POLLHUP) != 0
         }
 
@@ -391,9 +404,7 @@ mod imp {
         run: Option<&str>,
         _groups: &mut Groups,
     ) -> Result<Found> {
-        scan(file, run, hgl_ai_kit::adaptor::proc::started, |path| {
-            std::fs::read(path)
-        })
+        scan(file, run, started, |path| std::fs::read(path))
     }
 
     pub(super) fn scan(
@@ -405,7 +416,16 @@ mod imp {
         use std::os::unix::fs::MetadataExt as _;
         let id = |m: std::fs::Metadata| (m.dev(), m.ino());
         let lock = id(file.metadata()?);
-        let name = run.map(|r| format!("{RUN_ENV}={r}").into_bytes());
+        let (name, since) = match run {
+            Some(marker) => {
+                let (id, since) = run_marker::decode(marker)?;
+                (
+                    (!id.is_empty()).then(|| format!("{RUN_ENV}={id}").into_bytes()),
+                    since,
+                )
+            }
+            None => (None, None),
+        };
         let me = std::process::id() as i32;
         // SAFETY: geteuid only returns the effective user ID.
         let uid = unsafe { libc::geteuid() };
@@ -445,7 +465,11 @@ mod imp {
                         {
                             continue;
                         }
-                        if bound.exited() {
+                        if since
+                            .as_ref()
+                            .is_some_and(|s| run_marker::older(s, pid, token))
+                            || bound.exited()
+                        {
                             continue;
                         }
                         return Err(anyhow::Error::new(e).context("in-use"));
@@ -472,30 +496,6 @@ mod imp {
     use super::{Found, Groups, Member, Now, Proc};
     use anyhow::Result;
     use std::{collections::BTreeSet, ffi::c_int, ffi::c_void, fs::File, path::Path};
-
-    /// Called after fork. Only stack arithmetic and async-signal-safe calls here.
-    fn group_digits(mut group: i32) -> [u8; 10] {
-        let mut digits = [0; 10];
-        for digit in digits.iter_mut().rev() {
-            *digit = b'0' + (group % 10) as u8;
-            group /= 10;
-        }
-        digits
-    }
-
-    pub(super) fn record_group(fd: c_int) -> std::io::Result<()> {
-        // SAFETY: getpid and write are async-signal-safe. The child leads its group
-        // and the inherited file offset follows the run and boot IDs.
-        let digits = group_digits(unsafe { libc::getpid() });
-        let n = unsafe { libc::write(fd, digits.as_ptr().cast(), digits.len()) };
-        if n < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if n as usize != digits.len() {
-            return Err(std::io::ErrorKind::WriteZero.into());
-        }
-        Ok(())
-    }
 
     /// `PROC_PIDUNIQIDENTIFIERINFO` and its struct, from xnu's `bsd/sys/proc_info.h`.
     const PROC_PIDUNIQIDENTIFIERINFO: c_int = 17;
@@ -524,22 +524,6 @@ mod imp {
         fn proc_signal_with_audittoken(token: *mut AuditToken, signal: c_int) -> c_int;
         /// How many numbers it wrote. The kernel takes the list under one lock.
         fn proc_listpgrppids(group: libc::pid_t, buffer: *mut c_void, size: c_int) -> c_int;
-    }
-
-    pub fn boot() -> Result<String> {
-        let mut id = [0u8; 64];
-        let mut size = id.len();
-        let name = c"kern.bootsessionuuid";
-        // SAFETY: `id` has room for `size` bytes, and nothing is set.
-        let done = unsafe {
-            let to = id.as_mut_ptr().cast();
-            libc::sysctlbyname(name.as_ptr(), to, &mut size, std::ptr::null_mut(), 0)
-        };
-        if done != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let id = String::from_utf8_lossy(&id[..size.min(id.len())]).into_owned();
-        Ok(id.trim_end_matches('\0').to_owned())
     }
 
     fn pidinfo<T>(pid: i32, flavor: c_int, arg: u64) -> Option<T> {
@@ -655,20 +639,6 @@ mod imp {
             listed(group)?.iter().all(|pid| ended.contains(pid))
         };
         Ok(Now { live, steady, gone })
-    }
-
-    /// A bare number proves no identity. Until a holder proves membership,
-    /// the group can block checkout but nobody in it may be signalled.
-    pub(super) fn launch_group(marker: &str) -> Result<Option<i32>> {
-        // A legacy run only wrote its ID. A partial write cannot reach exec.
-        if let Some((_, launch)) = marker.split_once(':')
-            && let Some((session, digits)) = launch.split_once(':')
-            && digits.len() == 10
-            && session == boot()?
-        {
-            return Ok(Some(digits.parse()?));
-        }
-        Ok(None)
     }
 
     /// The live processes of the run, never this one: the holders of the lock's file, and

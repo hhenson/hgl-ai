@@ -133,6 +133,82 @@ mod tests {
         writer.eof().await;
     }
 
+    /// Stand in for cap. Its command starts a new session and leaves a cat
+    /// behind. Only cat writes back on stderr after the supervisor exits.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn session_supervisor() {
+        use hgl_ai_kit::adaptor::run_group;
+        use std::os::unix::process::CommandExt as _;
+        if std::env::var_os("HGL_AI_TEST_SESSION").is_none() {
+            return;
+        }
+        let fd = std::env::var(run_group::LOCK_FD)
+            .unwrap()
+            .parse::<i32>()
+            .unwrap();
+        let input = if fd == 9 { 8 } else { 9 };
+        let script =
+            format!("exec {input}<&0; (exec {fd}>&-; exec cat >&2) <&{input} & echo $! >&2");
+        let mut cmd = std::process::Command::new("bash");
+        cmd.args(["-c", &script]);
+        // SAFETY: setsid is async-signal-safe, as in cap's container session.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        run_group::inherit(&mut cmd).unwrap();
+        assert!(cmd.status().unwrap().success());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(start_paused = true)]
+    async fn the_adaptor_session_survives_the_supervisor() {
+        if !alone("the_adaptor_session_survives_the_supervisor") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runs = lock(&dir);
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "run_lock::tests::session_supervisor"])
+            .env("HGL_AI_TEST_SESSION", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        runs.settle().await.unwrap().give(&mut cmd).unwrap();
+        let mut cap = cmd.spawn().unwrap();
+        drop(cmd);
+        let mut input = cap.stdin.take().unwrap();
+        let mut out = BufReader::new(cap.stderr.take().unwrap());
+        assert!(cap.wait().await.unwrap().success());
+        let mut line = String::new();
+        out.read_line(&mut line).await.unwrap();
+        let pid = line.trim().parse::<i32>().unwrap();
+        let marker = std::fs::read_to_string(&runs.path).unwrap();
+        let groups = hgl_ai_kit::adaptor::run_group::groups(&marker).unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_ne!(groups[0], groups[1]);
+        // SAFETY: getpgid reads no memory.
+        assert_eq!(unsafe { libc::getpgid(pid) }, groups[1]);
+        assert!(!runs.kept().exists());
+        for _ in 0..2 {
+            input.write_all(b"up\n").await.unwrap();
+            line.clear();
+            out.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "up\n");
+            assert_eq!(runs.settle().await.err().unwrap().to_string(), "in-use");
+            assert_eq!(std::fs::read_to_string(&runs.path).unwrap(), marker);
+        }
+        drop(input);
+        assert_eq!(out.read(&mut [0]).await.unwrap(), 0);
+        runs.settle().await.unwrap();
+    }
+
     #[cfg(not(target_os = "linux"))]
     #[tokio::test(start_paused = true)]
     async fn the_last_holder_ended_before_the_first_look() {
@@ -155,6 +231,42 @@ mod tests {
         drop(writer.input);
         assert_eq!(writer.output.read(&mut [0]).await.unwrap(), 0);
         runs.settle().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn an_older_unreadable_process_does_not_hold_the_checkout() {
+        if !alone("an_older_unreadable_process_does_not_hold_the_checkout") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runs = lock(&dir);
+        let mut old = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let target = PathBuf::from(format!("/proc/{}/environ", old.id().unwrap()));
+        let mut writer = Writer::start(&runs).await;
+        writer.orphan().await;
+        let denied = std::cell::Cell::new(false);
+        let environ = |path: &std::path::Path| {
+            if path == target {
+                denied.set(true);
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            } else {
+                std::fs::read(path)
+            }
+        };
+        runs.settle_with(|_, file, run, _| {
+            imp::scan(file, run, hgl_ai_kit::adaptor::proc::started, environ)
+        })
+        .await
+        .unwrap();
+        assert!(denied.get());
+        writer.eof().await;
+        assert!(old.try_wait().unwrap().is_none());
+        old.kill().await.unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -200,7 +312,9 @@ mod tests {
             writer.echo().await;
         }
         runs.settle().await.unwrap();
-        assert!(bound.exited());
+        // The kernel can release the environment before notifying pidfds.
+        // The timeout only guards against a hang waiting for that notification.
+        assert!(bound.exit_notification(30_000));
         writer.eof().await;
         assert!(std::fs::read(&runs.path).unwrap().is_empty());
     }

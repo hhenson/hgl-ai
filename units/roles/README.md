@@ -24,10 +24,14 @@ only the capped run holds, by inheritance. It outlives a killed role, so
 the next turn ends what is left of that run before it asks for the tree.
 A turn commits only once its own run is gone. Where a process survives,
 a new turn answers `in-use` and a round end stays owed. On macOS the
-child records its group and boot in the lock before exec. A group with
-no proven member blocks checkout until it empties. On Linux a failed
+supervisor and the adaptor each record their group in the lock before
+exec. Both roles and bridge check those groups on the same boot, even
+before the first recovery scan. A group with no proven member blocks
+checkout until it empties. Linux records the newest start tick seen
+before launch and the processes already present in that tick. A failed
 start time or environment lookup for a possible live writer blocks
-checkout and leaves the run ID for retry.
+checkout and leaves the run ID for retry. An unreadable environment
+of a process known to predate the run does not block checkout.
 If release fails, the role keeps the commit and push facts and restores
 the previous waits.
 The implementor can write the checkout and the session directory from
