@@ -203,18 +203,21 @@ impl Ledger {
         }
         // A read failure is an additional cause, never proof of recovery.
         // Schedule evidence can still be available when a pass is not.
+        // The report may show a later missed deadline. Until the gap is
+        // resolved, keep the journal's opening (or its recovery) intact.
+        for schedule in &history.unreadable_ticks {
+            current.remove(&Alert::MissingTick {
+                schedule: schedule.clone(),
+            });
+        }
         for Opening(cause, _, at) in &self.open {
             let unknown = match cause {
                 Alert::Job { repo, schedule, .. } => history
                     .unreadable
                     .contains(&(repo.clone(), schedule.clone())),
-                Alert::MissingTick { schedule } if history.unreadable_ticks.contains(schedule) => {
-                    // The report may show a later missed deadline. Keep the
-                    // opening at the unread gap until we can tell them apart.
-                    current.insert(cause.clone(), *at);
-                    continue;
+                Alert::MissingTick { schedule } | Alert::Schedule { schedule } => {
+                    history.unreadable_ticks.contains(schedule)
                 }
-                Alert::Schedule { schedule } => history.unreadable_ticks.contains(schedule),
                 _ => false,
             };
             if unknown {

@@ -99,6 +99,13 @@ impl History {
         }
     }
 
+    fn replay(&mut self, due: Time, row: Value, scope: Scope) {
+        self.past
+            .entry((due, true))
+            .or_default()
+            .push(Observation { row, scope });
+    }
+
     fn record(
         &mut self,
         due: Time,
@@ -118,7 +125,7 @@ impl History {
             deadline.row["state"] = json!("overdue");
             self.past.entry((due, false)).or_default().push(deadline);
         }
-        self.past.entry((due, true)).or_default().push(observation);
+        self.replay(due, observation.row, observation.scope);
     }
 }
 
@@ -297,14 +304,7 @@ impl Job {
                 if result["ended_at"].is_null() {
                     cursor.running.insert(i);
                 } else {
-                    history
-                        .past
-                        .entry((due, true))
-                        .or_default()
-                        .push(Observation {
-                            row: result,
-                            scope: Scope::Pass,
-                        });
+                    history.replay(due, result, Scope::Pass);
                 }
             }
             let checked = if ticks_only {
@@ -334,12 +334,23 @@ impl Job {
                     slots.extend(checked);
                 }
                 let mut gap = Gap::Clear;
+                let mut deferred = false;
                 for i in slots {
-                    if cursor.skips(i) {
-                        gap = Gap::Clear;
+                    if deferred && i != end {
                         continue;
                     }
                     let due = slot(i);
+                    if cursor.skips(i) {
+                        // A sparse scan can discover both outages together.
+                        // Replay the intervening suspension as a recovery.
+                        if gap != Gap::Clear {
+                            let mut off = row.clone();
+                            off["due"] = json!(utc_stamp(due));
+                            history.replay(due, off, Scope::Tick);
+                        }
+                        gap = Gap::Clear;
+                        continue;
+                    }
                     let (mut past, tick) = match self.at(hub, row.clone(), due, now, true).await {
                         Err(e) if isolated && e.is::<HubError>() => {
                             // The alert may already have closed against a
@@ -349,6 +360,7 @@ impl Job {
                                 gap = Gap::Clear;
                             } else if gap != Gap::Clear
                                 || cursor.awaiting_tick == Some(i)
+                                || cursor.isolated_gaps.contains(&i)
                                 || scan == Scan::Isolated(Some(due))
                             {
                                 gap = Gap::Unresolved;
@@ -367,19 +379,28 @@ impl Job {
                         result => result?,
                     };
                     let revisiting = Some(i) == checked;
-                    let tick_checked = gap != Gap::Clear
-                        || revisiting
+                    let known = revisiting
                         || Some(i) <= cursor.ticks_through
                         || cursor.isolated_gaps.contains(&i);
+                    let tick_checked = gap != Gap::Clear || known;
                     if isolated && !revisiting {
                         cursor.observe(&mut past);
-                        // A late tick ends the gap, but whether its own
-                        // deadline started a new outage can still be unknown.
-                        if gap != Gap::Unresolved
-                            && tick.is_none_or(|at| {
-                                (at - due).num_seconds() > self.grace_seconds as i64
-                            })
-                        {
+                        let missed = tick
+                            .is_none_or(|at| (at - due).num_seconds() > self.grace_seconds as i64);
+                        // A missed deadline after an unread boundary may
+                        // start a separate outage. Don't commit a newer
+                        // opening ahead of it. Still report the latest row.
+                        deferred |= gap == Gap::Unresolved && missed && !known;
+                        if deferred {
+                            if i == end {
+                                if tick.is_some() {
+                                    gap = Gap::Clear;
+                                }
+                                latest = Some(past);
+                            }
+                            continue;
+                        }
+                        if missed {
                             cursor.isolated_gaps.insert(i);
                         }
                     } else {
