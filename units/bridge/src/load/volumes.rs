@@ -132,9 +132,13 @@ impl Volumes {
                     .push(format!("the volume {name}: {path} {why}"));
             };
             match answer {
-                None => missing(&format!("gave no answer in {wait_s} s")),
+                None => {
+                    one.last = None;
+                    missing(&format!("gave no answer in {wait_s} s"));
+                }
                 Some(None) => {
                     one.asked = None;
+                    one.last = None;
                     missing("is not there or cannot be read");
                 }
                 Some(Some(is)) => {
