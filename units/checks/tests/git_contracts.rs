@@ -317,29 +317,77 @@ fn check_one_of(write_caller: impl FnOnce(&Fixture, &str), redirect: impl FnOnce
 
 #[test]
 fn a_kept_caller_prevents_removing_its_unlisted_payload() {
+    check_payload_removal(".schema.json", |_| {});
+    check_payload_removal("", |_| {});
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unrelated_symlink_does_not_hide_a_removed_payload() {
+    check_payload_removal(".schema.json", |repo| {
+        repo.write("contracts/demo/plain", "{}");
+        std::os::unix::fs::symlink("plain", repo.root().join("contracts/demo/link")).unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unrelated_symlink_does_not_hide_a_state_alias() {
+    let repo = Fixture::new();
+    repo.init();
+    repo.write(
+        "contracts/demo/state",
+        r#"{"type":"object","description":"Level: the task's."}"#,
+    );
+    repo.write("contracts/demo/plain", "{}");
+    std::os::unix::fs::symlink("plain", repo.root().join("contracts/demo/link")).unwrap();
+    repo.commit();
+    repo.git(&["checkout", "-q", "-b", "change"]);
+
+    let event = "contracts/demo/evt.demo.snapshot.v1.schema.json";
+    repo.write(event, r#"{"$ref":"state"}"#);
+    repo.write("contracts/demo/evt.demo.snapshot.v1.examples/ok/one.json", "{}");
+    repo.write("contracts/demo/evt.demo.snapshot.v1.examples/bad/one.json", "1");
+    run(&repo, 3, &[event, "must declare"]);
+    repo.write(event, r#"{"$ref":"state","description":"Level: the task's."}"#);
+    run(&repo, 0, &["contracts: pass"]);
+}
+
+fn check_payload_removal(suffix: &str, setup: impl FnOnce(&Fixture)) {
     use hgl_ai_kit::testing::schema::Schemas;
     use serde_json::json;
 
     let repo = Fixture::new();
     repo.init();
     let caller = "contracts/demo/caller.v1.schema.json";
-    let payload = "contracts/demo/payload.v1.schema.json";
-    let unused = "contracts/demo/unused.v1.schema.json";
+    let payload_file = format!("payload.v1{suffix}");
+    let payload = format!("contracts/demo/{payload_file}");
+    let unused = format!("contracts/demo/unused.v1{suffix}");
     repo.write(
         caller,
-        r#"{"type":"object","required":["payload"],"properties":{"payload":{"$ref":"payload.v1.schema.json"}}}"#,
+        &json!({
+            "type": "object",
+            "required": ["payload"],
+            "properties": {"payload": {"$ref": payload_file}},
+        })
+        .to_string(),
     );
     repo.write(
         "contracts/demo/caller.v1.examples/ok/one.json",
         r#"{"payload":"one"}"#,
     );
     repo.write("contracts/demo/caller.v1.examples/bad/one.json", "{}");
-    for id in ["contracts/demo/payload.v1", "contracts/demo/unused.v1"] {
-        repo.write(&format!("{id}.schema.json"), r#"{"type":"string"}"#);
-        repo.write(&format!("{id}.examples/ok/one.json"), r#""one""#);
-        repo.write(&format!("{id}.examples/bad/one.json"), "1");
+    for path in [&payload, &unused] {
+        repo.write(path, r#"{"type":"string"}"#);
+    }
+    if !suffix.is_empty() {
+        for id in ["contracts/demo/payload.v1", "contracts/demo/unused.v1"] {
+            repo.write(&format!("{id}.examples/ok/one.json"), r#""one""#);
+            repo.write(&format!("{id}.examples/bad/one.json"), "1");
+        }
     }
     repo.write("units/tree/unit.toml", "consumes = [\"caller.v1\"]\n");
+    setup(&repo);
     repo.commit();
     repo.git(&["checkout", "-q", "-b", "change"]);
 
@@ -348,13 +396,20 @@ fn a_kept_caller_prevents_removing_its_unlisted_payload() {
             .validate(&repo.root().join(caller), &json!({"payload": "one"}))
     };
     assert!(validate().is_empty());
-    repo.git(&["rm", "-rq", unused, "contracts/demo/unused.v1.examples"]);
+    let remove = |file: &str, examples: &str| {
+        let mut args = vec!["rm", "-rq", file];
+        if !suffix.is_empty() {
+            args.push(examples);
+        }
+        repo.git(&args);
+    };
+    remove(&unused, "contracts/demo/unused.v1.examples");
     run(&repo, 0, &["contracts: pass"]);
-    repo.git(&["rm", "-rq", payload, "contracts/demo/payload.v1.examples"]);
+    remove(&payload, "contracts/demo/payload.v1.examples");
     let errors = validate();
     assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(errors[0].contains("payload.v1.schema.json"), "{errors:?}");
-    run(&repo, 3, &[caller, "version-in-use", payload]);
+    assert!(errors[0].contains(payload_file.as_str()), "{errors:?}");
+    run(&repo, 3, &[caller, "version-in-use", &payload]);
 }
 
 #[test]

@@ -89,13 +89,17 @@ pub(crate) fn shared_targets(schemas: &BTreeMap<&str, &Value>) -> BTreeSet<Strin
     let mut shared = BTreeSet::new();
     let mut pending = Vec::new();
     for (path, schema) in schemas {
-        references(schemas, path, schema, false, vec![], &mut pending);
+        references(schemas, path, schema, false, vec![], &mut |caller, file| {
+            pending.push(target_path(caller, file));
+        });
     }
     while let Some(path) = pending.pop() {
         if let Some(schema) = schemas.get(path.as_str())
             && shared.insert(path.clone())
         {
-            referenced_files(&path, schema, &mut pending);
+            referenced_files(&path, schema, &mut |caller, file| {
+                pending.push(target_path(caller, file));
+            });
         }
     }
     shared
@@ -103,8 +107,8 @@ pub(crate) fn shared_targets(schemas: &BTreeMap<&str, &Value>) -> BTreeSet<Strin
 
 /// With the whole file treated as shared, every reference is followed
 /// regardless of its siblings. This pass needs no resolved targets.
-pub(crate) fn referenced_files(path: &str, schema: &Value, pending: &mut Vec<String>) {
-    references(&BTreeMap::new(), path, schema, true, vec![], pending);
+pub(crate) fn referenced_files(path: &str, schema: &Value, visit: &mut impl FnMut(&str, &str)) {
+    references(&BTreeMap::new(), path, schema, true, vec![], visit);
 }
 
 /// Resolve a contract-relative path in the input tree (also used for requests).
@@ -132,22 +136,22 @@ fn references<'a>(
     schema: &'a Value,
     shared: bool,
     mut peers: Vec<&'a Value>,
-    pending: &mut Vec<String>,
+    visit: &mut impl FnMut(&str, &str),
 ) {
     let Some(map) = schema.as_object() else {
         return;
     };
     if let Some(r) = map.get("$ref").and_then(Value::as_str) {
         let (file, pointer) = r.split_once('#').unwrap_or((r, ""));
-        let file = target_path(path, file);
-        let target = schemas.get(file.as_str()).and_then(|s| s.pointer(pointer));
+        let resolved = target_path(path, file);
+        let target = schemas.get(resolved.as_str()).and_then(|s| s.pointer(pointer));
         if shared
             || !peers.is_empty()
             || map
                 .keys()
                 .any(|k| !matches!(k.as_str(), "$ref" | "$schema" | "description"))
         {
-            pending.push(file);
+            visit(path, file);
         }
         peers.extend(target);
     }
@@ -156,7 +160,7 @@ fn references<'a>(
     // about request.env). Decline when another choice or reference obscures it.
     if let Some(branches) = map.get("oneOf").and_then(Value::as_array) {
         for branch in branches {
-            references(schemas, path, branch, true, vec![], pending);
+            references(schemas, path, branch, true, vec![], visit);
             peers.push(branch);
         }
     }
@@ -178,7 +182,7 @@ fn references<'a>(
                         .or_else(|| peer.get("additionalProperties"))
                 })
                 .collect();
-            references(schemas, path, child, children_shared, constraints, pending);
+            references(schemas, path, child, children_shared, constraints, visit);
         }
     }
     for key in ["items", "additionalProperties"] {
@@ -189,7 +193,7 @@ fn references<'a>(
                 child,
                 children_shared || !peers.is_empty(),
                 vec![],
-                pending,
+                visit,
             );
         }
     }
@@ -945,6 +949,17 @@ fn is_state_prop(name: &str) -> bool {
 /// declare `Level: the task's.` or `Level: the model's.` in its top `description`.
 /// `schemas` holds the head schemas (and resolved aliases) so `$ref` targets are followed.
 pub fn requires_level(path: &str, schema: &Value, schemas: &BTreeMap<&str, &Value>) -> bool {
+    requires_level_with(path, schema, schemas, &|caller, file| {
+        Some(target_path(caller, file))
+    })
+}
+
+pub(crate) fn requires_level_with(
+    path: &str,
+    schema: &Value,
+    schemas: &BTreeMap<&str, &Value>,
+    resolve: &dyn Fn(&str, &str) -> Option<String>,
+) -> bool {
     let file = path.rsplit('/').next().unwrap_or(path);
     let bare = file.strip_suffix(".schema.json").unwrap_or(file);
     let exempt = ["override.", "doc.rules."];
@@ -964,6 +979,7 @@ pub fn requires_level(path: &str, schema: &Value, schemas: &BTreeMap<&str, &Valu
         root_path: path,
         root: schema,
         schemas,
+        resolve,
     };
     let mut visited = BTreeSet::from([(path.to_owned(), String::new())]);
     lookup.carries_state(path, schema, &mut visited)
@@ -1006,6 +1022,7 @@ struct StateLookup<'a> {
     root_path: &'a str,
     root: &'a Value,
     schemas: &'a BTreeMap<&'a str, &'a Value>,
+    resolve: &'a dyn Fn(&str, &str) -> Option<String>,
 }
 
 impl StateLookup<'_> {
@@ -1049,7 +1066,9 @@ impl StateLookup<'_> {
         visited: &mut BTreeSet<(String, String)>,
     ) -> bool {
         let (file, pointer) = reference.split_once('#').unwrap_or((reference, ""));
-        let resolved = target_path(path, file);
+        let Some(resolved) = (self.resolve)(path, file) else {
+            return false;
+        };
         let name = resolved.rsplit('/').next().unwrap_or(&resolved);
         if name == "envelope.v1.schema.json" {
             return false;
