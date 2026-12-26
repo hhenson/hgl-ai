@@ -492,9 +492,9 @@ task has less to find out again.
    to the lines that name it. A session that started under an older version is given the
    change with its next turn.
 9. **The deputy keeps no session.** A chat has no work in progress: its state is its thread.
-   So each turn of the deputy starts from the base, as the turn of a `distil` or `triage`
-   note does, then takes the thread's record from the turn request, and its session is
-   forgotten when the turn ends. It has no topic, no handoff record and no handover. So
+   So each turn of the deputy starts from the base, as the turn of a `distil` note or a
+   triage pass does, then takes the thread's record from the turn request, and its session
+   is forgotten when the turn ends. It has no topic, no handoff record and no handover. So
    the owner can pick another model for any message, and a restart loses nothing.
 
 **The owner's preferences are in no layer.** They are `ways`, lines in the rules document that

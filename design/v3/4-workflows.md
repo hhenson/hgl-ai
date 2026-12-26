@@ -1342,9 +1342,9 @@ sequenceDiagram
 ```
 
 - Crosses: scheduler, forge adaptor, coordinator, bridge, roles.
-- **Two causes, one pass at a time for a repository** (hgl-ai#4061, #4553). `doc.rules`
-  `triage` names the repositories (`repos`), the count (`new_issues`, 10) and the schedule
-  (`schedule`, `triage`). A pass starts on an `evt.scheduler.tick` of that schedule (one per
+- **Two causes, one pass at a time for a repository** (hgl-ai#4061, #4553). `doc.rules.triage`
+  names the repositories (`repos`), the count (`new_issues`, 10) and the schedule
+  (`schedule`, default triage). A pass starts on an `evt.scheduler.tick` of that schedule (one per
   repository; a tick past its `not_after` is dropped) or once `new_issues` newly opened issues
   since the last pass (neither reopened nor created before the last pass started) are still
   open. While a pass is under way, no second one starts for that repository: issues opened
@@ -1358,7 +1358,7 @@ sequenceDiagram
   after the run.
 - **Reads and writes through the relay.** The bridge sends `req.forge.find` (v2: search, list
   open issues, show one whole) and `req.forge.write` (v3: new issue, comment, label, and
-  `close_issue`, which only `triage` among seats may ask) for the pass's repository alone;
+  `close_issue`, which only the triage seat may ask) for the pass's repository alone;
   `ask` and any write to another repository are refused.
 - **End and failure.** The model ends the pass with `note send --kind done`
   (`evt.roles.done`, naming the repository alone); without it the turn fails.
