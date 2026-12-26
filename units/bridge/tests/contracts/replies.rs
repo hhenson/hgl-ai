@@ -419,14 +419,16 @@ async fn both_waits_of_one_task(typed_first: bool) {
     h.check();
 }
 
-/// The contracts as they are once the builder and the tester run on each host,
-/// under `dir`.
-fn cut_over(dir: &Path) -> PathBuf {
-    scope::scoped(&contracts(), dir.join("cutover"), true)
+/// `h`, with the contracts as they are once the builder and the tester run on each host.
+fn cut_over(h: &mut H) {
+    let tree = scope::shared(&contracts(), true);
+    h.opts.tree = Some(tree.path());
+    h.trees.push(tree);
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_reply_admitted_from_a_bare_sender_ends_its_wait_after_the_cutover() {
+    let _trees = [false, true].map(|per_host| scope::shared(&contracts(), per_host));
     for case in ["build", "release", "direct"] {
         let mut h = H::new(json!([])).await;
         let run = "20261217-020000-000001";
@@ -476,7 +478,7 @@ async fn a_reply_admitted_from_a_bare_sender_ends_its_wait_after_the_cutover() {
         running.stop().await.unwrap();
         gate.open();
         assert_eq!(ids(&h.record().await), json!(["ask-a", "ask-held"]));
-        h.opts.tree = Some(cut_over(h._dir.path()));
+        cut_over(&mut h);
         let running = h.start().await;
         h.ack(&place).await;
         h.p.hub
