@@ -75,10 +75,18 @@ pub fn shown(all: &[Named]) -> String {
 // are blocked, but bound the threads even if every reload names new paths.
 const MAX_PENDING: usize = 2 * (MOST + 1);
 
-#[derive(Default)]
-struct Reply {
-    volume: Option<Volume>,
-    work: Option<Work>,
+// A whole pool and a work directory can have different space figures and
+// block on different filesystem calls, even when their paths are identical.
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+enum Probe {
+    Volume(PathBuf),
+    Work(PathBuf),
+}
+
+enum Reply {
+    Volume(Volume),
+    Work(Work),
+    Missing,
 }
 
 type Answer = oneshot::Receiver<Reply>;
@@ -97,7 +105,7 @@ pub struct Seen {
 #[derive(Default)]
 pub struct Volumes {
     // A reload can forget a name, but cannot cancel a filesystem call.
-    pending: BTreeMap<PathBuf, Answer>,
+    pending: BTreeMap<Probe, Answer>,
     last: BTreeMap<Named, Volume>,
 }
 
@@ -116,45 +124,57 @@ impl Volumes {
         self.pending
             .retain(|_, asked| matches!(asked.try_recv(), Err(TryRecvError::Empty)));
         let until = clock.now() + chrono::Duration::seconds(wait_s.into());
-        let mut new = Vec::new();
-        let paths = all.iter().map(|n| n.path.as_path()).chain(work);
-        for path in paths {
-            if self.pending.contains_key(path) || self.pending.len() >= MAX_PENDING {
-                continue;
+        let mut queue = Vec::new();
+        let disk = work.map(|path| Probe::Work(path.to_owned()));
+        let probes = all
+            .iter()
+            .map(|n| Probe::Volume(n.path.clone()))
+            .chain(disk.clone());
+        for probe in probes {
+            if !self.pending.contains_key(&probe) && !queue.contains(&probe) {
+                queue.push(probe);
             }
-            let named = all.iter().any(|n| n.path == path);
-            let asked = ask(machine.clone(), path.to_owned(), named, work == Some(path));
-            self.pending.insert(path.to_owned(), asked);
-            new.push(path);
         }
+        let mut queue = queue.into_iter();
+        let mut active = Vec::new();
         let mut replies = BTreeMap::new();
-        for path in new {
-            let asked = self.pending.get_mut(path).expect("just asked");
-            let answer = tokio::select! {
+        // Reuse a slot as soon as any new read finishes. Reads from previous
+        // samples still count toward the bound but never hold up this sample.
+        loop {
+            while self.pending.len() + active.len() < MAX_PENDING && clock.now() < until {
+                let Some(probe) = queue.next() else { break };
+                let asked = ask(machine.clone(), probe.clone());
+                active.push((probe, asked));
+            }
+            if active.is_empty() {
+                break;
+            }
+            let next = futures::future::select_all(active.iter_mut().map(|(_, asked)| asked));
+            let (answer, index, _) = tokio::select! {
                 biased;
-                answer = asked => answer.unwrap_or_default(),
-                () = clock.until(until) => continue,
+                answer = next => answer,
+                () = clock.until(until) => break,
             };
-            self.pending.remove(path);
-            replies.insert(path, answer);
+            let (probe, _) = active.swap_remove(index);
+            replies.insert(probe, answer.unwrap_or(Reply::Missing));
         }
+        self.pending.extend(active);
 
         let mut seen = Seen::default();
-        let disk = work.and_then(|path| replies.get_mut(path)?.work.take());
-        let why = |path: &Path| {
-            if self.pending.contains_key(path) {
+        let why = |probe: &Probe, answered: bool| {
+            if self.pending.contains_key(probe) {
                 format!("gave no answer in {wait_s} s")
-            } else if replies.contains_key(path) {
+            } else if answered {
                 "is not there or cannot be read".into()
             } else {
                 "could not be checked while too many reads are pending".into()
             }
         };
-        if let Some(path) = work {
-            match disk {
-                Some(disk) => seen.work = disk,
-                None => {
-                    let reason = why(path);
+        if let (Some(path), Some(probe)) = (work, disk) {
+            match replies.remove(&probe) {
+                Some(Reply::Work(disk)) => seen.work = disk,
+                other => {
+                    let reason = why(&probe, other.is_some());
                     seen.work_error = Some(format!("the work root {} {reason}", path.display()));
                 }
             }
@@ -162,8 +182,9 @@ impl Volumes {
         let mut ids = Vec::new();
         for named in all {
             let Named { name, path } = named;
-            let Some(is) = replies.get(path.as_path()).and_then(|r| r.volume.as_ref()) else {
-                let reason = why(path);
+            let probe = Probe::Volume(path.clone());
+            let Some(Reply::Volume(is)) = replies.get(&probe) else {
+                let reason = why(&probe, replies.contains_key(&probe));
                 let path = path.display();
                 seen.missing
                     .push(format!("the volume {name}: {path} {reason}"));
@@ -181,13 +202,13 @@ impl Volumes {
     }
 }
 
-fn ask(machine: Arc<dyn Machine>, path: PathBuf, named: bool, work: bool) -> Answer {
+fn ask(machine: Arc<dyn Machine>, probe: Probe) -> Answer {
     let (answer, asked) = oneshot::channel();
     // Not on the runtime's threads: it ends only once each of those has.
     let look = move || {
-        let reply = Reply {
-            volume: named.then(|| machine.volume(&path)).flatten(),
-            work: work.then(|| machine.work(&path)),
+        let reply = match probe {
+            Probe::Volume(path) => machine.volume(&path).map_or(Reply::Missing, Reply::Volume),
+            Probe::Work(path) => Reply::Work(machine.work(&path)),
         };
         drop(answer.send(reply));
     };
@@ -223,15 +244,35 @@ mod tests {
         let mut held = Vec::new();
         for n in 0..MAX_PENDING {
             let (send, recv) = oneshot::channel();
-            volumes.pending.insert(format!("/old-{n}").into(), recv);
+            volumes
+                .pending
+                .insert(Probe::Volume(format!("/old-{n}").into()), recv);
             held.push(send);
         }
         let clock = hgl_ai_kit::ScriptedClock::at_epoch();
-        let machine: Arc<dyn Machine> = Arc::new(super::super::tests::Play::default());
-        let work = Some(Path::new("/new"));
+        let play = Arc::new(super::super::tests::Play::default());
+        play.has("/", "system", 100);
+        let machine: Arc<dyn Machine> = play;
+        let work = Some(Path::new("/work"));
         let seen = volumes.sample(&[], work, &machine, &clock, 5).await;
         assert!(seen.work_error.unwrap().contains("too many reads"));
         assert_eq!(volumes.pending.len(), MAX_PENDING);
+
+        // With only one slot free, both healthy probes must run each time.
+        drop(held.pop());
+        let named = [Named {
+            name: "system".into(),
+            path: "/".into(),
+        }];
+        for _ in 0..2 {
+            let seen = volumes.sample(&named, work, &machine, &clock, 5).await;
+            assert!(seen.missing.is_empty());
+            assert_eq!(seen.volumes[0].1["used_bytes"], 100);
+            assert!(seen.work_error.is_none());
+            assert_eq!(seen.work.disk.unwrap().used, 70);
+            assert_eq!(volumes.pending.len(), MAX_PENDING - 1);
+            clock.advance(chrono::Duration::seconds(30));
+        }
 
         drop(held);
         let seen = volumes.sample(&[], work, &machine, &clock, 5).await;

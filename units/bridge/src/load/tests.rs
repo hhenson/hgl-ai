@@ -181,7 +181,7 @@ thread_local! {
 }
 
 impl Play {
-    fn has(&self, path: &'static str, id: &'static str, used: u64) {
+    pub(super) fn has(&self, path: &'static str, id: &'static str, used: u64) {
         let mut disks = self.1.lock().unwrap();
         disks.retain(|d| d.path != path);
         disks.push(Disk {
@@ -793,5 +793,78 @@ async fn a_stalled_work_root_and_volume_leave_other_samples_running() {
     assert_eq!(doc["now"]["disk_used_bytes"], 301);
     for path in paths {
         assert_eq!(t.machine.with(path, |disk| disk.looks), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_work_directory_and_whole_volume_answer_independently_at_one_path() {
+    struct Shared {
+        whole: Play,
+        directory: Play,
+    }
+
+    impl Machine for Shared {
+        fn read(&self) -> Reading {
+            self.whole.read()
+        }
+
+        fn work(&self, path: &Path) -> Work {
+            self.directory.work(path)
+        }
+
+        fn volume(&self, path: &Path) -> Option<Volume> {
+            self.whole.volume(path)
+        }
+    }
+
+    let t = T::new("[load]\nvolumes = [{name='builds',path='/builds'}]\n");
+    let named = volumes::read(&t.dir.path().join("host.toml")).unwrap();
+    let work = Some(Path::new("/builds"));
+    let clock = t.bus.hub.clock();
+    for work_stalls in [true, false] {
+        let shared = Arc::new(Shared {
+            whole: Play::default(),
+            directory: Play::default(),
+        });
+        shared.whole.has("/builds", "b", 400);
+        shared.directory.has("/builds", "b", 300);
+        let (slow, healthy) = if work_stalls {
+            (&shared.directory, &shared.whole)
+        } else {
+            (&shared.whole, &shared.directory)
+        };
+        let (release, hangs) = std::sync::mpsc::channel();
+        let (asked, ended) = slow.with("/builds", |disk| {
+            disk.hangs = Some(Arc::new(Mutex::new(hangs)));
+            (disk.asked.clone(), disk.answered.clone())
+        });
+        let answered = healthy.with("/builds", |disk| disk.answered.clone());
+        let machine: Arc<dyn Machine> = shared.clone();
+        let mut sampler = volumes::Volumes::default();
+        let expire = async {
+            asked.notified().await;
+            answered.notified().await;
+            t.advance(6);
+        };
+        let (first, ()) = tokio::join!(sampler.sample(&named, work, &machine, &*clock, 5), expire);
+        t.advance(24);
+        let second = sampler.sample(&named, work, &machine, &*clock, 5).await;
+        for seen in [first, second] {
+            if work_stalls {
+                assert!(seen.work_error.unwrap().contains("gave no answer"));
+                assert!(seen.work.disk.is_none());
+                assert!(seen.missing.is_empty());
+                assert_eq!(seen.volumes[0].1["used_bytes"], 400);
+            } else {
+                assert!(seen.work_error.is_none());
+                assert_eq!(seen.work.disk.unwrap().used, 300);
+                assert!(seen.missing[0].contains("gave no answer"));
+                assert!(seen.volumes.is_empty());
+            }
+        }
+        assert_eq!(slow.with("/builds", |disk| disk.looks), 1);
+        assert_eq!(healthy.with("/builds", |disk| disk.looks), 2);
+        drop(release);
+        ended.notified().await;
     }
 }
